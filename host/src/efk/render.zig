@@ -303,6 +303,8 @@ pub const State = struct {
         }
         const streams = [_]sdl.SDL_GPUVertexBufferDescription{.{ .slot = 0, .pitch = offset, .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX }};
         const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = st.format, .blend_state = blendState(p.blend) }};
+        // Created on first use per target format: mid-frame, that is an R1 violation (counted, not fatal). `Manager.warm` avoids it.
+        host.gpu.Guard.pipelineCreationLazy();
         const created = sdl.SDL_CreateGPUGraphicsPipeline(st.device, &.{
             .vertex_shader = vs,
             .fragment_shader = fs,

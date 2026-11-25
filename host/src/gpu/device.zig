@@ -115,6 +115,12 @@ pub const Guard = struct {
         check("pipeline creation");
     }
 
+    /// Like `pipelineCreation`, for code that builds pipelines lazily on first use (Effekseer): counts the violation but never
+    /// panics, so a game that has not warmed yet keeps its behaviour and the counter (`gpu_counters.violations`) shows it.
+    pub fn pipelineCreationLazy() void {
+        if (composing()) bump(&counters.violations, 1);
+    }
+
     /// A texture created while our command buffer is open is a separate allocation inside the frame: keep it out.
     fn checkCreate() void {
         check("texture creation");

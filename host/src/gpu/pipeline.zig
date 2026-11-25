@@ -350,7 +350,8 @@ pub const PostPipes = struct {
     }
 
     fn initBloom(made: *PostPipes, device: device_api.Device, vs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat) !void {
-        const down_first = try shader(device, host.shaders.post_down_first, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        // An RGBA16F world takes the variant that scrubs NaN and Inf; the RGBA8 one is the legacy shader, byte for byte.
+        const down_first = try shader(device, if (format == @import("post.zig").hdr_format) host.shaders.post_down_first_hdr else host.shaders.post_down_first, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, down_first);
         const down = try shader(device, host.shaders.post_down, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, down);

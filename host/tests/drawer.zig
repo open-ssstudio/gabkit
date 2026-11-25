@@ -4458,3 +4458,41 @@ test "UI particles take the paint slot's pose: moved, scaled and rotated like th
     try rig.draw(&rotated, &.{upParticles(.{ .xx = 1, .xy = 0, .yx = 0, .yy = 1, .dx = 70, .dy = -30 }, 1, ui.draw.no_masks)}, lists, &.{}, &turned);
     try expectQuarterTurn(&upright.pixels, &rotated.pixels, 30, 70, "paint slot rotation");
 }
+
+test "UI particles, plain and under a soft mask, draw inside an HDR post bracket like the RGBA8 one" {
+    var rig: UiParticleRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var storage: [1]gpu.UiParticles = undefined;
+    const lists = rig.lists(&storage, 1, .premultiplied_alpha);
+    const keep_left = rectMask(0, 0, 48, 96);
+    const commands = [_]ui.draw.Command{ upParticles(up_pose, 0, ui.draw.no_masks), upParticles(.{ .xx = 1, .xy = 0, .yx = 0, .yy = 1, .dx = 20, .dy = 40 }, 0, .{ 1, 0 }) };
+    var out: [2][up_pixels]u8 = undefined;
+    for ([_]bool{ false, true }, 0..) |hdr, i| {
+        const config: gpu.PostConfig = .{ .quality = .medium, .hdr = hdr };
+        if (i == 0) try rig.drawer.enablePost(config) else try rig.drawer.setPostConfig(config);
+        try rig.drawer.warm(.{ .target = rig.target });
+        const layers = [_]gpu.Layer{
+            .post_world,
+            .{ .ui = .{ .commands = &commands, .mask_table = &.{keep_left}, .particles = lists } },
+            .{ .post = .{ .tonemap = .none } },
+        };
+        // Twice: the first frame builds the masked pipelines at its boundary, the second must create nothing.
+        for (0..2) |_| _ = try rig.drawer.render(rig.target, .{ .clear = particle_clear, .layers = &layers });
+        try std.testing.expectEqual(hdr, rig.drawer.hdrActive());
+        try std.testing.expect(rig.drawer.mask_particles_ready);
+        if (hdr) try std.testing.expect(rig.drawer.hdr_pipelines.masked[3] != null and rig.drawer.hdr_pipelines.masked[4] != null);
+        const created = gpu.gpu_counters.violations;
+        _ = try rig.drawer.render(rig.target, .{ .clear = particle_clear, .layers = &layers });
+        try std.testing.expectEqual(created, gpu.gpu_counters.violations);
+        try rig.target.readRgba(&out[i]);
+    }
+    try std.testing.expect(upCovered(&out[1], 24, 16, 72, 80) > 500);
+    var worst: u8 = 0;
+    for (0..up_size * up_size) |px| for (0..3) |c| {
+        const a = out[0][px * 4 + c];
+        const b = out[1][px * 4 + c];
+        worst = @max(worst, if (a > b) a - b else b - a);
+    };
+    try std.testing.expect(worst <= 3);
+}

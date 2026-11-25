@@ -186,6 +186,13 @@ const max_dimension = std.math.maxInt(i31);
 /// The most a sprite (cookie) light can brighten in an RGBA16F light target: whole steps of additive quads, one draw each.
 const light_cookie_steps: f32 = 8;
 
+/// The quads a sprite (cookie) light draws: one per whole step of its intensity plus the remainder under an HDR light target,
+/// else one (the RGBA8 target clamps at 1). `grow` reserves exactly this per light; `lightPass` draws at most this many.
+fn cookieQuads(intensity: f32, hdr: bool) usize {
+    const clamped = @min(if (intensity > 0) intensity else 0, if (hdr) light_cookie_steps else 1);
+    return @max(1, @as(usize, @intFromFloat(@ceil(clamped))));
+}
+
 const default_upload_bytes = 8 * 1024 * 1024;
 
 pub const Options = struct {
@@ -1072,6 +1079,8 @@ pub const Drawer = struct {
     /// Lighting: tier and target, and what the prepared frame's light layer drew (null without one).
     light: lighting.State = .{},
     light_frame: ?lighting.Frame = null,
+    /// Whether the frame being recorded stacks cookie-light quads for intensities above 1 (HDR), as `grow` sized it.
+    cookie_hdr: bool = false,
     logged_external: bool = false,
     instance_count: u32 = 0,
     particle_count: u32 = 0,
@@ -1124,7 +1133,8 @@ pub const Drawer = struct {
     hdr_pipelines: pipeline.Set = .{},
     hdr_ready: bool = false,
     warm_hdr_target: ?*sdl.SDL_GPUTexture = null,
-    /// Test hook: makes the next `prepareHdr` fail as if the GPU refused the RGBA16F pipelines.
+    /// Test hook: while set, every `prepareHdr` that would build the set fails as if the GPU refused the RGBA16F pipelines.
+    /// Nothing clears it; the test that sets it owns the drawer.
     fail_hdr_build: bool = false,
     drawable: ?*DrawableSize = null,
     /// Set only by `HeadlessDrawer`: no GPU object exists, only the CPU-side frame preparation.
@@ -2494,7 +2504,8 @@ pub const Drawer = struct {
             // The tint is 8-bit and cannot hold more than 1, so an intensity above 1 draws the quad again for each whole step
             // plus the remainder (additive blending sums them). Only an RGBA16F light target keeps that sum: the RGBA8 one
             // clamps at 1 (as in R4), and `light_cookie_steps` bounds the cost.
-            var rest = std.math.clamp(l.intensity, 0, if (drawer.post.wantsHdr()) light_cookie_steps else 1);
+            // `cookie_hdr` is what `grow` reserved room for this frame, so the draw can never outgrow it.
+            var rest = std.math.clamp(l.intensity, 0, if (drawer.cookie_hdr) light_cookie_steps else 1);
             var steps: usize = 0;
             while (steps == 0 or rest > 0.002) : (steps += 1) {
                 const part = @min(rest, 1);
@@ -2575,6 +2586,7 @@ pub const Drawer = struct {
         try set.initBloom(drawer.device, postfx.hdr_format);
         if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
         if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format);
+        if (drawer.mask_particles_ready) try set.initMaskedParticles(drawer.device, postfx.hdr_format);
         drawer.hdr_pipelines = set;
         drawer.hdr_ready = true;
     }
@@ -3152,6 +3164,7 @@ pub const Drawer = struct {
     }
 
     fn grow(drawer: *Drawer, layers: []const Layer, head_quads: usize) !void {
+        drawer.cookie_hdr = drawer.post.wantsHdr();
         var quads = head_quads;
         var passes: usize = 1;
         var sprite_layers: usize = 0;
@@ -3186,7 +3199,12 @@ pub const Drawer = struct {
             // The multiply run in the world pass, one quad per light, and the light pass.
             .lights => |l| {
                 const cap: usize = if (drawer.light.on()) drawer.light.config.resolve().max_lights else 0;
-                quads = try std.math.add(usize, quads, 1 + @min(cap, l.point.len + l.sprites.len));
+                // One quad per point light, then the sprite lights that fit under `max_lights`, each with its stacked quads.
+                var lights = @min(cap, l.point.len);
+                var cookies: usize = 0;
+                for (l.sprites[0..@min(l.sprites.len, cap - lights)]) |sprite| cookies = try std.math.add(usize, cookies, cookieQuads(sprite.intensity, drawer.cookie_hdr));
+                lights = try std.math.add(usize, lights, cookies);
+                quads = try std.math.add(usize, quads, 1 + lights);
                 passes = try std.math.add(usize, passes, 1);
             },
             // A world pass, up to `max_mips` down and `max_mips - 1` up passes, the pixel-art resolve and the resumed primary pass.
@@ -3638,6 +3656,8 @@ pub const Drawer = struct {
         defer boundary.leave();
         try drawer.pipelines.initMaskedParticles(drawer.device, dev.rgba);
         errdefer drawer.pipelines.releaseMaskedParticles(drawer.device);
+        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMaskedParticles(drawer.device, postfx.hdr_format);
+        errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseMaskedParticles(drawer.device);
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
             try drawer.swapchain_pipelines.initMaskedParticles(drawer.device, drawer.swapchain_format);
         drawer.mask_particles_ready = true;

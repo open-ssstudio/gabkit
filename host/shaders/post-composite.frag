@@ -32,7 +32,7 @@ layout(set=3,binding=0,std140) uniform Params {
     vec4 flash;      // rgb: colour, a: amount
     vec4 vignette;   // rgb: colour, a: intensity
     vec4 shape;      // x: vignette radius, y: vignette end (radius + softness), z: bloom intensity, w: grade strength
-    vec4 grade;      // x: LUT size N (the strip is N * N wide, N high), y: 1 = nearest cell (palette snap), z: dither amplitude before a nearest lookup, w unused
+    vec4 grade;      // x: LUT size N (the strip is N * N wide, N high), y: 1 = nearest cell (palette snap), z: dither amplitude before a nearest lookup, w: 1 = the world is RGBA16F (scrub, highp path)
     highp vec4 look; // x: exposure (linear scale, 1 = neutral), y: tonemap (0 none, 1 PBR Neutral, 2 AgX, 3 AgX punchy, 4 Neutral 2D), z: posterize steps (levels - 1, 0 off), w: dither strength 0 to 1
     highp vec4 fx;   // x: grain strength, y: grain seed (frame index), zw: dither origin in pixels
 };
@@ -127,21 +127,38 @@ highp vec3 agx(highp vec3 c, bool punchy) {
     return clamp(c * agxOutset, 0.0, 1.0);
 }
 
+highp float scrub1(highp float x, highp float hi) {
+    // Bit patterns, not isnan(): Metal compiles with fast-math, which may assume no NaN and fold isnan() away.
+    highp uint u = floatBitsToUint(x);
+    highp uint b = u & 0x7fffffffu;
+    if (b > 0x7f800000u) return 0.0;                       // NaN
+    if (b == 0x7f800000u) return (u >> 31) != 0u ? 0.0 : hi; // -Inf, +Inf
+    return clamp(x, 0.0, hi);
+}
+
 highp vec3 scrub(highp vec3 c) {
-    return vec3(isnan(c.r) ? 0.0 : clamp(c.r, 0.0, 65000.0), isnan(c.g) ? 0.0 : clamp(c.g, 0.0, 65000.0), isnan(c.b) ? 0.0 : clamp(c.b, 0.0, 65000.0));
+    return vec3(scrub1(c.r, 65000.0), scrub1(c.g, 65000.0), scrub1(c.b, 65000.0));
 }
 
 void main() {
-    highp vec3 hc = scrub(texture(world, uv).rgb);
-    if (shape.z > 0.0) hc += scrub(texture(bloom, uv).rgb) * shape.z;
-    if (look.x != 1.0) hc = min(hc * look.x, vec3(65000.0));
-    if (look.y > 0.5) {
-        highp vec3 lin = toLinear(hc);
-        if (look.y < 1.5) hc = toDisplay(pbrNeutral(lin, true));
-        else if (look.y < 3.5) hc = agx(lin, look.y > 2.5);
-        else hc = toDisplay(pbrNeutral(lin, false));
+    vec3 c;
+    if (grade.w < 0.5 && look.y < 0.5 && look.x == 1.0) {
+        // The legacy chain on an RGBA8 world, in the shader's own (mediump) precision exactly as before HDR existed, so
+        // existing 2D frames keep their bytes: no scrub (an 8-bit target holds no NaN or Inf), no exposure, no tonemap.
+        c = texture(world, uv).rgb;
+        if (shape.z > 0.0) c += texture(bloom, uv).rgb * shape.z;
+    } else {
+        highp vec3 hc = scrub(texture(world, uv).rgb);
+        if (shape.z > 0.0) hc += scrub(texture(bloom, uv).rgb) * shape.z;
+        if (look.x != 1.0) hc = min(hc * look.x, vec3(65000.0));
+        if (look.y > 0.5) {
+            highp vec3 lin = toLinear(hc);
+            if (look.y < 1.5) hc = toDisplay(pbrNeutral(lin, true));
+            else if (look.y < 3.5) hc = agx(lin, look.y > 2.5);
+            else hc = toDisplay(pbrNeutral(lin, false));
+        }
+        c = min(hc, vec3(60000.0));
     }
-    vec3 c = min(hc, vec3(60000.0));
     highp ivec2 pix = ivec2(gl_FragCoord.xy);
     if (shape.w > 0.0) {
         vec3 g = c;

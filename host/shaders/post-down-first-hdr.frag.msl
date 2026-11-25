@@ -1,0 +1,83 @@
+// GabKit source SHA-256: e3d6a95d0432017b0d2f113809bd25e88b395ac776799c0c07d87d2b305908ac
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 texel;
+    float4 threshold;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float scrub1(thread const float& x, thread const float& hi)
+{
+    uint u = as_type<uint>(x);
+    uint b = u & 2147483647u;
+    if (b > 2139095040u)
+    {
+        return 0.0;
+    }
+    if (b == 2139095040u)
+    {
+        return ((u >> uint(31)) != 0u) ? 0.0 : hi;
+    }
+    return fast::clamp(x, 0.0, hi);
+}
+
+static inline __attribute__((always_inline))
+float3 scrub(thread const float3& c)
+{
+    float param = c.x;
+    float param_1 = 4096.0;
+    float param_2 = c.y;
+    float param_3 = 4096.0;
+    float param_4 = c.z;
+    float param_5 = 4096.0;
+    return float3(scrub1(param, param_1), scrub1(param_2, param_3), scrub1(param_4, param_5));
+}
+
+static inline __attribute__((always_inline))
+float3 bright(thread const float3& c, constant Params& _92)
+{
+    float peak = fast::max(c.x, fast::max(c.y, c.z));
+    float soft = fast::clamp((peak - _92.threshold.x) + _92.threshold.y, 0.0, 2.0 * _92.threshold.y);
+    soft = (soft * soft) / ((4.0 * _92.threshold.y) + 9.9999997473787516355514526367188e-05);
+    return c * (fast::max(soft, peak - _92.threshold.x) / fast::max(peak, 9.9999997473787516355514526367188e-05));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _92 [[buffer(0)]], texture2d<float> source [[texture(0)]], sampler sourceSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float2 h = _92.texel.xy;
+    float3 param = source.sample(sourceSmplr, (in.uv + float2(0.0))).xyz;
+    float3 param_1 = scrub(param);
+    float3 sum = bright(param_1, _92) * 4.0;
+    float3 param_2 = source.sample(sourceSmplr, (in.uv + float2(-h.x, -h.y))).xyz;
+    float3 param_3 = scrub(param_2);
+    sum += bright(param_3, _92);
+    float3 param_4 = source.sample(sourceSmplr, (in.uv + float2(h.x, -h.y))).xyz;
+    float3 param_5 = scrub(param_4);
+    sum += bright(param_5, _92);
+    float3 param_6 = source.sample(sourceSmplr, (in.uv + float2(-h.x, h.y))).xyz;
+    float3 param_7 = scrub(param_6);
+    sum += bright(param_7, _92);
+    float3 param_8 = source.sample(sourceSmplr, (in.uv + float2(h.x, h.y))).xyz;
+    float3 param_9 = scrub(param_8);
+    sum += bright(param_9, _92);
+    out.pixel = float4(sum * 0.125, 1.0);
+    return out;
+}

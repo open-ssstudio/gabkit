@@ -229,7 +229,8 @@ pub const Params = struct {
     posterize: Posterize = .{},
     grain: Grain = .{},
     /// Pixel-art mode: the camera's fractional offset in low-res pixels, `camera - snapped_camera` (the world was drawn with
-    /// the camera snapped to the low-res grid). The upscale slides the image by it: positive moves the picture left and up.
+    /// the camera snapped to the low-res grid), 0 to 1 (clamped: the target has one overscan texel to slide into view). The upscale slides the image by it:
+    /// positive moves the picture left and up.
     subpixel: [2]f32 = .{ 0, 0 },
 
     /// A parameter of the HDR and look additions is set (the digest then covers them; frames without them keep their golden).
@@ -325,7 +326,7 @@ pub fn compositeUniform(params: Params, effects: Effects, bloom: bool, lut_size:
             if (bloom and effects.bloom) @max(params.bloom.intensity, 0) else 0,
             if (grade_on) clamp01(params.grade.strength) else 0,
         },
-        .grade = .{ @floatFromInt(lut_size), if (params.grade.nearest) 1 else 0, clamp01(params.grade.dither), 0 },
+        .grade = .{ @floatFromInt(lut_size), if (params.grade.nearest) 1 else 0, clamp01(params.grade.dither), if (hdr) 1 else 0 },
         .look = .{
             if (effects.tonemap and ev != 0) std.math.exp2(ev) else 1,
             if (effects.tonemap) tonemapMode(params.tonemap, hdr) else 0,
@@ -347,8 +348,8 @@ pub fn upscaleUniform(look_w: u32, look_h: u32, out_w: u32, out_h: u32, logical:
     const h: f32 = @floatFromInt(look_h);
     const px = @as(f32, @floatFromInt(logical[0])) / w;
     const py = @as(f32, @floatFromInt(logical[1])) / h;
-    const sx = if (std.math.isFinite(subpixel[0])) std.math.clamp(subpixel[0], -8, 8) else 0;
-    const sy = if (std.math.isFinite(subpixel[1])) std.math.clamp(subpixel[1], -8, 8) else 0;
+    const sx = if (std.math.isFinite(subpixel[0])) std.math.clamp(subpixel[0], 0, 1) else 0;
+    const sy = if (std.math.isFinite(subpixel[1])) std.math.clamp(subpixel[1], 0, 1) else 0;
     return .{
         .size = .{ @as(f32, @floatFromInt(out_w)) / px, @as(f32, @floatFromInt(out_h)) / py, px, py },
         .shift = .{ sx, sy, w, h },

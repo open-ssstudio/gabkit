@@ -1102,7 +1102,7 @@ test "pixel-art upscale: sharp-bilinear positions across a texel seam, as the re
     // Black on the left, white from texel 8 (x = 32 in drawable pixels) on.
     const scene = [_]gpu.World{solid(32, 0, w - 32, h, rgb(255, 255, 255))};
     var pixels: [w * h * 4]u8 = undefined;
-    for ([_]f32{ 0, 0.3, -0.45 }) |shift| {
+    for ([_]f32{ 0, 0.3, 0.55 }) |shift| {
         _ = try renderPost(&drawer, &target, &scene, .{ .subpixel = .{ shift, 0 } }, &pixels);
         for (20..44) |x| {
             const t = (@as(f32, @floatFromInt(x)) + 0.5) / scale + shift;
@@ -1142,7 +1142,7 @@ test "the dither does not swim: a sub-pixel camera offset leaves the low-res pat
     const base: gpu.PostParams = .{ .posterize = .{ .levels = 4, .dither = 1 } };
     _ = try renderPost(&drawer, &target, &scene, base, &a_pixels);
     var shifted = base;
-    shifted.subpixel = .{ 0.1, -0.1 };
+    shifted.subpixel = .{ 0.1, 0.1 };
     _ = try renderPost(&drawer, &target, &scene, shifted, &b_pixels);
     // Inside a texel (output pixels 1 and 2 of its 4) a shift of 0.1 texel keeps the same texel and stays in the flat part,
     // so every such pixel is unchanged: the pattern is locked to the low-res grid, only the seams move.
@@ -1508,4 +1508,30 @@ test "sprite (cookie) lights brighten under HDR like point lights, and clamp at 
         const got = byteOf(at4(&pixels, size, 16, 16, 0));
         try std.testing.expectApproxEqAbs(if (hdr) @as(f32, 0.7) else 0.2, got, 0.03);
     }
+}
+
+test "many HDR cookie lights stack their quads without overrunning a small vertex buffer" {
+    // Each light of intensity 8 draws 8 additive quads under HDR; `grow` must reserve all of them (it used to reserve one per
+    // light and tripped the batch's capacity assert, a heap overwrite in release modes).
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer headless.deinit();
+    try headless.enableLighting(.{ .quality = .medium, .scale = 1 });
+    try headless.enablePost(.{ .quality = .medium, .hdr = true });
+    const cookie = headless.texture(2, 2);
+    var lights: [40]gpu.SpriteLight = undefined;
+    for (&lights, 0..) |*l, i| l.* = .{ .texture = cookie, .src = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .pos = .{ 4 + 0.5 * @as(f32, @floatFromInt(i)), 16 }, .size = .{ 16, 16 }, .intensity = 8 };
+    var points: [6]gpu.PointLight = undefined;
+    for (&points, 0..) |*l, i| l.* = .{ .pos = .{ 4 + 4 * @as(f32, @floatFromInt(i)), 8 }, .radius = 10, .color = rgb(255, 255, 255), .intensity = 1 };
+    const scene = [_]gpu.World{solid(0, 0, 32, 32, rgb(51, 51, 51))};
+    var storage: [4]gpu.Layer = undefined;
+    const layers = litScene(&storage, &scene, .{ .ambient = rgb(0, 0, 0), .point = &points, .sprites = &lights }, .{});
+    const hdr_stats = try headless.prepare(32, 32, .{ .clear = clear_color, .layers = layers });
+    try std.testing.expect(hdr_stats.quads >= 40 * 8);
+    // Without HDR a light is one quad.
+    var plain = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer plain.deinit();
+    try plain.enableLighting(.{ .quality = .medium, .scale = 1 });
+    try plain.enablePost(.{ .quality = .medium });
+    const plain_stats = try plain.prepare(32, 32, .{ .clear = clear_color, .layers = layers });
+    try std.testing.expect(plain_stats.quads < hdr_stats.quads);
 }

@@ -1616,8 +1616,17 @@ post bracket would create its first RGBA16F pipeline mid-pass (an R1 violation).
 layer, so the game does, once, after `enablePost` and before the first frame:
 `manager.warm(effects, .{ .format = drawer.postWorldFormat() })` (RGBA16F when HDR is granted, RGBA8 after a fallback).
 Effects layers after the `post` layer draw on the screen and want the screen's format as before, so a game with both warms
-both formats. `host/tests/efk_render.zig` draws an effect in an HDR world and checks that no pipeline is created and no
-violation counted.
+both formats. The Effekseer renderer reports a pipeline it creates mid-frame to the guard (`Guard.pipelineCreationLazy`: it
+counts in `gpu_counters.violations` but never panics). `host/tests/efk_render.zig` draws an effect in an HDR world inside
+the compose window and checks that no pipeline is created and nothing counted when warmed, and that the same frame
+without the warm creates one and counts one.
+
+**UI particles and masks in HDR.** The unmasked UI particle pipelines are part of every pipeline set, so they exist in the
+RGBA16F set from the start. The masked ones (`Set.initMaskedParticles`) are built lazily for the RGBA8 set at the first
+frame boundary with a masked particle command, and the same call builds them for the RGBA16F set when it exists (and
+`buildHdr` builds them when masked particles were already in use). A UI layer with particles inside a `post_world` bracket
+draws through them like any other layer; `host/tests/drawer.zig` checks plain and masked particles in an HDR bracket
+against the RGBA8 one.
 
 **Brightening lights.** With HDR the light target is RGBA16F and not clamped, so `lit = albedo x (ambient + sum of lights)`
 and a sum above 1 brightens past the albedo (a light with `intensity` 2.6 does). Without HDR the multiply is as it was in
@@ -1655,12 +1664,19 @@ the tests compare GPU pixels with it):
 | 4.0 | 255 | 255 | 255 | 255 | 255 |
 
 Pure white sprite pixels (255) end at 241 under `neutral_2d`: the curve has to leave room above them for HDR values, so
-whites dim by 5 percent; scale with `exposure_ev` (+0.08) or take `none` where white must stay white.
+whites dim by 5 percent, and it only approaches 1 (+0.08 EV gets white to about 242 and +0.5 EV to about 247, never back to 255). `none`
+keeps white exact; take it where white must stay white.
 
 **Non-finite values.** The composite and the bloom prefilter scrub the HDR world first: NaN becomes 0 and values clamp
 to 65000 (4096 for bloom, so the additive up chain cannot overflow RGBA16F). A material that outputs Inf or an
 overflowing light sum (RGBA16F tops out at 65504) therefore shows as white, or black for NaN, and never spreads as black
-squares through the bloom mips. The uniform block and the tonemap maths are `highp`, so a frame-index seed or `2^ev` does
+squares through the bloom mips. NaN and Inf are found by their bit patterns (`floatBitsToUint`), not `isnan()`: SDL
+compiles Metal shaders with fast-math, which may assume no NaN and fold `isnan()` away. The bloom prefilter for an RGBA16F
+world is its own shader (`post-down-first-hdr.frag`, the same source with `-DHDR`), and the composite takes the scrub and
+highp path only when the world is RGBA16F, exposure is set or a tonemap is on (`Params` `grade.w`, `look`): an RGBA8 world
+with none of those runs the legacy mediump code exactly as before, so every 2D game keeps its bytes (checked on an RTX
+3060: horde `--post`, `--post medium`, `--post high --lights high`, `--lights --post`, the controls and mask demos are
+identical to the previous host). The uniform block and the tonemap maths are `highp`, so a frame-index seed or `2^ev` does
 not lose precision on a mobile GPU that loads `mediump` uniforms as fp16.
 
 **Composite order.** bloom add (the world plus the bloom level), then exposure, then tonemap, colour grade
@@ -1692,7 +1708,7 @@ like at any `Config.scale`; `drawer.postPixelScale(w, h)` returns the layer unit
 
 **Sub-pixel camera.** Snap the camera to a whole number of low-res pixels (draw the world relative to
 `floor(camera)`) and pass `camera - floor(camera)` as `Params.subpixel`, in low-res pixels: the upscale slides the image
-by it (0 to 1; positive moves the picture left and up, and the overscan texel is what it slides into view, so the edges show
+by it (0 to 1, clamped; positive moves the picture left and up, and the overscan texel is what it slides into view, so the edges show
 real picture and never a repeat), so a slow pan moves smoothly instead of in jumps of one low-res pixel,
 and the dither stays on the low-res grid. The demo's `--check` pans a block by a quarter pixel per step through several
 snap boundaries and asserts its world position stays within 0.6 screen pixels (it measures 0.00), and that blocks entering

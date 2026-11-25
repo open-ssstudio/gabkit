@@ -233,15 +233,44 @@ test "an effects layer in an HDR world draws with RGBA16F pipelines warmed up fr
     const layers = [_]gpu.Layer{ .post_world, .{ .world = &ground }, fx, .{ .post = .{ .tonemap = .none } } };
     const counters = gpu.gpu_counters;
     const before = counters.*;
-    for (0..4) |_| {
-        rig.manager.update(1.0 / 60.0);
-        try rig.render(&layers, background);
+    {
+        // Inside the compose window, where a pipeline created on first use would be counted.
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        for (0..4) |_| {
+            rig.manager.update(1.0 / 60.0);
+            try rig.render(&layers, background);
+        }
     }
     try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
     try std.testing.expectEqual(warmed, rig.manager.stats().pipelines);
     try std.testing.expect(rig.drawer.hdrActive() == (world_format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT));
     try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
     try std.testing.expectEqual([3]u8{ 100, 100, 100 }, rig.at(64, 120));
+}
+
+test "an effects layer in an HDR world that was not warmed creates its pipeline mid-frame, and the guard counts it" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    const effect = try rig.load(square_r, 4);
+    defer effect.release();
+    _ = rig.manager.play(effect, 64, 64, 0);
+    const ground = [_]gpu.World{solid(0, size, .{ .r = 100, .g = 100, .b = 100, .a = 255 })};
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
+    const layers = [_]gpu.Layer{ .post_world, .{ .world = &ground }, fx, .{ .post = .{ .tonemap = .none } } };
+    // A frame without the effect first, so the post targets exist and only the effect's own pipeline is left to create.
+    try rig.render(&.{ .post_world, .{ .world = &ground }, .{ .post = .{ .tonemap = .none } } }, background);
+    try std.testing.expectEqual(@as(u32, 0), rig.manager.stats().pipelines);
+    const counters = gpu.gpu_counters;
+    const before = counters.*;
+    gpu.Guard.compose_open = true;
+    defer gpu.Guard.compose_open = false;
+    rig.manager.update(1.0 / 60.0);
+    try rig.render(&layers, background);
+    try std.testing.expect(rig.manager.stats().pipelines >= 1);
+    try std.testing.expectEqual(@as(u64, rig.manager.stats().pipelines), counters.violations - before.violations);
 }
 
 test "an effects layer in a lit bracket is lit before the lights layer and emissive after it" {
