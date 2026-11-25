@@ -82,8 +82,8 @@ different files, or from the same file before an edit to the skin, are refused a
 - **Clips.** A glTF animation is baked for every skeleton whose joints it drives. Channels that target a node outside
   the skeleton are skipped, and so are morph weight channels; a joint with no channel gets a rest-pose key. A clip that
   drives no joint of any skin is dropped with a warning. The earliest key of the whole glTF animation (all its
-  channels, so the clips of several skins stay in sync) is moved to time 0, and a clip shorter than 1/30 s is stretched to
-  1/30 s (a single-key clip is a still pose). Key times must strictly increase and two channels must not drive the same
+  channels, so the clips of several skins stay in sync) is moved to time 0, and a clip shorter than 1/30 s gets a duration of
+  1/30 s, the last pose held for the rest (a single-key clip is a still pose). Key times must strictly increase and two channels must not drive the same
   property of one joint (errors).
 - **Interpolation.** LINEAR is kept. STEP gets an extra key `1e-4` s before each jump (or at the midpoint of a shorter
   interval) so ozz's linear sampler reproduces the hold; a warning notes it. CUBICSPLINE is resampled at `anim_rate` Hz

@@ -315,6 +315,21 @@ test "malformed skins and clips are refused or reported" {
     }
 }
 
+test "a CUBICSPLINE channel too long to resample is an error" {
+    const e = try Env.init();
+    defer e.deinit();
+    // 20,000 s at the default 30 Hz is 600,000 samples (fine); at 1000 Hz it is 20 million, over the 2^24 limit.
+    const text = try fx.tubeGltf(std.testing.allocator, .{ .spline_clip = true, .spline_seconds = 20000 });
+    defer std.testing.allocator.free(text);
+    try e.write("src/models/tube.gltf", text);
+    const ok = try e.bake();
+    try std.testing.expectEqual(lib.Status.ok, ok.status);
+    try e.write("src/models/tube.gltf.import.zon", ".{ .anim_rate = 1000 }");
+    const bad = try e.bake();
+    try std.testing.expect(bad.status != .ok);
+    try std.testing.expect(has(bad.err, "needs more than 16777216 samples"));
+}
+
 test "an additive name that matches no animation is reported" {
     const e = try Env.init();
     defer e.deinit();

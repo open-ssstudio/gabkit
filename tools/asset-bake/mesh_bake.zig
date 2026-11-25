@@ -398,6 +398,7 @@ const Baker = struct {
     fn bakeSkins(b: *Baker) kinds.Error!void {
         const d = b.data;
         const a = b.c.a;
+        if (b.skin_order.items.len > gkan.max_skeletons) return b.fail("the file has {d} skinned skins; the limit is {d}", .{ b.skin_order.items.len, gkan.max_skeletons });
         for (b.skin_order.items) |gi| {
             const sk: *gltf.cgltf_skin = @ptrCast(&d.skins[gi]);
             const sname = cstr(sk.name);

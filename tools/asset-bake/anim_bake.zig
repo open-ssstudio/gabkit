@@ -230,7 +230,7 @@ pub fn bakeAnimations(sink: Sink, data: *gltf.cgltf_data, node_map: []const u32,
                 },
                 gltf.cgltf_interpolation_type_cubic_spline => {
                     if (n > 1) warned_cubic = true;
-                    try resampleCubic(a, track, times, vals, width, opt.rate);
+                    try resampleCubic(sink, aname, track, times, vals, width, opt.rate);
                 },
                 else => for (0..n) |i| try appendKey(a, track, times[i], vals[i * width ..][0..width]),
             }
@@ -332,12 +332,18 @@ fn finishTrack(a: Allocator, track: *Track, width: usize, origin: f32, duration:
 
 /// glTF CUBICSPLINE: `vals` holds (in-tangent, value, out-tangent) per key. Sampled at `rate` Hz from the first to the last key,
 /// plus the last key itself.
-fn resampleCubic(a: Allocator, track: *Track, times: []const f32, vals: []const f32, width: usize, rate: u32) Allocator.Error!void {
+/// At most this many samples per channel: far past any real clip, and it keeps the step count inside an exact f32 integer.
+const max_resample_steps = 1 << 24;
+
+fn resampleCubic(sink: Sink, aname: []const u8, track: *Track, times: []const f32, vals: []const f32, width: usize, rate: u32) kinds.Error!void {
+    const a = sink.c.a;
     const n = times.len;
     const t0 = times[0];
     const t1 = times[n - 1];
     if (n == 1) return appendKey(a, track, t0, vals[width .. 2 * width]);
-    const steps: usize = @intFromFloat(@ceil((t1 - t0) * @as(f32, @floatFromInt(rate))));
+    const span = @ceil((t1 - t0) * @as(f32, @floatFromInt(rate)));
+    if (!(span <= max_resample_steps)) return sink.fail("animation '{s}': a CUBICSPLINE channel of {d} s at {d} Hz needs more than {d} samples; lower anim_rate or shorten the clip", .{ aname, t1 - t0, rate, @as(u32, max_resample_steps) });
+    const steps: usize = @intFromFloat(span);
     var seg: usize = 0;
     var k: usize = 0;
     var sample: [4]f32 = undefined;

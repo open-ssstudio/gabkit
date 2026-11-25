@@ -11,6 +11,8 @@ pub const Options = struct {
     step_clip: bool = false,
     /// Adds `spline`: the mid joint's rotation along a CUBICSPLINE curve.
     spline_clip: bool = false,
+    /// Length of `spline` in seconds.
+    spline_seconds: f32 = 1,
     /// Adds `pose`: a one-key clip, a still pose.
     pose_clip: bool = false,
 };
@@ -135,7 +137,7 @@ pub fn tubeGltf(a: Allocator, o: Options) ![]u8 {
     if (o.spline_clip) {
         // CUBICSPLINE: (in tangent, value, out tangent) per key; zero tangents make an ease between the values.
         var cs: std.ArrayList(Chan) = .empty;
-        const times = try b.floats(&.{ 0, 1 }, "SCALAR", 0);
+        const times = try b.floats(&.{ 0, o.spline_seconds }, "SCALAR", 0);
         const z = [4]f32{ 0, 0, 0, 0 };
         const o_mid = try b.floats(&(z ++ rotZ(0) ++ z ++ z ++ rotZ(60) ++ z), "VEC4", 0);
         try cs.append(t, .{ .node = 2, .path = "rotation", .interp = "CUBICSPLINE", .input = times, .output = o_mid });

@@ -170,7 +170,7 @@ G3-1 wrote, so static assets do not change. A reader takes both. The differences
 - **Skin hash:** XXH3-64 (seed 0) over the joint count, then per joint the name length, the name bytes and the 64 bytes of
   the inverse bind matrix. The `GKAN` container records it so a skeleton only binds to the skin it was baked from.
 
-The baker keeps the four strongest of the source weights (quantised by largest remainder so they sum exactly), requires
+The baker reads `JOINTS_0` and `WEIGHTS_0` only (four influences, sorted strongest first and quantised by largest remainder so they sum exactly), requires
 every joint index to be inside the skin and refuses a primitive of a skinned mesh that lacks `JOINTS_0` or `WEIGHTS_0`.
 A mesh used both with and without a skin by different nodes is an error. The vertex dedup, the optimiser passes and
 the index order treat the skin vertex as part of the vertex.
