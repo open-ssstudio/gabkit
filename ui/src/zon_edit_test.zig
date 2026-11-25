@@ -75,6 +75,9 @@ fn withValue(n: schema.Node, prop: schema.Property, v: schema.Value) ?schema.Nod
         .visible => o.visible = v.boolean,
         .clip => o.clip = v.boolean,
         .ignore_safe_area => o.ignore_safe_area = v.boolean,
+        .mask => o.mask = v.boolean,
+        .mask_show_graphic => o.mask_show_graphic = v.boolean,
+        .mask_invert => o.mask_invert = v.boolean,
         .alpha => o.alpha = v.byte,
         .rotation => o.rotation = v.number,
         .tex => if (o.sprite) |*sp| {
@@ -940,7 +943,7 @@ fn samples(prop: schema.Property) []const schema.Value {
         .layout => &.{ .{ .layout = .free }, .{ .layout = .{ .column = .{ .gap = 6 } } } },
         .gap, .border, .border_scale, .line_height => &.{ .{ .number = 6 }, .{ .number = 1.5 } },
         .rotation => &.{ .{ .number = 45 }, .{ .number = -12.5 } },
-        .ignore_layout, .visible, .clip, .ignore_safe_area => &.{ .{ .boolean = true }, .{ .boolean = false } },
+        .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert => &.{ .{ .boolean = true }, .{ .boolean = false } },
         .alpha => &.{ .{ .byte = 128 }, .{ .byte = 255 } },
         .tex => &.{ .{ .string = "a/b.png" }, .{ .string = "" } },
         .region => &.{ .{ .region = .{ 1, 2, 3, 4 } }, .{ .region = null } },

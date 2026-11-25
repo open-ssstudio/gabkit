@@ -330,7 +330,7 @@ test "binary v7 round trips transitions, v6 and older blobs still load, and bad 
     defer arena.deinit();
     const bytes = try uib.write(a, boxModel(&look));
     defer a.free(bytes);
-    try testing.expectEqual(uib.version, std.mem.readInt(u16, bytes[4..6], .little));
+    try testing.expectEqual(uib.transition_version, std.mem.readInt(u16, bytes[4..6], .little));
     const model = try uib.read(a, arena.allocator(), bytes);
     const category = model.documents[0].states[0];
     try testing.expect(schema.equal(category.transition, @as(?schema.Transition, .{ .duration_ms = 1000 })));

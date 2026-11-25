@@ -1,4 +1,4 @@
-//! Little-endian GKUI v4 to v7. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4 to v8. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
@@ -7,9 +7,10 @@ const Allocator = std.mem.Allocator;
 pub const magic = "GKUI";
 const scaler_version: u16 = 5;
 const dynamic_version: u16 = 6;
-const transition_version: u16 = 7;
+pub const transition_version: u16 = 7;
+const mask_version: u16 = 8;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = transition_version;
+pub const version: u16 = mask_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
@@ -200,9 +201,18 @@ const DecodedSize = struct {
 fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if ((T == schema.State or T == schema.Category) and std.mem.eql(u8, name, "transition")) return transition_version;
     if (T == schema.Node and std.mem.eql(u8, name, "dynamic")) return dynamic_version;
+    if (T == schema.Node and isMaskField(name)) return mask_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
     return 1;
+}
+
+fn isMaskField(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "mask") or std.mem.eql(u8, name, "mask_show_graphic") or std.mem.eql(u8, name, "mask_invert");
+}
+
+fn isMaskProperty(prop: schema.Property) bool {
+    return prop == .mask or prop == .mask_show_graphic or prop == .mask_invert;
 }
 
 fn skipNodeField(comptime name: []const u8) bool {
@@ -238,6 +248,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
             var tags: []const u8 = "enum{";
             for (info.field_names) |name| {
                 if (wire_version < scaler_version and T == schema.Property and std.mem.eql(u8, name, "ignore_safe_area")) continue;
+                if (wire_version < mask_version and T == schema.Property and isMaskField(name)) continue;
                 tags = tags ++ std.fmt.comptimePrint("{s}={d};", .{ name, @backingInt(@field(T, name)) });
             }
             break :blk tags ++ "}";
@@ -257,6 +268,11 @@ fn schemaId(comptime wire_version: u16) u64 {
 }
 
 const schema_id = schemaId(version);
+const mask_schema_id: u64 = 0xe49465153f3ef9ee;
+comptime {
+    if (schemaId(mask_version) != mask_schema_id)
+        @compileError("GKUI v8 schema changed");
+}
 const dynamic_schema_id: u64 = 0xa918da2db9bfb51a;
 const transition_schema_id: u64 = 0xcf3a0152aa676314;
 comptime {
@@ -305,10 +321,32 @@ fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
     };
 }
 
+fn maskBits() u64 {
+    return schema.propertyBit(.mask) | schema.propertyBit(.mask_show_graphic) | schema.propertyBit(.mask_invert);
+}
+
+/// True when the model needs a v8 field or property tag anywhere a property can be named.
+pub fn usesMask(model: Model) bool {
+    for (model.documents) |doc| {
+        for (doc.exposes) |exposure| if (isMaskProperty(exposure.prop)) return true;
+        for (doc.states) |category| for (category.states) |state| {
+            for (state.set) |patch| if (isMaskProperty(patch.prop)) return true;
+            for (state.reset) |reset| if (isMaskProperty(reset.prop)) return true;
+        };
+    }
+    for (model.nodes) |node| {
+        const local = node.local;
+        if (local.mask or local.mask_show_graphic or local.mask_invert or local.authored_defaults & maskBits() != 0) return true;
+        for (local.overrides) |patch| if (isMaskProperty(patch.prop)) return true;
+    }
+    return false;
+}
+
 fn wireVersion(model: Model) u16 {
+    if (usesMask(model)) return mask_version;
     for (model.documents) |doc| for (doc.states) |category| {
-        if (category.transition != null) return version;
-        for (category.states) |state| if (state.transition != null) return version;
+        if (category.transition != null) return transition_version;
+        for (category.states) |state| if (state.transition != null) return transition_version;
     };
     for (model.nodes) |node| if (node.local.dynamic.enabled()) return dynamic_version;
     for (model.documents) |doc| {
@@ -353,6 +391,7 @@ pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
         letterbox_version => letterbox_schema_id,
         scaler_version => scaler_schema_id,
         dynamic_version => dynamic_schema_id,
+        transition_version => transition_schema_id,
         else => schema_id,
     });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
@@ -495,6 +534,7 @@ const Decoder = struct {
                     tag == .shrink and r.wire_version < 3) return error.BadUiBinary;
                 if (T == schema.Property and tag == .rotation and r.wire_version < 4) return error.BadUiBinary;
                 if (T == schema.Property and tag == .ignore_safe_area and r.wire_version < scaler_version) return error.BadUiBinary;
+                if (T == schema.Property and isMaskProperty(tag) and r.wire_version < mask_version) return error.BadUiBinary;
                 break :blk tag;
             },
             .optional => |info| if (try r.flag()) try r.value(info.child) else null,
@@ -511,6 +551,7 @@ const Decoder = struct {
                     4 => comptime minimumSize(info.child, 4),
                     5 => comptime minimumSize(info.child, scaler_version),
                     6 => comptime minimumSize(info.child, dynamic_version),
+                    7 => comptime minimumSize(info.child, transition_version),
                     else => comptime minimumSize(info.child, version),
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -543,6 +584,8 @@ const Decoder = struct {
                     out.authored_defaults & schema.propertyBit(.rotation) != 0) return error.BadUiBinary;
                 if (T == schema.Node and r.wire_version < scaler_version and
                     out.authored_defaults & schema.propertyBit(.ignore_safe_area) != 0) return error.BadUiBinary;
+                if (T == schema.Node and r.wire_version < mask_version and out.authored_defaults & maskBits() != 0)
+                    return error.BadUiBinary;
                 break :blk out;
             },
             .@"union" => |info| switch (try r.value(info.tag_type.?)) {
@@ -601,6 +644,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         letterbox_version => letterbox_schema_id,
         scaler_version => scaler_schema_id,
         dynamic_version => dynamic_schema_id,
+        transition_version => transition_schema_id,
         version => schema_id,
         else => return error.BadUiBinary,
     };

@@ -32,6 +32,7 @@ test {
     _ = @import("transition_test.zig");
     _ = @import("motion_bind_test.zig");
     _ = @import("runtime_test.zig");
+    _ = @import("mask_test.zig");
 }
 
 pub const host = @import("host.zig");

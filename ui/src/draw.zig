@@ -50,8 +50,14 @@ pub const Affine = struct {
     }
 };
 
-pub const Solid = struct { dst: Rect, tint: Color, affine: ?Affine = null, paint_slot: u16 = 0 };
-pub const Quad = struct { texture: TextureId, src: Rect, dst: Rect, tint: Color, affine: ?Affine = null, paint_slot: u16 = 0 };
+/// Soft masks stack at most this deep (a masked descendant of a masked node of a masked node is too deep).
+pub const max_mask_depth = 2;
+/// One-based `CommandList.mask_table` indices of the masks that scale a command, outermost first; zero is none.
+pub const MaskRefs = [max_mask_depth]u16;
+pub const no_masks: MaskRefs = @splat(0);
+
+pub const Solid = struct { dst: Rect, tint: Color, affine: ?Affine = null, paint_slot: u16 = 0, mask: MaskRefs = no_masks };
+pub const Quad = struct { texture: TextureId, src: Rect, dst: Rect, tint: Color, affine: ?Affine = null, paint_slot: u16 = 0, mask: MaskRefs = no_masks };
 pub const NineSlice = struct {
     texture: TextureId,
     src: Rect,
@@ -62,6 +68,7 @@ pub const NineSlice = struct {
     affine: ?Affine = null,
 
     paint_slot: u16 = 0,
+    mask: MaskRefs = no_masks,
 
     pub fn destinationEdges(q: NineSlice) [2][4]f32 {
         // Keep the same device border width when the local axes stretch by different amounts.
@@ -98,6 +105,7 @@ pub const Glyph = struct {
     sdf_texels_per_device_pixel: f32 = 1,
 
     paint_slot: u16 = 0,
+    mask: MaskRefs = no_masks,
 
     pub const Outline = struct { width: f32, color: Color };
 };
@@ -123,8 +131,29 @@ pub const PaintEntry = extern struct {
     pub const max_slots = 65536;
 };
 
+/// A soft mask: the alpha of a sprite or nine-slice (or 1 inside a plain rectangle) scales every command that lists it
+/// in `mask`. The shape is in the destination space of the node's own quad: `edges` and `texels` are the four knots per
+/// axis of the piecewise map from destination space to texels (a sprite has no inner knots; a nine-slice maps its
+/// borders at their device width), and `affine` takes destination space to the device pixels the node was emitted at.
+/// A paint slot moves the node later: the drawer composes the slot's current pose with `affine`. Outside the rectangle
+/// the mask is zero, or one when inverted.
+pub const MaskEntry = struct {
+    /// Null for a rectangle mask (the node has no sprite or nine-slice).
+    texture: ?TextureId = null,
+    edges: [2][4]f32,
+    texels: [2][4]f32 = @splat(@splat(0)),
+    affine: ?Affine = null,
+    /// The mask node's own tint alpha, 0 to 1.
+    alpha: f32 = 1,
+    invert: bool = false,
+    /// The paint slot that moves the mask node, zero if none.
+    slot: u16 = 0,
+};
+
 pub const CommandList = struct {
     paint_table: []const PaintEntry = &.{},
+    /// Indexed by `mask - 1` of a command's `MaskRefs`.
+    mask_table: []const MaskEntry = &.{},
     /// Baked assets. The host adds runtime registrations to its own table at their returned IDs.
     textures: []const @import("uib.zig").Texture,
     commands: []const Command,

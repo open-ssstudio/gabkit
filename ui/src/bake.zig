@@ -7,6 +7,7 @@ const rich = @import("gk_ui_text_api").rich;
 const rich_wire = @import("gk_ui_text_api").rich_wire;
 const text = @import("gk_ui_text_api");
 const Tree = @import("tree.zig").Tree;
+const draw = @import("draw.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -196,6 +197,7 @@ pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: I
     if (diag.messages.items.len != 0) return error.BakeFailed;
     if (normalization_error) |err| return err;
     try b.checkStateDefaults(gpa, model, runtime_checks);
+    try b.checkMaskDepth(gpa, model);
     if (diag.messages.items.len != 0) return error.BakeFailed;
     return model;
 }
@@ -278,6 +280,32 @@ const Baker = struct {
                     try b.problem(loc, field, "state writes conflict with restored base properties: {s}", .{@errorName(err)});
                 };
             };
+        }
+    }
+
+    /// Soft masks nest at most `draw.max_mask_depth` deep, counting the masks a component instance brings in, which only
+    /// an instantiated document shows. A model without a mask node skips this.
+    fn checkMaskDepth(b: *Baker, gpa: Allocator, model: uib.Model) !void {
+        if (!uib.usesMask(model)) return;
+        var budget = @max(65_536, model.nodes.len *| 64);
+        for (model.documents, 0..) |doc, i| {
+            const loc = b.locations.items[doc.root];
+            const cost = (try uib.countInstances(gpa, model, @intCast(i), null)) +| model.documents.len;
+            if (cost > budget) {
+                try b.problem(loc, "", "soft-mask depth check exceeds the validation budget", .{});
+                return;
+            }
+            budget -= cost;
+            var instance = Tree.init(gpa, model, doc.name, null) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.MaskDepth => {
+                    try b.problem(loc, "", "soft masks nest deeper than {d} (a mask inside {d} masks is not supported)", .{ draw.max_mask_depth, draw.max_mask_depth });
+                    continue;
+                },
+                // Other instantiation problems are reported by their own checks.
+                else => continue,
+            };
+            instance.deinit();
         }
     }
 

@@ -19,13 +19,14 @@ fn fi(value: u32) f32 {
     return @floatFromInt(value);
 }
 
-fn own(t: *Tree, n: *Node, map: Paint, slot: u16, a: Allocator, commands: *std.ArrayList(draw.Command)) Error!void {
+fn own(t: *Tree, n: *Node, map: Paint, slot: u16, masks: draw.MaskRefs, a: Allocator, commands: *std.ArrayList(draw.Command)) Error!void {
     const start = commands.items.len;
     try ownGeometry(t, n, map, a, commands);
-    if (slot == 0 and schema.equal(map.tint, draw.Color.white)) return;
+    if (slot == 0 and masks[0] == 0 and schema.equal(map.tint, draw.Color.white)) return;
     for (commands.items[start..]) |*command| switch (command.*) {
         inline .quad, .solid, .nine_slice, .glyph => |*q, tag| {
             q.paint_slot = slot;
+            q.mask = masks;
             if (slot == 0) {
                 q.tint = q.tint.multiply(map.tint);
                 if (tag == .glyph) {
@@ -41,31 +42,11 @@ fn own(t: *Tree, n: *Node, map: Paint, slot: u16, a: Allocator, commands: *std.A
 fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(draw.Command)) Error!void {
     if (n.p.alpha == 0) return;
     const affine = map.affine(t, n.rect);
-    if (n.texture) |tex| {
-        const r = t.textureSource(n).?;
-        const src: draw.Rect = .{ .x = fi(r[0]), .y = fi(r[1]), .w = fi(r[2]), .h = fi(r[3]) };
-        if (src.w == 0 or src.h == 0) return;
-        const tint = draw.Color.parse(schema.property(n.p, .tint).?.string, n.p.alpha).?;
-        var rect = n.rect;
-        if (map.rotated) {
-            rect.x = 0;
-            rect.y = 0;
-        }
-        const dst = map.destination(t, rect);
-        if (n.p.nine) |nine| {
-            try commands.append(a, .{ .nine_slice = .{
-                .texture = tex,
-                .src = src,
-                .dst = dst,
-                .tint = tint,
-                .border = nine.border,
-                .dst_border = @floatCast(@as(f64, nine.border) * nine.border_scale * map.border * t.scale * t.sprite_unit_scale),
-                .affine = affine,
-            } });
-        } else {
-            try commands.append(a, .{ .quad = .{ .texture = tex, .src = src, .dst = dst, .tint = tint, .affine = affine } });
-        }
-    }
+    // A mask's sprite is its shape, drawn only when asked.
+    if (n.texture) |tex| if (!n.p.mask or n.p.mask_show_graphic) {
+        const command = shape(t, n, map, affine, tex) orelse return;
+        try commands.append(a, command);
+    };
     if (n.p.text) |style| {
         var block = n.text_block orelse return;
         if (map.rotated) {
@@ -149,6 +130,94 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
     }
 }
 
+/// The sprite or nine-slice command of a textured node; null when its source is empty.
+fn shape(t: *const Tree, n: *const Node, map: Paint, affine: ?draw.Affine, tex: draw.TextureId) ?draw.Command {
+    const r = t.textureSource(n).?;
+    const src: draw.Rect = .{ .x = fi(r[0]), .y = fi(r[1]), .w = fi(r[2]), .h = fi(r[3]) };
+    if (src.w == 0 or src.h == 0) return null;
+    const tint = draw.Color.parse(schema.property(n.p, .tint).?.string, n.p.alpha).?;
+    var rect = n.rect;
+    if (map.rotated) {
+        rect.x = 0;
+        rect.y = 0;
+    }
+    const dst = map.destination(t, rect);
+    if (n.p.nine) |nine| return .{ .nine_slice = .{
+        .texture = tex,
+        .src = src,
+        .dst = dst,
+        .tint = tint,
+        .border = nine.border,
+        .dst_border = @floatCast(@as(f64, nine.border) * nine.border_scale * map.border * t.scale * t.sprite_unit_scale),
+        .affine = affine,
+    } };
+    return .{ .quad = .{ .texture = tex, .src = src, .dst = dst, .tint = tint, .affine = affine } };
+}
+
+/// The mask table entry of a mask node, emitted at `map` inside paint slot `slot`.
+fn maskEntry(t: *const Tree, n: *const Node, map: Paint, slot: u16) draw.MaskEntry {
+    const affine = map.affine(t, n.rect);
+    var entry: draw.MaskEntry = .{ .edges = undefined, .affine = affine, .invert = n.p.mask_invert, .slot = slot, .alpha = fi(n.p.alpha) / 255 };
+    const command = if (n.texture) |tex| shape(t, n, map, affine, tex) else null;
+    if (command) |c| switch (c) {
+        .quad => |q| {
+            entry.texture = q.texture;
+            const x = [4]f32{ q.dst.x, q.dst.x, q.dst.x + q.dst.w, q.dst.x + q.dst.w };
+            const y = [4]f32{ q.dst.y, q.dst.y, q.dst.y + q.dst.h, q.dst.y + q.dst.h };
+            entry.edges = .{ x, y };
+            entry.texels = .{
+                .{ q.src.x, q.src.x, q.src.x + q.src.w, q.src.x + q.src.w },
+                .{ q.src.y, q.src.y, q.src.y + q.src.h, q.src.y + q.src.h },
+            };
+        },
+        .nine_slice => |q| {
+            entry.texture = q.texture;
+            entry.edges = q.destinationEdges();
+            entry.texels = .{
+                .{ q.src.x, q.src.x + q.border, q.src.x + q.src.w - q.border, q.src.x + q.src.w },
+                .{ q.src.y, q.src.y + q.border, q.src.y + q.src.h - q.border, q.src.y + q.src.h },
+            };
+        },
+        else => unreachable,
+    } else {
+        var rect = n.rect;
+        if (map.rotated) {
+            rect.x = 0;
+            rect.y = 0;
+        }
+        const dst = map.destination(t, rect);
+        entry.edges = .{
+            .{ dst.x, dst.x, dst.x + dst.w, dst.x + dst.w },
+            .{ dst.y, dst.y, dst.y + dst.h, dst.y + dst.h },
+        };
+        // A textured node with an empty source has no shape: it hides what it masks.
+        if (n.texture != null) entry.alpha = 0;
+    }
+    return entry;
+}
+
+/// The masks above `n`, outermost first (`draw.max_mask_depth` at most; a deeper mask never gets an entry).
+fn maskChain(t: *const Tree, n: *const Node) draw.MaskRefs {
+    var inner_first: draw.MaskRefs = draw.no_masks;
+    var count: usize = 0;
+    var at = n.parent;
+    while (at) |i| : (at = t.nodes[i].parent) {
+        const entry = t.nodes[i].mask_entry;
+        if (entry == 0) continue;
+        if (count == inner_first.len) break;
+        inner_first[count] = entry;
+        count += 1;
+    }
+    var refs = draw.no_masks;
+    for (0..count) |k| refs[k] = inner_first[count - 1 - k];
+    return refs;
+}
+
+fn anyMask(t: *const Tree) bool {
+    for (t.nodes) |n| if (n.p.mask) return true;
+    return false;
+}
+
 fn multiply(a: u8, b: u8) u8 {
     return @intCast((@as(u16, a) * b + 127) / 255);
 }
@@ -167,6 +236,10 @@ pub const Cache = struct {
     table_saturated: bool = false,
     slots: std.ArrayList(Slot) = .empty,
     entries: std.ArrayList(draw.PaintEntry) = .empty,
+    /// Soft masks of the cached list, in walk order, and whether the tree had any at the last rebuild.
+    masks: std.ArrayList(draw.MaskEntry) = .empty,
+    mask_active: bool = false,
+    mask_warned: bool = false,
     margin_rebuilds: u64 = 0,
     next_guard: ?struct { index: Index, delta: [2]f64 } = null,
     commands: std.ArrayList(draw.Command) = .empty,
@@ -190,6 +263,7 @@ pub const Cache = struct {
         c.scratch.deinit(c.a);
         c.slots.deinit(c.a);
         c.entries.deinit(c.a);
+        c.masks.deinit(c.a);
     }
 
     pub fn invalidate(c: *Cache) void {
@@ -221,6 +295,8 @@ pub const Cache = struct {
         c.commands.clearRetainingCapacity();
         c.slots.clearRetainingCapacity();
         c.entries.clearRetainingCapacity();
+        c.masks.clearRetainingCapacity();
+        c.mask_active = anyMask(t);
         c.table_active = false;
         c.table_saturated = false;
         if (enabled) {
@@ -242,7 +318,7 @@ pub const Cache = struct {
 
     fn frame(c: Cache, t: *const Tree, changed: bool, span: ?Span) Frame {
         return .{
-            .list = .{ .textures = t.model.textures, .commands = c.commands.items, .paint_table = c.entries.items },
+            .list = .{ .textures = t.model.textures, .commands = c.commands.items, .paint_table = c.entries.items, .mask_table = c.masks.items },
             .changed = changed,
             .patched = span,
         };
@@ -302,6 +378,7 @@ pub const Cache = struct {
         const begin: u32 = @intCast(c.commands.items.len);
         n.cmd_begin = begin;
         n.enclosing_slot = inherited_slot;
+        n.mask_entry = 0;
         var cull = scope;
         if (c.table_active) {
             if (inherited_slot != 0) cull.clip = inherited_cull;
@@ -344,7 +421,17 @@ pub const Cache = struct {
             c.entries.appendAssumeCapacity((Delta{}).entry(painted.map.tint));
         }
         n.enclosing_slot = slot;
-        try own(t, n, painted.map, slot, c.a, &c.commands);
+        const masks = if (c.mask_active) maskChain(t, n) else draw.no_masks;
+        if (c.mask_active and n.p.mask) {
+            if (masks[draw.max_mask_depth - 1] != 0) {
+                if (!c.mask_warned) std.log.scoped(.gk_ui).err("soft mask '{s}' is nested deeper than {d}: ignored", .{ n.p.name, draw.max_mask_depth });
+                c.mask_warned = true;
+            } else {
+                try c.masks.append(c.a, maskEntry(t, n, painted.map, slot));
+                n.mask_entry = @intCast(c.masks.items.len);
+            }
+        }
+        try own(t, n, painted.map, slot, masks, c.a, &c.commands);
         n.cmd_self_end = @intCast(c.commands.items.len);
         const children = painted.childScope(scope.clip, n.p.clip);
         var child = n.first;
@@ -500,7 +587,9 @@ pub const Cache = struct {
 
     fn patchOwn(c: *Cache, t: *Tree, n: *Node, p: paint.Painted, mixed_root: bool, slot: u16, span: *Span) Error!bool {
         c.scratch.clearRetainingCapacity();
-        try own(t, n, p.map, slot, c.a, &c.scratch);
+        const masks = if (c.mask_active) maskChain(t, n) else draw.no_masks;
+        if (n.mask_entry != 0) c.masks.items[n.mask_entry - 1] = maskEntry(t, n, p.map, slot);
+        try own(t, n, p.map, slot, masks, c.a, &c.scratch);
         if (c.scratch.items.len != n.cmd_self_end - n.cmd_begin) return false;
         var end = n.cmd_self_end;
         @memcpy(c.commands.items[n.cmd_begin..end], c.scratch.items);

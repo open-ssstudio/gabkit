@@ -237,6 +237,12 @@ pub const Property = enum {
     rotation,
     /// Place a direct child of a screen root against the full canvas.
     ignore_safe_area,
+    /// The node's sprite or nine-slice is a soft mask for every descendant.
+    mask,
+    /// Draw the mask node's own sprite too (default: the mask shape is invisible).
+    mask_show_graphic,
+    /// Keep what the mask hides and hide what it keeps.
+    mask_invert,
 };
 
 pub const Value = union(enum) {
@@ -457,6 +463,10 @@ pub const Node = struct {
     rotation: f32 = 0,
     /// Use the full canvas for placement and clipping when parented directly to a screen root.
     ignore_safe_area: bool = false,
+    /// Soft mask: this node's sprite or nine-slice alpha scales every descendant (docs/ui-stack.md, "Soft masks").
+    mask: bool = false,
+    mask_show_graphic: bool = false,
+    mask_invert: bool = false,
     dynamic: DynamicPaint = .{},
 };
 
@@ -549,7 +559,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
         .anchor => .anchor,
         .pivot, .padding => .pair,
         .layout => .layout,
-        .ignore_layout, .visible, .clip, .ignore_safe_area => .boolean,
+        .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert => .boolean,
         .alpha => .byte,
         .tex, .tint, .style => .string,
         .state => .state,
@@ -587,6 +597,9 @@ pub fn property(node: Node, prop: Property) ?Value {
         .visible => .{ .boolean = node.visible },
         .clip => .{ .boolean = node.clip },
         .ignore_safe_area => .{ .boolean = node.ignore_safe_area },
+        .mask => .{ .boolean = node.mask },
+        .mask_show_graphic => .{ .boolean = node.mask_show_graphic },
+        .mask_invert => .{ .boolean = node.mask_invert },
         .alpha => .{ .byte = node.alpha },
         .tex => .{ .string = if (node.sprite) |s| s.tex else if (node.nine) |n| n.tex else return null },
         .region => .{ .region = if (node.sprite) |s| s.region else if (node.nine) |n| n.region else return null },

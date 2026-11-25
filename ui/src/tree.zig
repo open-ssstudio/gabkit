@@ -11,7 +11,8 @@ const Allocator = std.mem.Allocator;
 /// The high 32 bits store a generation. Authored nodes use generation zero.
 pub const Id = u64;
 pub const Index = u32;
-pub const Error = error{ OutOfMemory, UnknownElement, UnknownNode, UnknownState, InvalidProperty, InvalidValue, ExpansionLimit, BindingCapacity };
+/// `MaskDepth`: soft masks nest deeper than `draw.max_mask_depth`.
+pub const Error = error{ OutOfMemory, UnknownElement, UnknownNode, UnknownState, InvalidProperty, InvalidValue, ExpansionLimit, BindingCapacity, MaskDepth };
 
 pub const TextureRegistryError = error{ OutOfMemory, TextureIdOverflow, InvalidTexture, DuplicateTexture, UnknownTexture, TextureInUse };
 
@@ -93,6 +94,8 @@ pub const Node = struct {
     table_nine: bool = false,
     table_nested: bool = false,
     table_scroll_margin: bool = false,
+    /// One-based index of this node's entry in the emit cache's mask table; zero unless it is an emitted mask.
+    mask_entry: u16 = 0,
     cmd_begin: u32 = 0,
     cmd_self_end: u32 = 0,
     cmd_end: u32 = 0,
@@ -336,6 +339,9 @@ pub const Tree = struct {
                     std.mem.swap(Node, &nodes[i], &nodes[j]);
                     std.mem.swap(Index, destination, &indices[j]);
                 }
+            }
+            for (nodes, 0..) |n, i| {
+                if (n.p.mask and maskDepth(nodes, @intCast(i)) > draw.max_mask_depth) return maskTooDeep(n.p.name);
             }
         }
         const pending_index = try a.alloc(?usize, nodes.len);
@@ -776,6 +782,7 @@ pub const Tree = struct {
         if (!assign(&new, prop, value)) unreachable;
         const texture = if (prop == .tex) textureId(t.model, t.runtime_textures.items, new) else n.texture;
         try validateProperties(new, textureBounds(t.model, t.runtime_textures.items, texture));
+        if (prop == .mask and new.mask) try t.checkMaskDepth(id);
         const owned = switch (prop) {
             .text => .{ &n.owned_strings[0], switch (value.text) {
                 .literal => |bytes| bytes,
@@ -1527,6 +1534,16 @@ pub const Tree = struct {
         return false;
     }
 
+    /// Fails when making `id` a mask would nest masks deeper than `draw.max_mask_depth` anywhere in its subtree.
+    fn checkMaskDepth(t: *Tree, id: Index) Error!void {
+        const was = t.nodes[id].p.mask;
+        t.nodes[id].p.mask = true;
+        defer t.nodes[id].p.mask = was;
+        for (t.nodes, 0..) |n, i| {
+            if (n.p.mask and within(t, @intCast(i), id) and maskDepth(t.nodes, @intCast(i)) > draw.max_mask_depth) return maskTooDeep(n.p.name);
+        }
+    }
+
     fn commit(t: *Tree, id: Index, old: schema.Node, new: schema.Node) void {
         if (schema.equal(old, new)) return;
         const n = &t.nodes[id];
@@ -1538,7 +1555,9 @@ pub const Tree = struct {
             t.markSubtreePaint(id);
             if (n.parent) |parent| t.markInk(parent);
         }
-        if (old.visible != new.visible or old.clip != new.clip) {
+        if (old.visible != new.visible or old.clip != new.clip or old.mask != new.mask or
+            old.mask_show_graphic != new.mask_show_graphic or old.mask_invert != new.mask_invert)
+        {
             t.paint_full = true;
             t.markInk(id);
         }
@@ -1873,6 +1892,19 @@ fn textureBounds(model: uib.Model, runtime: []const ?RuntimeTexture, id: ?draw.T
     return runtime[index - model.textures.len].?.bounds;
 }
 
+/// Masks on the path from the root to `index`, `index` included.
+fn maskDepth(nodes: []const Node, index: Index) u32 {
+    var depth: u32 = 0;
+    var at: ?Index = index;
+    while (at) |i| : (at = nodes[i].parent) depth += @intFromBool(nodes[i].p.mask);
+    return depth;
+}
+
+fn maskTooDeep(name: []const u8) Error {
+    std.log.scoped(.gk_ui).warn("soft masks nest deeper than {d} at node '{s}': a mask inside {d} masks is not supported", .{ draw.max_mask_depth, name, draw.max_mask_depth });
+    return error.MaskDepth;
+}
+
 fn validateProperties(p: schema.Node, bounds: ?[4]u32) Error!void {
     if (p.text) |style| {
         if (style.shrink != null and (style.wrap != .none or !schema.validValue(.shrink, .{ .shrink = style.shrink })))
@@ -1922,6 +1954,9 @@ fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
         .visible => n.visible = v.boolean,
         .clip => n.clip = v.boolean,
         .ignore_safe_area => n.ignore_safe_area = v.boolean,
+        .mask => n.mask = v.boolean,
+        .mask_show_graphic => n.mask_show_graphic = v.boolean,
+        .mask_invert => n.mask_invert = v.boolean,
         .alpha => n.alpha = v.byte,
         .tex => if (n.sprite) |*s| {
             s.tex = v.string;
