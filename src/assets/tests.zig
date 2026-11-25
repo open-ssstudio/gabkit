@@ -189,6 +189,8 @@ test "kinds are stable" {
     try std.testing.expectEqual(@as(u8, 14), @intFromEnum(Kind.mesh));
     try std.testing.expectEqual(@as(u8, 15), @intFromEnum(Kind.anim3d));
     try std.testing.expect(assets.anim3dId(1) != 1 and assets.anim3dId(1) == assets.subId(1, "anim3d"));
+    try std.testing.expectEqual(@as(u8, 16), @intFromEnum(Kind.vat));
+    try std.testing.expect(assets.vatId(1) != 1 and assets.vatId(1) == assets.subId(1, "vat") and assets.vatId(1) != assets.anim3dId(1));
 }
 
 test "entry offsets are computed in usize" {

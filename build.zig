@@ -233,7 +233,7 @@ pub fn build(b: *std.Build) void {
         // glTF baking needs cgltf and meshoptimizer, fetched only when asked for: on in this repository, off for a package
         // that depends on GabKit unless it passes `.mesh = true` (docs/3d.md "Libraries").
         const mesh_enabled = b.option(bool, "mesh", "Build the glTF mesh baker (fetches cgltf, meshoptimizer and ozz-animation; default: on when GabKit is the root package)") orelse b.isRoot();
-        addAssetBake(b, host_gabkit, stb, astcenc, host_anim, text_api, test_all, mesh_enabled);
+        addAssetBake(b, host_gabkit, stb, astcenc, host_anim, text_api, test_all, mesh_enabled, mobile);
 
         // A game that uses GabKit UI and bakes meshes passes `.mesh = true` to both packages; this builds one and fails if
         // the build ends up with two GabKit instances. Not part of `test`: it compiles the baker in its own cache.
@@ -1034,6 +1034,7 @@ fn addAssetBake(
     text_api: *std.Build.Module,
     test_all: *std.Build.Step,
     mesh_enabled: bool,
+    mobile: Mobile,
 ) void {
     const host = b.graph.host;
     const sprite_lib = spriteBakeModule(b, stb, astcenc, anim, "lib.zig", .ReleaseSafe);
@@ -1073,12 +1074,26 @@ fn addAssetBake(
         meshopt_c.linkLibrary(libs3d.meshoptimizer(b, meshopt_dep, host, .ReleaseSafe));
         // The skeleton and animation bake (docs/formats/anim3d.md): ozz's offline builders behind a small C wrapper.
         const ozz_dep = b.lazyDependency("ozz_animation", .{}) orelse return;
+        // The VAT bake samples the clips through the phase-1 runtime (`gk_anim3d`), so the baker holds one ozz library: the
+        // runtime's, which the offline builders link against too (host target, so `mobile` changes nothing).
+        const rt = anim3dRuntimeC(b, ozz_dep, host, .ReleaseSafe, mobile);
         const ozz_c = b.addTranslateC(.{ .root_source_file = b.path("tools/asset-bake/ozz_offline.h"), .target = host, .optimize = .ReleaseSafe, .link_libc = true }).createModule();
-        ozz_c.linkLibrary(libs3d.ozzOffline(b, ozz_dep, host, .ReleaseSafe, libs3d.ozzRuntime(b, ozz_dep, host, .ReleaseSafe)));
+        ozz_c.linkLibrary(libs3d.ozzOffline(b, ozz_dep, host, .ReleaseSafe, rt.lib));
+        const anim3d_host = b.createModule(.{
+            .root_source_file = b.path("src/anim3d/root.zig"),
+            .target = host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "gk_gkan", .module = host_gabkit.import_table.get("gk_gkan").? },
+                .{ .name = "gk_mesh", .module = host_gabkit.import_table.get("gk_mesh").? },
+                .{ .name = "gk_ozz", .module = rt.module },
+            },
+        });
         import_list.appendSlice(b.allocator, &.{
             .{ .name = "cgltf", .module = cgltf_c },
             .{ .name = "meshopt", .module = meshopt_c },
             .{ .name = "ozz_offline", .module = ozz_c },
+            .{ .name = "gk_anim3d", .module = anim3d_host },
         }) catch @panic("OOM");
     }
     const imports: []const std.Build.Module.Import = import_list.items;

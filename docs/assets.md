@@ -56,7 +56,7 @@ kind. Sidecar fields: `.pack`, `.name`, `.kind` plus the kind's own settings.
 | config_constants | `.f32` (false) |
 | loc | `.fallback` source\|key, `.missing` warn\|err, `.pseudo`, `.length` |
 | ui | `.fonts`, `.palette`, `.rich_names`, `.verify` (true) |
-| mesh | `.optimize` (true): vertex cache, overdraw and vertex fetch reordering |
+| mesh | `.optimize` (true): vertex cache, overdraw and vertex fetch reordering. Vertex-animation texture (a skinned file; [formats/vat.md](formats/vat.md)): `.vat` (false) adds a `vat` pack entry (kind 16, `assets.vatId(mesh id)`) beside the mesh and animation container; `.vat_fps` (30, 1 to 240), `.vat_clips` (names, in order; empty: every non-additive clip), `.vat_once` (clips that are one-shots; the rest loop), `.vat_skin` (0), `.vat_max_size` (4096, 256 to 16384: the texture side limit, a bake over it fails). With `.vat` off the output is unchanged |
 
 The default pack is `main`. Every asset belongs to exactly one pack; a pack is a scope loaded together (a boot pack, a
 level pack).

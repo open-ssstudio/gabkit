@@ -261,6 +261,263 @@ pub fn chainGltf(a: Allocator, joints: u32) ![]u8 {
     return a.dupe(u8, out.written());
 }
 
+// --- The humanoid ---------------------------------------------------------------------------------------------------------
+
+/// Joints of `humanoidGltf` in skin order; the node of joint `j` is `j + 1` (node 0 is the mesh node).
+pub const humanoid_joints = [12][]const u8{
+    "hips",        "spine",       "chest",       "head",
+    "upper_arm_l", "lower_arm_l", "upper_arm_r", "lower_arm_r",
+    "upper_leg_l", "lower_leg_l", "upper_leg_r", "lower_leg_r",
+};
+const humanoid_parent = [12]i8{ -1, 0, 1, 2, 2, 4, 2, 6, 0, 8, 0, 10 };
+/// Local translation of each joint in the bind pose (no rotation, no scale).
+const humanoid_local = [12][3]f32{
+    .{ 0, 0.95, 0 },    .{ 0, 0.15, 0 },    .{ 0, 0.2, 0 },     .{ 0, 0.3, 0 },
+    .{ 0.27, 0.18, 0 }, .{ 0, -0.28, 0 },   .{ -0.27, 0.18, 0 }, .{ 0, -0.28, 0 },
+    .{ 0.1, -0.05, 0 }, .{ 0, -0.42, 0 },   .{ -0.1, -0.05, 0 }, .{ 0, -0.42, 0 },
+};
+
+/// Names, durations (seconds) and loop flags of the humanoid's clips: `idle` and `walk` loop (first and last key equal),
+/// `attack` is a one-shot.
+pub const humanoid_clip_names = [3][]const u8{ "idle", "walk", "attack" };
+pub const humanoid_clip_seconds = [3]f32{ 1.2, 1.0, 0.8 };
+/// 12 boxes of 24 vertices (flat normals) and 12 triangles each.
+pub const humanoid_vertex_count = 12 * 24;
+pub const humanoid_triangle_count = 12 * 12;
+
+const Box = struct {
+    center: [3]f32,
+    half: [3]f32,
+    bone: u8,
+    /// Vertices on the box's top (`.top`) or bottom (`.bottom`) side share their weight between `bone` and `parent`, as a
+    /// bending joint does; `.none` is rigid.
+    blend: enum { none, top, bottom } = .none,
+    parent: u8 = 0,
+};
+
+const humanoid_boxes = [12]Box{
+    .{ .center = .{ 0, 0.95, 0 }, .half = .{ 0.17, 0.10, 0.10 }, .bone = 0 },
+    .{ .center = .{ 0, 1.15, 0 }, .half = .{ 0.16, 0.10, 0.09 }, .bone = 1 },
+    .{ .center = .{ 0, 1.39, 0 }, .half = .{ 0.19, 0.14, 0.10 }, .bone = 2 },
+    .{ .center = .{ 0, 1.70, 0 }, .half = .{ 0.10, 0.10, 0.10 }, .bone = 3, .blend = .bottom, .parent = 2 },
+    .{ .center = .{ 0.27, 1.34, 0 }, .half = .{ 0.05, 0.14, 0.05 }, .bone = 4, .blend = .top, .parent = 2 },
+    .{ .center = .{ 0.27, 1.06, 0 }, .half = .{ 0.045, 0.14, 0.045 }, .bone = 5, .blend = .top, .parent = 4 },
+    .{ .center = .{ -0.27, 1.34, 0 }, .half = .{ 0.05, 0.14, 0.05 }, .bone = 6, .blend = .top, .parent = 2 },
+    .{ .center = .{ -0.27, 1.06, 0 }, .half = .{ 0.045, 0.14, 0.045 }, .bone = 7, .blend = .top, .parent = 6 },
+    .{ .center = .{ 0.10, 0.69, 0 }, .half = .{ 0.075, 0.21, 0.075 }, .bone = 8, .blend = .top, .parent = 0 },
+    .{ .center = .{ 0.10, 0.24, 0 }, .half = .{ 0.065, 0.24, 0.065 }, .bone = 9, .blend = .top, .parent = 8 },
+    .{ .center = .{ -0.10, 0.69, 0 }, .half = .{ 0.075, 0.21, 0.075 }, .bone = 10, .blend = .top, .parent = 0 },
+    .{ .center = .{ -0.10, 0.24, 0 }, .half = .{ 0.065, 0.24, 0.065 }, .bone = 11, .blend = .top, .parent = 10 },
+};
+
+/// Outward normal, then the two in-plane axes with `u x v = n`, so (-,-), (+,-), (+,+), (-,+) is counter-clockwise from outside.
+const box_faces = [6][3][3]f32{
+    .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+    .{ .{ -1, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 } },
+    .{ .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 1, 0, 0 } },
+    .{ .{ 0, -1, 0 }, .{ 1, 0, 0 }, .{ 0, 0, 1 } },
+    .{ .{ 0, 0, 1 }, .{ 1, 0, 0 }, .{ 0, 1, 0 } },
+    .{ .{ 0, 0, -1 }, .{ 0, 1, 0 }, .{ 1, 0, 0 } },
+};
+
+const HumanoidChan = struct { node: u8, path: []const u8, input: usize, output: usize };
+
+fn quat(axis: usize, deg: f32) [4]f32 {
+    const h = std.math.degreesToRadians(deg) / 2;
+    var q = [4]f32{ 0, 0, 0, @cos(h) };
+    q[axis] = @sin(h);
+    return q;
+}
+
+fn addRot(t: Allocator, b: *Builder, cs: *std.ArrayList(HumanoidChan), times: usize, joint: u8, axis: usize, degs: []const f32) !void {
+    const vals = try t.alloc(f32, degs.len * 4);
+    for (degs, 0..) |d, i| vals[i * 4 ..][0..4].* = quat(axis, d);
+    try cs.append(t, .{ .node = joint + 1, .path = "rotation", .input = times, .output = try b.floats(vals, "VEC4", 0) });
+}
+
+fn addMove(t: Allocator, b: *Builder, cs: *std.ArrayList(HumanoidChan), times: usize, joint: u8, keys: []const [3]f32) !void {
+    const vals = try t.alloc(f32, keys.len * 3);
+    for (keys, 0..) |k, i| vals[i * 3 ..][0..3].* = k;
+    try cs.append(t, .{ .node = joint + 1, .path = "translation", .input = times, .output = try b.floats(vals, "VEC3", 0) });
+}
+
+/// A low-poly standing humanoid, about 1.8 m tall on y = 0 facing +Z: twelve joints (`humanoid_joints`), one flat-shaded box per
+/// body part (288 vertices, 144 triangles, no textures; the boxes are rigid to their bone except the vertices at a bending joint,
+/// which share their weight 50/50 with the parent bone), and three LINEAR clips: `idle` (1.2 s loop), `walk` (1 s loop, in place,
+/// the hips bob) and `attack` (0.8 s, the right arm raises and strikes, the torso twists). Node 0 is the mesh node; joint `j` is
+/// node `j + 1`. std only.
+pub fn humanoidGltf(a: Allocator) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const t = arena.allocator();
+    var b: Builder = .{ .a = t };
+
+    // World position of every joint in the bind pose, for the inverse bind matrices.
+    var world: [12][3]f32 = undefined;
+    for (0..12) |j| {
+        world[j] = humanoid_local[j];
+        if (humanoid_parent[j] >= 0) {
+            const p = world[@intCast(humanoid_parent[j])];
+            for (0..3) |k| world[j][k] += p[k];
+        }
+    }
+
+    // Geometry.
+    var pos: [humanoid_vertex_count * 3]f32 = undefined;
+    var nrm: [humanoid_vertex_count * 3]f32 = undefined;
+    var jnt: [humanoid_vertex_count * 4]u8 = undefined;
+    var wgt: [humanoid_vertex_count * 4]f32 = undefined;
+    var idx: [humanoid_triangle_count * 3]u16 = undefined;
+    var lo: [3]f32 = .{ 1e9, 1e9, 1e9 };
+    var hi: [3]f32 = .{ -1e9, -1e9, -1e9 };
+    var vi: usize = 0;
+    for (humanoid_boxes, 0..) |box, bi| {
+        for (box_faces, 0..) |face, fi| {
+            const first: u16 = @intCast(vi);
+            for ([4][2]f32{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, 1 } }) |uv| {
+                var p: [3]f32 = undefined;
+                for (0..3) |k| p[k] = box.center[k] + face[0][k] * box.half[k] + uv[0] * face[1][k] * box.half[k] + uv[1] * face[2][k] * box.half[k];
+                pos[vi * 3 ..][0..3].* = p;
+                nrm[vi * 3 ..][0..3].* = face[0];
+                for (0..3) |k| {
+                    lo[k] = @min(lo[k], p[k]);
+                    hi[k] = @max(hi[k], p[k]);
+                }
+                const on_blend = switch (box.blend) {
+                    .none => false,
+                    .top => p[1] > box.center[1],
+                    .bottom => p[1] < box.center[1],
+                };
+                jnt[vi * 4 ..][0..4].* = .{ box.bone, if (on_blend) box.parent else 0, 0, 0 };
+                wgt[vi * 4 ..][0..4].* = if (on_blend) .{ 0.5, 0.5, 0, 0 } else .{ 1, 0, 0, 0 };
+                vi += 1;
+            }
+            const ti = (bi * 6 + fi) * 6;
+            idx[ti..][0..6].* = .{ first, first + 1, first + 2, first, first + 2, first + 3 };
+        }
+    }
+    const a_pos = try b.floats(&pos, "VEC3", 34962);
+    const a_nrm = try b.floats(&nrm, "VEC3", 34962);
+    const a_jnt = try b.data(&jnt, 34962, 5121, humanoid_vertex_count, "VEC4");
+    const a_wgt = try b.floats(&wgt, "VEC4", 34962);
+    const a_idx = try b.data(std.mem.sliceAsBytes(&idx), 34963, 5123, idx.len, "SCALAR");
+    var ibm: [12 * 16]f32 = undefined;
+    for (0..12) |j| ibm[j * 16 ..][0..16].* = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -world[j][0], -world[j][1], -world[j][2], 1 };
+    const a_ibm = try b.floats(&ibm, "MAT4", 0);
+
+    // Clips. Joint numbers: 0 hips, 1 spine, 2 chest, 3 head, 4/5 upper/lower arm L, 6/7 R, 8/9 upper/lower leg L, 10/11 R.
+    var chans: std.ArrayList(std.ArrayList(HumanoidChan)) = .empty;
+    const X = 0;
+    const Y = 1;
+    const Z = 2;
+    {
+        // idle: a slow sway of the chest, arms and head; every track returns to its first key.
+        var cs: std.ArrayList(HumanoidChan) = .empty;
+        const times = try b.floats(&.{ 0, 0.3, 0.6, 0.9, 1.2 }, "SCALAR", 0);
+        try addRot(t, &b, &cs, times, 2, Z, &.{ 0, 2, 0, -2, 0 });
+        try addRot(t, &b, &cs, times, 1, X, &.{ 0, 1.5, 0, 1.5, 0 });
+        try addRot(t, &b, &cs, times, 4, Z, &.{ 0, -3, 0, -3, 0 });
+        try addRot(t, &b, &cs, times, 6, Z, &.{ 0, 3, 0, 3, 0 });
+        try addRot(t, &b, &cs, times, 3, Y, &.{ 0, 4, 0, -4, 0 });
+        try chans.append(t, cs);
+    }
+    {
+        // walk: legs and arms swing in opposition, the knees bend on the forward swing, the hips bob; the root stays in place.
+        var cs: std.ArrayList(HumanoidChan) = .empty;
+        const times = try b.floats(&.{ 0, 0.25, 0.5, 0.75, 1.0 }, "SCALAR", 0);
+        try addMove(t, &b, &cs, times, 0, &.{ .{ 0, 0.95, 0 }, .{ 0, 0.97, 0 }, .{ 0, 0.95, 0 }, .{ 0, 0.97, 0 }, .{ 0, 0.95, 0 } });
+        try addRot(t, &b, &cs, times, 8, X, &.{ -25, 0, 25, 0, -25 });
+        try addRot(t, &b, &cs, times, 10, X, &.{ 25, 0, -25, 0, 25 });
+        try addRot(t, &b, &cs, times, 9, X, &.{ 5, 5, 5, 35, 5 });
+        try addRot(t, &b, &cs, times, 11, X, &.{ 5, 35, 5, 5, 5 });
+        try addRot(t, &b, &cs, times, 4, X, &.{ 25, 0, -25, 0, 25 });
+        try addRot(t, &b, &cs, times, 6, X, &.{ -25, 0, 25, 0, -25 });
+        try addRot(t, &b, &cs, times, 5, X, &.{ -10, -5, -10, -20, -10 });
+        try addRot(t, &b, &cs, times, 7, X, &.{ -10, -20, -10, -5, -10 });
+        try addRot(t, &b, &cs, times, 2, Y, &.{ 3, 0, -3, 0, 3 });
+        try chans.append(t, cs);
+    }
+    {
+        // attack: the right arm raises, strikes forward and falls back while the torso winds up and twists through.
+        var cs: std.ArrayList(HumanoidChan) = .empty;
+        const times = try b.floats(&.{ 0, 0.2, 0.35, 0.5, 0.8 }, "SCALAR", 0);
+        try addRot(t, &b, &cs, times, 6, X, &.{ 0, -150, -70, -80, 0 });
+        try addRot(t, &b, &cs, times, 7, X, &.{ 0, -30, -5, -10, 0 });
+        try addRot(t, &b, &cs, times, 2, Y, &.{ 0, -15, 20, 15, 0 });
+        try addRot(t, &b, &cs, times, 1, X, &.{ 0, -5, 12, 8, 0 });
+        try addRot(t, &b, &cs, times, 4, X, &.{ 0, 10, -10, -5, 0 });
+        try addMove(t, &b, &cs, times, 0, &.{ .{ 0, 0.95, 0 }, .{ 0, 0.95, -0.05 }, .{ 0, 0.93, 0.12 }, .{ 0, 0.94, 0.08 }, .{ 0, 0.95, 0 } });
+        try chans.append(t, cs);
+    }
+
+    // JSON.
+    var out: std.Io.Writer.Allocating = .init(t);
+    const w = &out.writer;
+    try w.writeAll("{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"name\":\"humanoid\",\"mesh\":0,\"skin\":0}");
+    for (0..12) |j| {
+        try w.print(",{{\"name\":\"{s}\",\"translation\":[{d},{d},{d}]", .{ humanoid_joints[j], humanoid_local[j][0], humanoid_local[j][1], humanoid_local[j][2] });
+        var first = true;
+        for (0..12) |c| if (humanoid_parent[c] == @as(i8, @intCast(j))) {
+            try w.writeAll(if (first) ",\"children\":[" else ",");
+            try w.print("{d}", .{c + 1});
+            first = false;
+        };
+        if (!first) try w.writeAll("]");
+        try w.writeAll("}");
+    }
+    try w.print("],\"meshes\":[{{\"name\":\"humanoid\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d}}}]}}],", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
+    try w.writeAll("\"skins\":[{\"name\":\"humanoid\",\"joints\":[");
+    for (0..12) |j| try w.print("{s}{d}", .{ if (j == 0) "" else ",", j + 1 });
+    try w.print("],\"inverseBindMatrices\":{d}}}],\"animations\":[", .{a_ibm});
+    for (chans.items, humanoid_clip_names, 0..) |cs, name, ai| {
+        if (ai != 0) try w.writeAll(",");
+        try w.print("{{\"name\":\"{s}\",\"samplers\":[", .{name});
+        for (cs.items, 0..) |c, si| try w.print("{s}{{\"input\":{d},\"output\":{d},\"interpolation\":\"LINEAR\"}}", .{ if (si == 0) "" else ",", c.input, c.output });
+        try w.writeAll("],\"channels\":[");
+        for (cs.items, 0..) |c, si| try w.print("{s}{{\"sampler\":{d},\"target\":{{\"node\":{d},\"path\":\"{s}\"}}}}", .{ if (si == 0) "" else ",", si, c.node, c.path });
+        try w.writeAll("]}");
+    }
+    try w.writeAll("],\"bufferViews\":[");
+    for (b.views.items, 0..) |v, i| {
+        if (i != 0) try w.writeAll(",");
+        try w.print("{{\"buffer\":0,\"byteOffset\":{d},\"byteLength\":{d}", .{ v.off, v.len });
+        if (v.target != 0) try w.print(",\"target\":{d}", .{v.target});
+        try w.writeAll("}");
+    }
+    try w.writeAll("],\"accessors\":[");
+    for (b.accs.items, 0..) |ac, i| {
+        if (i != 0) try w.writeAll(",");
+        try w.print("{{\"bufferView\":{d},\"componentType\":{d},\"count\":{d},\"type\":\"{s}\"", .{ ac.view, ac.comp, ac.count, ac.kind });
+        if (i == a_pos) try w.print(",\"min\":[{d},{d},{d}],\"max\":[{d},{d},{d}]", .{ lo[0], lo[1], lo[2], hi[0], hi[1], hi[2] });
+        try w.writeAll("}");
+    }
+    while (b.bin.items.len % 4 != 0) try b.bin.append(t, 0);
+    const enc = std.base64.standard.Encoder;
+    const text = try t.alloc(u8, enc.calcSize(b.bin.items.len));
+    _ = enc.encode(text, b.bin.items);
+    try w.print("],\"buffers\":[{{\"byteLength\":{d},\"uri\":\"data:application/octet-stream;base64,{s}\"}}]}}", .{ b.bin.items.len, text });
+    return a.dupe(u8, out.written());
+}
+
+test "the humanoid fixture is valid JSON with the expected rig" {
+    const a = std.testing.allocator;
+    const text = try humanoidGltf(a);
+    defer a.free(text);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, text, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqual(@as(usize, 13), root.get("nodes").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), root.get("skins").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 12), root.get("skins").?.array.items[0].object.get("joints").?.array.items.len);
+    const anims = root.get("animations").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), anims.len);
+    for (anims, humanoid_clip_names) |an, name| try std.testing.expectEqualStrings(name, an.object.get("name").?.string);
+    // Deterministic.
+    const again = try humanoidGltf(a);
+    defer a.free(again);
+    try std.testing.expectEqualStrings(text, again);
+}
+
 test "the fixture is valid JSON" {
     const a = std.testing.allocator;
     const text = try tubeGltf(a, .{ .step_clip = true, .spline_clip = true, .pose_clip = true });

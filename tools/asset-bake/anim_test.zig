@@ -15,19 +15,19 @@ const mesh = gabkit.mesh;
 
 const eps: f32 = 3e-3;
 
-const Baked = struct {
+pub const Baked = struct {
     pack_bytes: []align(assets.alignment) u8,
     status: lib.Status,
     err: []const u8,
     out: []const u8,
 };
 
-const Env = struct {
+pub const Env = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
     base: []const u8,
 
-    fn init() !*Env {
+    pub fn init() !*Env {
         const e = try std.testing.allocator.create(Env);
         e.tmp = std.testing.tmpDir(.{ .iterate = true });
         e.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -35,23 +35,23 @@ const Env = struct {
         return e;
     }
 
-    fn deinit(e: *Env) void {
+    pub fn deinit(e: *Env) void {
         e.tmp.cleanup();
         e.arena.deinit();
         std.testing.allocator.destroy(e);
     }
 
-    fn write(e: *Env, rel: []const u8, data: []const u8) !void {
+    pub fn write(e: *Env, rel: []const u8, data: []const u8) !void {
         if (std.fs.path.dirname(rel)) |d| try e.tmp.dir.createDirPath(std.testing.io, d);
         try e.tmp.dir.writeFile(std.testing.io, .{ .sub_path = rel, .data = data });
     }
 
-    fn path(e: *Env, rel: []const u8) []const u8 {
+    pub fn path(e: *Env, rel: []const u8) []const u8 {
         return std.fs.path.join(e.arena.allocator(), &.{ e.base, rel }) catch @panic("oom");
     }
 
     /// Bakes `src/` (cleaning `out/` and `cache/` first so every run bakes).
-    fn bake(e: *Env) !Baked {
+    pub fn bake(e: *Env) !Baked {
         const a = e.arena.allocator();
         e.tmp.dir.deleteTree(std.testing.io, "out") catch {};
         e.tmp.dir.deleteTree(std.testing.io, "cache") catch {};
@@ -73,7 +73,7 @@ const Env = struct {
     }
 };
 
-fn has(text: []const u8, needle: []const u8) bool {
+pub fn has(text: []const u8, needle: []const u8) bool {
     return std.mem.find(u8, text, needle) != null;
 }
 
@@ -258,7 +258,7 @@ test "a skin of more than 256 joints bakes with 16-bit joints, and 1025 joints i
     try std.testing.expect(has(bad.err, "has 1025 joints; the limit is 1024"));
 }
 
-fn mutate(a: Allocator, text: []const u8, from: []const u8, to: []const u8) ![]u8 {
+pub fn mutate(a: Allocator, text: []const u8, from: []const u8, to: []const u8) ![]u8 {
     try std.testing.expect(has(text, from));
     return std.mem.replaceOwned(u8, a, text, from, to);
 }

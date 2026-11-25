@@ -38,6 +38,8 @@ pub const Kind = enum(u8) {
     mesh = 14,
     /// `GKAN` 3D skeleton and animation container (`gk_gkan`, docs/formats/anim3d.md), baked from a skinned glTF beside its mesh.
     anim3d = 15,
+    /// `GKVT` vertex-animation texture (`gk_mesh.vat`, docs/formats/vat.md), baked beside a skinned mesh when its `vat` setting is on.
+    vat = 16,
 };
 
 /// Entry flag bits (`Asset.flags`). Which bits mean something depends on the kind.
@@ -82,6 +84,11 @@ pub fn pageId(set: Id, index: u32, astc: bool) Id {
 /// The id of the `anim3d` entry of a skinned glTF: `subId(mesh_id, "anim3d")`.
 pub fn anim3dId(mesh: Id) Id {
     return subId(mesh, "anim3d");
+}
+
+/// The id of the `vat` entry of a skinned glTF: `subId(mesh_id, "vat")`.
+pub fn vatId(mesh: Id) Id {
+    return subId(mesh, "vat");
 }
 
 /// The id of the blob of locale `code` of a loc catalog.

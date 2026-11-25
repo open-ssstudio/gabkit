@@ -14,6 +14,7 @@ const project = @import("project.zig");
 const cache = @import("cache.zig");
 const kinds = @import("kinds.zig");
 const anim_bake = @import("anim_bake.zig");
+const vat_bake = @import("vat_bake.zig");
 const Context = kinds.Context;
 const Allocator = std.mem.Allocator;
 
@@ -57,6 +58,7 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
     if (!(s.anim_tolerance > 0) or !(s.anim_distance > 0) or !std.math.isFinite(s.anim_tolerance + s.anim_distance)) {
         return c.fail("anim_tolerance and anim_distance must be positive finite numbers", .{});
     }
+    if (s.vat) try vat_bake.checkSettings(c, s);
     var b: Baker = .{ .c = c, .data = &parsed.*, .optimize = s.optimize, .notes = .init(c.a) };
     try b.checkExtensions();
     try b.loadBuffers();
@@ -68,6 +70,7 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
 
     try b.flattenNodes();
     try b.bakeSkins();
+    if (s.vat and b.skins.items.len == 0) return c.fail("vat is set, but this file has no skinned mesh (no node uses a skin); vat needs a skin and its animations", .{});
     if (b.skins.items.len == 0 and b.data.animations_count > 0) {
         try b.warn("animations are ignored ({d} in the file) because no skinned mesh is baked; meshes are baked in their rest pose", .{b.data.animations_count});
     }
@@ -89,11 +92,16 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
     // Parse what was written: the reader is the format's contract, so a bake that it rejects is a baker bug.
     const parsed_mesh = mesh.Mesh.parse(blob) catch |e| return c.fail("internal error: the baked mesh does not validate: {s}", .{@errorName(e)});
 
-    const entries = try c.a.alloc(cache.ObjEntry, if (b.skins.items.len > 0) 2 else 1);
+    const entries = try c.a.alloc(cache.ObjEntry, if (b.skins.items.len == 0) 1 else if (s.vat) 3 else 2);
     entries[0] = .{ .id = c.asset.id, .kind = .mesh, .flags = 0, .payload = blob };
     if (b.skins.items.len > 0) {
         const container = try b.bakeAnimations(s, parsed_mesh);
         entries[1] = .{ .id = assets.anim3dId(c.asset.id), .kind = .anim3d, .flags = 0, .payload = container };
+        if (s.vat) {
+            const sink: anim_bake.Sink = .{ .c = c, .notes = &b.notes };
+            const vat_blob = try vat_bake.bake(sink, s, parsed_mesh, blob, container);
+            entries[2] = .{ .id = assets.vatId(c.asset.id), .kind = .vat, .flags = 0, .payload = vat_blob };
+        }
     }
     return .{ .entries = entries, .notes = b.notes.written(), .deps = try cache.normalizeDeps(c.a, b.deps.items) };
 }

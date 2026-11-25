@@ -1,0 +1,464 @@
+//! The vertex-animation texture bake end to end (docs/formats/vat.md): a generated humanoid glTF in, a `GKVT` entry out of the
+//! pack, decoded and compared with the CPU skin of the same clips through the `gk_anim3d` runtime.
+
+const std = @import("std");
+const gabkit = @import("gabkit");
+const assets = @import("gk_assets");
+const a3 = @import("gk_anim3d");
+const lib = @import("lib.zig");
+const fx = @import("fixture_gltf.zig");
+const vat_bake = @import("vat_bake.zig");
+const at = @import("anim_test.zig");
+const Env = at.Env;
+const has = at.has;
+
+const mesh = gabkit.mesh;
+const vat = mesh.vat;
+
+const path = "models/hero.gltf";
+const on = ".{ .vat = true, .vat_once = .{\"attack\"} }";
+
+const Baked = struct {
+    m: mesh.Mesh,
+    g: gabkit.gkan.Gkan,
+    v: vat.Vat,
+    /// The three payloads' bytes, to compare bakes.
+    vat_bytes: []const u8,
+};
+
+fn bakeHero(e: *Env, sidecar: []const u8) !at.Baked {
+    const text = try fx.humanoidGltf(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try e.write("src/models/hero.gltf", text);
+    if (sidecar.len != 0) try e.write("src/models/hero.gltf.import.zon", sidecar);
+    return e.bake();
+}
+
+fn parseHero(r: at.Baked) !Baked {
+    const pack = try assets.Pack.parse(r.pack_bytes);
+    try pack.verify();
+    const id = assets.idOfPath(path);
+    const me = pack.findKind(id, .mesh) orelse return error.NoMesh;
+    const an = pack.findKind(assets.anim3dId(id), .anim3d) orelse return error.NoAnim3d;
+    const va = pack.findKind(assets.vatId(id), .vat) orelse return error.NoVat;
+    return .{ .m = try mesh.Mesh.parse(me.payload), .g = try gabkit.gkan.Gkan.parse(an.payload), .v = try vat.Vat.parse(va.payload), .vat_bytes = va.payload };
+}
+
+/// The skin of vertex `i` of primitive 0 as the baker reads it: bind position and normal, joints and weights (narrow skin).
+const Vtx = struct { p: [3]f32, n: [3]f32, j: [4]u32, w: [4]f32 };
+
+fn vertexOf(m: mesh.Mesh, i: usize) Vtx {
+    const v = m.vertexBytes(0)[i * mesh.format.vertex_stride ..];
+    const sv = m.skinVertexBytes(0)[i * 8 ..];
+    var out: Vtx = undefined;
+    for (0..3) |k| out.p[k] = @bitCast(std.mem.readInt(u32, v[k * 4 ..][0..4], .little));
+    var n: [3]f32 = undefined;
+    for (0..3) |k| n[k] = @max(-1, @as(f32, @floatFromInt(std.mem.readInt(i16, v[12 + k * 2 ..][0..2], .little))) / 32767);
+    const l = @sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    out.n = .{ n[0] / l, n[1] / l, n[2] / l };
+    for (0..4) |q| {
+        out.j[q] = sv[q];
+        out.w[q] = @as(f32, @floatFromInt(sv[4 + q])) / 255;
+    }
+    return out;
+}
+
+/// The reference skin, independent of the baker's: positions through `gk_anim3d.skinPoint`, the normal as the weighted sum of
+/// `mat3(skin_j) * n`, normalised.
+fn cpuSkin(skin: []const a3.Mat4, v: Vtx) struct { p: [3]f32, n: [3]f32 } {
+    var n = [3]f32{ 0, 0, 0 };
+    for (v.j, v.w) |j, w| {
+        const m = skin[j];
+        n[0] += w * (m[0] * v.n[0] + m[4] * v.n[1] + m[8] * v.n[2]);
+        n[1] += w * (m[1] * v.n[0] + m[5] * v.n[1] + m[9] * v.n[2]);
+        n[2] += w * (m[2] * v.n[0] + m[6] * v.n[1] + m[10] * v.n[2]);
+    }
+    const l = @sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    return .{ .p = a3.skinPoint(skin, v.j, v.w, v.p), .n = .{ n[0] / l, n[1] / l, n[2] / l } };
+}
+
+const Rigged = struct {
+    rig: a3.Rig,
+    inst: a3.Instance,
+
+    fn init(p: Baked) !*Rigged {
+        const a = std.testing.allocator;
+        const r = try a.create(Rigged);
+        r.rig = try a3.Rig.load(a, p.g.bytes);
+        r.inst = try a3.Instance.init(a, &r.rig, 0, .{ .max_layers = 1, .mesh = p.m });
+        return r;
+    }
+
+    fn deinit(r: *Rigged) void {
+        const a = std.testing.allocator;
+        r.inst.deinit(a);
+        r.rig.deinit(a);
+        a.destroy(r);
+    }
+
+    fn pose(r: *Rigged, name: []const u8, t: f32) !void {
+        const id = r.rig.findClip(0, name) orelse return error.NoClip;
+        try r.inst.evaluate(&.{.{ .clip = id, .time = t, .loop = false }});
+    }
+
+    fn duration(r: *Rigged, name: []const u8) f32 {
+        return r.rig.clips[r.rig.findClip(0, name).?].duration;
+    }
+};
+
+fn step(v: vat.Vat) [3]f32 {
+    var s: [3]f32 = undefined;
+    for (0..3) |k| s[k] = (v.bound_max[k] - v.bound_min[k]) / 65535;
+    return s;
+}
+
+fn dist(a: [3]f32, b: [3]f32) f32 {
+    return @sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
+
+test "the humanoid bakes to a VAT whose texels are the CPU skin of every frame" {
+    const e = try Env.init();
+    defer e.deinit();
+    const r = try bakeHero(e, on);
+    try std.testing.expectEqual(lib.Status.ok, r.status);
+    // The fixture bakes clean: no warnings.
+    try std.testing.expect(!has(r.err, "warning"));
+    const p = try parseHero(r);
+    try std.testing.expect(p.v.matches(p.m));
+    try std.testing.expectEqual(@as(u32, 1), p.m.primitive_count);
+    try std.testing.expectEqual(@as(u32, fx.humanoid_vertex_count), p.v.vertex_count);
+    try std.testing.expectEqual(@as(u32, 1), p.v.prim_count);
+    try std.testing.expectEqual(@as(u32, 0), p.v.prim(0).mesh_primitive);
+
+    // The clip table: container order, contiguous frames, loop flags, the effective rates.
+    try std.testing.expectEqual(@as(u32, 3), p.v.clip_count);
+    const want = [3]struct { frames: u32, loop: bool }{ .{ .frames = 36, .loop = true }, .{ .frames = 30, .loop = true }, .{ .frames = 25, .loop = false } };
+    var start: u32 = 0;
+    for (0..3) |i| {
+        const c = p.v.clip(@intCast(i));
+        try std.testing.expectEqualStrings(fx.humanoid_clip_names[i], c.name);
+        try std.testing.expectEqual(start, c.start_frame);
+        try std.testing.expectEqual(want[i].frames, c.frame_count);
+        try std.testing.expectEqual(want[i].loop, c.loop);
+        const secs: f64 = fx.humanoid_clip_seconds[i];
+        const eff: f64 = if (c.loop) @as(f64, @floatFromInt(c.frame_count)) / secs else @as(f64, @floatFromInt(c.frame_count - 1)) / secs;
+        try std.testing.expectApproxEqRel(eff, c.fps, 1e-5);
+        start += c.frame_count;
+    }
+    try std.testing.expectEqual(start, p.v.frame_count);
+    try std.testing.expectEqual(@as(?u32, 2), p.v.findClip("attack"));
+    // 91 frames x 288 vertices = 26208 texels: 256 wide (sqrt 162 -> 256), 103 high.
+    try std.testing.expectEqual(@as(u32, 256), p.v.tex_width);
+    try std.testing.expectEqual(@as(u32, 103), p.v.tex_height);
+
+    var rg = try Rigged.init(p);
+    defer rg.deinit();
+    const st = step(p.v);
+    for (0..3) |ci| {
+        const c = p.v.clip(@intCast(ci));
+        const secs: f32 = rg.duration(c.name);
+        var f: u32 = 0;
+        while (f < c.frame_count) : (f += 1) {
+            const n: f64 = @floatFromInt(c.frame_count);
+            const fi: f64 = @floatFromInt(f);
+            const t: f32 = @floatCast(if (c.loop) fi * secs / n else secs * fi / (n - 1));
+            try rg.pose(c.name, t);
+            const skin = rg.inst.skinMatrices();
+            var vi: usize = 0;
+            while (vi < p.v.vertex_count) : (vi += 1) {
+                const ref = cpuSkin(skin, vertexOf(p.m, vi));
+                const d = p.v.decode(c.start_frame + f, @intCast(vi));
+                for (0..3) |k| {
+                    try std.testing.expectApproxEqAbs(ref.p[k], d.position[k], st[k] + 1e-5);
+                    try std.testing.expectApproxEqAbs(ref.n[k], d.normal[k], 0.02);
+                    // The clip's culling bound holds every sampled vertex.
+                    try std.testing.expect(d.position[k] >= c.aabb_min[k] - st[k] - 1e-5 and d.position[k] <= c.aabb_max[k] + st[k] + 1e-5);
+                    try std.testing.expect(d.position[k] >= p.v.bound_min[k] - 1e-5 and d.position[k] <= p.v.bound_max[k] + 1e-5);
+                }
+            }
+        }
+    }
+    // The bind pose stands on y = 0 and is 1.8 m tall, so the idle clip's box is about that.
+    const idle = p.v.clip(0);
+    try std.testing.expect(idle.aabb_min[1] > -0.1 and idle.aabb_max[1] < 1.95 and idle.aabb_max[1] > 1.7);
+}
+
+test "loops are seamless and a one-shot ends on its last pose" {
+    const e = try Env.init();
+    defer e.deinit();
+    const r = try bakeHero(e, on);
+    try std.testing.expectEqual(lib.Status.ok, r.status);
+    const p = try parseHero(r);
+    var rg = try Rigged.init(p);
+    defer rg.deinit();
+    const st = step(p.v);
+    const tol = @max(st[0], @max(st[1], st[2])) * 2 + 1e-5;
+
+    // The wrap step (last frame to first) is of the order of a regular step, and the pose at t = duration is the first frame.
+    for ([_][]const u8{ "idle", "walk" }) |name| {
+        const c = p.v.clip(p.v.findClip(name).?);
+        var worst_regular: f32 = 0;
+        var worst_wrap: f32 = 0;
+        var vi: u32 = 0;
+        while (vi < p.v.vertex_count) : (vi += 1) {
+            var f: u32 = 0;
+            while (f + 1 < c.frame_count) : (f += 1) {
+                worst_regular = @max(worst_regular, dist(p.v.decode(c.start_frame + f, vi).position, p.v.decode(c.start_frame + f + 1, vi).position));
+            }
+            worst_wrap = @max(worst_wrap, dist(p.v.decode(c.start_frame + c.frame_count - 1, vi).position, p.v.decode(c.start_frame, vi).position));
+        }
+        try std.testing.expect(worst_wrap <= 2 * worst_regular + tol);
+        try std.testing.expect(worst_wrap > 0);
+        // The clip's own pose at the loop point equals the first frame.
+        try rg.pose(name, rg.duration(name));
+        const skin = rg.inst.skinMatrices();
+        vi = 0;
+        while (vi < p.v.vertex_count) : (vi += 1) {
+            const ref = cpuSkin(skin, vertexOf(p.m, vi));
+            const d = p.v.decode(c.start_frame, vi);
+            // The first and last keys are equal in the source, but ozz's optimiser (1 mm at 10 cm) and key quantisation keep the
+            // two poses only within a few millimetres of each other.
+            try std.testing.expect(dist(ref.p, d.position) <= tol + 6e-3);
+        }
+        // And playback at that time wraps to the first frame.
+        const b = c.locate(rg.duration(name));
+        try std.testing.expectEqual(c.start_frame, b.frame0);
+    }
+
+    // The one-shot: first frame is the pose at 0, last frame the pose at the end, and playback past the end holds it.
+    const c = p.v.clip(p.v.findClip("attack").?);
+    const last = c.start_frame + c.frame_count - 1;
+    for ([_]struct { t: f32, f: u32 }{ .{ .t = 0, .f = c.start_frame }, .{ .t = rg.duration("attack"), .f = last } }) |case| {
+        try rg.pose("attack", case.t);
+        const skin = rg.inst.skinMatrices();
+        var vi: u32 = 0;
+        while (vi < p.v.vertex_count) : (vi += 1) {
+            const ref = cpuSkin(skin, vertexOf(p.m, vi));
+            try std.testing.expect(dist(ref.p, p.v.decode(case.f, vi).position) <= tol);
+        }
+    }
+    try std.testing.expectEqual(last, c.locate(5).frame0);
+    try std.testing.expectEqual(last, c.locate(5).frame1);
+    // The strike moves the hand: the attack's first and last frames differ from its middle.
+    var moved: f32 = 0;
+    var vi: u32 = 0;
+    while (vi < p.v.vertex_count) : (vi += 1) {
+        moved = @max(moved, dist(p.v.decode(c.start_frame, vi).position, p.v.decode(c.start_frame + c.frame_count / 2, vi).position));
+    }
+    try std.testing.expect(moved > 0.3);
+}
+
+test "playback blends two stored frames" {
+    const e = try Env.init();
+    defer e.deinit();
+    const r = try bakeHero(e, on);
+    try std.testing.expectEqual(lib.Status.ok, r.status);
+    const p = try parseHero(r);
+    const walk = p.v.clip(p.v.findClip("walk").?);
+    // At half a frame the blend is halfway between frames 3 and 4 of the walk.
+    const b = walk.locate(3.5 / walk.fps);
+    try std.testing.expectEqual(walk.start_frame + 3, b.frame0);
+    try std.testing.expectEqual(walk.start_frame + 4, b.frame1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), b.t, 1e-4);
+}
+
+test "a file without the vat setting bakes exactly as before, with no vat entry" {
+    const a = std.testing.allocator;
+    const e = try Env.init();
+    defer e.deinit();
+    const off = try bakeHero(e, "");
+    try std.testing.expectEqual(lib.Status.ok, off.status);
+    const id = assets.idOfPath(path);
+    const pack_off = try assets.Pack.parse(off.pack_bytes);
+    try std.testing.expect(pack_off.findKind(assets.vatId(id), .vat) == null);
+    try std.testing.expect(pack_off.find(assets.vatId(id)) == null);
+    try std.testing.expectEqual(@as(u32, 2), pack_off.len()); // the mesh and the animation container
+    const mesh_off = try a.dupe(u8, pack_off.findKind(id, .mesh).?.payload);
+    defer a.free(mesh_off);
+    const anim_off = try a.dupe(u8, pack_off.findKind(assets.anim3dId(id), .anim3d).?.payload);
+    defer a.free(anim_off);
+
+    // vat = false spelled out is the same pack bytes; vat = true adds only the vat entry.
+    const explicit = try bakeHero(e, ".{ .vat = false }");
+    try std.testing.expectEqualSlices(u8, mesh_off, (try assets.Pack.parse(explicit.pack_bytes)).findKind(id, .mesh).?.payload);
+    const with = try bakeHero(e, on);
+    const pack_on = try assets.Pack.parse(with.pack_bytes);
+    try std.testing.expectEqual(pack_off.len() + 1, pack_on.len());
+    try std.testing.expectEqualSlices(u8, mesh_off, pack_on.findKind(id, .mesh).?.payload);
+    try std.testing.expectEqualSlices(u8, anim_off, pack_on.findKind(assets.anim3dId(id), .anim3d).?.payload);
+    try std.testing.expect(pack_on.findKind(assets.vatId(id), .vat) != null);
+}
+
+test "baking twice gives the same VAT" {
+    const a = std.testing.allocator;
+    const e = try Env.init();
+    defer e.deinit();
+    const first = try bakeHero(e, on);
+    try std.testing.expectEqual(lib.Status.ok, first.status);
+    const x = try a.dupe(u8, (try parseHero(first)).vat_bytes);
+    defer a.free(x);
+    const second = try bakeHero(e, on);
+    try std.testing.expectEqualSlices(u8, x, (try parseHero(second)).vat_bytes);
+    try std.testing.expectEqualSlices(u8, first.pack_bytes, second.pack_bytes);
+}
+
+test "vat_clips picks and orders clips; additive clips are skipped by default" {
+    const e = try Env.init();
+    defer e.deinit();
+    var r = try bakeHero(e, ".{ .vat = true, .vat_clips = .{ \"walk\", \"idle\" }, .vat_fps = 10 }");
+    try std.testing.expectEqual(lib.Status.ok, r.status);
+    var p = try parseHero(r);
+    try std.testing.expectEqual(@as(u32, 2), p.v.clip_count);
+    try std.testing.expectEqualStrings("walk", p.v.clip(0).name);
+    try std.testing.expectEqualStrings("idle", p.v.clip(1).name);
+    try std.testing.expectEqual(@as(u32, 10), p.v.clip(0).frame_count); // 1 s at 10 fps
+    try std.testing.expectEqual(@as(u32, 12), p.v.clip(1).frame_count);
+    try std.testing.expectEqual(@as(u32, 10), p.v.clip(0).start_frame * 0 + p.v.clip(1).start_frame);
+
+    // The one-shot spec: 0.8 s at 10 fps is 8 intervals, 9 frames, rate 10.
+    r = try bakeHero(e, ".{ .vat = true, .vat_clips = .{\"attack\"}, .vat_once = .{\"attack\"}, .vat_fps = 10 }");
+    p = try parseHero(r);
+    try std.testing.expectEqual(@as(u32, 9), p.v.clip(0).frame_count);
+    try std.testing.expect(!p.v.clip(0).loop);
+    try std.testing.expectApproxEqRel(@as(f32, 10), p.v.clip(0).fps, 1e-4);
+
+    // Additive clips are not baked by default.
+    r = try bakeHero(e, ".{ .vat = true, .anim_additive = .{\"walk\"} }");
+    try std.testing.expectEqual(lib.Status.ok, r.status);
+    p = try parseHero(r);
+    try std.testing.expectEqual(@as(u32, 2), p.v.clip_count);
+    try std.testing.expect(p.v.findClip("walk") == null);
+}
+
+test "bad vat settings and impossible bakes fail with a diagnostic that names the cause" {
+    const e = try Env.init();
+    defer e.deinit();
+    const Case = struct { sidecar: []const u8, expect: []const u8 };
+    const cases = [_]Case{
+        .{ .sidecar = ".{ .vat = true, .vat_max_size = 256, .vat_fps = 240 }", .expect = "vat_max_size" },
+        .{ .sidecar = ".{ .vat = true, .vat_clips = .{\"nope\"} }", .expect = "vat_clips names 'nope'" },
+        .{ .sidecar = ".{ .vat = true, .vat_once = .{\"nope\"} }", .expect = "vat_once names 'nope'" },
+        .{ .sidecar = ".{ .vat = true, .vat_skin = 1 }", .expect = "vat_skin is 1" },
+        .{ .sidecar = ".{ .vat = true, .vat_fps = 0 }", .expect = "vat_fps must be 1 to 240" },
+        .{ .sidecar = ".{ .vat = true, .vat_fps = 241 }", .expect = "vat_fps must be 1 to 240" },
+        .{ .sidecar = ".{ .vat = true, .vat_max_size = 128 }", .expect = "vat_max_size must be 256 to 16384" },
+        .{ .sidecar = ".{ .vat = true, .vat_max_size = 16385 }", .expect = "vat_max_size must be 256 to 16384" },
+        .{ .sidecar = ".{ .vat = true, .anim_additive = .{\"idle\"}, .vat_clips = .{\"idle\"} }", .expect = "baked additive" },
+        .{ .sidecar = ".{ .vat = true, .vat_clips = .{ \"idle\", \"idle\" } }", .expect = "lists 'idle' twice" },
+        .{ .sidecar = ".{ .vat = true, .anim_additive = .{ \"idle\", \"walk\", \"attack\" } }", .expect = "every clip of skin 0 is additive" },
+    };
+    for (cases) |cs| {
+        const r = try bakeHero(e, cs.sidecar);
+        try std.testing.expect(r.status != .ok);
+        if (!has(r.err, cs.expect)) {
+            std.debug.print("expected '{s}' in:\n{s}\n", .{ cs.expect, r.err });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+test "the texture limit error names the asset, the texel count and the limit" {
+    const e = try Env.init();
+    defer e.deinit();
+    // 240 fps over 1.2 + 1 + 0.8 s of clips is 288 + 240 + 192 = 720 frames of 288 vertices: 207,360 texels > 256^2.
+    const r = try bakeHero(e, ".{ .vat = true, .vat_fps = 240, .vat_max_size = 256 }");
+    try std.testing.expect(r.status != .ok);
+    try std.testing.expect(has(r.err, "models/hero.gltf"));
+    try std.testing.expect(has(r.err, "207360 texels"));
+    try std.testing.expect(has(r.err, "256 x 256"));
+    try std.testing.expect(has(r.err, "vat_max_size"));
+    try std.testing.expect(has(r.err, "lower vat_fps"));
+}
+
+test "vat on a file without a skin, or a skin without clips, is an error" {
+    const e = try Env.init();
+    defer e.deinit();
+    const a = std.testing.allocator;
+    const tube = try fx.tubeGltf(a, .{});
+    defer a.free(tube);
+
+    // No skin: the tube without its skin reference.
+    var t = try at.mutate(a, tube, ",\"skin\":0}", "}");
+    defer a.free(t);
+    const t2 = try at.mutate(a, t, ",\"JOINTS_0\":2,\"WEIGHTS_0\":3", "");
+    a.free(t);
+    t = t2;
+    try e.write("src/models/hero.gltf", t);
+    try e.write("src/models/hero.gltf.import.zon", ".{ .vat = true }");
+    var r = try e.bake();
+    try std.testing.expect(r.status != .ok);
+    try std.testing.expect(has(r.err, "vat is set, but this file has no skinned mesh"));
+    try std.testing.expect(has(r.err, "models/hero.gltf"));
+
+    // A skin and no animations.
+    const bare = try at.mutate(a, tube, "\"animations\":[", "\"unused\":[");
+    defer a.free(bare);
+    try e.write("src/models/hero.gltf", bare);
+    r = try e.bake();
+    try std.testing.expect(r.status != .ok);
+    try std.testing.expect(has(r.err, "has no animation clips"));
+
+    // The same tube with its animations bakes a VAT: 16 + ... frames of 20 vertices.
+    try e.write("src/models/hero.gltf", tube);
+    r = try e.bake();
+    try std.testing.expectEqual(lib.Status.ok, r.status);
+    const pack = try assets.Pack.parse(r.pack_bytes);
+    const id = assets.idOfPath(path);
+    const v = try vat.Vat.parse(pack.findKind(assets.vatId(id), .vat).?.payload);
+    try std.testing.expectEqual(@as(u32, 20), v.vertex_count);
+    try std.testing.expectEqual(@as(u32, 2), v.clip_count);
+    try std.testing.expect(v.matches(try mesh.Mesh.parse(pack.findKind(id, .mesh).?.payload)));
+}
+
+test "a VAT does not match another mesh, or a tampered hash" {
+    const a = std.testing.allocator;
+    const e = try Env.init();
+    defer e.deinit();
+    const hero = try bakeHero(e, on);
+    try std.testing.expectEqual(lib.Status.ok, hero.status);
+    const p = try parseHero(hero);
+    try std.testing.expect(p.v.matches(p.m));
+    const hero_vat = try a.dupe(u8, p.vat_bytes);
+    defer a.free(hero_vat);
+
+    // The tube's mesh is a different skinned mesh.
+    const tube = try fx.tubeGltf(a, .{});
+    defer a.free(tube);
+    try e.write("src/models/hero.gltf", tube);
+    try e.write("src/models/hero.gltf.import.zon", ".{ .vat = true }");
+    const other = try e.bake();
+    try std.testing.expectEqual(lib.Status.ok, other.status);
+    const op = try assets.Pack.parse(other.pack_bytes);
+    const other_mesh = try mesh.Mesh.parse(op.findKind(assets.idOfPath(path), .mesh).?.payload);
+    try std.testing.expect(!p.v.matches(other_mesh));
+    const other_vat = try vat.Vat.parse(op.findKind(assets.vatId(assets.idOfPath(path)), .vat).?.payload);
+    try std.testing.expect(other_vat.matches(other_mesh));
+    try std.testing.expect(!other_vat.matches(p.m));
+
+    // One flipped bit in the hash.
+    const bad = try a.dupe(u8, hero_vat);
+    defer a.free(bad);
+    bad[56] ^= 1;
+    try std.testing.expect(!(try vat.Vat.parse(bad)).matches(p.m));
+}
+
+test "the skinning rule: blended matrix, upper 3 x 3 for the normal, bind normal on degeneracy" {
+    const id = a3.identity;
+    // Joint 1 rotates 90 degrees about Z and moves by (1, 0, 0): x -> y.
+    const rot: a3.Mat4 = .{ 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1 };
+    const skin = [_]a3.Mat4{ id, rot };
+    const v: vat_bake.Vtx = .{ .p = .{ 2, 0, 0 }, .n = .{ 1, 0, 0 }, .joints = .{ 0, 1, 0, 0 }, .w = .{ 0, 1, 0, 0 } };
+    const r = vat_bake.skinVertex(&skin, v);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), r.p[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), r.p[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), r.n[1], 1e-6);
+    // Half and half: the matrices are summed, then applied; the normal is renormalised.
+    const half = vat_bake.skinVertex(&skin, .{ .p = .{ 2, 0, 0 }, .n = .{ 1, 0, 0 }, .joints = .{ 0, 1, 0, 0 }, .w = .{ 0.5, 0.5, 0, 0 } });
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), half.p[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), half.p[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), @sqrt(half.n[0] * half.n[0] + half.n[1] * half.n[1] + half.n[2] * half.n[2]), 1e-6);
+    // Opposite normals cancel (the blended matrix collapses it): the bind normal is the fallback.
+    const flip: a3.Mat4 = .{ -1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1 };
+    const deg = vat_bake.skinVertex(&.{ id, flip }, .{ .p = .{ 0, 0, 0 }, .n = .{ 0, 0, 1 }, .joints = .{ 0, 1, 0, 0 }, .w = .{ 0.5, 0.5, 0, 0 } });
+    try std.testing.expectEqual([3]f32{ 0, 0, 1 }, deg.n);
+}

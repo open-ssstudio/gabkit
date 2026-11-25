@@ -7,6 +7,8 @@
 pub const format = @import("format.zig");
 pub const read = @import("read.zig");
 pub const write = @import("write.zig");
+/// The GKVT vertex-animation texture (docs/formats/vat.md): reader, writer and codecs.
+pub const vat = @import("vat.zig");
 
 pub const Error = format.Error;
 pub const Mesh = read.Mesh;
@@ -18,8 +20,10 @@ pub const SkinJoint = read.SkinJoint;
 pub const Material = read.Material;
 pub const TextureRef = read.TextureRef;
 pub const Image = read.Image;
+pub const Vat = vat.Vat;
 
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("tests.zig");
+    _ = @import("vat_tests.zig");
 }

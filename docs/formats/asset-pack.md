@@ -65,8 +65,9 @@ code)`, a UI bundle's font catalog `subId(ui, "fonts")`.
 | 13 | `raw` | The file as is | none |
 | 14 | `mesh` | A `GKMS` mesh blob, version 1 static or version 2 skinned ([mesh.md](mesh.md)) | none |
 | 15 | `anim3d` | A `GKAN` skeleton and animation container ([anim3d.md](anim3d.md)); its id is `anim3dId(mesh id)`, written only next to a skinned mesh | none |
+| 16 | `vat` | A `GKVT` vertex-animation texture ([vat.md](vat.md)); its id is `vatId(mesh id)`, written only next to a skinned mesh whose `vat` setting is on | none |
 
-Unknown kinds fail `Pack.parse` (a reader older than kind 15 rejects only packs that hold a skinned mesh). Unknown flag bits are ignored by readers.
+Unknown kinds fail `Pack.parse` (a reader older than kind 15 rejects only packs that hold a skinned mesh, and one older than kind 16 only packs that hold a VAT). Unknown flag bits are ignored by readers.
 
 ### Texture payload (`GKTX`)
 

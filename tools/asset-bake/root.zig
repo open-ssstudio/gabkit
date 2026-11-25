@@ -20,6 +20,7 @@ test {
     const testing = @import("std").testing;
     _ = @import("lib_test.zig");
     _ = @import("anim_test.zig");
+    _ = @import("vat_test.zig");
     _ = @import("fixture_gltf.zig");
     inline for (.{ lib, tables, settings, project, cache, diag, gen, outputs, kinds, mesh_bake }) |m| testing.refAllDecls(m);
 }

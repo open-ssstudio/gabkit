@@ -65,6 +65,23 @@ pub const Mesh = struct {
     anim_rate: u32 = 30,
     /// Names of animations baked additive: a delta against the clip's own first keys, added on top of other layers.
     anim_additive: []const []const u8 = &.{},
+    /// Bake a vertex-animation texture (`GKVT`, docs/formats/vat.md) beside the mesh: the skinned positions and normals of
+    /// the chosen clips sampled every frame, for GPU playback with no skinning. The glTF must have a skin. Off by default;
+    /// a file with `vat = false` bakes exactly what it did before the setting existed.
+    vat: bool = false,
+    /// Sampling rate of the VAT clips in frames per second (1 to 240). A clip's own rate is rounded so a looping clip
+    /// holds a whole number of frames and a one-shot ends exactly on its last frame.
+    vat_fps: u32 = 30,
+    /// Names of the clips to bake. Empty bakes every clip of the skeleton that is not additive, in the container's order.
+    vat_clips: []const []const u8 = &.{},
+    /// Names of the clips baked as one-shots (they hold their last frame); every other VAT clip loops.
+    vat_once: []const []const u8 = &.{},
+    /// The skin (index in the mesh's skin table, glTF order of first use) the VAT animates. Every primitive that skin
+    /// deforms goes into the texture.
+    vat_skin: u32 = 0,
+    /// Largest side of the VAT texture in texels (256 to 16384). 4096 is the Vulkan-guaranteed minimum image size, so it
+    /// is portable; a bake that needs more fails and says so.
+    vat_max_size: u32 = 4096,
 };
 
 pub const ConfigTable = struct {
