@@ -223,6 +223,7 @@ const menus = @import("menus.zig");
 const panels = @import("panels.zig");
 const color = @import("color.zig");
 const btn = @import("button.zig");
+const gtip = @import("tooltips.zig");
 const Allocator = std.mem.Allocator;
 const Tree = ui.tree.Tree;
 const Index = ui.tree.Index;
@@ -237,6 +238,8 @@ pub const Reaction = btn.Reaction;
 pub const Timing = btn.Timing;
 pub const Cue = btn.Cue;
 pub const feel_user = btn.feel_user;
+/// U12: the global tooltip (`tooltips.zig`).
+pub const tooltips = gtip;
 
 pub const Error = ui.tree.Error || ui.layout.Error || error{
     /// `bind`: a scroll view needs its `Clip` and `Inner` nodes, a tab group at least `Tab1`.
@@ -506,6 +509,8 @@ pub const Controls = struct {
     popups: [widgets.max_popups]widgets.Popup = undefined,
     popup_len: usize = 0,
     tip: widgets.Tip = .{},
+    /// U12 global tooltip session (`setTooltipCards`).
+    gt: gtip.State = .{},
     /// A property grid has rows: events of their controls pass through `props.intercept`.
     has_grid: bool = false,
     /// A grid row changed a state in the middle of a list sync: `finish` refreshes the visuals once at its end.
@@ -535,6 +540,7 @@ pub const Controls = struct {
     }
 
     pub fn deinit(c: *Controls) void {
+        c.gt.deinit(c.gpa);
         menus.deinit(c);
         for (c.list.items) |*ctl| c.release(ctl);
         c.list.deinit(c.gpa);
@@ -973,7 +979,8 @@ pub const Controls = struct {
 
     // ── pointer input ────────────────────────────────────────────────────────────────────────
 
-    fn slotFor(c: *Controls, id: u32) ?*Slot {
+    /// Internal: shared with `tooltips.zig`, not part of the API.
+    pub fn slotFor(c: *Controls, id: u32) ?*Slot {
         for (&c.slots) |*s| if (s.active and s.id == id) return s;
         return null;
     }
@@ -994,6 +1001,7 @@ pub const Controls = struct {
         // A press ends a keyboard session on the menu bar (one that is inside an open menu does not).
         if (!menus.isOpen(c)) c.menus.bar_focus = null;
         try widgets.tipPress(c);
+        try c.gt.press(c, id, x, y, handler);
         if (!widgets.insideScope(c, handler)) {
             // A press outside a modal popup closes it and does not also click what is underneath.
             c.menus.bar_focus = null;
@@ -1074,6 +1082,7 @@ pub const Controls = struct {
 
     /// A pressed pointer moved. A pointer that is not down is ignored: use `hover` for the mouse.
     pub fn pointerMove(c: *Controls, id: u32, x: f32, y: f32) Error!void {
+        c.gt.move(c, id, x, y);
         if (c.cfg.device == .mouse or c.menus.down) try menus.hover(c, x, y);
         const at = try c.underAt(x, y);
         const under = at.ctl;
@@ -1140,6 +1149,7 @@ pub const Controls = struct {
     }
 
     pub fn pointerUp(c: *Controls, id: u32, x: f32, y: f32) Error!void {
+        try c.gt.release(c, id, x, y, false);
         if (try menus.release(c, x, y)) {
             try c.refreshAll();
             try c.finish();
@@ -1190,6 +1200,7 @@ pub const Controls = struct {
 
     /// The pointer was taken away (window focus lost, gesture stolen): no click, no fling.
     pub fn pointerCancel(c: *Controls, id: u32) Error!void {
+        try c.gt.release(c, id, 0, 0, true);
         const field = c.pressedField(id);
         defer if (field) |f| props.endScrub(c, f) catch {};
         menus.cancel(c);
@@ -1252,6 +1263,7 @@ pub const Controls = struct {
         c.setHover(at);
         try props.hoverSync(c, at.ctl);
         try widgets.tipHover(c, at.ctl, x, y);
+        try c.gt.hover(c, x, y, at.handler);
         try c.refreshAll();
         try c.finish();
     }
@@ -1260,6 +1272,7 @@ pub const Controls = struct {
     pub fn hoverLeave(c: *Controls) Error!void {
         c.setHover(.{ .ctl = null, .handler = null });
         try widgets.tipHover(c, null, 0, 0);
+        try c.gt.leave(c);
         try c.refreshAll();
         try c.finish();
     }
@@ -1277,6 +1290,7 @@ pub const Controls = struct {
             c.setHover(.{ .ctl = null, .handler = null });
             try widgets.hideTip(c);
         }
+        try c.gt.deviceChanged(c);
         try c.refreshAll();
     }
 
@@ -1429,6 +1443,15 @@ pub const Controls = struct {
 
     /// Handles a key press; returns whether it was consumed. See the module comment for the keys.
     pub fn key(c: *Controls, k: Key, mods: Mods) Error!bool {
+        if (k == .escape and try c.gt.back(c)) return true;
+        const before = c.focus_ctl;
+        const consumed = try c.keyImpl(k, mods);
+        // A keyboard or controller move of the focus is the focus trigger of the global tooltip.
+        if (c.focus_ctl != before) try c.gt.focusChanged(c);
+        return consumed;
+    }
+
+    fn keyImpl(c: *Controls, k: Key, mods: Mods) Error!bool {
         try c.validateFocus();
         if (try menus.key(c, k, mods)) {
             try c.refreshAll();
@@ -1676,6 +1699,7 @@ pub const Controls = struct {
             kept += 1;
         }
         c.popup_len = kept;
+        try c.gt.forget(c, root);
         if (c.tip.node) |n| if (rt.slot(n) == null or (live_root and isWithin(rt, n, root))) {
             c.tip = .{};
         };
@@ -1779,6 +1803,7 @@ pub const Controls = struct {
         c.popup_len = 0;
         menus.reset(c);
         c.tip = .{};
+        c.gt.rebind();
         for (&c.slots) |*s| s.active = false;
         try c.bindTree(rt.publicId(0));
         for (old.items) |*o| {
@@ -2205,6 +2230,54 @@ pub const Controls = struct {
         try widgets.setTooltipNode(c, node);
     }
 
+    /// U12 global tooltip: one hidden root child per card depth (first card first, in paint order), the game's `hooks`
+    /// and the session options. Replaces an earlier setup (its open cards close). Allocates nothing.
+    pub fn setTooltipCards(c: *Controls, nodes: []const Id, hooks: gtip.Hooks, options: gtip.Options) Error!void {
+        try c.gt.setCards(c, nodes, hooks, options);
+    }
+
+    /// Makes `node` (or a node inside it that the pointer is on) the source of subject `info.subject`. Allocates.
+    pub fn setTooltipSource(c: *Controls, node: Id, info: gtip.SourceInfo) Error!void {
+        try c.gt.setSource(c, node, info);
+    }
+
+    pub fn clearTooltipSource(c: *Controls, node: Id) Error!void {
+        try c.gt.clearSource(c, node);
+    }
+
+    /// Opens the card of the source at `node` now (an inspect button, a key). False when it is no source or a card is pinned.
+    pub fn openTooltip(c: *Controls, node: Id) Error!bool {
+        return c.gt.openAt(c, node);
+    }
+
+    pub fn closeTooltips(c: *Controls) Error!void {
+        try c.gt.closeAll(c);
+    }
+
+    /// Pins (or unpins) the card at `depth`: it and the cards under it stay until unpinned, a tap or press elsewhere,
+    /// or Escape.
+    pub fn pinTooltip(c: *Controls, depth: u8, on: bool) Error!void {
+        try c.gt.pin(c, depth, on);
+    }
+
+    /// Opens the nested card for link `link` of the card at `depth` (a controller button). False when there is none.
+    pub fn tooltipDrill(c: *Controls, depth: u8, link: u8) Error!bool {
+        return c.gt.drill(c, depth, link);
+    }
+
+    /// The number of open cards.
+    pub fn tooltipDepth(c: *const Controls) u8 {
+        return c.gt.s.len;
+    }
+
+    pub fn tooltipSubject(c: *const Controls, depth: u8) ?gtip.Subject {
+        return if (depth < c.gt.s.len) c.gt.s.cards[depth].subject else null;
+    }
+
+    pub fn tooltipPinned(c: *const Controls, depth: u8) bool {
+        return depth < c.gt.s.len and c.gt.s.cards[depth].pinned;
+    }
+
     // ── editor widgets: tree view and property grid ──────────────────────────────────────────
 
     /// Tree view: gives it its nodes, a flat pre-order array the caller owns (see `tree.Node`); the array is borrowed and
@@ -2427,6 +2500,7 @@ pub const Controls = struct {
         try widgets.tipStep(c, dt);
         try menus.step(c, dt);
         try btn.step(c, dt);
+        try c.gt.step(c, dt);
         try c.finish();
     }
 
@@ -2526,7 +2600,8 @@ pub const Controls = struct {
         return .{ .base = base, .checked = ctl.checked };
     }
 
-    fn refreshAll(c: *Controls) Error!void {
+    /// Internal: shared with `tooltips.zig`, not part of the API.
+    pub fn refreshAll(c: *Controls) Error!void {
         for (c.list.items, 0..) |*ctl, i| {
             if (!hasVisual(ctl.kind)) continue;
             var v = c.desired(@intCast(i));

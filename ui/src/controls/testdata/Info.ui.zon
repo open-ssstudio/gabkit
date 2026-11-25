@@ -1,0 +1,8 @@
+.{
+    .kind = .component,
+    .name = "Info",
+    .root = .{
+        .name = "Info",
+        .size = .{ .w = 30, .h = 30 },
+    },
+}

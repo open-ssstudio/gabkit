@@ -328,6 +328,9 @@ pub const Source = struct {
     close: CloseRule = .timed,
     /// A tap on it does something (a button): a touch tap does not open the tooltip, a long-press does.
     action: bool = false,
+    /// With `action`: a long-press opens the card. Off for controls whose press already means holding (hold to confirm,
+    /// repeat).
+    long_press: bool = true,
     /// The pointer, for `Strategy.pointer`.
     pointer: Vec2 = .{},
 };
@@ -717,7 +720,7 @@ pub const Session = struct {
             s.touch = @intCast(k);
         } else if (src) |sc| {
             p.src = sc;
-            const long = sc.action and (dev == .touch or s.cfg.long_press_mouse);
+            const long = sc.action and sc.long_press and (dev == .touch or s.cfg.long_press_mouse);
             if (sc.action or dev == .mouse) {
                 // Pressing a control, or any source with a mouse, is no wish for its tooltip: it goes, and a mouse
                 // does not bring it back until it leaves the source.

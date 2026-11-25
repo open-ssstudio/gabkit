@@ -1,0 +1,18 @@
+.{
+    .kind = .component,
+    .name = "TCard",
+    .root = .{
+        .name = "TCard",
+        .size = .{ .w = 100, .h = 70 },
+        .children = .{
+            .{
+                .name = "Label",
+                .offset = .{ 5, 2 },
+                .size = .{ .w = 90, .h = 20 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+            .{ .name = "Row1", .offset = .{ 5, 24 }, .size = .{ .w = 90, .h = 16 } },
+            .{ .name = "Row2", .offset = .{ 5, 44 }, .size = .{ .w = 90, .h = 16 } },
+        },
+    },
+}

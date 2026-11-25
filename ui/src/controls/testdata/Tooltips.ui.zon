@@ -1,0 +1,20 @@
+.{
+    .kind = .screen,
+    .name = "Tooltips",
+    .canvas = .{ 240, 600 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{ .name = "Info1", .instance = "Info", .overrides = .{ .x = 20, .y = 200 } },
+            .{ .name = "Info2", .instance = "Info", .overrides = .{ .x = 150, .y = 200 } },
+            .{ .name = "Act", .instance = "Btn", .overrides = .{ .x = 20, .y = 400 } },
+            .{ .name = "Edge", .instance = "Info", .overrides = .{ .x = 205, .y = 565 } },
+            .{ .name = "Top", .instance = "Info", .overrides = .{ .x = 100, .y = 6 } },
+            .{ .name = "Hint", .instance = "Btn", .overrides = .{ .x = 130, .y = 450 } },
+            // The cards are the last children of the root: they draw and hit before everything.
+            .{ .name = "Card0", .instance = "TCard", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Card1", .instance = "TCard", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Card2", .instance = "TCard", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+        },
+    },
+}

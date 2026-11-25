@@ -1093,4 +1093,5 @@ test {
     _ = @import("tree_test.zig");
     _ = @import("props_test.zig");
     _ = @import("editor_test.zig");
+    _ = @import("tooltips_test.zig");
 }

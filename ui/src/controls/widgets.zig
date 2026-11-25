@@ -430,7 +430,7 @@ pub fn openPopup(c: *Controls, node: Id, o: PopupOptions) Error!void {
 /// search outside its own rectangle, and no container sits between a popup and the screen to swallow input. A popup
 /// must not take part in the root's layout: the root is a free container, or the popup is `ignore_layout` in a
 /// row or column that does not use `gum_positions` (there ignored children still advance the stack).
-fn checkRootChild(c: *const Controls, node: Id) Error!void {
+pub fn checkRootChild(c: *const Controls, node: Id) Error!void {
     const rt = &c.screen.runtime;
     const index = rt.slot(node) orelse return error.UnknownNode;
     if (rt.nodes[index].parent != 0) return error.InvalidValue;
@@ -442,7 +442,7 @@ fn checkRootChild(c: *const Controls, node: Id) Error!void {
     while (sibling) |s| : (sibling = rt.nodes[s].next) {
         if (!rt.nodes[s].p.visible) continue;
         const id = rt.publicId(s);
-        if (isOpen(c, id) or (c.tip.node != null and c.tip.node.? == id)) continue;
+        if (isOpen(c, id) or (c.tip.node != null and c.tip.node.? == id) or c.gt.isCard(id)) continue;
         return error.InvalidValue;
     }
 }

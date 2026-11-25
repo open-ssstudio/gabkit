@@ -14,6 +14,7 @@ pub const props = @import("props.zig");
 pub const menus = @import("menus.zig");
 pub const panels = @import("panels.zig");
 pub const color = @import("color.zig");
+pub const tooltips = @import("tooltips.zig");
 pub const Editor = edit.Editor;
 pub const TextInput = text_input.TextInput;
 pub const Controls = controls.Controls;
@@ -33,4 +34,5 @@ test {
     _ = @import("menus.zig");
     _ = @import("panels.zig");
     _ = @import("color.zig");
+    _ = @import("tooltips.zig");
 }
