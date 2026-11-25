@@ -1,5 +1,6 @@
 //! Minimal value-tween core: scalar tweens advanced by caller-supplied `dt`, with completion events. The host binds
-//! the sampled value to a property; no clock is read here. New design (GabCore leans on LitMotion for this).
+//! the sampled value to a property; no clock is read here. New design (GabCore leans on LitMotion for this). Kept for the
+//! C ABI and existing callers; new Zig code uses `gk_motion.Motions` (docs/motion.md), which also binds to UI nodes.
 
 const std = @import("std");
 const motion = @import("gk_motion");

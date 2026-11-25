@@ -440,3 +440,22 @@ test "the same steps give the same tree" {
         try testing.expect(schema.equal(first.p().*, second.p().*));
     }
 }
+
+test "punchFrom settles on the rest value even when it retriggers a running punch" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const opt: mb.Options = .{ .duration = 1, .frequency = 2 };
+    _ = try r.node().punchFrom(&r.bank, .scale_uniform, 1.0, 0.5, opt);
+    r.frame(0.125); // a rise: the scale is above rest
+    try testing.expect(r.screen.runtime.nodes[r.id].paint.sx > 1.2);
+    _ = try r.node().punchFrom(&r.bank, .scale_uniform, 1.0, 0.5, opt);
+    r.frame(2);
+    try testing.expectEqual(@as(f32, 1), r.screen.runtime.nodes[r.id].paint.sx);
+    // A plain punch taken mid-way rests where it started.
+    _ = try r.node().punch(&r.bank, .scale_uniform, 0.5, opt);
+    r.frame(0.125);
+    const mid = r.screen.runtime.nodes[r.id].paint.sx;
+    _ = try r.node().punch(&r.bank, .scale_uniform, 0.5, opt);
+    r.frame(2);
+    try testing.expectEqual(mid, r.screen.runtime.nodes[r.id].paint.sx);
+}

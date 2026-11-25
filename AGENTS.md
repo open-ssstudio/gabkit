@@ -28,6 +28,7 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog`, generated key enums, `gk_ui.LocBridge`, pseudo-locale | `docs/loc.md` |
 | In-app purchase order coordinator (`gk_store`): wire contract, what the server must verify, fake store | `docs/store.md` |
 | Account auth protocol core (`gk_auth`): session machine, PKCE, identity linking, wire contract | `docs/auth.md` |
+| Motion: tween, punch, shake, sequences, UI binding (`gk_motion.Motions`, `Screen.applyMotions`) | `docs/motion.md` |
 | Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets` | `docs/assets.md` |
 | On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack) | `docs/formats/*.md` |
 
@@ -49,7 +50,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
 | `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `src/controls/` the controls (`gk_ui_controls`: `Controls`, `TextInput`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
-| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example, the horde and army sprite demos, the shared Dear ImGui tool shell (`tools/imgui/`), the `anim-edit` sprite animation editor on it, the particle preview (`tools/fx-preview.zig`, example effects in `tools/fx/`), the UI controls gallery (`tools/controls-demo.zig`, sources in `tools/controls/`) the editor widgets demo (`tools/dataviews-demo.zig`, sources in `tools/dataviews/`) and the editor skin demo (`tools/editkit-demo.zig`, sources in `tools/editkit/`, icons from `tools/editkit-icons.zig`) |
+| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example, the horde and army sprite demos, the motion demo (`tools/motion-demo.zig`, sources in `tools/motion/`), the shared Dear ImGui tool shell (`tools/imgui/`), the `anim-edit` sprite animation editor on it, the particle preview (`tools/fx-preview.zig`, example effects in `tools/fx/`), the UI controls gallery (`tools/controls-demo.zig`, sources in `tools/controls/`) the editor widgets demo (`tools/dataviews-demo.zig`, sources in `tools/dataviews/`) and the editor skin demo (`tools/editkit-demo.zig`, sources in `tools/editkit/`, icons from `tools/editkit-icons.zig`) |
 | `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
 
 `gk_ui` core imports only std, `gk_hash` and `gk_motion` (easing). raylib appears only in `render/` directories and tools,

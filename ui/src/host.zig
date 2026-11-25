@@ -400,11 +400,21 @@ pub const NodeHandle = struct {
         return n.startBound(bank, target, .{ .kind = source.kind, .shape = .tween, .from = a, .to = b, .opt = opt });
     }
 
-    /// A punch around the current value: `strength` has the shape of the target value (see `Spec.punch`).
+    /// A punch around the current value: `strength` has the shape of the target value (see `Spec.punch`). The property
+    /// ends at the value it had when the punch started (see `punchFrom`).
     pub fn punch(n: NodeHandle, bank: *motion_bind.Motions, target: motion_bind.Target, strength: anytype, opt: motion_bind.Options) MotionError!motion_bind.Handle {
         const source = try n.motionSource(target);
         const lanes = motion_bind.Lanes.from(strength).forKind(source.kind, source.lanes) orelse return error.InvalidValue;
         return n.startBound(bank, target, .{ .kind = source.kind, .shape = .punch, .from = source.lanes, .to = lanes, .opt = opt });
+    }
+
+    /// A punch around an explicit rest value. Use it when the punch can be retriggered while one runs: `punch` would take
+    /// the mid-punch value as the rest value and the property would settle there.
+    pub fn punchFrom(n: NodeHandle, bank: *motion_bind.Motions, target: motion_bind.Target, rest: anytype, strength: anytype, opt: motion_bind.Options) MotionError!motion_bind.Handle {
+        const source = try n.motionSource(target);
+        const base = motion_bind.Lanes.from(rest).forKind(source.kind, source.lanes) orelse return error.InvalidValue;
+        const lanes = motion_bind.Lanes.from(strength).forKind(source.kind, source.lanes) orelse return error.InvalidValue;
+        return n.startBound(bank, target, .{ .kind = source.kind, .shape = .punch, .from = base, .to = lanes, .opt = opt });
     }
 
     /// A shake around the current value (see `Spec.shake`).

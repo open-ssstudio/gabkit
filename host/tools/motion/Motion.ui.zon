@@ -1,0 +1,67 @@
+.{
+    .kind = .screen,
+    .name = "Motion",
+    .canvas = .{ 480, 800 },
+    .root = .{
+        .name = "Motion",
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#14161C" } },
+            .{
+                .name = "Title",
+                .size = .{ .w = 460, .h = 30 },
+                .offset = .{ 10, 10 },
+                .text = .{ .style = "ui", .str = "GabKit motion", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+            // Slide-in panel: x and alpha tween with out_back.
+            .{
+                .name = "Panel",
+                .size = .{ .w = 300, .h = 120 },
+                .offset = .{ 90, 60 },
+                .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" },
+                .children = .{.{
+                    .name = "Label",
+                    .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                    .text = .{ .style = "ui", .str = "Slide in (out_back)", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+                }},
+            },
+            // Yoyo pulse: paint scale, infinite.
+            .{
+                .name = "Pulse",
+                .size = .{ .w = 100, .h = 100 },
+                .offset = .{ 190, 240 },
+                .sprite = .{ .tex = "white.png", .tint = "#E0A030" },
+            },
+            .{
+                .name = "PulseLabel",
+                .size = .{ .w = 300, .h = 24 },
+                .offset = .{ 90, 372 },
+                .text = .{ .style = "ui", .str = "Yoyo pulse (scale, infinite)", .halign = .center, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+            // Punch: the button bounces when pressed.
+            .{
+                .name = "Button",
+                .size = .{ .w = 200, .h = 56 },
+                .offset = .{ 140, 450 },
+                .sprite = .{ .tex = "white.png", .tint = "#2F8F5B" },
+                .children = .{.{
+                    .name = "Label",
+                    .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                    .text = .{ .style = "ui", .str = "Punch", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+                }},
+            },
+            // Colour loop: tint yoyo between two colours, infinite.
+            .{
+                .name = "Swatch",
+                .size = .{ .w = 300, .h = 70 },
+                .offset = .{ 90, 560 },
+                .sprite = .{ .tex = "white.png", .tint = "#2E7D32" },
+            },
+            .{
+                .name = "SwatchLabel",
+                .size = .{ .w = 300, .h = 24 },
+                .offset = .{ 90, 640 },
+                .text = .{ .style = "ui", .str = "Colour loop (tint, yoyo)", .halign = .center, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+        },
+    },
+}

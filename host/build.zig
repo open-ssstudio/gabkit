@@ -400,6 +400,23 @@ pub fn build(b: *std.Build) void {
     b.step("test-controls-agent", "Drive the controls gallery headless with a script that hovers and scrolls the wheel").dependOn(&controls_agent.step);
     test_step.dependOn(&controls_agent.step);
 
+    // The motion demo (U10): slide-in, yoyo pulse, punch and a colour loop driven by `gk_motion` bound to UI nodes.
+    // `--shot`, `--video` and `--check` work like the controls gallery's.
+    const motion_ui = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = b.path("tools/motion"), .out_name = "motion.uib" });
+    const motion_demo = addMotionDemo(b, native, motion_ui);
+    b.installArtifact(motion_demo);
+    const motion_run = b.addRunArtifact(motion_demo);
+    motion_run.addPassthruArgs();
+    motion_run.stdio = .inherit;
+    motion_run.setCwd(b.path("."));
+    b.step("motion-demo", "Run the GabKit motion demo: motion-demo -- [--shot out.png] [--video out.mp4 --seconds S] [--check]").dependOn(&motion_run.step);
+    const motion_debug = addMotionDemo(b, debug, motion_ui);
+    const motion_check = b.addRunArtifact(motion_debug);
+    motion_check.addArg("--check");
+    motion_check.stdio = .inherit;
+    motion_check.setCwd(b.path("."));
+    test_step.dependOn(&motion_check.step);
+
     // The editor widgets demo (U4e): a tree view and a property grid. Same shape as the controls gallery.
     const dataviews = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = b.path("tools/dataviews"), .out_name = "dataviews.uib" });
     const dataviews_demo = addDataviewsDemo(b, native, dataviews);
@@ -1299,6 +1316,14 @@ fn addControlsDemo(b: *std.Build, m: Modules, gallery: gabkit_ui_build.UiBake) *
     exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
     exe.root_module.addAnonymousImport("controls.uib", .{ .root_source_file = gallery.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/controls/white.png") });
+    return exe;
+}
+
+/// The motion demo with its baked `.uib` and white texture embedded.
+fn addMotionDemo(b: *std.Build, m: Modules, bake: gabkit_ui_build.UiBake) *std.Build.Step.Compile {
+    const exe = executable(b, m, "motion-demo", "tools/motion-demo.zig");
+    exe.root_module.addAnonymousImport("motion.uib", .{ .root_source_file = bake.uib });
+    exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/motion/white.png") });
     return exe;
 }
 

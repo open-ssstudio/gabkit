@@ -1,0 +1,184 @@
+# Motion: code-started tweens, punches, shakes and sequences
+
+`gk_motion` (`src/motion/`) holds the easing table and, since U10, `Motions`: a LitMotion-style bank of struct-based
+motions started from code. The UI adapter in `ui/src/motion_bind.zig` drives node properties from it. State
+transitions declared in `.ui.zon` ([ui-stack.md](ui-stack.md#transitions)) stay the tool for "enter this state";
+motions are for animation a game starts itself: a slide-in, a pulse, a punch on a button, a colour loop, a number
+counting up.
+
+Demo: `host/tools/motion-demo.zig` (`zig build motion-demo`, `-- --shot`, `-- --video FILE.mp4 --seconds S`,
+`-- --check`). It is also part of `zig build test` in `host/`.
+
+## The bank
+
+```zig
+const gk = @import("gabkit");
+const Spec = gk.motion.motions.Spec;
+var bank = try gk.motion.Motions.init(gpa, .{ .capacity = 256, .event_capacity = 64, .seed = 1 });
+defer bank.deinit(gpa);
+
+const h = try bank.start(Spec.tween(f32, 0, 100, .{ .duration = 0.4, .ease = .out_back, .user = 7 }));
+// each tick, once:
+_ = bank.step(dt_game, dt_real);
+const x = bank.get(f32, h) orelse 100; // null once the handle went stale after the finish
+while (bank.pollEvent()) |e| switch (e.kind) { .completed, .loop, .cancelled => {} }
+```
+
+`Motions.init` is the only allocation (slots, free list, event ring). `capacity` is shared by motions and sequences and
+is fixed: `start` returns `error.CapacityExceeded` when every slot is used, never grows. `step` and everything else
+allocate nothing. The same calls and dts always produce the same values.
+
+### Values
+
+| Type | Kind | Notes |
+|---|---|---|
+| `f32` | `.f32` | |
+| `[2]f32`, `[3]f32`, `[4]f32` | `.vec2`, `.vec3`, `.vec4` | per lane |
+| `Rgba` (`r,g,b,a: u8`) | `.color` | per channel, rounded and clamped |
+| `i32` | `.int` | interpolated in f32, rounded |
+
+`Spec.tween(T, from, to, opt)`, `Spec.punch(T, origin, strength, opt)`, `Spec.shake(T, origin, strength, opt)`.
+`bank.get(T, h)` reads the current value as the same `T`; `bank.read(h)` returns the raw `Reading` (`kind`, `phase`
+`pending|running|settled`, four f32 lanes).
+
+### Shapes
+
+- **tween:** `from` to `to`, shaped by `ease` or by a custom `curve`.
+- **punch:** `origin + strength * sin(2 pi f t) * fade(t)`: a kick that rings back to `origin`. `frequency` is
+  oscillations per loop, `damping` adds exponential decay on top of the linear fade. `ease` and `curve` are ignored.
+- **shake:** random offsets in `[-strength, strength]` per lane, redrawn `frequency` times a second, fading to nothing.
+  The noise is a pure function of the seed and the sample index from GabKit `Rng`, so it does not depend on the step
+  size. `seed = 0` takes the next seed from the bank's own `Rng`. `ease` and `curve` are ignored.
+
+### Options
+
+`duration` (0.3 s), `delay`, `ease` (`gk.motion.Ease`, default linear), `curve`, `loops` (`.once`, `.{ .count = n }`,
+`.infinite`), `loop_type` (`restart`, `yoyo`, `incremental`; incremental is for tweens only), `clock` (`.game` or
+`.real`), `user`, `loop_events`, `frequency`, `damping`, `seed`.
+
+- **Delay:** until the delay ends the motion reads `from` with phase `pending`; the UI adapter writes nothing then.
+- **Clock:** `step(dt_game, dt_real)` advances each motion by the dt of its own clock, so a paused or slowed game keeps
+  its UI motions on `.real`. A non-finite or negative dt counts as zero.
+- **Custom curve:** `Curve{ .keys = ... }` with `Key{ time, value, in_tangent, out_tangent, interp }`, like Unity's
+  AnimationCurve (Hermite, linear or hold per segment; the curve holds its end values outside the keys). The value is
+  `from + (to - from) * curve(t)` for `t` in 0..1, and may overshoot. `Curve.validate()` checks the keys; the caller keeps
+  the key array alive while the motion runs (a comptime array is ideal). An invalid curve, a non-finite value, a negative duration
+  or delay, a zero loop count, a shake without frequency and incremental punch or shake are `error.InvalidArgument` at
+  `start`.
+- **Loops:** `restart` repeats from `from`; `yoyo` runs odd loops backwards; `incremental` continues from where the last
+  loop ended. A finished yoyo with an even loop count ends at `from`.
+
+### Handles and lifetime
+
+`Handle{ index, generation }`. A stale handle is safe in every call (`isActive` false, `cancel` and `complete` false,
+`read` and `get` null). A motion that finishes keeps its slot, and its final value readable, until the next `step`
+(or until the capacity is needed); then its handle goes stale.
+
+- `isActive(h)`: still running (a delay counts as running).
+- `cancel(h)`: stops without finishing, the handle goes stale at once, a `cancelled` event is queued.
+- `complete(h)`: jumps to the end value, queues `completed`; false for infinite loops.
+- Items inside a sequence cannot be cancelled or completed on their own, only the sequence.
+
+### Events
+
+`pollEvent`, `pollEvents(out)`, `pendingEvents`. `Event{ kind: completed|loop|cancelled, handle, user }`. `loop` events
+are only queued with `loop_events = true`, at most one per step. A full event ring drops the new event and counts it in
+`bank.events_dropped`; size `event_capacity` for the events a frame can produce and drain it every frame.
+
+### Sequences
+
+```zig
+const seq = try bank.sequence(.{ .user = 9 });
+_ = try bank.append(seq, Spec.tween(f32, -300, 0, .{ .duration = 0.4, .ease = .out_cubic })); // slide in
+_ = try bank.join(seq, Spec.tween(i32, 0, 255, .{ .duration = 0.4 }));                       // fade in with it
+_ = try bank.append(seq, Spec.punch(f32, 1, 0.3, .{ .duration = 0.4 }));                      // then punch
+_ = try bank.insert(seq, 2.0, Spec.tween(f32, 0, 1, .{ .duration = 0.2 }));                   // at 2.0 s
+```
+
+`append` starts an item after everything so far, `join` together with the previous item, `insert` at a time.
+`addSequence(seq, at, child)` nests a built, unstarted sequence with finite loops. `Options` on `sequence` (`delay`,
+`loops`, `loop_type`, `clock`, `user`, `loop_events`) apply to the whole timeline; one handle controls it and it emits
+one `completed` event. The items' own handles are for reading values (and for binding them to UI properties). A
+sequence takes items only before its first `step` (`error.SequenceStarted`). Items share the bank's capacity.
+
+## UI binding
+
+`ui/src/motion_bind.zig` and `NodeHandle`/`Screen`/`Tree` methods. A motion is bound to a **target** of a node; the
+tree writes its value through the same property path as `node.set`, so layout, display-list patches and text reshaping
+behave exactly as for a direct write.
+
+```zig
+try screen.reserveMotionBinds(16);                      // setup: the bind table (default 0)
+const node = screen.node(id);
+_ = try node.tween(&bank, .{ .property = .x }, -340.0, 90.0, .{ .duration = 0.9, .ease = .out_back });
+_ = try node.tweenTo(&bank, .{ .property = .tint }, Rgba{ .r = 230, .g = 80, .b = 0 }, .{ .duration = 1.2, .loops = .infinite, .loop_type = .yoyo });
+_ = try node.punchFrom(&bank, .scale_uniform, 1.0, 0.3, .{ .duration = 0.45, .frequency = 3 });
+// every host tick, in this order:
+_ = bank.step(dt_game, dt_real);
+_ = screen.applyMotions();
+_ = screen.step(dt_real);                               // state transitions
+```
+
+**Targets** (`motion_bind.Target`):
+
+| Target | Value | Relayout |
+|---|---|---|
+| `.property = p` for the interpolable set: `x`, `y`, `x_percent`, `y_percent`, `rotation`, `alpha` (int), `tint` (colour), a size mode of one kind (`w`, `h` as px, percent...), set size bounds, `pivot`, `padding`, `gap`, `border`, `border_scale`, `line_height` | per property: f32, vec2, int or colour (`node.motionSource(target)` tells the kind and the current value) | as for `node.set` |
+| `.scale` | vec2, paint scale about the paint pivot | none |
+| `.scale_uniform` | f32, both paint scale axes | none |
+| `.paint_offset` | vec2, paint translation in canvas pixels | none |
+| `.paint_rotation` | f32, degrees added to `rotation` | none |
+| `.paint_tint` | colour, subtree multiplier (includes alpha) | none |
+
+The paint targets drive `Tree.setPaintTransform`, so they are the cheap way to animate a button or an icon. Other
+properties (`visible`, `text`, ...) are `error.InvalidProperty`. A value of the wrong shape is `error.InvalidValue`.
+
+**API:** `NodeHandle.tween(bank, target, from, to, opt)`, `tweenTo` (from the current value), `punch` and `punchFrom`
+(explicit rest value), `shake`, `bindMotion(bank, handle, target)` for a motion you built yourself (a sequence item),
+`cancelMotion`, `motionBound`. Each starts the motion in the bank and binds it; if binding fails the motion is
+cancelled again. `Screen.applyMotions() -> Applied{ bound, written }` writes every live binding and unbinds the ones
+whose motion has ended, after writing the final value.
+
+### Rules with transitions and `node.set`
+
+- **One writer per channel.** A target (a property, or the paint scale, offset, rotation or tint) has at most one
+  driver: starting a motion on it replaces an earlier motion (which gets a `cancelled` event) and cancels a running
+  state transition of that property.
+- **A direct `node.set` of a bound property cancels the motion** (a `cancelled` event is queued, the property keeps the
+  set value), the same way it cancels a state transition. For an item of a sequence only the binding is dropped; the
+  sequence goes on. `setPaintTransform` cancels the paint-target motions of the node.
+- **A state selection that writes a bound property cancels the motion** and, with a transition declared, starts a state
+  transition from the value on screen. A state that does not write the property leaves the motion running.
+- **A state transition that starts on a property cancels the motion on it.**
+- **Writes are not `set`s:** `applyMotions` writes through the resolved-value path and never cancels a binding, so
+  motions are not killed by their own writes.
+- **Final value.** A finished motion gets its last write in `applyMotions` and is then unbound; the property keeps the
+  end value. A cancelled motion leaves the last written value. Call `applyMotions` after every `bank.step`, otherwise a
+  motion that finished could be reaped before its final write.
+- **Pending:** a motion in its delay writes nothing (a bound `tween` with an explicit `from` and no delay writes `from`
+  at bind).
+- **Removed nodes:** `removeItem` drops the binds of the item and cancels their motions. A reloaded screen drops all
+  binds; start the motions again in the reload callback.
+- **Storage:** `reserveMotionBinds(n)` sizes the table (one entry per target in flight). `BindingCapacity` when full;
+  re-binding a bound target needs no free entry. Binding a tint reserves its colour string once; `applyMotions` and the
+  writes never allocate.
+
+## Choosing between motions, transitions and springs
+
+| Need | Use |
+|---|---|
+| Visual states of a control (hover, pushed, selected) | `.ui.zon` state transitions |
+| Slide in, pulse, bounce, colour loop, a number counting, a timeline of these | `Motions` bound to the node |
+| Springs and shake of the world or the HUD driven by velocity | `ui_policy.spring`, `ui_policy.shake` (see the port catalog) |
+
+`ui_policy.tween` stays for the C ABI and existing callers; new Zig code uses `Motions`.
+
+## Limits
+
+- Sequences are fixed once started: no insertion later, no pause or seek, no reversal.
+- Items inside a sequence are controlled only through the sequence.
+- Punch and shake ignore `ease` and `curve`; incremental loops are for tweens.
+- At most one `loop` event per motion per step; a large dt that crosses several loops reports one.
+- The event ring drops new events when full (counted, never a crash).
+- A motion borrows its custom curve's keys.
+- The bank never allocates after `init`, but the UI adapter reserves the tint string at the first tint bind of a node.

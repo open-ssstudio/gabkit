@@ -750,6 +750,8 @@ One engine for all text, every script, English included. The U3 [text implementa
   tween for every numeric property the selection changes, from the value on screen, so retargeting a tween halfway
   continues from where it was. Selecting a state restarts the tweens of the properties it writes and leaves the others
   running. A direct `node.set` of a tweened property cancels that tween.
+  Animation the game starts from code is `gk_motion.Motions` bound to a node (`applyMotions`), see [motion.md](motion.md#ui-binding);
+  a motion and a transition never drive the same property at once (the later start cancels the earlier).
   - **Interpolated:** offsets (`x`, `y`, `x_percent`, `y_percent`), size modes of the same kind (for example `.px` to
     `.px`; `.fill`, or a change of kind, is not), size bounds that are set before and after, `pivot`, `padding`, `gap`,
     `border`, `border_scale`, `line_height`, `rotation`, `alpha` (rounded to a byte) and `tint` (per RGB channel,
