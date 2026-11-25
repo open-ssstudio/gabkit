@@ -456,6 +456,82 @@ test "a viewport partly off the target draws its visible part, and an empty one 
     }
 }
 
+/// Renders the scene of one cube in a 64 x 64 viewport at (x, y) and returns the render in `rig.pixels`.
+fn renderAt(rig: *Rig, x: f32, y: f32) !void {
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    var scene: gpu.Scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .lighting = flat(), .instances = &list };
+    scene.viewport = .{ .x = x, .y = y, .width = 64, .height = 64 };
+    const layers = [_]gpu.Layer{.{ .scene3d = scene }};
+    try rig.render(.{ .layers = &layers });
+}
+
+/// The 64 x 64 viewport at (x, y) hangs over the target; its visible part must equal the same part of the viewport
+/// moved fully onto the target at (rx, ry), within one level.
+fn expectOverhang(rig: *Rig, x: i32, y: i32, rx: i32, ry: i32) !void {
+    try renderAt(rig, @floatFromInt(rx), @floatFromInt(ry));
+    const reference = rig.pixels;
+    try renderAt(rig, @floatFromInt(x), @floatFromInt(y));
+    var reds: usize = 0;
+    var checked: usize = 0;
+    for (0..size) |py| for (0..size) |px_| {
+        const lx = @as(i32, @intCast(px_)) - x;
+        const ly = @as(i32, @intCast(py)) - y;
+        if (lx < 0 or ly < 0 or lx >= 64 or ly >= 64) {
+            // Outside the viewport the target keeps its clear colour.
+            try testing.expect(isGrey(rig.px(px_, py)));
+            continue;
+        }
+        const ref = reference[(@as(usize, @intCast(ry + ly)) * size + @as(usize, @intCast(rx + lx))) * 4 ..][0..3];
+        const got = rig.px(px_, py);
+        for (got, ref) |g, r| try testing.expect(@abs(@as(i32, g) - r) <= 1);
+        checked += 1;
+        if (red(got)) reds += 1;
+    };
+    // The comparison is not vacuous: part of the cube is in the visible region.
+    try testing.expect(checked > 100 and reds > 20);
+}
+
+test "a viewport hanging over any edge draws its visible part where the whole rect would put it, with no SDL assertion" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // Right and bottom (the edges SDL's viewport check rejects), then left, top, and corners.
+    try expectOverhang(rig, 100, 20, 36, 20);
+    try expectOverhang(rig, 20, 100, 20, 36);
+    try expectOverhang(rig, 100, 100, 36, 36);
+    try expectOverhang(rig, -30, 20, 0, 20);
+    try expectOverhang(rig, 20, -30, 20, 0);
+    try expectOverhang(rig, -30, -30, 0, 0);
+    try expectOverhang(rig, -30, 100, 0, 36);
+    try expectOverhang(rig, 100, -30, 36, 0);
+    // A fractional position hangs over the edge too.
+    try expectOverhang(rig, -29, 20, 0, 20);
+}
+
+test "a viewport wholly off the target to the right or bottom draws nothing" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    for ([_][2]f32{ .{ 128, 0 }, .{ 0, 128 }, .{ 300, 300 }, .{ -64, 0 }, .{ 0, -64 } }) |at| {
+        try renderAt(rig, at[0], at[1]);
+        for (0..size) |py| for (0..size) |px_| try testing.expect(isGrey(rig.px(px_, py)));
+    }
+}
+
+test "a view that regrows past 2731 stays within 4096 a side" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const first = (try rig.drawer.scene.viewTarget(rig.device, 1, 2000, 2000)).?;
+    try testing.expect(first.tw >= 2000 and first.tw <= 4096);
+    // 1.5 x 2800 is 4200: the texture is capped at 4096 and still holds the view.
+    const grown = (try rig.drawer.scene.viewTarget(rig.device, 1, 2800, 2800)).?;
+    try testing.expectEqual(@as(u32, 4096), grown.tw);
+    try testing.expectEqual(@as(u32, 4096), grown.th);
+    const full = (try rig.drawer.scene.viewTarget(rig.device, 1, 4096, 4096)).?;
+    try testing.expectEqual(@as(u32, 4096), full.tw);
+}
+
 test "a blended scene over a transparent clear composites into the UI premultiplied" {
     const a = testing.allocator;
     const rig = try Rig.init(a);

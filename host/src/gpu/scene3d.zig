@@ -1125,8 +1125,9 @@ pub const State = struct {
         // A view that outgrows its texture gets about 1.5 times the size it asks for, so one that keeps growing reallocates
         // a few times rather than at every bucket.
         const grow = v.tw != 0;
-        const bw = bucket(if (grow) w + w / 2 else w);
-        const bh = bucket(if (grow) h + h / 2 else h);
+        // Regrowth headroom stays within the 4096 a side that view sizes are capped at.
+        const bw = @min(bucket(if (grow) w + w / 2 else w), 4096);
+        const bh = @min(bucket(if (grow) h + h / 2 else h), 4096);
         const texture = if (s.headless) null else try device.image(bw, bh, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
         if (v.texture) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
         v.texture = texture;
@@ -1210,8 +1211,11 @@ pub const State = struct {
         const pass = sdl.SDL_BeginGPURenderPass(cmd, &color_info, 1, if (drawable) &depth_info else null);
         defer sdl.SDL_EndGPURenderPass(pass);
         if (!drawable) return 0;
-        sdl.SDL_SetGPUViewport(pass, &.{ .x = vp[0], .y = vp[1], .w = vp[2], .h = vp[3], .min_depth = 0, .max_depth = 1 });
+        // SDL (debug mode) rejects a viewport that leaves the target, so the viewport is the clipped rectangle and the
+        // crop is folded into clip space: the image lands where the full viewport would put it.
         const box = scissor.?;
+        const view_proj = cropped(scene.view_proj, vp, box);
+        sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(box[0]), .y = @floatFromInt(box[1]), .w = @floatFromInt(box[2]), .h = @floatFromInt(box[3]), .min_depth = 0, .max_depth = 1 });
         sdl.SDL_SetGPUScissor(pass, &.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
         // A float target is the HDR world: its composite decodes gamma 2.2 and tonemaps, so the sRGB output encodes as
         // unclamped gamma 2.2 there (misc.x 2), and 3D highlights above 1 reach the tonemap.
@@ -1232,7 +1236,7 @@ pub const State = struct {
                     active = p;
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1);
                 }
-                const uniform: VertexUniform = .{ .view_proj = scene.view_proj, .draw = .{ d.first, 0, 0, 0 } };
+                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
                 var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
@@ -1252,7 +1256,7 @@ pub const State = struct {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
                 }
-                const uniform: VertexUniform = .{ .view_proj = scene.view_proj, .draw = .{ 0, 0, 0, 0 } };
+                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ 0, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 const filter: sdl.SDL_GPUFilter = if (d.filter == .point) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
                 const smp = s.billboardSampler(filter);
@@ -1264,6 +1268,26 @@ pub const State = struct {
             },
         };
         return draws;
+    }
+
+    /// `m` (column-major view-projection) followed by the clip-space map that takes the full viewport `vp` (x, y, w, h)
+    /// onto its clipped rectangle `box`: ndc' = ndc * (w/cw, h/ch) + ((2(x-cx) + w - cw)/cw, -(2(y-cy) + h - ch)/ch), with
+    /// y up in clip space. The identity when nothing is clipped.
+    fn cropped(m: [16]f32, vp: [4]f32, box: [4]i32) [16]f32 {
+        const cx: f32 = @floatFromInt(box[0]);
+        const cy: f32 = @floatFromInt(box[1]);
+        const cw: f32 = @floatFromInt(box[2]);
+        const ch: f32 = @floatFromInt(box[3]);
+        const sx = vp[2] / cw;
+        const sy = vp[3] / ch;
+        const ox = (2 * (vp[0] - cx) + vp[2] - cw) / cw;
+        const oy = -(2 * (vp[1] - cy) + vp[3] - ch) / ch;
+        var out = m;
+        for (0..4) |col| {
+            out[col * 4] = sx * m[col * 4] + ox * m[col * 4 + 3];
+            out[col * 4 + 1] = sy * m[col * 4 + 1] + oy * m[col * 4 + 3];
+        }
+        return out;
     }
 
     /// The viewport `vp` (x, y, w, h in physical pixels) clamped to a `pw` x `ph` target, as a scissor rectangle; null when

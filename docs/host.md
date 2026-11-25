@@ -1040,6 +1040,15 @@ game. Recovery is a restart: the host does not recreate a device. Bookkeeping af
 byte counts, `finish` for external layers) always runs before a wait, so a `gpu_sync` wait that fails after a submit
 cannot leave the frame half accounted.
 
+### SDL assertions in debug builds
+
+SDL's default assertion handler prompts on stdin or in a message box, which hangs a test or a `--check` / `--shot` /
+`--video` run that nobody answers (SDL GPU debug mode asserts on a viewport or scissor outside the target, for one). In
+debug builds `Device.init` calls `gpu.device.failFastAssertions()`, which installs one handler for the process: when
+there is no window or the video driver is `offscreen` or `dummy` it logs the failed condition, file and line to stderr
+and aborts; with a window open it defers to SDL's default, so an interactive debug run still shows the box. Release
+builds leave SDL's handler alone.
+
 ### SDL Vulkan patch
 
 `host/third_party/sdl-vulkan/patch.zig` patches SDL's Vulkan backend at build time (desktop in `build.zig`, Android in

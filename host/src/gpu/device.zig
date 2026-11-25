@@ -6,6 +6,34 @@ const VulkanDevices = opaque {};
 extern fn gk_probe_vulkan() ?*VulkanDevices;
 extern fn gk_vulkan_atlas_limit(probe: *const VulkanDevices, selected: [*:0]const u8, max_layers: *u32) bool;
 extern fn gk_vulkan_compute_limit(probe: *const VulkanDevices, selected: [*:0]const u8) u32;
+/// SDL's default assertion handler asks on stdin or in a message box, which hangs a test or a tool run that has no one to
+/// answer (SDL GPU debug mode asserts on bad viewports, scissors and the like). In debug builds this installs a handler
+/// that logs the assertion and aborts when the process is headless (no window, or the offscreen or dummy video driver),
+/// and defers to SDL's default (the box) when a window is open. Idempotent; `Device.init` calls it before any GPU work.
+pub fn failFastAssertions() void {
+    if (builtin.mode != .debug) return;
+    if (default_handler != null) return;
+    default_handler = sdl.SDL_GetDefaultAssertionHandler();
+    sdl.SDL_SetAssertionHandler(assertionHandler, null);
+}
+var default_handler: sdl.SDL_AssertionHandler = null;
+
+fn headless() bool {
+    const driver = sdl.SDL_GetCurrentVideoDriver() orelse return true;
+    if (std.mem.eql(u8, std.mem.span(driver), "offscreen") or std.mem.eql(u8, std.mem.span(driver), "dummy")) return true;
+    var count: c_int = 0;
+    const windows = sdl.SDL_GetWindows(&count);
+    sdl.SDL_free(@ptrCast(windows));
+    return count == 0;
+}
+
+fn assertionHandler(data: [*c]const sdl.SDL_AssertData, userdata: ?*anyopaque) callconv(.c) sdl.SDL_AssertState {
+    if (!headless()) return default_handler.?(data, userdata);
+    const d = data.*;
+    std.debug.print("SDL assertion failed: {s} ({s}:{d} in {s})\n", .{ d.condition, d.filename, d.linenum, d.function });
+    return sdl.SDL_ASSERTION_ABORT;
+}
+
 /// What the GPU layer did, counted process-wide (one device). Writers may be any thread (worker loads), so they add
 /// atomically through `bump`; the profiler reads on the frame thread and only needs monotonic values.
 pub const Counters = struct {
@@ -155,6 +183,7 @@ pub const Device = struct {
 
     /// SDL_GetError carries a diagnostic usable by the game's startup UI.
     pub fn init() !Device {
+        failFastAssertions();
         const metal = builtin.os.tag == .ios or builtin.os.tag == .macos;
         const probe: ?*VulkanDevices = if (metal) null else gk_probe_vulkan() orelse return error.GpuUnavailable;
         defer if (probe) |devices| sdl.SDL_free(devices);
