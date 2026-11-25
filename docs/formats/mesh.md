@@ -96,6 +96,8 @@ winding is the source's: counter-clockwise front faces (the glTF convention).
 
 Missing normals are generated flat (per triangle). Missing tangents are generated MikkTSpace-compatible by
 meshoptimizer when there are UVs (the glTF specification asks for exactly that), else an arbitrary perpendicular of the normal.
+The sign of w follows glTF whether the tangent came from the file or was generated: the bitangent `cross(normal, tangent) * w`
+points toward the top of the image, along -V (meshoptimizer's own w has the opposite sign, so the baker negates it).
 
 ### Material (112 bytes)
 

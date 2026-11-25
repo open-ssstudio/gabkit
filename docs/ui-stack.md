@@ -1127,13 +1127,14 @@ the bottom and top edge flips, a device switch, a third card clear of both earli
 
 A node with `.view3d = N` (`u16`, zero is none; editor row "View 3D id") is a window onto a 3D scene the host registers
 under view id `N`. The emitter writes one `draw.Command.view3d` (`View3d`: `id`, `dst`, `tint` white with the node's
-alpha, `affine`, `paint_slot`, `mask`) where the node's sprite would go, before its text and children. The node needs
-no sprite or texture, and an alpha of 0 or an invisible node emits nothing. Like a mask node, a `.mask` node draws its
+alpha, `affine`, `paint_slot`, `mask`) before the node's own sprite, particles, text and children, so a node's sprite draws over
+its view (a frame or a glass overlay). The node needs no sprite or texture, and an alpha of 0 or an invisible node emits nothing. Like a mask node, a `.mask` node draws its
 view only with `.mask_show_graphic`.
 
 The host renders the registered scene into a texture of the node's pixel size and draws it as an ordinary quad in UI
 draw order, so scissors, soft masks and paint slots apply to it like to a sprite. The scene, its camera and its
-update cadence belong to the host, not to the UI tree. The raylib renderer and the shot tool draw nothing for a
+update cadence belong to the host, not to the UI tree. A layer's `has_view3d` flag (`CommandList`, `UiLayer`)
+tells the drawer whether to look for view commands without scanning the list. The raylib renderer and the shot tool draw nothing for a
 `view3d` command, since a 3D view needs the SDL host drawer. A tree without `view3d` emits byte-identical commands.
 Wire format: [ui-bin.md](formats/ui-bin.md), v11.
 

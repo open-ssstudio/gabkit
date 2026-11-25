@@ -1751,7 +1751,7 @@ sizes, the Bayer matrix and the formulas.
 
 **3D.** This is the first step of G3 (real 3D, milestone G3-0 of the G3 roadmap): the 3D renderer will draw
 into the same HDR world target and go through this chain, so a 3D game and a 2D game share tonemap, grade and
-pixel-art upscale. Nothing 3D is built here.
+pixel-art upscale (G3-1 did this: [3D scenes](#3d-scenes)).
 
 ## 2D lighting
 
@@ -1877,6 +1877,32 @@ compares the point-light falloff, sprite lights, ambient, multiply and bloom ord
 and tests identity with lighting off, the boundary rule (including the first lit frame), tiers, validation, the digest,
 the normal map (and its lights under a layer camera), emissive layers after the lights and zero allocation. The combat-bench `siege_lit` golden is the siege replay at `medium` (`Rig.useLights`);
 its baseline field is optional like `siege_post`.
+
+## 3D scenes
+
+`Layer.scene3d` draws a 3D scene in the frame graph: earlier 2D layers on the same target draw under it, later ones over it;
+it works on the primary target, inside `post_world` and after `offscreen`. The full reference (API, materials, lighting,
+culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer); the host-side facts are these.
+
+- `Drawer.loadMesh` and `unloadMesh` are frame-boundary calls (`error.MeshLoadedWhileComposing` inside the compose window):
+  the buffers are created there, so a warm 3D frame does no allocation and no GPU creation.
+- The scene is its own render pass with a `D32_FLOAT` depth attachment from a drawer-owned pool, created at a frame boundary
+  the first time a size is needed, and returned once unused for a few frames. The pipelines (6 mesh, 2 billboard, per colour
+  format: RGBA8, the swapchain's and, once HDR is built, RGBA16F for a scene inside an HDR `post_world`) build lazily at the first
+  frame boundary whose frame has a `scene3d` layer, or at `Drawer.prepare3d()` on a loading screen. A frame with no
+  `scene3d` layer builds none of it and its output, draw digest and stats are unchanged. `buildHdr` builds the RGBA16F set
+  when the 3D pipelines already exist, `buildScene3d` when HDR already exists: never mid-frame.
+- Shaders: `pbr.vert`, `pbr.frag` (variants `pbr`, `pbr-mask`, `pbr-blend`), `billboard.vert`, `billboard.frag` and
+  `billboard-blend`, in `shaders/`, with the usual spv and msl pair. Binding layout: set 0 vertex storage (the instance records),
+  set 1 vertex uniform (view-projection and the first instance), set 2 the five material samplers, set 3 the scene and material
+  uniforms. The MSL vertex stage reads the storage buffer from `[[buffer(1)]]` (a fixup in `scripts/shaders.sh`), and the
+  first instance goes through the uniform because Metal's `[[instance_id]]` excludes the base instance. Regenerate after
+  editing with `zig build shaders -Dregenerate-shaders=true`.
+- A UI layer holding `view3d` commands renders each registered view's scene into an RGBA8 texture (bucketed to 64 pixels,
+  premultiplied colour) before the main pass, then draws it as an ordinary masked quad with premultiplied blending.
+  `Drawer.setView3d(id, view)` registers it (8 at once; `null` frees the id). `UiLayer.has_view3d` lets the emitter's flag
+  replace the drawer's scan of the command list.
+- `zig build scene3d-demo` (`--shot`, `--video`, `--bench`, `--check`); `--check` runs in `zig build test`.
 
 ## Frame profiler
 

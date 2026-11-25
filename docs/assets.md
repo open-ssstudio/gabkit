@@ -48,7 +48,7 @@ kind. Sidecar fields: `.pack`, `.name`, `.kind` plus the kind's own settings.
 
 | Kind | Settings (default) |
 |---|---|
-| texture | `.filter` linear\|nearest (linear), `.mips` (false), `.premultiply` (false, PNG), `.astc` none\|4x4\|5x5\|6x6\|8x8 (none, PNG), `.max_size` (0: keep) |
+| texture | `.filter` linear\|nearest (linear), `.mips` (false; true by default for a texture a mesh's glTF names, unless its import file says otherwise or it is ASTC, which has no mip chain yet and gets a warning), `.premultiply` (false, PNG), `.astc` none\|4x4\|5x5\|6x6\|8x8 (none, PNG), `.max_size` (0: keep) |
 | sprite_set | `.format` png\|caelus\|aseprite, `.manifest`, `.descriptor` ("sheet.json"), `.image`, `.page_size` (2048), `.padding` (1), `.premultiply` (true), `.scale` ("" or "0.5", "1/2"), `.astc`, `.png_fallback` |
 | audio | `.stream` (false): sets the stream flag |
 | font, particles, raw | none |
