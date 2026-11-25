@@ -1566,29 +1566,56 @@ pub const Tree = struct {
         }
     }
 
-    /// Bake-time check: applies every `.mask = true` that any state of any instantiated document could write, all at once
-    /// (pessimistic: states of different categories may combine), then fails when masks nest too deeply.
+    /// Bake-time check over every state a document could select. The states of one category are alternatives, so each
+    /// category adds the worst of its states, and categories combine (they can be active together). A category is one name
+    /// in one instance scope, with the categories of its base documents folded in. Two categories that both switch the same
+    /// node's mask on count it twice, which is slightly pessimistic.
     pub fn checkStateMasks(t: *Tree) Error!void {
-        const marked = try t.a.alloc(bool, t.nodes.len);
-        defer t.a.free(marked);
-        @memset(marked, false);
+        const Entry = struct { scope: Index, category: []const u8, state: *const schema.State, target: Index };
+        var entries: std.ArrayList(Entry) = .empty;
+        defer entries.deinit(t.a);
         for (t.nodes, 0..) |n, i| {
             var current = n.state_doc;
             while (current) |doc| {
                 const d = t.model.documents[doc];
-                for (d.states) |category| for (category.states) |state| for (state.set) |patch| {
+                for (d.states) |category| for (category.states) |*state| for (state.set) |patch| {
                     if (patch.prop != .mask or patch.value != .boolean or !patch.value.boolean) continue;
                     const target = findIn(t.nodes, @intCast(i), patch.node, true) orelse continue;
-                    marked[target] = true;
+                    if (t.nodes[target].p.mask) continue;
+                    try entries.append(t.a, .{ .scope = @intCast(i), .category = category.name, .state = state, .target = target });
                 };
                 current = d.base orelse t.model.nodes[d.root].component;
             }
         }
-        for (t.nodes, 0..) |n, i| {
-            if (!marked[i] and !n.p.mask) continue;
-            var depth: u32 = 0;
-            var at: ?Index = @intCast(i);
-            while (at) |j| : (at = t.nodes[j].parent) depth += @intFromBool(marked[j] or t.nodes[j].p.mask);
+        if (entries.items.len == 0) return;
+        for (t.nodes, 0..) |n, x| {
+            var depth: u32 = maskDepth(t.nodes, @intCast(x));
+            for (entries.items, 0..) |entry, k| {
+                // Once per category: its first entry stands for it.
+                const first = for (entries.items[0..k]) |other| {
+                    if (other.scope == entry.scope and schema.eql(other.category, entry.category)) break false;
+                } else true;
+                if (!first) continue;
+                var worst: u32 = 0;
+                for (entries.items, 0..) |candidate, c| {
+                    if (candidate.scope != entry.scope or !schema.eql(candidate.category, entry.category)) continue;
+                    // Once per state: its first entry stands for it.
+                    const lead = for (entries.items[0..c]) |other| {
+                        if (other.scope == entry.scope and schema.eql(other.category, entry.category) and other.state == candidate.state) break false;
+                    } else true;
+                    if (!lead) continue;
+                    var count: u32 = 0;
+                    for (entries.items, 0..) |member, m| {
+                        if (member.scope != entry.scope or !schema.eql(member.category, entry.category) or member.state != candidate.state) continue;
+                        const seen = for (entries.items[0..m]) |other| {
+                            if (other.scope == member.scope and schema.eql(other.category, member.category) and other.state == member.state and other.target == member.target) break true;
+                        } else false;
+                        if (!seen and within(t, @intCast(x), member.target)) count += 1;
+                    }
+                    worst = @max(worst, count);
+                }
+                depth += worst;
+            }
             if (depth > draw.max_mask_depth) return maskTooDeep(n.p.name);
         }
     }

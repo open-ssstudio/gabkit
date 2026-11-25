@@ -281,6 +281,58 @@ test "a state that turns a third mask on is refused at runtime and flagged by th
     try testing.expect(ok.nodes[ok.slot(ok.find("Outer/Inner/Leaf").?).?].p.mask);
 }
 
+const alt_nodes = [_]uib.Node{
+    .{ .end = 4, .component = null, .local = .{ .name = "Root" } },
+    .{ .end = 4, .component = null, .local = .{ .name = "Outer", .size = px(100, 100), .mask = true, .sprite = .{ .tex = "shape.png" } } },
+    .{ .end = 4, .component = null, .local = .{ .name = "Inner", .size = px(50, 50), .sprite = .{ .tex = "shape.png" } } },
+    .{ .end = 4, .component = null, .local = .{ .name = "Leaf", .size = px(20, 20), .sprite = .{ .tex = "art.png" } } },
+};
+
+/// One category with two states, each turning one more mask on: never both at once.
+const same_category_document: uib.Document = .{
+    .name = "Screen",
+    .kind = .screen,
+    .canvas = view.reference,
+    .base = null,
+    .root = 0,
+    .exposes = &.{},
+    .states = &.{.{ .name = "m", .states = &.{
+        .{ .name = "a", .set = &.{.{ .node = "Outer/Inner", .prop = .mask, .value = .{ .boolean = true } }}, .reset = &.{.{ .node = "Outer/Inner/Leaf", .prop = .mask }} },
+        .{ .name = "b", .set = &.{.{ .node = "Outer/Inner/Leaf", .prop = .mask, .value = .{ .boolean = true } }}, .reset = &.{.{ .node = "Outer/Inner", .prop = .mask }} },
+    } }},
+    .behaviors = &.{},
+};
+
+/// Two categories, one state each: both can be active together.
+const cross_category_document: uib.Document = .{
+    .name = "Screen",
+    .kind = .screen,
+    .canvas = view.reference,
+    .base = null,
+    .root = 0,
+    .exposes = &.{},
+    .states = &.{
+        .{ .name = "p", .states = &.{.{ .name = "on", .set = &.{.{ .node = "Outer/Inner", .prop = .mask, .value = .{ .boolean = true } }} }} },
+        .{ .name = "q", .states = &.{.{ .name = "on", .set = &.{.{ .node = "Outer/Inner/Leaf", .prop = .mask, .value = .{ .boolean = true } }} }} },
+    },
+    .behaviors = &.{},
+};
+
+test "checkStateMasks: states of one category are alternatives, categories combine" {
+    var same = try tree.Tree.init(a, .{ .textures = textures, .documents = &.{same_category_document}, .nodes = &alt_nodes }, "Screen", null);
+    defer same.deinit();
+    try same.checkStateMasks();
+    try same.setState(same.find("").?, "m", "a");
+    try same.setState(same.find("").?, "m", "b");
+
+    var cross = try tree.Tree.init(a, .{ .textures = textures, .documents = &.{cross_category_document}, .nodes = &alt_nodes }, "Screen", null);
+    defer cross.deinit();
+    try testing.expectError(error.MaskDepth, cross.checkStateMasks());
+    // Each alone is legal at runtime; the second one is the refusal.
+    try cross.setState(cross.find("").?, "p", "on");
+    try testing.expectError(error.MaskDepth, cross.setState(cross.find("").?, "q", "on"));
+}
+
 test "bake: a state that nests a third mask is a located problem" {
     const bake = @import("bake.zig");
     const zon = @import("zon.zig");

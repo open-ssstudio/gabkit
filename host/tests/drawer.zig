@@ -3902,6 +3902,37 @@ test "a sprite mask scales a quad by its alpha, on a 2D and an array mask textur
     }
 }
 
+test "prepareMasks builds the mask pipelines at a frame boundary and refuses inside the compose window" {
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try std.testing.expect(!rig.drawer.masks_ready);
+    try std.testing.expect(rig.drawer.solid_array == null);
+
+    gpu.Guard.compose_open = true;
+    try std.testing.expectError(error.MasksPreparedWhileComposing, rig.drawer.prepareMasks());
+    gpu.Guard.compose_open = false;
+    try std.testing.expect(!rig.drawer.masks_ready);
+
+    try rig.drawer.prepareMasks();
+    try std.testing.expect(rig.drawer.masks_ready);
+    const dummy = rig.drawer.solid_array.?;
+    try rig.drawer.prepareMasks(); // idempotent: nothing is built twice
+    try std.testing.expectEqual(dummy.handle, rig.drawer.solid_array.?.handle);
+
+    // A masked frame after it renders as usual and builds nothing new.
+    const mask_texture = try rig.alphaTexture(4, 1, .{ 255, 170, 85, 0 }, false);
+    defer rig.drawer.releaseTexture(mask_texture);
+    const entry: ui.draw.MaskEntry = .{
+        .texture = 1,
+        .edges = .{ .{ 8, 8, 88, 88 }, .{ 20, 20, 40, 40 } },
+        .texels = .{ .{ 0, 0, 4, 4 }, .{ 0, 0, 1, 1 } },
+    };
+    try rig.draw(&.{solidQuad(0, 0, mask_size, mask_size, .{ 1, 0 })}, &.{entry}, &.{}, mask_texture, null);
+    try expectNear(255, rig.pixel(18, 30)[0], 6);
+    try std.testing.expectEqual(dummy.handle, rig.drawer.solid_array.?.handle);
+}
+
 test "a nine-slice mask keeps its borders and stretches its middle" {
     var rig: MaskRig = undefined;
     try rig.init();

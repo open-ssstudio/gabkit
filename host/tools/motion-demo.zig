@@ -185,6 +185,15 @@ const Gfx = struct {
         g.a.free(g.textures);
     }
 
+    /// Loads texture `id` when it is not resident; true when it did, which invalidates cached geometry.
+    fn ensureTexture(g: *Gfx, drawer: *gpu.Drawer, id: ui.draw.TextureId) !bool {
+        if (id >= g.textures.len) return error.BadTextureId;
+        if (g.textures[id] != null) return false;
+        g.textures[id] = try drawer.loadImage(white_png, .{});
+        g.revision +%= 1;
+        return true;
+    }
+
     fn frame(g: *Gfx, drawer: *gpu.Drawer, demo: *Demo) !gpu.Frame {
         const display = try demo.screen.collectPaint(true);
         if (display.changed) g.revision +%= 1;
@@ -195,15 +204,16 @@ const Gfx = struct {
                 .nine_slice => |q| q.texture,
                 else => continue,
             };
-            if (id >= g.textures.len) return error.BadTextureId;
-            if (g.textures[id] != null) continue;
-            g.textures[id] = try drawer.loadImage(white_png, .{});
-            g.revision +%= 1;
-            patched = null;
+            if (try g.ensureTexture(drawer, id)) patched = null;
+        }
+        // A soft mask's sprite loads like any other, even when no command draws it.
+        for (display.list.mask_table) |entry| {
+            if (try g.ensureTexture(drawer, entry.texture orelse continue)) patched = null;
         }
         g.layer[0] = .{ .ui = .{
             .commands = display.list.commands,
             .paint_table = display.list.paint_table,
+            .mask_table = display.list.mask_table,
             .textures = g.textures,
             .canvas_scale = display.canvas_scale,
             .revision = g.revision,

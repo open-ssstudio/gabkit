@@ -3392,9 +3392,24 @@ pub const Drawer = struct {
 
     /// Builds the soft-mask pipelines and the dummy array texture at the first frame boundary with a masked UI layer, in
     /// every pipeline set the drawer has; later sets (`pipelinesForFormat`) get them at creation. Never mid-frame: this
-    /// runs at the top of `render` and `present`, under `Boundary`.
+    /// runs at the top of `render`, `present` and `warm`, under `Boundary`. A game that uses masks calls `prepareMasks`
+    /// at a loading screen instead, so the first masked frame does not compile pipelines.
     fn ensureMasks(drawer: *Drawer, frame: Frame) !void {
         if (drawer.masks_ready or drawer.headless or !frame.hasMasks()) return;
+        try drawer.buildMasks();
+    }
+
+    /// Builds the soft-mask pipelines and the dummy array texture now, so a loading screen pays for them instead of the
+    /// first masked frame. Call it at a frame boundary only (outside `Game.frame`): inside the compose window it fails with
+    /// `error.MasksPreparedWhileComposing`. Idempotent; a no-op on a headless drawer. Without it the build happens
+    /// lazily at the first frame boundary whose frame has a masked UI layer.
+    pub fn prepareMasks(drawer: *Drawer) !void {
+        if (dev.Guard.composing()) return error.MasksPreparedWhileComposing;
+        if (drawer.masks_ready or drawer.headless) return;
+        try drawer.buildMasks();
+    }
+
+    fn buildMasks(drawer: *Drawer) !void {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         if (drawer.solid_array == null)
