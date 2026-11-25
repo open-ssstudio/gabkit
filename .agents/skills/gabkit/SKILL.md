@@ -160,6 +160,12 @@ vendor or fork GabKit code into a game.
   snapped camera and pass its fraction (0 to 1) as `Params.subpixel`; `drawer.postPixelScale` gives layer units per texel and the
   target has one overscan texel right and bottom. HDR and pixel_height are set at `enablePost` / `setPostConfig` outside the
   compose window. With Effekseer, warm `manager.warm(effects, .{ .format = drawer.postWorldFormat() })` after `enablePost`. Recipe: `host/tools/hdr-demo.zig`.
+- Tooltips: `controls.setTooltipCards(&card_nodes, .{ .fill, .links }, .{})` (hidden last root children) and
+  `setTooltipSource(node, .{ .subject = .{ .kind, .id }, .strategy })`; GabKit owns the triggers (mouse dwell and travel,
+  focus, touch tap and swap, long-press on a button without a click), the relation resolver (dedup, no self or ancestor
+  links, depth limits), nested cards and placement. `fill` writes a subject into a card and names its link rows. After a
+  hot reload call both again. The older `setTooltip` text tip still works. Recipe: `host/tools/tooltip-demo.zig`;
+  docs/ui-stack.md "Global tooltip (U12)".
 
 ## Verify in the game
 

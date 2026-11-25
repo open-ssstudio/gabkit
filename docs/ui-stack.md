@@ -614,7 +614,8 @@ One engine for all text, every script, English included. The U3 [text implementa
   parent). They paint last and hit first without a second screen or any hit-order code, and a host `hit_policy` still
   reaches them (only the root may search children outside its own rectangle). `Controls` adds the modal rules (outside press closes and is swallowed, Tab trapped, Escape, focus in and
   back, `popup_closed`) and places popups next to an anchor, flipping above when there is no room. **Dropdown**
-  (`dropdown`) opens a popup list view and raises `selected`; **tooltip** shows a node after a mouse hover delay.
+  (`dropdown`) opens a popup list view and raises `selected`; **tooltip** shows a node after a mouse hover delay (a plain text
+  or node tip; the game tooltip with drilling, touch and long-press is the separate "Global tooltip (U12)" below, and both work side by side).
   Focusing a control scrolls the scroll views around it into view. The gallery's second and third tabs show them
   (`--check` scripts them and counts input allocation; `--shot FILE.png` also writes `FILE-widgets.png`,
   `FILE-list.png`, `FILE-dropdown.png`). Notes: `setRows` reads the
@@ -1051,6 +1052,60 @@ Recipe and check: `cd host && zig build button-demo` (window; Tab, Enter, Space 
 `-- --video FILE.mp4 --seconds S`, `-- --check` (part of `zig build test`; asserts the poses, the hold fill, the repeat
 gaps, the padded hit and that input, step and poll allocate nothing).
 
+### Global tooltip (U12)
+
+One **session** per `Controls`: at most one chain of cards (`max_cards` 4, `Config.max_depth` 3 by default), each card a
+hidden node the game owns, filled by a callback. The policy is headless in `ui_policy.tooltip_session`
+(`src/ui_policy/tooltip_session.zig`: `Session`, `Resolver`, `place`, `corridor`); `ui/src/controls/tooltips.zig` maps it
+to the tree and `Controls` (`kit.controls.tooltips`). It does not replace the U4d tooltip (a text node after a mouse
+dwell, `setTooltip` / `setTooltipNode`) and shares nothing with the D3 `ui_policy.tooltip.Tracker`; use either per source.
+
+**Subjects and callbacks.** A subject is `(kind u16, id u32)`: what a card shows is the game's. `Controls.setTooltipCards(nodes,
+hooks, options)` takes one hidden direct child of the screen root per depth, **the last children of the root** (the popup
+layer rule: they paint last and hit first; the call checks it), and `Hooks{ctx, fill, links, limits}`. `fill(ctx, controls,
+*Fill)` writes `Fill.subject` into `Fill.card` and names, in `Fill.rows[i]`, the node of the row that shows link `i` (a row
+is where a hover, a tap or a press drills). `links(ctx, subject, *LinkList)` lists a subject's relations from any source
+(a table, `loc` `linkTargets`). A failing `fill` closes the whole chain and its error comes out of the input call.
+`setTooltipSource(node, .{subject, strategy, close, action})` makes a node (or any node inside it) a source; `action` says a
+tap on it does something (derived: a bound button, toggle, check box, radio button or dropdown has one).
+
+**Relation resolver (GabKit's).** `resolveLinks` filters a subject's links: duplicates, a link to the subject itself,
+a link to any ancestor in the open chain are dropped; the session's `max_depth` and the per-kind `KindLimit{kind,
+max_depth}` bound the chain (a kind at its limit shows no link rows); at most `max_links` (8) per card, in the game's order.
+
+**Triggers follow the live device** (`Config.auto_device` and `pointerDownAs`/`hover`, as for buttons):
+
+| Device | Open | Swap | Close |
+|---|---|---|---|
+| Mouse | hover dwell (`dwell` 0.5 s) | another source: `swap_dwell` 0.12 s, in place | the pointer leaves the source, the card and the **travel corridor** (rect from source to card, inflated `travel_pad`) for `grace` 0.25 s; a press on the source closes it and keeps it shut until the pointer leaves |
+| Focus | focus rests `focus_dwell` 0.6 s | moving focus swaps | focus moves off a source (grace), Escape closes the deepest first |
+| Touch | a tap (on the release) | tap another source: swapped in place | tap empty space; tap on the card pins it (`tooltipPinned`); `CloseRule.timed` (default) closes after `touch_close_after` 4 s, `.tap_away` and `.release` (a hold-to-peek) are per source |
+| Long-press | a press held `long_press_time` 0.5 s on a source **with an action** | | the control's press is cancelled (`canceled`, no `clicked`); the card stays after the release. A hold-confirm or repeat button keeps its own hold and has none. A mouse button only with `Config.long_press_mouse` |
+
+Hovering a link row for `drill_dwell` 0.2 s (a touch: a tap) opens the nested card; the chain closes back to what the
+pointer touches after the grace period. A lock holds a card and those under it: **pinned** (`pinTooltip`) until unpinned,
+a tap elsewhere or Escape, or **held** (a press inside it). A device switch closes an unpinned chain; a pinned one stays.
+`rebind` (hot reload) drops the session and hides the cards; call `setTooltipCards` and `setTooltipSource` again. Hosts
+and game code can drive it directly: `openTooltip(node)`, `tooltipDrill(depth, link)`, `closeTooltips`, `tooltipDepth`,
+`tooltipSubject`. Escape in `Controls.key` closes the deepest card first and is consumed.
+
+**Placement** (`place`, canvas pixels): a strategy (`above`, `below`, `left`, `right` of the source, or `pointer`, below
+the pointer by `pointer_gap`) with centre or start alignment. The card is clamped inside the visible canvas (safe area
+included) with `Options.margin` 4; the preferred side is tried, then the opposite, and for a nested card the two
+perpendicular sides; a side that does not fit is **mirrored once**, and `hysteresis` (12 px) keeps a flipped card on its
+side while the room gained is smaller (no oscillation as a source moves). A nested card sits beside its parent card, level
+with the link row, and never covers that row. The D1 `layout.clamp` was not reused: it clamps a size to a point, while
+this needs the candidate sides and the keep-clear rect.
+
+**Cost.** The session is fixed-size (no allocation); `setTooltipSource` allocates one map entry; input, `step`, `fill`
+bookkeeping and placement allocate nothing once warm (checked in `tooltips_test.zig` and in the demo). Time is the `dt`
+given to `Controls.step` (the real frame time); no wall clock. No wire-format change.
+
+Recipe and check: `cd host && zig build tooltip-demo` (window: hover or tap the chips and Use; Escape), `-- --shot FILE.png`,
+`-- --video FILE.mp4 --seconds S`, `-- --check` (part of `zig build test`; the scripted mouse and touch timeline: dwell,
+travel, drill twice with a mirrored card, swap, touch tap, swap and drill, a long-press on a button that must not click,
+the bottom and top edge flips, a device switch, and zero allocation in the controls).
+
 ### View navigation
 
 `ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a
@@ -1249,6 +1304,7 @@ edits.
 | U6 | Editor: structure (done, U6a), states (done, U6b), assets (done, U6c) | A new screen built only in the editor (`--check` builds one from File > New with pickers and compares the file) |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |
 | U8 | Soft masks (done): sprite and nine-slice masks over any subtree, nesting of 2, invert, moving masks, no off-screen pass | `zig build mask-demo -- --check` and the mask tests in `ui/` and `host/`; no-mask frames byte-identical |
+| U12 | Global tooltip (done): one session with nested cards, a relation resolver, mouse, focus, touch and long-press triggers, placement with mirror-once | `zig build tooltip-demo -- --check`, the session tests in `ui_policy` and `tooltips_test.zig`; controls frames and `button-demo --check` unchanged |
 
 U3 and U5 can run alongside U2 once the format (U1) is fixed. U4a, U4b and U3b run in parallel after U2 and U3. U5 and
 U6 depend on U4c to U4e, because the editor is built on GabKit UI.
