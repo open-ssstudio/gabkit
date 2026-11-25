@@ -395,7 +395,26 @@ pub const System = struct {
                 py = rad * @sin(a * deg_to_rad);
                 dir = a + jitter;
             },
-            .rectangle => {
+            .rectangle => if (sh.edge) {
+                // The outline, walked clockwise from the top-left corner by `ua`; `ub` is drawn and unused so the
+                // stream of random draws does not depend on `edge`.
+                const w = sh.size[0];
+                const h = sh.size[1];
+                const d = ua * 2 * (w + h);
+                if (d < w) {
+                    px = d - w / 2;
+                    py = -h / 2;
+                } else if (d < w + h) {
+                    px = w / 2;
+                    py = d - w - h / 2;
+                } else if (d < 2 * w + h) {
+                    px = w / 2 - (d - w - h);
+                    py = h / 2;
+                } else {
+                    px = -w / 2;
+                    py = h / 2 - (d - 2 * w - h);
+                }
+            } else {
                 px = (ua - 0.5) * sh.size[0];
                 py = (ub - 0.5) * sh.size[1];
             },

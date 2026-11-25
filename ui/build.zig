@@ -55,6 +55,18 @@ pub fn build(b: *std.Build) void {
             .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
         },
     });
+    const fx = b.addModule("gk_ui_fx", .{
+        .root_source_file = b.path("src/fx/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gk_ui", .module = ui },
+            .{ .name = "gk_particles", .module = gabkit.module("gk_particles") },
+            .{ .name = "gk_anim", .module = gabkit.module("gk_anim") },
+            .{ .name = "gk_motion", .module = gabkit.module("gk_motion") },
+            .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
+        },
+    });
     if (!b.isRoot()) return;
 
     const tests = b.step("test", "Run UI format, bake, runtime, importer and renderer tests");
@@ -62,6 +74,7 @@ pub fn build(b: *std.Build) void {
     const controls_run = &b.addRunArtifact(b.addTest(.{ .root_module = controls })).step;
     tests.dependOn(controls_run);
     controls_tests.dependOn(controls_run);
+    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fx })).step);
     if (renderer) |render| tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = render })).step);
     if (text_engine) |step| tests.dependOn(step);
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui })).step);

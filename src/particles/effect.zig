@@ -47,7 +47,7 @@ pub const Shape = struct {
     radius: f32 = 0,
     /// circle: the sector in degrees, centred on `angle`.
     arc: f32 = 360,
-    /// circle: spawn on the rim only.
+    /// circle: spawn on the rim only. rectangle: spawn on the outline only.
     edge: bool = false,
     /// rectangle: width and height in pixels.
     size: [2]f32 = .{ 0, 0 },

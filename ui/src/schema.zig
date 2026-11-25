@@ -468,6 +468,30 @@ pub const Node = struct {
     mask_show_graphic: bool = false,
     mask_invert: bool = false,
     dynamic: DynamicPaint = .{},
+    /// UI particle effect drawn at this node's place in the tree (docs/ui-stack.md, "UI particles").
+    particles: ?Particles = null,
+};
+
+/// Where a UI particle effect emits.
+pub const ParticleEmit = enum {
+    /// The effect's own `shape`, centred on the node.
+    effect,
+    /// Uniformly inside the node's rectangle (the effect's shape becomes a rectangle of the node's size).
+    area,
+    /// On the node's rectangle outline.
+    outline,
+};
+
+pub const Particles = struct {
+    /// Effect id in the registry the host gives `gk_ui_fx`.
+    effect: []const u8,
+    emit: ParticleEmit = .effect,
+    /// Plays at bind and whenever the node becomes visible again; otherwise only `play` / `burst` start it.
+    play: bool = true,
+    /// Steps with the real-time `dt` (it runs while the game is paused); false steps with the game `dt`.
+    realtime: bool = true,
+    /// Seed of the node's random stream; 0 derives one from the runtime's stream.
+    seed: u32 = 0,
 };
 
 pub const CanvasScaler = union(enum) {

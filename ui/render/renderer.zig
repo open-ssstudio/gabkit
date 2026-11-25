@@ -445,6 +445,8 @@ pub const Renderer = struct {
                 active = null;
             }
             switch (command) {
+                // The raylib backend does not draw UI particles (the SDL host does).
+                .particles => {},
                 .quad => |q| {
                     if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
                     drawSprite(r.textures[q.texture], q.src, rect(q.dst), tint(q.tint), .{ 0, 0 }, q.affine);

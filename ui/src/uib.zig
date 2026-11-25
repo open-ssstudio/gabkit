@@ -1,4 +1,4 @@
-//! Little-endian GKUI v4 to v8. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4 to v9. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
@@ -9,8 +9,9 @@ const scaler_version: u16 = 5;
 const dynamic_version: u16 = 6;
 pub const transition_version: u16 = 7;
 const mask_version: u16 = 8;
+const particles_version: u16 = 9;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = mask_version;
+pub const version: u16 = particles_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
@@ -202,6 +203,7 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if ((T == schema.State or T == schema.Category) and std.mem.eql(u8, name, "transition")) return transition_version;
     if (T == schema.Node and std.mem.eql(u8, name, "dynamic")) return dynamic_version;
     if (T == schema.Node and isMaskField(name)) return mask_version;
+    if (T == schema.Node and std.mem.eql(u8, name, "particles")) return particles_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
     return 1;
@@ -342,7 +344,14 @@ pub fn usesMask(model: Model) bool {
     return false;
 }
 
+/// True when a node carries a UI particle effect, the one thing that needs v9.
+pub fn usesParticles(model: Model) bool {
+    for (model.nodes) |node| if (node.local.particles != null) return true;
+    return false;
+}
+
 fn wireVersion(model: Model) u16 {
+    if (usesParticles(model)) return particles_version;
     if (usesMask(model)) return mask_version;
     for (model.documents) |doc| for (doc.states) |category| {
         if (category.transition != null) return transition_version;
@@ -392,6 +401,7 @@ pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
         scaler_version => scaler_schema_id,
         dynamic_version => dynamic_schema_id,
         transition_version => transition_schema_id,
+        mask_version => mask_schema_id,
         else => schema_id,
     });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
@@ -552,6 +562,7 @@ const Decoder = struct {
                     5 => comptime minimumSize(info.child, scaler_version),
                     6 => comptime minimumSize(info.child, dynamic_version),
                     7 => comptime minimumSize(info.child, transition_version),
+                    8 => comptime minimumSize(info.child, mask_version),
                     else => comptime minimumSize(info.child, version),
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -645,6 +656,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         scaler_version => scaler_schema_id,
         dynamic_version => dynamic_schema_id,
         transition_version => transition_schema_id,
+        mask_version => mask_schema_id,
         version => schema_id,
         else => return error.BadUiBinary,
     };
@@ -826,6 +838,10 @@ pub fn validateNode(n: schema.Node, inherits: bool, texture: ?Texture, wire: ?Wi
     if (n.text) |t| {
         if (t.shrink != null and t.wrap != .none)
             try report.emit("text.shrink", .shrink, "shrink requires wrap = .none");
+    }
+    if (n.particles) |particles| {
+        if (particles.effect.len == 0 or !std.unicode.utf8ValidateSlice(particles.effect))
+            try report.emit("particles.effect", null, "expected a nonempty effect id");
     }
     for (std.enums.values(schema.Property)) |prop| {
         const v = schema.property(n, prop) orelse continue;

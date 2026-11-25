@@ -303,6 +303,27 @@ test "circle spawns inside its radius and arc; edge spawns on the rim" {
     for (out[0..n]) |i| try near(50, @sqrt(i.x * i.x + i.y * i.y), 0.01);
 }
 
+test "rectangle edge spawns on the outline" {
+    const outline = burstOf(.{ .kind = .rectangle, .size = .{ 80, 20 }, .edge = true }, 0);
+    const out = try testing.allocator.alloc(Instance, 2000);
+    defer testing.allocator.free(out);
+    var s = try newSystem(2000, 2);
+    defer s.deinit();
+    _ = s.play(&outline, .{ 0, 0 }, .{});
+    s.step(dt64);
+    const n = s.emit(out);
+    try testing.expect(n > 100);
+    var sides: [4]u32 = @splat(0);
+    for (out[0..n]) |i| {
+        const on_x = @abs(@abs(i.x) - 40) < 0.001 and @abs(i.y) <= 10.001;
+        const on_y = @abs(@abs(i.y) - 10) < 0.001 and @abs(i.x) <= 40.001;
+        try testing.expect(on_x or on_y);
+        if (on_y) sides[if (i.y < 0) 0 else 2] += 1 else sides[if (i.x > 0) 1 else 3] += 1;
+    }
+    // The long sides carry about four times the points of the short ones.
+    try testing.expect(sides[0] > sides[1] * 2 and sides[2] > sides[3] * 2 and sides[1] > 0 and sides[3] > 0);
+}
+
 test "rectangle and line spawn inside their extent" {
     const rect = burstOf(.{ .kind = .rectangle, .size = .{ 80, 20 } }, 0);
     const line = burstOf(.{ .kind = .line, .length = 60 }, 0);

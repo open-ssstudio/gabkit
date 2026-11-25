@@ -202,13 +202,13 @@ test "wire: a model with masks writes v8 and reads back; one without keeps its o
     const back = try uib.read(a, arena.allocator(), bytes);
     try testing.expect(back.nodes[1].local.mask);
     try testing.expect(!back.nodes[1].local.mask_show_graphic);
-    try testing.expectEqual(@as(u16, uib.version), std.mem.readInt(u16, bytes[4..6], .little));
+    try testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, bytes[4..6], .little));
 
     var plain = icon_nodes[0..].*;
     plain[1].local.mask = false;
     const old = try uib.write(a, model(&plain));
     defer a.free(old);
-    try testing.expect(std.mem.readInt(u16, old[4..6], .little) < uib.version);
+    try testing.expect(std.mem.readInt(u16, old[4..6], .little) < 8);
 }
 
 test "bake: a mask inside two masks is a located problem, including through a component instance" {

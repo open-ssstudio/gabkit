@@ -24,7 +24,7 @@ fn own(t: *Tree, n: *Node, map: Paint, slot: u16, masks: draw.MaskRefs, a: Alloc
     try ownGeometry(t, n, map, a, commands);
     if (slot == 0 and masks[0] == 0 and schema.equal(map.tint, draw.Color.white)) return;
     for (commands.items[start..]) |*command| switch (command.*) {
-        inline .quad, .solid, .nine_slice, .glyph => |*q, tag| {
+        inline .quad, .solid, .nine_slice, .glyph, .particles => |*q, tag| {
             q.paint_slot = slot;
             q.mask = masks;
             if (slot == 0) {
@@ -47,6 +47,7 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
         const command = shape(t, n, map, affine, tex) orelse return;
         try commands.append(a, command);
     };
+    if (n.p.particles != null) try commands.append(a, particlesCommand(t, n, map));
     if (n.p.text) |style| {
         var block = n.text_block orelse return;
         if (map.rotated) {
@@ -128,6 +129,28 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
             } });
         }
     }
+}
+
+/// The command of a UI particle node: instances live in canvas pixels from the node rectangle's centre.
+fn particlesCommand(t: *const Tree, n: *const Node, map: Paint) draw.Command {
+    const at = layout.origin(t);
+    const cx = @as(f64, n.rect.x) + @as(f64, n.rect.w) / 2;
+    const cy = @as(f64, n.rect.y) + @as(f64, n.rect.h) / 2;
+    const scale: f64 = t.scale;
+    const x = cx * map.sx + cy * map.xy + map.dx;
+    const y = cx * map.yx + cy * map.sy + map.dy;
+    return .{ .particles = .{
+        .node = @intCast((@intFromPtr(n) - @intFromPtr(t.nodes.ptr)) / @sizeOf(Node)),
+        .affine = .{
+            .xx = @floatCast(map.sx * scale),
+            .xy = @floatCast(map.xy * scale),
+            .yx = @floatCast(map.yx * scale),
+            .yy = @floatCast(map.sy * scale),
+            .dx = @floatCast(x * scale + at[0]),
+            .dy = @floatCast(y * scale + at[1]),
+        },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = n.p.alpha },
+    } };
 }
 
 /// The sprite or nine-slice command of a textured node; null when its source is empty.

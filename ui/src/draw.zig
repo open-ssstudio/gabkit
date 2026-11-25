@@ -88,6 +88,22 @@ fn sliceEdges(start: f32, extent: f32, border: f32, snapped: bool) [4]f32 {
     return .{ start, if (snapped) @floor(near + 0.5) else near, if (snapped) @floor(far + 0.5) else far, start + extent };
 }
 
+/// A UI particle effect at its place in the paint order (docs/ui-stack.md, "UI particles"). The commands carry no
+/// instances: the host draws the particles `gk_ui_fx` simulated this frame for `node`, so the cached list stays valid
+/// while they move. A point `(x, y)` of an instance is in canvas pixels from the node rectangle's centre, and `affine`
+/// takes it to the device pixels the node was emitted at (the node's paint pose, the canvas scale and origin included;
+/// it is never null). A paint slot moves the node later, as it does a quad: the drawer composes the slot's pose with
+/// `affine`, and with a slot of zero the ancestors' tint is already in `tint`.
+pub const Particles = struct {
+    /// The node's tree index (`Tree.slot`).
+    node: u32,
+    affine: Affine,
+    /// The node's own alpha and any static ancestor tint; it multiplies every instance.
+    tint: Color,
+    paint_slot: u16 = 0,
+    mask: MaskRefs = no_masks,
+};
+
 pub const Glyph = struct {
     atlas: u16,
     mode: text.GlyphMode,
@@ -115,6 +131,7 @@ pub const Command = union(enum) {
     solid: Solid,
     nine_slice: NineSlice,
     glyph: Glyph,
+    particles: Particles,
     scissor_push: Rect,
     /// Reference bounds translated by the slot’s whole-device-pixel offset.
     paint_scissor_push: struct { bounds: Rect, slot: u16 },
