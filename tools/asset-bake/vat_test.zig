@@ -183,6 +183,61 @@ test "the humanoid bakes to a VAT whose texels are the CPU skin of every frame" 
     try std.testing.expect(idle.aabb_min[1] > -0.1 and idle.aabb_max[1] < 1.95 and idle.aabb_max[1] > 1.7);
 }
 
+test "a rigid primitive under a joint is baked with the joint, in world space, every frame" {
+    const e = try Env.init();
+    defer e.deinit();
+    const text = try fx.humanoidGltfWith(std.testing.allocator, true);
+    defer std.testing.allocator.free(text);
+    try e.write("src/models/hero.gltf", text);
+    try e.write("src/models/hero.gltf.import.zon", on);
+    const r = try e.bake();
+    if (r.status != .ok) std.debug.print("{s}\n", .{r.err});
+    try std.testing.expectEqual(lib.Status.ok, r.status);
+    try std.testing.expect(!has(r.err, "warning"));
+    const p = try parseHero(r);
+    try std.testing.expect(p.v.matches(p.m));
+    try std.testing.expectEqual(@as(u32, 2), p.m.primitive_count);
+    try std.testing.expectEqual(@as(u32, 2), p.v.prim_count);
+    try std.testing.expectEqual(@as(u32, fx.humanoid_vertex_count + fx.weapon_vertex_count), p.v.vertex_count);
+    try std.testing.expectEqual(@as(u32, fx.humanoid_vertex_count), p.v.prim(1).vertex_base);
+
+    var rg = try Rigged.init(p);
+    defer rg.deinit();
+    // The sword node's transform below the lower right arm (its joint node): translate (0, -0.3, 0), a quarter turn about X.
+    const local: a3.Mat4 = .{ 1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, -0.3, 0, 1 };
+    const st = step(p.v);
+    const base = p.v.prim(1).vertex_base;
+    const sword = p.m.vertexBytes(1);
+    var moved = false;
+    for (0..3) |ci| {
+        const c = p.v.clip(@intCast(ci));
+        const secs: f32 = rg.duration(c.name);
+        var f: u32 = 0;
+        while (f < c.frame_count) : (f += 1) {
+            const n: f64 = @floatFromInt(c.frame_count);
+            const fi: f64 = @floatFromInt(f);
+            const t: f32 = @floatCast(if (c.loop) fi * secs / n else secs * fi / (n - 1));
+            try rg.pose(c.name, t);
+            const model = rg.inst.modelMatrices()[rg.rig.skeletons[0].skin_to_joint[7]];
+            const world = a3.mul(model, local);
+            var vi: usize = 0;
+            while (vi < fx.weapon_vertex_count) : (vi += 1) {
+                var raw: [3]f32 = undefined;
+                for (0..3) |k| raw[k] = @bitCast(std.mem.readInt(u32, sword[vi * mesh.format.vertex_stride + k * 4 ..][0..4], .little));
+                const ref = a3.transformPoint(world, raw);
+                const d = p.v.decode(c.start_frame + f, base + @as(u32, @intCast(vi)));
+                for (0..3) |k| try std.testing.expectApproxEqAbs(ref[k], d.position[k], st[k] + 1e-5);
+                if (ci == 2 and f == c.frame_count / 2 and vi == 0) {
+                    // The attack raises the arm: the sword is not where the bind pose leaves it.
+                    const rest = a3.transformPoint(local, raw);
+                    moved = dist(rest, d.position) > 0.1;
+                }
+            }
+        }
+    }
+    try std.testing.expect(moved);
+}
+
 test "loops are seamless and a one-shot ends on its last pose" {
     const e = try Env.init();
     defer e.deinit();

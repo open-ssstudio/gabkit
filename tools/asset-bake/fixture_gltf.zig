@@ -347,6 +347,21 @@ fn addMove(t: Allocator, b: *Builder, cs: *std.ArrayList(HumanoidChan), times: u
 /// the hips bob) and `attack` (0.8 s, the right arm raises and strikes, the torso twists). Node 0 is the mesh node; joint `j` is
 /// node `j + 1`. std only.
 pub fn humanoidGltf(a: Allocator) ![]u8 {
+    return humanoidGltfWith(a, false);
+}
+
+/// The sword of `humanoidGltfWith(a, true)`: one box (24 vertices, 12 triangles) in its own mesh, on its own node (node 13, no
+/// skin) under the right lower arm's joint node, turned a quarter about X so its blade points forward.
+pub const weapon_vertex_count = 24;
+pub const weapon_triangle_count = 12;
+pub const weapon_node = 13;
+pub const weapon_parent_node = 8;
+pub const weapon_translation = [3]f32{ 0, -0.3, 0 };
+pub const weapon_rotation = [4]f32{ std.math.sqrt1_2, 0, 0, std.math.sqrt1_2 };
+
+/// `humanoidGltf`, with a rigid sword on the right hand (`weapon`): a static mesh on a node below a joint, which a skin does not
+/// deform and a crowd bake must carry with the joint.
+pub fn humanoidGltfWith(a: Allocator, weapon: bool) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const t = arena.allocator();
@@ -404,6 +419,37 @@ pub fn humanoidGltf(a: Allocator) ![]u8 {
     var ibm: [12 * 16]f32 = undefined;
     for (0..12) |j| ibm[j * 16 ..][0..16].* = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -world[j][0], -world[j][1], -world[j][2], 1 };
     const a_ibm = try b.floats(&ibm, "MAT4", 0);
+    var wpos: [weapon_vertex_count * 3]f32 = undefined;
+    var wnrm: [weapon_vertex_count * 3]f32 = undefined;
+    var widx: [weapon_triangle_count * 3]u16 = undefined;
+    var wlo: [3]f32 = .{ 1e9, 1e9, 1e9 };
+    var whi: [3]f32 = .{ -1e9, -1e9, -1e9 };
+    var a_wpos: usize = 0;
+    var a_wnrm: usize = 0;
+    var a_widx: usize = 0;
+    if (weapon) {
+        const center = [3]f32{ 0, 0.3, 0 };
+        const half = [3]f32{ 0.025, 0.3, 0.025 };
+        var wi: usize = 0;
+        for (box_faces, 0..) |face, fi| {
+            const first: u16 = @intCast(wi);
+            for ([4][2]f32{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, 1 } }) |uv| {
+                var p: [3]f32 = undefined;
+                for (0..3) |k| p[k] = center[k] + face[0][k] * half[k] + uv[0] * face[1][k] * half[k] + uv[1] * face[2][k] * half[k];
+                wpos[wi * 3 ..][0..3].* = p;
+                wnrm[wi * 3 ..][0..3].* = face[0];
+                for (0..3) |k| {
+                    wlo[k] = @min(wlo[k], p[k]);
+                    whi[k] = @max(whi[k], p[k]);
+                }
+                wi += 1;
+            }
+            widx[fi * 6 ..][0..6].* = .{ first, first + 1, first + 2, first, first + 2, first + 3 };
+        }
+        a_wpos = try b.floats(&wpos, "VEC3", 34962);
+        a_wnrm = try b.floats(&wnrm, "VEC3", 34962);
+        a_widx = try b.data(std.mem.sliceAsBytes(&widx), 34963, 5123, widx.len, "SCALAR");
+    }
 
     // Clips. Joint numbers: 0 hips, 1 spine, 2 chest, 3 head, 4/5 upper/lower arm L, 6/7 R, 8/9 upper/lower leg L, 10/11 R.
     var chans: std.ArrayList(std.ArrayList(HumanoidChan)) = .empty;
@@ -462,10 +508,18 @@ pub fn humanoidGltf(a: Allocator) ![]u8 {
             try w.print("{d}", .{c + 1});
             first = false;
         };
+        if (weapon and j + 1 == weapon_parent_node) {
+            try w.writeAll(if (first) ",\"children\":[" else ",");
+            try w.print("{d}", .{@as(u32, weapon_node)});
+            first = false;
+        }
         if (!first) try w.writeAll("]");
         try w.writeAll("}");
     }
-    try w.print("],\"meshes\":[{{\"name\":\"humanoid\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d}}}]}}],", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
+    if (weapon) try w.print(",{{\"name\":\"sword\",\"mesh\":1,\"translation\":[{d},{d},{d}],\"rotation\":[{d},{d},{d},{d}]}}", .{ weapon_translation[0], weapon_translation[1], weapon_translation[2], weapon_rotation[0], weapon_rotation[1], weapon_rotation[2], weapon_rotation[3] });
+    try w.print("],\"meshes\":[{{\"name\":\"humanoid\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d}}}]}}", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
+    if (weapon) try w.print(",{{\"name\":\"sword\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d}}},\"indices\":{d}}}]}}", .{ a_wpos, a_wnrm, a_widx });
+    try w.writeAll("],");
     try w.writeAll("\"skins\":[{\"name\":\"humanoid\",\"joints\":[");
     for (0..12) |j| try w.print("{s}{d}", .{ if (j == 0) "" else ",", j + 1 });
     try w.print("],\"inverseBindMatrices\":{d}}}],\"animations\":[", .{a_ibm});
@@ -489,6 +543,7 @@ pub fn humanoidGltf(a: Allocator) ![]u8 {
         if (i != 0) try w.writeAll(",");
         try w.print("{{\"bufferView\":{d},\"componentType\":{d},\"count\":{d},\"type\":\"{s}\"", .{ ac.view, ac.comp, ac.count, ac.kind });
         if (i == a_pos) try w.print(",\"min\":[{d},{d},{d}],\"max\":[{d},{d},{d}]", .{ lo[0], lo[1], lo[2], hi[0], hi[1], hi[2] });
+        if (weapon and i == a_wpos) try w.print(",\"min\":[{d},{d},{d}],\"max\":[{d},{d},{d}]", .{ wlo[0], wlo[1], wlo[2], whi[0], whi[1], whi[2] });
         try w.writeAll("}");
     }
     while (b.bin.items.len % 4 != 0) try b.bin.append(t, 0);

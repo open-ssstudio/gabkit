@@ -8,7 +8,7 @@ const mesh_read = @import("read.zig");
 const Allocator = std.mem.Allocator;
 
 pub const magic = "GKVT".*;
-/// Version 1: one RGBA16 unorm atlas of baked skinned positions and octahedral normals.
+/// Version 1: one RGBA16 atlas (16-bit values over 65535) of baked skinned positions and octahedral normals.
 pub const format_version: u16 = 1;
 pub const alignment = 16;
 
@@ -368,7 +368,7 @@ pub const Vat = struct {
     }
 
     /// The whole texture, `tex_width * tex_height * 8` bytes of little-endian RGBA16 unorm texels, row-major from the top
-    /// row, as stored: the renderer uploads it unchanged as `R16G16B16A16_UNORM`. The section is 16-byte aligned inside the
+    /// row, as stored: a renderer uploads it unchanged (GabKit's as a storage buffer of 8-byte texels). The section is 16-byte aligned inside the
     /// blob, but the blob itself need not be, so do not cast the slice to a pointer of a wider type.
     pub fn texels(v: Vat) []const u8 {
         return v.bytes[v.data_off..][0 .. @as(usize, v.tex_width) * v.tex_height * texel_size];
@@ -412,7 +412,7 @@ pub const Vat = struct {
             const p = v.prim(i);
             if (p.mesh_primitive >= m.primitive_count) return false;
             const mp = m.primitive(p.mesh_primitive);
-            if (mp.skin == null or mp.vertex_count != p.vertex_count) return false;
+            if (mp.vertex_count != p.vertex_count) return false;
         }
         return true;
     }

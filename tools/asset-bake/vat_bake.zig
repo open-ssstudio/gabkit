@@ -4,6 +4,11 @@
 //! Sampling goes through the phase-1 runtime (`gk_anim3d`: the same ozz evaluation a game runs), so the texture shows what
 //! `Instance.evaluate` produces. The bake is a pure function of the mesh, the container and the settings. It runs the
 //! animation twice (first for the exact bounds, then to quantise over them) instead of keeping every frame in memory.
+//!
+//! What a crowd unit draws is the skinned primitives of `vat_skin` and the rigid ones under its joints: a static primitive
+//! whose node descends from a joint of the skin (a weapon or a helmet on a bone node) is baked as if fully weighted to that
+//! joint, its world-space positions per frame. Any other primitive is not in the VAT, so a crowd unit does not draw it (the
+//! baker warns, listing them).
 
 const std = @import("std");
 const gabkit = @import("gabkit");
@@ -32,6 +37,9 @@ pub const Vtx = struct {
     n: [3]f32,
     joints: [4]u16,
     w: [4]f32,
+    /// A rigid vertex (a static primitive on a joint's node, `p` and `n` already in that joint's node space): the skeleton
+    /// joint whose model matrix places it, instead of the skin matrices.
+    rigid: ?u16 = null,
 };
 
 pub const Skinned = struct { p: [3]f32, n: [3]f32 };
@@ -46,8 +54,16 @@ pub fn skinVertex(skin: []const Mat4, v: Vtx) Skinned {
         const sm = skin[j];
         for (0..16) |k| m[k] += w * sm[k];
     }
-    const p = v.p;
-    const n = v.n;
+    return place(m, v.p, v.n);
+}
+
+/// A vertex as the VAT stores it: skinned, or for a rigid one placed by its joint's model matrix (`model` is the skeleton's).
+pub fn poseVertex(skin: []const Mat4, model: []const Mat4, v: Vtx) Skinned {
+    if (v.rigid) |j| return place(model[j], v.p, v.n);
+    return skinVertex(skin, v);
+}
+
+fn place(m: Mat4, p: [3]f32, n: [3]f32) Skinned {
     const pos: [3]f32 = .{
         m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
         m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
@@ -63,6 +79,32 @@ pub fn skinVertex(skin: []const Mat4, v: Vtx) Skinned {
     return .{ .p = pos, .n = .{ nn[0] / len, nn[1] / len, nn[2] / len } };
 }
 
+/// A node's local matrix: translation * rotation * scale, column-major.
+fn localMatrix(n: mesh.Node) Mat4 {
+    const x = n.rotation[0];
+    const y = n.rotation[1];
+    const z = n.rotation[2];
+    const w = n.rotation[3];
+    const r = [3][3]f32{
+        .{ 1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w) },
+        .{ 2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w) },
+        .{ 2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y) },
+    };
+    var m: Mat4 = undefined;
+    for (0..3) |col| {
+        for (0..3) |row| m[col * 4 + row] = r[row][col] * n.scale[col];
+        m[col * 4 + 3] = 0;
+        m[12 + col] = n.translation[col];
+    }
+    m[15] = 1;
+    return m;
+}
+
+/// How a primitive that the skin does not deform is carried by a joint: the joint's skeleton index and the transform from the
+/// primitive's node to the joint's node (the product of the local matrices between them; the animation moves the joint, the
+/// ones below it are fixed).
+const Rigid = struct { joint: u16, local: Mat4 };
+
 fn i16At(b: []const u8, off: usize) i16 {
     return std.mem.readInt(i16, b[off..][0..2], .little);
 }
@@ -73,13 +115,13 @@ fn f32At(b: []const u8, off: usize) f32 {
 
 /// The decoded vertices of one primitive, appended to `out`: the position and snorm16 normal of the GKMS vertex and the
 /// skin vertex's joints and weights (normalised by 255 or 65535).
-fn gatherPrimitive(a: Allocator, out: *std.ArrayList(Vtx), m: mesh.Mesh, pi: u32) Allocator.Error!void {
+fn gatherPrimitive(a: Allocator, out: *std.ArrayList(Vtx), m: mesh.Mesh, pi: u32, rigid: ?Rigid) Allocator.Error!void {
     const p = m.primitive(pi);
-    const sk = m.skin(p.skin.?);
+    const sk = if (p.skin) |si| m.skin(si) else null;
     const verts = m.vertexBytes(pi);
-    const skin_verts = m.skinVertexBytes(pi);
-    const stride = sk.vertexStride();
-    const wsum: f32 = if (sk.wide) @floatFromInt(fmt_.skin_weight_sum_wide) else @floatFromInt(fmt_.skin_weight_sum_narrow);
+    const skin_verts = if (sk != null) m.skinVertexBytes(pi) else verts[0..0];
+    const stride = if (sk) |k| k.vertexStride() else 0;
+    const wsum: f32 = if (sk) |k| (if (k.wide) @floatFromInt(fmt_.skin_weight_sum_wide) else @floatFromInt(fmt_.skin_weight_sum_narrow)) else 1;
     var i: usize = 0;
     while (i < p.vertex_count) : (i += 1) {
         const v = verts[i * fmt_.vertex_stride ..][0..fmt_.vertex_stride];
@@ -90,20 +132,50 @@ fn gatherPrimitive(a: Allocator, out: *std.ArrayList(Vtx), m: mesh.Mesh, pi: u32
         for (0..3) |k| n[k] = @max(-1, @as(f32, @floatFromInt(i16At(v, fmt_.vertex_normal_offset + k * 2))) / 32767);
         const nl = @sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
         out_v.n = if (nl > 1e-6) .{ n[0] / nl, n[1] / nl, n[2] / nl } else .{ 0, 0, 1 };
-        for (0..fmt_.skin_influences) |q| {
-            if (sk.wide) {
-                out_v.joints[q] = std.mem.readInt(u16, sv[q * 2 ..][0..2], .little);
-                out_v.w[q] = @as(f32, @floatFromInt(std.mem.readInt(u16, sv[8 + q * 2 ..][0..2], .little))) / wsum;
-            } else {
-                out_v.joints[q] = sv[q];
-                out_v.w[q] = @as(f32, @floatFromInt(sv[4 + q])) / wsum;
+        out_v.rigid = null;
+        if (sk) |k| {
+            for (0..fmt_.skin_influences) |q| {
+                if (k.wide) {
+                    out_v.joints[q] = std.mem.readInt(u16, sv[q * 2 ..][0..2], .little);
+                    out_v.w[q] = @as(f32, @floatFromInt(std.mem.readInt(u16, sv[8 + q * 2 ..][0..2], .little))) / wsum;
+                } else {
+                    out_v.joints[q] = sv[q];
+                    out_v.w[q] = @as(f32, @floatFromInt(sv[4 + q])) / wsum;
+                }
             }
+        } else {
+            // Fully weighted to the joint: the primitive's node space is brought into the joint's node space once, here.
+            const r = rigid.?;
+            const placed = place(r.local, out_v.p, out_v.n);
+            out_v.p = placed.p;
+            out_v.n = placed.n;
+            out_v.joints = .{ 0, 0, 0, 0 };
+            out_v.w = .{ 1, 0, 0, 0 };
+            out_v.rigid = r.joint;
         }
         try out.append(a, out_v);
     }
 }
 
 /// One baked clip: its source, how many frames it samples, the rate stored for it and where its frames sit in time.
+/// The joint of `skin` that carries node `node` (the node itself, else the nearest ancestor that is one of its joints), and
+/// the transform from `node` to that joint's node; null when no joint of the skin is on the way up to the root.
+fn rigidOf(m: mesh.Mesh, skin: u32, skin_to_joint: []const u16, node: u32) ?Rigid {
+    const joints = m.skin(skin).joint_count;
+    var local: Mat4 = a3.identity;
+    var cur = node;
+    while (true) {
+        var j: u32 = 0;
+        while (j < joints) : (j += 1) {
+            if (m.skinJoint(skin, j).node == cur) return .{ .joint = skin_to_joint[j], .local = local };
+        }
+        const n = m.node(cur);
+        const parent = n.parent orelse return null;
+        local = a3.mul(localMatrix(n), local);
+        cur = parent;
+    }
+}
+
 const Plan = struct {
     clip: a3.ClipId,
     name: []const u8,
@@ -166,16 +238,50 @@ pub fn bake(sink: anim_bake.Sink, s: settings.Mesh, parsed: mesh.Mesh, mesh_byte
         if (!in_set) try sink.warn("vat_once names '{s}', which is not one of the baked vat clips", .{name});
     }
 
-    // The vertices: every primitive the skin deforms, in primitive-table order.
+    // The vertices: every primitive the skin deforms, and every static one on a node under one of its joints, in
+    // primitive-table order.
+    const skin_to_joint = rig.skeletons[sk_index].skin_to_joint;
+    const owner = try a.alloc(?u32, parsed.primitive_count);
+    @memset(owner, null);
+    var shared: u32 = 0;
+    var ni: u32 = 0;
+    while (ni < parsed.node_count) : (ni += 1) {
+        const mesh_ref = parsed.node(ni).mesh orelse continue;
+        const info = parsed.mesh(mesh_ref);
+        var k: u32 = 0;
+        while (k < info.primitive_count) : (k += 1) {
+            const at = info.first_primitive + k;
+            if (owner[at] == null) owner[at] = ni else shared += 1;
+        }
+    }
     var vertices: std.ArrayList(Vtx) = .empty;
     var prims: std.ArrayList(vat.PrimIn) = .empty;
+    var dropped: std.ArrayList(u32) = .empty;
     var pi: u32 = 0;
     while (pi < parsed.primitive_count) : (pi += 1) {
         const p = parsed.primitive(pi);
-        if (p.skin == null or p.skin.? != s.vat_skin) continue;
-        try gatherPrimitive(a, &vertices, parsed, pi);
+        if (p.skin) |ps| {
+            if (ps != s.vat_skin) {
+                try dropped.append(a, pi);
+                continue;
+            }
+            try gatherPrimitive(a, &vertices, parsed, pi, null);
+        } else {
+            const rigid = if (owner[pi]) |node| rigidOf(parsed, s.vat_skin, skin_to_joint, node) else null;
+            if (rigid == null) {
+                try dropped.append(a, pi);
+                continue;
+            }
+            try gatherPrimitive(a, &vertices, parsed, pi, rigid);
+        }
         try prims.append(a, .{ .mesh_primitive = pi, .vertex_count = p.vertex_count });
     }
+    if (dropped.items.len != 0) {
+        var list: std.Io.Writer.Allocating = .init(a);
+        for (dropped.items, 0..) |d, i| list.writer.print("{s}{d}", .{ if (i == 0) "" else ", ", d }) catch return error.OutOfMemory;
+        try sink.warn("vat: primitive(s) {s} are neither deformed by skin {d} nor rigid under one of its joints, so a crowd unit does not draw them", .{ list.written(), s.vat_skin });
+    }
+    if (shared != 0) try sink.warn("vat: {d} primitive(s) are placed by more than one node; the VAT bakes each once, for the first node that places it", .{shared});
     if (vertices.items.len == 0) return c.fail("vat: no primitive uses skin {d}", .{s.vat_skin});
     const vcount: u64 = vertices.items.len;
     if (vcount > std.math.maxInt(u32)) return c.fail("vat: too many skinned vertices ({d})", .{vcount});
@@ -226,8 +332,9 @@ pub fn bake(sink: anim_bake.Sink, s: settings.Mesh, parsed: mesh.Mesh, mesh_byte
         while (f < plan.frames) : (f += 1) {
             inst.evaluate(&.{.{ .clip = plan.clip, .time = plan.time(f), .loop = false }}) catch |e| return c.fail("internal error: sampling clip '{s}' failed: {s}", .{ plan.name, @errorName(e) });
             const skin = inst.skinMatrices();
+            const model = inst.modelMatrices();
             for (vertices.items) |v| {
-                const r = skinVertex(skin, v);
+                const r = poseVertex(skin, model, v);
                 if (!std.math.isFinite(r.p[0] + r.p[1] + r.p[2])) return c.fail("vat: clip '{s}' frame {d} skins a vertex to a non-finite position", .{ plan.name, f });
                 for (0..3) |k| {
                     box[0][k] = @min(box[0][k], r.p[k]);
@@ -258,9 +365,10 @@ pub fn bake(sink: anim_bake.Sink, s: settings.Mesh, parsed: mesh.Mesh, mesh_byte
         while (f < plan.frames) : (f += 1) {
             inst.evaluate(&.{.{ .clip = plan.clip, .time = plan.time(f), .loop = false }}) catch |e| return c.fail("internal error: sampling clip '{s}' failed: {s}", .{ plan.name, @errorName(e) });
             const skin = inst.skinMatrices();
+            const model = inst.modelMatrices();
             const base = (@as(usize, plan.start_frame) + f) * vertices.items.len;
             for (vertices.items, 0..) |v, vi| {
-                const r = skinVertex(skin, v);
+                const r = poseVertex(skin, model, v);
                 const q = vat.quantizePosition(bound_min, bound_max, r.p);
                 texels[base + vi] = .{ q[0], q[1], q[2], vat.encodeNormal(r.n) };
             }

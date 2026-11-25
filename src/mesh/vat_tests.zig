@@ -583,10 +583,11 @@ test "a VAT matches the mesh it was baked for and nothing else" {
     defer a.free(static_bytes);
     try std.testing.expect(!v.matches(try mesh.Mesh.parse(static_bytes)));
 
-    // Right hash, wrong primitive: a static primitive, a primitive past the table, another vertex count.
+    // Right hash, wrong primitive: a primitive past the table, another vertex count. A static primitive is fine: a rigid
+    // one carried by a joint is baked like a skinned one (the baker decides which, the reader checks the counts).
     const on_static = try vatFor(a, mesh_bytes, 0, 3);
     defer a.free(on_static);
-    try std.testing.expect(!(try Vat.parse(on_static)).matches(m));
+    try std.testing.expect((try Vat.parse(on_static)).matches(m));
     const past = try vatFor(a, mesh_bytes, 2, 3);
     defer a.free(past);
     try std.testing.expect(!(try Vat.parse(past)).matches(m));
