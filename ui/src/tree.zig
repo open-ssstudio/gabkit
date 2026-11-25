@@ -1660,7 +1660,7 @@ pub const Tree = struct {
             if (n.parent) |parent| t.markInk(parent);
         }
         if (old.visible != new.visible or old.clip != new.clip or old.mask != new.mask or
-            old.mask_show_graphic != new.mask_show_graphic or old.mask_invert != new.mask_invert)
+            old.mask_show_graphic != new.mask_show_graphic or old.mask_invert != new.mask_invert or old.view3d != new.view3d)
         {
             t.paint_full = true;
             t.markInk(id);
@@ -2103,6 +2103,7 @@ fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
         .mask => n.mask = v.boolean,
         .mask_show_graphic => n.mask_show_graphic = v.boolean,
         .mask_invert => n.mask_invert = v.boolean,
+        .view3d => n.view3d = @intCast(v.count),
         .alpha => n.alpha = v.byte,
         .tex => if (n.sprite) |*s| {
             s.tex = v.string;

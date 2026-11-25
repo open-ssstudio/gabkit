@@ -24,7 +24,7 @@ fn own(t: *Tree, n: *Node, map: Paint, slot: u16, masks: draw.MaskRefs, a: Alloc
     try ownGeometry(t, n, map, a, commands);
     if (slot == 0 and masks[0] == 0 and schema.equal(map.tint, draw.Color.white)) return;
     for (commands.items[start..]) |*command| switch (command.*) {
-        inline .quad, .solid, .nine_slice, .glyph, .particles => |*q, tag| {
+        inline .quad, .solid, .nine_slice, .glyph, .particles, .view3d => |*q, tag| {
             q.paint_slot = slot;
             q.mask = masks;
             if (slot == 0) {
@@ -42,6 +42,19 @@ fn own(t: *Tree, n: *Node, map: Paint, slot: u16, masks: draw.MaskRefs, a: Alloc
 fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(draw.Command)) Error!void {
     if (n.p.alpha == 0) return;
     const affine = map.affine(t, n.rect);
+    if (n.p.view3d != 0 and (!n.p.mask or n.p.mask_show_graphic)) {
+        var rect = n.rect;
+        if (map.rotated) {
+            rect.x = 0;
+            rect.y = 0;
+        }
+        try commands.append(a, .{ .view3d = .{
+            .id = n.p.view3d,
+            .dst = map.destination(t, rect),
+            .tint = .{ .r = 255, .g = 255, .b = 255, .a = n.p.alpha },
+            .affine = affine,
+        } });
+    }
     // A mask's sprite is its shape, drawn only when asked.
     if (n.texture) |tex| if (!n.p.mask or n.p.mask_show_graphic) {
         const command = shape(t, n, map, affine, tex) orelse {
@@ -259,6 +272,9 @@ pub const Cache = struct {
 
     a: Allocator,
     table_enabled: bool = false,
+    /// The list holds a `view3d` command. A rebuild recounts; a patch keeps every node's command count, so it cannot
+    /// change it.
+    has_view3d: bool = false,
     table_active: bool = false,
     table_saturated: bool = false,
     slots: std.ArrayList(Slot) = .empty,
@@ -338,6 +354,11 @@ pub const Cache = struct {
         }
         t.emit_epoch +%= 1;
         try c.walk(t, 0, .{}, 0, null);
+        c.has_view3d = false;
+        for (c.commands.items) |command| if (command == .view3d) {
+            c.has_view3d = true;
+            break;
+        };
         c.rebuilds += 1;
         c.record(t);
         return c.frame(t, true, null);
@@ -345,7 +366,7 @@ pub const Cache = struct {
 
     fn frame(c: Cache, t: *const Tree, changed: bool, span: ?Span) Frame {
         return .{
-            .list = .{ .textures = t.model.textures, .commands = c.commands.items, .paint_table = c.entries.items, .mask_table = c.masks.items },
+            .list = .{ .textures = t.model.textures, .commands = c.commands.items, .paint_table = c.entries.items, .mask_table = c.masks.items, .has_view3d = c.has_view3d },
             .changed = changed,
             .patched = span,
         };

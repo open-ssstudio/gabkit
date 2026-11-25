@@ -1435,7 +1435,7 @@ pub const Source = struct {
             .tint => if (sprite) two("sprite", "tint") else if (nine) two("nine", "tint") else if (has_text) two("text", "tint") else null,
             .text => if (has_text) two("text", "str") else null,
             .style, .font_file, .halign, .valign, .wrap, .max_lines, .line_height, .outline, .shrink => if (has_text) two("text", @tagName(prop)) else null,
-            .x_percent, .y_percent, .anchor, .pivot, .padding, .layout, .ignore_layout, .visible, .clip, .alpha, .rotation, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert, .hit_padding => one(@tagName(prop)),
+            .x_percent, .y_percent, .anchor, .pivot, .padding, .layout, .ignore_layout, .visible, .clip, .alpha, .rotation, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert, .hit_padding, .view3d => one(@tagName(prop)),
         };
     }
 

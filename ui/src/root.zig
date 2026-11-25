@@ -34,6 +34,7 @@ test {
     _ = @import("runtime_test.zig");
     _ = @import("mask_test.zig");
     _ = @import("hit_padding_test.zig");
+    _ = @import("view3d_test.zig");
 }
 
 pub const host = @import("host.zig");

@@ -37,6 +37,7 @@
                 .name = "Icon",
                 .size = .{ .w = .{ .texture = 50 }, .h = .{ .fit = 0 } },
                 .sprite = .{ .tex = "icon.png", .region = .{ 0, 0, 8, 8 }, .tint = "#123456" },
+                .view3d = 7,
             },
             .{
                 .name = "Caption",
@@ -73,6 +74,7 @@
                 .{ "", .layout, .{ .column = .{ .gap = 4 } } },
                 .{ "", .gap, 5 },
                 .{ "Icon", .ignore_layout, true },
+                .{ "Icon", .view3d, 9 },
                 .{ "Icon", .visible, true },
                 .{ "", .clip, false },
                 .{ "Icon", .tex, "alt.png" },

@@ -126,6 +126,9 @@ pub const Glyph = struct {
     pub const Outline = struct { width: f32, color: Color };
 };
 
+/// A 3D view: the host draws the scene registered under `id` as a quad over `dst`, tinted and masked like a sprite.
+pub const View3d = struct { id: u16, dst: Rect, tint: Color = Color.white, affine: ?Affine = null, paint_slot: u16 = 0, mask: MaskRefs = no_masks };
+
 pub const Command = union(enum) {
     quad: Quad,
     solid: Solid,
@@ -136,6 +139,7 @@ pub const Command = union(enum) {
     /// Reference bounds translated by the slot’s whole-device-pixel offset.
     paint_scissor_push: struct { bounds: Rect, slot: u16 },
     scissor_pop,
+    view3d: View3d,
 };
 
 /// Three std430 vec4s. Slot zero bypasses the transform and shares identity across layers.
@@ -174,4 +178,7 @@ pub const CommandList = struct {
     /// Baked assets. The host adds runtime registrations to its own table at their returned IDs.
     textures: []const @import("uib.zig").Texture,
     commands: []const Command,
+    /// Whether `commands` holds a `view3d` command. A host that draws no 3D view skips its per-frame scans of the list
+    /// when this is false.
+    has_view3d: bool = false,
 };

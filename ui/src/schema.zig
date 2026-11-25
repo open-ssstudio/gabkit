@@ -245,6 +245,8 @@ pub const Property = enum {
     mask_invert,
     /// Grows the hit rectangle by this many canvas pixels per side (horizontal, vertical); layout and paint stay.
     hit_padding,
+    /// The node is a 3D view: the host draws the scene registered under this id (zero: not a 3D view).
+    view3d,
 };
 
 pub const Value = union(enum) {
@@ -474,6 +476,8 @@ pub const Node = struct {
     particles: ?Particles = null,
     /// Canvas pixels the hit rectangle grows by on each side (horizontal, vertical). Layout and painting are unchanged.
     hit_padding: [2]f32 = .{ 0, 0 },
+    /// 3D view id the host resolves, zero for none (docs/ui-stack.md, "3D views"). Wire v11; appended last.
+    view3d: u16 = 0,
 };
 
 /// Where a UI particle effect emits.
@@ -583,7 +587,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
         .halign => .halign,
         .valign => .valign,
         .wrap => .wrap,
-        .max_lines => .count,
+        .max_lines, .view3d => .count,
         .anchor => .anchor,
         .pivot, .padding, .hit_padding => .pair,
         .layout => .layout,
@@ -629,6 +633,7 @@ pub fn property(node: Node, prop: Property) ?Value {
         .mask => .{ .boolean = node.mask },
         .mask_show_graphic => .{ .boolean = node.mask_show_graphic },
         .mask_invert => .{ .boolean = node.mask_invert },
+        .view3d => .{ .count = node.view3d },
         .alpha => .{ .byte = node.alpha },
         .tex => .{ .string = if (node.sprite) |s| s.tex else if (node.nine) |n| n.tex else return null },
         .region => .{ .region = if (node.sprite) |s| s.region else if (node.nine) |n| n.region else return null },
@@ -771,6 +776,7 @@ pub fn validValue(prop: Property, v: Value) bool {
             .line_height => n > 0,
             else => true,
         },
+        .count => |n| prop != .view3d or n <= std.math.maxInt(u16),
         .limit => |n| if (n) |bound| switch (prop) {
             .x_percent, .y_percent => std.math.isFinite(bound),
             else => nonnegative(bound),

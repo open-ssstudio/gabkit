@@ -387,5 +387,6 @@ fn sameCommand(a: draw.Command, b: draw.Command) bool {
         .scissor_push => |clip| sameRect(clip, b.scissor_push),
         .paint_scissor_push => |clip| schema.equal(clip, b.paint_scissor_push),
         .scissor_pop => true,
+        .view3d => |v| v.id == b.view3d.id and sameRect(v.dst, b.view3d.dst) and schema.equal(v.tint, b.view3d.tint) and schema.equal(v.affine, b.view3d.affine) and v.paint_slot == b.view3d.paint_slot and std.meta.eql(v.mask, b.view3d.mask),
     };
 }

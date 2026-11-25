@@ -1,4 +1,4 @@
-//! Little-endian GKUI v4 to v10. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4 to v11. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
@@ -11,8 +11,9 @@ pub const transition_version: u16 = 7;
 pub const mask_version: u16 = 8;
 const particles_version: u16 = 9;
 pub const hit_padding_version: u16 = 10;
+pub const view3d_version: u16 = 11;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = hit_padding_version;
+pub const version: u16 = view3d_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
@@ -206,6 +207,7 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if (T == schema.Node and isMaskField(name)) return mask_version;
     if (T == schema.Node and std.mem.eql(u8, name, "particles")) return particles_version;
     if (T == schema.Node and std.mem.eql(u8, name, "hit_padding")) return hit_padding_version;
+    if (T == schema.Node and std.mem.eql(u8, name, "view3d")) return view3d_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
     return 1;
@@ -254,6 +256,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
                 if (wire_version < scaler_version and T == schema.Property and std.mem.eql(u8, name, "ignore_safe_area")) continue;
                 if (wire_version < mask_version and T == schema.Property and isMaskField(name)) continue;
                 if (wire_version < hit_padding_version and T == schema.Property and std.mem.eql(u8, name, "hit_padding")) continue;
+                if (wire_version < view3d_version and T == schema.Property and std.mem.eql(u8, name, "view3d")) continue;
                 tags = tags ++ std.fmt.comptimePrint("{s}={d};", .{ name, @backingInt(@field(T, name)) });
             }
             break :blk tags ++ "}";
@@ -279,8 +282,13 @@ comptime {
         @compileError("GKUI v9 schema changed");
 }
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
+const view3d_schema_id: u64 = 0x132195791c8b3edd;
 comptime {
-    if (version != hit_padding_version) @compileError("pin the schema id of the new wire version");
+    if (version != view3d_version) @compileError("pin the schema id of the new wire version");
+}
+comptime {
+    if (schemaId(view3d_version) != view3d_schema_id)
+        @compileError("GKUI v11 schema changed");
 }
 comptime {
     if (schemaId(hit_padding_version) != hit_padding_schema_id)
@@ -385,7 +393,25 @@ pub fn usesParticles(model: Model) bool {
     return false;
 }
 
+/// True when the model needs the v11 field or property tag anywhere a property can be named.
+pub fn usesView3d(model: Model) bool {
+    for (model.documents) |doc| {
+        for (doc.exposes) |exposure| if (exposure.prop == .view3d) return true;
+        for (doc.states) |category| for (category.states) |state| {
+            for (state.set) |patch| if (patch.prop == .view3d) return true;
+            for (state.reset) |reset| if (reset.prop == .view3d) return true;
+        };
+    }
+    for (model.nodes) |node| {
+        const local = node.local;
+        if (local.view3d != 0 or local.authored_defaults & schema.propertyBit(.view3d) != 0) return true;
+        for (local.overrides) |patch| if (patch.prop == .view3d) return true;
+    }
+    return false;
+}
+
 fn wireVersion(model: Model) u16 {
+    if (usesView3d(model)) return view3d_version;
     if (usesHitPadding(model)) return hit_padding_version;
     if (usesParticles(model)) return particles_version;
     if (usesMask(model)) return mask_version;
@@ -443,6 +469,7 @@ fn writeAt(gpa: Allocator, model: Model, wire_version: u16) Encoder.Error![]alig
         mask_version => mask_schema_id,
         particles_version => particles_schema_id,
         hit_padding_version => hit_padding_schema_id,
+        view3d_version => view3d_schema_id,
         else => unreachable,
     });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
@@ -587,6 +614,7 @@ const Decoder = struct {
                 if (T == schema.Property and tag == .ignore_safe_area and r.wire_version < scaler_version) return error.BadUiBinary;
                 if (T == schema.Property and isMaskProperty(tag) and r.wire_version < mask_version) return error.BadUiBinary;
                 if (T == schema.Property and tag == .hit_padding and r.wire_version < hit_padding_version) return error.BadUiBinary;
+                if (T == schema.Property and tag == .view3d and r.wire_version < view3d_version) return error.BadUiBinary;
                 break :blk tag;
             },
             .optional => |info| if (try r.flag()) try r.value(info.child) else null,
@@ -607,6 +635,7 @@ const Decoder = struct {
                     8 => comptime minimumSize(info.child, mask_version),
                     particles_version => comptime minimumSize(info.child, particles_version),
                     hit_padding_version => comptime minimumSize(info.child, hit_padding_version),
+                    view3d_version => comptime minimumSize(info.child, view3d_version),
                     else => unreachable,
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -642,6 +671,8 @@ const Decoder = struct {
                 if (T == schema.Node and r.wire_version < mask_version and out.authored_defaults & maskBits() != 0)
                     return error.BadUiBinary;
                 if (T == schema.Node and r.wire_version < hit_padding_version and out.authored_defaults & hitPaddingBits() != 0)
+                    return error.BadUiBinary;
+                if (T == schema.Node and r.wire_version < view3d_version and out.authored_defaults & schema.propertyBit(.view3d) != 0)
                     return error.BadUiBinary;
                 break :blk out;
             },
@@ -705,6 +736,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         mask_version => mask_schema_id,
         particles_version => particles_schema_id,
         hit_padding_version => hit_padding_schema_id,
+        view3d_version => view3d_schema_id,
         else => return error.BadUiBinary,
     };
     const pool_off = get(u32, bytes, 20);
@@ -2467,4 +2499,100 @@ test "a v8 blob that names the hit_padding property is rejected" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), one));
+}
+
+fn view3dModel(nodes: []const Node, docs: []const Document) Model {
+    return .{ .textures = &.{}, .documents = docs, .nodes = nodes };
+}
+
+const view3d_doc: Document = .{ .name = "Screen", .kind = .screen, .canvas = .{ 100, 100 }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} };
+
+test "v11 round trips a 3D view node, and a model without one keeps its v4 to v10 bytes" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var nodes = [_]Node{
+        .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "View", .view3d = 7 } },
+    };
+    const model = view3dModel(&nodes, &.{view3d_doc});
+    const bytes = try write(a, model);
+    defer a.free(bytes);
+    try std.testing.expectEqual(view3d_version, get(u16, bytes, 4));
+    try std.testing.expectEqual(view3d_schema_id, get(u64, bytes, 24));
+    const back = try read(a, arena.allocator(), bytes);
+    try std.testing.expectEqual(@as(u16, 7), back.nodes[1].local.view3d);
+    try std.testing.expectEqualDeep(model, back);
+
+    nodes[1].local.view3d = std.math.maxInt(u16);
+    const edge = try write(a, model);
+    defer a.free(edge);
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), (try read(a, arena.allocator(), edge)).nodes[1].local.view3d);
+
+    nodes[1].local.view3d = 0;
+    const plain = try write(a, model);
+    defer a.free(plain);
+    try std.testing.expectEqual(letterbox_version, get(u16, plain, 4));
+    nodes[1].local.mask = true;
+    const masked = try write(a, model);
+    defer a.free(masked);
+    try std.testing.expectEqual(mask_version, get(u16, masked, 4));
+    try std.testing.expectEqual(mask_schema_id, get(u64, masked, 24));
+    try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), masked));
+    nodes[1].local.mask = false;
+    nodes[1].local.hit_padding = .{ 4, 4 };
+    const padded = try write(a, model);
+    defer a.free(padded);
+    try std.testing.expectEqual(hit_padding_version, get(u16, padded, 4));
+    try std.testing.expectEqual(hit_padding_schema_id, get(u64, padded, 24));
+}
+
+test "an exposure, a state patch or an override naming view3d forces v11" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var nodes = [_]Node{
+        .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "View" } },
+    };
+    var doc = view3d_doc;
+    doc.exposes = &.{.{ .name = "scene", .prop = .view3d }};
+    const exposed = try write(a, view3dModel(&nodes, &.{doc}));
+    defer a.free(exposed);
+    try std.testing.expectEqual(view3d_version, get(u16, exposed, 4));
+    try std.testing.expectEqualDeep(view3dModel(&nodes, &.{doc}), try read(a, arena.allocator(), exposed));
+
+    doc.exposes = &.{};
+    nodes[1].local.authored_defaults = schema.propertyBit(.view3d);
+    const authored = try write(a, view3dModel(&nodes, &.{doc}));
+    defer a.free(authored);
+    try std.testing.expectEqual(view3d_version, get(u16, authored, 4));
+}
+
+test "a v10 reader path rejects the view3d field, the property tag and the authored bit" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var nodes = [_]Node{
+        .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "View", .view3d = 7 } },
+    };
+    var doc = view3d_doc;
+    // The same blob relabelled as v10: the node record is one word longer than v10 allows.
+    const bytes = try write(a, view3dModel(&nodes, &.{doc}));
+    defer a.free(bytes);
+    put(u16, bytes, 4, hit_padding_version);
+    put(u64, bytes, 24, hit_padding_schema_id);
+    refreshHash(bytes);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), bytes));
+
+    // A property tag is rejected below v11 even when the node record is well formed.
+    nodes[1].local.view3d = 0;
+    doc.exposes = &.{.{ .name = "scene", .prop = .view3d }};
+    const forged = try writeAt(a, view3dModel(&nodes, &.{doc}), view3d_version);
+    defer a.free(forged);
+    put(u16, forged, 4, hit_padding_version);
+    put(u64, forged, 24, hit_padding_schema_id);
+    refreshHash(forged);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), forged));
 }

@@ -79,6 +79,7 @@ fn withValue(n: schema.Node, prop: schema.Property, v: schema.Value) ?schema.Nod
         .mask => o.mask = v.boolean,
         .mask_show_graphic => o.mask_show_graphic = v.boolean,
         .mask_invert => o.mask_invert = v.boolean,
+        .view3d => o.view3d = @intCast(v.count),
         .alpha => o.alpha = v.byte,
         .rotation => o.rotation = v.number,
         .tex => if (o.sprite) |*sp| {
@@ -955,7 +956,7 @@ fn samples(prop: schema.Property) []const schema.Value {
         .halign => &.{ .{ .halign = .end }, .{ .halign = .start } },
         .valign => &.{ .{ .valign = .center }, .{ .valign = .end } },
         .wrap => &.{ .{ .wrap = .none }, .{ .wrap = .word } },
-        .max_lines => &.{ .{ .count = 3 }, .{ .count = 0 } },
+        .max_lines, .view3d => &.{ .{ .count = 3 }, .{ .count = 0 } },
         .outline => &.{ .{ .outline = .{ .width = 2, .color = .{ 1, 2, 3 } } }, .{ .outline = null } },
         .shrink => &.{ .{ .shrink = .{ .min_scale = 0.5 } }, .{ .shrink = null } },
         .state => &.{},

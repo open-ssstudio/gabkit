@@ -483,6 +483,8 @@ pub const Renderer = struct {
                     clips[depth].apply(target);
                 },
                 .paint_scissor_push => return error.BadScissor,
+                // A 3D view needs the SDL host drawer; this backend draws nothing for it.
+                .view3d => {},
                 .scissor_pop => {
                     if (depth == 0) return error.BadScissor;
                     depth -= 1;

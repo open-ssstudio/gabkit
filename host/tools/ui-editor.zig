@@ -1768,6 +1768,7 @@ const Editor = struct {
             try e.rowFlag("Mask shows graphic", .mask_show_graphic, np.mask_show_graphic, false);
             try e.rowFlag("Mask invert", .mask_invert, np.mask_invert, false);
         }
+        try e.addBound(.{ .name = "View 3D id", .kind = .int, .value = .{ .int = np.view3d }, .default = .{ .int = 0 }, .min = 0, .max = 65535, .step = 1 }, .view3d);
         if (np.ignore_layout) try e.rowBool("Ignore layout", true);
         try e.addBound(.{ .name = "Alpha", .kind = .int, .value = .{ .int = np.alpha }, .default = .{ .int = 255 }, .min = 0, .max = 255, .step = 1 }, .alpha);
         try e.rowNum("Rotation", .rotation, np.rotation, -360, 360, 0);
@@ -3318,6 +3319,10 @@ const Editor = struct {
             },
             .alpha => switch (v) {
                 .int => |i| .{ .byte = @intCast(std.math.clamp(i, 0, 255)) },
+                else => null,
+            },
+            .view3d => switch (v) {
+                .int => |i| .{ .count = @intCast(std.math.clamp(i, 0, 65535)) },
                 else => null,
             },
             .visible, .clip, .mask, .mask_show_graphic, .mask_invert => switch (v) {

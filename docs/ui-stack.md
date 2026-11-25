@@ -1123,6 +1123,20 @@ Recipe and check: `cd host && zig build tooltip-demo` (window: hover or tap the 
 travel, drill twice with the third card below the second, swap, touch tap, swap and drill, a long-press on a button that must not click,
 the bottom and top edge flips, a device switch, a third card clear of both earlier ones, and zero allocation in the controls).
 
+### 3D views
+
+A node with `.view3d = N` (`u16`, zero is none; editor row "View 3D id") is a window onto a 3D scene the host registers
+under view id `N`. The emitter writes one `draw.Command.view3d` (`View3d`: `id`, `dst`, `tint` white with the node's
+alpha, `affine`, `paint_slot`, `mask`) where the node's sprite would go, before its text and children. The node needs
+no sprite or texture, and an alpha of 0 or an invisible node emits nothing. Like a mask node, a `.mask` node draws its
+view only with `.mask_show_graphic`.
+
+The host renders the registered scene into a texture of the node's pixel size and draws it as an ordinary quad in UI
+draw order, so scissors, soft masks and paint slots apply to it like to a sprite. The scene, its camera and its
+update cadence belong to the host, not to the UI tree. The raylib renderer and the shot tool draw nothing for a
+`view3d` command, since a 3D view needs the SDL host drawer. A tree without `view3d` emits byte-identical commands.
+Wire format: [ui-bin.md](formats/ui-bin.md), v11.
+
 ### View navigation
 
 `ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a
