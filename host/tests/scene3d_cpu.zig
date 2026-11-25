@@ -406,7 +406,7 @@ fn drew(h: *gpu.HeadlessDrawer, kind: anytype, prim: u32) bool {
     return false;
 }
 
-test "a model with two skins draws only the skin an instance's palette is for, and its static primitives always" {
+test "a model with two skins draws only the skin an instance's palette is for, and its static primitives once, with skin 0" {
     const a = testing.allocator;
     var h = try gpu.HeadlessDrawer.init(a, .{ .max_quads = 16 });
     defer h.deinit();
@@ -428,17 +428,17 @@ test "a model with two skins draws only the skin an instance's palette is for, a
     try testing.expectEqual(@as(u32, 2), stats.draws);
     try testing.expectEqual(@as(u32, 2 * 64), stats.palette_bytes);
     try testing.expect(drew(&h, .skin, 0) and drew(&h, .mesh, 2) and !drew(&h, .skin, 1));
-    // Skin 1 needs 3 matrices: 3 give its primitive skinned, the same (static) one beside it.
+    // Skin 1 needs 3 matrices: 3 give its primitive skinned; the static one rides on skin 0's instance, not this one.
     stats = try layers.run(&h, &.{.{ .mesh = mesh, .skin = pal[0..3], .skin_index = 1 }});
     try testing.expectEqual(@as(u32, 1), stats.skinned);
-    try testing.expectEqual(@as(u32, 2), stats.draws);
+    try testing.expectEqual(@as(u32, 1), stats.draws);
     try testing.expectEqual(@as(u32, 3 * 64), stats.palette_bytes);
-    try testing.expect(drew(&h, .skin, 1) and drew(&h, .mesh, 2) and !drew(&h, .skin, 0));
+    try testing.expect(drew(&h, .skin, 1) and !drew(&h, .mesh, 2) and !drew(&h, .skin, 0));
     // Skin 1 with the 2 matrices of skin 0: too short for it, so the whole model is its bind pose (three static draws).
     stats = try layers.run(&h, &.{.{ .mesh = mesh, .skin = pal[0..2], .skin_index = 1 }});
     try testing.expectEqual(@as(u32, 0), stats.skinned);
     try testing.expectEqual(@as(u32, 3), stats.draws);
-    // One instance per skin: both skinned primitives and the static one (instanced twice) draw: three draws.
+    // One instance per skin: both skinned primitives and the static one, drawn once: three draws, the static one single.
     stats = try layers.run(&h, &.{
         .{ .mesh = mesh, .skin = pal[0..2], .skin_index = 0 },
         .{ .mesh = mesh, .skin = pal[0..3], .skin_index = 1 },
@@ -446,6 +446,7 @@ test "a model with two skins draws only the skin an instance's palette is for, a
     try testing.expectEqual(@as(u32, 2), stats.skinned);
     try testing.expectEqual(@as(u32, 3), stats.draws);
     try testing.expectEqual(@as(u32, 5 * 64), stats.palette_bytes);
+    for (h.inner.scene.draws.items) |d| if (d.kind == .mesh) try testing.expectEqual(@as(u32, 1), d.count);
 }
 
 test "the skinned bound follows the joints' bind matrices: a rotated and translated armature is not culled where its vertices are" {
@@ -466,11 +467,18 @@ test "the skinned bound follows the joints' bind matrices: a rotated and transla
     try testing.expectEqual(@as(u32, 0), h.scene3dStats().culled);
     try testing.expectEqual(@as(u32, 1), h.scene3dStats().skinned);
     try testing.expectEqual(@as(u32, 1), h.scene3dStats().draws);
-    // Without its palette the same instance is the bind pose through its node's transform, 30 m off to the left: culled.
+    // Without its palette the same instance sits at the skeleton's rest pose (every joint's world times inverse bind is the
+    // armature's transform), so it does not jump: not culled, one static draw, its record the instance world times the armature.
     const bare = [_]gpu.Instance3d{.{ .mesh = mesh, .world = Rig.at(-30, 0, 0) }};
     const bare_layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = cameraAt10(), .instances = &bare } }};
     _ = try h.prepare(256, 256, .{ .layers = &bare_layers });
-    try testing.expectEqual(@as(u32, 1), h.scene3dStats().culled);
+    try testing.expectEqual(@as(u32, 0), h.scene3dStats().culled);
+    try testing.expectEqual(@as(u32, 0), h.scene3dStats().skinned);
+    try testing.expectEqual(@as(u32, 1), h.scene3dStats().draws);
+    try testing.expect(h.inner.scene.draws.items[0].kind == .mesh);
+    const r = h.inner.scene.records.items[0].v;
+    const want = [12]f32{ 0, 1, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0 };
+    for (want, r[0..12]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-5);
 }
 
 fn loadAndUnloadVat(a: std.mem.Allocator, mesh_bytes: []const u8, vat_bytes: []const u8) !void {
@@ -483,6 +491,24 @@ fn loadAndUnloadVat(a: std.mem.Allocator, mesh_bytes: []const u8, vat_bytes: []c
     h.unloadVat(first);
     try testing.expectEqual(@as(u32, 0), h.vatClipCount(first));
     _ = second;
+}
+
+test "an atlas over the limit is VatTooLarge, and nothing is left loaded" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    const bytes = try fixture.skinnedBlob(a, false, .{ 1, 1, 1, 1 });
+    defer a.free(bytes);
+    const rest = try fixture.palette(a, false, 0, 0);
+    defer a.free(rest);
+    const poses = [_]fixture.Pose{fixture.pose(rest)};
+    const vat_bytes = try fixture.vatBlob(a, bytes, &.{.{ .name = "one", .fps = 10, .loop = true, .poses = &poses }});
+    defer a.free(vat_bytes);
+    c.h.inner.scene.max_vat_bytes = 1; // any atlas is bigger
+    try testing.expectError(error.VatTooLarge, c.h.loadVat(c.strip, vat_bytes));
+    c.h.inner.scene.max_vat_bytes = 1 << 20;
+    const ok = try c.h.loadVat(c.strip, vat_bytes);
+    try testing.expectEqual(@as(u32, 1), c.h.vatClipCount(ok));
 }
 
 test "loading a VAT frees every allocation exactly once when an allocation fails" {

@@ -31,7 +31,7 @@ const view_bucket = 64;
 const depth_format = sdl.SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 /// The most bytes of VAT atlas one `loadVat` takes: the guaranteed minimum `maxStorageBufferRange` of Vulkan (128 MiB; Metal
 /// and D3D12 allow more). The atlas is read from a storage buffer (docs/3d.md "VAT crowds"), so this is the device limit.
-const max_vat_bytes: usize = 128 << 20;
+const default_max_vat_bytes: usize = 128 << 20;
 const record_floats = 24;
 /// A skinned model's default culling margin, as a fraction of its bind pose's longest edge (`State.setSkinMargin`).
 pub const default_skin_margin = 0.25;
@@ -464,6 +464,8 @@ pub const State = struct {
     palette: std.ArrayList([16]f32) = .empty,
     /// Per instance of the scene being built: its palette's first matrix in `palette`, once appended.
     skin_base: std.ArrayList(u32) = .empty,
+    /// The most bytes of atlas `loadVat` takes (`default_max_vat_bytes`; a test lowers it to trip the error with a small blob).
+    max_vat_bytes: usize = default_max_vat_bytes,
     items: std.ArrayList(SortItem) = .empty,
     skin_items: std.ArrayList(SortItem) = .empty,
     vat_items: std.ArrayList(SortItem) = .empty,
@@ -736,7 +738,9 @@ pub const State = struct {
                     .skin_wide = if (skin_info) |si| si.wide else false,
                     .joints = if (skin_info) |si| si.joint_count else 0,
                     .skin = prim.skin orelse 0,
-                    // Without a palette a skinned primitive draws in its bind pose with its node's transform, as a static one.
+                    // Without a palette a skinned primitive draws in its bind pose through the static pipeline, placed by its
+                    // node's transform; below, a skin whose joints agree on one rest matrix replaces that (glTF ignores the
+                    // node transform of a skinned mesh).
                     .aabb = bind.transform(use.world),
                     .local = use.world,
                     .identity = use.identity,
@@ -749,14 +753,27 @@ pub const State = struct {
                     // box through every joint's bind matrix (`world * inverse bind`, which is the identity for a model
                     // whose inverse binds undo the joints' worlds, and the armature's own transform when they do not).
                     var box: g3.Aabb = .{ .min = inf, .max = inf.neg() };
+                    var rest: ?Mat4 = null;
+                    var rest_agrees = true;
                     var j: u32 = 0;
                     while (j < si.joint_count) : (j += 1) {
                         const joint = mesh.skinJoint(prim.skin.?, j);
-                        const joint_world = if (joint.node < mesh.node_count) worlds[joint.node] else Mat4.identity;
-                        const moved = bind.transform(joint_world.mul(.{ .m = joint.ibm }));
+                        std.debug.assert(joint.node < mesh.node_count); // `Mesh.parse` checked it
+                        const bind_matrix = worlds[joint.node].mul(.{ .m = joint.ibm });
+                        const moved = bind.transform(bind_matrix);
                         box = .{ .min = box.min.min(moved.min), .max = box.max.max(moved.max) };
+                        if (rest) |r| {
+                            rest_agrees = rest_agrees and nearMatrix(r, bind_matrix);
+                        } else rest = bind_matrix;
                     }
                     rec.skin_aabb = box;
+                    if (rest_agrees) if (rest) |r| {
+                        // The bind pose the palette starts from: the fallback without a palette sits there, so an instance
+                        // does not jump when its palette drops.
+                        rec.aabb = bind.transform(r);
+                        rec.local = r;
+                        rec.identity = std.mem.eql(f32, &r.m, &Mat4.identity.m);
+                    };
                     skin_min = skin_min.min(box.min);
                     skin_max = skin_max.max(box.max);
                 } else {
@@ -875,6 +892,12 @@ pub const State = struct {
         };
     }
 
+    /// Whether two matrices are the same up to float noise (relative to their entries, at least 1e-4 absolute).
+    fn nearMatrix(a: Mat4, b: Mat4) bool {
+        for (a.m, b.m) |x, y| if (@abs(x - y) > 1e-4 * @max(1, @max(@abs(x), @abs(y)))) return false;
+        return true;
+    }
+
     fn releasePrim(s: *State, p: PrimRec) void {
         if (s.headless or !p.owner) return;
         const device = s.device orelse return;
@@ -938,7 +961,7 @@ pub const State = struct {
         const rec = s.meshRec(mesh) orelse return error.DeadMesh;
         if (vat.mesh_hash != rec.hash) return error.VatMismatch;
         const data = vat.texels();
-        if (data.len > max_vat_bytes) return error.VatTooLarge;
+        if (data.len > s.max_vat_bytes) return error.VatTooLarge;
         const size: [3]f32 = .{ vat.bound_max[0] - vat.bound_min[0], vat.bound_max[1] - vat.bound_min[1], vat.bound_max[2] - vat.bound_min[2] };
         // From here `made` owns everything (the slices and the buffer), and one errdefer releases what it holds at the time.
         var made: VatRec = .{
@@ -1256,9 +1279,11 @@ pub const State = struct {
             const margin: f32 = if (skin_mode) @max(inst.skin_margin orelse rec.skin_margin, 0) else 0;
             var box = rec.aabb;
             var bounding = rec.sphere;
+            // In palette mode the static primitives ride on skin 0's instance (one instance per skin must not draw them again).
+            const statics = !skin_mode or inst.skin_index == 0;
             if (skin_mode) {
                 box = grown(rec.skin_aabb, margin);
-                if (rec.has_static) box = .{ .min = box.min.min(rec.static_aabb.min), .max = box.max.max(rec.static_aabb.max) };
+                if (statics and rec.has_static) box = .{ .min = box.min.min(rec.static_aabb.min), .max = box.max.max(rec.static_aabb.max) };
                 bounding = .{ .center = box.center(), .radius = box.halfExtent().length() };
             }
             const sphere = bounding.transform(inst.world);
@@ -1271,6 +1296,7 @@ pub const State = struct {
             for (rec.prims, 0..) |*prim, pi| {
                 const skinned = skin_mode and prim.joints != 0;
                 if (skinned and prim.skin != inst.skin_index) continue;
+                if (prim.joints == 0 and !statics) continue;
                 if (rec.prims.len > 1) {
                     const pbox = if (skinned) grown(prim.skin_aabb, margin) else prim.aabb;
                     if (frustum.cullAabb(pbox.transform(inst.world)) == .outside) continue;
