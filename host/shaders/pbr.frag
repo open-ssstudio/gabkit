@@ -147,9 +147,10 @@ vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, floa
     uint k = uint(clamp(slice, 0.0, grid.z - 1.0));
     uint i = uint(clamp((gl_FragCoord.x - screen.x) * screen.z, 0.0, grid.x - 1.0));
     uint j = uint(clamp((gl_FragCoord.y - screen.y) * screen.w, 0.0, grid.y - 1.0));
-    uint cell = (k * ny + j) * nx + i;
+    // A NaN depth or position must not index past the cell table (a cell is a 32-bit word of the light buffer).
+    uint cell = min((k * ny + j) * nx + i, uint(grid.x * grid.y * grid.z) - 1u);
     uint entry = lit[lit_info.z + (cell >> 2u)][cell & 3u];
-    uint count = entry & 255u;
+    uint count = min(entry & 255u, 48u);
     uint first = entry >> 8u;
     for (uint e = 0u; e < count; ++e) {
         uint at = first + e;

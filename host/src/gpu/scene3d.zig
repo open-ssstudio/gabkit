@@ -144,8 +144,8 @@ pub const Billboard = struct {
 
 pub const LightKind = enum { point, spot };
 
-/// A dynamic light (docs/3d.md "Lights and shadows"). `intensity` is in the sun's units: a surface facing the light at one
-/// metre, white and diffuse, is lit to `intensity` (HDR, no upper bound). The reach is the windowed inverse square
+/// A dynamic light (docs/3d.md "Lights and shadows"). `intensity` is in the sun's units, so a white diffuse surface facing the light at
+/// one metre is lit to about 0.94 x `intensity` (the 0.0625 in the falloff keeps it finite near the light; HDR, no upper bound). The reach is the windowed inverse square
 /// `saturate(1 - (d / range)^4)^2 / (d^2 + 0.0625)`: smooth to exactly zero at `range`.
 pub const Light = struct {
     kind: LightKind = .point,
@@ -185,6 +185,19 @@ pub const Shadows = struct {
     /// `depth_bias` texels before the lookup.
     normal_bias: f32 = 1.5,
     depth_bias: f32 = 1.0,
+    /// The most texels either side of the shadow atlas may have (512 to 16384). Settings whose atlas would be larger have
+    /// their resolutions halved until it fits, counted in `Stats.shadow_resolution_clamped`.
+    max_atlas_side: u32 = lights3d.atlas_side_default,
+};
+
+/// What `Drawer.prepareLights` should get ready: the lit pipelines for the static meshes always, for skinned and VAT geometry
+/// on request, the shadow pipelines and the shadow atlas of `shadows` (null: lights without shadows, which still bind a small
+/// dummy map), and `sun`: whether the scenes have a sun that casts (cascades in the atlas).
+pub const LightsHint = struct {
+    shadows: ?Shadows = null,
+    sun: bool = true,
+    skinned: bool = false,
+    vat: bool = false,
 };
 
 pub const Scene3d = struct {
@@ -517,6 +530,8 @@ pub const Stats = struct {
     shadow_views: u32 = 0,
     /// Lights that asked for a shadow past the spot or point budget.
     shadow_lights_over_budget: u32 = 0,
+    /// Scenes whose shadow resolutions were lowered to keep the atlas within `Shadows.max_atlas_side`.
+    shadow_resolution_clamped: u32 = 0,
 };
 
 pub const max_lights = lights3d.max_lights;
@@ -525,6 +540,8 @@ pub const max_lights_per_cluster = lights3d.max_per_cluster;
 /// Per-instance world bounds for the shadow casters of one scene, computed once and tested against each shadow map.
 const CasterBound = struct { box: g3.Aabb, center: Vec3, radius: f32, ok: bool, skin_mode: bool, statics: bool };
 const CasterGroup = struct { kind: DrawKind, mesh: u32, prim: u16, variant: u8, wide: bool, aux: u32, count: u32 = 0, base: u32 = 0, fill: u32 = 0 };
+/// One slot of the caster group index: valid when its stamp is the current view's.
+const GroupSlot = struct { stamp: u32 = 0, group: u32 = 0 };
 const CasterItem = struct { a: u32, b: u32, g: u32 };
 /// A shadow slice the light buffer holds: 4 matrix columns, the atlas rectangle and the bias parameters.
 const Slice = struct { matrix: [16]f32, rect: lights3d.Rect, params: [4]f32 };
@@ -607,6 +624,9 @@ pub const State = struct {
     sh_vat: std.ArrayList(CasterBound) = .empty,
     sh_items: std.ArrayList(CasterItem) = .empty,
     sh_groups: std.ArrayList(CasterGroup) = .empty,
+    /// Open-addressing index over `sh_groups` (stamped, so a new view needs no clearing).
+    sh_table: []GroupSlot = &.{},
+    sh_stamp: u32 = 0,
 
     pub fn init(a: std.mem.Allocator, headless: bool) State {
         return .{ .a = a, .headless = headless };
@@ -657,6 +677,7 @@ pub const State = struct {
         s.sh_vat.deinit(s.a);
         s.sh_items.deinit(s.a);
         s.sh_groups.deinit(s.a);
+        if (s.sh_table.len != 0) s.a.free(s.sh_table);
     }
 
     pub fn reset(s: *State) void {
@@ -1276,6 +1297,36 @@ pub const State = struct {
         return @as(u32, 1) << @intCast(variant_count * 3 + variant);
     }
 
+    /// Builds the lit and shadow pipelines and the shadow atlas that scenes with these settings will need, now, at a frame
+    /// boundary (`Drawer.prepareLights`). The masks only grow, so it is idempotent and a later frame that needs more builds the rest.
+    pub fn prepareLights(s: *State, device: dev.Device, hint: LightsHint) !void {
+        s.lit_mask |= (1 << 6) - 1;
+        s.shadow_mask |= 0b11;
+        if (hint.skinned) {
+            s.lit_mask |= ((@as(u32, 1) << (variant_count * 2)) - 1) << variant_count;
+            s.shadow_mask |= 0b111100;
+        }
+        if (hint.vat) {
+            s.lit_mask |= ((@as(u32, 1) << variant_count) - 1) << (variant_count * 3);
+            s.shadow_mask |= 0b11000000;
+        }
+        const settings = hint.shadows orelse Shadows{};
+        const cascades: u32 = if (hint.shadows != null and hint.sun) std.math.clamp(@as(u32, settings.cascades), 1, lights3d.max_cascades) else 0;
+        const spots: u32 = if (hint.shadows != null) @min(settings.spots, lights3d.max_shadow_spots) else 0;
+        const points: u32 = if (hint.shadows != null) @min(settings.points, lights3d.max_shadow_points) else 0;
+        const cap = std.math.clamp(settings.max_atlas_side, lights3d.atlas_side_min, lights3d.atlas_side_max);
+        const layout = lights3d.AtlasLayout.fit(cascades, clampRes(settings.sun_resolution, 64, 4096), spots, points, clampRes(settings.light_resolution, 64, 2048), cap).layout;
+        s.atlas_need = .{ @max(s.atlas_need[0], layout.width), @max(s.atlas_need[1], layout.height) };
+        s.lit_frame = true;
+        defer {
+            s.lit_frame = false;
+            s.atlas_need = .{ 0, 0 };
+        }
+        try s.ensureLit(device);
+        try s.ensureShadow(device);
+        try s.ensureAtlas(device);
+    }
+
     /// Builds the lit pipelines a frame has asked for (`lit_mask`) and a target format lacks. Frame boundary only.
     fn ensureLit(s: *State, device: dev.Device) !void {
         if (s.lit_mask == 0) return;
@@ -1534,6 +1585,7 @@ pub const State = struct {
         s.skin_base.clearRetainingCapacity();
         if (palette_bound != 0) s.skin_base.appendNTimesAssumeCapacity(no_base, scene.instances.len);
         const draws_begin: u32 = @intCast(s.draws.items.len);
+        const anim_before = s.anim_mask;
         // Culling: sphere first, then the box, then each primitive's box. An instance with a usable palette is bounded by its
         // skinned primitives' joint-placed boxes grown by the margin (plus its static primitives); any other is exactly as
         // before skinning existed, whatever its primitives.
@@ -1761,6 +1813,8 @@ pub const State = struct {
         const travel: ?Vec3 = if (sun) |l| Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0)) else null;
         const lit = try s.buildLighting(&scene, cam, view, frustum, vp, travel, prim_bound);
         if (lit != null) {
+            // A lit scene draws its skinned and VAT geometry through the lit pipelines: the unlit ones are not needed for it.
+            s.anim_mask = anim_before;
             for (s.draws.items[draws_begin..draws_end]) |*d| switch (d.kind) {
                 .mesh => s.lit_mask |= litMeshBit(d.variant),
                 .skin => s.lit_mask |= litSkinBit(d.variant, s.meshes.items[d.mesh].rec.?.prims[d.prim].skin_wide),
@@ -1806,7 +1860,7 @@ pub const State = struct {
     }
 
     fn spotAngles(l: *const Light) [2]f32 {
-        const outer = if (std.math.isFinite(l.outer_angle)) std.math.clamp(l.outer_angle, 0.02, 1.55) else 0.6;
+        const outer = if (std.math.isFinite(l.outer_angle)) std.math.clamp(l.outer_angle, 0.02, lights3d.max_spot_angle) else 0.6;
         const inner = if (std.math.isFinite(l.inner_angle)) std.math.clamp(l.inner_angle, 0, outer - 0.005) else outer * 0.5;
         return .{ inner, outer };
     }
@@ -1821,11 +1875,14 @@ pub const State = struct {
         const settings = scene.shadows orelse Shadows{};
         const have_shadows = scene.shadows != null;
         const cascades: u32 = if (sun_on) std.math.clamp(@as(u32, settings.cascades), 1, lights3d.max_cascades) else 0;
-        const sun_res = clampRes(settings.sun_resolution, 64, 4096);
-        const light_res = clampRes(settings.light_resolution, 64, 2048);
         const budget_spots: u32 = if (have_shadows) @min(settings.spots, lights3d.max_shadow_spots) else 0;
         const budget_points: u32 = if (have_shadows) @min(settings.points, lights3d.max_shadow_points) else 0;
-        const layout = lights3d.AtlasLayout.init(cascades, sun_res, budget_spots, budget_points, light_res);
+        const atlas_cap = std.math.clamp(settings.max_atlas_side, lights3d.atlas_side_min, lights3d.atlas_side_max);
+        const fitted = lights3d.AtlasLayout.fit(cascades, clampRes(settings.sun_resolution, 64, 4096), budget_spots, budget_points, clampRes(settings.light_resolution, 64, 2048), atlas_cap);
+        const layout = fitted.layout;
+        const sun_res = layout.sun_res;
+        const light_res = layout.light_res;
+        if (fitted.clamped) s.stats.shadow_resolution_clamped += 1;
         s.atlas_need[0] = @max(s.atlas_need[0], layout.width);
         s.atlas_need[1] = @max(s.atlas_need[1], layout.height);
         s.lit_frame = true;
@@ -2003,7 +2060,7 @@ pub const State = struct {
                 .depth_map = .{ near, far, grid.scale(), @floatFromInt(n_lights) },
                 .view_z = .{ -view.m[2], -view.m[6], -view.m[10], -view.m[14] },
                 .screen = .{ 0, 0, 0, 0 },
-                .sun_shadow = .{ if (sun_on) @floatFromInt(cascades) else 0, max_depth * 0.9, max_depth, 0 },
+                .sun_shadow = .{ if (sun_on) @floatFromInt(cascades) else 0, max_depth - 0.1 * (max_depth - near), max_depth, 0 },
                 .splits = splits,
                 .shadow_bias = .{ settings.normal_bias, settings.depth_bias, 0, 0 },
             },
@@ -2075,20 +2132,49 @@ pub const State = struct {
         }
     }
 
-    fn casterGroup(groups: *std.ArrayList(CasterGroup), last: *usize, g: CasterGroup) u32 {
+    /// The group of `g`'s (kind, mesh, primitive, aux) in this view, appended on its first sight. A hash index keeps it O(1)
+    /// per primitive however many groups the view has.
+    fn casterGroup(s: *State, last: *usize, g: CasterGroup) u32 {
+        const groups = &s.sh_groups;
         if (last.* < groups.items.len) {
             const l = &groups.items[last.*];
             if (l.kind == g.kind and l.mesh == g.mesh and l.prim == g.prim and l.aux == g.aux) return @intCast(last.*);
         }
-        for (groups.items, 0..) |*x, i| {
+        const mask = s.sh_table.len - 1;
+        var h: u64 = (@as(u64, g.mesh) << 32 | g.aux) *% 0x9E3779B97F4A7C15;
+        h ^= (@as(u64, g.prim) << 2 | @intFromEnum(g.kind)) *% 0xC2B2AE3D27D4EB4F;
+        var i: usize = @intCast((h ^ (h >> 29)) & mask);
+        while (true) : (i = (i + 1) & mask) {
+            const slot = &s.sh_table[i];
+            if (slot.stamp != s.sh_stamp) {
+                groups.appendAssumeCapacity(g);
+                slot.* = .{ .stamp = s.sh_stamp, .group = @intCast(groups.items.len - 1) };
+                last.* = groups.items.len - 1;
+                return slot.group;
+            }
+            const x = &groups.items[slot.group];
             if (x.kind == g.kind and x.mesh == g.mesh and x.prim == g.prim and x.aux == g.aux) {
-                last.* = i;
-                return @intCast(i);
+                last.* = slot.group;
+                return slot.group;
             }
         }
-        groups.appendAssumeCapacity(g);
-        last.* = groups.items.len - 1;
-        return @intCast(last.*);
+    }
+
+    /// Sizes the group index for a view of at most `n` groups (a power of two over twice that) and starts a new stamp. Grows
+    /// only when the instance count does, never while warm.
+    fn beginGroups(s: *State, n: usize) !void {
+        const want = std.math.ceilPowerOfTwo(usize, @max(n * 2, 16)) catch return error.OutOfMemory;
+        if (s.sh_table.len < want) {
+            if (s.sh_table.len != 0) s.a.free(s.sh_table);
+            s.sh_table = try s.a.alloc(GroupSlot, want);
+            @memset(s.sh_table, .{});
+            s.sh_stamp = 0;
+        }
+        s.sh_stamp +%= 1;
+        if (s.sh_stamp == 0) {
+            @memset(s.sh_table, .{});
+            s.sh_stamp = 1;
+        }
     }
 
     /// Culls the scene's instances against one shadow map and appends their records and draws (one per mesh primitive, the
@@ -2099,6 +2185,7 @@ pub const State = struct {
         s.sh_groups.clearRetainingCapacity();
         try s.sh_items.ensureTotalCapacity(s.a, prim_bound);
         try s.sh_groups.ensureTotalCapacity(s.a, prim_bound);
+        try s.beginGroups(prim_bound);
         var min_t: f32 = std.math.inf(f32);
         var last: usize = std.math.maxInt(usize);
         var casters: u32 = 0;
@@ -2119,7 +2206,7 @@ pub const State = struct {
                     s.palette.appendSliceAssumeCapacity(inst.skin.?[0..joints]);
                     s.stats.palette_bytes += joints * 64;
                 }
-                const g = casterGroup(&s.sh_groups, &last, .{ .kind = if (skinned) .skin else .mesh, .mesh = slot, .prim = @intCast(pi), .variant = prim.variant, .wide = skinned and prim.skin_wide, .aux = 0 });
+                const g = casterGroup(s, &last, .{ .kind = if (skinned) .skin else .mesh, .mesh = slot, .prim = @intCast(pi), .variant = prim.variant, .wide = skinned and prim.skin_wide, .aux = 0 });
                 s.sh_groups.items[g].count += 1;
                 s.sh_items.appendAssumeCapacity(.{ .a = @intCast(n), .b = @intCast(pi), .g = g });
                 drew = true;
@@ -2137,7 +2224,7 @@ pub const State = struct {
             var drew = false;
             for (rec.prims, 0..) |*prim, pi| {
                 if (prim.variant >= 4 or vat.bases[prim.gk_index] == no_vat_base) continue;
-                const g = casterGroup(&s.sh_groups, &last, .{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(pi), .variant = prim.variant, .wide = false, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
+                const g = casterGroup(s, &last, .{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(pi), .variant = prim.variant, .wide = false, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
                 s.sh_groups.items[g].count += 1;
                 s.sh_items.appendAssumeCapacity(.{ .a = @intCast(n), .b = @intCast(pi), .g = g });
                 drew = true;

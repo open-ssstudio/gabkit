@@ -325,6 +325,176 @@ test "shadow settings without a sun and without lights render exactly the unlit 
     try testing.expectEqualSlices(u8, &sun_plain, &rig.pixels);
 }
 
+test "two lit scenes in one frame, the second with a lamp, each read their own chunk of the light buffer and their own shadows" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{ ground(rig), boxAt(rig, 0, 1, 0, 2) };
+    const sun: gpu.Lighting3d = .{ .sun = .{ .direction = .{ 1, -1, 0 }, .intensity = 1 }, .ambient = .{ .flat = .{ 0.05, 0.05, 0.05 } } };
+    const left_vp: g3.Viewport = .{ .x = 0, .y = 0, .width = 128, .height = 64 };
+    const right_vp: g3.Viewport = .{ .x = 0, .y = 64, .width = 128, .height = 64 };
+    var cam = lookCamera(Vec3.init(0, 14, 12), Vec3.init(1, 0, 0));
+    cam.projection.perspective.aspect = 2;
+    const settings: gpu.Shadows3d = .{ .cascades = 2, .sun_resolution = 512, .light_resolution = 256, .max_distance = 40 };
+    var lights = [_]gpu.Light3d{.{ .position = .{ -3, 4, 0 }, .range = 8, .intensity = 6, .shadow = true }};
+    const scenes = [2]gpu.Scene3d{
+        .{ .camera = cam, .viewport = left_vp, .clear = .{ .color_depth = grey }, .lighting = sun, .instances = &list, .shadows = settings },
+        .{ .camera = cam, .viewport = right_vp, .clear = .none, .lighting = sun, .instances = &list, .lights = &lights, .shadows = settings },
+    };
+    const layers = [_]gpu.Layer{ .{ .scene3d = scenes[0] }, .{ .scene3d = scenes[1] } };
+    try rig.render(.{ .layers = &layers });
+    const state = &rig.drawer.scene;
+    try testing.expectEqual(@as(usize, 2), state.scenes.items.len);
+    try testing.expect(state.scenes.items[0].lit_extra.lit_info[0] == 0 and state.scenes.items[1].lit_extra.lit_info[0] > 0);
+    // The ground behind the box (away from the sun) is dark in both halves, the open ground beside it is bright.
+    for ([2]g3.Viewport{ left_vp, right_vp }) |vp| {
+        const behind = cam.project(Vec3.init(2.2, 0, 0), vp).?;
+        const open = cam.project(Vec3.init(-4, 0, 1), vp).?;
+        const shaded = lum(rig.px(@intFromFloat(behind.x), @intFromFloat(behind.y)));
+        const bright = lum(rig.px(@intFromFloat(open.x), @intFromFloat(open.y)));
+        try testing.expect(bright > 90);
+        try testing.expect(shaded < bright * 0.4);
+    }
+}
+
+test "a light near the top edge of the view lights the ground there and nowhere else" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cam = lookCamera(Vec3.init(0, 9, 7), Vec3.init(0, 0, 0));
+    const list = [_]gpu.Instance3d{ground(rig)};
+    // The ground point whose pixel row is near the top.
+    var z: f32 = -2;
+    var row: usize = size;
+    while (z > -40) : (z -= 1) {
+        const at = pixelOf(cam, Vec3.init(0, 0, z));
+        row = at[1];
+        if (row < 10) break;
+    }
+    try testing.expect(row < 10);
+    const lamp = [_]gpu.Light3d{.{ .position = .{ 0, 1, z }, .range = 3, .intensity = 5 }};
+    try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = dark, .instances = &list, .lights = &lamp });
+    try testing.expect(lumAt(rig, cam, Vec3.init(0, 0, z)) > 30);
+    // The middle and the bottom of the view are not touched by it.
+    try testing.expectEqual(@as(f32, 0), lumAt(rig, cam, Vec3.init(0, 0, 0)));
+    try testing.expectEqual(@as(f32, 0), lumAt(rig, cam, Vec3.init(0, 0, 4)));
+}
+
+test "shadow resolutions are lowered to fit the atlas cap, counted, and the shadow still falls" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cam = lookCamera(Vec3.init(0, 14, 12), Vec3.init(1, 0, 0));
+    const list = [_]gpu.Instance3d{ ground(rig), boxAt(rig, 0, 1, 0, 2) };
+    const lighting: gpu.Lighting3d = .{ .sun = .{ .direction = .{ 1, -1, 0 }, .intensity = 1 }, .ambient = .{ .flat = .{ 0.05, 0.05, 0.05 } } };
+    try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = lighting, .instances = &list, .shadows = .{ .cascades = 2, .sun_resolution = 4096, .light_resolution = 2048, .max_distance = 40, .max_atlas_side = 1024 } });
+    const stats = rig.drawer.scene3dStats();
+    try testing.expectEqual(@as(u32, 1), stats.shadow_resolution_clamped);
+    try testing.expect(rig.drawer.scene.atlas_size[0] <= 1024 and rig.drawer.scene.atlas_size[1] <= 1024);
+    try testing.expect(lumAt(rig, cam, Vec3.init(2.2, 0, 0)) < lumAt(rig, cam, Vec3.init(-3, 0, 0)) * 0.4);
+}
+
+test "prepareLights builds the lit and shadow pipelines and the atlas, so the first lit frame creates nothing" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const settings: gpu.Shadows3d = .{ .cascades = 2, .sun_resolution = 256, .light_resolution = 128, .spots = 1, .points = 1 };
+    try rig.drawer.prepareLights(.{ .shadows = settings });
+    const state = &rig.drawer.scene;
+    const lit_before = state.pipes[0].pipes.lit;
+    const shadow_before = state.shadow_pipes;
+    const atlas_before = state.atlas;
+    const size_before = state.atlas_size;
+    try testing.expect(atlas_before != null);
+    try testing.expect(lit_before[0] != null or lit_before[1] != null);
+    const list = [_]gpu.Instance3d{ ground(rig), boxAt(rig, 0, 1, 0, 2) };
+    // The target's own depth buffer is made by the first 3D frame whatever it draws: get it out of the way.
+    try shoot(rig, .{ .camera = lookCamera(Vec3.init(0, 9, 8), Vec3.zero), .instances = &list });
+    const textures = gpu.gpu_counters.textures_created;
+    const violations = gpu.gpu_counters.violations;
+    var lamp = [_]gpu.Light3d{.{ .position = .{ 0, 3, 0 }, .range = 8, .shadow = true }};
+    const lighting: gpu.Lighting3d = .{ .sun = .{ .direction = .{ 1, -1, 0 } } };
+    try rig.renderComposed(.{ .layers = &.{.{ .scene3d = .{ .camera = lookCamera(Vec3.init(0, 9, 8), Vec3.zero), .lighting = lighting, .instances = &list, .lights = &lamp, .shadows = settings } }} });
+    try testing.expectEqual(@as(u32, 2 + 6), rig.drawer.scene3dStats().shadow_views);
+    try testing.expectEqualSlices(?*anyopaque, @ptrCast(&lit_before), @ptrCast(&state.pipes[0].pipes.lit));
+    try testing.expectEqualSlices(?*anyopaque, @ptrCast(&shadow_before), @ptrCast(&state.shadow_pipes));
+    try testing.expect(state.atlas == atlas_before and state.atlas_size[0] == size_before[0] and state.atlas_size[1] == size_before[1]);
+    try testing.expectEqual(textures, gpu.gpu_counters.textures_created);
+    try testing.expectEqual(violations, gpu.gpu_counters.violations);
+    // Inside the compose window it refuses.
+    gpu.Guard.compose_open = true;
+    defer gpu.Guard.compose_open = false;
+    try testing.expectError(error.Scene3dPreparedWhileComposing, rig.drawer.prepareLights(.{}));
+}
+
+test "a lit scene of skinned geometry builds no unlit skinned pipeline" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const skinned_bytes = try fixture.skinnedBlob(a, false, strip_color);
+    defer a.free(skinned_bytes);
+    const model = try rig.drawer.loadMesh(skinned_bytes, null);
+    const pal = try fixture.palette(a, false, 0.3, 0);
+    defer a.free(pal);
+    const list = [_]gpu.Instance3d{.{ .mesh = model, .skin = pal }};
+    const cam = lookCamera(Vec3.init(0, 1, 5), Vec3.init(0, 1, 0));
+    var lamp = [_]gpu.Light3d{.{ .position = .{ 0, 2, 3 }, .range = 8 }};
+    try shoot(rig, .{ .camera = cam, .instances = &list, .lights = &lamp });
+    try testing.expectEqual(@as(u32, 0), rig.drawer.scene.anim_mask);
+    try testing.expect(rig.drawer.scene3dStats().skinned == 1);
+    try shoot(rig, .{ .camera = cam, .instances = &list });
+    try testing.expect(rig.drawer.scene.anim_mask != 0);
+}
+
+test "the sun's shadow fades over a tenth of the depth span, however far the near plane is" {
+    var rig = try Cpu.init(testing.allocator);
+    defer rig.h.deinit();
+    var cam = g3.Camera.ortho(30, 1.6, 85, 155, .metal);
+    cam.lookAt(Vec3.init(0, 70, 100), Vec3.zero, Vec3.unit_y);
+    const list = [_]gpu.Instance3d{.{ .mesh = rig.cube }};
+    _ = try rig.prepare(.{ .camera = cam, .instances = &list, .shadows = .{ .cascades = 2 } });
+    const info = rig.h.inner.scene.scenes.items[0].lit_extra.sun_shadow;
+    // Max depth is the far plane, 155; the fade is its last tenth of the span from the near plane (85): 148 to 155.
+    try testing.expectApproxEqAbs(@as(f32, 155), info[2], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 148), info[1], 1e-3);
+    // A perspective camera with a small near plane fades over the last tenth of its (about) distance as before.
+    _ = try rig.prepare(.{ .camera = cpuCamera(), .instances = &list, .shadows = .{ .cascades = 2, .max_distance = 50 } });
+    const p = rig.h.inner.scene.scenes.items[0].lit_extra.sun_shadow;
+    try testing.expectApproxEqAbs(@as(f32, 50), p[2], 1e-3);
+    try testing.expect(p[1] > 45 and p[1] < 46);
+}
+
+test "the largest shadow settings are fitted under the atlas cap" {
+    var rig = try Cpu.init(testing.allocator);
+    defer rig.h.deinit();
+    var lights: [8]gpu.Light3d = undefined;
+    for (&lights, 0..) |*l, i| l.* = .{ .kind = if (i < 4) .spot else .point, .position = .{ @as(f32, @floatFromInt(i)) - 4, 3, 0 }, .range = 6, .shadow = true };
+    const list = [_]gpu.Instance3d{.{ .mesh = rig.cube }};
+    const stats = try rig.prepare(.{ .camera = cpuCamera(), .instances = &list, .lights = &lights, .shadows = .{ .cascades = 4, .sun_resolution = 4096, .light_resolution = 2048, .spots = 4, .points = 4 } });
+    try testing.expectEqual(@as(u32, 1), stats.shadow_resolution_clamped);
+    try testing.expect(rig.h.inner.scene.atlas_need[0] <= 8192 and rig.h.inner.scene.atlas_need[1] <= 8192);
+    try testing.expect(rig.h.inner.scene.atlas_need[0] >= 64);
+    // A cap the settings fit under changes nothing.
+    const fits = try rig.prepare(.{ .camera = cpuCamera(), .instances = &list, .lights = &lights, .shadows = .{ .cascades = 2, .sun_resolution = 1024, .light_resolution = 512 } });
+    try testing.expectEqual(@as(u32, 0), fits.shadow_resolution_clamped);
+}
+
+test "the group index keeps shadow draws one per mesh and primitive however many instances there are" {
+    var rig = try Cpu.init(testing.allocator);
+    defer rig.h.deinit();
+    const a = testing.allocator;
+    const sphere_bytes = try host.shapes.sphere(a, 0.5, 8, 4, .{}, &.{});
+    defer a.free(sphere_bytes);
+    const sphere = try rig.h.loadMesh(sphere_bytes, null);
+    const list = try a.alloc(gpu.Instance3d, 3000);
+    defer a.free(list);
+    for (list, 0..) |*inst, i| inst.* = .{ .mesh = if (i % 3 == 0) sphere else rig.cube, .world = Mat4.translation(Vec3.init(@as(f32, @floatFromInt(i % 60)) * 0.2 - 6, 0.5, @as(f32, @floatFromInt(i / 60)) * 0.2 - 5)) };
+    const stats = try rig.prepare(.{ .camera = cpuCamera(), .instances = list, .shadows = .{ .cascades = 2 } });
+    // Two meshes, one primitive each: two draws per cascade, at most.
+    try testing.expectEqual(@as(u32, 2 * 2), stats.shadow_draws);
+    try testing.expect(stats.shadow_casters_cascade[0] > 1000);
+}
+
 // -- the CPU half: budgets, caps and counters ------------------------------------------------------------------------
 
 const Cpu = struct {

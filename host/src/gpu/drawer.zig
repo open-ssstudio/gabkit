@@ -83,6 +83,7 @@ pub const Billboard3d = s3.Billboard;
 pub const Light3d = s3.Light;
 pub const LightKind3d = s3.LightKind;
 pub const Shadows3d = s3.Shadows;
+pub const LightsHint3d = s3.LightsHint;
 pub const BillboardMode = s3.BillboardMode;
 pub const Lighting3d = s3.Lighting;
 pub const Sun3d = s3.Sun;
@@ -3899,6 +3900,20 @@ pub const Drawer = struct {
         try drawer.buildScene3d(if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.swapchain_format else null);
     }
 
+    /// Builds what scenes with lights and shadows need, now: the lit pipelines (static meshes, and skinned and VAT geometry when
+    /// `hint` says so), the shadow caster pipelines, and the shadow atlas sized for `hint.shadows`, so a loading screen pays for
+    /// them and the first lit frame creates nothing (docs/3d.md "Lights and shadows"). It calls `prepare3d` first; call it
+    /// again after the swapchain format is known if the first call ran before the window's first frame. Frame boundary only
+    /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer.
+    pub fn prepareLights(drawer: *Drawer, hint: LightsHint3d) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.prepare3d();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.prepareLights(drawer.device, hint);
+    }
+
     /// Parses a GKMS mesh (docs/formats/mesh.md) and uploads its buffers. Frame boundary only
     /// (`error.MeshLoadedWhileComposing`): no allocation or GPU work happens per frame afterwards. `resolver` maps a
     /// material's image path to a texture the game loaded; no resolver, an unknown path or a failed texture falls back to
@@ -4316,7 +4331,22 @@ pub const Drawer = struct {
             if (drawer.scene.lit.items.len != 0) {
                 digest.add(0x6c697433);
                 digest.add(drawer.scene.lit.items.len);
-                for (drawer.scene.lit.items) |w| digest.value(w, 1);
+                // The light and slice records are floats (quantised like every float here), the cluster cells and the light
+                // index list integers: each scene's chunk says where one kind ends and the next begins.
+                const words = drawer.scene.lit.items;
+                for (drawer.scene.scenes.items, 0..) |scene, n| {
+                    if (!scene.lit) continue;
+                    const info = scene.lit_extra.lit_info;
+                    var end: usize = words.len;
+                    for (drawer.scene.scenes.items[n + 1 ..]) |next| if (next.lit) {
+                        end = next.lit_extra.lit_info[0];
+                        break;
+                    };
+                    digest.value(info, 1);
+                    digest.value(.{ scene.lit_extra.grid, scene.lit_extra.depth_map, scene.lit_extra.sun_shadow, scene.lit_extra.splits, scene.lit_extra.shadow_bias }, 1024);
+                    for (words[info[0]..info[2]]) |w| digest.value(@as([4]f32, @bitCast(w)), 1024);
+                    for (words[info[2]..end]) |w| digest.value(w, 1);
+                }
                 digest.add(drawer.scene.shadow_views.items.len);
                 for (drawer.scene.shadow_views.items) |v| digest.value(.{ v.matrix, v.rect, v.draws_end - v.draws_begin }, 1024);
                 for (drawer.scene.shadow_draws.items) |sd| digest.value(.{ @backingInt(sd.kind), sd.mesh, sd.prim, sd.variant, sd.first, sd.count, sd.aux }, 1);

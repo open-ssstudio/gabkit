@@ -12,6 +12,12 @@ pub const Mat4 = g3.Mat4;
 pub const Aabb = g3.Aabb;
 
 /// Lights one scene submits per frame past which the rest are dropped (in submission order, and counted).
+/// The widest spot half angle (radians) the light list and the shadow map both accept: just under 90 degrees.
+pub const max_spot_angle: f32 = 1.5;
+/// The default and the bounds of the atlas side the settings may reach (`Shadows.max_atlas_side`).
+pub const atlas_side_default: u32 = 8192;
+pub const atlas_side_min: u32 = 512;
+pub const atlas_side_max: u32 = 16384;
 pub const max_lights = 1024;
 /// Lights one cluster holds; the rest of a crowded cluster are dropped (nearest the camera is not preserved: the light list
 /// order decides) and the cluster counts as an overflow.
@@ -433,7 +439,7 @@ pub fn perspectiveMatrix(eye: Vec3, dir: Vec3, fov: f32, near: f32, far: f32) Ma
 /// The shadow map of a spot light: the matrix, and the world size of a texel at one metre (`2 tan(half fov) / res`).
 pub fn spotShadow(position: Vec3, dir: Vec3, outer: f32, range: f32, res: u32) struct { matrix: Mat4, texel_per_metre: f32 } {
     const r: f32 = @floatFromInt(res);
-    const tan_half = @tan(std.math.clamp(outer, 0.01, 1.5)) * (1 + 6 / r);
+    const tan_half = @tan(std.math.clamp(outer, 0.01, max_spot_angle)) * (1 + 6 / r);
     const half = std.math.atan(tan_half);
     return .{
         .matrix = perspectiveMatrix(position, dir, 2 * half, shadowNear(range), range),
@@ -477,11 +483,44 @@ pub const AtlasLayout = struct {
         const sun_w: u32 = if (cascades == 0) 0 else @min(cascades, 2) * sun_res;
         const sun_h: u32 = if (cascades == 0) 0 else (cascades + 1) / 2 * sun_res;
         const tiles = spots + 6 * points;
-        const wanted_cols = if (tiles == 0) 0 else if (sun_w >= light_res) sun_w / light_res else @min(tiles, 4);
+        // Light tiles fill the width the cascades already take, or a near-square block when that is narrower.
+        const square = std.math.sqrt(@as(f32, @floatFromInt(tiles)));
+        const wanted_cols: u32 = if (tiles == 0) 0 else @min(tiles, @max(sun_w / light_res, @as(u32, @intFromFloat(@ceil(square)))));
         const w = @max(sun_w, wanted_cols * light_res);
         const cols = if (light_res == 0) 0 else w / light_res;
         const rows = if (tiles == 0) 0 else (tiles + cols - 1) / cols;
         return .{ .width = w, .height = sun_h + rows * light_res, .cascades = cascades, .sun_res = sun_res, .light_res = light_res, .sun_height = sun_h, .columns = cols, .tiles = tiles };
+    }
+
+    pub const Fitted = struct { layout: AtlasLayout, clamped: bool };
+
+    /// The layout for these settings, with one resolution halved at a time (the one whose halving leaves the atlas closest to
+    /// the cap; the larger on a tie) until both sides are at most `cap` texels, so the atlas never exceeds what a GPU can create.
+    /// A pure function of its arguments, like `init`.
+    pub fn fit(cascades: u32, sun_res: u32, spots: u32, points: u32, light_res: u32, cap: u32) Fitted {
+        var sr = sun_res;
+        var lr = light_res;
+        var clamped = false;
+        var l = init(cascades, sr, spots, points, lr);
+        const tiles = spots + 6 * points;
+        while ((l.width > cap or l.height > cap) and (sr > 64 or lr > 64)) {
+            clamped = true;
+            const can_sun = cascades != 0 and sr > 64;
+            const can_light = tiles != 0 and lr > 64;
+            if (can_sun and can_light) {
+                const a = init(cascades, sr / 2, spots, points, lr);
+                const b = init(cascades, sr, spots, points, lr / 2);
+                const over_a = (a.width -| cap) + (a.height -| cap);
+                const over_b = (b.width -| cap) + (b.height -| cap);
+                if (over_b < over_a or (over_b == over_a and lr > sr)) lr /= 2 else sr /= 2;
+            } else if (can_sun) {
+                sr /= 2;
+            } else if (can_light) {
+                lr /= 2;
+            } else break;
+            l = init(cascades, sr, spots, points, lr);
+        }
+        return .{ .layout = l, .clamped = clamped };
     }
 
     pub fn cascadeRect(l: AtlasLayout, i: u32) Rect {
@@ -733,4 +772,38 @@ test "a point light's six faces together cover every direction" {
         }
         try testing.expect(hits >= 1);
     }
+}
+
+test "the atlas of the largest settings is fitted under the cap by lowering resolutions, and the layout stays valid" {
+    for ([_]u32{ 8192, 4096, 2048 }) |cap| {
+        const f = AtlasLayout.fit(4, 4096, 4, 4, 2048, cap);
+        const l = f.layout;
+        try testing.expect(f.clamped);
+        try testing.expect(l.width <= cap and l.height <= cap);
+        try testing.expect(l.sun_res >= 64 and l.light_res >= 64);
+        var rects: [max_cascades + max_shadow_spots + 6 * max_shadow_points]Rect = undefined;
+        var n: usize = 0;
+        for (0..l.cascades) |i| {
+            rects[n] = l.cascadeRect(@intCast(i));
+            n += 1;
+        }
+        for (0..l.tiles) |i| {
+            rects[n] = l.lightRect(@intCast(i));
+            n += 1;
+        }
+        for (rects[0..n], 0..) |r, i| {
+            try testing.expect(r.x + r.w <= l.width and r.y + r.h <= l.height);
+            for (rects[0..i]) |o| try testing.expect(r.x >= o.x + o.w or o.x >= r.x + r.w or r.y >= o.y + o.h or o.y >= r.y + r.h);
+        }
+    }
+    // Settings that fit are untouched; a mid setting that used to overflow 8192 is squared up and fits.
+    const same = AtlasLayout.fit(2, 1024, 4, 2, 512, 8192);
+    try testing.expect(!same.clamped and same.layout.sun_res == 1024 and same.layout.light_res == 512);
+    const mid = AtlasLayout.fit(3, 2048, 4, 4, 1024, 8192);
+    try testing.expect(mid.layout.width <= 8192 and mid.layout.height <= 8192);
+    // Light tiles are packed squarer than a single column of cascades' width: 28 tiles of 512 under no sun are 6 columns.
+    const lights_only = AtlasLayout.init(0, 1024, 4, 4, 512);
+    try testing.expectEqual(@as(u32, 6), lights_only.columns);
+    try testing.expectEqual(@as(u32, 3072), lights_only.width);
+    try testing.expectEqual(@as(u32, 2560), lights_only.height);
 }
