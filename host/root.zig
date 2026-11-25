@@ -52,6 +52,8 @@ pub const shaders = struct {
     /// Soft-mask variants of `sprite_straight`, `sprite_straight_array` and `glyph` (shaders/mask.glsl).
     pub const sprite_mask = .{ @embedFile("shaders/sprite-mask.frag.spv"), @embedFile("shaders/sprite-mask.frag.msl") };
     pub const sprite_mask_array = .{ @embedFile("shaders/sprite-mask-array.frag.spv"), @embedFile("shaders/sprite-mask-array.frag.msl") };
+    /// `sprite_mask` for particle runs: array texture, premultiplied-over or additive (`sprite_mask_array` is the straight one).
+    pub const sprite_mask_shared = .{ @embedFile("shaders/sprite-mask-shared.frag.spv"), @embedFile("shaders/sprite-mask-shared.frag.msl") };
     pub const glyph_mask = .{ @embedFile("shaders/glyph-mask.frag.spv"), @embedFile("shaders/glyph-mask.frag.msl") };
     /// Post-processing (docs/host.md "Render targets and post-processing"): the fullscreen triangle, the bloom
     /// downsample (plain and with the threshold prefilter), the additive bloom upsample and the fused composite.
@@ -104,6 +106,7 @@ test {
     _ = profiler;
     _ = image;
     _ = @import("src/gpu/batch.zig");
+    _ = @import("src/gpu/uiparticles.zig");
     _ = @import("src/gpu/materials.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/post.zig");
@@ -136,6 +139,7 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "glyph.frag", "glyph.frag" },
         .{ "sprite-mask.frag", "sprite-mask.frag", "mask.glsl" },
         .{ "sprite-mask-array.frag", "sprite-mask.frag", "mask.glsl" },
+        .{ "sprite-mask-shared.frag", "sprite-mask-shared.frag", "mask.glsl" },
         .{ "glyph-mask.frag", "glyph-mask.frag", "mask.glsl" },
         .{ "post.vert", "post.vert" },
         .{ "post-down.frag", "post-down.frag" },

@@ -10,6 +10,7 @@ const atlas = @import("atlas.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
 const softmask = @import("softmask.zig");
+const uiparticles = @import("uiparticles.zig");
 const postfx = @import("post.zig");
 const lighting = @import("light.zig");
 const materials = @import("materials.zig");
@@ -225,6 +226,23 @@ pub const UiLayer = struct {
     /// Commands changed since revision -% 1 in the first layer, as reported by Screen.collect.
     /// Leave null for a rebuild or a change to shared textures or filters.
     patched: ?ui.emit.Cache.Span = null,
+    /// This frame's instances for the `.particles` commands (UI effect nodes, docs/host.md "UI particles"). Null for a
+    /// layer with none, which is the only kind the first-layer geometry cache serves: a layer with a list is prepared
+    /// fresh each frame, because its particle runs change every frame.
+    particles: ?[]const UiParticles = null,
+};
+
+/// The instances of one UI effect node and blend for a frame: a `.particles` command draws every entry whose `node`
+/// is its own, in list order, at the command's place in draw order (clip, mask and paint pose included).
+pub const UiParticles = struct {
+    /// The node's tree index, `draw.Particles.node`.
+    node: u32,
+    sheet: SpriteSheet,
+    blend: Blend = .premultiplied_alpha,
+    filter: ?Filter = null,
+    /// In the node's local space: canvas pixels from the node's rectangle centre, `sheet`-sized as a `ParticleLayer`'s
+    /// instances are (scale 1 = the region's texels). The drawer places them with the command's affine.
+    instances: []const ParticleInstance,
 };
 
 /// A layer that code outside the drawer records and draws, so the drawer depends on none of it. The only user is
@@ -1007,6 +1025,8 @@ pub const Drawer = struct {
     visible_runs: std.ArrayList(batch.Run) = .empty,
     sprite_draws: std.ArrayList(SpriteDraw) = .empty,
     particle_draws: std.ArrayList(ParticleDraw) = .empty,
+    /// The placed instances of this frame's UI effect nodes (`prepareParticles`); the draws above point into it.
+    particle_scratch: std.ArrayList(ParticleInstance) = .empty,
     external_draws: std.ArrayList(ExternalLayer) = .empty,
     /// Post composites of the frame being prepared (`Run.post` indexes it) and the post state: tier, targets.
     post_draws: std.ArrayList(PostDraw) = .empty,
@@ -1223,6 +1243,7 @@ pub const Drawer = struct {
         drawer.visible_runs.deinit(drawer.allocator);
         drawer.sprite_draws.deinit(drawer.allocator);
         drawer.particle_draws.deinit(drawer.allocator);
+        drawer.particle_scratch.deinit(drawer.allocator);
         drawer.external_draws.deinit(drawer.allocator);
         drawer.post_draws.deinit(drawer.allocator);
         drawer.frame_materials.deinit(drawer.allocator);
@@ -2191,6 +2212,7 @@ pub const Drawer = struct {
         drawer.batch.beginPass(main.width, main.height);
         drawer.sprite_draws.clearRetainingCapacity();
         drawer.particle_draws.clearRetainingCapacity();
+        drawer.particle_scratch.clearRetainingCapacity();
         drawer.external_draws.clearRetainingCapacity();
         drawer.post_draws.clearRetainingCapacity();
         drawer.frame_post = false;
@@ -2548,9 +2570,71 @@ pub const Drawer = struct {
                     .scissor = .from(cmd),
                 };
             }
+            if (cmd == .particles) {
+                try drawer.prepareParticles(display, cmd.particles, base, mask_base, default);
+                continue;
+            }
             try drawer.prepareUiCommand(&drawer.batch, display, cmd, i, default, base, mask_base);
         }
         if (drawer.batch.depth != 0) return error.BadScissor;
+    }
+
+    /// Resolves a command's one-based mask refs to the frame's table.
+    fn frameMasks(display: UiLayer, refs: draw.MaskRefs, mask_base: u16) !draw.MaskRefs {
+        var frame_refs = draw.no_masks;
+        for (refs, &frame_refs) |ref, *out| {
+            if (ref == 0) continue;
+            if (ref > display.mask_table.len) return error.BadMaskRef;
+            out.* = mask_base + ref;
+        }
+        return frame_refs;
+    }
+
+    /// A UI effect node: places each listed batch of the node by the command's pose and the paint slot's current one,
+    /// and records one particle run per batch, so a sibling drawn before or after it keeps its order, and the run
+    /// carries the scissor and the soft masks of the node. Nothing is recorded without a list or inside an empty clip.
+    fn prepareParticles(drawer: *Drawer, display: UiLayer, p: draw.Particles, base: usize, mask_base: u16, default: batch.Sample) !void {
+        const lists = display.particles orelse return;
+        if (p.paint_slot != 0 and p.paint_slot >= display.paint_table.len) return error.BadPaintSlot;
+        const refs = try frameMasks(display, p.mask, mask_base);
+        const entry: ?draw.PaintEntry = if (p.paint_slot == 0) null else drawer.paint_entries.items[base + p.paint_slot];
+        const pose = uiparticles.compose(p.affine, entry);
+        const slot_color: [4]f32 = if (entry) |e| e.color else @splat(1);
+        drawer.batch.mask = refs;
+        defer drawer.batch.mask = draw.no_masks;
+        for (lists) |list| {
+            if (list.node != p.node or list.instances.len == 0) continue;
+            // The layer tint carries the node's alpha and the slot's colour; premultiplied blends premultiply it.
+            var tint: [4]f32 = undefined;
+            const base_tint = [4]f32{ @floatFromInt(p.tint.r), @floatFromInt(p.tint.g), @floatFromInt(p.tint.b), @floatFromInt(p.tint.a) };
+            for (&tint, base_tint, slot_color) |*out, c, k| out.* = std.math.clamp(c * k, 0, 255);
+            if (list.blend == .premultiplied_alpha or list.blend == .additive_premultiplied)
+                for (tint[0..3]) |*c| {
+                    c.* = c.* * tint[3] / 255;
+                };
+            const at = drawer.particle_scratch.items.len;
+            if (drawer.particle_scratch.capacity - at < list.instances.len) return error.ParticleScratch;
+            const out = drawer.particle_scratch.addManyAsSliceAssumeCapacity(list.instances.len);
+            if (!uiparticles.place(out, list.instances, pose)) {
+                drawer.particle_scratch.items.len = at;
+                continue;
+            }
+            const layer: ParticleLayer = .{
+                .sheet = list.sheet,
+                .instances = out,
+                .blend = list.blend,
+                .filter = list.filter,
+                .tint = .{
+                    .r = @intFromFloat(@round(tint[0])),
+                    .g = @intFromFloat(@round(tint[1])),
+                    .b = @intFromFloat(@round(tint[2])),
+                    .a = @intFromFloat(@round(tint[3])),
+                },
+            };
+            const before = drawer.particle_draws.items.len;
+            try drawer.particleLayer(layer, default);
+            if (drawer.particle_draws.items.len == before) drawer.particle_scratch.items.len = at;
+        }
     }
 
     fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
@@ -2567,13 +2651,7 @@ pub const Drawer = struct {
             inline .quad, .solid, .glyph, .nine_slice => |q| q.mask,
             else => draw.no_masks,
         };
-        var frame_refs = draw.no_masks;
-        for (refs, &frame_refs) |ref, *out| {
-            if (ref == 0) continue;
-            if (ref > display.mask_table.len) return error.BadMaskRef;
-            out.* = mask_base + ref;
-        }
-        geometry.mask = frame_refs;
+        geometry.mask = try frameMasks(display, refs, mask_base);
         defer geometry.mask = draw.no_masks;
         switch (cmd) {
             .quad => |q| geometry.quad(.{
@@ -2593,6 +2671,8 @@ pub const Drawer = struct {
             .paint_scissor_push => |clip| try geometry.pushPaint(clip.bounds, geometry.paint_slot),
             .scissor_pop => try geometry.pop(),
             .glyph => |g| try drawer.glyph(geometry, g, display.canvas_scale),
+            // A frame-by-frame run that `prepareParticles` records; the cached prefix never holds one.
+            .particles => {},
         }
     }
 
@@ -2940,7 +3020,10 @@ pub const Drawer = struct {
             .quad, .glyph, .solid => 1,
             .nine_slice => 9,
             .scissor_push, .paint_scissor_push, .scissor_pop => 0,
+            // Its runs: one per listed batch, added below.
+            .particles => 0,
         });
+        if (display.particles) |lists| quads = try std.math.add(usize, quads, lists.len);
         return quads;
     }
 
@@ -2949,6 +3032,7 @@ pub const Drawer = struct {
         var passes: usize = 1;
         var sprite_layers: usize = 0;
         var particle_layers: usize = 0;
+        var scratch_instances: usize = 0;
         var external_layers: usize = 0;
         var post_layers: usize = 0;
         for (layers) |layer| switch (layer) {
@@ -2966,7 +3050,13 @@ pub const Drawer = struct {
                 quads = try std.math.add(usize, quads, 1);
                 external_layers += 1;
             },
-            .ui => |display| quads = try std.math.add(usize, quads, try uiQuadCapacity(display)),
+            .ui => |display| {
+                quads = try std.math.add(usize, quads, try uiQuadCapacity(display));
+                for (display.particles orelse &.{}) |list| {
+                    particle_layers += 1;
+                    scratch_instances = try std.math.add(usize, scratch_instances, list.instances.len);
+                }
+            },
             .main, .offscreen => passes = try std.math.add(usize, passes, 1),
             .post_world => {},
             // The multiply run in the world pass, one quad per light, and the light pass.
@@ -2991,6 +3081,7 @@ pub const Drawer = struct {
         }
         try drawer.sprite_draws.ensureTotalCapacity(drawer.allocator, sprite_layers);
         try drawer.particle_draws.ensureTotalCapacity(drawer.allocator, particle_layers);
+        try drawer.particle_scratch.ensureTotalCapacity(drawer.allocator, scratch_instances);
         try drawer.external_draws.ensureTotalCapacity(drawer.allocator, external_layers);
         try drawer.post_draws.ensureTotalCapacity(drawer.allocator, post_layers);
         if (quads > drawer.batch.vertices.len / 4) {
@@ -3473,7 +3564,7 @@ pub const Drawer = struct {
     fn prepareFrame(drawer: *Drawer, target: Target, frame: Frame) !void {
         var legacy: [3]Layer = undefined;
         const layers = try frame.orderedLayers(&legacy);
-        const head = if (layers[0] == .ui and layers[0].ui.revision != null) layers[0].ui else null;
+        const head = if (layers[0] == .ui and layers[0].ui.revision != null and layers[0].ui.particles == null) layers[0].ui else null;
         const suffix = if (head != null) layers[1..] else layers;
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {

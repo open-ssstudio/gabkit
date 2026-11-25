@@ -50,8 +50,9 @@ pub const Set = struct {
     /// Vertex-less particle layers, in the same order.
     particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
-    /// UI runs under a soft mask, all straight-alpha: sprite, sprite on an array texture, glyph (`maskedFor`).
-    masked: [3]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    /// UI runs under a soft mask: straight-alpha sprite, sprite on an array texture, glyph, then the vertex-less particle
+    /// runs of a UI effect node, premultiplied-over (additive too) and straight-over (`maskedFor`).
+    masked: [5]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     /// Post-processing (`initPost`); all null for a game that never enables it.
     post: PostPipes = .{},
     /// Lighting (`initLight`, RGBA8 set only); null for a game that never enables it.
@@ -108,13 +109,20 @@ pub const Set = struct {
         if (set.masked[0] != null) return;
         const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        var made: [3]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
+        const particle_vs = try shader(device, host.shaders.sprite_particle, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);
+        var made: [5]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
         errdefer for (made) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
-        for (&made, [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask }) |*slot, files| {
-            const fs = try shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
+        const files = [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask, host.shaders.sprite_mask_shared, host.shaders.sprite_mask_array };
+        for (&made, files, 0..) |*slot, pair, i| {
+            const fs = try shader(device, pair, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-            slot.* = try create(device, vs, fs, format, straight, true);
+            slot.* = switch (i) {
+                3 => try create(device, particle_vs, fs, format, blendState(.alpha), false),
+                4 => try create(device, particle_vs, fs, format, straight, false),
+                else => try create(device, vs, fs, format, straight, true),
+            };
         }
         set.masked = made;
     }
@@ -274,7 +282,9 @@ pub const Set = struct {
 
     /// The pipeline of a UI run under a soft mask (`Run.mask`); null for a run no mask shader covers.
     pub fn maskedFor(set: Set, run: batch.Run) ?*sdl.SDL_GPUGraphicsPipeline {
-        if (run.light or run.particles or run.instanced or run.mask[0] == 0) return null;
+        if (run.mask[0] == 0 or run.light) return null;
+        if (run.particles) return set.masked[3 + @as(usize, @intFromBool(run.straight_only))];
+        if (run.instanced) return null;
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.masked[2],
             .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => if (run.straight_only) set.masked[@intFromBool(run.array)] else null,

@@ -371,6 +371,7 @@ pub const Batch = struct {
             .moving_clip = batch.moving_stack[batch.depth],
             .paint_slot = 0,
             .material = batch.material,
+            .mask = batch.mask,
             .first = draw_index,
             .base_vertex = 0,
             .instanced = true,

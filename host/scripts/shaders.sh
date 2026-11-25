@@ -82,7 +82,7 @@ fi
 cd "$shaders"
 build_material "$PWD/sprite-material.frag" "$PWD"
 for f in custom/*.frag; do build_material "$PWD/$f" "$PWD/custom"; done
-for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-up.frag post-composite.frag light-point.frag light-apply.frag; do
+for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag sprite-mask-shared.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-up.frag post-composite.frag light-point.frag light-apply.frag; do
   source=$artifact
   set -- "-I$PWD"
   case "$artifact" in
