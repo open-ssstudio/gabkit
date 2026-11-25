@@ -9,6 +9,7 @@
 //!   zig build crowd-demo -- --video FILE.mp4 --seconds S       60 fps
 //!   zig build crowd-demo -- --bench [--frames N] [--units N]   median and p95 frame times, draws, bytes uploaded
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
+//!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
 //!   zig build crowd-bench                                      the bench at 1,200 units (add `-- --units N` to change it)
 const std = @import("std");
 const host = @import("gk_host");
@@ -23,7 +24,11 @@ const g3 = host.scene3d;
 const Vec3 = g3.Vec3;
 const Mat4 = g3.Mat4;
 
-const usage = "usage: crowd-demo BAKER [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
+// `--night` (G3-3, docs/3d.md "Lights and shadows"): the same crowd under a dim moon, with sun cascades, a hero carrying a
+// shadowed lantern, one shadowed spot light and 200 small moving lights (torches and spell sparks) riding the crowd, and
+// bloom on the lit ground. The camera's near and far planes wrap the ground slice tightly, so the light grid and the
+// cascades spend nothing on empty depth. Without the flag the scene is the G3-2 one and renders byte for byte as before.
+const usage = "usage: crowd-demo BAKER [--night] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -32,6 +37,10 @@ const hero_count = 6;
 const field = [2]f32{ 64, 38 };
 
 const sky: host.ui.draw.Color = .{ .r = 40, .g = 48, .b = 64, .a = 255 };
+const night_sky: host.ui.draw.Color = .{ .r = 6, .g = 8, .b = 16, .a = 255 };
+/// Small lights riding the crowd, and the lights in all (those plus the lantern and the spot).
+const crowd_lights = 200;
+const night_lights = crowd_lights + 2;
 
 /// The baked humanoids: the hero (heroes are skinned live from its rig; its VAT is the reference of the check) and the soldier
 /// (the same body with a rigid sword on its right hand: the crowd's VAT, which bakes the sword with the hand). Mesh and VAT
@@ -155,19 +164,21 @@ const Demo = struct {
     heroes: [hero_count]Hero = undefined,
     list: [hero_count + 1]gpu.Instance3d = undefined,
     layers: [3]gpu.Layer = undefined,
+    night: bool = false,
+    lights: [night_lights]gpu.Light3d = undefined,
     time: f32 = 0,
     aspect: f32 = 16.0 / 9.0,
 
-    fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize) !*Demo {
+    fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize, night: bool) !*Demo {
         const d = try a.create(Demo);
         errdefer a.destroy(d);
-        d.* = .{ .a = a, .drawer = drawer, .assets = loaded, .mesh = undefined, .vat = undefined, .soldier = undefined, .soldier_vat = undefined, .ground = undefined, .units = units, .crowd = try a.alloc(gpu.VatInstance3d, units) };
+        d.* = .{ .a = a, .drawer = drawer, .assets = loaded, .mesh = undefined, .vat = undefined, .soldier = undefined, .soldier_vat = undefined, .ground = undefined, .units = units, .night = night, .crowd = try a.alloc(gpu.VatInstance3d, units) };
         errdefer a.free(d.crowd);
         d.mesh = try drawer.loadMesh(loaded.mesh_bytes, null);
         d.vat = try drawer.loadVat(d.mesh, loaded.vat_bytes);
         d.soldier = try drawer.loadMesh(loaded.soldier_mesh_bytes, null);
         d.soldier_vat = try drawer.loadVat(d.soldier, loaded.soldier_vat_bytes);
-        const ground = try host.shapes.plane(a, 160, 40, .{ .base_color = .{ 0.16, 0.2, 0.15, 1 }, .metallic = 0, .roughness = 0.95 }, &.{});
+        const ground = try host.shapes.plane(a, 160, 40, .{ .base_color = if (night) .{ 0.08, 0.09, 0.085, 1 } else .{ 0.16, 0.2, 0.15, 1 }, .metallic = 0, .roughness = 0.95 }, &.{});
         defer a.free(ground);
         d.ground = try drawer.loadMesh(ground, null);
         for (&d.heroes, 0..) |*h, i| {
@@ -190,7 +201,8 @@ const Demo = struct {
 
     fn camera(d: *const Demo) g3.Camera {
         // 35 degrees down, 45 degrees around: the horde game's fixed isometric view of a 30 m tall slice of ground.
-        var cam = g3.Camera.ortho(30, d.aspect, 1, 400, .metal);
+        // Night: the eye is 120 m out and the ground slice spans about 52 m of view depth, so the planes hug it.
+        var cam = if (d.night) g3.Camera.ortho(30, d.aspect, 85, 155, .metal) else g3.Camera.ortho(30, d.aspect, 1, 400, .metal);
         const pitch: f32 = 35.0 * std.math.pi / 180.0;
         const yaw: f32 = 45.0 * std.math.pi / 180.0;
         const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(120);
@@ -251,6 +263,7 @@ const Demo = struct {
             };
         }
         d.list[hero_count] = .{ .mesh = d.ground };
+        if (d.night) return d.nightFrame(t);
         d.layers = .{
             .post_world,
             .{ .scene3d = .{
@@ -266,6 +279,63 @@ const Demo = struct {
             .{ .post = .{} },
         };
         return .{ .layers = &d.layers, .clear = sky };
+    }
+
+    /// The night variant of `frame`: the crowd and the heroes are posed already.
+    fn nightFrame(d: *Demo, t: f32) gpu.Frame {
+        const hero = &d.heroes[3];
+        // The lantern hangs at the hero's side, swaying a little; the only light that casts from a point.
+        d.lights[0] = .{
+            .position = .{ hero.home[0] + 0.7 + 0.1 * @sin(t * 3), 2.2, hero.home[1] + 0.1 * @cos(t * 2.3) },
+            .range = 13,
+            .color = .{ 1, 0.68, 0.32 },
+            .intensity = 40 + 4 * @sin(t * 9),
+            .shadow = true,
+        };
+        // A cold spot from a tower, sweeping over the front of the crowd; it casts too.
+        const sweep = 0.4 * @sin(t * 0.5);
+        d.lights[1] = .{
+            .kind = .spot,
+            .position = .{ -2, 14, 14 },
+            .direction = .{ -0.15 + sweep, -1, -1.0 },
+            .range = 36,
+            .color = .{ 0.7, 0.85, 1 },
+            .intensity = 900,
+            .inner_angle = 0.16,
+            .outer_angle = 0.3,
+            .shadow = true,
+        };
+        // Torches and sparks on every few units: they march with them.
+        const stride = @max(d.units / crowd_lights, 1);
+        for (d.lights[2..], 0..) |*l, k| {
+            const n = @min(k * stride, d.units - 1);
+            const w = d.crowd[n].world.m;
+            const spark = k % 7 == 0;
+            const flicker = 0.8 + 0.2 * @sin(t * 11 + @as(f32, @floatFromInt(k)) * 1.7);
+            l.* = .{
+                .position = .{ w[12], if (spark) 2.4 + 0.5 * @sin(t * 2 + @as(f32, @floatFromInt(k))) else 1.5, w[14] },
+                .range = if (spark) 4.5 else 3.2,
+                .color = if (spark) .{ 0.45, 0.5, 1 } else .{ 1, 0.55, 0.2 },
+                .intensity = (if (spark) @as(f32, 6) else 3.5) * flicker,
+            };
+        }
+        d.layers = .{
+            .post_world,
+            .{ .scene3d = .{
+                .camera = d.camera(),
+                .clear = .{ .color_depth = night_sky },
+                .lighting = .{
+                    .sun = .{ .direction = .{ -0.5, -0.7, -0.35 }, .color = .{ 0.55, 0.65, 1 }, .intensity = 0.22 },
+                    .ambient = .{ .hemisphere = .{ .sky = .{ 0.016, 0.022, 0.045 }, .ground = .{ 0.01, 0.01, 0.014 } } },
+                },
+                .instances = &d.list,
+                .vat_instances = d.crowd,
+                .lights = &d.lights,
+                .shadows = .{ .cascades = 3, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 1 },
+            } },
+            .{ .post = .{ .bloom = .{ .threshold = 0.9, .intensity = 0.55 } } },
+        };
+        return .{ .layers = &d.layers, .clear = night_sky };
     }
 };
 
@@ -292,6 +362,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var seconds: f32 = 8;
     var frames: usize = 600;
     var units: usize = 1200;
+    var night = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -317,6 +388,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--work") and has_value) {
             i += 1;
             work = args[i];
+        } else if (std.mem.eql(u8, arg, "--night")) {
+            night = true;
         } else if (std.mem.eql(u8, arg, "--bench")) {
             mode = .bench;
         } else if (std.mem.eql(u8, arg, "--check")) {
@@ -346,7 +419,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var target = try gpu.Offscreen.init(device, w, h);
     defer target.deinit();
     try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = pixel_height });
-    const demo = try Demo.init(a, &drawer, loaded, if (small) 1200 else units);
+    const demo = try Demo.init(a, &drawer, loaded, if (small) 1200 else units, night);
     defer demo.deinit();
     demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
     switch (chosen) {
@@ -357,7 +430,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         },
         .video => |path| try video(init, &drawer, &target, demo, path, seconds),
         .bench => try bench(a, &drawer, &target, demo, frames, w, h),
-        .check => try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+        .check => if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
 }
 
@@ -365,11 +438,12 @@ fn video(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, de
     const arena = init.arena.allocator();
     try demo_common.ensureParent(init.io, path);
     const argv = [_][]const u8{
-        "ffmpeg",     "-hide_banner", "-loglevel",                                        "warning", "-nostdin",    "-y",
-        "-f",         "rawvideo",     "-pixel_format",                                    "rgba",    "-video_size", "1920x1080",
-        "-framerate", "60",           "-i",                                               "pipe:0",  "-c:v",        "libx264",
-        "-preset",    "veryfast",     "-crf",                                             "20",      "-pix_fmt",    "yuv420p",
-        "-movflags",  "+faststart",   try std.fmt.allocPrint(arena, "file:{s}", .{path}),
+        "ffmpeg",                                           "-hide_banner", "-loglevel",     "warning", "-nostdin",    "-y",
+        "-f",                                               "rawvideo",     "-pixel_format", "rgba",    "-video_size", "1920x1080",
+        "-framerate",                                       "60",           "-i",            "pipe:0",  "-c:v",        "libx264",
+        "-preset",                                          "veryfast",     "-crf",          "22",      "-maxrate",    "9M",
+        "-bufsize",                                         "18M",          "-pix_fmt",      "yuv420p", "-movflags",   "+faststart",
+        try std.fmt.allocPrint(arena, "file:{s}", .{path}),
     };
     var encoder = try std.process.spawn(init.io, .{ .argv = &argv, .stdin = .pipe, .stdout = .ignore, .stderr = .inherit });
     defer encoder.kill(init.io);
@@ -530,4 +604,48 @@ fn check(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, 
     try expect(covered > 2000, "the unit is drawn");
     try expect(off * 100 < covered * 3, "the baked VAT unit matches the live skinned one (under 3% of its pixels differ)");
     std.debug.print("crowd-demo check: passed ({d} VAT units, {d} skinned heroes, {d} draws, {d} palette bytes, bake vs live {d}/{d} pixels differ)\n", .{ stats.vat, stats.skinned, stats.draws, stats.palette_bytes, off, covered });
+}
+
+/// The night scene: the light list, the shadow budgets and the pixels, deterministic and cheap enough for a software rasteriser.
+fn checkNight(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
+    const px = try a.alloc(u8, @as(usize, target.width) * target.height * 4);
+    defer a.free(px);
+    const px2 = try a.alloc(u8, px.len);
+    defer a.free(px2);
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px);
+    const stats = drawer.scene3dStats();
+    try expect(drawer.hdrActive(), "the HDR world target is active");
+    try expect(stats.vat >= 1000 and stats.skinned == hero_count, "the crowd and the heroes are drawn");
+    try expect(stats.lights_submitted == night_lights, "every light is submitted");
+    try expect(stats.lights_visible >= 50 and stats.lights_visible <= night_lights, "50 or more lights reach the screen");
+    try expect(stats.lights_dropped == 0, "no light is dropped");
+    // Three cascades, one spot map and one cube: ten views.
+    try expect(stats.shadow_views == 3 + 1 + 6, "three cascades, a spot and six cube faces");
+    try expect(stats.shadow_lights_over_budget == 0, "both shadowed lights fit the budget");
+    try expect(stats.shadow_casters_cascade[0] > 0 and stats.shadow_casters_cascade[1] > 0 and stats.shadow_casters_cascade[2] > 0, "every cascade has casters");
+    try expect(stats.shadow_draws >= 10 and stats.shadow_draws <= 80, "the shadow views take a handful of draws");
+    try expect(stats.draws <= 6, "the scene pass stays a handful of draws");
+    try expect(drawer.scene.lit.items.len != 0, "the lit buffer is built");
+    var bright: usize = 0;
+    var i: usize = 0;
+    while (i < px.len) : (i += 4) {
+        if (px[i] > 60 or px[i + 1] > 60) bright += 1;
+    }
+    try expect(bright > px.len / 4 / 100, "the lights light the ground");
+    // Deterministic, and animated.
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px2);
+    try expect(pixelHash(px) == pixelHash(px2), "the same time renders the same pixels");
+    _ = try drawer.render(target.*, try demo.frame(1.9));
+    try drawer.wait();
+    try target.readRgba(px2);
+    try expect(pixelHash(px) != pixelHash(px2), "a later time renders different pixels");
+    std.debug.print("crowd-demo night check: passed ({d} lights, {d} visible, {d} overflows, {d} shadow views, {d} shadow draws, {d}/{d}/{d} cascade casters, {d} scene draws)\n", .{
+        stats.lights_submitted, stats.lights_visible,            stats.cluster_overflows,         stats.shadow_views,
+        stats.shadow_draws,     stats.shadow_casters_cascade[0], stats.shadow_casters_cascade[1], stats.shadow_casters_cascade[2],
+        stats.draws,
+    });
 }

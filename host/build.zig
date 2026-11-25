@@ -473,6 +473,27 @@ pub fn build(b: *std.Build) void {
     crowd_check.stdio = .inherit;
     crowd_check.setCwd(b.path("."));
     test_step.dependOn(&crowd_check.step);
+    // The night variant (G3-3): lights and shadows over the same crowd.
+    const lights_run = b.addRunArtifact(crowd_demo);
+    lights_run.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    lights_run.addArg("--night");
+    lights_run.addPassthruArgs();
+    lights_run.stdio = .inherit;
+    lights_run.setCwd(b.path("."));
+    b.step("lights-demo", "Render the night demo (lights and shadows): lights-demo -- [--shot out.png [--t S] | --video out.mp4 --seconds S | --bench | --check]").dependOn(&lights_run.step);
+    const lights_bench = b.addRunArtifact(crowd_demo);
+    lights_bench.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    lights_bench.addArgs(&.{ "--night", "--bench", "--work", "artifacts/lights-bench" });
+    lights_bench.addPassthruArgs();
+    lights_bench.stdio = .inherit;
+    lights_bench.setCwd(b.path("."));
+    b.step("lights-bench", "Bench the crowd plus 200 lights, sun cascades and a shadowed lantern: lights-bench -- [--units N] [--frames N]").dependOn(&lights_bench.step);
+    const lights_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
+    lights_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    lights_check.addArgs(&.{ "--night", "--check", "--work", "artifacts/lights-demo-check" });
+    lights_check.stdio = .inherit;
+    lights_check.setCwd(b.path("."));
+    test_step.dependOn(&lights_check.step);
     const controls_debug = addControlsDemo(b, debug, gallery);
     const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");
