@@ -80,6 +80,13 @@ pub const shaders = struct {
     pub const pbr = .{ @embedFile("shaders/pbr.frag.spv"), @embedFile("shaders/pbr.frag.msl") };
     pub const pbr_mask = .{ @embedFile("shaders/pbr-mask.frag.spv"), @embedFile("shaders/pbr-mask.frag.msl") };
     pub const pbr_blend = .{ @embedFile("shaders/pbr-blend.frag.spv"), @embedFile("shaders/pbr-blend.frag.msl") };
+    /// The same three with the clustered lights and the shadow lookups (docs/3d.md "Lights and shadows"), and the two depth-only
+    /// shadow caster fragments (opaque, alpha mask).
+    pub const pbr_lit = .{ @embedFile("shaders/pbr-lit.frag.spv"), @embedFile("shaders/pbr-lit.frag.msl") };
+    pub const pbr_lit_mask = .{ @embedFile("shaders/pbr-lit-mask.frag.spv"), @embedFile("shaders/pbr-lit-mask.frag.msl") };
+    pub const pbr_lit_blend = .{ @embedFile("shaders/pbr-lit-blend.frag.spv"), @embedFile("shaders/pbr-lit-blend.frag.msl") };
+    pub const shadow = .{ @embedFile("shaders/shadow.frag.spv"), @embedFile("shaders/shadow.frag.msl") };
+    pub const shadow_mask = .{ @embedFile("shaders/shadow-mask.frag.spv"), @embedFile("shaders/shadow-mask.frag.msl") };
     /// The skinned and the vertex-animation-texture variants of `pbr_vertex` (docs/3d.md "GPU skinning", "VAT crowds").
     pub const pbr_skin_vertex = .{ @embedFile("shaders/pbr-skin.vert.spv"), @embedFile("shaders/pbr-skin.vert.msl") };
     pub const pbr_vat_vertex = .{ @embedFile("shaders/pbr-vat.vert.spv"), @embedFile("shaders/pbr-vat.vert.msl") };
@@ -135,6 +142,8 @@ test {
     _ = @import("tests/lighting.zig");
     _ = @import("tests/scene3d_cpu.zig");
     _ = @import("tests/scene3d.zig");
+    _ = @import("tests/lights3d.zig");
+    _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/post.zig");
     _ = @import("src/gpu/light.zig");
     _ = @import("tests/assets.zig");
@@ -168,6 +177,11 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "pbr.vert", "pbr.vert" },
         .{ "pbr-skin.vert", "pbr-skin.vert" },
         .{ "pbr-vat.vert", "pbr-vat.vert" },
+        .{ "pbr-lit.frag", "pbr.frag" },
+        .{ "pbr-lit-mask.frag", "pbr.frag" },
+        .{ "pbr-lit-blend.frag", "pbr.frag" },
+        .{ "shadow.frag", "shadow.frag" },
+        .{ "shadow-mask.frag", "shadow-mask.frag" },
         .{ "post.vert", "post.vert" },
         .{ "post-down.frag", "post-down.frag" },
         .{ "post-down-first.frag", "post-down.frag" },

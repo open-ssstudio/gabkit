@@ -9,6 +9,7 @@ const draw = host.ui.draw;
 const gk_mesh = @import("gk_mesh");
 const g3 = @import("gk_scene3d");
 const dev = @import("device.zig");
+const lights3d = @import("lights3d.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
 const hdr_format = @import("post.zig").hdr_format;
@@ -141,6 +142,51 @@ pub const Billboard = struct {
     filter: Filter = .point,
 };
 
+pub const LightKind = enum { point, spot };
+
+/// A dynamic light (docs/3d.md "Lights and shadows"). `intensity` is in the sun's units: a surface facing the light at one
+/// metre, white and diffuse, is lit to `intensity` (HDR, no upper bound). The reach is the windowed inverse square
+/// `saturate(1 - (d / range)^4)^2 / (d^2 + 0.0625)`: smooth to exactly zero at `range`.
+pub const Light = struct {
+    kind: LightKind = .point,
+    position: [3]f32,
+    /// Spot only: the direction the cone points (need not be normalised).
+    direction: [3]f32 = .{ 0, -1, 0 },
+    /// Metres. A light with a non-positive or non-finite range is ignored.
+    range: f32,
+    color: [3]f32 = .{ 1, 1, 1 },
+    intensity: f32 = 1,
+    /// Spot only: half angles in radians; full intensity inside `inner_angle`, none beyond `outer_angle`.
+    inner_angle: f32 = 0.35,
+    outer_angle: f32 = 0.6,
+    /// Casts a shadow when the scene's `Shadows` budget has room; an over-budget light draws unshadowed (and is counted in
+    /// `Stats.shadow_lights_over_budget`).
+    shadow: bool = false,
+};
+
+/// Shadow settings of a scene. A scene with `shadows = null` renders no shadow map (and its sun and lights are unshadowed).
+/// The atlas holding every map is sized from these numbers, ahead of the frame (docs/3d.md "Shadow atlas").
+pub const Shadows = struct {
+    /// Sun cascades, 1 to 4 (clamped). Ignored when the scene has no sun.
+    cascades: u8 = 2,
+    /// Texels per side of one cascade, rounded to a power of two in 64..4096.
+    sun_resolution: u32 = 1024,
+    /// Texels per side of one spot map or one point-light cube face, rounded to a power of two in 64..2048.
+    light_resolution: u32 = 512,
+    /// Most shadowed spot lights (up to 4) and point lights (up to 4; each takes six faces) per scene.
+    spots: u8 = 4,
+    points: u8 = 2,
+    /// How far from the camera (view depth, metres) the cascades reach. 0: the camera's far plane, and at most 80 m for a
+    /// perspective camera.
+    max_distance: f32 = 0,
+    /// 0 splits the cascades evenly, 1 logarithmically (perspective cameras; an orthographic view always splits evenly).
+    split_lambda: f32 = 0.7,
+    /// The receiver is moved along its normal by this many map texels (scaled by the slope) and toward the light by
+    /// `depth_bias` texels before the lookup.
+    normal_bias: f32 = 1.5,
+    depth_bias: f32 = 1.0,
+};
+
 pub const Scene3d = struct {
     /// Its projection and view; the aspect is replaced by the viewport's and the clip space by the drawer's.
     camera: Camera,
@@ -152,6 +198,10 @@ pub const Scene3d = struct {
     /// The crowd: baked-animation instances, drawn instanced from the vertex-animation texture.
     vat_instances: []const VatInstance = &.{},
     billboards: []const Billboard = &.{},
+    /// Point and spot lights, lit per pixel with the PBR shader (billboards stay unlit). Empty and `shadows == null`: the
+    /// scene renders exactly as before lights existed.
+    lights: []const Light = &.{},
+    shadows: ?Shadows = null,
 };
 
 /// A view a UI node can show (`ui.draw.Command.view3d`): called once per frame with the node's size in pixels.
@@ -194,6 +244,23 @@ const SceneUniform = extern struct {
     camera: [4]f32,
     misc: [4]f32,
 };
+/// What the lit fragment shaders (pbr-lit*.frag) add to the scene block: where the scene's chunk of the light buffer is, the
+/// cluster grid, the view depth of a world point, the cascade splits and the bias. `screen` and `shadow_bias.zw` are filled
+/// at encode, when the target and the atlas are known.
+const LitExtra = extern struct {
+    lit_info: [4]u32,
+    grid: [4]f32,
+    depth_map: [4]f32,
+    view_z: [4]f32,
+    screen: [4]f32,
+    sun_shadow: [4]f32,
+    splits: [4]f32,
+    shadow_bias: [4]f32,
+};
+const LitUniform = extern struct { base: SceneUniform, extra: LitExtra };
+
+/// One shadow map to render: the light's view-projection, its atlas tile in texels (x, y, w, h) and its caster draws.
+const ShadowView = struct { matrix: [16]f32, rect: [4]u32, draws_begin: u32, draws_end: u32 };
 
 /// Per-instance record: world columns and translation, tint, metallic and roughness override, emissive, padding.
 const Record = extern struct { v: [record_floats]f32 };
@@ -281,6 +348,8 @@ const no_vat_base = std.math.maxInt(u32);
 const VatSlot = struct { rec: ?VatRec = null, gen: u16 = 0, dead: bool = false };
 
 const variant_count = 6;
+/// Lit pipelines: static by variant, skinned by variant * 2 + wide, VAT by variant.
+const lit_count = variant_count * 4;
 const blend_variants = [2]u8{ 4, 5 };
 /// A blended item's `b` with this bit names a VAT instance's primitive; skinned ones are told by their primitive.
 const vat_marker: u32 = 0x4000_0000;
@@ -294,8 +363,11 @@ const Pipes = struct {
     /// Built when a frame first draws one (`State.ensureAnim`): skinned by variant * 2 + wide, VAT by variant.
     skin: [variant_count * 2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     vat: [variant_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    /// The lit variants of the above (`litMeshBit` and friends), built when a frame first draws a lit scene (`ensureLit`).
+    lit: [lit_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
 
     fn deinit(p: Pipes, device: dev.Device) void {
+        for (p.lit) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
         for (p.skin) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
         for (p.vat) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
         for (p.mesh) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
@@ -335,7 +407,7 @@ const Buf = struct {
     }
 };
 
-const SlotBuffers = struct { records: Buf = .{}, vertices: Buf = .{}, palette: Buf = .{} };
+const SlotBuffers = struct { records: Buf = .{}, vertices: Buf = .{}, palette: Buf = .{}, lit: Buf = .{} };
 
 const DepthTarget = struct { w: u32 = 0, h: u32 = 0, texture: ?*sdl.SDL_GPUTexture = null, used: u64 = 0 };
 
@@ -385,6 +457,12 @@ pub const SceneDraw = struct {
     depth_size: [2]u32 = .{ 0, 0 },
     draws_begin: u32,
     draws_end: u32,
+    /// The scene is lit: the lit pipelines draw it and `lit_extra` feeds them. Its shadow maps are the views
+    /// `shadow_begin..shadow_end` of the state's `shadow_views`.
+    lit: bool = false,
+    lit_extra: LitExtra = std.mem.zeroes(LitExtra),
+    shadow_begin: u32 = 0,
+    shadow_end: u32 = 0,
 };
 
 /// Bytes `stage` left in the slot's staging buffers, for the copy pass.
@@ -392,9 +470,10 @@ pub const Staged = struct {
     records: usize = 0,
     vertices: usize = 0,
     palette: usize = 0,
+    lit: usize = 0,
 
     pub fn any(s: Staged) bool {
-        return s.records != 0 or s.vertices != 0 or s.palette != 0;
+        return s.records != 0 or s.vertices != 0 or s.palette != 0 or s.lit != 0;
     }
 };
 
@@ -425,7 +504,33 @@ pub const Stats = struct {
     skinned: u32 = 0,
     vat: u32 = 0,
     palette_bytes: u32 = 0,
+    /// Lights the scenes submitted, the ones kept (valid and inside the view's frustum) and the ones past `max_lights`.
+    lights_submitted: u32 = 0,
+    lights_visible: u32 = 0,
+    lights_dropped: u32 = 0,
+    /// Clusters that held more than `max_per_cluster` lights (the rest are not lit there).
+    cluster_overflows: u32 = 0,
+    /// Instances drawn into each sun cascade's map, into all light maps, the shadow draw calls and the maps rendered.
+    shadow_casters_cascade: [4]u32 = @splat(0),
+    shadow_casters_lights: u32 = 0,
+    shadow_draws: u32 = 0,
+    shadow_views: u32 = 0,
+    /// Lights that asked for a shadow past the spot or point budget.
+    shadow_lights_over_budget: u32 = 0,
 };
+
+pub const max_lights = lights3d.max_lights;
+pub const max_lights_per_cluster = lights3d.max_per_cluster;
+
+/// Per-instance world bounds for the shadow casters of one scene, computed once and tested against each shadow map.
+const CasterBound = struct { box: g3.Aabb, center: Vec3, radius: f32, ok: bool, skin_mode: bool, statics: bool };
+const CasterGroup = struct { kind: DrawKind, mesh: u32, prim: u16, variant: u8, wide: bool, aux: u32, count: u32 = 0, base: u32 = 0, fill: u32 = 0 };
+const CasterItem = struct { a: u32, b: u32, g: u32 };
+/// A shadow slice the light buffer holds: 4 matrix columns, the atlas rectangle and the bias parameters.
+const Slice = struct { matrix: [16]f32, rect: lights3d.Rect, params: [4]f32 };
+const FroxelKey = struct { grid: lights3d.Grid, proj: [16]f32 };
+const LitOut = struct { extra: LitExtra, shadow_begin: u32, shadow_end: u32 };
+const CullKind = union(enum) { cascade: *lights3d.Cascade, frustum: g3.Frustum };
 
 pub const State = struct {
     a: std.mem.Allocator,
@@ -475,6 +580,34 @@ pub const State = struct {
     bb_textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
     stats: Stats = .{},
 
+    /// The lit and shadow pipelines some frame has needed (`ensureLit`, `ensureShadow` build them at the frame boundary).
+    lit_mask: u32 = 0,
+    shadow_mask: u32 = 0,
+    shadow_pipes: [8]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    /// A lit scene was added this frame, and the atlas size the frame's scenes want. The atlas only grows, at the frame boundary.
+    lit_frame: bool = false,
+    atlas_need: [2]u32 = .{ 0, 0 },
+    atlas: ?*sdl.SDL_GPUTexture = null,
+    atlas_size: [2]u32 = .{ 0, 0 },
+    atlas_sampler: ?*sdl.SDL_GPUSampler = null,
+    /// The frame's light buffer (every lit scene's chunk, in vec4s) and shadow maps.
+    lit: std.ArrayList([4]u32) = .empty,
+    shadow_views: std.ArrayList(ShadowView) = .empty,
+    shadow_draws: std.ArrayList(Draw) = .empty,
+    // Scratch of the lighting build, kept between frames.
+    froxels: std.ArrayList(g3.Aabb) = .empty,
+    froxel_key: ?FroxelKey = null,
+    l_vis: std.ArrayList(u32) = .empty,
+    l_spheres: std.ArrayList(g3.Sphere) = .empty,
+    l_first: std.ArrayList(f32) = .empty,
+    l_counts: std.ArrayList(u16) = .empty,
+    l_cells: std.ArrayList(u32) = .empty,
+    l_indices: std.ArrayList(u32) = .empty,
+    sh_mesh: std.ArrayList(CasterBound) = .empty,
+    sh_vat: std.ArrayList(CasterBound) = .empty,
+    sh_items: std.ArrayList(CasterItem) = .empty,
+    sh_groups: std.ArrayList(CasterGroup) = .empty,
+
     pub fn init(a: std.mem.Allocator, headless: bool) State {
         return .{ .a = a, .headless = headless };
     }
@@ -482,6 +615,9 @@ pub const State = struct {
     pub fn deinit(s: *State) void {
         if (s.device) |device| {
             for (s.pipes) |set| set.pipes.deinit(device);
+            for (s.shadow_pipes) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+            if (s.atlas) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            if (s.atlas_sampler) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
             for (s.samplers) |x| if (x) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
             for (s.depth) |d| if (d.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             for (s.views) |v| if (v.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
@@ -489,6 +625,7 @@ pub const State = struct {
                 b.records.release(device);
                 b.vertices.release(device);
                 b.palette.release(device);
+                b.lit.release(device);
             }
         }
         for (s.meshes.items) |m| if (m.rec) |rec| s.releaseMesh(rec);
@@ -506,6 +643,20 @@ pub const State = struct {
         s.items.deinit(s.a);
         s.blend_items.deinit(s.a);
         s.bb_textures.deinit(s.a);
+        s.lit.deinit(s.a);
+        s.shadow_views.deinit(s.a);
+        s.shadow_draws.deinit(s.a);
+        s.froxels.deinit(s.a);
+        s.l_vis.deinit(s.a);
+        s.l_spheres.deinit(s.a);
+        s.l_first.deinit(s.a);
+        s.l_counts.deinit(s.a);
+        s.l_cells.deinit(s.a);
+        s.l_indices.deinit(s.a);
+        s.sh_mesh.deinit(s.a);
+        s.sh_vat.deinit(s.a);
+        s.sh_items.deinit(s.a);
+        s.sh_groups.deinit(s.a);
     }
 
     pub fn reset(s: *State) void {
@@ -540,6 +691,11 @@ pub const State = struct {
         s.records.clearRetainingCapacity();
         s.vertices.clearRetainingCapacity();
         s.palette.clearRetainingCapacity();
+        s.lit.clearRetainingCapacity();
+        s.shadow_views.clearRetainingCapacity();
+        s.shadow_draws.clearRetainingCapacity();
+        s.lit_frame = false;
+        s.atlas_need = .{ 0, 0 };
         s.stats = .{};
     }
 
@@ -1108,6 +1264,114 @@ pub const State = struct {
         }
     }
 
+    fn litMeshBit(variant: u8) u32 {
+        return @as(u32, 1) << @intCast(variant);
+    }
+
+    fn litSkinBit(variant: u8, wide: bool) u32 {
+        return @as(u32, 1) << @intCast(variant_count + @as(u32, variant) * 2 + @intFromBool(wide));
+    }
+
+    fn litVatBit(variant: u8) u32 {
+        return @as(u32, 1) << @intCast(variant_count * 3 + variant);
+    }
+
+    /// Builds the lit pipelines a frame has asked for (`lit_mask`) and a target format lacks. Frame boundary only.
+    fn ensureLit(s: *State, device: dev.Device) !void {
+        if (s.lit_mask == 0) return;
+        for (&s.pipes) |*set| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            var missing = false;
+            for (set.pipes.lit, 0..) |p, k| missing = missing or (p == null and s.lit_mask & (@as(u32, 1) << @intCast(k)) != 0);
+            if (!missing) continue;
+            dev.Guard.pipelineCreation();
+            const fragments = [3][2][]const u8{ host.shaders.pbr_lit, host.shaders.pbr_lit_mask, host.shaders.pbr_lit_blend };
+            const mvs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
+            const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
+            const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
+            for (fragments, 0..) |files, mode| {
+                // Six samplers (the material's five and the shadow atlas) and the light buffer.
+                const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 6, 2, 1);
+                defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+                for (0..2) |double| {
+                    const variant: u8 = @intCast(mode * 2 + double);
+                    const blend = mode == 2;
+                    const dbl = double == 1;
+                    if (set.pipes.lit[@ctz(litMeshBit(variant))] == null and s.lit_mask & litMeshBit(variant) != 0)
+                        set.pipes.lit[@ctz(litMeshBit(variant))] = try createMesh(device, mvs, fs, set.format, blend, dbl);
+                    for (0..2) |wide| {
+                        const bit = litSkinBit(variant, wide == 1);
+                        if (set.pipes.lit[@ctz(bit)] == null and s.lit_mask & bit != 0)
+                            set.pipes.lit[@ctz(bit)] = try createSkin(device, svs, fs, set.format, blend, dbl, wide == 1);
+                    }
+                    const vbit = litVatBit(variant);
+                    if (set.pipes.lit[@ctz(vbit)] == null and s.lit_mask & vbit != 0)
+                        set.pipes.lit[@ctz(vbit)] = try createMeshStream(device, vvs, fs, set.format, blend, dbl, null);
+                }
+            }
+        }
+    }
+
+    /// Shadow caster pipelines by `kind * 2 + mask`: kind 0 static, 1 skinned narrow, 2 skinned wide, 3 VAT.
+    fn shadowBit(kind: u32, mask: bool) u32 {
+        return @as(u32, 1) << @intCast(kind * 2 + @intFromBool(mask));
+    }
+
+    fn ensureShadow(s: *State, device: dev.Device) !void {
+        if (s.shadow_mask == 0) return;
+        var missing = false;
+        for (s.shadow_pipes, 0..) |p, k| missing = missing or (p == null and s.shadow_mask & (@as(u32, 1) << @intCast(k)) != 0);
+        if (!missing) return;
+        dev.Guard.pipelineCreation();
+        const mvs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
+        const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
+        const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
+        const opaque_fs = try pipeline.shader(device, host.shaders.shadow, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, opaque_fs);
+        const mask_fs = try pipeline.shader(device, host.shaders.shadow_mask, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, mask_fs);
+        const vertex = [4]*sdl.SDL_GPUShader{ mvs, svs, svs, vvs };
+        const stream: [4]?bool = .{ null, false, true, null };
+        for (0..4) |kind| for (0..2) |m| {
+            const bit = shadowBit(@intCast(kind), m == 1);
+            if (s.shadow_pipes[@ctz(bit)] == null and s.shadow_mask & bit != 0)
+                s.shadow_pipes[@ctz(bit)] = try createMeshStream(device, vertex[kind], if (m == 1) mask_fs else opaque_fs, null, false, false, stream[kind]);
+        };
+    }
+
+    /// Creates the shadow atlas (and its comparison sampler) at the frame boundary, or grows it to what this frame's scenes
+    /// need: depth only, one texture for every cascade, spot map and cube face of the frame.
+    fn ensureAtlas(s: *State, device: dev.Device) !void {
+        if (!s.lit_frame) return;
+        const w = @max(@max(s.atlas_need[0], s.atlas_size[0]), 16);
+        const h = @max(@max(s.atlas_need[1], s.atlas_size[1]), 16);
+        if (s.atlas_sampler == null) {
+            s.atlas_sampler = sdl.SDL_CreateGPUSampler(device.handle, &.{
+                .min_filter = sdl.SDL_GPU_FILTER_LINEAR,
+                .mag_filter = sdl.SDL_GPU_FILTER_LINEAR,
+                .mipmap_mode = sdl.SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+                .address_mode_u = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                .address_mode_v = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                .address_mode_w = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                // Reversed-Z: the receiver is lit when it is at least as near the light (larger) as the stored occluder.
+                .enable_compare = true,
+                .compare_op = sdl.SDL_GPU_COMPAREOP_GREATER_OR_EQUAL,
+            }) orelse return error.SamplerCreation;
+        }
+        if (s.atlas != null and w == s.atlas_size[0] and h == s.atlas_size[1]) return;
+        const texture = try device.image(w, h, 1, depth_format, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+        // The old atlas may still be read by a frame in flight; SDL frees it when those finish.
+        if (s.atlas) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
+        s.atlas = texture;
+        s.atlas_size = .{ w, h };
+    }
+
     pub fn hasPipelines(s: *const State, format: sdl.SDL_GPUTextureFormat) bool {
         return s.pipesFor(format) != null;
     }
@@ -1148,7 +1412,8 @@ pub const State = struct {
         return createMeshStream(device, vs, fs, format, blend, double, wide);
     }
 
-    fn createMeshStream(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: bool, double: bool, skin_wide: ?bool) !*sdl.SDL_GPUGraphicsPipeline {
+    /// `format == null` makes the depth-only pipeline of a shadow caster: no colour target, never culled.
+    fn createMeshStream(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: ?sdl.SDL_GPUTextureFormat, blend: bool, double: bool, skin_wide: ?bool) !*sdl.SDL_GPUGraphicsPipeline {
         const streams = [_]sdl.SDL_GPUVertexBufferDescription{
             .{ .slot = 0, .pitch = gk_mesh.format.vertex_stride, .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX },
             .{ .slot = 1, .pitch = if (skin_wide) |w| gk_mesh.format.skinVertexStride(w) else 0, .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX },
@@ -1160,7 +1425,7 @@ pub const State = struct {
             .{ .location = 3, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = gk_mesh.format.vertex_uv_offset },
             .{ .location = 4, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, .offset = gk_mesh.format.vertex_color_offset },
         };
-        const cull: sdl.SDL_GPUCullMode = if (double) sdl.SDL_GPU_CULLMODE_NONE else sdl.SDL_GPU_CULLMODE_BACK;
+        const cull: sdl.SDL_GPUCullMode = if (double or format == null) sdl.SDL_GPU_CULLMODE_NONE else sdl.SDL_GPU_CULLMODE_BACK;
         if (skin_wide) |wide| {
             const skin_attrs = [_]sdl.SDL_GPUVertexAttribute{
                 .{ .location = 5, .buffer_slot = 1, .format = if (wide) sdl.SDL_GPU_VERTEXELEMENTFORMAT_USHORT4 else sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4, .offset = 0 },
@@ -1182,8 +1447,8 @@ pub const State = struct {
         return createPipeline(device, vs, fs, format, blend, sdl.SDL_GPU_CULLMODE_NONE, &streams, &attrs);
     }
 
-    fn createPipeline(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: bool, cull: sdl.SDL_GPUCullMode, streams: []const sdl.SDL_GPUVertexBufferDescription, attrs: []const sdl.SDL_GPUVertexAttribute) !*sdl.SDL_GPUGraphicsPipeline {
-        const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format, .blend_state = blendState(blend) }};
+    fn createPipeline(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: ?sdl.SDL_GPUTextureFormat, blend: bool, cull: sdl.SDL_GPUCullMode, streams: []const sdl.SDL_GPUVertexBufferDescription, attrs: []const sdl.SDL_GPUVertexAttribute) !*sdl.SDL_GPUGraphicsPipeline {
+        const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format orelse sdl.SDL_GPU_TEXTUREFORMAT_INVALID, .blend_state = blendState(blend) }};
         return sdl.SDL_CreateGPUGraphicsPipeline(device.handle, &.{
             .vertex_shader = vs,
             .fragment_shader = fs,
@@ -1198,7 +1463,7 @@ pub const State = struct {
             },
             .target_info = .{
                 .color_target_descriptions = &color,
-                .num_color_targets = color.len,
+                .num_color_targets = if (format != null) color.len else 0,
                 .depth_stencil_format = depth_format,
                 .has_depth_stencil_target = true,
             },
@@ -1240,6 +1505,7 @@ pub const State = struct {
             scene.instances = &.{};
             scene.vat_instances = &.{};
             scene.billboards = &.{};
+            scene.lights = &.{};
         }
         var prim_bound: usize = 0;
         var palette_bound: usize = 0;
@@ -1491,6 +1757,17 @@ pub const State = struct {
         const back = Vec3.init(view.m[2], view.m[6], view.m[10]);
         const camera_vec = if (ortho) back else eye;
         const draws_end: u32 = @intCast(s.draws.items.len);
+        // Lights and shadows: the cluster grid, the shadow maps and their casters; null leaves the scene as it always was.
+        const travel: ?Vec3 = if (sun) |l| Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0)) else null;
+        const lit = try s.buildLighting(&scene, cam, view, frustum, vp, travel, prim_bound);
+        if (lit != null) {
+            for (s.draws.items[draws_begin..draws_end]) |*d| switch (d.kind) {
+                .mesh => s.lit_mask |= litMeshBit(d.variant),
+                .skin => s.lit_mask |= litSkinBit(d.variant, s.meshes.items[d.mesh].rec.?.prims[d.prim].skin_wide),
+                .vat => s.lit_mask |= litVatBit(d.variant),
+                .billboard => {},
+            };
+        }
         s.stats.draws += draws_end - draws_begin;
         try s.scenes.append(s.a, .{
             .view_proj = vproj.m,
@@ -1507,8 +1784,410 @@ pub const State = struct {
             .clear = scene.clear,
             .draws_begin = draws_begin,
             .draws_end = draws_end,
+            .lit = lit != null,
+            .lit_extra = if (lit) |l| l.extra else std.mem.zeroes(LitExtra),
+            .shadow_begin = if (lit) |l| l.shadow_begin else 0,
+            .shadow_end = if (lit) |l| l.shadow_end else 0,
         });
         return @intCast(s.scenes.items.len - 1);
+    }
+
+    // -- lights and shadows -------------------------------------------------------------------------------------------
+
+    fn clampRes(v: u32, lo: u32, hi: u32) u32 {
+        return std.math.ceilPowerOfTwoAssert(u32, std.math.clamp(v, lo, hi));
+    }
+
+    fn validLight(l: *const Light) bool {
+        const p = Vec3.init(l.position[0], l.position[1], l.position[2]);
+        const c = Vec3.init(l.color[0], l.color[1], l.color[2]);
+        return p.isFinite() and c.isFinite() and std.math.isFinite(l.range) and l.range > 0 and std.math.isFinite(l.intensity) and l.intensity >= 0 and
+            (l.kind == .point or Vec3.init(l.direction[0], l.direction[1], l.direction[2]).isFinite());
+    }
+
+    fn spotAngles(l: *const Light) [2]f32 {
+        const outer = if (std.math.isFinite(l.outer_angle)) std.math.clamp(l.outer_angle, 0.02, 1.55) else 0.6;
+        const inner = if (std.math.isFinite(l.inner_angle)) std.math.clamp(l.inner_angle, 0, outer - 0.005) else outer * 0.5;
+        return .{ inner, outer };
+    }
+
+    /// Builds one scene's lighting: the light list, the cluster assignment, the shadow maps with their caster draws, and the
+    /// scene's chunk of the frame's light buffer. Null when the scene has no lights and no sun shadow. Allocates only while a
+    /// list grows past its largest size so far; creates no GPU object.
+    fn buildLighting(s: *State, scene: *const Scene3d, cam: Camera, view: Mat4, frustum: g3.Frustum, vp: g3.Viewport, travel: ?Vec3, prim_bound: usize) !?LitOut {
+        const sun_on = travel != null and scene.shadows != null;
+        s.stats.lights_submitted +|= @intCast(@min(scene.lights.len, std.math.maxInt(u32)));
+        if (scene.lights.len == 0 and !sun_on) return null;
+        const settings = scene.shadows orelse Shadows{};
+        const have_shadows = scene.shadows != null;
+        const cascades: u32 = if (sun_on) std.math.clamp(@as(u32, settings.cascades), 1, lights3d.max_cascades) else 0;
+        const sun_res = clampRes(settings.sun_resolution, 64, 4096);
+        const light_res = clampRes(settings.light_resolution, 64, 2048);
+        const budget_spots: u32 = if (have_shadows) @min(settings.spots, lights3d.max_shadow_spots) else 0;
+        const budget_points: u32 = if (have_shadows) @min(settings.points, lights3d.max_shadow_points) else 0;
+        const layout = lights3d.AtlasLayout.init(cascades, sun_res, budget_spots, budget_points, light_res);
+        s.atlas_need[0] = @max(s.atlas_need[0], layout.width);
+        s.atlas_need[1] = @max(s.atlas_need[1], layout.height);
+        s.lit_frame = true;
+
+        const ortho = cam.projection == .ortho;
+        const near: f32, const far: f32 = switch (cam.projection) {
+            .perspective => |p| .{ p.near, p.far },
+            .ortho => |p| .{ p.near, p.far },
+        };
+        const proj = cam.projectionMatrix();
+        const inv_proj = proj.inverse() orelse return null;
+        const grid = lights3d.Grid.init(vp.width / vp.height, ortho, near, far);
+
+        // The lights that count: valid ones whose reach touches the view, at most `max_lights` of those submitted.
+        const take = @min(scene.lights.len, lights3d.max_lights);
+        s.stats.lights_dropped += @intCast(scene.lights.len - take);
+        s.l_vis.clearRetainingCapacity();
+        s.l_spheres.clearRetainingCapacity();
+        s.l_first.clearRetainingCapacity();
+        try s.l_vis.ensureTotalCapacity(s.a, take);
+        try s.l_spheres.ensureTotalCapacity(s.a, take);
+        try s.l_first.ensureTotalCapacity(s.a, take);
+        for (scene.lights[0..take], 0..) |*l, i| {
+            if (!validLight(l)) continue;
+            const pos = Vec3.init(l.position[0], l.position[1], l.position[2]);
+            var sphere: g3.Sphere = .{ .center = pos, .radius = l.range };
+            if (l.kind == .spot) {
+                const d = Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0));
+                sphere = lights3d.spotSphere(pos, d, spotAngles(l)[1], l.range);
+            }
+            if (frustum.cullSphere(sphere) == .outside) continue;
+            s.l_vis.appendAssumeCapacity(@intCast(i));
+            s.l_spheres.appendAssumeCapacity(.{ .center = view.transformPoint(sphere.center), .radius = sphere.radius });
+            s.l_first.appendAssumeCapacity(-1);
+        }
+        s.stats.lights_visible += @intCast(s.l_vis.items.len);
+
+        // Shadow slices: the cascades first, then one per shadowed spot and six per shadowed point light.
+        var slices: [lights3d.max_slices]Slice = undefined;
+        var slice_count: u32 = cascades;
+        var spots_used: u32 = 0;
+        var points_used: u32 = 0;
+        for (s.l_vis.items, 0..) |li, n| {
+            const l = &scene.lights[li];
+            if (!l.shadow) continue;
+            const pos = Vec3.init(l.position[0], l.position[1], l.position[2]);
+            if (l.kind == .spot) {
+                if (spots_used >= budget_spots) {
+                    s.stats.shadow_lights_over_budget += 1;
+                    continue;
+                }
+                const d = Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0));
+                const sh = lights3d.spotShadow(pos, d, spotAngles(l)[1], l.range, light_res);
+                s.l_first.items[n] = @floatFromInt(slice_count);
+                slices[slice_count] = .{ .matrix = sh.matrix.m, .rect = layout.lightRect(spots_used), .params = .{ 0, sh.texel_per_metre, 0, 0 } };
+                slice_count += 1;
+                spots_used += 1;
+            } else {
+                if (points_used >= budget_points) {
+                    s.stats.shadow_lights_over_budget += 1;
+                    continue;
+                }
+                var mats: [6]Mat4 = undefined;
+                const tpm = lights3d.cubeShadow(pos, l.range, light_res, &mats);
+                s.l_first.items[n] = @floatFromInt(slice_count);
+                for (mats, 0..) |m, face| {
+                    slices[slice_count] = .{ .matrix = m.m, .rect = layout.lightRect(budget_spots + points_used * 6 + @as(u32, @intCast(face))), .params = .{ 0, tpm, 0, 0 } };
+                    slice_count += 1;
+                }
+                points_used += 1;
+            }
+        }
+
+        // The sun's cascades over the view volume down to the distance the settings allow.
+        const cap: f32 = if (settings.max_distance > 0) settings.max_distance else if (ortho) far else @min(far, 80);
+        const max_depth = std.math.clamp(cap, near + 0.01, far);
+        var casc: [lights3d.max_cascades]lights3d.Cascade = undefined;
+        if (sun_on) lights3d.fitCascades(&casc, .{
+            .view = view,
+            .inv_proj = inv_proj,
+            .ortho = ortho,
+            .near = near,
+            .far = far,
+            .max_depth = max_depth,
+            .lambda = settings.split_lambda,
+            .count = cascades,
+            .resolution = sun_res,
+            .travel = travel.?,
+        });
+
+        // Shadow maps: cull and gather each one's casters (cascades first), then publish the views.
+        const shadow_begin: u32 = @intCast(s.shadow_views.items.len);
+        if (slice_count != 0) {
+            try s.buildCasterBounds(scene);
+            try s.shadow_views.ensureUnusedCapacity(s.a, slice_count);
+            for (0..slice_count) |k| {
+                const casters = if (k < cascades)
+                    try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound)
+                else
+                    try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound);
+                if (k < cascades) {
+                    const r = layout.cascadeRect(@intCast(k));
+                    slices[k] = .{ .matrix = casc[k].matrix, .rect = r, .params = .{ casc[k].texel, 0, 0, 0 } };
+                    s.stats.shadow_casters_cascade[k] += casters.count;
+                } else s.stats.shadow_casters_lights += casters.count;
+                const r = slices[k].rect;
+                s.shadow_views.appendAssumeCapacity(.{ .matrix = slices[k].matrix, .rect = .{ r.x, r.y, r.w, r.h }, .draws_begin = casters.begin, .draws_end = casters.end });
+            }
+            s.stats.shadow_views += slice_count;
+        }
+        const shadow_end: u32 = @intCast(s.shadow_views.items.len);
+
+        // The cluster grid and each light's cells.
+        const n_cells = grid.cells();
+        try s.froxels.ensureTotalCapacity(s.a, n_cells);
+        const key: FroxelKey = .{ .grid = grid, .proj = proj.m };
+        if (s.froxel_key == null or s.froxels.items.len != n_cells or !std.meta.eql(s.froxel_key.?, key)) {
+            s.froxels.items.len = n_cells;
+            lights3d.froxels(grid, inv_proj, s.froxels.items);
+            s.froxel_key = key;
+        }
+        try s.l_counts.ensureTotalCapacity(s.a, n_cells);
+        try s.l_cells.ensureTotalCapacity(s.a, n_cells);
+        s.l_counts.items.len = n_cells;
+        s.l_cells.items.len = n_cells;
+        s.l_indices.clearRetainingCapacity();
+        s.stats.cluster_overflows += try lights3d.assign(grid, proj, s.froxels.items, s.l_spheres.items, s.l_counts.items, s.l_cells.items, &s.l_indices, s.a);
+
+        // The scene's chunk of the light buffer, in vec4s: lights, shadow slices, cluster cells, light indices.
+        const n_lights: u32 = @intCast(s.l_vis.items.len);
+        const base: u32 = @intCast(s.lit.items.len);
+        const off_slices = base + n_lights * 4;
+        const off_cells = off_slices + slice_count * 6;
+        const off_indices = off_cells + @as(u32, @intCast((n_cells + 3) / 4));
+        const total: u32 = off_indices + @as(u32, @intCast((s.l_indices.items.len + 3) / 4)) - base;
+        try s.lit.ensureUnusedCapacity(s.a, total);
+        const chunk = s.lit.addManyAsSliceAssumeCapacity(total);
+        const words = @as([*]u32, @ptrCast(chunk.ptr))[0 .. @as(usize, total) * 4];
+        @memset(words, 0);
+        for (s.l_vis.items, s.l_first.items, 0..) |li, first, n| {
+            const l = &scene.lights[li];
+            const w = words[n * 16 ..][0..16];
+            const spot = l.kind == .spot;
+            const angles = spotAngles(l);
+            const cos_o = @cos(angles[1]);
+            const scale = 1 / @max(@cos(angles[0]) - cos_o, 1e-4);
+            const dir = Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0));
+            const vals = [16]f32{
+                l.position[0],               l.position[1],               l.position[2],               1 / l.range,
+                l.color[0] * l.intensity,    l.color[1] * l.intensity,    l.color[2] * l.intensity,    if (spot) 1 else 0,
+                dir.x,                       dir.y,                       dir.z,                       if (spot) scale else 0,
+                if (spot) -cos_o * scale else 0, first,                   0,                           0,
+            };
+            for (&vals, w) |v, *o| o.* = @bitCast(v);
+        }
+        for (slices[0..slice_count], 0..) |*sl, k| {
+            const w = words[(@as(usize, off_slices - base) + k * 6) * 4 ..][0..24];
+            for (sl.matrix, w[0..16]) |v, *o| o.* = @bitCast(v);
+            const r = sl.rect;
+            const rect = [4]f32{ @floatFromInt(r.x), @floatFromInt(r.y), @floatFromInt(r.w), @floatFromInt(r.h) };
+            for (rect, w[16..20]) |v, *o| o.* = @bitCast(v);
+            for (sl.params, w[20..24]) |v, *o| o.* = @bitCast(v);
+        }
+        @memcpy(words[@as(usize, off_cells - base) * 4 ..][0..n_cells], s.l_cells.items);
+        @memcpy(words[@as(usize, off_indices - base) * 4 ..][0..s.l_indices.items.len], s.l_indices.items);
+
+        var splits: [4]f32 = @splat(max_depth);
+        if (sun_on) for (0..cascades) |k| {
+            splits[k] = casc[k].split;
+        };
+        return .{
+            .extra = .{
+                .lit_info = .{ base, off_slices, off_cells, off_indices },
+                .grid = .{ @floatFromInt(grid.nx), @floatFromInt(grid.ny), @floatFromInt(grid.nz), if (ortho) 1 else 0 },
+                .depth_map = .{ near, far, grid.scale(), @floatFromInt(n_lights) },
+                .view_z = .{ -view.m[2], -view.m[6], -view.m[10], -view.m[14] },
+                .screen = .{ 0, 0, 0, 0 },
+                .sun_shadow = .{ if (sun_on) @floatFromInt(cascades) else 0, max_depth * 0.9, max_depth, 0 },
+                .splits = splits,
+                .shadow_bias = .{ settings.normal_bias, settings.depth_bias, 0, 0 },
+            },
+            .shadow_begin = shadow_begin,
+            .shadow_end = shadow_end,
+        };
+    }
+
+    /// World bounds of every instance as a shadow caster, ignoring the camera: a caster outside the view still shadows it.
+    fn buildCasterBounds(s: *State, scene: *const Scene3d) !void {
+        s.sh_mesh.clearRetainingCapacity();
+        s.sh_vat.clearRetainingCapacity();
+        try s.sh_mesh.ensureTotalCapacity(s.a, scene.instances.len);
+        try s.sh_vat.ensureTotalCapacity(s.a, scene.vat_instances.len);
+        const none: CasterBound = .{ .box = .{ .min = Vec3.zero, .max = Vec3.zero }, .center = Vec3.zero, .radius = 0, .ok = false, .skin_mode = false, .statics = true };
+        for (scene.instances) |*inst| {
+            const rec = s.meshRec(inst.mesh) orelse {
+                s.sh_mesh.appendAssumeCapacity(none);
+                continue;
+            };
+            const skin_joints: u32 = if (inst.skin_index < rec.skin_joints.len) rec.skin_joints[inst.skin_index] else 0;
+            const skin_mode = inst.skin != null and skin_joints != 0 and inst.skin.?.len >= skin_joints and rec.skin_aabb.isValid();
+            const statics = !skin_mode or inst.skin_index == 0;
+            var box = rec.aabb;
+            var bounding = rec.sphere;
+            if (skin_mode) {
+                box = grown(rec.skin_aabb, @max(inst.skin_margin orelse rec.skin_margin, 0));
+                if (statics and rec.has_static) box = .{ .min = box.min.min(rec.static_aabb.min), .max = box.max.max(rec.static_aabb.max) };
+                bounding = .{ .center = box.center(), .radius = box.halfExtent().length() };
+            }
+            const sphere = bounding.transform(inst.world);
+            s.sh_mesh.appendAssumeCapacity(.{ .box = box.transform(inst.world), .center = sphere.center, .radius = sphere.radius, .ok = true, .skin_mode = skin_mode, .statics = statics });
+        }
+        for (scene.vat_instances) |*inst| {
+            const vat = s.vatRec(inst.vat) orelse {
+                s.sh_vat.appendAssumeCapacity(none);
+                continue;
+            };
+            if (s.meshRec(vat.mesh) == null or inst.clip >= vat.clips.len) {
+                s.sh_vat.appendAssumeCapacity(none);
+                continue;
+            }
+            var box = clipBox(&vat.clips[inst.clip]);
+            if (inst.blend_clip) |b| {
+                if (b >= vat.clips.len) {
+                    s.sh_vat.appendAssumeCapacity(none);
+                    continue;
+                }
+                const other = clipBox(&vat.clips[b]);
+                box = .{ .min = box.min.min(other.min), .max = box.max.max(other.max) };
+            }
+            const wbox = box.transform(inst.world);
+            s.sh_vat.appendAssumeCapacity(.{ .box = wbox, .center = wbox.center(), .radius = wbox.halfExtent().length(), .ok = true, .skin_mode = false, .statics = true });
+        }
+    }
+
+    fn casterTest(cull: CullKind, b: *const CasterBound) ?f32 {
+        switch (cull) {
+            .cascade => |c| {
+                if (c.cullSphere(b.center, b.radius)) return null;
+                const r = c.cullBox(b.box);
+                if (r.outside or r.t_lo > c.t_max) return null;
+                return r.t_lo;
+            },
+            .frustum => |f| {
+                if (f.cullSphere(.{ .center = b.center, .radius = b.radius }) == .outside or f.cullAabb(b.box) == .outside) return null;
+                return 0;
+            },
+        }
+    }
+
+    fn casterGroup(groups: *std.ArrayList(CasterGroup), last: *usize, g: CasterGroup) u32 {
+        if (last.* < groups.items.len) {
+            const l = &groups.items[last.*];
+            if (l.kind == g.kind and l.mesh == g.mesh and l.prim == g.prim and l.aux == g.aux) return @intCast(last.*);
+        }
+        for (groups.items, 0..) |*x, i| {
+            if (x.kind == g.kind and x.mesh == g.mesh and x.prim == g.prim and x.aux == g.aux) {
+                last.* = i;
+                return @intCast(i);
+            }
+        }
+        groups.appendAssumeCapacity(g);
+        last.* = groups.items.len - 1;
+        return @intCast(last.*);
+    }
+
+    /// Culls the scene's instances against one shadow map and appends their records and draws (one per mesh primitive, the
+    /// instances of a primitive consecutive). A cascade's depth range grows to its nearest caster and its matrix is final on
+    /// return. Blended materials do not cast. Returns the draws' range and the casters (instances) drawn.
+    fn addShadowView(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize) !struct { begin: u32, end: u32, count: u32 } {
+        s.sh_items.clearRetainingCapacity();
+        s.sh_groups.clearRetainingCapacity();
+        try s.sh_items.ensureTotalCapacity(s.a, prim_bound);
+        try s.sh_groups.ensureTotalCapacity(s.a, prim_bound);
+        var min_t: f32 = std.math.inf(f32);
+        var last: usize = std.math.maxInt(usize);
+        var casters: u32 = 0;
+        for (scene.instances, s.sh_mesh.items, 0..) |*inst, *b, n| {
+            if (!b.ok) continue;
+            const t = casterTest(cull, b) orelse continue;
+            const rec = s.meshRec(inst.mesh).?;
+            const slot: u32 = @intCast(s.slotOf(inst.mesh).?);
+            var drew = false;
+            for (rec.prims, 0..) |*prim, pi| {
+                if (prim.variant >= 4) continue;
+                const skinned = b.skin_mode and prim.joints != 0;
+                if (skinned and prim.skin != inst.skin_index) continue;
+                if (prim.joints == 0 and !b.statics) continue;
+                if (skinned and s.skin_base.items[n] == no_base) {
+                    const joints = rec.skin_joints[inst.skin_index];
+                    s.skin_base.items[n] = @intCast(s.palette.items.len);
+                    s.palette.appendSliceAssumeCapacity(inst.skin.?[0..joints]);
+                    s.stats.palette_bytes += joints * 64;
+                }
+                const g = casterGroup(&s.sh_groups, &last, .{ .kind = if (skinned) .skin else .mesh, .mesh = slot, .prim = @intCast(pi), .variant = prim.variant, .wide = skinned and prim.skin_wide, .aux = 0 });
+                s.sh_groups.items[g].count += 1;
+                s.sh_items.appendAssumeCapacity(.{ .a = @intCast(n), .b = @intCast(pi), .g = g });
+                drew = true;
+            }
+            if (drew) {
+                casters += 1;
+                min_t = @min(min_t, t);
+            }
+        }
+        for (scene.vat_instances, s.sh_vat.items, 0..) |*inst, *b, n| {
+            if (!b.ok) continue;
+            const t = casterTest(cull, b) orelse continue;
+            const vat = s.vatRec(inst.vat).?;
+            const rec = s.meshRec(vat.mesh).?;
+            var drew = false;
+            for (rec.prims, 0..) |*prim, pi| {
+                if (prim.variant >= 4 or vat.bases[prim.gk_index] == no_vat_base) continue;
+                const g = casterGroup(&s.sh_groups, &last, .{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(pi), .variant = prim.variant, .wide = false, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
+                s.sh_groups.items[g].count += 1;
+                s.sh_items.appendAssumeCapacity(.{ .a = @intCast(n), .b = @intCast(pi), .g = g });
+                drew = true;
+            }
+            if (drew) {
+                casters += 1;
+                min_t = @min(min_t, t);
+            }
+        }
+        if (cull == .cascade) {
+            const c = cull.cascade;
+            // The map reaches the nearest caster toward the light, a texel past the receivers on both ends.
+            c.t_min = @min(c.t_min, min_t) - c.texel;
+            c.t_max += c.texel;
+            c.finalize();
+        }
+        var total: u32 = 0;
+        for (s.sh_groups.items) |*g| {
+            g.base = total;
+            total += g.count;
+        }
+        try s.records.ensureUnusedCapacity(s.a, total);
+        try s.shadow_draws.ensureUnusedCapacity(s.a, s.sh_groups.items.len);
+        const first: u32 = @intCast(s.records.items.len);
+        const out = s.records.addManyAsSliceAssumeCapacity(total);
+        for (s.sh_items.items) |it| {
+            const g = &s.sh_groups.items[it.g];
+            const at = g.base + g.fill;
+            g.fill += 1;
+            out[at] = switch (g.kind) {
+                .mesh => recordOf(&scene.instances[it.a], &s.meshRec(scene.instances[it.a].mesh).?.prims[it.b]),
+                .skin => skinRecord(&scene.instances[it.a], s.skin_base.items[it.a]),
+                .vat => vatRecord(&scene.vat_instances[it.a], s.vatRec(scene.vat_instances[it.a].vat).?),
+                .billboard => unreachable,
+            };
+        }
+        const begin: u32 = @intCast(s.shadow_draws.items.len);
+        for (s.sh_groups.items) |*g| {
+            const mask = g.variant >> 1 == 1;
+            const kind: u32 = switch (g.kind) {
+                .mesh => 0,
+                .skin => if (g.wide) 2 else 1,
+                .vat => 3,
+                .billboard => unreachable,
+            };
+            s.shadow_mask |= shadowBit(kind, mask);
+            s.shadow_draws.appendAssumeCapacity(.{ .kind = g.kind, .mesh = g.mesh, .prim = g.prim, .variant = g.variant, .first = first + g.base, .count = g.count, .aux = g.aux });
+        }
+        s.stats.shadow_draws += @intCast(s.sh_groups.items.len);
+        return .{ .begin = begin, .end = @intCast(s.shadow_draws.items.len), .count = casters };
     }
 
     /// The farthest a billboard's corner can be from its position, whatever way it turns: the larger side on each axis
@@ -1717,6 +2396,10 @@ pub const State = struct {
     /// Stages the frame's records and billboard vertices into `slot`'s buffers (the slot's fence has been waited on).
     pub fn stage(s: *State, device: dev.Device, slot: usize) !void {
         try s.ensureAnim(device);
+        try s.ensureLit(device);
+        try s.ensureShadow(device);
+        try s.ensureAtlas(device);
+        const lit = std.mem.sliceAsBytes(s.lit.items);
         const records = std.mem.sliceAsBytes(s.records.items);
         const vertices = std.mem.sliceAsBytes(s.vertices.items);
         const palette = std.mem.sliceAsBytes(s.palette.items);
@@ -1733,7 +2416,11 @@ pub const State = struct {
             try bufs.vertices.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_VERTEX, vertices.len);
             try bufs.vertices.write(device, vertices);
         }
-        s.staged = .{ .records = records.len, .vertices = vertices.len, .palette = palette.len };
+        if (lit.len != 0) {
+            try bufs.lit.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, lit.len);
+            try bufs.lit.write(device, lit);
+        }
+        s.staged = .{ .records = records.len, .vertices = vertices.len, .palette = palette.len, .lit = lit.len };
     }
 
     pub fn upload(s: *State, copy: ?*sdl.SDL_GPUCopyPass, slot: usize) void {
@@ -1742,6 +2429,7 @@ pub const State = struct {
         if (bytes.records != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.records.staging }, &.{ .buffer = bufs.records.buffer, .size = @intCast(bytes.records) }, false);
         if (bytes.vertices != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.vertices.staging }, &.{ .buffer = bufs.vertices.buffer, .size = @intCast(bytes.vertices) }, false);
         if (bytes.palette != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.palette.staging }, &.{ .buffer = bufs.palette.buffer, .size = @intCast(bytes.palette) }, false);
+        if (bytes.lit != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.lit.staging }, &.{ .buffer = bufs.lit.buffer, .size = @intCast(bytes.lit) }, false);
     }
 
     /// Records one scene pass into `cmd`: the target is loaded (or cleared to `clear`), depth cleared to 0, and the draw
@@ -1767,7 +2455,10 @@ pub const State = struct {
         // The scissor is the viewport clamped to the target (a viewport may hang over its edge); nothing to draw when
         // that is empty or the numbers are not finite.
         const scissor = scissorOf(vp, pw, ph);
+        const lit = scene.lit and s.atlas != null and s.bufs[slot].lit.buffer != null;
         const drawable = fits and pipes != null and scene.draws_begin != scene.draws_end and scissor != null;
+        // The shadow maps first: a depth-only pass over the atlas, before the colour pass that samples it.
+        if (lit and drawable and scene.shadow_end != scene.shadow_begin) s.encodeShadow(cmd, slot, &scene, solid, resolver);
         const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
             .texture = scene.depth,
             .clear_depth = 0,
@@ -1789,7 +2480,16 @@ pub const State = struct {
         // unclamped gamma 2.2 there (misc.x 2), and 3D highlights above 1 reach the tonemap.
         var scene_uniform = scene.scene;
         if (format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT and scene_uniform.misc[0] == 1) scene_uniform.misc[0] = 2;
-        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &scene_uniform, @sizeOf(SceneUniform));
+        if (lit) {
+            // The clusters tile the whole (unclipped) viewport; the shader finds its cell from gl_FragCoord.
+            var uniform: LitUniform = .{ .base = scene_uniform, .extra = scene.lit_extra };
+            uniform.extra.screen = .{ vp[0], vp[1], uniform.extra.grid[0] / vp[2], uniform.extra.grid[1] / vp[3] };
+            uniform.extra.shadow_bias[2] = 1 / @as(f32, @floatFromInt(s.atlas_size[0]));
+            uniform.extra.shadow_bias[3] = 1 / @as(f32, @floatFromInt(s.atlas_size[1]));
+            sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(LitUniform));
+        } else {
+            sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &scene_uniform, @sizeOf(SceneUniform));
+        }
         const bufs = s.bufs[slot];
         const pipe_set = pipes.?;
         var draws: usize = 0;
@@ -1798,21 +2498,17 @@ pub const State = struct {
             .mesh => {
                 const rec = s.meshes.items[d.mesh].rec.?;
                 const prim = rec.prims[d.prim];
-                const p = pipe_set.mesh[d.variant].?;
+                const p = if (lit) pipe_set.lit[@ctz(litMeshBit(d.variant))] orelse continue else pipe_set.mesh[d.variant].?;
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1);
+                    if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                 }
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
-                for (&bindings, prim.textures, prim.samplers) |*b, t, smp| b.* = .{
-                    .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
-                    .sampler = smp,
-                };
-                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
+                s.bindMaterial(pass, &prim, solid, resolver, lit);
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
                 sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
@@ -1821,22 +2517,18 @@ pub const State = struct {
             .skin => {
                 const rec = &s.meshes.items[d.mesh].rec.?;
                 const prim = &rec.prims[d.prim];
-                const p = pipe_set.skin[@as(usize, d.variant) * 2 + @intFromBool(prim.skin_wide)] orelse continue;
+                const p = (if (lit) pipe_set.lit[@ctz(litSkinBit(d.variant, prim.skin_wide))] else pipe_set.skin[@as(usize, d.variant) * 2 + @intFromBool(prim.skin_wide)]) orelse continue;
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
+                    if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                     const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
                 }
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
-                for (&bindings, prim.textures, prim.samplers) |*b, t, smp| b.* = .{
-                    .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
-                    .sampler = smp,
-                };
-                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
+                s.bindMaterial(pass, prim, solid, resolver, lit);
                 const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
@@ -1847,10 +2539,11 @@ pub const State = struct {
                 const rec = &s.meshes.items[d.mesh].rec.?;
                 const prim = &rec.prims[d.prim];
                 const vat = &s.vats.items[d.aux].rec.?;
-                const p = pipe_set.vat[d.variant] orelse continue;
+                const p = (if (lit) pipe_set.lit[@ctz(litVatBit(d.variant))] else pipe_set.vat[d.variant]) orelse continue;
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
+                    if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                 }
                 // The atlas differs per VAT: bound with the records for every draw (the pipeline is shared).
                 const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, vat.atlas };
@@ -1863,12 +2556,7 @@ pub const State = struct {
                 };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
-                for (&bindings, prim.textures, prim.samplers) |*b, t, smp| b.* = .{
-                    .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
-                    .sampler = smp,
-                };
-                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
+                s.bindMaterial(pass, prim, solid, resolver, lit);
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
                 sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
@@ -1892,6 +2580,85 @@ pub const State = struct {
             },
         };
         return draws;
+    }
+
+    /// The material's five textures, and for a lit scene the shadow atlas with its comparison sampler as the sixth.
+    fn bindMaterial(s: *const State, pass: ?*sdl.SDL_GPURenderPass, prim: *const PrimRec, solid: *sdl.SDL_GPUTexture, resolver: Resolver, lit: bool) void {
+        var bindings: [6]sdl.SDL_GPUTextureSamplerBinding = undefined;
+        for (bindings[0..5], prim.textures, prim.samplers) |*b, t, smp| b.* = .{
+            .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
+            .sampler = smp,
+        };
+        if (lit) bindings[5] = .{ .texture = s.atlas, .sampler = s.atlas_sampler };
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (lit) 6 else 5);
+    }
+
+    /// One depth-only pass over the shadow atlas: clears it, then draws each shadow map's casters into its tile.
+    fn encodeShadow(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
+        const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
+            .texture = s.atlas,
+            .clear_depth = 0,
+            .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+            .stencil_load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
+            .stencil_store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
+        };
+        const pass = sdl.SDL_BeginGPURenderPass(cmd, null, 0, &depth_info);
+        defer sdl.SDL_EndGPURenderPass(pass);
+        const bufs = s.bufs[slot];
+        var active: ?*sdl.SDL_GPUGraphicsPipeline = null;
+        for (s.shadow_views.items[scene.shadow_begin..scene.shadow_end]) |*v| {
+            const r = v.rect;
+            sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(r[0]), .y = @floatFromInt(r[1]), .w = @floatFromInt(r[2]), .h = @floatFromInt(r[3]), .min_depth = 0, .max_depth = 1 });
+            sdl.SDL_SetGPUScissor(pass, &.{ .x = @intCast(r[0]), .y = @intCast(r[1]), .w = @intCast(r[2]), .h = @intCast(r[3]) });
+            for (s.shadow_draws.items[v.draws_begin..v.draws_end]) |*d| {
+                const rec = &s.meshes.items[d.mesh].rec.?;
+                const prim = &rec.prims[d.prim];
+                const mask = d.variant >> 1 == 1;
+                const kind: u32 = switch (d.kind) {
+                    .mesh => 0,
+                    .skin => if (prim.skin_wide) 2 else 1,
+                    .vat => 3,
+                    .billboard => unreachable,
+                };
+                const p = s.shadow_pipes[@ctz(shadowBit(kind, mask))] orelse continue;
+                if (active != p) {
+                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                    active = p;
+                }
+                switch (d.kind) {
+                    .mesh => sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1),
+                    .skin => {
+                        const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
+                        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
+                    },
+                    .vat => {
+                        const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, s.vats.items[d.aux].rec.?.atlas };
+                        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
+                    },
+                    .billboard => unreachable,
+                }
+                if (d.kind == .vat) {
+                    const vat = &s.vats.items[d.aux].rec.?;
+                    const uniform: VatUniform = .{ .view_proj = v.matrix, .draw = .{ d.first, 0, vat.vertex_count, vat.bases[prim.gk_index] }, .bound_min = vat.bound_min, .bound_size = vat.bound_size };
+                    sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
+                } else {
+                    const uniform: VertexUniform = .{ .view_proj = v.matrix, .draw = .{ d.first, 0, 0, 0 } };
+                    sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
+                }
+                if (mask) {
+                    sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &prim.material, @sizeOf(MaterialUniform));
+                    const texture = if (prim.textures[0]) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid;
+                    sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = texture, .sampler = prim.samplers[0] }, 1);
+                }
+                if (d.kind == .skin) {
+                    const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
+                    sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
+                } else sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
+                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
+            }
+        }
     }
 
     /// `m` (column-major view-projection) followed by the clip-space map that takes the full viewport `vp` (x, y, w, h)

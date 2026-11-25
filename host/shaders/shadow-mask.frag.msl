@@ -1,0 +1,28 @@
+// GabKit source SHA-256: 95d1b525603578c54602caf91d730752aef153cb5cb7cea02d119e937b1f1173
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Material
+{
+    float4 base_color;
+    float4 emissive;
+    float4 params;
+    uint4 flags;
+};
+
+struct main0_in
+{
+    float2 v_uv [[user(locn3)]];
+    float4 v_color [[user(locn4)]];
+};
+
+fragment void main0(main0_in in [[stage_in]], constant Material& _26 [[buffer(0)]], texture2d<float> t_base [[texture(0)]], sampler t_baseSmplr [[sampler(0)]])
+{
+    float alpha = (t_base.sample(t_baseSmplr, in.v_uv).w * _26.base_color.w) * in.v_color.w;
+    if (alpha < _26.params.w)
+    {
+        discard_fragment();
+    }
+}

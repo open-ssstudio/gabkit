@@ -4,6 +4,10 @@
 // light, with a flat or hemispheric ambient. The ambient specular uses the analytic environment BRDF fit of
 // B. Karis, "Physically Based Shading on Mobile" (2014). Variants: ALPHA_MASK discards below the cutoff, ALPHA_BLEND
 // writes the base alpha, neither forces alpha 1. Output is linear radiance; `misc.x` selects sRGB encoding and clamp.
+// LIGHTS (the pbr-lit* variants, docs/3d.md "Lights and shadows") adds the clustered point and spot lights, the cascaded sun
+// shadow and the shadowed lights: one storage buffer per scene holds the light list, the shadow slices (view-projection,
+// atlas rect, bias) and the cluster grid; one comparison sampler reads the shadow atlas. Without LIGHTS the shader is the
+// sun and the ambient only.
 layout(location=0) in vec3 v_world;
 layout(location=1) in vec3 v_normal;
 layout(location=2) in vec4 v_tangent;
@@ -24,7 +28,21 @@ layout(set=3,binding=0,std140) uniform Scene {
     vec4 ground;     // rgb: ambient from below
     vec4 camera;     // xyz: camera position, or the unit vector towards an orthographic camera; w: 1 when orthographic
     vec4 misc;       // x: 1 encodes the output as sRGB, 2 as unclamped gamma 2.2
+#ifdef LIGHTS
+    uvec4 lit_info;  // absolute vec4 offsets into lit[]: x: the scene's lights, y: shadow slices, z: cluster cells, w: cluster indices
+    vec4 grid;       // x, y, z: cluster counts, w: 1 when the projection is orthographic
+    vec4 depth_map;  // x: near, y: far, z: slice scale (perspective: nz / ln(far / near), orthographic: nz / (far - near)), w: light count
+    vec4 view_z;     // the view depth of a world point is dot(view_z.xyz, p) + view_z.w
+    vec4 screen;     // xy: the viewport origin in target pixels, zw: clusters per pixel
+    vec4 sun_shadow; // x: cascade count (0: none), y: fade start depth, z: fade end depth
+    vec4 splits;     // the far view depth of each cascade
+    vec4 shadow_bias; // x: normal offset in texels, y: offset toward the light in texels, zw: 1 / atlas size
+#endif
 };
+#ifdef LIGHTS
+layout(set=2,binding=5) uniform sampler2DShadow t_shadow;
+layout(set=2,binding=6,std430) readonly buffer Lit { uvec4 lit[]; };
+#endif
 layout(set=3,binding=1,std140) uniform Material {
     vec4 base_color;
     vec4 emissive;   // rgb factor, w: occlusion strength
@@ -55,6 +73,122 @@ vec3 envBrdf(vec3 f0, float roughness, float n_dot_v) {
     vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
     return f0 * ab.x + ab.y;
 }
+
+#ifdef LIGHTS
+// One light's diffuse and specular on the surface: `l` points to the light, `light_color` is its radiance scale (the sun's
+// intensity, or a point light's intensity times its falloff and shadow); 1 lights a white diffuse surface facing it to 1.
+vec3 surfaceLight(vec3 l, vec3 light_color, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, float a2, float n_dot_v) {
+    vec3 h = normalize(l + v);
+    float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
+    float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
+    float v_dot_h = clamp(dot(v, h), 0.0, 1.0);
+    vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - v_dot_h, 5.0);
+    float d_denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    float distribution = a2 / (PI * d_denom * d_denom);
+    float visibility = 0.5 / max(n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2) + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2), 1e-5);
+    vec3 specular = fresnel * distribution * visibility;
+    vec3 diffuse = (1.0 - fresnel) * diffuse_color / PI;
+    return (diffuse + specular) * light_color * PI * n_dot_l;
+}
+
+vec4 ld(uint i) { return uintBitsToFloat(lit[i]); }
+
+// Compares `world` (already offset for the bias) with the depth of shadow slice `slice`; 1 lit, 0 in shadow, 1 outside the map.
+float shadowSlice(uint slice, vec3 world, bool wide) {
+    uint at = lit_info.y + slice * 6u;
+    vec4 clip = ld(at) * world.x + ld(at + 1u) * world.y + ld(at + 2u) * world.z + ld(at + 3u);
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) return 1.0;
+    vec4 rect = ld(at + 4u);
+    // Keep the taps inside the slice's tile: the neighbouring tile is another light's map.
+    vec2 inset = 2.0 / rect.zw;
+    uv = clamp(uv, inset, 1.0 - inset);
+    vec2 base = (rect.xy + uv * rect.zw) * shadow_bias.zw;
+    float lit_sum = 0.0;
+    if (wide) {
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x)
+                lit_sum += texture(t_shadow, vec3(base + vec2(x, y) * shadow_bias.zw, ndc.z));
+        return lit_sum * (1.0 / 9.0);
+    }
+    lit_sum += texture(t_shadow, vec3(base + vec2(-0.75, -0.25) * shadow_bias.zw, ndc.z));
+    lit_sum += texture(t_shadow, vec3(base + vec2(0.25, -0.75) * shadow_bias.zw, ndc.z));
+    lit_sum += texture(t_shadow, vec3(base + vec2(0.75, 0.25) * shadow_bias.zw, ndc.z));
+    lit_sum += texture(t_shadow, vec3(base + vec2(-0.25, 0.75) * shadow_bias.zw, ndc.z));
+    return lit_sum * 0.25;
+}
+
+// The receiver is moved along its normal (by texels of the map at that distance) and toward the light before the compare.
+vec3 shadowReceiver(uint slice, vec3 world, vec3 n, vec3 l, float n_dot_l, float dist) {
+    vec4 p = ld(lit_info.y + slice * 6u + 5u);
+    float texel = p.x + p.y * dist;
+    float sin_theta = sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
+    return world + n * (shadow_bias.x * texel * sin_theta) + l * (shadow_bias.y * texel);
+}
+
+float sunShadow(vec3 world, vec3 n, vec3 l, float n_dot_l, float depth) {
+    int count = int(sun_shadow.x);
+    if (count == 0) return 1.0;
+    int c = 0;
+    while (c < count - 1 && depth > splits[c]) ++c;
+    float lit_amount = shadowSlice(uint(c), shadowReceiver(uint(c), world, n, l, n_dot_l, 0.0), true);
+    // Beyond the last cascade's distance the map fades out to lit.
+    float fade = clamp((depth - sun_shadow.y) / max(sun_shadow.z - sun_shadow.y, 1e-4), 0.0, 1.0);
+    return mix(lit_amount, 1.0, fade);
+}
+
+// Point and spot lights of the fragment's cluster. `world` is the fragment, `n` the shading normal.
+vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, float a2, float n_dot_v, float depth) {
+    vec3 sum = vec3(0.0);
+    uint nx = uint(grid.x);
+    uint ny = uint(grid.y);
+    float slice = grid.w > 0.5 ? (depth - depth_map.x) * depth_map.z : log(max(depth, depth_map.x) / depth_map.x) * depth_map.z;
+    uint k = uint(clamp(slice, 0.0, grid.z - 1.0));
+    uint i = uint(clamp((gl_FragCoord.x - screen.x) * screen.z, 0.0, grid.x - 1.0));
+    uint j = uint(clamp((gl_FragCoord.y - screen.y) * screen.w, 0.0, grid.y - 1.0));
+    uint cell = (k * ny + j) * nx + i;
+    uint entry = lit[lit_info.z + (cell >> 2u)][cell & 3u];
+    uint count = entry & 255u;
+    uint first = entry >> 8u;
+    for (uint e = 0u; e < count; ++e) {
+        uint at = first + e;
+        uint li = lit[lit_info.w + (at >> 2u)][at & 3u];
+        uint rec = lit_info.x + li * 4u;
+        vec4 a = ld(rec);        // xyz: position, w: 1 / range
+        vec4 b = ld(rec + 1u);   // rgb: colour * intensity, w: 1 for a spot
+        vec4 c = ld(rec + 2u);   // xyz: spot axis, w: spot scale
+        vec4 d = ld(rec + 3u);   // x: spot offset, y: first shadow slice or -1
+        vec3 to_light = a.xyz - world;
+        float dist2 = dot(to_light, to_light);
+        float ratio = dist2 * a.w * a.w;
+        float window = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+        float atten = window * window / (dist2 + 0.0625);
+        if (b.w > 0.5) {
+            float cone = clamp(dot(-to_light, c.xyz) * inversesqrt(max(dist2, 1e-8)) * c.w + d.x, 0.0, 1.0);
+            atten *= cone * cone;
+        }
+        if (atten <= 0.0) continue;
+        float dist = sqrt(dist2);
+        vec3 l = to_light / max(dist, 1e-4);
+        float n_dot_l = dot(n, l);
+        if (n_dot_l <= 0.0) continue;
+        if (d.y >= 0.0) {
+            uint slice_id = uint(d.y);
+            if (b.w < 0.5) {
+                // A point light: the cube face is the one of the dominant axis of the light-to-fragment direction.
+                vec3 m = -to_light;
+                vec3 am = abs(m);
+                uint face = am.x >= am.y && am.x >= am.z ? (m.x >= 0.0 ? 0u : 1u) : (am.y >= am.z ? (m.y >= 0.0 ? 2u : 3u) : (m.z >= 0.0 ? 4u : 5u));
+                slice_id += face;
+            }
+            atten *= shadowSlice(slice_id, shadowReceiver(slice_id, world, n, l, n_dot_l, dist), false);
+        }
+        sum += surfaceLight(l, b.rgb * atten, n, v, f0, diffuse_color, a2, n_dot_v);
+    }
+    return sum;
+}
+#endif
 
 void main() {
     vec4 base = texture(t_base, v_uv);
@@ -104,7 +238,15 @@ void main() {
     float a2 = a * a;
     float n_dot_v = max(dot(n, v), 1e-4);
     vec3 color = vec3(0.0);
+#ifdef LIGHTS
+    float depth = dot(view_z.xyz, v_world) + view_z.w;
+#endif
     if (sun_dir.w > 0.5) {
+#ifdef LIGHTS
+        float sun_n_dot_l = clamp(dot(n, sun_dir.xyz), 0.0, 1.0);
+        float sun_lit = sunShadow(v_world, n, sun_dir.xyz, sun_n_dot_l, depth);
+        color += surfaceLight(sun_dir.xyz, sun_color.rgb * sun_lit, n, v, f0, diffuse_color, a2, n_dot_v);
+#else
         vec3 l = sun_dir.xyz;
         vec3 h = normalize(l + v);
         float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
@@ -117,7 +259,11 @@ void main() {
         vec3 specular = fresnel * distribution * visibility;
         vec3 diffuse = (1.0 - fresnel) * diffuse_color / PI;
         color += (diffuse + specular) * sun_color.rgb * PI * n_dot_l;
+#endif
     }
+#ifdef LIGHTS
+    color += clusterLights(v_world, n, v, f0, diffuse_color, a2, n_dot_v, depth);
+#endif
     vec3 r = reflect(-v, n);
     vec3 env = ambientAt(normalize(mix(r, n, a)));
     color += (ambientAt(n) * diffuse_color + env * envBrdf(f0, roughness, n_dot_v)) * ao;

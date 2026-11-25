@@ -80,6 +80,9 @@ pub const Instance3d = s3.Instance;
 pub const VatId = s3.VatId;
 pub const VatInstance3d = s3.VatInstance;
 pub const Billboard3d = s3.Billboard;
+pub const Light3d = s3.Light;
+pub const LightKind3d = s3.LightKind;
+pub const Shadows3d = s3.Shadows;
 pub const BillboardMode = s3.BillboardMode;
 pub const Lighting3d = s3.Lighting;
 pub const Sun3d = s3.Sun;
@@ -4308,6 +4311,15 @@ pub const Drawer = struct {
             if (drawer.scene.palette.items.len != 0) {
                 digest.add(drawer.scene.palette.items.len);
                 for (drawer.scene.palette.items) |m| digest.value(m, 1024);
+            }
+            // Lit frames add their light buffer and shadow maps; every other frame keeps its digest.
+            if (drawer.scene.lit.items.len != 0) {
+                digest.add(0x6c697433);
+                digest.add(drawer.scene.lit.items.len);
+                for (drawer.scene.lit.items) |w| digest.value(w, 1);
+                digest.add(drawer.scene.shadow_views.items.len);
+                for (drawer.scene.shadow_views.items) |v| digest.value(.{ v.matrix, v.rect, v.draws_end - v.draws_begin }, 1024);
+                for (drawer.scene.shadow_draws.items) |sd| digest.value(.{ @backingInt(sd.kind), sd.mesh, sd.prim, sd.variant, sd.first, sd.count, sd.aux }, 1);
             }
         }
         return digest.final();
