@@ -155,6 +155,7 @@ const Game = struct {
         _ = game.drawer.present(ctx.window, .{
             .below_ui = &.{ rect, bar, typed },
             .ui_commands = display.list.commands,
+            .ui_mask_table = display.list.mask_table,
             .text = .{ .engine = game.text.apiEngine(), .uploads = game.text.takeUploads() },
         }) catch |failure| switch (failure) {
             error.SwapchainUnavailable => return,

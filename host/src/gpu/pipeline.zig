@@ -93,18 +93,37 @@ pub const Set = struct {
             }
         }
         set.glyph = try create(device, vs, glyph, format, straight, true);
-        // Soft-mask fragment shaders: the sprite texture, then the masks' 2D and array samplers per level, and one
-        // uniform block (shaders/mask.glsl). The vertex stage is the shared one.
-        for (&set.masked, [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask }) |*slot, files| {
-            const fs = try shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-            slot.* = try create(device, vs, fs, format, straight, true);
-        }
         if (registry.builtin) try set.addMaterial(device, format, 0, builtinMaterial());
         for (registry.custom, 1..) |desc, slot| {
             if (desc) |d| try set.addMaterial(device, format, slot, d);
         }
         return set;
+    }
+
+    /// Builds the soft-mask pipelines (`maskedFor`), once: the sprite texture, then a 2D and an array sampler per mask
+    /// level, and one uniform block (shaders/mask.glsl). A game that never draws a mask never pays for them, so the drawer
+    /// calls this at the first frame boundary with a masked UI layer; one built while composing is a violation. Atomic.
+    pub fn initMasked(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        device_api.Guard.pipelineCreation();
+        if (set.masked[0] != null) return;
+        const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        var made: [3]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
+        errdefer for (made) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
+        for (&made, [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask }) |*slot, files| {
+            const fs = try shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            slot.* = try create(device, vs, fs, format, straight, true);
+        }
+        set.masked = made;
+    }
+
+    pub fn releaseMasked(set: *Set, device: device_api.Device) void {
+        for (&set.masked) |*p| {
+            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            p.* = null;
+        }
     }
 
     /// Builds the pipelines of material shader `slot`. Creating a pipeline inside a frame breaks the compose rule

@@ -207,7 +207,7 @@ const Game = struct {
         const layers = [_]gpu.Layer{
             .{ .world = &world },
             .{ .sprites = .{ .sheet = game.sheet.sheet, .instances = instances[0..n], .scale = cell } },
-            .{ .ui = .{ .commands = painted.list.commands, .canvas_scale = painted.canvas_scale } },
+            .{ .ui = .{ .commands = painted.list.commands, .mask_table = painted.list.mask_table, .canvas_scale = painted.canvas_scale } },
         };
         const failed = game.assets.diagnostic() != null or game.ui_reload.diagnostic() != null;
         const display: gpu.Frame = .{

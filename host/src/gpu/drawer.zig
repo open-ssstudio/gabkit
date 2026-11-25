@@ -299,6 +299,16 @@ pub const Frame = struct {
     /// Optional caller clock and per-submit CPU timing output, in nanoseconds.
     profile: ?*Profile = null,
 
+    /// True when a UI layer carries a mask table.
+    fn hasMasks(frame: Frame) bool {
+        if (frame.ui_mask_table.len != 0) return true;
+        for (frame.layers) |layer| switch (layer) {
+            .ui => |display| if (display.mask_table.len != 0) return true,
+            else => {},
+        };
+        return false;
+    }
+
     fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
         if (frame.layers.len != 0) {
             if (frame.below_ui.len != 0 or frame.ui_commands.len != 0 or
@@ -425,7 +435,7 @@ const WarmTracking = struct {
             entry.value_ptr.* = true;
         };
         try tracking.textures.put(a, drawer.solid.?.handle, false);
-        try tracking.textures.put(a, drawer.solid_array.?.handle, false);
+        if (drawer.solid_array) |texture| try tracking.textures.put(a, texture.handle, false);
         var unallocated_arrays: usize = 0;
         for (drawer.arrays) |array| {
             if (array.handle) |handle| {
@@ -1041,8 +1051,10 @@ pub const Drawer = struct {
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     samplers: [4]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
-    /// A 1 x 1 array texture for the array sampler a masked run does not use (a mask pipeline binds all five).
+    /// A 1 x 1 array texture for the array sampler a masked run does not use (a mask pipeline binds all five). Built with
+    /// the masked pipelines (`ensureMasks`), so a game without masks pays for neither.
     solid_array: ?Texture = null,
+    masks_ready: bool = false,
     warm_target: ?*sdl.SDL_GPUTexture = null,
     warm_atlas: ?*sdl.SDL_GPUTexture = null,
     warm_targets: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
@@ -1097,7 +1109,6 @@ pub const Drawer = struct {
             }) orelse return error.SamplerCreation;
         }
         drawer.solid = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
-        drawer.solid_array = try drawer.loadRgbaArray(&.{.{ .pixels = &.{ 255, 255, 255, 255 }, .width = 1, .height = 1, .pitch = 4 }}, .{});
         return drawer;
     }
 
@@ -1247,6 +1258,8 @@ pub const Drawer = struct {
         const width = options.width orelse window_size.width;
         const height = options.height orelse window_size.height;
         if (options.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
+        // A boot frame with a masked UI layer builds the mask pipelines here, off the first real frame.
+        if (options.frame) |boot| try drawer.ensureMasks(boot);
         _ = try drawer.pipelinesForFormat(format);
         drawer.atlas_slot = null;
         drawer.prefix = null;
@@ -3160,6 +3173,7 @@ pub const Drawer = struct {
         }
         try drawer.queueFrameText(frame.text);
         if (drawer.device.handle != target.device.handle) return error.WrongDevice;
+        try drawer.ensureMasks(frame);
         const ready = Profile.mark(prof, .setup, .prepare, start);
         return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, prof, drawer.pipelines, ready);
     }
@@ -3175,6 +3189,7 @@ pub const Drawer = struct {
             if (prof) |p| if (p.on_stage) |onStage| onStage(.outside);
         }
         try drawer.queueFrameText(frame.text);
+        try drawer.ensureMasks(frame);
         const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
         const pixels = try drawer.drawableSize(window);
         const ready = Profile.mark(prof, .setup, .prepare, start);
@@ -3375,12 +3390,33 @@ pub const Drawer = struct {
         }
     }
 
+    /// Builds the soft-mask pipelines and the dummy array texture at the first frame boundary with a masked UI layer, in
+    /// every pipeline set the drawer has; later sets (`pipelinesForFormat`) get them at creation. Never mid-frame: this
+    /// runs at the top of `render` and `present`, under `Boundary`.
+    fn ensureMasks(drawer: *Drawer, frame: Frame) !void {
+        if (drawer.masks_ready or drawer.headless or !frame.hasMasks()) return;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        if (drawer.solid_array == null)
+            drawer.solid_array = try drawer.loadRgbaArray(&.{.{ .pixels = &.{ 255, 255, 255, 255 }, .width = 1, .height = 1, .pitch = 4 }}, .{});
+        errdefer if (drawer.solid_array) |texture| {
+            drawer.releaseTexture(texture);
+            drawer.solid_array = null;
+        };
+        try drawer.pipelines.initMasked(drawer.device, dev.rgba);
+        errdefer drawer.pipelines.releaseMasked(drawer.device);
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+            try drawer.swapchain_pipelines.initMasked(drawer.device, drawer.swapchain_format);
+        drawer.masks_ready = true;
+    }
+
     fn pipelinesForFormat(drawer: *Drawer, format: sdl.SDL_GPUTextureFormat) !pipeline.Set {
         if (format == dev.rgba or format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return drawer.pipelines;
         if (format != drawer.swapchain_format) {
             var next = try pipeline.Set.init(drawer.device, format, &drawer.materials);
             errdefer next.deinit(drawer.device);
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format, drawer.post.enabled);
+            if (drawer.masks_ready) try next.initMasked(drawer.device, format);
             drawer.swapchain_pipelines.deinit(drawer.device);
             drawer.swapchain_pipelines = next;
             drawer.swapchain_format = format;

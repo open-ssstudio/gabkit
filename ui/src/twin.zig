@@ -8,7 +8,8 @@ const layout = @import("layout.zig");
 const emit = @import("emit.zig");
 const draw = @import("draw.zig");
 
-pub const add_item_op = 43;
+pub const mask_op = 43;
+pub const add_item_op = 46;
 pub const operation_count = add_item_op + 3;
 
 pub const Twin = struct {
@@ -98,6 +99,13 @@ pub const Twin = struct {
                 twin.last_node = twin.incremental.publicId(index);
                 std.debug.print("rect for {s}: {any} != {any}\n", .{ a.p.name, a.rect, b.rect });
                 return error.LayoutMismatch;
+            }
+        }
+        if (actual.list.mask_table.len != expected.list.mask_table.len) return error.MaskCountMismatch;
+        for (actual.list.mask_table, expected.list.mask_table, 0..) |a, b, i| {
+            if (!sameMask(a, b)) {
+                std.debug.print("mask {d}: {any} != {any}\n", .{ i, a, b });
+                return error.MaskMismatch;
             }
         }
         if (actual.list.commands.len != expected.list.commands.len) return error.CommandCountMismatch;
@@ -268,6 +276,9 @@ pub const Twin = struct {
                 try twin.reference.setPositionOffset(id, offset);
             },
             42 => try twin.write(id, .rotation, if (random.boolean()) 0 else val - 65),
+            mask_op => try twin.writeMask(id, .mask, !n.p.mask),
+            mask_op + 1 => try twin.writeMask(id, .mask_invert, !n.p.mask_invert),
+            mask_op + 2 => try twin.writeMask(id, .mask_show_graphic, !n.p.mask_show_graphic),
             add_item_op => {
                 const docs = twin.incremental.model.documents;
                 const start = random.uintLessThan(usize, docs.len);
@@ -327,6 +338,18 @@ pub const Twin = struct {
         return key;
     }
 
+    /// A mask write can be refused for nesting too deep; both trees must agree.
+    fn writeMask(twin: *Twin, id: tree.Id, comptime prop: schema.Property, value: bool) !void {
+        twin.incremental.set(id, prop, value) catch |e| {
+            twin.reference.set(id, prop, value) catch |other| {
+                if (e != other) return error.MaskMismatch;
+                return;
+            };
+            return error.MaskMismatch;
+        };
+        try twin.reference.set(id, prop, value);
+    }
+
     fn write(twin: *Twin, id: tree.Id, comptime prop: schema.Property, value: @FieldType(schema.Value, @tagName(schema.propertyType(prop)))) !void {
         try twin.incremental.set(id, prop, value);
         try twin.reference.set(id, prop, value);
@@ -343,6 +366,13 @@ fn effectivelyVisible(t: *const tree.Tree, id: tree.Index) bool {
 
 fn sameRect(a: draw.Rect, b: draw.Rect) bool {
     return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+}
+
+/// The CPU path emits in device space, so the affine is already composed with any slot pose.
+fn sameMask(a: draw.MaskEntry, b: draw.MaskEntry) bool {
+    return a.texture == b.texture and std.mem.eql(u8, std.mem.asBytes(&a.edges), std.mem.asBytes(&b.edges)) and
+        std.mem.eql(u8, std.mem.asBytes(&a.texels), std.mem.asBytes(&b.texels)) and schema.equal(a.affine, b.affine) and
+        a.alpha == b.alpha and a.invert == b.invert and a.slot == b.slot;
 }
 
 fn sameCommand(a: draw.Command, b: draw.Command) bool {

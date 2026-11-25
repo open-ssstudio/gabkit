@@ -235,3 +235,92 @@ test "bake: a mask inside two masks is a located problem, including through a co
     for (diag.messages.items) |message| found = found or std.mem.indexOf(u8, message, "soft masks nest deeper than 2") != null;
     try testing.expect(found);
 }
+
+const state_nodes = [_]uib.Node{
+    .{ .end = 4, .component = null, .local = .{ .name = "Root" } },
+    .{ .end = 4, .component = null, .local = .{ .name = "Outer", .size = px(100, 100), .mask = true, .sprite = .{ .tex = "shape.png" } } },
+    .{ .end = 4, .component = null, .local = .{ .name = "Inner", .size = px(50, 50), .mask = true, .sprite = .{ .tex = "shape.png" } } },
+    .{ .end = 4, .component = null, .local = .{ .name = "Leaf", .size = px(20, 20), .sprite = .{ .tex = "art.png" } } },
+};
+
+const state_document: uib.Document = .{
+    .name = "Screen",
+    .kind = .screen,
+    .canvas = view.reference,
+    .base = null,
+    .root = 0,
+    .exposes = &.{},
+    .states = &.{.{ .name = "m", .states = &.{.{
+        .name = "on",
+        .set = &.{.{ .node = "Outer/Inner/Leaf", .prop = .mask, .value = .{ .boolean = true } }},
+    }} }},
+    .behaviors = &.{},
+};
+
+fn stateModel(nodes: []const uib.Node) uib.Model {
+    return .{ .textures = textures, .documents = &.{state_document}, .nodes = nodes };
+}
+
+test "a state that turns a third mask on is refused at runtime and flagged by the baker's pessimistic check" {
+    var t = try tree.Tree.init(a, stateModel(&state_nodes), "Screen", null);
+    defer t.deinit();
+    const root = t.find("").?;
+    const leaf = t.find("Outer/Inner/Leaf").?;
+    try testing.expectError(error.MaskDepth, t.validateRootState("m", "on"));
+    try testing.expectError(error.MaskDepth, t.setState(root, "m", "on"));
+    try testing.expect(!t.nodes[t.slot(leaf).?].p.mask);
+    try testing.expectError(error.MaskDepth, t.checkStateMasks());
+
+    // Two levels are fine: the same state on a node that has only one mask above it.
+    var shallow = state_nodes;
+    shallow[2].local.mask = false;
+    var ok = try tree.Tree.init(a, stateModel(&shallow), "Screen", null);
+    defer ok.deinit();
+    try ok.checkStateMasks();
+    try ok.setState(ok.find("").?, "m", "on");
+    try testing.expect(ok.nodes[ok.slot(ok.find("Outer/Inner/Leaf").?).?].p.mask);
+}
+
+test "bake: a state that nests a third mask is a located problem" {
+    const bake = @import("bake.zig");
+    const zon = @import("zon.zig");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    const screen = try zon.parse(a, "Screen.ui.zon",
+        \\.{ .kind = .screen, .name = "Screen",
+        \\  .states = .{ .m = .{ .on = .{ .{ "Outer/Inner/Leaf", .mask, true } } } },
+        \\  .root = .{ .name = "Root", .children = .{
+        \\    .{ .name = "Outer", .mask = true, .children = .{
+        \\      .{ .name = "Inner", .mask = true, .children = .{ .{ .name = "Leaf" } } } } } } } }
+    , &diag);
+    const inputs: []const bake.Input = &.{.{ .path = "Screen.ui.zon", .document = screen }};
+    try testing.expectError(error.BakeFailed, bake.build(a, &diag, testing.io, std.Io.Dir.cwd(), inputs, .{}));
+    var found = false;
+    for (diag.messages.items) |message| found = found or std.mem.indexOf(u8, message, "nest") != null and std.mem.indexOf(u8, message, "deeper than 2") != null;
+    try testing.expect(found);
+}
+
+test "twin: random writes over nested masks (alpha, size, offset, texture, mask flags) match a rebuild, mask table included" {
+    const nodes = [_]uib.Node{
+        .{ .end = 7, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 6, .component = null, .local = .{ .name = "Outer", .size = px(120, 120), .offset = .{ 10, 10 }, .mask = true, .sprite = .{ .tex = "shape.png" } } },
+        .{ .end = 5, .component = null, .local = .{ .name = "Inner", .size = px(70, 70), .offset = .{ 5, 5 }, .rotation = 20, .mask = true, .nine = .{ .tex = "shape.png", .border = 4 } } },
+        .{ .end = 4, .component = null, .local = .{ .name = "Leaf", .size = px(30, 30), .sprite = .{ .tex = "art.png" } } },
+        .{ .end = 5, .component = null, .local = .{ .name = "Fill", .size = px(20, 20), .offset = .{ 30, 30 } } },
+        .{ .end = 6, .component = null, .local = .{ .name = "Side", .size = px(40, 40), .offset = .{ 60, 0 }, .sprite = .{ .tex = "art.png" } } },
+        .{ .end = 7, .component = null, .local = .{ .name = "After", .size = px(30, 30), .offset = .{ 0, 150 }, .sprite = .{ .tex = "art.png" } } },
+    };
+    var fixed = nodes;
+    fixed[0].end = 7;
+    for ([_]u64{ 3, 77, 2026 }) |seed| {
+        var pair = try twin.Twin.init(a, model(&fixed), "Screen", null, view.pixels);
+        defer pair.deinit();
+        errdefer std.debug.print("twin seed {d}, step {d}, op {d}, node {d}\n", .{ seed, pair.steps, pair.last_operation, pair.last_node });
+        try pair.check();
+        var random = std.Random.DefaultPrng.init(seed);
+        for (0..1500) |_| try pair.step(random.random());
+        try testing.expect(pair.cache.patches > 0);
+        for (pair.applied[twin.mask_op..][0..3]) |count| try testing.expect(count > 0);
+    }
+}

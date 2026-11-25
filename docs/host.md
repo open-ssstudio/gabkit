@@ -1057,8 +1057,8 @@ references go into the run (`batch.Run.mask`); a mask change breaks the run.
 Masked runs use `Set.masked` pipelines with shaders `sprite-mask.frag`, `sprite-mask-array.frag` and `glyph-mask.frag`
 (shared code in `shaders/mask.glsl`; no vertex shader change, the fragment uses `gl_FragCoord`). They bind five samplers (the
 sprite, then a 2D and an array sampler per mask level, with 1x1 white dummies for unused ones) and a fragment uniform block at set 3. A mask texture is
-sampled at layer 0 with the linear sampler, so an atlas page or a texture array layer works. A material run draws unmasked. A run without a mask
-takes the old pipelines and bytes, so unmasked frames, shots and draw digests are unchanged. The frame digest includes mask data only for masked runs. Hits are never alpha-tested.
+sampled with the linear sampler, at layer 0 of an array texture (a mask must be a plain texture or sit on layer 0). A material run draws unmasked. The mask pipelines and the dummy array texture are built lazily, at the first frame boundary (the top of `render`, `present` or `warm`) whose frame has a masked UI layer, never mid-frame; a game without masks pays for neither. A run without a mask
+takes the old pipelines and bytes, so unmasked frames, shots and draw digests are unchanged. The frame digest includes mask data only for masked runs. **A host must forward `list.mask_table`** with `list.commands` (`UiLayer.mask_table`, or `Frame.ui_mask_table` in the flat form): the emitter always gives masked commands their references, and a missing table fails the frame with `error.BadMaskRef`. Hits are never alpha-tested.
 After editing `shaders/*.frag`, run `zig build shaders -Dregenerate-shaders=true` and commit the spv, msl and `SHA256SUMS`.
 
 ### Instanced sprite layers

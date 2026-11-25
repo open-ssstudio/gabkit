@@ -826,3 +826,41 @@ test "pick a default tier by GPU name" {
     try std.testing.expectEqual(gpu.PostQuality.low, post.pickQuality("llvmpipe (LLVM 21.1.0, 256 bits)"));
     try std.testing.expectEqual(gpu.PostQuality.high, post.pickQuality("NVIDIA GeForce RTX 3060"));
 }
+
+test "a masked UI layer inside a scaled post world lands where it was authored" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const a = std.testing.allocator;
+    const size = 64;
+    var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    // Half scale: the world target is 32 x 32 for a 64 x 64 frame, so a mask in logical pixels meets physical fragments at
+    // twice the coordinates and the shader must scale them back.
+    try drawer.enablePost(.{ .quality = .low, .scale = 0.5 });
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    try drawer.warm(.{ .target = target });
+    const panel = [_]ui.draw.Command{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = size, .h = size }, .tint = rgb(255, 255, 255), .mask = .{ 1, 0 } } }};
+    const mask = [_]ui.draw.MaskEntry{.{ .edges = .{ .{ 16, 16, 48, 48 }, .{ 16, 16, 48, 48 } } }};
+    var storage: [4]gpu.Layer = undefined;
+    storage[0] = .post_world;
+    storage[1] = .{ .ui = .{ .commands = &panel, .mask_table = &mask } };
+    storage[2] = .{ .post = .{} };
+    _ = try composed(&drawer, target, .{ .clear = clear_color, .layers = storage[0..3] });
+    try std.testing.expectEqual(@as(u32, 32), drawer.post.width);
+    var pixels: [size * size * 4]u8 = undefined;
+    try readPixels(&target, &pixels);
+    const at = struct {
+        fn pixel(p: []const u8, x: usize, y: usize) []const u8 {
+            return p[(y * size + x) * 4 ..][0..3];
+        }
+    }.pixel;
+    // Well inside the square (logical 16..48) the quad shows; well outside only the clear colour does.
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, at(&pixels, 32, 32));
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, at(&pixels, 22, 40));
+    try std.testing.expect(!std.mem.eql(u8, at(&pixels, 8, 8), &.{ 255, 255, 255 }));
+    try std.testing.expect(!std.mem.eql(u8, at(&pixels, 56, 32), &.{ 255, 255, 255 }));
+    try std.testing.expect(!std.mem.eql(u8, at(&pixels, 32, 56), &.{ 255, 255, 255 }));
+    try std.testing.expect(!std.mem.eql(u8, at(&pixels, 12, 32), &.{ 255, 255, 255 }));
+}

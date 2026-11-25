@@ -277,6 +277,10 @@ const Baker = struct {
                 instance.validateRootState(group.name, state.name) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     const field = try stateField(b.a, group.name, state.name);
+                    if (err == error.MaskDepth) {
+                        try b.problem(loc, field, "this state nests soft masks deeper than {d}", .{draw.max_mask_depth});
+                        continue;
+                    }
                     try b.problem(loc, field, "state writes conflict with restored base properties: {s}", .{@errorName(err)});
                 };
             };
@@ -305,7 +309,12 @@ const Baker = struct {
                 // Other instantiation problems are reported by their own checks.
                 else => continue,
             };
-            instance.deinit();
+            defer instance.deinit();
+            instance.checkStateMasks() catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.MaskDepth => try b.problem(loc, "", "soft masks nest deeper than {d} once states turn masks on", .{draw.max_mask_depth}),
+                else => {},
+            };
         }
     }
 

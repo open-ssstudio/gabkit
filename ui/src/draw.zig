@@ -143,7 +143,7 @@ pub const MaskEntry = struct {
     edges: [2][4]f32,
     texels: [2][4]f32 = @splat(@splat(0)),
     affine: ?Affine = null,
-    /// The mask node's own tint alpha, 0 to 1.
+    /// The mask node's own `.alpha` property, 0 to 1 (not an ancestor's, and not its sprite's tint).
     alpha: f32 = 1,
     invert: bool = false,
     /// The paint slot that moves the mask node, zero if none.

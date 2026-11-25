@@ -423,8 +423,9 @@ pub const Cache = struct {
         n.enclosing_slot = slot;
         const masks = if (c.mask_active) maskChain(t, n) else draw.no_masks;
         if (c.mask_active and n.p.mask) {
-            if (masks[draw.max_mask_depth - 1] != 0) {
-                if (!c.mask_warned) std.log.scoped(.gk_ui).err("soft mask '{s}' is nested deeper than {d}: ignored", .{ n.p.name, draw.max_mask_depth });
+            // A mask the table cannot index (too deep, or the 65535th) never gets an entry, so it masks nothing.
+            if (masks[draw.max_mask_depth - 1] != 0 or c.masks.items.len >= std.math.maxInt(u16)) {
+                if (!c.mask_warned) std.log.scoped(.gk_ui).err("soft mask '{s}' is ignored: nested deeper than {d}, or more than {d} masks", .{ n.p.name, draw.max_mask_depth, std.math.maxInt(u16) });
                 c.mask_warned = true;
             } else {
                 try c.masks.append(c.a, maskEntry(t, n, painted.map, slot));

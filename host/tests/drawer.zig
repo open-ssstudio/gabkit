@@ -4066,3 +4066,65 @@ test "a mask is a run break; equal masks merge; no mask leaves the digest alone"
     // A bad reference is an error, not a stale read.
     try std.testing.expectError(error.BadMaskRef, headless.prepare(64, 64, .{ .layers = &.{.{ .ui = .{ .commands = &.{quad(0, .{ 3, 0 })}, .mask_table = &table, .textures = &textures } }} }));
 }
+
+test "warm masked frames allocate nothing, on either allocator, with a moving mask and a changing pose" {
+    sdl.SDL_GetMemoryFunctions(&Memory.original_malloc, &Memory.original_calloc, &Memory.original_realloc, &Memory.original_free);
+    try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
+    defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counts.allocator(), device, .{ .linear = true });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, mask_size, mask_size);
+    defer target.deinit();
+    const solid = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+    defer drawer.releaseTexture(solid);
+    const shape = try drawer.loadRgba(&.{ 255, 255, 255, 255, 255, 255, 255, 90 }, 2, 1, 8);
+    defer drawer.releaseTexture(shape);
+    const textures = [_]?gpu.Texture{ solid, shape };
+    var outer: ui.draw.MaskEntry = .{ .texture = 1, .edges = .{ .{ 8, 8, 100, 100 }, .{ 8, 8, 100, 100 } }, .texels = .{ .{ 0, 0, 2, 2 }, .{ 0, 0, 1, 1 } }, .slot = 1 };
+    const inner = rectMask(20, 20, 60, 60);
+    var quad = solidQuad(0, 0, mask_size, mask_size, .{ 1, 2 });
+    quad.solid.paint_slot = 1;
+    const commands = [_]ui.draw.Command{quad};
+    var paints = [_]ui.draw.PaintEntry{ .{}, .{ .x = .{ 1, 0, 0, 1 }, .y = .{ 0, 1, 0, 0 } } };
+    var revision: u64 = 1;
+    var calls: usize = 0;
+    var bytes: usize = 0;
+    var zig_calls: usize = 0;
+    for (0..24) |frame| {
+        if (frame == 8) {
+            try drawer.wait();
+            calls = Memory.calls.load(.monotonic);
+            bytes = Memory.bytes.load(.monotonic);
+            zig_calls = counts.alloc_index + counts.resize_index;
+        }
+        // The mask node slides by whole pixels; every fourth frame the geometry itself is new.
+        paints[1].x[2] = @floatFromInt(frame % 5);
+        if (frame % 4 == 0) revision += 1;
+        outer.alpha = if (frame % 2 == 0) 1 else 0.75;
+        _ = try drawer.render(target, .{ .clear = mask_black, .layers = &.{.{ .ui = .{
+            .commands = &commands,
+            .mask_table = &.{ outer, inner },
+            .paint_table = &paints,
+            .textures = &textures,
+            .revision = revision,
+        } }} });
+    }
+    try drawer.wait();
+    try std.testing.expectEqual(calls, Memory.calls.load(.monotonic));
+    try std.testing.expectEqual(bytes, Memory.bytes.load(.monotonic));
+    try std.testing.expectEqual(zig_calls, counts.alloc_index + counts.resize_index);
+}
+
+test "the flat frame form forwards ui_mask_table, and a masked command without its table is an error, not a stale read" {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 16 });
+    defer headless.deinit();
+    const table = [_]ui.draw.MaskEntry{rectMask(0, 0, 32, 32)};
+    const commands = [_]ui.draw.Command{solidQuad(0, 0, 16, 16, .{ 1, 0 })};
+    const stats = try headless.prepare(64, 64, .{ .ui_commands = &commands, .ui_mask_table = &table });
+    try std.testing.expectEqual(@as(usize, 1), stats.draws);
+    try std.testing.expectError(error.BadMaskRef, headless.prepare(64, 64, .{ .ui_commands = &commands }));
+}

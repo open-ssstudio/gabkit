@@ -833,13 +833,13 @@ dependent rows once Soft mask is on):
 
 | Property | Default | Meaning |
 |---|---|---|
-| `.mask` | false | The node's sprite or nine-slice alpha (times its tint alpha) scales the subtree. A node with neither is a rectangle mask (alpha 1 inside its rectangle) |
+| `.mask` | false | The node's sprite or nine-slice alpha, times the node's own `.alpha` (not an ancestor's, not the sprite tint), scales the subtree. A node with neither is a rectangle mask (alpha 1 inside its rectangle) |
 | `.mask_show_graphic` | false | Also draw the mask node's own sprite. Off, the shape is invisible |
 | `.mask_invert` | false | The subtree keeps what the mask hides: coverage becomes `1 - alpha` |
 
 There is no off-screen pass. The emitter gives each masked command up to two one-based indices into
 `CommandList.mask_table` (`draw.MaskEntry`: texture, destination edges and texel edges of the nine-slice knots, the
-affine that took the mask node to device pixels, tint alpha, invert, paint slot). The host turns each entry into the
+affine that took the mask node to device pixels, the node's alpha, invert, paint slot). The host turns each entry into the
 inverse of the node's current pose, so a fragment goes device pixels, mask-node local space, mask UV by a piecewise
 nine-slice mapping, then multiplies its alpha. Outside the mask's rectangle the coverage is 0 (1 when inverted). Rotation and
 scale of the mask node work, and a mask nested in a rotated parent too.

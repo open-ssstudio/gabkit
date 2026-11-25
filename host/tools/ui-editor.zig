@@ -4955,11 +4955,11 @@ const Gfx = struct {
         const editor_frame = try ed.screen.collect();
         if (doc_frame) |f| {
             g.layers[0] = .{ .offscreen = .{ .target = g.target.?, .clear = doc_clear } };
-            g.layers[1] = .{ .ui = .{ .commands = f.list.commands, .textures = g.doc_tex, .canvas_scale = f.canvas_scale } };
+            g.layers[1] = .{ .ui = .{ .commands = f.list.commands, .mask_table = f.list.mask_table, .textures = g.doc_tex, .canvas_scale = f.canvas_scale } };
             g.layers[2] = .main;
             n = 3;
         }
-        g.layers[n] = .{ .ui = .{ .commands = editor_frame.list.commands, .textures = g.ui_tex, .canvas_scale = editor_frame.canvas_scale } };
+        g.layers[n] = .{ .ui = .{ .commands = editor_frame.list.commands, .mask_table = editor_frame.list.mask_table, .textures = g.ui_tex, .canvas_scale = editor_frame.canvas_scale } };
         n += 1;
         if (!ed.doc_live or doc_frame != null) ed.ok("frame");
         return .{ .layers = g.layers[0..n], .text = .capture(ed.engine.apiEngine()), .clear = bg };

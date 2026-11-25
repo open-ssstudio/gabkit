@@ -169,6 +169,7 @@ const Game = struct {
         const display: gpu.Frame = .{
             .below_ui = &below,
             .ui_commands = painted.list.commands,
+            .ui_mask_table = painted.list.mask_table,
             .ui_canvas_scale = painted.canvas_scale,
             .text = .{ .engine = game.engine.apiEngine(), .uploads = painted.uploads },
             .clear = .{ .r = game.shade, .g = game.shade, .b = game.shade + 12, .a = 255 },

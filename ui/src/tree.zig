@@ -1012,6 +1012,7 @@ pub const Tree = struct {
             const id_texture = textureId(t.model, t.runtime_textures.items, p);
             try validateProperties(p, textureBounds(t.model, t.runtime_textures.items, id_texture));
         }
+        try t.checkPendingMasks();
         if (!publish) return;
         for (t.state_writes.items) |write| {
             const written = t.publicId(write.id);
@@ -1541,6 +1542,54 @@ pub const Tree = struct {
         defer t.nodes[id].p.mask = was;
         for (t.nodes, 0..) |n, i| {
             if (n.p.mask and within(t, @intCast(i), id) and maskDepth(t.nodes, @intCast(i)) > draw.max_mask_depth) return maskTooDeep(n.p.name);
+        }
+    }
+
+    /// Masks as they will be once the pending state writes land.
+    fn pendingMask(t: *const Tree, index: Index) bool {
+        const pending = t.pending_index[index] orelse return t.nodes[index].p.mask;
+        return t.pending.items[pending].mask;
+    }
+
+    /// A state selection that turns a mask on must not nest masks deeper than `draw.max_mask_depth` either.
+    fn checkPendingMasks(t: *Tree) Error!void {
+        const turns_on = for (t.pending_ids.items, t.pending.items) |id, p| {
+            if (p.mask and !t.nodes[id].p.mask) break true;
+        } else false;
+        if (!turns_on) return;
+        for (t.nodes, 0..) |n, i| {
+            if (!t.pendingMask(@intCast(i))) continue;
+            var depth: u32 = 0;
+            var at: ?Index = @intCast(i);
+            while (at) |j| : (at = t.nodes[j].parent) depth += @intFromBool(t.pendingMask(j));
+            if (depth > draw.max_mask_depth) return maskTooDeep(n.p.name);
+        }
+    }
+
+    /// Bake-time check: applies every `.mask = true` that any state of any instantiated document could write, all at once
+    /// (pessimistic: states of different categories may combine), then fails when masks nest too deeply.
+    pub fn checkStateMasks(t: *Tree) Error!void {
+        const marked = try t.a.alloc(bool, t.nodes.len);
+        defer t.a.free(marked);
+        @memset(marked, false);
+        for (t.nodes, 0..) |n, i| {
+            var current = n.state_doc;
+            while (current) |doc| {
+                const d = t.model.documents[doc];
+                for (d.states) |category| for (category.states) |state| for (state.set) |patch| {
+                    if (patch.prop != .mask or patch.value != .boolean or !patch.value.boolean) continue;
+                    const target = findIn(t.nodes, @intCast(i), patch.node, true) orelse continue;
+                    marked[target] = true;
+                };
+                current = d.base orelse t.model.nodes[d.root].component;
+            }
+        }
+        for (t.nodes, 0..) |n, i| {
+            if (!marked[i] and !n.p.mask) continue;
+            var depth: u32 = 0;
+            var at: ?Index = @intCast(i);
+            while (at) |j| : (at = t.nodes[j].parent) depth += @intFromBool(marked[j] or t.nodes[j].p.mask);
+            if (depth > draw.max_mask_depth) return maskTooDeep(n.p.name);
         }
     }
 
