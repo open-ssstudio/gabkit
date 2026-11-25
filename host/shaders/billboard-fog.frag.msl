@@ -1,0 +1,64 @@
+// GabKit source SHA-256: 2655e41f0c6f821114f58b9cc3c18812cf2881e5416575db1fd099d949469ac4
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct FogApply
+{
+    float4 fog_screen;
+    float4 fog_depth;
+    float4 fog_slice;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 v_uv [[user(locn0)]];
+    float4 v_color [[user(locn1)]];
+};
+
+static inline __attribute__((always_inline))
+float4 fogAt(thread float4& gl_FragCoord, constant FogApply& _23, texture3d<float> t_fog, sampler t_fogSmplr)
+{
+    float z = gl_FragCoord.z;
+    float d = (_23.fog_depth.x - (_23.fog_depth.y * z)) / ((_23.fog_depth.z * z) - _23.fog_depth.w);
+    float _52;
+    if (_23.fog_slice.x > 0.5)
+    {
+        _52 = (d - _23.fog_slice.y) * _23.fog_slice.z;
+    }
+    else
+    {
+        _52 = log(fast::max(d, _23.fog_slice.y) / _23.fog_slice.y) * _23.fog_slice.z;
+    }
+    float s = _52;
+    float2 uv = (gl_FragCoord.xy - _23.fog_screen.xy) * _23.fog_screen.zw;
+    float4 v = t_fog.sample(t_fogSmplr, float3(uv, fast::clamp(s / _23.fog_slice.w, 0.0, 1.0)), level(0.0));
+    float f = fast::clamp(s * 2.0, 0.0, 1.0);
+    return float4(v.xyz * f, mix(1.0, v.w, f));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant FogApply& _23 [[buffer(0)]], texture2d<float> t_sprite [[texture(0)]], texture3d<float> t_fog [[texture(1)]], sampler t_spriteSmplr [[sampler(0)]], sampler t_fogSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float4 c = t_sprite.sample(t_spriteSmplr, in.v_uv) * in.v_color;
+    if (c.w < 0.5)
+    {
+        discard_fragment();
+    }
+    out.out_color = float4(c.xyz, 1.0);
+    float4 fg = fogAt(gl_FragCoord, _23, t_fog, t_fogSmplr);
+    float4 _158 = out.out_color;
+    float3 _173 = powr(fast::max((powr(_158.xyz, float3(2.2000000476837158203125)) * fg.w) + fg.xyz, float3(0.0)), float3(0.4545454680919647216796875));
+    out.out_color.x = _173.x;
+    out.out_color.y = _173.y;
+    out.out_color.z = _173.z;
+    return out;
+}

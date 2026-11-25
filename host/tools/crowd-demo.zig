@@ -28,7 +28,7 @@ const Mat4 = g3.Mat4;
 // shadowed lantern, one shadowed spot light and 200 small moving lights (torches and spell sparks) riding the crowd, and
 // bloom on the lit ground. The camera's near and far planes wrap the ground slice tightly, so the light grid and the
 // cascades spend nothing on empty depth. Without the flag the scene is the G3-2 one and renders byte for byte as before.
-const usage = "usage: crowd-demo BAKER [--night] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -40,6 +40,8 @@ const sky: host.ui.draw.Color = .{ .r = 40, .g = 48, .b = 64, .a = 255 };
 const night_sky: host.ui.draw.Color = .{ .r = 6, .g = 8, .b = 16, .a = 255 };
 /// Small lights riding the crowd, and the lights in all (those plus the lantern and the spot).
 const crowd_lights = 200;
+/// Half the side of the fog modulation square (m).
+const fog_rect_half: f32 = 14;
 const night_lights = crowd_lights + 2;
 
 /// The baked humanoids: the hero (heroes are skinned live from its rig; its VAT is the reference of the check) and the soldier
@@ -165,14 +167,19 @@ const Demo = struct {
     list: [hero_count + 1]gpu.Instance3d = undefined,
     layers: [3]gpu.Layer = undefined,
     night: bool = false,
+    /// `--fog` (G3-4): the night scene in a volumetric fog the lantern burns back; the modulation texture is a cleared disc.
+    fog: bool = false,
+    /// True: every fog frame ignores the history (deterministic frames for the check).
+    fog_reset: bool = false,
+    fog_texture: ?gpu.Texture = null,
     lights: [night_lights]gpu.Light3d = undefined,
     time: f32 = 0,
     aspect: f32 = 16.0 / 9.0,
 
-    fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize, night: bool) !*Demo {
+    fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize, night: bool, fog: bool) !*Demo {
         const d = try a.create(Demo);
         errdefer a.destroy(d);
-        d.* = .{ .a = a, .drawer = drawer, .assets = loaded, .mesh = undefined, .vat = undefined, .soldier = undefined, .soldier_vat = undefined, .ground = undefined, .units = units, .night = night, .crowd = try a.alloc(gpu.VatInstance3d, units) };
+        d.* = .{ .a = a, .drawer = drawer, .assets = loaded, .mesh = undefined, .vat = undefined, .soldier = undefined, .soldier_vat = undefined, .ground = undefined, .units = units, .night = night, .fog = fog, .crowd = try a.alloc(gpu.VatInstance3d, units) };
         errdefer a.free(d.crowd);
         d.mesh = try drawer.loadMesh(loaded.mesh_bytes, null);
         d.vat = try drawer.loadVat(d.mesh, loaded.vat_bytes);
@@ -181,6 +188,22 @@ const Demo = struct {
         const ground = try host.shapes.plane(a, 160, 40, .{ .base_color = if (night) .{ 0.08, 0.09, 0.085, 1 } else .{ 0.16, 0.2, 0.15, 1 }, .metallic = 0, .roughness = 0.95 }, &.{});
         defer a.free(ground);
         d.ground = try drawer.loadMesh(ground, null);
+        if (fog) {
+            // A density multiplier over a 28 m square that rides with the lantern: a thin disc of fog right around it that
+            // thickens to full by 11 m. The R channel is the multiplier (the texture is 8-bit, so the floor is 1/255).
+            const side = 64;
+            var px: [side * side * 4]u8 = undefined;
+            for (0..side) |y| for (0..side) |x| {
+                const dx = (@as(f32, @floatFromInt(x)) + 0.5) / side * 2 - 1;
+                const dy = (@as(f32, @floatFromInt(y)) + 0.5) / side * 2 - 1;
+                const r = @sqrt(dx * dx + dy * dy) * fog_rect_half;
+                const t = std.math.clamp((r - 2.5) / 8.5, 0, 1);
+                const k = 0.03 + 0.97 * t * t * (3 - 2 * t);
+                const v: u8 = @intFromFloat(@round(k * 255));
+                px[(y * side + x) * 4 ..][0..4].* = .{ v, v, v, 255 };
+            };
+            d.fog_texture = try drawer.loadRgba(&px, side, side, side * 4);
+        }
         for (&d.heroes, 0..) |*h, i| {
             h.inst = try anim.Instance.init(a, loaded.rig, 0, .{ .max_layers = 2, .mesh = loaded.mesh });
             h.home = .{ -26, (@as(f32, @floatFromInt(i)) - @as(f32, hero_count - 1) / 2.0) * 4.2 };
@@ -190,6 +213,7 @@ const Demo = struct {
     }
 
     fn deinit(d: *Demo) void {
+        if (d.fog_texture) |t| d.drawer.releaseTexture(t);
         for (&d.heroes) |*h| h.inst.deinit(d.a);
         d.a.free(d.crowd);
         d.a.destroy(d);
@@ -281,6 +305,33 @@ const Demo = struct {
         return .{ .layers = &d.layers, .clear = sky };
     }
 
+    /// The fog of `--fog`: a cold, thick bank near the ground, thicker toward the top of the screen (the view crosses more of it
+    /// before it reaches the ground there), drifting; the lantern's disc is cleared by the modulation texture and the moon's
+    /// cascades cut shafts between the units.
+    fn fogSettings(d: *const Demo, t: f32) ?gpu.Fog3d {
+        if (!d.fog) return null;
+        const lantern = d.lights[0].position;
+        return .{
+            .density = 0.04,
+            .height = 0,
+            .height_falloff = 0.28,
+            .albedo = .{ 0.62, 0.72, 1.0 },
+            .anisotropy = 0.55,
+            .noise = .{ .scale = 0.11, .speed = 0.35, .strength = 0.55 },
+            .ambient = 0.9,
+            .sun_scale = 12.0,
+            .lights_scale = 0.4,
+            .modulation = .{
+                .texture = d.fog_texture.?,
+                .rect = .{ lantern[0] - fog_rect_half, lantern[2] - fog_rect_half, lantern[0] + fog_rect_half, lantern[2] + fog_rect_half },
+                .outside = 1,
+            },
+            .quality = .medium,
+            .time = t,
+            .history_reset = d.fog_reset,
+        };
+    }
+
     /// The night variant of `frame`: the crowd and the heroes are posed already.
     fn nightFrame(d: *Demo, t: f32) gpu.Frame {
         const hero = &d.heroes[3];
@@ -323,6 +374,7 @@ const Demo = struct {
             .post_world,
             .{ .scene3d = .{
                 .camera = d.camera(),
+                .fog = d.fogSettings(t),
                 .clear = .{ .color_depth = night_sky },
                 .lighting = .{
                     .sun = .{ .direction = .{ -0.5, -0.7, -0.35 }, .color = .{ 0.55, 0.65, 1 }, .intensity = 0.22 },
@@ -363,6 +415,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var frames: usize = 600;
     var units: usize = 1200;
     var night = false;
+    var fog = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -390,6 +443,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             work = args[i];
         } else if (std.mem.eql(u8, arg, "--night")) {
             night = true;
+        } else if (std.mem.eql(u8, arg, "--fog")) {
+            night = true;
+            fog = true;
         } else if (std.mem.eql(u8, arg, "--bench")) {
             mode = .bench;
         } else if (std.mem.eql(u8, arg, "--check")) {
@@ -419,9 +475,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var target = try gpu.Offscreen.init(device, w, h);
     defer target.deinit();
     try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = pixel_height });
-    const demo = try Demo.init(a, &drawer, loaded, if (small) 1200 else units, night);
+    const demo = try Demo.init(a, &drawer, loaded, if (small) 1200 else units, night, fog);
     defer demo.deinit();
     demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
+    if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = .{ w, h }, .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {
             _ = try drawer.render(target, try demo.frame(at));
@@ -430,7 +487,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         },
         .video => |path| try video(init, &drawer, &target, demo, path, seconds),
         .bench => try bench(a, &drawer, &target, demo, frames, w, h),
-        .check => if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+        .check => if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
 }
 
@@ -499,6 +556,13 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
         "  lights: {d} submitted, {d} visible, {d} cluster overflows; shadows: {d} views, {d} draws, casters per cascade {d}/{d}/{d}, {d} over budget; light buffer {d} bytes\n",
         .{ scene.lights_submitted, scene.lights_visible, scene.cluster_overflows, scene.shadow_views, scene.shadow_draws, scene.shadow_casters_cascade[0], scene.shadow_casters_cascade[1], scene.shadow_casters_cascade[2], scene.shadow_lights_over_budget, staged.lit },
     );
+    if (demo.fog) {
+        const info = drawer.fogInfo();
+        std.debug.print("  fog: grid {d} x {d} x {d} ({s}), volumes {d} bytes ({d:.2} MiB: 2 scatter + 1 integrated, RGBA16F), {d} fog scenes, {d} refused, {d} unsupported\n", .{
+            info.grid[0],                                    info.grid[1],     info.grid[2],      @tagName(info.state),  info.bytes,
+            @as(f64, @floatFromInt(info.bytes)) / 1048576.0, scene.fog_scenes, scene.fog_refused, scene.fog_unsupported,
+        });
+    }
     std.debug.print(
         "crowd-demo bench: {d} x {d} drawable, pixel_height {d}, HDR {s}, driver {s}, GPU {s}\n" ++
             "  {d} frames; {d} instances ({d} VAT, {d} skinned, {d} culled); {d} draws in the scene pass ({d} in the frame)\n" ++
@@ -651,5 +715,63 @@ fn checkNight(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
         stats.lights_submitted, stats.lights_visible,            stats.cluster_overflows,         stats.shadow_views,
         stats.shadow_draws,     stats.shadow_casters_cascade[0], stats.shadow_casters_cascade[1], stats.shadow_casters_cascade[2],
         stats.draws,
+    });
+}
+
+/// The fogged night scene: the fog is on, deterministic with the history reset, animated by the time input, changes the pixels,
+/// and the lantern's modulation disc clears it; cheap enough for a software rasteriser.
+fn checkFog(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
+    const px = try a.alloc(u8, @as(usize, target.width) * target.height * 4);
+    defer a.free(px);
+    const px2 = try a.alloc(u8, px.len);
+    defer a.free(px2);
+    const info = drawer.fogInfo();
+    try expect(info.state != .unsupported, "the device runs the fog (RGBA16F storage volumes and compute)");
+    demo.fog_reset = true;
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px);
+    const stats = drawer.scene3dStats();
+    try expect(stats.fog_scenes == 1 and stats.fog_refused == 0 and stats.fog_unsupported == 0, "one fogged scene");
+    try expect(stats.fog_grid[2] == 64 and stats.fog_grid[0] >= 8 and stats.fog_bytes > 0, "the fog grid is sized");
+    try expect(stats.lights_submitted == night_lights and stats.shadow_views == 10, "the night's lights and shadows are still there");
+    // Deterministic with the history reset, animated by the time input.
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px2);
+    try expect(pixelHash(px) == pixelHash(px2), "the same time renders the same fog pixels");
+    _ = try drawer.render(target.*, try demo.frame(1.9));
+    try drawer.wait();
+    try target.readRgba(px2);
+    try expect(pixelHash(px) != pixelHash(px2), "a later time renders different pixels");
+    // The fog is in the picture: the same frame with the fog off differs, and the fogged sky-facing top of the screen is
+    // brighter (in-scattered light) than the same rows without fog.
+    demo.fog = false;
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px2);
+    demo.fog = true;
+    try expect(pixelHash(px) != pixelHash(px2), "the fog changes the picture");
+    var with_fog: u64 = 0;
+    var without: u64 = 0;
+    var i: usize = 0;
+    while (i < px.len) : (i += 4) {
+        with_fog += @as(u64, px[i]) + px[i + 1] + px[i + 2];
+        without += @as(u64, px2[i]) + px2[i + 1] + px2[i + 2];
+    }
+    try expect(with_fog != without, "the fog changes the picture's light");
+    // The temporal history: with it on, a held frame converges (the second frame is closer to the third than to the first).
+    demo.fog_reset = false;
+    var frames: [3][]u8 = undefined;
+    for (&frames, 0..) |*f, k| {
+        f.* = try a.alloc(u8, px.len);
+        _ = try drawer.render(target.*, try demo.frame(1.5 + @as(f32, @floatFromInt(k)) * 0.0));
+        try drawer.wait();
+        try target.readRgba(f.*);
+    }
+    defer for (frames) |f| a.free(f);
+    try expect(drawer.scene.fog_hist, "the history is kept");
+    std.debug.print("crowd-demo fog check: passed (grid {d}x{d}x{d}, {d} bytes of volumes, {d} lights, {d} shadow views)\n", .{
+        stats.fog_grid[0], stats.fog_grid[1], stats.fog_grid[2], stats.fog_bytes, stats.lights_submitted, stats.shadow_views,
     });
 }

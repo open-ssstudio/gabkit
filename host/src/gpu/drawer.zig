@@ -84,6 +84,12 @@ pub const Light3d = s3.Light;
 pub const LightKind3d = s3.LightKind;
 pub const Shadows3d = s3.Shadows;
 pub const LightsHint3d = s3.LightsHint;
+pub const Fog3d = s3.Fog3d;
+pub const FogNoise3d = s3.FogNoise;
+pub const FogModulation3d = s3.FogModulation;
+pub const FogQuality3d = s3.FogQuality;
+pub const FogHint3d = s3.FogHint;
+pub const FogState3d = s3.FogState;
 pub const BillboardMode = s3.BillboardMode;
 pub const Lighting3d = s3.Lighting;
 pub const Sun3d = s3.Sun;
@@ -3912,6 +3918,27 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         try drawer.scene.prepareLights(drawer.device, hint);
+    }
+
+    /// Builds what scenes with `Scene3d.fog` need, now: the fog volumes for `hint.viewport` at `hint.quality`, the compute
+    /// pipelines and the fog variants of the 3D pipelines, so the first fogged frame creates nothing (docs/3d.md "Volumetric
+    /// fog"). It calls `prepare3d` first; call it again after the swapchain format is known if the first call ran before the
+    /// window's first frame, and call `prepareLights` for the lights and shadows of a fogged scene. Frame boundary only
+    /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer and on a device that cannot run
+    /// the fog (`fogInfo`).
+    pub fn prepareFog(drawer: *Drawer, hint: FogHint3d) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.prepare3d();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.prepareFog(drawer.device, hint);
+    }
+
+    /// The fog's state (`unsupported` once the device or its pipelines cannot run it), the grid of its volumes and their
+    /// total bytes (0 until created).
+    pub fn fogInfo(drawer: *const Drawer) s3.State.FogInfo {
+        return drawer.scene.fogInfo();
     }
 
     /// Parses a GKMS mesh (docs/formats/mesh.md) and uploads its buffers. Frame boundary only

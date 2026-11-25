@@ -1910,6 +1910,15 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   uniforms. The MSL vertex stage reads the storage buffer from `[[buffer(1)]]` (a fixup in `scripts/shaders.sh`), and the
   first instance goes through the uniform because Metal's `[[instance_id]]` excludes the base instance. Regenerate after
   editing with `zig build shaders -Dregenerate-shaders=true`.
+- Fog shaders ([Volumetric fog](3d.md#volumetric-fog-g3-4)): the `-DFOG` fragment variants `pbr-fog*`, `pbr-lit-fog*` and
+  `billboard-fog*` (each adds the integrated fog volume as a `sampler3D`, one more fragment sampler: set 2 binding 5 unlit, 6 lit with
+  the light buffer moving to binding 7 and `[[buffer(3)]]` in MSL, binding 1 for the billboard; and the `FogApply` fragment
+  uniform: set 3 binding 2, binding 0 for the billboard), and two compute shaders, `fog-inject.comp` (8 x 8 x 1 groups: set 0 the
+  shadow atlas, the history volume, the modulation texture and the light buffer; set 1 the write-only scatter volume; set 2 the
+  scene block and the `Fog` block) and `fog-integrate.comp` (set 0 the scatter volume, set 1 the write-only integrated
+  volume, set 2 the `Fog` block). Compute entry point is `main` in SPIR-V and `main0` in MSL; the MSL texture and buffer indices
+  are patched in `scripts/shaders.sh` like the lit fragment's. The fog pipelines are created with the others at a frame
+  boundary (`Drawer.prepareFog` or the first fogged frame), never mid-frame.
 - A UI layer holding `view3d` commands renders each registered view's scene into an RGBA8 texture (bucketed to 64 pixels,
   premultiplied colour) before the main pass, then draws it as an ordinary masked quad with premultiplied blending.
   `Drawer.setView3d(id, view)` registers it (8 at once; `null` frees the id). `UiLayer.has_view3d` lets the emitter's flag

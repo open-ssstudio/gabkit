@@ -1,0 +1,227 @@
+// GabKit source SHA-256: 3bdd06e1073c76b9d97d30c72ef1e8b8c251bdc65608465d2da10b77a49b9e87
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct FogApply
+{
+    float4 fog_screen;
+    float4 fog_depth;
+    float4 fog_slice;
+};
+
+struct Scene
+{
+    float4 sun_dir;
+    float4 sun_color;
+    float4 sky;
+    float4 ground;
+    float4 camera;
+    float4 misc;
+};
+
+struct Material
+{
+    float4 base_color;
+    float4 emissive;
+    float4 params;
+    uint4 flags;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float3 v_world [[user(locn0)]];
+    float3 v_normal [[user(locn1)]];
+    float4 v_tangent [[user(locn2)]];
+    float2 v_uv [[user(locn3)]];
+    float4 v_color [[user(locn4)]];
+    float2 v_override [[user(locn5), flat]];
+    float3 v_emissive [[user(locn6), flat]];
+};
+
+static inline __attribute__((always_inline))
+float3 srgbToLinear(thread const float3& c)
+{
+    return mix(c / float3(12.9200000762939453125), powr((c + float3(0.054999999701976776123046875)) / float3(1.05499994754791259765625), float3(2.400000095367431640625)), step(float3(0.040449999272823333740234375), c));
+}
+
+static inline __attribute__((always_inline))
+float3 ambientAt(thread const float3& d, constant Scene& _189)
+{
+    return mix(_189.ground.xyz, _189.sky.xyz, float3((d.y * 0.5) + 0.5));
+}
+
+static inline __attribute__((always_inline))
+float3 envBrdf(thread const float3& f0, thread const float& roughness, thread const float& n_dot_v)
+{
+    float4 r = (float4(-1.0, -0.0274999998509883880615234375, -0.572000026702880859375, 0.02199999988079071044921875) * roughness) + float4(1.0, 0.0425000004470348358154296875, 1.03999996185302734375, -0.039999999105930328369140625);
+    float a004 = (fast::min(r.x * r.x, exp2((-9.27999973297119140625) * n_dot_v)) * r.x) + r.y;
+    float2 ab = (float2(-1.03999996185302734375, 1.03999996185302734375) * a004) + r.zw;
+    return (f0 * ab.x) + float3(ab.y);
+}
+
+static inline __attribute__((always_inline))
+float4 fogAt(thread float4& gl_FragCoord, constant FogApply& _41, texture3d<float> t_fog, sampler t_fogSmplr)
+{
+    float z = gl_FragCoord.z;
+    float d = (_41.fog_depth.x - (_41.fog_depth.y * z)) / ((_41.fog_depth.z * z) - _41.fog_depth.w);
+    float _70;
+    if (_41.fog_slice.x > 0.5)
+    {
+        _70 = (d - _41.fog_slice.y) * _41.fog_slice.z;
+    }
+    else
+    {
+        _70 = log(fast::max(d, _41.fog_slice.y) / _41.fog_slice.y) * _41.fog_slice.z;
+    }
+    float s = _70;
+    float2 uv = (gl_FragCoord.xy - _41.fog_screen.xy) * _41.fog_screen.zw;
+    float4 v = t_fog.sample(t_fogSmplr, float3(uv, fast::clamp(s / _41.fog_slice.w, 0.0, 1.0)), level(0.0));
+    float f = fast::clamp(s * 2.0, 0.0, 1.0);
+    return float4(v.xyz * f, mix(1.0, v.w, f));
+}
+
+static inline __attribute__((always_inline))
+float3 linearToSrgb(thread float3& c)
+{
+    c = fast::clamp(c, float3(0.0), float3(1.0));
+    return mix(c * 12.9200000762939453125, (powr(c, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), c));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _189 [[buffer(0)]], constant Material& _266 [[buffer(1)]], constant FogApply& _41 [[buffer(2)]], texture2d<float> t_base [[texture(0)]], texture2d<float> t_mr [[texture(1)]], texture2d<float> t_normal [[texture(2)]], texture2d<float> t_occlusion [[texture(3)]], texture2d<float> t_emissive [[texture(4)]], texture3d<float> t_fog [[texture(5)]], sampler t_baseSmplr [[sampler(0)]], sampler t_mrSmplr [[sampler(1)]], sampler t_normalSmplr [[sampler(2)]], sampler t_occlusionSmplr [[sampler(3)]], sampler t_emissiveSmplr [[sampler(4)]], sampler t_fogSmplr [[sampler(5)]], float4 gl_FragCoord [[position]], bool gl_FrontFacing [[front_facing]])
+{
+    main0_out out = {};
+    float4 base = t_base.sample(t_baseSmplr, in.v_uv);
+    if ((_266.flags.x & 2u) != 0u)
+    {
+        float3 param = base.xyz;
+        float3 _277 = srgbToLinear(param);
+        base.x = _277.x;
+        base.y = _277.y;
+        base.z = _277.z;
+    }
+    base *= (_266.base_color * in.v_color);
+    float alpha = base.w;
+    float3 n = fast::normalize(in.v_normal);
+    if ((_266.flags.x & 1u) != 0u)
+    {
+        float3 t = fast::normalize(in.v_tangent.xyz);
+        t = fast::normalize(t - (n * dot(n, t)));
+        float3 b = cross(n, t) * in.v_tangent.w;
+        if (!gl_FrontFacing)
+        {
+            n = -n;
+            t = -t;
+            b = -b;
+        }
+        float3 tn = (t_normal.sample(t_normalSmplr, in.v_uv).xyz * 2.0) - float3(1.0);
+        float3 _348 = tn;
+        float2 _350 = _348.xy * _266.params.z;
+        tn.x = _350.x;
+        tn.y = _350.y;
+        n = fast::normalize(float3x3(float3(t), float3(b), float3(n)) * tn);
+    }
+    else
+    {
+        if (!gl_FrontFacing)
+        {
+            n = -n;
+        }
+    }
+    float3 _387;
+    if (_189.camera.w > 0.5)
+    {
+        _387 = _189.camera.xyz;
+    }
+    else
+    {
+        _387 = fast::normalize(_189.camera.xyz - in.v_world);
+    }
+    float3 v = _387;
+    float4 mr = t_mr.sample(t_mrSmplr, in.v_uv);
+    float _412;
+    if (in.v_override.x >= 0.0)
+    {
+        _412 = in.v_override.x;
+    }
+    else
+    {
+        _412 = mr.z * _266.params.x;
+    }
+    float metallic = _412;
+    float _428;
+    if (in.v_override.y >= 0.0)
+    {
+        _428 = in.v_override.y;
+    }
+    else
+    {
+        _428 = mr.y * _266.params.y;
+    }
+    float roughness = _428;
+    metallic = fast::clamp(metallic, 0.0, 1.0);
+    roughness = fast::clamp(roughness, 0.04500000178813934326171875, 1.0);
+    float ao = 1.0 + (_266.emissive.w * (t_occlusion.sample(t_occlusionSmplr, in.v_uv).x - 1.0));
+    float3 glow = t_emissive.sample(t_emissiveSmplr, in.v_uv).xyz;
+    if ((_266.flags.x & 4u) != 0u)
+    {
+        float3 param_1 = glow;
+        glow = srgbToLinear(param_1);
+    }
+    glow = (glow * _266.emissive.xyz) + in.v_emissive;
+    float3 f0 = mix(float3(0.039999999105930328369140625), base.xyz, float3(metallic));
+    float3 diffuse_color = base.xyz * (1.0 - metallic);
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float n_dot_v = fast::max(dot(n, v), 9.9999997473787516355514526367188e-05);
+    float3 color = float3(0.0);
+    if (_189.sun_dir.w > 0.5)
+    {
+        float3 l = _189.sun_dir.xyz;
+        float3 h = fast::normalize(l + v);
+        float n_dot_l = fast::clamp(dot(n, l), 0.0, 1.0);
+        float n_dot_h = fast::clamp(dot(n, h), 0.0, 1.0);
+        float v_dot_h = fast::clamp(dot(v, h), 0.0, 1.0);
+        float3 fresnel = f0 + ((float3(1.0) - f0) * powr(1.0 - v_dot_h, 5.0));
+        float d_denom = ((n_dot_h * n_dot_h) * (a2 - 1.0)) + 1.0;
+        float distribution = a2 / ((3.1415927410125732421875 * d_denom) * d_denom);
+        float visibility = 0.5 / fast::max((n_dot_l * sqrt(((n_dot_v * n_dot_v) * (1.0 - a2)) + a2)) + (n_dot_v * sqrt(((n_dot_l * n_dot_l) * (1.0 - a2)) + a2)), 9.9999997473787516355514526367188e-06);
+        float3 specular = (fresnel * distribution) * visibility;
+        float3 diffuse = ((float3(1.0) - fresnel) * diffuse_color) / float3(3.1415927410125732421875);
+        color += ((((diffuse + specular) * _189.sun_color.xyz) * 3.1415927410125732421875) * n_dot_l);
+    }
+    float3 r = reflect(-v, n);
+    float3 param_2 = fast::normalize(mix(r, n, float3(a)));
+    float3 env = ambientAt(param_2, _189);
+    float3 param_3 = n;
+    float3 param_4 = f0;
+    float param_5 = roughness;
+    float param_6 = n_dot_v;
+    color += (((ambientAt(param_3, _189) * diffuse_color) + (env * envBrdf(param_4, param_5, param_6))) * ao);
+    color += glow;
+    float4 fg = fogAt(gl_FragCoord, _41, t_fog, t_fogSmplr);
+    color = (color * fg.w) + fg.xyz;
+    if (_189.misc.x > 1.5)
+    {
+        color = powr(fast::max(color, float3(0.0)), float3(0.4545454680919647216796875));
+    }
+    else
+    {
+        if (_189.misc.x > 0.5)
+        {
+            float3 param_7 = color;
+            float3 _684 = linearToSrgb(param_7);
+            color = _684;
+        }
+    }
+    out.out_color = float4(color, alpha);
+    return out;
+}

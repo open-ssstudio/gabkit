@@ -7,7 +7,8 @@
 // LIGHTS (the pbr-lit* variants, docs/3d.md "Lights and shadows") adds the clustered point and spot lights, the cascaded sun
 // shadow and the shadowed lights: one storage buffer per scene holds the light list, the shadow slices (view-projection,
 // atlas rect, bias) and the cluster grid; one comparison sampler reads the shadow atlas. Without LIGHTS the shader is the
-// sun and the ambient only.
+// sun and the ambient only. FOG (the pbr-fog* and pbr-lit-fog* variants, docs/3d.md "Volumetric fog") applies the integrated fog
+// volume to the shaded colour, in linear radiance before the output encoding: colour * transmittance + in-scattered light.
 layout(location=0) in vec3 v_world;
 layout(location=1) in vec3 v_normal;
 layout(location=2) in vec4 v_tangent;
@@ -41,7 +42,14 @@ layout(set=3,binding=0,std140) uniform Scene {
 };
 #ifdef LIGHTS
 layout(set=2,binding=5) uniform sampler2DShadow t_shadow;
+#ifdef FOG
+layout(set=2,binding=6) uniform sampler3D t_fog;
+layout(set=2,binding=7,std430) readonly buffer Lit { uvec4 lit[]; };
+#else
 layout(set=2,binding=6,std430) readonly buffer Lit { uvec4 lit[]; };
+#endif
+#elif defined(FOG)
+layout(set=2,binding=5) uniform sampler3D t_fog;
 #endif
 layout(set=3,binding=1,std140) uniform Material {
     vec4 base_color;
@@ -49,6 +57,27 @@ layout(set=3,binding=1,std140) uniform Material {
     vec4 params;     // metallic, roughness, normal scale, alpha cutoff
     uvec4 flags;     // x: bit 0 normal map, bit 1 base colour is sRGB, bit 2 emissive is sRGB
 };
+#ifdef FOG
+// The integrated fog volume (docs/3d.md "Volumetric fog"): a view-aligned grid over the viewport, one texel per column and
+// slice, holding the in-scattered radiance (rgb) and the transmittance (a) from the camera to the middle of the slice.
+layout(set=3,binding=2,std140) uniform FogApply {
+    vec4 fog_screen; // xy: the viewport origin in target pixels, zw: 1 / its size
+    vec4 fog_depth;  // view depth d of a fragment with depth z: d = (x - y * z) / (z' * z - w), x, y, z', w = fog_depth
+    vec4 fog_slice;  // x: 1 when orthographic, y: the volume's near depth, z: slice scale (orthographic: N / (far - near), else N / ln(far / near)), w: N
+};
+
+// The fog between the camera and this fragment: rgb the in-scattered radiance, a the transmittance.
+vec4 fogAt() {
+    float z = gl_FragCoord.z;
+    float d = (fog_depth.x - fog_depth.y * z) / (fog_depth.z * z - fog_depth.w);
+    float s = fog_slice.x > 0.5 ? (d - fog_slice.y) * fog_slice.z : log(max(d, fog_slice.y) / fog_slice.y) * fog_slice.z;
+    vec2 uv = (gl_FragCoord.xy - fog_screen.xy) * fog_screen.zw;
+    vec4 v = textureLod(t_fog, vec3(uv, clamp(s / fog_slice.w, 0.0, 1.0)), 0.0);
+    // The first texel holds the middle of the first slice: fade in over its half so a fragment at the near plane sees no fog.
+    float f = clamp(s * 2.0, 0.0, 1.0);
+    return vec4(v.rgb * f, mix(1.0, v.a, f));
+}
+#endif
 
 const float PI = 3.14159265359;
 
@@ -269,6 +298,12 @@ void main() {
     vec3 env = ambientAt(normalize(mix(r, n, a)));
     color += (ambientAt(n) * diffuse_color + env * envBrdf(f0, roughness, n_dot_v)) * ao;
     color += glow;
+#ifdef FOG
+    {
+        vec4 fg = fogAt();
+        color = color * fg.a + fg.rgb;
+    }
+#endif
     // 1: sRGB, clamped (an 8-bit target). 2: gamma 2.2 unclamped (an RGBA16F target: the post composite decodes with 2.2 and
     // tonemaps, so a lit highlight above 1 survives).
     if (misc.x > 1.5) color = pow(max(color, vec3(0.0)), vec3(1.0 / 2.2));

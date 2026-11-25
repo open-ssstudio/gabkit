@@ -1,0 +1,113 @@
+// GabKit source SHA-256: 2dafb1bcf57980d152a5ea93251a317b21a168f5f71b7ce54fc71a73729ac299
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Fog
+{
+    float4x4 inv_view_proj;
+    float4x4 prev_view_proj;
+    float4 dims;
+    float4 map;
+    float4 clip_map;
+    float4 prev_map;
+    float4 prev_clip_map;
+    float4 jitter;
+    float4 f0;
+    float4 f1;
+    float4 f2;
+    float4 f3;
+    float4 rect;
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(8u, 8u, 1u);
+
+static inline __attribute__((always_inline))
+float3 worldAt(thread const float2& uv, thread const float& d, constant Fog& _33)
+{
+    float z = ((_33.clip_map.x * d) + _33.clip_map.y) / ((_33.clip_map.z * d) + _33.clip_map.w);
+    float4 p = _33.inv_view_proj * float4((uv.x * 2.0) - 1.0, 1.0 - (uv.y * 2.0), z, 1.0);
+    return p.xyz / float3(p.w);
+}
+
+static inline __attribute__((always_inline))
+float depthOfSlice(thread const float& s, constant Fog& _33)
+{
+    float _44;
+    if (_33.map.x > 0.5)
+    {
+        _44 = _33.map.y + (s / _33.map.w);
+    }
+    else
+    {
+        _44 = _33.map.y * exp(s / _33.map.w);
+    }
+    return _44;
+}
+
+static inline __attribute__((always_inline))
+void march(thread const float4& sc, thread const float& ds, thread float3& acc, thread float& trans)
+{
+    float e = sc.w * ds;
+    float _121;
+    if (e < 9.9999997473787516355514526367188e-05)
+    {
+        _121 = ds;
+    }
+    else
+    {
+        _121 = (1.0 - exp(-e)) / sc.w;
+    }
+    float k = _121;
+    acc += ((sc.xyz * trans) * k);
+    trans *= exp(-e);
+}
+
+kernel void main0(constant Fog& _33 [[buffer(0)]], texture3d<float> t_scatter [[texture(0)]], texture3d<float, access::write> o_fog [[texture(1)]], sampler t_scatterSmplr [[sampler(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    int2 id = int2(gl_GlobalInvocationID.xy);
+    int3 size = int3(_33.dims.xyz);
+    if (any(id >= size.xy))
+    {
+        return;
+    }
+    float2 uv = (float2(id) + float2(0.5)) / _33.dims.xy;
+    float2 param = uv;
+    float param_1 = 2.0;
+    float2 param_2 = uv;
+    float param_3 = 1.0;
+    float per_depth = length(worldAt(param, param_1, _33) - worldAt(param_2, param_3, _33));
+    float3 acc = float3(0.0);
+    float trans = 1.0;
+    float param_4 = 0.0;
+    float d0 = depthOfSlice(param_4, _33);
+    for (int k = 0; k < size.z; k++)
+    {
+        float param_5 = float(k) + 0.5;
+        float d1 = depthOfSlice(param_5, _33);
+        float param_6 = float(k) + 1.0;
+        float d2 = depthOfSlice(param_6, _33);
+        float4 sc = t_scatter.read(uint3(int3(id, k)), 0);
+        float3 a_mid = acc;
+        float t_mid = trans;
+        float4 param_7 = sc;
+        float param_8 = (d1 - d0) * per_depth;
+        float3 param_9 = a_mid;
+        float param_10 = t_mid;
+        march(param_7, param_8, param_9, param_10);
+        a_mid = param_9;
+        t_mid = param_10;
+        o_fog.write(float4(a_mid, t_mid), uint3(int3(id, k)));
+        float4 param_11 = sc;
+        float param_12 = (d2 - d0) * per_depth;
+        float3 param_13 = acc;
+        float param_14 = trans;
+        march(param_11, param_12, param_13, param_14);
+        acc = param_13;
+        trans = param_14;
+        d0 = d2;
+    }
+}

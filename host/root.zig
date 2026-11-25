@@ -93,6 +93,18 @@ pub const shaders = struct {
     pub const billboard_vertex = .{ @embedFile("shaders/billboard.vert.spv"), @embedFile("shaders/billboard.vert.msl") };
     pub const billboard = .{ @embedFile("shaders/billboard.frag.spv"), @embedFile("shaders/billboard.frag.msl") };
     pub const billboard_blend = .{ @embedFile("shaders/billboard-blend.frag.spv"), @embedFile("shaders/billboard-blend.frag.msl") };
+    /// The fog variants (docs/3d.md "Volumetric fog"): the PBR and billboard fragments that apply the integrated fog volume, and the
+    /// two compute passes that build it (inject and light the froxels, then integrate each column).
+    pub const pbr_fog = .{ @embedFile("shaders/pbr-fog.frag.spv"), @embedFile("shaders/pbr-fog.frag.msl") };
+    pub const pbr_fog_mask = .{ @embedFile("shaders/pbr-fog-mask.frag.spv"), @embedFile("shaders/pbr-fog-mask.frag.msl") };
+    pub const pbr_fog_blend = .{ @embedFile("shaders/pbr-fog-blend.frag.spv"), @embedFile("shaders/pbr-fog-blend.frag.msl") };
+    pub const pbr_lit_fog = .{ @embedFile("shaders/pbr-lit-fog.frag.spv"), @embedFile("shaders/pbr-lit-fog.frag.msl") };
+    pub const pbr_lit_fog_mask = .{ @embedFile("shaders/pbr-lit-fog-mask.frag.spv"), @embedFile("shaders/pbr-lit-fog-mask.frag.msl") };
+    pub const pbr_lit_fog_blend = .{ @embedFile("shaders/pbr-lit-fog-blend.frag.spv"), @embedFile("shaders/pbr-lit-fog-blend.frag.msl") };
+    pub const billboard_fog = .{ @embedFile("shaders/billboard-fog.frag.spv"), @embedFile("shaders/billboard-fog.frag.msl") };
+    pub const billboard_fog_blend = .{ @embedFile("shaders/billboard-fog-blend.frag.spv"), @embedFile("shaders/billboard-fog-blend.frag.msl") };
+    pub const fog_inject = .{ @embedFile("shaders/fog-inject.comp.spv"), @embedFile("shaders/fog-inject.comp.msl") };
+    pub const fog_integrate = .{ @embedFile("shaders/fog-integrate.comp.spv"), @embedFile("shaders/fog-integrate.comp.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
@@ -143,6 +155,7 @@ test {
     _ = @import("tests/scene3d_cpu.zig");
     _ = @import("tests/scene3d.zig");
     _ = @import("tests/lights3d.zig");
+    _ = @import("tests/fog3d.zig");
     _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/post.zig");
     _ = @import("src/gpu/light.zig");
@@ -180,6 +193,16 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "pbr-lit.frag", "pbr.frag" },
         .{ "pbr-lit-mask.frag", "pbr.frag" },
         .{ "pbr-lit-blend.frag", "pbr.frag" },
+        .{ "pbr-fog.frag", "pbr.frag" },
+        .{ "pbr-fog-mask.frag", "pbr.frag" },
+        .{ "pbr-fog-blend.frag", "pbr.frag" },
+        .{ "pbr-lit-fog.frag", "pbr.frag" },
+        .{ "pbr-lit-fog-mask.frag", "pbr.frag" },
+        .{ "pbr-lit-fog-blend.frag", "pbr.frag" },
+        .{ "billboard-fog.frag", "billboard.frag" },
+        .{ "billboard-fog-blend.frag", "billboard.frag" },
+        .{ "fog-inject.comp", "fog-inject.comp" },
+        .{ "fog-integrate.comp", "fog-integrate.comp" },
         .{ "shadow.frag", "shadow.frag" },
         .{ "shadow-mask.frag", "shadow-mask.frag" },
         .{ "post.vert", "post.vert" },

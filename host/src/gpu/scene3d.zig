@@ -200,6 +200,96 @@ pub const LightsHint = struct {
     vat: bool = false,
 };
 
+/// The resolution of the fog grid (`Fog3d.quality`): the froxel footprint in logical viewport pixels and the slice count. The
+/// grid is the viewport divided by the footprint (rounded up to a multiple of 8, at most 256 a side) by the slice count.
+pub const FogQuality = enum {
+    low,
+    medium,
+    high,
+
+    fn cellPixels(q: FogQuality) f32 {
+        return switch (q) {
+            .low => 16,
+            .medium => 12,
+            .high => 8,
+        };
+    }
+
+    fn sliceCount(q: FogQuality) u32 {
+        return switch (q) {
+            .low => 32,
+            .medium => 64,
+            .high => 96,
+        };
+    }
+};
+
+/// The animated variation of the fog density: two octaves of integer-hash value noise sampled at `world * scale`, drifting
+/// along a fixed direction by `speed` metres per second of `Fog3d.time`. The same time gives the same fog.
+pub const FogNoise = struct {
+    /// Cycles per metre of the first octave.
+    scale: f32 = 0.15,
+    /// Drift in metres per second.
+    speed: f32 = 0.3,
+    /// 0 (flat) to 1 (the density swings between zero and twice its mean).
+    strength: f32 = 0.4,
+};
+
+/// A top-down density modulation (G3-5's interaction field plugs in here): the red channel of a 2D texture covers the world
+/// rectangle `rect` on the ground plane (u from x, v from z, `rect` = min x, min z, max x, max z) and multiplies the fog density
+/// where it lies; outside the rectangle the density is multiplied by `outside`. 0 clears the fog, 1 leaves it.
+pub const FogModulation = struct {
+    texture: Texture,
+    rect: [4]f32,
+    outside: f32 = 1,
+};
+
+/// Volumetric fog of a scene (docs/3d.md "Volumetric fog"). Null on `Scene3d.fog` means no fog at all and a byte-identical
+/// image. Densities are extinction per metre; colours are linear.
+pub const Fog3d = struct {
+    /// Extinction per metre at `height` and below (0.03 sees through about 30 m).
+    density: f32 = 0.03,
+    /// The ground's world Y: the density falls off above it by `height_falloff`.
+    height: f32 = 0,
+    /// Per metre above `height`: density * exp(-height_falloff * (y - height)). 0 is a uniform fog.
+    height_falloff: f32 = 0,
+    /// The medium's colour: what it scatters of the light that reaches it.
+    albedo: [3]f32 = .{ 1, 1, 1 },
+    /// Henyey-Greenstein g, -0.95 to 0.95: 0 scatters evenly, towards 1 mostly forward (light shafts when looking at the light).
+    anisotropy: f32 = 0.3,
+    noise: FogNoise = .{},
+    /// The view depth the volume reaches (the cascade rule of `Shadows.max_distance`): 0 is the camera's far plane, and at
+    /// most 100 m for a perspective camera. Past it the fog stops accumulating.
+    max_distance: f32 = 0,
+    /// Scales of the in-scattered light: the sky and ground ambient, the sun (cascaded shadow makes its shafts), and every
+    /// point and spot light.
+    ambient: f32 = 1,
+    sun_scale: f32 = 1,
+    lights_scale: f32 = 1,
+    modulation: ?FogModulation = null,
+    quality: FogQuality = .medium,
+    /// Seconds, for the noise: the game's clock.
+    time: f32 = 0,
+    /// How much of the reprojected last frame each froxel keeps (0 to 0.98); 0 turns the temporal filter off. The sample
+    /// offsets inside a froxel follow a fixed sequence of the fog frame count, so the same frames give the same pixels.
+    history_weight: f32 = 0.9,
+    /// Drop the history this frame (a camera cut, a teleport).
+    history_reset: bool = false,
+};
+
+/// What `Drawer.prepareFog` should get ready: the fog pipelines (the unlit and billboard ones always, the lit ones, skinned and VAT
+/// on request) and the volumes for a viewport of `viewport` logical pixels at `quality`, so the first fogged frame creates
+/// nothing. Fog also needs the lit buffers: `Drawer.prepareLights` first for a scene with lights or shadows.
+pub const FogHint = struct {
+    quality: FogQuality = .medium,
+    /// The scene's viewport in logical pixels; 0 x 0 means 1280 x 720. A frame with another size recreates the volumes at the
+    /// frame boundary.
+    viewport: [2]u32 = .{ 0, 0 },
+    lit: bool = true,
+    skinned: bool = false,
+    vat: bool = false,
+};
+
 pub const Scene3d = struct {
     /// Its projection and view; the aspect is replaced by the viewport's and the clip space by the drawer's.
     camera: Camera,
@@ -215,6 +305,9 @@ pub const Scene3d = struct {
     /// scene renders exactly as before lights existed.
     lights: []const Light = &.{},
     shadows: ?Shadows = null,
+    /// Volumetric fog lit by the sun, the lights and the ambient and drawn into every pass of the scene. Null: none. One fogged
+    /// scene per frame shares the volume; a second one draws unfogged (`Stats.fog_refused`).
+    fog: ?Fog3d = null,
 };
 
 /// A view a UI node can show (`ui.draw.Command.view3d`): called once per frame with the node's size in pixels.
@@ -271,6 +364,68 @@ const LitExtra = extern struct {
     shadow_bias: [4]f32,
 };
 const LitUniform = extern struct { base: SceneUniform, extra: LitExtra };
+
+/// The fog compute passes' uniform (fog-inject.comp / fog-integrate.comp, std140): the camera and the last frame's, the grid,
+/// the density and light settings.
+const FogUniform = extern struct {
+    inv_view_proj: [16]f32,
+    prev_view_proj: [16]f32,
+    /// The grid size and, in w, 1 when the history is usable.
+    dims: [4]f32,
+    /// 1 when orthographic, the volume's near and far view depth, the slice scale.
+    map: [4]f32,
+    /// a, b, c, e of `clip z = a * d + b`, `clip w = c * d + e` for a view depth d.
+    clip_map: [4]f32,
+    prev_map: [4]f32,
+    prev_clip_map: [4]f32,
+    /// The sample offset inside a froxel and the history weight.
+    jitter: [4]f32,
+    f0: [4]f32,
+    f1: [4]f32,
+    f2: [4]f32,
+    f3: [4]f32,
+    rect: [4]f32,
+};
+
+/// The fog fragment variants' uniform (FogApply in pbr.frag and billboard.frag).
+const FogApply = extern struct {
+    screen: [4]f32,
+    /// b, e, c, a: view depth = (x - y * z) / (z' * z - w) for the fragment depth z.
+    depth: [4]f32,
+    slice: [4]f32,
+};
+
+/// The fog of the scene that has it this frame, built by `addScene`.
+const FogFrame = struct {
+    scene: u32,
+    settings: Fog3d,
+    grid: lights3d.Grid,
+    uniform: FogUniform,
+    /// The part of FogApply that does not depend on the target.
+    depth: [4]f32,
+    view_proj: [16]f32,
+    encoded: bool = false,
+};
+
+/// The fog volumes: two scatter volumes (this frame's and the last frame's, swapped each frame) and the integrated one the
+/// fragment shaders sample. All RGBA16F 3D textures.
+const FogVolumes = struct {
+    scatter: [2]?*sdl.SDL_GPUTexture = @splat(null),
+    integrated: ?*sdl.SDL_GPUTexture = null,
+    dims: [3]u32 = .{ 0, 0, 0 },
+    bytes: u64 = 0,
+
+    fn release(v: FogVolumes, device: dev.Device) void {
+        for (v.scatter) |t| if (t) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
+        if (v.integrated) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
+    }
+};
+
+pub const FogState = enum { unknown, ready, unsupported };
+const fog_format = sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+const fog_usage = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER | sdl.SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+/// The widest the fog grid may be in either screen axis.
+const fog_max_side = 256;
 
 /// One shadow map to render: the light's view-projection, its atlas tile in texels (x, y, w, h) and its caster draws.
 const ShadowView = struct { matrix: [16]f32, rect: [4]u32, draws_begin: u32, draws_end: u32 };
@@ -388,7 +543,8 @@ const Pipes = struct {
     }
 };
 
-const PipeSet = struct { format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID, pipes: Pipes = .{} };
+/// `fog` holds the fog variants (pbr-fog*, pbr-lit-fog*, billboard-fog*) of the same pipelines, built by `ensureFog`.
+const PipeSet = struct { format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID, pipes: Pipes = .{}, fog: Pipes = .{} };
 
 /// A grow-only GPU buffer with its upload staging, one per slot (the slot's fence guards both).
 const Buf = struct {
@@ -476,6 +632,8 @@ pub const SceneDraw = struct {
     lit_extra: LitExtra = std.mem.zeroes(LitExtra),
     shadow_begin: u32 = 0,
     shadow_end: u32 = 0,
+    /// The scene has the frame's fog: its passes draw through the fog pipelines.
+    fog: bool = false,
 };
 
 /// Bytes `stage` left in the slot's staging buffers, for the copy pass.
@@ -532,6 +690,13 @@ pub const Stats = struct {
     shadow_lights_over_budget: u32 = 0,
     /// Scenes whose shadow resolutions were lowered to keep the atlas within `Shadows.max_atlas_side`.
     shadow_resolution_clamped: u32 = 0,
+    /// Fog: scenes drawn with fog, scenes whose fog was refused (a second fogged scene in the frame) or unsupported (the
+    /// device lacks compute or RGBA16F storage volumes, or the fog pipelines failed), the grid and the volumes' bytes.
+    fog_scenes: u32 = 0,
+    fog_refused: u32 = 0,
+    fog_unsupported: u32 = 0,
+    fog_grid: [3]u32 = .{ 0, 0, 0 },
+    fog_bytes: u64 = 0,
 };
 
 pub const max_lights = lights3d.max_lights;
@@ -546,7 +711,9 @@ const CasterItem = struct { a: u32, b: u32, g: u32 };
 /// A shadow slice the light buffer holds: 4 matrix columns, the atlas rectangle and the bias parameters.
 const Slice = struct { matrix: [16]f32, rect: lights3d.Rect, params: [4]f32 };
 const FroxelKey = struct { grid: lights3d.Grid, proj: [16]f32 };
-const LitOut = struct { extra: LitExtra, shadow_begin: u32, shadow_end: u32 };
+/// `surface`: the scene's surfaces are lit (it has lights or a sun that casts); a fog-only scene still gets the chunk, which
+/// the fog's light pass reads, but draws its surfaces unlit.
+const LitOut = struct { extra: LitExtra, shadow_begin: u32, shadow_end: u32, surface: bool };
 const CullKind = union(enum) { cascade: *lights3d.Cascade, frustum: g3.Frustum };
 
 pub const State = struct {
@@ -628,13 +795,38 @@ pub const State = struct {
     sh_table: []GroupSlot = &.{},
     sh_stamp: u32 = 0,
 
+    // Volumetric fog (docs/3d.md "Volumetric fog").
+    /// `unsupported` once the device cannot run the fog (no RGBA16F storage volumes or compute) or a fog pipeline failed.
+    fog_state: FogState = .unknown,
+    /// The fog of the frame's one fogged scene, and the grid this frame's fog wants (0: none).
+    fog_frame: ?FogFrame = null,
+    fog_need: [3]u32 = .{ 0, 0, 0 },
+    fog_volumes: FogVolumes = .{},
+    /// Inject and integrate.
+    fog_compute: [2]?*sdl.SDL_GPUComputePipeline = @splat(null),
+    /// The skinned, VAT and lit fog pipelines fogged scenes have asked for (the layout of `anim_mask` and `lit_mask`).
+    fog_anim_mask: u32 = 0,
+    fog_lit_mask: u32 = 0,
+    /// Which scatter volume this frame writes (the other is the history), whether the history holds the last frame, the fog
+    /// frames since the history began (the jitter index), the `frame` of the last fogged pass and that pass's camera.
+    fog_cur: u1 = 0,
+    fog_hist: bool = false,
+    fog_counter: u32 = 0,
+    fog_last: u64 = 0,
+    fog_prev: struct { view_proj: [16]f32 = Mat4.identity.m, map: [4]f32 = @splat(0), clip_map: [4]f32 = @splat(0) } = .{},
+
     pub fn init(a: std.mem.Allocator, headless: bool) State {
         return .{ .a = a, .headless = headless };
     }
 
     pub fn deinit(s: *State) void {
         if (s.device) |device| {
-            for (s.pipes) |set| set.pipes.deinit(device);
+            for (s.pipes) |set| {
+                set.pipes.deinit(device);
+                set.fog.deinit(device);
+            }
+            s.fog_volumes.release(device);
+            for (s.fog_compute) |h| if (h) |x| sdl.SDL_ReleaseGPUComputePipeline(device.handle, x);
             for (s.shadow_pipes) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             if (s.atlas) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (s.atlas_sampler) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
@@ -717,6 +909,8 @@ pub const State = struct {
         s.shadow_draws.clearRetainingCapacity();
         s.lit_frame = false;
         s.atlas_need = .{ 0, 0 };
+        s.fog_frame = null;
+        s.fog_need = .{ 0, 0, 0 };
         s.stats = .{};
     }
 
@@ -1240,8 +1434,10 @@ pub const State = struct {
         // The two billboard samplers exist before any frame, so encoding never creates one.
         for ([_]gk_mesh.format.Filter{ .nearest, .linear }) |f| _ = try s.sampler(device, .clamp, .clamp, f, false);
         s.pipes[index].pipes.deinit(device);
+        s.pipes[index].fog.deinit(device);
         s.pipes[index] = .{ .format = format, .pipes = made };
         s.ready = true;
+        if (s.fog_state == .unknown) s.fog_state = if (fogSupported(device)) .ready else .unsupported;
     }
 
     fn skinBit(variant: u8, wide: bool) u32 {
@@ -1557,6 +1753,16 @@ pub const State = struct {
             scene.vat_instances = &.{};
             scene.billboards = &.{};
             scene.lights = &.{};
+            scene.fog = null;
+        }
+        // The frame's one fogged scene (the volume is shared); a second one, or any on a device without fog, draws unfogged.
+        var fog_on = false;
+        if (scene.fog != null) {
+            if (s.fog_state == .unsupported) {
+                s.stats.fog_unsupported += 1;
+            } else if (s.fog_frame != null) {
+                s.stats.fog_refused += 1;
+            } else fog_on = true;
         }
         var prim_bound: usize = 0;
         var palette_bound: usize = 0;
@@ -1811,16 +2017,24 @@ pub const State = struct {
         const draws_end: u32 = @intCast(s.draws.items.len);
         // Lights and shadows: the cluster grid, the shadow maps and their casters; null leaves the scene as it always was.
         const travel: ?Vec3 = if (sun) |l| Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0)) else null;
-        const lit = try s.buildLighting(&scene, cam, view, frustum, vp, travel, prim_bound);
-        if (lit != null) {
+        const lit = try s.buildLighting(&scene, cam, view, frustum, vp, travel, prim_bound, fog_on);
+        // The fog needs the light chunk the lit path builds; a camera it cannot invert has none.
+        if (fog_on) fog_on = lit != null and s.buildFog(scene.fog.?, cam, view, vproj, vp, @intCast(s.scenes.items.len));
+        const lit_surface = lit != null and lit.?.surface;
+        if (lit_surface) {
             // A lit scene draws its skinned and VAT geometry through the lit pipelines: the unlit ones are not needed for it.
             s.anim_mask = anim_before;
+            const mask = if (fog_on) &s.fog_lit_mask else &s.lit_mask;
             for (s.draws.items[draws_begin..draws_end]) |*d| switch (d.kind) {
-                .mesh => s.lit_mask |= litMeshBit(d.variant),
-                .skin => s.lit_mask |= litSkinBit(d.variant, s.meshes.items[d.mesh].rec.?.prims[d.prim].skin_wide),
-                .vat => s.lit_mask |= litVatBit(d.variant),
+                .mesh => mask.* |= litMeshBit(d.variant),
+                .skin => mask.* |= litSkinBit(d.variant, s.meshes.items[d.mesh].rec.?.prims[d.prim].skin_wide),
+                .vat => mask.* |= litVatBit(d.variant),
                 .billboard => {},
             };
+        } else if (fog_on) {
+            // An unlit fogged scene draws them through the fog pipelines.
+            s.fog_anim_mask |= s.anim_mask & ~anim_before;
+            s.anim_mask = anim_before;
         }
         s.stats.draws += draws_end - draws_begin;
         try s.scenes.append(s.a, .{
@@ -1838,10 +2052,11 @@ pub const State = struct {
             .clear = scene.clear,
             .draws_begin = draws_begin,
             .draws_end = draws_end,
-            .lit = lit != null,
+            .lit = lit_surface,
             .lit_extra = if (lit) |l| l.extra else std.mem.zeroes(LitExtra),
             .shadow_begin = if (lit) |l| l.shadow_begin else 0,
             .shadow_end = if (lit) |l| l.shadow_end else 0,
+            .fog = fog_on,
         });
         return @intCast(s.scenes.items.len - 1);
     }
@@ -1868,10 +2083,11 @@ pub const State = struct {
     /// Builds one scene's lighting: the light list, the cluster assignment, the shadow maps with their caster draws, and the
     /// scene's chunk of the frame's light buffer. Null when the scene has no lights and no sun shadow. Allocates only while a
     /// list grows past its largest size so far; creates no GPU object.
-    fn buildLighting(s: *State, scene: *const Scene3d, cam: Camera, view: Mat4, frustum: g3.Frustum, vp: g3.Viewport, travel: ?Vec3, prim_bound: usize) !?LitOut {
+    fn buildLighting(s: *State, scene: *const Scene3d, cam: Camera, view: Mat4, frustum: g3.Frustum, vp: g3.Viewport, travel: ?Vec3, prim_bound: usize, fog: bool) !?LitOut {
         const sun_on = travel != null and scene.shadows != null;
         s.stats.lights_submitted +|= @intCast(@min(scene.lights.len, std.math.maxInt(u32)));
-        if (scene.lights.len == 0 and !sun_on) return null;
+        // A fog-only scene builds the chunk too (no lights, no shadow maps): the fog's light pass reads the sun and the clusters.
+        if (scene.lights.len == 0 and !sun_on and !fog) return null;
         const settings = scene.shadows orelse Shadows{};
         const have_shadows = scene.shadows != null;
         const cascades: u32 = if (sun_on) std.math.clamp(@as(u32, settings.cascades), 1, lights3d.max_cascades) else 0;
@@ -2031,10 +2247,10 @@ pub const State = struct {
             const scale = 1 / @max(@cos(angles[0]) - cos_o, 1e-4);
             const dir = Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0));
             const vals = [16]f32{
-                l.position[0],               l.position[1],               l.position[2],               1 / l.range,
-                l.color[0] * l.intensity,    l.color[1] * l.intensity,    l.color[2] * l.intensity,    if (spot) 1 else 0,
-                dir.x,                       dir.y,                       dir.z,                       if (spot) scale else 0,
-                if (spot) -cos_o * scale else 0, first,                   0,                           0,
+                l.position[0],                   l.position[1],            l.position[2],            1 / l.range,
+                l.color[0] * l.intensity,        l.color[1] * l.intensity, l.color[2] * l.intensity, if (spot) 1 else 0,
+                dir.x,                           dir.y,                    dir.z,                    if (spot) scale else 0,
+                if (spot) -cos_o * scale else 0, first,                    0,                        0,
             };
             for (&vals, w) |v, *o| o.* = @bitCast(v);
         }
@@ -2066,7 +2282,365 @@ pub const State = struct {
             },
             .shadow_begin = shadow_begin,
             .shadow_end = shadow_end,
+            .surface = scene.lights.len != 0 or sun_on,
         };
+    }
+
+    // -- volumetric fog -----------------------------------------------------------------------------------------------
+
+    fn fogSupported(device: dev.Device) bool {
+        // The 8 x 8 workgroups need 64 threads (Vulkan guarantees 128); 0 means the probe could not read the limit.
+        if (device.max_compute_threads != 0 and device.max_compute_threads < 64) return false;
+        return sdl.SDL_GPUTextureSupportsFormat(device.handle, fog_format, sdl.SDL_GPU_TEXTURETYPE_3D, fog_usage);
+    }
+
+    fn finiteOr(v: f32, fallback: f32) f32 {
+        return if (std.math.isFinite(v)) v else fallback;
+    }
+
+    fn sanitizeFog(in: Fog3d) Fog3d {
+        var f = in;
+        f.density = @max(finiteOr(f.density, 0), 0);
+        f.height = finiteOr(f.height, 0);
+        f.height_falloff = @max(finiteOr(f.height_falloff, 0), 0);
+        for (&f.albedo) |*c| c.* = @max(finiteOr(c.*, 1), 0);
+        f.anisotropy = std.math.clamp(finiteOr(f.anisotropy, 0), -0.95, 0.95);
+        f.noise.scale = @max(finiteOr(f.noise.scale, 0.15), 0);
+        f.noise.speed = finiteOr(f.noise.speed, 0);
+        f.noise.strength = std.math.clamp(finiteOr(f.noise.strength, 0), 0, 1);
+        f.max_distance = @max(finiteOr(f.max_distance, 0), 0);
+        f.ambient = @max(finiteOr(f.ambient, 1), 0);
+        f.sun_scale = @max(finiteOr(f.sun_scale, 1), 0);
+        f.lights_scale = @max(finiteOr(f.lights_scale, 1), 0);
+        f.time = finiteOr(f.time, 0);
+        f.history_weight = std.math.clamp(finiteOr(f.history_weight, 0), 0, 0.98);
+        return f;
+    }
+
+    /// The grid of a viewport of `w` x `h` logical pixels: its footprint per froxel from the quality, rounded up to a multiple
+    /// of 8 (the workgroup) so a view that tweens its size keeps its volumes.
+    fn fogDims(q: FogQuality, w: f32, h: f32) [3]u32 {
+        const cell = q.cellPixels();
+        var out: [3]u32 = undefined;
+        for ([2]f32{ w, h }, 0..) |side, i| {
+            const n: u32 = @intFromFloat(std.math.clamp(@ceil(side / cell), 1, fog_max_side));
+            out[i] = @min((n + 7) / 8 * 8, fog_max_side);
+        }
+        out[2] = q.sliceCount();
+        return out;
+    }
+
+    /// The coefficients of `clip z = a * d + b` and `clip w = c * d + e` for a point at view depth `d` on the view axis: z and w
+    /// depend on the depth only, for an orthographic and a perspective camera alike. Two samples give both lines.
+    fn clipMap(vproj: Mat4, view: Mat4) [4]f32 {
+        const fwd = Vec3.init(-view.m[2], -view.m[6], -view.m[10]);
+        var z: [2]f32 = undefined;
+        var w: [2]f32 = undefined;
+        for ([2]f32{ 1, 2 }, 0..) |d, i| {
+            const clip = vproj.mulVec4(g3.Vec4.fromVec3(fwd.scale(d + view.m[14]), 1));
+            z[i] = clip.z;
+            w[i] = clip.w;
+        }
+        const a = z[1] - z[0];
+        const c = w[1] - w[0];
+        return .{ a, z[0] - a, c, w[0] - c };
+    }
+
+    /// Builds the frame's fog for the scene about to be added as `scene_index`: its grid, the part of the compute uniform that
+    /// the camera and settings fix, and the grid it asks the volumes for. False when the camera cannot carry a fog volume.
+    fn buildFog(s: *State, fog_in: Fog3d, cam: Camera, view: Mat4, vproj: Mat4, vp: g3.Viewport, scene_index: u32) bool {
+        const f = sanitizeFog(fog_in);
+        const ortho = cam.projection == .ortho;
+        const near0: f32, const far0: f32 = switch (cam.projection) {
+            .perspective => |p| .{ p.near, p.far },
+            .ortho => |p| .{ p.near, p.far },
+        };
+        const near = if (ortho) near0 else @max(near0, 1e-3);
+        const cap: f32 = if (f.max_distance > 0) f.max_distance else if (ortho) far0 else @min(far0, 100);
+        const far = std.math.clamp(cap, near + 0.01, @max(far0, near + 0.01));
+        const inv = vproj.inverse() orelse return false;
+        if (!std.math.isFinite(near) or !std.math.isFinite(far) or !(far > near)) return false;
+        const dims = fogDims(f.quality, vp.width, vp.height);
+        const grid: lights3d.Grid = .{ .nx = dims[0], .ny = dims[1], .nz = dims[2], .ortho = ortho, .near = near, .far = far };
+        const map = clipMap(vproj, view);
+        var rect: [4]f32 = .{ 0, 0, 0, 0 };
+        var mod_on: f32 = 0;
+        if (f.modulation) |m| {
+            const w = m.rect[2] - m.rect[0];
+            const h = m.rect[3] - m.rect[1];
+            if (std.math.isFinite(w) and std.math.isFinite(h) and std.math.isFinite(m.rect[0]) and std.math.isFinite(m.rect[1]) and w > 0 and h > 0) {
+                mod_on = 1;
+                rect = .{ m.rect[0], m.rect[1], 1 / w, 1 / h };
+            }
+        }
+        const outside = if (f.modulation) |m| @max(finiteOr(m.outside, 1), 0) else 1;
+        s.fog_frame = .{
+            .scene = scene_index,
+            .settings = f,
+            .grid = grid,
+            .uniform = .{
+                .inv_view_proj = inv.m,
+                .prev_view_proj = vproj.m,
+                .dims = .{ @floatFromInt(dims[0]), @floatFromInt(dims[1]), @floatFromInt(dims[2]), 0 },
+                .map = .{ if (ortho) 1 else 0, near, far, grid.scale() },
+                .clip_map = map,
+                .prev_map = @splat(0),
+                .prev_clip_map = @splat(0),
+                .jitter = .{ 0.5, 0.5, 0.5, 0 },
+                .f0 = .{ f.density, f.height, f.height_falloff, f.anisotropy },
+                .f1 = .{ f.albedo[0], f.albedo[1], f.albedo[2], f.ambient },
+                .f2 = .{ f.sun_scale, f.lights_scale, f.noise.scale, f.noise.speed },
+                .f3 = .{ f.noise.strength, f.time, mod_on, outside },
+                .rect = rect,
+            },
+            .depth = .{ map[1], map[3], map[2], map[0] },
+            .view_proj = vproj.m,
+        };
+        if (f.modulation == null) s.fog_frame.?.settings.modulation = null;
+        s.fog_need = dims;
+        s.stats.fog_scenes += 1;
+        s.stats.fog_grid = dims;
+        s.stats.fog_bytes = 3 * @as(u64, dims[0]) * dims[1] * dims[2] * 8;
+        return true;
+    }
+
+    /// What the fog uses right now: its state, the volumes' grid and their total bytes (0 until created).
+    pub const FogInfo = struct { state: FogState, grid: [3]u32, bytes: u64 };
+
+    pub fn fogInfo(s: *const State) FogInfo {
+        return .{ .state = s.fog_state, .grid = s.fog_volumes.dims, .bytes = s.fog_volumes.bytes };
+    }
+
+    /// Builds what fogged scenes need, now (`Drawer.prepareFog`): the volumes for the hint's viewport, the compute pipelines and
+    /// the fog variants of the pipelines. Frame boundary only.
+    pub fn prepareFog(s: *State, device: dev.Device, hint: FogHint) !void {
+        if (s.fog_state == .unknown) s.fog_state = if (fogSupported(device)) .ready else .unsupported;
+        if (s.fog_state == .unsupported) return;
+        const w: f32 = @floatFromInt(if (hint.viewport[0] != 0) hint.viewport[0] else 1280);
+        const h: f32 = @floatFromInt(if (hint.viewport[1] != 0) hint.viewport[1] else 720);
+        s.fog_need = fogDims(hint.quality, w, h);
+        defer s.fog_need = .{ 0, 0, 0 };
+        if (hint.lit) s.fog_lit_mask |= (1 << 6) - 1;
+        if (hint.skinned) {
+            s.fog_anim_mask |= (@as(u32, 1) << (variant_count * 2)) - 1;
+            s.fog_lit_mask |= ((@as(u32, 1) << (variant_count * 2)) - 1) << variant_count;
+        }
+        if (hint.vat) {
+            s.fog_anim_mask |= ((@as(u32, 1) << variant_count) - 1) << (variant_count * 2);
+            s.fog_lit_mask |= ((@as(u32, 1) << variant_count) - 1) << (variant_count * 3);
+        }
+        try s.ensureFog(device);
+    }
+
+    /// Creates the fog volumes, compute pipelines and fog pipelines the frame needs (`fog_need`), at the frame boundary. A
+    /// failure turns fog off for good (`fog_state`), counts the scene in `Stats.fog_unsupported` and gives the scenes back
+    /// the pipelines they would have used without fog.
+    fn ensureFog(s: *State, device: dev.Device) !void {
+        if (s.fog_need[0] == 0 or s.fog_state == .unsupported) return;
+        s.makeFog(device) catch |err| switch (err) {
+            error.TextureCreation, error.PipelineCreation, error.ShaderCreation => {
+                sdl.SDL_Log("GabKit fog off: creating its resources failed: %s", sdl.SDL_GetError());
+                s.fog_state = .unsupported;
+                s.stats.fog_unsupported += s.stats.fog_scenes;
+                s.stats.fog_scenes = 0;
+                s.anim_mask |= s.fog_anim_mask;
+                s.lit_mask |= s.fog_lit_mask;
+            },
+            else => return err,
+        };
+    }
+
+    fn makeFog(s: *State, device: dev.Device) !void {
+        const dims = s.fog_need;
+        if (!std.mem.eql(u32, &s.fog_volumes.dims, &dims)) {
+            var made: FogVolumes = .{ .dims = dims, .bytes = 3 * @as(u64, dims[0]) * dims[1] * dims[2] * 8 };
+            errdefer made.release(device);
+            const info: sdl.SDL_GPUTextureCreateInfo = .{
+                .type = sdl.SDL_GPU_TEXTURETYPE_3D,
+                .format = fog_format,
+                .usage = fog_usage,
+                .width = dims[0],
+                .height = dims[1],
+                .layer_count_or_depth = dims[2],
+                .num_levels = 1,
+            };
+            for (&made.scatter) |*t| t.* = try device.texture(info);
+            made.integrated = try device.texture(info);
+            // Frames in flight may still read the old volumes; SDL frees them when those finish.
+            s.fog_volumes.release(device);
+            s.fog_volumes = made;
+            s.fog_hist = false;
+        }
+        if (s.fog_compute[0] == null) {
+            dev.Guard.pipelineCreation();
+            const specs = [2]struct { files: [2][]const u8, samplers: u32, buffers: u32, uniforms: u32 }{
+                .{ .files = host.shaders.fog_inject, .samplers = 3, .buffers = 1, .uniforms = 2 },
+                .{ .files = host.shaders.fog_integrate, .samplers = 1, .buffers = 0, .uniforms = 1 },
+            };
+            for (specs, &s.fog_compute) |spec, *out| {
+                const bytes = spec.files[@intFromBool(device.metal)];
+                out.* = sdl.SDL_CreateGPUComputePipeline(device.handle, &.{
+                    .code_size = bytes.len,
+                    .code = bytes.ptr,
+                    .entrypoint = if (device.metal) "main0" else "main",
+                    .format = if (device.metal) sdl.SDL_GPU_SHADERFORMAT_MSL else sdl.SDL_GPU_SHADERFORMAT_SPIRV,
+                    .num_samplers = spec.samplers,
+                    .num_readonly_storage_buffers = spec.buffers,
+                    .num_readwrite_storage_textures = 1,
+                    .num_uniform_buffers = spec.uniforms,
+                    .threadcount_x = 8,
+                    .threadcount_y = 8,
+                    .threadcount_z = 1,
+                }) orelse return error.PipelineCreation;
+            }
+        }
+        for (&s.pipes) |*set| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            try s.makeFogPipes(device, set);
+        }
+    }
+
+    /// The fog variants of `set`'s pipelines: the static and billboard ones always, the lit, skinned and VAT ones the fogged
+    /// scenes asked for (`fog_lit_mask`, `fog_anim_mask`).
+    fn makeFogPipes(s: *State, device: dev.Device, set: *PipeSet) !void {
+        const f = &set.fog;
+        var missing = false;
+        for (f.mesh) |p| missing = missing or p == null;
+        for (f.billboard) |p| missing = missing or p == null;
+        for (f.lit, 0..) |p, k| missing = missing or (p == null and s.fog_lit_mask & (@as(u32, 1) << @intCast(k)) != 0);
+        for (f.skin, 0..) |p, k| missing = missing or (p == null and s.fog_anim_mask & (@as(u32, 1) << @intCast(k)) != 0);
+        for (f.vat, 0..) |p, k| missing = missing or (p == null and s.fog_anim_mask & (@as(u32, 1) << @intCast(variant_count * 2 + k)) != 0);
+        if (!missing) return;
+        dev.Guard.pipelineCreation();
+        const mvs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
+        const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
+        const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
+        const bvs = try pipeline.shader(device, host.shaders.billboard_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, bvs);
+        const sprite = [2][2][]const u8{ host.shaders.billboard_fog, host.shaders.billboard_fog_blend };
+        for (sprite, 0..) |files, blend| {
+            if (f.billboard[blend] != null) continue;
+            // The sprite and the fog volume; FogApply is the only fragment uniform.
+            const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            f.billboard[blend] = try createBillboard(device, bvs, fs, set.format, blend == 1);
+        }
+        const unlit = [3][2][]const u8{ host.shaders.pbr_fog, host.shaders.pbr_fog_mask, host.shaders.pbr_fog_blend };
+        const lit = [3][2][]const u8{ host.shaders.pbr_lit_fog, host.shaders.pbr_lit_fog_mask, host.shaders.pbr_lit_fog_blend };
+        for (0..3) |mode| {
+            const blend = mode == 2;
+            // The material's five textures and the fog volume, three uniforms (Scene, Material, FogApply).
+            const ufs = try pipeline.shader(device, unlit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 6, 3, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, ufs);
+            // Plus the shadow atlas, and the light buffer.
+            const lfs = try pipeline.shader(device, lit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7, 3, 1);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, lfs);
+            for (0..2) |double| {
+                const variant: u8 = @intCast(mode * 2 + double);
+                const dbl = double == 1;
+                if (f.mesh[variant] == null) f.mesh[variant] = try createMesh(device, mvs, ufs, set.format, blend, dbl);
+                for (0..2) |wide| {
+                    const k = variant * 2 + wide;
+                    if (f.skin[k] == null and s.fog_anim_mask & (@as(u32, 1) << @intCast(k)) != 0)
+                        f.skin[k] = try createSkin(device, svs, ufs, set.format, blend, dbl, wide == 1);
+                    const bit = litSkinBit(variant, wide == 1);
+                    if (f.lit[@ctz(bit)] == null and s.fog_lit_mask & bit != 0)
+                        f.lit[@ctz(bit)] = try createSkin(device, svs, lfs, set.format, blend, dbl, wide == 1);
+                }
+                if (f.vat[variant] == null and s.fog_anim_mask & vatBit(variant) != 0)
+                    f.vat[variant] = try createMeshStream(device, vvs, ufs, set.format, blend, dbl, null);
+                const mbit = litMeshBit(variant);
+                if (f.lit[@ctz(mbit)] == null and s.fog_lit_mask & mbit != 0)
+                    f.lit[@ctz(mbit)] = try createMesh(device, mvs, lfs, set.format, blend, dbl);
+                const vbit = litVatBit(variant);
+                if (f.lit[@ctz(vbit)] == null and s.fog_lit_mask & vbit != 0)
+                    f.lit[@ctz(vbit)] = try createMeshStream(device, vvs, lfs, set.format, blend, dbl, null);
+            }
+        }
+    }
+
+    fn fogPipesFor(s: *const State, format: sdl.SDL_GPUTextureFormat) ?Pipes {
+        const set = s.pipes[pipeIndex(format)];
+        return if (set.format == format) set.fog else null;
+    }
+
+    /// The i-th element of the Halton sequence of `base`, in [0, 1).
+    fn halton(index: u32, base: u32) f32 {
+        var f: f32 = 1;
+        var r: f32 = 0;
+        var i = index;
+        const b: f32 = @floatFromInt(base);
+        while (i > 0) {
+            f /= b;
+            r += f * @as(f32, @floatFromInt(i % base));
+            i /= base;
+        }
+        return r;
+    }
+
+    /// Records the two compute passes that build the fog volume of the frame's fogged scene: inject and light every froxel
+    /// (blended with the reprojected last frame), then integrate each column. Runs after the shadow atlas pass and before the
+    /// scene's colour pass; once a frame.
+    fn encodeFog(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
+        const frame = &(s.fog_frame orelse return);
+        if (frame.encoded) return;
+        frame.encoded = true;
+        const f = &frame.settings;
+        const dims = s.fog_volumes.dims;
+        const hist = s.fog_hist and s.fog_last + 1 == s.frame and !f.history_reset and f.history_weight > 0;
+        if (!hist) s.fog_counter = 0;
+        var u = frame.uniform;
+        u.prev_view_proj = s.fog_prev.view_proj;
+        u.prev_map = s.fog_prev.map;
+        u.prev_clip_map = s.fog_prev.clip_map;
+        u.dims[3] = if (hist) 1 else 0;
+        // A fixed low-discrepancy sequence of the fog frame count moves the sample inside each froxel; with no temporal
+        // filter the sample stays in the middle.
+        if (f.history_weight > 0) {
+            const n = s.fog_counter % 16 + 1;
+            u.jitter = .{ halton(n, 2), halton(n, 3), halton(n, 5), f.history_weight };
+        }
+        s.fog_counter +%= 1;
+        const cur: usize = s.fog_cur;
+        const prev = 1 - cur;
+        const bufs = s.bufs[slot];
+        var lit_uniform: LitUniform = .{ .base = scene.scene, .extra = scene.lit_extra };
+        lit_uniform.extra.shadow_bias[2] = 1 / @as(f32, @floatFromInt(s.atlas_size[0]));
+        lit_uniform.extra.shadow_bias[3] = 1 / @as(f32, @floatFromInt(s.atlas_size[1]));
+        const linear = s.billboardSampler(sdl.SDL_GPU_FILTER_LINEAR);
+        {
+            const target = [1]sdl.SDL_GPUStorageTextureReadWriteBinding{.{ .texture = s.fog_volumes.scatter[cur], .cycle = false }};
+            const pass = sdl.SDL_BeginGPUComputePass(cmd, &target, 1, null, 0);
+            defer sdl.SDL_EndGPUComputePass(pass);
+            sdl.SDL_BindGPUComputePipeline(pass, s.fog_compute[0]);
+            const mod_texture = if (f.modulation) |m| resolver.resolve(resolver.ctx, m.texture.handle) else solid;
+            const samplers = [3]sdl.SDL_GPUTextureSamplerBinding{
+                .{ .texture = s.atlas, .sampler = s.atlas_sampler },
+                .{ .texture = s.fog_volumes.scatter[prev], .sampler = linear },
+                .{ .texture = mod_texture, .sampler = linear },
+            };
+            sdl.SDL_BindGPUComputeSamplers(pass, 0, &samplers, 3);
+            sdl.SDL_BindGPUComputeStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
+            sdl.SDL_PushGPUComputeUniformData(cmd, 0, &lit_uniform, @sizeOf(LitUniform));
+            sdl.SDL_PushGPUComputeUniformData(cmd, 1, &u, @sizeOf(FogUniform));
+            sdl.SDL_DispatchGPUCompute(pass, (dims[0] + 7) / 8, (dims[1] + 7) / 8, dims[2]);
+        }
+        {
+            const target = [1]sdl.SDL_GPUStorageTextureReadWriteBinding{.{ .texture = s.fog_volumes.integrated, .cycle = false }};
+            const pass = sdl.SDL_BeginGPUComputePass(cmd, &target, 1, null, 0);
+            defer sdl.SDL_EndGPUComputePass(pass);
+            sdl.SDL_BindGPUComputePipeline(pass, s.fog_compute[1]);
+            sdl.SDL_BindGPUComputeSamplers(pass, 0, &.{ .texture = s.fog_volumes.scatter[cur], .sampler = linear }, 1);
+            sdl.SDL_PushGPUComputeUniformData(cmd, 0, &u, @sizeOf(FogUniform));
+            sdl.SDL_DispatchGPUCompute(pass, (dims[0] + 7) / 8, (dims[1] + 7) / 8, 1);
+        }
+        s.fog_cur = ~s.fog_cur;
+        s.fog_hist = true;
+        s.fog_last = s.frame;
+        s.fog_prev = .{ .view_proj = frame.view_proj, .map = u.map, .clip_map = u.clip_map };
     }
 
     /// World bounds of every instance as a shadow caster, ignoring the camera: a caster outside the view still shadows it.
@@ -2142,7 +2716,7 @@ pub const State = struct {
         }
         const mask = s.sh_table.len - 1;
         var h: u64 = (@as(u64, g.mesh) << 32 | g.aux) *% 0x9E3779B97F4A7C15;
-        h ^= (@as(u64, g.prim) << 2 | @intFromEnum(g.kind)) *% 0xC2B2AE3D27D4EB4F;
+        h ^= (@as(u64, g.prim) << 2 | @backingInt(g.kind)) *% 0xC2B2AE3D27D4EB4F;
         var i: usize = @intCast((h ^ (h >> 29)) & mask);
         while (true) : (i = (i + 1) & mask) {
             const slot = &s.sh_table[i];
@@ -2412,7 +2986,8 @@ pub const State = struct {
             if (d.used != s.frame and (free == null or d.used < s.depth[free.?].used)) free = i;
         }
         const at = free orelse return error.TooManyDepthTargets;
-        const texture = try device.image(w, h, 1, depth_format, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, false);
+        // SAMPLER: the scene depth stays readable for passes that want it (docs/3d.md "Volumetric fog", phase 2).
+        const texture = try device.image(w, h, 1, depth_format, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
         const slot = &s.depth[at];
         if (slot.texture) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
         slot.* = .{ .w = w, .h = h, .texture = texture, .used = s.frame };
@@ -2482,6 +3057,7 @@ pub const State = struct {
 
     /// Stages the frame's records and billboard vertices into `slot`'s buffers (the slot's fence has been waited on).
     pub fn stage(s: *State, device: dev.Device, slot: usize) !void {
+        try s.ensureFog(device);
         try s.ensureAnim(device);
         try s.ensureLit(device);
         try s.ensureShadow(device);
@@ -2504,7 +3080,8 @@ pub const State = struct {
             try bufs.vertices.write(device, vertices);
         }
         if (lit.len != 0) {
-            try bufs.lit.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, lit.len);
+            // The fog's light pass reads it too.
+            try bufs.lit.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | sdl.SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, lit.len);
             try bufs.lit.write(device, lit);
         }
         s.staged = .{ .records = records.len, .vertices = vertices.len, .palette = palette.len, .lit = lit.len };
@@ -2535,7 +3112,7 @@ pub const State = struct {
         };
         // The depth texture was sized for the target at the frame boundary; a swapchain that resized since cannot draw.
         const fits = scene.depth != null and scene.depth_size[0] == pw and scene.depth_size[1] == ph;
-        const pipes = s.pipesFor(format);
+        const base_pipes = s.pipesFor(format);
         const sx = @as(f32, @floatFromInt(pw)) / @as(f32, @floatFromInt(scene.target[0]));
         const sy = @as(f32, @floatFromInt(ph)) / @as(f32, @floatFromInt(scene.target[1]));
         const vp: [4]f32 = .{ scene.viewport[0] * sx, scene.viewport[1] * sy, scene.viewport[2] * sx, scene.viewport[3] * sy };
@@ -2543,9 +3120,16 @@ pub const State = struct {
         // that is empty or the numbers are not finite.
         const scissor = scissorOf(vp, pw, ph);
         const lit = scene.lit and s.atlas != null and s.bufs[slot].lit.buffer != null;
-        const drawable = fits and pipes != null and scene.draws_begin != scene.draws_end and scissor != null;
+        const drawable = fits and base_pipes != null and scene.draws_begin != scene.draws_end and scissor != null;
+        // The fog draws only where its volumes, compute pipelines and fog pipelines exist and the light chunk and atlas are
+        // there; otherwise the scene draws as if it had no fog.
+        const fog_pipes: ?Pipes = if (scene.fog and drawable and s.fog_state != .unsupported and s.fog_volumes.integrated != null and s.fog_compute[1] != null and
+            s.atlas != null and s.bufs[slot].lit.buffer != null) s.fogPipesFor(format) else null;
+        const fog_on = fog_pipes != null;
+        const pipes = if (fog_pipes) |f| f else base_pipes;
         // The shadow maps first: a depth-only pass over the atlas, before the colour pass that samples it.
         if (lit and drawable and scene.shadow_end != scene.shadow_begin) s.encodeShadow(cmd, slot, &scene, solid, resolver);
+        if (fog_on) s.encodeFog(cmd, slot, &scene, solid, resolver);
         const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
             .texture = scene.depth,
             .clear_depth = 0,
@@ -2567,15 +3151,33 @@ pub const State = struct {
         // unclamped gamma 2.2 there (misc.x 2), and 3D highlights above 1 reach the tonemap.
         var scene_uniform = scene.scene;
         if (format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT and scene_uniform.misc[0] == 1) scene_uniform.misc[0] = 2;
+        // The clusters tile the whole (unclipped) viewport; the shader finds its cell from gl_FragCoord.
+        var lit_uniform: LitUniform = .{ .base = scene_uniform, .extra = scene.lit_extra };
         if (lit) {
-            // The clusters tile the whole (unclipped) viewport; the shader finds its cell from gl_FragCoord.
-            var uniform: LitUniform = .{ .base = scene_uniform, .extra = scene.lit_extra };
-            uniform.extra.screen = .{ vp[0], vp[1], uniform.extra.grid[0] / vp[2], uniform.extra.grid[1] / vp[3] };
-            uniform.extra.shadow_bias[2] = 1 / @as(f32, @floatFromInt(s.atlas_size[0]));
-            uniform.extra.shadow_bias[3] = 1 / @as(f32, @floatFromInt(s.atlas_size[1]));
-            sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(LitUniform));
-        } else {
-            sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &scene_uniform, @sizeOf(SceneUniform));
+            lit_uniform.extra.screen = .{ vp[0], vp[1], lit_uniform.extra.grid[0] / vp[2], lit_uniform.extra.grid[1] / vp[3] };
+            lit_uniform.extra.shadow_bias[2] = 1 / @as(f32, @floatFromInt(s.atlas_size[0]));
+            lit_uniform.extra.shadow_bias[3] = 1 / @as(f32, @floatFromInt(s.atlas_size[1]));
+        }
+        const pushScene = struct {
+            fn run(c: *sdl.SDL_GPUCommandBuffer, is_lit: bool, lu: *const LitUniform, su: *const SceneUniform) void {
+                if (is_lit) sdl.SDL_PushGPUFragmentUniformData(c, 0, lu, @sizeOf(LitUniform)) else sdl.SDL_PushGPUFragmentUniformData(c, 0, su, @sizeOf(SceneUniform));
+            }
+        }.run;
+        pushScene(cmd, lit, &lit_uniform, &scene_uniform);
+        // The fog's fragment uniform: the viewport and the depth and slice mapping of the volume. The surface shaders take it
+        // in slot 2; the billboard shader, which has no other, in slot 0 (`slot0_fog` tracks what slot 0 holds).
+        var fog_apply: FogApply = undefined;
+        var fog_texture: ?*sdl.SDL_GPUTexture = null;
+        var slot0_fog = false;
+        if (fog_on) {
+            const frame = s.fog_frame.?;
+            fog_apply = .{
+                .screen = .{ vp[0], vp[1], 1 / vp[2], 1 / vp[3] },
+                .depth = frame.depth,
+                .slice = .{ if (frame.grid.ortho) 1 else 0, frame.grid.near, frame.grid.scale(), @floatFromInt(frame.grid.nz) },
+            };
+            fog_texture = s.fog_volumes.integrated;
+            sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
         }
         const bufs = s.bufs[slot];
         const pipe_set = pipes.?;
@@ -2585,17 +3187,21 @@ pub const State = struct {
             .mesh => {
                 const rec = s.meshes.items[d.mesh].rec.?;
                 const prim = rec.prims[d.prim];
-                const p = if (lit) pipe_set.lit[@ctz(litMeshBit(d.variant))] orelse continue else pipe_set.mesh[d.variant].?;
+                const p = if (lit) pipe_set.lit[@ctz(litMeshBit(d.variant))] orelse continue else pipe_set.mesh[d.variant] orelse continue;
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
+                    if (slot0_fog) {
+                        pushScene(cmd, lit, &lit_uniform, &scene_uniform);
+                        slot0_fog = false;
+                    }
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1);
                     if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                 }
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, &prim, solid, resolver, lit);
+                s.bindMaterial(pass, &prim, solid, resolver, lit, fog_texture);
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
                 sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
@@ -2608,6 +3214,10 @@ pub const State = struct {
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
+                    if (slot0_fog) {
+                        pushScene(cmd, lit, &lit_uniform, &scene_uniform);
+                        slot0_fog = false;
+                    }
                     if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                     const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
@@ -2615,7 +3225,7 @@ pub const State = struct {
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, prim, solid, resolver, lit);
+                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture);
                 const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
@@ -2630,6 +3240,10 @@ pub const State = struct {
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
+                    if (slot0_fog) {
+                        pushScene(cmd, lit, &lit_uniform, &scene_uniform);
+                        slot0_fog = false;
+                    }
                     if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                 }
                 // The atlas differs per VAT: bound with the records for every draw (the pipeline is shared).
@@ -2643,23 +3257,31 @@ pub const State = struct {
                 };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, prim, solid, resolver, lit);
+                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture);
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
                 sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
                 draws += 1;
             },
             .billboard => {
-                const p = pipe_set.billboard[d.variant].?;
+                const p = (if (fog_on) pipe_set.billboard[d.variant] else base_pipes.?.billboard[d.variant]) orelse continue;
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
+                    if (fog_on) {
+                        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &fog_apply, @sizeOf(FogApply));
+                        slot0_fog = true;
+                    }
                 }
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ 0, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 const filter: sdl.SDL_GPUFilter = if (d.filter == .point) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
                 const smp = s.billboardSampler(filter);
-                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = resolver.resolve(resolver.ctx, d.texture.?), .sampler = smp }, 1);
+                const sprite_binding: sdl.SDL_GPUTextureSamplerBinding = .{ .texture = resolver.resolve(resolver.ctx, d.texture.?), .sampler = smp };
+                if (fog_texture) |volume| {
+                    const bindings = [2]sdl.SDL_GPUTextureSamplerBinding{ sprite_binding, .{ .texture = volume, .sampler = s.billboardSampler(sdl.SDL_GPU_FILTER_LINEAR) } };
+                    sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, 2);
+                } else sdl.SDL_BindGPUFragmentSamplers(pass, 0, &sprite_binding, 1);
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = bufs.vertices.buffer }, 1);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = quad_indices }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
                 sdl.SDL_DrawGPUIndexedPrimitives(pass, d.count * 6, 1, 0, @intCast(d.first), 0);
@@ -2669,15 +3291,24 @@ pub const State = struct {
         return draws;
     }
 
-    /// The material's five textures, and for a lit scene the shadow atlas with its comparison sampler as the sixth.
-    fn bindMaterial(s: *const State, pass: ?*sdl.SDL_GPURenderPass, prim: *const PrimRec, solid: *sdl.SDL_GPUTexture, resolver: Resolver, lit: bool) void {
-        var bindings: [6]sdl.SDL_GPUTextureSamplerBinding = undefined;
+    /// The material's five textures, for a lit scene the shadow atlas with its comparison sampler as the sixth, and for a fogged
+    /// one the fog volume after those.
+    fn bindMaterial(s: *State, pass: ?*sdl.SDL_GPURenderPass, prim: *const PrimRec, solid: *sdl.SDL_GPUTexture, resolver: Resolver, lit: bool, fog: ?*sdl.SDL_GPUTexture) void {
+        var bindings: [7]sdl.SDL_GPUTextureSamplerBinding = undefined;
         for (bindings[0..5], prim.textures, prim.samplers) |*b, t, smp| b.* = .{
             .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
             .sampler = smp,
         };
-        if (lit) bindings[5] = .{ .texture = s.atlas, .sampler = s.atlas_sampler };
-        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (lit) 6 else 5);
+        var count: u32 = 5;
+        if (lit) {
+            bindings[count] = .{ .texture = s.atlas, .sampler = s.atlas_sampler };
+            count += 1;
+        }
+        if (fog) |volume| {
+            bindings[count] = .{ .texture = volume, .sampler = s.billboardSampler(sdl.SDL_GPU_FILTER_LINEAR) };
+            count += 1;
+        }
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, count);
     }
 
     /// One depth-only pass over the shadow atlas: clears it, then draws each shadow map's casters into its tile.

@@ -1,0 +1,534 @@
+// GabKit source SHA-256: 0b2ac503369a527d7f8fe7f07782ca97f0c7fbdf627971304482314158d18444
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template <typename T>
+static inline depth2d<T> spvDepthCast(texture2d<T> t)
+{
+    return reinterpret_cast<thread const depth2d<T> &>(t);
+}
+
+template <typename T>
+static inline depth2d_array<T> spvDepthCast(texture2d_array<T> t)
+{
+    return reinterpret_cast<thread const depth2d_array<T> &>(t);
+}
+
+template <typename T>
+static inline depthcube<T> spvDepthCast(texturecube<T> t)
+{
+    return reinterpret_cast<thread const depthcube<T> &>(t);
+}
+
+template <typename T>
+static inline depthcube_array<T> spvDepthCast(texturecube_array<T> t)
+{
+    return reinterpret_cast<thread const depthcube_array<T> &>(t);
+}
+
+struct Lit
+{
+    uint4 lit[1];
+};
+
+struct Fog
+{
+    float4x4 inv_view_proj;
+    float4x4 prev_view_proj;
+    float4 dims;
+    float4 map;
+    float4 clip_map;
+    float4 prev_map;
+    float4 prev_clip_map;
+    float4 jitter;
+    float4 f0;
+    float4 f1;
+    float4 f2;
+    float4 f3;
+    float4 rect;
+};
+
+struct Scene
+{
+    float4 sun_dir;
+    float4 sun_color;
+    float4 sky;
+    float4 ground;
+    float4 camera;
+    float4 misc;
+    uint4 lit_info;
+    float4 grid;
+    float4 depth_map;
+    float4 view_z;
+    float4 screen;
+    float4 sun_shadow;
+    float4 splits;
+    float4 shadow_bias;
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(8u, 8u, 1u);
+
+static inline __attribute__((always_inline))
+float depthOfSlice(thread const float& s, constant Fog& _75)
+{
+    float _84;
+    if (_75.map.x > 0.5)
+    {
+        _84 = _75.map.y + (s / _75.map.w);
+    }
+    else
+    {
+        _84 = _75.map.y * exp(s / _75.map.w);
+    }
+    return _84;
+}
+
+static inline __attribute__((always_inline))
+float3 worldAt(thread const float2& uv, thread const float& d, constant Fog& _75)
+{
+    float z = ((_75.clip_map.x * d) + _75.clip_map.y) / ((_75.clip_map.z * d) + _75.clip_map.w);
+    float4 p = _75.inv_view_proj * float4((uv.x * 2.0) - 1.0, 1.0 - (uv.y * 2.0), z, 1.0);
+    return p.xyz / float3(p.w);
+}
+
+static inline __attribute__((always_inline))
+uint pcg(thread const uint& v)
+{
+    uint state = (v * 747796405u) + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+static inline __attribute__((always_inline))
+float hash3(thread const int3& p)
+{
+    uint param = uint(p.z);
+    uint param_1 = uint(p.y) + pcg(param);
+    uint param_2 = uint(p.x) + pcg(param_1);
+    uint h = pcg(param_2);
+    return float(h >> 8u) * 5.9604644775390625e-08;
+}
+
+static inline __attribute__((always_inline))
+float valueNoise(thread const float3& p)
+{
+    float3 i = floor(p);
+    float3 f = fract(p);
+    f = (f * f) * (float3(3.0) - (f * 2.0));
+    int3 b = int3(i);
+    int3 param = b;
+    int3 param_1 = b + int3(1, 0, 0);
+    float x00 = mix(hash3(param), hash3(param_1), f.x);
+    int3 param_2 = b + int3(0, 1, 0);
+    int3 param_3 = b + int3(1, 1, 0);
+    float x10 = mix(hash3(param_2), hash3(param_3), f.x);
+    int3 param_4 = b + int3(0, 0, 1);
+    int3 param_5 = b + int3(1, 0, 1);
+    float x01 = mix(hash3(param_4), hash3(param_5), f.x);
+    int3 param_6 = b + int3(0, 1, 1);
+    int3 param_7 = b + int3(1);
+    float x11 = mix(hash3(param_6), hash3(param_7), f.x);
+    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+}
+
+static inline __attribute__((always_inline))
+float densityAt(thread const float3& p, constant Fog& _75, texture2d<float> t_modulation, sampler t_modulationSmplr)
+{
+    float dens = _75.f0.x * exp((-_75.f0.z) * fast::max(p.y - _75.f0.y, 0.0));
+    if (_75.f3.x > 0.0)
+    {
+        float3 q = (p * _75.f2.z) + (float3(0.800000011920928955078125, 0.100000001490116119384765625, 0.60000002384185791015625) * (_75.f3.y * _75.f2.w));
+        float3 param = q;
+        float3 param_1 = (q * 2.0299999713897705078125) + float3(17.299999237060546875);
+        float n = (0.64999997615814208984375 * valueNoise(param)) + (0.3499999940395355224609375 * valueNoise(param_1));
+        dens *= fast::max(1.0 + (_75.f3.x * ((2.0 * n) - 1.0)), 0.0);
+    }
+    if (_75.f3.z > 0.5)
+    {
+        float2 m = (p.xz - _75.rect.xy) * _75.rect.zw;
+        bool _380 = m.x >= 0.0;
+        bool _386;
+        if (_380)
+        {
+            _386 = m.x <= 1.0;
+        }
+        else
+        {
+            _386 = _380;
+        }
+        bool _392;
+        if (_386)
+        {
+            _392 = m.y >= 0.0;
+        }
+        else
+        {
+            _392 = _386;
+        }
+        bool _398;
+        if (_392)
+        {
+            _398 = m.y <= 1.0;
+        }
+        else
+        {
+            _398 = _392;
+        }
+        float _399;
+        if (_398)
+        {
+            _399 = t_modulation.sample(t_modulationSmplr, m, level(0.0)).x;
+        }
+        else
+        {
+            _399 = _75.f3.w;
+        }
+        float k = _399;
+        dens *= k;
+    }
+    return fast::max(dens, 0.0);
+}
+
+static inline __attribute__((always_inline))
+float phase(thread const float& c, constant Fog& _75)
+{
+    float g = _75.f0.w;
+    return (1.0 - (g * g)) / powr(fast::max((1.0 + (g * g)) - ((2.0 * g) * c), 9.9999997473787516355514526367188e-05), 1.5);
+}
+
+static inline __attribute__((always_inline))
+float4 ld(thread const uint& i, const device Lit& _63)
+{
+    return as_type<float4>(_63.lit[i]);
+}
+
+static inline __attribute__((always_inline))
+float shadowSlice(thread const uint& slice, thread const float3& world, const device Lit& _63, constant Scene& _447, texture2d<float> t_shadow, sampler t_shadowSmplr)
+{
+    uint at = _447.lit_info.y + (slice * 6u);
+    uint param = at;
+    uint param_1 = at + 1u;
+    uint param_2 = at + 2u;
+    uint param_3 = at + 3u;
+    float4 clip = (((ld(param, _63) * world.x) + (ld(param_1, _63) * world.y)) + (ld(param_2, _63) * world.z)) + ld(param_3, _63);
+    float3 ndc = clip.xyz / float3(clip.w);
+    float2 uv = float2((ndc.x * 0.5) + 0.5, 0.5 - (ndc.y * 0.5));
+    bool _503 = uv.x < 0.0;
+    bool _510;
+    if (!_503)
+    {
+        _510 = uv.x > 1.0;
+    }
+    else
+    {
+        _510 = _503;
+    }
+    bool _517;
+    if (!_510)
+    {
+        _517 = uv.y < 0.0;
+    }
+    else
+    {
+        _517 = _510;
+    }
+    bool _524;
+    if (!_517)
+    {
+        _524 = uv.y > 1.0;
+    }
+    else
+    {
+        _524 = _517;
+    }
+    bool _531;
+    if (!_524)
+    {
+        _531 = ndc.z < 0.0;
+    }
+    else
+    {
+        _531 = _524;
+    }
+    bool _538;
+    if (!_531)
+    {
+        _538 = ndc.z > 1.0;
+    }
+    else
+    {
+        _538 = _531;
+    }
+    if (_538)
+    {
+        return 1.0;
+    }
+    uint param_4 = at + 4u;
+    float4 rect_t = ld(param_4, _63);
+    float2 inset = float2(2.0) / rect_t.zw;
+    uv = fast::clamp(uv, inset, float2(1.0) - inset);
+    float2 base = (rect_t.xy + (uv * rect_t.zw)) * _447.shadow_bias.zw;
+    float lit_sum = 0.0;
+    float3 _590 = float3(base + (float2(-0.75, -0.25) * _447.shadow_bias.zw), ndc.z);
+    lit_sum += spvDepthCast(t_shadow).sample_compare(t_shadowSmplr, _590.xy, _590.z, level(0.0));
+    float3 _608 = float3(base + (float2(0.25, -0.75) * _447.shadow_bias.zw), ndc.z);
+    lit_sum += spvDepthCast(t_shadow).sample_compare(t_shadowSmplr, _608.xy, _608.z, level(0.0));
+    float3 _626 = float3(base + (float2(0.75, 0.25) * _447.shadow_bias.zw), ndc.z);
+    lit_sum += spvDepthCast(t_shadow).sample_compare(t_shadowSmplr, _626.xy, _626.z, level(0.0));
+    float3 _643 = float3(base + (float2(-0.25, 0.75) * _447.shadow_bias.zw), ndc.z);
+    lit_sum += spvDepthCast(t_shadow).sample_compare(t_shadowSmplr, _643.xy, _643.z, level(0.0));
+    return lit_sum * 0.25;
+}
+
+static inline __attribute__((always_inline))
+float sunShadow(thread const float3& world, thread const float& depth, const device Lit& _63, constant Scene& _447, texture2d<float> t_shadow, sampler t_shadowSmplr)
+{
+    int count = int(_447.sun_shadow.x);
+    if (count == 0)
+    {
+        return 1.0;
+    }
+    int c = 0;
+    for (;;)
+    {
+        bool _670 = c < (count - 1);
+        bool _678;
+        if (_670)
+        {
+            _678 = depth > _447.splits[c];
+        }
+        else
+        {
+            _678 = _670;
+        }
+        if (_678)
+        {
+            c++;
+            continue;
+        }
+        else
+        {
+            break;
+        }
+    }
+    uint param = uint(c);
+    float3 param_1 = world;
+    float lit_amount = shadowSlice(param, param_1, _63, _447, t_shadow, t_shadowSmplr);
+    float fade = fast::clamp((depth - _447.sun_shadow.y) / fast::max(_447.sun_shadow.z - _447.sun_shadow.y, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+    return mix(lit_amount, 1.0, fade);
+}
+
+kernel void main0(constant Scene& _447 [[buffer(0)]], constant Fog& _75 [[buffer(1)]], const device Lit& _63 [[buffer(2)]], texture2d<float> t_shadow [[texture(0)]], texture3d<float, access::write> o_scatter [[texture(3)]], texture3d<float> t_history [[texture(1)]], texture2d<float> t_modulation [[texture(2)]], sampler t_shadowSmplr [[sampler(0)]], sampler t_historySmplr [[sampler(1)]], sampler t_modulationSmplr [[sampler(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    int3 id = int3(gl_GlobalInvocationID);
+    int3 size = int3(_75.dims.xyz);
+    if (any(id >= size))
+    {
+        return;
+    }
+    float2 uv = (float2(id.xy) + _75.jitter.xy) / _75.dims.xy;
+    float s = float(id.z) + _75.jitter.z;
+    float param = s;
+    float d = depthOfSlice(param, _75);
+    float2 param_1 = uv;
+    float param_2 = d;
+    float3 p = worldAt(param_1, param_2, _75);
+    float3 param_3 = p;
+    float dens = densityAt(param_3, _75, t_modulation, t_modulationSmplr);
+    float3 _765;
+    if (_447.camera.w > 0.5)
+    {
+        _765 = _447.camera.xyz;
+    }
+    else
+    {
+        _765 = fast::normalize(_447.camera.xyz - p);
+    }
+    float3 to_camera = _765;
+    float3 radiance = float3(0.0);
+    if (dens > 0.0)
+    {
+        if (_447.sun_dir.w > 0.5)
+        {
+            float param_4 = dot(-_447.sun_dir.xyz, to_camera);
+            float3 param_5 = p;
+            float param_6 = d;
+            radiance += (_447.sun_color.xyz * ((_75.f2.x * phase(param_4, _75)) * sunShadow(param_5, param_6, _63, _447, t_shadow, t_shadowSmplr)));
+        }
+        float _817;
+        if (_447.grid.w > 0.5)
+        {
+            _817 = (d - _447.depth_map.x) * _447.depth_map.z;
+        }
+        else
+        {
+            _817 = log(fast::max(d, _447.depth_map.x) / _447.depth_map.x) * _447.depth_map.z;
+        }
+        float slice = _817;
+        uint nx = uint(_447.grid.x);
+        uint ny = uint(_447.grid.y);
+        uint k = uint(fast::clamp(slice, 0.0, _447.grid.z - 1.0));
+        uint i = uint(fast::clamp(uv.x * _447.grid.x, 0.0, _447.grid.x - 1.0));
+        uint j = uint(fast::clamp(uv.y * _447.grid.y, 0.0, _447.grid.y - 1.0));
+        uint cell = min(((((k * ny) + j) * nx) + i), (uint((_447.grid.x * _447.grid.y) * _447.grid.z) - 1u));
+        uint entry = ((device uint*)&_63.lit[_447.lit_info.z + (cell >> 2u)])[cell & 3u];
+        uint count = min((entry & 255u), 48u);
+        uint first = entry >> 8u;
+        float3 lights = float3(0.0);
+        uint _1070;
+        uint _1083;
+        for (uint e = 0u; e < count; e++)
+        {
+            uint at = first + e;
+            uint li = ((device uint*)&_63.lit[_447.lit_info.w + (at >> 2u)])[at & 3u];
+            uint rec = _447.lit_info.x + (li * 4u);
+            uint param_7 = rec;
+            float4 a = ld(param_7, _63);
+            uint param_8 = rec + 1u;
+            float4 b = ld(param_8, _63);
+            uint param_9 = rec + 2u;
+            float4 c = ld(param_9, _63);
+            uint param_10 = rec + 3u;
+            float4 dd = ld(param_10, _63);
+            float3 to_light = a.xyz - p;
+            float dist2 = dot(to_light, to_light);
+            float ratio = (dist2 * a.w) * a.w;
+            float window = fast::clamp(1.0 - (ratio * ratio), 0.0, 1.0);
+            float atten = (window * window) / (dist2 + 0.0625);
+            if (b.w > 0.5)
+            {
+                float cone = fast::clamp(((dot(-to_light, c.xyz) * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09))) * c.w) + dd.x, 0.0, 1.0);
+                atten *= (cone * cone);
+            }
+            if (atten <= 0.0)
+            {
+                continue;
+            }
+            float3 l = to_light * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09));
+            if (dd.y >= 0.0)
+            {
+                uint slice_id = uint(dd.y);
+                if (b.w < 0.5)
+                {
+                    float3 m = -to_light;
+                    float3 am = abs(m);
+                    bool _1061 = am.x >= am.y;
+                    bool _1069;
+                    if (_1061)
+                    {
+                        _1069 = am.x >= am.z;
+                    }
+                    else
+                    {
+                        _1069 = _1061;
+                    }
+                    if (_1069)
+                    {
+                        _1070 = (m.x >= 0.0) ? 0u : 1u;
+                    }
+                    else
+                    {
+                        if (am.y >= am.z)
+                        {
+                            _1083 = (m.y >= 0.0) ? 2u : 3u;
+                        }
+                        else
+                        {
+                            _1083 = (m.z >= 0.0) ? 4u : 5u;
+                        }
+                        _1070 = _1083;
+                    }
+                    uint face = _1070;
+                    slice_id += face;
+                }
+                uint param_11 = slice_id;
+                float3 param_12 = p;
+                atten *= shadowSlice(param_11, param_12, _63, _447, t_shadow, t_shadowSmplr);
+            }
+            float param_13 = dot(-l, to_camera);
+            lights += (b.xyz * (atten * phase(param_13, _75)));
+        }
+        radiance += (lights * _75.f2.y);
+        radiance += (((_447.sky.xyz + _447.ground.xyz) * 0.5) * _75.f1.w);
+    }
+    float4 now = float4((_75.f1.xyz * dens) * radiance, dens);
+    float weight = _75.jitter.w;
+    if ((_75.dims.w > 0.5) && (weight > 0.0))
+    {
+        float4 pc = _75.prev_view_proj * float4(p, 1.0);
+        bool _1179 = pc.w > 9.9999999747524270787835121154785e-07;
+        bool _1186;
+        if (!_1179)
+        {
+            _1186 = _75.map.x > 0.5;
+        }
+        else
+        {
+            _1186 = _1179;
+        }
+        if (_1186)
+        {
+            float3 ndc = pc.xyz / float3(pc.w);
+            float2 puv = float2((ndc.x * 0.5) + 0.5, 0.5 - (ndc.y * 0.5));
+            float pd = (_75.prev_clip_map.y - (_75.prev_clip_map.w * ndc.z)) / ((_75.prev_clip_map.z * ndc.z) - _75.prev_clip_map.x);
+            float _1229;
+            if (_75.prev_map.x > 0.5)
+            {
+                _1229 = (pd - _75.prev_map.y) * _75.prev_map.w;
+            }
+            else
+            {
+                _1229 = log(fast::max(pd, _75.prev_map.y) / _75.prev_map.y) * _75.prev_map.w;
+            }
+            float ps = _1229;
+            bool _1254 = puv.x > 0.0;
+            bool _1260;
+            if (_1254)
+            {
+                _1260 = puv.x < 1.0;
+            }
+            else
+            {
+                _1260 = _1254;
+            }
+            bool _1266;
+            if (_1260)
+            {
+                _1266 = puv.y > 0.0;
+            }
+            else
+            {
+                _1266 = _1260;
+            }
+            bool _1272;
+            if (_1266)
+            {
+                _1272 = puv.y < 1.0;
+            }
+            else
+            {
+                _1272 = _1266;
+            }
+            bool _1275 = _1272 && (ps > 0.0);
+            bool _1282;
+            if (_1275)
+            {
+                _1282 = ps < _75.dims.z;
+            }
+            else
+            {
+                _1282 = _1275;
+            }
+            if (_1282)
+            {
+                float4 old = t_history.sample(t_historySmplr, float3(puv, ps / _75.dims.z), level(0.0));
+                now = mix(now, old, float4(weight));
+            }
+        }
+    }
+    o_scatter.write(now, uint3(id));
+}

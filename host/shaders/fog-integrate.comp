@@ -1,0 +1,66 @@
+#version 450
+// Volumetric fog, pass 2 (docs/3d.md "Volumetric fog"): one thread per column of the grid marches the slices front to back
+// and stores, at the middle of each slice, the radiance scattered towards the camera so far (rgb) and the transmittance (a).
+// Every lit and unlit 3D fragment shader samples this volume with its own depth.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set=0,binding=0) uniform sampler3D t_scatter;
+layout(set=1,binding=0,rgba16f) uniform writeonly image3D o_fog;
+
+layout(set=2,binding=0,std140) uniform Fog {
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    vec4 dims;       // xyz: the grid size
+    vec4 map;        // x: 1 when orthographic, y: near depth, z: far depth of the volume, w: slice scale
+    vec4 clip_map;   // clip z = a * d + b, clip w = c * d + e for view depth d
+    vec4 prev_map;
+    vec4 prev_clip_map;
+    vec4 jitter;
+    vec4 f0;
+    vec4 f1;
+    vec4 f2;
+    vec4 f3;
+    vec4 rect;
+};
+
+float depthOfSlice(float s) {
+    return map.x > 0.5 ? map.y + s / map.w : map.y * exp(s / map.w);
+}
+
+vec3 worldAt(vec2 uv, float d) {
+    float z = (clip_map.x * d + clip_map.y) / (clip_map.z * d + clip_map.w);
+    vec4 p = inv_view_proj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);
+    return p.xyz / p.w;
+}
+
+// Adds the light a slice of `ds` metres scatters towards the camera, attenuated by what is in front of it.
+void march(vec4 sc, float ds, inout vec3 acc, inout float trans) {
+    float e = sc.a * ds;
+    float k = e < 1e-4 ? ds : (1.0 - exp(-e)) / sc.a;
+    acc += trans * sc.rgb * k;
+    trans *= exp(-e);
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 size = ivec3(dims.xyz);
+    if (any(greaterThanEqual(id, size.xy))) return;
+    vec2 uv = (vec2(id) + 0.5) / dims.xy;
+    // The world length of one metre of view depth along this column: the column is straight, so it is constant.
+    float per_depth = length(worldAt(uv, 2.0) - worldAt(uv, 1.0));
+    vec3 acc = vec3(0.0);
+    float trans = 1.0;
+    float d0 = depthOfSlice(0.0);
+    for (int k = 0; k < size.z; ++k) {
+        float d1 = depthOfSlice(float(k) + 0.5);
+        float d2 = depthOfSlice(float(k) + 1.0);
+        vec4 sc = texelFetch(t_scatter, ivec3(id, k), 0);
+        // The value at the middle of the slice: the first half marched on a copy.
+        vec3 a_mid = acc;
+        float t_mid = trans;
+        march(sc, (d1 - d0) * per_depth, a_mid, t_mid);
+        imageStore(o_fog, ivec3(id, k), vec4(a_mid, t_mid));
+        march(sc, (d2 - d0) * per_depth, acc, trans);
+        d0 = d2;
+    }
+}
