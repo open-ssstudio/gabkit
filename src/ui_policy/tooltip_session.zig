@@ -391,14 +391,14 @@ fn placeNested(in: PlaceIn) Placed {
     sides[5] = .above;
     rects[5] = .{ .x = x, .y = in.anchor.y - in.gap - in.h, .w = in.w, .h = in.h };
     var chosen: ?usize = null;
-    if (in.last_tier) |lt| if (lt < rects.len and nestedPasses(in, rects[lt], 0)) {
+    if (in.last_tier) |lt| if (lt < rects.len and nestedPasses(in, rects[lt], 0, lt)) {
         chosen = lt;
-        for (rects[0..lt], 0..) |r, i| if (nestedPasses(in, r, in.hysteresis)) {
+        for (rects[0..lt], 0..) |r, i| if (nestedPasses(in, r, in.hysteresis, i)) {
             chosen = i;
             break;
         };
     };
-    if (chosen == null) for (rects, 0..) |r, i| if (nestedPasses(in, r, 0)) {
+    if (chosen == null) for (rects, 0..) |r, i| if (nestedPasses(in, r, 0, i)) {
         chosen = i;
         break;
     };
@@ -426,9 +426,13 @@ fn placeNested(in: PlaceIn) Placed {
     return .{ .rect = r, .side = sides[0], .fits = false, .tier = 0 };
 }
 
-fn nestedPasses(in: PlaceIn, r: Rect, slack: f32) bool {
+/// `tier` is the candidate: 0 to 3 sit beside the parent (main axis x), 4 and 5 above or below (main axis y); the
+/// hysteresis slack applies on that axis only.
+fn nestedPasses(in: PlaceIn, r: Rect, slack: f32, tier: usize) bool {
     const b = in.bounds;
-    const inner: Rect = .{ .x = b.x + slack, .y = b.y + slack, .w = @max(0, b.w - 2 * slack), .h = @max(0, b.h - 2 * slack) };
+    const sx: f32 = if (tier < 4) slack else 0;
+    const sy: f32 = if (tier < 4) 0 else slack;
+    const inner: Rect = .{ .x = b.x + sx, .y = b.y + sy, .w = @max(0, b.w - 2 * sx), .h = @max(0, b.h - 2 * sy) };
     if (!r.inside(inner)) return false;
     if (in.keep_clear) |k| if (r.intersects(k)) return false;
     for (in.avoid) |a| if (r.intersects(a)) return false;
@@ -728,6 +732,9 @@ pub const Session = struct {
     /// place, deeper cards and locks go. A waiting dwell on the old subject is retargeted. No-op otherwise.
     pub fn retarget(s: *Session, src: Source) void {
         if (s.pending) |*p| if (p.depth == 0 and p.src.ref == src.ref) {
+            p.src = src;
+        };
+        if (s.press) |*p| if (p.src) |ps| if (ps.ref == src.ref) {
             p.src = src;
         };
         if (s.len == 0 or s.cards[0].source.ref != src.ref or s.cards[0].subject.eql(src.subject)) return;

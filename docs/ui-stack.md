@@ -1075,7 +1075,8 @@ button, toggle, check box, radio button or dropdown has one), so a container sou
 elsewhere and long-presses on the button. `long_press` overrides the derived arming either way. A recycled list row sets
 its source in the row binder; registering a node again with another subject swaps an open card to it in place. A source
 that is removed (`clearTooltipSource`, `forget`), hidden or scrolled fully out of its scroll view closes its card and
-drops its dwell and armed long-press.
+drops its dwell and armed long-press. `forget` of a subtree holding a card node deactivates the tooltips like `rebind` (set them up again). A zero `dt` moves
+no clock but the cards still follow their sources; a tooltip error never comes out of a later, unrelated call.
 
 **Relation resolver (GabKit's).** `resolveLinks` filters a subject's links: duplicates, a link to the subject itself,
 a link to any ancestor in the open chain are dropped; the session's `max_depth` and the per-kind `KindLimit{kind,

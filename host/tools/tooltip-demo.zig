@@ -83,7 +83,7 @@ const script = [_]Step{
     .{ .at = 0.4, .action = .{ .hover = sword_c }, .note = "mouse: hover Sword, wait for the dwell" },
     .{ .at = 1.4, .action = .{ .hover = gap_c }, .note = "mouse: travel to the card over the gap" },
     .{ .at = 1.7, .action = .{ .hover = sword_row1 }, .note = "mouse: hover a link row, it drills" },
-    .{ .at = 2.5, .action = .{ .hover = iron_row1 }, .note = "mouse: drill again, the card goes below, clear of both" },
+    .{ .at = 2.5, .action = .{ .hover = iron_row1 }, .note = "mouse: drill again, the card goes below" },
     .{ .at = 3.4, .action = .{ .hover = iron_body }, .note = "mouse: back on the second card" },
     .{ .at = 4.0, .action = .leave, .note = "mouse: leave, the grace period closes it" },
     .{ .at = 4.0, .action = .{ .hover = empty_c } },

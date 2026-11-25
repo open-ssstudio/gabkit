@@ -916,3 +916,26 @@ test "step ignores a zero, negative or NaN dt" {
     try t.expectEqual(@as(f32, 0), sim.s.pending.?.t);
     try expectOpen(sim.step(0.6), 0, false);
 }
+
+test "retarget: an armed long-press follows the source's new subject" {
+    var sim: Sim = .{};
+    sim.init();
+    sim.s.pressDown(.touch, 1, 130, 515, act);
+    var changed = act;
+    changed.subject = item(7);
+    sim.s.retarget(changed);
+    _ = sim.step(0.6);
+    try t.expectEqual(@as(?u32, 1), sim.long_press);
+    try t.expect(sim.s.cards[0].subject.eql(item(7)));
+}
+
+test "placement: the hysteresis slack applies on the candidate's main axis only" {
+    const b: Rect = .{ .x = 0, .y = 0, .w = 400, .h = 800 };
+    // The row is flush with the top of the bounds: the cascade candidate's y is at the edge (cross axis for a side
+    // candidate), which the slack must not count against it.
+    const parent: Rect = .{ .x = 150, .y = 0, .w = 100, .h = 70 };
+    const row: Rect = .{ .x = 155, .y = 0, .w = 90, .h = 16 };
+    var avoid = [_]Rect{parent};
+    const p = ts.place(.{ .anchor = parent, .w = 100, .h = 70, .bounds = b, .strategy = .right, .@"align" = .start, .align_to = row, .keep_clear = row, .avoid = &avoid, .parent_side = .right, .last_tier = 1, .hysteresis = 12 });
+    try t.expectEqual(@as(u8, 0), p.tier);
+}

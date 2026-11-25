@@ -995,6 +995,8 @@ pub const Controls = struct {
 
     /// A pointer went down at (`x`, `y`) in drawable pixels. `id` names the pointer until `pointerUp` or `pointerCancel`.
     pub fn pointerDown(c: *Controls, id: u32, x: f32, y: f32) Error!void {
+        c.gt.begin();
+        defer c.gt.end();
         if (c.slotFor(id) != null) try c.pointerCancel(id);
         if (c.kb_ci != null) try btn.keyEnd(c);
         const s = for (&c.slots) |*s| {
@@ -1161,6 +1163,8 @@ pub const Controls = struct {
     }
 
     pub fn pointerUp(c: *Controls, id: u32, x: f32, y: f32) Error!void {
+        c.gt.begin();
+        defer c.gt.end();
         c.gt.release(c, id, x, y, false);
         if (try menus.release(c, x, y)) {
             try c.refreshAll();
@@ -1212,6 +1216,8 @@ pub const Controls = struct {
 
     /// The pointer was taken away (window focus lost, gesture stolen): no click, no fling.
     pub fn pointerCancel(c: *Controls, id: u32) Error!void {
+        c.gt.begin();
+        defer c.gt.end();
         c.gt.release(c, id, 0, 0, true);
         const field = c.pressedField(id);
         defer if (field) |f| props.endScrub(c, f) catch {};
@@ -1268,7 +1274,9 @@ pub const Controls = struct {
     /// A mouse with no button down is at (`x`, `y`): highlights the control under it and, after `tooltip_delay`, shows
     /// its tooltip. Ignored for touch.
     pub fn hover(c: *Controls, x: f32, y: f32) Error!void {
-        if (c.cfg.auto_device and c.cfg.device != .mouse) try c.setDevice(.mouse);
+        c.gt.begin();
+        defer c.gt.end();
+        if (c.cfg.auto_device and c.cfg.device != .mouse) try c.applyDevice(.mouse);
         if (c.cfg.device != .mouse) return;
         try menus.hover(c, x, y);
         const at = try c.underAt(x, y);
@@ -1282,6 +1290,8 @@ pub const Controls = struct {
 
     /// The mouse left the window.
     pub fn hoverLeave(c: *Controls) Error!void {
+        c.gt.begin();
+        defer c.gt.end();
         c.setHover(.{ .ctl = null, .handler = null });
         try widgets.tipHover(c, null, 0, 0);
         c.gt.leave(c);
@@ -1292,11 +1302,21 @@ pub const Controls = struct {
     /// `pointerDown` from a known device: with `Config.auto_device` the device follows (a finger shows no hover, a
     /// mouse does), without it the press just goes through.
     pub fn pointerDownAs(c: *Controls, device: Device, id: u32, x: f32, y: f32) Error!void {
-        if (c.cfg.auto_device and c.cfg.device != device) try c.setDevice(device);
+        c.gt.begin();
+        defer c.gt.end();
+        if (c.cfg.auto_device and c.cfg.device != device) try c.applyDevice(device);
         try c.pointerDown(id, x, y);
     }
 
     pub fn setDevice(c: *Controls, device: Device) Error!void {
+        c.gt.begin();
+        defer c.gt.end();
+        try c.applyDevice(device);
+        if (c.gt.takeDeferred()) |e| return e;
+    }
+
+    /// `setDevice` inside an input call: a tooltip error is left for the enclosing call's `finish`.
+    fn applyDevice(c: *Controls, device: Device) Error!void {
         c.cfg.device = device;
         if (device == .touch) {
             c.setHover(.{ .ctl = null, .handler = null });
@@ -1304,7 +1324,6 @@ pub const Controls = struct {
         }
         c.gt.deviceChanged(c);
         try c.refreshAll();
-        if (c.gt.takeDeferred()) |e| return e;
     }
 
     /// The modifier keys held with the pointer, for Ctrl and Shift clicks in a multi-select list and Shift scrubbing
@@ -1456,6 +1475,8 @@ pub const Controls = struct {
 
     /// Handles a key press; returns whether it was consumed. See the module comment for the keys.
     pub fn key(c: *Controls, k: Key, mods: Mods) Error!bool {
+        c.gt.begin();
+        defer c.gt.end();
         if (k == .escape and try c.gt.back(c)) return true;
         const before = c.focus_ctl;
         const consumed = try c.keyImpl(k, mods);
@@ -2506,6 +2527,8 @@ pub const Controls = struct {
 
     /// Advances time: drag-speed sampling, scroll inertia and the tooltip delay.
     pub fn step(c: *Controls, dt: f32) Error!void {
+        c.gt.begin();
+        defer c.gt.end();
         c.time += dt;
         for (c.list.items) |*ctl| {
             if (scrolls(ctl.kind)) _ = ctl.scroll.step(dt, c.cfg.scroll);

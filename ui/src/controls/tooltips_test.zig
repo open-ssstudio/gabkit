@@ -809,3 +809,83 @@ test "no allocation in the tooltip paths when the screen's allocator is counted 
     try churn(&rig);
     try t.expectEqual(before, counter.alloc_index);
 }
+
+// ── review follow-up ─────────────────────────────────────────────────────────────────────────
+
+fn fillNothing(_: ?*anyopaque, _: *kit.Controls, _: *tips.Fill) kit.controls.Error!void {}
+
+test "step(0) still moves an open card with its source" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    const before = try rect(&rig, "Card0");
+    try c.screen.node(rig.id("Info1")).set(.x, 100);
+    try c.step(0);
+    const after = try rect(&rig, "Card0");
+    try t.expect(after.x != before.x);
+    try c.step(-1);
+    try c.step(std.math.nan(f32));
+    try t.expect(shown(&rig, "Card0"));
+}
+
+test "a tooltip error comes out of its own input call only; the device switch inside hover keeps it for hover" {
+    var rig: Rig = undefined;
+    try plainRig(&rig, t.allocator, .{ .device = .touch, .auto_device = true }, .{ .fill = fillFail, .links = linksOf });
+    defer rig.deinit();
+    const c = &rig.c;
+    // Touch card, drill row 2 fails on the step of a mouse dwell: the error is this step's.
+    try c.hover(35, 215); // auto device: the mouse, the call itself goes on
+    try t.expectEqual(kit.controls.Device.mouse, c.cfg.device);
+    try c.step(0.6);
+    try t.expect(shown(&rig, "Card0"));
+    const r2 = try rect(&rig, "Card0/Row2");
+    try c.hover(r2.x + 10, r2.y + 8);
+    try t.expectError(error.InvalidValue, c.step(0.3));
+    // Later, unrelated calls are clean.
+    try c.openPopup(rig.id("Modal"), .{});
+    try c.closePopup(rig.id("Modal"));
+    try c.setDevice(.touch);
+    try c.step(0.1);
+    try c.hoverLeave();
+}
+
+test "a show that fails after fill closes the session like a failed fill, and the queue is drained" {
+    var rig: Rig = undefined;
+    try rig.initScreen(t.allocator, .{ .device = .touch }, .{ 240, 600 }, "Tooltips");
+    defer rig.deinit();
+    const c = &rig.c;
+    try rig.screen.reserve("TCard", 1);
+    const root = rig.screen.runtime.publicId(0);
+    // Static cards are not removable; an item card is: it is the last child of the root.
+    const card = try rig.screen.addItem(root, "TCard");
+    try rig.screen.node(card).set(.visible, false);
+    try c.setTooltipCards(&.{card}, .{ .fill = fillNothing }, .{});
+    try c.setTooltipSource(rig.id("Info1"), .{ .subject = item(1), .strategy = .below });
+    try rig.screen.removeItem(card);
+    try t.expectError(error.UnknownNode, tap(c, 35, 215));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    try t.expect(!c.gt.s.isOpen());
+}
+
+test "forgetting a subtree with a card node in it deactivates the tooltips: step does not fail every frame" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    try t.expect(try c.tooltipDrill(0, 0));
+    try c.forget(rig.id("Card1"));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    try c.step(0.1);
+    try c.step(0.1);
+    try c.hover(35, 215);
+    try c.step(1);
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    try t.expect(!shown(&rig, "Card0")); // the shown card went too
+    // A new setup works again (the game hides or has removed the card it forgot).
+    try c.screen.node(rig.id("Card1")).set(.visible, false);
+    try setupHooks(&rig, .{ .fill = fillCard, .links = linksOf }, .{});
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+}

@@ -94,6 +94,8 @@ pub const State = struct {
     /// The first error of an input, `step` or device call: it is returned from `Controls.finish`, after the call's
     /// own work is done, so a failing `fill` never leaves a press slot or a frame half handled.
     deferred: ?Error = null,
+    /// Depth of the input entry points running (`begin` / `end`).
+    entered: u8 = 0,
 
     pub fn deinit(st: *State, gpa: std.mem.Allocator) void {
         st.sources.deinit(gpa);
@@ -123,6 +125,18 @@ pub const State = struct {
             for (st.cards[0..st.card_n], 0..) |n, i| if (n == pid) return st.shown[i];
         }
         return false;
+    }
+
+    /// An input entry point starts and ends here: a kept error comes out of that call's `finish` and never out of a later,
+    /// unrelated call. Nested entry points (`pointerDown` from `pointerDownAs`) share the outermost one.
+    pub fn begin(st: *State) void {
+        if (st.entered == 0) st.deferred = null;
+        st.entered += 1;
+    }
+
+    pub fn end(st: *State) void {
+        st.entered -= 1;
+        if (st.entered == 0) st.deferred = null;
     }
 
     /// Input-path errors are kept for `Controls.finish`; the first one wins.
@@ -325,8 +339,9 @@ pub const State = struct {
     }
 
     pub fn step(st: *State, c: *Controls, dt: f32) void {
-        if (!st.active() or !(dt > 0)) return;
-        st.s.step(dt);
+        if (!st.active()) return;
+        // A zero or invalid dt moves no clock, but the cards still follow their source.
+        if (dt > 0) st.s.step(dt);
         st.keep(st.pump(c));
         if (st.s.len == 0) return;
         const alive = st.sourceAlive(c) catch |err| blk: {
@@ -418,6 +433,18 @@ pub const State = struct {
         if (!st.active() and st.sources.count() == 0) return;
         const rt = &c.screen.runtime;
         const live_root = rt.slot(root) != null;
+        // A card node in the removed subtree (or already gone): the cards are unusable, so the tooltips deactivate as on
+        // a `rebind` (the game calls `setTooltipCards` and `setTooltipSource` again); `step` never trips on a dead card.
+        for (st.cards[0..st.card_n]) |n| {
+            if (rt.slot(n) != null and !(live_root and Controls.isWithin(rt, n, root))) continue;
+            for (st.cards[0..st.card_n], 0..) |m, i| {
+                if (st.shown[i] and rt.slot(m) != null and !(live_root and Controls.isWithin(rt, m, root))) {
+                    c.screen.node(m).set(.visible, false) catch {};
+                }
+            }
+            st.rebind();
+            return;
+        }
         var again = true;
         while (again) {
             again = false;
@@ -437,11 +464,18 @@ pub const State = struct {
     // ── events to the tree ───────────────────────────────────────────────────────────────────
 
     fn pump(st: *State, c: *Controls) Error!void {
-        while (st.s.poll()) |e| switch (e) {
-            .open => |o| try st.show(c, o.card),
-            .close => |k| try st.hide(c, k),
-            .long_press => |pointer| try cancelPress(c, pointer),
-        };
+        while (st.s.poll()) |e| {
+            const r = switch (e) {
+                .open => |o| st.show(c, o.card),
+                .close => |k| st.hide(c, k),
+                .long_press => |pointer| cancelPress(c, pointer),
+            };
+            r catch |err| {
+                // `show` closes the chain itself when `fill` fails; any other failure drains the queue the same way.
+                st.failed(c);
+                return err;
+            };
+        }
     }
 
     fn hide(st: *State, c: *Controls, card: u8) Error!void {
