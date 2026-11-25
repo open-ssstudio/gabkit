@@ -269,7 +269,13 @@ fn schemaId(comptime wire_version: u16) u64 {
     return Hash.hash(0, signature(RichCatalog, wire_version) ++ signature(Model, wire_version));
 }
 
+const particles_schema_id: u64 = 0x8cbe1ee5859f6713;
+/// The current format's id; follows `version`.
 const schema_id = schemaId(version);
+comptime {
+    if (schemaId(particles_version) != particles_schema_id)
+        @compileError("GKUI v9 schema changed");
+}
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 comptime {
     if (schemaId(mask_version) != mask_schema_id)
@@ -402,7 +408,8 @@ pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
         dynamic_version => dynamic_schema_id,
         transition_version => transition_schema_id,
         mask_version => mask_schema_id,
-        else => schema_id,
+        particles_version => particles_schema_id,
+        else => unreachable,
     });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
     @memcpy(bytes[pool_off..], w.pool.items);
@@ -563,7 +570,8 @@ const Decoder = struct {
                     6 => comptime minimumSize(info.child, dynamic_version),
                     7 => comptime minimumSize(info.child, transition_version),
                     8 => comptime minimumSize(info.child, mask_version),
-                    else => comptime minimumSize(info.child, version),
+                    particles_version => comptime minimumSize(info.child, particles_version),
+                    else => unreachable,
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
                 const out = try r.arena.alloc(info.child, n);
@@ -657,7 +665,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         dynamic_version => dynamic_schema_id,
         transition_version => transition_schema_id,
         mask_version => mask_schema_id,
-        version => schema_id,
+        particles_version => particles_schema_id,
         else => return error.BadUiBinary,
     };
     const pool_off = get(u32, bytes, 20);

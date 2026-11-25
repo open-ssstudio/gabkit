@@ -226,10 +226,16 @@ pub const UiLayer = struct {
     /// Commands changed since revision -% 1 in the first layer, as reported by Screen.collect.
     /// Leave null for a rebuild or a change to shared textures or filters.
     patched: ?ui.emit.Cache.Span = null,
-    /// This frame's instances for the `.particles` commands (UI effect nodes, docs/host.md "UI particles"). Null for a
-    /// layer with none, which is the only kind the first-layer geometry cache serves: a layer with a list is prepared
-    /// fresh each frame, because its particle runs change every frame.
+    /// This frame's instances for the `.particles` commands (UI effect nodes, docs/host.md "UI particles"), sorted by
+    /// `node` (`gk_ui_fx.Fx.batches` is). Null or empty for a layer with none; those are the only kinds the first-layer
+    /// geometry cache serves: a layer with any entry is prepared fresh each frame, because its particle runs change
+    /// every frame. A game with no live particles this frame passes an empty slice and keeps the cache.
     particles: ?[]const UiParticles = null,
+
+    /// Whether `particles` lists anything: null and empty both mean no particle runs this frame.
+    pub fn hasParticles(layer: UiLayer) bool {
+        return if (layer.particles) |list| list.len != 0 else false;
+    }
 };
 
 /// The instances of one UI effect node and blend for a frame: a `.particles` command draws every entry whose `node`
@@ -322,6 +328,16 @@ pub const Frame = struct {
         if (frame.ui_mask_table.len != 0) return true;
         for (frame.layers) |layer| switch (layer) {
             .ui => |display| if (display.mask_table.len != 0) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// A masked UI layer that also lists particle batches: the only frames that can draw a masked particle run (a
+    /// superset: the layer's particle nodes need not be the masked ones).
+    fn hasMaskedParticles(frame: Frame) bool {
+        for (frame.layers) |layer| switch (layer) {
+            .ui => |display| if (display.mask_table.len != 0 and display.hasParticles()) return true,
             else => {},
         };
         return false;
@@ -1075,6 +1091,9 @@ pub const Drawer = struct {
     /// the masked pipelines (`ensureMasks`), so a game without masks pays for neither.
     solid_array: ?Texture = null,
     masks_ready: bool = false,
+    /// The masked particle pipelines exist too (`pipeline.Set.initMaskedParticles`); built on the first frame that needs
+    /// them, or by `prepareMasks`.
+    mask_particles_ready: bool = false,
     warm_target: ?*sdl.SDL_GPUTexture = null,
     warm_atlas: ?*sdl.SDL_GPUTexture = null,
     warm_targets: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
@@ -2590,11 +2609,16 @@ pub const Drawer = struct {
         return frame_refs;
     }
 
+    fn entryOrder(node: u32, entry: UiParticles) std.math.Order {
+        return std.math.order(node, entry.node);
+    }
+
     /// A UI effect node: places each listed batch of the node by the command's pose and the paint slot's current one,
     /// and records one particle run per batch, so a sibling drawn before or after it keeps its order, and the run
     /// carries the scissor and the soft masks of the node. Nothing is recorded without a list or inside an empty clip.
     fn prepareParticles(drawer: *Drawer, display: UiLayer, p: draw.Particles, base: usize, mask_base: u16, default: batch.Sample) !void {
         const lists = display.particles orelse return;
+        if (builtin.mode == .debug and lists.len > 1) for (lists[0 .. lists.len - 1], lists[1..]) |a, b| std.debug.assert(a.node <= b.node);
         if (p.paint_slot != 0 and p.paint_slot >= display.paint_table.len) return error.BadPaintSlot;
         const refs = try frameMasks(display, p.mask, mask_base);
         const entry: ?draw.PaintEntry = if (p.paint_slot == 0) null else drawer.paint_entries.items[base + p.paint_slot];
@@ -2602,8 +2626,11 @@ pub const Drawer = struct {
         const slot_color: [4]f32 = if (entry) |e| e.color else @splat(1);
         drawer.batch.mask = refs;
         defer drawer.batch.mask = draw.no_masks;
-        for (lists) |list| {
-            if (list.node != p.node or list.instances.len == 0) continue;
+        // `lists` is sorted by node (the `UiLayer.particles` contract), so the node's entries are one run.
+        var first = std.sort.lowerBound(UiParticles, lists, p.node, entryOrder);
+        while (first < lists.len and lists[first].node == p.node) : (first += 1) {
+            const list = lists[first];
+            if (list.instances.len == 0) continue;
             // The layer tint carries the node's alpha and the slot's colour; premultiplied blends premultiply it.
             var tint: [4]f32 = undefined;
             const base_tint = [4]f32{ @floatFromInt(p.tint.r), @floatFromInt(p.tint.g), @floatFromInt(p.tint.b), @floatFromInt(p.tint.a) };
@@ -3486,8 +3513,9 @@ pub const Drawer = struct {
     /// runs at the top of `render`, `present` and `warm`, under `Boundary`. A game that uses masks calls `prepareMasks`
     /// at a loading screen instead, so the first masked frame does not compile pipelines.
     fn ensureMasks(drawer: *Drawer, frame: Frame) !void {
-        if (drawer.masks_ready or drawer.headless or !frame.hasMasks()) return;
-        try drawer.buildMasks();
+        if (drawer.headless or !frame.hasMasks()) return;
+        if (!drawer.masks_ready) try drawer.buildMasks();
+        if (!drawer.mask_particles_ready and frame.hasMaskedParticles()) try drawer.buildMaskParticles();
     }
 
     /// Builds the soft-mask pipelines and the dummy array texture now, so a loading screen pays for them instead of the
@@ -3496,8 +3524,19 @@ pub const Drawer = struct {
     /// lazily at the first frame boundary whose frame has a masked UI layer.
     pub fn prepareMasks(drawer: *Drawer) !void {
         if (dev.Guard.composing()) return error.MasksPreparedWhileComposing;
-        if (drawer.masks_ready or drawer.headless) return;
-        try drawer.buildMasks();
+        if (drawer.headless) return;
+        if (!drawer.masks_ready) try drawer.buildMasks();
+        if (!drawer.mask_particles_ready) try drawer.buildMaskParticles();
+    }
+
+    fn buildMaskParticles(drawer: *Drawer) !void {
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.pipelines.initMaskedParticles(drawer.device, dev.rgba);
+        errdefer drawer.pipelines.releaseMaskedParticles(drawer.device);
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+            try drawer.swapchain_pipelines.initMaskedParticles(drawer.device, drawer.swapchain_format);
+        drawer.mask_particles_ready = true;
     }
 
     fn buildMasks(drawer: *Drawer) !void {
@@ -3523,6 +3562,7 @@ pub const Drawer = struct {
             errdefer next.deinit(drawer.device);
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format, drawer.post.enabled);
             if (drawer.masks_ready) try next.initMasked(drawer.device, format);
+            if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
             drawer.swapchain_pipelines.deinit(drawer.device);
             drawer.swapchain_pipelines = next;
             drawer.swapchain_format = format;
@@ -3564,7 +3604,7 @@ pub const Drawer = struct {
     fn prepareFrame(drawer: *Drawer, target: Target, frame: Frame) !void {
         var legacy: [3]Layer = undefined;
         const layers = try frame.orderedLayers(&legacy);
-        const head = if (layers[0] == .ui and layers[0].ui.revision != null and layers[0].ui.particles == null) layers[0].ui else null;
+        const head = if (layers[0] == .ui and layers[0].ui.revision != null and !layers[0].ui.hasParticles()) layers[0].ui else null;
         const suffix = if (head != null) layers[1..] else layers;
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {

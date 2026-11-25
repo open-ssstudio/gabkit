@@ -44,7 +44,11 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
     const affine = map.affine(t, n.rect);
     // A mask's sprite is its shape, drawn only when asked.
     if (n.texture) |tex| if (!n.p.mask or n.p.mask_show_graphic) {
-        const command = shape(t, n, map, affine, tex) orelse return;
+        const command = shape(t, n, map, affine, tex) orelse {
+            // An empty source draws no sprite, and (as before) no text; the effect still plays.
+            if (n.p.particles != null) try commands.append(a, particlesCommand(t, n, map));
+            return;
+        };
         try commands.append(a, command);
     };
     if (n.p.particles != null) try commands.append(a, particlesCommand(t, n, map));

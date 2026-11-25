@@ -883,9 +883,9 @@ runtime, `gk_ui_fx.Fx`, one `gk_particles.System` per node with its pool reserve
 
 ```zig
 var fx = try ui_fx.Fx.init(gpa, .{ .effects = &registry, .sprites = set, .seed = 1 });
-try fx.bind(&screen.runtime);                       // after the tree exists; again after it is rebuilt
+try fx.bind(&screen.runtime);                       // after the tree exists, at the address it keeps; again after it changed
 // each frame, before collectPaint:
-fx.step(&screen.runtime, .{ .real = dt, .game = game_dt });
+fx.step(&screen.runtime, screen.view, .{ .real = dt, .game = game_dt });
 const display = try screen.collectPaint(true);
 const lists = host.particles.uiParticles(&out, &scratch, fx.batches(), set, sheet, &diag);
 // submit gpu.UiLayer{ ..., .particles = lists } with display.list as usual
@@ -893,13 +893,14 @@ const lists = host.particles.uiParticles(&out, &scratch, fx.batches(), set, shee
 
 | Call | Meaning |
 |---|---|
-| `bind(tree)` | Finds the particle nodes, reserves pools, keeps the state of nodes that stay. Unknown effect ids are counted in `stats.unknown_effects` and the node draws nothing |
+| `bind(tree)` | Finds the particle nodes, reserves pools, keeps the state of nodes that stay (matched by node id and effect; a node whose effect changed restarts, a node that is gone loses its particles and flights). Unknown effect ids are counted in `stats.unknown_effects` and the node draws nothing. The `Fx` keeps the tree's address and `step` / `fly` assert it: bind again after moving the `Screen`, and after a UI reload gives a new tree. Invalidates `batches()`. An allocation failure leaves the `Fx` inert (it steps and draws nothing) until a later `bind` succeeds |
+| `setEffects(tree, entries)` | Swaps the effect registry and rebinds; see "Hot reload" below |
 | `play(id)` / `stop(id, clear)` | Start, or stop emitting (`clear` removes the live particles too) |
-| `burst(id, n)` | `n` particles at once from a fixed set of burst slots (`bursts_per_node`); false when all are busy |
+| `burst(id, n)` | `n` particles at once from a fixed set of burst slots (`bursts_per_node`). A slot is never overwritten while its burst waits or plays: when all are busy the burst is dropped and false is returned. A burst on a node that was hidden at its last `step` is dropped the same way (a hidden node is cleared and plays nothing); before the first `step` it is kept |
 | `active(id)`, `liveCount(id)` | State for game logic and checks |
-| `step(tree, dt)` | Lays the tree out if needed, steps every visible node, advances flights. A hidden node is cleared, and restarts if `play` when shown again (state-driven start/stop: bind the node's visibility to a state) |
+| `step(tree, view, dt)` | Lays the tree out for `view` if needed (so it may come before the first `collectPaint`), steps every visible node, advances flights and the clock. A hidden node is cleared, and restarts if `play` when shown again (state-driven start/stop: bind the node's visibility to a state). A node whose id no longer resolves (the item was removed since `bind`) is hidden and loses its flights. Invalidates `batches()` |
 | `batches()` | This frame's instances per node, valid until the next `step` |
-| `fly(tree, source, opts)`, `takeArrivals(out)` | Fly-to-target, below |
+| `fly(tree, view, source, opts)`, `takeArrivals(out)` | Fly-to-target, below |
 
 **Fly-to-target.** `fly` sends `count` sprites (the source node's effect, as sprite, size and colour) from the source
 node to a target node along a quadratic bezier. Each flight's control point is the midpoint plus a seeded random pull
@@ -907,30 +908,56 @@ along and across the line (`spread`), position follows a `gk_motion` ease (`ease
 and `spin` shape the sprite. Flights start `stagger` seconds apart and the target is read every frame, so a moving or
 scrolling target is followed. A flight is a **pure function of its age**, so the same seed gives the same path at any
 frame rate, and arrivals are exact: `Arrival{source, target, tag, count, time}` is queued per flight or per `group`
-flights, with `time` the exact landing second, and the game drains `takeArrivals` to count a number up or punch the
-target (`gk_motion` punch). Typical wiring: the chest opens, `burst` plus `fly(... .count = 12, .tag = 1)`, each arrival adds to the
-counter and punches it.
+flights, with `time` the exact landing second on the `Fx` clock (the sum of the `dt`s given to `step`; `f64`), and the
+game drains `takeArrivals` to count a number up or punch the target (`gk_motion` punch). Typical wiring: the chest opens,
+`burst` plus `fly(... .count = 12, .tag = 1)`, each arrival adds to the counter and punches it.
+
+**Arrival order is independent of the step size.** Every request starts at an absolute time on the `Fx` clock; landings
+are ordered by absolute landing time, then by request, then by flight, so two requests give the same event order at 1/60 s
+steps and at one 1 s step.
+
+**Where flights draw (`FlyOptions.layer`).** Flights are drawn in the batch of a **host** particle node, in that node's
+space: its scissor, soft masks and paint pose apply, and they vanish when the host is culled or hidden (they still land
+and arrive on time). The default host is the nearest ancestor of both source and target that is a particle node, else the
+source itself. That default is wrong when the source sits in a clipped list or a rotating parent and the target does not:
+give `layer` a particle node that has the space you want, typically a full-canvas overlay node (`.effect` that never
+plays) placed late under the root, so the coins draw above every sibling and outside any list mask. Positions are
+computed in canvas space and mapped into the host's space, so the flight stays on its line even when the host is moved,
+scaled or rotated. A flight keeps the source node's effect (sprite, size, colour).
 
 - **Pools are fixed.** Nothing allocates after `bind`: bursts per node, flights, requests and queued arrivals have
   limits in `Options` (a full burst pool refuses the burst; flights that land while the arrival queue is full wait
-  undrawn, none is lost).
+  undrawn, none is lost). A node's emitter pool is `1 + bursts_per_node` plus, for an effect with sub-emitters, one per
+  birth or death the burst slots and the effect's own cap can cause (at most `emitter_cap`, 1,024); its particle pool
+  grows with them. `Options.max_emitters_per_node` overrides the emitter count.
 - **Space.** Particles live in node-local space, so the node's scroll offset, paint transform and its ancestors' rotation
   and scale carry them. The drawer places each instance with the composed affine: the position goes through all of it,
-  size follows `sqrt|det|` and rotation adds the affine's turn. Shear and mirroring are not drawn (the particles stay
-  upright squares of the right size).
+  size follows `sqrt|det|` and rotation adds the affine's turn (for a mirroring pose, the turn left after the mirror).
+  Shear and the mirror itself are not drawn (the particles stay upright squares of the right size).
 - **Clip and masks.** The scissor and the soft masks (including nested ones, a rectangle mask and a sprite mask) apply,
   through masked particle pipelines; they are built lazily with the other mask pipelines (`Drawer.prepareMasks`).
-- **Draw order inside a node.** One run per blend and per batch (simulation, then flights): within a node the blends do
-  not interleave by emitter, as in [particles.md](particles.md#drawing-host-adapter).
+- **Draw order inside a node.** One run per blend and per batch (simulation, then the flights it hosts): within a node the
+  blends do not interleave by emitter, as in [particles.md](particles.md#drawing-host-adapter). The particles draw above
+  the node's own sprite, nine-slice or fill, but **beneath its own text and its children**: put an effect node after the
+  widgets it should cover, as a later sibling or a child, as the demo's button does.
 - **Cost.** A model without particle nodes is byte-identical to before: same commands, runs, `GKUI` bytes and shaders.
-  A UI layer that carries a particle list skips the cached head prefix (it prepares fresh each frame). With 2,000 live
-  particles over 50 nodes the CPU cost per frame is about 60 us of simulation, 30 us of paint collect and adapter, and 27 us
-  of drawer prepare (see [host.md](host.md#ui-particles)).
+  A UI layer that carries a non-empty particle list skips the cached head prefix (it prepares fresh each frame); pass
+  null or an empty slice for a frame with nothing alive and the cache stays. With 2,000 live particles over 50 nodes
+  (`--bench`, columns `sim`, `adapt`, `tree`, `render`: per-frame CPU of the step, of turning the output into drawer
+  records, of the UI tree's `collectPaint`, and of `Drawer.render`) the UI path costs about 36 + 18 + 0.2 + 18 us and the
+  same particles in one `System` through `particleLayers` about 12 + 38 + 0 + 10 us (see [host.md](host.md#ui-particles)).
 - **Limits.** The raylib renderer ignores the node. Hits ignore it.
 
+**Hot reload.** `Entry.effect` points at the game's loaded effect. When a `particles.Watcher` swaps its generation
+(`update` returned true), pass the new entries to `fx.setEffects(&tree, entries)`: it re-points the registry, rebinds, and
+restarts the nodes whose effect changed; flights in the air keep their path and land on time. When it returns nothing
+refers to a definition of the old registry, so the watcher may free it. The `Fx` plays through its own systems, so the
+watcher's emitter tags do not retain old generations for it: call `setEffects` *before* the next `watcher.update` and
+never keep an `Entry` across a `true` return of `update`.
+
 Demo and check: `cd host && zig build uiparticles-demo -- --shot out.png` (chest coins fly to a counter that punches and
-counts, a button burst, a masked list with a looping sparkle per row, an effect under a rotating, breathing parent);
-`-- --video out.mp4 --seconds 8`, `-- --bench` and `-- --check` (part of `zig build test`).
+counts through an overlay host node, a button burst, a masked list with a looping sparkle per row, an effect under a
+rotating, breathing parent); `-- --video out.mp4 --seconds 8`, `-- --bench` and `-- --check` (part of `zig build test`).
 
 ### View navigation
 

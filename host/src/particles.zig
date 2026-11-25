@@ -154,28 +154,33 @@ pub fn particleInstances(out: []gpu.ParticleInstance, instances: anytype, set: a
         const r = set.regions[i.region];
         if (hostBlend(i.blend, set.pages[r.page].alpha == alpha_premultiplied) != blend) continue;
         if (n == out.len) break;
-        const k = i.size / @as(f32, @floatFromInt(@max(r.source_w, r.source_h)));
-        const px = (r.pivot_x - @as(f32, @floatFromInt(r.source_w)) / 2) * k;
-        const py = (r.pivot_y - @as(f32, @floatFromInt(r.source_h)) / 2) * k;
-        const s = @sin(i.rotation);
-        const c = @cos(i.rotation);
-        out[n] = .{
-            .x = i.x + px * c - py * s,
-            .y = i.y + px * s + py * c,
-            .scale = k,
-            .rotation = i.rotation,
-            .region = i.region,
-            // Straight: the shader premultiplies for premultiplied blends.
-            .tint = gpu.ParticleInstance.packColor(.{
-                .r = byte(i.color[0]),
-                .g = byte(i.color[1]),
-                .b = byte(i.color[2]),
-                .a = byte(i.color[3]),
-            }),
-        };
+        out[n] = particleRecord(i, r);
         n += 1;
     }
     return n;
+}
+
+/// One sprite instance as a `gpu.ParticleInstance` (see `particleInstances`).
+fn particleRecord(i: anytype, r: anytype) gpu.ParticleInstance {
+    const k = i.size / @as(f32, @floatFromInt(@max(r.source_w, r.source_h)));
+    const px = (r.pivot_x - @as(f32, @floatFromInt(r.source_w)) / 2) * k;
+    const py = (r.pivot_y - @as(f32, @floatFromInt(r.source_h)) / 2) * k;
+    const s = @sin(i.rotation);
+    const c = @cos(i.rotation);
+    return .{
+        .x = i.x + px * c - py * s,
+        .y = i.y + px * s + py * c,
+        .scale = k,
+        .rotation = i.rotation,
+        .region = i.region,
+        // Straight: the shader premultiplies for premultiplied blends.
+        .tint = gpu.ParticleInstance.packColor(.{
+            .r = byte(i.color[0]),
+            .g = byte(i.color[1]),
+            .b = byte(i.color[2]),
+            .a = byte(i.color[3]),
+        }),
+    };
 }
 
 /// The blends a particle layer can carry, in the order `particleLayers` emits them.
@@ -216,16 +221,49 @@ pub fn uiParticles(out: []gpu.UiParticles, scratch: []gpu.ParticleInstance, batc
     var n: usize = 0;
     var used: usize = 0;
     for (batches) |b| {
-        for (layer_blends) |blend| {
+        const list: []const std.meta.Elem(@TypeOf(b.instances)) = b.instances;
+        // Pass one: each blend's count (and the diagnostics, once). Pass two: every instance into its blend's window.
+        var counts: [layer_blends.len]usize = @splat(0);
+        for (list) |i| {
+            if (i.region != @TypeOf(i).no_region and i.region >= set.regions.len) badRegion(diag);
+            if (i.region == @TypeOf(i).no_region) {
+                if (diag) |d| d.solids +|= 1;
+                continue;
+            }
+            if (i.region >= set.regions.len or i.size <= 0) continue;
+            const r = set.regions[i.region];
+            counts[blendIndex(hostBlend(i.blend, set.pages[r.page].alpha == alpha_premultiplied))] += 1;
+        }
+        // Windows in blend order; a batch the scratch or `out` cannot hold is cut at the end, like before.
+        var starts: [layer_blends.len]usize = undefined;
+        var fill: [layer_blends.len]usize = @splat(0);
+        var at = used;
+        for (&starts, counts) |*start, count| {
+            start.* = at;
+            at += count;
+        }
+        for (list) |i| {
+            if (i.region == @TypeOf(i).no_region or i.region >= set.regions.len or i.size <= 0) continue;
+            const r = set.regions[i.region];
+            const bi = blendIndex(hostBlend(i.blend, set.pages[r.page].alpha == alpha_premultiplied));
+            const slot = starts[bi] + fill[bi];
+            if (slot >= scratch.len or fill[bi] == counts[bi]) continue;
+            scratch[slot] = particleRecord(i, r);
+            fill[bi] += 1;
+        }
+        for (layer_blends, 0..) |blend, bi| {
+            if (fill[bi] == 0) continue;
             if (n == out.len) return out[0..n];
-            const w = particleInstances(scratch[used..], b.instances, set, if (blend == layer_blends[0]) diag else null, blend);
-            if (w == 0) continue;
-            out[n] = .{ .node = b.node, .sheet = sheet, .blend = blend, .instances = scratch[used..][0..w] };
-            used += w;
+            out[n] = .{ .node = b.node, .sheet = sheet, .blend = blend, .instances = scratch[starts[bi]..][0..fill[bi]] };
             n += 1;
         }
+        used = at;
     }
     return out[0..n];
+}
+
+fn blendIndex(blend: gpu.Blend) usize {
+    return std.mem.indexOfScalar(gpu.Blend, &layer_blends, blend).?;
 }
 
 /// Writes one `gpu.SpriteInstance` per sprite instance for a `gpu.SpriteLayer` (`SpriteSheet` loaded from the

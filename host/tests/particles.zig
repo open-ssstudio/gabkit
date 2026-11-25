@@ -268,3 +268,42 @@ test "particle instance is 32 bytes with the shader's field offsets" {
     try std.testing.expectEqual(@as(usize, 28), @offsetOf(gpu.ParticleInstance, "reserved"));
     try std.testing.expectEqual(gpu.SpriteInstance.flip_x, gpu.ParticleInstance.flip_x);
 }
+
+const FakeBatch = struct { node: u32, instances: []const Instance };
+
+test "uiParticles splits each batch by blend in layer_blends order, in one scratch buffer, and counts diagnostics once" {
+    var add = instance(1, 5, 5, 8, 0);
+    add.blend = .additive;
+    const solid = instance(Instance.no_region, 0, 0, 8, 0);
+    const first = [_]Instance{ add, instance(0, 1, 1, 8, 0), add, solid, instance(9, 0, 0, 8, 0) };
+    const second = [_]Instance{instance(1, 2, 2, 8, 0)};
+    const batches = [_]FakeBatch{ .{ .node = 3, .instances = &first }, .{ .node = 8, .instances = &second } };
+    var out: [8]gpu.UiParticles = undefined;
+    var scratch: [8]gpu.ParticleInstance = undefined;
+    var diag: adapter.Diag = .{};
+    const sheet: gpu.SpriteSheet = .{ .texture = texture, .regions = @ptrFromInt(16), .region_count = 2 };
+    const lists = adapter.uiParticles(&out, &scratch, &batches, fakeSet(straight), sheet, &diag);
+    try std.testing.expectEqual(@as(usize, 3), lists.len);
+    try std.testing.expectEqual(@as(u32, 3), lists[0].node);
+    try std.testing.expectEqual(gpu.Blend.straight_alpha, lists[0].blend);
+    try std.testing.expectEqual(@as(usize, 1), lists[0].instances.len);
+    try std.testing.expectEqual(@as(u32, 3), lists[1].node);
+    try std.testing.expectEqual(gpu.Blend.additive, lists[1].blend);
+    try std.testing.expectEqual(@as(usize, 2), lists[1].instances.len);
+    try std.testing.expectEqual(@as(u32, 8), lists[2].node);
+    try std.testing.expectEqual(@as(usize, 1), lists[2].instances.len);
+    // One buffer, the windows back to back.
+    try std.testing.expectEqual(@intFromPtr(&scratch[0]), @intFromPtr(lists[0].instances.ptr));
+    try std.testing.expectEqual(@intFromPtr(&scratch[1]), @intFromPtr(lists[1].instances.ptr));
+    try std.testing.expectEqual(@intFromPtr(&scratch[3]), @intFromPtr(lists[2].instances.ptr));
+    try std.testing.expectEqual(@as(u32, 1), diag.unknown_regions);
+    try std.testing.expectEqual(@as(u32, 1), diag.solids);
+    // The same records as the per-blend path.
+    var direct: [1]gpu.ParticleInstance = undefined;
+    try std.testing.expectEqual(@as(usize, 1), adapter.particleInstances(&direct, &first, fakeSet(straight), null, .straight_alpha));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&direct[0]), std.mem.asBytes(&lists[0].instances[0]));
+    // Too little scratch drops instances, never writes past it; too few entries cut the list.
+    var small: [1]gpu.ParticleInstance = undefined;
+    const cut = adapter.uiParticles(out[0..1], &small, &batches, fakeSet(straight), sheet, null);
+    try std.testing.expectEqual(@as(usize, 1), cut.len);
+}

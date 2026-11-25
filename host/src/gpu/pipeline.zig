@@ -104,27 +104,48 @@ pub const Set = struct {
     /// Builds the soft-mask pipelines (`maskedFor`), once: the sprite texture, then a 2D and an array sampler per mask
     /// level, and one uniform block (shaders/mask.glsl). A game that never draws a mask never pays for them, so the drawer
     /// calls this at the first frame boundary with a masked UI layer; one built while composing is a violation. Atomic.
+    /// The two masked particle pipelines are separate (`initMaskedParticles`): a masked game without UI particles skips them.
     pub fn initMasked(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
         device_api.Guard.pipelineCreation();
         if (set.masked[0] != null) return;
         const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const particle_vs = try shader(device, host.shaders.sprite_particle, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
-        defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);
-        var made: [5]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
+        var made: [3]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
         errdefer for (made) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
-        const files = [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask, host.shaders.sprite_mask_shared, host.shaders.sprite_mask_array };
+        const files = [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask };
+        for (&made, files) |*slot, pair| {
+            const fs = try shader(device, pair, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            slot.* = try create(device, vs, fs, format, straight, true);
+        }
+        set.masked[0..3].* = made;
+    }
+
+    /// Builds the vertex-less particle pipelines of a UI effect node under a soft mask (`maskedFor`): premultiplied-over
+    /// and additive, then straight-over. Needs the mask uniform block, so it follows `initMasked`. Once; atomic.
+    pub fn initMaskedParticles(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        device_api.Guard.pipelineCreation();
+        std.debug.assert(set.masked[0] != null);
+        if (set.masked[3] != null) return;
+        const particle_vs = try shader(device, host.shaders.sprite_particle, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);
+        var made: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
+        errdefer for (made) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        const files = [_][2][]const u8{ host.shaders.sprite_mask_shared, host.shaders.sprite_mask_array };
         for (&made, files, 0..) |*slot, pair, i| {
             const fs = try shader(device, pair, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-            slot.* = switch (i) {
-                3 => try create(device, particle_vs, fs, format, blendState(.alpha), false),
-                4 => try create(device, particle_vs, fs, format, straight, false),
-                else => try create(device, vs, fs, format, straight, true),
-            };
+            slot.* = try create(device, particle_vs, fs, format, if (i == 0) blendState(.alpha) else over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA), false);
         }
-        set.masked = made;
+        set.masked[3..5].* = made;
+    }
+
+    pub fn releaseMaskedParticles(set: *Set, device: device_api.Device) void {
+        for (set.masked[3..5]) |*p| {
+            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            p.* = null;
+        }
     }
 
     pub fn releaseMasked(set: *Set, device: device_api.Device) void {

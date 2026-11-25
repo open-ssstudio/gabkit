@@ -99,7 +99,7 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 ## Binary
 
-Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions), v8 (soft masks: node fields `mask`, `mask_show_graphic`, `mask_invert` and their properties), v9 (UI particles: the node field `particles`). The writer emits v8 only when a node or patch uses a mask, and v9 only when a node has `particles` (it carries mask data too, if any); any other model keeps its v4–v8 bytes, and an older reader path rejects mask and particle data.
+Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions), v8 (soft masks: node fields `mask`, `mask_show_graphic`, `mask_invert` and their properties), v9 (UI particles: the node field `particles`). v9 is pinned: its schema id is `particles_schema_id` in `ui/src/uib.zig`, with a compile-time check that fails when the v9 schema changes (a change needs v10; write, decode and size each have an explicit `9 =>` arm). The writer emits v8 only when a node or patch uses a mask, and v9 only when a node has `particles` (it carries mask data too, if any); any other model keeps its v4–v8 bytes, and an older reader path rejects mask and particle data.
 
 Little-endian. All offsets are bytes from the start of the blob unless stated otherwise. The writer returns an
 8-byte-aligned buffer. Records start at 8-byte alignment and each encoded word starts at a multiple of 4; the

@@ -45,7 +45,14 @@ pub const Options = struct {
     max_requests: u32 = 32,
     /// Queued arrival events. Landed flights wait, undrawn, while it is full; none is lost.
     max_arrivals: u32 = 64,
+    /// Emitters one node's `System` holds. Default: the main emitter, the burst slots, and (for an effect with
+    /// sub-emitters) one per particle birth or death the effect's own cap allows, at most `emitter_cap`.
+    max_emitters_per_node: ?u32 = null,
 };
+
+/// Upper bound of the computed emitter pool of one node, and of the particles it adds for sub-emitters.
+pub const emitter_cap: u32 = 1024;
+const particle_cap: u32 = 1 << 16;
 
 /// Seconds of one tick. A node with `realtime` steps with `real`, otherwise with `game` (so a paused game, `game = 0`,
 /// still animates the real-time nodes).
@@ -61,8 +68,10 @@ pub const Arrival = struct {
     tag: u32,
     /// Flights landed in this event: `FlyOptions.group`, or fewer for the last of a `fly`.
     count: u32,
-    /// Seconds after the `fly` call at which the last of them landed (exact, independent of the step size).
-    time: f32,
+    /// When the last of them landed, in seconds on the `Fx` clock (the sum of the `dt`s given to `step`, real or game
+    /// by the source node's `realtime`): exact, independent of the step size. Subtract the clock at the `fly` call for
+    /// the time in the air.
+    time: f64,
 };
 
 pub const FlyOptions = struct {
@@ -88,9 +97,14 @@ pub const FlyOptions = struct {
     group: u32 = 1,
     /// Default: drawn from the node's stream.
     seed: ?u64 = null,
+    /// The particle node whose batch draws the flights: they take its scissor, soft masks and paint pose. Default: the
+    /// nearest ancestor of both source and target that is a particle node, else the source itself. A host node may
+    /// be empty (an overlay with an `.effect` that never plays); a host that is hidden or gone draws nothing, but the
+    /// flights still land and arrive on time.
+    layer: ?Id = null,
 };
 
-pub const Error = error{ UnknownNode, NotParticleNode, Capacity };
+pub const Error = error{ UnknownNode, NotParticleNode, Capacity, Layout };
 
 pub const Stats = struct {
     flights_started: u64 = 0,
@@ -111,9 +125,17 @@ const NodeFx = struct {
     /// `[0]` is what `play` runs; `[1 + k]` is burst slot `k`. All carry the node's emission shape.
     copies: []Effect,
     bursts: []particles.Burst,
-    next_burst: u32 = 0,
+    /// The emitter of each burst slot; a slot is free once its emitter and particles are gone.
+    handles: []particles.Handle,
     main: particles.Handle = .none,
     visible: bool = false,
+    /// Set by a `step` that found the node hidden or gone; bursts and plays are dropped meanwhile.
+    hidden: bool = false,
+    /// Paint map and rectangle centre of the last `step`: where flights hosted here are placed.
+    map: Paint = .{},
+    center: [2]f32 = .{ 0, 0 },
+    fly_count: u32 = 0,
+    fly_at: u32 = 0,
     rng: Rng,
     window: []Instance = &.{},
     live: u32 = 0,
@@ -126,6 +148,7 @@ const NodeFx = struct {
         n.system.deinit();
         gpa.free(n.copies);
         gpa.free(n.bursts);
+        gpa.free(n.handles);
         n.* = undefined;
     }
 };
@@ -134,7 +157,13 @@ const Request = struct {
     alive: bool = false,
     source: Id = 0,
     target: Id = 0,
-    effect: *const Effect = undefined,
+    /// Null once a registry swap dropped the effect: the flights then land undrawn.
+    effect: ?*const Effect = null,
+    /// The hosting particle node, and its index in `Fx.nodes` for the current frame.
+    host: Id = 0,
+    host_ix: ?u32 = null,
+    /// The clock of the request's time domain when it was made.
+    start: f64 = 0,
     opt: FlyOptions = undefined,
     realtime: bool = true,
     group: u32 = 1,
@@ -156,6 +185,7 @@ const Flight = struct {
     /// Control point: along the start-to-target line, and across it, in canvas pixels.
     ctrl: [2]f32,
     seq: u32,
+    landed: bool = false,
 };
 
 pub const Fx = struct {
@@ -171,8 +201,18 @@ pub const Fx = struct {
     arrivals: []Arrival,
     arrival_head: usize = 0,
     arrival_len: usize = 0,
+    /// Scratch of `stepFlights`: the flights landing in one step.
+    landing: []u32,
     rng: Rng,
     stats: Stats = .{},
+    /// Sum of the real and game `dt`s given to `step`: the time base of `Arrival.time`.
+    clock_real: f64 = 0,
+    clock_game: f64 = 0,
+    request_seq: u32 = 0,
+    /// The tree `bind` last saw; `step` and `fly` assert it is the one they are given.
+    bound: ?*const Tree = null,
+    /// A `bind` could not reserve its buffers: nothing steps or draws until a later one succeeds.
+    inert: bool = false,
 
     pub fn init(gpa: Allocator, o: Options) Allocator.Error!Fx {
         const flights = try gpa.alloc(Flight, o.max_flights);
@@ -181,7 +221,9 @@ pub const Fx = struct {
         errdefer gpa.free(requests);
         @memset(requests, .{});
         const arrivals = try gpa.alloc(Arrival, o.max_arrivals);
-        return .{ .gpa = gpa, .o = o, .flights = flights, .requests = requests, .arrivals = arrivals, .rng = Rng.init(o.seed) };
+        errdefer gpa.free(arrivals);
+        const landing = try gpa.alloc(u32, o.max_flights);
+        return .{ .gpa = gpa, .o = o, .flights = flights, .requests = requests, .arrivals = arrivals, .landing = landing, .rng = Rng.init(o.seed) };
     }
 
     pub fn deinit(fx: *Fx) void {
@@ -192,6 +234,7 @@ pub const Fx = struct {
         fx.gpa.free(fx.flights);
         fx.gpa.free(fx.requests);
         fx.gpa.free(fx.arrivals);
+        fx.gpa.free(fx.landing);
         fx.* = undefined;
     }
 
@@ -231,10 +274,40 @@ pub const Fx = struct {
         for (fx.nodes.items) |*n| if (!n.keep) n.deinit(fx.gpa);
         fx.nodes.deinit(fx.gpa);
         fx.nodes = next;
+        next = .empty; // committed: the errdefer above must not free it
         for (fx.nodes.items) |*n| n.fresh = false;
+        fx.bound = rt;
+        fx.batch_len = 0;
         fx.layoutArena() catch |err| {
-            // The nodes are bound; only the shared buffers failed to grow. Nothing can draw until a later bind succeeds.
+            // The nodes are bound; only the shared buffers failed to grow. Nothing steps or draws until a later bind succeeds.
             for (fx.nodes.items) |*n| n.window = &.{};
+            fx.inert = true;
+            return err;
+        };
+        fx.inert = false;
+    }
+
+    /// Swaps the effect registry and rebinds. Flights in the air keep their path and land on time; ones whose effect id
+    /// the new registry lacks fly undrawn. Nodes whose effect changed restart with the new definition (their running
+    /// particles vanish). When it returns, nothing refers to a definition of the old registry any more, so the caller may
+    /// free it, as a `particles.Watcher` that just replaced its generation does; on an allocation failure the `Fx`
+    /// is emptied (no nodes) for the same reason.
+    pub fn setEffects(fx: *Fx, rt: *const Tree, effects: []const Entry) Allocator.Error!void {
+        for (fx.requests) |*r| {
+            if (!r.alive) continue;
+            const old = r.effect orelse continue;
+            const id = for (fx.o.effects) |e| {
+                if (e.effect == old) break e.id;
+            } else null;
+            r.effect = if (id) |name| for (effects) |e| {
+                if (std.mem.eql(u8, e.id, name)) break e.effect;
+            } else null else null;
+        }
+        fx.o.effects = effects;
+        fx.bind(rt) catch |err| {
+            for (fx.nodes.items) |*n| n.deinit(fx.gpa);
+            fx.nodes.clearRetainingCapacity();
+            fx.batch_len = 0;
             return err;
         };
     }
@@ -252,9 +325,14 @@ pub const Fx = struct {
     fn makeNode(fx: *Fx, id: Id, index: u32, base: *const Effect, spec: ui.schema.Particles) Allocator.Error!NodeFx {
         const subs = subCount(base, 0);
         const slots = @max(fx.o.bursts_per_node, 1);
+        // Every particle birth or death of an effect with sub-emitters plays one more emitter, and each can hold its
+        // own cap: the pools cover the effect's own cap times the sub-emitter entries (bounded), plus one burst's worth.
+        const extra: u32 = if (subs == 0) 0 else @min(base.max_particles *| subs, emitter_cap);
+        const emitters = fx.o.max_emitters_per_node orelse 1 + slots + extra;
+        const pool = @min(budget(base, 0) +| base.max_particles +| extra *| maxSub(base, 0), @max(particle_cap, budget(base, 0)));
         var system = try particles.System.init(fx.gpa, .{
-            .max_particles = budget(base, 0),
-            .max_emitters = (1 + slots) * (1 + subs),
+            .max_particles = pool,
+            .max_emitters = emitters,
             .seed = 0,
             .sprites = fx.o.sprites,
         });
@@ -263,6 +341,9 @@ pub const Fx = struct {
         errdefer fx.gpa.free(copies);
         const bursts = try fx.gpa.alloc(particles.Burst, slots);
         errdefer fx.gpa.free(bursts);
+        const handles = try fx.gpa.alloc(particles.Handle, slots);
+        errdefer fx.gpa.free(handles);
+        @memset(handles, .none);
         copies[0] = shaped(base, spec.emit);
         for (bursts, 0..) |*b, k| {
             b.* = .{ .time = 0, .count = 1 };
@@ -282,6 +363,7 @@ pub const Fx = struct {
             .system = system,
             .copies = copies,
             .bursts = bursts,
+            .handles = handles,
             .rng = Rng.init(seed),
         };
     }
@@ -309,6 +391,15 @@ pub const Fx = struct {
         for (e.sub_emitters.on_birth) |*s| total +|= budget(&s.effect, depth + 1);
         for (e.sub_emitters.on_death) |*s| total +|= budget(&s.effect, depth + 1);
         return total;
+    }
+
+    /// The largest particle cap among an effect's sub-emitters, at any depth.
+    fn maxSub(e: *const Effect, depth: u8) u32 {
+        if (depth >= particles.max_sub_depth) return 0;
+        var m: u32 = 0;
+        for (e.sub_emitters.on_birth) |*s| m = @max(m, @max(s.effect.max_particles, maxSub(&s.effect, depth + 1)));
+        for (e.sub_emitters.on_death) |*s| m = @max(m, @max(s.effect.max_particles, maxSub(&s.effect, depth + 1)));
+        return m;
     }
 
     fn subCount(e: *const Effect, depth: u8) u32 {
@@ -346,9 +437,11 @@ pub const Fx = struct {
 
     // Control -------------------------------------------------------------------------------------------------------
 
-    /// Starts the node's effect (its own emission, as authored). A looping effect that already plays is left alone.
+    /// Starts the node's effect (its own emission, as authored). A looping effect that already plays is left alone. A
+    /// node hidden at its last `step` ignores it (a `.play = true` node restarts when shown; others wait for the next call).
     pub fn play(fx: *Fx, id: Id) Error!void {
         const n = fx.find(id) orelse return error.UnknownNode;
+        if (n.hidden) return;
         fx.playNode(n);
     }
 
@@ -366,16 +459,22 @@ pub const Fx = struct {
     }
 
     /// Emits `count` particles now, from the node's emission shape, on top of whatever else plays. Burst slots are a
-    /// fixed pool (`Options.bursts_per_node`); when all are busy the burst is dropped and false returned.
+    /// fixed pool (`Options.bursts_per_node`), each busy until its emitter and particles are gone; when all are busy
+    /// the burst is dropped and false returned. A burst on a node hidden at its last `step` is dropped the same way (not
+    /// queued); one before the first `step` is kept.
     pub fn burst(fx: *Fx, id: Id, count: u32) Error!bool {
         const n = fx.find(id) orelse return error.UnknownNode;
-        const slot = n.next_burst % @as(u32, @intCast(n.bursts.len));
-        n.next_burst +%= 1;
+        if (n.hidden) return false;
+        const slot = for (n.handles, 0..) |h, k| {
+            if (!n.system.alive(h)) break k;
+        } else return false;
         n.bursts[slot].count = @min(count, particles.max_burst_count);
         n.bursts[slot].count_max = 0;
         const handle = n.system.play(&n.copies[1 + slot], .{ 0, 0 }, .{ .seed = n.rng.next() });
-        fx.stats.bursts += 1;
-        return n.system.alive(handle);
+        n.handles[slot] = handle;
+        const started = n.system.alive(handle);
+        if (started) fx.stats.bursts += 1;
+        return started;
     }
 
     /// Whether anything of the node still lives: particles or an emitter.
@@ -393,11 +492,19 @@ pub const Fx = struct {
     // Fly to target -------------------------------------------------------------------------------------------------
 
     /// Sends `o.count` sprites of the node's effect (its `texture`, `size`, `color` and over-lifetime size and alpha)
-    /// from the node to `o.target`. All or nothing: `error.Capacity` when the pools cannot take the whole request.
-    pub fn fly(fx: *Fx, rt: *const Tree, source: Id, o: FlyOptions) Error!void {
+    /// from the node to `o.target`. The tree is laid out for `view` first. All or nothing: `error.Capacity` when the pools
+    /// cannot take the whole request. Flights draw in the batch of the `o.layer` node (default: see `FlyOptions.layer`).
+    pub fn fly(fx: *Fx, rt: *Tree, view: Tree.View, source: Id, o: FlyOptions) Error!void {
+        if (fx.inert or fx.bound == null) return error.Capacity;
+        std.debug.assert(fx.bound == rt);
+        _ = ui.layout.ensure(rt, view) catch return error.Layout;
         const n = fx.find(source) orelse return error.UnknownNode;
         const src_index = rt.slot(source) orelse return error.UnknownNode;
         const dst_index = rt.slot(o.target) orelse return error.UnknownNode;
+        const host: Id = if (o.layer) |l| blk: {
+            if (fx.find(l) == null) return error.NotParticleNode;
+            break :blk l;
+        } else fx.commonHost(rt, src_index, dst_index) orelse source;
         if (o.count == 0) return;
         if (fx.flight_len + o.count > fx.flights.len) return error.Capacity;
         const slot = for (fx.requests, 0..) |r, i| {
@@ -411,15 +518,19 @@ pub const Fx = struct {
         const dst_canvas = ui.emit.paintGeometry(rt, dst_index).map.canvasRect(rt.nodes[dst_index].rect);
         var rng = Rng.init(o.seed orelse n.rng.next());
         const group = @max(o.group, 1);
+        fx.request_seq +%= 1;
         fx.requests[slot] = .{
             .alive = true,
             .source = source,
             .target = o.target,
             .effect = n.base,
+            .host = host,
+            .start = if (n.realtime) fx.clock_real else fx.clock_game,
             .opt = o,
             .realtime = n.realtime,
             .group = group,
             .count = o.count,
+            .seq = fx.request_seq,
             .last_target = .{ dst_canvas.x + dst_canvas.w / 2, dst_canvas.y + dst_canvas.h / 2 },
         };
         for (0..o.count) |k| {
@@ -446,6 +557,19 @@ pub const Fx = struct {
         fx.stats.flights_started += o.count;
     }
 
+    /// The nearest ancestor of both nodes that is a bound particle node.
+    fn commonHost(fx: *Fx, rt: *const Tree, a: ui.tree.Index, b: ui.tree.Index) ?Id {
+        var up = rt.nodes[a].parent;
+        while (up) |i| : (up = rt.nodes[i].parent) {
+            if (fx.find(rt.publicId(i)) == null) continue;
+            var down = rt.nodes[b].parent;
+            while (down) |j| : (down = rt.nodes[j].parent) {
+                if (j == i) return rt.publicId(i);
+            }
+        }
+        return null;
+    }
+
     /// Moves up to `out.len` queued arrival events out, oldest first, and returns how many.
     pub fn takeArrivals(fx: *Fx, out: []Arrival) usize {
         const k = @min(out.len, fx.arrival_len);
@@ -457,30 +581,37 @@ pub const Fx = struct {
 
     // Step ----------------------------------------------------------------------------------------------------------
 
-    /// Advances every node and flight and rebuilds `batches`. Lays the tree out first when it changed, and never
-    /// allocates. Nodes hidden by their own or an ancestor's `visible` stop and clear; they restart (when `play` is
-    /// authored) as soon as they are visible again.
-    pub fn step(fx: *Fx, rt: *Tree, dt: Dt) void {
-        if (rt.view) |view| _ = ui.layout.ensure(rt, view) catch return;
+    /// Advances every node and flight and rebuilds `batches`. Lays the tree out for `view` first (the screen's
+    /// `s.runtime` and `s.view`), so it may run before the first `collectPaint`, and never allocates. Nodes hidden by
+    /// their own or an ancestor's `visible`, or gone from the tree, stop and clear; they restart (when `play` is
+    /// authored) as soon as they are visible again. `rt` must be the tree `bind` last saw.
+    pub fn step(fx: *Fx, rt: *Tree, view: Tree.View, dt: Dt) void {
         fx.batch_len = 0;
+        // Nothing is bound (no bind yet, or the first one failed) or the last one left the Fx inert.
+        if (fx.inert or fx.bound == null) return;
+        std.debug.assert(fx.bound == rt);
+        _ = ui.layout.ensure(rt, view) catch return;
         for (fx.nodes.items) |*n| {
             n.live = 0;
-            const index = rt.slot(n.id) orelse continue;
+            const index = rt.slot(n.id) orelse {
+                // Gone (a removed item whose slot may be recycled): never draw at the stale index.
+                fx.hideNode(n);
+                continue;
+            };
             n.index = index;
             const geo = ui.emit.paintGeometry(rt, index);
+            n.map = geo.map;
             if (!geo.visible) {
-                if (n.visible) {
-                    n.system.clear();
-                    n.main = .none;
-                    n.visible = false;
-                }
+                fx.hideNode(n);
                 continue;
             }
+            n.hidden = false;
             if (!n.visible) {
                 n.visible = true;
                 if (n.autoplay) fx.playNode(n);
             }
             const rect = rt.nodes[index].rect;
+            n.center = .{ rect.x + rect.w / 2, rect.y + rect.h / 2 };
             if (rect.w != n.size[0] or rect.h != n.size[1]) {
                 n.size = .{ rect.w, rect.h };
                 if (n.emit != .effect) for (n.copies) |*c| {
@@ -490,83 +621,145 @@ pub const Fx = struct {
             n.system.step(if (n.realtime) dt.real else dt.game);
             n.live = @intCast(n.system.emit(n.window));
         }
-        fx.stepFlights(rt, dt);
+        fx.stepFlights(dt);
         fx.collect(rt);
     }
 
-    fn stepFlights(fx: *Fx, rt: *const Tree, dt: Dt) void {
-        var kept: usize = 0;
-        var blocked = false;
-        for (0..fx.flight_len) |i| {
-            var f = fx.flights[i];
+    fn hideNode(fx: *Fx, n: *NodeFx) void {
+        _ = fx;
+        if (n.visible or n.system.count() != 0 or n.system.emitterCount() != 0) {
+            n.system.clear();
+            n.main = .none;
+            @memset(n.handles, .none);
+        }
+        n.visible = false;
+        n.hidden = true;
+    }
+
+    fn stepFlights(fx: *Fx, dt: Dt) void {
+        fx.clock_real += dt.real;
+        fx.clock_game += dt.game;
+        var landing: usize = 0;
+        for (fx.flights[0..fx.flight_len], 0..) |*f, i| {
             const req = &fx.requests[f.request];
             f.age += if (req.realtime) dt.real else dt.game;
-            if (f.age >= req.opt.duration and !blocked) {
-                req.done += 1;
-                req.in_group += 1;
-                if (req.in_group == req.group or req.done == req.count) {
-                    if (fx.arrival_len == fx.arrivals.len) {
-                        blocked = true;
-                        req.done -= 1;
-                        req.in_group -= 1;
-                    } else {
-                        fx.arrivals[(fx.arrival_head + fx.arrival_len) % fx.arrivals.len] = .{
-                            .source = req.source,
-                            .target = req.target,
-                            .tag = req.opt.tag,
-                            .count = req.in_group,
-                            .time = f.land_time,
-                        };
-                        fx.arrival_len += 1;
-                        req.in_group = 0;
-                    }
-                }
-                if (!blocked) {
-                    fx.stats.flights_landed += 1;
-                    if (req.done == req.count) req.alive = false;
-                    continue;
-                }
+            if (f.age >= req.opt.duration) {
+                fx.landing[landing] = @intCast(i);
+                landing += 1;
             }
-            fx.flights[kept] = f;
+        }
+        if (landing == 0) return;
+        // Landing order is by exact time, then request, then flight, so it does not depend on the step size.
+        std.mem.sort(u32, fx.landing[0..landing], fx, landsBefore);
+        var blocked = false;
+        for (fx.landing[0..landing]) |i| {
+            if (blocked) break;
+            const f = &fx.flights[i];
+            const req = &fx.requests[f.request];
+            req.done += 1;
+            req.in_group += 1;
+            if (req.in_group == req.group or req.done == req.count) {
+                if (fx.arrival_len == fx.arrivals.len) {
+                    // Wait undrawn for room; later landings of this step wait behind it.
+                    blocked = true;
+                    req.done -= 1;
+                    req.in_group -= 1;
+                    break;
+                }
+                fx.arrivals[(fx.arrival_head + fx.arrival_len) % fx.arrivals.len] = .{
+                    .source = req.source,
+                    .target = req.target,
+                    .tag = req.opt.tag,
+                    .count = req.in_group,
+                    .time = req.start + f.land_time,
+                };
+                fx.arrival_len += 1;
+                req.in_group = 0;
+            }
+            f.landed = true;
+            fx.stats.flights_landed += 1;
+            if (req.done == req.count) req.alive = false;
+        }
+        var kept: usize = 0;
+        for (0..fx.flight_len) |i| {
+            if (fx.flights[i].landed) continue;
+            fx.flights[kept] = fx.flights[i];
             kept += 1;
         }
         fx.flight_len = kept;
-        _ = rt;
     }
 
-    /// The per-node instance slices of the last `step`, ascending by node index.
+    fn landsBefore(fx: *Fx, a: u32, b: u32) bool {
+        const fa = &fx.flights[a];
+        const fb = &fx.flights[b];
+        const ra = &fx.requests[fa.request];
+        const rb = &fx.requests[fb.request];
+        const ta = ra.start + fa.land_time;
+        const tb = rb.start + fb.land_time;
+        if (ta != tb) return ta < tb;
+        if (ra.seq != rb.seq) return ra.seq < rb.seq;
+        return fa.seq < fb.seq;
+    }
+
+    /// The per-node instance slices of the last `step`, ascending by node index (a node's simulation first, then the
+    /// flights it hosts). `bind` and the next `step` invalidate them.
     pub fn batches(fx: *const Fx) []const Batch {
         return fx.batch_list[0..fx.batch_len];
     }
 
     fn collect(fx: *Fx, rt: *const Tree) void {
-        var tail: usize = 0;
+        if (fx.nodes.items.len == 0) return;
         for (fx.nodes.items) |*n| {
-            if (!n.visible) continue;
+            n.fly_count = 0;
+            n.fly_at = 0;
+        }
+        // Each request resolves its host and its target once.
+        var in_air: usize = 0;
+        for (fx.requests) |*req| {
+            if (!req.alive) continue;
+            req.host_ix = null;
+            for (fx.nodes.items, 0..) |*n, k| {
+                if (n.id == req.host) {
+                    req.host_ix = @intCast(k);
+                    break;
+                }
+            }
+            if (rt.slot(req.target)) |ti| {
+                const r = ui.emit.paintGeometry(rt, ti).map.canvasRect(rt.nodes[ti].rect);
+                req.last_target = .{ r.x + r.w / 2, r.y + r.h / 2 };
+            }
+        }
+        for (fx.flight_slice()) |f| {
+            const req = &fx.requests[f.request];
+            if (f.age < 0 or f.age >= req.opt.duration or req.effect == null) continue;
+            const k = req.host_ix orelse continue;
+            if (fx.nodes.items[k].hidden or !fx.nodes.items[k].visible) continue;
+            fx.nodes.items[k].fly_count += 1;
+            in_air += 1;
+        }
+        const out = fx.arena[fx.arena.len - fx.flights.len ..];
+        var at: u32 = 0;
+        for (fx.nodes.items) |*n| {
+            n.fly_at = at;
+            at += n.fly_count;
+            n.fly_count = 0;
+        }
+        std.debug.assert(at == in_air and at <= out.len);
+        for (fx.flight_slice()) |f| {
+            const req = &fx.requests[f.request];
+            if (f.age < 0 or f.age >= req.opt.duration or req.effect == null) continue;
+            const n = &fx.nodes.items[req.host_ix orelse continue];
+            if (n.hidden or !n.visible) continue;
+            out[n.fly_at + n.fly_count] = fx.flightInstance(f, req, n.map, n.center);
+            n.fly_count += 1;
+        }
+        for (fx.nodes.items) |*n| {
             if (n.live != 0) {
                 fx.batch_list[fx.batch_len] = .{ .node = n.index, .instances = n.window[0..n.live] };
                 fx.batch_len += 1;
             }
-            if (fx.flight_len == 0) continue;
-            const geo = ui.emit.paintGeometry(rt, n.index);
-            const rect = rt.nodes[n.index].rect;
-            const center: [2]f32 = .{ rect.x + rect.w / 2, rect.y + rect.h / 2 };
-            const out = fx.arena[fx.arena.len - fx.flights.len ..];
-            const begin = tail;
-            for (fx.flight_slice()) |f| {
-                const req = &fx.requests[f.request];
-                if (req.source != n.id or f.age < 0 or f.age >= req.opt.duration) continue;
-                const target = rt.slot(req.target);
-                if (target) |ti| {
-                    const r = ui.emit.paintGeometry(rt, ti).map.canvasRect(rt.nodes[ti].rect);
-                    req.last_target = .{ r.x + r.w / 2, r.y + r.h / 2 };
-                }
-                if (tail == out.len) break;
-                out[tail] = fx.flightInstance(f, req, geo.map, center);
-                tail += 1;
-            }
-            if (tail != begin) {
-                fx.batch_list[fx.batch_len] = .{ .node = n.index, .instances = out[begin..tail] };
+            if (n.fly_count != 0) {
+                fx.batch_list[fx.batch_len] = .{ .node = n.index, .instances = out[n.fly_at..][0..n.fly_count] };
                 fx.batch_len += 1;
             }
         }
@@ -577,7 +770,7 @@ pub const Fx = struct {
     }
 
     fn flightInstance(fx: *const Fx, f: Flight, req: *const Request, map: Paint, center: [2]f32) Instance {
-        const e = req.effect;
+        const e = req.effect.?;
         const t = std.math.clamp(f.age / req.opt.duration, 0, 1);
         const p = std.math.clamp(motion.evaluate(req.opt.ease, t), -1, 2);
         const a = f.start;

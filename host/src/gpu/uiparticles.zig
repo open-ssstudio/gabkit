@@ -18,11 +18,14 @@ pub fn compose(a: draw.Affine, slot: ?draw.PaintEntry) Pose {
     };
 }
 
-/// The uniform scale and the angle a `Pose` gives a sprite: sqrt|det| and atan2(yx, xx). A vertex-less sprite is a
-/// scaled, rotated quad, so shear and mirroring are not drawn; the position still follows the full pose.
+/// The uniform scale and the angle a `Pose` gives a sprite: sqrt|det| and atan2(yx, xx); a mirroring pose (det < 0)
+/// uses the opposite column, atan2(-yx, -xx), so the sprite turns with the node's remaining rotation instead of a half
+/// turn off. A vertex-less sprite is a scaled, rotated quad, so shear and the mirror itself are not drawn; the position
+/// still follows the full pose.
 pub fn sizeAndAngle(m: Pose) struct { scale: f32, angle: f32 } {
     const det = m[0] * m[4] - m[1] * m[3];
-    return .{ .scale = @sqrt(@abs(det)), .angle = std.math.atan2(m[3], m[0]) };
+    const flip: f32 = if (det < 0) -1 else 1;
+    return .{ .scale = @sqrt(@abs(det)), .angle = std.math.atan2(flip * m[3], flip * m[0]) };
 }
 
 /// Writes `in` placed by `m` into `out` (same length) and returns false when the pose collapses every sprite.
@@ -61,4 +64,18 @@ test "place scales, rotates the angle and moves the anchor" {
     try std.testing.expectApproxEqAbs(@as(f32, -1), out[0].scale_y, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.25 + std.math.pi / 2.0), out[0].rotation, 1e-5);
     try std.testing.expect(!place(&out, &in, .{ 0, 0, 3, 0, 0, 4 }));
+}
+
+test "a mirroring pose turns the sprite by the remaining rotation, not a half turn" {
+    // A horizontal mirror: no rotation left, so the angle is 0 (atan2(yx, xx) would give pi).
+    const flipped = sizeAndAngle(.{ -2, 0, 0, 0, 2, 0 });
+    try std.testing.expectApproxEqAbs(@as(f32, 2), flipped.scale, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), flipped.angle, 1e-5);
+    // The same mirror after a quarter turn (columns: (0, -2) and (-2, 0)): the angle follows the turn.
+    const turned = sizeAndAngle(.{ 0, -2, 0, -2, 0, 0 });
+    try std.testing.expect(turned.angle > 0 or turned.angle < 0);
+    try std.testing.expectApproxEqAbs(@as(f32, std.math.pi / 2.0), @abs(turned.angle), 1e-5);
+    // A proper rotation is unchanged.
+    const plain = sizeAndAngle(.{ 0, -2, 0, 2, 0, 0 });
+    try std.testing.expectApproxEqAbs(@as(f32, std.math.pi / 2.0), plain.angle, 1e-5);
 }

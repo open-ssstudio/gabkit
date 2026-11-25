@@ -4309,6 +4309,40 @@ test "UI particles draw at their place in draw order, and break runs like any ot
     try std.testing.expectError(error.BadPaintSlot, rig.draw(&three, &.{upParticles(up_pose, 3, ui.draw.no_masks)}, lists, &.{}, &.{}));
 }
 
+test "an empty particle list keeps the first-layer cache, a populated one prepares fresh, and the masked particle pipelines are lazy" {
+    var rig: UiParticleRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var storage: [1]gpu.UiParticles = undefined;
+    const lists = rig.lists(&storage, 1, .premultiplied_alpha);
+    const commands = [_]ui.draw.Command{solidQuadColor(4, 4, 8, 8, up_red)};
+    var layer: [1]gpu.Layer = undefined;
+    const frame = struct {
+        fn make(layer_: *[1]gpu.Layer, commands_: []const ui.draw.Command, particles: ?[]const gpu.UiParticles, masks: []const ui.draw.MaskEntry) gpu.Frame {
+            layer_[0] = .{ .ui = .{ .commands = commands_, .mask_table = masks, .revision = 1, .particles = particles } };
+            return .{ .clear = particle_clear, .layers = layer_ };
+        }
+    }.make;
+    _ = try rig.drawer.render(rig.target, frame(&layer, &commands, &.{}, &.{}));
+    try std.testing.expect(rig.drawer.prefix != null);
+    _ = try rig.drawer.render(rig.target, frame(&layer, &commands, null, &.{}));
+    try std.testing.expect(rig.drawer.prefix != null);
+    _ = try rig.drawer.render(rig.target, frame(&layer, &commands, lists, &.{}));
+    try std.testing.expect(rig.drawer.prefix == null);
+
+    // Masks without particles: the masked sprite pipelines only. A masked layer that lists particles adds theirs.
+    const keep_left = rectMask(0, 0, 48, 96);
+    try std.testing.expect(!rig.drawer.masks_ready);
+    _ = try rig.drawer.render(rig.target, frame(&layer, &commands, &.{}, &.{keep_left}));
+    try std.testing.expect(rig.drawer.masks_ready);
+    try std.testing.expect(!rig.drawer.mask_particles_ready);
+    try std.testing.expect(rig.drawer.pipelines.masked[0] != null and rig.drawer.pipelines.masked[3] == null);
+    const masked_cmds = [_]ui.draw.Command{upParticles(up_pose, 0, .{ 1, 0 })};
+    _ = try rig.drawer.render(rig.target, frame(&layer, &masked_cmds, lists, &.{keep_left}));
+    try std.testing.expect(rig.drawer.mask_particles_ready);
+    try std.testing.expect(rig.drawer.pipelines.masked[3] != null and rig.drawer.pipelines.masked[4] != null);
+}
+
 fn solidQuadColor(x: f32, y: f32, w: f32, h: f32, color: ui.draw.Color) ui.draw.Command {
     return .{ .solid = .{ .dst = .{ .x = x, .y = y, .w = w, .h = h }, .tint = color } };
 }

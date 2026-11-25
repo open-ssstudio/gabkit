@@ -10,8 +10,9 @@
 //!   zig build uiparticles-demo -- --check                            asserts pixels, arrivals and the counter
 //!   zig build uiparticles-demo -- --bench                            2,000 UI particles over 50 effects, CPU per frame
 //!
-//! The per-frame wiring a game needs: `fx.step(&screen.runtime, dt)`, drain `fx.takeArrivals`, `screen.collectPaint(true)`,
-//! `host.particles.uiParticles(fx.batches())` into `UiLayer.particles`, then render.
+//! The per-frame wiring a game needs: `fx.step(&screen.runtime, screen.view, dt)` (it lays the tree out), drain
+//! `fx.takeArrivals`, `screen.collectPaint(true)`, `host.particles.uiParticles(fx.batches())` into `UiLayer.particles`,
+//! then render. The coins fly in an overlay host node (`FlyOptions.layer`), above everything and outside the list's mask.
 const std = @import("std");
 const host = @import("gk_host");
 const gpu = host.gpu;
@@ -120,6 +121,8 @@ fn build(a: std.mem.Allocator) ![]uib.Node {
     try b.leaf(.{ .name = "Count", .offset = .{ 0, 22 }, .size = px(160, 28), .text = .{ .style = "title", .str = .{ .literal = "Coins 0" }, .tint = "#FFE9A6", .halign = .center, .wrap = .none } });
     b.close(counter);
     try b.leaf(fxNode("ChestFx", 40, 72, 96, 24, .{ .effect = "coin_burst", .play = false }));
+    // The overlay (the last node under the root, over the list): hosts the coin flights, which therefore draw above
+    // every sibling, in canvas space, whatever clip or mask the chest sits in.
 
     // b. The button; its effect node is a child on top, emitting along the outline.
     const button = try b.open(.{ .name = "Button", .offset = .{ 150, 176 }, .size = px(180, 52), .nine = .{ .tex = "panel.png", .border = 8, .border_scale = 2, .tint = "#3A7A4A" } });
@@ -153,10 +156,11 @@ fn build(a: std.mem.Allocator) ![]uib.Node {
 
     // d. A parent that turns and grows through its paint pose, with an outline effect inside it.
     try b.leaf(label("SpinLabel", 24, 540, 432, "effect under a rotating, scaling parent", "label", "#7E93B5"));
-    const spin = try b.open(.{ .name = "Spinner", .offset = .{ 190, 600 }, .size = px(100, 100), .rotation = 20 });
+    const spin = try b.open(.{ .name = "Spinner", .offset = .{ 240, 665 }, .size = px(100, 100), .pivot = .{ 0.5, 0.5 }, .rotation = 20 });
     try b.leaf(sprite("Plate", "white.png", 0, 0, 100, 100, "#2A3558"));
     try b.leaf(fxNode("SpinFx", 0, 0, 100, 100, .{ .effect = "heal_glow", .emit = .outline }));
     b.close(spin);
+    try b.leaf(fxNode("Overlay", 0, 0, canvas[0], canvas[1], .{ .effect = "coin_burst", .play = false }));
     b.close(root);
     return b.nodes.toOwnedSlice(a);
 }
@@ -216,6 +220,7 @@ const Demo = struct {
     presses: u32 = 0,
     content: ui.host.Id,
     chest_fx: ui.host.Id,
+    overlay: ui.host.Id,
     button_fx: ui.host.Id,
     counter: ui.host.Id,
     count: ui.host.Id,
@@ -250,7 +255,6 @@ const Demo = struct {
         screen.setCanvas(.{ canvas[0] * scale, canvas[1] * scale }, canvas);
         var fx = try fxm.Fx.init(a, opt);
         errdefer fx.deinit();
-        try fx.bind(&screen.runtime);
         const sheet = try drawer.loadSpriteSheet(assets.set, &pages, .{});
         errdefer drawer.releaseSpriteSheet(sheet);
         const instances = 4096;
@@ -270,6 +274,7 @@ const Demo = struct {
             .model_documents = documents,
             .content = try lookup(rt, scripted, "ListPanel/Clip/Content"),
             .chest_fx = try lookup(rt, scripted, "ChestFx"),
+            .overlay = try lookup(rt, scripted, "Overlay"),
             .button_fx = try lookup(rt, scripted, "Button/ButtonFx"),
             .counter = try lookup(rt, scripted, "Counter"),
             .count = try lookup(rt, scripted, "Counter/Count"),
@@ -280,6 +285,12 @@ const Demo = struct {
         errdefer d.deinit(drawer);
         for (&d.textures, art) |*slot, source| slot.* = try drawer.loadImage(source.bytes, .{});
         return d;
+    }
+
+    /// Binds the effects to the screen's tree where it now lives: `Fx` keeps the tree's address, so this runs once the
+    /// `Demo` is in its final place (never before it is moved out of `init`).
+    fn start(d: *Demo) !void {
+        try d.fx.bind(&d.screen.runtime);
     }
 
     fn deinit(d: *Demo, drawer: *gpu.Drawer) void {
@@ -305,8 +316,9 @@ const Demo = struct {
         d.time += dt;
         while (d.time >= d.next_open) : (d.next_open += open_every) {
             _ = try d.fx.burst(d.chest_fx, 10);
-            try d.fx.fly(&d.screen.runtime, d.chest_fx, .{
+            try d.fx.fly(&d.screen.runtime, d.screen.view, d.chest_fx, .{
                 .target = d.counter,
+                .layer = d.overlay,
                 .count = coins_per_open,
                 .duration = 0.8,
                 .stagger = 0.05,
@@ -326,7 +338,7 @@ const Demo = struct {
         try d.screen.node(d.content).setPositionOffset(.{ 0, -list });
         const breathe = 1 + 0.3 * @sin(d.time * 2.1);
         try d.screen.node(d.spinner).setPaintTransform(.{ .sx = breathe, .sy = breathe, .rotation = d.time * 50 });
-        d.fx.step(&d.screen.runtime, .{ .real = dt, .game = dt });
+        d.fx.step(&d.screen.runtime, d.screen.view, .{ .real = dt, .game = dt });
         var arrivals: [8]fxm.Arrival = undefined;
         while (true) {
             const n = d.fx.takeArrivals(&arrivals);
@@ -427,16 +439,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer a.free(nodes);
     var demo = try Demo.init(a, init.io, nodes, &assets, &drawer, .{ .effects = &assets.entries, .sprites = assets.set, .seed = 7 }, true);
     defer demo.deinit(&drawer);
+    try demo.start();
     try drawer.prepareMasks();
     if (opts.check) return check(init.io, a, &drawer, &target, &demo);
     if (opts.shot) |path| {
         try common.ensureParent(init.io, path);
-        // The chest opened 0.75 s ago, the button was pressed 0.25 s ago. Every tick follows a frame, as in a game:
-        // the first one lays the tree out, which the effects read.
-        while (demo.time < 1.25) {
-            _ = try demo.collect();
-            try demo.tick();
-        }
+        // The chest opened 0.75 s ago, the button was pressed 0.25 s ago. `fly` and `step` lay the tree out themselves.
+        while (demo.time < 1.25) try demo.tick();
         _ = try drawer.render(target, try demo.frame());
         try drawer.wait();
         try target.writePng(a, path);
@@ -556,19 +565,23 @@ const bench_nodes = 50;
 const bench_frames = 300;
 const bench_warm = 90;
 
+/// CPU time per frame, in columns both paths share: `sim` is the particle step, `adapt` turns the simulation's output
+/// into the drawer's records (`uiParticles`, or `System.emit` + `particleLayers`), `tree` is the UI tree's own per-frame
+/// work (`collectPaint`, layout and command emission; the layer path has none, so 0) and `render` is `Drawer.render`.
 const Timings = struct {
     sim: u64 = 0,
-    emit: u64 = 0,
+    adapt: u64 = 0,
+    tree: u64 = 0,
     render: u64 = 0,
 
     fn print(t: Timings, name: []const u8, live: usize) void {
         const f: f64 = bench_frames;
-        std.debug.print("uiparticles-demo bench: {s:<8} live {d:>5}  sim {d:>7.1} us  emit {d:>7.1} us  render {d:>7.1} us (CPU per frame)\n", .{
-            name,
-            live,
-            @as(f64, @floatFromInt(t.sim)) / f / 1000,
-            @as(f64, @floatFromInt(t.emit)) / f / 1000,
-            @as(f64, @floatFromInt(t.render)) / f / 1000,
+        const sim = @as(f64, @floatFromInt(t.sim)) / f / 1000;
+        const adapt = @as(f64, @floatFromInt(t.adapt)) / f / 1000;
+        const tree = @as(f64, @floatFromInt(t.tree)) / f / 1000;
+        const render = @as(f64, @floatFromInt(t.render)) / f / 1000;
+        std.debug.print("uiparticles-demo bench: {s:<6} live {d:>5}  sim {d:>7.1}  adapt {d:>7.1}  tree {d:>7.1}  render {d:>7.1}  total {d:>7.1} (us CPU per frame)\n", .{
+            name, live, sim, adapt, tree, render, sim + adapt + tree + render,
         });
     }
 };
@@ -600,16 +613,18 @@ fn bench(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, as
         b.close(0);
         var demo = try Demo.init(a, init.io, b.nodes.items, assets, drawer, .{ .effects = &assets.entries, .sprites = assets.set, .seed = 7 }, false);
         defer demo.deinit(drawer);
+        try demo.start();
         var t: Timings = .{};
         var live: usize = 0;
         for (0..bench_warm + bench_frames) |frame_index| {
             const measured = frame_index >= bench_warm;
             const t0 = common.cpuTime();
-            demo.fx.step(&demo.screen.runtime, .{ .real = dt, .game = dt });
+            demo.fx.step(&demo.screen.runtime, demo.screen.view, .{ .real = dt, .game = dt });
             const t1 = common.cpuTime();
             const display = try demo.collect();
-            const lists = host.particles.uiParticles(demo.batches, demo.records, demo.fx.batches(), assets.set, demo.sheet, &demo.diag);
             const t2 = common.cpuTime();
+            const lists = host.particles.uiParticles(demo.batches, demo.records, demo.fx.batches(), assets.set, demo.sheet, &demo.diag);
+            const t3 = common.cpuTime();
             demo.layer[0] = .{ .ui = .{
                 .commands = display.list.commands,
                 .paint_table = display.list.paint_table,
@@ -620,12 +635,13 @@ fn bench(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, as
                 .particles = lists,
             } };
             _ = try drawer.render(target.*, .{ .layers = &demo.layer, .text = .capture(demo.engine.apiEngine()), .clear = bg });
-            const t3 = common.cpuTime();
+            const t4 = common.cpuTime();
             try drawer.wait();
             if (measured) {
                 t.sim += t1 - t0;
-                t.emit += t2 - t1;
-                t.render += t3 - t2;
+                t.tree += t2 - t1;
+                t.adapt += t3 - t2;
+                t.render += t4 - t3;
                 live = 0;
                 for (demo.fx.batches()) |batch| live += batch.instances.len;
             }
@@ -664,7 +680,7 @@ fn bench(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, as
             try drawer.wait();
             if (measured) {
                 t.sim += t1 - t0;
-                t.emit += t2 - t1;
+                t.adapt += t2 - t1;
                 t.render += t3 - t2;
                 live = n;
             }
