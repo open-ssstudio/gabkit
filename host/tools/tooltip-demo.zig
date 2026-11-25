@@ -340,8 +340,9 @@ const Gfx = struct {
         const display = try demo.screen.collectPaint(true);
         if (display.changed) g.revision +%= 1;
         var patched = display.patched;
-        for (display.list.commands) |cmd| {
-            const id = switch (cmd) {
+        // `draw.Command` is read through a pointer, never copied by value.
+        for (display.list.commands) |*cmd| {
+            const id = switch (cmd.*) {
                 .quad => |q| q.texture,
                 .nine_slice => |q| q.texture,
                 else => continue,
