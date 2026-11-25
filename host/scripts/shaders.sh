@@ -82,7 +82,7 @@ fi
 cd "$shaders"
 build_material "$PWD/sprite-material.frag" "$PWD"
 for f in custom/*.frag; do build_material "$PWD/$f" "$PWD/custom"; done
-for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag sprite-mask-shared.frag sprite-mask-premul.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-down-first-hdr.frag post-up.frag post-composite.frag post-upscale.frag light-point.frag light-apply.frag pbr.vert pbr.frag pbr-mask.frag pbr-blend.frag billboard.vert billboard.frag billboard-blend.frag; do
+for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag sprite-mask-shared.frag sprite-mask-premul.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-down-first-hdr.frag post-up.frag post-composite.frag post-upscale.frag light-point.frag light-apply.frag pbr.vert pbr-skin.vert pbr-vat.vert pbr.frag pbr-mask.frag pbr-blend.frag billboard.vert billboard.frag billboard-blend.frag; do
   source=$artifact
   set -- "-I$PWD"
   case "$artifact" in
@@ -137,6 +137,15 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       sed -i -E 's/(const device Instances\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
       grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
       ;;
+    pbr-skin.vert)
+      # Two storage buffers (instances, palette) behind the one uniform block.
+      sed -i -E 's/(const device Palette\& [[:alnum:]_]+) \[\[buffer\(1\)\]\]/\1 [[buffer(2)]]/; s/(const device Instances\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
+      grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\].*Palette& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
+      ;;
+    pbr-vat.vert)
+      # SPIR-V's binding 1 (after the atlas sampler) already lands behind the uniform block: assert it, do not shift.
+      grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
+      ;;
   esac
   sed -i '${/^$/d;}' "$artifact.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$artifact"
@@ -153,4 +162,4 @@ for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
   sed -i '${/^$/d;}' "$source.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$source"
 done
-sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* sprite-mask*.frag* glyph-mask.frag* mask.glsl post.vert* post-down.frag* post-down-first.frag.* post-down-first-hdr.frag.* post-up.frag* post-composite.frag* post-upscale.frag* light-point.frag* light-apply.frag* pbr.vert* pbr.frag* pbr-mask.frag* pbr-blend.frag* billboard.vert* billboard.frag* billboard-blend.frag* material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS
+sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* sprite-mask*.frag* glyph-mask.frag* mask.glsl post.vert* post-down.frag* post-down-first.frag.* post-down-first-hdr.frag.* post-up.frag* post-composite.frag* post-upscale.frag* light-point.frag* light-apply.frag* pbr.vert* pbr-skin.vert* pbr-vat.vert* pbr.frag* pbr-mask.frag* pbr-blend.frag* billboard.vert* billboard.frag* billboard-blend.frag* material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS

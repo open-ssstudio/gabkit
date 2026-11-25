@@ -80,6 +80,9 @@ pub const shaders = struct {
     pub const pbr = .{ @embedFile("shaders/pbr.frag.spv"), @embedFile("shaders/pbr.frag.msl") };
     pub const pbr_mask = .{ @embedFile("shaders/pbr-mask.frag.spv"), @embedFile("shaders/pbr-mask.frag.msl") };
     pub const pbr_blend = .{ @embedFile("shaders/pbr-blend.frag.spv"), @embedFile("shaders/pbr-blend.frag.msl") };
+    /// The skinned and the vertex-animation-texture variants of `pbr_vertex` (docs/3d.md "GPU skinning", "VAT crowds").
+    pub const pbr_skin_vertex = .{ @embedFile("shaders/pbr-skin.vert.spv"), @embedFile("shaders/pbr-skin.vert.msl") };
+    pub const pbr_vat_vertex = .{ @embedFile("shaders/pbr-vat.vert.spv"), @embedFile("shaders/pbr-vat.vert.msl") };
     pub const billboard_vertex = .{ @embedFile("shaders/billboard.vert.spv"), @embedFile("shaders/billboard.vert.msl") };
     pub const billboard = .{ @embedFile("shaders/billboard.frag.spv"), @embedFile("shaders/billboard.frag.msl") };
     pub const billboard_blend = .{ @embedFile("shaders/billboard-blend.frag.spv"), @embedFile("shaders/billboard-blend.frag.msl") };
@@ -162,6 +165,9 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "sprite-mask-array.frag", "sprite-mask.frag", "mask.glsl" },
         .{ "sprite-mask-shared.frag", "sprite-mask-shared.frag", "mask.glsl" },
         .{ "glyph-mask.frag", "glyph-mask.frag", "mask.glsl" },
+        .{ "pbr.vert", "pbr.vert" },
+        .{ "pbr-skin.vert", "pbr-skin.vert" },
+        .{ "pbr-vat.vert", "pbr-vat.vert" },
         .{ "post.vert", "post.vert" },
         .{ "post-down.frag", "post-down.frag" },
         .{ "post-down-first.frag", "post-down.frag" },

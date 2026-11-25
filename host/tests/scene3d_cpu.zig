@@ -299,3 +299,159 @@ test "a wide billboard whose pivot is at its edge is kept while any corner is in
     _ = try rig.prepare(.{ .camera = Rig.camera(), .billboards = &list });
     try testing.expectEqual(@as(u32, 1), rig.h.scene3dStats().billboards);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GPU skinning and VAT crowds, CPU side (docs/3d.md "GPU skinning", "VAT crowds"): batching, palette staging, culling.
+
+const fixture = @import("anim_fixture.zig");
+
+/// A headless drawer with the skinned strip (2 joints) and a VAT of it: one looping clip `bend` (two poses) and `sway`.
+const Crowd = struct {
+    h: gpu.HeadlessDrawer,
+    strip: gpu.MeshId,
+    vat: gpu.VatId,
+    pal: [][16]f32,
+
+    fn init(a: std.mem.Allocator) !Crowd {
+        var h = try gpu.HeadlessDrawer.init(a, .{ .max_quads = 16 });
+        errdefer h.deinit();
+        const bytes = try fixture.skinnedBlob(a, false, .{ 1, 1, 1, 1 });
+        defer a.free(bytes);
+        const strip = try h.loadMesh(bytes, null);
+        const rest = try fixture.palette(a, false, 0, 0);
+        defer a.free(rest);
+        const bent = try fixture.palette(a, false, 0.8, 0);
+        const poses = [_]fixture.Pose{ fixture.pose(rest), fixture.pose(bent) };
+        const clips = [_]fixture.ClipPoses{
+            .{ .name = "bend", .fps = 10, .loop = true, .poses = &poses },
+            .{ .name = "sway", .fps = 10, .loop = false, .poses = poses[0..1] },
+        };
+        const vat_bytes = try fixture.vatBlob(a, bytes, &clips);
+        defer a.free(vat_bytes);
+        const vat = try h.loadVat(strip, vat_bytes);
+        return .{ .h = h, .strip = strip, .vat = vat, .pal = bent };
+    }
+
+    fn deinit(c: *Crowd, a: std.mem.Allocator) void {
+        a.free(c.pal);
+        c.h.deinit();
+    }
+
+    fn prepare(c: *Crowd, scene: gpu.Scene3d) !gpu.Stats {
+        const layers = [_]gpu.Layer{.{ .scene3d = scene }};
+        return c.h.prepare(256, 256, .{ .layers = &layers });
+    }
+};
+
+fn cameraAt10() g3.Camera {
+    var cam = g3.Camera.perspective(1.0, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 0, 10), Vec3.zero, Vec3.unit_y);
+    return cam;
+}
+
+test "skinned instances of one mesh batch into one draw and stage one palette each, visible ones only" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var list: [5]gpu.Instance3d = undefined;
+    for (&list, 0..) |*inst, i| inst.* = .{ .mesh = c.strip, .world = Rig.at(@as(f32, @floatFromInt(i)) - 2, 0, 0), .skin = c.pal };
+    list[4].world = Rig.at(900, 0, 0); // far outside the frustum: no draw record, no palette
+    _ = try c.prepare(.{ .camera = cameraAt10(), .instances = &list });
+    try testing.expectEqual(@as(u32, 4), c.h.scene3dStats().skinned);
+    try testing.expectEqual(@as(u32, 1), c.h.scene3dStats().draws);
+    try testing.expectEqual(@as(u32, 1), c.h.scene3dStats().culled);
+    try testing.expectEqual(@as(u32, 4 * 2 * 64), c.h.scene3dStats().palette_bytes);
+    const counts = c.h.scene3dCounts();
+    try testing.expectEqual(@as(usize, 4), counts.records);
+}
+
+test "a palette shorter than the skin draws nothing, and the skinned draw's records carry each instance's palette base" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    const short = c.pal[0..1];
+    const list = [_]gpu.Instance3d{
+        .{ .mesh = c.strip, .world = Rig.at(-1, 0, 0), .skin = short },
+        .{ .mesh = c.strip, .world = Rig.at(1, 0, 0) }, // no palette at all
+    };
+    _ = try c.prepare(.{ .camera = cameraAt10(), .instances = &list });
+    const stats = c.h.scene3dStats();
+    try testing.expectEqual(@as(u32, 0), stats.skinned);
+    try testing.expectEqual(@as(u32, 0), stats.draws);
+    try testing.expectEqual(@as(u32, 0), stats.palette_bytes);
+    // Two good instances: palette bases 0 and 2 (matrices), in submission order.
+    const good = [_]gpu.Instance3d{
+        .{ .mesh = c.strip, .world = Rig.at(-1, 0, 0), .skin = c.pal },
+        .{ .mesh = c.strip, .world = Rig.at(1, 0, 0), .skin = c.pal },
+    };
+    _ = try c.prepare(.{ .camera = cameraAt10(), .instances = &good });
+    const state = &c.h.inner.scene;
+    try testing.expectEqual(@as(usize, 4), state.palette.items.len);
+    try testing.expectEqualSlices(f32, &c.pal[1], &state.palette.items[1]);
+    const rec = state.records.items;
+    try testing.expectEqual(@as(f32, 0), rec[0].v[21]);
+    try testing.expectEqual(@as(f32, 2), rec[1].v[21]);
+}
+
+test "the skinned bound is the bind box grown by the margin: default, per mesh and per instance" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    // The strip is 1 m wide, centred on x; the frustum's half-width at z = 0 is 10 * tan(0.5) = 5.46 m. At x = 6.06 the bind
+    // box starts at 5.56: outside. The default margin (a quarter of the 2 m edge) reaches 5.06: inside.
+    var inst: gpu.Instance3d = .{ .mesh = c.strip, .world = Rig.at(6.06, 0, 0), .skin = c.pal };
+    const scene = struct {
+        fn run(cr: *Crowd, i: *const gpu.Instance3d) !u32 {
+            const one = [_]gpu.Instance3d{i.*};
+            _ = try cr.prepare(.{ .camera = cameraAt10(), .instances = &one });
+            return cr.h.scene3dStats().skinned;
+        }
+    };
+    try testing.expectEqual(@as(u32, 1), try scene.run(&c, &inst));
+    c.h.setSkinMargin(c.strip, 0);
+    try testing.expectEqual(@as(u32, 0), try scene.run(&c, &inst));
+    inst.skin_margin = 1; // the instance's own margin wins over the mesh's
+    try testing.expectEqual(@as(u32, 1), try scene.run(&c, &inst));
+}
+
+test "a thousand VAT instances are one draw, clip boxes cull, an unknown clip is skipped" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var crowd: [1003]gpu.VatInstance3d = undefined;
+    for (crowd[0..1000], 0..) |*u, i| {
+        const f: f32 = @floatFromInt(i);
+        u.* = .{ .vat = c.vat, .world = Rig.at(@mod(f, 25) * 0.3 - 4, 0, -@mod(f, 7)), .clip = @intCast(i % 2), .time = f * 0.01 };
+    }
+    crowd[1000] = .{ .vat = c.vat, .world = Rig.at(900, 0, 0), .clip = 0 }; // outside the frustum
+    crowd[1001] = .{ .vat = c.vat, .world = Rig.at(0, 0, 0), .clip = 7 }; // no such clip
+    crowd[1002] = .{ .vat = c.vat, .world = Rig.at(0, 0, 0), .clip = 0, .blend_clip = 1, .blend = 0.5 };
+    _ = try c.prepare(.{ .camera = cameraAt10(), .vat_instances = &crowd });
+    const stats = c.h.scene3dStats();
+    try testing.expectEqual(@as(u32, 1001), stats.vat);
+    try testing.expectEqual(@as(u32, 1), stats.draws);
+    try testing.expectEqual(@as(u32, 1002), stats.instances); // the unknown clip is not counted
+    try testing.expect(stats.culled >= 1);
+    try testing.expectEqual(@as(usize, 1001), c.h.scene3dCounts().records);
+}
+
+test "warm skinned and VAT frames are steady-state allocation free on the headless path" {
+    var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const a = counter.allocator();
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var skinned: [8]gpu.Instance3d = undefined;
+    for (&skinned, 0..) |*inst, i| inst.* = .{ .mesh = c.strip, .world = Rig.at(@as(f32, @floatFromInt(i)) - 4, 0, 0), .skin = c.pal };
+    var crowd: [1200]gpu.VatInstance3d = undefined;
+    for (&crowd, 0..) |*u, i| {
+        const f: f32 = @floatFromInt(i);
+        u.* = .{ .vat = c.vat, .world = Rig.at(@mod(f, 40) * 0.2 - 4, 0, -@mod(f, 13)), .clip = @intCast(i % 2), .time = f * 0.03, .blend_clip = if (i % 5 == 0) 0 else null, .blend = 0.3 };
+    }
+    const scene: gpu.Scene3d = .{ .camera = cameraAt10(), .instances = &skinned, .vat_instances = &crowd };
+    for (0..3) |_| _ = try c.prepare(scene);
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    for (0..20) |_| _ = try c.prepare(scene);
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(resizes, counter.resize_index);
+}

@@ -77,6 +77,8 @@ pub const World = batch.World;
 pub const Scene3d = s3.Scene3d;
 pub const MeshId = s3.MeshId;
 pub const Instance3d = s3.Instance;
+pub const VatId = s3.VatId;
+pub const VatInstance3d = s3.VatInstance;
 pub const Billboard3d = s3.Billboard;
 pub const BillboardMode = s3.BillboardMode;
 pub const Lighting3d = s3.Lighting;
@@ -3911,6 +3913,33 @@ pub const Drawer = struct {
         drawer.scene.unloadMesh(id);
     }
 
+    /// Parses a GKVT vertex-animation texture (docs/formats/vat.md) baked for the model `mesh` and uploads its atlas.
+    /// Frame boundary only (`error.VatLoadedWhileComposing`). `error.VatMismatch` when the blob was baked for another
+    /// mesh file. A `Scene3d.vat_instances` entry then draws the crowd from it.
+    pub fn loadVat(drawer: *Drawer, mesh: MeshId, bytes: []const u8) !VatId {
+        if (dev.Guard.composing()) return error.VatLoadedWhileComposing;
+        if (drawer.headless) return drawer.scene.loadVat(drawer.device, mesh, bytes);
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        return drawer.scene.loadVat(drawer.device, mesh, bytes);
+    }
+
+    /// Releases a VAT's texture once frames in flight are done. The id is dead afterwards.
+    pub fn unloadVat(drawer: *Drawer, id: VatId) void {
+        drawer.scene.unloadVat(id);
+    }
+
+    /// The clips of a loaded VAT (0 for a dead id), for a game that chooses a clip by index.
+    pub fn vatClipCount(drawer: *const Drawer, id: VatId) u32 {
+        return drawer.scene.vatClipCount(id);
+    }
+
+    /// Sets the metres a skinned model's culling bound grows beyond its bind pose (default a quarter of the longest bind
+    /// edge); an animation that reaches farther than that needs a larger margin, or `Instance3d.skin_margin`.
+    pub fn setSkinMargin(drawer: *Drawer, id: MeshId, metres: f32) void {
+        drawer.scene.setSkinMargin(id, metres);
+    }
+
     /// Registers (or with null removes) the scene that UI 3D view `id` (`draw.Command.view3d`, the node property
     /// `view3d`) shows. The callback runs once per frame while the frame is prepared. At most `s3.max_views` registered.
     pub fn setView3d(drawer: *Drawer, id: u16, view: ?View3d) !void {
@@ -4269,9 +4298,17 @@ pub const Drawer = struct {
                 digest.value(scene.viewport, 64);
                 digest.add(scene.draws_end - scene.draws_begin);
             }
-            for (drawer.scene.draws.items) |d| digest.value(.{ @backingInt(d.kind), d.mesh, d.prim, d.variant, d.first, d.count }, 1);
+            for (drawer.scene.draws.items) |d| {
+                digest.value(.{ @backingInt(d.kind), d.mesh, d.prim, d.variant, d.first, d.count }, 1);
+                if (d.kind == .vat) digest.add(d.aux);
+            }
             digest.add(drawer.scene.records.items.len);
             for (drawer.scene.records.items) |r| digest.value(r.v, 1024);
+            // Skinned frames add their palettes; every other frame keeps its digest.
+            if (drawer.scene.palette.items.len != 0) {
+                digest.add(drawer.scene.palette.items.len);
+                for (drawer.scene.palette.items) |m| digest.value(m, 1024);
+            }
         }
         return digest.final();
     }
@@ -4961,6 +4998,18 @@ pub const HeadlessDrawer = struct {
 
     pub fn unloadMesh(h: *HeadlessDrawer, id: MeshId) void {
         h.inner.unloadMesh(id);
+    }
+
+    pub fn loadVat(h: *HeadlessDrawer, mesh: MeshId, bytes: []const u8) !VatId {
+        return h.inner.loadVat(mesh, bytes);
+    }
+
+    pub fn unloadVat(h: *HeadlessDrawer, id: VatId) void {
+        h.inner.unloadVat(id);
+    }
+
+    pub fn setSkinMargin(h: *HeadlessDrawer, id: MeshId, metres: f32) void {
+        h.inner.setSkinMargin(id, metres);
     }
 
     pub fn setView3d(h: *HeadlessDrawer, id: u16, view: ?View3d) !void {

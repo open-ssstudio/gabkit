@@ -30,6 +30,8 @@ const max_prims = 8191;
 const view_bucket = 64;
 const depth_format = sdl.SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 const record_floats = 24;
+/// A skinned model's default culling margin, as a fraction of its bind pose's longest edge (`State.setSkinMargin`).
+pub const default_skin_margin = 0.25;
 
 /// A loaded model: every mesh primitive of a GKMS file with its node transform baked in. The low 16 bits are the slot
 /// plus one (so 0 is never valid) and the high 16 bits count the slot's unloads: an id of an unloaded model never matches
@@ -75,6 +77,33 @@ pub const Instance = struct {
     roughness: ?f32 = null,
     /// Added to the material's emissive (linear).
     emissive: [3]f32 = .{ 0, 0, 0 },
+    /// The skin matrices of a model with skinned primitives (docs/3d.md "GPU skinning"): one column-major matrix per joint
+    /// of the model's skin, in the skin's joint order, in the skeleton's root space (`gk_anim3d.Instance.skinMatrices()`),
+    /// at least as many as the skin has joints. `world` places the skeleton's root. Read during `addScene` only, so the
+    /// slice may be reused afterwards. A skinned primitive of an instance without enough matrices is not drawn.
+    skin: ?[]const [16]f32 = null,
+    /// Metres added on every side of the skinned bind-pose bound for culling, overriding the model's margin
+    /// (`State.setSkinMargin`). Animation can reach outside the bind pose, and the bound does not follow it.
+    skin_margin: ?f32 = null,
+};
+
+/// A loaded vertex-animation texture (`Drawer.loadVat`): the baked clips of one skinned model. Like `MeshId`, the low 16 bits
+/// are the slot plus one and the high 16 count the slot's unloads.
+pub const VatId = enum(u32) { _ };
+
+/// One crowd member (docs/3d.md "VAT crowds"): the model of `vat` at `world`, playing clip `clip` at `time` seconds, and
+/// optionally a second clip at `blend_time` mixed in by `blend` (0 to 1). The game supplies the times; nothing here advances
+/// them. A loop clip wraps its time and a one-shot clip holds its last frame. An out-of-range clip skips the instance. VAT
+/// instances take the material's metallic and roughness and no emissive.
+pub const VatInstance = struct {
+    vat: VatId,
+    world: Mat4 = Mat4.identity,
+    tint: [4]f32 = .{ 1, 1, 1, 1 },
+    clip: u32 = 0,
+    time: f32 = 0,
+    blend_clip: ?u32 = null,
+    blend_time: f32 = 0,
+    blend: f32 = 0,
 };
 
 pub const BillboardMode = enum {
@@ -111,6 +140,8 @@ pub const Scene3d = struct {
     clear: Clear = .none,
     lighting: Lighting = .{},
     instances: []const Instance = &.{},
+    /// The crowd: baked-animation instances, drawn instanced from the vertex-animation texture.
+    vat_instances: []const VatInstance = &.{},
     billboards: []const Billboard = &.{},
 };
 
@@ -143,6 +174,9 @@ const MaterialUniform = extern struct {
 
 /// The vertex uniform (set 1, binding 0) of both vertex shaders and the fragment scene block of pbr.frag.
 const VertexUniform = extern struct { view_proj: [16]f32, draw: [4]u32 };
+/// The VAT vertex shader's uniform (pbr-vat.vert): draw is first instance, texture width, vertices per frame and the
+/// primitive's first vertex in a frame; then the quantisation box.
+const VatUniform = extern struct { view_proj: [16]f32, draw: [4]u32, bound_min: [4]f32, bound_size: [4]f32 };
 const SceneUniform = extern struct {
     sun_dir: [4]f32,
     sun_color: [4]f32,
@@ -165,10 +199,17 @@ const PrimRec = struct {
     indices: ?*sdl.SDL_GPUBuffer = null,
     /// The primitive shares another's buffers (a mesh used by several nodes); only the owner releases them.
     owner: bool = true,
+    /// The skin vertex stream (GKMS v2 skinned primitive), else null.
+    skin_vertices: ?*sdl.SDL_GPUBuffer = null,
     index_count: u32,
     vertex_count: u32 = 0,
     wide: bool,
-    /// Bounds in model space (the node transform applied).
+    /// The primitive's index in the GKMS file (a VAT names its primitives so).
+    gk_index: u32 = 0,
+    /// Skinned primitive: its skin vertices are wide (u16 joints), and the joints its skin has.
+    skin_wide: bool = false,
+    joints: u32 = 0,
+    /// Bounds in model space (the node transform applied; a skinned primitive's is its bind pose, node transform ignored).
     aabb: g3.Aabb,
     local: Mat4,
     identity: bool,
@@ -191,16 +232,49 @@ const MeshRec = struct {
     prims: []PrimRec,
     aabb: g3.Aabb,
     sphere: g3.Sphere,
+    /// `gk_mesh.vat.meshHash` of the blob: the identity a VAT binds to.
+    hash: u64,
+    /// Most joints of any skinned primitive's skin, 0 for a model with none: the palette entries an instance needs.
+    joints: u32 = 0,
+    /// Metres added to the skinned bind-pose bound for culling.
+    skin_margin: f32 = 0,
+    /// Primitives in the GKMS file.
+    gk_prims: u32,
 };
+
+/// A loaded VAT: the atlas texture and what the shader and the CPU need of it.
+const VatRec = struct {
+    mesh: MeshId,
+    texture: ?*sdl.SDL_GPUTexture,
+    width: u32,
+    height: u32,
+    vertex_count: u32,
+    bound_min: [4]f32,
+    bound_size: [4]f32,
+    clips: []gk_mesh.vat.Clip,
+    /// By GKMS primitive index: the primitive's first vertex in a frame, or `no_vat_base`.
+    bases: []u32,
+};
+const no_vat_base = std.math.maxInt(u32);
+
+const VatSlot = struct { rec: ?VatRec = null, gen: u16 = 0, dead: bool = false };
 
 const variant_count = 6;
 const blend_variants = [2]u8{ 4, 5 };
+/// A blended item's `b` with this bit names a VAT instance's primitive; skinned ones are told by their primitive.
+const vat_marker: u32 = 0x4000_0000;
+const no_base = std.math.maxInt(u32);
 
 const Pipes = struct {
     mesh: [variant_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     billboard: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    /// Built when a frame first draws one (`State.ensureAnim`): skinned by variant * 2 + wide, VAT by variant.
+    skin: [variant_count * 2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    vat: [variant_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
 
     fn deinit(p: Pipes, device: dev.Device) void {
+        for (p.skin) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+        for (p.vat) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
         for (p.mesh) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
         for (p.billboard) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
     }
@@ -238,7 +312,7 @@ const Buf = struct {
     }
 };
 
-const SlotBuffers = struct { records: Buf = .{}, vertices: Buf = .{} };
+const SlotBuffers = struct { records: Buf = .{}, vertices: Buf = .{}, palette: Buf = .{} };
 
 const DepthTarget = struct { w: u32 = 0, h: u32 = 0, texture: ?*sdl.SDL_GPUTexture = null, used: u64 = 0 };
 
@@ -258,7 +332,8 @@ const ViewTarget = struct {
 // ---------------------------------------------------------------------------------------------------------------------
 // The frame's draw lists
 
-const DrawKind = enum(u8) { mesh, billboard };
+/// Appended after the original kinds: `skin` and `vat` draws exist only in frames that use them.
+const DrawKind = enum(u8) { mesh, billboard, skin, vat };
 
 const Draw = struct {
     kind: DrawKind,
@@ -271,6 +346,8 @@ const Draw = struct {
     /// Mesh draws: first record and instance count. Billboard draws: first vertex and quad count.
     first: u32,
     count: u32,
+    /// VAT draws: the VAT slot.
+    aux: u32 = 0,
 };
 
 pub const SceneDraw = struct {
@@ -291,9 +368,10 @@ pub const SceneDraw = struct {
 pub const Staged = struct {
     records: usize = 0,
     vertices: usize = 0,
+    palette: usize = 0,
 
     pub fn any(s: Staged) bool {
-        return s.records != 0 or s.vertices != 0;
+        return s.records != 0 or s.vertices != 0 or s.palette != 0;
     }
 };
 
@@ -320,6 +398,10 @@ pub const Stats = struct {
     culled: u32 = 0,
     draws: u32 = 0,
     billboards: u32 = 0,
+    /// Skinned instances and VAT instances drawn (not culled, with a usable palette or clip), and the palette bytes staged.
+    skinned: u32 = 0,
+    vat: u32 = 0,
+    palette_bytes: u32 = 0,
 };
 
 pub const State = struct {
@@ -330,6 +412,11 @@ pub const State = struct {
     meshes: std.ArrayList(MeshSlot) = .empty,
     /// Slots `unloadMesh` marked dead; `reset` frees them.
     dead_meshes: u32 = 0,
+    vats: std.ArrayList(VatSlot) = .empty,
+    dead_vats: u32 = 0,
+    /// The skinned and VAT pipelines some frame has needed (`skin_bit`, `vat_bit`); `ensureAnim` builds them for every
+    /// built target format at the frame boundary, so encoding never creates one.
+    anim_mask: u32 = 0,
     /// By target format: RGBA8, the swapchain's, and the HDR world's RGBA16F (`pipeIndex`).
     pipes: [3]PipeSet = @splat(.{}),
     ready: bool = false,
@@ -350,7 +437,13 @@ pub const State = struct {
     draws: std.ArrayList(Draw) = .empty,
     records: std.ArrayList(Record) = .empty,
     vertices: std.ArrayList(BillboardVertex) = .empty,
+    /// The frame's skin palettes: each skinned instance drawn appends its joints' matrices once.
+    palette: std.ArrayList([16]f32) = .empty,
+    /// Per instance of the scene being built: its palette's first matrix in `palette`, once appended.
+    skin_base: std.ArrayList(u32) = .empty,
     items: std.ArrayList(SortItem) = .empty,
+    skin_items: std.ArrayList(SortItem) = .empty,
+    vat_items: std.ArrayList(SortItem) = .empty,
     blend_items: std.ArrayList(SortItem) = .empty,
     /// The textures the scene's opaque billboards use, in first-seen order: an alpha-tested billboard sorts by its texture's
     /// index here, which does not depend on where the allocator put the texture.
@@ -370,10 +463,17 @@ pub const State = struct {
             for (&s.bufs) |*b| {
                 b.records.release(device);
                 b.vertices.release(device);
+                b.palette.release(device);
             }
         }
         for (s.meshes.items) |m| if (m.rec) |rec| s.releaseMesh(rec);
         s.meshes.deinit(s.a);
+        for (s.vats.items) |v| if (v.rec) |rec| s.releaseVat(rec);
+        s.vats.deinit(s.a);
+        s.palette.deinit(s.a);
+        s.skin_base.deinit(s.a);
+        s.skin_items.deinit(s.a);
+        s.vat_items.deinit(s.a);
         s.scenes.deinit(s.a);
         s.draws.deinit(s.a);
         s.records.deinit(s.a);
@@ -394,6 +494,14 @@ pub const State = struct {
             };
             s.dead_meshes = 0;
         }
+        if (s.dead_vats != 0) {
+            for (s.vats.items) |*slot| if (slot.dead) {
+                if (slot.rec) |rec| s.releaseVat(rec);
+                slot.rec = null;
+                slot.dead = false;
+            };
+            s.dead_vats = 0;
+        }
         if (s.device) |device| {
             // A depth target nothing has used for a while (every slot's frames have finished) goes back to the device.
             for (&s.depth) |*d| if (d.texture) |t| if (s.frame - d.used > slots + 1) {
@@ -406,6 +514,7 @@ pub const State = struct {
         s.draws.clearRetainingCapacity();
         s.records.clearRetainingCapacity();
         s.vertices.clearRetainingCapacity();
+        s.palette.clearRetainingCapacity();
         s.stats = .{};
     }
 
@@ -516,11 +625,11 @@ pub const State = struct {
         var total: usize = 0;
         for (0..mesh.primitive_count) |p| {
             const prim = mesh.primitive(@intCast(p));
-            total += mesh.vertexBytes(@intCast(p)).len + if (prim.index32()) prim.index_count * 4 else prim.index_count * 2;
+            total += mesh.vertexBytes(@intCast(p)).len + mesh.skinVertexBytes(@intCast(p)).len + if (prim.index32()) prim.index_count * 4 else prim.index_count * 2;
         }
         const staging = if (s.headless) null else try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, std.math.cast(u32, total) orelse return error.TooLarge);
         defer if (staging) |t| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, t);
-        const Upload = struct { vertex: ?*sdl.SDL_GPUBuffer, index: ?*sdl.SDL_GPUBuffer, vbytes: u32, ibytes: u32, voff: u32, ioff: u32 };
+        const Upload = struct { vertex: ?*sdl.SDL_GPUBuffer, index: ?*sdl.SDL_GPUBuffer, skin: ?*sdl.SDL_GPUBuffer = null, vbytes: u32, ibytes: u32, sbytes: u32 = 0, voff: u32, ioff: u32, soff: u32 = 0 };
         const uploads = try s.a.alloc(Upload, mesh.primitive_count);
         defer s.a.free(uploads);
         const claimed = try s.a.alloc(bool, mesh.primitive_count);
@@ -530,8 +639,10 @@ pub const State = struct {
         errdefer for (uploads, claimed) |*u, c| if (!c) {
             if (u.vertex) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (u.index) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+            if (u.skin) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             u.vertex = null;
             u.index = null;
+            u.skin = null;
         };
         @memset(uploads, .{ .vertex = null, .index = null, .vbytes = 0, .ibytes = 0, .voff = 0, .ioff = 0 });
         if (staging) |t| {
@@ -549,45 +660,67 @@ pub const State = struct {
                 u.ioff = @intCast(at);
                 u.ibytes = @intCast(x.len);
                 at += x.len;
+                const sv = mesh.skinVertexBytes(@intCast(p));
+                @memcpy(memory[at..][0..sv.len], sv);
+                u.soff = @intCast(at);
+                u.sbytes = @intCast(sv.len);
+                at += sv.len;
             }
             sdl.SDL_UnmapGPUTransferBuffer(device.handle, t);
             for (uploads) |*u| {
                 u.vertex = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_VERTEX, .size = u.vbytes }) orelse return error.BufferCreation;
                 u.index = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_INDEX, .size = u.ibytes }) orelse return error.BufferCreation;
+                if (u.sbytes != 0) u.skin = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_VERTEX, .size = u.sbytes }) orelse return error.BufferCreation;
             }
             const cmd = try device.command();
             const copy = sdl.SDL_BeginGPUCopyPass(cmd);
             for (uploads) |u| {
                 sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = t, .offset = u.voff }, &.{ .buffer = u.vertex, .size = u.vbytes }, false);
                 sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = t, .offset = u.ioff }, &.{ .buffer = u.index, .size = u.ibytes }, false);
+                if (u.sbytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = t, .offset = u.soff }, &.{ .buffer = u.skin, .size = u.sbytes }, false);
             }
             sdl.SDL_EndGPUCopyPass(copy);
             if (!device.submit(cmd)) return error.GpuSubmit;
         }
         var bounds_min = Vec3.splat(std.math.inf(f32));
         var bounds_max = Vec3.splat(-std.math.inf(f32));
+        var skin_min = Vec3.splat(std.math.inf(f32));
+        var skin_max = Vec3.splat(-std.math.inf(f32));
+        var joints: u32 = 0;
         for (placed) |use| {
             const info = mesh.mesh(use.mesh);
             var k: u32 = 0;
             while (k < info.primitive_count) : (k += 1) {
                 const index = info.first_primitive + k;
                 const prim = mesh.primitive(index);
+                const bind: g3.Aabb = .{
+                    .min = Vec3.init(prim.aabb_min[0], prim.aabb_min[1], prim.aabb_min[2]),
+                    .max = Vec3.init(prim.aabb_max[0], prim.aabb_max[1], prim.aabb_max[2]),
+                };
+                // A skinned primitive's vertices are placed by the palette (skeleton root space), not by its node (glTF).
+                const skin_info = if (prim.skin) |sk| mesh.skin(sk) else null;
                 var rec: PrimRec = .{
                     .vertices = uploads[index].vertex,
                     .indices = uploads[index].index,
+                    .skin_vertices = uploads[index].skin,
                     .owner = !claimed[index],
                     .index_count = prim.index_count,
                     .vertex_count = prim.vertex_count,
                     .wide = prim.index32(),
-                    .aabb = (g3.Aabb{
-                        .min = Vec3.init(prim.aabb_min[0], prim.aabb_min[1], prim.aabb_min[2]),
-                        .max = Vec3.init(prim.aabb_max[0], prim.aabb_max[1], prim.aabb_max[2]),
-                    }).transform(use.world),
-                    .local = use.world,
-                    .identity = use.identity,
+                    .gk_index = index,
+                    .skin_wide = if (skin_info) |si| si.wide else false,
+                    .joints = if (skin_info) |si| si.joint_count else 0,
+                    .aabb = if (skin_info != null) bind else bind.transform(use.world),
+                    .local = if (skin_info != null) Mat4.identity else use.world,
+                    .identity = skin_info != null or use.identity,
                     .variant = 0,
                     .material = defaultMaterial(),
                 };
+                if (skin_info) |si| {
+                    joints = @max(joints, si.joint_count);
+                    skin_min = skin_min.min(bind.min);
+                    skin_max = skin_max.max(bind.max);
+                }
                 try s.fillMaterial(device, &rec, mesh, prim.material, resolver);
                 bounds_min = bounds_min.min(rec.aabb.min);
                 bounds_max = bounds_max.max(rec.aabb.max);
@@ -599,12 +732,23 @@ pub const State = struct {
         if (!s.headless) for (uploads, claimed) |*u, c| if (!c) {
             if (u.vertex) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (u.index) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+            if (u.skin) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             u.vertex = null;
             u.index = null;
+            u.skin = null;
         };
         const box: g3.Aabb = .{ .min = bounds_min, .max = bounds_max };
         const owned = try list.toOwnedSlice(s.a);
-        const rec: MeshRec = .{ .prims = owned, .aabb = box, .sphere = .{ .center = box.center(), .radius = box.halfExtent().length() } };
+        const skin_edge = if (joints != 0) @max(skin_max.x - skin_min.x, @max(skin_max.y - skin_min.y, skin_max.z - skin_min.z)) else 0;
+        const rec: MeshRec = .{
+            .prims = owned,
+            .aabb = box,
+            .sphere = .{ .center = box.center(), .radius = box.halfExtent().length() },
+            .hash = gk_mesh.vat.meshHash(bytes),
+            .joints = joints,
+            .skin_margin = default_skin_margin * skin_edge,
+            .gk_prims = mesh.primitive_count,
+        };
         errdefer s.releaseMesh(rec);
         for (s.meshes.items, 0..) |*slot, n| if (slot.rec == null) {
             slot.rec = rec;
@@ -687,6 +831,7 @@ pub const State = struct {
         const device = s.device orelse return;
         if (p.vertices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
         if (p.indices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+        if (p.skin_vertices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
     }
 
     fn releaseMesh(s: *State, rec: MeshRec) void {
@@ -703,6 +848,118 @@ pub const State = struct {
         slot.dead = true;
         slot.gen +%= 1;
         s.dead_meshes += 1;
+    }
+
+    /// Sets the metres added around a skinned model's bind-pose bound for culling (the default is `default_skin_margin` of its
+    /// longest bind edge). A model whose animation reaches far outside its bind pose needs more. Not for a model without skin.
+    pub fn setSkinMargin(s: *State, id: MeshId, metres: f32) void {
+        const rec = s.meshRec(id) orelse return;
+        const mutable: *MeshRec = @constCast(rec);
+        mutable.skin_margin = if (std.math.isFinite(metres)) @max(metres, 0) else 0;
+    }
+
+    // -- VATs ---------------------------------------------------------------------------------------------------------
+
+    pub const VatError = error{ VatMismatch, VatTooLarge, DeadMesh };
+
+    fn vatSlotOf(s: *const State, id: VatId) ?usize {
+        const low = @backingInt(id) & 0xFFFF;
+        if (low == 0 or low > s.vats.items.len) return null;
+        return low - 1;
+    }
+
+    fn vatRec(s: *const State, id: VatId) ?*const VatRec {
+        const at = s.vatSlotOf(id) orelse return null;
+        const slot = &s.vats.items[at];
+        if (slot.dead or slot.gen != @as(u16, @truncate(@backingInt(id) >> 16))) return null;
+        if (slot.rec) |*rec| return rec;
+        return null;
+    }
+
+    pub fn vatClipCount(s: *const State, id: VatId) u32 {
+        const rec = s.vatRec(id) orelse return 0;
+        return @intCast(rec.clips.len);
+    }
+
+    /// Parses a GKVT blob (docs/formats/vat.md) baked for the model `mesh` and uploads its atlas as a texture. Needs a frame
+    /// boundary: creates a texture and submits a copy. The blob's mesh hash must be the model's (`error.VatMismatch`, also
+    /// when a primitive's vertex count differs), and each side of the atlas at most 16384 texels.
+    pub fn loadVat(s: *State, device: dev.Device, mesh: MeshId, bytes: []const u8) !VatId {
+        const vat = try gk_mesh.Vat.parse(bytes);
+        const rec = s.meshRec(mesh) orelse return error.DeadMesh;
+        if (vat.mesh_hash != rec.hash) return error.VatMismatch;
+        if (vat.tex_width > gk_mesh.vat.max_texture_side or vat.tex_height > gk_mesh.vat.max_texture_side) return error.VatTooLarge;
+        const bases = try s.a.alloc(u32, rec.gk_prims);
+        errdefer s.a.free(bases);
+        @memset(bases, no_vat_base);
+        var i: u32 = 0;
+        while (i < vat.prim_count) : (i += 1) {
+            const p = vat.prim(i);
+            if (p.mesh_primitive >= rec.gk_prims) return error.VatMismatch;
+            for (rec.prims) |prim| if (prim.gk_index == p.mesh_primitive and prim.vertex_count != p.vertex_count) return error.VatMismatch;
+            bases[p.mesh_primitive] = p.vertex_base;
+        }
+        const clips = try s.a.alloc(gk_mesh.vat.Clip, vat.clip_count);
+        errdefer s.a.free(clips);
+        for (clips, 0..) |*c, k| {
+            c.* = vat.clip(@intCast(k));
+            c.name = "";
+        }
+        var texture: ?*sdl.SDL_GPUTexture = null;
+        if (!s.headless) {
+            const data = vat.texels();
+            const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, std.math.cast(u32, data.len) orelse return error.TooLarge);
+            defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
+            const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
+            @memcpy(@as([*]u8, @ptrCast(raw))[0..data.len], data);
+            sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
+            texture = try device.image(vat.tex_width, vat.tex_height, 1, sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+            errdefer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+            const cmd = try device.command();
+            const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+            sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = staging }, &.{ .texture = texture, .w = vat.tex_width, .h = vat.tex_height, .d = 1 }, false);
+            sdl.SDL_EndGPUCopyPass(copy);
+            if (!device.submit(cmd)) return error.GpuSubmit;
+        }
+        const size: [3]f32 = .{ vat.bound_max[0] - vat.bound_min[0], vat.bound_max[1] - vat.bound_min[1], vat.bound_max[2] - vat.bound_min[2] };
+        const made: VatRec = .{
+            .mesh = mesh,
+            .texture = texture,
+            .width = vat.tex_width,
+            .height = vat.tex_height,
+            .vertex_count = vat.vertex_count,
+            .bound_min = .{ vat.bound_min[0], vat.bound_min[1], vat.bound_min[2], 0 },
+            .bound_size = .{ size[0], size[1], size[2], 0 },
+            .clips = clips,
+            .bases = bases,
+        };
+        errdefer s.releaseVat(made);
+        for (s.vats.items, 0..) |*slot, n| if (slot.rec == null) {
+            slot.rec = made;
+            return vatIdOf(slot.gen, n);
+        };
+        if (s.vats.items.len >= 0xFFFF) return error.TooManyMeshes;
+        try s.vats.append(s.a, .{ .rec = made });
+        return vatIdOf(0, s.vats.items.len - 1);
+    }
+
+    fn vatIdOf(gen: u16, slot: usize) VatId {
+        return @fromBackingInt((@as(u32, gen) << 16) | @as(u32, @intCast(slot + 1)));
+    }
+
+    fn releaseVat(s: *State, rec: VatRec) void {
+        if (rec.texture) |t| if (s.device) |device| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+        s.a.free(rec.clips);
+        s.a.free(rec.bases);
+    }
+
+    /// Unloads a VAT: dead at once, the texture released by the next `reset` (frames in flight keep it).
+    pub fn unloadVat(s: *State, id: VatId) void {
+        if (s.vatRec(id) == null) return;
+        const slot = &s.vats.items[s.vatSlotOf(id).?];
+        slot.dead = true;
+        slot.gen +%= 1;
+        s.dead_vats += 1;
     }
 
     // -- pipelines ----------------------------------------------------------------------------------------------------
@@ -743,6 +1000,47 @@ pub const State = struct {
         s.ready = true;
     }
 
+    fn skinBit(variant: u8, wide: bool) u32 {
+        return @as(u32, 1) << @intCast(@as(u32, variant) * 2 + @intFromBool(wide));
+    }
+
+    fn vatBit(variant: u8) u32 {
+        return @as(u32, 1) << @intCast(variant_count * 2 + variant);
+    }
+
+    /// Builds the skinned and VAT pipelines a frame has asked for (`anim_mask`) and a target format lacks. Frame boundary
+    /// only (`stage` runs it): encoding never creates a pipeline. A frame without skinned or VAT draws does nothing here.
+    fn ensureAnim(s: *State, device: dev.Device) !void {
+        if (s.anim_mask == 0) return;
+        for (&s.pipes) |*set| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            var missing = false;
+            for (set.pipes.skin, 0..) |p, k| missing = missing or (p == null and s.anim_mask & (@as(u32, 1) << @intCast(k)) != 0);
+            for (set.pipes.vat, 0..) |p, k| missing = missing or (p == null and s.anim_mask & (@as(u32, 1) << @intCast(variant_count * 2 + k)) != 0);
+            if (!missing) continue;
+            dev.Guard.pipelineCreation();
+            const fragments = [3][2][]const u8{ host.shaders.pbr, host.shaders.pbr_mask, host.shaders.pbr_blend };
+            const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
+            const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 1, 1, 1);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
+            for (fragments, 0..) |files, mode| {
+                const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 2, 0);
+                defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+                for (0..2) |double| {
+                    const variant: u8 = @intCast(mode * 2 + double);
+                    for (0..2) |wide| {
+                        const k = variant * 2 + wide;
+                        if (set.pipes.skin[k] == null and s.anim_mask & (@as(u32, 1) << @intCast(k)) != 0)
+                            set.pipes.skin[k] = try createSkin(device, svs, fs, set.format, mode == 2, double == 1, wide == 1);
+                    }
+                    if (set.pipes.vat[variant] == null and s.anim_mask & vatBit(variant) != 0)
+                        set.pipes.vat[variant] = try createMeshStream(device, vvs, fs, set.format, mode == 2, double == 1, null);
+                }
+            }
+        }
+    }
+
     pub fn hasPipelines(s: *const State, format: sdl.SDL_GPUTextureFormat) bool {
         return s.pipesFor(format) != null;
     }
@@ -775,15 +1073,36 @@ pub const State = struct {
     }
 
     fn createMesh(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: bool, double: bool) !*sdl.SDL_GPUGraphicsPipeline {
-        const streams = [_]sdl.SDL_GPUVertexBufferDescription{.{ .slot = 0, .pitch = gk_mesh.format.vertex_stride, .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX }};
-        const attrs = [_]sdl.SDL_GPUVertexAttribute{
+        return createMeshStream(device, vs, fs, format, blend, double, null);
+    }
+
+    /// The skinned pipeline: the model's vertex stream plus the skin stream (four joints, four weights) in slot 1.
+    fn createSkin(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: bool, double: bool, wide: bool) !*sdl.SDL_GPUGraphicsPipeline {
+        return createMeshStream(device, vs, fs, format, blend, double, wide);
+    }
+
+    fn createMeshStream(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: bool, double: bool, skin_wide: ?bool) !*sdl.SDL_GPUGraphicsPipeline {
+        const streams = [_]sdl.SDL_GPUVertexBufferDescription{
+            .{ .slot = 0, .pitch = gk_mesh.format.vertex_stride, .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX },
+            .{ .slot = 1, .pitch = if (skin_wide) |w| gk_mesh.format.skinVertexStride(w) else 0, .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX },
+        };
+        const base = [_]sdl.SDL_GPUVertexAttribute{
             .{ .location = 0, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = gk_mesh.format.vertex_position_offset },
             .{ .location = 1, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_SHORT4_NORM, .offset = gk_mesh.format.vertex_normal_offset },
             .{ .location = 2, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_SHORT4_NORM, .offset = gk_mesh.format.vertex_tangent_offset },
             .{ .location = 3, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = gk_mesh.format.vertex_uv_offset },
             .{ .location = 4, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, .offset = gk_mesh.format.vertex_color_offset },
         };
-        return createPipeline(device, vs, fs, format, blend, if (double) sdl.SDL_GPU_CULLMODE_NONE else sdl.SDL_GPU_CULLMODE_BACK, &streams, &attrs);
+        const cull: sdl.SDL_GPUCullMode = if (double) sdl.SDL_GPU_CULLMODE_NONE else sdl.SDL_GPU_CULLMODE_BACK;
+        if (skin_wide) |wide| {
+            const skin_attrs = [_]sdl.SDL_GPUVertexAttribute{
+                .{ .location = 5, .buffer_slot = 1, .format = if (wide) sdl.SDL_GPU_VERTEXELEMENTFORMAT_USHORT4 else sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4, .offset = 0 },
+                .{ .location = 6, .buffer_slot = 1, .format = if (wide) sdl.SDL_GPU_VERTEXELEMENTFORMAT_USHORT4_NORM else sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, .offset = if (wide) 8 else 4 },
+            };
+            const all = base ++ skin_attrs;
+            return createPipeline(device, vs, fs, format, blend, cull, &streams, &all);
+        }
+        return createPipeline(device, vs, fs, format, blend, cull, streams[0..1], &base);
     }
 
     fn createBillboard(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: bool) !*sdl.SDL_GPUGraphicsPipeline {
@@ -822,7 +1141,13 @@ pub const State = struct {
     // -- the CPU draw list --------------------------------------------------------------------------------------------
 
     /// Reserves capacity for `n` instances' worth of items and records so `addScene` allocates nothing once warm.
-    fn reserve(s: *State, instances: usize, prims: usize, billboards: usize) !void {
+    fn reserve(s: *State, instances: usize, prims: usize, palette: usize, billboards: usize) !void {
+        if (palette != 0) {
+            try s.palette.ensureUnusedCapacity(s.a, palette);
+            try s.skin_base.ensureTotalCapacity(s.a, instances);
+            try s.skin_items.ensureTotalCapacity(s.a, prims);
+        }
+        try s.vat_items.ensureTotalCapacity(s.a, prims);
         try s.items.ensureTotalCapacity(s.a, prims + billboards);
         try s.blend_items.ensureTotalCapacity(s.a, prims + billboards);
         try s.bb_textures.ensureTotalCapacity(s.a, billboards);
@@ -830,7 +1155,6 @@ pub const State = struct {
         try s.vertices.ensureUnusedCapacity(s.a, billboards * 4);
         try s.draws.ensureUnusedCapacity(s.a, prims + billboards);
         try s.scenes.ensureUnusedCapacity(s.a, 1);
-        _ = instances;
     }
 
     /// Builds the draw list of one scene for a target of `w` x `h` logical pixels: frustum
@@ -847,14 +1171,22 @@ pub const State = struct {
         var scene = scene_in;
         if (!validViewport(vp.x, vp.y, vp.width, vp.height)) {
             scene.instances = &.{};
+            scene.vat_instances = &.{};
             scene.billboards = &.{};
         }
         var prim_bound: usize = 0;
+        var palette_bound: usize = 0;
         for (scene.instances) |inst| {
             const rec = s.meshRec(inst.mesh) orelse continue;
             prim_bound += rec.prims.len;
+            if (rec.joints != 0 and inst.skin != null) palette_bound += rec.joints;
         }
-        try s.reserve(scene.instances.len, prim_bound, scene.billboards.len);
+        for (scene.vat_instances) |inst| {
+            const vat = s.vatRec(inst.vat) orelse continue;
+            const rec = s.meshRec(vat.mesh) orelse continue;
+            prim_bound += rec.prims.len;
+        }
+        try s.reserve(scene.instances.len, prim_bound, palette_bound, scene.billboards.len);
         var cam = scene.camera;
         cam.clip = .metal;
         if (vp.width > 0 and vp.height > 0) cam.setAspect(vp.width / vp.height);
@@ -863,27 +1195,80 @@ pub const State = struct {
         const frustum = g3.Frustum.fromViewProjection(vproj);
 
         s.items.clearRetainingCapacity();
+        s.skin_items.clearRetainingCapacity();
+        s.vat_items.clearRetainingCapacity();
         s.blend_items.clearRetainingCapacity();
+        s.skin_base.clearRetainingCapacity();
+        if (palette_bound != 0) s.skin_base.appendNTimesAssumeCapacity(no_base, scene.instances.len);
         const draws_begin: u32 = @intCast(s.draws.items.len);
-        // Culling: sphere first, then the box, then each primitive's box.
+        // Culling: sphere first, then the box, then each primitive's box. A skinned model's bounds are its bind pose
+        // grown by the margin; a model without skin is exactly as before.
         for (scene.instances, 0..) |inst, n| {
             const rec = s.meshRec(inst.mesh) orelse continue;
             s.stats.instances += 1;
-            const sphere = rec.sphere.transform(inst.world);
-            if (frustum.cullSphere(sphere) == .outside or frustum.cullAabb(rec.aabb.transform(inst.world)) == .outside) {
+            const skin_ok = rec.joints != 0 and inst.skin != null and inst.skin.?.len >= rec.joints;
+            const margin: f32 = if (rec.joints != 0) @max(inst.skin_margin orelse rec.skin_margin, 0) else 0;
+            const box = if (margin != 0) grown(rec.aabb, margin) else rec.aabb;
+            const bounding: g3.Sphere = if (margin != 0) .{ .center = box.center(), .radius = box.halfExtent().length() } else rec.sphere;
+            const sphere = bounding.transform(inst.world);
+            if (frustum.cullSphere(sphere) == .outside or frustum.cullAabb(box.transform(inst.world)) == .outside) {
                 s.stats.culled += 1;
                 continue;
             }
             const distance = -view.transformPoint(sphere.center).z;
+            var palette_done = false;
             for (rec.prims, 0..) |prim, pi| {
-                if (rec.prims.len > 1 and frustum.cullAabb(prim.aabb.transform(inst.world)) == .outside) continue;
+                const skinned = prim.joints != 0;
+                if (skinned and !skin_ok) continue;
+                if (rec.prims.len > 1) {
+                    const pbox = if (skinned) grown(prim.aabb, margin) else prim.aabb;
+                    if (frustum.cullAabb(pbox.transform(inst.world)) == .outside) continue;
+                }
+                if (skinned and !palette_done) {
+                    palette_done = true;
+                    s.skin_base.items[n] = @intCast(s.palette.items.len);
+                    s.palette.appendSliceAssumeCapacity(inst.skin.?[0..rec.joints]);
+                    s.stats.skinned += 1;
+                    s.stats.palette_bytes += rec.joints * 64;
+                }
                 if (prim.variant >= 4) {
                     s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = @intCast(pi) });
                 } else {
                     // Group (variant 3 bits, mesh slot 16, primitive 13) in the high 32 bits, so equal ones sit together;
                     // then front to back. `loadMesh` keeps a model's primitives under `max_prims`.
                     const group: u64 = (@as(u64, prim.variant) << 29) | (@as(u64, @intCast(s.slotOf(inst.mesh).?)) << 13) | @as(u64, @intCast(pi));
-                    s.items.appendAssumeCapacity(.{ .key = (group << 32) | depthBits(distance), .a = @intCast(n), .b = @intCast(pi) });
+                    const list = if (skinned) &s.skin_items else &s.items;
+                    list.appendAssumeCapacity(.{ .key = (group << 32) | depthBits(distance), .a = @intCast(n), .b = @intCast(pi) });
+                }
+            }
+        }
+        // The crowd: culled by the clip's own bound (or the union of both clips when blending).
+        for (scene.vat_instances, 0..) |inst, n| {
+            const vat = s.vatRec(inst.vat) orelse continue;
+            const rec = s.meshRec(vat.mesh) orelse continue;
+            const clip = inst.clip;
+            if (clip >= vat.clips.len) continue;
+            var box = clipBox(vat.clips[clip]);
+            if (inst.blend_clip) |b| {
+                if (b >= vat.clips.len) continue;
+                const other = clipBox(vat.clips[b]);
+                box = .{ .min = box.min.min(other.min), .max = box.max.max(other.max) };
+            }
+            s.stats.instances += 1;
+            if (frustum.cullAabb(box.transform(inst.world)) == .outside) {
+                s.stats.culled += 1;
+                continue;
+            }
+            s.stats.vat += 1;
+            const distance = -view.transformPoint(inst.world.transformPoint(box.center())).z;
+            const vat_slot: u64 = @intCast(s.vatSlotOf(inst.vat).?);
+            for (rec.prims, 0..) |prim, pi| {
+                if (vat.bases[prim.gk_index] == no_vat_base) continue;
+                if (prim.variant >= 4) {
+                    s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = vat_marker | @as(u32, @intCast(pi)) });
+                } else {
+                    const group: u64 = (@as(u64, prim.variant) << 29) | (vat_slot << 13) | @as(u64, @intCast(pi));
+                    s.vat_items.appendAssumeCapacity(.{ .key = (group << 32) | depthBits(distance), .a = @intCast(n), .b = @intCast(pi) });
                 }
             }
         }
@@ -901,6 +1286,42 @@ pub const State = struct {
                 s.draws.items[s.draws.items.len - 1].count += 1;
             } else {
                 s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+            }
+            last_key = group;
+        }
+        // Skinned opaque and masked draws, then the crowd, each grouped like the static ones.
+        std.sort.pdq(SortItem, s.skin_items.items, {}, lessItem);
+        last_key = std.math.maxInt(u64);
+        for (s.skin_items.items) |item| {
+            const inst = scene.instances[item.a];
+            const rec = s.meshRec(inst.mesh).?;
+            const prim = rec.prims[item.b];
+            const group = item.key >> 32;
+            const record_index: u32 = @intCast(s.records.items.len);
+            s.records.appendAssumeCapacity(skinRecord(inst, s.skin_base.items[item.a]));
+            s.anim_mask |= skinBit(prim.variant, prim.skin_wide);
+            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .skin) {
+                s.draws.items[s.draws.items.len - 1].count += 1;
+            } else {
+                s.draws.appendAssumeCapacity(.{ .kind = .skin, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+            }
+            last_key = group;
+        }
+        std.sort.pdq(SortItem, s.vat_items.items, {}, lessItem);
+        last_key = std.math.maxInt(u64);
+        for (s.vat_items.items) |item| {
+            const inst = scene.vat_instances[item.a];
+            const vat = s.vatRec(inst.vat).?;
+            const rec = s.meshRec(vat.mesh).?;
+            const prim = rec.prims[item.b];
+            const group = item.key >> 32;
+            const record_index: u32 = @intCast(s.records.items.len);
+            s.records.appendAssumeCapacity(vatRecord(inst, vat));
+            s.anim_mask |= vatBit(prim.variant);
+            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .vat) {
+                s.draws.items[s.draws.items.len - 1].count += 1;
+            } else {
+                s.draws.appendAssumeCapacity(.{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
             }
             last_key = group;
         }
@@ -931,18 +1352,38 @@ pub const State = struct {
         for (s.blend_items.items) |item| {
             if (item.b == 0xFFFF_FFFF) {
                 s.addBillboard(scene.billboards[item.a], toward, draws_begin);
+            } else if (item.b & vat_marker != 0) {
+                const inst = scene.vat_instances[item.a];
+                const vat = s.vatRec(inst.vat).?;
+                const rec = s.meshRec(vat.mesh).?;
+                const pi = item.b & ~vat_marker;
+                const prim = rec.prims[pi];
+                const record_index: u32 = @intCast(s.records.items.len);
+                s.records.appendAssumeCapacity(vatRecord(inst, vat));
+                s.anim_mask |= vatBit(prim.variant);
+                const mesh_index: u32 = @intCast(s.slotOf(vat.mesh).?);
+                const vat_index: u32 = @intCast(s.vatSlotOf(inst.vat).?);
+                const tail = if (s.draws.items.len > draws_begin) &s.draws.items[s.draws.items.len - 1] else null;
+                if (tail != null and tail.?.kind == .vat and tail.?.aux == vat_index and tail.?.prim == pi and tail.?.variant == prim.variant and tail.?.first + tail.?.count == record_index) {
+                    tail.?.count += 1;
+                } else {
+                    s.draws.appendAssumeCapacity(.{ .kind = .vat, .mesh = mesh_index, .prim = @intCast(pi), .variant = prim.variant, .first = record_index, .count = 1, .aux = vat_index });
+                }
             } else {
                 const inst = scene.instances[item.a];
                 const rec = s.meshRec(inst.mesh).?;
                 const prim = rec.prims[item.b];
+                const skinned = prim.joints != 0;
+                const kind: DrawKind = if (skinned) .skin else .mesh;
                 const record_index: u32 = @intCast(s.records.items.len);
-                s.records.appendAssumeCapacity(recordOf(inst, prim));
+                s.records.appendAssumeCapacity(if (skinned) skinRecord(inst, s.skin_base.items[item.a]) else recordOf(inst, prim));
+                if (skinned) s.anim_mask |= skinBit(prim.variant, prim.skin_wide);
                 const mesh_index: u32 = @intCast(s.slotOf(inst.mesh).?);
                 const tail = if (s.draws.items.len > draws_begin) &s.draws.items[s.draws.items.len - 1] else null;
-                if (tail != null and tail.?.kind == .mesh and tail.?.mesh == mesh_index and tail.?.prim == item.b and tail.?.variant == prim.variant and tail.?.first + tail.?.count == record_index) {
+                if (tail != null and tail.?.kind == kind and tail.?.mesh == mesh_index and tail.?.prim == item.b and tail.?.variant == prim.variant and tail.?.first + tail.?.count == record_index) {
                     tail.?.count += 1;
                 } else {
-                    s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = mesh_index, .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+                    s.draws.appendAssumeCapacity(.{ .kind = kind, .mesh = mesh_index, .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
                 }
             }
         }
@@ -1056,8 +1497,50 @@ pub const State = struct {
         s.draws.appendAssumeCapacity(.{ .kind = .billboard, .variant = variant, .filter = bb.filter, .texture = tex, .first = first, .count = 1 });
     }
 
+    /// `recordOf` for a skinned primitive: the instance's own world matrix (the palette carries the skeleton's pose, the node
+    /// transform is ignored) and the palette's first matrix in float 21.
+    fn skinRecord(inst: Instance, base: u32) Record {
+        var r = recordFrom(inst, inst.world);
+        r.v[21] = @floatFromInt(base);
+        return r;
+    }
+
+    /// The VAT record: world, tint, then the two clips' frames and fractions and the weight of the second (pbr-vat.vert).
+    fn vatRecord(inst: VatInstance, vat: *const VatRec) Record {
+        const m = inst.world.m;
+        const a = vat.clips[inst.clip].locate(inst.time);
+        var b: gk_mesh.vat.FrameBlend = .{ .frame0 = 0, .frame1 = 0, .t = 0 };
+        var weight: f32 = 0;
+        if (inst.blend_clip) |c| {
+            b = vat.clips[c].locate(inst.blend_time);
+            weight = if (inst.blend > 0) @min(inst.blend, 1) else 0;
+        }
+        return .{ .v = .{
+            m[0],                       m[1],                       m[2],
+            m[4],                       m[5],                       m[6],
+            m[8],                       m[9],                       m[10],
+            m[12],                      m[13],                      m[14],
+            inst.tint[0],               inst.tint[1],               inst.tint[2],
+            inst.tint[3],               @floatFromInt(a.frame0),    @floatFromInt(a.frame1),
+            a.t,                        @floatFromInt(b.frame0),    @floatFromInt(b.frame1),
+            b.t,                        weight,                     0,
+        } };
+    }
+
+    fn grown(box: g3.Aabb, margin: f32) g3.Aabb {
+        const m = Vec3.splat(margin);
+        return .{ .min = box.min.sub(m), .max = box.max.add(m) };
+    }
+
+    fn clipBox(c: gk_mesh.vat.Clip) g3.Aabb {
+        return .{ .min = Vec3.init(c.aabb_min[0], c.aabb_min[1], c.aabb_min[2]), .max = Vec3.init(c.aabb_max[0], c.aabb_max[1], c.aabb_max[2]) };
+    }
+
     fn recordOf(inst: Instance, prim: PrimRec) Record {
-        const world = if (prim.identity) inst.world else inst.world.mul(prim.local);
+        return recordFrom(inst, if (prim.identity) inst.world else inst.world.mul(prim.local));
+    }
+
+    fn recordFrom(inst: Instance, world: Mat4) Record {
         const m = world.m;
         return .{ .v = .{
             m[0],             m[1],                    m[2],
@@ -1155,9 +1638,15 @@ pub const State = struct {
 
     /// Stages the frame's records and billboard vertices into `slot`'s buffers (the slot's fence has been waited on).
     pub fn stage(s: *State, device: dev.Device, slot: usize) !void {
+        try s.ensureAnim(device);
         const records = std.mem.sliceAsBytes(s.records.items);
         const vertices = std.mem.sliceAsBytes(s.vertices.items);
+        const palette = std.mem.sliceAsBytes(s.palette.items);
         const bufs = &s.bufs[slot];
+        if (palette.len != 0) {
+            try bufs.palette.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, palette.len);
+            try bufs.palette.write(device, palette);
+        }
         if (records.len != 0) {
             try bufs.records.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, records.len);
             try bufs.records.write(device, records);
@@ -1166,7 +1655,7 @@ pub const State = struct {
             try bufs.vertices.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_VERTEX, vertices.len);
             try bufs.vertices.write(device, vertices);
         }
-        s.staged = .{ .records = records.len, .vertices = vertices.len };
+        s.staged = .{ .records = records.len, .vertices = vertices.len, .palette = palette.len };
     }
 
     pub fn upload(s: *State, copy: ?*sdl.SDL_GPUCopyPass, slot: usize) void {
@@ -1174,6 +1663,7 @@ pub const State = struct {
         const bytes = s.staged;
         if (bytes.records != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.records.staging }, &.{ .buffer = bufs.records.buffer, .size = @intCast(bytes.records) }, false);
         if (bytes.vertices != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.vertices.staging }, &.{ .buffer = bufs.vertices.buffer, .size = @intCast(bytes.vertices) }, false);
+        if (bytes.palette != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.palette.staging }, &.{ .buffer = bufs.palette.buffer, .size = @intCast(bytes.palette) }, false);
     }
 
     /// Records one scene pass into `cmd`: the target is loaded (or cleared to `clear`), depth cleared to 0, and the draw
@@ -1239,6 +1729,61 @@ pub const State = struct {
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
+                var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
+                for (&bindings, prim.textures, prim.samplers) |*b, t, smp| b.* = .{
+                    .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
+                    .sampler = smp,
+                };
+                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
+                sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
+                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
+                draws += 1;
+            },
+            .skin => {
+                const rec = s.meshes.items[d.mesh].rec.?;
+                const prim = rec.prims[d.prim];
+                const p = pipe_set.skin[@as(usize, d.variant) * 2 + @intFromBool(prim.skin_wide)] orelse continue;
+                if (active != p) {
+                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                    active = p;
+                    const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
+                    sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
+                }
+                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
+                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
+                sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
+                var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
+                for (&bindings, prim.textures, prim.samplers) |*b, t, smp| b.* = .{
+                    .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
+                    .sampler = smp,
+                };
+                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
+                const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
+                sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
+                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
+                draws += 1;
+            },
+            .vat => {
+                const rec = s.meshes.items[d.mesh].rec.?;
+                const prim = rec.prims[d.prim];
+                const vat = &s.vats.items[d.aux].rec.?;
+                const p = pipe_set.vat[d.variant] orelse continue;
+                if (active != p) {
+                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                    active = p;
+                    sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1);
+                }
+                const uniform: VatUniform = .{
+                    .view_proj = view_proj,
+                    .draw = .{ d.first, vat.width, vat.vertex_count, vat.bases[prim.gk_index] },
+                    .bound_min = vat.bound_min,
+                    .bound_size = vat.bound_size,
+                };
+                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
+                sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
+                sdl.SDL_BindGPUVertexSamplers(pass, 0, &.{ .texture = vat.texture, .sampler = s.billboardSampler(sdl.SDL_GPU_FILTER_NEAREST) }, 1);
                 var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
                 for (&bindings, prim.textures, prim.samplers) |*b, t, smp| b.* = .{
                     .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,

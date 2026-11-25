@@ -1,0 +1,92 @@
+#version 450
+// Vertex-animation-texture PBR mesh vertex stage (docs/3d.md "VAT crowds", docs/formats/vat.md). The vertex stream is
+// the GKMS 40-byte vertex (position and normal are not read from it: they come from the texture; the normal, tangent,
+// uv and colour attributes of the bind pose are); the texture is the GKVT atlas, RGBA16 unorm: rgb the object-space
+// position quantised over the mesh's box, a the octahedral normal (low byte x, high byte y). Texel i of frame f, vertex v
+// is f * frame_vertices + v, wrapped into rows of `width` texels. The per-instance record is pbr.vert's 24 floats with
+// the animation in floats 16 to 22, computed on the CPU (the clip's frame arithmetic stays out of the shader): the two
+// frames and the fraction of the first clip (16, 17, 18), of the optional second clip (19, 20, 21) and the weight of the
+// second (22). A vertex's frame index is the index value (the draw's base vertex is 0), plus the primitive's base.
+layout(location=0) in vec3 a_position;
+layout(location=1) in vec4 a_normal;
+layout(location=2) in vec4 a_tangent;
+layout(location=3) in vec2 a_uv;
+layout(location=4) in vec4 a_color;
+layout(location=0) out vec3 v_world;
+layout(location=1) out vec3 v_normal;
+layout(location=2) out vec4 v_tangent;
+layout(location=3) out vec2 v_uv;
+layout(location=4) out vec4 v_color;
+layout(location=5) flat out vec2 v_override;
+layout(location=6) flat out vec3 v_emissive;
+layout(set=0,binding=0) uniform sampler2D t_vat;
+layout(set=0,binding=1,std430) readonly buffer Instances { float inst[]; };
+layout(set=1,binding=0,std140) uniform Scene {
+    mat4 view_proj;
+    uvec4 draw;      // x: first instance, y: texture width, z: vertices per frame, w: this primitive's first vertex in a frame
+    vec4 bound_min;  // xyz: the quantisation box
+    vec4 bound_size;
+};
+
+vec3 oct_decode(float packed) {
+    uint v = uint(packed * 65535.0 + 0.5);
+    vec2 p = vec2(float(v & 255u), float(v >> 8u)) * (2.0 / 255.0) - 1.0;
+    vec3 n = vec3(p, 1.0 - abs(p.x) - abs(p.y));
+    if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(n);
+}
+
+void fetch(uint frame, uint vertex, out vec3 pos, out vec3 nrm) {
+    uint i = frame * draw.z + vertex;
+    vec4 t = texelFetch(t_vat, ivec2(int(i % draw.y), int(i / draw.y)), 0);
+    pos = bound_min.xyz + t.xyz * bound_size.xyz;
+    nrm = oct_decode(t.w);
+}
+
+// Two frames of one clip, blended by the fraction.
+void sample_clip(uint f0, uint f1, float frac, uint vertex, out vec3 pos, out vec3 nrm) {
+    vec3 p0, n0, p1, n1;
+    fetch(f0, vertex, p0, n0);
+    fetch(f1, vertex, p1, n1);
+    pos = mix(p0, p1, frac);
+    nrm = mix(n0, n1, frac);
+}
+
+void main() {
+    uint at = (draw.x + uint(gl_InstanceIndex)) * 24u;
+    vec3 c0 = vec3(inst[at], inst[at + 1u], inst[at + 2u]);
+    vec3 c1 = vec3(inst[at + 3u], inst[at + 4u], inst[at + 5u]);
+    vec3 c2 = vec3(inst[at + 6u], inst[at + 7u], inst[at + 8u]);
+    vec3 t = vec3(inst[at + 9u], inst[at + 10u], inst[at + 11u]);
+    vec4 tint = vec4(inst[at + 12u], inst[at + 13u], inst[at + 14u], inst[at + 15u]);
+    uint vertex = draw.w + uint(gl_VertexIndex);
+    vec3 pos, nrm;
+    sample_clip(uint(inst[at + 16u]), uint(inst[at + 17u]), inst[at + 18u], vertex, pos, nrm);
+    float blend = inst[at + 22u];
+    if (blend > 0.0) {
+        vec3 pos2, nrm2;
+        sample_clip(uint(inst[at + 19u]), uint(inst[at + 20u]), inst[at + 21u], vertex, pos2, nrm2);
+        pos = mix(pos, pos2, blend);
+        nrm = mix(nrm, nrm2, blend);
+    }
+    nrm = normalize(nrm);
+    // The tangent follows the normal by the shortest rotation from the bind normal to it (twist about the normal is not
+    // baked, so a normal-mapped crowd is approximate).
+    vec3 a = a_normal.xyz;
+    float c = dot(a, nrm);
+    vec3 axis = cross(a, nrm);
+    vec3 tg = a_tangent.xyz * c + cross(axis, a_tangent.xyz) + axis * (dot(axis, a_tangent.xyz) / (1.0 + c));
+    if (c < -0.999) tg = -a_tangent.xyz;
+    vec3 world = mat3(c0, c1, c2) * pos + t;
+    vec3 n0 = cross(c1, c2);
+    float flip = dot(c0, n0) < 0.0 ? -1.0 : 1.0;
+    mat3 normal_matrix = mat3(n0, cross(c2, c0), cross(c0, c1)) * flip;
+    v_world = world;
+    v_normal = normal_matrix * nrm;
+    v_tangent = vec4(mat3(c0, c1, c2) * tg, a_tangent.w);
+    v_uv = a_uv;
+    v_color = a_color * tint;
+    v_override = vec2(-1.0);
+    v_emissive = vec3(0.0);
+    gl_Position = view_proj * vec4(world, 1.0);
+}

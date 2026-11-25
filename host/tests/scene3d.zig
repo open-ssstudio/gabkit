@@ -742,3 +742,178 @@ test "a view slot used this frame is not swept when its view unregisters mid-pre
     try testing.expect(try s.viewTarget(rig.device, 9, 64, 64) != null);
     try testing.expect(s.viewTexture(1) == null);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GPU skinning and VAT crowds (docs/3d.md "GPU skinning", "VAT crowds"): the strip of `anim_fixture`, posed on the CPU, is
+// the reference.
+
+const fixture = @import("anim_fixture.zig");
+const strip_color = [4]f32{ 0.9, 0.6, 0.3, 1 };
+
+fn stripCamera() g3.Camera {
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 0, 3.5), Vec3.zero, Vec3.unit_y);
+    return cam;
+}
+
+/// The strip's world: its 2 m height centred on the origin.
+fn stripWorld() Mat4 {
+    return Mat4.translation(Vec3.init(0, -1, 0));
+}
+
+const Shot = [size * size * 4]u8;
+
+fn shoot(rig: *Rig, scene: gpu.Scene3d) !Shot {
+    const layers = [_]gpu.Layer{.{ .scene3d = scene }};
+    try rig.render(.{ .layers = &layers });
+    return rig.pixels;
+}
+
+fn sceneOf(skinned: []const gpu.Instance3d, crowd: []const gpu.VatInstance3d) gpu.Scene3d {
+    return .{ .camera = stripCamera(), .clear = .{ .color_depth = grey }, .instances = skinned, .vat_instances = crowd };
+}
+
+/// Pixels that differ by more than `tol` in any channel, and how many are not the background.
+fn differing(a: *const Shot, b: *const Shot, tol: u8) struct { off: usize, covered: usize } {
+    var off: usize = 0;
+    var covered: usize = 0;
+    var i: usize = 0;
+    while (i < a.len) : (i += 4) {
+        if (!(a[i] == grey.r and a[i + 1] == grey.g and a[i + 2] == grey.b)) covered += 1;
+        for (0..3) |k| if (@abs(@as(i16, a[i + k]) - @as(i16, b[i + k])) > tol) {
+            off += 1;
+            break;
+        };
+    }
+    return .{ .off = off, .covered = covered };
+}
+
+test "GPU skinning matches the CPU linear blend skin, narrow and wide, normals included" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    for ([2]bool{ false, true }) |wide| {
+        const skinned_bytes = try fixture.skinnedBlob(a, wide, strip_color);
+        defer a.free(skinned_bytes);
+        const skinned = try rig.drawer.loadMesh(skinned_bytes, null);
+        defer rig.drawer.unloadMesh(skinned);
+        const pal = try fixture.palette(a, wide, 0.9, 0.4);
+        defer a.free(pal);
+        const reference_bytes = try fixture.staticBlob(a, fixture.pose(pal), strip_color);
+        defer a.free(reference_bytes);
+        const reference = try rig.drawer.loadMesh(reference_bytes, null);
+        defer rig.drawer.unloadMesh(reference);
+        const gpu_list = [_]gpu.Instance3d{.{ .mesh = skinned, .world = stripWorld(), .skin = pal }};
+        const cpu_list = [_]gpu.Instance3d{.{ .mesh = reference, .world = stripWorld() }};
+        const on_gpu = try shoot(rig, sceneOf(&gpu_list, &.{}));
+        const on_cpu = try shoot(rig, sceneOf(&cpu_list, &.{}));
+        const d = differing(&on_gpu, &on_cpu, 3);
+        try testing.expect(d.covered > 1500);
+        try testing.expect(d.off <= 12);
+        // A palette that is too short draws nothing of the skinned primitive.
+        const short = [_]gpu.Instance3d{.{ .mesh = skinned, .world = stripWorld(), .skin = pal[0..1] }};
+        const none = try shoot(rig, sceneOf(&short, &.{}));
+        try testing.expectEqual(@as(usize, 0), differing(&none, &none, 0).covered);
+    }
+}
+
+test "VAT instances draw the baked poses, interpolated between frames and blended between clips" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const skinned_bytes = try fixture.skinnedBlob(a, false, strip_color);
+    defer a.free(skinned_bytes);
+    const skinned = try rig.drawer.loadMesh(skinned_bytes, null);
+    const identity = g3.Mat4.identity.m;
+    const poses = [_]fixture.Pose{
+        fixture.pose(&.{ identity, fixture.bend(0, 0) }),
+        fixture.pose(&.{ identity, fixture.bend(0.5, 0.2) }),
+        fixture.pose(&.{ identity, fixture.bend(1.0, 0.4) }),
+    };
+    const flat_poses = [_]fixture.Pose{ poses[0], poses[0] };
+    const vat_bytes = try fixture.vatBlob(a, skinned_bytes, &.{
+        .{ .name = "bend", .fps = 2, .loop = false, .poses = &poses },
+        .{ .name = "rest", .fps = 1, .loop = true, .poses = &flat_poses },
+    });
+    defer a.free(vat_bytes);
+    const crowd_id = try rig.drawer.loadVat(skinned, vat_bytes);
+    try testing.expectEqual(@as(u32, 2), rig.drawer.vatClipCount(crowd_id));
+    // A VAT baked for another mesh file is refused.
+    const other = try fixture.skinnedBlob(a, false, .{ 0.1, 0.2, 0.3, 1 });
+    defer a.free(other);
+    const other_mesh = try rig.drawer.loadMesh(other, null);
+    try testing.expectError(error.VatMismatch, rig.drawer.loadVat(other_mesh, vat_bytes));
+
+    const Case = struct { inst: gpu.VatInstance3d, expect: fixture.Pose };
+    const cases = [_]Case{
+        // Between frames 1 and 2 of the one-shot clip.
+        .{ .inst = .{ .vat = crowd_id, .world = stripWorld(), .clip = 0, .time = 0.75 }, .expect = fixture.mix(poses[1], poses[2], 0.5) },
+        // A one-shot clip holds its last frame.
+        .{ .inst = .{ .vat = crowd_id, .world = stripWorld(), .clip = 0, .time = 9 }, .expect = poses[2] },
+        // Frame 1 of the bend, 25% of the rest clip mixed in.
+        .{ .inst = .{ .vat = crowd_id, .world = stripWorld(), .clip = 0, .time = 0.5, .blend_clip = 1, .blend_time = 0.3, .blend = 0.25 }, .expect = fixture.mix(poses[1], poses[0], 0.25) },
+    };
+    for (cases) |c| {
+        const reference_bytes = try fixture.staticBlob(a, c.expect, strip_color);
+        defer a.free(reference_bytes);
+        const reference = try rig.drawer.loadMesh(reference_bytes, null);
+        defer rig.drawer.unloadMesh(reference);
+        const crowd = [_]gpu.VatInstance3d{c.inst};
+        const cpu_list = [_]gpu.Instance3d{.{ .mesh = reference, .world = stripWorld() }};
+        const on_gpu = try shoot(rig, sceneOf(&.{}, &crowd));
+        const on_cpu = try shoot(rig, sceneOf(&cpu_list, &.{}));
+        const d = differing(&on_gpu, &on_cpu, 4);
+        try testing.expect(d.covered > 1500);
+        try testing.expect(d.off <= 40);
+    }
+    // Tint reaches the crowd; an out-of-range clip skips the instance.
+    const tinted = [_]gpu.VatInstance3d{ .{ .vat = crowd_id, .world = stripWorld(), .tint = .{ 0, 0, 0, 1 } }, .{ .vat = crowd_id, .clip = 7 } };
+    const dark = try shoot(rig, sceneOf(&.{}, &tinted));
+    const mid = dark[(size / 2 * size + size / 2) * 4 ..][0..3];
+    try testing.expect(mid[0] < 40 and mid[1] < 40 and mid[2] < 40);
+}
+
+test "skinned and VAT frames are steady-state allocation free, and static frames build no animation pipeline" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const a = testing.allocator;
+    const cube_bytes = try host.shapes.cube(a, 1, .{}, &.{});
+    defer a.free(cube_bytes);
+    const cube = try drawer.loadMesh(cube_bytes, null);
+    const static_list = [_]gpu.Instance3d{.{ .mesh = cube }};
+    const static_layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .instances = &static_list } }};
+    for (0..3) |_| _ = try drawer.render(target, .{ .layers = &static_layers });
+    try drawer.wait();
+    try testing.expectEqual(@as(u32, 0), drawer.scene.anim_mask);
+
+    const skinned_bytes = try fixture.skinnedBlob(a, false, strip_color);
+    defer a.free(skinned_bytes);
+    const skinned = try drawer.loadMesh(skinned_bytes, null);
+    const identity = g3.Mat4.identity.m;
+    const poses = [_]fixture.Pose{ fixture.pose(&.{ identity, fixture.bend(0, 0) }), fixture.pose(&.{ identity, fixture.bend(0.6, 0) }) };
+    const vat_bytes = try fixture.vatBlob(a, skinned_bytes, &.{.{ .name = "bend", .fps = 2, .loop = true, .poses = &poses }});
+    defer a.free(vat_bytes);
+    const crowd_id = try drawer.loadVat(skinned, vat_bytes);
+    const pal = try fixture.palette(a, false, 0.5, 0);
+    defer a.free(pal);
+    var skinned_list: [20]gpu.Instance3d = undefined;
+    for (&skinned_list, 0..) |*inst, i| inst.* = .{ .mesh = skinned, .world = Mat4.translation(Vec3.init(@as(f32, @floatFromInt(i)) * 0.2 - 2, -1, 0)), .skin = pal };
+    var crowd: [200]gpu.VatInstance3d = undefined;
+    for (&crowd, 0..) |*inst, i| inst.* = .{ .vat = crowd_id, .world = Mat4.translation(Vec3.init(@as(f32, @floatFromInt(i % 20)) * 0.2 - 2, -1, -@as(f32, @floatFromInt(i / 20)))), .time = @as(f32, @floatFromInt(i)) * 0.07 };
+    const layers = [_]gpu.Layer{.{ .scene3d = sceneOf(&skinned_list, &crowd) }};
+    for (0..3) |_| _ = try drawer.render(target, .{ .layers = &layers });
+    try drawer.wait();
+    try testing.expect(drawer.scene.anim_mask != 0);
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    for (0..8) |_| _ = try drawer.render(target, .{ .layers = &layers });
+    try drawer.wait();
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(resizes, counter.resize_index);
+}
