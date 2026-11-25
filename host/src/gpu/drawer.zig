@@ -31,6 +31,11 @@ pub const PostQuality = postfx.Quality;
 pub const PostConfig = postfx.Config;
 pub const PostEffects = postfx.Effects;
 pub const PostParams = postfx.Params;
+pub const PostTonemap = postfx.Tonemap;
+pub const PostPosterize = postfx.Posterize;
+pub const PostGrain = postfx.Grain;
+pub const PostWorldFormat = postfx.WorldFormat;
+pub const PostFormatSupport = postfx.FormatSupport;
 pub const post_max_mips = postfx.max_mips;
 /// 2D lighting (docs/host.md "2D lighting").
 pub const LightQuality = lighting.Quality;
@@ -178,6 +183,8 @@ pub const ParticleLayer = struct {
 const black: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
 const white: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
 const max_dimension = std.math.maxInt(i31);
+/// The most a sprite (cookie) light can brighten in an RGBA16F light target: whole steps of additive quads, one draw each.
+const light_cookie_steps: f32 = 8;
 
 const default_upload_bytes = 8 * 1024 * 1024;
 
@@ -448,6 +455,7 @@ const WarmTracking = struct {
     temporary: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
     extra_targets: []const *sdl.SDL_GPUTexture = &.{},
     swapchain_target: ?*sdl.SDL_GPUTexture = null,
+    hdr_target: ?*sdl.SDL_GPUTexture = null,
 
     fn init(drawer: *Drawer, options: WarmOptions, frame: Frame, target: Target, uploads: StagedAtlas, format: sdl.SDL_GPUTextureFormat) !WarmTracking {
         const device = drawer.device;
@@ -505,6 +513,13 @@ const WarmTracking = struct {
             }
             tracking.swapchain_target = drawer.warm_swapchain_target;
             try tracking.textures.put(a, tracking.swapchain_target.?, true);
+        }
+        // The HDR pipelines bind on a 1 x 1 RGBA16F target of their own, like the swapchain set above.
+        if (drawer.hdr_ready) {
+            if (drawer.warm_hdr_target == null)
+                drawer.warm_hdr_target = try device.image(1, 1, 1, postfx.hdr_format, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, false);
+            tracking.hdr_target = drawer.warm_hdr_target;
+            try tracking.textures.put(a, tracking.hdr_target.?, true);
         }
 
         if (!device.metal) {
@@ -577,6 +592,11 @@ const WarmTracking = struct {
             const pass = try loadPass(cmd, texture);
             defer sdl.SDL_EndGPURenderPass(pass);
             drawer.swapchain_pipelines.bindAll(pass);
+        }
+        if (tracking.hdr_target) |texture| {
+            const pass = try loadPass(cmd, texture);
+            defer sdl.SDL_EndGPURenderPass(pass);
+            drawer.hdr_pipelines.bindAll(pass);
         }
     }
 };
@@ -771,9 +791,9 @@ const RenderPass = struct {
     clear: ?draw.Color,
     first_run: usize,
     end_run: usize = 0,
-    /// A pass of the post chain: the world pass (it has runs) or a bloom level (it has none; the shader draws it).
+    /// A pass of the post chain: the world pass (it has runs) or a bloom level or the pixel-art resolve (they have none; the shader draws them).
     post: postfx.Pass = .none,
-    /// The `post_draws` entry whose parameters a bloom pass uses.
+    /// The `post_draws` entry whose parameters a bloom or resolve pass uses.
     post_draw: u32 = 0,
 
     /// The primary target's passes: they, and only they, can hold the retained UI prefix.
@@ -1099,6 +1119,13 @@ pub const Drawer = struct {
     warm_targets: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
     warm_swapchain_target: ?*sdl.SDL_GPUTexture = null,
     warm_swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
+    /// The pipelines of the HDR world pass (RGBA16F), built when HDR is first asked for and the GPU can do it
+    /// (`prepareHdr`), and the 1 x 1 RGBA16F target `warm` binds them on (made by `warm` when the set exists).
+    hdr_pipelines: pipeline.Set = .{},
+    hdr_ready: bool = false,
+    warm_hdr_target: ?*sdl.SDL_GPUTexture = null,
+    /// Test hook: makes the next `prepareHdr` fail as if the GPU refused the RGBA16F pipelines.
+    fail_hdr_build: bool = false,
     drawable: ?*DrawableSize = null,
     /// Set only by `HeadlessDrawer`: no GPU object exists, only the CPU-side frame preparation.
     headless: bool = false,
@@ -1228,10 +1255,12 @@ pub const Drawer = struct {
         if (drawer.warm_atlas) |texture| sdl.SDL_ReleaseGPUTexture(gpu, texture);
         for (drawer.warm_targets.items) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         if (drawer.warm_swapchain_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
+        if (drawer.warm_hdr_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         drawer.post.release(drawer.device);
         drawer.light.release(drawer.device);
         drawer.pipelines.deinit(drawer.device);
         drawer.swapchain_pipelines.deinit(drawer.device);
+        drawer.hdr_pipelines.deinit(drawer.device);
         for (drawer.samplers) |s| if (s) |handle| sdl.SDL_ReleaseGPUSampler(gpu, handle);
         for (drawer.arrays) |array| if (array.handle) |handle| sdl.SDL_ReleaseGPUTexture(gpu, handle);
     }
@@ -2328,9 +2357,10 @@ pub const Drawer = struct {
                 if (!bracket_on) continue;
                 drawer.frame_post = true;
                 if (try drawer.finishPass(active, main, false)) main_started = true;
-                if (lit) try drawer.lightPass(main, lights.?.*, sample);
+                const logical = postfx.logicalSize(drawer.post.effective(), main.width, main.height);
+                if (lit) try drawer.lightPass(main, logical, lights.?.*, sample);
                 active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
-                drawer.batch.beginPass(main.width, main.height);
+                drawer.batch.beginPass(logical[0], logical[1]);
             },
             .post => |params| {
                 if (!post_open) return error.PostUnpaired;
@@ -2404,6 +2434,9 @@ pub const Drawer = struct {
             i -= 1;
             drawer.passes.appendAssumeCapacity(.{ .post = .{ .up = @intCast(i - 1) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
         }
+        // Pixel-art mode: the chain runs at the world target's size into the look target, the primary pass only upscales it.
+        if (postfx.pixelArt(config, main.height))
+            drawer.passes.appendAssumeCapacity(.{ .post = .resolve, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
         active.* = .{ .clear = if (main_started.*) null else clear, .first_run = at };
         drawer.batch.beginPass(main.width, main.height);
         drawer.post_draws.appendAssumeCapacity(.{ .params = params, .bloom = levels != 0 });
@@ -2422,13 +2455,13 @@ pub const Drawer = struct {
 
     /// Records the light pass of a lit bracket (cleared to the ambient colour, the lights as quads) ahead of the world
     /// pass, so the light target is complete when the world pass reads it; the `lights` layer later adds only the multiply.
-    fn lightPass(drawer: *Drawer, main: Target, layer: lighting.Layer, sample: batch.Sample) !void {
+    fn lightPass(drawer: *Drawer, main: Target, logical: [2]u32, layer: lighting.Layer, sample: batch.Sample) !void {
         const resolved = drawer.light.config.resolve();
         const light_pass: RenderPass = .{ .post = .light, .clear = layer.ambient, .first_run = drawer.batch.run_count };
-        drawer.batch.beginPass(main.width, main.height);
+        drawer.batch.beginPass(logical[0], logical[1]);
         var frame: lighting.Frame = .{ .ambient = layer.ambient, .point = 0, .sprites = 0, .dropped = 0 };
-        const width: f32 = @floatFromInt(main.width);
-        const height: f32 = @floatFromInt(main.height);
+        const width: f32 = @floatFromInt(logical[0]);
+        const height: f32 = @floatFromInt(logical[1]);
         for (layer.point) |l| {
             const cx = layer.origin[0] + l.pos[0] * layer.scale;
             const cy = layer.origin[1] + l.pos[1] * layer.scale;
@@ -2458,16 +2491,24 @@ pub const Drawer = struct {
                 continue;
             }
             frame.sprites += 1;
-            const k = std.math.clamp(l.intensity, 0, 1);
-            drawer.batch.quad(.{
-                .texture = l.texture,
-                .layer = l.layer,
-                .src = l.src,
-                .dst = .{ .x = cx - w * 0.5, .y = cy - h * 0.5, .w = w, .h = h },
-                .tint = scaleColor(l.color, k),
-                .blend = if (l.premultiplied) .additive_premultiplied else .additive,
-                .rotation = l.rotation,
-            }, spriteSampleFor(l.texture, null, sample), .{}, null);
+            // The tint is 8-bit and cannot hold more than 1, so an intensity above 1 draws the quad again for each whole step
+            // plus the remainder (additive blending sums them). Only an RGBA16F light target keeps that sum: the RGBA8 one
+            // clamps at 1 (as in R4), and `light_cookie_steps` bounds the cost.
+            var rest = std.math.clamp(l.intensity, 0, if (drawer.post.wantsHdr()) light_cookie_steps else 1);
+            var steps: usize = 0;
+            while (steps == 0 or rest > 0.002) : (steps += 1) {
+                const part = @min(rest, 1);
+                rest -= part;
+                drawer.batch.quad(.{
+                    .texture = l.texture,
+                    .layer = l.layer,
+                    .src = l.src,
+                    .dst = .{ .x = cx - w * 0.5, .y = cy - h * 0.5, .w = w, .h = h },
+                    .tint = scaleColor(l.color, part),
+                    .blend = if (l.premultiplied) .additive_premultiplied else .additive,
+                    .rotation = l.rotation,
+                }, spriteSampleFor(l.texture, null, sample), .{}, null);
+            }
         }
         _ = try drawer.finishPass(light_pass, main, false);
         drawer.light_frame = frame;
@@ -2505,8 +2546,58 @@ pub const Drawer = struct {
         if (!drawer.post.on() and !drawer.light.on() and drawer.post.world != null) drawer.post.release(drawer.device);
         if (!drawer.light.on() and drawer.light.target != null) drawer.light.release(drawer.device);
         if (!drawer.frame_post) return;
+        // The HDR pipelines come first: a setPostConfig made while composing could not build them.
+        drawer.prepareHdr();
         try drawer.post.ensure(drawer.device, width, height);
-        if (drawer.light_frame != null) try drawer.light.ensure(drawer.device, drawer.post.width, drawer.post.height);
+        if (drawer.light_frame != null) try drawer.light.ensure(drawer.device, drawer.post.width, drawer.post.height, drawer.post.hdr);
+    }
+
+    /// Builds the HDR world pass's pipelines (every sprite, glyph, material, particle and mask pipeline in RGBA16F, the bloom
+    /// chain, the lights) the first time the config asks for HDR on a GPU that can do it. Boot-time work: `enablePost` and
+    /// `setPostConfig` call it when not composing, and the frame boundary calls it for a config set while composing. It
+    /// builds nothing without an HDR request, so a game that never sets `.hdr` pays nothing. It cannot fail the caller: if
+    /// the GPU refuses the set, the drawer logs once, takes RGBA16F as unsupported and carries on in RGBA8.
+    fn prepareHdr(drawer: *Drawer) void {
+        if (drawer.hdr_ready or drawer.headless) return;
+        if (!drawer.post.wantsHdr()) return;
+        drawer.buildHdr() catch |err| {
+            drawer.post.support.color_target = false;
+            materialFailure("HDR pipelines could not be built ({s}); the world stays RGBA8", .{@errorName(err)});
+        };
+    }
+
+    fn buildHdr(drawer: *Drawer) !void {
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        if (drawer.fail_hdr_build) return error.HdrBuildFailed;
+        var set = try pipeline.Set.init(drawer.device, postfx.hdr_format, &drawer.materials);
+        errdefer set.deinit(drawer.device);
+        try set.initBloom(drawer.device, postfx.hdr_format);
+        if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
+        if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format);
+        drawer.hdr_pipelines = set;
+        drawer.hdr_ready = true;
+    }
+
+    /// The colour format the world pass renders in (or will, before the first post frame has made the targets): RGBA16F when
+    /// the config asks for HDR and the GPU granted it, else RGBA8. Code that creates pipelines per target format, such as
+    /// Effekseer, must warm this format after `enablePost` (`Manager.warm(effects, .{ .format = drawer.postWorldFormat() })`),
+    /// because a pipeline created during a frame is an R1 violation. After a fallback it is RGBA8 again.
+    pub fn postWorldFormat(drawer: *const Drawer) sdl.SDL_GPUTextureFormat {
+        return if (drawer.post.wantsHdr()) postfx.hdr_format else dev.rgba;
+    }
+
+    /// The world target is RGBA16F now (HDR was asked for and the GPU granted it). False before the first post frame has made
+    /// the targets, with post off, and after the RGBA8 fallback.
+    pub fn hdrActive(drawer: *const Drawer) bool {
+        return drawer.post.world != null and drawer.post.hdr;
+    }
+
+    /// Pixel-art mode's layer units per low-res pixel for a drawable of `width` x `height` (`post.pixelScale`), or null when
+    /// the mode is off. A game snaps its camera to a multiple of it.
+    pub fn postPixelScale(drawer: *const Drawer, width: u32, height: u32) ?[2]f32 {
+        if (!drawer.post.on()) return null;
+        return postfx.pixelScale(drawer.post.config, width, height);
     }
 
     /// The texture a post pass draws into.
@@ -2516,12 +2607,13 @@ pub const Drawer = struct {
             .world => drawer.post.world,
             .light => drawer.light.target,
             .down, .up => |level| drawer.post.mips[level],
+            .resolve => drawer.post.look,
         };
     }
 
     /// The light target, drawn in the world's logical pixels like the world target.
     fn lightTarget(drawer: *const Drawer) Target {
-        return .{ .texture = drawer.light.target, .width = drawer.post.out_w, .height = drawer.post.out_h, .pw = drawer.light.width, .ph = drawer.light.height };
+        return .{ .texture = drawer.light.target, .width = drawer.postLogical()[0], .height = drawer.postLogical()[1], .pw = drawer.light.width, .ph = drawer.light.height, .format = drawer.post.worldTargetFormat() };
     }
 
     fn lightsDrawn(drawer: *const Drawer) usize {
@@ -2537,15 +2629,20 @@ pub const Drawer = struct {
         return n;
     }
 
+    /// The logical size the world and light targets draw in (the drawable, plus the overscan texel in pixel-art mode).
+    fn postLogical(drawer: *const Drawer) [2]u32 {
+        return postfx.logicalSize(drawer.post.effective(), drawer.post.out_w, drawer.post.out_h);
+    }
+
     fn worldTarget(drawer: *const Drawer) Target {
-        return .{ .texture = drawer.post.world, .width = drawer.post.out_w, .height = drawer.post.out_h, .pw = drawer.post.width, .ph = drawer.post.height };
+        return .{ .texture = drawer.post.world, .width = drawer.postLogical()[0], .height = drawer.postLogical()[1], .pw = drawer.post.width, .ph = drawer.post.height, .format = drawer.post.worldTargetFormat() };
     }
 
     /// Bloom passes plus composites in the prepared frame.
     fn countPostPasses(drawer: *const Drawer) usize {
         var n: usize = drawer.post_draws.items.len;
         for (drawer.passes.items) |pass| switch (pass.post) {
-            .down, .up => n += 1,
+            .down, .up, .resolve => n += 1,
             else => {},
         };
         return n;
@@ -3092,10 +3189,10 @@ pub const Drawer = struct {
                 quads = try std.math.add(usize, quads, 1 + @min(cap, l.point.len + l.sprites.len));
                 passes = try std.math.add(usize, passes, 1);
             },
-            // A world pass, up to `max_mips` down and `max_mips - 1` up passes, and the resumed primary pass.
+            // A world pass, up to `max_mips` down and `max_mips - 1` up passes, the pixel-art resolve and the resumed primary pass.
             .post => {
                 quads = try std.math.add(usize, quads, 1);
-                passes = try std.math.add(usize, passes, 2 * postfx.max_mips + 1);
+                passes = try std.math.add(usize, passes, 2 * postfx.max_mips + 2);
                 post_layers += 1;
             },
         };
@@ -3325,27 +3422,31 @@ pub const Drawer = struct {
     /// game that never calls it pays nothing: `Layer.post_world` and `Layer.post` do nothing. Safe to repeat: it then
     /// only sets the tier, like `setPostConfig`.
     pub fn enablePost(drawer: *Drawer, config: PostConfig) !void {
-        if (drawer.post.enabled) {
-            drawer.post.config = config;
-            return;
-        }
+        if (drawer.post.enabled) return drawer.setPostConfig(config);
         if (dev.Guard.composing()) return error.PostEnabledWhileComposing;
+        try config.validate();
         if (!drawer.headless) {
             const boundary = dev.Boundary.enter();
             defer boundary.leave();
             try drawer.pipelines.initPost(drawer.device, dev.rgba, true);
             if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
                 try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format, true);
+            drawer.post.support = postfx.queryHdrSupport(drawer.device.handle);
         }
         drawer.post.config = config;
         drawer.post.enabled = true;
+        drawer.prepareHdr();
     }
 
     /// Changes the tier or its overrides. Safe at any time: no GPU object is touched here, and the next frame creates
     /// or resizes the targets at its own boundary. Nothing calls this for you: tiers never switch by themselves.
     pub fn setPostConfig(drawer: *Drawer, config: PostConfig) !void {
         if (!drawer.post.enabled) return error.PostNotEnabled;
+        try config.validate();
         drawer.post.config = config;
+        // Asking for HDR for the first time builds the RGBA16F pipelines: do it now unless the frame is being composed, when
+        // the next frame boundary does it (a pipeline built mid-frame is an R1 violation).
+        if (!dev.Guard.composing()) drawer.prepareHdr();
     }
 
     pub fn postConfig(drawer: *const Drawer) PostConfig {
@@ -3372,6 +3473,7 @@ pub const Drawer = struct {
             defer boundary.leave();
             try drawer.pipelines.initPost(drawer.device, dev.rgba, drawer.post.enabled);
             try drawer.pipelines.initLight(drawer.device, dev.rgba);
+            if (drawer.hdr_ready) try drawer.hdr_pipelines.initLight(drawer.device, postfx.hdr_format);
             if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
                 try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format, drawer.post.enabled);
         }
@@ -3500,6 +3602,8 @@ pub const Drawer = struct {
         const desc = custom orelse pipeline.builtinMaterial();
         try drawer.pipelines.addMaterial(drawer.device, dev.rgba, slot, desc);
         errdefer drawer.pipelines.removeMaterial(drawer.device, slot);
+        if (drawer.hdr_ready) try drawer.hdr_pipelines.addMaterial(drawer.device, postfx.hdr_format, slot, desc);
+        errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.removeMaterial(drawer.device, slot);
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) {
             drawer.swapchain_pipelines.addMaterial(drawer.device, drawer.swapchain_format, slot, desc) catch |err| {
                 drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
@@ -3550,6 +3654,8 @@ pub const Drawer = struct {
         };
         try drawer.pipelines.initMasked(drawer.device, dev.rgba);
         errdefer drawer.pipelines.releaseMasked(drawer.device);
+        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMasked(drawer.device, postfx.hdr_format);
+        errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseMasked(drawer.device);
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
             try drawer.swapchain_pipelines.initMasked(drawer.device, drawer.swapchain_format);
         drawer.masks_ready = true;
@@ -3740,8 +3846,8 @@ pub const Drawer = struct {
     fn countDraws(drawer: *const Drawer, visible_prefix: usize) usize {
         var draws: usize = 0;
         for (drawer.passes.items) |pass| {
-            // A bloom pass is one draw and has no runs.
-            if (pass.post == .down or pass.post == .up) {
+            // A bloom or resolve pass is one draw and has no runs.
+            if (pass.post.isChain()) {
                 draws += 1;
                 continue;
             }
@@ -3837,13 +3943,25 @@ pub const Drawer = struct {
             digest.add(0x706f7374);
             digest.add(drawer.countPostPasses());
             const resolved = drawer.post.effective().resolve();
-            digest.value(.{ resolved.scale, resolved.mips, resolved.effects }, 1024);
+            // The four legacy effect bits only: the digest of a frame that uses none of the HDR-era options stays as it was.
+            digest.value(.{ resolved.scale, resolved.mips, resolved.effects.bloom, resolved.effects.grade, resolved.effects.vignette, resolved.effects.flash }, 1024);
+            if (resolved.hdr or resolved.pixel_height != 0) {
+                digest.add(0x686472);
+                digest.value(.{ resolved.hdr, resolved.pixel_height, resolved.effects.grain, resolved.effects.posterize, resolved.effects.tonemap }, 1);
+            }
             for (drawer.post_draws.items) |d| {
                 const p = d.params;
                 digest.value(.{ p.bloom.threshold, p.bloom.knee, p.bloom.intensity, p.bloom.scatter, p.grade.strength }, 1024);
                 digest.value(.{ p.vignette.intensity, p.vignette.radius, p.vignette.softness, p.vignette.color }, 1024);
                 digest.value(.{ p.flash.color, p.flash.amount, d.bloom }, 1024);
                 digest.add(if (p.grade.lut) |t| textures.of(t.handle) else 0);
+                if (p.extended()) {
+                    digest.add(0x6c6f6f6b);
+                    digest.value(.{ p.exposure_ev, p.tonemap, p.posterize.levels, p.posterize.dither, p.posterize.origin, p.grain.strength, p.grain.seed }, 1024);
+                    digest.value(.{ p.grade.nearest, p.grade.dither, p.subpixel }, 1024);
+                    // The tier's switches decide whether those parameters do anything, so they belong beside them.
+                    digest.value(.{ resolved.hdr, resolved.effects.grain, resolved.effects.posterize, resolved.effects.tonemap }, 1);
+                }
             }
         }
         // The lights are in the vertices and runs above; the ambient colour and the light target's tier are not.
@@ -4063,8 +4181,8 @@ pub const Drawer = struct {
         }
         var draws: usize = 0;
         for (drawer.passes.items) |pass| {
-            if (pass.post == .down or pass.post == .up) {
-                draws += drawer.encodeBloom(cmd, pass);
+            if (pass.post.isChain()) {
+                draws += if (pass.post == .resolve) drawer.encodeResolve(cmd, pass) else drawer.encodeBloom(cmd, pass);
                 continue;
             }
             const offscreen = pass.offscreen;
@@ -4076,9 +4194,10 @@ pub const Drawer = struct {
                 drawer.lightTarget()
             else
                 output;
-            // The offscreen, world and light targets are RGBA8 whatever the swapchain's format is.
-            const rgba_pass = offscreen != null or pass.post == .world or pass.post == .light;
-            draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (rgba_pass) drawer.pipelines else pipelines, if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0);
+            // The offscreen targets are RGBA8 whatever the swapchain's format is; the world and light targets are RGBA8 or,
+            // for an HDR world, RGBA16F.
+            const pass_pipelines = if (offscreen != null) drawer.pipelines else if (pass.post == .world or pass.post == .light) drawer.worldPipelines() else pipelines;
+            draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], pass_pipelines, if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0);
         }
         return draws;
     }
@@ -4114,7 +4233,7 @@ pub const Drawer = struct {
     /// One bloom pass: a fullscreen triangle into level `i`, from the world target or a neighbouring level. The
     /// downsamples overwrite their level (nothing is loaded); the upsamples add into theirs.
     fn encodeBloom(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: RenderPass) usize {
-        const pipes = drawer.pipelines.post;
+        const pipes = drawer.worldPipelines().post;
         const params = drawer.post_draws.items[pass.post_draw].params.bloom;
         const world_tex = drawer.post.world.?;
         const w = drawer.post.width;
@@ -4160,25 +4279,74 @@ pub const Drawer = struct {
         return 1;
     }
 
-    /// The fused composite: the world target (plus bloom level 0), the grade, vignette and flash, written opaque.
-    fn drawComposite(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, pipelines: pipeline.Set, d: PostDraw) usize {
-        const p = pipelines.post.composite orelse {
-            std.debug.assert(false); // enablePost builds it for every format the drawer has
-            return 0;
-        };
+    /// The pipelines of the world and light targets: the HDR set when the world is RGBA16F, else the main RGBA8 set.
+    fn worldPipelines(drawer: *const Drawer) pipeline.Set {
+        return if (drawer.post.hdr and drawer.hdr_ready) drawer.hdr_pipelines else drawer.pipelines;
+    }
+
+    /// Fills the composite's uniform block and sampler bindings for `d`.
+    fn compositeInputs(drawer: *Drawer, d: PostDraw, bindings: *[3]sdl.SDL_GPUTextureSamplerBinding) postfx.CompositeUniform {
         const solid = drawer.solid.?.handle;
         const lut_size: u32 = if (d.params.grade.lut) |t| postfx.lutSize(drawer.textureInfo(t)) orelse 0 else 0;
-        const uniform = postfx.compositeUniform(d.params, drawer.post.effective().resolve().effects, d.bloom, lut_size);
+        const uniform = postfx.compositeUniform(d.params, drawer.post.effective().resolve().effects, d.bloom, lut_size, drawer.post.hdr);
         const sampler = drawer.samplers[1];
-        const bindings = [3]sdl.SDL_GPUTextureSamplerBinding{
+        bindings.* = .{
             .{ .texture = drawer.post.world.?, .sampler = sampler },
             .{ .texture = if (d.bloom) drawer.post.mips[0].? else solid, .sampler = sampler },
             .{ .texture = if (uniform.shape[3] > 0) drawer.resolve(d.params.grade.lut.?.handle) else solid, .sampler = sampler },
         };
+        return uniform;
+    }
+
+    /// The fused composite: the world target (plus bloom level 0), exposure, tonemap, the grade, vignette, flash, grain and
+    /// posterize, written opaque. In pixel-art mode the composite already ran in the resolve pass, and this draws the
+    /// sharp-bilinear upscale of its result instead.
+    fn drawComposite(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, pipelines: pipeline.Set, d: PostDraw) usize {
+        if (drawer.post.look) |look| {
+            const up = pipelines.post.upscale orelse {
+                std.debug.assert(false); // enablePost builds it for every format the drawer has
+                return 0;
+            };
+            const uniform = postfx.upscaleUniform(drawer.post.width, drawer.post.height, drawer.post.out_w, drawer.post.out_h, drawer.postLogical(), d.params.subpixel);
+            sdl.SDL_BindGPUGraphicsPipeline(pass, up);
+            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = look, .sampler = drawer.samplers[1] }, 1);
+            sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.UpscaleUniform));
+            sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+            return 1;
+        }
+        const p = pipelines.post.composite orelse {
+            std.debug.assert(false); // enablePost builds it for every format the drawer has
+            return 0;
+        };
+        var bindings: [3]sdl.SDL_GPUTextureSamplerBinding = undefined;
+        const uniform = drawer.compositeInputs(d, &bindings);
         sdl.SDL_BindGPUGraphicsPipeline(pass, p);
         sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
         sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.CompositeUniform));
         sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        return 1;
+    }
+
+    /// Pixel-art mode's resolve pass: the composite at the world target's size into the RGBA8 look target, so posterize and
+    /// dither work on low-res pixels. The upscale in the primary pass then only resamples it.
+    fn encodeResolve(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: RenderPass) usize {
+        const p = drawer.pipelines.post.composite orelse {
+            std.debug.assert(false);
+            return 0;
+        };
+        const look = drawer.post.look orelse return 0;
+        var bindings: [3]sdl.SDL_GPUTextureSamplerBinding = undefined;
+        const uniform = drawer.compositeInputs(drawer.post_draws.items[pass.post_draw], &bindings);
+        const resolve_pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
+            .texture = look,
+            .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+        }, 1, null) orelse return 0;
+        defer sdl.SDL_EndGPURenderPass(resolve_pass);
+        sdl.SDL_BindGPUGraphicsPipeline(resolve_pass, p);
+        sdl.SDL_BindGPUFragmentSamplers(resolve_pass, 0, &bindings, bindings.len);
+        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.CompositeUniform));
+        sdl.SDL_DrawGPUPrimitives(resolve_pass, 3, 1, 0, 0);
         return 1;
     }
 

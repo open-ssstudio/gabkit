@@ -1,4 +1,4 @@
-// GabKit source SHA-256: ffb221c72a18a1a2797ee50a21d5f6b2a2aac58e34f4cb435374196cff9156a1
+// GabKit source SHA-256: bfbcc4afdf3d873f532e4c4586c3e323ccf45ecc69ed40c71b77b2d1215c1655
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -23,28 +23,66 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-float3 bright(thread const float3& c, constant Params& _32)
+float3 scrub(thread const float3& c)
 {
-    float peak = fast::max(c.x, fast::max(c.y, c.z));
-    float soft = fast::clamp((peak - _32.threshold.x) + _32.threshold.y, 0.0, 2.0 * _32.threshold.y);
-    soft = (soft * soft) / ((4.0 * _32.threshold.y) + 9.9999997473787516355514526367188e-05);
-    return c * (fast::max(soft, peak - _32.threshold.x) / fast::max(peak, 9.9999997473787516355514526367188e-05));
+    float _23;
+    if (isnan(c.x))
+    {
+        _23 = 0.0;
+    }
+    else
+    {
+        _23 = fast::clamp(c.x, 0.0, 4096.0);
+    }
+    float _37;
+    if (isnan(c.y))
+    {
+        _37 = 0.0;
+    }
+    else
+    {
+        _37 = fast::clamp(c.y, 0.0, 4096.0);
+    }
+    float _49;
+    if (isnan(c.z))
+    {
+        _49 = 0.0;
+    }
+    else
+    {
+        _49 = fast::clamp(c.z, 0.0, 4096.0);
+    }
+    return float3(_23, _37, _49);
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Params& _32 [[buffer(0)]], texture2d<float> source [[texture(0)]], sampler sourceSmplr [[sampler(0)]])
+static inline __attribute__((always_inline))
+float3 bright(thread const float3& c, constant Params& _74)
+{
+    float peak = fast::max(c.x, fast::max(c.y, c.z));
+    float soft = fast::clamp((peak - _74.threshold.x) + _74.threshold.y, 0.0, 2.0 * _74.threshold.y);
+    soft = (soft * soft) / ((4.0 * _74.threshold.y) + 9.9999997473787516355514526367188e-05);
+    return c * (fast::max(soft, peak - _74.threshold.x) / fast::max(peak, 9.9999997473787516355514526367188e-05));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _74 [[buffer(0)]], texture2d<float> source [[texture(0)]], sampler sourceSmplr [[sampler(0)]])
 {
     main0_out out = {};
-    float2 h = _32.texel.xy;
+    float2 h = _74.texel.xy;
     float3 param = source.sample(sourceSmplr, (in.uv + float2(0.0))).xyz;
-    float3 sum = bright(param, _32) * 4.0;
-    float3 param_1 = source.sample(sourceSmplr, (in.uv + float2(-h.x, -h.y))).xyz;
-    sum += bright(param_1, _32);
-    float3 param_2 = source.sample(sourceSmplr, (in.uv + float2(h.x, -h.y))).xyz;
-    sum += bright(param_2, _32);
-    float3 param_3 = source.sample(sourceSmplr, (in.uv + float2(-h.x, h.y))).xyz;
-    sum += bright(param_3, _32);
-    float3 param_4 = source.sample(sourceSmplr, (in.uv + float2(h.x, h.y))).xyz;
-    sum += bright(param_4, _32);
+    float3 param_1 = scrub(param);
+    float3 sum = bright(param_1, _74) * 4.0;
+    float3 param_2 = source.sample(sourceSmplr, (in.uv + float2(-h.x, -h.y))).xyz;
+    float3 param_3 = scrub(param_2);
+    sum += bright(param_3, _74);
+    float3 param_4 = source.sample(sourceSmplr, (in.uv + float2(h.x, -h.y))).xyz;
+    float3 param_5 = scrub(param_4);
+    sum += bright(param_5, _74);
+    float3 param_6 = source.sample(sourceSmplr, (in.uv + float2(-h.x, h.y))).xyz;
+    float3 param_7 = scrub(param_6);
+    sum += bright(param_7, _74);
+    float3 param_8 = source.sample(sourceSmplr, (in.uv + float2(h.x, h.y))).xyz;
+    float3 param_9 = scrub(param_8);
+    sum += bright(param_9, _74);
     out.pixel = float4(sum * 0.125, 1.0);
     return out;
 }

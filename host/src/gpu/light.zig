@@ -74,7 +74,7 @@ pub const PointLight = struct {
     pos: [2]f32,
     radius: f32,
     color: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
-    /// Multiplies the colour before it is added; the light target is RGBA8, so the sum of all lights clamps at 1.
+    /// Multiplies the colour before it is added; the light target is RGBA8, so the sum of all lights clamps at 1, unless the world is HDR (post `Config.hdr`): then the target is RGBA16F and a sum above 1 brightens.
     intensity: f32 = 1,
     /// Exponent of the falloff `(1 - d / radius) ^ falloff`: 0 is a flat disc, 1 a cone, 2 (default) a soft glow, larger
     /// values a tight hot core.
@@ -209,6 +209,8 @@ pub const State = struct {
     target: ?*sdl.SDL_GPUTexture = null,
     width: u32 = 0,
     height: u32 = 0,
+    /// The target is RGBA16F (the world target is: the sum of the lights is not clamped at 1, so lights brighten).
+    hdr: bool = false,
     /// Targets created over the drawer's life (a resize or a tier change shows here).
     created: u32 = 0,
 
@@ -221,26 +223,33 @@ pub const State = struct {
         state.target = null;
         state.width = 0;
         state.height = 0;
+        state.hdr = false;
     }
 
     /// Makes the target match the config for a world target of `world_w` x `world_h`; does nothing when it already does.
     /// Creates a texture: call it outside the compose window or inside a `Boundary`.
-    pub fn ensure(state: *State, device: dev.Device, world_w: u32, world_h: u32) !void {
+    pub fn ensure(state: *State, device: dev.Device, world_w: u32, world_h: u32, hdr: bool) !void {
         const size = targetSize(state.config, world_w, world_h);
-        if (state.target != null and state.width == size[0] and state.height == size[1]) return;
+        if (state.target != null and state.width == size[0] and state.height == size[1] and state.hdr == hdr) return;
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        const next = try device.image(size[0], size[1], 1, dev.rgba, usage, false);
+        const next = try device.image(size[0], size[1], 1, State.format(hdr), usage, false);
         state.release(device);
         state.target = next;
         state.width = size[0];
         state.height = size[1];
+        state.hdr = hdr;
         state.created += 1;
+    }
+
+    /// The light target's format: RGBA16F with an HDR world, else RGBA8.
+    pub fn format(hdr: bool) sdl.SDL_GPUTextureFormat {
+        return if (hdr) post.hdr_format else dev.rgba;
     }
 
     /// GPU memory of the target now.
     pub fn bytes(state: State) u64 {
         if (state.target == null) return 0;
-        return dev.textureBytes(state.width, state.height, 1, 1, dev.rgba);
+        return dev.textureBytes(state.width, state.height, 1, 1, State.format(state.hdr));
     }
 };
 

@@ -23,11 +23,16 @@ pub const Quality = enum {
     high,
 };
 
+/// Which effects run. `grain`, `posterize` and `tonemap` (exposure and the tonemap) default to on because they are neutral
+/// until the frame's `Params` ask for them; the first four default to off like they always did.
 pub const Effects = packed struct {
     bloom: bool = false,
     grade: bool = false,
     vignette: bool = false,
     flash: bool = false,
+    grain: bool = true,
+    posterize: bool = true,
+    tonemap: bool = true,
 };
 
 /// A tier with optional overrides.
@@ -39,15 +44,34 @@ pub const Config = struct {
     bloom_mips: ?u8 = null,
     /// Null takes the tier's.
     effects: ?Effects = null,
+    /// HDR (docs/host.md "HDR"): the world target and the bloom levels are RGBA16F, so values above 1 (lights that brighten,
+    /// stacked additive sprites) survive until the tonemap. Only the `medium` and `high` tiers run it (`low` drops it, like it
+    /// drops bloom); a GPU that cannot render to and sample RGBA16F falls back to RGBA8 (`Drawer.hdrActive`). Off: the RGBA8
+    /// path, byte-identical to before.
+    hdr: bool = false,
+    /// Pixel-art mode: the world target is this many pixels tall (the width follows the drawable's aspect) and an extra
+    /// resolve pass runs the chain at that size before a sharp-bilinear upscale. 0 is off; 16 to 8192. Needs
+    /// `scale` unset, and does nothing when the drawable is not taller than this (`pixelArt`).
+    pixel_height: u32 = 0,
 
-    pub const Resolved = struct { scale: f32, mips: u8, effects: Effects };
+    pub const Resolved = struct { scale: f32, mips: u8, effects: Effects, hdr: bool = false, pixel_height: u32 = 0 };
+
+    pub const min_pixel_height: u32 = 16;
+    pub const max_pixel_height: u32 = 8192;
+
+    /// `error.InvalidPostConfig` for a pixel height out of range or given together with `scale`.
+    pub fn validate(config: Config) !void {
+        if (config.pixel_height == 0) return;
+        if (config.pixel_height < min_pixel_height or config.pixel_height > max_pixel_height) return error.InvalidPostConfig;
+        if (config.scale != null) return error.InvalidPostConfig;
+    }
 
     pub fn resolve(config: Config) Resolved {
         const tier: Resolved = switch (config.quality) {
-            .off => .{ .scale = 1, .mips = 0, .effects = .{} },
+            .off => .{ .scale = 1, .mips = 0, .effects = .{ .grain = false, .posterize = false, .tonemap = false } },
             // Every tier draws the world at the drawable's size: a smaller target makes sprite worlds visibly soft. A
-            // game that wants one sets `Config.scale`.
-            .low => .{ .scale = 1, .mips = 0, .effects = .{ .grade = true, .vignette = true, .flash = true } },
+            // game that wants one sets `Config.scale` or `pixel_height`.
+            .low => .{ .scale = 1, .mips = 0, .effects = .{ .grade = true, .vignette = true, .flash = true, .grain = false } },
             .medium => .{ .scale = 1, .mips = 3, .effects = .{ .bloom = true, .grade = true, .vignette = true, .flash = true } },
             .high => .{ .scale = 1, .mips = 5, .effects = .{ .bloom = true, .grade = true, .vignette = true, .flash = true } },
         };
@@ -56,6 +80,8 @@ pub const Config = struct {
         if (config.bloom_mips) |mips| out.mips = @min(mips, max_mips);
         if (config.effects) |effects| out.effects = effects;
         if (out.mips == 0) out.effects.bloom = false;
+        out.hdr = config.hdr and (config.quality == .medium or config.quality == .high);
+        out.pixel_height = if (config.quality == .off) 0 else config.pixel_height;
         return out;
     }
 
@@ -129,6 +155,12 @@ pub const Grade = struct {
     /// downwards, red across. Null or strength 0 skips the grade.
     lut: ?Texture = null,
     strength: f32 = 0,
+    /// Palette snapping: look up the nearest lattice cell instead of blending the eight around it, so a LUT authored as
+    /// "nearest palette colour" maps every pixel to exactly one palette entry (the grade runs after the tonemap, in display space).
+    nearest: bool = false,
+    /// With `nearest`: amplitude (0 to 1 of one cell step) of an 8 x 8 Bayer offset added before the lookup, which dithers
+    /// between palette entries. `Posterize.origin` anchors the pattern.
+    dither: f32 = 0,
 };
 
 pub const Vignette = struct {
@@ -146,6 +178,44 @@ pub const Flash = struct {
     amount: f32 = 0,
 };
 
+/// The tonemap that brings HDR values to the display range (docs/host.md "HDR"). Both run on linear light (the encoded
+/// world value decoded with gamma 2.2) and encode the result again.
+pub const Tonemap = enum(u8) {
+    /// `neutral_2d` when the world target is HDR, `none` otherwise.
+    auto,
+    /// A clamp to 0..1: the legacy behaviour.
+    none,
+    /// Khronos PBR Neutral: colours below 0.76 stay (almost) as they are, brighter ones roll off towards white.
+    pbr_neutral,
+    /// AgX: a filmic S-curve over 16.5 stops; desaturates the highlights, lifts the shadows a little.
+    agx,
+    /// AgX with the "punchy" look (power 1.35, saturation 1.4).
+    agx_punchy,
+    /// Khronos PBR Neutral without its toe offset (the 0.04 Fresnel term of PBR specular, which sprite art has no use for):
+    /// the identity below the shoulder start (0.76 in linear light, 0.88 as an encoded value) and only the highlights roll
+    /// off. What `auto` means under HDR; `pbr_neutral` stays the exact Khronos curve for 3D.
+    neutral_2d,
+};
+
+/// Posterize: quantize each channel to `levels` values, optionally with an 8 x 8 Bayer ordered dither.
+pub const Posterize = struct {
+    /// Levels per channel, 2 to 256; below 2 is off.
+    levels: u16 = 0,
+    /// 0 to 1: how much of the Bayer pattern offsets the rounding (0 plain rounding, 1 full ordered dither).
+    dither: f32 = 0,
+    /// The pattern is stable in pixels of the pass it runs in (the screen, or the low-res target in pixel-art mode), so it never
+    /// moves with the camera sub-pixel offset. Add the camera's whole low-res position here (mod 8 is enough) to lock it to the world instead.
+    origin: [2]i32 = .{ 0, 0 },
+};
+
+/// Film grain: uniform noise added before the posterize, hashed from the pixel and `seed` (pass the frame index), so a frame
+/// is exactly reproducible.
+pub const Grain = struct {
+    /// Peak-to-peak amplitude in 0 to 1 colour units; 0 is off.
+    strength: f32 = 0,
+    seed: u32 = 0,
+};
+
 /// Per-frame parameters of `Layer.post`. Every effect is neutral at its defaults, so `.{}` is a plain copy of the world
 /// target to the screen. Plain data: filling it allocates nothing.
 pub const Params = struct {
@@ -153,6 +223,20 @@ pub const Params = struct {
     grade: Grade = .{},
     vignette: Vignette = .{},
     flash: Flash = .{},
+    /// Exposure in stops (EV): the world and the bloom are scaled by 2^exposure_ev before the tonemap. 0 is neutral.
+    exposure_ev: f32 = 0,
+    tonemap: Tonemap = .auto,
+    posterize: Posterize = .{},
+    grain: Grain = .{},
+    /// Pixel-art mode: the camera's fractional offset in low-res pixels, `camera - snapped_camera` (the world was drawn with
+    /// the camera snapped to the low-res grid). The upscale slides the image by it: positive moves the picture left and up.
+    subpixel: [2]f32 = .{ 0, 0 },
+
+    /// A parameter of the HDR and look additions is set (the digest then covers them; frames without them keep their golden).
+    pub fn extended(p: Params) bool {
+        return p.exposure_ev != 0 or p.tonemap != .auto or p.posterize.levels >= 2 or p.grain.strength != 0 or
+            p.subpixel[0] != 0 or p.subpixel[1] != 0 or p.grade.nearest or p.grade.dither != 0;
+    }
 };
 
 pub const Pass = union(enum) {
@@ -163,9 +247,20 @@ pub const Pass = union(enum) {
     down: u8,
     /// Bloom level `i`, from level `i + 1`, added into level `i`.
     up: u8,
+    /// Pixel-art mode: the chain (exposure to posterize) at the world target's size into the RGBA8 look target; the primary
+    /// pass then only upscales it.
+    resolve,
     /// The light pass (docs/host.md "2D lighting"): draws the frame's lights into the light target, cleared to the ambient
     /// colour. It runs before the world pass, which multiplies the target onto the world at its end.
     light,
+
+    /// A pass the shader draws alone (a fullscreen triangle, no runs): the bloom levels and the resolve.
+    pub fn isChain(pass: Pass) bool {
+        return switch (pass) {
+            .down, .up, .resolve => true,
+            else => false,
+        };
+    }
 };
 
 /// Layout of the `Params` block in post-composite.frag.
@@ -174,6 +269,14 @@ pub const CompositeUniform = extern struct {
     vignette: [4]f32,
     shape: [4]f32,
     grade: [4]f32,
+    look: [4]f32,
+    fx: [4]f32,
+};
+
+/// Layout of the `Params` block in post-upscale.frag.
+pub const UpscaleUniform = extern struct {
+    size: [4]f32,
+    shift: [4]f32,
 };
 
 /// Layout of the `Params` blocks in post-down.frag (texel, threshold) and post-up.frag (texel, with the scatter in z).
@@ -190,14 +293,29 @@ fn clamp01(v: f32) f32 {
     return if (std.math.isNan(v)) 0 else std.math.clamp(v, 0, 1);
 }
 
+/// The shader's tonemap code for `tonemap` over a world target that is (`hdr`) or is not HDR.
+pub fn tonemapMode(tonemap: Tonemap, hdr: bool) f32 {
+    return switch (tonemap) {
+        .auto => if (hdr) 4 else 0,
+        .none => 0,
+        .pbr_neutral => 1,
+        .agx => 2,
+        .agx_punchy => 3,
+        .neutral_2d => 4,
+    };
+}
+
 /// The composite pass's uniform block for `params` under `effects`. `bloom` says the chain ran and its level 0 is
-/// bound; `lut_size` is the LUT's N, or 0 when there is none. An effect that is off or at zero gets a zero amount,
-/// which the shader skips with a branch.
-pub fn compositeUniform(params: Params, effects: Effects, bloom: bool, lut_size: u32) CompositeUniform {
+/// bound; `lut_size` is the LUT's N, or 0 when there is none; `hdr` says the world target is RGBA16F (it picks the
+/// tonemap of `Tonemap.auto`). An effect that is off or at zero gets a neutral value, which the shader skips with a branch.
+pub fn compositeUniform(params: Params, effects: Effects, bloom: bool, lut_size: u32, hdr: bool) CompositeUniform {
     const v = params.vignette;
     const f = params.flash;
     const grade_on = effects.grade and lut_size >= 2 and params.grade.lut != null;
     const end = @max(v.radius + @max(v.softness, 0.0001), v.radius + 0.0001);
+    const ev = if (std.math.isFinite(params.exposure_ev)) std.math.clamp(params.exposure_ev, -16, 16) else 0;
+    const levels: u16 = @min(params.posterize.levels, 256);
+    const origin = params.posterize.origin;
     return .{
         .flash = .{ unit(f.color.r), unit(f.color.g), unit(f.color.b), if (effects.flash) clamp01(f.amount) else 0 },
         .vignette = .{ unit(v.color.r), unit(v.color.g), unit(v.color.b), if (effects.vignette) clamp01(v.intensity) else 0 },
@@ -207,7 +325,33 @@ pub fn compositeUniform(params: Params, effects: Effects, bloom: bool, lut_size:
             if (bloom and effects.bloom) @max(params.bloom.intensity, 0) else 0,
             if (grade_on) clamp01(params.grade.strength) else 0,
         },
-        .grade = .{ @floatFromInt(lut_size), 0, 0, 0 },
+        .grade = .{ @floatFromInt(lut_size), if (params.grade.nearest) 1 else 0, clamp01(params.grade.dither), 0 },
+        .look = .{
+            if (effects.tonemap and ev != 0) std.math.exp2(ev) else 1,
+            if (effects.tonemap) tonemapMode(params.tonemap, hdr) else 0,
+            if (effects.posterize and levels >= 2) @floatFromInt(levels - 1) else 0,
+            clamp01(params.posterize.dither),
+        },
+        .fx = .{
+            if (effects.grain and std.math.isFinite(params.grain.strength)) @max(params.grain.strength, 0) else 0,
+            @floatFromInt(params.grain.seed & 0xffffff),
+            @floatFromInt(@mod(origin[0], 8)),
+            @floatFromInt(@mod(origin[1], 8)),
+        },
+    };
+}
+
+/// The upscale pass's uniform block: the look target's size, the screen pixels per look texel, and the camera's sub-pixel shift.
+pub fn upscaleUniform(look_w: u32, look_h: u32, out_w: u32, out_h: u32, logical: [2]u32, subpixel: [2]f32) UpscaleUniform {
+    const w: f32 = @floatFromInt(look_w);
+    const h: f32 = @floatFromInt(look_h);
+    const px = @as(f32, @floatFromInt(logical[0])) / w;
+    const py = @as(f32, @floatFromInt(logical[1])) / h;
+    const sx = if (std.math.isFinite(subpixel[0])) std.math.clamp(subpixel[0], -8, 8) else 0;
+    const sy = if (std.math.isFinite(subpixel[1])) std.math.clamp(subpixel[1], -8, 8) else 0;
+    return .{
+        .size = .{ @as(f32, @floatFromInt(out_w)) / px, @as(f32, @floatFromInt(out_h)) / py, px, py },
+        .shift = .{ sx, sy, w, h },
     };
 }
 
@@ -226,12 +370,82 @@ pub fn mipSize(w: u32, h: u32, i: usize) [2]u32 {
     return .{ @max(1, (w + round) >> shift), @max(1, (h + round) >> shift) };
 }
 
-/// The world target's size for a drawable of `out_w` x `out_h`.
+/// Whether pixel-art mode runs for a drawable `out_h` tall: a pixel height is set and the drawable is taller than it.
+pub fn pixelArt(config: Config, out_h: u32) bool {
+    const height = config.resolve().pixel_height;
+    return height != 0 and height < out_h;
+}
+
+/// Pixel-art mode's visible world size in low-res pixels: `pixel_height` tall, as wide as the drawable's aspect needs to
+/// cover it (rounded up, so the upscale never runs out of picture).
+fn pixelVisible(config: Config, out_w: u32, out_h: u32) [2]u32 {
+    const height = config.resolve().pixel_height;
+    const wide = (@as(u64, out_w) * height + out_h - 1) / out_h;
+    return .{ @intCast(@max(1, wide)), height };
+}
+
+/// The world target's size for a drawable of `out_w` x `out_h`: the drawable times the tier's scale, or in pixel-art mode
+/// the visible low-res size plus one texel of overscan on the right and bottom, which the sub-pixel shift of the upscale
+/// slides into view (the picture moves left and up by `Params.subpixel`, so the edge never repeats).
 pub fn physicalSize(config: Config, out_w: u32, out_h: u32) [2]u32 {
+    if (pixelArt(config, out_h)) {
+        const vis = pixelVisible(config, out_w, out_h);
+        return .{ vis[0] + 1, vis[1] + 1 };
+    }
     const scale = config.resolve().scale;
     const w: f32 = @floatFromInt(out_w);
     const h: f32 = @floatFromInt(out_h);
     return .{ @max(1, @as(u32, @intFromFloat(@round(w * scale)))), @max(1, @as(u32, @intFromFloat(@round(h * scale)))) };
+}
+
+/// The logical size the world and light passes draw in (layer units, which are drawable pixels): the drawable, or in
+/// pixel-art mode the drawable plus the overscan texel's width and height, so a layer unit stays a drawable pixel.
+pub fn logicalSize(config: Config, out_w: u32, out_h: u32) [2]u32 {
+    if (!pixelArt(config, out_h)) return .{ out_w, out_h };
+    const vis = pixelVisible(config, out_w, out_h);
+    return .{ out_w + (out_w + vis[0] - 1) / vis[0], out_h + (out_h + vis[1] - 1) / vis[1] };
+}
+
+/// Pixel-art mode: layer units (the drawable's pixels) per low-res pixel, per axis (`logicalSize / physicalSize`, a little
+/// off `out / visible` when that is not a whole number). A game snaps its camera to a multiple of this and passes the
+/// remainder, in low-res pixels, as `Params.subpixel`. Null when the mode is off.
+pub fn pixelScale(config: Config, out_w: u32, out_h: u32) ?[2]f32 {
+    if (!pixelArt(config, out_h)) return null;
+    const size = physicalSize(config, out_w, out_h);
+    const logical = logicalSize(config, out_w, out_h);
+    return .{ @as(f32, @floatFromInt(logical[0])) / @as(f32, @floatFromInt(size[0])), @as(f32, @floatFromInt(logical[1])) / @as(f32, @floatFromInt(size[1])) };
+}
+
+/// The format of the world target (and the bloom levels and the light target).
+pub const WorldFormat = enum { rgba8, rgba16f };
+
+pub const hdr_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+
+/// What the GPU says about RGBA16F. Vulkan makes linear filtering and blending of RGBA16F mandatory and Metal always has
+/// them, so render-target and sampler support (the two things `SDL_GPUTextureSupportsFormat` can tell) is the whole check.
+pub const FormatSupport = struct {
+    color_target: bool = true,
+    sampled: bool = true,
+};
+
+pub fn queryHdrSupport(device: *sdl.SDL_GPUDevice) FormatSupport {
+    return .{
+        .color_target = sdl.SDL_GPUTextureSupportsFormat(device, hdr_format, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER),
+        .sampled = sdl.SDL_GPUTextureSupportsFormat(device, hdr_format, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER),
+    };
+}
+
+/// The world format a request gets: RGBA16F when asked for and the GPU can render to it and sample it, else the RGBA8 fallback
+/// (values clamp at 1, lights only multiply, the tonemap `auto` is `none`).
+pub fn worldFormat(hdr_requested: bool, support: FormatSupport) WorldFormat {
+    return if (hdr_requested and support.color_target and support.sampled) .rgba16f else .rgba8;
+}
+
+pub fn formatOf(world: WorldFormat) sdl.SDL_GPUTextureFormat {
+    return switch (world) {
+        .rgba8 => dev.rgba,
+        .rgba16f => hdr_format,
+    };
 }
 
 /// Bloom levels that run for a world target of `w` x `h`: the tier's, but never below one texel.
@@ -250,6 +464,12 @@ pub const State = struct {
     world: ?*sdl.SDL_GPUTexture = null,
     mips: [max_mips]?*sdl.SDL_GPUTexture = @splat(null),
     mip_count: u8 = 0,
+    /// Pixel-art mode's RGBA8 look target (the chain's result at the world target's size); null otherwise.
+    look: ?*sdl.SDL_GPUTexture = null,
+    /// The world target and the bloom levels are RGBA16F (the request was granted: `worldFormat`).
+    hdr: bool = false,
+    /// What the GPU can do with RGBA16F; `Drawer.enablePost` queries it. A test sets it to force the RGBA8 fallback.
+    support: FormatSupport = .{},
     /// The drawable the targets were made for, and the world target's size.
     out_w: u32 = 0,
     out_h: u32 = 0,
@@ -280,6 +500,9 @@ pub const State = struct {
             if (m.*) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             m.* = null;
         }
+        if (state.look) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+        state.look = null;
+        state.hdr = false;
         state.world = null;
         state.mip_count = 0;
         state.width = 0;
@@ -295,21 +518,29 @@ pub const State = struct {
         const config = state.effective();
         const size = physicalSize(config, out_w, out_h);
         const mips = mipCount(config, size[0], size[1]);
-        if (state.world != null and state.width == size[0] and state.height == size[1] and state.mip_count == mips) {
+        const hdr = state.wantsHdr();
+        const pixel = pixelArt(config, out_h);
+        if (state.world != null and state.width == size[0] and state.height == size[1] and state.mip_count == mips and state.hdr == hdr and (state.look != null) == pixel) {
             state.out_w = out_w;
             state.out_h = out_h;
             return;
         }
-        var next: State = .{ .enabled = state.enabled, .config = state.config, .created = state.created, .calls = state.calls, .last_made = state.last_made, .streak = state.streak, .warned = state.warned };
+        var next: State = .{ .enabled = state.enabled, .config = state.config, .support = state.support, .created = state.created, .calls = state.calls, .last_made = state.last_made, .streak = state.streak, .warned = state.warned };
         errdefer next.release(device);
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        next.world = try device.image(size[0], size[1], 1, dev.rgba, usage, false);
+        const format = formatOf(if (hdr) .rgba16f else .rgba8);
+        next.world = try device.image(size[0], size[1], 1, format, usage, false);
         next.created += 1;
+        next.hdr = hdr;
         for (0..mips) |i| {
             const s = mipSize(size[0], size[1], i);
-            next.mips[i] = try device.image(s[0], s[1], 1, dev.rgba, usage, false);
+            next.mips[i] = try device.image(s[0], s[1], 1, format, usage, false);
             next.created += 1;
             next.mip_count = @intCast(i + 1);
+        }
+        if (pixel) {
+            next.look = try device.image(size[0], size[1], 1, dev.rgba, usage, false);
+            next.created += 1;
         }
         next.width = size[0];
         next.height = size[1];
@@ -328,12 +559,148 @@ pub const State = struct {
     /// GPU memory of the targets now.
     pub fn bytes(state: State) u64 {
         if (state.world == null) return 0;
-        var total = dev.textureBytes(state.width, state.height, 1, 1, dev.rgba);
+        const format = formatOf(if (state.hdr) .rgba16f else .rgba8);
+        var total = dev.textureBytes(state.width, state.height, 1, 1, format);
         for (0..state.mip_count) |i| {
             const s = mipSize(state.width, state.height, i);
-            total += dev.textureBytes(s[0], s[1], 1, 1, dev.rgba);
+            total += dev.textureBytes(s[0], s[1], 1, 1, format);
         }
+        if (state.look != null) total += dev.textureBytes(state.width, state.height, 1, 1, dev.rgba);
         return total;
+    }
+
+    /// The effective config asks for HDR and the GPU can do it.
+    pub fn wantsHdr(state: State) bool {
+        return worldFormat(state.effective().resolve().hdr, state.support) == .rgba16f;
+    }
+
+    /// The world target's format now (or the one the next `ensure` makes).
+    pub fn worldTargetFormat(state: State) sdl.SDL_GPUTextureFormat {
+        return formatOf(if (state.hdr) .rgba16f else .rgba8);
+    }
+};
+
+/// CPU versions of the composite shader's maths, for tests and for a game that wants the same numbers (a thumbnail, a
+/// replay check). The shader (`shaders/post-composite.frag`) is the reference they are tested against.
+pub const reference = struct {
+    pub fn toLinear(c: [3]f32) [3]f32 {
+        return .{ std.math.pow(f32, @max(c[0], 0), 2.2), std.math.pow(f32, @max(c[1], 0), 2.2), std.math.pow(f32, @max(c[2], 0), 2.2) };
+    }
+
+    pub fn toDisplay(c: [3]f32) [3]f32 {
+        return .{ std.math.pow(f32, @max(c[0], 0), 1.0 / 2.2), std.math.pow(f32, @max(c[1], 0), 1.0 / 2.2), std.math.pow(f32, @max(c[2], 0), 1.0 / 2.2) };
+    }
+
+    /// Khronos PBR Neutral on linear light (the published formula); `toe` false leaves out the offset (Neutral 2D).
+    pub fn pbrNeutral(in: [3]f32, toe: bool) [3]f32 {
+        const start = 0.8 - 0.04;
+        const desaturation = 0.15;
+        var c = in;
+        const x = @min(c[0], @min(c[1], c[2]));
+        const offset: f32 = if (!toe) 0 else if (x < 0.08) x - 6.25 * x * x else 0.04;
+        for (&c) |*v| v.* -= offset;
+        const peak = @max(c[0], @max(c[1], c[2]));
+        if (peak < start) return c;
+        const d = 1 - start;
+        const new_peak = 1 - d * d / (peak + d - start);
+        for (&c) |*v| v.* *= new_peak / peak;
+        const g = 1 - 1 / (desaturation * (peak - new_peak) + 1);
+        for (&c) |*v| v.* = v.* + (new_peak - v.*) * g;
+        return c;
+    }
+
+    const agx_inset = [3][3]f32{
+        .{ 0.842479062, 0.0784336, 0.079223745 },
+        .{ 0.042328242, 0.878468636, 0.079166127 },
+        .{ 0.042375655, 0.0784336, 0.879142974 },
+    };
+    const agx_outset = [3][3]f32{
+        .{ 1.196879005, -0.098020881, -0.099029744 },
+        .{ -0.052896852, 1.15190313, -0.098961177 },
+        .{ -0.052971636, -0.09804345, 1.151073673 },
+    };
+
+    fn mul3(m: [3][3]f32, v: [3]f32) [3]f32 {
+        return .{
+            m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        };
+    }
+
+    fn agxCurve(x: f32) f32 {
+        const x0: f32 = 0.606060606;
+        if (x < x0) return 0.5 * std.math.pow(f32, x / x0, 2.06);
+        return 1 - 0.5 * std.math.pow(f32, (1 - x) / (1 - x0), 1.34);
+    }
+
+    /// AgX (inset, log2 encode, our S-curve, optional punchy look, outset) on linear light; the result is display-encoded.
+    pub fn agx(in: [3]f32, punchy: bool) [3]f32 {
+        var c = mul3(agx_inset, in);
+        for (&c) |*v| v.* = std.math.clamp((@log2(@max(v.*, 1e-10)) + 12.47393) / 16.5, 0, 1);
+        for (&c) |*v| v.* = agxCurve(v.*);
+        if (punchy) {
+            for (&c) |*v| v.* = std.math.pow(f32, v.*, 1.35);
+            const luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            for (&c) |*v| v.* = luma + 1.4 * (v.* - luma);
+        }
+        c = mul3(agx_outset, c);
+        for (&c) |*v| v.* = std.math.clamp(v.*, 0, 1);
+        return c;
+    }
+
+    /// The whole tonemap step on an encoded colour, as the composite does it (`mode` is `tonemapMode`).
+    pub fn tonemap(c: [3]f32, mode: u8) [3]f32 {
+        return switch (mode) {
+            0 => c,
+            1 => toDisplay(pbrNeutral(toLinear(c), true)),
+            4 => toDisplay(pbrNeutral(toLinear(c), false)),
+            else => agx(toLinear(c), mode == 3),
+        };
+    }
+
+    /// The Bayer threshold of pixel (x, y) in (0, 1), by the recursive definition M(2n) = [[4M, 4M + 2], [4M + 3, 4M + 1]].
+    pub fn bayer8(x: i32, y: i32) f32 {
+        const m2 = [2][2]u32{ .{ 0, 2 }, .{ 3, 1 } };
+        const px: u32 = @intCast(@mod(x, 8));
+        const py: u32 = @intCast(@mod(y, 8));
+        const m4 = struct {
+            fn at(a: u32, b: u32, m: [2][2]u32) u32 {
+                return 4 * m[(b >> 0) & 1][(a >> 0) & 1] + m[(b >> 1) & 1][(a >> 1) & 1];
+            }
+        }.at;
+        // M8[y][x] = 4 * M4[y mod 4][x mod 4] + M2[(y div 4)][(x div 4)], with M4 from M2 the same way.
+        const low = m4(px & 3, py & 3, m2);
+        const v = 4 * low + m2[(py >> 2) & 1][(px >> 2) & 1];
+        return (@as(f32, @floatFromInt(v)) + 0.5) / 64.0;
+    }
+
+    /// The grain hash (lowbias32, keyed by pixel and seed): a value in [0, 1).
+    pub fn hash01(x: u32, y: u32, seed: u32) f32 {
+        var h: u32 = (x *% 1597334677) ^ (y *% 3812015801) ^ (seed *% 2654435761);
+        h ^= h >> 16;
+        h *%= 0x7feb352d;
+        h ^= h >> 15;
+        h *%= 0x846ca68b;
+        h ^= h >> 16;
+        return @as(f32, @floatFromInt(h >> 8)) * (1.0 / 16777216.0);
+    }
+
+    /// Posterize one channel to `levels` values with the Bayer threshold `t` (0.5 is plain rounding).
+    pub fn posterize(v: f32, levels: u32, dither: f32, bayer: f32) f32 {
+        const steps: f32 = @floatFromInt(levels - 1);
+        const t = 0.5 + (bayer - 0.5) * dither;
+        return @floor(std.math.clamp(v, 0, 1) * steps + t) / steps;
+    }
+
+    /// Sharp-bilinear: the source position (in texels, sample centres at +0.5) the upscale reads for the texel position
+    /// `texel` (output position scaled to the source, plus the sub-pixel shift) at `scale` output pixels per texel.
+    pub fn sharpBilinear(texel: f32, scale: f32) f32 {
+        const s = @max(scale, 1);
+        const base = @floor(texel);
+        const range = 0.5 - 0.5 / s;
+        const d = (texel - base) - 0.5;
+        return base + (d - std.math.clamp(d, -range, range)) * s + 0.5;
     }
 };
 
@@ -425,4 +792,148 @@ test "default tier by device name" {
             return err;
         };
     }
+}
+
+test "HDR and pixel-art config: validation, tier gating, sizes" {
+    try (Config{}).validate();
+    try (Config{ .pixel_height = 360 }).validate();
+    try std.testing.expectError(error.InvalidPostConfig, (Config{ .pixel_height = 8 }).validate());
+    try std.testing.expectError(error.InvalidPostConfig, (Config{ .pixel_height = 9000 }).validate());
+    try std.testing.expectError(error.InvalidPostConfig, (Config{ .pixel_height = 360, .scale = 0.5 }).validate());
+    // HDR runs at medium and high only; the default is off.
+    try std.testing.expect(!(Config{ .quality = .medium }).resolve().hdr);
+    try std.testing.expect((Config{ .quality = .medium, .hdr = true }).resolve().hdr);
+    try std.testing.expect((Config{ .quality = .high, .hdr = true }).resolve().hdr);
+    try std.testing.expect(!(Config{ .quality = .low, .hdr = true }).resolve().hdr);
+    try std.testing.expect(!(Config{ .quality = .off, .hdr = true, .pixel_height = 360 }).resolve().hdr);
+    try std.testing.expectEqual(@as(u32, 0), (Config{ .quality = .off, .pixel_height = 360 }).resolve().pixel_height);
+    // Grain is off on the low tier; posterize and the tonemap stay.
+    try std.testing.expect(!(Config{ .quality = .low }).resolve().effects.grain);
+    try std.testing.expect((Config{ .quality = .low }).resolve().effects.posterize);
+    try std.testing.expect((Config{ .quality = .medium }).resolve().effects.grain);
+    // 1080 x 2400 portrait at 360 tall: 162 visible texels wide (rounded up), 6.667 px per texel, plus one overscan texel.
+    const pixel: Config = .{ .quality = .medium, .pixel_height = 360 };
+    try std.testing.expectEqual([2]u32{ 163, 361 }, physicalSize(pixel, 1080, 2400));
+    try std.testing.expectEqual([2]u32{ 641, 361 }, physicalSize(pixel, 1920, 1080));
+    try std.testing.expectEqual([2]u32{ 801, 361 }, physicalSize(pixel, 2400, 1080));
+    try std.testing.expectEqual([2]u32{ 1923, 1083 }, logicalSize(pixel, 1920, 1080));
+    try std.testing.expectEqual([2]u32{ 1087, 2407 }, logicalSize(pixel, 1080, 2400));
+    const scale = pixelScale(pixel, 1920, 1080).?;
+    try std.testing.expectEqual(@as(f32, 3), scale[0]);
+    try std.testing.expectEqual(@as(f32, 3), scale[1]);
+    // The logical size is a whole number of texels per axis only when the scale is: portrait is a hair off 6.667.
+    const portrait = pixelScale(pixel, 1080, 2400).?;
+    try std.testing.expect(@abs(portrait[0] - 6.667) < 0.01 and @abs(portrait[1] - 6.667) < 0.01);
+    // The drawable is not taller than the pixel height: the mode is off and the world is the drawable's size.
+    try std.testing.expect(pixelScale(pixel, 400, 300) == null);
+    try std.testing.expectEqual([2]u32{ 400, 300 }, physicalSize(pixel, 400, 300));
+    try std.testing.expectEqual([2]u32{ 1280, 720 }, physicalSize(.{ .quality = .medium }, 1280, 720));
+    try std.testing.expectEqual([2]u32{ 1280, 720 }, logicalSize(.{ .quality = .medium }, 1280, 720));
+}
+
+test "the RGBA16F format fallback" {
+    try std.testing.expectEqual(WorldFormat.rgba16f, worldFormat(true, .{}));
+    try std.testing.expectEqual(WorldFormat.rgba8, worldFormat(false, .{}));
+    try std.testing.expectEqual(WorldFormat.rgba8, worldFormat(true, .{ .color_target = false }));
+    try std.testing.expectEqual(WorldFormat.rgba8, worldFormat(true, .{ .sampled = false }));
+    var state: State = .{ .enabled = true, .config = .{ .quality = .medium, .hdr = true } };
+    try std.testing.expect(state.wantsHdr());
+    state.support = .{ .color_target = false };
+    try std.testing.expect(!state.wantsHdr());
+    state.support = .{};
+    state.config.quality = .low;
+    try std.testing.expect(!state.wantsHdr());
+    // Resident bytes follow the format: RGBA16F is twice RGBA8.
+    var hdr: State = .{ .world = @ptrFromInt(1), .width = 100, .height = 50, .hdr = true };
+    var ldr = hdr;
+    ldr.hdr = false;
+    try std.testing.expectEqual(@as(u64, 100 * 50 * 8), hdr.bytes());
+    try std.testing.expectEqual(@as(u64, 100 * 50 * 4), ldr.bytes());
+    hdr.look = @ptrFromInt(2);
+    try std.testing.expectEqual(@as(u64, 100 * 50 * 12), hdr.bytes());
+}
+
+test "composite uniform: neutral by default, HDR picks the tonemap, look settings are packed" {
+    const neutral = compositeUniform(.{}, (Config{ .quality = .medium }).resolve().effects, false, 0, false);
+    try std.testing.expectEqual([4]f32{ 1, 0, 0, 0 }, neutral.look);
+    try std.testing.expectEqual([4]f32{ 0, 0, 0, 0 }, neutral.fx);
+    const effects = (Config{ .quality = .medium }).resolve().effects;
+    try std.testing.expectEqual(@as(f32, 4), compositeUniform(.{}, effects, false, 0, true).look[1]);
+    try std.testing.expectEqual(@as(f32, 1), compositeUniform(.{ .tonemap = .pbr_neutral }, effects, false, 0, true).look[1]);
+    try std.testing.expectEqual(@as(f32, 0), compositeUniform(.{ .tonemap = .none }, effects, false, 0, true).look[1]);
+    try std.testing.expectEqual(@as(f32, 3), compositeUniform(.{ .tonemap = .agx_punchy }, effects, false, 0, false).look[1]);
+    const u = compositeUniform(.{ .exposure_ev = 1, .posterize = .{ .levels = 8, .dither = 2, .origin = .{ -1, 10 } }, .grain = .{ .strength = 0.1, .seed = 7 } }, effects, false, 0, false);
+    try std.testing.expectEqual(@as(f32, 2), u.look[0]);
+    try std.testing.expectEqual(@as(f32, 7), u.look[2]);
+    try std.testing.expectEqual(@as(f32, 1), u.look[3]);
+    try std.testing.expectEqual([4]f32{ 0.1, 7, 7, 2 }, u.fx);
+    // An effect the tier turned off is neutral whatever the frame asks for.
+    const off = compositeUniform(.{ .exposure_ev = 1, .tonemap = .agx, .posterize = .{ .levels = 8 }, .grain = .{ .strength = 1 } }, (Config{ .quality = .off }).resolve().effects, false, 0, true);
+    try std.testing.expectEqual([4]f32{ 1, 0, 0, 0 }, off.look);
+    try std.testing.expectEqual(@as(f32, 0), off.fx[0]);
+    try std.testing.expect(!(Params{}).extended());
+    try std.testing.expect((Params{ .subpixel = .{ 0.5, 0 } }).extended());
+}
+
+test "reference maths: Bayer, hash, tonemaps, sharp bilinear" {
+    // The 8 x 8 Bayer matrix holds each of 0..63 once, and its first row is the known one.
+    var seen: [64]bool = @splat(false);
+    for (0..8) |y| {
+        for (0..8) |x| {
+            const v: usize = @intFromFloat(reference.bayer8(@intCast(x), @intCast(y)) * 64 - 0.5);
+            try std.testing.expect(!seen[v]);
+            seen[v] = true;
+        }
+    }
+    const first_row = [8]u8{ 0, 32, 8, 40, 2, 34, 10, 42 };
+    for (first_row, 0..) |want, x| try std.testing.expectEqual(@as(f32, @floatFromInt(want)), reference.bayer8(@intCast(x), 0) * 64 - 0.5);
+    // Repeats every 8 pixels, also for negative coordinates.
+    try std.testing.expectEqual(reference.bayer8(3, 5), reference.bayer8(3 + 8, 5 - 16));
+    // The hash is uniform enough: mean near 0.5 over a patch, and the seed changes it.
+    var sum: f64 = 0;
+    for (0..64) |y| {
+        for (0..64) |x| sum += reference.hash01(@intCast(x), @intCast(y), 3);
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), sum / 4096, 0.02);
+    try std.testing.expect(reference.hash01(5, 9, 1) != reference.hash01(5, 9, 2));
+    // PBR Neutral: black stays black, a dark colour loses the 0.04 offset, white compresses below 1, hue is kept.
+    const black = reference.pbrNeutral(.{ 0, 0, 0 }, true);
+    try std.testing.expectEqual([3]f32{ 0, 0, 0 }, black);
+    const mid = reference.pbrNeutral(.{ 0.5, 0.5, 0.5 }, true);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.46), mid[0], 1e-6);
+    const bright = reference.pbrNeutral(.{ 8, 4, 2 }, true);
+    try std.testing.expect(bright[0] < 1.0001 and bright[0] > bright[1] and bright[1] > bright[2]);
+    const very = reference.pbrNeutral(.{ 1000, 1000, 1000 }, true);
+    try std.testing.expect(very[0] <= 1.0001 and very[0] > 0.99);
+    // Neutral 2D: the identity below the shoulder start, a roll-off above it, `auto` resolves to it only under HDR.
+    for ([_]f32{ 0, 0.01, 0.2, 0.5, 0.75 }) |v| {
+        const out = reference.pbrNeutral(.{ v, v * 0.5, 0 }, false);
+        try std.testing.expectEqual([3]f32{ v, v * 0.5, 0 }, out);
+        const enc = reference.tonemap(.{ 0.8, 0.5, 0.2 }, 4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.8), enc[0], 1e-5);
+    }
+    const hot = reference.tonemap(.{ 4, 2, 1 }, 4);
+    try std.testing.expect(hot[0] <= 1.0001 and hot[0] > 0.9 and hot[0] > hot[1] and hot[1] > hot[2]);
+    try std.testing.expectEqual(@as(f32, 4), tonemapMode(.auto, true));
+    try std.testing.expectEqual(@as(f32, 0), tonemapMode(.auto, false));
+    try std.testing.expectEqual(@as(f32, 4), tonemapMode(.neutral_2d, false));
+    // AgX: monotone, bounded, mid-grey near the middle.
+    var prev: f32 = -1;
+    var x: f32 = 0.001;
+    while (x < 60) : (x *= 1.3) {
+        const y = reference.agx(.{ x, x, x }, false)[0];
+        try std.testing.expect(y >= prev and y <= 1);
+        prev = y;
+    }
+    const grey = reference.agx(.{ 0.18, 0.18, 0.18 }, false);
+    try std.testing.expect(grey[0] > 0.4 and grey[0] < 0.6);
+    // Sharp bilinear: inside a texel the position is its centre; across the seam it blends over one output pixel.
+    try std.testing.expectEqual(@as(f32, 5.5), reference.sharpBilinear(5.5, 4));
+    try std.testing.expectEqual(@as(f32, 5.5), reference.sharpBilinear(5.8, 4));
+    try std.testing.expectEqual(@as(f32, 5.5), reference.sharpBilinear(5.375, 4));
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), reference.sharpBilinear(6.0, 4), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), reference.sharpBilinear(5.0, 4), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.6), reference.sharpBilinear(5.9, 4), 1e-5);
+    // A scale of 1 is plain bilinear.
+    try std.testing.expectApproxEqAbs(@as(f32, 5.8), reference.sharpBilinear(5.8, 1), 1e-5);
 }

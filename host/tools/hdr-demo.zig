@@ -1,0 +1,500 @@
+//! HDR post demo (G3-0): a dark stone hall lit by a few brightening point lights, glowing emissives that bloom, posterize and
+//! an 8 x 8 Bayer dither at 360 pixels tall, upscaled sharp-bilinear to the drawable with the camera's sub-pixel offset.
+//!
+//!   zig build hdr-demo -- --shot FILE.png [--variant NAME]            one frame (t = 3 s) of the variant, plus FILE-<name>.png for every variant
+//!   zig build hdr-demo -- --video FILE.mp4 --seconds S [--variant N]  the camera pans slowly, 60 fps, piped to ffmpeg
+//!   zig build hdr-demo -- --check                                     asserts (brightening, tonemaps, smooth pan, zero allocation)
+//!
+//! Variants compare the R3/R4 path (RGBA8 world, lights multiply and clamp) with HDR and each tonemap; the composite order is
+//! exposure, bloom, tonemap, grade, vignette, flash, grain, posterize + dither (docs/host.md "HDR post").
+const std = @import("std");
+const host = @import("gk_host");
+const gpu = host.gpu;
+const sdl = host.sdl;
+const ui = host.ui;
+
+const Color = ui.draw.Color;
+
+const canvas_w = 1280;
+const canvas_h = 720;
+const pixel_height = 360;
+const fps = 60;
+const usage = "usage: zig build hdr-demo -- [--shot FILE.png] [--video FILE.mp4 --seconds S] [--variant NAME] [--check]\n";
+
+fn rgb(r: u8, g: u8, b: u8) Color {
+    return .{ .r = r, .g = g, .b = b, .a = 255 };
+}
+
+const Variant = struct {
+    name: []const u8,
+    config: gpu.PostConfig,
+    tonemap: gpu.PostTonemap,
+    posterize: bool = true,
+};
+
+const variants = [_]Variant{
+    .{ .name = "ldr", .config = .{ .quality = .medium, .pixel_height = pixel_height }, .tonemap = .none },
+    .{ .name = "hdr-none", .config = .{ .quality = .medium, .hdr = true, .pixel_height = pixel_height }, .tonemap = .none },
+    .{ .name = "hdr-neutral2d", .config = .{ .quality = .medium, .hdr = true, .pixel_height = pixel_height }, .tonemap = .auto },
+    .{ .name = "hdr-neutral", .config = .{ .quality = .medium, .hdr = true, .pixel_height = pixel_height }, .tonemap = .pbr_neutral },
+    .{ .name = "hdr-agx", .config = .{ .quality = .medium, .hdr = true, .pixel_height = pixel_height }, .tonemap = .agx },
+    .{ .name = "hdr-agx-punchy", .config = .{ .quality = .medium, .hdr = true, .pixel_height = pixel_height }, .tonemap = .agx_punchy },
+    .{ .name = "hdr-neutral2d-clean", .config = .{ .quality = .medium, .hdr = true, .pixel_height = pixel_height }, .tonemap = .auto, .posterize = false },
+};
+const hero = 2;
+
+fn variantByName(name: []const u8) ?usize {
+    for (variants, 0..) |v, i| if (std.mem.eql(u8, v.name, name)) return i;
+    return null;
+}
+
+fn hash2(x: i32, y: i32) u32 {
+    var h: u32 = @bitCast(x *% 374761393 +% y *% 668265263);
+    h = (h ^ (h >> 13)) *% 1274126177;
+    return h ^ (h >> 16);
+}
+
+/// The scene at time `t`: world positions are in low-res pixels (texels), the camera pans right and sways; everything is
+/// drawn relative to the snapped camera in drawable pixels, and the fraction goes to the upscale as `Params.subpixel`.
+const Scene = struct {
+    lit: [3072]gpu.World = undefined,
+    lit_n: usize = 0,
+    emissive: [96]gpu.World = undefined,
+    emissive_n: usize = 0,
+    lights: [16]gpu.PointLight = undefined,
+    light_n: usize = 0,
+    subpixel: [2]f32 = .{ 0, 0 },
+
+    const tile = 16;
+    const period = 210;
+    const cam_speed = 9.0;
+
+    fn camera(t: f32) [2]f32 {
+        return .{ 40 + cam_speed * t, 30 + 4 * @sin(t * 0.45) };
+    }
+
+    fn solidAt(list: []gpu.World, n: *usize, scale: f32, snapped: [2]f32, x: f32, y: f32, w: f32, h: f32, c: Color) void {
+        list[n.*] = .{ .solid = .{ .dst = .{ .x = (x - snapped[0]) * scale, .y = (y - snapped[1]) * scale, .w = w * scale, .h = h * scale }, .tint = c } };
+        n.* += 1;
+    }
+
+    fn build(s: *Scene, t: f32, scale: f32) void {
+        const cam = camera(t);
+        const snapped: [2]f32 = .{ @floor(cam[0]), @floor(cam[1]) };
+        s.subpixel = .{ cam[0] - snapped[0], cam[1] - snapped[1] };
+        s.lit_n = 0;
+        s.emissive_n = 0;
+        // Floor: grey stone tiles with a dark mortar line, 16 texels wide.
+        const x0: i32 = @intFromFloat(@floor(snapped[0] / tile));
+        const y0: i32 = @intFromFloat(@floor(snapped[1] / tile));
+        var ty = y0;
+        while (ty <= y0 + 23) : (ty += 1) {
+            var tx = x0;
+            while (tx <= x0 + 41) : (tx += 1) {
+                const h = hash2(tx, ty);
+                const shade: u8 = @intCast(120 + (h & 31));
+                const warm: u8 = @intCast(h >> 8 & 7);
+                const fx: f32 = @floatFromInt(tx * tile);
+                const fy: f32 = @floatFromInt(ty * tile);
+                solidAt(&s.lit, &s.lit_n, scale, snapped, fx, fy, tile, tile, rgb(60, 62, 70));
+                solidAt(&s.lit, &s.lit_n, scale, snapped, fx + 1, fy + 1, tile - 1, tile - 1, rgb(shade + warm, shade, shade - warm));
+            }
+        }
+        // Features repeat every `period` texels along the pan: a pillar, a torch, a crystal and now and then an orbiting orb.
+        s.light_n = 0;
+        var k: i32 = @intFromFloat(@floor((snapped[0] - 60) / period));
+        const last: i32 = @intFromFloat(@floor((snapped[0] + 660) / period));
+        while (k <= last) : (k += 1) {
+            const h = hash2(k, 7);
+            const base: f32 = @floatFromInt(k * period);
+            const row: f32 = @floatFromInt(h % 90);
+            // Pillar.
+            const px = base + 70;
+            const py = 150 + row;
+            solidAt(&s.lit, &s.lit_n, scale, snapped, px, py, 14, 30, rgb(96, 92, 96));
+            solidAt(&s.lit, &s.lit_n, scale, snapped, px - 1, py - 2, 16, 5, rgb(170, 164, 160));
+            // Torch: a flickering warm light and a flame.
+            const flick = 1.0 + 0.15 * @sin(t * 11 + @as(f32, @floatFromInt(k))) + 0.1 * @sin(t * 17 + 1);
+            const tx = base + 28;
+            const torch_y = 70 + @as(f32, @floatFromInt(h >> 8 & 63));
+            const flame: u8 = @intFromFloat(190 + 65 * (0.5 + 0.5 * @sin(t * 5 + @as(f32, @floatFromInt(k)))));
+            solidAt(&s.emissive, &s.emissive_n, scale, snapped, tx, torch_y, 5, 6, rgb(255, flame, 80));
+            solidAt(&s.emissive, &s.emissive_n, scale, snapped, tx + 1, torch_y - 2, 3, 3, rgb(255, 255, 200));
+            s.addLight(.{ .pos = lightPos(tx + 2, torch_y + 3, snapped, scale), .radius = 95 * scale, .color = rgb(255, 160, 70), .intensity = 2.8 * flick, .falloff = 2 });
+            // Crystal on the pillar's side: a cold coloured light, hot core.
+            const crystals = [_]Color{ rgb(90, 220, 255), rgb(255, 90, 230), rgb(120, 255, 130) };
+            const cc = crystals[@intCast(@mod(k, 3))];
+            const cx = base + 128;
+            const cy = 40 + @as(f32, @floatFromInt(h >> 16 & 127));
+            solidAt(&s.emissive, &s.emissive_n, scale, snapped, cx, cy, 5, 9, cc);
+            solidAt(&s.emissive, &s.emissive_n, scale, snapped, cx + 1, cy + 1, 3, 4, rgb(255, 255, 255));
+            s.addLight(.{ .pos = lightPos(cx + 2, cy + 4, snapped, scale), .radius = 80 * scale, .color = cc, .intensity = 2.2, .falloff = 1.6 });
+            // An orb circling a point, on every other period.
+            if (@mod(k, 2) == 0) {
+                const orbit = t * 1.3 + @as(f32, @floatFromInt(k));
+                const ox = base + 175 + 28 * @cos(orbit);
+                const oy = 230 + 14 * @sin(orbit);
+                solidAt(&s.emissive, &s.emissive_n, scale, snapped, ox - 2, oy - 2, 4, 4, rgb(255, 255, 255));
+                s.addLight(.{ .pos = lightPos(ox, oy, snapped, scale), .radius = 60 * scale, .color = rgb(255, 230, 160), .intensity = 2.4, .falloff = 2 });
+            }
+        }
+    }
+
+    fn addLight(s: *Scene, l: gpu.PointLight) void {
+        if (s.light_n == s.lights.len) return;
+        s.lights[s.light_n] = l;
+        s.light_n += 1;
+    }
+
+    fn lightPos(x: f32, y: f32, snapped: [2]f32, scale: f32) [2]f32 {
+        return .{ (x - snapped[0]) * scale, (y - snapped[1]) * scale };
+    }
+
+    /// The layers of one frame into `storage`.
+    fn layers(s: *const Scene, v: Variant, t: f32, frame_index: u32, storage: *[5]gpu.Layer) []const gpu.Layer {
+        const params: gpu.PostParams = .{
+            .bloom = .{ .threshold = 0.6, .knee = 0.3, .intensity = 1.2, .scatter = 0.8 },
+            .vignette = .{ .intensity = 0.4 },
+            .tonemap = v.tonemap,
+            .posterize = if (v.posterize) .{ .levels = 12, .dither = 0.9 } else .{},
+            .grain = .{ .strength = if (v.posterize) 0.012 else 0, .seed = frame_index },
+            .subpixel = s.subpixel,
+        };
+        _ = t;
+        storage[0] = .post_world;
+        storage[1] = .{ .world = s.lit[0..s.lit_n] };
+        storage[2] = .{ .lights = .{ .ambient = rgb(46, 52, 82), .point = s.lights[0..s.light_n] } };
+        storage[3] = .{ .world = s.emissive[0..s.emissive_n] };
+        storage[4] = .{ .post = params };
+        return storage[0..5];
+    }
+};
+
+const Rig = struct {
+    device: gpu.Device,
+    drawer: gpu.Drawer,
+    target: gpu.Offscreen,
+    scene: Scene = .{},
+    frame: u32 = 0,
+    current: usize = 255,
+    /// Draw on the snapped camera with no sub-pixel offset (the check counts posterize levels, which the seams would blend).
+    snap: bool = false,
+
+    fn init(a: std.mem.Allocator, w: u32, h: u32) !*Rig {
+        const rig = try a.create(Rig);
+        errdefer a.destroy(rig);
+        rig.* = .{ .device = try gpu.Device.init(), .drawer = undefined, .target = undefined };
+        errdefer rig.device.deinit();
+        rig.drawer = try gpu.Drawer.init(a, rig.device, .{ .max_quads = 4096 });
+        errdefer rig.drawer.deinit();
+        try rig.drawer.enableLighting(.{ .quality = .medium, .scale = 1 });
+        try rig.drawer.enablePost(variants[hero].config);
+        rig.current = hero;
+        rig.target = try gpu.Offscreen.init(rig.device, w, h);
+        return rig;
+    }
+
+    fn deinit(rig: *Rig, a: std.mem.Allocator) void {
+        rig.target.deinit();
+        rig.drawer.deinit();
+        rig.device.deinit();
+        a.destroy(rig);
+    }
+
+    /// Selects a variant at a frame boundary (builds the RGBA16F pipelines the first time one asks for HDR).
+    fn select(rig: *Rig, index: usize) !void {
+        if (rig.current == index) return;
+        try rig.drawer.setPostConfig(variants[index].config);
+        rig.current = index;
+    }
+
+    fn render(rig: *Rig, t: f32) !gpu.Stats {
+        const v = variants[rig.current];
+        const scale = rig.drawer.postPixelScale(rig.target.width, rig.target.height) orelse .{ 1, 1 };
+        rig.scene.build(t, scale[0]);
+        if (rig.snap) rig.scene.subpixel = .{ 0, 0 };
+        var storage: [5]gpu.Layer = undefined;
+        const layers = rig.scene.layers(v, t, rig.frame, &storage);
+        rig.frame += 1;
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        const stats = try rig.drawer.render(rig.target, .{ .clear = rgb(0, 0, 0), .layers = layers });
+        try rig.drawer.wait();
+        return stats;
+    }
+};
+
+fn initOffscreen() !void {
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+}
+
+fn ensureParent(io: std.Io, path: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| {
+        if (dir.len != 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+}
+
+fn writePng(init: std.process.Init, rig: *Rig, path: []const u8) !void {
+    try ensureParent(init.io, path);
+    const path_z = try init.arena.allocator().allocSentinel(u8, path.len, 0);
+    @memcpy(path_z, path);
+    try rig.target.writePng(init.gpa, path_z);
+}
+
+fn runShot(init: std.process.Init, path: []const u8, variant: usize) !void {
+    try initOffscreen();
+    defer sdl.SDL_Quit();
+    const rig = try Rig.init(init.gpa, canvas_w, canvas_h);
+    defer rig.deinit(init.gpa);
+    try rig.drawer.warm(.{ .target = rig.target });
+    const stem = if (std.mem.endsWith(u8, path, ".png")) path[0 .. path.len - 4] else path;
+    for (variants, 0..) |v, i| {
+        try rig.select(i);
+        const stats = try rig.render(3.0);
+        const out = try std.fmt.allocPrint(init.arena.allocator(), "{s}-{s}.png", .{ stem, v.name });
+        try writePng(init, rig, out);
+        std.debug.print("hdr-demo: {s}: {d} passes, {d} draws, hdr {}, world {d} x {d}, {d} KiB of targets on {s}\n", .{
+            v.name, stats.passes, stats.draws, rig.drawer.hdrActive(), rig.drawer.post.width, rig.drawer.post.height, rig.drawer.post.bytes() / 1024, rig.device.name(),
+        });
+    }
+    try rig.select(variant);
+    _ = try rig.render(3.0);
+    try writePng(init, rig, path);
+    std.debug.print("hdr-demo: wrote {s} ({s})\n", .{ path, variants[variant].name });
+}
+
+fn runVideo(init: std.process.Init, path: []const u8, seconds: f32, variant: usize) !void {
+    try initOffscreen();
+    defer sdl.SDL_Quit();
+    const rig = try Rig.init(init.gpa, canvas_w, canvas_h);
+    defer rig.deinit(init.gpa);
+    try rig.select(variant);
+    try rig.drawer.warm(.{ .target = rig.target });
+    const arena = init.arena.allocator();
+    try ensureParent(init.io, path);
+    const argv = [_][]const u8{
+        "ffmpeg",     "-hide_banner", "-loglevel",                                        "warning", "-nostdin",    "-y",
+        "-f",         "rawvideo",     "-pixel_format",                                    "rgba",    "-video_size", std.fmt.comptimePrint("{d}x{d}", .{ canvas_w, canvas_h }),
+        "-framerate", "60",           "-i",                                               "pipe:0",  "-c:v",        "libx264",
+        "-preset",    "veryfast",     "-crf",                                             "14",      "-pix_fmt",    "yuv420p",
+        "-movflags",  "+faststart",   try std.fmt.allocPrint(arena, "file:{s}", .{path}),
+    };
+    var encoder = try std.process.spawn(init.io, .{ .argv = &argv, .stdin = .pipe, .stdout = .ignore, .stderr = .inherit });
+    defer encoder.kill(init.io);
+    const rgba = try init.gpa.alloc(u8, @as(usize, rig.target.width) * rig.target.height * 4);
+    defer init.gpa.free(rgba);
+    const frames: usize = @intFromFloat(seconds * fps);
+    for (0..frames) |i| {
+        _ = try rig.render(@as(f32, @floatFromInt(i)) / fps);
+        try rig.target.readRgba(rgba);
+        try encoder.stdin.?.writeStreamingAll(init.io, rgba);
+    }
+    encoder.stdin.?.close(init.io);
+    encoder.stdin = null;
+    const term = try encoder.wait(init.io);
+    if (term != .exited or term.exited != 0) return error.EncoderFailed;
+    const size = (try std.Io.Dir.cwd().statFile(init.io, path, .{})).size;
+    std.debug.print("hdr-demo: wrote {s} ({d} bytes), {d} frames, variant {s}\n", .{ path, size, frames, variants[variant].name });
+}
+
+// ---- --check ----
+
+fn luma(pixels: []const u8, i: usize) f32 {
+    return 0.2126 * @as(f32, @floatFromInt(pixels[i * 4])) + 0.7152 * @as(f32, @floatFromInt(pixels[i * 4 + 1])) + 0.0722 * @as(f32, @floatFromInt(pixels[i * 4 + 2]));
+}
+
+fn meanLuma(pixels: []const u8) f32 {
+    var sum: f64 = 0;
+    for (0..pixels.len / 4) |i| sum += luma(pixels, i);
+    return @floatCast(sum / @as(f64, @floatFromInt(pixels.len / 4)));
+}
+
+/// Pixels brighter than 150 of 255.
+fn brightCount(pixels: []const u8) usize {
+    var n: usize = 0;
+    for (0..pixels.len / 4) |i| n += @intFromBool(luma(pixels, i) > 150);
+    return n;
+}
+
+fn expect(ok: bool, comptime msg: []const u8, args: anytype) !void {
+    if (!ok) {
+        std.debug.print("hdr-demo check failed: " ++ msg ++ "\n", args);
+        return error.CheckFailed;
+    }
+}
+
+fn runCheck(init: std.process.Init) !void {
+    var checks: usize = 0;
+    // Headless: pass counts and a stable digest for every variant, no GPU involved.
+    {
+        var headless = try gpu.HeadlessDrawer.init(init.gpa, .{ .max_quads = 4096 });
+        defer headless.deinit();
+        try headless.enableLighting(.{ .quality = .medium, .scale = 1 });
+        try headless.enablePost(variants[hero].config);
+        var scene: Scene = .{};
+        var storage: [5]gpu.Layer = undefined;
+        var first: ?u64 = null;
+        for (variants, 0..) |v, i| {
+            try headless.setPostConfig(v.config);
+            scene.build(3.0, 2);
+            const layers = scene.layers(v, 3.0, 0, &storage);
+            const stats = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers });
+            // Light pass, world pass, 3 bloom downs, 2 ups, the resolve, the primary pass.
+            try expect(stats.passes == 1 + 1 + 3 + 2 + 1 + 1, "{s}: {d} passes", .{ v.name, stats.passes });
+            const again = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers });
+            try expect(again.draws == stats.draws and headless.digest() == headless.digest(), "{s}: unstable frame", .{v.name});
+            if (i == 0) first = headless.digest();
+            if (i == 1) try expect(headless.digest() != first.?, "HDR and LDR digests are equal", .{});
+            checks += 2;
+        }
+    }
+    try initOffscreen();
+    defer sdl.SDL_Quit();
+    var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+    const rig = Rig.init(counter.allocator(), canvas_w, canvas_h) catch |err| {
+        std.debug.print("hdr-demo check: no GPU device ({s}); headless checks passed ({d})\n", .{ @errorName(err), checks });
+        return;
+    };
+    defer rig.deinit(counter.allocator());
+    try rig.drawer.warm(.{ .target = rig.target });
+    const pixels = try init.gpa.alloc(u8, @as(usize, canvas_w) * canvas_h * 4);
+    defer init.gpa.free(pixels);
+    var means: [variants.len]f32 = undefined;
+    var bright: [variants.len]usize = undefined;
+    for (variants, 0..) |v, i| {
+        try rig.select(i);
+        rig.snap = true;
+        _ = try rig.render(3.0);
+        rig.snap = false;
+        try expect(rig.drawer.hdrActive() == v.config.hdr, "{s}: hdrActive {}", .{ v.name, rig.drawer.hdrActive() });
+        try expect(rig.drawer.post.look != null and rig.drawer.post.height == pixel_height + 1, "{s}: pixel-art target", .{v.name});
+        try rig.target.readRgba(pixels);
+        means[i] = meanLuma(pixels);
+        bright[i] = brightCount(pixels);
+        if (v.posterize) {
+            // 12 levels per channel at most (the vignette and grain run before the posterize).
+            var seen: [256]bool = @splat(false);
+            for (0..pixels.len / 4) |p| seen[pixels[p * 4]] = true;
+            var distinct: usize = 0;
+            for (seen) |s| distinct += @intFromBool(s);
+            try expect(distinct <= 12, "{s}: {d} levels in red", .{ v.name, distinct });
+            checks += 1;
+        }
+        checks += 2;
+    }
+    // Brightening lights: the HDR frame with no tonemap is brighter than the LDR one (the lights add above the albedo).
+    try expect(means[1] > means[0] * 1.05 and bright[1] > bright[0] + 2000, "HDR lights do not brighten: mean {d:.1} vs {d:.1}, bright pixels {d} vs {d}", .{ means[1], means[0], bright[1], bright[0] });
+    // Neutral 2D and PBR Neutral only compress highlights (and the latter takes its toe offset), so neither is brighter than the
+    // clamp, and the offset one is darker than the 2D one; AgX is a different curve (it lifts the mid tones), so it differs.
+    try expect(means[2] <= means[1] + 1 and means[3] <= means[2] + 0.1 and @abs(means[4] - means[1]) > 0.5, "tonemaps: neutral2d {d:.1}, neutral {d:.1}, agx {d:.1}, none {d:.1}", .{ means[2], means[3], means[4], means[1] });
+    checks += 2;
+    // A smooth pan: a white block at a fixed world position on black, camera advancing 0.25 texel per step through several
+    // snap boundaries. Its brightness-weighted centre in world pixels (output x + the camera) must not move: the sub-pixel
+    // offset hides the jumps of the snapped camera.
+    try rig.select(variants.len - 1);
+    var centroids: [24]f32 = undefined;
+    const cam_step: f32 = 0.25;
+    for (&centroids, 0..) |*c, i| {
+        const cam_x: f32 = 40.0 + cam_step * @as(f32, @floatFromInt(i));
+        const cam_y: f32 = 30.0 + cam_step * @as(f32, @floatFromInt(i));
+        const snapped = @floor(cam_x);
+        const snapped_y = @floor(cam_y);
+        // The block of the centroid test, a tall block that enters from the right edge (world x 682, past the 640 visible texels
+        // and into the overscan one) and a wide one that enters from the bottom edge (world y 392, past 360 + 30).
+        const block = [3]gpu.World{
+            .{ .solid = .{ .dst = .{ .x = (60 - snapped) * 2, .y = 100, .w = 8, .h = 16 }, .tint = rgb(255, 255, 255) } },
+            .{ .solid = .{ .dst = .{ .x = (682 - snapped) * 2, .y = 300, .w = 16, .h = 100 }, .tint = rgb(255, 255, 255) } },
+            .{ .solid = .{ .dst = .{ .x = 1000, .y = (392 - snapped_y) * 2, .w = 100, .h = 16 }, .tint = rgb(255, 255, 255) } },
+        };
+        var storage: [3]gpu.Layer = .{ .post_world, .{ .world = &block }, .{ .post = .{ .subpixel = .{ cam_x - snapped, cam_y - snapped_y } } } };
+        {
+            gpu.Guard.compose_open = true;
+            defer gpu.Guard.compose_open = false;
+            _ = try rig.drawer.render(rig.target, .{ .clear = rgb(0, 0, 0), .layers = &storage });
+        }
+        try rig.target.readRgba(pixels);
+        var sum: f64 = 0;
+        var moment: f64 = 0;
+        for (0..canvas_w) |x| {
+            const w: f64 = luma(pixels, 108 * canvas_w + x);
+            sum += w;
+            moment += w * (@as(f64, @floatFromInt(x)) + 0.5);
+        }
+        try expect(sum > 100, "step {d}: no block in the row", .{i});
+        c.* = @floatCast(moment / sum + cam_x * 2);
+        // The edge blocks come into view through the overscan texel: once their leading edge is on screen it sits where the
+        // camera says, to a pixel (an edge that repeated the last texel would be off by up to a texel, two pixels).
+        if (i >= 12) {
+            const want_x = (682 - cam_x) * 2;
+            var cross_x: usize = 0;
+            while (cross_x < canvas_w and luma(pixels, 350 * canvas_w + cross_x) < 127) cross_x += 1;
+            try expect(@abs(@as(f32, @floatFromInt(cross_x)) + 0.5 - want_x) <= 1.1, "step {d}: right-edge block at {d}, want {d:.1}", .{ i, cross_x, want_x });
+            const want_y = (392 - cam_y) * 2;
+            var cross_y: usize = 0;
+            while (cross_y < canvas_h and luma(pixels, cross_y * canvas_w + 1050) < 127) cross_y += 1;
+            try expect(@abs(@as(f32, @floatFromInt(cross_y)) + 0.5 - want_y) <= 1.1, "step {d}: bottom-edge block at {d}, want {d:.1}", .{ i, cross_y, want_y });
+        }
+    }
+    checks += 2;
+    // The world position of the crystal does not change, so the centroid in world pixels stays put to a fraction of a pixel
+    // even though the snapped camera jumps every fourth step (the sub-pixel offset hides the jumps).
+    var lo: f32 = centroids[0];
+    var hi: f32 = centroids[0];
+    for (centroids) |c| {
+        lo = @min(lo, c);
+        hi = @max(hi, c);
+    }
+    try expect(hi - lo < 0.6, "the crystal swims by {d:.2} px across the pan", .{hi - lo});
+    checks += 1;
+    // No allocation and no new GPU objects per frame once warm.
+    try rig.select(hero);
+    _ = try rig.render(0);
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    const created = rig.drawer.post.created;
+    for (0..30) |i| _ = try rig.render(@as(f32, @floatFromInt(i)) / fps);
+    try expect(counter.allocations == allocations and counter.resize_index == resizes, "allocation while rendering", .{});
+    try expect(rig.drawer.post.created == created, "targets recreated", .{});
+    checks += 2;
+    std.debug.print("hdr-demo check: {d} checks passed on {s}; mean luma ldr {d:.1}, hdr none {d:.1}, neutral2d {d:.1}, neutral {d:.1}, agx {d:.1}; pan drift {d:.2} px\n", .{ checks, rig.device.name(), means[0], means[1], means[2], means[3], means[4], hi - lo });
+}
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    var shot: ?[]const u8 = null;
+    var video: ?[]const u8 = null;
+    var seconds: f32 = 8;
+    var variant: usize = hero;
+    var check = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--check")) {
+            check = true;
+        } else if (std.mem.eql(u8, arg, "--shot") or std.mem.eql(u8, arg, "--video") or std.mem.eql(u8, arg, "--seconds") or std.mem.eql(u8, arg, "--variant")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("{s}", .{usage});
+                return error.InvalidArguments;
+            }
+            if (std.mem.eql(u8, arg, "--shot")) shot = args[i];
+            if (std.mem.eql(u8, arg, "--video")) video = args[i];
+            if (std.mem.eql(u8, arg, "--seconds")) seconds = std.fmt.parseFloat(f32, args[i]) catch return error.InvalidArguments;
+            if (std.mem.eql(u8, arg, "--variant")) variant = variantByName(args[i]) orelse {
+                std.debug.print("variants:", .{});
+                for (variants) |v| std.debug.print(" {s}", .{v.name});
+                std.debug.print("\n", .{});
+                return error.InvalidArguments;
+            };
+        } else {
+            std.debug.print("{s}", .{usage});
+            return error.InvalidArguments;
+        }
+    }
+    if (check) return runCheck(init);
+    if (shot) |path| return runShot(init, path, variant);
+    if (video) |path| return runVideo(init, path, seconds, variant);
+    std.debug.print("{s}", .{usage});
+}

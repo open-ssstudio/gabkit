@@ -1567,14 +1567,179 @@ frame is drawn after the composite, so it cannot be the cached head-UI prefix an
 
 **2D lighting** (R4) builds on this target and bracket: see [2D lighting](#2d-lighting).
 
-**Not done.** RGBA16F targets and HDR; a depth-of-field or distortion pass; automatic tier switching; MSL outputs are
+**HDR, tonemap, posterize, pixel-art mode and grain (G3-0)** are in [HDR post](#hdr-post) below.
+
+**Not done.** A depth-of-field or distortion pass; automatic tier switching; MSL outputs are
 generated and **unverified on Metal**; no Mali device measurement (the tiers, the default pick and the budget are
 provisional); the head-UI prefix after the composite.
+
+### HDR post
+
+Everything here is opt-in and neutral at its defaults: a game that sets none of it gets the RGBA8 chain above, byte for
+byte (horde default, `--post`, `--lights`, `--lights --post`, controls-demo and mask-demo shots and the combat-bench
+relay, siege, siege_materials, siege_post and siege_lit goldens are unchanged; the frame digest hashes the new data
+only when it is in use).
+
+```zig
+try drawer.enableLighting(.{ .quality = .medium });
+try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = 360 }); // at boot: builds the RGBA16F pipelines too
+// every frame, inside the post bracket:
+.{ .post = .{
+    .exposure_ev = 0,                                 // stops; scales the world and the bloom before the tonemap
+    .tonemap = .auto,                                 // .auto (= neutral_2d with HDR, none without), .none, .neutral_2d, .pbr_neutral, .agx, .agx_punchy
+    .bloom = .{ .threshold = 0.6, .knee = 0.3, .intensity = 1.2 },
+    .posterize = .{ .levels = 12, .dither = 0.9 },    // levels per channel (2 to 256); dither 0 to 1 of the 8 x 8 Bayer pattern
+    .grain = .{ .strength = 0.012, .seed = frame_index },
+    .subpixel = .{ cam_x - @floor(cam_x), cam_y - @floor(cam_y) },
+} },
+```
+
+**HDR world target.** `Config.hdr = true` makes the world target, the bloom levels and the light target RGBA16F, so
+values above 1 survive until the tonemap: stacked additive sprites, lights that brighten, emissives. Only the `medium`
+and `high` tiers run it (`low` drops it like it drops bloom). The drawer asks `SDL_GPUTextureSupportsFormat` for
+RGBA16F as a colour target and as a sampler; a GPU that cannot do both **falls back to RGBA8**: the request is accepted,
+the targets and pipelines stay RGBA8, lights clamp at 1 again, and `Tonemap.auto` is `none`. `Drawer.hdrActive()` says
+what the last frame got. Vulkan makes linear filtering and blending of RGBA16F mandatory and Metal always has them, so
+the fallback is for unusual drivers; it is tested by forcing `drawer.post.support` off. A GPU that accepts the format but
+refuses the RGBA16F pipelines takes the same road: `enablePost` / `setPostConfig` / the frame boundary log once, mark
+RGBA16F unsupported and the game keeps rendering in RGBA8 (the build never fails the call; the test forces it with
+`Drawer.fail_hdr_build`).
+
+Building the HDR pipelines costs a second pipeline set (sprites, glyphs, instanced, particles, materials, masks, lights
+and the bloom chain, all in RGBA16F). They are built at `enablePost`, or at `setPostConfig` when the game is not
+composing, or at the next frame boundary when `setPostConfig` was called while composing; never mid-frame, and nothing
+is built for a game that never asks for HDR. Registered materials and masks are added to the HDR set as they are to the
+others. `warm` binds the set on its own 1 x 1 RGBA16F target.
+
+**Effekseer in an HDR world.** Effekseer builds its pipelines lazily per target format, so an effects layer inside the
+post bracket would create its first RGBA16F pipeline mid-pass (an R1 violation). The drawer cannot warm another module's
+layer, so the game does, once, after `enablePost` and before the first frame:
+`manager.warm(effects, .{ .format = drawer.postWorldFormat() })` (RGBA16F when HDR is granted, RGBA8 after a fallback).
+Effects layers after the `post` layer draw on the screen and want the screen's format as before, so a game with both warms
+both formats. `host/tests/efk_render.zig` draws an effect in an HDR world and checks that no pipeline is created and no
+violation counted.
+
+**Brightening lights.** With HDR the light target is RGBA16F and not clamped, so `lit = albedo x (ambient + sum of lights)`
+and a sum above 1 brightens past the albedo (a light with `intensity` 2.6 does). Without HDR the multiply is as it was in
+R4: the target clamps at 1 and a light cannot brighten. Sprite (cookie) lights carry their intensity in an 8-bit tint, so
+under HDR an intensity above 1 draws the cookie again for each whole step plus the remainder (additive blending sums
+them; at most 8, one extra draw per step); without HDR it clamps at 1. The light pass and the multiply are otherwise unchanged; set
+`exposure_ev` to put the overall level where you want it.
+
+**Tonemap.** All of them run on linear light: the (display-encoded) world value is decoded with gamma 2.2, mapped, and
+encoded again. They are written from the published descriptions, not copied:
+- `neutral_2d` (what `auto` is under HDR): Khronos PBR Neutral without its toe offset. The offset (0.04, a Fresnel term of
+  PBR specular) darkens every colour of sprite art, which has no specular; without it the curve is the identity below
+  the shoulder start (0.76 in linear light, 225 as an encoded byte) and only the highlights roll off towards white and
+  desaturate a little. So an unlit sprite looks as it does without HDR, and a light that pushes it over 1 compresses
+  instead of clipping.
+- `pbr_neutral`: the exact Khronos PBR Neutral (the formula in the Khronos PBR Neutral Tone Mapper specification),
+  offset included: for 3D, where the term belongs.
+- `agx` and `agx_punchy`: an AgX-style pipeline after Troy Sobotka's AgX (the published inset matrix, a log2 encode over
+  -12.47 to +4.03 stops, our own two-segment sigmoid with the 0.18 -> 0.5 pivot, the inverse as outset matrix; punchy adds
+  power 1.35 and saturation 1.4). Close to Blender's AgX, not identical (the contrast curve differs). It maps 1.0 to
+  about 0.74 and lifts the shadows, so it wants `exposure_ev` around +0.5 to +1 for sprite art.
+- `none` clamps (the legacy behaviour).
+
+What each does to a grey, as bytes (display value in, byte out; `reference` in `src/gpu/post.zig` has the same maths and
+the tests compare GPU pixels with it):
+
+| display in | none | `neutral_2d` | `pbr_neutral` | `agx` | `agx_punchy` |
+|---|---|---|---|---|---|
+| 64 | 64 | 64 | 37 | 82 | 55 |
+| 128 | 128 | 128 | 117 | 135 | 108 |
+| 191 | 191 | 191 | 184 | 167 | 144 |
+| 225 (the `neutral_2d` shoulder) | 225 | 225 | 220 | 179 | 158 |
+| 255 (white) | 255 | 241 | 239 | 188 | 169 |
+| 1.5 (383) | 255 | 251 | 251 | 215 | 202 |
+| 4.0 | 255 | 255 | 255 | 255 | 255 |
+
+Pure white sprite pixels (255) end at 241 under `neutral_2d`: the curve has to leave room above them for HDR values, so
+whites dim by 5 percent; scale with `exposure_ev` (+0.08) or take `none` where white must stay white.
+
+**Non-finite values.** The composite and the bloom prefilter scrub the HDR world first: NaN becomes 0 and values clamp
+to 65000 (4096 for bloom, so the additive up chain cannot overflow RGBA16F). A material that outputs Inf or an
+overflowing light sum (RGBA16F tops out at 65504) therefore shows as white, or black for NaN, and never spreads as black
+squares through the bloom mips. The uniform block and the tonemap maths are `highp`, so a frame-index seed or `2^ev` does
+not lose precision on a mobile GPU that loads `mediump` uniforms as fp16.
+
+**Composite order.** bloom add (the world plus the bloom level), then exposure, then tonemap, colour grade
+LUT (display space, so existing LUTs keep working), vignette, flash, grain, posterize + dither, output. The grade,
+vignette and flash parameters are the ones above, unchanged. `Grade.nearest` snaps to the nearest LUT cell (a palette
+LUT then maps every pixel to one palette entry) and `Grade.dither` offsets the lookup by the Bayer pattern first.
+
+**Posterize and dither.** `levels` per channel, optionally with an 8 x 8 Bayer ordered dither (`dither` 0 to 1 scales
+how much of the pattern offsets the rounding). The pattern is a function of the pixel in the pass it runs in, never of
+time or the camera, so it does not swim. `Posterize.origin` shifts it; add the camera's whole position in low-res
+pixels (mod 8 is enough) to pin it to the world instead of the screen. Posterize 8 to 32 levels with a dither around 0.5
+to 1 is the pixel-art look.
+
+**Film grain.** `Grain.strength` is the peak-to-peak amplitude in 0..1 colour units, added before the posterize; the
+noise is a lowbias32 hash (Chris Wellons, public domain) of the pixel and `seed`, so a frame is reproducible from its
+frame index. One hash per pixel; `low` has no grain.
+
+**Pixel-art mode.** `Config.pixel_height = 360` (16 to 8192; not together with `scale`) makes the world target that tall
+(the width follows the drawable's aspect and is rounded up to cover it: 640 x 360 visible texels for 1920 x 1080, 162 x 360
+for 1080 x 2400) plus **one overscan texel on the right and the bottom** (641 x 361 and 163 x 361), and adds one pass. The
+world and light passes draw in a logical size larger than the drawable by that texel (layer units stay drawable pixels), so
+a layer drawn past the right or bottom edge of the screen is in the target. The chain then runs at the low-res size into an RGBA8 look target (the **resolve** pass, the composite shader), so
+posterize and dither work on low-res pixels, and the primary pass only draws the **sharp-bilinear upscale**: inside a
+texel it reads the texel's centre (nearest, integer scale gives crisp pixels), across the seam it blends over exactly one
+screen pixel, so non-integer scales stay sharp without shimmer. World layers still draw in drawable pixels (layer units),
+like at any `Config.scale`; `drawer.postPixelScale(w, h)` returns the layer units per low-res pixel
+(`post.pixelScale(config, w, h)` without a drawer; it is the logical size over the target size, a hair off
+`out / visible` when the scale is not a whole number, which is the number to snap the camera to). The mode is off when the drawable is not taller than `pixel_height`.
+
+**Sub-pixel camera.** Snap the camera to a whole number of low-res pixels (draw the world relative to
+`floor(camera)`) and pass `camera - floor(camera)` as `Params.subpixel`, in low-res pixels: the upscale slides the image
+by it (0 to 1; positive moves the picture left and up, and the overscan texel is what it slides into view, so the edges show
+real picture and never a repeat), so a slow pan moves smoothly instead of in jumps of one low-res pixel,
+and the dither stays on the low-res grid. The demo's `--check` pans a block by a quarter pixel per step through several
+snap boundaries and asserts its world position stays within 0.6 screen pixels (it measures 0.00), and that blocks entering
+through the right and bottom edges sit where the camera says, to a pixel (the overscan). Lights positioned in
+the same snapped space move with it. Normal-mapped sprite lights (`nearestLights`) compare against `gl_FragCoord` and
+are not handled in pixel-art mode, like under `Config.scale` below 1.
+
+**Tiers and cost.** The tiers stay as the table above; HDR, grain and pixel-art mode add to them:
+
+| Tier | HDR | Bloom | Posterize / tonemap | Grain | Extra passes and memory |
+|---|---|---|---|---|---|
+| `off` | no | no | no | no | none |
+| `low` | no (dropped) | no | yes | no | +1 resolve pass in pixel-art mode |
+| `medium` | opt-in | 3 levels | yes | yes | RGBA16F world and bloom levels take 2x the bytes of RGBA8; +1 resolve pass in pixel-art mode and one RGBA8 look target of the world's size |
+| `high` | opt-in | 5 levels | yes | yes | as `medium` |
+
+Posterize, tonemap, exposure and grain are branches on uniforms inside the one composite pass: zero extra passes, a few
+ALU operations (the AgX path has one `log2`, three `pow` and two 3 x 3 products per pixel; PBR Neutral a division).
+RGBA16F halves the fill rate of the world pass on bandwidth-bound mobile GPUs and doubles the tile store, which is why
+the low tier drops it. A 360-tall world is much cheaper than a full-size one (a 1080-tall drawable is 9x fewer world
+pixels at 360), so the pixel-art mode is a net saving on every tier that uses it. **Not priced on a Mali device**; on
+the demo (1280 x 720, 640 x 360 world, three lights per 210 texels, medium) lavapipe renders a frame in about 20 ms.
+The RTX 3060 bench is the owner's.
+
+**Example and tests.** `zig build hdr-demo -- --shot FILE.png` renders one frame (t = 3 s) of `--variant NAME` and one
+`FILE-<variant>.png` per variant (`ldr`, `hdr-none`, `hdr-neutral2d` (the default, `auto`), `hdr-neutral`, `hdr-agx`,
+`hdr-agx-punchy`, `hdr-neutral2d-clean`): a dark stone hall, torches, crystals and orbs with brightening lights, emissives that bloom,
+posterize 12 + dither + grain at 360 px tall. `--video FILE.mp4 --seconds S` pans the camera at 9 low-res pixels a second
+at 60 fps. `--check` (wired into `zig build test`) asserts the headless pass counts and digests, that HDR lights brighten
+the frame past the LDR path, the tonemaps, posterize levels, the smooth pan, and zero allocation and zero new targets
+per frame. `host/tests/post.zig` compares the GPU pixels with CPU references for values above 1 through every tonemap, the
+brightening light sum, posterize levels and the Bayer dither, the sharp-bilinear positions across a texel seam at
+sub-pixel offsets, dither stability under a sub-pixel shift, grain determinism, the RGBA8 fallback, config validation, the
+boundary rule for HDR set while composing, the overscan edges, `auto` against LDR for unlit art, the Inf and NaN scrub, the
+failed-build fallback, materials and masks registered after HDR, HDR toggled off and on, cookie lights above 1, and zero
+allocation. The unit tests in `src/gpu/post.zig` cover tier gating,
+sizes, the Bayer matrix and the formulas.
+
+**3D.** This is the first step of G3 (real 3D, milestone G3-0 of the G3 roadmap): the 3D renderer will draw
+into the same HDR world target and go through this chain, so a 3D game and a 2D game share tonemap, grade and
+pixel-art upscale. Nothing 3D is built here.
 
 ## 2D lighting
 
 Opt-in lighting for the world: a low-resolution **light target** is cleared to the game's ambient colour, lights add into
-it, and the world is multiplied by it before bloom. The chain is: world layers, the lights layer (the multiply), emissive
+it, and the world is multiplied by it before bloom. With `post` `Config.hdr` the light target is RGBA16F and the sum of the
+lights is not clamped, so lights brighten past the albedo ([HDR post](#hdr-post)); without it the target clamps at 1. The chain is: world layers, the lights layer (the multiply), emissive
 layers, then bloom and the composite. A game that never calls `enableLighting` gets
 byte-identical output, no extra pass, target or pipeline: `Layer.lights` is then a no-op, apart from the bracket checks
 below (the combat-bench relay, siege,
@@ -1617,8 +1782,9 @@ const layers = [_]gpu.Layer{
 - **Targets and pipelines are created at the frame boundary**, never inside the compose window (the first lit frame
   included: 0 R1 violations); the light target is its own struct (`gpu/light.zig`), created, resized and released like
   the post targets; `enableLighting` builds the light pipelines (RGBA8, the world target's format) and the composite per
-  swapchain format. At tier `off` the pipelines still exist but no target or pass does. RGBA8, so the sum of all lights
-  clamps at 1 per channel (no HDR).
+  swapchain format. At tier `off` the pipelines still exist but no target or pass does. RGBA8 unless `Config.hdr` is on,
+  so the sum of all lights clamps at 1 per channel; with HDR the light target is RGBA16F and lights brighten
+  ([HDR post](#hdr-post)).
 - **With post off.** Lighting implies a world target. At post tier `off` (or no `enablePost`) a lit bracket uses the off
   tier's configuration: a world target and a composite that runs no effect. At the other tiers the chain is unchanged
   and bloom sees the lit image.

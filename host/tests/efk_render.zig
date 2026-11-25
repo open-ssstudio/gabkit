@@ -214,6 +214,36 @@ test "an effects layer inside a post bracket draws into the world target, at any
     try std.testing.expect(@abs(@as(i64, @intCast(half.count)) - @as(i64, @intCast(full.count))) < 600);
 }
 
+test "an effects layer in an HDR world draws with RGBA16F pipelines warmed up front and creates none mid-frame" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    // The warm format follows what the GPU granted; lavapipe grants RGBA16F, a GPU without it warms RGBA8 and the test
+    // then checks the same thing for that format.
+    const world_format = rig.drawer.postWorldFormat();
+    const effect = try rig.load(square_r, 4);
+    defer effect.release();
+    _ = rig.manager.play(effect, 64, 64, 0);
+    try rig.manager.warm(&.{effect}, .{ .format = world_format });
+    const warmed = rig.manager.stats().pipelines;
+    try std.testing.expect(warmed >= 1);
+    const ground = [_]gpu.World{solid(0, size, .{ .r = 100, .g = 100, .b = 100, .a = 255 })};
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
+    const layers = [_]gpu.Layer{ .post_world, .{ .world = &ground }, fx, .{ .post = .{ .tonemap = .none } } };
+    const counters = gpu.gpu_counters;
+    const before = counters.*;
+    for (0..4) |_| {
+        rig.manager.update(1.0 / 60.0);
+        try rig.render(&layers, background);
+    }
+    try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    try std.testing.expectEqual(warmed, rig.manager.stats().pipelines);
+    try std.testing.expect(rig.drawer.hdrActive() == (world_format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT));
+    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
+    try std.testing.expectEqual([3]u8{ 100, 100, 100 }, rig.at(64, 120));
+}
+
 test "an effects layer in a lit bracket is lit before the lights layer and emissive after it" {
     var rig: Rig = .{};
     try rig.start();

@@ -197,10 +197,10 @@ pub const Set = struct {
         }
     }
 
-    /// Builds the post-processing pipelines of this set's format: the composite always, and with `bloom` the chain's three
-    /// (which draw into the RGBA8 bloom levels, so only in the RGBA8 set). Pieces that exist are kept, so a lit-only game
-    /// (`initPost(.., false)`) can enable post later. Atomic: a failure releases what this call built. Creating pipelines
-    /// mid-frame breaks the compose rule.
+    /// Builds the post-processing pipelines of this set's format: the composite and the pixel-art upscale always, and with
+    /// `bloom` the chain's three (which draw into the RGBA8 bloom levels, so only in the RGBA8 set; the HDR set gets them
+    /// from `initBloom`). Pieces that exist are kept, so a lit-only game (`initPost(.., false)`) can enable post later.
+    /// Atomic: a failure releases what this call built. Creating pipelines mid-frame breaks the compose rule.
     pub fn initPost(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, bloom: bool) !void {
         device_api.Guard.pipelineCreation();
         const want_bloom = bloom and format == device_api.rgba;
@@ -213,28 +213,33 @@ pub const Set = struct {
             const composite = try shader(device, host.shaders.post_composite, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 3, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, composite);
             made.composite = try create(device, vs, composite, format, .{}, false);
+            const upscale = try shader(device, host.shaders.post_upscale, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, upscale);
+            made.upscale = try create(device, vs, upscale, format, .{}, false);
         }
-        if (want_bloom and set.post.down == null) {
-            const down_first = try shader(device, host.shaders.post_down_first, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, down_first);
-            const down = try shader(device, host.shaders.post_down, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, down);
-            const up = try shader(device, host.shaders.post_up, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, up);
-            made.down_first = try create(device, vs, down_first, format, .{}, false);
-            made.down = try create(device, vs, down, format, .{}, false);
-            made.up = try create(device, vs, up, format, additive, false);
-        }
-        inline for (.{ "composite", "down_first", "down", "up" }) |name| {
+        if (want_bloom and set.post.down == null) try made.initBloom(device, vs, format);
+        inline for (.{ "composite", "upscale", "down_first", "down", "up" }) |name| {
             if (@field(made, name)) |handle| @field(set.post, name) = handle;
         }
     }
 
-    /// Builds the lighting pipelines (RGBA8 set only: the light target and the world target are both RGBA8): the point
-    /// light quad, drawn additively into the light target, and the multiply of the light target onto the world.
+    /// Builds the three bloom pipelines for `format` (RGBA8 for the main set, RGBA16F for the HDR world: the bloom levels
+    /// are made in the world target's format). Atomic.
+    pub fn initBloom(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        device_api.Guard.pipelineCreation();
+        if (set.post.down != null) return;
+        const vs = try shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        var made: PostPipes = .{};
+        errdefer made.deinit(device);
+        try made.initBloom(device, vs, format);
+        inline for (.{ "down_first", "down", "up" }) |name| @field(set.post, name) = @field(made, name);
+    }
+
+    /// Builds the lighting pipelines for `format`, the format of the world and light targets (RGBA8, or RGBA16F in the HDR
+    /// set): the point light quad, drawn additively into the light target, and the multiply of the light target onto the world.
     pub fn initLight(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
         device_api.Guard.pipelineCreation();
-        std.debug.assert(format == device_api.rgba);
         if (set.light.point != null) return;
         const vs = try shader(device, host.shaders.vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
@@ -323,21 +328,37 @@ pub const Set = struct {
     }
 };
 
-/// The pipelines of the post chain: the three bloom passes (RGBA8 set only) and the fused composite.
+/// The pipelines of the post chain: the three bloom passes (the RGBA8 set and the HDR set), the fused composite (also the
+/// resolve pass of pixel-art mode, from the RGBA8 set) and the pixel-art upscale.
 pub const PostPipes = struct {
     down_first: ?*sdl.SDL_GPUGraphicsPipeline = null,
     down: ?*sdl.SDL_GPUGraphicsPipeline = null,
     up: ?*sdl.SDL_GPUGraphicsPipeline = null,
     composite: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    upscale: ?*sdl.SDL_GPUGraphicsPipeline = null,
+
+    fn all(post: PostPipes) [5]?*sdl.SDL_GPUGraphicsPipeline {
+        return .{ post.down_first, post.down, post.up, post.composite, post.upscale };
+    }
 
     pub fn deinit(post: PostPipes, device: device_api.Device) void {
-        for ([_]?*sdl.SDL_GPUGraphicsPipeline{ post.down_first, post.down, post.up, post.composite }) |p|
-            if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        for (post.all()) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
     }
 
     pub fn bindAll(post: PostPipes, pass: *sdl.SDL_GPURenderPass) void {
-        for ([_]?*sdl.SDL_GPUGraphicsPipeline{ post.down_first, post.down, post.up, post.composite }) |p|
-            if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+        for (post.all()) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+    }
+
+    fn initBloom(made: *PostPipes, device: device_api.Device, vs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat) !void {
+        const down_first = try shader(device, host.shaders.post_down_first, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, down_first);
+        const down = try shader(device, host.shaders.post_down, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, down);
+        const up = try shader(device, host.shaders.post_up, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, up);
+        made.down_first = try create(device, vs, down_first, format, .{}, false);
+        made.down = try create(device, vs, down, format, .{}, false);
+        made.up = try create(device, vs, up, format, additive, false);
     }
 };
 

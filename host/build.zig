@@ -395,6 +395,19 @@ pub fn build(b: *std.Build) void {
     mask_check.stdio = .inherit;
     mask_check.setCwd(b.path("."));
     test_step.dependOn(&mask_check.step);
+    // The HDR post demo (G3-0): `--shot` (every variant plus the hero), `--video` for the pan, `--check` for asserts.
+    const hdr_demo = executable(b, native, "hdr-demo", "tools/hdr-demo.zig");
+    b.installArtifact(hdr_demo);
+    const hdr_run = b.addRunArtifact(hdr_demo);
+    hdr_run.addPassthruArgs();
+    hdr_run.stdio = .inherit;
+    hdr_run.setCwd(b.path(".."));
+    b.step("hdr-demo", "Render the HDR post demo: hdr-demo -- [--shot out.png] [--video out.mp4 --seconds S] [--variant NAME] [--check]").dependOn(&hdr_run.step);
+    const hdr_check = b.addRunArtifact(executable(b, debug, "hdr-demo-check", "tools/hdr-demo.zig"));
+    hdr_check.addArg("--check");
+    hdr_check.stdio = .inherit;
+    hdr_check.setCwd(b.path(".."));
+    test_step.dependOn(&hdr_check.step);
     const controls_debug = addControlsDemo(b, debug, gallery);
     const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");

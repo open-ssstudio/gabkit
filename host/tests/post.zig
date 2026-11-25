@@ -864,3 +864,648 @@ test "a masked UI layer inside a scaled post world lands where it was authored" 
     try std.testing.expect(!std.mem.eql(u8, at(&pixels, 32, 56), &.{ 255, 255, 255 }));
     try std.testing.expect(!std.mem.eql(u8, at(&pixels, 12, 32), &.{ 255, 255, 255 }));
 }
+
+// ---- HDR, tonemaps, posterize, dither, pixel-art upscale, grain (G3-0) ----
+
+fn byteOf(c: u8) f32 {
+    return @as(f32, @floatFromInt(c)) / 255;
+}
+
+fn at4(pixels: []const u8, w: usize, x: usize, y: usize, c: usize) u8 {
+    return pixels[(y * w + x) * 4 + c];
+}
+
+/// At most `allowed` bytes of `actual` may differ from `expected` by more than `tolerance` (a value on a rounding boundary
+/// can land either side on a GPU).
+fn expectMostly(label: []const u8, actual: []const u8, expected: []const u8, tolerance: u8, allowed: usize) !void {
+    var bad: usize = 0;
+    for (expected, actual) |e, a| {
+        const d = if (e > a) e - a else a - e;
+        if (d > tolerance) bad += 1;
+    }
+    if (bad > allowed) {
+        std.debug.print("{s}: {d} of {d} bytes differ by more than {d} (allowed {d})\n", .{ label, bad, expected.len, tolerance, allowed });
+        return error.PixelMismatch;
+    }
+}
+
+fn litScene(storage: []gpu.Layer, scene: []const gpu.World, lights: gpu.LightLayer, params: gpu.PostParams) []const gpu.Layer {
+    storage[0] = .post_world;
+    storage[1] = .{ .world = scene };
+    storage[2] = .{ .lights = lights };
+    storage[3] = .{ .post = params };
+    return storage[0..4];
+}
+
+const hdr_medium: gpu.PostConfig = .{ .quality = .medium, .hdr = true };
+
+test "HDR: lights brighten past the albedo, the sum above 1 survives to the exposure, and RGBA8 clamps it" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 32;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    // Albedo 0.4; the ambient is white (1) and a flat light adds 2: the sum is 3, so the lit pixel is 1.2 in the world target.
+    const albedo = rgb(102, 102, 102);
+    const scene = [_]gpu.World{solid(0, 0, size, size, albedo)};
+    const lights = [_]gpu.PointLight{.{ .pos = .{ 16, 16 }, .radius = 100, .intensity = 2, .falloff = 0 }};
+    const layer: gpu.LightLayer = .{ .ambient = rgb(255, 255, 255), .point = &lights };
+    var pixels: [size * size * 4]u8 = undefined;
+    var storage: [4]gpu.Layer = undefined;
+    // HDR: exposure -2 stops (x 0.25) of 0.4 * 3 = 1.2 gives 0.3, so the sum was not clamped.
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    try drawer.enableLighting(.{ .quality = .medium, .scale = 1 });
+    try drawer.enablePost(hdr_medium);
+    try drawer.warm(.{ .target = target });
+    const params: gpu.PostParams = .{ .tonemap = .none, .exposure_ev = -2 };
+    _ = try composed(&drawer, target, .{ .clear = clear_color, .layers = litScene(&storage, &scene, layer, params) });
+    try target.readRgba(&pixels);
+    try std.testing.expect(drawer.hdrActive());
+    try std.testing.expect(post.hdr_format == drawer.post.worldTargetFormat());
+    try std.testing.expect(drawer.light.hdr);
+    const hdr_value = byteOf(at4(&pixels, size, 16, 16, 0));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), hdr_value, 0.01);
+    // Exposure 0 with no tonemap clamps the 1.2 to white; the unlit albedo is 0.4, so the lights brightened the pixel.
+    _ = try composed(&drawer, target, .{ .clear = clear_color, .layers = litScene(&storage, &scene, layer, .{ .tonemap = .none }) });
+    try target.readRgba(&pixels);
+    try std.testing.expectEqual(@as(u8, 255), at4(&pixels, size, 16, 16, 0));
+    // The same frame without HDR: the light target clamps at 1, so the lit pixel is just the albedo, and exposure sees 0.4.
+    var ldr = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer ldr.deinit();
+    try ldr.enableLighting(.{ .quality = .medium, .scale = 1 });
+    try ldr.enablePost(.{ .quality = .medium });
+    try ldr.warm(.{ .target = target });
+    _ = try composed(&ldr, target, .{ .clear = clear_color, .layers = litScene(&storage, &scene, layer, params) });
+    try target.readRgba(&pixels);
+    try std.testing.expect(!ldr.hdrActive());
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), byteOf(at4(&pixels, size, 16, 16, 0)), 0.01);
+}
+
+test "tonemaps match the CPU formulas on values above 1" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 64;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const scene_data = try Scene.init(a.allocator(), size, 5);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(hdr_medium);
+    try drawer.warm(.{ .target = target });
+    var pixels: [size * size * 4]u8 = undefined;
+    var expected: [size * size * 4]u8 = undefined;
+    const modes = [_]struct { tonemap: gpu.PostTonemap, mode: u8 }{
+        .{ .tonemap = .none, .mode = 0 },
+        .{ .tonemap = .pbr_neutral, .mode = 1 },
+        .{ .tonemap = .agx, .mode = 2 },
+        .{ .tonemap = .agx_punchy, .mode = 3 },
+        .{ .tonemap = .neutral_2d, .mode = 4 },
+        .{ .tonemap = .auto, .mode = 4 },
+    };
+    // +1 stop pushes the brighter blocks above 1 (a value of 0.8 becomes 1.6).
+    for (modes) |m| for ([_]f32{ 0, 1 }) |ev| {
+        _ = try renderPost(&drawer, &target, scene_data.commands, .{ .tonemap = m.tonemap, .exposure_ev = ev }, &pixels);
+        for (0..size * size) |i| {
+            var c: [3]f32 = undefined;
+            for (0..3) |k| c[k] = byteOf(scene_data.pixels[i * 4 + k]) * std.math.exp2(ev);
+            const out = post.reference.tonemap(c, m.mode);
+            for (0..3) |k| expected[i * 4 + k] = toByte(out[k]);
+            expected[i * 4 + 3] = 255;
+        }
+        // A mediump pow or log2 on the GPU is within a couple of levels of the CPU's, and exact 0.5 roundings flip.
+        expectMostly(@tagName(m.tonemap), &pixels, &expected, 5, size * size * 4 / 50) catch |err| {
+            std.debug.print("exposure {d}\n", .{ev});
+            return err;
+        };
+    };
+}
+
+test "tonemap works on an RGBA8 world too, and auto is none there" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 32;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const scene = [_]gpu.World{solid(0, 0, size, size, rgb(220, 140, 60))};
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium });
+    try drawer.warm(.{ .target = target });
+    var pixels: [size * size * 4]u8 = undefined;
+    _ = try renderPost(&drawer, &target, &scene, .{}, &pixels);
+    try std.testing.expectEqual(@as(u8, 220), at4(&pixels, size, 5, 5, 0));
+    _ = try renderPost(&drawer, &target, &scene, .{ .tonemap = .pbr_neutral }, &pixels);
+    const want = post.reference.tonemap(.{ byteOf(220), byteOf(140), byteOf(60) }, 1);
+    try std.testing.expectApproxEqAbs(want[0], byteOf(at4(&pixels, size, 5, 5, 0)), 0.02);
+    try std.testing.expectApproxEqAbs(want[2], byteOf(at4(&pixels, size, 5, 5, 2)), 0.02);
+}
+
+test "posterize: levels per channel, and the Bayer dither follows the reference" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 64;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scene_data = try Scene.init(arena.allocator(), size, 11);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium });
+    try drawer.warm(.{ .target = target });
+    var pixels: [size * size * 4]u8 = undefined;
+    var expected: [size * size * 4]u8 = undefined;
+    for ([_]u16{ 2, 4, 8, 32 }) |levels| for ([_]f32{ 0, 1 }) |dither| {
+        _ = try renderPost(&drawer, &target, scene_data.commands, .{ .posterize = .{ .levels = levels, .dither = dither, .origin = .{ 3, 5 } } }, &pixels);
+        for (0..size) |y| for (0..size) |x| for (0..3) |k| {
+            const v = byteOf(scene_data.pixels[(y * size + x) * 4 + k]);
+            const bayer = post.reference.bayer8(@as(i32, @intCast(x)) + 3, @as(i32, @intCast(y)) + 5);
+            expected[(y * size + x) * 4 + k] = toByte(post.reference.posterize(v, levels, dither, bayer));
+            expected[(y * size + x) * 4 + 3] = 255;
+        };
+        try expectMostly("posterize", &pixels, &expected, 1, size * size * 3 / 100);
+        // Only `levels` distinct values per channel appear.
+        var seen: [256]bool = @splat(false);
+        for (0..size * size) |i| seen[pixels[i * 4]] = true;
+        var distinct: usize = 0;
+        for (seen) |s| distinct += @intFromBool(s);
+        try std.testing.expect(distinct <= levels);
+    };
+}
+
+fn pixelDrawer(device: gpu.Device, config: gpu.PostConfig) !gpu.Drawer {
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    errdefer drawer.deinit();
+    try drawer.enablePost(config);
+    return drawer;
+}
+
+test "pixel-art mode: the world is low-res, passes include the resolve, and the headless count and digest agree" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const w = 128;
+    const h = 256;
+    var target = try gpu.Offscreen.init(device, w, h);
+    defer target.deinit();
+    const config: gpu.PostConfig = .{ .quality = .medium, .pixel_height = 64, .hdr = true };
+    var drawer = try pixelDrawer(device, config);
+    defer drawer.deinit();
+    try drawer.warm(.{ .target = target });
+    const scene = [_]gpu.World{solid(0, 0, w, h, rgb(90, 140, 200))};
+    var storage: [3]gpu.Layer = undefined;
+    const params: gpu.PostParams = .{ .bloom = .{ .threshold = 0.1, .intensity = 0.4 }, .posterize = .{ .levels = 8, .dither = 1 }, .subpixel = .{ 0.25, 0 } };
+    const layers = withPost(&.{}, params, &scene, &.{}, &storage);
+    const stats = try composed(&drawer, target, .{ .clear = clear_color, .layers = layers });
+    // 32 x 64 visible plus one overscan texel on the right and bottom.
+    try std.testing.expectEqual(@as(u32, 33), drawer.post.width);
+    try std.testing.expectEqual(@as(u32, 65), drawer.post.height);
+    try std.testing.expect(drawer.post.look != null);
+    // World, 3 bloom downs, 2 ups, the resolve, and the primary pass (the upscale).
+    try std.testing.expectEqual(@as(usize, 1 + 3 + 2 + 1 + 1), stats.passes);
+    try std.testing.expectEqual(@as(usize, 1 + 3 + 2 + 1), stats.post_passes);
+    const scale = post.pixelScale(config, w, h).?;
+    try std.testing.expectEqual(@as(f32, 4), scale[0]);
+    try std.testing.expectEqual(@as(f32, 4), scale[1]);
+    try std.testing.expectEqual(scale, drawer.postPixelScale(w, h).?);
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 128 });
+    defer headless.deinit();
+    try headless.enablePost(config);
+    const dry = try headless.prepare(w, h, .{ .clear = clear_color, .layers = layers });
+    try std.testing.expectEqual(stats.passes, dry.passes);
+    try std.testing.expectEqual(stats.post_passes, dry.post_passes);
+    try std.testing.expectEqual(stats.draws, dry.draws);
+    try std.testing.expectEqual(drawer.frameDigest(), headless.digest());
+    // The look target is resident memory: RGBA16F world + mips, plus the RGBA8 look.
+    try std.testing.expect(drawer.post.bytes() > 32 * 64 * 8 + 32 * 64 * 4);
+}
+
+test "pixel-art upscale: sharp-bilinear positions across a texel seam, as the reference computes them" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const w = 128;
+    const h = 128;
+    const scale: f32 = 4;
+    var target = try gpu.Offscreen.init(device, w, h);
+    defer target.deinit();
+    var drawer = try pixelDrawer(device, .{ .quality = .medium, .pixel_height = 32 });
+    defer drawer.deinit();
+    try drawer.warm(.{ .target = target });
+    // Black on the left, white from texel 8 (x = 32 in drawable pixels) on.
+    const scene = [_]gpu.World{solid(32, 0, w - 32, h, rgb(255, 255, 255))};
+    var pixels: [w * h * 4]u8 = undefined;
+    for ([_]f32{ 0, 0.3, -0.45 }) |shift| {
+        _ = try renderPost(&drawer, &target, &scene, .{ .subpixel = .{ shift, 0 } }, &pixels);
+        for (20..44) |x| {
+            const t = (@as(f32, @floatFromInt(x)) + 0.5) / scale + shift;
+            const p = post.reference.sharpBilinear(t, scale);
+            const u = p - 0.5;
+            const i = @floor(u);
+            const f = u - i;
+            const src = struct {
+                fn at(texel: f32) f32 {
+                    return if (texel >= 8) 1 else 0;
+                }
+            }.at;
+            const want = src(i) * (1 - f) + src(i + 1) * f;
+            const got = byteOf(at4(&pixels, w, x, 10, 0));
+            std.testing.expectApproxEqAbs(want, got, 0.03) catch |err| {
+                std.debug.print("shift {d}, x {d}: want {d}, got {d}\n", .{ shift, x, want, got });
+                return err;
+            };
+        }
+    }
+}
+
+test "the dither does not swim: a sub-pixel camera offset leaves the low-res pattern where it is" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const w = 128;
+    const h = 128;
+    var target = try gpu.Offscreen.init(device, w, h);
+    defer target.deinit();
+    var drawer = try pixelDrawer(device, .{ .quality = .medium, .pixel_height = 32 });
+    defer drawer.deinit();
+    try drawer.warm(.{ .target = target });
+    const scene = [_]gpu.World{solid(0, 0, w, h, rgb(128, 128, 128))};
+    var a_pixels: [w * h * 4]u8 = undefined;
+    var b_pixels: [w * h * 4]u8 = undefined;
+    const base: gpu.PostParams = .{ .posterize = .{ .levels = 4, .dither = 1 } };
+    _ = try renderPost(&drawer, &target, &scene, base, &a_pixels);
+    var shifted = base;
+    shifted.subpixel = .{ 0.1, -0.1 };
+    _ = try renderPost(&drawer, &target, &scene, shifted, &b_pixels);
+    // Inside a texel (output pixels 1 and 2 of its 4) a shift of 0.1 texel keeps the same texel and stays in the flat part,
+    // so every such pixel is unchanged: the pattern is locked to the low-res grid, only the seams move.
+    var checked: usize = 0;
+    var levels: [256]bool = @splat(false);
+    for (4..h - 4) |y| for (4..w - 4) |x| {
+        levels[at4(&a_pixels, w, x, y, 0)] = true;
+        if (x % 4 == 0 or x % 4 == 3 or y % 4 == 0 or y % 4 == 3) continue;
+        try std.testing.expectEqual(at4(&a_pixels, w, x, y, 0), at4(&b_pixels, w, x, y, 0));
+        checked += 1;
+    };
+    try std.testing.expect(checked > 1000);
+    // The pattern is really there: two posterized values mix (85 and 170 for a mid grey at 4 levels).
+    var distinct: usize = 0;
+    for (levels) |s| distinct += @intFromBool(s);
+    try std.testing.expect(distinct >= 2);
+    // The pattern is the 8 x 8 Bayer one in low-res pixels: texel (x, y) is lit when 128/255 clears the Bayer threshold.
+    for (2..30) |ty| for (2..30) |tx| {
+        const want = toByte(post.reference.posterize(byteOf(128), 4, 1, post.reference.bayer8(@intCast(tx), @intCast(ty))));
+        const got = at4(&a_pixels, w, tx * 4 + 1, ty * 4 + 1, 0);
+        try std.testing.expect(@as(i32, got) - want <= 1 and @as(i32, want) - got <= 1);
+    };
+}
+
+test "grain is deterministic from the seed and changes with it" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 32;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var drawer = try pixelDrawer(device, .{ .quality = .medium });
+    defer drawer.deinit();
+    try drawer.warm(.{ .target = target });
+    const scene = [_]gpu.World{solid(0, 0, size, size, rgb(128, 128, 128))};
+    var a: [size * size * 4]u8 = undefined;
+    var b: [size * size * 4]u8 = undefined;
+    var c: [size * size * 4]u8 = undefined;
+    _ = try renderPost(&drawer, &target, &scene, .{ .grain = .{ .strength = 0.1, .seed = 7 } }, &a);
+    _ = try renderPost(&drawer, &target, &scene, .{ .grain = .{ .strength = 0.1, .seed = 7 } }, &b);
+    _ = try renderPost(&drawer, &target, &scene, .{ .grain = .{ .strength = 0.1, .seed = 8 } }, &c);
+    try std.testing.expectEqualSlices(u8, &a, &b);
+    try std.testing.expect(!std.mem.eql(u8, &a, &c));
+    // Peak to peak 0.1 around 128: every pixel is within 128 +- 13 and they are not all equal.
+    var min: u8 = 255;
+    var max: u8 = 0;
+    for (0..size * size) |i| {
+        min = @min(min, a[i * 4]);
+        max = @max(max, a[i * 4]);
+    }
+    try std.testing.expect(max > min and max <= 128 + 14 and min >= 128 - 14);
+    // The low tier has no grain.
+    try drawer.setPostConfig(.{ .quality = .low });
+    _ = try renderPost(&drawer, &target, &scene, .{ .grain = .{ .strength = 0.1, .seed = 7 } }, &a);
+    try std.testing.expectEqual(@as(u8, 128), a[0]);
+    try std.testing.expectEqual(@as(u8, 128), a[(size * size - 1) * 4]);
+}
+
+test "RGBA16F unsupported: the world falls back to RGBA8 and lights clamp again" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 32;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    try drawer.enableLighting(.{ .quality = .medium, .scale = 1 });
+    try drawer.enablePost(.{ .quality = .medium });
+    // The GPU "cannot" do RGBA16F: the request is accepted, the pipelines are not built, the world stays RGBA8.
+    drawer.post.support = .{ .color_target = false };
+    try drawer.setPostConfig(hdr_medium);
+    try std.testing.expect(!drawer.hdr_ready);
+    try drawer.warm(.{ .target = target });
+    const scene = [_]gpu.World{solid(0, 0, size, size, rgb(102, 102, 102))};
+    const lights = [_]gpu.PointLight{.{ .pos = .{ 16, 16 }, .radius = 100, .intensity = 2, .falloff = 0 }};
+    var storage: [4]gpu.Layer = undefined;
+    var pixels: [size * size * 4]u8 = undefined;
+    _ = try composed(&drawer, target, .{ .clear = clear_color, .layers = litScene(&storage, &scene, .{ .ambient = rgb(255, 255, 255), .point = &lights }, .{ .exposure_ev = -2 }) });
+    try target.readRgba(&pixels);
+    try std.testing.expect(!drawer.hdrActive());
+    try std.testing.expectEqual(post.worldFormat(true, drawer.post.support), post.WorldFormat.rgba8);
+    try std.testing.expect(@import("../src/gpu/device.zig").rgba == drawer.post.worldTargetFormat());
+    // Same as the plain RGBA8 path: the lit value is the albedo (0.4) and exposure -2 makes it 0.1.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), byteOf(at4(&pixels, size, 16, 16, 0)), 0.01);
+    // Once the GPU can, the same drawer gets HDR (the pipelines are built at setPostConfig, outside the compose window).
+    drawer.post.support = .{};
+    try drawer.setPostConfig(hdr_medium);
+    try std.testing.expect(drawer.hdr_ready);
+    _ = try composed(&drawer, target, .{ .clear = clear_color, .layers = litScene(&storage, &scene, .{ .ambient = rgb(255, 255, 255), .point = &lights }, .{ .exposure_ev = -2, .tonemap = .none }) });
+    try std.testing.expect(drawer.hdrActive());
+}
+
+test "HDR asked for while composing builds its pipelines at the next frame boundary" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 32;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium });
+    try drawer.warm(.{ .target = target });
+    const scene = [_]gpu.World{solid(0, 0, size, size, rgb(90, 90, 90))};
+    var pixels: [size * size * 4]u8 = undefined;
+    {
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        try drawer.setPostConfig(hdr_medium);
+        try std.testing.expect(!drawer.hdr_ready);
+    }
+    _ = try renderPost(&drawer, &target, &scene, .{}, &pixels);
+    try std.testing.expect(drawer.hdr_ready and drawer.hdrActive());
+    try std.testing.expectError(error.InvalidPostConfig, drawer.setPostConfig(.{ .quality = .medium, .pixel_height = 4 }));
+}
+
+test "HDR and pixel-art frames are steady-state allocation free and create no objects once warm" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const w = 128;
+    const h = 128;
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    try drawer.enableLighting(.{ .quality = .medium });
+    try drawer.enablePost(.{ .quality = .high, .hdr = true, .pixel_height = 64 });
+    var target = try gpu.Offscreen.init(device, w, h);
+    defer target.deinit();
+    const scene = [_]gpu.World{solid(0, 0, w, h, rgb(90, 90, 90))};
+    const lights = [_]gpu.PointLight{.{ .pos = .{ 64, 64 }, .radius = 60, .intensity = 3 }};
+    var storage: [4]gpu.Layer = undefined;
+    var seed: u32 = 0;
+    var params: gpu.PostParams = .{ .bloom = .{ .threshold = 0.1, .intensity = 0.5 }, .posterize = .{ .levels = 16, .dither = 0.5 }, .grain = .{ .strength = 0.02 }, .tonemap = .agx };
+    const first = litScene(&storage, &scene, .{ .point = &lights }, params);
+    try drawer.warm(.{ .target = target, .frame = .{ .clear = clear_color, .layers = first } });
+    _ = try composed(&drawer, target, .{ .clear = clear_color, .layers = first });
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    const created = drawer.post.created;
+    for (0..8) |_| {
+        seed += 1;
+        params.grain.seed = seed;
+        params.subpixel = .{ @as(f32, @floatFromInt(seed)) * 0.1, 0 };
+        _ = try composed(&drawer, target, .{ .clear = clear_color, .layers = litScene(&storage, &scene, .{ .point = &lights }, params) });
+    }
+    try drawer.wait();
+    try std.testing.expectEqual(allocations, counter.allocations);
+    try std.testing.expectEqual(resizes, counter.resize_index);
+    try std.testing.expectEqual(created, drawer.post.created);
+}
+
+// ---- G3-0 review fixes ----
+
+test "pixel-art overscan: the sub-pixel shift slides real picture into the right and bottom edge columns" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const w = 128;
+    const h = 128;
+    var target = try gpu.Offscreen.init(device, w, h);
+    defer target.deinit();
+    var drawer = try pixelDrawer(device, .{ .quality = .medium, .pixel_height = 32 });
+    defer drawer.deinit();
+    try drawer.warm(.{ .target = target });
+    var pixels: [w * h * 4]u8 = undefined;
+    // White only beyond the drawable (layer units past 128 and 128), where the overscan texel is: the edge shows black
+    // until the camera's fraction slides the picture left (or up).
+    const right = [_]gpu.World{solid(w, 0, 8, h + 8, rgb(255, 255, 255))};
+    const bottom = [_]gpu.World{solid(0, h, w + 8, 8, rgb(255, 255, 255))};
+    _ = try renderPost(&drawer, &target, &right, .{}, &pixels);
+    try std.testing.expectEqual(@as(u8, 0), at4(&pixels, w, w - 1, 10, 0));
+    var previous: u8 = 0;
+    for ([_]f32{ 0.25, 0.5, 0.75, 0.95 }) |shift| {
+        _ = try renderPost(&drawer, &target, &right, .{ .subpixel = .{ shift, 0 } }, &pixels);
+        // The last screen column holds the picture one fraction further right: it only gets brighter, and the left stays put.
+        const edge = at4(&pixels, w, w - 1, 10, 0);
+        try std.testing.expect(edge >= previous);
+        previous = edge;
+        try std.testing.expectEqual(@as(u8, 0), at4(&pixels, w, 10, 10, 0));
+    }
+    try std.testing.expect(previous > 200);
+    _ = try renderPost(&drawer, &target, &bottom, .{}, &pixels);
+    try std.testing.expectEqual(@as(u8, 0), at4(&pixels, w, 10, h - 1, 0));
+    _ = try renderPost(&drawer, &target, &bottom, .{ .subpixel = .{ 0, 0.95 } }, &pixels);
+    try std.testing.expect(at4(&pixels, w, 10, h - 1, 0) > 200);
+    try std.testing.expectEqual(@as(u8, 0), at4(&pixels, w, 10, 10, 0));
+}
+
+test "auto under HDR leaves unlit sprite art where LDR puts it, up to the shoulder" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 64;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const colours = [_]Color{
+        rgb(64, 64, 64),   rgb(128, 128, 128), rgb(191, 191, 191), rgb(216, 216, 216),
+        rgb(200, 120, 60), rgb(40, 90, 216),   rgb(10, 10, 10),    rgb(216, 30, 100),
+    };
+    var scene: [colours.len]gpu.World = undefined;
+    for (colours, 0..) |c, i| scene[i] = solid(@floatFromInt(i * 8), 0, 8, size, c);
+    var ldr = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 32 });
+    defer ldr.deinit();
+    try ldr.enablePost(.{ .quality = .medium });
+    try ldr.warm(.{ .target = target });
+    var hdr = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 32 });
+    defer hdr.deinit();
+    try hdr.enablePost(hdr_medium);
+    try hdr.warm(.{ .target = target });
+    var a: [size * size * 4]u8 = undefined;
+    var b: [size * size * 4]u8 = undefined;
+    _ = try renderPost(&ldr, &target, &scene, .{}, &a);
+    _ = try renderPost(&hdr, &target, &scene, .{}, &b);
+    try std.testing.expect(hdr.hdrActive() and !ldr.hdrActive());
+    try expectNear("HDR auto vs LDR", &b, &a, 1);
+}
+
+test "Inf and NaN in an HDR world scrub to finite output and leave no black squares from bloom" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 64;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enableLighting(.{ .quality = .medium, .scale = 1 });
+    try drawer.enablePost(hdr_medium);
+    // 64 lights of 1024 overflow the RGBA16F light target (65536 > 65504) to Inf where they overlap; the black patch of
+    // the albedo times Inf is NaN in the world target.
+    var scene: [2]gpu.World = .{ solid(0, 0, size, size, rgb(128, 128, 128)), solid(30, 30, 4, 4, rgb(0, 0, 0)) };
+    var lights: [64]gpu.PointLight = undefined;
+    for (&lights) |*l| l.* = .{ .pos = .{ 32, 32 }, .radius = 8, .intensity = 1024, .falloff = 0 };
+    const layer: gpu.LightLayer = .{ .ambient = rgb(255, 255, 255), .point = &lights };
+    try drawer.warm(.{ .target = target });
+    var storage: [4]gpu.Layer = undefined;
+    const params: gpu.PostParams = .{ .bloom = .{ .threshold = 0.3, .intensity = 0.6 } };
+    _ = try composed(&drawer, target, .{ .clear = clear_color, .layers = litScene(&storage, &scene, layer, params) });
+    var pixels: [size * size * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    try std.testing.expect(drawer.hdrActive());
+    // The overflowed region is white, and every pixel away from it kept the grey (plus bloom): nothing went black or NaN.
+    try std.testing.expectEqual(@as(u8, 255), at4(&pixels, size, 28, 32, 0));
+    for (0..size) |y| for (0..size) |x| {
+        const dx = if (x > 32) x - 32 else 32 - x;
+        const dy = if (y > 32) y - 32 else 32 - y;
+        if (dx < 14 and dy < 14) continue;
+        for (0..3) |k| std.testing.expect(at4(&pixels, size, x, y, k) >= 100) catch |err| {
+            std.debug.print("pixel {d},{d} channel {d} = {d}\n", .{ x, y, k, at4(&pixels, size, x, y, k) });
+            return err;
+        };
+    };
+}
+
+test "a failed HDR pipeline build falls back to RGBA8 and the game keeps rendering" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 32;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    drawer.fail_hdr_build = true;
+    try drawer.enablePost(hdr_medium);
+    try std.testing.expect(!drawer.hdr_ready);
+    try std.testing.expect(!drawer.post.wantsHdr());
+    try std.testing.expect(drawer.postWorldFormat() == post.formatOf(.rgba8));
+    try drawer.warm(.{ .target = target });
+    const scene = [_]gpu.World{solid(0, 0, size, size, rgb(90, 140, 200))};
+    var pixels: [size * size * 4]u8 = undefined;
+    _ = try renderPost(&drawer, &target, &scene, .{}, &pixels);
+    try std.testing.expect(!drawer.hdrActive());
+    try std.testing.expectEqual(@as(u8, 140), at4(&pixels, size, 5, 5, 1));
+    // Asking again does not retry the build (the drawer took the format as unsupported).
+    try drawer.setPostConfig(hdr_medium);
+    try std.testing.expect(!drawer.hdr_ready);
+}
+
+test "materials and masks registered after HDR is on draw in the HDR world, and toggling HDR builds nothing twice" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const a = std.testing.allocator;
+    const size = 64;
+    var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    try drawer.enablePost(hdr_medium);
+    try std.testing.expect(drawer.hdr_ready);
+    // After HDR: the built-in materials, which must reach the RGBA16F set.
+    try drawer.enableMaterials();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const texels = [_]u8{ 255, 255, 255, 255 } ++ .{ 255, 255, 255, 255 } ++ .{ 255, 255, 255, 255 } ++ .{ 255, 255, 255, 255 };
+    const tex = try drawer.loadRgba(&texels, 2, 2, 8);
+    defer drawer.releaseTexture(tex);
+    const material: gpu.Material = .tint(rgb(255, 64, 0), .multiply);
+    const sprite = [_]gpu.World{.{ .sprite = .{
+        .texture = tex,
+        .src = .{ .x = 0, .y = 0, .w = 2, .h = 2 },
+        .dst = .{ .x = 8, .y = 8, .w = 32, .h = 32 },
+        .tint = rgb(255, 255, 255),
+        .material = &material,
+    } }};
+    const panel = [_]ui.draw.Command{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = size, .h = size }, .tint = rgb(255, 255, 255), .mask = .{ 1, 0 } } }};
+    const masks = [_]ui.draw.MaskEntry{.{ .edges = .{ .{ 40, 40, 60, 60 }, .{ 40, 40, 60, 60 } } }};
+    var storage: [5]gpu.Layer = undefined;
+    storage[0] = .post_world;
+    storage[1] = .{ .world = &sprite };
+    storage[2] = .{ .ui = .{ .commands = &panel, .mask_table = &masks } };
+    storage[3] = .{ .post = .{ .tonemap = .none } };
+    const frame: gpu.Frame = .{ .clear = clear_color, .layers = storage[0..4] };
+    try drawer.warm(.{ .target = target, .frame = frame });
+    const counters = gpu.gpu_counters;
+    const before = counters.*;
+    var pixels: [size * size * 4]u8 = undefined;
+    _ = try composed(&drawer, target, frame);
+    try target.readRgba(&pixels);
+    try std.testing.expect(drawer.hdrActive());
+    // The tint material: red stays, green drops to a quarter, blue is gone. The mask square is white, outside it only the clear.
+    try std.testing.expectEqual(@as(u8, 255), at4(&pixels, size, 20, 20, 0));
+    try std.testing.expectEqual(@as(u8, 64), at4(&pixels, size, 20, 20, 1));
+    try std.testing.expectEqual(@as(u8, 255), at4(&pixels, size, 50, 50, 0));
+    try std.testing.expectEqual(@as(u8, 0), at4(&pixels, size, 56, 20, 0));
+    // HDR off, then on again: the set is kept, nothing is created, no violation.
+    const sprites = drawer.hdr_pipelines.sprites[0][0];
+    try std.testing.expect(sprites != null);
+    try drawer.setPostConfig(.{ .quality = .medium });
+    _ = try composed(&drawer, target, frame);
+    try std.testing.expect(!drawer.hdrActive());
+    try drawer.setPostConfig(hdr_medium);
+    _ = try composed(&drawer, target, frame);
+    try std.testing.expect(drawer.hdrActive());
+    try std.testing.expect(sprites == drawer.hdr_pipelines.sprites[0][0]);
+    try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+}
+
+test "sprite (cookie) lights brighten under HDR like point lights, and clamp at 1 without it" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const size = 32;
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const scene = [_]gpu.World{solid(0, 0, size, size, rgb(51, 51, 51))};
+    var pixels: [size * size * 4]u8 = undefined;
+    var storage: [4]gpu.Layer = undefined;
+    for ([_]bool{ true, false }) |hdr| {
+        var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+        defer drawer.deinit();
+        try drawer.enableLighting(.{ .quality = .medium, .scale = 1 });
+        try drawer.enablePost(.{ .quality = .medium, .hdr = hdr });
+        const texels = [_]u8{ 255, 255, 255, 255 } ++ .{ 255, 255, 255, 255 } ++ .{ 255, 255, 255, 255 } ++ .{ 255, 255, 255, 255 };
+        const cookie = try drawer.loadRgba(&texels, 2, 2, 8);
+        defer drawer.releaseTexture(cookie);
+        try drawer.warm(.{ .target = target });
+        // Ambient black, a cookie of intensity 3.5: the light is 3.5 in HDR (the albedo 0.2 lit to 0.7) and 1 without it.
+        const sprites = [_]gpu.SpriteLight{.{ .texture = cookie, .src = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .pos = .{ 16, 16 }, .size = .{ 32, 32 }, .intensity = 3.5 }};
+        _ = try composed(&drawer, target, .{ .clear = clear_color, .layers = litScene(&storage, &scene, .{ .ambient = rgb(0, 0, 0), .sprites = &sprites }, .{ .tonemap = .none }) });
+        try target.readRgba(&pixels);
+        const got = byteOf(at4(&pixels, size, 16, 16, 0));
+        try std.testing.expectApproxEqAbs(if (hdr) @as(f32, 0.7) else 0.2, got, 0.03);
+    }
+}

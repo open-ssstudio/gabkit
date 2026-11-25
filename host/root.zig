@@ -62,6 +62,8 @@ pub const shaders = struct {
     pub const post_down_first = .{ @embedFile("shaders/post-down-first.frag.spv"), @embedFile("shaders/post-down-first.frag.msl") };
     pub const post_up = .{ @embedFile("shaders/post-up.frag.spv"), @embedFile("shaders/post-up.frag.msl") };
     pub const post_composite = .{ @embedFile("shaders/post-composite.frag.spv"), @embedFile("shaders/post-composite.frag.msl") };
+    /// The pixel-art upscale (sharp bilinear with the camera's sub-pixel shift) from the RGBA8 look target to the screen.
+    pub const post_upscale = .{ @embedFile("shaders/post-upscale.frag.spv"), @embedFile("shaders/post-upscale.frag.msl") };
     /// 2D lighting (docs/host.md "2D lighting"): the point light's falloff quad and the multiply of the light target onto the world.
     pub const light_point = .{ @embedFile("shaders/light-point.frag.spv"), @embedFile("shaders/light-point.frag.msl") };
     pub const light_apply = .{ @embedFile("shaders/light-apply.frag.spv"), @embedFile("shaders/light-apply.frag.msl") };
@@ -146,6 +148,7 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "post-down-first.frag", "post-down.frag" },
         .{ "post-up.frag", "post-up.frag" },
         .{ "post-composite.frag", "post-composite.frag" },
+        .{ "post-upscale.frag", "post-upscale.frag" },
         .{ "light-point.frag", "light-point.frag" },
         .{ "light-apply.frag", "light-apply.frag" },
         // Material shaders hash their source and material.glsl.

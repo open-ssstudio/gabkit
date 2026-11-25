@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 550538a3c5dd9fa886216a5bd07093cbf77b193b29a08050b2befc58a1d886cc
+// GabKit source SHA-256: 931c64ba7b069b24271113dcf179b0ba6a66c23802f044f1c20c3fe296fc7854
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -12,6 +12,8 @@ struct Params
     float4 vignette;
     float4 shape;
     float4 grade;
+    float4 look;
+    float4 fx;
 };
 
 struct main0_out
@@ -25,41 +27,249 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-float3 gradeColor(thread const float3& c, constant Params& _18, texture2d<float> lut, sampler lutSmplr)
+float3 scrub(thread const float3& c)
 {
-    float n = _18.grade.x;
+    float _476;
+    if (isnan(c.x))
+    {
+        _476 = 0.0;
+    }
+    else
+    {
+        _476 = fast::clamp(c.x, 0.0, 65000.0);
+    }
+    float _488;
+    if (isnan(c.y))
+    {
+        _488 = 0.0;
+    }
+    else
+    {
+        _488 = fast::clamp(c.y, 0.0, 65000.0);
+    }
+    float _499;
+    if (isnan(c.z))
+    {
+        _499 = 0.0;
+    }
+    else
+    {
+        _499 = fast::clamp(c.z, 0.0, 65000.0);
+    }
+    return float3(_476, _488, _499);
+}
+
+static inline __attribute__((always_inline))
+float3 toLinear(thread const float3& c)
+{
+    return powr(fast::max(c, float3(0.0)), float3(2.2000000476837158203125));
+}
+
+static inline __attribute__((always_inline))
+float3 pbrNeutral(thread float3& c, thread const bool& toe)
+{
+    float x = fast::min(c.x, fast::min(c.y, c.z));
+    float _297;
+    if (toe)
+    {
+        float _303;
+        if (x < 0.07999999821186065673828125)
+        {
+            _303 = x - ((6.25 * x) * x);
+        }
+        else
+        {
+            _303 = 0.039999999105930328369140625;
+        }
+        _297 = _303;
+    }
+    else
+    {
+        _297 = 0.0;
+    }
+    float offset = _297;
+    c -= float3(offset);
+    float peak = fast::max(c.x, fast::max(c.y, c.z));
+    if (peak < 0.7599999904632568359375)
+    {
+        return c;
+    }
+    float newPeak = 1.0 - (0.057599999010562896728515625 / ((peak + 0.23999999463558197021484375) - 0.7599999904632568359375));
+    c *= (newPeak / peak);
+    float g = 1.0 - (1.0 / ((0.1500000059604644775390625 * (peak - newPeak)) + 1.0));
+    return mix(c, float3(newPeak), float3(g));
+}
+
+static inline __attribute__((always_inline))
+float3 toDisplay(thread const float3& c)
+{
+    return powr(fast::max(c, float3(0.0)), float3(0.4545454680919647216796875));
+}
+
+static inline __attribute__((always_inline))
+float3 agxCurve(thread const float3& x)
+{
+    float3 lo = powr(x / float3(0.60606062412261962890625), float3(2.059999942779541015625)) * 0.5;
+    float3 hi = float3(1.0) - (powr((float3(1.0) - x) / float3(0.3939394056797027587890625), float3(1.34000003337860107421875)) * 0.5);
+    return mix(lo, hi, step(float3(0.60606062412261962890625), x));
+}
+
+static inline __attribute__((always_inline))
+float3 agx(thread float3& c, thread const bool& punchy)
+{
+    c *= float3x3(float3(0.842479050159454345703125, 0.0784336030483245849609375, 0.079223744571208953857421875), float3(0.0423282422125339508056640625, 0.87846863269805908203125, 0.07916612923145294189453125), float3(0.0423756539821624755859375, 0.0784336030483245849609375, 0.8791429996490478515625));
+    c = fast::clamp((log2(fast::max(c, float3(1.0000000133514319600180897396058e-10))) + float3(12.47393035888671875)) / float3(16.5), float3(0.0), float3(1.0));
+    float3 param = c;
+    c = agxCurve(param);
+    if (punchy)
+    {
+        c = powr(c, float3(1.35000002384185791015625));
+        float luma = dot(c, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+        c = float3(luma) + ((c - float3(luma)) * 1.39999997615814208984375);
+    }
+    return fast::clamp(c * float3x3(float3(1.19687902927398681640625, -0.0980208814144134521484375, -0.099029742181301116943359375), float3(-0.0528968535363674163818359375, 1.1519031524658203125, -0.098961174488067626953125), float3(-0.0529716350138187408447265625, -0.098043449223041534423828125, 1.1510736942291259765625)), float3(0.0), float3(1.0));
+}
+
+static inline __attribute__((always_inline))
+float bayer8(thread const int2& p)
+{
+    int x = p.x & 7;
+    int y = p.y & 7;
+    int b = x ^ y;
+    int v = ((((((b & 1) << 5) | ((y & 1) << 4)) | ((b & 2) << 2)) | ((y & 2) << 1)) | ((b & 4) >> 1)) | ((y & 4) >> 2);
+    return (float(v) + 0.5) / 64.0;
+}
+
+static inline __attribute__((always_inline))
+float3 gradeColor(thread const float3& c, constant Params& _57, texture2d<float> lut, sampler lutSmplr)
+{
+    float n = _57.grade.x;
     float3 p = fast::clamp(c, float3(0.0), float3(1.0)) * (n - 1.0);
+    float2 inv = float2(1.0 / (n * n), 1.0 / n);
+    if (_57.grade.y > 0.5)
+    {
+        p = floor(p + float3(0.5));
+        float3 _120 = lut.sample(lutSmplr, float2((((p.z * n) + p.x) + 0.5) * inv.x, (p.y + 0.5) * inv.y)).xyz;
+        return _120;
+    }
     float slice = fast::min(floor(p.z), n - 2.0);
     float t = p.z - slice;
-    float2 inv = float2(1.0 / (n * n), 1.0 / n);
     float y = (p.y + 0.5) * inv.y;
     float x0 = (((slice * n) + p.x) + 0.5) * inv.x;
     float x1 = x0 + (n * inv.x);
-    float3 _106 = mix(lut.sample(lutSmplr, float2(x0, y)).xyz, lut.sample(lutSmplr, float2(x1, y)).xyz, float3(t));
-    return _106;
+    float3 _176 = mix(lut.sample(lutSmplr, float2(x0, y)).xyz, lut.sample(lutSmplr, float2(x1, y)).xyz, float3(t));
+    return _176;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Params& _18 [[buffer(0)]], texture2d<float> world [[texture(0)]], texture2d<float> bloom [[texture(1)]], texture2d<float> lut [[texture(2)]], sampler worldSmplr [[sampler(0)]], sampler bloomSmplr [[sampler(1)]], sampler lutSmplr [[sampler(2)]])
+static inline __attribute__((always_inline))
+float hash01(thread const uint2& p, thread const uint& seed)
+{
+    uint h = ((p.x * 1597334677u) ^ (p.y * 3812015801u)) ^ (seed * 2654435761u);
+    h ^= (h >> uint(16));
+    h *= 2146121005u;
+    h ^= (h >> uint(15));
+    h *= 2221713035u;
+    h ^= (h >> uint(16));
+    return float(h >> uint(8)) * 5.9604644775390625e-08;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _57 [[buffer(0)]], texture2d<float> world [[texture(0)]], texture2d<float> bloom [[texture(1)]], texture2d<float> lut [[texture(2)]], sampler worldSmplr [[sampler(0)]], sampler bloomSmplr [[sampler(1)]], sampler lutSmplr [[sampler(2)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
-    float3 c = world.sample(worldSmplr, in.uv).xyz;
-    if (_18.shape.z > 0.0)
+    float3 param = world.sample(worldSmplr, in.uv).xyz;
+    float3 hc = scrub(param);
+    if (_57.shape.z > 0.0)
     {
-        c += (bloom.sample(bloomSmplr, in.uv).xyz * _18.shape.z);
+        float3 param_1 = bloom.sample(bloomSmplr, in.uv).xyz;
+        hc += (scrub(param_1) * _57.shape.z);
     }
-    if (_18.shape.w > 0.0)
+    if (_57.look.x != 1.0)
     {
-        float3 param = c;
-        c = mix(c, gradeColor(param, _18, lut, lutSmplr), float3(_18.shape.w));
+        hc = fast::min(hc * _57.look.x, float3(65000.0));
     }
-    if (_18.vignette.w > 0.0)
+    if (_57.look.y > 0.5)
+    {
+        float3 param_2 = hc;
+        float3 lin = toLinear(param_2);
+        if (_57.look.y < 1.5)
+        {
+            float3 param_3 = lin;
+            bool param_4 = true;
+            float3 _567 = pbrNeutral(param_3, param_4);
+            float3 param_5 = _567;
+            hc = toDisplay(param_5);
+        }
+        else
+        {
+            if (_57.look.y < 3.5)
+            {
+                float3 param_6 = lin;
+                bool param_7 = _57.look.y > 2.5;
+                float3 _584 = agx(param_6, param_7);
+                hc = _584;
+            }
+            else
+            {
+                float3 param_8 = lin;
+                bool param_9 = false;
+                float3 _590 = pbrNeutral(param_8, param_9);
+                float3 param_10 = _590;
+                hc = toDisplay(param_10);
+            }
+        }
+    }
+    float3 c = fast::min(hc, float3(60000.0));
+    int2 pix = int2(gl_FragCoord.xy);
+    if (_57.shape.w > 0.0)
+    {
+        float3 g = c;
+        bool _614 = _57.grade.y > 0.5;
+        bool _620;
+        if (_614)
+        {
+            _620 = _57.grade.z > 0.0;
+        }
+        else
+        {
+            _620 = _614;
+        }
+        if (_620)
+        {
+            int2 param_11 = pix + int2(_57.fx.zw);
+            g += float3(((bayer8(param_11) - 0.5) * _57.grade.z) / (_57.grade.x - 1.0));
+        }
+        float3 param_12 = g;
+        c = mix(c, gradeColor(param_12, _57, lut, lutSmplr), float3(_57.shape.w));
+    }
+    if (_57.vignette.w > 0.0)
     {
         float d = length(in.uv - float2(0.5)) * 1.41421353816986083984375;
-        c = mix(c, _18.vignette.xyz, float3(smoothstep(_18.shape.x, _18.shape.y, d) * _18.vignette.w));
+        c = mix(c, _57.vignette.xyz, float3(smoothstep(_57.shape.x, _57.shape.y, d) * _57.vignette.w));
     }
-    if (_18.flash.w > 0.0)
+    if (_57.flash.w > 0.0)
     {
-        c = mix(c, _18.flash.xyz, float3(_18.flash.w));
+        c = mix(c, _57.flash.xyz, float3(_57.flash.w));
+    }
+    if (_57.fx.x > 0.0)
+    {
+        uint2 param_13 = uint2(pix);
+        uint param_14 = uint(_57.fx.y);
+        c += float3((hash01(param_13, param_14) - 0.5) * _57.fx.x);
+    }
+    if (_57.look.z > 0.0)
+    {
+        float _721;
+        if (_57.look.w > 0.0)
+        {
+            int2 param_15 = pix + int2(_57.fx.zw);
+            _721 = mix(0.5, bayer8(param_15), _57.look.w);
+        }
+        else
+        {
+            _721 = 0.5;
+        }
+        float t = _721;
+        c = floor((fast::clamp(c, float3(0.0), float3(1.0)) * _57.look.z) + float3(t)) / float3(_57.look.z);
     }
     out.pixel = float4(fast::clamp(c, float3(0.0), float3(1.0)), 1.0);
     return out;

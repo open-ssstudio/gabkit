@@ -151,6 +151,15 @@ vendor or fork GabKit code into a game.
   `pointerDownAs` pick mouse or touch at runtime (the host's `ctx.pointer_device`). A feel's poses compose on a rest pose
   (`setFeelRest`) and it owns its node's paint channels. `.hit_padding` on a node grows its touch area. Recipe:
   `host/tools/button-demo.zig`; docs/ui-stack.md "Button behaviours and feel".
+- Post and lighting (`docs/host.md`, "Render targets and post-processing", "HDR post", "2D lighting"): opt-in, a game that
+  never calls `enablePost` / `enableLighting` is byte-identical. `Config.hdr = true` (medium/high; falls back to RGBA8 when
+  the GPU lacks RGBA16F, check `drawer.hdrActive()`) makes lights brighten past the albedo; `Params.tonemap`
+  (`.auto` = `.neutral_2d` under HDR, which leaves sprite art alone below the highlights; `.pbr_neutral` is the exact Khronos curve for 3D; `.agx`, `.agx_punchy`, `.none`), `exposure_ev`, `posterize` + 8x8 Bayer dither, `grain`
+  (seed = frame index) run in the one composite pass (order: bloom, exposure, tonemap, grade, vignette, flash, grain,
+  posterize). `Config.pixel_height = 360` renders the world at that height and upscales sharp-bilinear: draw relative to the
+  snapped camera and pass its fraction (0 to 1) as `Params.subpixel`; `drawer.postPixelScale` gives layer units per texel and the
+  target has one overscan texel right and bottom. HDR and pixel_height are set at `enablePost` / `setPostConfig` outside the
+  compose window. With Effekseer, warm `manager.warm(effects, .{ .format = drawer.postWorldFormat() })` after `enablePost`. Recipe: `host/tools/hdr-demo.zig`.
 
 ## Verify in the game
 
