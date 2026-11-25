@@ -1902,8 +1902,10 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   frame boundary whose frame has a `scene3d` layer, or at `Drawer.prepare3d()` on a loading screen. A frame with no
   `scene3d` layer builds none of it and its output, draw digest and stats are unchanged. `buildHdr` builds the RGBA16F set
   when the 3D pipelines already exist, `buildScene3d` when HDR already exists: never mid-frame.
-- Shaders: `pbr.vert`, `pbr-skin.vert` (GPU skinning), `pbr-vat.vert` (VAT crowds), `pbr.frag` (variants `pbr`, `pbr-mask`, `pbr-blend`), `billboard.vert`, `billboard.frag` and
-  `billboard-blend`, in `shaders/`, with the usual spv and msl pair. Binding layout: set 0 vertex storage (the instance records),
+- Shaders: `pbr.vert`, `pbr-skin.vert` (GPU skinning), `pbr-vat.vert` (VAT crowds), `pbr.frag` (variants `pbr`, `pbr-mask`, `pbr-blend`, and the lit variants `pbr-lit`, `pbr-lit-mask`, `pbr-lit-blend`
+  built with `-DLIGHTS`: clustered point and spot lights and shadow lookups, [Lights and shadows](3d.md#lights-and-shadows-g3-3)), `shadow.frag` and `shadow-mask.frag` (the depth-only caster
+  fragment stages, which reuse the three vertex shaders), `billboard.vert`, `billboard.frag` and
+  `billboard-blend`, in `shaders/`, with the usual spv and msl pair. The lit fragment adds a shadow sampler (set 2 binding 5) and one fragment storage buffer (binding 6; `[[buffer(2)]]` in MSL, a fixup in `scripts/shaders.sh`). Binding layout: set 0 vertex storage (the instance records),
   set 1 vertex uniform (view-projection and the first instance), set 2 the five material samplers, set 3 the scene and material
   uniforms. The MSL vertex stage reads the storage buffer from `[[buffer(1)]]` (a fixup in `scripts/shaders.sh`), and the
   first instance goes through the uniform because Metal's `[[instance_id]]` excludes the base instance. Regenerate after
