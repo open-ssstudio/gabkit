@@ -138,6 +138,11 @@ vendor or fork GabKit code into a game.
   The bank must outlive every screen bound to it (deinit screens first) and must not move.
   `ui_policy.tween` stays for the C ABI. Recipe: `host/tools/motion-demo.zig`. Never build on Gum's `InterpolateBetween`,
   Tweener or `.ganx`.
+- UI particles: a node with `.particles = .{ .effect = "id" }` plays a `gk_particles` effect at its paint order, under its
+  clip, mask and pose. Own an `gk_ui_fx.Fx` (`bind(&tree)`, each frame `step(&tree, .{ .real, .game })` before `collectPaint`),
+  pass `host.particles.uiParticles(..., fx.batches(), ...)` as `UiLayer.particles`; `burst`, `play`, `stop`, and
+  `fly(&tree, source, .{ .target, .count })` with `takeArrivals` to tick a counter. Pools are fixed at `bind`. Recipe:
+  `host/tools/uiparticles-demo.zig`; contract: `docs/ui-stack.md` "UI particles".
 
 ## Verify in the game
 

@@ -861,6 +861,77 @@ Example and check: `cd host && zig build mask-demo -- --shot out.png` (icon-shap
 panel over a scrolling list, two-side fade strip over a horizontal scroll, inverted mask); `-- --frames DIR N` writes the scroll
 sequence and `-- --check` asserts pixels (also part of `zig build test`).
 
+### UI particles
+
+A node with `.particles = .{ .effect = "coin_burst" }` plays a [`gk_particles`](particles.md) effect **at its place in the
+paint order**: after the node's earlier siblings, before its later ones, inside its parents' scissor, soft masks and paint
+pose, with its ancestors' alpha. There is no separate world layer. Use it for what belongs to a widget (a chest's coins,
+a button's burst, a sparkle on a list row, an icon's glow), not for effects in the game world.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `effect` | required | Effect id in the registry the game gives `gk_ui_fx.Options.effects` (the same `.zon` files gameplay uses) |
+| `emit` | `.effect` | `.effect`: the effect's own `shape`, centred on the node. `.area`: uniformly inside the node's rectangle. `.outline`: along the rectangle's outline (rectangle `edge` spawn in `gk_particles`) |
+| `play` | true | Starts at bind and whenever the node becomes visible again. False: only `play` / `burst` start it |
+| `realtime` | true | Steps with the real `dt`, so effects run while the game is paused. False: the game `dt` |
+| `seed` | 0 | Seed of the node's random stream; 0 draws one from the runtime's stream |
+
+The model carries only the node and its pose. The emitter writes a `draw.Command.particles` (`node`, the `affine` from
+node-local canvas pixels, measured from the rectangle's centre, to device pixels, the node's tint, a paint slot and the
+node's mask references), so the cached command list never changes with the particles. Per-frame instances come from the
+runtime, `gk_ui_fx.Fx`, one `gk_particles.System` per node with its pool reserved at `bind`:
+
+```zig
+var fx = try ui_fx.Fx.init(gpa, .{ .effects = &registry, .sprites = set, .seed = 1 });
+try fx.bind(&screen.runtime);                       // after the tree exists; again after it is rebuilt
+// each frame, before collectPaint:
+fx.step(&screen.runtime, .{ .real = dt, .game = game_dt });
+const display = try screen.collectPaint(true);
+const lists = host.particles.uiParticles(&out, &scratch, fx.batches(), set, sheet, &diag);
+// submit gpu.UiLayer{ ..., .particles = lists } with display.list as usual
+```
+
+| Call | Meaning |
+|---|---|
+| `bind(tree)` | Finds the particle nodes, reserves pools, keeps the state of nodes that stay. Unknown effect ids are counted in `stats.unknown_effects` and the node draws nothing |
+| `play(id)` / `stop(id, clear)` | Start, or stop emitting (`clear` removes the live particles too) |
+| `burst(id, n)` | `n` particles at once from a fixed set of burst slots (`bursts_per_node`); false when all are busy |
+| `active(id)`, `liveCount(id)` | State for game logic and checks |
+| `step(tree, dt)` | Lays the tree out if needed, steps every visible node, advances flights. A hidden node is cleared, and restarts if `play` when shown again (state-driven start/stop: bind the node's visibility to a state) |
+| `batches()` | This frame's instances per node, valid until the next `step` |
+| `fly(tree, source, opts)`, `takeArrivals(out)` | Fly-to-target, below |
+
+**Fly-to-target.** `fly` sends `count` sprites (the source node's effect, as sprite, size and colour) from the source
+node to a target node along a quadratic bezier. Each flight's control point is the midpoint plus a seeded random pull
+along and across the line (`spread`), position follows a `gk_motion` ease (`ease`, default `in_quad`), and `end_scale`
+and `spin` shape the sprite. Flights start `stagger` seconds apart and the target is read every frame, so a moving or
+scrolling target is followed. A flight is a **pure function of its age**, so the same seed gives the same path at any
+frame rate, and arrivals are exact: `Arrival{source, target, tag, count, time}` is queued per flight or per `group`
+flights, with `time` the exact landing second, and the game drains `takeArrivals` to count a number up or punch the
+target (`gk_motion` punch). Typical wiring: the chest opens, `burst` plus `fly(... .count = 12, .tag = 1)`, each arrival adds to the
+counter and punches it.
+
+- **Pools are fixed.** Nothing allocates after `bind`: bursts per node, flights, requests and queued arrivals have
+  limits in `Options` (a full burst pool refuses the burst; flights that land while the arrival queue is full wait
+  undrawn, none is lost).
+- **Space.** Particles live in node-local space, so the node's scroll offset, paint transform and its ancestors' rotation
+  and scale carry them. The drawer places each instance with the composed affine: the position goes through all of it,
+  size follows `sqrt|det|` and rotation adds the affine's turn. Shear and mirroring are not drawn (the particles stay
+  upright squares of the right size).
+- **Clip and masks.** The scissor and the soft masks (including nested ones, a rectangle mask and a sprite mask) apply,
+  through masked particle pipelines; they are built lazily with the other mask pipelines (`Drawer.prepareMasks`).
+- **Draw order inside a node.** One run per blend and per batch (simulation, then flights): within a node the blends do
+  not interleave by emitter, as in [particles.md](particles.md#drawing-host-adapter).
+- **Cost.** A model without particle nodes is byte-identical to before: same commands, runs, `GKUI` bytes and shaders.
+  A UI layer that carries a particle list skips the cached head prefix (it prepares fresh each frame). With 2,000 live
+  particles over 50 nodes the CPU cost per frame is about 60 us of simulation, 30 us of paint collect and adapter, and 27 us
+  of drawer prepare (see [host.md](host.md#ui-particles)).
+- **Limits.** The raylib renderer ignores the node. Hits ignore it.
+
+Demo and check: `cd host && zig build uiparticles-demo -- --shot out.png` (chest coins fly to a counter that punches and
+counts, a button burst, a masked list with a looping sparkle per row, an effect under a rotating, breathing parent);
+`-- --video out.mp4 --seconds 8`, `-- --bench` and `-- --check` (part of `zig build test`).
+
 ### View navigation
 
 `ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a

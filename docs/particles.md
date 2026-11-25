@@ -130,7 +130,7 @@ One flat struct with a `kind` and the fields that kind uses; the rest are ignore
 | `kind` | `.point` | all | `.point`, `.circle`, `.rectangle`, `.line` |
 | `radius` | `0` | circle | Radius, pixels |
 | `arc` | `360` | circle | Sector in degrees, centred on `angle`, in (0, 360] |
-| `edge` | `false` | circle | Spawn on the rim only |
+| `edge` | `false` | circle, rectangle | Spawn on the rim only: a circle's arc, a rectangle's outline (uniform along its perimeter) |
 | `size` | `.{ 0, 0 }` | rectangle | Width and height |
 | `length` | `0` | line | Length along x |
 | `angle` | `-90` | all | Direction of travel (point, rectangle, line) or centre of the arc (circle: particles fly outward) |
@@ -268,6 +268,23 @@ const used = host.particles.particleLayers(&layers, &records, instances[0..n], s
   per frame against 634 KB for `world`, and the drawer's prepare plus staging drops from about 0.077 ms to 0.0024 ms
   (ReleaseFast, llvmpipe; `fx-preview --check` against `--check --world`). The adapter fill is about equal (0.08 ms, mostly
   `emit`), so the saving is in the drawer and the upload.
+
+## In the UI
+
+A `gk_ui` node with `.particles` plays an effect inside a screen, at the node's place in the paint order, under its clip,
+soft mask and paint pose ([ui-stack.md](ui-stack.md#ui-particles), `gk_ui_fx`). The effect files are the same; what
+changes is the space and the shape:
+
+- **Node-local space.** Positions are canvas pixels from the centre of the node's rectangle, whatever the effect's
+  `space`: the node's frame already moves with the node, so a rotating or scrolling parent carries its particles.
+- **Emission from the rectangle.** A `.rectangle` shape with `edge = true` spawns on its outline instead of inside it
+  (the random stream does not depend on `edge`). A UI node with `emit = .area` or `.outline` replaces the effect's shape
+  with a rectangle of the node's size (filled, or `edge`), `.effect` keeps the effect's own shape.
+- **Real time.** A UI node steps with the real `dt` by default, so effects keep playing while the game is paused.
+- **One system per node,** its pools reserved at bind from the effect's `max_particles` (and its sub-emitters'), so
+  `burst`, `play` and `step` allocate nothing.
+- **Fly.** Fly-to-target is a UI feature, not an effect: it reuses an effect's texture, size and colour for a flock of
+  sprites on a bezier path.
 
 ## Hot reload
 

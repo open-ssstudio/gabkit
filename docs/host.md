@@ -1328,6 +1328,37 @@ move). `FrameStats.material_switches` (`Stats.material_switches`, `gk-ctl profil
 particle-layer material (`Layer.particles` still has its own shader); a noise texture for dissolve (the hash is blocky
 by design); per-instance colour. The MSL outputs are generated and unverified.
 
+### UI particles
+
+`UiLayer.particles` (`?[]const UiParticles`) draws the effect nodes of a UI layer: a `.particles` command
+(`draw.Particles`: node index, the affine from node-local pixels to device pixels, tint, paint slot, mask references) takes
+the `UiParticles` entries whose `node` matches, at the command's place in draw order. An entry is
+`{ node, sheet, blend, filter, instances }` with `ParticleInstance` records in node-local canvas pixels from the node's
+rectangle centre. `host.particles.uiParticles(out, scratch, fx.batches(), set, sheet, diag)` fills them from `gk_ui_fx`
+batches, splitting each by blend like `particleLayers` (see [ui-stack.md](ui-stack.md#ui-particles)).
+
+The particle vertex shader has no paint-slot table, so the drawer places the instances on the CPU
+(`src/gpu/uiparticles.zig`): it composes the paint slot's current pose with the command's affine, moves every instance
+through it, scales it by `sqrt|det|` and adds `atan2(yx, xx)` to its rotation. The `ParticleLayer` then has origin 0 and
+scale 1, and its tint carries the node's alpha times the slot colour (premultiplied for the premultiplied blends). Shear
+and mirroring are not drawn. A command whose slot is past `paint_table` fails the frame with `error.BadPaintSlot`; a
+command without a list entry draws nothing.
+
+Each entry is a draw run of its own (`Stats.draws`), under the current scissor, and the run carries the command's mask
+references. Masked particle runs use two more `Set.masked` pipelines (the array is now five long): premultiplied and
+additive blends use `sprite-mask-shared.frag` (the sprite mask scales every channel by the coverage), straight alpha reuses
+`sprite-mask-array.frag`, both behind `sprite-particle.vert`. They are built with the other mask pipelines, at the
+first frame boundary whose frame has a masked UI layer or by `Drawer.prepareMasks`. A frame without particle commands
+takes none of this: commands, runs, digests and shaders are as before.
+
+A layer with a particle list is prepared fresh every frame, because the instances change (its cached head prefix is
+skipped; a layer without a list keeps it). The drawer reserves the instance storage and the CPU scratch at frame
+boundaries from the lists' lengths, so a warm frame allocates nothing. Native build, CPU per frame with 2,000 live particles
+over 50 nodes (`uiparticles-demo --bench`): simulation 60 us, paint collect plus adapter 32 us, drawer prepare 27 us; the
+same 2,000 particles in one `System` through `particleLayers` cost 20 + 52 + 13 us, the price of per-node systems, per-node poses and masks.
+Check: `cd host && zig build uiparticles-demo -- --check` (also in `zig build test`); the drawer tests are in `tests/drawer.zig`
+("UI particles ...").
+
 ### Instanced particle layers
 
 `Layer.particles` draws a `ParticleLayer`: the same `SpriteSheet` as a sprites layer and a slice of 32-byte
