@@ -4,6 +4,7 @@
 const std = @import("std");
 const gk_assets = @import("gk_assets");
 const ids = @import("assets");
+const gk_mesh = @import("gk_mesh");
 
 const main_file = @embedFile("main.gkpack");
 const boot_file = @embedFile("boot.gkpack");
@@ -24,7 +25,7 @@ test "every generated entry is in its pack under its id" {
         try std.testing.expect(pack.find(e.id) != null);
         try std.testing.expectEqual(gk_assets.idOfPath(e.path), e.id);
     }
-    try std.testing.expectEqual(@as(usize, 13), ids.entries.len);
+    try std.testing.expectEqual(@as(usize, 16), ids.entries.len);
 }
 
 test "typed ids are the path hashes and name the right kinds" {
@@ -38,6 +39,19 @@ test "typed ids are the path hashes and name the right kinds" {
     try std.testing.expect(boot.findKind(ids.Raw.blob.id(), .raw) != null);
     // An id from another pack is not found here.
     try std.testing.expect(main.find(ids.Audio.click.id()) == null);
+}
+
+test "meshes are in the main pack under typed ids and parse" {
+    const main = try packOf(.main);
+    const cube_entry = main.findKind(ids.Mesh.cube.id(), .mesh).?;
+    const cube = try gk_mesh.Mesh.parse(cube_entry.payload);
+    try std.testing.expectEqual(@as(u32, 2), cube.node_count);
+    try std.testing.expectEqual(@as(u32, 1), cube.mesh_count);
+    try std.testing.expectEqual(@as(u32, 1), cube.image_count);
+    const two = try gk_mesh.Mesh.parse(main.findKind(ids.Mesh.two_materials.id(), .mesh).?.payload);
+    try std.testing.expectEqual(@as(u32, 2), two.primitive_count);
+    try std.testing.expectEqual(@as(u32, 2), two.material_count);
+    try std.testing.expect(main.findKind(ids.Mesh.bare.id(), .mesh) != null);
 }
 
 test "generated per-asset sources are importable" {

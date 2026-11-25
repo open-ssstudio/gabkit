@@ -1,4 +1,5 @@
 const std = @import("std");
+const libs3d = @import("tools/3d-libs/libs.zig");
 
 /// One Zig module per GabKit subsystem. A game imports only the modules it needs; `deps` is the full set of
 /// modules each one may import (no cycles). Tests run per module (`zig build test-<name>`) and together
@@ -26,6 +27,7 @@ const mods = [_]Mod{
     .{ .name = "gk_numfmt", .path = "src/numfmt/root.zig", .deps = &.{} },
     .{ .name = "gk_loc", .path = "src/loc/root.zig", .deps = &.{ "gk_hash", "gk_numfmt" } },
     .{ .name = "gk_assets", .path = "src/assets/root.zig", .deps = &.{"gk_hash"} },
+    .{ .name = "gk_mesh", .path = "src/mesh/root.zig", .deps = &.{} },
     .{ .name = "gk_auth", .path = "src/auth/root.zig", .deps = &.{} },
     .{ .name = "gk_store", .path = "src/store/root.zig", .deps = &.{} },
     .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },
@@ -339,6 +341,54 @@ pub fn build(b: *std.Build) void {
         const install = b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = b.fmt("cross/{s}", .{ct.dir}) } } });
         b.step(b.fmt("cross-{s}", .{ct.step}), b.fmt("Build libgabkit for {s}", .{ct.triple})).dependOn(&install.step);
         cross_all.dependOn(&install.step);
+    }
+
+    // G3 third-party libraries (docs/3d.md "Libraries"): compile each for the build machine, Android arm64 and iOS arm64.
+    // A build proof only; nothing here is part of `zig build cross` or `zig build test`.
+    if (b.isRoot()) {
+        const check_all = b.step("check-3d-libs", "Build cgltf, meshoptimizer, bc7enc_rdo and ozz-animation for Linux, Android arm64 and iOS arm64");
+        const check_targets = [_]struct { name: []const u8, triple: []const u8 }{
+            .{ .name = "linux-x86_64", .triple = "x86_64-linux-gnu" },
+            .{ .name = "android-arm64", .triple = "aarch64-linux-android" },
+            // No iOS SDK here (docs/host.md): iOS compiles only with IOS_SDKROOT set; macOS arm64 is the proxy that proves
+            // the sources build on Apple's libc and libc++ ABI.
+            .{ .name = "macos-arm64", .triple = "aarch64-macos" },
+            .{ .name = "ios-arm64", .triple = "aarch64-ios.14.0" },
+        };
+        for (check_targets) |ct| {
+            const step = b.step(b.fmt("check-3d-libs-{s}", .{ct.name}), b.fmt("Build the G3 libraries for {s}", .{ct.triple}));
+            const query = std.Target.Query.parse(.{ .arch_os_abi = ct.triple }) catch @panic("bad check target triple");
+            const lib_target = b.resolveTargetQuery(query);
+            const is_android = std.mem.find(u8, ct.triple, "android") != null;
+            const is_ios = std.mem.find(u8, ct.triple, "ios") != null;
+            const ios_sdk = b.graph.environ_map.get("IOS_SDKROOT");
+            if (is_ios and ios_sdk == null) {
+                step.dependOn(&b.addFail("IOS_SDKROOT is not set: the iPhoneOS SDK supplies the C headers an iOS build needs (unverified on this machine)").step);
+                continue; // left out of check-3d-libs so the aggregate passes without an SDK
+            }
+            const recipes = .{
+                .{ "cgltf", libs3d.cgltf },
+                .{ "meshoptimizer", libs3d.meshoptimizer },
+                .{ "bc7enc_rdo", libs3d.bc7enc },
+                .{ "ozz_animation", libs3d.ozz },
+            };
+            inline for (recipes) |r| {
+                if (b.lazyDependency(r[0], .{})) |dep| {
+                    const lib = r[1](b, dep, lib_target, .ReleaseSafe);
+                    if (ios_sdk) |sdk| if (is_ios) lib.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
+                    if (is_android) {
+                        const libc_text = b.fmt(
+                            "include_dir={0s}/usr/include\nsys_include_dir={0s}/usr/include/{1s}\ncrt_dir={0s}/usr/lib/{1s}/{2d}\n" ++
+                                "cc_dir={0s}/usr/lib/{1s}/{2d}\nmsvc_lib_dir=\nkernel32_lib_dir=\ndarwin_sdk_dir=\n",
+                            .{ sysroot, ct.triple, android_api },
+                        );
+                        lib.setLibCFile(b.addWriteFiles().add(b.fmt("{s}-{s}.libc", .{ r[0], ct.triple }), libc_text));
+                    }
+                    step.dependOn(&lib.step);
+                }
+            }
+            check_all.dependOn(step);
+        }
     }
 }
 
@@ -854,12 +904,21 @@ fn addAssetBake(
         .optimize = .ReleaseSafe,
         .imports = &.{.{ .name = "gabkit", .module = host_gabkit }},
     });
+    // The mesh kind's bake-time libraries (docs/3d.md "Libraries"): never part of a game's runtime.
+    const cgltf_dep = b.lazyDependency("cgltf", .{}) orelse return;
+    const meshopt_dep = b.lazyDependency("meshoptimizer", .{}) orelse return;
+    const cgltf_c = b.addTranslateC(.{ .root_source_file = cgltf_dep.path("cgltf.h"), .target = host, .optimize = .ReleaseSafe, .link_libc = true }).createModule();
+    cgltf_c.linkLibrary(libs3d.cgltf(b, cgltf_dep, host, .ReleaseSafe));
+    const meshopt_c = b.addTranslateC(.{ .root_source_file = meshopt_dep.path("src/meshoptimizer.h"), .target = host, .optimize = .ReleaseSafe, .link_libc = true }).createModule();
+    meshopt_c.linkLibrary(libs3d.meshoptimizer(b, meshopt_dep, host, .ReleaseSafe));
     const imports: []const std.Build.Module.Import = &.{
         .{ .name = "gabkit", .module = host_gabkit },
         .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
         .{ .name = "sprite_bake", .module = sprite_lib },
         .{ .name = "loc_bake", .module = loc_lib },
         .{ .name = "demo_schema", .module = demo_schema },
+        .{ .name = "cgltf", .module = cgltf_c },
+        .{ .name = "meshopt", .module = meshopt_c },
     };
     // The baker as a library: a game builds its own executable around it to bake its own config schemas.
     const lib_module = b.createModule(.{
@@ -886,7 +945,10 @@ fn addAssetBake(
             .root_source_file = b.path("tools/asset-bake/e2e.zig"),
             .target = host,
             .optimize = .Debug,
-            .imports = &.{.{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? }},
+            .imports = &.{
+                .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
+                .{ .name = "gk_mesh", .module = host_gabkit.import_table.get("gk_mesh").? },
+            },
         }),
     });
     b.addNamedLazyPath("gk-asset-bake-e2e", e2e.getEmittedBin());
@@ -934,6 +996,7 @@ fn addAssetBake(
         .imports = &.{
             .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
             .{ .name = "assets", .module = baked.zig_module },
+            .{ .name = "gk_mesh", .module = host_gabkit.import_table.get("gk_mesh").? },
         },
     });
     build_test.addAnonymousImport("main.gkpack", .{ .root_source_file = baked.pack(b, "main") });

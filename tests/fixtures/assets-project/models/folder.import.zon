@@ -1,0 +1,4 @@
+// glTF buffers are read by the mesh bake through the asset root; they are not assets themselves.
+.{
+    .ignore = .{".bin"},
+}

@@ -63,8 +63,9 @@ code)`, a UI bundle's font catalog `subId(ui, "fonts")`.
 | 11 | `ui` | A `.uib` bundle ([ui-bin.md](ui-bin.md)) | none |
 | 12 | `ui_fonts` | The bundle's font catalog ([ui-fonts.md](ui-fonts.md)) | none |
 | 13 | `raw` | The file as is | none |
+| 14 | `mesh` | A `GKMS` static mesh blob ([mesh.md](mesh.md)) | none |
 
-Unknown kinds fail `Pack.parse`. Unknown flag bits are ignored by readers.
+Unknown kinds fail `Pack.parse` (a reader older than kind 14 rejects only packs that hold a mesh). Unknown flag bits are ignored by readers.
 
 ### Texture payload (`GKTX`)
 

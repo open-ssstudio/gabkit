@@ -8,7 +8,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const AssetKind = enum { texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw };
+pub const AssetKind = enum { texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw, mesh };
 
 pub const Astc = enum { none, @"4x4", @"5x5", @"6x6", @"8x8" };
 
@@ -50,6 +50,12 @@ pub const Audio = struct {
 pub const Font = struct {};
 pub const Particles = struct {};
 pub const Raw = struct {};
+
+pub const Mesh = struct {
+    /// Reorder triangles and vertices for the GPU: vertex cache, overdraw, vertex fetch (meshoptimizer). Off keeps the
+    /// source order (vertices are still deduplicated).
+    optimize: bool = true,
+};
 
 pub const ConfigTable = struct {
     /// The schema the table bakes against: a name registered with the baker's driver (required).
@@ -94,6 +100,7 @@ pub fn Of(comptime kind: AssetKind) type {
         .loc => Loc,
         .ui => Ui,
         .raw => Raw,
+        .mesh => Mesh,
     };
 }
 
@@ -104,7 +111,7 @@ pub const Common = struct {
     /// Overrides the generated name (default: the file or folder name without its kind suffix).
     name: []const u8 = "",
     /// Forces the kind. Needed only for a file whose extension names none (`raw`).
-    kind: enum { auto, texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw } = .auto,
+    kind: enum { auto, texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw, mesh } = .auto,
 };
 
 /// `S` with every field optional and null by default: a layer that sets only some fields.
@@ -165,6 +172,7 @@ pub const Defaults = struct {
     loc: Partial(Loc) = .{},
     ui: Partial(Ui) = .{},
     raw: Partial(Raw) = .{},
+    mesh: Partial(Mesh) = .{},
 };
 
 /// The running layers of folder defaults on the way down the tree.
@@ -181,6 +189,7 @@ pub const Layers = struct {
     loc: Partial(Loc) = .{},
     ui: Partial(Ui) = .{},
     raw: Partial(Raw) = .{},
+    mesh: Partial(Mesh) = .{},
 
     pub fn apply(l: Layers, a: Allocator, d: Defaults) Allocator.Error!Layers {
         var out = l;
@@ -223,6 +232,7 @@ pub const Effective = union(AssetKind) {
     loc: Loc,
     ui: Ui,
     raw: Raw,
+    mesh: Mesh,
 
     /// Deterministic text of the settings, for the cache key.
     pub fn canonical(e: Effective, a: Allocator) Allocator.Error![]const u8 {

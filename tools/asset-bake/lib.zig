@@ -399,7 +399,7 @@ const Runner = struct {
         // A UI bundle also depends on files its bake read outside its folder (palette, textures, font map). The last bake
         // recorded them in `deps/<base key>.txt`; their contents join the key. No record yet: the base key, which has no
         // object, so the bundle bakes and records its files.
-        r.keys[i] = if (asset.kind == .ui) try r.uiKey(r.base_keys[i]) else r.base_keys[i];
+        r.keys[i] = if (usesDeps(asset.kind)) try r.uiKey(r.base_keys[i]) else r.base_keys[i];
         r.key_state[i] = 2;
         return r.keys[i];
     }
@@ -503,7 +503,7 @@ const Runner = struct {
             .dep_blobs = dep_blobs.items,
         };
         // What a UI bundle read last time, hashed now: compared after the bake (an edit inside the bake changes it).
-        const recorded = if (asset.kind == .ui and !r.opts.check) try r.recordedDeps(r.base_keys[i]) else null;
+        const recorded = if (usesDeps(asset.kind) and !r.opts.check) try r.recordedDeps(r.base_keys[i]) else null;
         const deps_before: ?Key = if (recorded) |list| try r.depsKey(r.base_keys[i], list) else null;
         if (r.opts.before_bake) |hook| hook(r.opts.before_bake_userdata, asset.path);
         const started = Io.Timestamp.now(r.io, .real);
@@ -519,7 +519,7 @@ const Runner = struct {
             // bake may have read either version: use the result now, but never store it under a key that names other bytes.
             const edited_files = !std.meta.eql(try r.filesKey(i), r.file_keys[i]);
             const edited_deps = if (deps_before) |before| !std.meta.eql(try r.depsKey(r.base_keys[i], recorded.?), before) else false;
-            const edited_new = asset.kind == .ui and r.newDepTouched(asset, o.deps, recorded orelse &.{}, started);
+            const edited_new = usesDeps(asset.kind) and r.newDepTouched(asset, o.deps, recorded orelse &.{}, started);
             if (edited_files or edited_deps or edited_new) {
                 // The result may mix old and new content: using it is fine, but recording it under the new content's key
                 // would serve it as current later.
@@ -527,7 +527,7 @@ const Runner = struct {
                 r.diags.warn(asset.path, "an input changed while the asset was being baked; the result is not cached, bake again", .{});
                 return o;
             }
-            if (asset.kind == .ui) {
+            if (usesDeps(asset.kind)) {
                 // Record what the bake read, and key the object by it, so the next run notices a change in any of it.
                 const record = try cache.encodeDeps(r.a, o.deps);
                 r.storeFile(try cache.depsPath(r.a, r.base_keys[i]), record);
@@ -649,7 +649,7 @@ const Runner = struct {
         var deps: std.StringHashMapUnmanaged(void) = .empty;
         for (r.keys, r.base_keys, r.list) |k, base, asset| {
             try objects.put(r.a, (try cache.objectPath(r.a, k))["objects/".len..], {});
-            if (asset.kind == .ui) try deps.put(r.a, (try cache.depsPath(r.a, base))["deps/".len..], {});
+            if (usesDeps(asset.kind)) try deps.put(r.a, (try cache.depsPath(r.a, base))["deps/".len..], {});
         }
         try r.prune("objects", &objects);
         try r.prune("deps", &deps);
@@ -706,6 +706,12 @@ fn sameOnDisk(a: Allocator, io: Io, dir: ?Io.Dir, f: OutFile) !bool {
 fn dirExists(io: Io, parent: Io.Dir, path: []const u8) bool {
     parent.access(io, path, .{}) catch return false;
     return true;
+}
+
+/// Kinds whose bake reads files beyond the asset's own inputs and reports them (`cache.Object.deps`): a UI bundle's
+/// palette and textures, a glTF's external buffers. Their contents join the cache key.
+fn usesDeps(kind: settings.AssetKind) bool {
+    return kind == .ui or kind == .mesh;
 }
 
 fn contains(list: []const []const u8, name: []const u8) bool {

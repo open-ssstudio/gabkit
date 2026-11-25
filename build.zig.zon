@@ -5,6 +5,12 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .stb = .{ .url = "https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz", .hash = "N-V-__8AAMNjVQBtQqFTqLXf4ajZ6COgMe1AG_STJHG4jkdj" },
+        // G3 bake-time libraries (tools/asset-bake and the 3d-libs check only, never the runtime); lazy: fetched when a step needs them.
+        .cgltf = .{ .lazy = true, .url = "https://github.com/jkuhlmann/cgltf/archive/refs/tags/v1.15.tar.gz", .hash = "N-V-__8AAKFjBABZzn84N4iiLQyNQSMVsv5XBJSvZTPcQL2H" },
+        .meshoptimizer = .{ .lazy = true, .url = "https://github.com/zeux/meshoptimizer/archive/refs/tags/v1.3.tar.gz", .hash = "N-V-__8AAMexJQB791CEydy9LrMMkHO21qTqFvwU2Lx4R5Oj" },
+        .bc7enc_rdo = .{ .lazy = true, .url = "https://github.com/richgel999/bc7enc_rdo/archive/b9438627eef73a1157e84201b6fa6eb2ffd6d9f0.tar.gz", .hash = "N-V-__8AALSQbgIdSq9O0V6DSfv9wQUOuUabvbtDzkjUsDxL" },
+        // G3-2 runtime animation library: pinned and proven to build only (not wired into the runtime yet).
+        .ozz_animation = .{ .lazy = true, .url = "https://github.com/guillaumeblanc/ozz-animation/archive/refs/tags/0.17.0.tar.gz", .hash = "N-V-__8AANxHtQesN2gRnIwiaqXbT6QakHUubU9mnk-vG-cW" },
     },
     .paths = .{
         "build.zig",           "build.zig.zon",        "src",                   "gum/src",              "tools",                        "README.md",                 "docs",

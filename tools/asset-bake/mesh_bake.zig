@@ -1,0 +1,610 @@
+//! The `mesh` kind: a `.gltf`/`.glb` file baked to one `GKMS` blob (`gk_mesh`, docs/formats/mesh.md).
+//!
+//! The source is read with cgltf and the geometry is deduplicated and reordered with meshoptimizer; both are bake-time
+//! only. The bake is a pure function of the file, the external buffers it names and the settings, so a rebake of the same
+//! inputs gives the same bytes.
+
+const std = @import("std");
+const gabkit = @import("gabkit");
+const assets = @import("gk_assets");
+const gltf = @import("cgltf");
+const mo = @import("meshopt");
+const settings = @import("settings.zig");
+const project = @import("project.zig");
+const cache = @import("cache.zig");
+const kinds = @import("kinds.zig");
+const Context = kinds.Context;
+const Allocator = std.mem.Allocator;
+
+const mesh = gabkit.mesh;
+const fmt_ = mesh.format;
+const write = mesh.write;
+
+/// Extensions a file may require (`extensionsRequired`): they change what the data means, so any other is an error.
+/// Quantized accessors are read as floats by cgltf; emissive strength is folded into the factor.
+const supported_required = [_][]const u8{ "KHR_mesh_quantization", "KHR_materials_emissive_strength" };
+
+const no_index: u32 = 0xFFFF_FFFF;
+
+fn isSupportedRequired(name: []const u8) bool {
+    for (supported_required) |ok| if (std.mem.eql(u8, ok, name)) return true;
+    return false;
+}
+
+pub fn bake(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
+    // cgltf reads accessor data in place, so the bytes it sees (the .glb binary chunk included) must be aligned.
+    const bytes = try alignedCopy(c.a, try c.readFile(c.asset.path));
+    var options = std.mem.zeroes(gltf.cgltf_options);
+    var parsed: [*c]gltf.cgltf_data = null;
+    const parse_result = gltf.cgltf_parse(&options, bytes.ptr, bytes.len, &parsed);
+    if (parse_result != gltf.cgltf_result_success) return c.fail("not a valid glTF file: {s}", .{resultText(parse_result)});
+    defer gltf.cgltf_free(parsed);
+
+    var b: Baker = .{ .c = c, .data = &parsed.*, .optimize = s.optimize, .notes = .init(c.a) };
+    try b.checkExtensions();
+    try b.loadBuffers();
+    const valid = gltf.cgltf_validate(b.data);
+    if (valid != gltf.cgltf_result_success) return c.fail("invalid glTF: {s}", .{resultText(valid)});
+
+    try b.flattenNodes();
+    try b.bakeMeshes();
+    try b.bakeMaterials();
+
+    const blob = write.build(c.a, .{
+        .nodes = b.nodes.items,
+        .meshes = b.meshes.items,
+        .primitives = b.prims.items,
+        .materials = b.materials.items,
+        .images = b.images.items,
+    }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge => return c.fail("the baked mesh is larger than 4 GiB", .{}),
+        error.InvalidDescription => return c.fail("internal error: invalid mesh description", .{}),
+    };
+    // Parse what was written: the reader is the format's contract, so a bake that it rejects is a baker bug.
+    _ = mesh.Mesh.parse(blob) catch |e| return c.fail("internal error: the baked mesh does not validate: {s}", .{@errorName(e)});
+
+    const entries = try c.a.alloc(cache.ObjEntry, 1);
+    entries[0] = .{ .id = c.asset.id, .kind = .mesh, .flags = 0, .payload = blob };
+    return .{ .entries = entries, .notes = b.notes.written(), .deps = try cache.normalizeDeps(c.a, b.deps.items) };
+}
+
+fn resultText(r: gltf.cgltf_result) []const u8 {
+    return switch (r) {
+        gltf.cgltf_result_data_too_short => "data too short",
+        gltf.cgltf_result_unknown_format => "unknown format",
+        gltf.cgltf_result_invalid_json => "invalid JSON",
+        gltf.cgltf_result_invalid_gltf => "invalid glTF",
+        gltf.cgltf_result_invalid_options => "invalid options",
+        gltf.cgltf_result_file_not_found => "file not found",
+        gltf.cgltf_result_io_error => "I/O error",
+        gltf.cgltf_result_out_of_memory => "out of memory",
+        gltf.cgltf_result_legacy_gltf => "legacy glTF 1.0 is not supported",
+        else => "error",
+    };
+}
+
+fn alignedCopy(a: Allocator, src: []const u8) Allocator.Error![]align(16) u8 {
+    const out = try a.alignedAlloc(u8, .@"16", src.len);
+    @memcpy(out, src);
+    return out;
+}
+
+fn cstr(p: [*c]const u8) []const u8 {
+    return if (p == null) "" else std.mem.span(p);
+}
+
+const Baker = struct {
+    c: *Context,
+    data: *gltf.cgltf_data,
+    optimize: bool,
+    notes: std.Io.Writer.Allocating,
+    deps: std.ArrayList([]const u8) = .empty,
+
+    nodes: std.ArrayList(write.NodeIn) = .empty,
+    meshes: std.ArrayList(write.MeshIn) = .empty,
+    prims: std.ArrayList(write.PrimitiveIn) = .empty,
+    materials: std.ArrayList(write.MaterialIn) = .empty,
+    images: std.ArrayList(write.ImageIn) = .empty,
+
+    /// glTF mesh index to output mesh index (no_index: not used), and the glTF indices in output order.
+    mesh_map: []u32 = &.{},
+    mesh_order: std.ArrayList(usize) = .empty,
+    material_map: []u32 = &.{},
+    material_order: std.ArrayList(usize) = .empty,
+    image_map: std.StringHashMapUnmanaged(u32) = .empty,
+    warned_skin: bool = false,
+    warned_targets: bool = false,
+    warned_uv1: bool = false,
+
+    fn fail(b: *Baker, comptime f: []const u8, args: anytype) kinds.Error {
+        return b.c.fail(f, args);
+    }
+
+    fn warn(b: *Baker, comptime f: []const u8, args: anytype) kinds.Error!void {
+        b.c.diags.warn(b.c.asset.path, f, args);
+        b.notes.writer.print("{s}: warning: " ++ f ++ "\n", .{b.c.asset.path} ++ args) catch return error.OutOfMemory;
+    }
+
+    // --- file level ------------------------------------------------------------------------------------------------
+
+    fn checkExtensions(b: *Baker) kinds.Error!void {
+        const d = b.data;
+        var i: usize = 0;
+        while (i < d.extensions_required_count) : (i += 1) {
+            const name = cstr(d.extensions_required[i]);
+            if (!isSupportedRequired(name)) return b.fail("requires the glTF extension {s}, which is not supported (supported: KHR_mesh_quantization, KHR_materials_emissive_strength)", .{name});
+        }
+    }
+
+    /// External buffers are read through the asset root (so they are reported as dependencies and a missing one is a
+    /// diagnostic, not a crash); the binary chunk of a `.glb` and base64 data URIs are decoded by cgltf.
+    fn loadBuffers(b: *Baker) kinds.Error!void {
+        const d = b.data;
+        const base = std.fs.path.dirnamePosix(b.c.asset.path) orelse "";
+        var i: usize = 0;
+        while (i < d.buffers_count) : (i += 1) {
+            const buf = &d.buffers[i];
+            if (buf.data != null or buf.uri == null) continue;
+            if (std.mem.startsWith(u8, cstr(buf.uri), "data:")) continue;
+            _ = gltf.cgltf_decode_uri(buf.uri);
+            const path = try b.resolve(base, cstr(buf.uri));
+            const file = try alignedCopy(b.c.a, try b.c.readFile(path));
+            if (file.len < buf.size) return b.fail("buffer '{s}' is {d} bytes, the file says {d}", .{ path, file.len, buf.size });
+            buf.data = file.ptr;
+            // data_free_method stays none: the bytes belong to the bake's arena.
+            try b.deps.append(b.c.a, path);
+        }
+        var options = std.mem.zeroes(gltf.cgltf_options);
+        const r = gltf.cgltf_load_buffers(&options, d, null);
+        if (r != gltf.cgltf_result_success) return b.fail("cannot load the glTF buffers: {s}", .{resultText(r)});
+    }
+
+    /// `dir/uri` as a normalized project path. Refuses absolute paths, URLs and paths that leave the asset root.
+    fn resolve(b: *Baker, dir: []const u8, uri: []const u8) kinds.Error![]const u8 {
+        if (uri.len == 0 or uri[0] == '/' or std.mem.indexOfAny(u8, uri, ":\\") != null) return b.fail("'{s}' is not a relative file path inside the asset root", .{uri});
+        var parts: std.ArrayList([]const u8) = .empty;
+        var dirs = std.mem.splitScalar(u8, dir, '/');
+        while (dirs.next()) |p| if (p.len != 0) try parts.append(b.c.a, p);
+        var it = std.mem.splitScalar(u8, uri, '/');
+        while (it.next()) |p| {
+            if (p.len == 0 or std.mem.eql(u8, p, ".")) continue;
+            if (std.mem.eql(u8, p, "..")) {
+                if (parts.pop() == null) return b.fail("'{s}' leaves the asset root", .{uri});
+            } else try parts.append(b.c.a, p);
+        }
+        if (parts.items.len == 0) return b.fail("'{s}' names no file", .{uri});
+        return std.mem.join(b.c.a, "/", parts.items);
+    }
+
+    // --- nodes -----------------------------------------------------------------------------------------------------
+
+    fn nodeIndex(b: *Baker, n: [*c]gltf.cgltf_node) usize {
+        return (@intFromPtr(n) - @intFromPtr(b.data.nodes)) / @sizeOf(gltf.cgltf_node);
+    }
+
+    /// The default scene (else the first, else every root node) in depth-first order, parents before children.
+    fn flattenNodes(b: *Baker) kinds.Error!void {
+        const d = b.data;
+        b.mesh_map = try b.c.a.alloc(u32, d.meshes_count);
+        @memset(b.mesh_map, no_index);
+        b.material_map = try b.c.a.alloc(u32, d.materials_count);
+        @memset(b.material_map, no_index);
+
+        var roots: std.ArrayList([*c]gltf.cgltf_node) = .empty;
+        const scene: [*c]gltf.cgltf_scene = if (d.scene != null) d.scene else if (d.scenes_count > 0) &d.scenes[0] else null;
+        if (scene != null) {
+            var i: usize = 0;
+            while (i < scene.*.nodes_count) : (i += 1) try roots.append(b.c.a, scene.*.nodes[i]);
+        } else {
+            var i: usize = 0;
+            while (i < d.nodes_count) : (i += 1) if (d.nodes[i].parent == null) try roots.append(b.c.a, &d.nodes[i]);
+        }
+
+        const Frame = struct { node: [*c]gltf.cgltf_node, parent: ?u32 };
+        var stack: std.ArrayList(Frame) = .empty;
+        var r = roots.items.len;
+        while (r > 0) {
+            r -= 1;
+            try stack.append(b.c.a, .{ .node = roots.items[r], .parent = null });
+        }
+        while (stack.pop()) |fr| {
+            const n = fr.node;
+            const out_index: u32 = @intCast(b.nodes.items.len);
+            if (n.*.skin != null and !b.warned_skin) {
+                b.warned_skin = true;
+                try b.warn("skinned meshes are baked in their bind pose; skins and animations are not supported yet", .{});
+            }
+            var node: write.NodeIn = .{ .parent = fr.parent, .name = try b.c.a.dupe(u8, cstr(n.*.name)) };
+            try b.nodeTransform(n, &node);
+            if (n.*.mesh != null) {
+                const gi = (@intFromPtr(n.*.mesh) - @intFromPtr(d.meshes)) / @sizeOf(gltf.cgltf_mesh);
+                if (b.mesh_map[gi] == no_index) {
+                    b.mesh_map[gi] = @intCast(b.mesh_order.items.len);
+                    try b.mesh_order.append(b.c.a, gi);
+                }
+                node.mesh = b.mesh_map[gi];
+            }
+            try b.nodes.append(b.c.a, node);
+            var k = n.*.children_count;
+            while (k > 0) {
+                k -= 1;
+                try stack.append(b.c.a, .{ .node = n.*.children[k], .parent = out_index });
+            }
+        }
+    }
+
+    fn nodeTransform(b: *Baker, n: [*c]gltf.cgltf_node, out: *write.NodeIn) kinds.Error!void {
+        if (n.*.has_matrix != 0) {
+            const m = n.*.matrix;
+            out.translation = .{ m[12], m[13], m[14] };
+            var sx = len3(m[0], m[1], m[2]);
+            const sy = len3(m[4], m[5], m[6]);
+            const sz = len3(m[8], m[9], m[10]);
+            if (!(sx > 0 and sy > 0 and sz > 0) or !std.math.isFinite(sx + sy + sz)) return b.fail("node '{s}' has a singular matrix", .{cstr(n.*.name)});
+            // A mirroring matrix is a rotation with one negative scale axis.
+            const det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
+            if (det < 0) sx = -sx;
+            out.scale = .{ sx, sy, sz };
+            const r = [9]f32{ m[0] / sx, m[1] / sx, m[2] / sx, m[4] / sy, m[5] / sy, m[6] / sy, m[8] / sz, m[9] / sz, m[10] / sz };
+            out.rotation = quatFromColumns(r);
+        } else {
+            if (n.*.has_translation != 0) out.translation = n.*.translation;
+            if (n.*.has_scale != 0) out.scale = n.*.scale;
+            if (n.*.has_rotation != 0) out.rotation = normalizeQuat(n.*.rotation);
+        }
+        for (out.translation ++ out.scale ++ out.rotation) |x| if (!std.math.isFinite(x)) return b.fail("node '{s}' has a non-finite transform", .{cstr(n.*.name)});
+    }
+
+    // --- meshes ----------------------------------------------------------------------------------------------------
+
+    fn bakeMeshes(b: *Baker) kinds.Error!void {
+        for (b.mesh_order.items) |gi| {
+            const m: *gltf.cgltf_mesh = @ptrCast(&b.data.meshes[gi]);
+            const first: u32 = @intCast(b.prims.items.len);
+            var p: usize = 0;
+            while (p < m.primitives_count) : (p += 1) {
+                try b.bakePrimitive(m, @ptrCast(&m.primitives[p]), p);
+            }
+            try b.meshes.append(b.c.a, .{
+                .name = try b.c.a.dupe(u8, cstr(m.name)),
+                .first_primitive = first,
+                .primitive_count = @intCast(b.prims.items.len - first),
+            });
+        }
+    }
+
+    fn bakePrimitive(b: *Baker, m: *gltf.cgltf_mesh, p: *gltf.cgltf_primitive, pi: usize) kinds.Error!void {
+        const c = b.c;
+        const a = c.a;
+        const mname = cstr(m.name);
+        if (p.type != gltf.cgltf_primitive_type_triangles) return b.fail("mesh '{s}' primitive {d}: only triangle lists are supported", .{ mname, pi });
+        if (p.has_draco_mesh_compression != 0) return b.fail("mesh '{s}' primitive {d}: Draco compression is not supported", .{ mname, pi });
+        if (p.targets_count > 0 and !b.warned_targets) {
+            b.warned_targets = true;
+            try b.warn("morph targets are ignored", .{});
+        }
+
+        var pos_acc: [*c]const gltf.cgltf_accessor = null;
+        var nrm_acc: [*c]const gltf.cgltf_accessor = null;
+        var tan_acc: [*c]const gltf.cgltf_accessor = null;
+        var uv_acc: [*c]const gltf.cgltf_accessor = null;
+        var col_acc: [*c]const gltf.cgltf_accessor = null;
+        var ai: usize = 0;
+        while (ai < p.attributes_count) : (ai += 1) {
+            const at = &p.attributes[ai];
+            switch (at.type) {
+                gltf.cgltf_attribute_type_position => pos_acc = at.data,
+                gltf.cgltf_attribute_type_normal => nrm_acc = at.data,
+                gltf.cgltf_attribute_type_tangent => tan_acc = at.data,
+                gltf.cgltf_attribute_type_texcoord => {
+                    if (at.index == 0) uv_acc = at.data else if (!b.warned_uv1) {
+                        b.warned_uv1 = true;
+                        try b.warn("texture coordinate sets after TEXCOORD_0 are ignored", .{});
+                    }
+                },
+                gltf.cgltf_attribute_type_color => if (at.index == 0) {
+                    col_acc = at.data;
+                },
+                else => {},
+            }
+        }
+        if (pos_acc == null) return b.fail("mesh '{s}' primitive {d} has no POSITION", .{ mname, pi });
+        const vcount: usize = pos_acc.*.count;
+        if (vcount == 0) return b.fail("mesh '{s}' primitive {d} has no vertices", .{ mname, pi });
+        if (vcount > std.math.maxInt(u32) / 2) return b.fail("mesh '{s}' primitive {d} has too many vertices", .{ mname, pi });
+        try b.expectAccessor(pos_acc, gltf.cgltf_type_vec3, "POSITION", mname, vcount);
+        if (nrm_acc != null) try b.expectAccessor(nrm_acc, gltf.cgltf_type_vec3, "NORMAL", mname, vcount);
+        if (tan_acc != null) try b.expectAccessor(tan_acc, gltf.cgltf_type_vec4, "TANGENT", mname, vcount);
+        if (uv_acc != null) try b.expectAccessor(uv_acc, gltf.cgltf_type_vec2, "TEXCOORD_0", mname, vcount);
+        var col_comps: usize = 0;
+        if (col_acc != null) {
+            col_comps = gltf.cgltf_num_components(col_acc.*.type);
+            if (col_comps != 3 and col_comps != 4) return b.fail("mesh '{s}': COLOR_0 must be a vec3 or vec4", .{mname});
+            if (col_acc.*.count != vcount) return b.fail("mesh '{s}': COLOR_0 has {d} elements, POSITION {d}", .{ mname, col_acc.*.count, vcount });
+        }
+
+        const pos = try b.unpack(pos_acc, 3, mname);
+        for (pos) |x| if (!std.math.isFinite(x)) return b.fail("mesh '{s}' primitive {d} has a non-finite position", .{ mname, pi });
+        const nrm_v: ?[]f32 = if (nrm_acc != null) try b.unpack(nrm_acc, 3, mname) else null;
+        const tan_v: ?[]f32 = if (tan_acc != null) try b.unpack(tan_acc, 4, mname) else null;
+        const uv_v: ?[]f32 = if (uv_acc != null) try b.unpack(uv_acc, 2, mname) else null;
+        const col_v: ?[]f32 = if (col_acc != null) try b.unpack(col_acc, col_comps, mname) else null;
+
+        // Source indices.
+        const icount: usize = if (p.indices != null) p.indices.*.count else vcount;
+        if (icount == 0 or icount % 3 != 0) return b.fail("mesh '{s}' primitive {d}: {d} indices is not a whole number of triangles", .{ mname, pi, icount });
+        const src_idx = try a.alloc(u32, icount);
+        for (src_idx, 0..) |*ix, k| {
+            const v: usize = if (p.indices != null) gltf.cgltf_accessor_read_index(p.indices, k) else k;
+            if (v >= vcount) return b.fail("mesh '{s}' primitive {d}: index {d} is out of range", .{ mname, pi, v });
+            ix.* = @intCast(v);
+        }
+
+        // Per-corner streams: the primitive is expanded so normals and tangents may differ at every corner, then
+        // meshoptimizer rebuilds the index buffer from the packed vertices.
+        const n = icount;
+        const cpos = try a.alloc(f32, n * 3);
+        const cnrm = try a.alloc(f32, n * 3);
+        const cuv = try a.alloc(f32, n * 2);
+        for (src_idx, 0..) |v, k| {
+            @memcpy(cpos[k * 3 ..][0..3], pos[v * 3 ..][0..3]);
+            if (uv_v) |u| @memcpy(cuv[k * 2 ..][0..2], u[v * 2 ..][0..2]) else {
+                cuv[k * 2] = 0;
+                cuv[k * 2 + 1] = 0;
+            }
+        }
+        var flags: u32 = 0;
+        if (uv_v != null) flags |= fmt_.prim_has_uv;
+        if (col_v != null) flags |= fmt_.prim_has_color;
+        if (nrm_v) |nv| {
+            for (src_idx, 0..) |v, k| {
+                const x = nv[v * 3 ..][0..3].*;
+                cnrm[k * 3 ..][0..3].* = normalized3(x) orelse .{ 0, 1, 0 };
+            }
+        } else {
+            flags |= fmt_.prim_generated_normals;
+            var t: usize = 0;
+            while (t < n / 3) : (t += 1) {
+                const f = faceNormal(cpos[t * 9 ..][0..9]);
+                for (0..3) |k| cnrm[(t * 3 + k) * 3 ..][0..3].* = f;
+            }
+        }
+        const ctan = try a.alloc(f32, n * 4);
+        if (tan_v != null and nrm_v != null) {
+            const tv = tan_v.?;
+            for (src_idx, 0..) |v, k| {
+                const t3 = normalized3(tv[v * 4 ..][0..3].*) orelse tangentFromNormal(cnrm[k * 3 ..][0..3].*);
+                ctan[k * 4 ..][0..3].* = t3;
+                ctan[k * 4 + 3] = if (tv[v * 4 + 3] < 0) -1 else 1;
+            }
+        } else {
+            flags |= fmt_.prim_generated_tangents;
+            if (uv_v != null) {
+                // MikkTSpace-compatible, as the glTF specification asks for missing tangents.
+                mo.meshopt_generateTangents(ctan.ptr, null, n, cpos.ptr, n, 12, cnrm.ptr, 12, cuv.ptr, 8, mo.meshopt_TangentCompatible);
+            } else {
+                for (0..n) |k| {
+                    ctan[k * 4 ..][0..3].* = tangentFromNormal(cnrm[k * 3 ..][0..3].*);
+                    ctan[k * 4 + 3] = 1;
+                }
+            }
+            for (0..n) |k| {
+                const t3 = ctan[k * 4 ..][0..3].*;
+                const ok = std.math.isFinite(t3[0] + t3[1] + t3[2]) and (t3[0] != 0 or t3[1] != 0 or t3[2] != 0);
+                if (!ok) ctan[k * 4 ..][0..3].* = tangentFromNormal(cnrm[k * 3 ..][0..3].*);
+                ctan[k * 4 + 3] = if (ctan[k * 4 + 3] < 0) -1 else 1;
+            }
+        }
+
+        // Pack: 40 bytes per corner (format.vertex_stride).
+        const packed_corners = try a.alloc(u8, n * fmt_.vertex_stride);
+        @memset(packed_corners, 0);
+        for (0..n) |k| {
+            const v = packed_corners[k * fmt_.vertex_stride ..][0..fmt_.vertex_stride];
+            for (0..3) |q| putF32(v, fmt_.vertex_position_offset + q * 4, cpos[k * 3 + q]);
+            for (0..3) |q| putSnorm(v, fmt_.vertex_normal_offset + q * 2, cnrm[k * 3 + q]);
+            for (0..3) |q| putSnorm(v, fmt_.vertex_tangent_offset + q * 2, ctan[k * 4 + q]);
+            putSnorm(v, fmt_.vertex_tangent_offset + 6, ctan[k * 4 + 3]);
+            putF32(v, fmt_.vertex_uv_offset, cuv[k * 2]);
+            putF32(v, fmt_.vertex_uv_offset + 4, cuv[k * 2 + 1]);
+            for (0..4) |q| {
+                const x: f32 = if (col_v) |cv| (if (q < col_comps) cv[src_idx[k] * col_comps + q] else 1) else 1;
+                v[fmt_.vertex_color_offset + q] = @intFromFloat(@round(std.math.clamp(x, 0, 1) * 255));
+            }
+        }
+
+        // Deduplicate to an indexed mesh, then reorder for the GPU.
+        const remap = try a.alloc(u32, n);
+        const unique = mo.meshopt_generateVertexRemap(remap.ptr, null, n, packed_corners.ptr, n, fmt_.vertex_stride);
+        const idx = try a.alloc(u32, n);
+        mo.meshopt_remapIndexBuffer(idx.ptr, null, n, remap.ptr);
+        var verts = try a.alignedAlloc(u8, .@"4", unique * fmt_.vertex_stride);
+        mo.meshopt_remapVertexBuffer(verts.ptr, packed_corners.ptr, n, fmt_.vertex_stride, remap.ptr);
+        var vcount_out = unique;
+        if (b.optimize) {
+            mo.meshopt_optimizeVertexCache(idx.ptr, idx.ptr, n, vcount_out);
+            mo.meshopt_optimizeOverdraw(idx.ptr, idx.ptr, n, @ptrCast(@alignCast(verts.ptr)), vcount_out, fmt_.vertex_stride, 1.05);
+            const fetched = try a.alignedAlloc(u8, .@"4", verts.len);
+            vcount_out = mo.meshopt_optimizeVertexFetch(fetched.ptr, idx.ptr, n, verts.ptr, vcount_out, fmt_.vertex_stride);
+            verts = fetched[0 .. vcount_out * fmt_.vertex_stride];
+        }
+
+        var out: write.PrimitiveIn = .{ .flags = flags, .vertices = verts, .indices = undefined };
+        if (vcount_out <= 65535) {
+            const small = try a.alloc(u16, n);
+            for (small, idx) |*d, s| d.* = @intCast(s);
+            out.indices = .{ .u16 = small };
+        } else out.indices = .{ .u32 = idx };
+        if (p.material != null) {
+            const mi = (@intFromPtr(p.material) - @intFromPtr(b.data.materials)) / @sizeOf(gltf.cgltf_material);
+            if (b.material_map[mi] == no_index) {
+                b.material_map[mi] = @intCast(b.material_order.items.len);
+                try b.material_order.append(a, mi);
+            }
+            out.material = b.material_map[mi];
+        }
+        try b.prims.append(a, out);
+    }
+
+    fn expectAccessor(b: *Baker, acc: [*c]const gltf.cgltf_accessor, want: gltf.cgltf_type, name: []const u8, mname: []const u8, count: usize) kinds.Error!void {
+        if (acc.*.type != want) return b.fail("mesh '{s}': {s} has the wrong element type", .{ mname, name });
+        if (acc.*.count != count) return b.fail("mesh '{s}': {s} has {d} elements, POSITION {d}", .{ mname, name, acc.*.count, count });
+    }
+
+    fn unpack(b: *Baker, acc: [*c]const gltf.cgltf_accessor, comps: usize, mname: []const u8) kinds.Error![]f32 {
+        const total = acc.*.count * comps;
+        const out = try b.c.a.alloc(f32, total);
+        const got = gltf.cgltf_accessor_unpack_floats(acc, out.ptr, total);
+        if (got != total) return b.fail("mesh '{s}': an accessor could not be read", .{mname});
+        return out;
+    }
+
+    // --- materials -------------------------------------------------------------------------------------------------
+
+    fn bakeMaterials(b: *Baker) kinds.Error!void {
+        for (b.material_order.items) |gi| try b.bakeMaterial(@ptrCast(&b.data.materials[gi]));
+    }
+
+    fn bakeMaterial(b: *Baker, m: *gltf.cgltf_material) kinds.Error!void {
+        var out: write.MaterialIn = .{ .name = try b.c.a.dupe(u8, cstr(m.name)) };
+        if (m.has_pbr_metallic_roughness != 0) {
+            const pbr = &m.pbr_metallic_roughness;
+            out.base_color = pbr.base_color_factor;
+            out.metallic = pbr.metallic_factor;
+            out.roughness = pbr.roughness_factor;
+            try b.bindTexture(&out, .base_color, &pbr.base_color_texture, true);
+            try b.bindTexture(&out, .metallic_roughness, &pbr.metallic_roughness_texture, false);
+        }
+        out.emissive = m.emissive_factor;
+        if (m.has_emissive_strength != 0) for (&out.emissive) |*x| {
+            x.* *= m.emissive_strength.emissive_strength;
+        };
+        out.normal_scale = m.normal_texture.scale;
+        out.occlusion_strength = m.occlusion_texture.scale;
+        try b.bindTexture(&out, .normal, &m.normal_texture, false);
+        try b.bindTexture(&out, .occlusion, &m.occlusion_texture, false);
+        try b.bindTexture(&out, .emissive, &m.emissive_texture, true);
+        out.alpha_mode = switch (m.alpha_mode) {
+            gltf.cgltf_alpha_mode_mask => .mask,
+            gltf.cgltf_alpha_mode_blend => .blend,
+            else => .@"opaque",
+        };
+        out.alpha_cutoff = m.alpha_cutoff;
+        out.double_sided = m.double_sided != 0;
+        for (out.base_color ++ out.emissive ++ [_]f32{ out.metallic, out.roughness, out.normal_scale, out.occlusion_strength, out.alpha_cutoff }) |x|
+            if (!std.math.isFinite(x)) return b.fail("material '{s}' has a non-finite factor", .{cstr(m.name)});
+        try b.materials.append(b.c.a, out);
+    }
+
+    fn bindTexture(b: *Baker, mat: *write.MaterialIn, slot: fmt_.Slot, view: *const gltf.cgltf_texture_view, srgb: bool) kinds.Error!void {
+        const tex = view.texture orelse return;
+        const mname = mat.name;
+        if (view.texcoord != 0) return b.fail("material '{s}': a texture uses TEXCOORD_{d}; only TEXCOORD_0 is supported", .{ mname, view.texcoord });
+        const img = tex.*.image orelse return b.fail("material '{s}': a texture has no PNG or JPEG image (basis and WebP textures are not supported)", .{mname});
+        if (img.*.uri == null or std.mem.startsWith(u8, cstr(img.*.uri), "data:")) {
+            return b.fail("material '{s}': embedded texture images are not supported; export the textures as separate PNG or JPEG files", .{mname});
+        }
+        _ = gltf.cgltf_decode_uri(img.*.uri);
+        const base = std.fs.path.dirnamePosix(b.c.asset.path) orelse "";
+        const path = try b.resolve(base, cstr(img.*.uri));
+        const classified = project.classifyFile(std.fs.path.basename(path));
+        if (classified == null or classified.?.kind != .texture) return b.fail("material '{s}': image '{s}' is not a PNG or JPEG file", .{ mname, path });
+        b.c.root.access(b.c.io, path, .{}) catch return b.fail("material '{s}': image '{s}' is not in the asset root", .{ mname, path });
+        const gop = try b.image_map.getOrPut(b.c.a, path);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = @intCast(b.images.items.len);
+            try b.images.append(b.c.a, .{ .uri = path, .srgb = srgb });
+        } else if (srgb) b.images.items[gop.value_ptr.*].srgb = true;
+        var ref: write.TextureIn = .{ .image = gop.value_ptr.* };
+        if (tex.*.sampler != null) {
+            const sm = tex.*.sampler;
+            ref.wrap_s = wrapOf(sm.*.wrap_s);
+            ref.wrap_t = wrapOf(sm.*.wrap_t);
+            if (sm.*.mag_filter == gltf.cgltf_filter_type_nearest) ref.filter = .nearest;
+        }
+        mat.textures[@intFromEnum(slot)] = ref;
+    }
+};
+
+fn wrapOf(w: gltf.cgltf_wrap_mode) fmt_.Wrap {
+    return switch (w) {
+        gltf.cgltf_wrap_mode_clamp_to_edge => .clamp,
+        gltf.cgltf_wrap_mode_mirrored_repeat => .mirror,
+        else => .repeat,
+    };
+}
+
+// --- maths ---------------------------------------------------------------------------------------------------------
+
+fn len3(x: f32, y: f32, z: f32) f32 {
+    return @sqrt(x * x + y * y + z * z);
+}
+
+fn normalized3(v: [3]f32) ?[3]f32 {
+    const l = len3(v[0], v[1], v[2]);
+    if (!(l > 1e-20) or !std.math.isFinite(l)) return null;
+    return .{ v[0] / l, v[1] / l, v[2] / l };
+}
+
+fn faceNormal(p: *const [9]f32) [3]f32 {
+    const e1 = [3]f32{ p[3] - p[0], p[4] - p[1], p[5] - p[2] };
+    const e2 = [3]f32{ p[6] - p[0], p[7] - p[1], p[8] - p[2] };
+    const cross = [3]f32{ e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+    return normalized3(cross) orelse .{ 0, 1, 0 };
+}
+
+/// Any unit vector perpendicular to `n` (Frisvad-style branch on the smallest axis).
+fn tangentFromNormal(n: [3]f32) [3]f32 {
+    const ax = @abs(n[0]);
+    const ay = @abs(n[1]);
+    const az = @abs(n[2]);
+    const axis: [3]f32 = if (ax <= ay and ax <= az) .{ 1, 0, 0 } else if (ay <= az) .{ 0, 1, 0 } else .{ 0, 0, 1 };
+    const d = axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2];
+    const t = [3]f32{ axis[0] - n[0] * d, axis[1] - n[1] * d, axis[2] - n[2] * d };
+    return normalized3(t) orelse .{ 1, 0, 0 };
+}
+
+fn normalizeQuat(q: [4]f32) [4]f32 {
+    const l = @sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (!(l > 1e-20) or !std.math.isFinite(l)) return .{ 0, 0, 0, 1 };
+    return .{ q[0] / l, q[1] / l, q[2] / l, q[3] / l };
+}
+
+/// Quaternion of a rotation matrix given as three columns (column-major 3x3).
+fn quatFromColumns(m: [9]f32) [4]f32 {
+    const m00 = m[0];
+    const m10 = m[1];
+    const m20 = m[2];
+    const m01 = m[3];
+    const m11 = m[4];
+    const m21 = m[5];
+    const m02 = m[6];
+    const m12 = m[7];
+    const m22 = m[8];
+    const trace = m00 + m11 + m22;
+    var q: [4]f32 = undefined;
+    if (trace > 0) {
+        const s = @sqrt(trace + 1) * 2;
+        q = .{ (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s };
+    } else if (m00 > m11 and m00 > m22) {
+        const s = @sqrt(1 + m00 - m11 - m22) * 2;
+        q = .{ 0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s };
+    } else if (m11 > m22) {
+        const s = @sqrt(1 + m11 - m00 - m22) * 2;
+        q = .{ (m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s };
+    } else {
+        const s = @sqrt(1 + m22 - m00 - m11) * 2;
+        q = .{ (m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s };
+    }
+    return normalizeQuat(q);
+}
+
+fn putF32(v: []u8, off: usize, x: f32) void {
+    std.mem.writeInt(u32, v[off..][0..4], @bitCast(x), .little);
+}
+
+fn putSnorm(v: []u8, off: usize, x: f32) void {
+    const q: i16 = @intFromFloat(@round(std.math.clamp(x, -1, 1) * 32767));
+    std.mem.writeInt(i16, v[off..][0..2], q, .little);
+}

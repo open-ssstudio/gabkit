@@ -14,9 +14,10 @@ pub const diag = @import("diag.zig");
 pub const gen = @import("gen.zig");
 pub const outputs = @import("outputs.zig");
 pub const kinds = @import("kinds.zig");
+pub const mesh_bake = @import("mesh_bake.zig");
 
 test {
     const testing = @import("std").testing;
     _ = @import("lib_test.zig");
-    inline for (.{ lib, tables, settings, project, cache, diag, gen, outputs, kinds }) |m| testing.refAllDecls(m);
+    inline for (.{ lib, tables, settings, project, cache, diag, gen, outputs, kinds, mesh_bake }) |m| testing.refAllDecls(m);
 }

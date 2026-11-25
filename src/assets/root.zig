@@ -34,6 +34,8 @@ pub const Kind = enum(u8) {
     ui = 11,
     ui_fonts = 12,
     raw = 13,
+    /// `GKMS` static mesh (`gk_mesh`, docs/formats/mesh.md).
+    mesh = 14,
 };
 
 /// Entry flag bits (`Asset.flags`). Which bits mean something depends on the kind.

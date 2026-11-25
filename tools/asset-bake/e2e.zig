@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const assets = @import("gk_assets");
+const gk_mesh = @import("gk_mesh");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -90,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
     try cwd.createDirPath(io, c.work);
     try copyTree(a, io, args[2], c.path("src"));
     if (overlay) |dir| try copyTree(a, io, dir, c.path("src"));
-    const total: u32 = if (overlay == null) 13 else 14;
+    const total: u32 = if (overlay == null) 16 else 17;
 
     // 1. First run bakes every asset.
     const first = try c.bake("out", &.{"--verbose"});
@@ -122,6 +123,20 @@ pub fn main(init: std.process.Init) !void {
     try c.write("src/audio/click.ogg.import.zon", ".{ .stream = true }\n");
     const settings_run = try c.bake("out", &.{"--verbose"});
     try expect(settings_run.code == 0 and count(settings_run.out, "  baked ") == 1 and has(settings_run.out, "audio/click.ogg"), "a sidecar edit rebakes only its asset", .{});
+
+    // 3a. A glTF names an external buffer: it is an input of the mesh it feeds, though it is not an asset itself.
+    {
+        var bin = try c.read("src/models/cube.bin");
+        bin[0] ^= 1;
+        try c.write("src/models/cube.bin", bin);
+        const buf_run = try c.bake("out", &.{"--verbose"});
+        try expect(buf_run.code == 0 and count(buf_run.out, "  baked ") == 1 and has(buf_run.out, "  baked  models/cube.gltf (mesh)"), "an edited glTF buffer rebakes only its mesh", .{});
+        // The texture it references is an input too, through the same record.
+        const tex = try c.read("src/textures/hero.png");
+        try c.write("src/textures/hero.png", tex);
+        const settled_mesh = try c.bake("out", &.{});
+        try expect(settled_mesh.code == 0 and has(settled_mesh.out, "up to date"), "meshes with recorded buffers settle to a no-op", .{});
+    }
 
     // 3b. A UI bundle depends on files outside its folder (here its palette, through `../`): changing one rebakes it,
     // and a broken one is reported instead of "up to date".
@@ -201,6 +216,15 @@ pub fn main(init: std.process.Init) !void {
     try expect(std.mem.eql(u8, before, try c.read("out/main.gkpack")), "a failed bake changed an output", .{});
     try c.remove("src/textures/hero.jpg");
     try c.remove("src/textures/hero.jpg.import.zon");
+    // A mesh whose texture is not in the root, and one with a required extension the baker lacks, are reported by name.
+    const cube_text = try c.read("src/models/cube.gltf");
+    try c.write("src/models/missing.gltf", try std.mem.replaceOwned(u8, a, cube_text, "../textures/hero.png", "../textures/absent.png"));
+    const missing_tex = try c.bake("out", &.{});
+    try expect(missing_tex.code == 1 and has(missing_tex.err, "models/missing.gltf: error:") and has(missing_tex.err, "absent.png"), "a missing texture names the glTF and the image", .{});
+    try c.write("src/models/missing.gltf", try std.mem.replaceOwned(u8, a, cube_text, "\"asset\": {", "\"extensionsRequired\": [\"KHR_draco_mesh_compression\"], \"extensionsUsed\": [\"KHR_draco_mesh_compression\"], \"asset\": {"));
+    const bad_ext = try c.bake("out", &.{});
+    try expect(bad_ext.code == 1 and has(bad_ext.err, "KHR_draco_mesh_compression"), "an unsupported required extension is an error", .{});
+    try c.remove("src/models/missing.gltf");
     try c.write("src/textures/orphan.png.import.zon", ".{}\n");
     const orphan = try c.bake("out", &.{});
     try expect(orphan.code == 1 and has(orphan.err, "orphan.png.import.zon: error: settings for 'orphan.png', which does not exist"), "orphan sidecar error", .{});
@@ -290,6 +314,20 @@ fn checkPacks(a: Allocator, main_bytes: []const u8, boot_bytes: []const u8, ids:
     try expect(hero.header.format == .png and hero.header.nearest and hero.header.mips and hero.header.premultiplied, "hero.png header", .{});
     const photo = try assets.texture.parse(main_pack.find(assets.idOfPath("textures/photo.jpg")).?.payload);
     try expect(photo.header.format == .jpeg, "photo.jpg is jpeg", .{});
+    // Meshes: hierarchy kept, one material per primitive, generated tangents flagged, bounds present.
+    const mesh = gk_mesh;
+    const cube = try mesh.Mesh.parse(main_pack.find(assets.idOfPath("models/cube.gltf")).?.payload);
+    try expect(cube.node_count == 2 and cube.node(1).parent.? == 0 and cube.node(1).mesh.? == 0, "cube.gltf keeps its node hierarchy", .{});
+    try expect(cube.image_count == 1 and std.mem.eql(u8, cube.image(0).uri, "textures/hero.png") and cube.image(0).srgb, "cube.gltf's image is root-relative and sRGB", .{});
+    const cp = cube.primitive(0);
+    try expect(cp.vertex_count == 24 and cp.index_count == 36 and !cp.index32(), "cube: 24 vertices, 36 u16 indices", .{});
+    try expect(cp.flags & mesh.format.prim_generated_tangents != 0 and cp.flags & mesh.format.prim_generated_normals == 0, "cube: tangents generated, normals authored", .{});
+    const two = try mesh.Mesh.parse(main_pack.find(assets.idOfPath("models/two_materials.gltf")).?.payload);
+    try expect(two.primitive_count == 2 and two.material_count == 2 and two.primitive(0).material.? != two.primitive(1).material.?, "two_materials: two primitives, two materials", .{});
+    try expect(two.material(1).alpha_mode == .blend, "two_materials: the second material blends", .{});
+    const bare = try mesh.Mesh.parse(main_pack.find(assets.idOfPath("models/bare.glb")).?.payload);
+    try expect(bare.primitive(0).flags & mesh.format.prim_generated_normals != 0 and bare.primitive(0).material == null, "bare.glb: normals generated, no material", .{});
+    try expect(has(ids, "pub const Mesh = enum(u64)"), "assets.zig has the Mesh enum", .{});
     try expect(has(ids, "pub const Texture = enum(u64)"), "assets.zig has the Texture enum", .{});
     try expect(has(ids, "hero = 0x"), "assets.zig names hero", .{});
 }

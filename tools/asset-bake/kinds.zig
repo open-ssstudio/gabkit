@@ -11,6 +11,7 @@ const settings = @import("settings.zig");
 const project = @import("project.zig");
 const cache = @import("cache.zig");
 const tables = @import("tables.zig");
+const mesh_bake = @import("mesh_bake.zig");
 const diag = @import("diag.zig");
 const Diags = diag.Diags;
 const Io = std.Io;
@@ -39,12 +40,12 @@ pub const Context = struct {
 
     pub const DepBlob = struct { name: []const u8, bytes: []const u8 };
 
-    fn fail(c: *Context, comptime fmt: []const u8, args: anytype) Error {
+    pub fn fail(c: *Context, comptime fmt: []const u8, args: anytype) Error {
         c.diags.err(c.asset.path, fmt, args);
         return error.BakeFailed;
     }
 
-    fn readFile(c: *Context, path: []const u8) Error![]u8 {
+    pub fn readFile(c: *Context, path: []const u8) Error![]u8 {
         return c.root.readFileAlloc(c.io, path, c.a, .limited(1 << 31)) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return c.fail("cannot read '{s}': {s}", .{ path, @errorName(e) }),
@@ -85,6 +86,7 @@ pub fn bake(c: *Context) Error!cache.Object {
         .config_constants => |s| bakeConstants(c, s),
         .loc => |s| bakeLoc(c, s),
         .ui => |s| bakeUi(c, s),
+        .mesh => |s| mesh_bake.bake(c, s),
     };
 }
 

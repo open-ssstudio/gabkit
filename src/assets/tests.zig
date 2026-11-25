@@ -186,6 +186,7 @@ test "hostile tables: huge offsets and sizes, overlap, misalignment, unknown kin
 test "kinds are stable" {
     try std.testing.expectEqual(@as(u8, 1), @intFromEnum(Kind.texture));
     try std.testing.expectEqual(@as(u8, 13), @intFromEnum(Kind.raw));
+    try std.testing.expectEqual(@as(u8, 14), @intFromEnum(Kind.mesh));
 }
 
 test "entry offsets are computed in usize" {
