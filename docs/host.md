@@ -1046,6 +1046,21 @@ sampled by one buffer while another, not yet submitted buffer on another thread 
 only; untested on Mali) are in `host/third_party/sdl-vulkan/README.md`. The patch is defence in depth next to the
 compose-window rule, not a replacement for it: a texture created mid-frame is still a wasted allocation spike.
 
+### Soft masks
+
+A UI layer's `mask_table` (`display.list.mask_table`, next to `paint_table`) carries the masks of
+[Soft masks](ui-stack.md#soft-masks). Each frame the drawer resolves every entry to a `softmask.Level` (the inverse of its
+paint slot's current pose composed with the emit affine, four knots per axis, flags for invert, textured and array) and
+appends it to a frame-level table, so a moving mask changes only its pose and the cached vertices stay. A command's two mask
+references go into the run (`batch.Run.mask`); a mask change breaks the run.
+
+Masked runs use `Set.masked` pipelines with shaders `sprite-mask.frag`, `sprite-mask-array.frag` and `glyph-mask.frag`
+(shared code in `shaders/mask.glsl`; no vertex shader change, the fragment uses `gl_FragCoord`). They bind five samplers (the
+sprite, then a 2D and an array sampler per mask level, with 1x1 white dummies for unused ones) and a fragment uniform block at set 3. A mask texture is
+sampled at layer 0 with the linear sampler, so an atlas page or a texture array layer works. A material run draws unmasked. A run without a mask
+takes the old pipelines and bytes, so unmasked frames, shots and draw digests are unchanged. The frame digest includes mask data only for masked runs. Hits are never alpha-tested.
+After editing `shaders/*.frag`, run `zig build shaders -Dregenerate-shaders=true` and commit the spv, msl and `SHA256SUMS`.
+
 ### Instanced sprite layers
 
 `Layer.sprites` draws a `SpriteLayer`: a `SpriteSheet` (the texture array from `Drawer.loadSpriteSheet`

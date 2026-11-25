@@ -143,6 +143,7 @@ pub const Runner = struct {
             .{ .ui = .{
                 .commands = commands,
                 .paint_table = display.list.paint_table,
+                .mask_table = display.list.mask_table,
                 .textures = if (r.phase.usesList()) (&r.kit_texture)[0..1] else &.{},
                 .canvas_scale = screen.runtime.scale,
                 .revision = if (r.cache_geometry) r.geometry_revision else null,

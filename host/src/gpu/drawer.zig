@@ -9,6 +9,7 @@ const draw = ui.draw;
 const atlas = @import("atlas.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
+const softmask = @import("softmask.zig");
 const postfx = @import("post.zig");
 const lighting = @import("light.zig");
 const materials = @import("materials.zig");
@@ -208,6 +209,8 @@ pub const Text = struct {
 pub const UiLayer = struct {
     commands: []const draw.Command,
     paint_table: []const draw.PaintEntry = &.{},
+    /// Soft masks (`CommandList.mask_table`); a command's `mask` indexes it. Mask sprites come from `textures`.
+    mask_table: []const draw.MaskEntry = &.{},
     textures: []const ?Texture = &.{},
     /// Optional entry for each command. Null uses Options.linear. Glyphs select their own filter.
     filters: []const ?Filter = &.{},
@@ -287,6 +290,7 @@ pub const Frame = struct {
     below_ui: []const World = &.{},
     ui_commands: []const draw.Command = &.{},
     ui_paint_table: []const draw.PaintEntry = &.{},
+    ui_mask_table: []const draw.MaskEntry = &.{},
     ui_textures: []const ?Texture = &.{},
     ui_canvas_scale: f32 = 1,
     above_ui: []const World = &.{},
@@ -298,7 +302,7 @@ pub const Frame = struct {
     fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
         if (frame.layers.len != 0) {
             if (frame.below_ui.len != 0 or frame.ui_commands.len != 0 or
-                frame.ui_paint_table.len != 0 or frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
+                frame.ui_paint_table.len != 0 or frame.ui_mask_table.len != 0 or frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
             return frame.layers;
         }
         legacy.* = .{
@@ -306,6 +310,7 @@ pub const Frame = struct {
             .{ .ui = .{
                 .commands = frame.ui_commands,
                 .paint_table = frame.ui_paint_table,
+                .mask_table = frame.ui_mask_table,
                 .textures = frame.ui_textures,
                 .canvas_scale = frame.ui_canvas_scale,
             } },
@@ -420,6 +425,7 @@ const WarmTracking = struct {
             entry.value_ptr.* = true;
         };
         try tracking.textures.put(a, drawer.solid.?.handle, false);
+        try tracking.textures.put(a, drawer.solid_array.?.handle, false);
         var unallocated_arrays: usize = 0;
         for (drawer.arrays) |array| {
             if (array.handle) |handle| {
@@ -985,6 +991,8 @@ pub const Drawer = struct {
     prefix: ?Prefix = null,
     command_positions: std.ArrayList(CommandPosition) = .empty,
     paint_entries: std.ArrayList(draw.PaintEntry) = .empty,
+    /// The frame's resolved soft masks, one-based by a run's `mask` (`appendMasks`).
+    frame_masks: std.ArrayList(softmask.Resolved) = .empty,
     last_paint: std.ArrayList(u8) = .empty,
     visible_runs: std.ArrayList(batch.Run) = .empty,
     sprite_draws: std.ArrayList(SpriteDraw) = .empty,
@@ -1033,6 +1041,8 @@ pub const Drawer = struct {
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     samplers: [4]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
+    /// A 1 x 1 array texture for the array sampler a masked run does not use (a mask pipeline binds all five).
+    solid_array: ?Texture = null,
     warm_target: ?*sdl.SDL_GPUTexture = null,
     warm_atlas: ?*sdl.SDL_GPUTexture = null,
     warm_targets: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
@@ -1087,6 +1097,7 @@ pub const Drawer = struct {
             }) orelse return error.SamplerCreation;
         }
         drawer.solid = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+        drawer.solid_array = try drawer.loadRgbaArray(&.{.{ .pixels = &.{ 255, 255, 255, 255 }, .width = 1, .height = 1, .pitch = 4 }}, .{});
         return drawer;
     }
 
@@ -1162,6 +1173,7 @@ pub const Drawer = struct {
         for (drawer.lazy_blocks.items) |block| for (block) |entry| if (entry.texture) |texture| sdl.SDL_ReleaseGPUTexture(gpu, texture);
         if (drawer.index) |index| sdl.SDL_ReleaseGPUBuffer(gpu, index);
         if (drawer.solid) |solid| drawer.releaseTexture(solid);
+        if (drawer.solid_array) |solid| drawer.releaseTexture(solid);
         if (drawer.warm_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         if (drawer.warm_atlas) |texture| sdl.SDL_ReleaseGPUTexture(gpu, texture);
         for (drawer.warm_targets.items) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
@@ -1195,6 +1207,7 @@ pub const Drawer = struct {
         drawer.batch.deinit(drawer.allocator);
         drawer.passes.deinit(drawer.allocator);
         drawer.paint_entries.deinit(drawer.allocator);
+        drawer.frame_masks.deinit(drawer.allocator);
         drawer.last_paint.deinit(drawer.allocator);
         drawer.visible_runs.deinit(drawer.allocator);
         drawer.sprite_draws.deinit(drawer.allocator);
@@ -2187,7 +2200,9 @@ pub const Drawer = struct {
         const post_on = drawer.post.on();
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
         if (drawer.prefix) |prefix| {
+            const base = drawer.paint_entries.items.len - 1;
             try drawer.appendPaint(head.?.paint_table);
+            try drawer.appendMasks(head.?, base);
             drawer.batch.used = prefix.vertices;
             drawer.batch.run_count = prefix.runs;
             // The previous suffix may have extended the last prefix run.
@@ -2488,10 +2503,26 @@ pub const Drawer = struct {
         try drawer.paint_entries.appendSlice(drawer.allocator, table[1..]);
     }
 
+    /// Resolves the layer's soft masks for this frame: each entry's pose is the current value of its paint slot, which
+    /// is why a scroll or a move updates the table and never the vertices.
+    fn appendMasks(drawer: *Drawer, display: UiLayer, paint_base: usize) !void {
+        if (display.mask_table.len == 0) return;
+        if (display.mask_table.len > std.math.maxInt(u16) - drawer.frame_masks.items.len) return error.MaskTableCapacity;
+        try drawer.frame_masks.ensureUnusedCapacity(drawer.allocator, display.mask_table.len);
+        for (display.mask_table) |entry| {
+            const texture = if (entry.texture) |id| try lookup(display.textures, id) else null;
+            if (entry.slot != 0 and entry.slot >= display.paint_table.len) return error.BadPaintSlot;
+            const pose = if (entry.slot == 0) null else drawer.paint_entries.items[paint_base + entry.slot];
+            drawer.frame_masks.appendAssumeCapacity(softmask.resolve(entry, texture, pose));
+        }
+    }
+
     fn prepareUi(drawer: *Drawer, display: UiLayer, default: batch.Sample, cache_positions: bool) !void {
         if (display.filters.len != 0 and display.filters.len != display.commands.len) return error.BadFilterCount;
         const base = drawer.paint_entries.items.len - 1;
+        const mask_base: u16 = @intCast(drawer.frame_masks.items.len);
         try drawer.appendPaint(display.paint_table);
+        try drawer.appendMasks(display, base);
         defer drawer.batch.paint_slot = 0;
         if (cache_positions) try drawer.command_positions.resize(drawer.allocator, display.commands.len);
         for (display.commands, 0..) |cmd, i| {
@@ -2504,12 +2535,12 @@ pub const Drawer = struct {
                     .scissor = .from(cmd),
                 };
             }
-            try drawer.prepareUiCommand(&drawer.batch, display, cmd, i, default, base);
+            try drawer.prepareUiCommand(&drawer.batch, display, cmd, i, default, base, mask_base);
         }
         if (drawer.batch.depth != 0) return error.BadScissor;
     }
 
-    fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: draw.Command, i: usize, default: batch.Sample, base: usize) !void {
+    fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
         const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
         const slot = switch (cmd) {
             inline .quad, .solid, .glyph, .nine_slice => |q| q.paint_slot,
@@ -2518,6 +2549,19 @@ pub const Drawer = struct {
         };
         if (slot != 0 and slot >= display.paint_table.len) return error.BadPaintSlot;
         geometry.paint_slot = if (slot == 0) 0 else @intCast(base + slot);
+        // Refs are one-based into the layer's table; a run holds them one-based into the frame's.
+        const refs: draw.MaskRefs = switch (cmd) {
+            inline .quad, .solid, .glyph, .nine_slice => |q| q.mask,
+            else => draw.no_masks,
+        };
+        var frame_refs = draw.no_masks;
+        for (refs, &frame_refs) |ref, *out| {
+            if (ref == 0) continue;
+            if (ref > display.mask_table.len) return error.BadMaskRef;
+            out.* = mask_base + ref;
+        }
+        geometry.mask = frame_refs;
+        defer geometry.mask = draw.no_masks;
         switch (cmd) {
             .quad => |q| geometry.quad(.{
                 .texture = try lookup(display.textures, q.texture),
@@ -2573,7 +2617,7 @@ pub const Drawer = struct {
             scratch.reset(0);
             scratch.clips[0] = position.clip;
             scratch.moving_stack[0] = position.moving_clip;
-            try drawer.prepareUiCommand(&scratch, display, command, i, sample, 0);
+            try drawer.prepareUiCommand(&scratch, display, command, i, sample, 0, 0);
             if (scratch.used != end - position.vertex) return false;
             if (scratch.used == 0) continue;
             const next = one_run[0];
@@ -2582,6 +2626,7 @@ pub const Drawer = struct {
             while (true) {
                 const run = &runs[run_index];
                 if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or
+                    !std.meta.eql(run.mask, next.mask) or
                     run.sprite_pipeline != next.sprite_pipeline or run.straight_only != next.straight_only) return false;
                 // Retain a conservative bound for runs that also cover unpatched vertices.
                 const bounds = [4]f32{
@@ -3400,6 +3445,7 @@ pub const Drawer = struct {
             0;
         try drawer.grow(suffix, head_quads);
         drawer.paint_entries.clearRetainingCapacity();
+        drawer.frame_masks.clearRetainingCapacity();
         try drawer.paint_entries.append(drawer.allocator, .{});
         try drawer.prepare(suffix, target, frame.clear, head, head_quads);
     }
@@ -3577,6 +3623,14 @@ pub const Drawer = struct {
             if (run.light or run.light_apply) digest.value(.{ run.light, run.light_apply }, 1);
             // Only a non-default material adds to the digest, so every frame without one keeps its golden.
             if (run.material != 0) digest.material(&textures, drawer.frame_materials.items[run.material]);
+            // Only a masked run adds to the digest, so every frame without a mask keeps its golden.
+            if (run.mask[0] != 0) for (run.mask) |ref| {
+                digest.add(ref);
+                if (ref == 0) continue;
+                const resolved = drawer.frame_masks.items[ref - 1];
+                digest.add(if (resolved.texture) |t| textures.of(t) else 0);
+                digest.value(resolved.level, 1024);
+            };
             if (drawer.visibleClip(run)) |clip| {
                 digest.add(1);
                 digest.value(clip, 1);
@@ -3959,6 +4013,42 @@ pub const Drawer = struct {
         return 1;
     }
 
+    /// The sprite and both mask levels' samplers (a pipeline binds all five; the unused kind holds a placeholder) and the
+    /// fragment uniform, for a run under a soft mask.
+    fn bindMasked(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, run: batch.Run, sprite_sampler: usize, target: Target) void {
+        const solid = drawer.solid.?.handle;
+        const solid_array = drawer.solid_array.?.handle;
+        const linear = drawer.samplers[1];
+        var uniform = std.mem.zeroes(softmask.Uniform);
+        var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
+        bindings[0] = .{ .texture = drawer.resolve(run.texture), .sampler = drawer.samplers[sprite_sampler] };
+        var levels: f32 = 0;
+        for (run.mask, 0..) |ref, k| {
+            var plain = solid;
+            var array = solid_array;
+            if (ref != 0) {
+                const resolved = drawer.frame_masks.items[ref - 1];
+                uniform.level[k] = resolved.level;
+                levels = @floatFromInt(k + 1);
+                if (resolved.texture) |t| {
+                    const handle = drawer.resolve(t);
+                    // A deferred mask texture that is not ready yet is the solid: the mask shows everything.
+                    if (resolved.level.flags() & 4 != 0) array = if (handle == solid) solid_array else handle else plain = handle;
+                }
+            }
+            bindings[1 + 2 * k] = .{ .texture = plain, .sampler = linear };
+            bindings[2 + 2 * k] = .{ .texture = array, .sampler = linear };
+        }
+        uniform.head = .{
+            @as(f32, @floatFromInt(target.width)) / @as(f32, @floatFromInt(target.physW())),
+            @as(f32, @floatFromInt(target.height)) / @as(f32, @floatFromInt(target.physH())),
+            levels,
+            0,
+        };
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
+        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(softmask.Uniform));
+    }
+
     fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set, visible_prefix: usize) usize {
         const c = color(clear orelse black);
         const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
@@ -4032,7 +4122,9 @@ pub const Drawer = struct {
                     continue;
                 }
                 const material: Material = drawer.frame_materials.items[run.material];
-                const p = if (material.id != .default) pipelines.forMaterial(run, material.id) else pipelines.forRun(run);
+                // A material run draws unmasked: no shader combines the two.
+                const masked = if (material.id == .default) pipelines.maskedFor(run) else null;
+                const p = if (material.id != .default) pipelines.forMaterial(run, material.id) else masked orelse pipelines.forRun(run);
                 if (active_pipeline != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active_pipeline = p;
@@ -4054,7 +4146,11 @@ pub const Drawer = struct {
                     .sprite_mip_point => 2,
                     .sprite_mip_linear => 3,
                 };
-                if (!run.light and (active_texture != run.texture or active_sampler != sampler)) {
+                if (masked != null) {
+                    drawer.bindMasked(cmd, pass.?, run, sampler, target);
+                    // The next unmasked run binds its one sampler again.
+                    active_texture = null;
+                } else if (!run.light and (active_texture != run.texture or active_sampler != sampler)) {
                     sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = drawer.resolve(run.texture), .sampler = drawer.samplers[sampler] }, 1);
                     active_texture = run.texture;
                     active_sampler = sampler;
@@ -4159,6 +4255,7 @@ pub const HeadlessDrawer = struct {
         var drawer = try Drawer.initCpu(a, fake, options);
         drawer.headless = true;
         drawer.solid = drawer.headlessTexture(1, 1);
+        drawer.solid_array = drawer.headlessTexture(1, 1);
         return .{ .inner = drawer };
     }
 

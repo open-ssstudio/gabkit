@@ -49,6 +49,10 @@ pub const shaders = struct {
     pub const sprite_instanced = .{ @embedFile("shaders/sprite-instanced.vert.spv"), @embedFile("shaders/sprite-instanced.vert.msl") };
     pub const sprite_particle = .{ @embedFile("shaders/sprite-particle.vert.spv"), @embedFile("shaders/sprite-particle.vert.msl") };
     pub const glyph = .{ @embedFile("shaders/glyph.frag.spv"), @embedFile("shaders/glyph.frag.msl") };
+    /// Soft-mask variants of `sprite_straight`, `sprite_straight_array` and `glyph` (shaders/mask.glsl).
+    pub const sprite_mask = .{ @embedFile("shaders/sprite-mask.frag.spv"), @embedFile("shaders/sprite-mask.frag.msl") };
+    pub const sprite_mask_array = .{ @embedFile("shaders/sprite-mask-array.frag.spv"), @embedFile("shaders/sprite-mask-array.frag.msl") };
+    pub const glyph_mask = .{ @embedFile("shaders/glyph-mask.frag.spv"), @embedFile("shaders/glyph-mask.frag.msl") };
     /// Post-processing (docs/host.md "Render targets and post-processing"): the fullscreen triangle, the bloom
     /// downsample (plain and with the threshold prefilter), the additive bloom upsample and the fused composite.
     pub const post_vertex = .{ @embedFile("shaders/post.vert.spv"), @embedFile("shaders/post.vert.msl") };
@@ -130,6 +134,9 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "sprite-array.frag", "sprite.frag" },
         .{ "sprite-straight-array.frag", "sprite-straight.frag" },
         .{ "glyph.frag", "glyph.frag" },
+        .{ "sprite-mask.frag", "sprite-mask.frag", "mask.glsl" },
+        .{ "sprite-mask-array.frag", "sprite-mask.frag", "mask.glsl" },
+        .{ "glyph-mask.frag", "glyph-mask.frag", "mask.glsl" },
         .{ "post.vert", "post.vert" },
         .{ "post-down.frag", "post-down.frag" },
         .{ "post-down-first.frag", "post-down.frag" },

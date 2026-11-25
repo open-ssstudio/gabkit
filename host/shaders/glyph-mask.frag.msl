@@ -1,0 +1,228 @@
+// GabKit source SHA-256: cc74aff355671ec807e83572283fd1a5e43c07f925cb9e61ae7b82136592ac89
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct MaskLevel
+{
+    float4 row0;
+    float4 row1;
+    float4 kx;
+    float4 ky;
+    float4 ux;
+    float4 uy;
+};
+
+struct MaskLevel_1
+{
+    float4 row0;
+    float4 row1;
+    float4 kx;
+    float4 ky;
+    float4 ux;
+    float4 uy;
+};
+
+struct Mask
+{
+    float4 maskHead;
+    MaskLevel_1 maskLevel[2];
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 outlineColor [[user(locn3), flat]];
+    float4 shadowColor [[user(locn4), flat]];
+    float3 offsetAndBold [[user(locn5), flat]];
+};
+
+static inline __attribute__((always_inline))
+float distanceAt(thread const float2& uv, texture2d_array<float> atlas, sampler atlasSmplr, thread float4& mode, thread float3& offsetAndBold)
+{
+    float3 _381 = float3(uv, mode.x);
+    return ((atlas.sample(atlasSmplr, _381.xy, uint(rint(_381.z))).x - 0.501960813999176025390625) * (2.0 * mode.y)) + offsetAndBold.z;
+}
+
+static inline __attribute__((always_inline))
+float4 over(thread const float4& fg, thread const float4& bg)
+{
+    float alpha = fg.w + (bg.w * (1.0 - fg.w));
+    float3 rgb = (fg.xyz * fg.w) + ((bg.xyz * bg.w) * (1.0 - fg.w));
+    return float4(rgb / float3(fast::max(alpha, 9.9999997473787516355514526367188e-05)), alpha);
+}
+
+static inline __attribute__((always_inline))
+float4 shadeGlyph(texture2d_array<float> atlas, sampler atlasSmplr, thread float4& mode, thread float3& offsetAndBold, thread float4& color, thread float2& texcoord, thread float4& shadowColor, thread float4& outlineColor)
+{
+    if (mode.y == 0.0)
+    {
+        float3 _416 = float3(texcoord, mode.x);
+        return float4(color.xyz, color.w * atlas.sample(atlasSmplr, _416.xy, uint(rint(_416.z))).x);
+    }
+    float2 param = texcoord;
+    float _distance = distanceAt(param, atlas, atlasSmplr, mode, offsetAndBold);
+    float softness = mode.z;
+    float4 under = float4(0.0);
+    if (shadowColor.w > 0.0)
+    {
+        float2 param_1 = texcoord - offsetAndBold.xy;
+        float shadow = smoothstep((-softness) - 0.75, softness + 0.75, distanceAt(param_1, atlas, atlasSmplr, mode, offsetAndBold));
+        under = float4(shadowColor.xyz, shadowColor.w * shadow);
+    }
+    if (mode.w > 0.0)
+    {
+        float outline = smoothstep(-softness, softness, _distance + mode.w);
+        float4 param_2 = float4(outlineColor.xyz, outlineColor.w * outline);
+        float4 param_3 = under;
+        under = over(param_2, param_3);
+    }
+    float4 param_4 = float4(color.xyz, color.w * smoothstep(-softness, softness, _distance));
+    float4 param_5 = under;
+    return over(param_4, param_5);
+}
+
+static inline __attribute__((always_inline))
+float maskKnot(thread const float4& k, thread const float4& u, thread const float& p)
+{
+    if (p < k.y)
+    {
+        return mix(u.x, u.y, fast::clamp((p - k.x) / fast::max(k.y - k.x, 9.9999999747524270787835121154785e-07), 0.0, 1.0));
+    }
+    if (p < k.z)
+    {
+        return mix(u.y, u.z, fast::clamp((p - k.y) / fast::max(k.z - k.y, 9.9999999747524270787835121154785e-07), 0.0, 1.0));
+    }
+    return mix(u.z, u.w, fast::clamp((p - k.z) / fast::max(k.w - k.z, 9.9999999747524270787835121154785e-07), 0.0, 1.0));
+}
+
+static inline __attribute__((always_inline))
+float maskCoverage(thread const int& level0, thread const float2& pixel, constant Mask& _123, texture2d_array<float> maskArray0, sampler maskArray0Smplr, texture2d_array<float> maskArray1, sampler maskArray1Smplr, texture2d<float> maskImage0, sampler maskImage0Smplr, texture2d<float> maskImage1, sampler maskImage1Smplr)
+{
+    MaskLevel m;
+    m.row0 = _123.maskLevel[level0].row0;
+    m.row1 = _123.maskLevel[level0].row1;
+    m.kx = _123.maskLevel[level0].kx;
+    m.ky = _123.maskLevel[level0].ky;
+    m.ux = _123.maskLevel[level0].ux;
+    m.uy = _123.maskLevel[level0].uy;
+    float2 p = float2(dot(m.row0.xyz, float3(pixel, 1.0)), dot(m.row1.xyz, float3(pixel, 1.0)));
+    int flags = int(m.row1.w + 0.5);
+    float a = 0.0;
+    bool _176 = p.x >= m.kx.x;
+    bool _184;
+    if (_176)
+    {
+        _184 = p.x <= m.kx.w;
+    }
+    else
+    {
+        _184 = _176;
+    }
+    bool _192;
+    if (_184)
+    {
+        _192 = p.y >= m.ky.x;
+    }
+    else
+    {
+        _192 = _184;
+    }
+    bool _200;
+    if (_192)
+    {
+        _200 = p.y <= m.ky.w;
+    }
+    else
+    {
+        _200 = _192;
+    }
+    if (_200)
+    {
+        a = m.row0.w;
+        if ((flags & 2) != 0)
+        {
+            float4 param = m.kx;
+            float4 param_1 = m.ux;
+            float param_2 = p.x;
+            float4 param_3 = m.ky;
+            float4 param_4 = m.uy;
+            float param_5 = p.y;
+            float2 uv = float2(maskKnot(param, param_1, param_2), maskKnot(param_3, param_4, param_5));
+            float shape;
+            if ((flags & 4) != 0)
+            {
+                float _240;
+                if (level0 == 0)
+                {
+                    float3 _251 = float3(uv, 0.0);
+                    _240 = maskArray0.sample(maskArray0Smplr, _251.xy, uint(rint(_251.z)), level(0.0)).w;
+                }
+                else
+                {
+                    float3 _260 = float3(uv, 0.0);
+                    _240 = maskArray1.sample(maskArray1Smplr, _260.xy, uint(rint(_260.z)), level(0.0)).w;
+                }
+                shape = _240;
+            }
+            else
+            {
+                float _267;
+                if (level0 == 0)
+                {
+                    _267 = maskImage0.sample(maskImage0Smplr, uv, level(0.0)).w;
+                }
+                else
+                {
+                    _267 = maskImage1.sample(maskImage1Smplr, uv, level(0.0)).w;
+                }
+                shape = _267;
+            }
+            a *= shape;
+        }
+    }
+    float _291;
+    if ((flags & 1) != 0)
+    {
+        _291 = 1.0 - a;
+    }
+    else
+    {
+        _291 = a;
+    }
+    return _291;
+}
+
+static inline __attribute__((always_inline))
+float softMask(constant Mask& _123, texture2d_array<float> maskArray0, sampler maskArray0Smplr, texture2d_array<float> maskArray1, sampler maskArray1Smplr, texture2d<float> maskImage0, sampler maskImage0Smplr, texture2d<float> maskImage1, sampler maskImage1Smplr, thread float4& gl_FragCoord)
+{
+    float2 pixel = gl_FragCoord.xy * _123.maskHead.xy;
+    int param = 0;
+    float2 param_1 = pixel;
+    float coverage = maskCoverage(param, param_1, _123, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr);
+    if (_123.maskHead.z > 1.5)
+    {
+        int param_2 = 1;
+        float2 param_3 = pixel;
+        coverage *= maskCoverage(param_2, param_3, _123, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr);
+    }
+    return coverage;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Mask& _123 [[buffer(0)]], texture2d_array<float> atlas [[texture(0)]], texture2d<float> maskImage0 [[texture(1)]], texture2d_array<float> maskArray0 [[texture(2)]], texture2d<float> maskImage1 [[texture(3)]], texture2d_array<float> maskArray1 [[texture(4)]], sampler atlasSmplr [[sampler(0)]], sampler maskImage0Smplr [[sampler(1)]], sampler maskArray0Smplr [[sampler(2)]], sampler maskImage1Smplr [[sampler(3)]], sampler maskArray1Smplr [[sampler(4)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    out.pixel = shadeGlyph(atlas, atlasSmplr, in.mode, in.offsetAndBold, in.color, in.texcoord, in.shadowColor, in.outlineColor);
+    out.pixel.w *= softMask(_123, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
+    return out;
+}

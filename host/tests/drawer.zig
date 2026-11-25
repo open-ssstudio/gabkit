@@ -3805,3 +3805,264 @@ test "an outline on a texture that is not resident reads the placeholder in boun
     const ring = pixels[((mat_origin + 4) * mat_size + mat_origin - 1) * 4 ..][0..4];
     try std.testing.expect(ring[1] > 150 and ring[0] < 100);
 }
+
+// Soft masks (docs/host.md "Soft masks"). The shader's mapping is checked against its CPU twin in src/gpu/softmask.zig; these
+// render real frames and read pixels back.
+
+const mask_size = 128;
+const mask_white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+const mask_black: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+
+const MaskRig = struct {
+    device: gpu.Device,
+    drawer: gpu.Drawer,
+    target: gpu.Offscreen,
+    solid: gpu.Texture,
+    pixels: [mask_size * mask_size * 4]u8 = undefined,
+
+    fn init(rig: *MaskRig) !void {
+        rig.device = try materialDevice();
+        errdefer sdl.SDL_Quit();
+        errdefer rig.device.deinit();
+        rig.drawer = try gpu.Drawer.init(std.testing.allocator, rig.device, .{ .linear = true });
+        errdefer rig.drawer.deinit();
+        rig.target = try gpu.Offscreen.init(rig.device, mask_size, mask_size);
+        errdefer rig.target.deinit();
+        rig.solid = try rig.drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+    }
+
+    fn deinit(rig: *MaskRig) void {
+        rig.drawer.releaseTexture(rig.solid);
+        rig.target.deinit();
+        rig.drawer.deinit();
+        rig.device.deinit();
+        sdl.SDL_Quit();
+    }
+
+    /// A 1 x n or w x h mask texture from alpha values (white RGB).
+    fn alphaTexture(rig: *MaskRig, comptime w: u32, comptime h: u32, alphas: [w * h]u8, array: bool) !gpu.Texture {
+        var rgba: [w * h * 4]u8 = undefined;
+        for (alphas, 0..) |a, i| rgba[i * 4 ..][0..4].* = .{ 255, 255, 255, a };
+        if (array) return rig.drawer.loadRgbaArray(&.{.{ .pixels = &rgba, .width = w, .height = h, .pitch = w * 4 }}, .{});
+        return rig.drawer.loadRgba(&rgba, w, h, w * 4);
+    }
+
+    fn pixel(rig: *const MaskRig, x: usize, y: usize) [3]u8 {
+        return rig.pixels[(y * mask_size + x) * 4 ..][0..3].*;
+    }
+
+    /// Renders `commands` (texture 0 is the solid, 1 the mask texture, if any) and reads the frame back.
+    fn draw(rig: *MaskRig, commands: []const ui.draw.Command, masks: []const ui.draw.MaskEntry, paints: []const ui.draw.PaintEntry, mask_texture: ?gpu.Texture, revision: ?u64) !void {
+        const textures = [_]?gpu.Texture{ rig.solid, mask_texture };
+        _ = try rig.drawer.render(rig.target, .{ .clear = mask_black, .layers = &.{.{ .ui = .{
+            .commands = commands,
+            .mask_table = masks,
+            .paint_table = paints,
+            .textures = &textures,
+            .revision = revision,
+        } }} });
+        try rig.target.readRgba(&rig.pixels);
+    }
+};
+
+fn solidQuad(x: f32, y: f32, w: f32, h: f32, refs: ui.draw.MaskRefs) ui.draw.Command {
+    return .{ .solid = .{ .dst = .{ .x = x, .y = y, .w = w, .h = h }, .tint = mask_white, .mask = refs } };
+}
+
+fn rectMask(x: f32, y: f32, w: f32, h: f32) ui.draw.MaskEntry {
+    return .{ .edges = .{ .{ x, x, x + w, x + w }, .{ y, y, y + h, y + h } } };
+}
+
+fn expectNear(expected: i32, actual: u8, tolerance: i32) !void {
+    try std.testing.expect(@abs(expected - @as(i32, actual)) <= tolerance);
+}
+
+test "a sprite mask scales a quad by its alpha, on a 2D and an array mask texture" {
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    // Four texels across 80 px: alpha 255, 170, 85, 0 at the texel centres 10, 30, 50 and 70 px.
+    for ([_]bool{ false, true }) |array| {
+        const mask_texture = try rig.alphaTexture(4, 1, .{ 255, 170, 85, 0 }, array);
+        defer rig.drawer.releaseTexture(mask_texture);
+        const entry: ui.draw.MaskEntry = .{
+            .texture = 1,
+            .edges = .{ .{ 8, 8, 88, 88 }, .{ 20, 20, 40, 40 } },
+            .texels = .{ .{ 0, 0, 4, 4 }, .{ 0, 0, 1, 1 } },
+        };
+        try rig.draw(&.{solidQuad(0, 0, mask_size, mask_size, .{ 1, 0 })}, &.{entry}, &.{}, mask_texture, null);
+        try expectNear(255, rig.pixel(18, 30)[0], 6); // texel 0 centre
+        try expectNear(170, rig.pixel(38, 30)[0], 6);
+        try expectNear(85, rig.pixel(58, 30)[0], 6);
+        try expectNear(0, rig.pixel(78, 30)[0], 6);
+        // Outside the mask's rectangle nothing shows.
+        try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(4, 30));
+        try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(40, 50));
+        try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(100, 30));
+    }
+}
+
+test "a nine-slice mask keeps its borders and stretches its middle" {
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    // 12 x 12 texels, border 4: opaque only in the middle 4 x 4.
+    var alphas: [144]u8 = @splat(0);
+    for (4..8) |y| for (4..8) |x| {
+        alphas[y * 12 + x] = 255;
+    };
+    const mask_texture = try rig.alphaTexture(12, 12, alphas, false);
+    defer rig.drawer.releaseTexture(mask_texture);
+    // Drawn 100 x 100 with 16 px borders, so the opaque middle spans 16 to 84 on both axes.
+    const entry: ui.draw.MaskEntry = .{
+        .texture = 1,
+        .edges = .{ .{ 10, 26, 94, 110 }, .{ 10, 26, 94, 110 } },
+        .texels = .{ .{ 0, 4, 8, 12 }, .{ 0, 4, 8, 12 } },
+    };
+    try rig.draw(&.{solidQuad(0, 0, mask_size, mask_size, .{ 1, 0 })}, &.{entry}, &.{}, mask_texture, null);
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(14, 60)); // inside the left border band
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(60, 100)); // bottom band
+    try expectNear(255, rig.pixel(60, 60)[0], 3);
+    try expectNear(255, rig.pixel(35, 50)[0], 3); // the middle begins at 26, well past the 4 texel mark a plain sprite would have
+    try expectNear(255, rig.pixel(80, 60)[0], 3);
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(100, 60)); // right band
+}
+
+test "a rotated and scaled mask follows its affine, and invert flips what it keeps" {
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    // A 10 x 10 rectangle rotated a quarter turn and scaled by 2: dest (x, y) -> (100 - 2y, 50 + 2x), the device rectangle
+    // x 80..100, y 50..70.
+    var entry = rectMask(0, 0, 10, 10);
+    entry.affine = .{ .xx = 0, .xy = -2, .yx = 2, .yy = 0, .dx = 100, .dy = 50 };
+    try rig.draw(&.{solidQuad(0, 0, mask_size, mask_size, .{ 1, 0 })}, &.{entry}, &.{}, null, null);
+    try std.testing.expectEqual([3]u8{ 255, 255, 255 }, rig.pixel(90, 60));
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(110, 60));
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(90, 75));
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(75, 60));
+    entry.invert = true;
+    try rig.draw(&.{solidQuad(0, 0, mask_size, mask_size, .{ 1, 0 })}, &.{entry}, &.{}, null, null);
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(90, 60));
+    try std.testing.expectEqual([3]u8{ 255, 255, 255 }, rig.pixel(110, 60));
+    try std.testing.expectEqual([3]u8{ 255, 255, 255 }, rig.pixel(90, 75));
+}
+
+test "two nested masks multiply" {
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var outer = rectMask(10, 10, 80, 80);
+    outer.alpha = 0.5;
+    var inner = rectMask(50, 50, 60, 60);
+    inner.alpha = 0.5;
+    const commands = [_]ui.draw.Command{
+        solidQuad(0, 0, mask_size, mask_size, .{ 1, 2 }),
+        solidQuad(0, 0, 20, 20, .{ 1, 0 }),
+    };
+    try rig.draw(&commands, &.{ outer, inner }, &.{}, null, null);
+    try expectNear(64, rig.pixel(70, 70)[0], 3); // both: 0.5 x 0.5
+    // The second command lists only the outer mask: its own quad sits at 0..20, where outer covers 10..20 at one half.
+    try expectNear(128, rig.pixel(15, 15)[0], 3);
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(30, 70)); // inside outer, outside inner
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(100, 100)); // inside inner, outside outer
+}
+
+test "a moving mask changes its pose without re-emitting geometry, and a scroll slot moves a masked subtree" {
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var entry = rectMask(0, 0, 30, 30);
+    entry.slot = 1;
+    // One masked quad in the same paint slot as its mask: the pair moves together, the mask is the window's edge.
+    var quad = solidQuad(0, 0, 30, 30, .{ 1, 0 });
+    quad.solid.paint_slot = 1;
+    const commands = [_]ui.draw.Command{quad};
+    var paints = [_]ui.draw.PaintEntry{ .{}, .{ .x = .{ 1, 0, 10, 1 }, .y = .{ 0, 1, 10, 0 } } };
+    try rig.draw(&commands, &.{entry}, &paints, null, 1);
+    try std.testing.expectEqual([3]u8{ 255, 255, 255 }, rig.pixel(20, 20));
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(5, 5));
+    // Same revision, so the drawer reuses the cached vertices; only the table entry's pose changed.
+    paints[1] = .{ .x = .{ 1, 0, 60, 1 }, .y = .{ 0, 1, 50, 0 } };
+    try rig.draw(&commands, &.{entry}, &paints, null, 1);
+    try std.testing.expectEqual([3]u8{ 255, 255, 255 }, rig.pixel(70, 60));
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(20, 20));
+    // A mask on a slot of its own moves relative to content in another slot: the content's window slides over it.
+    var window = rectMask(0, 0, 30, 30);
+    window.slot = 2;
+    var content = solidQuad(0, 0, mask_size, mask_size, .{ 1, 0 });
+    content.solid.paint_slot = 1;
+    paints = .{ .{}, .{} };
+    const two = [_]ui.draw.PaintEntry{ .{}, .{}, .{ .x = .{ 1, 0, 40, 1 }, .y = .{ 0, 1, 40, 0 } } };
+    try rig.draw(&.{content}, &.{window}, &two, null, 2);
+    try std.testing.expectEqual([3]u8{ 255, 255, 255 }, rig.pixel(50, 50));
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(20, 20));
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(90, 90));
+}
+
+test "a mask scales sprite quads, nine-slices and glyphs alike" {
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const half = rectMask(0, 0, 64, mask_size);
+    // A textured quad and a nine-slice from the white texture: only the left half shows.
+    const commands = [_]ui.draw.Command{
+        .{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .dst = .{ .x = 0, .y = 0, .w = 128, .h = 40 }, .tint = mask_white, .mask = .{ 1, 0 } } },
+        .{ .nine_slice = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .dst = .{ .x = 0, .y = 50, .w = 128, .h = 30 }, .border = 0, .dst_border = 0, .tint = mask_white, .mask = .{ 1, 0 } } },
+    };
+    try rig.draw(&commands, &.{half}, &.{}, null, null);
+    for ([_]usize{ 20, 65 }) |y| {
+        try std.testing.expectEqual([3]u8{ 255, 255, 255 }, rig.pixel(30, y));
+        try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(100, y));
+    }
+    // A glyph from the fake font (a solid 8 x 8 cell): same rule.
+    var font: Font = .{};
+    const engine = font.engine();
+    const full: [64]u8 = @splat(255);
+    const uploads = [_]api.Upload{.{ .atlas = Font.atlas_id, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &full }};
+    const glyph: ui.draw.Command = .{ .glyph = .{
+        .atlas = Font.atlas_id,
+        .mode = .bitmap,
+        .src = Font.glyph_size,
+        .dst = .{ .x = 56, .y = 90, .w = 16, .h = 16 },
+        .tint = mask_white,
+        .mask = .{ 1, 0 },
+    } };
+    var small = try gpu.Drawer.init(std.testing.allocator, rig.device, .{ .linear = true, .bitmap = .{ .width = 8, .height = 8, .layers = 1 } });
+    defer small.deinit();
+    const glyph_commands = [_]ui.draw.Command{glyph};
+    _ = try small.render(rig.target, .{ .clear = mask_black, .text = .{ .engine = engine, .uploads = &uploads }, .layers = &.{.{ .ui = .{
+        .commands = &glyph_commands,
+        .mask_table = &.{half},
+    } }} });
+    try rig.target.readRgba(&rig.pixels);
+    try expectNear(255, rig.pixel(60, 98)[0], 8); // left of the cut at x = 64
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, rig.pixel(68, 98));
+}
+
+test "a mask is a run break; equal masks merge; no mask leaves the digest alone" {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer headless.deinit();
+    const tex = headless.texture(8, 8);
+    const textures = [_]?gpu.Texture{tex};
+    const src: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    const quad = struct {
+        fn make(x: f32, refs: ui.draw.MaskRefs) ui.draw.Command {
+            return .{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .dst = .{ .x = x, .y = 0, .w = 8, .h = 8 }, .tint = mask_white, .mask = refs } };
+        }
+    }.make;
+    _ = src;
+    const table = [_]ui.draw.MaskEntry{ rectMask(0, 0, 100, 100), rectMask(0, 0, 50, 50) };
+    // Plain, masked, masked the same way, masked another way, plain again: four runs.
+    const commands = [_]ui.draw.Command{ quad(0, .{ 0, 0 }), quad(9, .{ 1, 0 }), quad(18, .{ 1, 0 }), quad(27, .{ 2, 0 }), quad(36, .{ 0, 0 }) };
+    const stats = try headless.prepare(64, 64, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .mask_table = &table, .textures = &textures } }} });
+    try std.testing.expectEqual(@as(usize, 4), stats.draws);
+    // A frame whose commands list no mask digests as it did before masks existed, whatever table rides along.
+    const plain = [_]ui.draw.Command{ quad(0, .{ 0, 0 }), quad(9, .{ 0, 0 }) };
+    _ = try headless.prepare(64, 64, .{ .layers = &.{.{ .ui = .{ .commands = &plain, .textures = &textures } }} });
+    const without = headless.digest();
+    _ = try headless.prepare(64, 64, .{ .layers = &.{.{ .ui = .{ .commands = &plain, .mask_table = &table, .textures = &textures } }} });
+    try std.testing.expectEqual(without, headless.digest());
+    // A bad reference is an error, not a stale read.
+    try std.testing.expectError(error.BadMaskRef, headless.prepare(64, 64, .{ .layers = &.{.{ .ui = .{ .commands = &.{quad(0, .{ 3, 0 })}, .mask_table = &table, .textures = &textures } }} }));
+}

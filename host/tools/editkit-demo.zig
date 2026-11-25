@@ -641,6 +641,7 @@ const Gfx = struct {
         g.layer[0] = .{ .ui = .{
             .commands = display.list.commands,
             .paint_table = display.list.paint_table,
+            .mask_table = display.list.mask_table,
             .textures = g.textures,
             .canvas_scale = display.canvas_scale,
             .revision = g.revision,

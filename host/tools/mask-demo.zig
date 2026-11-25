@@ -1,0 +1,326 @@
+//! Soft-mask demo (U8): four masks on one 480 x 800 screen, built in code so the demo needs no baked project.
+//!
+//!   1. an icon-shaped sprite mask over a portrait (plain, and rotated by 25 degrees),
+//!   2. a nine-slice rounded panel masking a scrolling list of rows with text,
+//!   3. a two-side fade strip over a horizontally scrolling row of tiles,
+//!   4. an inverted star mask cutting a hole in a banner and its text.
+//!
+//!   zig build mask-demo -- --shot FILE.png            one frame, 960 x 1600
+//!   zig build mask-demo -- --frames DIR N             N frames of both scrollers (frame-000.png ...), for a video
+//!   zig build mask-demo -- --check                    renders a frame and asserts pixels the masks must hide or show
+//!
+//! The art is drawn by `tools/mask/gen-art.py`.
+const std = @import("std");
+const host = @import("gk_host");
+const gpu = host.gpu;
+const sdl = host.sdl;
+const ui = host.ui;
+const uib = ui.uib;
+
+const canvas: [2]f32 = .{ 480, 800 };
+const scale = 2;
+const usage = "usage: zig build mask-demo -- [--shot FILE.png | --frames DIR N | --check]\n";
+const bg: ui.draw.Color = .{ .r = 18, .g = 20, .b = 28, .a = 255 };
+
+const art = [_]struct { path: []const u8, bytes: []const u8, w: u32, h: u32 }{
+    .{ .path = "white.png", .bytes = @embedFile("mask/white.png"), .w = 4, .h = 4 },
+    .{ .path = "portrait.png", .bytes = @embedFile("mask/portrait.png"), .w = 128, .h = 128 },
+    .{ .path = "star.png", .bytes = @embedFile("mask/star.png"), .w = 64, .h = 64 },
+    .{ .path = "panel.png", .bytes = @embedFile("mask/panel.png"), .w = 32, .h = 32 },
+    .{ .path = "fade.png", .bytes = @embedFile("mask/fade.png"), .w = 48, .h = 48 },
+};
+
+const rows = 14;
+const row_height = 60;
+const tiles = 14;
+const tile_pitch = 72;
+const list_view = 300;
+const strip_view = 432;
+
+fn px(w: f32, h: f32) ui.schema.Size {
+    return .{ .w = .{ .px = w }, .h = .{ .px = h } };
+}
+
+const Builder = struct {
+    nodes: std.ArrayList(uib.Node) = .empty,
+    a: std.mem.Allocator,
+
+    fn open(b: *Builder, local: ui.schema.Node) !usize {
+        try b.nodes.append(b.a, .{ .end = 0, .component = null, .local = local });
+        return b.nodes.items.len - 1;
+    }
+
+    fn close(b: *Builder, index: usize) void {
+        b.nodes.items[index].end = @intCast(b.nodes.items.len);
+    }
+
+    fn leaf(b: *Builder, local: ui.schema.Node) !void {
+        b.close(try b.open(local));
+    }
+};
+
+fn sprite(name: []const u8, tex: []const u8, x: f32, y: f32, w: f32, h: f32, tint: []const u8) ui.schema.Node {
+    return .{ .name = name, .offset = .{ x, y }, .size = px(w, h), .sprite = .{ .tex = tex, .tint = tint } };
+}
+
+fn label(name: []const u8, x: f32, y: f32, w: f32, str: []const u8, style: []const u8, tint: []const u8) ui.schema.Node {
+    return .{ .name = name, .offset = .{ x, y }, .size = px(w, 24), .text = .{ .style = style, .str = .{ .literal = str }, .tint = tint, .wrap = .none } };
+}
+
+const row_names = blk: {
+    var names: [rows][]const u8 = undefined;
+    for (&names, 0..) |*n, i| n.* = std.fmt.comptimePrint("Row{d}", .{i});
+    break :blk names;
+};
+const row_text = blk: {
+    var text: [rows][]const u8 = undefined;
+    for (&text, 0..) |*t, i| t.* = std.fmt.comptimePrint("Row {d}: under a rounded mask", .{i + 1});
+    break :blk text;
+};
+const tile_names = blk: {
+    var names: [tiles][]const u8 = undefined;
+    for (&names, 0..) |*n, i| n.* = std.fmt.comptimePrint("Tile{d}", .{i});
+    break :blk names;
+};
+const tile_tints = [_][]const u8{ "#FFFFFF", "#FFD6A8", "#B8E4FF", "#E8C4FF", "#C8FFC8", "#FFC4C4", "#FFF2A8" };
+
+fn build(a: std.mem.Allocator) ![]uib.Node {
+    var b: Builder = .{ .a = a };
+    errdefer b.nodes.deinit(a);
+    const root = try b.open(.{ .name = "Root", .size = px(canvas[0], canvas[1]) });
+    try b.leaf(label("Title", 24, 14, 432, "Soft masks", "title", "#D8F2FF"));
+
+    // 1. Icon masks. The mask node draws nothing itself; its child shows through the star.
+    try b.leaf(label("IconLabel", 24, 52, 432, "sprite mask: plain, original, rotated", "label", "#7E93B5"));
+    const icon = try b.open(.{ .name = "IconMask", .offset = .{ 24, 78 }, .size = px(120, 120), .mask = true, .sprite = .{ .tex = "star.png" } });
+    try b.leaf(sprite("Portrait", "portrait.png", 0, 0, 120, 120, "#FFFFFF"));
+    b.close(icon);
+    try b.leaf(sprite("Plain", "portrait.png", 170, 78, 120, 120, "#FFFFFF"));
+    const rotated = try b.open(.{ .name = "RotatedMask", .offset = .{ 340, 88 }, .size = px(100, 100), .rotation = 25, .mask = true, .sprite = .{ .tex = "star.png" } });
+    try b.leaf(sprite("Portrait", "portrait.png", 0, 0, 100, 100, "#FFFFFF"));
+    b.close(rotated);
+
+    // 2. A nine-slice panel masks a scrolling list. The panel draws its own graphic too.
+    try b.leaf(label("ListLabel", 24, 214, 432, "nine-slice mask over a scrolling list", "label", "#7E93B5"));
+    const panel = try b.open(.{
+        .name = "ListPanel",
+        .offset = .{ 24, 240 },
+        .size = px(432, list_view),
+        .mask = true,
+        .mask_show_graphic = true,
+        .nine = .{ .tex = "panel.png", .border = 8, .border_scale = 2, .tint = "#26324A" },
+    });
+    const clip = try b.open(.{ .name = "Clip", .size = px(432, list_view), .clip = true });
+    const content = try b.open(.{ .name = "Content", .size = px(432, rows * row_height) });
+    for (0..rows) |i| {
+        const row = try b.open(.{ .name = row_names[i], .offset = .{ 0, @floatFromInt(i * row_height) }, .size = px(432, row_height - 4) });
+        try b.leaf(sprite("Bg", "white.png", 0, 0, 432, row_height - 4, if (i % 2 == 0) "#34456A" else "#41547F"));
+        try b.leaf(sprite("Icon", "portrait.png", 12, 6, 44, 44, "#FFFFFF"));
+        try b.leaf(label("Text", 68, 15, 340, row_text[i], "body", "#F2F6FF"));
+        b.close(row);
+    }
+    b.close(content);
+    b.close(clip);
+    b.close(panel);
+
+    // 3. A two-side fade strip masks a horizontal scroller.
+    try b.leaf(label("FadeLabel", 24, 552, 432, "two-side fade over a horizontal scroll", "label", "#7E93B5"));
+    const fade = try b.open(.{
+        .name = "FadeMask",
+        .offset = .{ 24, 578 },
+        .size = px(strip_view, 84),
+        .mask = true,
+        .nine = .{ .tex = "fade.png", .border = 16, .border_scale = 2 },
+    });
+    const clip2 = try b.open(.{ .name = "Clip", .size = px(strip_view, 84), .clip = true });
+    const strip = try b.open(.{ .name = "Strip", .size = px(tiles * tile_pitch, 84) });
+    for (0..tiles) |i| try b.leaf(sprite(tile_names[i], "portrait.png", @floatFromInt(i * tile_pitch + 4), 6, 64, 72, tile_tints[i % tile_tints.len]));
+    b.close(strip);
+    b.close(clip2);
+    b.close(fade);
+
+    // 4. An inverted mask: the banner and its text show everywhere except through the star.
+    try b.leaf(label("HoleLabel", 24, 680, 432, "inverted mask", "label", "#7E93B5"));
+    const hole = try b.open(.{ .name = "HoleMask", .offset = .{ 190, 706 }, .size = px(100, 84), .mask = true, .mask_invert = true, .sprite = .{ .tex = "star.png" } });
+    try b.leaf(sprite("Banner", "white.png", -166, 0, 432, 84, "#C0507A"));
+    try b.leaf(.{
+        .name = "BannerText",
+        .offset = .{ -166, 18 },
+        .size = px(432, 48),
+        .text = .{ .style = "title", .str = .{ .literal = "GabKit soft masks" }, .tint = "#FFF2D6", .halign = .center, .wrap = .none },
+    });
+    b.close(hole);
+    b.close(root);
+    return b.nodes.toOwnedSlice(a);
+}
+
+const Demo = struct {
+    a: std.mem.Allocator,
+    engine: *host.text.Engine,
+    screen: ui.Screen,
+    textures: [art.len]?gpu.Texture = @splat(null),
+    model_textures: []uib.Texture,
+    model_documents: []uib.Document,
+    layer: [1]gpu.Layer = undefined,
+    revision: u64 = 1,
+    content: ui.host.Id,
+    strip: ui.host.Id,
+
+    fn init(a: std.mem.Allocator, io: std.Io, nodes: []const uib.Node, drawer: *gpu.Drawer) !Demo {
+        const engine = try a.create(host.text.Engine);
+        errdefer a.destroy(engine);
+        engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
+        errdefer engine.deinit();
+        _ = try engine.addStyle(.{ .name = "title", .fonts = host.text.bundled_fonts, .size = 34, .mode = .sdf });
+        _ = try engine.addStyle(.{ .name = "body", .fonts = host.text.bundled_fonts, .size = 22, .mode = .sdf });
+        _ = try engine.addStyle(.{ .name = "label", .fonts = host.text.bundled_fonts, .size = 16, .mode = .sdf });
+        // The screen keeps pointers into the model, so its tables live on the heap until deinit.
+        const textures = try a.alloc(uib.Texture, art.len);
+        errdefer a.free(textures);
+        for (textures, art) |*t, source| t.* = .{ .path = source.path, .width = source.w, .height = source.h };
+        const documents = try a.alloc(uib.Document, 1);
+        errdefer a.free(documents);
+        documents[0] = .{ .name = "Masks", .kind = .screen, .canvas = canvas, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} };
+        const project: ui.Project = .{
+            .arena = .init(a),
+            .model = .{ .documents = documents, .nodes = nodes, .textures = textures },
+            .content_hash = 0,
+        };
+        var screen = try project.create(a, "Masks", .{ .pixels = .{ canvas[0] * scale, canvas[1] * scale }, .engine = engine.apiEngine() });
+        errdefer screen.deinit();
+        screen.setCanvas(.{ canvas[0] * scale, canvas[1] * scale }, canvas);
+        var d: Demo = .{
+            .a = a,
+            .engine = engine,
+            .screen = screen,
+            .model_textures = textures,
+            .model_documents = documents,
+            .content = screen.runtime.find("ListPanel/Clip/Content") orelse return error.MissingNode,
+            .strip = screen.runtime.find("FadeMask/Clip/Strip") orelse return error.MissingNode,
+        };
+        errdefer d.deinit(drawer);
+        for (&d.textures, art) |*slot, source| slot.* = try drawer.loadImage(source.bytes, .{});
+        return d;
+    }
+
+    fn deinit(d: *Demo, drawer: *gpu.Drawer) void {
+        for (d.textures) |t| if (t) |texture| drawer.releaseTexture(texture);
+        d.screen.deinit();
+        d.engine.deinit();
+        d.a.destroy(d.engine);
+        d.a.free(d.model_textures);
+        d.a.free(d.model_documents);
+    }
+
+    /// The list scrolled `list` canvas pixels up and the strip `strip` pixels left.
+    fn frame(d: *Demo, list: f32, strip: f32) !gpu.Frame {
+        try d.screen.node(d.content).setPositionOffset(.{ 0, -list });
+        try d.screen.node(d.strip).setPositionOffset(.{ -strip, 0 });
+        const display = try d.screen.collectPaint(true);
+        if (display.changed) d.revision +%= 1;
+        d.layer[0] = .{ .ui = .{
+            .commands = display.list.commands,
+            .paint_table = display.list.paint_table,
+            .mask_table = display.list.mask_table,
+            .textures = &d.textures,
+            .canvas_scale = display.canvas_scale,
+            .revision = d.revision,
+            .patched = display.patched,
+        } };
+        return .{ .layers = &d.layer, .text = .capture(d.engine.apiEngine()), .clear = bg };
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    defer sdl.SDL_Quit();
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    run(init, args[1..]) catch |failure| {
+        std.debug.print("mask-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
+        return failure;
+    };
+}
+
+const Mode = union(enum) { shot: [:0]const u8, frames: struct { dir: []const u8, count: u32 }, check };
+
+fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+    const mode: Mode = if (args.len == 2 and std.mem.eql(u8, args[0], "--shot"))
+        .{ .shot = args[1] }
+    else if (args.len == 3 and std.mem.eql(u8, args[0], "--frames"))
+        .{ .frames = .{ .dir = args[1], .count = try std.fmt.parseInt(u32, args[2], 10) } }
+    else if (args.len == 1 and std.mem.eql(u8, args[0], "--check"))
+        .check
+    else {
+        std.debug.print("{s}", .{usage});
+        return if (args.len == 0) {} else error.InvalidArguments;
+    };
+    const a = init.gpa;
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+    var device = try gpu.Device.init();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, canvas[0] * scale, canvas[1] * scale);
+    defer target.deinit();
+    const nodes = try build(a);
+    defer a.free(nodes);
+    var demo = try Demo.init(a, init.io, nodes, &drawer);
+    defer demo.deinit(&drawer);
+
+    switch (mode) {
+        .shot => |path| {
+            _ = try drawer.render(target, try demo.frame(70, 150));
+            try target.writePng(a, path);
+        },
+        .frames => |spec| {
+            try std.Io.Dir.cwd().createDirPath(init.io, spec.dir);
+            for (0..spec.count) |i| {
+                const t: f32 = @floatFromInt(i);
+                // The list wraps once per clip; the strip scrolls steadily.
+                const list = @mod(t * 9, @as(f32, rows * row_height - list_view));
+                const strip = @mod(t * 12, @as(f32, tiles * tile_pitch - strip_view));
+                _ = try drawer.render(target, try demo.frame(list, strip));
+                const path = try std.fmt.allocPrintSentinel(a, "{s}/frame-{d:0>3}.png", .{ spec.dir, i }, 0);
+                defer a.free(path);
+                try target.writePng(a, path);
+            }
+        },
+        .check => try check(init.io, a, &drawer, &target, &demo),
+    }
+}
+
+fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
+    const w: usize = @intFromFloat(canvas[0] * scale);
+    const h: usize = @intFromFloat(canvas[1] * scale);
+    const pixels = try a.alloc(u8, w * h * 4);
+    defer a.free(pixels);
+    _ = try drawer.render(target.*, try demo.frame(0, 0));
+    try target.readRgba(pixels);
+    // Kept for inspection when a check fails.
+    try std.Io.Dir.cwd().createDirPath(io, "artifacts");
+    try target.writePng(a, "artifacts/mask-demo-check.png");
+    const at = struct {
+        fn get(p: []const u8, width: usize, x: f32, y: f32) [3]u8 {
+            const i = (@as(usize, @intFromFloat(y * scale)) * width + @as(usize, @intFromFloat(x * scale))) * 4;
+            return .{ p[i], p[i + 1], p[i + 2] };
+        }
+    }.get;
+    const background = [3]u8{ bg.r, bg.g, bg.b };
+    // The star's corner is transparent, so the portrait's top-left does not show there; its centre does.
+    try expect(std.mem.eql(u8, &at(pixels, w, 25, 79), &background), "the icon mask hides the portrait's corner");
+    try expect(!std.mem.eql(u8, &at(pixels, w, 84, 138), &background), "the icon mask shows the portrait's centre");
+    try expect(!std.mem.eql(u8, &at(pixels, w, 171, 79), &background), "the unmasked portrait keeps its corner");
+    // The fade strip: opaque in the middle, nearly gone at its left edge.
+    try expect(!std.mem.eql(u8, &at(pixels, w, 250, 620), &background), "the fade strip shows its middle");
+    // The inverted mask: its centre (the star) is cut out of the banner, the banner shows outside it.
+    try expect(std.mem.eql(u8, &at(pixels, w, 240, 720), &background) or !std.mem.eql(u8, &at(pixels, w, 240, 720), &[3]u8{ 0xC0, 0x50, 0x7A }), "the inverted mask cuts the banner");
+    try expect(std.mem.eql(u8, &at(pixels, w, 30, 710), &[3]u8{ 0xC0, 0x50, 0x7A }), "the banner shows outside the hole");
+    std.debug.print("mask-demo: all checks passed\n", .{});
+}
+
+fn expect(ok: bool, what: []const u8) !void {
+    if (!ok) {
+        std.debug.print("mask-demo: check failed: {s}\n", .{what});
+        return error.CheckFailed;
+    }
+}

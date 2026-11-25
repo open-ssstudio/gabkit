@@ -160,6 +160,9 @@ pub const Run = struct {
     paint_slot: u16,
     /// Index into the drawer's per-frame material table; 0 is the default material.
     material: u16 = 0,
+    /// One-based indices into the drawer's per-frame soft-mask table, outermost first; zero is none. Any change is a
+    /// run break, like a material.
+    mask: draw.MaskRefs = draw.no_masks,
     bounds: [4]f32 = .{ std.math.inf(f32), std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) },
     first: u32,
     base_vertex: i32,
@@ -195,6 +198,8 @@ pub const Batch = struct {
     /// needs around each sprite. The drawer sets them around one draw and restores zero.
     material: u16 = 0,
     material_pad: u8 = 0,
+    /// The soft masks of the next `quad` runs (`Run.mask`); the drawer sets them around one UI command and restores zero.
+    mask: draw.MaskRefs = draw.no_masks,
     /// The next `quad` run is a point light (`pointLight` sets and restores it).
     light: bool = false,
 
@@ -426,7 +431,7 @@ pub const Batch = struct {
         const array = texture.layers != 0;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.material == batch.material and last.light == batch.light and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
+            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.material == batch.material and std.meta.eql(last.mask, batch.mask) and last.light == batch.light and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
                 // A mixed run keeps its draw boundary and uses shader premultiplication.
                 if (last.paint_slot != batch.paint_slot) last.paint_slot = 0;
                 last.straight_only = last.straight_only and straight;
@@ -435,7 +440,7 @@ pub const Batch = struct {
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .material = batch.material, .light = batch.light, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .material = batch.material, .mask = batch.mask, .light = batch.light, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 

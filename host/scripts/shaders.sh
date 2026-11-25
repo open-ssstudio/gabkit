@@ -82,7 +82,7 @@ fi
 cd "$shaders"
 build_material "$PWD/sprite-material.frag" "$PWD"
 for f in custom/*.frag; do build_material "$PWD/$f" "$PWD/custom"; done
-for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag post.vert post-down.frag post-down-first.frag post-up.frag post-composite.frag light-point.frag light-apply.frag; do
+for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-up.frag post-composite.frag light-point.frag light-apply.frag; do
   source=$artifact
   set -- "-I$PWD"
   case "$artifact" in
@@ -92,6 +92,10 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       ;;
     sprite-array.frag | sprite-straight-array.frag)
       source=${artifact%-array.frag}.frag
+      set -- "$@" -DSPRITE_ARRAY
+      ;;
+    sprite-mask-array.frag)
+      source=sprite-mask.frag
       set -- "$@" -DSPRITE_ARRAY
       ;;
     post-down-first.frag)
@@ -128,4 +132,4 @@ for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
   sed -i '${/^$/d;}' "$source.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$source"
 done
-sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* post.vert* post-down.frag* post-down-first.frag.* post-up.frag* post-composite.frag* light-point.frag* light-apply.frag* material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS
+sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* sprite-mask*.frag* glyph-mask.frag* mask.glsl post.vert* post-down.frag* post-down-first.frag.* post-up.frag* post-composite.frag* light-point.frag* light-apply.frag* material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS

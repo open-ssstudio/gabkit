@@ -1,0 +1,200 @@
+// GabKit source SHA-256: 53d3d1886e8d8c91a9d993d7d9d4aa779974896ed2b3cab03245458989818e42
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct MaskLevel
+{
+    float4 row0;
+    float4 row1;
+    float4 kx;
+    float4 ky;
+    float4 ux;
+    float4 uy;
+};
+
+struct MaskLevel_1
+{
+    float4 row0;
+    float4 row1;
+    float4 kx;
+    float4 ky;
+    float4 ux;
+    float4 uy;
+};
+
+struct Mask
+{
+    float4 maskHead;
+    MaskLevel_1 maskLevel[2];
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 flash [[user(locn3), flat]];
+};
+
+static inline __attribute__((always_inline))
+float maskKnot(thread const float4& k, thread const float4& u, thread const float& p)
+{
+    if (p < k.y)
+    {
+        return mix(u.x, u.y, fast::clamp((p - k.x) / fast::max(k.y - k.x, 9.9999999747524270787835121154785e-07), 0.0, 1.0));
+    }
+    if (p < k.z)
+    {
+        return mix(u.y, u.z, fast::clamp((p - k.y) / fast::max(k.z - k.y, 9.9999999747524270787835121154785e-07), 0.0, 1.0));
+    }
+    return mix(u.z, u.w, fast::clamp((p - k.z) / fast::max(k.w - k.z, 9.9999999747524270787835121154785e-07), 0.0, 1.0));
+}
+
+static inline __attribute__((always_inline))
+float maskCoverage(thread const int& level0, thread const float2& pixel, constant Mask& _111, texture2d_array<float> maskArray0, sampler maskArray0Smplr, texture2d_array<float> maskArray1, sampler maskArray1Smplr, texture2d<float> maskImage0, sampler maskImage0Smplr, texture2d<float> maskImage1, sampler maskImage1Smplr)
+{
+    MaskLevel m;
+    m.row0 = _111.maskLevel[level0].row0;
+    m.row1 = _111.maskLevel[level0].row1;
+    m.kx = _111.maskLevel[level0].kx;
+    m.ky = _111.maskLevel[level0].ky;
+    m.ux = _111.maskLevel[level0].ux;
+    m.uy = _111.maskLevel[level0].uy;
+    float2 p = float2(dot(m.row0.xyz, float3(pixel, 1.0)), dot(m.row1.xyz, float3(pixel, 1.0)));
+    int flags = int(m.row1.w + 0.5);
+    float a = 0.0;
+    bool _164 = p.x >= m.kx.x;
+    bool _172;
+    if (_164)
+    {
+        _172 = p.x <= m.kx.w;
+    }
+    else
+    {
+        _172 = _164;
+    }
+    bool _180;
+    if (_172)
+    {
+        _180 = p.y >= m.ky.x;
+    }
+    else
+    {
+        _180 = _172;
+    }
+    bool _188;
+    if (_180)
+    {
+        _188 = p.y <= m.ky.w;
+    }
+    else
+    {
+        _188 = _180;
+    }
+    if (_188)
+    {
+        a = m.row0.w;
+        if ((flags & 2) != 0)
+        {
+            float4 param = m.kx;
+            float4 param_1 = m.ux;
+            float param_2 = p.x;
+            float4 param_3 = m.ky;
+            float4 param_4 = m.uy;
+            float param_5 = p.y;
+            float2 uv = float2(maskKnot(param, param_1, param_2), maskKnot(param_3, param_4, param_5));
+            float shape;
+            if ((flags & 4) != 0)
+            {
+                float _228;
+                if (level0 == 0)
+                {
+                    float3 _239 = float3(uv, 0.0);
+                    _228 = maskArray0.sample(maskArray0Smplr, _239.xy, uint(rint(_239.z)), level(0.0)).w;
+                }
+                else
+                {
+                    float3 _248 = float3(uv, 0.0);
+                    _228 = maskArray1.sample(maskArray1Smplr, _248.xy, uint(rint(_248.z)), level(0.0)).w;
+                }
+                shape = _228;
+            }
+            else
+            {
+                float _255;
+                if (level0 == 0)
+                {
+                    _255 = maskImage0.sample(maskImage0Smplr, uv, level(0.0)).w;
+                }
+                else
+                {
+                    _255 = maskImage1.sample(maskImage1Smplr, uv, level(0.0)).w;
+                }
+                shape = _255;
+            }
+            a *= shape;
+        }
+    }
+    float _279;
+    if ((flags & 1) != 0)
+    {
+        _279 = 1.0 - a;
+    }
+    else
+    {
+        _279 = a;
+    }
+    return _279;
+}
+
+static inline __attribute__((always_inline))
+float softMask(constant Mask& _111, texture2d_array<float> maskArray0, sampler maskArray0Smplr, texture2d_array<float> maskArray1, sampler maskArray1Smplr, texture2d<float> maskImage0, sampler maskImage0Smplr, texture2d<float> maskImage1, sampler maskImage1Smplr, thread float4& gl_FragCoord)
+{
+    float2 pixel = gl_FragCoord.xy * _111.maskHead.xy;
+    int param = 0;
+    float2 param_1 = pixel;
+    float coverage = maskCoverage(param, param_1, _111, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr);
+    if (_111.maskHead.z > 1.5)
+    {
+        int param_2 = 1;
+        float2 param_3 = pixel;
+        coverage *= maskCoverage(param_2, param_3, _111, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr);
+    }
+    return coverage;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Mask& _111 [[buffer(0)]], texture2d_array<float> imageTexture [[texture(0)]], texture2d<float> maskImage0 [[texture(1)]], texture2d_array<float> maskArray0 [[texture(2)]], texture2d<float> maskImage1 [[texture(3)]], texture2d_array<float> maskArray1 [[texture(4)]], sampler imageTextureSmplr [[sampler(0)]], sampler maskImage0Smplr [[sampler(1)]], sampler maskArray0Smplr [[sampler(2)]], sampler maskImage1Smplr [[sampler(3)]], sampler maskArray1Smplr [[sampler(4)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float3 _333 = float3(in.texcoord, in.mode.w);
+    out.pixel = imageTexture.sample(imageTextureSmplr, _333.xy, uint(rint(_333.z))) * in.color;
+    if (in.flash.w > 0.0)
+    {
+        float3 _350;
+        if (in.mode.x == 4.0)
+        {
+            _350 = in.flash.xyz * out.pixel.w;
+        }
+        else
+        {
+            _350 = in.flash.xyz;
+        }
+        float3 target = _350;
+        float4 _363 = out.pixel;
+        float3 _369 = mix(_363.xyz, target, float3(in.flash.w));
+        out.pixel.x = _369.x;
+        out.pixel.y = _369.y;
+        out.pixel.z = _369.z;
+    }
+    out.pixel.w *= softMask(_111, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
+    return out;
+}

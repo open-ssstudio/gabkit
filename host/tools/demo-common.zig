@@ -77,6 +77,7 @@ pub const Hud = struct {
         return .{ .ui = .{
             .commands = frame.list.commands,
             .paint_table = frame.list.paint_table,
+            .mask_table = frame.list.mask_table,
             .canvas_scale = frame.canvas_scale,
             .revision = h.revision,
             .patched = frame.patched,

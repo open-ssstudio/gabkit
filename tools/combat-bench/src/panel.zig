@@ -68,6 +68,7 @@ pub const Panel = struct {
         return .{ .ui = .{
             .commands = frame.list.commands,
             .paint_table = frame.list.paint_table,
+            .mask_table = frame.list.mask_table,
             .textures = self.textures,
             .canvas_scale = frame.canvas_scale,
             // The drawer reuses and patches the geometry only when this layer comes first in the frame.

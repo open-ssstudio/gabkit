@@ -825,6 +825,42 @@ geometry.
 Follow-ups include UV and animation-frame swaps, nine-slice resize, and independent text-effect
 colors. See [drawer storage and upload behavior](host.md#drawing-and-uploads).
 
+### Soft masks
+
+A node with `.mask = true` makes its own sprite or nine-slice the mask shape for **every descendant**: sprites,
+nine-slices, solid rectangles and text glyphs. Properties (all in the editor's Inspector, which shows the two
+dependent rows once Soft mask is on):
+
+| Property | Default | Meaning |
+|---|---|---|
+| `.mask` | false | The node's sprite or nine-slice alpha (times its tint alpha) scales the subtree. A node with neither is a rectangle mask (alpha 1 inside its rectangle) |
+| `.mask_show_graphic` | false | Also draw the mask node's own sprite. Off, the shape is invisible |
+| `.mask_invert` | false | The subtree keeps what the mask hides: coverage becomes `1 - alpha` |
+
+There is no off-screen pass. The emitter gives each masked command up to two one-based indices into
+`CommandList.mask_table` (`draw.MaskEntry`: texture, destination edges and texel edges of the nine-slice knots, the
+affine that took the mask node to device pixels, tint alpha, invert, paint slot). The host turns each entry into the
+inverse of the node's current pose, so a fragment goes device pixels, mask-node local space, mask UV by a piecewise
+nine-slice mapping, then multiplies its alpha. Outside the mask's rectangle the coverage is 0 (1 when inverted). Rotation and
+scale of the mask node work, and a mask nested in a rotated parent too.
+
+- **Nesting:** masks multiply. The depth limit is **2** (`draw.max_mask_depth`). `ui-bake` rejects a deeper
+  chain, counting masks brought in by component instances, with `soft masks nest deeper than 2`. At runtime (a
+  hand-built tree) the third mask is ignored and logged once.
+- **Moving a mask:** the entry stores the mask's paint slot. Moving or scaling the node (`setPaintTransform`, a
+  scroll offset on it) only changes the table's pose, with no re-emit of the subtree. A masked subtree inside a scroll
+  view keeps the paint-table scroll path.
+- **Runs:** any change of mask breaks a draw run, so a masked list costs one run per distinct mask. A frame with no
+  mask emits byte-identical commands and uses the unmasked pipelines.
+- **Hit testing is not alpha-tested.** A masked-out pixel still receives taps; clip with `.clip` where hits matter.
+- **Limits:** the mask texture is sampled at layer 0 with the linear sampler; a sprite run with a material draws
+  unmasked; the raylib renderer ignores masks; a deferred mask texture that is not ready yet shows everything.
+  See [host.md](host.md#soft-masks) for the shaders and [ui-bin.md](formats/ui-bin.md) for format v8.
+
+Example and check: `cd host && zig build mask-demo -- --shot out.png` (icon-shaped mask, rotated mask, nine-slice rounded
+panel over a scrolling list, two-side fade strip over a horizontal scroll, inverted mask); `-- --frames DIR N` writes the scroll
+sequence and `-- --check` asserts pixels (also part of `zig build test`).
+
 ### View navigation
 
 `ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a
@@ -1022,6 +1058,7 @@ edits.
 | U5 | Editor: viewer and inspector (done: U5a `zon_edit` in-place patcher, U5b viewer, U5c inspector with write on commit; `zig build ui-editor -- --check`) | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure (done, U6a), states (done, U6b), assets (done, U6c) | A new screen built only in the editor (`--check` builds one from File > New with pickers and compares the file) |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |
+| U8 | Soft masks (done): sprite and nine-slice masks over any subtree, nesting of 2, invert, moving masks, no off-screen pass | `zig build mask-demo -- --check` and the mask tests in `ui/` and `host/`; no-mask frames byte-identical |
 
 U3 and U5 can run alongside U2 once the format (U1) is fixed. U4a, U4b and U3b run in parallel after U2 and U3. U5 and
 U6 depend on U4c to U4e, because the editor is built on GabKit UI.

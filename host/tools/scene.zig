@@ -62,27 +62,37 @@ pub const Scene = struct {
                 .nine_slice => |q| q.texture,
                 else => continue,
             };
-            if (id >= scene.textures.len) return error.BadTextureId;
-            if (scene.textures[id] != null) continue;
-            if (id >= list.textures.len) return error.BadTextureId;
-            const path = try std.fs.path.join(scene.a, &.{ scene.assets, list.textures[id].path });
-            defer scene.a.free(path);
-            scene.textures[id] = scene.load(drawer, path) catch |failure| {
-                std.debug.print("Texture {s}: {s}\n", .{ path, @errorName(failure) });
-                return failure;
-            };
-            scene.geometry_revision +%= 1;
-            patched = null;
+            if (try scene.ensureTexture(drawer, list, id)) patched = null;
+        }
+        // A soft mask's sprite loads like any other, even when no command draws it.
+        for (list.mask_table) |entry| {
+            if (try scene.ensureTexture(drawer, list, entry.texture orelse continue)) patched = null;
         }
         scene.layer[0] = .{ .ui = .{
             .commands = list.commands,
             .paint_table = list.paint_table,
+            .mask_table = list.mask_table,
             .textures = scene.textures,
             .canvas_scale = display.canvas_scale,
             .revision = scene.geometry_revision,
             .patched = patched,
         } };
         return .{ .layers = &scene.layer, .text = .capture(scene.engine.apiEngine()) };
+    }
+
+    /// Loads texture `id` when it is not resident; true when it did, which invalidates cached geometry.
+    fn ensureTexture(scene: *Scene, drawer: *gpu.Drawer, list: ui.draw.CommandList, id: ui.draw.TextureId) !bool {
+        if (id >= scene.textures.len) return error.BadTextureId;
+        if (scene.textures[id] != null) return false;
+        if (id >= list.textures.len) return error.BadTextureId;
+        const path = try std.fs.path.join(scene.a, &.{ scene.assets, list.textures[id].path });
+        defer scene.a.free(path);
+        scene.textures[id] = scene.load(drawer, path) catch |failure| {
+            std.debug.print("Texture {s}: {s}\n", .{ path, @errorName(failure) });
+            return failure;
+        };
+        scene.geometry_revision +%= 1;
+        return true;
     }
 
     pub fn registerTexture(scene: *Scene, drawer: *gpu.Drawer, node_path: []const u8, path: []const u8) !void {

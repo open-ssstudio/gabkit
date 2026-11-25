@@ -382,6 +382,19 @@ pub fn build(b: *std.Build) void {
     controls_run.stdio = .inherit;
     controls_run.setCwd(b.path("."));
     b.step("controls-demo", "Run the GabKit UI controls gallery: controls-demo -- [--shot out.png] [--check]").dependOn(&controls_run.step);
+    // The soft-mask demo (U8): `--shot`, `--frames` for a scroll sequence, `--check` for pixel asserts.
+    const mask_demo = addMaskDemo(b, native);
+    b.installArtifact(mask_demo);
+    const mask_run = b.addRunArtifact(mask_demo);
+    mask_run.addPassthruArgs();
+    mask_run.stdio = .inherit;
+    mask_run.setCwd(b.path("."));
+    b.step("mask-demo", "Render the soft-mask demo: mask-demo -- [--shot out.png | --frames DIR N | --check]").dependOn(&mask_run.step);
+    const mask_check = b.addRunArtifact(addMaskDemo(b, debug));
+    mask_check.addArg("--check");
+    mask_check.stdio = .inherit;
+    mask_check.setCwd(b.path("."));
+    test_step.dependOn(&mask_check.step);
     const controls_debug = addControlsDemo(b, debug, gallery);
     const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");
@@ -1325,6 +1338,11 @@ fn addMotionDemo(b: *std.Build, m: Modules, bake: gabkit_ui_build.UiBake) *std.B
     exe.root_module.addAnonymousImport("motion.uib", .{ .root_source_file = bake.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/motion/white.png") });
     return exe;
+}
+
+/// The soft-mask demo; its art (`tools/mask/*.png`, drawn by `gen-art.py`) is embedded.
+fn addMaskDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "mask-demo", "tools/mask-demo.zig");
 }
 
 /// The editor widgets demo with its baked `.uib` and white texture embedded.

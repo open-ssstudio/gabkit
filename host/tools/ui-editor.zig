@@ -1762,6 +1762,11 @@ const Editor = struct {
         if (np.max.w != null or np.max.h != null) try e.rowStr("Max", "{d}, {d}", .{ np.max.w orelse 0, np.max.h orelse 0 });
         try e.rowFlag("Visible", .visible, np.visible, true);
         try e.rowFlag("Clip", .clip, np.clip, false);
+        try e.rowFlag("Soft mask", .mask, np.mask, false);
+        if (np.mask) {
+            try e.rowFlag("Mask shows graphic", .mask_show_graphic, np.mask_show_graphic, false);
+            try e.rowFlag("Mask invert", .mask_invert, np.mask_invert, false);
+        }
         if (np.ignore_layout) try e.rowBool("Ignore layout", true);
         try e.addBound(.{ .name = "Alpha", .kind = .int, .value = .{ .int = np.alpha }, .default = .{ .int = 255 }, .min = 0, .max = 255, .step = 1 }, .alpha);
         try e.rowNum("Rotation", .rotation, np.rotation, -360, 360, 0);
@@ -3314,7 +3319,7 @@ const Editor = struct {
                 .int => |i| .{ .byte = @intCast(std.math.clamp(i, 0, 255)) },
                 else => null,
             },
-            .visible, .clip => switch (v) {
+            .visible, .clip, .mask, .mask_show_graphic, .mask_invert => switch (v) {
                 .bool => |b| .{ .boolean = b },
                 else => null,
             },
@@ -5765,6 +5770,23 @@ const Check = struct {
         try c.frame(0.1);
         try c.gridType("Y", "Num1", "99");
         c.expect(ed.history.redoEntry() == null and ed.history.list.items.len == texts.items.len - 2, "a new edit cuts the redo branch ({d} steps)", .{ed.history.list.items.len});
+
+        // Soft mask: the flag row edits the file, and the two rows that depend on it appear once it is on.
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        const mask_row = try c.propRow("Soft mask");
+        try c.clickId(try c.rowPart(mask_row, "Check"));
+        try c.frame(0.1);
+        c.expect(rt.nodes[rt.slot(rt.find("Box").?).?].p.mask, "the soft mask flag is set on the node", .{});
+        const invert_row = try c.propRow("Mask invert");
+        try c.clickId(try c.rowPart(invert_row, "Check"));
+        try c.frame(0.1);
+        c.expect(rt.nodes[rt.slot(rt.find("Box").?).?].p.mask_invert, "the mask invert flag is set on the node", .{});
+        {
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.indexOf(u8, now, ".mask = true") != null and std.mem.indexOf(u8, now, ".mask_invert = true") != null, "both mask flags are written to the source", .{});
+        }
 
         // Refusals leave the file alone and the row showing the data.
         const settled = try c.fileNow(file);

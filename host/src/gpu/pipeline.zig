@@ -50,6 +50,8 @@ pub const Set = struct {
     /// Vertex-less particle layers, in the same order.
     particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    /// UI runs under a soft mask, all straight-alpha: sprite, sprite on an array texture, glyph (`maskedFor`).
+    masked: [3]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     /// Post-processing (`initPost`); all null for a game that never enables it.
     post: PostPipes = .{},
     /// Lighting (`initLight`, RGBA8 set only); null for a game that never enables it.
@@ -91,6 +93,13 @@ pub const Set = struct {
             }
         }
         set.glyph = try create(device, vs, glyph, format, straight, true);
+        // Soft-mask fragment shaders: the sprite texture, then the masks' 2D and array samplers per level, and one
+        // uniform block (shaders/mask.glsl). The vertex stage is the shared one.
+        for (&set.masked, [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask }) |*slot, files| {
+            const fs = try shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            slot.* = try create(device, vs, fs, format, straight, true);
+        }
         if (registry.builtin) try set.addMaterial(device, format, 0, builtinMaterial());
         for (registry.custom, 1..) |desc, slot| {
             if (desc) |d| try set.addMaterial(device, format, slot, d);
@@ -217,6 +226,7 @@ pub const Set = struct {
         for (set.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         for (set.particles) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         if (set.glyph) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        for (set.masked) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
     }
 
     pub fn bindAll(set: Set, pass: *sdl.SDL_GPURenderPass) void {
@@ -232,6 +242,7 @@ pub const Set = struct {
         for (set.instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         for (set.particles) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         if (set.glyph) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+        for (set.masked) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
     }
 
     /// The pipeline of a run drawn with a non-default material; the drawer checked that it exists (`Registry.supports`).
@@ -240,6 +251,15 @@ pub const Set = struct {
         const straight = @intFromBool(run.straight_only);
         if (run.instanced) return pipes.instanced[straight].?;
         return pipes.world[@intFromBool(run.array)][straight].?;
+    }
+
+    /// The pipeline of a UI run under a soft mask (`Run.mask`); null for a run no mask shader covers.
+    pub fn maskedFor(set: Set, run: batch.Run) ?*sdl.SDL_GPUGraphicsPipeline {
+        if (run.light or run.particles or run.instanced or run.mask[0] == 0) return null;
+        return switch (run.sample) {
+            .glyph_linear, .glyph_point => set.masked[2],
+            .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => if (run.straight_only) set.masked[@intFromBool(run.array)] else null,
+        };
     }
 
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
