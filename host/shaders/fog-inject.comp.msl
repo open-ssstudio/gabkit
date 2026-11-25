@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 0b2ac503369a527d7f8fe7f07782ca97f0c7fbdf627971304482314158d18444
+// GabKit source SHA-256: 1d69ab718fff4203103956dafa53427dcc2a56bd5f7b68800325a55a4340fee8
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -455,50 +455,42 @@ kernel void main0(constant Scene& _447 [[buffer(0)]], constant Fog& _75 [[buffer
         radiance += (lights * _75.f2.y);
         radiance += (((_447.sky.xyz + _447.ground.xyz) * 0.5) * _75.f1.w);
     }
-    float4 now = float4((_75.f1.xyz * dens) * radiance, dens);
+    radiance = fast::min(radiance, float3(60000.0));
+    float4 now = fast::min(float4((_75.f1.xyz * dens) * radiance, dens), float4(60000.0));
     float weight = _75.jitter.w;
     if ((_75.dims.w > 0.5) && (weight > 0.0))
     {
         float4 pc = _75.prev_view_proj * float4(p, 1.0);
-        bool _1179 = pc.w > 9.9999999747524270787835121154785e-07;
-        bool _1186;
-        if (!_1179)
+        bool _1185 = pc.w > 9.9999999747524270787835121154785e-07;
+        bool _1193;
+        if (!_1185)
         {
-            _1186 = _75.map.x > 0.5;
+            _1193 = _75.prev_map.x > 0.5;
         }
         else
         {
-            _1186 = _1179;
+            _1193 = _1185;
         }
-        if (_1186)
+        if (_1193)
         {
             float3 ndc = pc.xyz / float3(pc.w);
             float2 puv = float2((ndc.x * 0.5) + 0.5, 0.5 - (ndc.y * 0.5));
             float pd = (_75.prev_clip_map.y - (_75.prev_clip_map.w * ndc.z)) / ((_75.prev_clip_map.z * ndc.z) - _75.prev_clip_map.x);
-            float _1229;
+            float _1235;
             if (_75.prev_map.x > 0.5)
             {
-                _1229 = (pd - _75.prev_map.y) * _75.prev_map.w;
+                _1235 = (pd - _75.prev_map.y) * _75.prev_map.w;
             }
             else
             {
-                _1229 = log(fast::max(pd, _75.prev_map.y) / _75.prev_map.y) * _75.prev_map.w;
+                _1235 = log(fast::max(pd, _75.prev_map.y) / _75.prev_map.y) * _75.prev_map.w;
             }
-            float ps = _1229;
-            bool _1254 = puv.x > 0.0;
-            bool _1260;
-            if (_1254)
-            {
-                _1260 = puv.x < 1.0;
-            }
-            else
-            {
-                _1260 = _1254;
-            }
+            float ps = _1235;
+            bool _1260 = puv.x > 0.0;
             bool _1266;
             if (_1260)
             {
-                _1266 = puv.y > 0.0;
+                _1266 = puv.x < 1.0;
             }
             else
             {
@@ -507,26 +499,35 @@ kernel void main0(constant Scene& _447 [[buffer(0)]], constant Fog& _75 [[buffer
             bool _1272;
             if (_1266)
             {
-                _1272 = puv.y < 1.0;
+                _1272 = puv.y > 0.0;
             }
             else
             {
                 _1272 = _1266;
             }
-            bool _1275 = _1272 && (ps > 0.0);
-            bool _1282;
-            if (_1275)
+            bool _1278;
+            if (_1272)
             {
-                _1282 = ps < _75.dims.z;
+                _1278 = puv.y < 1.0;
             }
             else
             {
-                _1282 = _1275;
+                _1278 = _1272;
             }
-            if (_1282)
+            bool _1281 = _1278 && (ps > 0.0);
+            bool _1288;
+            if (_1281)
+            {
+                _1288 = ps < _75.dims.z;
+            }
+            else
+            {
+                _1288 = _1281;
+            }
+            if (_1288)
             {
                 float4 old = t_history.sample(t_historySmplr, float3(puv, ps / _75.dims.z), level(0.0));
-                now = mix(now, old, float4(weight));
+                now = fast::min(mix(now, old, float4(weight)), float4(60000.0));
             }
         }
     }

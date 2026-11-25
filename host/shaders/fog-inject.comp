@@ -197,20 +197,23 @@ void main() {
         radiance += lights * f2.y;
         radiance += 0.5 * (sky.rgb + ground.rgb) * f1.w;
     }
-    vec4 now = vec4(dens * f1.rgb * radiance, dens);
+    // RGBA16F holds up to 65504: a bright light with a forward phase would store infinity, and 0 * infinity is NaN, so the
+    // radiance and the stored value are capped (sanitizeFog caps the settings that feed them).
+    radiance = min(radiance, vec3(6e4));
+    vec4 now = min(vec4(dens * f1.rgb * radiance, dens), vec4(6e4));
 
     // The last frame's scatter volume at this froxel's world position.
     float weight = jitter.w;
     if (dims.w > 0.5 && weight > 0.0) {
         vec4 pc = prev_view_proj * vec4(p, 1.0);
-        if (pc.w > 1e-6 || map.x > 0.5) {
+        if (pc.w > 1e-6 || prev_map.x > 0.5) {
             vec3 ndc = pc.xyz / pc.w;
             vec2 puv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
             float pd = (prev_clip_map.y - prev_clip_map.w * ndc.z) / (prev_clip_map.z * ndc.z - prev_clip_map.x);
             float ps = prev_map.x > 0.5 ? (pd - prev_map.y) * prev_map.w : log(max(pd, prev_map.y) / prev_map.y) * prev_map.w;
             if (puv.x > 0.0 && puv.x < 1.0 && puv.y > 0.0 && puv.y < 1.0 && ps > 0.0 && ps < dims.z) {
                 vec4 old = textureLod(t_history, vec3(puv, ps / dims.z), 0.0);
-                now = mix(now, old, weight);
+                now = min(mix(now, old, weight), vec4(6e4));
             }
         }
     }

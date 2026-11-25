@@ -2523,6 +2523,8 @@ pub const Drawer = struct {
             var scene = registered.scene(registered.ctx, w, h);
             // The view renders into the corner of its (bucket-sized) texture that its pixel size covers.
             scene.viewport = .{ .x = 0, .y = 0, .width = @floatFromInt(w), .height = @floatFromInt(h) };
+            // The frame's one fog volume belongs to the world's scene, not to a UI view (docs/3d.md "Volumetric fog").
+            scene.fog = null;
             const index = try drawer.scene.addScene(scene, target.tw, target.th);
             const at = drawer.batch.run_count;
             // The texture holds premultiplied colour, so the clear is premultiplied too.
@@ -3920,9 +3922,10 @@ pub const Drawer = struct {
         try drawer.scene.prepareLights(drawer.device, hint);
     }
 
-    /// Builds what scenes with `Scene3d.fog` need, now: the fog volumes for `hint.viewport` at `hint.quality`, the compute
-    /// pipelines and the fog variants of the 3D pipelines, so the first fogged frame creates nothing (docs/3d.md "Volumetric
-    /// fog"). It calls `prepare3d` first; call it again after the swapchain format is known if the first call ran before the
+    /// Builds what scenes with `Scene3d.fog` need, now: the fog volumes for `hint.viewport` (physical pixels: `worldPixels`
+    /// for a full-target scene) at `hint.quality`, the compute pipelines, the fog variants of the 3D pipelines and the
+    /// lit chunk a fog scene uses (the shadow atlas at its least size and its sampler), so the first fogged frame creates
+    /// nothing (docs/3d.md "Volumetric fog"). It calls `prepare3d` first; call it again after the swapchain format is known if the first call ran before the
     /// window's first frame, and call `prepareLights` for the lights and shadows of a fogged scene. Frame boundary only
     /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer and on a device that cannot run
     /// the fog (`fogInfo`).
@@ -3933,6 +3936,14 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         try drawer.scene.prepareFog(drawer.device, hint);
+    }
+
+    /// The size in physical pixels of the target a `scene3d` layer draws into on the post world pass (or the primary target),
+    /// for a drawable of `width` x `height`: what `FogHint3d.viewport` takes for a scene that fills it. Pixel-art mode gives
+    /// its low-res world size plus the overscan texel; a quality tier gives the drawable times its scale.
+    pub fn worldPixels(drawer: *const Drawer, width: u32, height: u32) [2]u32 {
+        if (!drawer.post.on()) return .{ width, height };
+        return postfx.physicalSize(drawer.post.config, width, height);
     }
 
     /// The fog's state (`unsupported` once the device or its pipelines cannot run it), the grid of its volumes and their

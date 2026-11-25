@@ -423,3 +423,214 @@ test "the fog CPU build allocates nothing once warm" {
     try testing.expectEqual(allocations, counter.allocations);
     try testing.expectEqual(resizes, counter.resize_index);
 }
+
+test "a wall beyond max_distance is at least as fogged as one just inside it (the volume's depth axis clamps)" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // A white wall lit by flat ambient, fog that scatters nothing: the pixel is the wall times the transmittance. The volume
+    // reaches 20 m; a repeating depth axis would blend its last slice with the first (clear) one past that.
+    const lighting: gpu.Lighting3d = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } };
+    const cam = lookCamera(Vec3.init(0, 0, 4), Vec3.zero);
+    var fog = plain(0.06);
+    fog.albedo = .{ 0, 0, 0 };
+    fog.max_distance = 20;
+    var seen: [4]f32 = undefined;
+    for ([_]f32{ 8, 16, 30, 60 }, 0..) |d, i| {
+        const list = [_]gpu.Instance3d{.{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 0, 4 - d), .scale = Vec3.init(400, 400, 0.1) }) }};
+        try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = lighting, .instances = &list, .fog = fog });
+        try skipIfUnsupported(rig);
+        seen[i] = lum(rig.px(size / 2, size / 2));
+    }
+    try testing.expect(seen[0] > seen[1]);
+    // Past the end of the volume the wall keeps the transmittance of the whole volume: no lighter than one just inside it.
+    try testing.expect(seen[2] <= seen[1] + 1);
+    try testing.expect(seen[3] <= seen[1] + 1);
+}
+
+const strip_color = [4]f32{ 0.9, 0.6, 0.3, 1 };
+
+/// The number of pixels of the left or right half that are not the clear colour.
+fn painted(rig: *const Rig, right: bool) usize {
+    var n: usize = 0;
+    for (0..size) |y| for (0..size / 2) |i| {
+        const c = rig.px(i + @as(usize, if (right) size / 2 else 0), y);
+        if (c[0] != 60 or c[1] != 60 or c[2] != 60) n += 1;
+    };
+    return n;
+}
+
+test "a fog-only frame draws skinned and VAT crowds that an earlier unfogged frame already drew" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const fixture = @import("anim_fixture.zig");
+    const skinned_bytes = try fixture.skinnedBlob(a, false, strip_color);
+    defer a.free(skinned_bytes);
+    const model = try rig.drawer.loadMesh(skinned_bytes, null);
+    const identity = Mat4.identity.m;
+    const poses = [_]fixture.Pose{ fixture.pose(&.{ identity, fixture.bend(0, 0) }), fixture.pose(&.{ identity, fixture.bend(0.6, 0) }) };
+    const vat_bytes = try fixture.vatBlob(a, skinned_bytes, &.{.{ .name = "bend", .fps = 2, .loop = true, .poses = &poses }});
+    defer a.free(vat_bytes);
+    const vat = try rig.drawer.loadVat(model, vat_bytes);
+    const pal = try fixture.palette(a, false, 0.5, 0);
+    defer a.free(pal);
+    const grey: host.ui.draw.Color = .{ .r = 60, .g = 60, .b = 60, .a = 255 };
+    const skinned = [_]gpu.Instance3d{.{ .mesh = model, .world = Mat4.translation(Vec3.init(-1.2, 0, 0)), .skin = pal }};
+    const crowd = [_]gpu.VatInstance3d{.{ .vat = vat, .world = Mat4.translation(Vec3.init(1.2, 0, 0)) }};
+    const cam = lookCamera(Vec3.init(0, 3, 6), Vec3.init(0, 0, 0));
+    const lighting: gpu.Lighting3d = .{ .sun = null, .ambient = .{ .flat = .{ 0.8, 0.8, 0.8 } } };
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = lighting, .instances = &skinned, .vat_instances = &crowd };
+    try shoot(rig, scene);
+    const skinned_plain = painted(rig, false);
+    const vat_plain = painted(rig, true);
+    try testing.expect(skinned_plain > 10 and vat_plain > 10);
+    // The same meshes in a fog-only frame (no lights, no sun): both are drawn through the fog pipelines.
+    scene.fog = plain(0.001);
+    try shoot(rig, scene);
+    try skipIfUnsupported(rig);
+    try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().fog_scenes);
+    try testing.expect(painted(rig, false) * 10 >= skinned_plain * 9);
+    try testing.expect(painted(rig, true) * 10 >= vat_plain * 9);
+}
+
+test "extreme fog settings store nothing that is not finite" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cube = try blackCube(rig);
+    const list = [_]gpu.Instance3d{box(cube, Vec3.init(0, 0, -6), Vec3.init(60, 60, 0.2))};
+    const cam = lookCamera(Vec3.init(0, 2, 12), Vec3.init(0, 2, 0));
+    var lamp = [_]gpu.Light3d{.{ .position = .{ 0, 2, 0 }, .range = 20, .intensity = 1e6 }};
+    var fog = plain(0.3);
+    fog.anisotropy = 0.95;
+    fog.lights_scale = 1e9;
+    fog.sun_scale = 1e9;
+    fog.ambient = 1e9;
+    fog.albedo = .{ 1e9, 1e9, 1e9 };
+    fog.history_weight = 0.9;
+    for (0..4) |_| {
+        try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = .{ .sun = .{ .direction = .{ 1, -1, 0 }, .intensity = 1e6 }, .ambient = .{ .flat = .{ 1e6, 1e6, 1e6 } } }, .instances = &list, .lights = &lamp, .fog = fog });
+        try skipIfUnsupported(rig);
+    }
+    // A NaN would read back as black and an infinity would smear: every pixel in the lit column is white, none is black.
+    for (0..size) |y| for (0..size) |x| {
+        if (lum(rig.px(x, y)) < 200) return error.TestExpectedWhite;
+    };
+    // Settings the sanitiser clamps (NaN, infinities) behave like the defaults, not like corruption.
+    fog = plain(std.math.nan(f32));
+    fog.anisotropy = std.math.inf(f32);
+    fog.sun_scale = std.math.nan(f32);
+    try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = dark, .instances = &list, .fog = fog });
+    try testing.expect(lum(rig.px(size / 2, size / 2)) < 1);
+}
+
+test "an array texture is no fog modulation: it is ignored and counted" {
+    var h = try gpu.HeadlessDrawer.init(testing.allocator, .{ .max_quads = 16 });
+    defer h.deinit();
+    const bytes = try host.shapes.cube(testing.allocator, 1, .{}, &.{});
+    defer testing.allocator.free(bytes);
+    const cube = try h.loadMesh(bytes, null);
+    const list = [_]gpu.Instance3d{.{ .mesh = cube }};
+    // A texture that claims layers; a headless drawer never binds it.
+    const tex: gpu.Texture = .{ .handle = @ptrFromInt(0x1000), .width = 1, .height = 1 };
+    var arrayed = tex;
+    arrayed.layers = 2;
+    var scene: gpu.Scene3d = .{ .camera = lookCamera(Vec3.init(0, 4, 8), Vec3.zero), .instances = &list, .fog = .{ .modulation = .{ .texture = tex, .rect = .{ -5, -5, 5, 5 } } } };
+    var layers = [_]gpu.Layer{.{ .scene3d = scene }};
+    _ = try h.prepare(256, 256, .{ .layers = &layers });
+    try testing.expectEqual(@as(u32, 0), h.scene3dStats().fog_modulation_ignored);
+    scene.fog.?.modulation.?.texture = arrayed;
+    layers = .{.{ .scene3d = scene }};
+    _ = try h.prepare(256, 256, .{ .layers = &layers });
+    try testing.expectEqual(@as(u32, 1), h.scene3dStats().fog_modulation_ignored);
+    try testing.expectEqual(@as(u32, 1), h.scene3dStats().fog_scenes);
+    try testing.expect(h.inner.scene.fog_frame.?.uniform.f3[2] == 0);
+}
+
+test "a UI 3D view never takes the frame's fog volume from the world scene" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cube = try blackCube(rig);
+    const list = [_]gpu.Instance3d{box(cube, Vec3.init(0, 0, -6), Vec3.init(60, 60, 0.2))};
+    const cam = lookCamera(Vec3.init(0, 2, 12), Vec3.init(0, 2, 0));
+    const lighting: gpu.Lighting3d = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } };
+    var fog = plain(0.08);
+    fog.albedo = .{ 0, 0, 0 };
+    const Ctx = struct {
+        list: []const gpu.Instance3d,
+        fog: gpu.Fog3d,
+        cam: g3.Camera,
+        fn scene(ctx: ?*anyopaque, w: u32, h: u32) gpu.Scene3d {
+            _ = w;
+            _ = h;
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return .{ .camera = self.cam, .clear = .{ .color_depth = black }, .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } }, .instances = self.list, .fog = self.fog };
+        }
+    };
+    var ctx: Ctx = .{ .list = &list, .fog = fog, .cam = cam };
+    try rig.drawer.setView3d(1, .{ .ctx = &ctx, .scene = Ctx.scene });
+    const commands = [_]host.ui.draw.Command{.{ .view3d = .{ .id = 1, .dst = .{ .x = 0, .y = 0, .w = 32, .h = 32 } } }};
+    const world: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = lighting, .instances = &list, .fog = fog };
+    const layers = [_]gpu.Layer{ .{ .scene3d = world }, .{ .ui = .{ .commands = &commands } } };
+    try rig.render(.{ .layers = &layers });
+    try skipIfUnsupported(rig);
+    // Only the world's scene is fogged: the view's fog was dropped, the world's was not refused.
+    const stats = rig.drawer.scene3dStats();
+    try testing.expectEqual(@as(u32, 1), stats.fog_scenes);
+    try testing.expectEqual(@as(u32, 0), stats.fog_refused);
+    // The world is fogged (the wall is white without fog), the view in the corner is not.
+    try testing.expect(lum(rig.px(size / 2, size - 8)) < 250);
+    try testing.expect(lum(rig.px(size / 2, size / 2)) < 250);
+}
+
+test "pixel-art mode sizes the fog grid from the world target, and a pre-warmed first fogged frame creates nothing" {
+    var device = try base.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const a = testing.allocator;
+    var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = 48 });
+    const world = drawer.worldPixels(size, size);
+    // 48 low-res rows, 48 columns for the 1:1 drawable, plus the overscan texel.
+    try testing.expectEqual([2]u32{ 49, 49 }, world);
+    const bytes = try host.shapes.cube(a, 1, .{ .base_color = .{ 0, 0, 0, 1 } }, &.{});
+    defer a.free(bytes);
+    const mesh = try drawer.loadMesh(bytes, null);
+    const list = [_]gpu.Instance3d{box(mesh, Vec3.init(0, 0, -6), Vec3.init(60, 60, 0.2))};
+    const cam = lookCamera(Vec3.init(0, 2, 12), Vec3.init(0, 2, 0));
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = dark, .instances = &list };
+    // An unfogged frame first: it builds the world target and everything that is not the fog's.
+    {
+        const layers = [_]gpu.Layer{ .post_world, .{ .scene3d = scene }, .{ .post = .{} } };
+        _ = try drawer.render(target, .{ .layers = &layers });
+    }
+    try drawer.prepareFog(.{ .viewport = world, .quality = .medium });
+    if (drawer.fogInfo().state == .unsupported) return error.SkipZigTest;
+    try testing.expectEqual([3]u32{ 8, 8, 64 }, drawer.fogInfo().grid);
+    const bytes_before = drawer.fogInfo().bytes;
+    const atlas = drawer.scene.atlas;
+    try testing.expect(atlas != null and drawer.scene.atlas_sampler != null);
+    try drawer.wait();
+    const counters = gpu.gpu_counters;
+    const before = counters.*;
+    scene.fog = plain(0.05);
+    scene.fog.?.quality = .medium;
+    {
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        const layers = [_]gpu.Layer{ .post_world, .{ .scene3d = scene }, .{ .post = .{} } };
+        _ = try drawer.render(target, .{ .layers = &layers });
+    }
+    try drawer.wait();
+    try testing.expectEqual(@as(u32, 1), drawer.scene3dStats().fog_scenes);
+    try testing.expectEqual([3]u32{ 8, 8, 64 }, drawer.fogInfo().grid);
+    try testing.expectEqual(bytes_before, drawer.fogInfo().bytes);
+    try testing.expect(drawer.scene.atlas == atlas);
+    try testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    try testing.expectEqual(before.textures_created, counters.textures_created);
+}

@@ -478,7 +478,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const demo = try Demo.init(a, &drawer, loaded, if (small) 1200 else units, night, fog);
     defer demo.deinit();
     demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
-    if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = .{ w, h }, .lit = true, .vat = true, .skinned = true });
+    if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {
             _ = try drawer.render(target, try demo.frame(at));

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 2dafb1bcf57980d152a5ea93251a317b21a168f5f71b7ce54fc71a73729ac299
+// GabKit source SHA-256: 8b8a64084337deed3a88a2310ebcff214999194f4d0233eeddf6b50bb19a25e9
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -62,7 +62,7 @@ void march(thread const float4& sc, thread const float& ds, thread float3& acc, 
         _121 = (1.0 - exp(-e)) / sc.w;
     }
     float k = _121;
-    acc += ((sc.xyz * trans) * k);
+    acc = fast::min(acc + ((sc.xyz * trans) * k), float3(60000.0));
     trans *= exp(-e);
 }
 
@@ -100,7 +100,7 @@ kernel void main0(constant Fog& _33 [[buffer(0)]], texture3d<float> t_scatter [[
         march(param_7, param_8, param_9, param_10);
         a_mid = param_9;
         t_mid = param_10;
-        o_fog.write(float4(a_mid, t_mid), uint3(int3(id, k)));
+        o_fog.write(float4(fast::min(a_mid, float3(60000.0)), t_mid), uint3(int3(id, k)));
         float4 param_11 = sc;
         float param_12 = (d2 - d0) * per_depth;
         float3 param_13 = acc;
