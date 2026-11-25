@@ -3751,7 +3751,7 @@ pub const Drawer = struct {
         };
         drawer.materials.custom[slot - 1] = owned.desc;
         drawer.materials.owned[slot - 1] = owned.bytes;
-        return @enumFromInt(materials.first_custom + slot - 1);
+        return @fromBackingInt(@intCast(materials.first_custom + slot - 1));
     }
 
     /// Registration errors are logged with the material's name; a test run downgrades them (the test runner fails on
@@ -3934,8 +3934,8 @@ pub const Drawer = struct {
         return drawer.scene.vatClipCount(id);
     }
 
-    /// Sets the metres a skinned model's culling bound grows beyond its bind pose (default a quarter of the longest bind
-    /// edge); an animation that reaches farther than that needs a larger margin, or `Instance3d.skin_margin`.
+    /// Sets the metres a skinned model's culling bound grows beyond the box its joints' bind matrices place (default a quarter
+    /// of the longest edge of that box); an animation that reaches farther than that needs a larger margin, or `Instance3d.skin_margin`.
     pub fn setSkinMargin(drawer: *Drawer, id: MeshId, metres: f32) void {
         drawer.scene.setSkinMargin(id, metres);
     }
@@ -4927,7 +4927,7 @@ const Digest = struct {
     }
 
     fn material(d: *Digest, textures: *TextureOrdinals, m: Material) void {
-        d.add(@as(u64, 0x6d6174) << 16 | @intFromEnum(m.id));
+        d.add(@as(u64, 0x6d6174) << 16 | @backingInt(m.id));
         d.add(m.pad);
         d.value(m.params, 1024);
         d.add(if (m.texture) |t| textures.of(t.handle) else 0);
@@ -5006,6 +5006,10 @@ pub const HeadlessDrawer = struct {
 
     pub fn unloadVat(h: *HeadlessDrawer, id: VatId) void {
         h.inner.unloadVat(id);
+    }
+
+    pub fn vatClipCount(h: *const HeadlessDrawer, id: VatId) u32 {
+        return h.inner.vatClipCount(id);
     }
 
     pub fn setSkinMargin(h: *HeadlessDrawer, id: MeshId, metres: f32) void {

@@ -118,27 +118,14 @@ fn material(color: [4]f32) write.MaterialIn {
     return .{ .base_color = color, .metallic = 0, .roughness = 0.6, .double_sided = true };
 }
 
-/// The skinned strip as a GKMS v2 blob.
-pub fn skinnedBlob(a: std.mem.Allocator, wide: bool, color: [4]f32) ![]u8 {
-    const n = jointCount(wide);
-    const nodes = try a.alloc(write.NodeIn, n + 2);
-    defer a.free(nodes);
-    nodes[0] = .{ .name = "root" };
-    for (nodes[1 .. n + 1]) |*x| x.* = .{ .parent = 0 };
-    nodes[n + 1] = .{ .mesh = 0, .skin = 0, .name = "strip" };
-    const joints = try a.alloc(write.SkinJointIn, n);
-    defer a.free(joints);
-    for (joints, 0..) |*j, i| j.* = .{ .node = @intCast(i + 1), .ibm = Mat4.identity.m };
-    const v = try vertices(a, null);
-    defer a.free(v);
+/// The skin stream of the strip: joint 0 and `joint_b`, the second one's weight ramping over the middle metre.
+fn skinStream(a: std.mem.Allocator, wide: bool, joint_b: u16) ![]u8 {
     const stride = format.skinVertexStride(wide);
     const sv = try a.alloc(u8, vertex_count * stride);
-    defer a.free(sv);
     for (0..vertex_count) |i| {
         const e = sv[i * stride ..][0..stride];
         const wb: u16 = if (wide) @as(u16, weightB(i)) * 257 else weightB(i);
         const full: u16 = if (wide) 65535 else 255;
-        const joint_b: u16 = @intCast(n - 1);
         if (wide) {
             const w = [4]u16{ 0, joint_b, 0, 0 };
             const x = [4]u16{ full - wb, wb, 0, 0 };
@@ -149,6 +136,35 @@ pub fn skinnedBlob(a: std.mem.Allocator, wide: bool, color: [4]f32) ![]u8 {
             e[4..8].* = .{ @intCast(full - wb), @intCast(wb), 0, 0 };
         }
     }
+    return sv;
+}
+
+/// The skinned strip as a GKMS v2 blob.
+pub fn skinnedBlob(a: std.mem.Allocator, wide: bool, color: [4]f32) ![]u8 {
+    return armatureBlob(a, wide, color, .{});
+}
+
+/// Where the skeleton's root sits in the model: the skin matrices of the bind pose are then this transform (the inverse binds
+/// are the identity), and a skinned primitive lands where they put it, not where its raw vertices are.
+pub const Armature = struct {
+    translation: [3]f32 = .{ 0, 0, 0 },
+    rotation: [4]f32 = .{ 0, 0, 0, 1 },
+};
+
+pub fn armatureBlob(a: std.mem.Allocator, wide: bool, color: [4]f32, armature: Armature) ![]u8 {
+    const n = jointCount(wide);
+    const nodes = try a.alloc(write.NodeIn, n + 2);
+    defer a.free(nodes);
+    nodes[0] = .{ .name = "root", .translation = armature.translation, .rotation = armature.rotation };
+    for (nodes[1 .. n + 1]) |*x| x.* = .{ .parent = 0 };
+    nodes[n + 1] = .{ .mesh = 0, .skin = 0, .name = "strip" };
+    const joints = try a.alloc(write.SkinJointIn, n);
+    defer a.free(joints);
+    for (joints, 0..) |*j, i| j.* = .{ .node = @intCast(i + 1), .ibm = Mat4.identity.m };
+    const v = try vertices(a, null);
+    defer a.free(v);
+    const sv = try skinStream(a, wide, @intCast(n - 1));
+    defer a.free(sv);
     const idx = indices();
     return write.build(a, .{
         .nodes = nodes,
@@ -156,6 +172,38 @@ pub fn skinnedBlob(a: std.mem.Allocator, wide: bool, color: [4]f32) ![]u8 {
         .primitives = &.{.{ .material = 0, .flags = format.prim_has_uv, .vertices = v, .indices = .{ .u16 = &idx }, .skin = 0, .skin_vertices = sv }},
         .materials = &.{material(color)},
         .skins = &.{.{ .joints = joints }},
+    });
+}
+
+/// One model with two skins (2 and 3 joints) and three mesh nodes: the strip skinned by the first, the strip skinned by the
+/// second, and the strip unskinned (a static mesh of the same model). A GKMS mesh has one skin, so each is its own mesh.
+pub fn twoSkinBlob(a: std.mem.Allocator, color: [4]f32) ![]u8 {
+    const nodes = [_]write.NodeIn{
+        .{ .name = "root" },
+        .{ .parent = 0 }, .{ .parent = 0 }, // skin 0: nodes 1, 2
+        .{ .parent = 0 },                            .{ .parent = 0 },                            .{ .parent = 0 }, // skin 1: nodes 3, 4, 5
+        .{ .mesh = 0, .skin = 0, .name = "strip0" }, .{ .mesh = 1, .skin = 1, .name = "strip1" }, .{ .mesh = 2, .name = "prop" },
+    };
+    const j0 = [_]write.SkinJointIn{ .{ .node = 1, .ibm = Mat4.identity.m }, .{ .node = 2, .ibm = Mat4.identity.m } };
+    const j1 = [_]write.SkinJointIn{ .{ .node = 3, .ibm = Mat4.identity.m }, .{ .node = 4, .ibm = Mat4.identity.m }, .{ .node = 5, .ibm = Mat4.identity.m } };
+    const v = try vertices(a, null);
+    defer a.free(v);
+    const s0 = try skinStream(a, false, 1);
+    defer a.free(s0);
+    const s1 = try skinStream(a, false, 2);
+    defer a.free(s1);
+    const idx = indices();
+    const flags = format.prim_has_uv;
+    return write.build(a, .{
+        .nodes = &nodes,
+        .meshes = &.{ .{ .first_primitive = 0, .primitive_count = 1 }, .{ .first_primitive = 1, .primitive_count = 1 }, .{ .first_primitive = 2, .primitive_count = 1 } },
+        .primitives = &.{
+            .{ .material = 0, .flags = flags, .vertices = v, .indices = .{ .u16 = &idx }, .skin = 0, .skin_vertices = s0 },
+            .{ .material = 0, .flags = flags, .vertices = v, .indices = .{ .u16 = &idx }, .skin = 1, .skin_vertices = s1 },
+            .{ .material = 0, .flags = flags, .vertices = v, .indices = .{ .u16 = &idx } },
+        },
+        .materials = &.{material(color)},
+        .skins = &.{ .{ .joints = &j0 }, .{ .joints = &j1 } },
     });
 }
 

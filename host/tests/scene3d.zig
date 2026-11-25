@@ -810,10 +810,24 @@ test "GPU skinning matches the CPU linear blend skin, narrow and wide, normals i
         const d = differing(&on_gpu, &on_cpu, 3);
         try testing.expect(d.covered > 1500);
         try testing.expect(d.off <= 12);
-        // A palette that is too short draws nothing of the skinned primitive.
+        // A palette that is too short, and none at all, draw the bind pose through the static pipeline: the identity pose
+        // posed on the CPU is the reference.
+        const rest = try fixture.palette(a, wide, 0, 0);
+        defer a.free(rest);
+        const bind_bytes = try fixture.staticBlob(a, fixture.pose(rest), strip_color);
+        defer a.free(bind_bytes);
+        const bind = try rig.drawer.loadMesh(bind_bytes, null);
+        defer rig.drawer.unloadMesh(bind);
+        const bind_list = [_]gpu.Instance3d{.{ .mesh = bind, .world = stripWorld() }};
+        const reference_bind = try shoot(rig, sceneOf(&bind_list, &.{}));
         const short = [_]gpu.Instance3d{.{ .mesh = skinned, .world = stripWorld(), .skin = pal[0..1] }};
-        const none = try shoot(rig, sceneOf(&short, &.{}));
-        try testing.expectEqual(@as(usize, 0), differing(&none, &none, 0).covered);
+        const bare = [_]gpu.Instance3d{.{ .mesh = skinned, .world = stripWorld() }};
+        for ([2][]const gpu.Instance3d{ &short, &bare }) |list| {
+            const drawn = try shoot(rig, sceneOf(list, &.{}));
+            const bd = differing(&drawn, &reference_bind, 0);
+            try testing.expect(bd.covered > 1500);
+            try testing.expectEqual(@as(usize, 0), bd.off);
+        }
     }
 }
 

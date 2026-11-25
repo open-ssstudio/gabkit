@@ -94,7 +94,9 @@ positions); the quantised positions can lie a quantisation step outside them.
 ## The texture
 
 One atlas holds every frame of every clip. A texel is `RGBA16 unorm`, 8 bytes: four little-endian u16, in the order r, g, b, a.
-The stored bytes are exactly what the renderer uploads, as GPU format `R16G16B16A16_UNORM` (`Vat.texels()` is the whole
+The stored bytes are exactly what the renderer uploads, unchanged (GabKit's renderer puts them in a read-only storage buffer and
+reads each texel as two u32, dividing the position by 65535 itself; a renderer with sampled integer textures can use `R16G16B16A16_UINT`,
+one with unorm filtering `R16G16B16A16_UNORM`; `Vat.texels()` is the whole
 `tex_width * tex_height * 8` bytes; the section is 16-byte aligned, the blob may not be, so a reader does not cast the slice
 to a wider pointer type). Rows run from the top, `x` from the left.
 
@@ -122,8 +124,8 @@ to a wider pointer type). Rows run from the top, `x` from the left.
   if n.z < 0:  n.xy = (1 - |n.yx|) * signNotZero(n.xy)
   n = normalize(n)
   ```
-  The decode error is below 0.02 per component. A shader reads `a` as a unorm and recovers the code with
-  `uint a16 = uint(round(texel.a * 65535.0))`, `byte_x = a16 & 255`, `byte_y = a16 >> 8`. Packed normals cannot be blended:
+  The decode error is below 0.02 per component. A shader that reads integers uses `a16` directly; one that
+  samples a unorm recovers it with `uint a16 = uint(round(texel.a * 65535.0))`; then `byte_x = a16 & 255`, `byte_y = a16 >> 8`. Packed normals cannot be blended:
   decode both frames, blend the vectors, then normalise.
 
 **Texel index** of global frame `f`, vertex `v` (the index within the frame, `vertex_base` included):
@@ -135,7 +137,7 @@ to a wider pointer type). Rows run from the top, `x` from the left.
 `frame_count * vertex_count` (`vat.textureSize`). A power-of-two width is the friendliest for every GPU and tool, and the
 square-ish atlas fits both sides in the limit whenever `total <= max_size^2`. `max_size` is the setting `vat_max_size`
 (256 to 16384, default 4096). 4096 is the Vulkan-guaranteed minimum `maxImageDimension2D`, so a 4096 texture is portable;
-the reader accepts up to 16384 and a renderer checks the device limit. A bake that does not fit fails with an error that names
+the reader accepts up to 16384 and a renderer checks its own limit (GabKit's `Drawer.loadVat` refuses an atlas over 128 MiB with `VatTooLarge`). A bake that does not fit fails with an error that names
 the asset, the texel count and the limit and suggests fewer clips, a lower `vat_fps` or fewer vertices.
 
 ## Playback
@@ -179,6 +181,18 @@ normal   = normalize(mat3(M) * n)              // the upper 3 x 3 of the blended
 degenerate normalisation input (length below 1e-12 or not finite) falls back to the bind normal. The upper 3 x 3 is exact for
 rigid motion and uniform scale; a non-uniform scale in a joint skews the normal slightly, the same on the GPU path.
 
+
+## Rigid primitives
+
+A VAT primitive is a primitive of the mesh, not necessarily a skinned one. The baker also bakes a **static** primitive whose node is
+a joint of `vat_skin` or descends from one (a weapon or a helmet on a bone node), as if it were fully weighted to that joint: per
+frame each vertex is `model[joint] * L * p`, where `model[joint]` is the sampled joint's model matrix (the glTF world space of the
+hierarchy, as for the skinned vertices), `L` is the product of the local matrices from the joint's node down to the primitive's node
+(fixed in the animation), and the normal follows the same upper 3 x 3 rule as skinning. Primitives that are neither (a primitive
+of another skin, a static one on no joint of the skin) are left out of the VAT with a warning that lists them, and a crowd unit does
+not draw them. A primitive placed by several nodes is baked once, for the first node. The reader's `matches` only checks the
+mesh hash and each primitive's vertex count, so it accepts both kinds.
+
 ## The reader
 
 ```zig
@@ -188,11 +202,11 @@ if (!v.matches(mesh)) return error.WrongVat; // once at load: hashes the mesh by
 const clip = v.clip(v.findClip("walk").?);
 const b = clip.locate(time);                 // frame0, frame1, t
 const d = v.decode(b.frame0, vertex);        // CPU reference of the shader fetch: .position, .normal
-gpu.upload(v.tex_width, v.tex_height, v.texels());   // R16G16B16A16_UNORM, as stored
+gpu.upload(v.texels());                       // 8-byte texels, as stored
 ```
 
-`matches(m)` is true when the hash of `m.bytes` equals `mesh_hash` and every VAT primitive is a skinned primitive of `m` with the
-same vertex count. A tampered hash or another mesh is false.
+`matches(m)` is true when the hash of `m.bytes` equals `mesh_hash` and every VAT primitive is a primitive of `m` with the
+same vertex count (a skinned one, or a rigid one carried by a joint: see "Rigid primitives"). A tampered hash or another mesh is false.
 
 ## Bake settings
 

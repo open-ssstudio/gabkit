@@ -33,11 +33,15 @@ const field = [2]f32{ 64, 38 };
 
 const sky: host.ui.draw.Color = .{ .r = 40, .g = 48, .b = 64, .a = 255 };
 
-/// The baked humanoid: mesh bytes and VAT bytes (slices of the pack) and the rig the heroes are posed from.
+/// The baked humanoids: the hero (heroes are skinned live from its rig; its VAT is the reference of the check) and the soldier
+/// (the same body with a rigid sword on its right hand: the crowd's VAT, which bakes the sword with the hand). Mesh and VAT
+/// bytes are slices of the pack.
 const Assets = struct {
     pack: []align(assets.alignment) u8,
     mesh_bytes: []const u8,
     vat_bytes: []const u8,
+    soldier_mesh_bytes: []const u8,
+    soldier_vat_bytes: []const u8,
     mesh: gk_mesh.Mesh,
     rig: *anim.Rig,
     idle: anim.ClipId,
@@ -46,24 +50,34 @@ const Assets = struct {
     vat_walk: u32,
     vat_attack: u32,
     vat_idle: u32,
+    soldier_walk: u32,
+    soldier_attack: u32,
 
+    /// The pack and the rig outlive the call (free them with `deinit`); everything else the baking needs is a scratch arena.
     fn load(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8) !Assets {
-        const src = try std.fs.path.join(a, &.{ work, "src" });
-        const out = try std.fs.path.join(a, &.{ work, "out" });
-        const gltf = try fixture.humanoidGltf(a);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const t = scratch.allocator();
+        const src = try std.fs.path.join(t, &.{ work, "src" });
+        const out = try std.fs.path.join(t, &.{ work, "out" });
+        const gltf = try fixture.humanoidGltf(t);
+        const soldier = try fixture.humanoidGltfWith(t, true);
         var dir = try std.Io.Dir.cwd().createDirPathOpen(io, src, .{});
         defer dir.close(io);
         try dir.createDirPath(io, "models");
         try dir.writeFile(io, .{ .sub_path = "models/hero.gltf", .data = gltf });
         // The attack plays once; the VAT samples at 30 frames per second.
+        try dir.writeFile(io, .{ .sub_path = "models/soldier.gltf", .data = soldier });
         try dir.writeFile(io, .{ .sub_path = "models/hero.gltf.import.zon", .data = ".{ .vat = true, .vat_once = .{\"attack\"}, .vat_fps = 30 }\n" });
-        const baked = try std.process.run(a, io, .{ .argv = &.{ baker, src, out, "--cache", try std.fs.path.join(a, &.{ work, "cache" }) } });
+        try dir.writeFile(io, .{ .sub_path = "models/soldier.gltf.import.zon", .data = ".{ .vat = true, .vat_once = .{\"attack\"}, .vat_fps = 30 }\n" });
+        const baked = try std.process.run(t, io, .{ .argv = &.{ baker, src, out, "--cache", try std.fs.path.join(t, &.{ work, "cache" }) } });
         if (!std.meta.eql(baked.term, std.process.Child.Term{ .exited = 0 })) {
             std.debug.print("{s}\n{s}\n", .{ baked.stdout, baked.stderr });
             return error.BakeFailed;
         }
-        const file = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ out, "main.gkpack" }), a, .limited(1 << 26));
+        const file = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(t, &.{ out, "main.gkpack" }), t, .limited(1 << 26));
         const bytes = try a.alignedAlloc(u8, .fromByteUnits(assets.alignment), file.len);
+        errdefer a.free(bytes);
         @memcpy(bytes, file);
         const pack = try assets.Pack.parse(bytes);
         try pack.verify();
@@ -71,14 +85,24 @@ const Assets = struct {
         const mesh_asset = pack.findKind(id, .mesh) orelse return error.NoMesh;
         const vat_asset = pack.findKind(assets.vatId(id), .vat) orelse return error.NoVat;
         const anim_asset = pack.findKind(assets.anim3dId(id), .anim3d) orelse return error.NoAnimation;
+        const sid = assets.idOfPath("models/soldier.gltf");
+        const soldier_mesh = pack.findKind(sid, .mesh) orelse return error.NoMesh;
+        const soldier_vat = pack.findKind(assets.vatId(sid), .vat) orelse return error.NoVat;
         const m = try gk_mesh.Mesh.parse(mesh_asset.payload);
         const vat = try gk_mesh.Vat.parse(vat_asset.payload);
+        const soldier_clips = try gk_mesh.Vat.parse(soldier_vat.payload);
         const rig = try a.create(anim.Rig);
+        errdefer a.destroy(rig);
         rig.* = try anim.Rig.load(a, anim_asset.payload);
+        errdefer rig.deinit(a);
         return .{
             .pack = bytes,
             .mesh_bytes = mesh_asset.payload,
             .vat_bytes = vat_asset.payload,
+            .soldier_mesh_bytes = soldier_mesh.payload,
+            .soldier_vat_bytes = soldier_vat.payload,
+            .soldier_walk = soldier_clips.findClip("walk") orelse return error.NoClip,
+            .soldier_attack = soldier_clips.findClip("attack") orelse return error.NoClip,
             .mesh = m,
             .rig = rig,
             .idle = rig.findClip(0, "idle") orelse return error.NoClip,
@@ -88,6 +112,12 @@ const Assets = struct {
             .vat_walk = vat.findClip("walk") orelse return error.NoClip,
             .vat_attack = vat.findClip("attack") orelse return error.NoClip,
         };
+    }
+
+    fn deinit(l: Assets, a: std.mem.Allocator) void {
+        l.rig.deinit(a);
+        a.destroy(l.rig);
+        a.free(l.pack);
     }
 };
 
@@ -117,6 +147,8 @@ const Demo = struct {
     assets: Assets,
     mesh: gpu.MeshId,
     vat: gpu.VatId,
+    soldier: gpu.MeshId,
+    soldier_vat: gpu.VatId,
     ground: gpu.MeshId,
     units: usize,
     crowd: []gpu.VatInstance3d,
@@ -129,10 +161,12 @@ const Demo = struct {
     fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize) !*Demo {
         const d = try a.create(Demo);
         errdefer a.destroy(d);
-        d.* = .{ .a = a, .drawer = drawer, .assets = loaded, .mesh = undefined, .vat = undefined, .ground = undefined, .units = units, .crowd = try a.alloc(gpu.VatInstance3d, units) };
+        d.* = .{ .a = a, .drawer = drawer, .assets = loaded, .mesh = undefined, .vat = undefined, .soldier = undefined, .soldier_vat = undefined, .ground = undefined, .units = units, .crowd = try a.alloc(gpu.VatInstance3d, units) };
         errdefer a.free(d.crowd);
         d.mesh = try drawer.loadMesh(loaded.mesh_bytes, null);
         d.vat = try drawer.loadVat(d.mesh, loaded.vat_bytes);
+        d.soldier = try drawer.loadMesh(loaded.soldier_mesh_bytes, null);
+        d.soldier_vat = try drawer.loadVat(d.soldier, loaded.soldier_vat_bytes);
         const ground = try host.shapes.plane(a, 160, 40, .{ .base_color = .{ 0.16, 0.2, 0.15, 1 }, .metallic = 0, .roughness = 0.95 }, &.{});
         defer a.free(ground);
         d.ground = try drawer.loadMesh(ground, null);
@@ -178,10 +212,10 @@ const Demo = struct {
             // Marchers advance toward the heroes (-x) at about 1.2 m/s; attackers stand and strike (a one-shot every 1.6 s).
             const speed: f32 = 0.9 + 0.5 * unit01(n * 4 + 3);
             const x = if (attacker) x0 else wrap(x0 - speed * t, field[0]);
-            const clip: u32 = if (attacker) as.vat_attack else as.vat_walk;
+            const clip: u32 = if (attacker) as.soldier_attack else as.soldier_walk;
             const clip_time = if (attacker) @mod(t + phase, 1.6) else t * (speed / 1.2) + phase;
             u.* = .{
-                .vat = d.vat,
+                .vat = d.soldier_vat,
                 .world = trs(Vec3.init(x, 0, z0), -std.math.pi / 2.0, 0.8),
                 .tint = .{ 0.55 + 0.35 * unit01(n * 4 + 1), 0.4 + 0.3 * unit01(n * 4 + 2), 0.28, 1 },
                 .clip = clip,
@@ -189,7 +223,7 @@ const Demo = struct {
             };
             // A tenth of the marchers swing as they walk: the walk blended with the attack.
             if (!attacker and kind / 4 % 10 == 0) {
-                u.blend_clip = as.vat_attack;
+                u.blend_clip = as.soldier_attack;
                 u.blend_time = @mod(t * 1.3 + phase, 0.8);
                 u.blend = 0.5 + 0.5 * @sin(t * 2 + phase);
             }
@@ -298,6 +332,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     };
     const a = init.gpa;
     const loaded = try Assets.load(a, init.io, baker, work);
+    defer loaded.deinit(a);
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
