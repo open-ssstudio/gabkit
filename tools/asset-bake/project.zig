@@ -34,6 +34,8 @@ pub const Asset = struct {
     /// Project-relative paths of every input file, sorted.
     files: []const []const u8,
     settings: settings.Effective,
+    /// A texture whose `mips` setting some layer named; the mesh default (`meshTextureMips`) leaves those alone.
+    mips_named: bool = false,
 };
 
 pub const Project = struct {
@@ -210,6 +212,7 @@ const Scanner = struct {
 
         var effective: settings.Effective = undefined;
         var common: settings.Partial(settings.Common) = .{};
+        var mips_named = false;
         switch (kind) {
             inline else => |k| {
                 const K = settings.Of(k);
@@ -221,6 +224,7 @@ const Scanner = struct {
                     settings.overlay(&layered, own);
                     common = .{ .pack = side.pack, .name = side.name, .kind = null };
                 }
+                if (k == .texture) mips_named = layered.mips != null;
                 effective = @unionInit(settings.Effective, @tagName(k), settings.finish(K, layered));
             },
         }
@@ -244,6 +248,7 @@ const Scanner = struct {
             .id = assets.idOfPath(path),
             .files = files,
             .settings = effective,
+            .mips_named = mips_named,
         });
     }
 
@@ -392,7 +397,111 @@ pub fn scan(a: Allocator, io: Io, root: Io.Dir, diags: *Diags) !Project {
         try by_name.put(a, key, asset.path);
         try kept.append(a, asset);
     }
+    meshTextureMips(a, io, root, kept.items, diags);
     return .{ .assets = kept.items };
+}
+
+/// A texture a mesh's material names is seen at many sizes, so it gets a mip chain unless a settings layer named `mips`.
+/// An ASTC texture cannot have one yet (ASTC uploads without a chain): that is a warning, not a change. A mesh that cannot
+/// be read or parsed here is left for its own bake to report.
+fn meshTextureMips(a: Allocator, io: Io, root: Io.Dir, list: []Asset, diags: *Diags) void {
+    var by_path: std.StringHashMapUnmanaged(usize) = .empty;
+    for (list, 0..) |asset, i| if (asset.kind == .texture) by_path.put(a, asset.path, i) catch @panic("out of memory");
+    if (by_path.count() == 0) return;
+    const warned = a.alloc(bool, list.len) catch @panic("out of memory");
+    @memset(warned, false);
+    for (list) |mesh_asset| {
+        if (mesh_asset.kind != .mesh) continue;
+        const bytes = root.readFileAlloc(io, mesh_asset.path, a, .limited(1 << 30)) catch continue;
+        const json = gltfJson(bytes) orelse continue;
+        const doc = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch continue;
+        for (materialTextureUris(a, doc) catch continue) |uri| {
+            const path = resolveUri(a, std.fs.path.dirnamePosix(mesh_asset.path) orelse "", uri) orelse continue;
+            const at = by_path.get(path) orelse continue;
+            const texture = &list[at].settings.texture;
+            if (texture.astc != .none) {
+                if (!warned[at]) diags.warn(path, "'{s}' uses this ASTC texture, which has no mip chain yet, so it shimmers at a distance; bake meshes' textures as PNG until ASTC mips exist", .{mesh_asset.path});
+                warned[at] = true;
+            } else if (!list[at].mips_named) texture.mips = true;
+        }
+    }
+}
+
+/// The JSON of a `.gltf`, or of a `.glb`'s first chunk.
+fn gltfJson(bytes: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, bytes, "glTF")) return bytes;
+    if (bytes.len < 20 or !std.mem.eql(u8, bytes[16..20], "JSON")) return null;
+    const len = std.mem.readInt(u32, bytes[12..16], .little);
+    if (len > bytes.len - 20) return null;
+    return bytes[20..][0..len];
+}
+
+/// The image URIs of the textures the materials use (base colour, metallic-roughness, normal, occlusion, emissive).
+fn materialTextureUris(a: Allocator, doc: std.json.Value) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (doc != .object) return out.items;
+    const textures = arrayOf(doc.object.get("textures")) orelse return out.items;
+    const images = arrayOf(doc.object.get("images")) orelse return out.items;
+    const materials = arrayOf(doc.object.get("materials")) orelse return out.items;
+    for (materials) |m| {
+        if (m != .object) continue;
+        var views: [5]?std.json.Value = .{ null, null, m.object.get("normalTexture"), m.object.get("occlusionTexture"), m.object.get("emissiveTexture") };
+        if (m.object.get("pbrMetallicRoughness")) |pbr| if (pbr == .object) {
+            views[0] = pbr.object.get("baseColorTexture");
+            views[1] = pbr.object.get("metallicRoughnessTexture");
+        };
+        for (views) |view| {
+            const v = view orelse continue;
+            if (v != .object) continue;
+            const t = indexOf(v.object.get("index"), textures.len) orelse continue;
+            if (textures[t] != .object) continue;
+            const i = indexOf(textures[t].object.get("source"), images.len) orelse continue;
+            if (images[i] != .object) continue;
+            const uri = images[i].object.get("uri") orelse continue;
+            if (uri == .string) try out.append(a, uri.string);
+        }
+    }
+    return out.items;
+}
+
+fn arrayOf(v: ?std.json.Value) ?[]const std.json.Value {
+    const x = v orelse return null;
+    return if (x == .array) x.array.items else null;
+}
+
+fn indexOf(v: ?std.json.Value, len: usize) ?usize {
+    const x = v orelse return null;
+    if (x != .integer or x.integer < 0 or x.integer >= len) return null;
+    return @intCast(x.integer);
+}
+
+/// `uri` (percent-encoded, relative) below the folder `dir`, as a normalized asset path; null when it leaves the root.
+fn resolveUri(a: Allocator, dir: []const u8, uri: []const u8) ?[]const u8 {
+    if (uri.len == 0 or uri[0] == '/' or std.mem.startsWith(u8, uri, "data:") or std.mem.indexOfAny(u8, uri, ":\\") != null) return null;
+    const decoded = a.alloc(u8, uri.len) catch return null;
+    var n: usize = 0;
+    var k: usize = 0;
+    while (k < uri.len) : (n += 1) {
+        if (uri[k] == '%' and k + 2 < uri.len) {
+            decoded[n] = std.fmt.parseInt(u8, uri[k + 1 ..][0..2], 16) catch return null;
+            k += 3;
+        } else {
+            decoded[n] = uri[k];
+            k += 1;
+        }
+    }
+    var parts: std.ArrayList([]const u8) = .empty;
+    var dirs = std.mem.splitScalar(u8, dir, '/');
+    while (dirs.next()) |p| if (p.len != 0) parts.append(a, p) catch return null;
+    var it = std.mem.splitScalar(u8, decoded[0..n], '/');
+    while (it.next()) |p| {
+        if (p.len == 0 or std.mem.eql(u8, p, ".")) continue;
+        if (std.mem.eql(u8, p, "..")) {
+            if (parts.pop() == null) return null;
+        } else parts.append(a, p) catch return null;
+    }
+    if (parts.items.len == 0) return null;
+    return std.mem.join(a, "/", parts.items) catch null;
 }
 
 test "classification" {
@@ -413,6 +522,36 @@ test "identifiers" {
     try std.testing.expectEqualStrings("hero_idle", try identifier(a, "hero.idle"));
     try std.testing.expectEqualStrings("_2x", try identifier(a, "2x"));
     try std.testing.expectEqualStrings("_", try identifier(a, ""));
+}
+
+test "a texture a mesh uses gets mips by default, unless named or ASTC" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = tmp.dir;
+    try d.createDirPath(io, "models");
+    try d.createDirPath(io, "tex");
+    for ([_][]const u8{ "base", "named", "packed", "plain" }) |n| try d.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "tex/{s}.png", .{n}), .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "tex/named.png.import.zon", .data = ".{ .mips = false }" });
+    try d.writeFile(io, .{ .sub_path = "tex/packed.png.import.zon", .data = ".{ .astc = .@\"4x4\" }" });
+    try d.writeFile(io, .{ .sub_path = "models/m.gltf", .data =
+        \\{"asset":{"version":"2.0"},
+        \\ "images":[{"uri":"../tex/base.png"},{"uri":"../tex/named.png"},{"uri":"../tex/packed.png"}],
+        \\ "textures":[{"source":0},{"source":1},{"source":2}],
+        \\ "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"normalTexture":{"index":1},"emissiveTexture":{"index":2}}]}
+    });
+    var diags = Diags.init(a);
+    const proj = try scan(a, io, d, &diags);
+    try std.testing.expectEqual(@as(u32, 0), diags.errors);
+    try std.testing.expectEqual(@as(u32, 1), diags.warnings);
+    for (proj.assets) |asset| {
+        if (asset.kind != .texture) continue;
+        const want = std.mem.eql(u8, asset.path, "tex/base.png");
+        try std.testing.expectEqual(want, asset.settings.texture.mips);
+    }
 }
 
 test "scan layers defaults, sidecars, ignores and collisions" {

@@ -384,6 +384,28 @@ fn meshCases(c: Ctx) !void {
     try meshFails(c, "nan_uv", "non-finite texture coordinate");
     try meshFails(c, "nan_color", "non-finite vertex colour");
 
+    // Generated tangents follow glTF's convention: B = cross(N, T) * w points along -V (green is the image's top). The
+    // quad's V falls as Y rises, so T is +X, B is +Y and w is +1.
+    try c.write("src/models/uv_quad.gltf", try c.read("src/mesh-cases/uv_quad.gltf"));
+    const quad_bake = try c.bake("out", &.{});
+    try expect(quad_bake.code == 0, "uv_quad bakes", .{});
+    {
+        const pk = try assets.Pack.parse(try alignedCopy(a, try c.read("out/main.gkpack")));
+        const m = try gk_mesh.Mesh.parse(pk.find(assets.idOfPath("models/uv_quad.gltf")).?.payload);
+        const prim = m.primitive(0);
+        try expect(prim.flags & gk_mesh.format.prim_generated_tangents != 0 and prim.vertex_count == 4, "uv_quad: four vertices, tangents generated", .{});
+        const verts = m.vertexBytes(0);
+        for (0..prim.vertex_count) |k| {
+            const at = k * gk_mesh.format.vertex_stride + gk_mesh.format.vertex_tangent_offset;
+            var t: [4]f32 = undefined;
+            for (&t, 0..) |*x, q| x.* = @as(f32, @floatFromInt(std.mem.readInt(i16, verts[at + q * 2 ..][0..2], .little))) / 32767.0;
+            // N = +Z, so cross(N, T) = (-T.y, T.x, 0).
+            const b = [2]f32{ -t[1] * t[3], t[0] * t[3] };
+            try expect(@abs(t[0] - 1) < 0.01 and @abs(t[1]) < 0.01 and @abs(t[2]) < 0.01 and @abs(b[0]) < 0.01 and @abs(b[1] - 1) < 0.01, "uv_quad vertex {d}: T = +X and B = cross(N, T) * w = +Y (w = {d})", .{ k, t[3] });
+        }
+    }
+    try c.remove("src/models/uv_quad.gltf");
+
     // Warnings for what is dropped; the bake still succeeds.
     try c.write("src/models/warns.gltf", try c.read("src/mesh-cases/warns.gltf"));
     const warned = try c.bake("out", &.{});

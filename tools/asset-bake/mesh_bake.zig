@@ -479,6 +479,9 @@ const Baker = struct {
             if (uv_v != null) {
                 // MikkTSpace-compatible, as the glTF specification asks for missing tangents.
                 mo.meshopt_generateTangents(ctan.ptr, null, n, cpos.ptr, n, 12, cnrm.ptr, 12, cuv.ptr, 8, mo.meshopt_TangentCompatible);
+                // meshoptimizer takes the bitangent along +V; glTF's normal maps have green along -V (the image's top),
+                // and the sign is defined for B = cross(N, T) * w. Flip w, as three.js does for generated tangents.
+                for (0..n) |k| ctan[k * 4 + 3] = -ctan[k * 4 + 3];
             } else {
                 for (0..n) |k| {
                     ctan[k * 4 ..][0..3].* = tangentFromNormal(cnrm[k * 3 ..][0..3].*);
