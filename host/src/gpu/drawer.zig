@@ -885,8 +885,8 @@ const CommandPosition = struct {
         pop,
         push: struct { bounds: draw.Rect, slot: u16 },
 
-        fn from(cmd: draw.Command) Scissor {
-            return switch (cmd) {
+        fn from(cmd: *const draw.Command) Scissor {
+            return switch (cmd.*) {
                 .scissor_push => |bounds| .{ .push = .{ .bounds = bounds, .slot = 0 } },
                 .paint_scissor_push => |clip| .{ .push = .{ .bounds = clip.bounds, .slot = clip.slot } },
                 .scissor_pop => .pop,
@@ -2688,7 +2688,8 @@ pub const Drawer = struct {
         try drawer.appendMasks(display, base);
         defer drawer.batch.paint_slot = 0;
         if (cache_positions) try drawer.command_positions.resize(drawer.allocator, display.commands.len);
-        for (display.commands, 0..) |cmd, i| {
+        // Commands are read through a pointer: a `Command` is large (a glyph), and a by-value capture copies it per command.
+        for (display.commands, 0..) |*cmd, i| {
             if (cache_positions) {
                 const geometry = &drawer.batch;
                 drawer.command_positions.items[i] = .{
@@ -2698,8 +2699,8 @@ pub const Drawer = struct {
                     .scissor = .from(cmd),
                 };
             }
-            if (cmd == .particles) {
-                try drawer.prepareParticles(display, cmd.particles, base, mask_base, default);
+            if (cmd.* == .particles) {
+                try drawer.prepareParticles(display, &cmd.particles, base, mask_base, default);
                 continue;
             }
             try drawer.prepareUiCommand(&drawer.batch, display, cmd, i, default, base, mask_base);
@@ -2725,7 +2726,7 @@ pub const Drawer = struct {
     /// A UI effect node: places each listed batch of the node by the command's pose and the paint slot's current one,
     /// and records one particle run per batch, so a sibling drawn before or after it keeps its order, and the run
     /// carries the scissor and the soft masks of the node. Nothing is recorded without a list or inside an empty clip.
-    fn prepareParticles(drawer: *Drawer, display: UiLayer, p: draw.Particles, base: usize, mask_base: u16, default: batch.Sample) !void {
+    fn prepareParticles(drawer: *Drawer, display: UiLayer, p: *const draw.Particles, base: usize, mask_base: u16, default: batch.Sample) !void {
         const lists = display.particles orelse return;
         if (builtin.mode == .debug and lists.len > 1) for (lists[0 .. lists.len - 1], lists[1..]) |a, b| std.debug.assert(a.node <= b.node);
         if (p.paint_slot != 0 and p.paint_slot >= display.paint_table.len) return error.BadPaintSlot;
@@ -2773,9 +2774,9 @@ pub const Drawer = struct {
         }
     }
 
-    fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
+    fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
         const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
-        const slot = switch (cmd) {
+        const slot = switch (cmd.*) {
             inline .quad, .solid, .glyph, .nine_slice => |q| q.paint_slot,
             .paint_scissor_push => |clip| clip.slot,
             else => 0,
@@ -2783,13 +2784,13 @@ pub const Drawer = struct {
         if (slot != 0 and slot >= display.paint_table.len) return error.BadPaintSlot;
         geometry.paint_slot = if (slot == 0) 0 else @intCast(base + slot);
         // Refs are one-based into the layer's table; a run holds them one-based into the frame's.
-        const refs: draw.MaskRefs = switch (cmd) {
+        const refs: draw.MaskRefs = switch (cmd.*) {
             inline .quad, .solid, .glyph, .nine_slice => |q| q.mask,
             else => draw.no_masks,
         };
         geometry.mask = try frameMasks(display, refs, mask_base);
         defer geometry.mask = draw.no_masks;
-        switch (cmd) {
+        switch (cmd.*) {
             .quad => |q| geometry.quad(.{
                 .texture = try lookup(display.textures, q.texture),
                 .src = q.src,
@@ -2837,7 +2838,7 @@ pub const Drawer = struct {
         var one_run: [1]batch.Run = undefined;
         var scratch: batch.Batch = .{ .vertices = &vertices, .runs = &one_run, .chunk_vertices = vertices.len, .a = drawer.allocator };
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
-        for (display.commands[span.begin..span.end], span.begin..) |command, i| {
+        for (display.commands[span.begin..span.end], span.begin..) |*command, i| {
             const position = positions[i];
             const scissor: CommandPosition.Scissor = .from(command);
             if (!std.meta.eql(position.scissor, scissor)) return false;
