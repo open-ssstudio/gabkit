@@ -885,7 +885,7 @@ runtime, `gk_ui_fx.Fx`, one `gk_particles.System` per node with its pool reserve
 var fx = try ui_fx.Fx.init(gpa, .{ .effects = &registry, .sprites = set, .seed = 1 });
 try fx.bind(&screen.runtime);                       // after the tree exists, at the address it keeps; again after it changed
 // each frame, before collectPaint:
-fx.step(&screen.runtime, screen.view, .{ .real = dt, .game = game_dt });
+_ = try fx.step(&screen.runtime, screen.view, .{ .real = dt, .game = game_dt });   // true: the layout ran again
 const display = try screen.collectPaint(true);
 const lists = host.particles.uiParticles(&out, &scratch, fx.batches(), set, sheet, &diag);
 // submit gpu.UiLayer{ ..., .particles = lists } with display.list as usual
@@ -898,7 +898,7 @@ const lists = host.particles.uiParticles(&out, &scratch, fx.batches(), set, shee
 | `play(id)` / `stop(id, clear)` | Start, or stop emitting (`clear` removes the live particles too) |
 | `burst(id, n)` | `n` particles at once from a fixed set of burst slots (`bursts_per_node`). A slot is never overwritten while its burst waits or plays: when all are busy the burst is dropped and false is returned. A burst on a node that was hidden at its last `step` is dropped the same way (a hidden node is cleared and plays nothing); before the first `step` it is kept |
 | `active(id)`, `liveCount(id)` | State for game logic and checks |
-| `step(tree, view, dt)` | Lays the tree out for `view` if needed (so it may come before the first `collectPaint`), steps every visible node, advances flights and the clock. A hidden node is cleared, and restarts if `play` when shown again (state-driven start/stop: bind the node's visibility to a state). A node whose id no longer resolves (the item was removed since `bind`) is hidden and loses its flights. Invalidates `batches()` |
+| `step(tree, view, dt)` | Lays the tree out for `view` if needed (so it may come before the first `collectPaint`), steps every visible node, advances flights and the clock. A hidden node is cleared, and restarts if `play` when shown again (state-driven start/stop: bind the node's visibility to a state). A node whose id no longer resolves (the item was removed since `bind`) is hidden and loses its flights. Invalidates `batches()`. Returns whether the layout ran again (`layout.ensure`'s flag); `error.Layout` when it failed, and nothing advanced. An unbound or inert `Fx` returns false |
 | `batches()` | This frame's instances per node, valid until the next `step` |
 | `fly(tree, view, source, opts)`, `takeArrivals(out)` | Fly-to-target, below |
 
@@ -917,8 +917,8 @@ are ordered by absolute landing time, then by request, then by flight, so two re
 steps and at one 1 s step.
 
 **Where flights draw (`FlyOptions.layer`).** Flights are drawn in the batch of a **host** particle node, in that node's
-space: its scissor, soft masks and paint pose apply, and they vanish when the host is culled or hidden (they still land
-and arrive on time). The default host is the nearest ancestor of both source and target that is a particle node, else the
+space: its scissor, soft masks and paint pose apply, and they vanish when the host is culled or hidden, or when its alpha
+is 0 (the host's tint scales them); they still land and arrive on time. The default host is the nearest ancestor of both source and target that is a particle node, else the
 source itself. That default is wrong when the source sits in a clipped list or a rotating parent and the target does not:
 give `layer` a particle node that has the space you want, typically a full-canvas overlay node (`.effect` that never
 plays) placed late under the root, so the coins draw above every sibling and outside any list mask. Positions are
@@ -929,7 +929,8 @@ scaled or rotated. A flight keeps the source node's effect (sprite, size, colour
   limits in `Options` (a full burst pool refuses the burst; flights that land while the arrival queue is full wait
   undrawn, none is lost). A node's emitter pool is `1 + bursts_per_node` plus, for an effect with sub-emitters, one per
   birth or death the burst slots and the effect's own cap can cause (at most `emitter_cap`, 1,024); its particle pool
-  grows with them. `Options.max_emitters_per_node` overrides the emitter count.
+  follows the emitters actually reserved, and never exceeds `Options.max_particles_per_node` (default 4,096): a node that would need more drops the overflow, counted in its `System`'s `stats.dropped`. Raise
+  the option for a node with a heavy effect. `Options.max_emitters_per_node` overrides the emitter count.
 - **Space.** Particles live in node-local space, so the node's scroll offset, paint transform and its ancestors' rotation
   and scale carry them. The drawer places each instance with the composed affine: the position goes through all of it,
   size follows `sqrt|det|` and rotation adds the affine's turn (for a mirroring pose, the turn left after the mirror).
@@ -949,11 +950,13 @@ scaled or rotated. A flight keeps the source node's effect (sprite, size, colour
 - **Limits.** The raylib renderer ignores the node. Hits ignore it.
 
 **Hot reload.** `Entry.effect` points at the game's loaded effect. When a `particles.Watcher` swaps its generation
-(`update` returned true), pass the new entries to `fx.setEffects(&tree, entries)`: it re-points the registry, rebinds, and
-restarts the nodes whose effect changed; flights in the air keep their path and land on time. When it returns nothing
-refers to a definition of the old registry, so the watcher may free it. The `Fx` plays through its own systems, so the
-watcher's emitter tags do not retain old generations for it: call `setEffects` *before* the next `watcher.update` and
-never keep an `Entry` across a `true` return of `update`.
+(`update` returned true), pass the new entries to `fx.setEffects(&tree, entries)` **in that same frame, before
+`watcher.collect` and before any other `Fx` call**: it re-points the registry, rebinds, and restarts the nodes whose effect
+changed; flights in the air keep their path and land on time (they follow their effect by registry index and id, so
+editing the entries in place and passing the same slice works too). When it returns nothing refers to a definition of the
+old registry. The `Fx` plays through its own systems, so the watcher's emitter tags do not retain the old generation:
+`update` only retires it and `collect` frees it, which is why `setEffects` comes first. Never keep an `Entry` across a
+`true` return of `update`.
 
 Demo and check: `cd host && zig build uiparticles-demo -- --shot out.png` (chest coins fly to a counter that punches and
 counts through an overlay host node, a button burst, a masked list with a looping sparkle per row, an effect under a

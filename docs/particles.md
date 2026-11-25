@@ -303,9 +303,10 @@ watcher.collect(&system);
   one system) and `collect` keeps a replaced generation alive until no emitter carries its tag. `watcher.effect()` is
   valid only until the next `update` that returns true; play through `watcher.play`.
 - **With UI particles** (`gk_ui_fx.Fx`, [ui-stack.md](ui-stack.md#ui-particles)) the `Fx` plays through its own systems, not
-  `Watcher.play`, so no emitter tag keeps an old generation alive. After `update` returns true, hand the new
-  `watcher.effect()` to `fx.setEffects(&tree, entries)` before the next `update`; when it returns the `Fx` holds nothing
-  of the old definition.
+  `Watcher.play`, so no emitter tag keeps an old generation alive: `update` only retires the old one, and the next
+  `watcher.collect` frees it. In the frame `update` returns true, call `fx.setEffects(&tree, entries)` with the new
+  `watcher.effect()` **before `watcher.collect` and before any other `Fx` call** (`step`, `fly`, `burst`); when it
+  returns the `Fx` holds nothing of the old definition.
 - A file that cannot be read, parsed or validated keeps the current definition. The diagnostic goes to `report` once per
   change. Source nested deeper than `particles.max_nesting` (64 braces) is refused before parsing: std's parser recurses per
   level.

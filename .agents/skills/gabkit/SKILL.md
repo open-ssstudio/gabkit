@@ -139,10 +139,10 @@ vendor or fork GabKit code into a game.
   `ui_policy.tween` stays for the C ABI. Recipe: `host/tools/motion-demo.zig`. Never build on Gum's `InterpolateBetween`,
   Tweener or `.ganx`.
 - UI particles: a node with `.particles = .{ .effect = "id" }` plays a `gk_particles` effect at its paint order, under its
-  clip, mask and pose. Own an `gk_ui_fx.Fx` (`bind(&tree)` once the screen is at its final address, each frame `step(&tree, screen.view, .{ .real, .game })` before `collectPaint`),
+  clip, mask and pose. Own an `gk_ui_fx.Fx` (`bind(&tree)` once the screen is at its final address, each frame `_ = try step(&tree, screen.view, .{ .real, .game })` before `collectPaint`, which returns whether the layout ran),
   pass `host.particles.uiParticles(..., fx.batches(), ...)` as `UiLayer.particles`; `burst`, `play`, `stop`, and
   `fly(&tree, screen.view, source, .{ .target, .count, .layer })` with `takeArrivals` to tick a counter (`layer`: an overlay particle node
-  that draws the flights outside a list's clip). `setEffects` after a `particles.Watcher` reload. Pools are fixed at `bind`. Recipe:
+  that draws the flights outside a list's clip). `setEffects` in the frame a `particles.Watcher.update` returns true, before `Watcher.collect`. Pools are fixed at `bind`. Recipe:
   `host/tools/uiparticles-demo.zig`; contract: `docs/ui-stack.md` "UI particles".
 
 ## Verify in the game

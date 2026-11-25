@@ -48,11 +48,13 @@ pub const Options = struct {
     /// Emitters one node's `System` holds. Default: the main emitter, the burst slots, and (for an effect with
     /// sub-emitters) one per particle birth or death the effect's own cap allows, at most `emitter_cap`.
     max_emitters_per_node: ?u32 = null,
+    /// Cap on one node's particle pool, whatever its effect and sub-emitters could hold. A node that would need more
+    /// drops the overflow, counted in that node's `System` `stats.dropped`. Raise it for a node with a heavy effect.
+    max_particles_per_node: u32 = 4096,
 };
 
-/// Upper bound of the computed emitter pool of one node, and of the particles it adds for sub-emitters.
+/// Upper bound of the computed emitter pool of one node (`Options.max_emitters_per_node` overrides it).
 pub const emitter_cap: u32 = 1024;
-const particle_cap: u32 = 1 << 16;
 
 /// Seconds of one tick. A node with `realtime` steps with `real`, otherwise with `game` (so a paused game, `game = 0`,
 /// still animates the real-time nodes).
@@ -159,6 +161,9 @@ const Request = struct {
     target: Id = 0,
     /// Null once a registry swap dropped the effect: the flights then land undrawn.
     effect: ?*const Effect = null,
+    /// The effect's index in the registry at `fly` time; `setEffects` follows it by name, so a registry edited in place
+    /// keeps its flights.
+    effect_ix: u32 = 0,
     /// The hosting particle node, and its index in `Fx.nodes` for the current frame.
     host: Id = 0,
     host_ix: ?u32 = null,
@@ -287,21 +292,25 @@ pub const Fx = struct {
         fx.inert = false;
     }
 
-    /// Swaps the effect registry and rebinds. Flights in the air keep their path and land on time; ones whose effect id
-    /// the new registry lacks fly undrawn. Nodes whose effect changed restart with the new definition (their running
+    /// Swaps the effect registry and rebinds. Flights in the air keep their path and land on time (they follow their
+    /// effect by registry index and id, so a registry edited in place and passed again keeps them); ones whose effect id
+    /// the new registry lacks fly undrawn. Call it in the same frame a `particles.Watcher.update` returned true, before
+    /// `Watcher.collect` and before any other `Fx` call. Nodes whose effect changed restart with the new definition (their running
     /// particles vanish). When it returns, nothing refers to a definition of the old registry any more, so the caller may
     /// free it, as a `particles.Watcher` that just replaced its generation does; on an allocation failure the `Fx`
     /// is emptied (no nodes) for the same reason.
     pub fn setEffects(fx: *Fx, rt: *const Tree, effects: []const Entry) Allocator.Error!void {
         for (fx.requests) |*r| {
             if (!r.alive) continue;
-            const old = r.effect orelse continue;
-            const id = for (fx.o.effects) |e| {
-                if (e.effect == old) break e.id;
-            } else null;
-            r.effect = if (id) |name| for (effects) |e| {
-                if (std.mem.eql(u8, e.id, name)) break e.effect;
+            if (r.effect == null) continue;
+            // By index into the registry as it was: still valid when the caller edited the same slice in place.
+            const name = if (r.effect_ix < fx.o.effects.len) fx.o.effects[r.effect_ix].id else null;
+            r.effect = if (name) |id| for (effects) |e| {
+                if (std.mem.eql(u8, e.id, id)) break e.effect;
             } else null else null;
+            if (r.effect) |e| r.effect_ix = for (effects, 0..) |x, k| {
+                if (x.effect == e) break @intCast(k);
+            } else 0;
         }
         fx.o.effects = effects;
         fx.bind(rt) catch |err| {
@@ -329,7 +338,10 @@ pub const Fx = struct {
         // own cap: the pools cover the effect's own cap times the sub-emitter entries (bounded), plus one burst's worth.
         const extra: u32 = if (subs == 0) 0 else @min(base.max_particles *| subs, emitter_cap);
         const emitters = fx.o.max_emitters_per_node orelse 1 + slots + extra;
-        const pool = @min(budget(base, 0) +| base.max_particles +| extra *| maxSub(base, 0), @max(particle_cap, budget(base, 0)));
+        // The particle share follows the emitters actually reserved, and never exceeds the per-node cap.
+        const sub_emitters = emitters -| (1 + slots);
+        const want = budget(base, 0) +| base.max_particles +| sub_emitters *| maxSub(base, 0);
+        const pool = @max(@min(want, fx.o.max_particles_per_node), 1);
         var system = try particles.System.init(fx.gpa, .{
             .max_particles = pool,
             .max_emitters = emitters,
@@ -524,6 +536,9 @@ pub const Fx = struct {
             .source = source,
             .target = o.target,
             .effect = n.base,
+            .effect_ix = for (fx.o.effects, 0..) |e, k| {
+                if (e.effect == n.base) break @intCast(k);
+            } else 0,
             .host = host,
             .start = if (n.realtime) fx.clock_real else fx.clock_game,
             .opt = o,
@@ -584,13 +599,16 @@ pub const Fx = struct {
     /// Advances every node and flight and rebuilds `batches`. Lays the tree out for `view` first (the screen's
     /// `s.runtime` and `s.view`), so it may run before the first `collectPaint`, and never allocates. Nodes hidden by
     /// their own or an ancestor's `visible`, or gone from the tree, stop and clear; they restart (when `play` is
-    /// authored) as soon as they are visible again. `rt` must be the tree `bind` last saw.
-    pub fn step(fx: *Fx, rt: *Tree, view: Tree.View, dt: Dt) void {
+    /// authored) as soon as they are visible again. `rt` must be the tree `bind` last saw. Returns whether the layout
+    /// ran again (the same flag as `layout.ensure`; true after a resize, so a caller can refresh what depends on it);
+    /// `error.Layout` when the layout failed, in which case nothing advanced and `batches()` is empty. A bind that is
+    /// missing or inert returns false and does nothing.
+    pub fn step(fx: *Fx, rt: *Tree, view: Tree.View, dt: Dt) error{Layout}!bool {
         fx.batch_len = 0;
         // Nothing is bound (no bind yet, or the first one failed) or the last one left the Fx inert.
-        if (fx.inert or fx.bound == null) return;
+        if (fx.inert or fx.bound == null) return false;
         std.debug.assert(fx.bound == rt);
-        _ = ui.layout.ensure(rt, view) catch return;
+        const relaid = ui.layout.ensure(rt, view) catch return error.Layout;
         for (fx.nodes.items) |*n| {
             n.live = 0;
             const index = rt.slot(n.id) orelse {
@@ -623,6 +641,7 @@ pub const Fx = struct {
         }
         fx.stepFlights(dt);
         fx.collect(rt);
+        return relaid;
     }
 
     fn hideNode(fx: *Fx, n: *NodeFx) void {
@@ -694,8 +713,13 @@ pub const Fx = struct {
         const fb = &fx.flights[b];
         const ra = &fx.requests[fa.request];
         const rb = &fx.requests[fb.request];
-        const ta = ra.start + fa.land_time;
-        const tb = rb.start + fb.land_time;
+        var ta = ra.start + fa.land_time;
+        var tb = rb.start + fb.land_time;
+        // Real and game time are separate clocks: across them compare how long before the end of this step each landed.
+        if (ra.realtime != rb.realtime) {
+            ta -= if (ra.realtime) fx.clock_real else fx.clock_game;
+            tb -= if (rb.realtime) fx.clock_real else fx.clock_game;
+        }
         if (ta != tb) return ta < tb;
         if (ra.seq != rb.seq) return ra.seq < rb.seq;
         return fa.seq < fb.seq;

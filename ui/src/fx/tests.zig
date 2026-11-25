@@ -81,7 +81,7 @@ fn burstInstances(mode: schema.ParticleEmit, out: *[300]particles.Instance) !usi
     try fx.bind(&t);
     const chest = t.find("Chest").?;
     try testing.expect(try fx.burst(chest, 300));
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     const batches = fx.batches();
     try testing.expectEqual(@as(usize, 1), batches.len);
     try testing.expectEqual(@as(u32, @intCast(t.slot(chest).?)), batches[0].node);
@@ -169,7 +169,7 @@ fn flyEvents(step: f32, group: u32, out: []fxm.Arrival) !usize {
     var n: usize = 0;
     var now: f32 = 0;
     while (now < 2) {
-        fx.step(&t, view, .{ .real = step, .game = step });
+        _ = try fx.step(&t, view, .{ .real = step, .game = step });
         now += step;
         n += fx.takeArrivals(out[n..]);
     }
@@ -217,10 +217,10 @@ test "flights follow a moving target and are a pure function of the seed" {
         try fx.fly(&t, view, chest, .{ .target = t.find("Counter").?, .count = 1, .duration = 1, .seed = 42, .ease = .linear });
         var now: f32 = 0;
         // Half way: slide the target; a flight drawn later heads for the new place.
-        while (now < 0.9) : (now += dt60) fx.step(&t, view, dt);
+        while (now < 0.9) : (now += dt60) _ = try fx.step(&t, view, dt);
         if (k == 1) try t.set(t.find("Counter").?, .x, 100);
         try laid(&t);
-        fx.step(&t, view, dt);
+        _ = try fx.step(&t, view, dt);
         const batches = fx.batches();
         try testing.expectEqual(@as(usize, 1), batches.len);
         pos.* = .{ batches[0].instances[0].x, batches[0].instances[0].y };
@@ -260,7 +260,7 @@ test "bursts, plays and steps allocate nothing after bind, across 50 nodes" {
             _ = try fx.burst(id, 4);
         };
         if (step == 100) for (ids[0..10]) |id| try fx.stop(id, false);
-        fx.step(&t, view, dt);
+        _ = try fx.step(&t, view, dt);
         var live: usize = 0;
         for (fx.batches()) |b| live += b.instances.len;
         most = @max(most, live);
@@ -281,14 +281,14 @@ test "hiding a node stops and clears it; showing it restarts a playing node" {
     defer fx.deinit();
     try fx.bind(&t);
     const glow = t.find("Glow").?;
-    for (0..30) |_| fx.step(&t, view, dt);
+    for (0..30) |_| _ = try fx.step(&t, view, dt);
     try testing.expect(fx.liveCount(glow) > 5);
     try t.set(glow, .visible, false);
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     try testing.expectEqual(@as(usize, 0), fx.batches().len);
     try testing.expectEqual(@as(usize, 0), fx.liveCount(glow));
     try t.set(glow, .visible, true);
-    for (0..30) |_| fx.step(&t, view, dt);
+    for (0..30) |_| _ = try fx.step(&t, view, dt);
     try testing.expect(fx.liveCount(glow) > 5);
     try fx.stop(glow, true);
     try testing.expectEqual(@as(usize, 0), fx.liveCount(glow));
@@ -306,7 +306,7 @@ test "real-time nodes step while the game is paused; game-time nodes do not" {
     var fx = try fxm.Fx.init(a, .{ .effects = registry, .seed = 4 });
     defer fx.deinit();
     try fx.bind(&t);
-    for (0..30) |_| fx.step(&t, view, .{ .real = dt60, .game = 0 });
+    for (0..30) |_| _ = try fx.step(&t, view, .{ .real = dt60, .game = 0 });
     try testing.expect(fx.liveCount(t.find("Real").?) > 5);
     try testing.expectEqual(@as(usize, 0), fx.liveCount(t.find("Game").?));
 }
@@ -354,7 +354,7 @@ test "step and fly work before the tree's first layout and lay it out for the vi
     try fx.bind(&t);
     const chest = t.find("Chest").?;
     try testing.expect(try fx.burst(chest, 5));
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     try testing.expectEqual(@as(usize, 1), fx.batches().len);
     try testing.expect(t.view != null);
 
@@ -366,7 +366,7 @@ test "step and fly work before the tree's first layout and lay it out for the vi
     try fx2.bind(&fresh);
     try fx2.fly(&fresh, view, fresh.find("Chest").?, .{ .target = fresh.find("Counter").?, .count = 2 });
     const wide: tree.Tree.View = .{ .reference = .{ 400, 400 }, .pixels = .{ 800, 800 } };
-    fx2.step(&fresh, wide, dt);
+    _ = try fx2.step(&fresh, wide, dt);
     try testing.expectEqual(@as(f32, 800), fresh.view.?.pixels[0]);
     try testing.expectEqual(@as(usize, 1), fx2.batches().len);
 }
@@ -395,24 +395,24 @@ test "a node whose slot is recycled never draws at the stale index" {
     const first = try t.addItem(0, "Row");
     const glow = try t.itemNode(first, 1);
     try fx.bind(&t);
-    for (0..30) |_| fx.step(&t, view, dt);
+    for (0..30) |_| _ = try fx.step(&t, view, dt);
     try testing.expect(fx.liveCount(glow) > 3);
     try testing.expectEqual(@as(usize, 1), fx.batches().len);
 
     try t.removeItem(first);
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     try testing.expectEqual(@as(usize, 0), fx.batches().len);
     try testing.expectEqual(@as(usize, 0), fx.liveCount(glow));
     // The pool hands the slot to a new item that is not bound: it must draw nothing, and the old node stays inert.
     const second = try t.addItem(0, "Row");
     try testing.expectEqual(@as(u32, @truncate(t.itemNode(second, 1) catch unreachable)), @as(u32, @truncate(glow)));
-    for (0..10) |_| fx.step(&t, view, dt);
+    for (0..10) |_| _ = try fx.step(&t, view, dt);
     try testing.expectEqual(@as(usize, 0), fx.batches().len);
     try testing.expect(!fx.active(glow));
     // Bound, the new item plays; the dead node is released.
     try fx.bind(&t);
     try testing.expectEqual(@as(usize, 1), fx.nodes.items.len);
-    for (0..30) |_| fx.step(&t, view, dt);
+    for (0..30) |_| _ = try fx.step(&t, view, dt);
     try testing.expectEqual(@as(usize, 1), fx.batches().len);
 }
 
@@ -435,7 +435,7 @@ test "flights draw in the batch of their host node, placed in its space" {
     const chest = t.find("List/Chest").?;
     const overlay = t.find("Overlay").?;
     try fx.fly(&t, view, chest, .{ .target = t.find("Header").?, .count = 1, .duration = 10, .ease = .linear, .spread = 0, .layer = overlay });
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     const b = fx.batches();
     try testing.expectEqual(@as(usize, 1), b.len);
     try testing.expectEqual(@as(u32, @intCast(t.slot(overlay).?)), b[0].node);
@@ -445,7 +445,7 @@ test "flights draw in the batch of their host node, placed in its space" {
 
     // The source hidden (or culled) does not take the flight with it, and a host that is not a particle node is refused.
     try t.set(chest, .visible, false);
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     try testing.expectEqual(@as(usize, 1), fx.batches().len);
     try testing.expectError(error.NotParticleNode, fx.fly(&t, view, t.find("Overlay").?, .{ .target = t.find("Header").?, .count = 1, .layer = t.find("List/Counter").? }));
 
@@ -456,7 +456,7 @@ test "flights draw in the batch of their host node, placed in its space" {
     defer fx2.deinit();
     try fx2.bind(&plain);
     try fx2.fly(&plain, view, plain.find("List/Chest").?, .{ .target = plain.find("Header").?, .count = 1, .duration = 10 });
-    fx2.step(&plain, view, dt);
+    _ = try fx2.step(&plain, view, dt);
     try testing.expectEqual(@as(u32, @intCast(plain.slot(plain.find("List/Chest").?).?)), fx2.batches()[0].node);
 
     var inside = nodes;
@@ -467,7 +467,7 @@ test "flights draw in the batch of their host node, placed in its space" {
     defer fx3.deinit();
     try fx3.bind(&nested);
     try fx3.fly(&nested, view, nested.find("List/Chest").?, .{ .target = nested.find("List/Counter").?, .count = 1, .duration = 10 });
-    fx3.step(&nested, view, dt);
+    _ = try fx3.step(&nested, view, dt);
     try testing.expectEqual(@as(u32, @intCast(nested.slot(nested.find("List").?).?)), fx3.batches()[0].node);
 }
 
@@ -487,7 +487,7 @@ test "arrivals of different requests come in landing order, whatever the step si
         var n: usize = 0;
         var now: f32 = 0;
         while (now < 2) : (now += step) {
-            fx.step(&t, view, .{ .real = step, .game = step });
+            _ = try fx.step(&t, view, .{ .real = step, .game = step });
             n += fx.takeArrivals(got[n..]);
         }
         try testing.expectEqual(@as(usize, 2), n);
@@ -520,7 +520,7 @@ test "the pools cover an effect with sub-emitters: every death plays a child" {
     try fx.bind(&t);
     const chest = t.find("Chest").?;
     try testing.expect(try fx.burst(chest, 20));
-    for (0..60) |_| fx.step(&t, view, dt);
+    for (0..60) |_| _ = try fx.step(&t, view, dt);
     const stats = fx.nodes.items[0].system.stats;
     try testing.expectEqual(@as(u64, 0), stats.emitters_dropped);
     try testing.expectEqual(@as(u64, 0), stats.dropped);
@@ -531,7 +531,7 @@ test "the pools cover an effect with sub-emitters: every death plays a child" {
     defer small.deinit();
     try small.bind(&t);
     try testing.expect(try small.burst(chest, 20));
-    for (0..60) |_| small.step(&t, view, dt);
+    for (0..60) |_| _ = try small.step(&t, view, dt);
     try testing.expect(small.nodes.items[0].system.stats.emitters_dropped > 0);
 }
 
@@ -545,19 +545,19 @@ test "burst slots are never overwritten, and a hidden node drops its bursts" {
     const chest = t.find("Chest").?;
     try testing.expect(try fx.burst(chest, 10));
     try testing.expect(try fx.burst(chest, 20));
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     try testing.expectEqual(@as(usize, 30), fx.liveCount(chest));
     // Both slots hold particles that live for 10 s: a third burst is refused and the running ones keep their count.
     try testing.expect(!try fx.burst(chest, 40));
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     try testing.expectEqual(@as(usize, 30), fx.liveCount(chest));
     try testing.expectEqual(@as(u64, 2), fx.stats.bursts);
 
     try t.set(chest, .visible, false);
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     try testing.expect(!try fx.burst(chest, 5));
     try t.set(chest, .visible, true);
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     try testing.expect(try fx.burst(chest, 5));
 }
 
@@ -576,7 +576,7 @@ test "rebinding keeps what stays, restarts a changed node and frees a removed on
     try testing.expectEqual(@as(usize, 3), fx.nodes.items.len);
     const ids = .{ t.find("A").?, t.find("B").?, t.find("C").? };
     inline for (ids) |id| try testing.expect(try fx.burst(id, 10));
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
 
     // The same tree again: everything stays, state included.
     try fx.bind(&t);
@@ -596,7 +596,7 @@ test "rebinding keeps what stays, restarts a changed node and frees a removed on
     try testing.expectEqual(@as(usize, 10), fx.liveCount(ids[1])); // kept
     try testing.expectEqual(@as(usize, 0), fx.liveCount(ids[2])); // gone
     try testing.expectError(error.UnknownNode, fx.play(ids[2]));
-    fx.step(&next, view, dt);
+    _ = try fx.step(&next, view, dt);
     try testing.expectEqual(@as(usize, 1), fx.batches().len);
     try testing.expectEqual(@as(u32, 2), fx.batches()[0].node);
 }
@@ -613,14 +613,14 @@ test "setEffects: flights stop referring to the old definitions, and ones whose 
     try fx.bind(&t);
     const chest = t.find("Chest").?;
     try fx.fly(&t, view, chest, .{ .target = t.find("Counter").?, .count = 2, .duration = 1, .ease = .linear, .stagger = 0 });
-    for (0..10) |_| fx.step(&t, view, dt);
+    for (0..10) |_| _ = try fx.step(&t, view, dt);
 
     var replaced = coin_effect;
     replaced.size = .{ .constant = 20 };
     const new_entries = [_]fxm.Entry{.{ .id = "coin", .effect = &replaced }};
     try fx.setEffects(&t, &new_entries);
     live = undefined; // the old definition is gone
-    fx.step(&t, view, dt);
+    _ = try fx.step(&t, view, dt);
     try testing.expectEqual(@as(usize, 1), fx.batches().len);
     try testing.expectApproxEqAbs(@as(f32, 20), fx.batches()[0].instances[0].size, 1e-4);
 
@@ -629,7 +629,7 @@ test "setEffects: flights stop referring to the old definitions, and ones whose 
     var got: [4]fxm.Arrival = undefined;
     var n: usize = 0;
     for (0..80) |_| {
-        fx.step(&t, view, dt);
+        _ = try fx.step(&t, view, dt);
         try testing.expectEqual(@as(usize, 0), fx.batches().len);
         n += fx.takeArrivals(got[n..]);
     }
@@ -646,12 +646,155 @@ test "a bind that cannot reserve its buffers leaves the Fx inert, and every call
         defer fx.deinit();
         failing.fail_index = failing.alloc_index + k;
         fx.bind(&t) catch {
-            fx.step(&t, view, dt);
+            _ = try fx.step(&t, view, dt);
             try testing.expectEqual(@as(usize, 0), fx.batches().len);
             _ = fx.fly(&t, view, t.find("Chest").?, .{ .target = t.find("Counter").?, .count = 1 }) catch {};
-            fx.step(&t, view, dt);
+            _ = try fx.step(&t, view, dt);
             continue;
         };
-        fx.step(&t, view, dt);
+        _ = try fx.step(&t, view, dt);
     }
+}
+
+const big_child: particles.Effect = .{
+    .lifetime = .{ .constant = 0.3 },
+    .emission = .{ .bursts = &.{.{ .count = 256 }} },
+    .max_particles = 256,
+};
+const big_death: particles.Effect = .{
+    .lifetime = .{ .constant = 0.2 },
+    .emission = .{ .bursts = &.{.{ .count = 256 }} },
+    .max_particles = 256,
+    .sub_emitters = .{ .on_death = &.{.{ .effect = big_child }} },
+};
+
+test "a node's particle pool is capped, and what does not fit is counted as dropped" {
+    const entries: []const fxm.Entry = &.{.{ .id = "big", .effect = &big_death }};
+    var nodes = nodesFor(.effect);
+    nodes[1].local.particles.?.effect = "big";
+    var t = try tree.Tree.init(a, model(&nodes), "Screen", null);
+    defer t.deinit();
+    const chest = t.find("Chest").?;
+    // 256 parents die and each starts a 256-particle child: 65,536 children against the default cap of 4,096.
+    var fx = try fxm.Fx.init(a, .{ .effects = entries, .seed = 1 });
+    defer fx.deinit();
+    try fx.bind(&t);
+    try testing.expect(fx.nodes.items[0].system.particles.capacity <= 4096);
+    try testing.expect(try fx.burst(chest, 256));
+    var peak: usize = 0;
+    for (0..60) |_| {
+        _ = try fx.step(&t, view, dt);
+        peak = @max(peak, fx.liveCount(chest));
+    }
+    try testing.expect(peak <= 4096);
+    try testing.expect(fx.nodes.items[0].system.stats.dropped > 0);
+
+    // The cap is an option, and the sub-emitter share follows the emitters actually reserved.
+    var small = try fxm.Fx.init(a, .{ .effects = entries, .seed = 1, .max_particles_per_node = 300 });
+    defer small.deinit();
+    try small.bind(&t);
+    try testing.expect(small.nodes.items[0].system.particles.capacity <= 300);
+    var few = try fxm.Fx.init(a, .{ .effects = entries, .seed = 1, .max_emitters_per_node = 9 });
+    defer few.deinit();
+    try few.bind(&t);
+    // 1 main + 8 burst slots and no sub-emitter emitter: the pool holds the node's own particles and a burst's worth.
+    try testing.expect(few.nodes.items[0].system.particles.capacity <= 3 * 256 + 256);
+}
+
+test "setEffects follows the flights of a registry edited in place" {
+    var edited = [_]fxm.Entry{.{ .id = "coin", .effect = &coin_effect }};
+    var nodes = nodesFor(.effect);
+    nodes[1].local.particles.?.effect = "coin";
+    var t = try tree.Tree.init(a, model(&nodes), "Screen", null);
+    defer t.deinit();
+    var fx = try fxm.Fx.init(a, .{ .effects = &edited, .seed = 4 });
+    defer fx.deinit();
+    try fx.bind(&t);
+    try fx.fly(&t, view, t.find("Chest").?, .{ .target = t.find("Counter").?, .count = 2, .duration = 1, .ease = .linear, .stagger = 0 });
+    _ = try fx.step(&t, view, dt);
+    var bigger = coin_effect;
+    bigger.size = .{ .constant = 30 };
+    edited[0].effect = &bigger; // the same slice, a new definition
+    try fx.setEffects(&t, &edited);
+    _ = try fx.step(&t, view, dt);
+    try testing.expectEqual(@as(usize, 1), fx.batches().len);
+    try testing.expectEqual(@as(usize, 2), fx.batches()[0].instances.len);
+    try testing.expectApproxEqAbs(@as(f32, 30), fx.batches()[0].instances[0].size, 1e-4);
+}
+
+test "arrivals across real and game time order by how long before the end of the step each landed" {
+    var nodes = [_]uib.Node{
+        .{ .end = 4, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "Real", .size = px(20, 20), .particles = .{ .effect = "coin", .play = false } } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Game", .size = px(20, 20), .offset = .{ 50, 0 }, .particles = .{ .effect = "coin", .play = false, .realtime = false } } },
+        .{ .end = 4, .component = null, .local = .{ .name = "Counter", .size = px(20, 20), .offset = .{ 200, 200 } } },
+    };
+    var t = try tree.Tree.init(a, model(&nodes), "Screen", null);
+    defer t.deinit();
+    var fx = try fxm.Fx.init(a, .{ .effects = registry, .seed = 2 });
+    defer fx.deinit();
+    try fx.bind(&t);
+    const counter = t.find("Counter").?;
+    // Real lands at 0.5 s of real time, game at 0.9 s of game time. One step of 0.55 real and 1.0 game seconds finishes
+    // both: the real one landed 0.05 s before the end of the step and the game one 0.1 s, so the game one came first,
+    // although its raw time is later.
+    try fx.fly(&t, view, t.find("Real").?, .{ .target = counter, .count = 1, .duration = 0.5, .tag = 1 });
+    try fx.fly(&t, view, t.find("Game").?, .{ .target = counter, .count = 1, .duration = 0.9, .tag = 2 });
+    _ = try fx.step(&t, view, .{ .real = 0.55, .game = 1.0 });
+    var got: [2]fxm.Arrival = undefined;
+    try testing.expectEqual(@as(usize, 2), fx.takeArrivals(&got));
+    try testing.expectEqual(@as(u32, 2), got[0].tag);
+    try testing.expectEqual(@as(u32, 1), got[1].tag);
+}
+
+test "step reports whether the layout ran, and does nothing before a bind" {
+    var nodes = nodesFor(.effect);
+    var t = try tree.Tree.init(a, model(&nodes), "Screen", null);
+    defer t.deinit();
+    var fx = try fxm.Fx.init(a, .{ .effects = registry, .seed = 2 });
+    defer fx.deinit();
+    try testing.expect(!try fx.step(&t, view, dt)); // not bound: nothing ran
+    try fx.bind(&t);
+    try testing.expect(try fx.step(&t, view, dt)); // the first layout
+    try testing.expect(!try fx.step(&t, view, dt)); // nothing changed
+    var wide = view;
+    wide.pixels = .{ 800, 400 };
+    try testing.expect(try fx.step(&t, wide, dt)); // a new view lays out again
+}
+
+test "flights hosted under a rotated, mirrored parent start where the source is on the canvas" {
+    var nodes = [_]uib.Node{
+        .{ .end = 5, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Parent", .size = px(200, 200), .offset = .{ 50, 50 } } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Host", .size = px(100, 100), .offset = .{ 20, 30 }, .particles = .{ .effect = "sparkle", .play = false } } },
+        .{ .end = 4, .component = null, .local = .{ .name = "Chest", .size = px(40, 20), .offset = .{ 300, 40 }, .particles = .{ .effect = "sparkle", .play = false } } },
+        .{ .end = 5, .component = null, .local = .{ .name = "Counter", .size = px(20, 20), .offset = .{ 100, 300 } } },
+    };
+    var t = try tree.Tree.init(a, model(&nodes), "Screen", null);
+    defer t.deinit();
+    var fx = try fxm.Fx.init(a, .{ .effects = registry, .seed = 8 });
+    defer fx.deinit();
+    try fx.bind(&t);
+    const parent = t.find("Parent").?;
+    const host = t.find("Parent/Host").?;
+    const chest = t.find("Chest").?;
+    try t.setPaintTransform(parent, .{ .sx = -1, .rotation = 30 });
+    try fx.fly(&t, view, chest, .{ .target = t.find("Counter").?, .count = 1, .duration = 100, .ease = .linear, .spread = 0, .layer = host });
+    _ = try fx.step(&t, view, dt);
+    const b = fx.batches();
+    try testing.expectEqual(@as(usize, 1), b.len);
+    const hi = t.slot(host).?;
+    try testing.expectEqual(@as(u32, @intCast(hi)), b[0].node);
+    // Back through the host's paint map (the forward map of `paint.Paint`): local pixels from its centre to the canvas.
+    const map = emit.paintGeometry(&t, hi).map;
+    try testing.expect(map.rotated);
+    const rect = t.nodes[hi].rect;
+    const lx: f64 = @as(f64, b[0].instances[0].x) + rect.x + rect.w / 2;
+    const ly: f64 = @as(f64, b[0].instances[0].y) + rect.y + rect.h / 2;
+    const cx = map.sx * lx + map.xy * ly + map.dx;
+    const cy = map.yx * lx + map.sy * ly + map.dy;
+    const src = t.nodes[t.slot(chest).?].rect;
+    // One tick into a 100 s linear flight: still on the source's centre.
+    try testing.expectApproxEqAbs(@as(f64, src.x + src.w / 2), cx, 1);
+    try testing.expectApproxEqAbs(@as(f64, src.y + src.h / 2), cy, 1);
 }

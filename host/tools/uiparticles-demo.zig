@@ -338,7 +338,7 @@ const Demo = struct {
         try d.screen.node(d.content).setPositionOffset(.{ 0, -list });
         const breathe = 1 + 0.3 * @sin(d.time * 2.1);
         try d.screen.node(d.spinner).setPaintTransform(.{ .sx = breathe, .sy = breathe, .rotation = d.time * 50 });
-        d.fx.step(&d.screen.runtime, d.screen.view, .{ .real = dt, .game = dt });
+        _ = try d.fx.step(&d.screen.runtime, d.screen.view, .{ .real = dt, .game = dt });
         var arrivals: [8]fxm.Arrival = undefined;
         while (true) {
             const n = d.fx.takeArrivals(&arrivals);
@@ -619,7 +619,7 @@ fn bench(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, as
         for (0..bench_warm + bench_frames) |frame_index| {
             const measured = frame_index >= bench_warm;
             const t0 = common.cpuTime();
-            demo.fx.step(&demo.screen.runtime, demo.screen.view, .{ .real = dt, .game = dt });
+            _ = try demo.fx.step(&demo.screen.runtime, demo.screen.view, .{ .real = dt, .game = dt });
             const t1 = common.cpuTime();
             const display = try demo.collect();
             const t2 = common.cpuTime();
