@@ -60,6 +60,7 @@ vendor or fork GabKit code into a game.
     pick with `drawer.supportsAstc(Set.astc_block)` and fall back to PNG. ASTC only (no ETC2).
 - **Localization:** bake Lokate's GabKit output with `gabkit.addLocCatalog` (`gk_loc` catalog, typed key enums, `Catalog.text/format`,
   `--pseudo`; `{n:SPEC}` number specifiers with per-locale symbols); connect to UI through `gk_ui.LocBridge(...)` (`attach` screens, `switchTo` another catalog). Rules emit string ids, never text. See `docs/loc.md`.
+- **3D (headless, G3-1):** `gabkit.scene3d` (Vec3/Quat/Mat4/Trs, `Camera` perspective and ortho with reversed-Z depth and `ClipSpace` vulkan or metal, `project`/`unproject`, `Frustum` culling, ray tests, `Scene` node table with fixed capacity) and `gabkit.mesh` (`Mesh.parse` of a baked `GKMS` blob). glTF files in the asset root bake to the `mesh` kind. Conventions (right-handed Y up, column-major, CCW front faces) and what phase 2 adds: `docs/3d.md`. No GPU path exists yet.
 - **Purchases:** `gabkit.store.Coordinator` is the IAP order coordinator (no I/O): feed it store results and server
   verdicts, drain host commands, validation requests and events; the client never grants an entitlement. Persist
   `save()` blobs when `takeDirty()`. `store.fake.Driver` runs a fake store and server in dev builds. See `docs/store.md`.

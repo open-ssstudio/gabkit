@@ -7,7 +7,7 @@ that depend on it. The runtime side is `gk_assets` (headless: std and `gk_hash` 
 
 Pack format: [`formats/asset-pack.md`](formats/asset-pack.md). The per-kind bakers it drives are existing libraries:
 sprite-bake ([anim.md](anim.md)), loc-bake ([loc.md](loc.md)), the config baker, particles validation and `ui-bake`
-([ui-stack.md](ui-stack.md)).
+([ui-stack.md](ui-stack.md)); the mesh kind uses cgltf and meshoptimizer inside the baker ([3d.md](3d.md#libraries)).
 
 ## Asset root
 
@@ -24,6 +24,7 @@ The kind of an asset comes from its extension or its folder name.
 | `<name>.sprites/` | `sprite_set` | Frames or a sheet plus `sprites.anim.zon` (sprite-bake input) |
 | `<name>.loc/` | `loc` | Lokate GabKit output folder (loc-bake input) |
 | `<name>.ui/` | `ui` | `*.ui.zon` and `fonts.zon`; baked with `ui-bake` |
+| `*.gltf`, `*.glb` | `mesh` | Static meshes baked to a `GKMS` blob ([mesh.md](formats/mesh.md), [3d.md](3d.md)); external buffers are inputs, not assets (list `.bin` under `.ignore`) |
 | anything else | error | Give it a sidecar `.kind = .raw`, or list it under `.ignore` |
 
 Files starting with a dot are skipped. The asset name is the file stem (`hero.png` gives `hero`, `balance.constants.json`
@@ -55,6 +56,7 @@ kind. Sidecar fields: `.pack`, `.name`, `.kind` plus the kind's own settings.
 | config_constants | `.f32` (false) |
 | loc | `.fallback` source\|key, `.missing` warn\|err, `.pseudo`, `.length` |
 | ui | `.fonts`, `.palette`, `.rich_names`, `.verify` (true) |
+| mesh | `.optimize` (true): vertex cache, overdraw and vertex fetch reordering |
 
 The default pack is `main`. Every asset belongs to exactly one pack; a pack is a scope loaded together (a boot pack, a
 level pack).

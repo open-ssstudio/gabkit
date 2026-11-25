@@ -17,6 +17,7 @@ pub const ui_policy = @import("gk_ui_policy");
 pub const particles = @import("gk_particles");
 pub const assets = @import("gk_assets");
 pub const mesh = @import("gk_mesh");
+pub const scene3d = @import("gk_scene3d");
 pub const loc = @import("gk_loc");
 pub const numfmt = @import("gk_numfmt");
 pub const store = @import("gk_store");
