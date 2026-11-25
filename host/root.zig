@@ -59,6 +59,8 @@ pub const shaders = struct {
     pub const sprite_mask_array = .{ @embedFile("shaders/sprite-mask-array.frag.spv"), @embedFile("shaders/sprite-mask-array.frag.msl") };
     /// `sprite_mask` for particle runs: array texture, premultiplied-over or additive (`sprite_mask_array` is the straight one).
     pub const sprite_mask_shared = .{ @embedFile("shaders/sprite-mask-shared.frag.spv"), @embedFile("shaders/sprite-mask-shared.frag.msl") };
+    /// `sprite_mask_shared` for a 2D texture (a UI 3D view): premultiplied-over, the coverage scaling every channel.
+    pub const sprite_mask_premul = .{ @embedFile("shaders/sprite-mask-premul.frag.spv"), @embedFile("shaders/sprite-mask-premul.frag.msl") };
     pub const glyph_mask = .{ @embedFile("shaders/glyph-mask.frag.spv"), @embedFile("shaders/glyph-mask.frag.msl") };
     /// Post-processing (docs/host.md "Render targets and post-processing"): the fullscreen triangle, the bloom
     /// downsample (plain and with the threshold prefilter), the additive bloom upsample and the fused composite.

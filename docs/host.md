@@ -1357,11 +1357,11 @@ entries, not commands times entries; a Debug build asserts the order. A command 
 command without a list entry draws nothing.
 
 Each entry is a draw run of its own (`Stats.draws`), under the current scissor, and the run carries the command's mask
-references. Masked particle runs use two more `Set.masked` pipelines (the array is now five long): premultiplied and
+references. Masked particle runs use two more `Set.masked` pipelines (slots 3 and 4 of seven): premultiplied and
 additive blends use `sprite-mask-shared.frag` (the sprite mask scales every channel by the coverage), straight alpha reuses
 `sprite-mask-array.frag`, both behind `sprite-particle.vert`. They are built lazily and apart from the sprite and glyph mask pipelines
 (`Set.initMaskedParticles`): at the first frame boundary whose frame has a masked UI layer that also lists particles, or by
-`Drawer.prepareMasks`. A game with masks and no UI particles never builds them. A frame without particle commands
+`Drawer.prepareMasks`. A game with masks and no UI particles never builds them. Slots 5 and 6 are the premultiplied sprite on a 2D and on an array texture (`sprite-mask-premul.frag` and `sprite-mask-shared.frag`; the coverage scales all four channels), built with the straight ones by `Set.initMasked` and chosen by `maskedFor` for a run that is not `straight_only` on the alpha pipeline: a UI 3D view's quad stays masked. A frame without particle commands
 takes none of this: commands, runs, digests and shaders are as before.
 
 A layer with a non-empty particle list is prepared fresh every frame, because the instances change (its cached head prefix
@@ -1884,8 +1884,9 @@ its baseline field is optional like `siege_post`.
 it works on the primary target, inside `post_world` and after `offscreen`. The full reference (API, materials, lighting,
 culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer); the host-side facts are these.
 
-- `Drawer.loadMesh` and `unloadMesh` are frame-boundary calls (`error.MeshLoadedWhileComposing` inside the compose window):
-  the buffers are created there, so a warm 3D frame does no allocation and no GPU creation.
+- `Drawer.loadMesh` is a frame-boundary call (`error.MeshLoadedWhileComposing` inside the compose window): the buffers are
+  created there, so a warm 3D frame does no allocation and no GPU creation. `unloadMesh` is safe anywhere: the id dies at once
+  and the buffers go at the next frame boundary.
 - The scene is its own render pass with a `D32_FLOAT` depth attachment from a drawer-owned pool, created at a frame boundary
   the first time a size is needed, and returned once unused for a few frames. The pipelines (6 mesh, 2 billboard, per colour
   format: RGBA8, the swapchain's and, once HDR is built, RGBA16F for a scene inside an HDR `post_world`) build lazily at the first

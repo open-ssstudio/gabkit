@@ -338,7 +338,14 @@ test "a warm 3D frame is steady-state allocation free on the GPU path" {
     const cube = try drawer.loadMesh(bytes, null);
     var list: [300]gpu.Instance3d = undefined;
     for (&list, 0..) |*inst, i| inst.* = .{ .mesh = cube, .world = Mat4.translation(Vec3.init(@as(f32, @floatFromInt(i % 20)) - 10, 0, -@as(f32, @floatFromInt(i / 20)))) };
-    const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .instances = &list } }};
+    // A registered view in the frame too: its pass, texture and quad are part of the steady state.
+    var view_ctx: ViewCtx = .{ .list = list[0..40] };
+    try drawer.setView3d(1, view_ctx.view());
+    const commands = [_]ui.draw.Command{.{ .view3d = .{ .id = 1, .dst = .{ .x = 0, .y = 0, .w = 48, .h = 48 } } }};
+    const layers = [_]gpu.Layer{
+        .{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .instances = &list } },
+        .{ .ui = .{ .commands = &commands } },
+    };
     for (0..3) |_| _ = try drawer.render(target, .{ .layers = &layers });
     try drawer.wait();
     const allocations = counter.allocations;
@@ -529,4 +536,133 @@ test "a normal map tilted toward the image top brightens when the light comes fr
     // From the top the mapped normal faces the light (n . l = 1); from the bottom it is 0.28 (0.64 for the plain quad).
     try testing.expect(lit[0] > 200);
     try testing.expect(lit[0] > lit[1] + 60);
+}
+
+test "a view under a soft mask is masked: the coverage scales all four channels, and a rounded mask cuts the corners" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    var ctx: ViewCtx = .{ .list = &list };
+    try rig.drawer.setView3d(1, ctx.view());
+    const commands = [_]ui.draw.Command{.{ .view3d = .{ .id = 1, .dst = .{ .x = 0, .y = 0, .w = size, .h = size }, .mask = .{ 1, 0 } } }};
+    // A gradient: alpha 255, 170, 85, 0 at the texel centres 10, 30, 50 and 70 px from the mask's left edge at 8.
+    var gradient: [16]u8 = undefined;
+    for ([_]u8{ 255, 170, 85, 0 }, 0..) |alpha, i| gradient[i * 4 ..][0..4].* = .{ 255, 255, 255, alpha };
+    const gradient_texture = try rig.drawer.loadRgba(&gradient, 4, 1, 16);
+    defer rig.drawer.releaseTexture(gradient_texture);
+    const textures = [_]?gpu.Texture{ null, gradient_texture };
+    const entry: ui.draw.MaskEntry = .{
+        .texture = 1,
+        .edges = .{ .{ 8, 8, 88, 88 }, .{ 20, 20, 40, 40 } },
+        .texels = .{ .{ 0, 0, 4, 4 }, .{ 0, 0, 1, 1 } },
+    };
+    var layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands, .mask_table = &.{entry}, .textures = &textures } }};
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    // Full coverage shows the view's blue; a third of it is a third of blue over two thirds of the grey (all channels
+    // scale: alpha alone would leave the blue at 255); none shows the grey; outside the mask's rectangle too.
+    try testing.expect(isBlue(rig.px(18, 30)));
+    const third = rig.px(58, 30);
+    try testing.expect(@abs(@as(i32, third[0]) - 40) <= 10);
+    try testing.expect(@abs(@as(i32, third[2]) - 125) <= 10);
+    try testing.expect(isGrey(rig.px(78, 30)));
+    try testing.expect(isGrey(rig.px(4, 30)));
+    try testing.expect(isGrey(rig.px(40, 60)));
+
+    // A rounded mask: 4 x 4 texels, the corner ones clear. The corner shows the background, the edges and the cube show.
+    var rounded: [64]u8 = undefined;
+    for (0..16) |i| {
+        const corner = (i == 0 or i == 3 or i == 12 or i == 15);
+        rounded[i * 4 ..][0..4].* = .{ 255, 255, 255, if (corner) 0 else 255 };
+    }
+    const rounded_texture = try rig.drawer.loadRgba(&rounded, 4, 4, 16);
+    defer rig.drawer.releaseTexture(rounded_texture);
+    const round_textures = [_]?gpu.Texture{ null, rounded_texture };
+    const round_entry: ui.draw.MaskEntry = .{
+        .texture = 1,
+        .edges = .{ .{ 0, 0, size, size }, .{ 0, 0, size, size } },
+        .texels = .{ .{ 0, 0, 4, 4 }, .{ 0, 0, 4, 4 } },
+    };
+    layers[0] = .{ .ui = .{ .commands = &commands, .mask_table = &.{round_entry}, .textures = &round_textures } };
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    try testing.expect(isGrey(rig.px(2, 2)));
+    try testing.expect(isGrey(rig.px(125, 125)));
+    try testing.expect(isBlue(rig.px(64, 4)));
+    try testing.expect(red(rig.px(64, 64)));
+}
+
+test "a scene in a pixel-art post_world sizes to the world pass: its viewport edge lands on the texel it names" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // 128 px at 32 low-res rows: four layer units per texel, and a logical world of 132 (one overscan texel).
+    try rig.drawer.enablePost(.{ .quality = .medium, .pixel_height = 32 });
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 6, .{ 1, 0, 0, 1 })};
+    // The viewport covers the left 64 layer units: exactly 16 texels in the 132 x 132 world, but 16.5 when the scene thinks
+    // the world is 128 wide.
+    var scene: gpu.Scene3d = .{ .camera = camera(), .clear = .{ .color_depth = blue }, .lighting = flat(), .instances = &list };
+    scene.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 132 };
+    const layers = [_]gpu.Layer{ .post_world, .{ .scene3d = scene }, .{ .post = .{ .tonemap = .none } } };
+    try rig.renderComposed(.{ .layers = &layers, .clear = grey });
+    try testing.expect(red(rig.px(60, 64)));
+    // The texel at 64..68 is outside the viewport: the clear, not the cube.
+    try testing.expect(!red(rig.px(66, 64)));
+    try testing.expect(rig.px(66, 64)[2] > 160);
+}
+
+fn litCubeLevel(a: std.mem.Allocator, hdr: bool, emissive: f32, exposure_ev: f32) !struct { level: [3]u8, hdr_active: bool } {
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = hdr });
+    const bytes = try host.shapes.cube(a, 1, .{ .metallic = 0, .roughness = 1, .base_color = .{ 0.2, 0.2, 0.2, 1 }, .emissive = .{ emissive, emissive, emissive } }, &.{});
+    defer a.free(bytes);
+    const cube = try rig.drawer.loadMesh(bytes, null);
+    const list = [_]gpu.Instance3d{.{ .mesh = cube, .world = Mat4.scaling(Vec3.splat(2)) }};
+    const layers = [_]gpu.Layer{
+        .post_world,
+        .{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .lighting = flat(), .instances = &list } },
+        .{ .post = .{ .tonemap = .none, .exposure_ev = exposure_ev } },
+    };
+    try rig.renderComposed(.{ .layers = &layers, .clear = grey });
+    return .{ .level = rig.px(64, 64), .hdr_active = rig.drawer.hdrActive() };
+}
+
+test "a lit 3D surface under HDR post keeps its mid-tone brightness, and an emissive above 1 survives into the composite" {
+    const a = testing.allocator;
+    // The same lit cube through the RGBA8 world and the HDR world: the two encodings agree to a few levels.
+    const ldr = try litCubeLevel(a, false, 0, 0);
+    const high = try litCubeLevel(a, true, 0, 0);
+    try testing.expect(ldr.level[0] > 90 and ldr.level[0] < 200);
+    for (0..3) |k| try testing.expect(@abs(@as(i32, ldr.level[k]) - @as(i32, high.level[k])) <= 8);
+    if (!high.hdr_active) return;
+    // Exposure -2 scales the encoded value by a quarter: an emissive of 4 is above 1 and, unclamped, stays brighter than 1.
+    const one = try litCubeLevel(a, true, 1, -2);
+    const four = try litCubeLevel(a, true, 4, -2);
+    try testing.expect(@as(i32, four.level[0]) > @as(i32, one.level[0]) + 30);
+}
+
+test "a view slot used this frame is not swept when its view unregisters mid-prepare" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    var ctx: ViewCtx = .{ .list = &list };
+    const s = &rig.drawer.scene;
+    s.reset();
+    for (1..9) |id| {
+        try s.setView(@intCast(id), ctx.view());
+        try testing.expect(try s.viewTarget(rig.device, @intCast(id), 64, 64) != null);
+    }
+    // View 1 drew this frame and a callback unregisters it; a ninth view arriving now finds no free slot, and view 1's
+    // texture is intact for the pass already recorded.
+    const texture = s.viewTexture(1).?.texture;
+    try testing.expect(texture != null);
+    try s.setView(1, null);
+    try s.setView(9, ctx.view());
+    try testing.expect(try s.viewTarget(rig.device, 9, 64, 64) == null);
+    try testing.expectEqual(texture, s.viewTexture(1).?.texture);
+    // The next frame boundary frees it, and the ninth view gets the slot.
+    s.reset();
+    try testing.expect(try s.viewTarget(rig.device, 9, 64, 64) != null);
+    try testing.expect(s.viewTexture(1) == null);
 }

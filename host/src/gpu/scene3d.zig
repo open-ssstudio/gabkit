@@ -54,8 +54,9 @@ pub const Ambient = union(enum) {
     hemisphere: struct { sky: [3]f32, ground: [3]f32 },
 };
 
-/// How the shader writes its colour. Every render target the drawer has is 8-bit, so `.srgb` (the default) encodes the
-/// linear result and clamps, with no tone mapping; `.linear` writes linear radiance unencoded.
+/// How the shader writes its colour. `.srgb` (the default) encodes the linear result: clamped sRGB on an 8-bit target, and
+/// on an RGBA16F target (the HDR world) unclamped gamma 2.2, which the post composite decodes and tonemaps. `.linear` writes
+/// linear radiance unencoded; keep `.srgb` in an HDR world.
 pub const Output = enum { srgb, linear };
 
 pub const Lighting = struct {
@@ -165,6 +166,7 @@ const PrimRec = struct {
     /// The primitive shares another's buffers (a mesh used by several nodes); only the owner releases them.
     owner: bool = true,
     index_count: u32,
+    vertex_count: u32 = 0,
     wide: bool,
     /// Bounds in model space (the node transform applied).
     aabb: g3.Aabb,
@@ -249,6 +251,8 @@ const ViewTarget = struct {
     tw: u32 = 0,
     th: u32 = 0,
     texture: ?*sdl.SDL_GPUTexture = null,
+    /// The frame (`State.frame`) a pass last recorded this view: a slot used this frame is never swept or replaced.
+    used: u64 = 0,
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -326,7 +330,6 @@ pub const State = struct {
     meshes: std.ArrayList(MeshSlot) = .empty,
     /// Slots `unloadMesh` marked dead; `reset` frees them.
     dead_meshes: u32 = 0,
-    /// Pipelines for the RGBA8 targets (0) and for the swapchain format (1).
     /// By target format: RGBA8, the swapchain's, and the HDR world's RGBA16F (`pipeIndex`).
     pipes: [3]PipeSet = @splat(.{}),
     ready: bool = false,
@@ -349,6 +352,9 @@ pub const State = struct {
     vertices: std.ArrayList(BillboardVertex) = .empty,
     items: std.ArrayList(SortItem) = .empty,
     blend_items: std.ArrayList(SortItem) = .empty,
+    /// The textures the scene's opaque billboards use, in first-seen order: an alpha-tested billboard sorts by its texture's
+    /// index here, which does not depend on where the allocator put the texture.
+    bb_textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
     stats: Stats = .{},
 
     pub fn init(a: std.mem.Allocator, headless: bool) State {
@@ -374,6 +380,7 @@ pub const State = struct {
         s.vertices.deinit(s.a);
         s.items.deinit(s.a);
         s.blend_items.deinit(s.a);
+        s.bb_textures.deinit(s.a);
     }
 
     pub fn reset(s: *State) void {
@@ -437,7 +444,10 @@ pub const State = struct {
     pub fn meshInfo(s: *const State, id: MeshId) ?MeshStats {
         const rec = s.meshRec(id) orelse return null;
         var out: MeshStats = .{ .primitives = @intCast(rec.prims.len), .vertices = 0, .indices = 0 };
-        for (rec.prims) |p| out.indices += p.index_count;
+        for (rec.prims) |p| {
+            out.indices += p.index_count;
+            out.vertices += p.vertex_count;
+        }
         return out;
     }
 
@@ -517,9 +527,11 @@ pub const State = struct {
         defer s.a.free(claimed);
         @memset(claimed, false);
         // A primitive no node uses, or one a failed load never handed to `list`, is released here.
-        errdefer for (uploads, claimed) |u, c| if (!c) {
+        errdefer for (uploads, claimed) |*u, c| if (!c) {
             if (u.vertex) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (u.index) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+            u.vertex = null;
+            u.index = null;
         };
         @memset(uploads, .{ .vertex = null, .index = null, .vbytes = 0, .ibytes = 0, .voff = 0, .ioff = 0 });
         if (staging) |t| {
@@ -565,6 +577,7 @@ pub const State = struct {
                     .indices = uploads[index].index,
                     .owner = !claimed[index],
                     .index_count = prim.index_count,
+                    .vertex_count = prim.vertex_count,
                     .wide = prim.index32(),
                     .aabb = (g3.Aabb{
                         .min = Vec3.init(prim.aabb_min[0], prim.aabb_min[1], prim.aabb_min[2]),
@@ -582,9 +595,12 @@ pub const State = struct {
                 claimed[index] = true;
             }
         }
-        if (!s.headless) for (uploads, claimed) |u, c| if (!c) {
+        // Released here and nulled, so the errdefer above never releases them a second time.
+        if (!s.headless) for (uploads, claimed) |*u, c| if (!c) {
             if (u.vertex) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (u.index) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+            u.vertex = null;
+            u.index = null;
         };
         const box: g3.Aabb = .{ .min = bounds_min, .max = bounds_max };
         const owned = try list.toOwnedSlice(s.a);
@@ -809,6 +825,7 @@ pub const State = struct {
     fn reserve(s: *State, instances: usize, prims: usize, billboards: usize) !void {
         try s.items.ensureTotalCapacity(s.a, prims + billboards);
         try s.blend_items.ensureTotalCapacity(s.a, prims + billboards);
+        try s.bb_textures.ensureTotalCapacity(s.a, billboards);
         try s.records.ensureUnusedCapacity(s.a, prims);
         try s.vertices.ensureUnusedCapacity(s.a, billboards * 4);
         try s.draws.ensureUnusedCapacity(s.a, prims + billboards);
@@ -890,6 +907,7 @@ pub const State = struct {
         // Billboards: alpha-tested ones now, blended ones with the blended meshes.
         const toward = cameraBasis(view, cam);
         s.items.clearRetainingCapacity();
+        s.bb_textures.clearRetainingCapacity();
         for (scene.billboards, 0..) |bb, n| {
             const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
             const distance = -view.transformPoint(p).z;
@@ -898,8 +916,13 @@ pub const State = struct {
             if (bb.blend) {
                 s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = 0xFFFF_FFFF });
             } else {
-                const tex = @intFromPtr(bb.texture.handle);
-                s.items.appendAssumeCapacity(.{ .key = (@as(u64, @truncate(tex >> 4)) << 32) | (depthBits(distance) >> 0 & 0xFFFF_FFFF), .a = @intCast(n), .b = 0 });
+                const tex: u64 = for (s.bb_textures.items, 0..) |seen, i| {
+                    if (seen == bb.texture.handle) break i;
+                } else blk: {
+                    s.bb_textures.appendAssumeCapacity(bb.texture.handle);
+                    break :blk s.bb_textures.items.len - 1;
+                };
+                s.items.appendAssumeCapacity(.{ .key = (tex << 32) | (depthBits(distance) & 0xFFFF_FFFF), .a = @intCast(n), .b = 0 });
             }
         }
         std.sort.pdq(SortItem, s.items.items, {}, lessItem);
@@ -1095,11 +1118,15 @@ pub const State = struct {
     }
 
     fn fitView(s: *State, device: dev.Device, v: *ViewTarget, w: u32, h: u32) !*ViewTarget {
-        const bw = bucket(w);
-        const bh = bucket(h);
+        v.used = s.frame;
         v.w = w;
         v.h = h;
-        if (v.tw != 0 and w <= v.tw and h <= v.th and v.tw <= 2 * bw and v.th <= 2 * bh) return v;
+        if (v.tw != 0 and w <= v.tw and h <= v.th and v.tw <= 2 * bucket(w) and v.th <= 2 * bucket(h)) return v;
+        // A view that outgrows its texture gets about 1.5 times the size it asks for, so one that keeps growing reallocates
+        // a few times rather than at every bucket.
+        const grow = v.tw != 0;
+        const bw = bucket(if (grow) w + w / 2 else w);
+        const bh = bucket(if (grow) h + h / 2 else h);
         const texture = if (s.headless) null else try device.image(bw, bh, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
         if (v.texture) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
         v.texture = texture;
@@ -1112,7 +1139,9 @@ pub const State = struct {
     /// Frees the slot of every view that is no longer registered.
     fn sweepViews(s: *State, device: dev.Device) void {
         for (&s.views) |*v| {
-            if (v.id == 0 or s.viewFor(v.id) != null) continue;
+            // A pass recorded this frame may still name the slot's texture (a view callback can unregister a view after
+            // its pass was recorded): only the next frame boundary frees it.
+            if (v.id == 0 or v.used == s.frame or s.viewFor(v.id) != null) continue;
             if (v.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             v.* = .{};
         }
@@ -1184,7 +1213,11 @@ pub const State = struct {
         sdl.SDL_SetGPUViewport(pass, &.{ .x = vp[0], .y = vp[1], .w = vp[2], .h = vp[3], .min_depth = 0, .max_depth = 1 });
         const box = scissor.?;
         sdl.SDL_SetGPUScissor(pass, &.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
-        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &scene.scene, @sizeOf(SceneUniform));
+        // A float target is the HDR world: its composite decodes gamma 2.2 and tonemaps, so the sRGB output encodes as
+        // unclamped gamma 2.2 there (misc.x 2), and 3D highlights above 1 reach the tonemap.
+        var scene_uniform = scene.scene;
+        if (format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT and scene_uniform.misc[0] == 1) scene_uniform.misc[0] = 2;
+        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &scene_uniform, @sizeOf(SceneUniform));
         const bufs = s.bufs[slot];
         const pipe_set = pipes.?;
         var draws: usize = 0;

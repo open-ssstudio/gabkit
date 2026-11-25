@@ -2589,10 +2589,7 @@ test "a v10 reader path rejects the view3d field, the property tag and the autho
     // A property tag is rejected below v11 even when the node record is well formed.
     nodes[1].local.view3d = 0;
     doc.exposes = &.{.{ .name = "scene", .prop = .view3d }};
-    const forged = try writeAt(a, view3dModel(&nodes, &.{doc}), view3d_version);
+    const forged = try writeAt(a, view3dModel(&nodes, &.{doc}), hit_padding_version);
     defer a.free(forged);
-    put(u16, forged, 4, hit_padding_version);
-    put(u64, forged, 24, hit_padding_schema_id);
-    refreshHash(forged);
     try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), forged));
 }

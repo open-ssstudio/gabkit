@@ -23,7 +23,7 @@ layout(set=3,binding=0,std140) uniform Scene {
     vec4 sky;        // rgb: ambient from above (the flat ambient is sky = ground)
     vec4 ground;     // rgb: ambient from below
     vec4 camera;     // xyz: camera position, or the unit vector towards an orthographic camera; w: 1 when orthographic
-    vec4 misc;       // x: 1 encodes the output as sRGB
+    vec4 misc;       // x: 1 encodes the output as sRGB, 2 as unclamped gamma 2.2
 };
 layout(set=3,binding=1,std140) uniform Material {
     vec4 base_color;
@@ -122,6 +122,9 @@ void main() {
     vec3 env = ambientAt(normalize(mix(r, n, a)));
     color += (ambientAt(n) * diffuse_color + env * envBrdf(f0, roughness, n_dot_v)) * ao;
     color += glow;
-    if (misc.x > 0.5) color = linearToSrgb(color);
+    // 1: sRGB, clamped (an 8-bit target). 2: gamma 2.2 unclamped (an RGBA16F target: the post composite decodes with 2.2 and
+    // tonemaps, so a lit highlight above 1 survives).
+    if (misc.x > 1.5) color = pow(max(color, vec3(0.0)), vec3(1.0 / 2.2));
+    else if (misc.x > 0.5) color = linearToSrgb(color);
     out_color = vec4(color, alpha);
 }

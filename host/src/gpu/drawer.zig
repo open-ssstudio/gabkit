@@ -2463,8 +2463,11 @@ pub const Drawer = struct {
     /// A `scene3d` layer: the scene gets a pass of its own on the active target, and the active pass resumes after it
     /// loading what the scene drew. An active pass with no runs yet becomes the scene pass (it keeps its clear).
     fn scenePass(drawer: *Drawer, active: *RenderPass, main: Target, main_started: *bool, scene: s3.Scene3d) !void {
-        const w = if (active.offscreen) |t| t.width else main.width;
-        const h = if (active.offscreen) |t| t.height else main.height;
+        // The active pass's size: an offscreen target's, the world pass of post-processing's logical size (the drawable, plus
+        // the overscan texel in pixel-art mode), else the main target's.
+        const size: [2]u32 = if (active.offscreen) |t| .{ t.width, t.height } else if (active.post == .world) postfx.logicalSize(drawer.post.effective(), main.width, main.height) else .{ main.width, main.height };
+        const w = size[0];
+        const h = size[1];
         const index = try drawer.scene.addScene(scene, w, h);
         const at = drawer.batch.run_count;
         var pass: RenderPass = undefined;
@@ -2510,8 +2513,9 @@ pub const Drawer = struct {
             scene.viewport = .{ .x = 0, .y = 0, .width = @floatFromInt(w), .height = @floatFromInt(h) };
             const index = try drawer.scene.addScene(scene, target.tw, target.th);
             const at = drawer.batch.run_count;
+            // The texture holds premultiplied colour, so the clear is premultiplied too.
             const clear: draw.Color = switch (scene.clear) {
-                .color_depth => |c| c,
+                .color_depth => |c| premultiplied(c),
                 else => .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             };
             drawer.passes.appendAssumeCapacity(.{
@@ -4489,12 +4493,11 @@ pub const Drawer = struct {
             }
             const offscreen = pass.offscreen;
             const pass_target = drawer.passTarget(pass, output);
-            // The offscreen and light targets are RGBA8 whatever the swapchain's format is; the world target is RGBA8 or,
-            // for an HDR world, RGBA16F.
-            const rgba_pass = offscreen != null or pass.post == .world or pass.post == .light;
             if (pass.scene) |index| {
                 if (index < drawer.scene.scenes.items.len) {
-                    const format: sdl.SDL_GPUTextureFormat = if (pass.post == .world) pass_target.format else if (rgba_pass or pass_target.window == null) dev.rgba else drawer.swapchain_format;
+                    // The target says its format: RGBA8 for an offscreen target, RGBA8 or (an HDR world) RGBA16F for the
+                    // world target; the primary target's is the swapchain's, or RGBA8 when it has no window.
+                    const format: sdl.SDL_GPUTextureFormat = if (offscreen != null or pass.post == .world) pass_target.format else if (pass_target.window == null) dev.rgba else drawer.swapchain_format;
                     const resolver: s3.Resolver = .{ .ctx = drawer, .resolve = resolveTexture };
                     draws += drawer.scene.encode(cmd, drawer.slotIndex(slot), pass_target.texture.?, pass_target.physW(), pass_target.physH(), format, pass.clear, index, drawer.index, drawer.solid.?.handle, resolver);
                 }

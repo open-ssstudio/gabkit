@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 93d22ae914df1b44496df2b6023a7d4c2dc524d46dea5e5e1ed3cc21643a17c2
+// GabKit source SHA-256: 475b2c1e6c8aa67cbe7c45a5b73b770bf98a2f6a2c218009a5ba8956f55389d0
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -180,11 +180,18 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _72 [[buffer(
     float param_6 = n_dot_v;
     color += (((ambientAt(param_3, _72) * diffuse_color) + (env * envBrdf(param_4, param_5, param_6))) * ao);
     color += glow;
-    if (_72.misc.x > 0.5)
+    if (_72.misc.x > 1.5)
     {
-        float3 param_7 = color;
-        float3 _565 = linearToSrgb(param_7);
-        color = _565;
+        color = powr(fast::max(color, float3(0.0)), float3(0.4545454680919647216796875));
+    }
+    else
+    {
+        if (_72.misc.x > 0.5)
+        {
+            float3 param_7 = color;
+            float3 _577 = linearToSrgb(param_7);
+            color = _577;
+        }
     }
     out.out_color = float4(color, alpha);
     return out;

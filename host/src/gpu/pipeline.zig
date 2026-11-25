@@ -51,8 +51,9 @@ pub const Set = struct {
     particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
     /// UI runs under a soft mask: straight-alpha sprite, sprite on an array texture, glyph, then the vertex-less particle
-    /// runs of a UI effect node, premultiplied-over (additive too) and straight-over (`maskedFor`).
-    masked: [5]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    /// runs of a UI effect node, premultiplied-over (additive too) and straight-over, then the premultiplied sprite on a
+    /// 2D and on an array texture (a UI 3D view; `maskedFor`).
+    masked: [7]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     /// Post-processing (`initPost`); all null for a game that never enables it.
     post: PostPipes = .{},
     /// Lighting (`initLight`, RGBA8 set only); null for a game that never enables it.
@@ -110,16 +111,17 @@ pub const Set = struct {
         if (set.masked[0] != null) return;
         const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        var made: [3]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
+        var made: [5]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
         errdefer for (made) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
-        const files = [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask };
-        for (&made, files) |*slot, pair| {
+        const files = [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask, host.shaders.sprite_mask_premul, host.shaders.sprite_mask_shared };
+        for (&made, files, 0..) |*slot, pair, i| {
             const fs = try shader(device, pair, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-            slot.* = try create(device, vs, fs, format, straight, true);
+            slot.* = try create(device, vs, fs, format, if (i >= 3) blendState(.alpha) else straight, true);
         }
-        set.masked[0..3].* = made;
+        set.masked[0..3].* = made[0..3].*;
+        set.masked[5..7].* = made[3..5].*;
     }
 
     /// Builds the vertex-less particle pipelines of a UI effect node under a soft mask (`maskedFor`): premultiplied-over
@@ -313,7 +315,13 @@ pub const Set = struct {
         if (run.instanced) return null;
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.masked[2],
-            .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => if (run.straight_only) set.masked[@intFromBool(run.array)] else null,
+            // The premultiplied pipeline (a UI 3D view's texture); the other blends have no mask shader.
+            .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => if (run.straight_only)
+                set.masked[@intFromBool(run.array)]
+            else if (run.sprite_pipeline == .alpha)
+                set.masked[5 + @as(usize, @intFromBool(run.array))]
+            else
+                null,
         };
     }
 

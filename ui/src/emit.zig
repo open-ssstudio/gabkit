@@ -355,7 +355,7 @@ pub const Cache = struct {
         t.emit_epoch +%= 1;
         try c.walk(t, 0, .{}, 0, null);
         c.has_view3d = false;
-        for (c.commands.items) |command| if (command == .view3d) {
+        for (c.commands.items) |*cmd| if (cmd.* == .view3d) {
             c.has_view3d = true;
             break;
         };
