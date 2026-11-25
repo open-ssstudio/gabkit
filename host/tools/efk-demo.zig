@@ -6,6 +6,7 @@ const gpu = host.gpu;
 const efk = host.efk;
 const sdl = host.sdl;
 const ui = host.ui;
+const g3 = host.scene3d;
 const common = @import("demo-common.zig");
 
 const arena_w: f32 = 640;
@@ -205,8 +206,116 @@ const Demo = struct {
     }
 };
 
+/// `--soft` (G3-4 phase 2): a 3D scene, a ground and three pillars, with a square effect standing on it and cutting through it.
+/// The scene keeps its depth (`Scene3d.soft_particles`) and the effect's soft particles fade it where it meets the geometry;
+/// `--off` draws the same frame without the fade, `--ab` alternates every two seconds (off first). The camera orbits slowly.
+const soft_w = 960;
+const soft_h = 540;
+
+const Soft = struct {
+    gpa: std.mem.Allocator,
+    drawer: gpu.Drawer,
+    manager: efk.Manager = undefined,
+    files: Files,
+    effect: efk.Effect = undefined,
+    handles: [3]efk.Handle = undefined,
+    ground: gpu.MeshId = undefined,
+    cube: gpu.MeshId = undefined,
+    list: [4]gpu.Instance3d = undefined,
+    layers: [2]gpu.Layer = undefined,
+    time: f32 = 0,
+    off: bool = false,
+    alternate: bool = false,
+
+    const positions = [3][3]f32{ .{ -3.2, 0, 0.5 }, .{ 0, 0, -1.2 }, .{ 3.2, 0, 0.5 } };
+    const sky: ui.draw.Color = .{ .r = 28, .g = 34, .b = 52, .a = 255 };
+
+    /// In place: the manager keeps a pointer to the drawer.
+    fn init(d: *Soft, gabkit: std.mem.Allocator, hooks: std.mem.Allocator, io: std.Io, device: gpu.Device) !void {
+        d.* = .{ .gpa = gabkit, .drawer = undefined, .files = .{ .io = io, .gpa = gabkit, .root = data_dir } };
+        d.drawer = try gpu.Drawer.init(gabkit, device, .{});
+        errdefer d.drawer.deinit();
+        d.manager = try efk.Manager.init(.{ .max_instances = 500, .allocator = hooks, .drawer = &d.drawer });
+        errdefer d.manager.deinit();
+        const ground_bytes = try host.shapes.plane(gabkit, 40, 1, .{ .base_color = .{ 0.3, 0.34, 0.3, 1 }, .metallic = 0, .roughness = 0.9 }, &.{});
+        defer gabkit.free(ground_bytes);
+        d.ground = try d.drawer.loadMesh(ground_bytes, null);
+        const cube_bytes = try host.shapes.cube(gabkit, 1, .{ .base_color = .{ 0.55, 0.5, 0.45, 1 }, .metallic = 0, .roughness = 0.8 }, &.{});
+        defer gabkit.free(cube_bytes);
+        d.cube = try d.drawer.loadMesh(cube_bytes, null);
+        const bytes = try d.files.load("square_r.efkefc");
+        d.effect = try d.manager.loadEffect(bytes, .{ .magnification = 0.2, .loader = .{ .context = &d.files, .read = Files.read } });
+        errdefer d.effect.release();
+        d.effect.setSoftDistance(1.2, 0, 0);
+        d.manager.setSceneCamera(d.camera(0));
+        try d.manager.warm(&.{d.effect}, .{});
+        try d.drawer.prepareSoftParticles(.{ .viewport = .{ soft_w, soft_h } });
+        for (&d.handles, positions) |*h, p| h.* = d.manager.play(d.effect, p[0], p[1], p[2]);
+    }
+
+    fn deinit(d: *Soft) void {
+        d.effect.release();
+        d.manager.deinit();
+        d.drawer.deinit();
+        d.files.deinit();
+    }
+
+    fn camera(d: *const Soft, t: f32) g3.Camera {
+        _ = d;
+        var cam = g3.Camera.perspective(0.8, @as(f32, soft_w) / soft_h, 0.5, 80, .metal);
+        const a = 0.3 * @sin(t * 0.6);
+        cam.lookAt(g3.Vec3.init(12 * @sin(a), 4.2, 12 * @cos(a)), g3.Vec3.init(0, 0.6, 0), g3.Vec3.unit_y);
+        return cam;
+    }
+
+    fn softOn(d: *const Soft) bool {
+        if (d.alternate) return @mod(@floor(d.time / 2), 2) == 1;
+        return !d.off;
+    }
+
+    fn update(d: *Soft, seconds: f32) void {
+        d.time += seconds;
+        for (&d.handles, positions) |*h, p| {
+            if (!d.manager.exists(h.*)) h.* = d.manager.play(d.effect, p[0], p[1], p[2]);
+        }
+        d.manager.update(seconds);
+    }
+
+    fn render(d: *Soft, target: gpu.Offscreen) !gpu.Stats {
+        const cam = d.camera(d.time);
+        d.manager.setSceneCamera(cam);
+        const world = struct {
+            fn at(x: f32, z: f32, sx: f32, sy: f32, sz: f32) g3.Mat4 {
+                return g3.Mat4.fromTrs(.{ .translation = g3.Vec3.init(x, sy / 2, z), .scale = g3.Vec3.init(sx, sy, sz) });
+            }
+        };
+        d.list = .{
+            .{ .mesh = d.ground },
+            .{ .mesh = d.cube, .world = world.at(-1.6, -2.4, 0.9, 1.4, 0.9) },
+            .{ .mesh = d.cube, .world = world.at(1.7, -2.9, 1.1, 0.7, 1.1) },
+            .{ .mesh = d.cube, .world = world.at(0, 1.6, 1.0, 0.5, 1.0) },
+        };
+        d.layers = .{
+            .{ .scene3d = .{
+                .camera = cam,
+                .clear = .{ .color_depth = sky },
+                .lighting = .{ .sun = .{ .direction = .{ -0.4, -1, -0.5 }, .intensity = 0.7 }, .ambient = .{ .flat = .{ 0.12, 0.14, 0.2 } } },
+                .instances = &d.list,
+                .soft_particles = d.softOn(),
+            } },
+            .{ .external = try d.manager.externalLayer(0) },
+        };
+        const stats = try d.drawer.render(target, .{ .layers = &d.layers, .clear = sky });
+        try d.drawer.wait();
+        return stats;
+    }
+};
+
 const Options = struct {
     action: union(enum) { window, check, shot: []const u8, video: []const u8 } = .window,
+    soft: bool = false,
+    off: bool = false,
+    alternate: bool = false,
     seconds: f32 = 6,
     at: f32 = 1.5,
     watch: ?[]const u8 = null,
@@ -217,7 +326,13 @@ const Options = struct {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
-            if (std.mem.eql(u8, arg, "--check")) {
+            if (std.mem.eql(u8, arg, "--soft")) {
+                o.soft = true;
+            } else if (std.mem.eql(u8, arg, "--off")) {
+                o.off = true;
+            } else if (std.mem.eql(u8, arg, "--ab")) {
+                o.alternate = true;
+            } else if (std.mem.eql(u8, arg, "--check")) {
                 o.action = .check;
             } else if (std.mem.eql(u8, arg, "--window")) {
                 o.action = .window;
@@ -366,6 +481,119 @@ fn runVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
     std.debug.print("Wrote {s} and {s}, {d} frames\n", .{ path, full, frames });
 }
 
+fn pixelAt(px: []const u8, x: usize, y: usize) [3]u8 {
+    return px[(y * soft_w + x) * 4 ..][0..3].*;
+}
+
+fn runSoftCheck(init: std.process.Init) !void {
+    var device = openGpu() catch {
+        std.debug.print("efk-demo soft check skipped: {s}\n", .{sdl.SDL_GetError()});
+        return;
+    };
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var gabkit = std.testing.FailingAllocator.init(init.gpa, .{});
+    var hooks = std.testing.FailingAllocator.init(init.gpa, .{});
+    var target = try gpu.Offscreen.init(device, soft_w, soft_h);
+    defer target.deinit();
+    var demo: Soft = undefined;
+    try demo.init(gabkit.allocator(), hooks.allocator(), init.io, device);
+    defer demo.deinit();
+    const on = try init.gpa.alloc(u8, @as(usize, soft_w) * soft_h * 4);
+    defer init.gpa.free(on);
+    const off = try init.gpa.alloc(u8, on.len);
+    defer init.gpa.free(off);
+
+    for (0..30) |_| {
+        demo.update(dt);
+        _ = try demo.render(target);
+    }
+    const warm_pipelines = demo.manager.stats().pipelines;
+    const warm_growths = demo.manager.stats().growths;
+    const gabkit_before = gabkit.allocated_bytes;
+    var soft_frames: u32 = 0;
+    for (0..120) |_| {
+        demo.update(dt);
+        _ = try demo.render(target);
+        soft_frames += demo.drawer.scene3dStats().soft_scenes;
+    }
+    const gabkit_bytes = gabkit.allocated_bytes - gabkit_before;
+    // Same instant, with and without the fade.
+    demo.time = 3;
+    _ = try demo.render(target);
+    try target.readRgba(on);
+    const stats = demo.drawer.scene3dStats();
+    demo.off = true;
+    _ = try demo.render(target);
+    try target.readRgba(off);
+    demo.off = false;
+    const off_stats = demo.drawer.scene3dStats();
+    var differ: usize = 0;
+    var i: usize = 0;
+    while (i < on.len) : (i += 4) {
+        if (@abs(@as(i32, on[i]) - off[i]) > 12 or @abs(@as(i32, on[i + 1]) - off[i + 1]) > 12) differ += 1;
+    }
+    std.debug.print("efk-demo soft check: {d} soft scenes in 120 frames, {d} pixels differ with the fade off, {d} bytes allocated warm, {d} pipelines ({d} after warm-up), {d} kept-depth bytes\n", .{ soft_frames, differ, gabkit_bytes, demo.manager.stats().pipelines, demo.manager.stats().pipelines - warm_pipelines, stats.dof_bytes });
+    if (soft_frames != 120 or stats.soft_scenes != 1 or stats.soft_refused != 0) return error.SoftSceneMissing;
+    if (off_stats.soft_scenes != 0) return error.SoftSceneOn;
+    if (differ < 500) return error.SoftFadeInvisible;
+    if (gabkit_bytes != 0) return error.FrameAllocated;
+    if (demo.manager.stats().pipelines != warm_pipelines) return error.PipelineAfterWarmup;
+    if (demo.manager.stats().growths != warm_growths) return error.BufferGrowth;
+}
+
+fn runSoftShot(init: std.process.Init, opts: Options, path: []const u8) !void {
+    var device = try openGpu();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var target = try gpu.Offscreen.init(device, soft_w, soft_h);
+    defer target.deinit();
+    var demo: Soft = undefined;
+    try demo.init(init.gpa, init.gpa, init.io, device);
+    defer demo.deinit();
+    demo.off = opts.off;
+    demo.alternate = opts.alternate;
+    const frames: usize = @intFromFloat(opts.at * fps);
+    for (0..frames) |_| {
+        demo.update(dt);
+        _ = try demo.render(target);
+    }
+    try common.ensureParent(init.io, path);
+    const path_z = try init.arena.allocator().allocSentinel(u8, path.len, 0);
+    @memcpy(path_z, path);
+    try target.writePng(init.gpa, path_z);
+    std.debug.print("Wrote {s} at {d:.2} s (soft particles {s})\n", .{ path, opts.at, if (demo.softOn()) "on" else "off" });
+}
+
+fn runSoftVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
+    var device = try openGpu();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var target = try gpu.Offscreen.init(device, soft_w, soft_h);
+    defer target.deinit();
+    var demo: Soft = undefined;
+    try demo.init(init.gpa, init.gpa, init.io, device);
+    defer demo.deinit();
+    demo.off = opts.off;
+    demo.alternate = opts.alternate;
+    const a = init.arena.allocator();
+    const full = try common.fullPath(a, path);
+    try common.ensureParent(init.io, path);
+    var encoder = try common.spawnEncoder(init.io, a, path, full, "960x540", "640:360");
+    defer encoder.kill(init.io);
+    const rgba = try init.gpa.alloc(u8, @as(usize, soft_w) * soft_h * 4);
+    defer init.gpa.free(rgba);
+    const frames: usize = @intFromFloat(opts.seconds * fps);
+    for (0..frames) |_| {
+        demo.update(dt);
+        _ = try demo.render(target);
+        try target.readRgba(rgba);
+        try encoder.stdin.?.writeStreamingAll(init.io, rgba);
+    }
+    try common.finishEncoder(init.io, &encoder);
+    std.debug.print("Wrote {s} and {s}, {d} frames\n", .{ path, full, frames });
+}
+
 var window_init: std.process.Init = undefined;
 
 const Window = struct {
@@ -410,13 +638,22 @@ const Window = struct {
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    const usage = "usage: zig build efk-demo -- [--check] [--shot FILE.png [--at S]] [--video FILE.mp4 --seconds S] [--only EFFECT] [--watch DIR]\n";
+    const usage = "usage: zig build efk-demo -- [--check] [--shot FILE.png [--at S]] [--video FILE.mp4 --seconds S] [--only EFFECT] [--watch DIR] | --soft [--off | --ab] [--check | --shot FILE.png | --video FILE.mp4]\n";
     const opts = Options.parse(args[1..]) catch |err| {
         std.debug.print("{s}", .{usage});
         return err;
     };
     only = opts.only;
     watch_dir = opts.watch;
+    if (opts.soft) switch (opts.action) {
+        .check => return runSoftCheck(init) catch |err| {
+            std.debug.print("efk-demo soft check: {s}\n", .{@errorName(err)});
+            return err;
+        },
+        .shot => |path| return runSoftShot(init, opts, path),
+        .video => |path| return runSoftVideo(init, opts, path),
+        .window => return error.InvalidArguments,
+    };
     switch (opts.action) {
         .check => runCheck(init) catch |err| {
             std.debug.print("efk-demo check: {s}\n", .{@errorName(err)});

@@ -255,6 +255,7 @@ struct gk_efk_manager {
     int compute_pending = 0;
     Matrix44 view;
     Matrix44 projection;
+    bool soft_particles = false;
 };
 
 struct gk_efk_effect {
@@ -372,6 +373,25 @@ gk_efk_status gk_efk_effect_reload(gk_efk_manager* m, gk_efk_effect* e, const vo
 }
 
 uint32_t gk_efk_effect_unsupported(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->unsupported; }
+
+void gk_efk_effect_set_soft_distance(gk_efk_effect* e, float far_distance, float near_distance, float near_offset) GK_EFK_NOEXCEPT {
+    auto* root = static_cast<EffectNodeImplemented*>(e->effect->GetRoot());
+    if (root == nullptr) return;
+    // The renderer multiplies the distances by the effect's magnification again: divide it out so the arguments are world units.
+    const float magnification = e->effect->GetMaginification();
+    const float scale = magnification > 0.0f ? 1.0f / magnification : 1.0f;
+    root->Traverse([&](EffectNodeImplemented* node) {
+        const auto type = node->GetType();
+        if (type == EffectNodeType::Sprite || type == EffectNodeType::Ribbon || type == EffectNodeType::Ring ||
+            type == EffectNodeType::Model || type == EffectNodeType::Track) {
+            auto& basic = node->RendererCommon.BasicParameter;
+            basic.SoftParticleDistanceFar = far_distance * scale;
+            basic.SoftParticleDistanceNear = near_distance * scale;
+            basic.SoftParticleDistanceNearOffset = near_offset * scale;
+        }
+        return true;
+    });
+}
 const char* gk_efk_effect_name(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->name.c_str(); }
 
 void gk_efk_effect_release(gk_efk_effect* e) GK_EFK_NOEXCEPT {
@@ -411,7 +431,10 @@ void gk_efk_set_shown(gk_efk_manager* m, gk_efk_handle h, bool shown) GK_EFK_NOE
 void gk_efk_set_camera(gk_efk_manager* m, const float view[16], const float projection[16]) GK_EFK_NOEXCEPT {
     std::memcpy(m->view.Values, view, sizeof(m->view.Values));
     std::memcpy(m->projection.Values, projection, sizeof(m->projection.Values));
+    m->soft_particles = false;
 }
+
+void gk_efk_set_soft_particles(gk_efk_manager* m, bool enabled) GK_EFK_NOEXCEPT { m->soft_particles = enabled; }
 
 void gk_efk_matrix_orthographic_rh(float width, float height, float near_z, float far_z, float out[16]) GK_EFK_NOEXCEPT {
     Matrix44 m;
@@ -445,7 +468,7 @@ gk_efk_status gk_efk_record(gk_efk_manager* m, uint32_t layer_mask, gk_efk_handl
     if (out == nullptr) return GK_EFK_INVALID_ARGUMENT;
     if (m->renderer == nullptr) return GK_EFK_NO_RENDERER;
     try {
-        return gk_efk::renderer_record(m->renderer, m->manager.Get(), m->view, m->projection, layer_mask, only, out);
+        return gk_efk::renderer_record(m->renderer, m->manager.Get(), m->view, m->projection, layer_mask, only, m->soft_particles, out);
     } catch (const std::bad_alloc&) {
         return GK_EFK_OUT_OF_MEMORY;
     } catch (...) { // nothing may cross extern "C"

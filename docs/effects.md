@@ -184,7 +184,7 @@ Not drawn, each skipped cleanly (that draw is dropped and a line is logged once)
 |---|---|
 | Distortion and refraction | needs a copy of the target behind the effect; the node is skipped |
 | Custom node materials (`.efkmat`) | the material does not load; the node is skipped |
-| Soft particles (depth fade) | there is no depth buffer; the fade is off and the particle draws fully |
+| Soft particles (depth fade) | drawn when the frame has a `Scene3d` with `soft_particles` before the layer and the manager's camera was set with `setSceneCamera` ([Soft particles](#soft-particles)); in a 2D frame the fade is off and the particle draws fully |
 | GPU particles on a device without compute | skipped, see below |
 | Sound | Effekseer's sound hooks are not connected: the host plays none |
 
@@ -193,6 +193,32 @@ Not drawn, each skipped cleanly (that draw is dropped and a line is logged once)
 builds `loadEffect` logs one line per effect with a name and the features, for example `Effekseer: effect 'x' uses features
 that are not drawn: distortion`. `zig build efk-demo -Deffekseer=true -- --check` prints a line for each demo effect that has any (none of the demo's do). Check it at load time
 in your game and decide whether to drop or swap the effect. Wireframe mode, the back-buffer and depth callbacks are not provided.
+
+## Soft particles
+
+Effekseer's soft-particle fade (a node's `SoftParticleDistance`, set in the effect or by `Effect.setSoftDistance`) fades a particle where
+it meets the geometry behind it. It works for effects drawn **after a 3D scene** that keeps its depth:
+
+```zig
+manager.setSceneCamera(camera);                 // the scene's Camera: its view and projection, and soft particles on
+effect.setSoftDistance(1.2, 0, 0);              // far (the fade length where it meets geometry), near, near offset: world units
+layers = .{ .{ .scene3d = .{ .camera = camera, ..., .soft_particles = true } }, .{ .external = try manager.externalLayer(0) } };
+try drawer.prepareSoftParticles(.{ .viewport = .{ w, h } });   // optional pre-warm of the kept depth
+```
+
+- `Scene3d.soft_particles` stores the scene's depth in a dedicated texture ([3d.md](3d.md#soft-particles-g3-4-phase-2)); the effects layer's
+  draws bind it as Effekseer's depth texture (`SetDepth`, at the shader's depth slot) with the camera's reconstruction parameters, so the
+  fade is Effekseer's own shader code. The depth is reversed-Z (0 is far); the bridge hands Effekseer the projection's z terms so its
+  `depth = (z * v44 - v34) / (v33 - z * v43)` reconstruction is the view depth, and the vertical texture style of the background is flipped
+  to match the Vulkan-clip camera Effekseer's shaders want.
+- `Effect.setSoftDistance(far, near, near_offset)` replaces the distances of every rendered node of the effect (all zero turns the fade off).
+  Effekseer multiplies them by the effect's magnification; the setter divides that out, so the arguments are world units.
+- `setCamera` and `setPixelCamera` turn the fade off again. A frame with no scene that keeps depth before the layer draws the effect whole,
+  with no depth sampler bound, byte for byte as before. The scene must fill the target (the fade reads the depth by screen position). One
+  soft scene per frame; a draw of an effect layer that comes before the scene is not soft.
+- `effect.unsupported().soft_particles` now only says that a node has a soft distance, so the fade needs a scene depth (it is drawn whole without one).
+- Tests: `tests/efk_render.zig` (the effect is whole with the flag off, faded below the ground and partly faded at the contact with it on, whole above it, and still whole with `setCamera`); `zig build efk-demo -Deffekseer=true -- --soft [--off | --ab] [--shot | --video | --check]`.
+- Limits: the depth is the **opaque** depth (blended meshes and billboards are not in it); no soft fade between two effects; Metal, Mali and Adreno untested.
 
 ## GPU particles
 

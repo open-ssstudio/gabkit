@@ -349,7 +349,6 @@ public:
         standard_ = new EffekseerRenderer::StandardRenderer<Recorder, Shader>(this);
         distorting_ = std::make_unique<Distorting>(gpu_);
         impl->CreateProxyTextures(this);
-        impl->isSoftParticleEnabled = false;
         draws_.reserve(512);
         dispatches_.reserve(256);
         compute_uniforms_.reserve(1 << 16);
@@ -359,13 +358,15 @@ public:
     }
 
     gk_efk_status record(efk::Manager* manager, const efk::Matrix44& view, const efk::Matrix44& projection, uint32_t layer_mask,
-                         efk::Handle only, gk_efk_frame* out) {
+                         efk::Handle only, bool soft_particles, gk_efk_frame* out) {
         const size_t capacity_before = capacity();
         draws_.clear();
         vertices_.clear();
         uniforms_.clear();
         SetCameraMatrix(view);
         SetProjectionMatrix(projection);
+        soft_ = soft_particles;
+        set_depth(projection);
         efk::Manager::DrawParameter parameter;
         efk::Matrix44::Mul(parameter.ViewProjectionMatrix, view, projection);
         // A camera whose view * projection has a positive determinant (the pixel camera: its negative projection height)
@@ -635,6 +636,30 @@ private:
         return draw;
     }
 
+    // Effekseer's own soft particle path: with a depth texture set the standard renderer hands it to every draw that fades, and
+    // the pixel shader reconstructs both depths from the same projection the host's scene used (reversed-Z, so no rescale).
+    // The host binds the scene's depth for GK_EFK_TEXTURE_DEPTH.
+    void set_depth(const efk::Matrix44& projection) {
+        auto* impl = GetImpl();
+        impl->isSoftParticleEnabled = soft_;
+        // The camera is the Vulkan-clip one (see Manager.setSceneCamera), so the pixel shader's screen position runs upside down
+        // against the depth texture: the background UV style flips the lookup back.
+        SetBackgroundTextureUVStyle(soft_ ? EffekseerRenderer::UVStyle::VerticalFlipped : EffekseerRenderer::UVStyle::Normal);
+        if (!soft_) {
+            impl->SetDepth(nullptr, EffekseerRenderer::DepthReconstructionParameter{});
+            return;
+        }
+        if (depth_ == nullptr) depth_ = efk::MakeRefPtr<Texture>(GK_EFK_TEXTURE_DEPTH, gpu_, nullptr, 1, 1, false);
+        EffekseerRenderer::DepthReconstructionParameter param;
+        param.DepthBufferScale = 1.0f;
+        param.DepthBufferOffset = 0.0f;
+        param.ProjectionMatrix33 = projection.Values[2][2];
+        param.ProjectionMatrix34 = projection.Values[3][2];
+        param.ProjectionMatrix43 = projection.Values[2][3];
+        param.ProjectionMatrix44 = projection.Values[3][3];
+        impl->SetDepth(depth_, param);
+    }
+
     void end_draw(gk_efk_draw& draw) {
         Shader& shader = *current_shader_;
         draw.vs_size = static_cast<uint32_t>(shader.vs.size());
@@ -642,11 +667,18 @@ private:
         draw.ps_size = static_cast<uint32_t>(shader.ps.size());
         draw.ps_offset = append(uniforms_, shader.ps.data(), shader.ps.size());
         if (!is_distortion(shader.id)) {
-            // No depth texture: a zero weight makes the pixel shader skip its soft particle fade.
+            // The fade's weight: without a depth texture (soft particles off) a zero makes the pixel shader skip it; with one the draw
+            // tells the host where it is, to zero it when the frame has no scene depth.
             EffekseerRenderer::PixelConstantBuffer probe;
             const size_t weight = reinterpret_cast<const uint8_t*>(&probe.SoftParticleParam.softParticleParams[3]) - reinterpret_cast<const uint8_t*>(&probe);
-            const float zero = 0.0f;
-            std::memcpy(uniforms_.data() + draw.ps_offset + weight, &zero, sizeof(zero));
+            float value = 0.0f;
+            std::memcpy(&value, uniforms_.data() + draw.ps_offset + weight, sizeof(value));
+            if (soft_ && value != 0.0f) {
+                draw.soft_offset = static_cast<uint32_t>(weight);
+            } else {
+                const float zero = 0.0f;
+                std::memcpy(uniforms_.data() + draw.ps_offset + weight, &zero, sizeof(zero));
+            }
         }
         draws_.push_back(draw);
     }
@@ -709,6 +741,8 @@ private:
     int32_t texture_count_ = 0;
     uint32_t layer_ = 0;
     uint32_t mirrored_ = 0;
+    bool soft_ = false;
+    efk::RefPtr<Texture> depth_;
     uint32_t growths_ = 0;
 public:
     bool gpu_log_flag = false;
@@ -796,8 +830,8 @@ void renderer_set_light(Renderer* renderer, const efk::Vector3D& direction, efk:
 }
 
 gk_efk_status renderer_record(Renderer* renderer, efk::Manager* manager, const efk::Matrix44& view, const efk::Matrix44& projection,
-                              uint32_t layer_mask, efk::Handle only, gk_efk_frame* out) {
-    return renderer->recorder->record(manager, view, projection, layer_mask, only, out);
+                              uint32_t layer_mask, efk::Handle only, bool soft_particles, gk_efk_frame* out) {
+    return renderer->recorder->record(manager, view, projection, layer_mask, only, soft_particles, out);
 }
 
 bool renderer_has_gpu_particles(const Renderer* renderer) { return renderer->recorder->has_gpu_particles(); }

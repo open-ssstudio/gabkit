@@ -1,0 +1,253 @@
+// GabKit source SHA-256: 5fe41c194799718de44dc70563ef8c44e3c5306397c02fee5e523cc07bb4dba8
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4x4 inv_proj;
+    float4 box;
+    float4 radius;
+    float4 setup;
+    float4 scale;
+};
+
+struct main0_out
+{
+    float4 out_ao [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+int2 clampPx(thread const int2& p, constant Params& _41)
+{
+    int2 lo = int2(floor(_41.box.xy));
+    int2 hi = int2(ceil(_41.box.xy + _41.box.zw)) - int2(1);
+    return clamp(p, lo, hi);
+}
+
+static inline __attribute__((always_inline))
+float3 viewPos(thread int2& px, constant Params& _41, texture2d<float> t_depth, sampler t_depthSmplr)
+{
+    int2 param = px;
+    px = clampPx(param, _41);
+    float z = t_depth.read(uint2(px), 0).x;
+    float2 ndc = ((((float2(px) + float2(0.5)) - _41.box.xy) / _41.box.zw) * 2.0) - float2(1.0);
+    ndc.y = -ndc.y;
+    float4 v = _41.inv_proj * float4(ndc, z, 1.0);
+    return v.xyz / float3(v.w);
+}
+
+static inline __attribute__((always_inline))
+float _noise2(thread const float2& p)
+{
+    return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+}
+
+fragment main0_out main0(constant Params& _41 [[buffer(0)]], texture2d<float> t_depth [[texture(0)]], sampler t_depthSmplr [[sampler(0)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int2 px = int2(floor(gl_FragCoord.xy)) * int2(int(_41.setup.w + 0.5));
+    float2 centre = float2(px) + float2(0.5);
+    bool _153 = centre.x < _41.box.x;
+    bool _162;
+    if (!_153)
+    {
+        _162 = centre.y < _41.box.y;
+    }
+    else
+    {
+        _162 = _153;
+    }
+    bool _175;
+    if (!_162)
+    {
+        _175 = centre.x >= (_41.box.x + _41.box.z);
+    }
+    else
+    {
+        _175 = _162;
+    }
+    bool _187;
+    if (!_175)
+    {
+        _187 = centre.y >= (_41.box.y + _41.box.w);
+    }
+    else
+    {
+        _187 = _175;
+    }
+    if (_187)
+    {
+        out.out_ao = float4(1.0);
+        return out;
+    }
+    float z = t_depth.read(uint2(px), 0).x;
+    if (z <= 0.0)
+    {
+        out.out_ao = float4(1.0);
+        return out;
+    }
+    bool ortho = _41.setup.x > 0.5;
+    int2 param = px;
+    float3 _215 = viewPos(param, _41, t_depth, t_depthSmplr);
+    float3 p = _215;
+    float dist = fast::max(-p.z, 9.9999997473787516355514526367188e-05);
+    float _224;
+    if (ortho)
+    {
+        _224 = _41.scale.x * _41.radius.x;
+    }
+    else
+    {
+        _224 = (_41.scale.x * _41.radius.x) / dist;
+    }
+    float rpx = fast::min(_224, _41.scale.y);
+    if (rpx < 1.5)
+    {
+        out.out_ao = float4(1.0);
+        return out;
+    }
+    int2 param_1 = px + int2(-1, 0);
+    float3 _258 = viewPos(param_1, _41, t_depth, t_depthSmplr);
+    float3 pl = _258;
+    int2 param_2 = px + int2(1, 0);
+    float3 _264 = viewPos(param_2, _41, t_depth, t_depthSmplr);
+    float3 pr = _264;
+    int2 param_3 = px + int2(0, -1);
+    float3 _270 = viewPos(param_3, _41, t_depth, t_depthSmplr);
+    float3 pu = _270;
+    int2 param_4 = px + int2(0, 1);
+    float3 _276 = viewPos(param_4, _41, t_depth, t_depthSmplr);
+    float3 pd = _276;
+    int2 lo = int2(floor(_41.box.xy));
+    int2 hi = int2(ceil(_41.box.xy + _41.box.zw)) - int2(1);
+    bool _301 = px.x <= lo.x;
+    bool _326;
+    if (!_301)
+    {
+        bool _309 = px.x < hi.x;
+        bool _325;
+        if (_309)
+        {
+            _325 = abs(pr.z - p.z) < abs(pl.z - p.z);
+        }
+        else
+        {
+            _325 = _309;
+        }
+        _326 = _325;
+    }
+    else
+    {
+        _326 = _301;
+    }
+    bool right = _326;
+    bool _332 = px.y >= hi.y;
+    bool _357;
+    if (!_332)
+    {
+        bool _340 = px.y > lo.y;
+        bool _356;
+        if (_340)
+        {
+            _356 = abs(pu.z - p.z) < abs(pd.z - p.z);
+        }
+        else
+        {
+            _356 = _340;
+        }
+        _357 = _356;
+    }
+    else
+    {
+        _357 = _332;
+    }
+    bool up = _357;
+    float3 _360;
+    if (right)
+    {
+        _360 = pr - p;
+    }
+    else
+    {
+        _360 = p - pl;
+    }
+    float3 ex = _360;
+    float3 _373;
+    if (up)
+    {
+        _373 = pu - p;
+    }
+    else
+    {
+        _373 = p - pd;
+    }
+    float3 ey = _373;
+    float3 n = fast::normalize(cross(ex, ey));
+    float3 _391;
+    if (ortho)
+    {
+        _391 = float3(0.0, 0.0, 1.0);
+    }
+    else
+    {
+        _391 = fast::normalize(-p);
+    }
+    float3 v = _391;
+    float slices = _41.setup.y;
+    float steps = _41.setup.z;
+    float2 param_5 = float2(px);
+    float n0 = _noise2(param_5);
+    float2 param_6 = float2(px.yx) + float2(17.0, 31.0);
+    float n1 = _noise2(param_6);
+    float total = 0.0;
+    for (float i = 0.0; i < slices; i += 1.0)
+    {
+        float phi = ((i + n0) / slices) * 3.1415927410125732421875;
+        float2 omega = float2(cos(phi), -sin(phi));
+        float3 dir = float3(cos(phi), sin(phi), 0.0);
+        float3 ortho_dir = dir - (v * dot(dir, v));
+        float3 axis = fast::normalize(cross(ortho_dir, v));
+        float3 proj_n = n - (axis * dot(n, axis));
+        float proj_len = length(proj_n);
+        float sign_n = sign(dot(ortho_dir, proj_n));
+        float cos_n = fast::clamp(dot(proj_n, v) / fast::max(proj_len, 9.9999997473787516355514526367188e-06), 0.0, 1.0);
+        float ang_n = sign_n * acos(cos_n);
+        float low0 = cos(ang_n + 1.57079637050628662109375);
+        float low1 = cos(ang_n - 1.57079637050628662109375);
+        float h0 = low0;
+        float h1 = low1;
+        for (float j = 0.0; j < steps; j += 1.0)
+        {
+            float s = (j + n1) / steps;
+            s *= s;
+            float2 off = omega * fast::max(s * rpx, 1.0);
+            int2 o = int2(floor(off + float2(0.5)));
+            int2 param_7 = px + o;
+            float3 _544 = viewPos(param_7, _41, t_depth, t_depthSmplr);
+            float3 d0 = _544 - p;
+            int2 param_8 = px - o;
+            float3 _552 = viewPos(param_8, _41, t_depth, t_depthSmplr);
+            float3 d1 = _552 - p;
+            float l0 = fast::max(length(d0), 9.9999997473787516355514526367188e-06);
+            float l1 = fast::max(length(d1), 9.9999997473787516355514526367188e-06);
+            float c0 = mix(low0, dot(d0 / float3(l0), v), fast::clamp((l0 * _41.radius.z) + _41.radius.w, 0.0, 1.0));
+            float c1 = mix(low1, dot(d1 / float3(l1), v), fast::clamp((l1 * _41.radius.z) + _41.radius.w, 0.0, 1.0));
+            h0 = fast::max(h0, c0);
+            h1 = fast::max(h1, c1);
+        }
+        float a0 = -acos(fast::clamp(h1, -1.0, 1.0));
+        float a1 = acos(fast::clamp(h0, -1.0, 1.0));
+        a0 = ang_n + fast::clamp(a0 - ang_n, -1.57079637050628662109375, 1.57079637050628662109375);
+        a1 = ang_n + fast::clamp(a1 - ang_n, -1.57079637050628662109375, 1.57079637050628662109375);
+        float arc0 = ((cos_n + ((2.0 * a0) * sin(ang_n))) - cos((2.0 * a0) - ang_n)) * 0.25;
+        float arc1 = ((cos_n + ((2.0 * a1) * sin(ang_n))) - cos((2.0 * a1) - ang_n)) * 0.25;
+        total += (proj_len * (arc0 + arc1));
+    }
+    float visibility = fast::clamp(total / slices, 0.0, 1.0);
+    out.out_ao = float4(fast::clamp(1.0 - (_41.radius.y * (1.0 - visibility)), 0.0, 1.0));
+    return out;
+}

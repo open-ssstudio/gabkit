@@ -9,6 +9,7 @@
 // atlas rect, bias) and the cluster grid; one comparison sampler reads the shadow atlas. Without LIGHTS the shader is the
 // sun and the ambient only. FOG (the pbr-fog* and pbr-lit-fog* variants, docs/3d.md "Volumetric fog") applies the integrated fog
 // volume to the shaded colour, in linear radiance before the output encoding: colour * transmittance + in-scattered light.
+// AO multiplies the screen-space ambient occlusion into the ambient and indirect term, never the direct sun or point lights.
 layout(location=0) in vec3 v_world;
 layout(location=1) in vec3 v_normal;
 layout(location=2) in vec4 v_tangent;
@@ -40,16 +41,33 @@ layout(set=3,binding=0,std140) uniform Scene {
     vec4 shadow_bias; // x: normal offset in texels, y: offset toward the light in texels, zw: 1 / atlas size
 #endif
 };
+// AO (the pbr-*-ao* variants, docs/3d.md "Ambient occlusion") multiplies the screen-space ambient occlusion into the ambient term
+// only: the sampler sits behind the variant's other samplers and the light buffer behind it.
 #ifdef LIGHTS
 layout(set=2,binding=5) uniform sampler2DShadow t_shadow;
 #ifdef FOG
 layout(set=2,binding=6) uniform sampler3D t_fog;
+#ifdef AO
+layout(set=2,binding=7) uniform sampler2D t_ao;
+layout(set=2,binding=8,std430) readonly buffer Lit { uvec4 lit[]; };
+#else
+layout(set=2,binding=7,std430) readonly buffer Lit { uvec4 lit[]; };
+#endif
+#else
+#ifdef AO
+layout(set=2,binding=6) uniform sampler2D t_ao;
 layout(set=2,binding=7,std430) readonly buffer Lit { uvec4 lit[]; };
 #else
 layout(set=2,binding=6,std430) readonly buffer Lit { uvec4 lit[]; };
 #endif
+#endif
 #elif defined(FOG)
 layout(set=2,binding=5) uniform sampler3D t_fog;
+#ifdef AO
+layout(set=2,binding=6) uniform sampler2D t_ao;
+#endif
+#elif defined(AO)
+layout(set=2,binding=5) uniform sampler2D t_ao;
 #endif
 layout(set=3,binding=1,std140) uniform Material {
     vec4 base_color;
@@ -258,6 +276,10 @@ void main() {
     metallic = clamp(metallic, 0.0, 1.0);
     roughness = clamp(roughness, 0.045, 1.0);
     float ao = 1.0 + emissive.w * (texture(t_occlusion, v_uv).r - 1.0);
+#ifdef AO
+    // The screen-space occlusion texture covers the whole target: its texel is the fragment's.
+    ao *= texture(t_ao, gl_FragCoord.xy / vec2(textureSize(t_ao, 0))).r;
+#endif
     vec3 glow = texture(t_emissive, v_uv).rgb;
     if ((flags.x & 4u) != 0u) glow = srgbToLinear(glow);
     glow = glow * emissive.rgb + v_emissive;

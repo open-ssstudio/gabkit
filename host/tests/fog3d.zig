@@ -517,12 +517,25 @@ test "extreme fog settings store nothing that is not finite" {
     for (0..size) |y| for (0..size) |x| {
         if (lum(rig.px(x, y)) < 200) return error.TestExpectedWhite;
     };
-    // Settings the sanitiser clamps (NaN, infinities) behave like the defaults, not like corruption.
+    // Settings the sanitiser clamps (NaN, infinities) behave like the defaults, not like corruption: a white wall under flat
+    // ambient reads the same with a NaN density as with no fog (density 0), and is not black.
+    const wall_bytes = try host.shapes.cube(testing.allocator, 1, .{ .base_color = .{ 1, 1, 1, 1 }, .metallic = 0, .roughness = 1 }, &.{});
+    defer testing.allocator.free(wall_bytes);
+    const wall = try rig.drawer.loadMesh(wall_bytes, null);
+    const wall_list = [_]gpu.Instance3d{box(wall, Vec3.init(0, 0, -6), Vec3.init(60, 60, 0.2))};
+    const bright: gpu.Lighting3d = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } };
+    try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = bright, .instances = &wall_list });
+    const open = lumAt(rig, cam, Vec3.init(0, 2, -6));
+    try testing.expect(open > 100);
     fog = plain(std.math.nan(f32));
     fog.anisotropy = std.math.inf(f32);
     fog.sun_scale = std.math.nan(f32);
-    try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = dark, .instances = &list, .fog = fog });
-    try testing.expect(lum(rig.px(size / 2, size / 2)) < 1);
+    fog.ambient = std.math.nan(f32);
+    fog.albedo = .{ std.math.nan(f32), std.math.inf(f32), -1 };
+    try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = bright, .instances = &wall_list, .fog = fog });
+    try skipIfUnsupported(rig);
+    try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().fog_scenes);
+    try testing.expect(@abs(lumAt(rig, cam, Vec3.init(0, 2, -6)) - open) < 3);
 }
 
 test "an array texture is no fog modulation: it is ignored and counted" {

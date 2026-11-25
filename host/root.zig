@@ -105,6 +105,17 @@ pub const shaders = struct {
     pub const billboard_fog_blend = .{ @embedFile("shaders/billboard-fog-blend.frag.spv"), @embedFile("shaders/billboard-fog-blend.frag.msl") };
     pub const fog_inject = .{ @embedFile("shaders/fog-inject.comp.spv"), @embedFile("shaders/fog-inject.comp.msl") };
     pub const fog_integrate = .{ @embedFile("shaders/fog-integrate.comp.spv"), @embedFile("shaders/fog-integrate.comp.msl") };
+    pub const pbr_ao = .{ @embedFile("shaders/pbr-ao.frag.spv"), @embedFile("shaders/pbr-ao.frag.msl") };
+    pub const pbr_ao_mask = .{ @embedFile("shaders/pbr-ao-mask.frag.spv"), @embedFile("shaders/pbr-ao-mask.frag.msl") };
+    pub const pbr_lit_ao = .{ @embedFile("shaders/pbr-lit-ao.frag.spv"), @embedFile("shaders/pbr-lit-ao.frag.msl") };
+    pub const pbr_lit_ao_mask = .{ @embedFile("shaders/pbr-lit-ao-mask.frag.spv"), @embedFile("shaders/pbr-lit-ao-mask.frag.msl") };
+    pub const pbr_fog_ao = .{ @embedFile("shaders/pbr-fog-ao.frag.spv"), @embedFile("shaders/pbr-fog-ao.frag.msl") };
+    pub const pbr_fog_ao_mask = .{ @embedFile("shaders/pbr-fog-ao-mask.frag.spv"), @embedFile("shaders/pbr-fog-ao-mask.frag.msl") };
+    pub const pbr_lit_fog_ao = .{ @embedFile("shaders/pbr-lit-fog-ao.frag.spv"), @embedFile("shaders/pbr-lit-fog-ao.frag.msl") };
+    pub const pbr_lit_fog_ao_mask = .{ @embedFile("shaders/pbr-lit-fog-ao-mask.frag.spv"), @embedFile("shaders/pbr-lit-fog-ao-mask.frag.msl") };
+    pub const ao = .{ @embedFile("shaders/ao.frag.spv"), @embedFile("shaders/ao.frag.msl") };
+    pub const ao_blur = .{ @embedFile("shaders/ao-blur.frag.spv"), @embedFile("shaders/ao-blur.frag.msl") };
+    pub const dof = .{ @embedFile("shaders/dof.frag.spv"), @embedFile("shaders/dof.frag.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
@@ -156,6 +167,7 @@ test {
     _ = @import("tests/scene3d.zig");
     _ = @import("tests/lights3d.zig");
     _ = @import("tests/fog3d.zig");
+    _ = @import("tests/ao3d.zig");
     _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/post.zig");
     _ = @import("src/gpu/light.zig");

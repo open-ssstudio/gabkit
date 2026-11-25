@@ -120,6 +120,13 @@ pub const Effect = struct {
         return @bitCast(c.gk_efk_effect_unsupported(self.ptr));
     }
 
+    /// Replaces the soft particle distances of every rendered node (world units): the fade is `distance` deep where a particle meets
+    /// the scene's geometry, `near` and `near_offset` fade it out in front of the camera as in the Effekseer editor. All zero turns
+    /// the fade off. It only draws when the manager's camera was set with `Manager.setSceneCamera`.
+    pub fn setSoftDistance(self: Effect, far: f32, near: f32, near_offset: f32) void {
+        c.gk_efk_effect_set_soft_distance(self.ptr, far, near, near_offset);
+    }
+
     /// The effect file's format version. Effekseer applies `LoadOptions.magnification` to a node's parameters only from
     /// version 8 (a few, like a model's size, follow it earlier); for older files scale the playing instance with
     /// `Manager.setScale` or re-export the effect from a current editor.
@@ -333,6 +340,22 @@ pub const Manager = struct {
     /// (as `lookAt` makes it) and takes the winding from the sign of view times projection; see docs/effects.md.
     pub fn setCamera(self: Manager, view: *const [16]f32, projection: *const [16]f32) void {
         c.gk_efk_set_camera(self.ptr, view, projection);
+    }
+
+    /// Sets the camera from a 3D scene's `Camera` and turns on soft particles: effects whose nodes have a soft particle
+    /// distance fade where they meet the geometry of the scene drawn under them. The scene must have
+    /// `Scene3d.soft_particles` set, the effects' layer must come after the scene's in the frame, and the scene must fill
+    /// the target (docs/effects.md "Soft particles"); with no such scene in the frame the effects draw without the fade.
+    /// `setCamera` and `setPixelCamera` turn the fade off again.
+    pub fn setSceneCamera(self: Manager, camera: host.scene3d.Camera) void {
+        // Effekseer's vertex shaders negate clip y (see `setPixelCamera`), so the matrix is the Vulkan-clip one: the same
+        // reversed-Z depth as the scene's, with y flipped.
+        var cam = camera;
+        cam.clip = .vulkan;
+        const view = camera.viewMatrix().m;
+        const projection = cam.projectionMatrix().m;
+        c.gk_efk_set_camera(self.ptr, &view, &projection);
+        c.gk_efk_set_soft_particles(self.ptr, true);
     }
 
     /// Advances every playing effect by `delta_seconds` (Effekseer counts 60 frames per second).

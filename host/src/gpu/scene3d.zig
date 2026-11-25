@@ -294,6 +294,85 @@ pub const FogHint = struct {
     vat: bool = false,
 };
 
+/// How many horizon slices and steps the occlusion takes per pixel (`Ao3d.quality`): 2 x 3, 3 x 4, 4 x 6 and 6 x 8.
+pub const AoQuality = enum { low, medium, high, ultra };
+
+/// Screen-space ambient occlusion (ground-truth AO over the depth buffer, docs/3d.md "Ambient occlusion"). It darkens the
+/// ambient and indirect light of opaque and alpha-tested surfaces, never the sun or the point lights, and runs before the fog.
+pub const Ao3d = struct {
+    /// How far an occluder darkens a surface, in world units.
+    radius: f32 = 0.5,
+    /// 0 turns the occlusion off, 1 is the plain horizon integral, more darkens further.
+    intensity: f32 = 1,
+    /// The outer part of the radius over which an occluder fades out, 0.05 to 1 (0.5: the outer half).
+    falloff: f32 = 0.5,
+    quality: AoQuality = .medium,
+    /// The occlusion is computed at half the target's resolution in each axis (a quarter of the pixels) and upsampled by the
+    /// depth-aware blur; false computes it at full resolution.
+    half_resolution: bool = true,
+};
+
+/// What `Drawer.prepareAo` builds ahead of a frame that has occlusion: the textures for the viewport, the depth texture
+/// the scene's pass can read and the pipelines of the scene shapes the game draws.
+pub const AoHint = struct {
+    half_resolution: bool = true,
+    /// The physical pixels of the pass target the scene renders into; 0 x 0 means 1280 x 720.
+    viewport: [2]u32 = .{ 0, 0 },
+    lit: bool = true,
+    skinned: bool = false,
+    vat: bool = false,
+    /// The scene is fogged.
+    fog: bool = false,
+};
+
+/// Taps per pixel of the depth of field's gather: 12, 24 and 48.
+pub const DofQuality = enum { low, medium, high };
+
+/// A thin lens (perspective cameras). The circle of confusion follows the physical formula for a lens of this focal length and
+/// f-number focused at `focus_distance` on a sensor of this height; the units are the world's (metres for the defaults).
+pub const DofLens = struct {
+    focus_distance: f32 = 10,
+    focal_length: f32 = 0.05,
+    f_number: f32 = 2.8,
+    sensor_height: f32 = 0.024,
+};
+
+/// A band of the screen (orthographic tilt-shift): in focus within `half_width` of `center`, then blurring over `falloff`,
+/// all as fractions of the viewport's height from its top. Pixels above the band are behind the focus, those below in front.
+pub const DofBand = struct { center: f32 = 0.5, half_width: f32 = 0.15, falloff: f32 = 0.25 };
+
+/// A world plane through `point` with `normal`: in focus within `half_width` of it (world units), blurring over `falloff`. The
+/// normal's side is the far side. A ground plane through the hero with an upward normal makes the usual miniature look.
+pub const DofPlane = struct { point: [3]f32 = .{ 0, 0, 0 }, normal: [3]f32 = .{ 0, 1, 0 }, half_width: f32 = 1, falloff: f32 = 4 };
+
+pub const DofFocus = union(enum) { lens: DofLens, band: DofBand, plane: DofPlane };
+
+/// Depth of field on the HDR world colour (docs/3d.md "Depth of field"): after the scene and the fog, before bloom and the
+/// tonemap, at the world target's resolution. Only a scene inside a `post_world` bracket has it, and one scene per frame.
+pub const Dof3d = struct {
+    focus: DofFocus,
+    /// The largest blur radius in pixels of the world target (0.5 to 32).
+    max_radius: f32 = 6,
+    quality: DofQuality = .medium,
+    /// A blurred foreground also spreads over the sharp pixels behind it (costs nothing, but softens silhouettes).
+    near_spread: bool = false,
+};
+
+/// What `Drawer.prepareDof` builds: the pass and the target for a world target of this size and format, and the depth texture the
+/// scene keeps for it.
+pub const DofHint = struct {
+    /// The world target's physical pixels; 0 x 0 means 1280 x 720.
+    viewport: [2]u32 = .{ 0, 0 },
+    /// The world target is RGBA16F (the HDR path); false is the RGBA8 fallback.
+    hdr: bool = true,
+};
+
+/// What `Drawer.prepareSoftParticles` builds ahead of a frame with soft particles: the depth texture the scene keeps.
+pub const SoftHint = struct {
+    /// The physical pixels of the pass target the scene renders into; 0 x 0 means 1280 x 720.
+    viewport: [2]u32 = .{ 0, 0 },
+};
+
 pub const Scene3d = struct {
     /// Its projection and view; the aspect is replaced by the viewport's and the clip space by the drawer's.
     camera: Camera,
@@ -312,6 +391,15 @@ pub const Scene3d = struct {
     /// Volumetric fog lit by the sun, the lights and the ambient and drawn into every pass of the scene. Null: none. One fogged
     /// scene per frame shares the volume; a second one draws unfogged (`Stats.fog_refused`).
     fog: ?Fog3d = null,
+    /// Screen-space ambient occlusion, applied to the ambient light before the fog. Null: none. One scene per frame has it; a
+    /// second one draws without (`Stats.ao_refused`).
+    ao: ?Ao3d = null,
+    /// Depth of field on the world colour; see `Dof3d`. Null: none.
+    dof: ?Dof3d = null,
+    /// The scene's depth is kept for the Effekseer layers after it, which fade soft particles against it (docs/effects.md
+    /// "Soft particles"; `efk.Manager.setSceneCamera`). It costs the depth's store and its memory, like depth of field; one scene
+    /// per frame has it (`Stats.soft_refused`), and not together with depth of field on another scene.
+    soft_particles: bool = false,
 };
 
 /// A view a UI node can show (`ui.draw.Command.view3d`): called once per frame with the node's size in pixels.
@@ -552,7 +640,26 @@ const Pipes = struct {
 };
 
 /// `fog` holds the fog variants (pbr-fog*, pbr-lit-fog*, billboard-fog*) of the same pipelines, built by `ensureFog`.
-const PipeSet = struct { format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID, pipes: Pipes = .{}, fog: Pipes = .{} };
+/// `ao` and `ao_fog` hold the occlusion variants (pbr-*-ao*) of the opaque and alpha-tested pipelines, plain and fogged, built by `ensureAo`.
+const PipeSet = struct { format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID, pipes: Pipes = .{}, fog: Pipes = .{}, ao: Pipes = .{}, ao_fog: Pipes = .{} };
+
+/// The pipeline slots the occlusion variants fill, by the layout of `anim_mask` and `lit_mask`: variants 0 to 3 (opaque and
+/// alpha-tested, single and double sided).
+const ao_skin_mask: u32 = (1 << 8) - 1;
+const ao_vat_mask: u32 = 0b1111 << (variant_count * 2);
+const ao_lit_mesh_mask: u32 = (1 << 4) - 1;
+const ao_lit_skin_mask: u32 = ((1 << 8) - 1) << variant_count;
+const ao_lit_vat_mask: u32 = 0b1111 << (variant_count * 3);
+/// What the scenes with occlusion have asked for, like `anim_mask`, `lit_mask` and the fog's.
+const AoMasks = struct { anim: u32 = 0, lit: u32 = 0, fog_anim: u32 = 0, fog_lit: u32 = 0 };
+const ao_format = sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+
+/// The occlusion pass's uniform (ao.frag, std140).
+const AoUniform = extern struct { inv_proj: [16]f32, box: [4]f32, radius: [4]f32, setup: [4]f32, scale: [4]f32 };
+/// The denoise's (ao-blur.frag).
+const AoBlurUniform = extern struct { step_uv: [4]f32, clip_map: [4]f32 };
+/// The depth of field's (dof.frag).
+const DofUniform = extern struct { inv_view_proj: [16]f32, clip_map: [4]f32, box: [4]f32, mode: [4]f32, a: [4]f32, plane: [4]f32, b: [4]f32 };
 
 /// A grow-only GPU buffer with its upload staging, one per slot (the slot's fence guards both).
 const Buf = struct {
@@ -586,7 +693,8 @@ const Buf = struct {
 
 const SlotBuffers = struct { records: Buf = .{}, vertices: Buf = .{}, palette: Buf = .{}, lit: Buf = .{} };
 
-const DepthTarget = struct { w: u32 = 0, h: u32 = 0, texture: ?*sdl.SDL_GPUTexture = null, used: u64 = 0 };
+/// `readable`: the texture can be sampled (a scene with occlusion renders into it); such a texture is never shared with a scene that cannot.
+const DepthTarget = struct { w: u32 = 0, h: u32 = 0, texture: ?*sdl.SDL_GPUTexture = null, used: u64 = 0, readable: bool = false };
 
 const ViewTarget = struct {
     id: u16 = 0,
@@ -642,6 +750,17 @@ pub const SceneDraw = struct {
     shadow_end: u32 = 0,
     /// The scene has the frame's fog: its passes draw through the fog pipelines.
     fog: bool = false,
+    /// The scene keeps its depth for the effects layers after it.
+    soft: bool = false,
+    /// The occlusion and depth of field the scene was accepted with (sanitised), with what their passes need: the projection
+    /// alone, the view depth to clip map (`clipMap`), whether the camera is orthographic.
+    ao: ?Ao3d = null,
+    dof: ?Dof3d = null,
+    proj: [16]f32 = Mat4.identity.m,
+    clip_map: [4]f32 = @splat(0),
+    ortho: bool = false,
+    /// The scene's depth texture is sampled (by the occlusion, the depth of field or a soft particle layer) and so stored.
+    depth_sampled: bool = false,
 };
 
 /// Bytes `stage` left in the slot's staging buffers, for the copy pass.
@@ -707,6 +826,24 @@ pub const Stats = struct {
     fog_modulation_ignored: u32 = 0,
     fog_grid: [3]u32 = .{ 0, 0, 0 },
     fog_bytes: u64 = 0,
+    /// Ambient occlusion: scenes drawn with it, scenes refused (a second one in the frame) or unsupported (the device cannot
+    /// sample depth or render R8, or its resources failed), the render passes recorded for it (depth prepass, occlusion, two
+    /// blurs), the prepass's draw calls and the textures' bytes.
+    ao_scenes: u32 = 0,
+    ao_refused: u32 = 0,
+    ao_unsupported: u32 = 0,
+    ao_passes: u32 = 0,
+    ao_prepass_draws: u32 = 0,
+    ao_bytes: u64 = 0,
+    /// Depth of field: scenes drawn with it, scenes refused (a second one) or ignored (outside a `post_world` bracket), the
+    /// passes recorded and the bytes of its target and kept depth texture.
+    dof_scenes: u32 = 0,
+    dof_refused: u32 = 0,
+    dof_ignored: u32 = 0,
+    soft_scenes: u32 = 0,
+    soft_refused: u32 = 0,
+    dof_passes: u32 = 0,
+    dof_bytes: u64 = 0,
 };
 
 pub const max_lights = lights3d.max_lights;
@@ -827,6 +964,43 @@ pub const State = struct {
     fog_last: u64 = 0,
     fog_prev: struct { view_proj: [16]f32 = Mat4.identity.m, map: [4]f32 = @splat(0), clip_map: [4]f32 = @splat(0) } = .{},
 
+    // Ambient occlusion (docs/3d.md "Ambient occlusion").
+    /// `unsupported` once the device cannot sample depth or render R8, or an occlusion resource failed.
+    ao_state: FogState = .unknown,
+    /// The frame's one scene with occlusion, and the target size (and resolution) this frame's occlusion wants (0: none).
+    ao_frame: ?u32 = null,
+    ao_need: [2]u32 = .{ 0, 0 },
+    ao_need_half: bool = true,
+    /// The raw occlusion and its horizontal blur (the occlusion's size) and the final texture the lit shaders sample (the
+    /// target's size), all R8.
+    ao_tex: [3]?*sdl.SDL_GPUTexture = @splat(null),
+    ao_size: [2]u32 = .{ 0, 0 },
+    ao_half: bool = true,
+    ao_bytes: u64 = 0,
+    /// The occlusion pass and the blur pass (both into R8).
+    ao_gen: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    ao_blur: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    ao_masks: AoMasks = .{},
+    ao_plain: bool = false,
+    ao_fogged: bool = false,
+
+    // Depth of field (docs/3d.md "Depth of field").
+    dof_state: FogState = .unknown,
+    /// The frame's one scene with depth of field; the world target's size and format it wants (0: none).
+    dof_frame: ?u32 = null,
+    dof_need: [2]u32 = .{ 0, 0 },
+    dof_need_format: sdl.SDL_GPUTextureFormat = hdr_format,
+    /// The pass's result, in the world target's size and format, and the pass by pipeline index (`pipeIndex` 2 the HDR
+    /// world, 0 the RGBA8 one).
+    dof_tex: ?*sdl.SDL_GPUTexture = null,
+    dof_size: [2]u32 = .{ 0, 0 },
+    dof_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
+    dof_pipes: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    /// The depth texture of the scene that has depth of field or soft particles: kept for what reads it after the scene, never shared.
+    kept_depth: DepthTarget = .{},
+    /// The frame's one scene with soft particles.
+    soft_frame: ?u32 = null,
+
     pub fn init(a: std.mem.Allocator, headless: bool) State {
         return .{ .a = a, .headless = headless };
     }
@@ -836,9 +1010,15 @@ pub const State = struct {
             for (s.pipes) |set| {
                 set.pipes.deinit(device);
                 set.fog.deinit(device);
+                set.ao.deinit(device);
+                set.ao_fog.deinit(device);
             }
             s.fog_volumes.release(device);
             for (s.fog_compute) |h| if (h) |x| sdl.SDL_ReleaseGPUComputePipeline(device.handle, x);
+            for (s.ao_tex) |t| if (t) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
+            for ([_]?*sdl.SDL_GPUGraphicsPipeline{ s.ao_gen, s.ao_blur, s.dof_pipes[0], s.dof_pipes[1] }) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+            if (s.dof_tex) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            if (s.kept_depth.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             for (s.shadow_pipes) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             if (s.atlas) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (s.atlas_sampler) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
@@ -924,6 +1104,11 @@ pub const State = struct {
         s.atlas_need = .{ 0, 0 };
         s.fog_frame = null;
         s.fog_need = .{ 0, 0, 0 };
+        s.ao_frame = null;
+        s.ao_need = .{ 0, 0 };
+        s.dof_frame = null;
+        s.dof_need = .{ 0, 0 };
+        s.soft_frame = null;
         s.stats = .{};
     }
 
@@ -1448,6 +1633,8 @@ pub const State = struct {
         for ([_]gk_mesh.format.Filter{ .nearest, .linear }) |f| _ = try s.sampler(device, .clamp, .clamp, f, false);
         s.pipes[index].pipes.deinit(device);
         s.pipes[index].fog.deinit(device);
+        s.pipes[index].ao.deinit(device);
+        s.pipes[index].ao_fog.deinit(device);
         s.pipes[index] = .{ .format = format, .pipes = made };
         s.ready = true;
         if (s.fog_state == .unknown) s.fog_state = if (fogSupported(device)) .ready else .unsupported;
@@ -2055,6 +2242,18 @@ pub const State = struct {
             };
         }
         s.stats.draws += draws_end - draws_begin;
+        const index: u32 = @intCast(s.scenes.items.len);
+        const ao_set = s.acceptAo(scene.ao, draws_end != draws_begin, index);
+        const dof_set = s.acceptDof(scene.dof, draws_end != draws_begin, index);
+        const soft_set = s.acceptSoft(scene.soft_particles, draws_end != draws_begin, index);
+        if (ao_set != null) {
+            for (s.draws.items[draws_begin..draws_end]) |*d| {
+                s.noteAoDraw(d, lit_surface, fog_on);
+                if (fog_on) s.noteAoDraw(d, lit_surface, false);
+            }
+            if (fog_on) s.ao_fogged = true;
+            s.ao_plain = true;
+        }
         try s.scenes.append(s.a, .{
             .view_proj = vproj.m,
             .scene = .{
@@ -2075,8 +2274,15 @@ pub const State = struct {
             .shadow_begin = if (lit) |l| l.shadow_begin else 0,
             .shadow_end = if (lit) |l| l.shadow_end else 0,
             .fog = fog_on,
+            .ao = ao_set,
+            .dof = dof_set,
+            .proj = cam.projectionMatrix().m,
+            .clip_map = clipMap(vproj, view),
+            .ortho = ortho,
+            .soft = soft_set,
+            .depth_sampled = ao_set != null or dof_set != null or soft_set,
         });
-        return @intCast(s.scenes.items.len - 1);
+        return index;
     }
 
     // -- lights and shadows -------------------------------------------------------------------------------------------
@@ -2306,6 +2512,547 @@ pub const State = struct {
 
     // -- volumetric fog -----------------------------------------------------------------------------------------------
 
+    // -- ambient occlusion and depth of field -------------------------------------------------------------------------
+
+    fn aoSupported(device: dev.Device) bool {
+        return sdl.SDL_GPUTextureSupportsFormat(device.handle, depth_format, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER) and
+            sdl.SDL_GPUTextureSupportsFormat(device.handle, ao_format, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    }
+
+    fn sanitizeAo(in: Ao3d) Ao3d {
+        var a = in;
+        a.radius = std.math.clamp(finiteOr(a.radius, 0.5), 0.01, 1000);
+        a.intensity = std.math.clamp(finiteOr(a.intensity, 1), 0, 4);
+        a.falloff = std.math.clamp(finiteOr(a.falloff, 0.5), 0.05, 1);
+        return a;
+    }
+
+    /// Clamps every number of the depth of field to a range its shader is defined on; null when there is nothing to blur.
+    fn sanitizeDof(in: Dof3d) ?Dof3d {
+        var d = in;
+        d.max_radius = std.math.clamp(finiteOr(d.max_radius, 6), 0, 32);
+        if (d.max_radius < 0.5) return null;
+        switch (d.focus) {
+            .lens => |*l| {
+                l.focal_length = std.math.clamp(finiteOr(l.focal_length, 0.05), 1e-4, 100);
+                l.focus_distance = std.math.clamp(finiteOr(l.focus_distance, 10), l.focal_length * 1.01, 1e6);
+                l.f_number = std.math.clamp(finiteOr(l.f_number, 2.8), 0.5, 64);
+                l.sensor_height = std.math.clamp(finiteOr(l.sensor_height, 0.024), 1e-4, 100);
+            },
+            .band => |*b| {
+                b.center = std.math.clamp(finiteOr(b.center, 0.5), 0, 1);
+                b.half_width = std.math.clamp(finiteOr(b.half_width, 0.15), 0, 1);
+                b.falloff = std.math.clamp(finiteOr(b.falloff, 0.25), 0.001, 1);
+            },
+            .plane => |*p| {
+                const n = Vec3.init(finiteOr(p.normal[0], 0), finiteOr(p.normal[1], 1), finiteOr(p.normal[2], 0)).normalize(Vec3.unit_y);
+                p.normal = .{ n.x, n.y, n.z };
+                for (&p.point) |*c| c.* = std.math.clamp(finiteOr(c.*, 0), -1e6, 1e6);
+                p.half_width = std.math.clamp(finiteOr(p.half_width, 1), 0, 1e6);
+                p.falloff = std.math.clamp(finiteOr(p.falloff, 4), 1e-3, 1e6);
+            },
+        }
+        return d;
+    }
+
+    /// Takes the frame's one scene with occlusion: the sanitised settings, or null when the scene has none, nothing to draw, a
+    /// device that cannot run it, or another scene got there first.
+    fn acceptAo(s: *State, in: ?Ao3d, draws: bool, index: u32) ?Ao3d {
+        const a = sanitizeAo(in orelse return null);
+        if (a.intensity <= 0 or !draws) return null;
+        if (s.ao_state == .unsupported) {
+            s.stats.ao_unsupported += 1;
+            return null;
+        }
+        if (s.ao_frame != null) {
+            s.stats.ao_refused += 1;
+            return null;
+        }
+        s.ao_frame = index;
+        s.stats.ao_scenes += 1;
+        return a;
+    }
+
+    fn acceptDof(s: *State, in: ?Dof3d, draws: bool, index: u32) ?Dof3d {
+        const d = sanitizeDof(in orelse return null) orelse return null;
+        if (!draws) return null;
+        if (s.dof_state == .unsupported) return null;
+        // One kept depth texture: another scene that keeps its depth for soft particles has it.
+        if (s.dof_frame != null or (s.soft_frame != null and s.soft_frame.? != index)) {
+            s.stats.dof_refused += 1;
+            return null;
+        }
+        s.dof_frame = index;
+        s.stats.dof_scenes += 1;
+        return d;
+    }
+
+    fn acceptSoft(s: *State, on: bool, draws: bool, index: u32) bool {
+        if (!on or !draws or s.headless) return false;
+        if (s.soft_frame != null or (s.dof_frame != null and s.dof_frame.? != index)) {
+            s.stats.soft_refused += 1;
+            return false;
+        }
+        s.soft_frame = index;
+        s.stats.soft_scenes += 1;
+        return true;
+    }
+
+    /// The depth of the frame's scene with soft particles, for the effects layers drawn after it; null without one.
+    pub fn softDepth(s: *const State) ?*sdl.SDL_GPUTexture {
+        const index = s.soft_frame orelse return null;
+        return s.scenes.items[index].depth;
+    }
+
+    /// Builds the kept depth texture for a target of the hint's size, now (`Drawer.prepareSoftParticles`). Frame boundary only.
+    pub fn prepareSoft(s: *State, device: dev.Device, hint: SoftHint) !void {
+        _ = try s.keptDepth(device, if (hint.viewport[0] != 0) hint.viewport[0] else 1280, if (hint.viewport[1] != 0) hint.viewport[1] else 720);
+        s.stats.dof_bytes = s.dofBytes();
+    }
+
+    /// Records which pipelines a drawn primitive needs of the occlusion variants and of the depth-only prepass.
+    fn noteAoDraw(s: *State, d: *const Draw, lit: bool, fogged: bool) void {
+        if (d.kind == .billboard or d.variant >= 4) return;
+        const wide = d.kind == .skin and s.meshes.items[d.mesh].rec.?.prims[d.prim].skin_wide;
+        const bit: u32 = switch (d.kind) {
+            .mesh => if (lit) litMeshBit(d.variant) else 0,
+            .skin => if (lit) litSkinBit(d.variant, wide) else skinBit(d.variant, wide),
+            .vat => if (lit) litVatBit(d.variant) else vatBit(d.variant),
+            .billboard => 0,
+        };
+        const m = &s.ao_masks;
+        if (fogged) {
+            if (lit) m.fog_lit |= bit else m.fog_anim |= bit;
+        } else {
+            if (lit) m.lit |= bit else m.anim |= bit;
+        }
+        const kind: u32 = switch (d.kind) {
+            .mesh => 0,
+            .skin => if (wide) 2 else 1,
+            .vat => 3,
+            .billboard => unreachable,
+        };
+        s.shadow_mask |= shadowBit(kind, d.variant >> 1 == 1);
+    }
+
+    /// Sizes the frame's occlusion textures from the physical pixels its scene renders into (`bindDepth` has set them).
+    fn sizeAo(s: *State) void {
+        const index = s.ao_frame orelse return;
+        const sc = &s.scenes.items[index];
+        if (sc.depth_size[0] == 0) return;
+        s.ao_need = sc.depth_size;
+        s.ao_need_half = sc.ao.?.half_resolution;
+    }
+
+    fn aoPipesFor(s: *const State, format: sdl.SDL_GPUTextureFormat, fog: bool) ?Pipes {
+        const set = s.pipes[pipeIndex(format)];
+        if (set.format != format) return null;
+        return if (fog) set.ao_fog else set.ao;
+    }
+
+    pub const AoInfo = struct { state: FogState, size: [2]u32, half: bool, bytes: u64 };
+
+    pub fn aoInfo(s: *const State) AoInfo {
+        return .{ .state = s.ao_state, .size = s.ao_size, .half = s.ao_half, .bytes = s.ao_bytes };
+    }
+
+    /// Builds what a scene with occlusion needs, now (`Drawer.prepareAo`): the textures for the hint's viewport, the occlusion
+    /// and blur pipelines, the variants of the scene shapes the hint names and the depth-only prepass pipelines, and a
+    /// readable depth texture of the viewport's size. Frame boundary only; the masks only grow.
+    pub fn prepareAo(s: *State, device: dev.Device, hint: AoHint) !void {
+        if (s.ao_state == .unknown) s.ao_state = if (aoSupported(device)) .ready else .unsupported;
+        if (s.ao_state == .unsupported) return;
+        const w = if (hint.viewport[0] != 0) hint.viewport[0] else 1280;
+        const h = if (hint.viewport[1] != 0) hint.viewport[1] else 720;
+        s.ao_need = .{ w, h };
+        s.ao_need_half = hint.half_resolution;
+        defer s.ao_need = .{ 0, 0 };
+        s.ao_plain = true;
+        s.ao_fogged = s.ao_fogged or hint.fog;
+        s.shadow_mask |= 0b11;
+        const m = &s.ao_masks;
+        if (hint.lit) {
+            m.lit |= ao_lit_mesh_mask;
+            if (hint.fog) m.fog_lit |= ao_lit_mesh_mask;
+        }
+        if (hint.skinned) {
+            m.anim |= ao_skin_mask;
+            m.lit |= if (hint.lit) ao_lit_skin_mask else 0;
+            if (hint.fog) {
+                m.fog_anim |= ao_skin_mask;
+                m.fog_lit |= if (hint.lit) ao_lit_skin_mask else 0;
+            }
+            s.shadow_mask |= 0b111100;
+        }
+        if (hint.vat) {
+            m.anim |= ao_vat_mask;
+            m.lit |= if (hint.lit) ao_lit_vat_mask else 0;
+            if (hint.fog) {
+                m.fog_anim |= ao_vat_mask;
+                m.fog_lit |= if (hint.lit) ao_lit_vat_mask else 0;
+            }
+            s.shadow_mask |= 0b11000000;
+        }
+        _ = try s.depthFor(device, w, h, true);
+        try s.ensureShadow(device);
+        try s.ensureAo(device);
+    }
+
+    /// Creates the occlusion textures, pipelines and pipeline variants the frame needs, at the frame boundary. A failure turns
+    /// the occlusion off for good and gives the scenes the pipelines they would have used without it.
+    fn ensureAo(s: *State, device: dev.Device) !void {
+        if (s.ao_state == .unknown and (s.ao_need[0] != 0 or s.ao_frame != null)) s.ao_state = if (aoSupported(device)) .ready else .unsupported;
+        if (s.ao_state == .unsupported) {
+            if (s.ao_frame != null) {
+                s.stats.ao_unsupported += 1;
+                s.stats.ao_scenes = 0;
+            }
+            return;
+        }
+        if (s.ao_need[0] == 0 and !s.ao_plain) return;
+        // A fog that failed already drew its scenes unfogged.
+        if (s.fog_state == .unsupported) {
+            s.ao_masks.anim |= s.ao_masks.fog_anim;
+            s.ao_masks.lit |= s.ao_masks.fog_lit;
+            s.ao_plain = true;
+        }
+        s.makeAo(device) catch |err| switch (err) {
+            error.TextureCreation, error.PipelineCreation, error.ShaderCreation => {
+                sdl.SDL_Log("GabKit ambient occlusion off: creating its resources failed: %s", sdl.SDL_GetError());
+                s.ao_state = .unsupported;
+                for (&s.ao_tex) |*t| {
+                    if (t.*) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
+                    t.* = null;
+                }
+                s.ao_size = .{ 0, 0 };
+                s.ao_bytes = 0;
+                s.stats.ao_unsupported += s.stats.ao_scenes;
+                s.stats.ao_scenes = 0;
+            },
+            else => return err,
+        };
+        s.stats.ao_bytes = s.ao_bytes;
+    }
+
+    fn aoTextureSize(size: [2]u32, half: bool) [2]u32 {
+        return if (half) .{ (size[0] + 1) / 2, (size[1] + 1) / 2 } else size;
+    }
+
+    fn makeAo(s: *State, device: dev.Device) !void {
+        const need = s.ao_need;
+        if (need[0] != 0 and (s.ao_tex[0] == null or !std.mem.eql(u32, &s.ao_size, &need) or s.ao_half != s.ao_need_half)) {
+            const small = aoTextureSize(need, s.ao_need_half);
+            const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
+            var made: [3]?*sdl.SDL_GPUTexture = @splat(null);
+            errdefer for (made) |t| if (t) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
+            made[0] = try device.image(small[0], small[1], 1, ao_format, usage, false);
+            made[1] = try device.image(small[0], small[1], 1, ao_format, usage, false);
+            made[2] = try device.image(need[0], need[1], 1, ao_format, usage, false);
+            // Frames in flight may still read the old ones; SDL frees them when those finish.
+            for (s.ao_tex) |t| if (t) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
+            s.ao_tex = made;
+            s.ao_size = need;
+            s.ao_half = s.ao_need_half;
+            s.ao_bytes = 2 * dev.textureBytes(small[0], small[1], 1, 1, ao_format) + dev.textureBytes(need[0], need[1], 1, 1, ao_format);
+        }
+        if (s.ao_gen == null) {
+            dev.Guard.pipelineCreation();
+            const vs = try pipeline.shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+            const gen = try pipeline.shader(device, host.shaders.ao, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, gen);
+            const blur = try pipeline.shader(device, host.shaders.ao_blur, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, blur);
+            s.ao_gen = try createFullscreen(device, vs, gen, ao_format);
+            s.ao_blur = try createFullscreen(device, vs, blur, ao_format);
+        }
+        for (&s.pipes) |*set| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            if (s.ao_plain) try s.makeAoSet(device, set, false);
+            if (s.ao_fogged and s.fog_state != .unsupported) try s.makeAoSet(device, set, true);
+        }
+    }
+
+    /// A fullscreen-triangle pipeline (post.vert, no vertex input, no depth) into one colour target, opaque.
+    fn createFullscreen(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
+        const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format }};
+        return sdl.SDL_CreateGPUGraphicsPipeline(device.handle, &.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
+            .primitive_type = sdl.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+            .rasterizer_state = .{ .cull_mode = sdl.SDL_GPU_CULLMODE_NONE, .enable_depth_clip = true },
+            .target_info = .{ .color_target_descriptions = &color, .num_color_targets = color.len },
+        }) orelse error.PipelineCreation;
+    }
+
+    /// The occlusion variants of `set`'s opaque and alpha-tested pipelines (plain or fogged): the static ones always, the lit,
+    /// skinned and VAT ones the scenes asked for (`ao_masks`).
+    fn makeAoSet(s: *State, device: dev.Device, set: *PipeSet, fog: bool) !void {
+        const out = if (fog) &set.ao_fog else &set.ao;
+        const anim = if (fog) s.ao_masks.fog_anim else s.ao_masks.anim;
+        const litm = if (fog) s.ao_masks.fog_lit else s.ao_masks.lit;
+        var missing = false;
+        for (out.mesh[0..4]) |p| missing = missing or p == null;
+        for (out.lit, 0..) |p, k| missing = missing or (p == null and litm & (@as(u32, 1) << @intCast(k)) != 0);
+        for (out.skin, 0..) |p, k| missing = missing or (p == null and anim & (@as(u32, 1) << @intCast(k)) != 0);
+        for (out.vat, 0..) |p, k| missing = missing or (p == null and anim & (@as(u32, 1) << @intCast(variant_count * 2 + k)) != 0);
+        if (!missing) return;
+        dev.Guard.pipelineCreation();
+        const mvs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
+        const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
+        const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
+        const unlit = if (fog) [2][2][]const u8{ host.shaders.pbr_fog_ao, host.shaders.pbr_fog_ao_mask } else [2][2][]const u8{ host.shaders.pbr_ao, host.shaders.pbr_ao_mask };
+        const lit = if (fog) [2][2][]const u8{ host.shaders.pbr_lit_fog_ao, host.shaders.pbr_lit_fog_ao_mask } else [2][2][]const u8{ host.shaders.pbr_lit_ao, host.shaders.pbr_lit_ao_mask };
+        const extra: u32 = @intFromBool(fog);
+        for (0..2) |mode| {
+            // The material's five textures, the fog volume, the occlusion; Scene, Material and, fogged, FogApply.
+            const ufs = try pipeline.shader(device, unlit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 6 + extra, 2 + extra, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, ufs);
+            // Plus the shadow atlas, and the light buffer.
+            const lfs = try pipeline.shader(device, lit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7 + extra, 2 + extra, 1);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, lfs);
+            for (0..2) |double| {
+                const variant: u8 = @intCast(mode * 2 + double);
+                const dbl = double == 1;
+                if (out.mesh[variant] == null) out.mesh[variant] = try createMesh(device, mvs, ufs, set.format, false, dbl);
+                for (0..2) |wide| {
+                    const k = variant * 2 + wide;
+                    if (out.skin[k] == null and anim & (@as(u32, 1) << @intCast(k)) != 0)
+                        out.skin[k] = try createSkin(device, svs, ufs, set.format, false, dbl, wide == 1);
+                    const bit = litSkinBit(variant, wide == 1);
+                    if (out.lit[@ctz(bit)] == null and litm & bit != 0)
+                        out.lit[@ctz(bit)] = try createSkin(device, svs, lfs, set.format, false, dbl, wide == 1);
+                }
+                if (out.vat[variant] == null and anim & vatBit(variant) != 0)
+                    out.vat[variant] = try createMeshStream(device, vvs, ufs, set.format, false, dbl, null);
+                const mbit = litMeshBit(variant);
+                if (out.lit[@ctz(mbit)] == null and litm & mbit != 0)
+                    out.lit[@ctz(mbit)] = try createMesh(device, mvs, lfs, set.format, false, dbl);
+                const vbit = litVatBit(variant);
+                if (out.lit[@ctz(vbit)] == null and litm & vbit != 0)
+                    out.lit[@ctz(vbit)] = try createMeshStream(device, vvs, lfs, set.format, false, dbl, null);
+            }
+        }
+    }
+
+    /// The occlusion of the scene this frame can be drawn: its textures and pipelines exist at the target's size.
+    fn aoReady(s: *const State, scene: *const SceneDraw, pw: u32, ph: u32) bool {
+        return scene.ao != null and s.ao_state == .ready and s.ao_gen != null and s.ao_blur != null and s.ao_tex[2] != null and
+            s.ao_size[0] == pw and s.ao_size[1] == ph and s.ao_half == scene.ao.?.half_resolution and scene.depth != null;
+    }
+
+    /// The horizon slices and steps of a quality.
+    fn aoSamples(q: AoQuality) [2]f32 {
+        return switch (q) {
+            .low => .{ 2, 3 },
+            .medium => .{ 3, 4 },
+            .high => .{ 4, 6 },
+            .ultra => .{ 6, 8 },
+        };
+    }
+
+    /// The occlusion of the scene: a depth-only prepass of its opaque and alpha-tested draws into the scene's depth texture, the
+    /// horizon search into the R8 texture, then the bilateral blur along x and, along y, into the full-size texture the lit
+    /// shaders read. Four passes before the scene's colour pass; `vp` and `box` are its viewport and clipped rectangle.
+    fn encodeAo(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, vp: [4]f32, box: [4]i32, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
+        const a = scene.ao.?;
+        const pw = s.ao_size[0];
+        const ph = s.ao_size[1];
+        const depth = scene.depth.?;
+        {
+            const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
+                .texture = depth,
+                .clear_depth = 0,
+                .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
+                .store_op = sdl.SDL_GPU_STOREOP_STORE,
+                .stencil_load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
+                .stencil_store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
+            };
+            const pass = sdl.SDL_BeginGPURenderPass(cmd, null, 0, &depth_info);
+            defer sdl.SDL_EndGPURenderPass(pass);
+            sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(box[0]), .y = @floatFromInt(box[1]), .w = @floatFromInt(box[2]), .h = @floatFromInt(box[3]), .min_depth = 0, .max_depth = 1 });
+            sdl.SDL_SetGPUScissor(pass, &.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
+            const view_proj = cropped(scene.view_proj, vp, box);
+            const bufs = s.bufs[slot];
+            var active: ?*sdl.SDL_GPUGraphicsPipeline = null;
+            for (s.draws.items[scene.draws_begin..scene.draws_end]) |*d| {
+                if (d.kind == .billboard or d.variant >= 4) continue;
+                s.depthOnly(cmd, pass, &bufs, d, &view_proj, solid, resolver, &active);
+                s.stats.ao_prepass_draws += 1;
+            }
+        }
+        const half: f32 = if (s.ao_half) 2 else 1;
+        const small = aoTextureSize(.{ pw, ph }, s.ao_half);
+        const nearest = s.billboardSampler(sdl.SDL_GPU_FILTER_NEAREST);
+        const linear = s.billboardSampler(sdl.SDL_GPU_FILTER_LINEAR);
+        const proj = cropped(scene.proj, vp, box);
+        const inv_proj = (Mat4{ .m = proj }).inverse() orelse Mat4.identity;
+        const range = a.falloff * a.radius;
+        const samples = aoSamples(a.quality);
+        const px_per_unit = @abs(scene.proj[5]) * 0.5 * vp[3];
+        const uniform: AoUniform = .{
+            .inv_proj = inv_proj.m,
+            .box = .{ @floatFromInt(box[0]), @floatFromInt(box[1]), @floatFromInt(box[2]), @floatFromInt(box[3]) },
+            .radius = .{ a.radius, a.intensity, -1 / range, (a.radius - range) / range + 1 },
+            .setup = .{ if (scene.ortho) 1 else 0, samples[0], samples[1], half },
+            .scale = .{ px_per_unit, @min(vp[3] * 0.25, 192), 0, 0 },
+        };
+        const blur_rel: f32 = if (scene.ortho) 0 else 0.02;
+        const blur_tol = a.radius * 0.5;
+        // The raw occlusion.
+        s.fullscreenPass(cmd, s.ao_tex[0].?, s.ao_gen.?, &.{.{ .texture = depth, .sampler = nearest }}, &uniform, @sizeOf(AoUniform));
+        // The blur: along x at the occlusion's size, then along y into the full-size texture (at half resolution that is also
+        // the upsample, the depth deciding the weights).
+        const hx: AoBlurUniform = .{ .step_uv = .{ 1 / @as(f32, @floatFromInt(small[0])), 0, blur_tol, blur_rel }, .clip_map = scene.clip_map };
+        s.fullscreenPass(cmd, s.ao_tex[1].?, s.ao_blur.?, &.{ .{ .texture = s.ao_tex[0].?, .sampler = linear }, .{ .texture = depth, .sampler = nearest } }, &hx, @sizeOf(AoBlurUniform));
+        const vy: AoBlurUniform = .{ .step_uv = .{ 0, 1 / @as(f32, @floatFromInt(small[1])), blur_tol, blur_rel }, .clip_map = scene.clip_map };
+        s.fullscreenPass(cmd, s.ao_tex[2].?, s.ao_blur.?, &.{ .{ .texture = s.ao_tex[1].?, .sampler = linear }, .{ .texture = depth, .sampler = nearest } }, &vy, @sizeOf(AoBlurUniform));
+        s.stats.ao_passes += 4;
+    }
+
+    /// One fullscreen triangle into `target` (nothing loaded), reading `inputs` and the fragment uniform `data`.
+    fn fullscreenPass(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture, p: *sdl.SDL_GPUGraphicsPipeline, inputs: []const sdl.SDL_GPUTextureSamplerBinding, data: *const anyopaque, size: u32) void {
+        _ = s;
+        const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
+            .texture = target,
+            .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+        }, 1, null) orelse return;
+        defer sdl.SDL_EndGPURenderPass(pass);
+        sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, inputs.ptr, @intCast(inputs.len));
+        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, data, size);
+        sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    }
+
+    // Depth of field.
+
+    fn dofPipeIndex(format: sdl.SDL_GPUTextureFormat) usize {
+        return @intFromBool(format == hdr_format);
+    }
+
+    /// Builds what depth of field needs for a world target of the hint's size, now (`Drawer.prepareDof`): its target, its
+    /// pipeline and the depth texture the scene keeps. Frame boundary only.
+    pub fn prepareDof(s: *State, device: dev.Device, hint: DofHint) !void {
+        s.dof_need = .{ if (hint.viewport[0] != 0) hint.viewport[0] else 1280, if (hint.viewport[1] != 0) hint.viewport[1] else 720 };
+        s.dof_need_format = if (hint.hdr) hdr_format else dev.rgba;
+        defer s.dof_need = .{ 0, 0 };
+        _ = try s.keptDepth(device, s.dof_need[0], s.dof_need[1]);
+        try s.ensureDof(device);
+    }
+
+    fn ensureDof(s: *State, device: dev.Device) !void {
+        if (s.dof_need[0] == 0 or s.dof_state == .unsupported) {
+            s.stats.dof_bytes = s.dofBytes();
+            return;
+        }
+        s.makeDof(device) catch |err| switch (err) {
+            error.TextureCreation, error.PipelineCreation, error.ShaderCreation => {
+                sdl.SDL_Log("GabKit depth of field off: creating its resources failed: %s", sdl.SDL_GetError());
+                s.dof_state = .unsupported;
+                if (s.dof_tex) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+                s.dof_tex = null;
+                s.dof_size = .{ 0, 0 };
+                s.stats.dof_scenes = 0;
+            },
+            else => return err,
+        };
+        s.stats.dof_bytes = s.dofBytes();
+    }
+
+    fn dofBytes(s: *const State) u64 {
+        var total: u64 = 0;
+        if (s.dof_tex != null) total += dev.textureBytes(s.dof_size[0], s.dof_size[1], 1, 1, s.dof_format);
+        if (s.kept_depth.texture != null) total += dev.textureBytes(s.kept_depth.w, s.kept_depth.h, 1, 1, depth_format);
+        return total;
+    }
+
+    fn makeDof(s: *State, device: dev.Device) !void {
+        const need = s.dof_need;
+        const format = s.dof_need_format;
+        if (s.dof_tex == null or !std.mem.eql(u32, &s.dof_size, &need) or s.dof_format != format) {
+            const texture = try device.image(need[0], need[1], 1, format, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+            if (s.dof_tex) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
+            s.dof_tex = texture;
+            s.dof_size = need;
+            s.dof_format = format;
+        }
+        const at = dofPipeIndex(format);
+        if (s.dof_pipes[at] == null) {
+            dev.Guard.pipelineCreation();
+            const vs = try pipeline.shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+            const fs = try pipeline.shader(device, host.shaders.dof, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            s.dof_pipes[at] = try createFullscreen(device, vs, fs, format);
+        }
+    }
+
+    /// The frame's depth of field can run: its scene's depth, the target and the pipeline exist at one size and format.
+    pub fn dofReady(s: *const State) bool {
+        const index = s.dof_frame orelse return false;
+        const scene = &s.scenes.items[index];
+        return scene.dof != null and s.dof_state != .unsupported and scene.depth != null and s.dof_tex != null and s.dof_pipes[dofPipeIndex(s.dof_format)] != null and
+            s.dof_size[0] == scene.depth_size[0] and s.dof_size[1] == scene.depth_size[1];
+    }
+
+    /// The pass's result: the colour the rest of the chain reads when `dofReady`.
+    pub fn dofTexture(s: *const State) ?*sdl.SDL_GPUTexture {
+        return s.dof_tex;
+    }
+
+    /// Blurs `source` (the world target) by the scene's circle of confusion into the depth-of-field target. One fullscreen
+    /// pass, recorded after the world pass and before the bloom. Returns the passes recorded.
+    pub fn encodeDof(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, source: *sdl.SDL_GPUTexture) usize {
+        if (!s.dofReady()) return 0;
+        const scene = &s.scenes.items[s.dof_frame.?];
+        const d = scene.dof.?;
+        const pw = scene.depth_size[0];
+        const ph = scene.depth_size[1];
+        const sx = @as(f32, @floatFromInt(pw)) / @as(f32, @floatFromInt(scene.target[0]));
+        const sy = @as(f32, @floatFromInt(ph)) / @as(f32, @floatFromInt(scene.target[1]));
+        const vp: [4]f32 = .{ scene.viewport[0] * sx, scene.viewport[1] * sy, scene.viewport[2] * sx, scene.viewport[3] * sy };
+        const box = scissorOf(vp, pw, ph) orelse return 0;
+        const taps: f32 = switch (d.quality) {
+            .low => 12,
+            .medium => 24,
+            .high => 48,
+        };
+        var u: DofUniform = std.mem.zeroes(DofUniform);
+        u.inv_view_proj = Mat4.identity.m;
+        u.clip_map = scene.clip_map;
+        u.box = .{ @floatFromInt(box[0]), @floatFromInt(box[1]), @floatFromInt(box[2]), @floatFromInt(box[3]) };
+        u.mode = .{ 0, d.max_radius, taps, if (d.near_spread) 1 else 0 };
+        switch (d.focus) {
+            .lens => |l| {
+                // radius px = 0.5 * (sensor px per unit) * A * f * S / (S - f) * (1 / S - 1 / depth), with the aperture A = f / N.
+                const aperture = l.focal_length / l.f_number;
+                const k = 0.5 * (vp[3] / l.sensor_height) * aperture * l.focal_length * l.focus_distance / (l.focus_distance - l.focal_length);
+                u.mode[0] = 0;
+                u.a = .{ l.focus_distance, k, 0, 0 };
+            },
+            .band => |b| {
+                u.mode[0] = 1;
+                u.a = .{ b.center, b.half_width, b.falloff, 0 };
+            },
+            .plane => |p| {
+                u.mode[0] = 2;
+                const view_proj = cropped(scene.view_proj, vp, box);
+                u.inv_view_proj = ((Mat4{ .m = view_proj }).inverse() orelse Mat4.identity).m;
+                u.plane = .{ p.normal[0], p.normal[1], p.normal[2], -(p.normal[0] * p.point[0] + p.normal[1] * p.point[1] + p.normal[2] * p.point[2]) };
+                u.b = .{ p.half_width, p.falloff, 0, 0 };
+            },
+        }
+        const nearest = s.billboardSampler(sdl.SDL_GPU_FILTER_NEAREST);
+        const p = s.dof_pipes[dofPipeIndex(s.dof_format)].?;
+        s.fullscreenPass(cmd, s.dof_tex.?, p, &.{ .{ .texture = source, .sampler = nearest }, .{ .texture = scene.depth.?, .sampler = nearest } }, &u, @sizeOf(DofUniform));
+        s.stats.dof_passes += 1;
+        return 1;
+    }
+
     fn fogSupported(device: dev.Device) bool {
         // The 8 x 8 workgroups need 64 threads (Vulkan guarantees 128); 0 means the probe could not read the limit.
         if (device.max_compute_threads != 0 and device.max_compute_threads < 64) return false;
@@ -2396,7 +3143,7 @@ pub const State = struct {
                 rect = .{ m.rect[0], m.rect[1], 1 / w, 1 / h };
             }
         }
-        const outside = if (f.modulation) |m| @max(finiteOr(m.outside, 1), 0) else 1;
+        const outside = if (f.modulation) |m| std.math.clamp(finiteOr(m.outside, 1), 0, fog_max_scale) else 1;
         s.fog_frame = .{
             .scene = scene_index,
             .settings = f,
@@ -3039,29 +3786,47 @@ pub const State = struct {
     // -- GPU: depth targets, views, staging, encoding -----------------------------------------------------------------
 
     /// A depth texture of this size (a small pool; one used this frame is never replaced). Frame boundary only.
-    pub fn depthFor(s: *State, device: dev.Device, w: u32, h: u32) !?*sdl.SDL_GPUTexture {
+    pub fn depthFor(s: *State, device: dev.Device, w: u32, h: u32, readable: bool) !?*sdl.SDL_GPUTexture {
         if (s.headless) return null;
         var free: ?usize = null;
         for (&s.depth, 0..) |*d, i| {
-            if (d.texture != null and d.w == w and d.h == h) {
+            if (d.texture != null and d.w == w and d.h == h and d.readable == readable) {
                 d.used = s.frame;
                 return d.texture;
             }
             if (d.used != s.frame and (free == null or d.used < s.depth[free.?].used)) free = i;
         }
         const at = free orelse return error.TooManyDepthTargets;
-        const texture = try device.image(w, h, 1, depth_format, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, false);
+        const usage = sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | if (readable) sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER else 0;
+        const texture = try device.image(w, h, 1, depth_format, usage, false);
         const slot = &s.depth[at];
         if (slot.texture) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
-        slot.* = .{ .w = w, .h = h, .texture = texture, .used = s.frame };
+        slot.* = .{ .w = w, .h = h, .texture = texture, .used = s.frame, .readable = readable };
         return texture;
     }
 
-    /// Gives scene `index` the depth texture for a target of `pw` x `ph` physical pixels.
-    pub fn bindDepth(s: *State, device: dev.Device, index: u32, pw: u32, ph: u32) !void {
+    /// The depth texture of the frame's scene with depth of field: readable, kept after the scene's pass for the blur, and
+    /// never shared with another scene. Recreated when the size changes.
+    fn keptDepth(s: *State, device: dev.Device, w: u32, h: u32) !?*sdl.SDL_GPUTexture {
+        if (s.headless) return null;
+        const k = &s.kept_depth;
+        if (k.texture != null and k.w == w and k.h == h) return k.texture;
+        const texture = try device.image(w, h, 1, depth_format, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+        if (k.texture) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
+        k.* = .{ .w = w, .h = h, .texture = texture, .readable = true };
+        return texture;
+    }
+
+    /// Gives scene `index` the depth texture for a target of `pw` x `ph` physical pixels (a scene with depth of field a texture
+    /// of its own) and, for one with depth of field, notes the size and `format` of the world target its pass will blur.
+    pub fn bindDepth(s: *State, device: dev.Device, index: u32, pw: u32, ph: u32, format: sdl.SDL_GPUTextureFormat) !void {
         const scene = &s.scenes.items[index];
-        scene.depth = try s.depthFor(device, pw, ph);
+        scene.depth = if (scene.dof != null or scene.soft) try s.keptDepth(device, pw, ph) else try s.depthFor(device, pw, ph, scene.depth_sampled);
         scene.depth_size = .{ pw, ph };
+        if (scene.dof != null) {
+            s.dof_need = .{ pw, ph };
+            s.dof_need_format = format;
+        }
     }
 
     /// The colour target of UI view `id` for a view of `w` x `h` pixels, created on demand. The texture is the size
@@ -3126,6 +3891,9 @@ pub const State = struct {
         try s.ensureLit(device);
         try s.ensureShadow(device);
         try s.ensureAtlas(device);
+        s.sizeAo();
+        try s.ensureAo(device);
+        try s.ensureDof(device);
         const lit = std.mem.sliceAsBytes(s.lit.items);
         const records = std.mem.sliceAsBytes(s.records.items);
         const vertices = std.mem.sliceAsBytes(s.vertices.items);
@@ -3194,11 +3962,15 @@ pub const State = struct {
         // The shadow maps first: a depth-only pass over the atlas, before the colour pass that samples it.
         if (lit and drawable and scene.shadow_end != scene.shadow_begin) s.encodeShadow(cmd, slot, &scene, solid, resolver);
         if (fog_on) s.encodeFog(cmd, slot, &scene, solid, resolver);
+        // The occlusion: the depth prepass, the horizon search and the blur, before the colour pass that samples the result.
+        const ao_pipes: ?Pipes = if (drawable and s.aoReady(&scene, pw, ph)) s.aoPipesFor(format, fog_on) else null;
+        if (ao_pipes != null) s.encodeAo(cmd, slot, &scene, vp, scissor.?, solid, resolver);
+        const ao_texture: ?*sdl.SDL_GPUTexture = if (ao_pipes != null) s.ao_tex[2] else null;
         const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
             .texture = scene.depth,
             .clear_depth = 0,
             .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
-            .store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
+            .store_op = if (scene.depth_sampled) sdl.SDL_GPU_STOREOP_STORE else sdl.SDL_GPU_STOREOP_DONT_CARE,
             .stencil_load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
             .stencil_store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
         };
@@ -3251,7 +4023,8 @@ pub const State = struct {
             .mesh => {
                 const rec = s.meshes.items[d.mesh].rec.?;
                 const prim = rec.prims[d.prim];
-                const p = if (lit) pipe_set.lit[@ctz(litMeshBit(d.variant))] orelse continue else pipe_set.mesh[d.variant] orelse continue;
+                const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
+                const p = if (lit) ps.lit[@ctz(litMeshBit(d.variant))] orelse continue else ps.mesh[d.variant] orelse continue;
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
@@ -3265,7 +4038,7 @@ pub const State = struct {
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, &prim, solid, resolver, lit, fog_texture);
+                s.bindMaterial(pass, &prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null);
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
                 sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
@@ -3274,7 +4047,8 @@ pub const State = struct {
             .skin => {
                 const rec = &s.meshes.items[d.mesh].rec.?;
                 const prim = &rec.prims[d.prim];
-                const p = (if (lit) pipe_set.lit[@ctz(litSkinBit(d.variant, prim.skin_wide))] else pipe_set.skin[@as(usize, d.variant) * 2 + @intFromBool(prim.skin_wide)]) orelse continue;
+                const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
+                const p = (if (lit) ps.lit[@ctz(litSkinBit(d.variant, prim.skin_wide))] else ps.skin[@as(usize, d.variant) * 2 + @intFromBool(prim.skin_wide)]) orelse continue;
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
@@ -3289,7 +4063,7 @@ pub const State = struct {
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture);
+                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null);
                 const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
@@ -3300,7 +4074,8 @@ pub const State = struct {
                 const rec = &s.meshes.items[d.mesh].rec.?;
                 const prim = &rec.prims[d.prim];
                 const vat = &s.vats.items[d.aux].rec.?;
-                const p = (if (lit) pipe_set.lit[@ctz(litVatBit(d.variant))] else pipe_set.vat[d.variant]) orelse continue;
+                const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
+                const p = (if (lit) ps.lit[@ctz(litVatBit(d.variant))] else ps.vat[d.variant]) orelse continue;
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
@@ -3321,7 +4096,7 @@ pub const State = struct {
                 };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture);
+                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null);
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
                 sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
@@ -3355,10 +4130,10 @@ pub const State = struct {
         return draws;
     }
 
-    /// The material's five textures, for a lit scene the shadow atlas with its comparison sampler as the sixth, and for a fogged
-    /// one the fog volume after those.
-    fn bindMaterial(s: *State, pass: ?*sdl.SDL_GPURenderPass, prim: *const PrimRec, solid: *sdl.SDL_GPUTexture, resolver: Resolver, lit: bool, fog: ?*sdl.SDL_GPUTexture) void {
-        var bindings: [7]sdl.SDL_GPUTextureSamplerBinding = undefined;
+    /// The material's five textures, for a lit scene the shadow atlas with its comparison sampler as the sixth, for a fogged
+    /// one the fog volume after those and, for one with occlusion, the occlusion texture last.
+    fn bindMaterial(s: *State, pass: ?*sdl.SDL_GPURenderPass, prim: *const PrimRec, solid: *sdl.SDL_GPUTexture, resolver: Resolver, lit: bool, fog: ?*sdl.SDL_GPUTexture, ao: ?*sdl.SDL_GPUTexture) void {
+        var bindings: [8]sdl.SDL_GPUTextureSamplerBinding = undefined;
         for (bindings[0..5], prim.textures, prim.samplers) |*b, t, smp| b.* = .{
             .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
             .sampler = smp,
@@ -3370,6 +4145,10 @@ pub const State = struct {
         }
         if (fog) |volume| {
             bindings[count] = .{ .texture = volume, .sampler = s.fog_sampler };
+            count += 1;
+        }
+        if (ao) |texture| {
+            bindings[count] = .{ .texture = texture, .sampler = s.billboardSampler(sdl.SDL_GPU_FILTER_LINEAR) };
             count += 1;
         }
         sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, count);
@@ -3393,54 +4172,58 @@ pub const State = struct {
             const r = v.rect;
             sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(r[0]), .y = @floatFromInt(r[1]), .w = @floatFromInt(r[2]), .h = @floatFromInt(r[3]), .min_depth = 0, .max_depth = 1 });
             sdl.SDL_SetGPUScissor(pass, &.{ .x = @intCast(r[0]), .y = @intCast(r[1]), .w = @intCast(r[2]), .h = @intCast(r[3]) });
-            for (s.shadow_draws.items[v.draws_begin..v.draws_end]) |*d| {
-                const rec = &s.meshes.items[d.mesh].rec.?;
-                const prim = &rec.prims[d.prim];
-                const mask = d.variant >> 1 == 1;
-                const kind: u32 = switch (d.kind) {
-                    .mesh => 0,
-                    .skin => if (prim.skin_wide) 2 else 1,
-                    .vat => 3,
-                    .billboard => unreachable,
-                };
-                const p = s.shadow_pipes[@ctz(shadowBit(kind, mask))] orelse continue;
-                if (active != p) {
-                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
-                    active = p;
-                }
-                switch (d.kind) {
-                    .mesh => sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1),
-                    .skin => {
-                        const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
-                        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
-                    },
-                    .vat => {
-                        const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, s.vats.items[d.aux].rec.?.atlas };
-                        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
-                    },
-                    .billboard => unreachable,
-                }
-                if (d.kind == .vat) {
-                    const vat = &s.vats.items[d.aux].rec.?;
-                    const uniform: VatUniform = .{ .view_proj = v.matrix, .draw = .{ d.first, 0, vat.vertex_count, vat.bases[prim.gk_index] }, .bound_min = vat.bound_min, .bound_size = vat.bound_size };
-                    sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
-                } else {
-                    const uniform: VertexUniform = .{ .view_proj = v.matrix, .draw = .{ d.first, 0, 0, 0 } };
-                    sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
-                }
-                if (mask) {
-                    sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &prim.material, @sizeOf(MaterialUniform));
-                    const texture = if (prim.textures[0]) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid;
-                    sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = texture, .sampler = prim.samplers[0] }, 1);
-                }
-                if (d.kind == .skin) {
-                    const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
-                    sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
-                } else sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
-                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
-                sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
-            }
+            for (s.shadow_draws.items[v.draws_begin..v.draws_end]) |*d| s.depthOnly(cmd, pass, &bufs, d, &v.matrix, solid, resolver, &active);
         }
+    }
+
+    /// One depth-only draw (a shadow caster's, or the occlusion prepass's) with `matrix` as the view-projection: the shadow
+    /// pipeline of its kind, never culled, the alpha-tested ones sampling the base colour's alpha.
+    fn depthOnly(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, pass: ?*sdl.SDL_GPURenderPass, bufs: *const SlotBuffers, d: *const Draw, matrix: *const [16]f32, solid: *sdl.SDL_GPUTexture, resolver: Resolver, active: *?*sdl.SDL_GPUGraphicsPipeline) void {
+        const rec = &s.meshes.items[d.mesh].rec.?;
+        const prim = &rec.prims[d.prim];
+        const mask = d.variant >> 1 == 1;
+        const kind: u32 = switch (d.kind) {
+            .mesh => 0,
+            .skin => if (prim.skin_wide) 2 else 1,
+            .vat => 3,
+            .billboard => unreachable,
+        };
+        const p = s.shadow_pipes[@ctz(shadowBit(kind, mask))] orelse return;
+        if (active.* != p) {
+            sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+            active.* = p;
+        }
+        switch (d.kind) {
+            .mesh => sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1),
+            .skin => {
+                const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
+                sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
+            },
+            .vat => {
+                const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, s.vats.items[d.aux].rec.?.atlas };
+                sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
+            },
+            .billboard => unreachable,
+        }
+        if (d.kind == .vat) {
+            const vat = &s.vats.items[d.aux].rec.?;
+            const uniform: VatUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, 0, vat.vertex_count, vat.bases[prim.gk_index] }, .bound_min = vat.bound_min, .bound_size = vat.bound_size };
+            sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
+        } else {
+            const uniform: VertexUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, 0, 0, 0 } };
+            sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
+        }
+        if (mask) {
+            sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &prim.material, @sizeOf(MaterialUniform));
+            const texture = if (prim.textures[0]) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid;
+            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = texture, .sampler = prim.samplers[0] }, 1);
+        }
+        if (d.kind == .skin) {
+            const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
+            sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
+        } else sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
+        sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+        sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
     }
 
     /// `m` (column-major view-projection) followed by the clip-space map that takes the full viewport `vp` (x, y, w, h)

@@ -931,3 +931,65 @@ test "a frame that fails before its command buffer exists drops the compute step
     try rig.render(&.{fx}, background);
     try std.testing.expect(rig.changed(background).count > 40);
 }
+
+test "soft particles fade where an effect meets the geometry of the scene under it, and only when asked" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    const g3 = host.scene3d;
+    const bytes = try host.shapes.cube(std.testing.allocator, 1, .{ .metallic = 0, .roughness = 1 }, &.{});
+    defer std.testing.allocator.free(bytes);
+    const mesh = try rig.drawer.loadMesh(bytes, null);
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(g3.Vec3.init(0, 2, 6), g3.Vec3.init(0, 0.4, 0), g3.Vec3.unit_y);
+    const ground = [_]gpu.Instance3d{.{ .mesh = mesh, .world = g3.Mat4.fromTrs(.{ .translation = g3.Vec3.init(0, -0.1, 0), .scale = g3.Vec3.init(40, 0.2, 40) }) }};
+    var scene: gpu.Scene3d = .{
+        .camera = cam,
+        .clear = .{ .color_depth = dark },
+        .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 0.8, 0.8, 0.8 } } },
+        .instances = &ground,
+    };
+    const effect = try rig.load(square_r, 0.1);
+    defer effect.release();
+    const handle = rig.manager.play(effect, 0, 0, 0);
+    for (0..3) |_| rig.manager.update(1.0 / 60.0);
+    try std.testing.expect(rig.manager.exists(handle));
+    const px = struct {
+        fn of(r: *const Rig, c3: g3.Camera, p: g3.Vec3) [3]u8 {
+            const s = c3.project(p, .{ .width = size, .height = size }).?;
+            return r.at(@intFromFloat(s.x), @intFromFloat(s.y));
+        }
+    };
+    const below = g3.Vec3.init(0, -0.4, 0);
+    const near = g3.Vec3.init(0, 0.1, 0);
+    const high = g3.Vec3.init(0, 0.6, 0);
+    rig.manager.setSceneCamera(cam);
+    effect.setSoftDistance(2, 0, 0);
+
+    // The scene does not ask for the fade: the effect draws whole, over the ground it is partly under.
+    try rig.render(&.{ .{ .scene3d = scene }, .{ .external = try rig.manager.externalLayer(0) } }, dark);
+    try std.testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().soft_scenes);
+    try std.testing.expect(rig.drawer.softDepth() == null);
+    const plain_below = px.of(&rig, cam, below);
+    const plain_near = px.of(&rig, cam, near);
+    try std.testing.expect(plain_below[0] > 200 and plain_below[1] < 40);
+    try std.testing.expect(plain_near[0] > 200 and plain_near[1] < 40);
+
+    // With it: below the ground the effect is gone, near the contact it is partly faded, above it is whole again.
+    scene.soft_particles = true;
+    try rig.render(&.{ .{ .scene3d = scene }, .{ .external = try rig.manager.externalLayer(0) } }, dark);
+    try std.testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().soft_scenes);
+    const soft_below = px.of(&rig, cam, below);
+    const soft_near = px.of(&rig, cam, near);
+    const soft_high = px.of(&rig, cam, high);
+    try std.testing.expect(soft_below[1] > 150);
+    try std.testing.expect(soft_near[1] > plain_near[1] + 60);
+    try std.testing.expect(soft_high[1] < soft_near[1]);
+    try std.testing.expect(soft_high[0] > 150 and soft_high[1] < 120);
+
+    // A camera set the plain way turns the fade off again: the effect draws whole.
+    rig.manager.setSceneCamera(cam);
+    rig.manager.setCamera(&efk.lookAt(.{ 0, 2, 6 }, .{ 0, 0.4, 0 }, .{ 0, 1, 0 }), &efk.orthographic(8, 8, 0.1, 100));
+    try rig.render(&.{ .{ .scene3d = scene }, .{ .external = try rig.manager.externalLayer(0) } }, dark);
+    try std.testing.expectEqual(@as(u32, 0), rig.drawn()[0].soft_offset);
+}

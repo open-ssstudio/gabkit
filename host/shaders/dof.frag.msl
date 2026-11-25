@@ -1,0 +1,162 @@
+// GabKit source SHA-256: 3514f946ec77478a756debdae083fd1917cae4d53301eaca9abe1552d4285c2e
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4x4 inv_view_proj;
+    float4 clip_map;
+    float4 box;
+    float4 mode;
+    float4 a;
+    float4 plane;
+    float4 b;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+float linearDepth(thread const float& z, constant Params& _30)
+{
+    return (_30.clip_map.y - (z * _30.clip_map.w)) / ((z * _30.clip_map.z) - _30.clip_map.x);
+}
+
+static inline __attribute__((always_inline))
+float cocAt(thread const int2& p, thread const float& z, constant Params& _30)
+{
+    float m = _30.mode.x;
+    if (m < 0.5)
+    {
+        if (z <= 0.0)
+        {
+            return _30.mode.y;
+        }
+        float param = z;
+        float d = fast::max(linearDepth(param, _30), 9.9999997473787516355514526367188e-05);
+        return fast::clamp(_30.a.y * ((1.0 / _30.a.x) - (1.0 / d)), -_30.mode.y, _30.mode.y);
+    }
+    if (m < 1.5)
+    {
+        float y = ((float(p.y) + 0.5) - _30.box.y) / _30.box.w;
+        float s = (abs(y - _30.a.x) - _30.a.y) / fast::max(_30.a.z, 9.9999997473787516355514526367188e-05);
+        float r = _30.mode.y * smoothstep(0.0, 1.0, s);
+        float _149;
+        if (y > _30.a.x)
+        {
+            _149 = -r;
+        }
+        else
+        {
+            _149 = r;
+        }
+        return _149;
+    }
+    float2 ndc = ((((float2(p) + float2(0.5)) - _30.box.xy) / _30.box.zw) * 2.0) - float2(1.0);
+    ndc.y = -ndc.y;
+    float4 h = _30.inv_view_proj * float4(ndc, z, 1.0);
+    float s_1 = dot(_30.plane.xyz, h.xyz / float3(h.w)) + _30.plane.w;
+    float r_1 = _30.mode.y * smoothstep(0.0, 1.0, (abs(s_1) - _30.b.x) / fast::max(_30.b.y, 9.9999997473787516355514526367188e-05));
+    float _225;
+    if (s_1 > 0.0)
+    {
+        _225 = r_1;
+    }
+    else
+    {
+        _225 = -r_1;
+    }
+    return _225;
+}
+
+static inline __attribute__((always_inline))
+float _noise2(thread const float2& p)
+{
+    return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+}
+
+fragment main0_out main0(constant Params& _30 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int2 size = int2(t_color.get_width(), t_color.get_height());
+    int2 p = int2(gl_FragCoord.xy);
+    float4 c0 = t_color.read(uint2(p), 0);
+    float z0 = t_depth.read(uint2(p), 0).x;
+    int2 param = p;
+    float param_1 = z0;
+    float r0 = abs(cocAt(param, param_1, _30));
+    float _272;
+    if (_30.mode.w > 0.5)
+    {
+        _272 = fast::max(r0, _30.mode.y);
+    }
+    else
+    {
+        _272 = r0;
+    }
+    float rs = _272;
+    if (rs < 0.5)
+    {
+        out.out_color = c0;
+        return out;
+    }
+    float _293;
+    if (z0 > 0.0)
+    {
+        float param_2 = z0;
+        _293 = linearDepth(param_2, _30);
+    }
+    else
+    {
+        _293 = 1000000015047466219876688855040.0;
+    }
+    float d0 = _293;
+    float3 sum = c0.xyz;
+    float total = 1.0;
+    float taps = _30.mode.z;
+    float2 param_3 = float2(p);
+    float turn = _noise2(param_3) * 6.283185482025146484375;
+    float _377;
+    float _389;
+    for (float i = 0.0; i < taps; i += 1.0)
+    {
+        float r = sqrt((i + 0.5) / taps) * rs;
+        float ang = (i * 2.3999631404876708984375) + turn;
+        float2 o = float2(cos(ang), sin(ang)) * r;
+        int2 q = clamp(p + int2(floor(o + float2(0.5))), int2(0), size - int2(1));
+        float zq = t_depth.read(uint2(q), 0).x;
+        int2 param_4 = q;
+        float param_5 = zq;
+        float rq = abs(cocAt(param_4, param_5, _30));
+        if (zq > 0.0)
+        {
+            float param_6 = zq;
+            _377 = linearDepth(param_6, _30);
+        }
+        else
+        {
+            _377 = 1000000015047466219876688855040.0;
+        }
+        float dq = _377;
+        if (dq > d0)
+        {
+            _389 = fast::min(rq, r0);
+        }
+        else
+        {
+            _389 = rq;
+        }
+        float reach = _389;
+        float w = fast::clamp((reach - r) + 1.0, 0.0, 1.0) * step(0.5, reach);
+        sum += (t_color.read(uint2(q), 0).xyz * w);
+        total += w;
+    }
+    out.out_color = float4(sum / float3(total), c0.w);
+    return out;
+}

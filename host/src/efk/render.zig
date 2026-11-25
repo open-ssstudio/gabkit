@@ -343,10 +343,11 @@ pub const State = struct {
         return st.drawer.resolve(record.texture.handle);
     }
 
-    fn textureFor(st: *const State, d: *const c.gk_efk_draw, i: usize) *sdl.SDL_GPUTexture {
+    fn textureFor(st: *const State, d: *const c.gk_efk_draw, i: usize, depth: ?*sdl.SDL_GPUTexture) *sdl.SDL_GPUTexture {
         if (i < d.texture_count) switch (d.texture_kind[i]) {
             c.GK_EFK_TEXTURE_IMAGE => if (d.texture[i]) |t| return st.imageTexture(t),
             c.GK_EFK_TEXTURE_NORMAL => return st.drawer.resolve(st.normal.?.handle),
+            c.GK_EFK_TEXTURE_DEPTH => if (depth) |t| return t,
             else => {},
         };
         return st.drawer.resolve(st.white.?.handle);
@@ -578,6 +579,8 @@ pub const State = struct {
         const frame = &st.frame;
         var count: u32 = 0;
         var bound_pipeline: ?*sdl.SDL_GPUGraphicsPipeline = null;
+        // The depth of the frame's scene with soft particles (null: the fade is off for every draw).
+        const depth = st.drawer.softDepth();
         for (frame.draws[0..frame.draw_count]) |*d| {
             if (d.layer != layer) continue;
             const s = spec(d.shader) orelse continue;
@@ -602,12 +605,22 @@ pub const State = struct {
                 sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &pools, pools.len);
             } else {
                 if (d.vs_size != 0) sdl.SDL_PushGPUVertexUniformData(cmd, 0, frame.uniforms + d.vs_offset, d.vs_size);
-                if (d.ps_size != 0) sdl.SDL_PushGPUFragmentUniformData(cmd, 1, frame.uniforms + d.ps_offset, d.ps_size);
+                if (d.ps_size != 0) {
+                    if (d.soft_offset != 0 and depth == null and d.soft_offset + @sizeOf(f32) <= d.ps_size) {
+                        // No scene depth for this frame: push the block with the fade's weight zeroed.
+                        var block: [max_uniform_block]u8 = undefined;
+                        @memcpy(block[0..d.ps_size], (frame.uniforms + d.ps_offset)[0..d.ps_size]);
+                        @memset(block[d.soft_offset..][0..@sizeOf(f32)], 0);
+                        sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &block, d.ps_size);
+                    } else {
+                        sdl.SDL_PushGPUFragmentUniformData(cmd, 1, frame.uniforms + d.ps_offset, d.ps_size);
+                    }
+                }
             }
             var samplers: [c.GK_EFK_TEXTURE_SLOTS + 1]sdl.SDL_GPUTextureSamplerBinding = undefined;
             const sampler_count = shaders.all[shaderIndex(s.ps)].num_samplers;
             for (samplers[0..sampler_count], 0..) |*binding, i| {
-                binding.* = .{ .texture = st.textureFor(d, i), .sampler = st.sampler(d, @min(i, c.GK_EFK_TEXTURE_SLOTS - 1)) };
+                binding.* = .{ .texture = st.textureFor(d, i, depth), .sampler = st.sampler(d, @min(i, c.GK_EFK_TEXTURE_SLOTS - 1)) };
             }
             sdl.SDL_BindGPUFragmentSamplers(pass, 0, &samplers, sampler_count);
             if (d.model == 0) {

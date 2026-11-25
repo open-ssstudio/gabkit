@@ -61,7 +61,8 @@ Renderer* renderer_create(Effekseer::Manager* manager, const gk_efk_gpu& gpu);
 void renderer_destroy(Renderer* renderer);
 void renderer_set_light(Renderer* renderer, const Effekseer::Vector3D& direction, Effekseer::Color color, Effekseer::Color ambient);
 gk_efk_status renderer_record(Renderer* renderer, Effekseer::Manager* manager, const Effekseer::Matrix44& view,
-                              const Effekseer::Matrix44& projection, uint32_t layer_mask, Effekseer::Handle only, gk_efk_frame* out);
+                              const Effekseer::Matrix44& projection, uint32_t layer_mask, Effekseer::Handle only, bool soft_particles,
+                              gk_efk_frame* out);
 uint32_t renderer_take_released(Renderer* renderer, uint64_t* out, uint32_t capacity);
 bool renderer_has_gpu_particles(const Renderer* renderer);
 // Runs Effekseer's compute step `passes` times and records the dispatches.

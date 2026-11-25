@@ -1919,6 +1919,20 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   volume, set 2 the `Fog` block). Compute entry point is `main` in SPIR-V and `main0` in MSL; the MSL texture and buffer indices
   are patched in `scripts/shaders.sh` like the lit fragment's. The fog pipelines are created with the others at a frame
   boundary (`Drawer.prepareFog` or the first fogged frame), never mid-frame.
+- Ambient occlusion and depth of field shaders ([Ambient occlusion](3d.md#ambient-occlusion-g3-4-phase-2), [Depth of field](3d.md#depth-of-field-g3-4-phase-2)):
+  `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (one axis of the 7-tap
+  bilateral blur and, on the y pass at half resolution, the depth-aware upsample; set 2 the occlusion and the depth), `dof.frag` (the
+  gather blur; set 2 the world colour and the depth, set 3 the `Params` block) and the eight `-DAO` variants of `pbr.frag`
+  (`pbr-ao`, `pbr-ao-mask`, `pbr-lit-ao`, `pbr-lit-ao-mask`, `pbr-fog-ao`, `pbr-fog-ao-mask`, `pbr-lit-fog-ao`, `pbr-lit-fog-ao-mask`),
+  each of which adds the full-size R8 occlusion as the last fragment sampler and multiplies it into the ambient term only. They use
+  the shared fullscreen vertex shader; the MSL texture indices are patched in `scripts/shaders.sh`. The scene depth the three read is a
+  `D32_FLOAT` texture created with `SAMPLER | DEPTH_STENCIL_TARGET` usage and stored (`STOREOP_STORE`) only for a scene that asks for AO,
+  DOF or soft particles; any other scene keeps its depth transient and its pipelines and passes byte for byte as before. The pipelines,
+  textures and the kept depth are created at a frame boundary (`Drawer.prepareAo`, `prepareDof`, `prepareSoftParticles` or the first
+  frame that needs them), never mid-frame.
+- Effekseer soft particles ([effects.md](effects.md#soft-particles)): the C++ renderer's depth texture is the scene's kept depth
+  (`Renderer::SetDepth` through the bridge, `gk_efk_set_soft_particles`), bound at the Effekseer fragment shader's depth slot for a draw
+  whose node has a soft distance; the vertical flip of the Vulkan-clip camera is applied through the background texture UV style.
 - A UI layer holding `view3d` commands renders each registered view's scene into an RGBA8 texture (bucketed to 64 pixels,
   premultiplied colour) before the main pass, then draws it as an ordinary masked quad with premultiplied blending.
   `Drawer.setView3d(id, view)` registers it (8 at once; `null` frees the id). `UiLayer.has_view3d` lets the emitter's flag
@@ -2196,7 +2210,7 @@ effects. Effekseer, natively 3D, is the ready-made effects path for 3D games. Th
 (default `false`) builds the vendored runtime and exposes `host.efk`; pass it as a dependency argument,
 `b.dependency("gabkit_host", .{ .target = target, .optimize = optimize, .effekseer = true })`. With the option on,
 `host.efk` plays Effekseer effects (sprites, ribbons, rings, tracks, meshes and GPU particles) and draws them as a
-`gpu.Layer.external` between a frame's other layers, with a load-time unsupported-feature check and hot reload. The
+`gpu.Layer.external` between a frame's other layers (soft particles against a 3D scene's depth when the scene keeps it), with a load-time unsupported-feature check and hot reload. The
 build, the API, how a frame works, conventions, what is not supported, the Unity concept map and the licence notice
 are all in [effects.md](effects.md).
 

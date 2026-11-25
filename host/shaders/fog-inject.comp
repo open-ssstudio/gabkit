@@ -96,7 +96,7 @@ float densityAt(vec3 p) {
     if (f3.z > 0.5) {
         vec2 m = (p.xz - rect.xy) * rect.zw;
         float k = (m.x >= 0.0 && m.x <= 1.0 && m.y >= 0.0 && m.y <= 1.0) ? textureLod(t_modulation, m, 0.0).r : f3.w;
-        dens *= k;
+        dens *= clamp(k, 0.0, 1e3);
     }
     return max(dens, 0.0);
 }

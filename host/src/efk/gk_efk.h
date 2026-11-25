@@ -104,13 +104,16 @@ gk_efk_status gk_efk_effect_reload(gk_efk_manager* manager, gk_efk_effect* effec
 typedef enum gk_efk_unsupported {
     GK_EFK_UNSUPPORTED_DISTORTION = 1u << 0, // back distortion and refraction: needs a copy of the target
     GK_EFK_UNSUPPORTED_MATERIAL = 1u << 1, // custom node material files (.efkmat)
-    GK_EFK_UNSUPPORTED_SOFT_PARTICLES = 1u << 2, // depth fade: there is no depth buffer, the fade is off
+    GK_EFK_UNSUPPORTED_SOFT_PARTICLES = 1u << 2, // a node has a soft distance: it fades only against a scene's depth (see gk_efk_set_soft_particles)
     GK_EFK_UNSUPPORTED_GPU_PARTICLES = 1u << 3, // GPU particle nodes, and the manager does not run them
     GK_EFK_UNSUPPORTED_SOUND = 1u << 4, // the effect has sounds: the host plays none
 } gk_efk_unsupported;
 uint32_t gk_efk_effect_unsupported(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
 // The effect's name from its file, UTF-8, possibly empty. Valid until the effect is reloaded or released.
 const char* gk_efk_effect_name(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
+// Sets the soft particle distances (world units after the load magnification) of every rendered node of the effect, replacing
+// what the file says; all zero turns the fade off. Takes effect for draws recorded after it. See gk_efk_set_soft_particles.
+void gk_efk_effect_set_soft_distance(gk_efk_effect* effect, float far_distance, float near_distance, float near_offset) GK_EFK_NOEXCEPT;
 // The effect file format version. Effekseer applies the load magnification only from version 8.
 int32_t gk_efk_effect_version(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
 
@@ -135,6 +138,10 @@ void gk_efk_set_shown(gk_efk_manager* manager, gk_efk_handle handle, bool shown)
 // Camera for drawing, used by the renderer. Matrices are 16 floats in Effekseer's layout (row-major, row vectors, as
 // produced by the helpers below).
 void gk_efk_set_camera(gk_efk_manager* manager, const float view[16], const float projection[16]) GK_EFK_NOEXCEPT;
+// Turns the soft particle fade on or off for the recorded draws; gk_efk_set_camera turns it off. On, the camera set before it
+// must be the projection the depth texture was rendered with (reversed-Z, as the host's 3D scenes write it): the shaders then
+// read the texture the host binds for GK_EFK_TEXTURE_DEPTH and compare it with each pixel's own depth.
+void gk_efk_set_soft_particles(gk_efk_manager* manager, bool enabled) GK_EFK_NOEXCEPT;
 void gk_efk_matrix_orthographic_rh(float width, float height, float near_z, float far_z, float out[16]) GK_EFK_NOEXCEPT;
 void gk_efk_matrix_look_at_rh(const float eye[3], const float at[3], const float up[3], float out[16]) GK_EFK_NOEXCEPT;
 
@@ -171,6 +178,7 @@ typedef enum gk_efk_texture_kind {
     GK_EFK_TEXTURE_NORMAL = 1, // 1x1 flat normal
     GK_EFK_TEXTURE_IMAGE = 2, // `texture` is the host handle
     GK_EFK_TEXTURE_DATA = 3, // compute only: pixels the renderer made (noise, gradient), see gk_efk_texref
+    GK_EFK_TEXTURE_DEPTH = 4, // the depth of the 3D scene under the effects (soft particles): the host binds it, `texture` is NULL
 } gk_efk_texture_kind;
 
 // A storage buffer used by GPU particles, keyed by a never reused id. The host creates it the first time it sees the id.
@@ -224,6 +232,9 @@ typedef struct gk_efk_draw {
     // replacing vs/ps above), the particle and trail pools for vertex storage slots 0 and 1, and textures at bindings 2 and 3.
     uint32_t gpu_offset[5], gpu_size[5];
     gk_efk_buffer storage[2];
+    // Soft particles: the byte offset, in this draw's pixel uniform block, of the fade's weight (a float, 1 when the fade is on),
+    // or 0 when the draw does not fade. A host with no depth texture for the draw writes 0.0f there.
+    uint32_t soft_offset;
     uint32_t texture_count;
     uint8_t texture_kind[GK_EFK_TEXTURE_SLOTS]; // gk_efk_texture_kind
     uint8_t filter[GK_EFK_TEXTURE_SLOTS]; // 0 nearest, 1 linear

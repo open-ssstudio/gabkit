@@ -368,6 +368,12 @@ pub fn build(b: *std.Build) void {
         efk_demo_check.stdio = .inherit;
         efk_demo_check.setCwd(b.path(".."));
         test_step.dependOn(&efk_demo_check.step);
+        // The soft-particle scene (G3-4 phase 2): the effect fades against a 3D scene's depth.
+        const efk_soft_check = b.addRunArtifact(executable(b, debug, "efk-demo", "tools/efk-demo.zig"));
+        efk_soft_check.addArgs(&.{ "--soft", "--check" });
+        efk_soft_check.stdio = .inherit;
+        efk_soft_check.setCwd(b.path(".."));
+        test_step.dependOn(&efk_soft_check.step);
     } else {
         efk_demo_step.dependOn(&b.addFail("Effekseer is disabled; run zig build efk-demo -Deffekseer=true").step);
     }
@@ -501,6 +507,18 @@ pub fn build(b: *std.Build) void {
     fog_check.stdio = .inherit;
     fog_check.setCwd(b.path("."));
     test_step.dependOn(&fog_check.step);
+    // Ambient occlusion and depth of field over the same crowd (G3-4 phase 2): the night with occlusion, the isometric tilt-shift
+    // band and the perspective thin lens.
+    for ([_][]const []const u8{ &.{ "--night", "--ao" }, &.{"--dof"}, &.{"--dof-persp"} }, 0..) |flags, n| {
+        const effects_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
+        effects_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+        effects_check.addArgs(flags);
+        effects_check.addArgs(&.{ "--check", "--work" });
+        effects_check.addArg(b.fmt("artifacts/effects-demo-check-{d}", .{n}));
+        effects_check.stdio = .inherit;
+        effects_check.setCwd(b.path("."));
+        test_step.dependOn(&effects_check.step);
+    }
     const controls_debug = addControlsDemo(b, debug, gallery);
     const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");

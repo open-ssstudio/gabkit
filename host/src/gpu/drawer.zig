@@ -90,6 +90,17 @@ pub const FogModulation3d = s3.FogModulation;
 pub const FogQuality3d = s3.FogQuality;
 pub const FogHint3d = s3.FogHint;
 pub const FogState3d = s3.FogState;
+pub const Ao3d = s3.Ao3d;
+pub const AoQuality3d = s3.AoQuality;
+pub const AoHint3d = s3.AoHint;
+pub const Dof3d = s3.Dof3d;
+pub const DofFocus3d = s3.DofFocus;
+pub const DofLens3d = s3.DofLens;
+pub const DofBand3d = s3.DofBand;
+pub const DofPlane3d = s3.DofPlane;
+pub const DofQuality3d = s3.DofQuality;
+pub const DofHint3d = s3.DofHint;
+pub const SoftHint3d = s3.SoftHint;
 pub const BillboardMode = s3.BillboardMode;
 pub const Lighting3d = s3.Lighting;
 pub const Sun3d = s3.Sun;
@@ -860,6 +871,8 @@ const PostDraw = struct {
     params: postfx.Params,
     /// The bloom chain runs for this composite: its level 0 is bound.
     bloom: bool,
+    /// The bracket has a 3D scene with depth of field: the bloom and the composite read its result, when it ran, in place of the world target.
+    dof: bool = false,
 };
 
 /// Fingerprint every layer each frame and panic when contents changed without a revision bump: debug builds, or the
@@ -1123,6 +1136,8 @@ pub const Drawer = struct {
     post: postfx.State = .{},
     /// The prepared frame has a world pass: `ensurePost` makes its targets before the command buffer.
     frame_post: bool = false,
+    /// A scene with depth of field was added inside the open `post_world` bracket (its pass is recorded at the `post` layer).
+    frame_dof: bool = false,
     /// Lighting: tier and target, and what the prepared frame's light layer drew (null without one).
     light: lighting.State = .{},
     light_frame: ?lighting.Frame = null,
@@ -2337,6 +2352,7 @@ pub const Drawer = struct {
         drawer.external_draws.clearRetainingCapacity();
         drawer.post_draws.clearRetainingCapacity();
         drawer.frame_post = false;
+        drawer.frame_dof = false;
         if (drawer.frame_materials.items.len > 1) @memset(&drawer.material_index, 0);
         drawer.frame_materials.items.len = 1;
         drawer.last_material = null;
@@ -2480,7 +2496,16 @@ pub const Drawer = struct {
         const size: [2]u32 = if (active.offscreen) |t| .{ t.width, t.height } else if (active.post == .world) postfx.logicalSize(drawer.post.effective(), main.width, main.height) else .{ main.width, main.height };
         const w = size[0];
         const h = size[1];
-        const index = try drawer.scene.addScene(scene, w, h);
+        // Depth of field works on the HDR world colour: only a scene drawing into the post world target has it.
+        var added = scene;
+        if (added.dof != null and active.post != .world) {
+            added.dof = null;
+            drawer.scene.stats.dof_ignored += 1;
+        }
+        const index = try drawer.scene.addScene(added, w, h);
+        if (drawer.scene.dof_frame) |dof_index| if (dof_index == index) {
+            drawer.frame_dof = true;
+        };
         const at = drawer.batch.run_count;
         var pass: RenderPass = undefined;
         if (active.first_run == at and active.scene == null) {
@@ -2523,8 +2548,11 @@ pub const Drawer = struct {
             var scene = registered.scene(registered.ctx, w, h);
             // The view renders into the corner of its (bucket-sized) texture that its pixel size covers.
             scene.viewport = .{ .x = 0, .y = 0, .width = @floatFromInt(w), .height = @floatFromInt(h) };
-            // The frame's one fog volume belongs to the world's scene, not to a UI view (docs/3d.md "Volumetric fog").
+            // The frame's one fog volume belongs to the world's scene, not to a UI view (docs/3d.md "Volumetric fog"); so do
+            // the occlusion and the depth of field.
             scene.fog = null;
+            scene.ao = null;
+            scene.dof = null;
             const index = try drawer.scene.addScene(scene, target.tw, target.th);
             const at = drawer.batch.run_count;
             // The texture holds premultiplied colour, so the clear is premultiplied too.
@@ -2611,6 +2639,9 @@ pub const Drawer = struct {
         const levels: u8 = if (params.bloom.intensity > 0) postfx.mipCount(config, size[0], size[1]) else 0;
         const index: u32 = @intCast(drawer.post_draws.items.len);
         const at = drawer.batch.run_count;
+        const dof = drawer.frame_dof;
+        drawer.frame_dof = false;
+        if (dof) drawer.passes.appendAssumeCapacity(.{ .post = .dof, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
         for (0..levels) |i| drawer.passes.appendAssumeCapacity(.{ .post = .{ .down = @intCast(i) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
         var i: usize = levels;
         while (i > 1) {
@@ -2622,7 +2653,7 @@ pub const Drawer = struct {
             drawer.passes.appendAssumeCapacity(.{ .post = .resolve, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
         active.* = .{ .clear = if (main_started.*) null else clear, .first_run = at };
         drawer.batch.beginPass(main.width, main.height);
-        drawer.post_draws.appendAssumeCapacity(.{ .params = params, .bloom = levels != 0 });
+        drawer.post_draws.appendAssumeCapacity(.{ .params = params, .bloom = levels != 0, .dof = dof });
         drawer.batch.postRun(drawer.solid.?, index);
     }
 
@@ -2795,6 +2826,7 @@ pub const Drawer = struct {
             .light => drawer.light.target,
             .down, .up => |level| drawer.post.mips[level],
             .resolve => drawer.post.look,
+            .dof => drawer.scene.dofTexture(),
         };
     }
 
@@ -2829,7 +2861,7 @@ pub const Drawer = struct {
     fn countPostPasses(drawer: *const Drawer) usize {
         var n: usize = drawer.post_draws.items.len;
         for (drawer.passes.items) |pass| switch (pass.post) {
-            .down, .up, .resolve => n += 1,
+            .down, .up, .resolve, .dof => n += 1,
             else => {},
         };
         return n;
@@ -3403,7 +3435,7 @@ pub const Drawer = struct {
             // A world pass, up to `max_mips` down and `max_mips - 1` up passes, the pixel-art resolve and the resumed primary pass.
             .post => {
                 quads = try std.math.add(usize, quads, 1);
-                passes = try std.math.add(usize, passes, 2 * postfx.max_mips + 2);
+                passes = try std.math.add(usize, passes, 2 * postfx.max_mips + 3);
                 post_layers += 1;
             },
         };
@@ -3946,6 +3978,56 @@ pub const Drawer = struct {
         return postfx.physicalSize(drawer.post.config, width, height);
     }
 
+    /// Builds what a scene with `Scene3d.ao` needs, now: the occlusion textures for `hint.viewport`, the occlusion and blur
+    /// pipelines, the occlusion variants of the pipelines of the shapes the hint names, the depth-only prepass pipelines and a
+    /// readable depth texture, so the first frame with occlusion creates nothing (docs/3d.md "Ambient occlusion"). Call
+    /// `prepareLights` and `prepareFog` for the lights and the fog of the same scene. Frame boundary only
+    /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer and on a device that cannot run it
+    /// (`aoInfo`).
+    pub fn prepareAo(drawer: *Drawer, hint: AoHint3d) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.prepare3d();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.prepareAo(drawer.device, hint);
+    }
+
+    /// Builds what a scene with `Scene3d.dof` needs, now: the blur pass and its target for a world target of `hint.viewport`
+    /// and format, and the depth texture the scene keeps for it (docs/3d.md "Depth of field"). Frame boundary only; idempotent;
+    /// a no-op on a headless drawer.
+    pub fn prepareDof(drawer: *Drawer, hint: DofHint3d) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.prepare3d();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.prepareDof(drawer.device, hint);
+    }
+
+    /// Builds the depth texture a scene with `Scene3d.soft_particles` keeps, now, so the first frame with soft particles creates
+    /// nothing. Frame boundary only; idempotent; a no-op on a headless drawer.
+    pub fn prepareSoftParticles(drawer: *Drawer, hint: SoftHint3d) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.prepare3d();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.prepareSoft(drawer.device, hint);
+    }
+
+    /// The depth texture of the frame's scene with `Scene3d.soft_particles`, which the effects layers after it sample; null
+    /// when the frame has none.
+    pub fn softDepth(drawer: *const Drawer) ?*sdl.SDL_GPUTexture {
+        return drawer.scene.softDepth();
+    }
+
+    /// The occlusion's state (`unsupported` once the device or its resources cannot run it), the size of its textures and their
+    /// total bytes (0 until created).
+    pub fn aoInfo(drawer: *const Drawer) s3.State.AoInfo {
+        return drawer.scene.aoInfo();
+    }
+
     /// The fog's state (`unsupported` once the device or its pipelines cannot run it), the grid of its volumes and their
     /// total bytes (0 until created).
     pub fn fogInfo(drawer: *const Drawer) s3.State.FogInfo {
@@ -4110,7 +4192,7 @@ pub const Drawer = struct {
         for (drawer.passes.items) |pass| {
             const index = pass.scene orelse continue;
             const target = drawer.passTarget(pass, output);
-            try drawer.scene.bindDepth(drawer.device, index, target.physW(), target.physH());
+            try drawer.scene.bindDepth(drawer.device, index, target.physW(), target.physH(), target.format);
         }
         try drawer.scene.stage(drawer.device, drawer.slotIndex(slot));
     }
@@ -4605,7 +4687,11 @@ pub const Drawer = struct {
         var draws: usize = 0;
         for (drawer.passes.items) |pass| {
             if (pass.post.isChain()) {
-                draws += if (pass.post == .resolve) drawer.encodeResolve(cmd, pass) else drawer.encodeBloom(cmd, pass);
+                draws += switch (pass.post) {
+                    .resolve => drawer.encodeResolve(cmd, pass),
+                    .dof => drawer.scene.encodeDof(cmd, drawer.post.world.?),
+                    else => drawer.encodeBloom(cmd, pass),
+                };
                 continue;
             }
             const offscreen = pass.offscreen;
@@ -4665,7 +4751,7 @@ pub const Drawer = struct {
     fn encodeBloom(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: RenderPass) usize {
         const pipes = drawer.worldPipelines().post;
         const params = drawer.post_draws.items[pass.post_draw].params.bloom;
-        const world_tex = drawer.post.world.?;
+        const world_tex = drawer.postSource(drawer.post_draws.items[pass.post_draw]);
         const w = drawer.post.width;
         const h = drawer.post.height;
         var uniform: postfx.BloomUniform = undefined;
@@ -4714,6 +4800,12 @@ pub const Drawer = struct {
         return if (drawer.post.hdr and drawer.hdr_ready) drawer.hdr_pipelines else drawer.pipelines;
     }
 
+    /// The colour the bloom and the composite of `d` read: the depth of field's result when it ran this frame, else the world target.
+    fn postSource(drawer: *const Drawer, d: PostDraw) *sdl.SDL_GPUTexture {
+        if (d.dof and drawer.scene.dofReady()) return drawer.scene.dofTexture().?;
+        return drawer.post.world.?;
+    }
+
     /// Fills the composite's uniform block and sampler bindings for `d`.
     fn compositeInputs(drawer: *Drawer, d: PostDraw, bindings: *[3]sdl.SDL_GPUTextureSamplerBinding) postfx.CompositeUniform {
         const solid = drawer.solid.?.handle;
@@ -4721,7 +4813,7 @@ pub const Drawer = struct {
         const uniform = postfx.compositeUniform(d.params, drawer.post.effective().resolve().effects, d.bloom, lut_size, drawer.post.hdr);
         const sampler = drawer.samplers[1];
         bindings.* = .{
-            .{ .texture = drawer.post.world.?, .sampler = sampler },
+            .{ .texture = drawer.postSource(d), .sampler = sampler },
             .{ .texture = if (d.bloom) drawer.post.mips[0].? else solid, .sampler = sampler },
             .{ .texture = if (uniform.shape[3] > 0) drawer.resolve(d.params.grade.lut.?.handle) else solid, .sampler = sampler },
         };

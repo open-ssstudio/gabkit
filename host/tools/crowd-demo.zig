@@ -28,7 +28,7 @@ const Mat4 = g3.Mat4;
 // shadowed lantern, one shadowed spot light and 200 small moving lights (torches and spell sparks) riding the crowd, and
 // bloom on the lit ground. The camera's near and far planes wrap the ground slice tightly, so the light grid and the
 // cascades spend nothing on empty depth. Without the flag the scene is the G3-2 one and renders byte for byte as before.
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -150,6 +150,8 @@ fn wrap(x: f32, extent: f32) f32 {
     return @mod(x + extent / 2, extent) - extent / 2;
 }
 
+const Dof = enum { none, tilt, lens };
+
 const Hero = struct { inst: anim.Instance, home: [2]f32, phase: f32 };
 
 const Demo = struct {
@@ -175,6 +177,13 @@ const Demo = struct {
     lights: [night_lights]gpu.Light3d = undefined,
     time: f32 = 0,
     aspect: f32 = 16.0 / 9.0,
+    /// `--ao` (G3-4 phase 2): ambient occlusion on the scene; the night's ambient is raised so that it shows.
+    ao: bool = false,
+    /// `--dof` (isometric tilt-shift band) or `--dof-persp` (a perspective camera with a thin lens).
+    dof: Dof = .none,
+    /// `--off`: the same scene with the effects off (the "before" shot). `--ab`: they alternate every two seconds.
+    effects_off: bool = false,
+    alternate: bool = false,
 
     fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize, night: bool, fog: bool) !*Demo {
         const d = try a.create(Demo);
@@ -224,6 +233,12 @@ const Demo = struct {
     }
 
     fn camera(d: *const Demo) g3.Camera {
+        if (d.dof == .lens) {
+            // A low three-quarter view from the heroes' side: they stand in the lens's focus, the crowd blurs behind them.
+            var cam = g3.Camera.perspective(0.55, d.aspect, 1, 220, .metal);
+            cam.lookAt(Vec3.init(-41, 6.5, 14), Vec3.init(-22, 1.2, -1), Vec3.unit_y);
+            return cam;
+        }
         // 35 degrees down, 45 degrees around: the horde game's fixed isometric view of a 30 m tall slice of ground.
         // Night: the eye is 120 m out and the ground slice spans about 52 m of view depth, so the planes hug it.
         var cam = if (d.night) g3.Camera.ortho(30, d.aspect, 85, 155, .metal) else g3.Camera.ortho(30, d.aspect, 1, 400, .metal);
@@ -232,6 +247,25 @@ const Demo = struct {
         const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(120);
         cam.lookAt(eye, Vec3.init(-6, 0, 0), Vec3.unit_y);
         return cam;
+    }
+
+    fn effectsOn(d: *const Demo) bool {
+        if (d.alternate) return @mod(@floor(d.time / 2), 2) == 1;
+        return !d.effects_off;
+    }
+
+    fn aoSettings(d: *const Demo) ?gpu.Ao3d {
+        if (!d.ao or !d.effectsOn()) return null;
+        return .{ .radius = 1.2, .intensity = 1.6, .quality = .medium };
+    }
+
+    fn dofSettings(d: *const Demo) ?gpu.Dof3d {
+        if (d.dof == .none or !d.effectsOn()) return null;
+        return switch (d.dof) {
+            .tilt => .{ .focus = .{ .band = .{ .center = 0.62, .half_width = 0.1, .falloff = 0.3 } }, .max_radius = 9, .quality = .medium },
+            .lens => .{ .focus = .{ .lens = .{ .focus_distance = 21, .focal_length = 0.135, .f_number = 1.4 } }, .max_radius = 9, .quality = .medium },
+            .none => null,
+        };
     }
 
     /// Poses everything for `t` seconds and returns the frame's layers.
@@ -299,6 +333,8 @@ const Demo = struct {
                 },
                 .instances = &d.list,
                 .vat_instances = d.crowd,
+                .ao = d.aoSettings(),
+                .dof = d.dofSettings(),
             } },
             .{ .post = .{} },
         };
@@ -378,10 +414,12 @@ const Demo = struct {
                 .clear = .{ .color_depth = night_sky },
                 .lighting = .{
                     .sun = .{ .direction = .{ -0.5, -0.7, -0.35 }, .color = .{ 0.55, 0.65, 1 }, .intensity = 0.22 },
-                    .ambient = .{ .hemisphere = .{ .sky = .{ 0.016, 0.022, 0.045 }, .ground = .{ 0.01, 0.01, 0.014 } } },
+                    .ambient = .{ .hemisphere = if (d.ao) .{ .sky = .{ 0.16, 0.22, 0.45 }, .ground = .{ 0.06, 0.07, 0.1 } } else .{ .sky = .{ 0.016, 0.022, 0.045 }, .ground = .{ 0.01, 0.01, 0.014 } } },
                 },
                 .instances = &d.list,
                 .vat_instances = d.crowd,
+                .ao = d.aoSettings(),
+                .dof = d.dofSettings(),
                 .lights = &d.lights,
                 .shadows = .{ .cascades = 3, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 1 },
             } },
@@ -416,6 +454,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var units: usize = 1200;
     var night = false;
     var fog = false;
+    var ao = false;
+    var dof: Dof = .none;
+    var effects_off = false;
+    var alternate = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -446,6 +488,16 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--fog")) {
             night = true;
             fog = true;
+        } else if (std.mem.eql(u8, arg, "--ao")) {
+            ao = true;
+        } else if (std.mem.eql(u8, arg, "--dof")) {
+            dof = .tilt;
+        } else if (std.mem.eql(u8, arg, "--dof-persp")) {
+            dof = .lens;
+        } else if (std.mem.eql(u8, arg, "--off")) {
+            effects_off = true;
+        } else if (std.mem.eql(u8, arg, "--ab")) {
+            alternate = true;
         } else if (std.mem.eql(u8, arg, "--bench")) {
             mode = .bench;
         } else if (std.mem.eql(u8, arg, "--check")) {
@@ -478,6 +530,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const demo = try Demo.init(a, &drawer, loaded, if (small) 1200 else units, night, fog);
     defer demo.deinit();
     demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
+    demo.ao = ao;
+    demo.dof = dof;
+    demo.effects_off = effects_off;
+    demo.alternate = alternate;
+    const world_px = drawer.worldPixels(w, h);
+    if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
+    if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {
@@ -487,7 +546,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         },
         .video => |path| try video(init, &drawer, &target, demo, path, seconds),
         .bench => try bench(a, &drawer, &target, demo, frames, w, h),
-        .check => if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+        .check => if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
 }
 
@@ -562,6 +621,9 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
             info.grid[0],                                    info.grid[1],     info.grid[2],      @tagName(info.state),  info.bytes,
             @as(f64, @floatFromInt(info.bytes)) / 1048576.0, scene.fog_scenes, scene.fog_refused, scene.fog_unsupported,
         });
+    }
+    if (demo.ao or demo.dof != .none) {
+        std.debug.print("  ao: {d} scenes, {d} refused, {d} passes, {d} prepass draws, {d} bytes of textures; dof: {d} scenes, {d} refused, {d} passes, {d} bytes (target and kept depth)\n", .{ scene.ao_scenes, scene.ao_refused, scene.ao_passes, scene.ao_prepass_draws, scene.ao_bytes, scene.dof_scenes, scene.dof_refused, scene.dof_passes, scene.dof_bytes });
     }
     std.debug.print(
         "crowd-demo bench: {d} x {d} drawable, pixel_height {d}, HDR {s}, driver {s}, GPU {s}\n" ++
@@ -773,5 +835,70 @@ fn checkFog(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, d
     try expect(drawer.scene.fog_hist, "the history is kept");
     std.debug.print("crowd-demo fog check: passed (grid {d}x{d}x{d}, {d} bytes of volumes, {d} lights, {d} shadow views)\n", .{
         stats.fog_grid[0], stats.fog_grid[1], stats.fog_grid[2], stats.fog_bytes, stats.lights_submitted, stats.shadow_views,
+    });
+}
+
+/// Brightness sum and the summed absolute difference between horizontal neighbours (a measure of detail) of the RGBA pixels.
+fn lumaAndDetail(px: []const u8, w: usize) struct { luma: u64, detail: u64 } {
+    var luma: u64 = 0;
+    var detail: u64 = 0;
+    var i: usize = 0;
+    while (i < px.len) : (i += 4) {
+        luma += @as(u64, px[i]) + px[i + 1] + px[i + 2];
+        if ((i / 4) % w != 0) detail += @abs(@as(i32, px[i + 1]) - @as(i32, px[i - 3]));
+    }
+    return .{ .luma = luma, .detail = detail };
+}
+
+/// `--ao` and `--dof` scenes: the passes run, the picture is deterministic, differs from the same frame with the effects off,
+/// AO darkens it and the depth of field takes detail out; cheap enough for a software rasteriser.
+fn checkEffects(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
+    const px = try a.alloc(u8, @as(usize, target.width) * target.height * 4);
+    defer a.free(px);
+    const px2 = try a.alloc(u8, px.len);
+    defer a.free(px2);
+    demo.fog_reset = true;
+    demo.effects_off = false;
+    demo.alternate = false;
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px);
+    const stats = drawer.scene3dStats();
+    if (demo.ao) {
+        try expect(drawer.aoInfo().state != .unsupported, "the device runs the occlusion");
+        try expect(stats.ao_scenes == 1 and stats.ao_refused == 0 and stats.ao_unsupported == 0, "one occluded scene");
+        try expect(stats.ao_passes >= 4 and stats.ao_prepass_draws > 0 and stats.ao_bytes > 0, "prepass, occlusion and two blurs ran");
+    }
+    if (demo.dof != .none) {
+        try expect(stats.dof_scenes == 1 and stats.dof_refused == 0 and stats.dof_ignored == 0, "one depth-of-field scene");
+        try expect(stats.dof_passes >= 1 and stats.dof_bytes > 0, "the depth-of-field pass ran");
+    }
+    // The lens camera sees a part of the field.
+    try expect(stats.vat >= (if (demo.dof == .lens) @as(u32, 150) else 1000) and stats.skinned >= 3, "the crowd and the heroes are drawn");
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px2);
+    try expect(pixelHash(px) == pixelHash(px2), "the same time renders the same pixels");
+    demo.effects_off = true;
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px2);
+    demo.effects_off = false;
+    const off_stats = drawer.scene3dStats();
+    try expect(off_stats.ao_scenes == 0 and off_stats.dof_scenes == 0, "off means no passes");
+    try expect(pixelHash(px) != pixelHash(px2), "the effects change the picture");
+    const on = lumaAndDetail(px, target.width);
+    const off = lumaAndDetail(px2, target.width);
+    if (demo.ao) try expect(on.luma < off.luma, "the occlusion darkens the picture");
+    if (demo.dof != .none) try expect(on.detail < off.detail, "the depth of field takes detail out");
+    // Alternating: the clock decides.
+    demo.alternate = true;
+    _ = try drawer.render(target.*, try demo.frame(0.5));
+    try expect(drawer.scene3dStats().ao_scenes + drawer.scene3dStats().dof_scenes == 0, "the first two seconds of --ab are the before");
+    _ = try drawer.render(target.*, try demo.frame(2.5));
+    try expect(drawer.scene3dStats().ao_scenes + drawer.scene3dStats().dof_scenes != 0, "the next two are the after");
+    demo.alternate = false;
+    std.debug.print("crowd-demo effects check: passed (ao {s}, dof {s}; luma {d} vs {d} off, detail {d} vs {d} off; {d} AO bytes, {d} DOF bytes)\n", .{
+        if (demo.ao) "on" else "off", @tagName(demo.dof), on.luma, off.luma, on.detail, off.detail, stats.ao_bytes, stats.dof_bytes,
     });
 }

@@ -254,11 +254,14 @@ pub const Pass = union(enum) {
     /// The light pass (docs/host.md "2D lighting"): draws the frame's lights into the light target, cleared to the ambient
     /// colour. It runs before the world pass, which multiplies the target onto the world at its end.
     light,
+    /// Depth of field (docs/3d.md "Depth of field"): blurs the world target by the 3D scene's depth into a target of its own,
+    /// which the bloom and the composite then read in place of the world target. After the world pass, before the bloom.
+    dof,
 
     /// A pass the shader draws alone (a fullscreen triangle, no runs): the bloom levels and the resolve.
     pub fn isChain(pass: Pass) bool {
         return switch (pass) {
-            .down, .up, .resolve => true,
+            .down, .up, .resolve, .dof => true,
             else => false,
         };
     }
