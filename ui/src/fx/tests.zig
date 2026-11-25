@@ -24,8 +24,11 @@ fn px(w: f32, h: f32) schema.Size {
     return .{ .w = .{ .px = w }, .h = .{ .px = h } };
 }
 
+/// A model borrows its documents: they live in static storage, not in the helper's frame.
+const documents = [_]uib.Document{doc()};
+
 fn model(nodes: []const uib.Node) uib.Model {
-    return .{ .textures = &.{}, .documents = &.{doc()}, .nodes = nodes };
+    return .{ .textures = &.{}, .documents = &documents, .nodes = nodes };
 }
 
 const burst_effect: particles.Effect = .{

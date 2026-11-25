@@ -411,7 +411,7 @@ fn wireVersion(model: Model) u16 {
 }
 
 /// Returns owned deterministic bytes.
-pub inline fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
+pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
     return writeAt(gpa, model, wireVersion(model));
 }
 

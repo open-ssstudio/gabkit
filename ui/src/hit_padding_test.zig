@@ -15,8 +15,11 @@ fn px(w: f32, h: f32) schema.Size {
     return .{ .w = .{ .px = w }, .h = .{ .px = h } };
 }
 
+/// A model borrows its documents: they live in static storage, not in the helper's frame.
+const documents = [_]uib.Document{.{ .name = "Screen", .kind = .screen, .canvas = view.reference, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }};
+
 fn model(nodes: []const uib.Node) uib.Model {
-    return .{ .textures = &.{}, .documents = &.{.{ .name = "Screen", .kind = .screen, .canvas = view.reference, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }}, .nodes = nodes };
+    return .{ .textures = &.{}, .documents = &documents, .nodes = nodes };
 }
 
 // Icon: 20 x 20 at (90, 90); Neighbour: 20 x 20 at (120, 90), drawn after Icon so it is frontmost where they overlap.
