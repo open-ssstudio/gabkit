@@ -815,3 +815,95 @@ test "a direct set on the last bound item cancels its sequence; another bound it
     try testing.expect(!r.bank.isActive(seq));
     try testing.expectEqual(@as(u32, 0), r.bank.used());
 }
+
+const plain_docs = [_]uib.Document{.{
+    .name = "Screen",
+    .kind = .screen,
+    .canvas = view.reference,
+    .base = null,
+    .root = 0,
+    .exposes = &.{},
+    .states = &.{},
+    .behaviors = &.{},
+}};
+
+const mask_model: uib.Model = .{
+    .documents = &plain_docs,
+    .textures = textures,
+    .nodes = &.{
+        .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 3, .component = null, .local = .{
+            .name = "Mask",
+            .size = .{ .w = .{ .px = 40 }, .h = .{ .px = 40 } },
+            .offset = .{ 10, 10 },
+            .mask = true,
+            .sprite = .{ .tex = "art.png" },
+        } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Leaf", .size = .{ .w = .{ .px = 30 }, .h = .{ .px = 30 } }, .sprite = .{ .tex = "art.png" } } },
+    },
+};
+
+test "a motion bound to a mask node moves or fades the mask: property writes patch the entry, paint targets move its slot" {
+    const bytes = try uib.write(a, mask_model);
+    defer a.free(bytes);
+    var project = try host.Project.load(a, bytes);
+    defer project.deinit();
+    // The bank outlives the screen: the screen cancels what is still bound to it.
+    var bank = try mb.Motions.init(a, .{ .capacity = 8, .event_capacity = 8 });
+    defer bank.deinit(a);
+    var screen = try project.create(a, "Screen", .{ .pixels = .{ 200, 200 } });
+    defer screen.deinit();
+    try screen.reserveMotionBinds(4);
+    const id = screen.runtime.find("Mask").?;
+    const node = screen.node(id);
+    const start = try screen.collectPaint(true);
+    try testing.expectEqual(@as(usize, 1), start.list.mask_table.len);
+    const x0 = start.list.mask_table[0].edges[0][0];
+    try testing.expectEqual(@as(f32, 1), start.list.mask_table[0].alpha);
+
+    // x: a layout write; the entry's edges follow the mask node.
+    _ = try node.tweenTo(&bank, .{ .property = .x }, 50, .{ .duration = 1 });
+    _ = bank.step(0.5, 0.5);
+    _ = screen.applyMotions();
+    var frame = try screen.collectPaint(true);
+    try testing.expectEqual(@as(f32, 30), screen.runtime.nodes[id].p.offset[0]);
+    try testing.expect(frame.list.mask_table[0].edges[0][0] > x0);
+    _ = bank.step(1, 1);
+    _ = screen.applyMotions();
+
+    // alpha: a paint-only write patches the entry's alpha.
+    _ = try node.tweenTo(&bank, .{ .property = .alpha }, 51, .{ .duration = 1, .ease = .linear });
+    _ = bank.step(0.5, 0.5);
+    _ = screen.applyMotions();
+    frame = try screen.collectPaint(true);
+    try testing.expectApproxEqAbs(@as(f32, (255 + 51) / 2) / 255, frame.list.mask_table[0].alpha, 0.01);
+    _ = bank.step(1, 1);
+    _ = screen.applyMotions();
+
+    // A paint offset moves the mask through its paint slot: after the first build, the commands and the entry's edges stay
+    // and only the table's pose changes.
+    _ = try node.tweenTo(&bank, .paint_offset, .{ 20, 0 }, .{ .duration = 1, .ease = .linear });
+    _ = bank.step(0.25, 0.25);
+    _ = screen.applyMotions();
+    frame = try screen.collectPaint(true);
+    const slot = frame.list.mask_table[0].slot;
+    try testing.expect(slot != 0);
+    const edges = frame.list.mask_table[0].edges;
+    const before = frame.list.paint_table[slot].x[2];
+    _ = bank.step(0.25, 0.25);
+    _ = screen.applyMotions();
+    frame = try screen.collectPaint(true);
+    try testing.expect(!frame.changed);
+    try testing.expectEqual(slot, frame.list.mask_table[0].slot);
+    try testing.expectEqualSlices(f32, &edges[0], &frame.list.mask_table[0].edges[0]);
+    try testing.expect(frame.list.paint_table[slot].x[2] > before);
+    // The masked leaf follows the same slot, so mask and content move together.
+    var leaf_slot: u16 = 0;
+    for (frame.list.commands) |c| switch (c) {
+        .quad => |q| if (q.mask[0] != 0) {
+            leaf_slot = q.paint_slot;
+        },
+        else => {},
+    };
+    try testing.expectEqual(slot, leaf_slot);
+}
