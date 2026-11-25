@@ -1,4 +1,4 @@
-// GabKit source SHA-256: edb9f6f4dee572a7117862f4bcda5a959d45e74100242f732c5e2a1834cfe2ca
+// GabKit source SHA-256: a2dd8f81b0cd07978890338b5818d9a42d787eba9b82866c4706292609dc1299
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -12,6 +12,11 @@ struct Scene
     uint4 draw;
     float4 bound_min;
     float4 bound_size;
+};
+
+struct Atlas
+{
+    uint2 texel[1];
 };
 
 struct Instances
@@ -40,71 +45,71 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-float3 oct_decode(thread const float& _packed)
+float3 oct_decode(thread const uint& v)
 {
-    uint v = uint((_packed * 65535.0) + 0.5);
     float2 p = (float2(float(v & 255u), float(v >> 8u)) * 0.007843137718737125396728515625) - float2(1.0);
     float3 n = float3(p, (1.0 - abs(p.x)) - abs(p.y));
     if (n.z < 0.0)
     {
-        float3 _79 = n;
-        float _85 = n.x;
-        float _90 = n.y;
-        float2 _94 = (float2(1.0) - abs(_79.yx)) * float2((_85 >= 0.0) ? 1.0 : (-1.0), (_90 >= 0.0) ? 1.0 : (-1.0));
-        n.x = _94.x;
-        n.y = _94.y;
+        float3 _72 = n;
+        float _78 = n.x;
+        float _83 = n.y;
+        float2 _87 = (float2(1.0) - abs(_72.yx)) * float2((_78 >= 0.0) ? 1.0 : (-1.0), (_83 >= 0.0) ? 1.0 : (-1.0));
+        n.x = _87.x;
+        n.y = _87.y;
     }
     return fast::normalize(n);
 }
 
 static inline __attribute__((always_inline))
-void fetch(thread const uint& frame, thread const uint& vertex0, thread float3& pos, thread float3& nrm, constant Scene& _110, texture2d<float> t_vat, sampler t_vatSmplr)
+void fetch(thread const uint& frame, thread const uint& vertex0, thread float3& pos, thread float3& nrm, constant Scene& _103, const device Atlas& _118)
 {
-    uint i = (frame * _110.draw.z) + vertex0;
-    float4 t = t_vat.read(uint2(int2(int(i % _110.draw.y), int(i / _110.draw.y))), 0);
-    pos = _110.bound_min.xyz + (t.xyz * _110.bound_size.xyz);
-    float param = t.w;
+    uint i = (frame * _103.draw.z) + vertex0;
+    uint2 t = _118.texel[i];
+    uint3 q = uint3(t.x & 65535u, t.x >> 16u, t.y & 65535u);
+    pos = _103.bound_min.xyz + ((float3(q) * 1.525902189314365386962890625e-05) * _103.bound_size.xyz);
+    uint param = t.y >> 16u;
     nrm = oct_decode(param);
 }
 
 static inline __attribute__((always_inline))
-void sample_clip(thread const uint& f0, thread const uint& f1, thread const float& frac, thread const uint& vertex0, thread float3& pos, thread float3& nrm, constant Scene& _110, texture2d<float> t_vat, sampler t_vatSmplr)
+void sample_clip(thread const uint& f0, thread const uint& f1, thread const float& frac, thread const uint& vertex0, thread float3& pos, thread float3& nrm, constant Scene& _103, const device Atlas& _118)
 {
     uint param = f0;
     uint param_1 = vertex0;
     float3 param_2;
     float3 param_3;
-    fetch(param, param_1, param_2, param_3, _110, t_vat, t_vatSmplr);
+    fetch(param, param_1, param_2, param_3, _103, _118);
     float3 p0 = param_2;
     float3 n0 = param_3;
     uint param_4 = f1;
     uint param_5 = vertex0;
     float3 param_6;
     float3 param_7;
-    fetch(param_4, param_5, param_6, param_7, _110, t_vat, t_vatSmplr);
+    fetch(param_4, param_5, param_6, param_7, _103, _118);
     float3 p1 = param_6;
     float3 n1 = param_7;
     pos = mix(p0, p1, float3(frac));
     nrm = mix(n0, n1, float3(frac));
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _110 [[buffer(0)]], const device Instances& _205 [[buffer(1)]], texture2d<float> t_vat [[texture(0)]], sampler t_vatSmplr [[sampler(0)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _103 [[buffer(0)]], const device Instances& _205 [[buffer(1)]], const device Atlas& _118 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
 {
     main0_out out = {};
-    uint at = (_110.draw.x + uint(int(gl_InstanceIndex))) * 24u;
+    uint at = (_103.draw.x + uint(int(gl_InstanceIndex))) * 24u;
     float3 c0 = float3(_205.inst[at], _205.inst[at + 1u], _205.inst[at + 2u]);
     float3 c1 = float3(_205.inst[at + 3u], _205.inst[at + 4u], _205.inst[at + 5u]);
     float3 c2 = float3(_205.inst[at + 6u], _205.inst[at + 7u], _205.inst[at + 8u]);
     float3 t = float3(_205.inst[at + 9u], _205.inst[at + 10u], _205.inst[at + 11u]);
     float4 tint = float4(_205.inst[at + 12u], _205.inst[at + 13u], _205.inst[at + 14u], _205.inst[at + 15u]);
-    uint vertex0 = _110.draw.w + uint(int(gl_VertexIndex));
+    uint vertex0 = _103.draw.w + uint(int(gl_VertexIndex));
     uint param = uint(_205.inst[at + 16u]);
     uint param_1 = uint(_205.inst[at + 17u]);
     float param_2 = _205.inst[at + 18u];
     uint param_3 = vertex0;
     float3 param_4;
     float3 param_5;
-    sample_clip(param, param_1, param_2, param_3, param_4, param_5, _110, t_vat, t_vatSmplr);
+    sample_clip(param, param_1, param_2, param_3, param_4, param_5, _103, _118);
     float3 pos = param_4;
     float3 nrm = param_5;
     float blend = _205.inst[at + 22u];
@@ -116,7 +121,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _110 [[buffer(0
         uint param_9 = vertex0;
         float3 param_10;
         float3 param_11;
-        sample_clip(param_6, param_7, param_8, param_9, param_10, param_11, _110, t_vat, t_vatSmplr);
+        sample_clip(param_6, param_7, param_8, param_9, param_10, param_11, _103, _118);
         float3 pos2 = param_10;
         float3 nrm2 = param_11;
         pos = mix(pos, pos2, float3(blend));
@@ -142,6 +147,6 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _110 [[buffer(0
     out.v_color = in.a_color * tint;
     out.v_override = float2(-1.0);
     out.v_emissive = float3(0.0);
-    out.gl_Position = _110.view_proj * float4(world, 1.0);
+    out.gl_Position = _103.view_proj * float4(world, 1.0);
     return out;
 }

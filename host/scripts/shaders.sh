@@ -143,8 +143,9 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\].*Palette& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
       ;;
     pbr-vat.vert)
-      # SPIR-V's binding 1 (after the atlas sampler) already lands behind the uniform block: assert it, do not shift.
-      grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
+      # Two storage buffers (instances, atlas) behind the one uniform block, as for pbr-skin.vert.
+      sed -i -E 's/(const device Atlas\& [[:alnum:]_]+) \[\[buffer\(1\)\]\]/\1 [[buffer(2)]]/; s/(const device Instances\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
+      grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\].*Atlas& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
       ;;
   esac
   sed -i '${/^$/d;}' "$artifact.msl"

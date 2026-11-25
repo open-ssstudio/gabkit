@@ -1,12 +1,14 @@
 #version 450
 // Vertex-animation-texture PBR mesh vertex stage (docs/3d.md "VAT crowds", docs/formats/vat.md). The vertex stream is
-// the GKMS 40-byte vertex (position and normal are not read from it: they come from the texture; the normal, tangent,
-// uv and colour attributes of the bind pose are); the texture is the GKVT atlas, RGBA16 unorm: rgb the object-space
-// position quantised over the mesh's box, a the octahedral normal (low byte x, high byte y). Texel i of frame f, vertex v
-// is f * frame_vertices + v, wrapped into rows of `width` texels. The per-instance record is pbr.vert's 24 floats with
-// the animation in floats 16 to 22, computed on the CPU (the clip's frame arithmetic stays out of the shader): the two
-// frames and the fraction of the first clip (16, 17, 18), of the optional second clip (19, 20, 21) and the weight of the
-// second (22). A vertex's frame index is the index value (the draw's base vertex is 0), plus the primitive's base.
+// the GKMS 40-byte vertex (position and normal are not read from it: they come from the atlas; the normal, tangent, uv
+// and colour attributes of the bind pose are). The atlas is the GKVT texels (8 bytes each, RGBA16 little-endian) in a
+// read-only storage buffer, read as integers and divided by 65535 here, so every texel is exact (SDL's GPU API takes no
+// integer-format sampler): rgb the object-space position quantised over the mesh's box, a the octahedral normal (low
+// byte x, high byte y). Texel i of frame f, vertex v is f * frame_vertices + v: a plain index into the buffer (the
+// atlas rows are only how the file stores it). The per-instance record is pbr.vert's 24 floats with the animation in
+// floats 16 to 22, computed on the CPU (the clip's frame arithmetic stays out of the shader): the two frames and the
+// fraction of the first clip (16, 17, 18), of the optional second clip (19, 20, 21) and the weight of the second (22).
+// A vertex's frame index is the index value (the draw's base vertex is 0), plus the primitive's base.
 layout(location=0) in vec3 a_position;
 layout(location=1) in vec4 a_normal;
 layout(location=2) in vec4 a_tangent;
@@ -19,17 +21,16 @@ layout(location=3) out vec2 v_uv;
 layout(location=4) out vec4 v_color;
 layout(location=5) flat out vec2 v_override;
 layout(location=6) flat out vec3 v_emissive;
-layout(set=0,binding=0) uniform sampler2D t_vat;
-layout(set=0,binding=1,std430) readonly buffer Instances { float inst[]; };
+layout(set=0,binding=0,std430) readonly buffer Instances { float inst[]; };
+layout(set=0,binding=1,std430) readonly buffer Atlas { uvec2 texel[]; };
 layout(set=1,binding=0,std140) uniform Scene {
     mat4 view_proj;
-    uvec4 draw;      // x: first instance, y: texture width, z: vertices per frame, w: this primitive's first vertex in a frame
+    uvec4 draw;      // x: first instance, z: vertices per frame, w: this primitive's first vertex in a frame
     vec4 bound_min;  // xyz: the quantisation box
     vec4 bound_size;
 };
 
-vec3 oct_decode(float packed) {
-    uint v = uint(packed * 65535.0 + 0.5);
+vec3 oct_decode(uint v) {
     vec2 p = vec2(float(v & 255u), float(v >> 8u)) * (2.0 / 255.0) - 1.0;
     vec3 n = vec3(p, 1.0 - abs(p.x) - abs(p.y));
     if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
@@ -38,9 +39,10 @@ vec3 oct_decode(float packed) {
 
 void fetch(uint frame, uint vertex, out vec3 pos, out vec3 nrm) {
     uint i = frame * draw.z + vertex;
-    vec4 t = texelFetch(t_vat, ivec2(int(i % draw.y), int(i / draw.y)), 0);
-    pos = bound_min.xyz + t.xyz * bound_size.xyz;
-    nrm = oct_decode(t.w);
+    uvec2 t = texel[i]; // x: r | g << 16, y: b | a << 16 (the little-endian RGBA16 texel)
+    uvec3 q = uvec3(t.x & 65535u, t.x >> 16u, t.y & 65535u);
+    pos = bound_min.xyz + vec3(q) * (1.0 / 65535.0) * bound_size.xyz;
+    nrm = oct_decode(t.y >> 16u);
 }
 
 // Two frames of one clip, blended by the fraction.
