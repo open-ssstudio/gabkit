@@ -148,6 +148,30 @@ pub fn build(b: *std.Build) void {
     update_dmath_vectors.addCopyFileToSource(dmath_vectors_file, "src/numeric/dmath_vectors.txt");
     b.step("dmath-vectors", "Regenerate the committed deterministic math vectors").dependOn(&update_dmath_vectors.step);
 
+    // Not part of `test`: times the easing functions (`zig build ease-bench`), always in ReleaseFast.
+    {
+        var fast_made: [mods.len]*std.Build.Module = undefined;
+        for (mods, 0..) |m, i| {
+            const mod = b.createModule(.{ .root_source_file = b.path(m.path), .target = target, .optimize = .ReleaseFast });
+            for (m.deps) |d| mod.addImport(d, fast_made[indexOf(d)]);
+            fast_made[i] = mod;
+        }
+        const ease_bench = b.addExecutable(.{
+            .name = "ease-bench",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/motion/ease_bench.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .imports = &.{
+                    .{ .name = "gk_motion", .module = fast_made[indexOf("gk_motion")] },
+                    .{ .name = "gk_numeric", .module = fast_made[indexOf("gk_numeric")] },
+                },
+            }),
+        });
+        const ease_bench_run = b.addRunArtifact(ease_bench);
+        b.step("ease-bench", "Time the easing functions: ns per call, deterministic maths against the platform's").dependOn(&ease_bench_run.step);
+    }
+
     const stb = b.dependency("stb", .{});
     const astcenc = astcEncoder(b);
     const host_anim = host_gabkit.import_table.get("gk_anim").?;

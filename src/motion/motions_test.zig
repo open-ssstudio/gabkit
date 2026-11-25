@@ -657,5 +657,5 @@ test "sine, expo and elastic eases follow the platform-independent maths" {
     const pi: f32 = std.math.pi;
     try testing.expectEqual(dmath.sin(0.3 * pi / 2), @import("root.zig").evaluate(.out_sine, 0.3));
     try testing.expectEqual(1 - dmath.cos(0.3 * pi / 2), @import("root.zig").evaluate(.in_sine, 0.3));
-    try testing.expectEqual(1 - dmath.pow(2, -10 * @as(f32, 0.3)), @import("root.zig").evaluate(.out_expo, 0.3));
+    try testing.expectEqual(1 - dmath.exp2(-10 * @as(f32, 0.3)), @import("root.zig").evaluate(.out_expo, 0.3));
 }

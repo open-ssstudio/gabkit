@@ -778,3 +778,40 @@ test "freeing one of two trees that share a sequence leaves it running for the o
     second.unbindMotions();
     try testing.expect(!bank.isActive(seq));
 }
+
+test "items under a looping child sequence: the item in progress writes, in forward and yoyo loops" {
+    inline for (.{ mb.motion_module.motions.LoopType.restart, mb.motion_module.motions.LoopType.yoyo }) |kind| {
+        const r = try Rig.init(a);
+        defer r.deinit(a);
+        const root = try r.bank.sequence(.{});
+        const child = try r.bank.sequence(.{ .loops = .{ .count = 2 }, .loop_type = kind });
+        const x = try r.bank.append(child, Spec.tween(f32, 0, 100, .{ .duration = 1 }));
+        try r.bank.addSequence(root, .{ .insert = 0 }, child);
+        const y = try r.bank.insert(root, 0.5, Spec.tween(f32, 500, 600, .{ .duration = 0.2 }));
+        try r.node().bindMotion(&r.bank, x, .{ .property = .x });
+        try r.node().bindMotion(&r.bank, y, .{ .property = .x });
+        r.frame(0.6); // first pass: Y began at 0.5, X is at 60 but began earlier
+        try testing.expectApproxEqAbs(@as(f32, 550), r.p().offset[0], 1e-3);
+        r.frame(0.9); // 1.5: the child's second loop is in progress and began after Y
+        try testing.expectApproxEqAbs(@as(f32, 50), r.p().offset[0], 1e-3);
+        r.frame(0.25); // 1.75
+        try testing.expectApproxEqAbs(@as(f32, if (kind == .yoyo) 25 else 75), r.p().offset[0], 1e-3);
+        r.frame(1); // done
+        try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+    }
+}
+
+test "a direct set on the last bound item cancels its sequence; another bound item keeps it" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const seq = try r.bank.sequence(.{ .loops = .infinite });
+    const move = try r.bank.append(seq, Spec.tween(f32, 0, 10, .{ .duration = 1 }));
+    const turn = try r.bank.join(seq, Spec.tween(f32, 0, 90, .{ .duration = 1 }));
+    try r.node().bindMotion(&r.bank, move, .{ .property = .x });
+    try r.node().bindMotion(&r.bank, turn, .{ .property = .rotation });
+    try r.node().set(.x, 3);
+    try testing.expect(r.bank.isActive(seq));
+    try r.node().set(.rotation, 5);
+    try testing.expect(!r.bank.isActive(seq));
+    try testing.expectEqual(@as(u32, 0), r.bank.used());
+}

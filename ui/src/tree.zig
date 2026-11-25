@@ -1213,7 +1213,8 @@ pub const Tree = struct {
     const BindEnd = enum {
         /// The binding ends because the motion did (or its slot is gone): just release the hold.
         unbind,
-        /// A write took the target over: cancel the motion (an item of a sequence only unbinds).
+        /// A write took the target over: cancel the motion. An item of a sequence only unbinds, and its sequence is
+        /// cancelled when nothing else holds it (as for `release`).
         cancel,
         /// The binding goes away with its owner (the tree or the node): release the hold, and cancel the whole timeline
         /// of the motion when nobody else (another tree) holds it.
@@ -1223,7 +1224,9 @@ pub const Tree = struct {
     fn endBind(b: motion_bind.Bind, how: BindEnd) void {
         switch (how) {
             .unbind => b.bank.unhold(b.handle),
-            .cancel => if (!b.bank.cancel(b.handle)) b.bank.unhold(b.handle),
+            .cancel => if (!b.bank.cancel(b.handle)) {
+                _ = b.bank.releaseHold(b.handle);
+            },
             .release => _ = b.bank.releaseHold(b.handle),
         }
     }
@@ -1250,7 +1253,8 @@ pub const Tree = struct {
     }
 
     /// Whether another bind of the same target, on an item of the same sequence, writes instead of bind `i`. The writer is
-    /// the item with the latest start (offset plus delay) that the timeline has reached in its current pass, so a restart
+    /// the item with the greatest `Reading.start` (when its current pass began, loops of enclosing sequences included) that
+    /// the timeline has reached in its current pass, so a restart
     /// or yoyo loop shows the item the pass position is in, not one that comes later. While no item has been reached in
     /// a later pass (the pass has just begun), the one that starts first writes: its `from` resets the target. Ties go to
     /// the bind made last.
@@ -1258,13 +1262,13 @@ pub const Tree = struct {
         const b = t.binds[i];
         const channel = b.target.channel();
         const me = b.bank.read(b.handle) orelse return false;
-        const mine = b.bank.timelineStart(b.handle) orelse return false;
+        const mine = me.start;
         for (t.binds[0..t.bind_len], 0..) |o, j| {
             if (j == i or o.node != b.node or o.bank != b.bank or !std.meta.eql(o.target.channel(), channel)) continue;
             if (!b.bank.sameSequence(b.handle, o.handle)) continue;
             const them = o.bank.read(o.handle) orelse continue;
             if (them.phase == .pending) continue;
-            const theirs = o.bank.timelineStart(o.handle) orelse continue;
+            const theirs = them.start;
             const starts_later = theirs > mine or (theirs == mine and j > i);
             if (me.reached) {
                 if (them.reached and starts_later) return true;
@@ -1273,7 +1277,8 @@ pub const Tree = struct {
         return false;
     }
 
-    /// Unbinds `channel` of `node` and cancels the motions that drove it (an item of a sequence only unbinds).
+    /// Unbinds `channel` of `node` and cancels the motions that drove it (an item of a sequence only unbinds; its
+    /// sequence is cancelled when nothing else holds it).
     fn cancelBinds(t: *Tree, node: Id, channel: motion_bind.Target.Channel) void {
         var keep: usize = 0;
         for (0..t.bind_len) |i| {

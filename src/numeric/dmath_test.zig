@@ -205,3 +205,26 @@ test "dmath rounding, saturation and unfused lerp semantics" {
     try std.testing.expectEqual(@as(f32, 0x1.000008p-2), dm.lerp(1, 0.25, 0x1.fffffcp-1));
     try std.testing.expectEqual(@as(u64, 0), try ulps(dm.lerp(0, std.math.inf(f32), 0), std.math.nan(f32)));
 }
+
+test "dmath exp2 is exact on integers and stays within one ulp of pow(2, x)" {
+    var k: i32 = -149;
+    while (k <= 127) : (k += 1) {
+        const want: f32 = @floatCast(std.math.ldexp(@as(f64, 1), k));
+        try std.testing.expectEqual(want, dm.exp2(@floatFromInt(k)));
+    }
+    try std.testing.expect(std.math.isNan(dm.exp2(std.math.nan(f32))));
+    try std.testing.expectEqual(std.math.inf(f32), dm.exp2(128));
+    try std.testing.expectEqual(std.math.inf(f32), dm.exp2(std.math.inf(f32)));
+    try std.testing.expectEqual(@as(f32, 0), dm.exp2(-std.math.inf(f32)));
+    try std.testing.expectEqual(@as(f32, 0), dm.exp2(-200));
+    try std.testing.expectEqual(@as(f32, 1), dm.exp2(0));
+    var rng = Rng.init(0xe2e2);
+    var worst: u64 = 0;
+    for (0..200_000) |_| {
+        const x: f32 = (rng.float01() * 2 - 1) * 20;
+        worst = @max(worst, try ulps(dm.exp2(x), dm.pow(2, x)));
+        // And against the binary64 version, which is accurate to well under a binary32 ulp.
+        try std.testing.expect(try ulps(dm.exp2(x), @as(f32, @floatCast(dm.exp2_64(x)))) <= 1);
+    }
+    try std.testing.expect(worst <= 1);
+}

@@ -27,8 +27,11 @@ while (bank.pollEvent()) |e| switch (e.kind) { .completed, .loop, .cancelled => 
 `Motions.init` is the only allocation (slots, free list, event ring). `capacity` is shared by motions and sequences and
 is fixed: `start` returns `error.CapacityExceeded` when every slot is used, never grows. `step` and everything else
 allocate nothing. The same calls and dts always produce the same values on every platform: the eases (sine, expo,
-elastic, back) and punch use `dmath.sin`, `cos` and `pow` from `gk_numeric`, damping uses `dmath.pow64(e, x)`, never the
-platform libm, and shake noise comes from GabKit `Rng`. Only `@sqrt` and plain arithmetic remain, which IEEE fixes.
+elastic, back) and punch use `dmath.sin`, `cos`, `exp2` and `pow` from `gk_numeric`, damping uses `dmath.pow64(e, x)`, never the
+platform libm, and shake noise comes from GabKit `Rng`. Only `@sqrt` and plain arithmetic remain, which IEEE fixes. `zig build ease-bench` (not part of `test`, always
+ReleaseFast) times every transcendental ease against the old platform formulas: the expo eases are about twice as fast
+as before (`dmath.exp2` replaces `pow(2, x)`), the elastic ones about 20 percent faster, the sine eases about 2 ns
+slower per call (roughly 5 ns against 2.6 ns on the development machine).
 
 ### Values
 
@@ -165,15 +168,18 @@ whose motion has ended, after writing the final value.
   driver: starting a motion on it replaces an earlier motion (which gets a `cancelled` event) and cancels a running
   state transition of that property.
 - **A direct `node.set` of a bound property cancels the motion** (a `cancelled` event is queued, the property keeps the
-  set value), the same way it cancels a state transition. For an item of a sequence only the binding is dropped; the
-  sequence goes on. `setPaintTransform` cancels the paint-target motions of the node.
+  set value), the same way it cancels a state transition. For an item of a sequence only the binding is dropped, and
+  the sequence goes on while another item (of any tree) is still bound; once nothing holds it any more it is cancelled,
+  as when the node is removed. `setPaintTransform` cancels the paint-target motions of the node.
 - **A state selection that writes a bound property cancels the motion** and, with a transition declared, starts a state
   transition from the value on screen. A state that does not write the property leaves the motion running.
 - **A state transition that starts on a property cancels the motion on it.**
 - **Items of one sequence share a target.** Two or more items of the same sequence may be bound to one target (slide in,
   wait, slide out on `.x`; press then release on `.scale_uniform`). Of those the one with the latest start
-  (`timelineStart`: offset plus its own delay) that the timeline has reached in the current pass writes, in every loop of a
-  restart or yoyo sequence; ties go to the one bound last. When a later pass has just begun and no item is reached yet,
+  (`Reading.start`: the root-timeline time at which its current pass began, from the offset and delay at each level plus
+  the current loop times the pass length of every enclosing sequence, so it also orders items across the loops of a
+  nested child sequence) that the timeline has reached in the current pass writes, in every loop of a restart or yoyo
+  sequence; ties go to the one bound last. When a later pass has just begun and no item is reached yet,
   the one that starts first writes, so its `from` resets the target. Before the first is reached in the first pass nothing
   is written. Binding the same motion to the same target again is a no-op. A motion from outside the sequence replaces
   all of them. Each item takes one table entry.

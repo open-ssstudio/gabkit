@@ -77,21 +77,29 @@ fn reduce(x: f64) Reduced {
 const SinCos64 = struct { sin: f64, cos: f64 };
 pub const SinCos = struct { sin: f32, cos: f32 };
 
-fn trig(x: f32) SinCos64 {
-    const abs_x = magnitude(x);
-    if (x != x or abs_x == infinity) return .{ .sin = nan64, .cos = nan64 };
-    const reduced = reduce(abs_x);
-    const r = reduced.angle;
+fn sinePoly(r: f64) f64 {
     const r2 = r * r;
-    const sine = r + (r * r2) * horner(r2, &.{
+    return r + (r * r2) * horner(r2, &.{
         -0x1.5555555555555p-3, 0x1.1111111111111p-7,   -0x1.a01a01a01a01ap-13,
         0x1.71de3a556c734p-19, -0x1.ae64567f544e4p-26, 0x1.6124613a86d09p-33,
     });
-    const cosine = 0x1p0 + r2 * horner(r2, &.{
+}
+
+fn cosinePoly(r: f64) f64 {
+    const r2 = r * r;
+    return 0x1p0 + r2 * horner(r2, &.{
         -0x1p-1,                0x1.5555555555555p-5,   -0x1.6c16c16c16c17p-10,
         0x1.a01a01a01a01ap-16,  -0x1.27e4fb7789f5cp-22, 0x1.1eed8eff8d898p-29,
         -0x1.93974a8c07c9dp-37,
     });
+}
+
+fn trig(x: f32) SinCos64 {
+    const abs_x = magnitude(x);
+    if (x != x or abs_x == infinity) return .{ .sin = nan64, .cos = nan64 };
+    const reduced = reduce(abs_x);
+    const sine = sinePoly(reduced.angle);
+    const cosine = cosinePoly(reduced.angle);
     const pair: SinCos64 = switch (reduced.quadrant) {
         0 => .{ .sin = sine, .cos = cosine },
         1 => .{ .sin = cosine, .cos = -sine },
@@ -102,11 +110,30 @@ fn trig(x: f32) SinCos64 {
 }
 
 pub fn sin(x: f32) f32 {
-    return narrow(trig(x).sin);
+    // The value `trig(x).sin` has, with only the polynomial of the quadrant evaluated.
+    const abs_x = magnitude(x);
+    if (x != x or abs_x == infinity) return nan32;
+    const reduced = reduce(abs_x);
+    const v: f64 = switch (reduced.quadrant) {
+        0 => sinePoly(reduced.angle),
+        1 => cosinePoly(reduced.angle),
+        2 => -sinePoly(reduced.angle),
+        3 => -cosinePoly(reduced.angle),
+    };
+    return narrow(signed(v, negative(x)));
 }
 
 pub fn cos(x: f32) f32 {
-    return narrow(trig(x).cos);
+    const abs_x = magnitude(x);
+    if (x != x or abs_x == infinity) return nan32;
+    const reduced = reduce(abs_x);
+    const v: f64 = switch (reduced.quadrant) {
+        0 => cosinePoly(reduced.angle),
+        1 => -sinePoly(reduced.angle),
+        2 => -cosinePoly(reduced.angle),
+        3 => sinePoly(reduced.angle),
+    };
+    return narrow(v);
 }
 
 pub fn sincos(x: f32) SinCos {
@@ -264,6 +291,41 @@ fn parity(x: f64) Parity {
     const significand = (bits & fraction64) | 0x0010_0000_0000_0000;
     if (significand & ((@as(u64, 1) << shift) - 1) != 0) return .fractional;
     return if ((significand >> shift) & 1 != 0) .odd else .even;
+}
+
+/// 2^x for the eases and anything else that only needs base two, in binary32. A binary64 Taylor polynomial of e^r on the
+/// reduced argument (error about 1e-16, far below half a binary32 ulp) scaled by an exact power of two: no logarithm and
+/// no double-double work, so it is several times cheaper than `pow(2, x)`, and deterministic like the rest of this file
+/// (basic binary64 arithmetic only). It can differ from `pow(2, x)` in the last bit when the true value is within about
+/// 1e-9 ulp of a rounding boundary; `exp2_64` is the accurate binary64 version.
+pub fn exp2(x: f32) f32 {
+    if (x != x) return nan32;
+    if (x >= 128) return @floatCast(infinity);
+    if (x < -150) return 0;
+    const xd: f64 = x;
+    const n = nearestInt(xd);
+    const r = (xd - @as(f64, @floatFromInt(n))) * ln2;
+    const e = horner(r, &exp_taylor);
+    return narrow(e * powerOfTwo(n));
+}
+
+const exp_taylor = blk: {
+    var c: [13]f64 = undefined;
+    var term: f64 = 1;
+    for (&c, 0..) |*v, k| {
+        if (k != 0) term /= @as(f64, @floatFromInt(k));
+        v.* = term;
+    }
+    break :blk c;
+};
+
+pub fn exp2_64(x: f64) f64 {
+    if (x != x) return nan64;
+    if (x == infinity) return infinity;
+    if (x == -infinity) return 0x0p0;
+    // 2^x = e^(x ln 2): the product keeps the rounding error of ln2 in `lo`.
+    const p = product(x, ln2);
+    return expSplit(.{ .hi = p.hi, .lo = p.lo + x * ln2_tail });
 }
 
 pub fn pow(x: f32, y: f32) f32 {

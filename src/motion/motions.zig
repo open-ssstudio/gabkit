@@ -142,6 +142,12 @@ pub const Reading = struct {
     /// timeline gets to the item (and in a yoyo's reversed pass once it has run back past it). A plain motion is reached
     /// once its delay is over.
     reached: bool,
+    /// Seconds from the start of the root timeline at which this item's current pass began: the offset and delay at each
+    /// level plus, for every enclosing sequence, its current loop times its pass length (the delay of the root
+    /// included). It grows with each loop of an enclosing sequence, so items of one timeline are ordered by it across
+    /// loops and nesting levels. A yoyo's reversed pass counts like a forward one. Of the items an owner has bound to one
+    /// target, the reached one with the greatest `start` is the one in progress.
+    start: f64,
     lanes: [4]f32,
 };
 
@@ -239,6 +245,8 @@ const Slot = struct {
     started: bool = false,
     /// Whether the position in the current pass is at or past this slot's start (own delay included).
     reached: bool = false,
+    /// `Reading.start`, derived on every evaluation.
+    start: f64 = 0,
     /// Roots: holders (`hold`) that need the finished value to stay readable.
     holds: u16 = 0,
     value: [4]f32 = @splat(0),
@@ -545,8 +553,8 @@ pub const Motions = struct {
         return sum;
     }
 
-    /// `timelineOffset` plus the item's own delay: when, in one pass, `h` begins to move. Items of one sequence are
-    /// ordered by it.
+    /// `timelineOffset` plus the item's own delay: when, in the first pass of every enclosing sequence, `h` begins to
+    /// move. `Reading.start` is the same time for the current loops.
     pub fn timelineStart(m: *const Motions, h: Handle) ?f64 {
         const i = m.slotIndex(h) orelse return null;
         return (m.timelineOffset(h) orelse return null) + @as(f64, m.slots[i].spec.opt.delay);
@@ -559,7 +567,7 @@ pub const Motions = struct {
         if (s.is_seq) return null;
         const root = &m.slots[m.rootOf(i)];
         const phase: Phase = if (root.state == .done) .settled else if (!s.started) .pending else .running;
-        return .{ .kind = s.spec.kind, .phase = phase, .reached = s.reached, .lanes = s.value };
+        return .{ .kind = s.spec.kind, .phase = phase, .reached = s.reached, .start = s.start, .lanes = s.value };
     }
 
     /// The current value as `T` (see `Spec.tween`); null for a stale handle, a sequence or a different kind.
@@ -599,7 +607,7 @@ pub const Motions = struct {
                 .game => game,
                 .real => real,
             };
-            const finished = m.evalAt(i, s.elapsed, false);
+            const finished = m.evalAt(i, s.elapsed, false, 0);
             if (finished) {
                 m.settle(i);
                 continue;
@@ -683,7 +691,7 @@ pub const Motions = struct {
         const generation = s.generation;
         s.* = .{ .spec = spec, .generation = generation, .state = .active, .is_seq = is_seq };
         s.seed = if (spec.shape == .shake) (if (spec.opt.seed != 0) spec.opt.seed else m.rng.next()) else 0;
-        if (!is_seq) _ = m.evalAt(i, 0, false);
+        if (!is_seq) _ = m.evalAt(i, 0, false, 0);
     }
 
     fn handleOf(m: *const Motions, i: u32) Handle {
@@ -731,24 +739,27 @@ pub const Motions = struct {
 
     /// Marks a root finished: final values are already written by `evalAt`; the slot lingers until the next step.
     fn settle(m: *Motions, i: u32) void {
-        _ = m.evalAt(i, m.slots[i].elapsed, false);
+        _ = m.evalAt(i, m.slots[i].elapsed, false, 0);
         m.slots[i].state = .done;
         m.push(.completed, i);
     }
 
     /// Evaluates slot `i` (and its items) `elapsed` seconds after its own start. Returns whether it has finished.
     /// `later` is true inside a loop of an enclosing sequence after its first: every item was reached in the first one.
-    fn evalAt(m: *Motions, i: u32, elapsed: f64, later: bool) bool {
+    /// `base` is the root-timeline time at which the enclosing sequence's current pass began (0 for a root).
+    fn evalAt(m: *Motions, i: u32, elapsed: f64, later: bool, base: f64) bool {
         const s = &m.slots[i];
         s.elapsed = elapsed;
         const p = passOf(s, elapsed);
         s.started = p.started or later;
         s.reached = p.started;
+        s.start = base + s.offset + @as(f64, s.spec.opt.delay);
         if (s.is_seq) {
             var c = s.first;
             const inner = later or (p.started and p.index > 0);
+            const origin = s.start + @as(f64, @floatFromInt(p.index)) * s.length;
             // A sequence that has not started shows every item before its start.
-            while (c != none) : (c = m.slots[c].next) _ = m.evalAt(c, if (p.started) p.time - m.slots[c].offset else -1, inner);
+            while (c != none) : (c = m.slots[c].next) _ = m.evalAt(c, if (p.started) p.time - m.slots[c].offset else -1, inner, origin);
         } else evalLeaf(s, p);
         return p.finished;
     }
@@ -780,7 +791,7 @@ pub const Motions = struct {
         p.cursor = start_time;
         p.length = @max(p.length, start_time + cs.total());
         // The new item shows its start until the sequence reaches it.
-        _ = m.evalAt(c, -1 - start_time, false);
+        _ = m.evalAt(c, -1 - start_time, false, 0);
     }
 };
 
