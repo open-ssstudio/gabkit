@@ -1,0 +1,26 @@
+.{
+    .kind = .component,
+    .name = "TapBtn",
+    .root = .{
+        .name = "TapBtn",
+        .size = .{ .w = 200, .h = 56 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+            .{
+                .name = "Label",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .text = .{ .style = "ui", .str = "Use", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "Bg", .tint, "#3B5BA5" }},
+            .highlighted = .{.{ "Bg", .tint, "#5A7BD0" }},
+            .pushed = .{.{ "Bg", .tint, "#27407C" }},
+            .disabled = .{.{ "Bg", .tint, "#4A4F5A" }},
+            .focused = .{.{ "Bg", .tint, "#5A7BD0" }},
+        },
+    },
+}

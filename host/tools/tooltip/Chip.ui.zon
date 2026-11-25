@@ -1,0 +1,16 @@
+.{
+    .kind = .component,
+    .name = "Chip",
+    .root = .{
+        .name = "Chip",
+        .size = .{ .w = 120, .h = 44 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#4A5A7A" } },
+            .{
+                .name = "Label",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .text = .{ .style = "ui", .str = "Chip", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+}

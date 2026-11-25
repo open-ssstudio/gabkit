@@ -460,6 +460,23 @@ pub fn build(b: *std.Build) void {
     button_check.setCwd(b.path("."));
     test_step.dependOn(&button_check.step);
 
+    // The tooltip demo (U12): the global tooltip with drilling, long-press and edge placement. Same flags as the button
+    // demo; `--check` runs its scripted timeline headless.
+    const tooltip_ui = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = b.path("tools/tooltip"), .out_name = "tooltip.uib" });
+    const tooltip_demo = addTooltipDemo(b, native, tooltip_ui);
+    b.installArtifact(tooltip_demo);
+    const tooltip_run = b.addRunArtifact(tooltip_demo);
+    tooltip_run.addPassthruArgs();
+    tooltip_run.stdio = .inherit;
+    tooltip_run.setCwd(b.path("."));
+    b.step("tooltip-demo", "Run the GabKit tooltip demo: tooltip-demo -- [--shot out.png] [--video out.mp4 --seconds S] [--check]").dependOn(&tooltip_run.step);
+    const tooltip_debug = addTooltipDemo(b, debug, tooltip_ui);
+    const tooltip_check = b.addRunArtifact(tooltip_debug);
+    tooltip_check.addArg("--check");
+    tooltip_check.stdio = .inherit;
+    tooltip_check.setCwd(b.path("."));
+    test_step.dependOn(&tooltip_check.step);
+
     // The editor widgets demo (U4e): a tree view and a property grid. Same shape as the controls gallery.
     const dataviews = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = b.path("tools/dataviews"), .out_name = "dataviews.uib" });
     const dataviews_demo = addDataviewsDemo(b, native, dataviews);
@@ -1390,6 +1407,15 @@ fn addButtonDemo(b: *std.Build, m: Modules, bake: gabkit_ui_build.UiBake) *std.B
     exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
     exe.root_module.addAnonymousImport("button.uib", .{ .root_source_file = bake.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/button/white.png") });
+    return exe;
+}
+
+/// The tooltip demo with its baked `.uib` and white texture embedded.
+fn addTooltipDemo(b: *std.Build, m: Modules, bake: gabkit_ui_build.UiBake) *std.Build.Step.Compile {
+    const exe = executable(b, m, "tooltip-demo", "tools/tooltip-demo.zig");
+    exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
+    exe.root_module.addAnonymousImport("tooltip.uib", .{ .root_source_file = bake.uib });
+    exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/tooltip/white.png") });
     return exe;
 }
 

@@ -1,0 +1,45 @@
+.{
+    .kind = .component,
+    .name = "Card",
+    .root = .{
+        .name = "Card",
+        .size = .{ .w = 220, .h = 110 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#232B45" } },
+            .{
+                .name = "Title",
+                .offset = .{ 10, 6 },
+                .size = .{ .w = 200, .h = 26 },
+                .text = .{ .style = "ui", .str = "Title", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFE9A8" },
+            },
+            .{
+                .name = "Row1",
+                .offset = .{ 10, 38 },
+                .size = .{ .w = 200, .h = 28 },
+                .children = .{
+                    .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#3A4670" } },
+                    .{
+                        .name = "Label",
+                        .offset = .{ 8, 0 },
+                        .size = .{ .w = 184, .h = 28 },
+                        .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+                    },
+                },
+            },
+            .{
+                .name = "Row2",
+                .offset = .{ 10, 72 },
+                .size = .{ .w = 200, .h = 28 },
+                .children = .{
+                    .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#3A4670" } },
+                    .{
+                        .name = "Label",
+                        .offset = .{ 8, 0 },
+                        .size = .{ .w = 184, .h = 28 },
+                        .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+                    },
+                },
+            },
+        },
+    },
+}

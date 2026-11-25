@@ -1,0 +1,44 @@
+.{
+    .kind = .screen,
+    .name = "Tooltip",
+    .canvas = .{ 480, 800 },
+    .root = .{
+        .name = "Tooltip",
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#14161C" } },
+            .{
+                .name = "Title",
+                .size = .{ .w = 300, .h = 26 },
+                .offset = .{ 90, 44 },
+                .text = .{ .style = "ui", .str = "GabKit global tooltip", .halign = .center, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+            .{ .name = "Top", .instance = "Chip", .overrides = .{ .x = 180, .y = 6 } },
+            .{ .name = "Sword", .instance = "Chip", .overrides = .{ .x = 40, .y = 110 } },
+            .{ .name = "Shield", .instance = "Chip", .overrides = .{ .x = 320, .y = 110 } },
+            .{
+                .name = "Hint",
+                .size = .{ .w = 440, .h = 24 },
+                .offset = .{ 20, 300 },
+                .text = .{ .style = "ui", .str = "Long-press Use: its tooltip, no click", .halign = .center, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+            .{ .name = "Use", .instance = "TapBtn", .overrides = .{ .x = 140, .y = 330 } },
+            .{
+                .name = "Uses",
+                .size = .{ .w = 300, .h = 24 },
+                .offset = .{ 90, 394 },
+                .text = .{ .style = "ui", .str = "", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+            .{
+                .name = "Status",
+                .size = .{ .w = 440, .h = 24 },
+                .offset = .{ 20, 640 },
+                .text = .{ .style = "ui", .str = "", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+            .{ .name = "Edge", .instance = "Chip", .overrides = .{ .x = 350, .y = 748 } },
+            // The cards are the last children of the root: they paint and hit before everything else.
+            .{ .name = "Card0", .instance = "Card", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Card1", .instance = "Card", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Card2", .instance = "Card", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+        },
+    },
+}
