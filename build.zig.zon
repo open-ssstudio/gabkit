@@ -9,7 +9,7 @@
         .cgltf = .{ .lazy = true, .url = "https://github.com/jkuhlmann/cgltf/archive/refs/tags/v1.15.tar.gz", .hash = "N-V-__8AAKFjBABZzn84N4iiLQyNQSMVsv5XBJSvZTPcQL2H" },
         .meshoptimizer = .{ .lazy = true, .url = "https://github.com/zeux/meshoptimizer/archive/refs/tags/v1.3.tar.gz", .hash = "N-V-__8AAMexJQB791CEydy9LrMMkHO21qTqFvwU2Lx4R5Oj" },
         .bc7enc_rdo = .{ .lazy = true, .url = "https://github.com/richgel999/bc7enc_rdo/archive/b9438627eef73a1157e84201b6fa6eb2ffd6d9f0.tar.gz", .hash = "N-V-__8AALSQbgIdSq9O0V6DSfv9wQUOuUabvbtDzkjUsDxL" },
-        // G3-2 runtime animation library: pinned and proven to build only (not wired into the runtime yet).
+        // G3-2 animation library: the runtime links into gk_anim3d and the offline builders into tools/asset-bake (lazy: fetched with -Danim3d or -Dmesh).
         .ozz_animation = .{ .lazy = true, .url = "https://github.com/guillaumeblanc/ozz-animation/archive/refs/tags/0.17.0.tar.gz", .hash = "N-V-__8AANxHtQesN2gRnIwiaqXbT6QakHUubU9mnk-vG-cW" },
     },
     .paths = .{

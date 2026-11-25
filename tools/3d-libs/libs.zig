@@ -94,6 +94,8 @@ const ozz_flags_base = fp_flags ++ [_][]const u8{ "-std=c++17", "-fno-exceptions
 
 fn ozzLib(b: *Build, dep: *Build.Dependency, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, name: []const u8, offline: ?*Build.Step.Compile) *Build.Step.Compile {
     const mod = module(b, target, optimize, true);
+    // Position independent: a mobile app links the runtime into a shared library (Android .so).
+    mod.pic = true;
     const ozz_flags: []const []const u8 = &ozz_flags_base;
     mod.addIncludePath(dep.path("include"));
     mod.addIncludePath(dep.path("src"));

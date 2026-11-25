@@ -96,10 +96,18 @@ pub fn build(b: *std.Build) void {
     });
     for (mods, 0..) |m, i| gabkit.addImport(m.name, made[i]);
 
+    // The NDK sysroot and the iOS SDK: the cross targets and a mobile build of the animation runtime both need them.
+    const android_api = b.option(u32, "android-api", "Android API level of the NDK sysroot to link against (default 29)") orelse 29;
+    const ndk_opt = b.option([]const u8, "ndk", "Android NDK root (default $ANDROID_NDK_HOME, else ~/Android/Sdk/ndk/27.1.12297006)");
+    const ndk_root = ndk_opt orelse b.graph.environ_map.get("ANDROID_NDK_HOME") orelse
+        b.fmt("{s}/Android/Sdk/ndk/27.1.12297006", .{b.graph.environ_map.get("HOME") orelse "."});
+    const sysroot = b.fmt("{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk_root});
+    const mobile: Mobile = .{ .sysroot = sysroot, .api = android_api, .ios_sdk = b.graph.environ_map.get("IOS_SDKROOT") };
+
     // The animation runtime links ozz-animation (C++), so it is its own optional module and never part of the umbrella or the ABI
     // library (docs/3d.md "Animation"). Opt out with -Danim3d=false; a package that depends on GabKit opts in with `.anim3d = true`.
     const anim3d_enabled = b.option(bool, "anim3d", "Build the gk_anim3d skeletal animation runtime and its tests (fetches ozz-animation; default: on when GabKit is the root package)") orelse b.isRoot();
-    if (anim3d_enabled) addAnim3d(b, target, optimize, &made, test_all);
+    if (anim3d_enabled) addAnim3d(b, target, optimize, mobile, &made, test_all);
 
     // C ABI library (exported `gk_*` functions). Owned by the abi work unit.
     // Desktop Linux links libc: std's no-libc Linux path expects a `getauxval` provided by executable startup code,
@@ -321,11 +329,6 @@ pub fn build(b: *std.Build) void {
     // `std.Io.Threaded`, whose threadlocals give the .so a (13 byte) TLS segment, and bionic loads one from API 29
     // on; it also needs `arc4random_buf` (API 28). iOS output is a static archive, so nothing is linked here.
     const cross_optimize = b.option(std.builtin.Optimize, "cross-optimize", "Optimize mode for cross targets (default safe)") orelse .safe;
-    const android_api = b.option(u32, "android-api", "Android API level of the NDK sysroot to link against (default 29)") orelse 29;
-    const ndk_opt = b.option([]const u8, "ndk", "Android NDK root (default $ANDROID_NDK_HOME, else ~/Android/Sdk/ndk/27.1.12297006)");
-    const ndk_root = ndk_opt orelse b.graph.environ_map.get("ANDROID_NDK_HOME") orelse
-        b.fmt("{s}/Android/Sdk/ndk/27.1.12297006", .{b.graph.environ_map.get("HOME") orelse "."});
-    const sysroot = b.fmt("{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk_root});
     // Cross outputs are shipped inside apps, so they are stripped by default (the symbols the host needs are the
     // dynamic ones, which strip keeps); -Dcross-strip=false keeps debug info for symbolication.
     const cross_strip = b.option(bool, "cross-strip", "Strip cross-compiled libraries (default true)") orelse true;
@@ -359,6 +362,15 @@ pub fn build(b: *std.Build) void {
         const install = b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = b.fmt("cross/{s}", .{ct.dir}) } } });
         b.step(b.fmt("cross-{s}", .{ct.step}), b.fmt("Build libgabkit for {s}", .{ct.triple})).dependOn(&install.step);
         cross_all.dependOn(&install.step);
+        // The skeletal animation runtime (ozz) for the same target, as a small library that calls it. iOS needs the SDK headers, so it
+        // is built only with IOS_SDKROOT set.
+        const is_ios_target = std.mem.find(u8, ct.triple, "ios") != null;
+        if (anim3d_enabled and (!is_ios_target or mobile.ios_sdk != null)) if (b.lazyDependency("ozz_animation", .{})) |ozz_dep| {
+            const probe = addAnim3dProbe(b, ozz_dep, b.resolveTargetQuery(query), cross_optimize, mobile, "gk_anim3d_probe", ct.linkage == .dynamic);
+            const probe_install = b.addInstallArtifact(probe, .{ .dest_dir = .{ .override = .{ .custom = b.fmt("cross/{s}", .{ct.dir}) } } });
+            b.step(b.fmt("cross-anim3d-{s}", .{ct.step}), b.fmt("Build the gk_anim3d runtime (ozz) for {s}", .{ct.triple})).dependOn(&probe_install.step);
+            cross_all.dependOn(&probe_install.step);
+        };
     }
 
     // G3 third-party libraries (docs/3d.md "Libraries"): compile each for the build machine, Android arm64 and iOS arm64.
@@ -379,10 +391,8 @@ pub fn build(b: *std.Build) void {
             const step = b.step(b.fmt("check-3d-libs-{s}", .{ct.name}), b.fmt("Build the G3 libraries for {s}", .{ct.triple}));
             const query = std.Target.Query.parse(.{ .arch_os_abi = ct.triple }) catch @panic("bad check target triple");
             const lib_target = b.resolveTargetQuery(query);
-            const is_android = std.mem.find(u8, ct.triple, "android") != null;
             const is_ios = std.mem.find(u8, ct.triple, "ios") != null;
-            const ios_sdk = b.graph.environ_map.get("IOS_SDKROOT");
-            if (is_ios and ios_sdk == null) {
+            if (is_ios and mobile.ios_sdk == null) {
                 step.dependOn(&b.addFail("IOS_SDKROOT is not set: the iPhoneOS SDK supplies the C headers an iOS build needs (unverified on this machine)").step);
                 continue; // left out of check-3d-libs so the aggregate passes without an SDK
             }
@@ -398,21 +408,7 @@ pub fn build(b: *std.Build) void {
             inline for (recipes) |r| {
                 if (b.lazyDependency(r[0], .{})) |dep| {
                     const lib = r[2](b, dep, lib_target, .ReleaseSafe);
-                    if (ios_sdk) |sdk| if (is_ios) lib.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
-                    if (is_android) {
-                        const libc_text = b.fmt(
-                            "include_dir={0s}/usr/include\nsys_include_dir={0s}/usr/include/{1s}\ncrt_dir={0s}/usr/lib/{1s}/{2d}\n" ++
-                                "cc_dir={0s}/usr/lib/{1s}/{2d}\nmsvc_lib_dir=\nkernel32_lib_dir=\ndarwin_sdk_dir=\n",
-                            .{ sysroot, ct.triple, android_api },
-                        );
-                        const libc_file = b.addWriteFiles().add(b.fmt("{s}-{s}.libc", .{ r[1], ct.triple }), libc_text);
-                        lib.setLibCFile(libc_file);
-                        // A library this one links (the standalone offline lib's own runtime) is compiled for the same target.
-                        for (lib.root_module.link_objects.items) |lo| switch (lo) {
-                            .other_step => |dep_lib| dep_lib.setLibCFile(libc_file),
-                            else => {},
-                        };
-                    }
+                    mobile.prepare(b, lib_target, lib, r[1]);
                     step.dependOn(&lib.step);
                 }
             }
@@ -421,13 +417,99 @@ pub fn build(b: *std.Build) void {
     }
 }
 
+/// The mobile SDKs a build may need: the Android NDK sysroot (with the API level its libc file targets) and the iPhoneOS SDK
+/// (`IOS_SDKROOT`, null when unset).
+const Mobile = struct {
+    sysroot: []const u8,
+    api: u32,
+    ios_sdk: ?[]const u8,
+
+    fn isMobile(target: std.Build.ResolvedTarget) bool {
+        return target.result.abi.isAndroid() or target.result.os.tag == .ios;
+    }
+
+    fn androidTriple(m: Mobile, b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
+        _ = m;
+        return b.fmt("{s}-linux-{s}", .{ @tagName(target.result.cpu.arch), @tagName(target.result.abi) });
+    }
+
+    /// Makes a C or C++ static library, and every static library it links, compile for a mobile `target`: the NDK libc file for
+    /// Android, the SDK's headers for iOS. A native target is left alone.
+    fn prepare(m: Mobile, b: *std.Build, target: std.Build.ResolvedTarget, lib: *std.Build.Step.Compile, name: []const u8) void {
+        const triple = m.androidTriple(b, target);
+        const libc_file: ?std.Build.LazyPath = if (target.result.abi.isAndroid()) b.addWriteFiles().add(b.fmt("{s}-{s}.libc", .{ name, triple }), b.fmt(
+            "include_dir={0s}/usr/include\nsys_include_dir={0s}/usr/include/{1s}\ncrt_dir={0s}/usr/lib/{1s}/{2d}\n" ++
+                "cc_dir={0s}/usr/lib/{1s}/{2d}\nmsvc_lib_dir=\nkernel32_lib_dir=\ndarwin_sdk_dir=\n",
+            .{ m.sysroot, triple, m.api },
+        )) else null;
+        const is_ios = target.result.os.tag == .ios;
+        m.prepareOne(lib, libc_file, is_ios);
+        for (lib.root_module.link_objects.items) |lo| switch (lo) {
+            .other_step => |dep_lib| m.prepareOne(dep_lib, libc_file, is_ios),
+            else => {},
+        };
+    }
+
+    fn prepareOne(m: Mobile, lib: *std.Build.Step.Compile, libc_file: ?std.Build.LazyPath, is_ios: bool) void {
+        if (libc_file) |f| lib.setLibCFile(f);
+        if (is_ios) if (m.ios_sdk) |sdk| lib.root_module.addSystemIncludePath(.{ .cwd_relative = lib.step.owner.pathJoin(&.{ sdk, "usr", "include" }) });
+    }
+
+    /// The C headers of a mobile target for a translate-c step.
+    fn addTranslateHeaders(m: Mobile, b: *std.Build, target: std.Build.ResolvedTarget, translate: *std.Build.Step.TranslateC) void {
+        if (target.result.abi.isAndroid()) {
+            translate.defineCMacro("_FORTIFY_SOURCE", "0");
+            translate.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include/{s}", .{ m.sysroot, m.androidTriple(b, target) }) });
+            translate.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{m.sysroot}) });
+        } else if (target.result.os.tag == .ios) {
+            if (m.ios_sdk) |sdk| translate.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
+        }
+    }
+};
+
+/// The C side of `gk_anim3d` for `target`: the ozz runtime library (with the mobile libc and headers when `target` is mobile)
+/// and the module that translates `gk_ozz.h` and links it. `lib` is shared with the offline builders so a program holds one ozz.
+fn anim3dRuntimeC(b: *std.Build, ozz_dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mobile: Mobile) struct { module: *std.Build.Module, lib: *std.Build.Step.Compile } {
+    const translate = b.addTranslateC(.{ .root_source_file = b.path("src/anim3d/c/gk_ozz.h"), .target = target, .optimize = optimize, .link_libc = true });
+    mobile.addTranslateHeaders(b, target, translate);
+    const lib = libs3d.ozzRuntime(b, ozz_dep, target, optimize);
+    mobile.prepare(b, target, lib, "gk_ozz_runtime");
+    const module = translate.createModule();
+    module.linkLibrary(lib);
+    return .{ .module = module, .lib = lib };
+}
+
+/// `gk_anim3d` for a mobile `target`, as a fresh module (the registered one is for the build's own target) over a static
+/// library with one exported function: proves the Zig and C++ sides compile and link for Android and iOS. The consumer's own
+/// artifact still needs its libc file (`zig build cross`'s probe shows how).
+fn addAnim3dProbe(b: *std.Build, ozz_dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mobile: Mobile, name: []const u8, dynamic: bool) *std.Build.Step.Compile {
+    const rt = anim3dRuntimeC(b, ozz_dep, target, optimize, mobile);
+    const gkan = b.createModule(.{ .root_source_file = b.path("src/anim3d/gkan.zig"), .target = target, .optimize = optimize });
+    const mesh = b.createModule(.{ .root_source_file = b.path("src/mesh/root.zig"), .target = target, .optimize = optimize });
+    const anim3d = b.createModule(.{
+        .root_source_file = b.path("src/anim3d/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "gk_gkan", .module = gkan }, .{ .name = "gk_mesh", .module = mesh }, .{ .name = "gk_ozz", .module = rt.module } },
+    });
+    const root = b.createModule(.{
+        .root_source_file = b.path("src/anim3d/probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "gk_anim3d", .module = anim3d }},
+    });
+    const lib = b.addLibrary(.{ .linkage = if (dynamic) .dynamic else .static, .name = name, .root_module = root });
+    mobile.prepare(b, target, lib, name);
+    return lib;
+}
+
 /// `gk_anim3d` and its tests. The C++ side (ozz plus `src/anim3d/c`) is built for `target`; the tests also link the offline
 /// builders, because they author rigs with hand-computed keys.
-fn addAnim3d(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, made: *const [mods.len]*std.Build.Module, test_all: *std.Build.Step) void {
+fn addAnim3d(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mobile: Mobile, made: *const [mods.len]*std.Build.Module, test_all: *std.Build.Step) void {
     const ozz_dep = b.lazyDependency("ozz_animation", .{}) orelse return;
-    const runtime_c = b.addTranslateC(.{ .root_source_file = b.path("src/anim3d/c/gk_ozz.h"), .target = target, .optimize = optimize, .link_libc = true }).createModule();
-    const runtime_lib = libs3d.ozzRuntime(b, ozz_dep, target, optimize);
-    runtime_c.linkLibrary(runtime_lib);
+    const rt = anim3dRuntimeC(b, ozz_dep, target, optimize, mobile);
+    const runtime_c = rt.module;
     const anim3d = b.addModule("gk_anim3d", .{
         .root_source_file = b.path("src/anim3d/root.zig"),
         .target = target,
@@ -440,7 +522,7 @@ fn addAnim3d(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     });
     if (!b.isRoot()) return;
     const offline_c = b.addTranslateC(.{ .root_source_file = b.path("tools/asset-bake/ozz_offline.h"), .target = target, .optimize = optimize, .link_libc = true }).createModule();
-    offline_c.linkLibrary(libs3d.ozzOffline(b, ozz_dep, target, optimize, runtime_lib));
+    offline_c.linkLibrary(libs3d.ozzOffline(b, ozz_dep, target, optimize, rt.lib));
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/anim3d/tests.zig"),
         .target = target,

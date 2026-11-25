@@ -408,7 +408,6 @@ pub fn build(b: *std.Build) void {
     hdr_check.stdio = .inherit;
     hdr_check.setCwd(b.path(".."));
     test_step.dependOn(&hdr_check.step);
-    // The 3D renderer demo (G3-1): `--shot`, `--video`, `--bench`, and `--check` for pixel probes and asserts.
     // The skeletal animation demo (G3-2): headless, bakes a generated glTF with the baker and evaluates the clips. It builds
     // its own GabKit instance (the mesh baker and the animation runtime are off by default for a dependency) and needs no SDL.
     const anim_gabkit = b.dependency("gabkit", .{ .target = native.host.resolved_target.?, .optimize = .ReleaseSafe, .mesh = true, .anim3d = true });
@@ -436,6 +435,7 @@ pub fn build(b: *std.Build) void {
     anim3d_check.stdio = .inherit;
     anim3d_check.setCwd(b.path("."));
     test_step.dependOn(&anim3d_check.step);
+    // The 3D renderer demo (G3-1): `--shot`, `--video`, `--bench`, and `--check` for pixel probes and asserts.
     const scene3d_demo = addScene3dDemo(b, native);
     b.installArtifact(scene3d_demo);
     const scene3d_run = b.addRunArtifact(scene3d_demo);
