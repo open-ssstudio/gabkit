@@ -495,6 +495,10 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     }
     const scene = drawer.scene3dStats();
     const staged = drawer.scene.staged;
+    if (demo.night) std.debug.print(
+        "  lights: {d} submitted, {d} visible, {d} cluster overflows; shadows: {d} views, {d} draws, casters per cascade {d}/{d}/{d}, {d} over budget; light buffer {d} bytes\n",
+        .{ scene.lights_submitted, scene.lights_visible, scene.cluster_overflows, scene.shadow_views, scene.shadow_draws, scene.shadow_casters_cascade[0], scene.shadow_casters_cascade[1], scene.shadow_casters_cascade[2], scene.shadow_lights_over_budget, staged.lit },
+    );
     std.debug.print(
         "crowd-demo bench: {d} x {d} drawable, pixel_height {d}, HDR {s}, driver {s}, GPU {s}\n" ++
             "  {d} frames; {d} instances ({d} VAT, {d} skinned, {d} culled); {d} draws in the scene pass ({d} in the frame)\n" ++
