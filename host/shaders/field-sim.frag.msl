@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 9f651ecd87f5a2d087e8569a20628fcba953924f1185cdf7b2184817ae9733d9
+// GabKit source SHA-256: 55019061dc0c78fffb3c806734e05a950763abc4ca61fe11dd7c667ee675e475
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -26,69 +26,75 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-float4 prevAt(thread const float2& p, constant Params& _20, texture2d<float> t_prev, sampler t_prevSmplr)
+float4 prevAt(thread const float2& p, constant Params& _37, texture2d<float> t_prev, sampler t_prevSmplr)
 {
-    bool _28 = _20.d.w > 0.5;
-    bool _38;
-    if (!_28)
+    bool _45 = _37.d.w > 0.5;
+    bool _55;
+    if (!_45)
     {
-        _38 = any(p < float2(0.0));
+        _55 = any(p < float2(0.0));
     }
     else
     {
-        _38 = _28;
+        _55 = _45;
     }
-    bool _47;
-    if (!_38)
+    bool _64;
+    if (!_55)
     {
-        _47 = any(p > float2(1.0));
+        _64 = any(p > float2(1.0));
     }
     else
     {
-        _47 = _38;
+        _64 = _55;
     }
-    if (_47)
+    if (_64)
     {
         return float4(0.0);
     }
     return t_prev.sample(t_prevSmplr, p, level(0.0));
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Params& _20 [[buffer(0)]], texture2d<float> t_prev [[texture(0)]], sampler t_prevSmplr [[sampler(0)]])
+static inline __attribute__((always_inline))
+float sstep(thread const float& a, thread const float& b, thread const float& x)
+{
+    return smoothstep(a, fast::max(b, a + 9.9999999747524270787835121154785e-07), x);
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _37 [[buffer(0)]], texture2d<float> t_prev [[texture(0)]], sampler t_prevSmplr [[sampler(0)]])
 {
     main0_out out = {};
-    float dt = _20.a.x;
-    float2 px = float2(_20.d.x);
-    float2 base = in.uv + _20.c.xy;
+    float dt = _37.a.x;
+    float2 px = float2(_37.d.x);
+    float2 base = in.uv + _37.c.xy;
     float2 param = base;
-    float2 vel = prevAt(param, _20, t_prev, t_prevSmplr).yz;
+    float2 vel = prevAt(param, _37, t_prev, t_prevSmplr).yz;
     float2 param_1 = base - float2(px.x, 0.0);
-    float4 nl = prevAt(param_1, _20, t_prev, t_prevSmplr);
+    float4 nl = prevAt(param_1, _37, t_prev, t_prevSmplr);
     float2 param_2 = base + float2(px.x, 0.0);
-    float4 nr = prevAt(param_2, _20, t_prev, t_prevSmplr);
+    float4 nr = prevAt(param_2, _37, t_prev, t_prevSmplr);
     float2 param_3 = base - float2(0.0, px.y);
-    float4 nd = prevAt(param_3, _20, t_prev, t_prevSmplr);
+    float4 nd = prevAt(param_3, _37, t_prev, t_prevSmplr);
     float2 param_4 = base + float2(0.0, px.y);
-    float4 nu = prevAt(param_4, _20, t_prev, t_prevSmplr);
+    float4 nu = prevAt(param_4, _37, t_prev, t_prevSmplr);
     float div = ((nr.y - nl.y) / (2.0 * px.x)) + ((nu.z - nd.z) / (2.0 * px.y));
     float2 grad_carved = float2(nr.x - nl.x, nu.x - nd.x) / (px * 2.0);
     float2 c0 = vel;
     float2 param_5 = base + float2(2.0 * px.x, 0.0);
-    float2 r2 = prevAt(param_5, _20, t_prev, t_prevSmplr).yz;
+    float2 r2 = prevAt(param_5, _37, t_prev, t_prevSmplr).yz;
     float2 param_6 = base - float2(2.0 * px.x, 0.0);
-    float2 l2 = prevAt(param_6, _20, t_prev, t_prevSmplr).yz;
+    float2 l2 = prevAt(param_6, _37, t_prev, t_prevSmplr).yz;
     float2 param_7 = base + float2(0.0, 2.0 * px.y);
-    float2 u2 = prevAt(param_7, _20, t_prev, t_prevSmplr).yz;
+    float2 u2 = prevAt(param_7, _37, t_prev, t_prevSmplr).yz;
     float2 param_8 = base - float2(0.0, 2.0 * px.y);
-    float2 d2 = prevAt(param_8, _20, t_prev, t_prevSmplr).yz;
+    float2 d2 = prevAt(param_8, _37, t_prev, t_prevSmplr).yz;
     float2 param_9 = base + px;
-    float2 ru = prevAt(param_9, _20, t_prev, t_prevSmplr).yz;
+    float2 ru = prevAt(param_9, _37, t_prev, t_prevSmplr).yz;
     float2 param_10 = base + float2(px.x, -px.y);
-    float2 rd = prevAt(param_10, _20, t_prev, t_prevSmplr).yz;
+    float2 rd = prevAt(param_10, _37, t_prev, t_prevSmplr).yz;
     float2 param_11 = base + float2(-px.x, px.y);
-    float2 lu = prevAt(param_11, _20, t_prev, t_prevSmplr).yz;
+    float2 lu = prevAt(param_11, _37, t_prev, t_prevSmplr).yz;
     float2 param_12 = base - px;
-    float2 ld = prevAt(param_12, _20, t_prev, t_prevSmplr).yz;
+    float2 ld = prevAt(param_12, _37, t_prev, t_prevSmplr).yz;
     float2 inv2 = float2(1.0) / (px * 2.0);
     float curl = ((nr.z - nl.z) * inv2.x) - ((nu.y - nd.y) * inv2.y);
     float curl_r = ((r2.y - c0.y) * inv2.x) - ((ru.x - rd.x) * inv2.y);
@@ -97,46 +103,55 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _20 [[buffer
     float curl_d = ((rd.y - ld.y) * inv2.x) - ((c0.x - d2.x) * inv2.y);
     float2 grad_curl = float2(abs(curl_r) - abs(curl_l), abs(curl_u) - abs(curl_d));
     float2 n_curl = grad_curl / float2(fast::max(length(grad_curl), 9.9999997473787516355514526367188e-06));
-    float2 confinement = (float2(n_curl.y, -n_curl.x) * _20.b.y) * curl;
+    float2 confinement = (float2(n_curl.y, -n_curl.x) * _37.b.y) * curl;
     float2 src = base - (vel * dt);
     float2 param_13 = src;
-    float4 here = prevAt(param_13, _20, t_prev, t_prevSmplr);
+    float4 here = prevAt(param_13, _37, t_prev, t_prevSmplr);
     float2 param_14 = src + float2(px.x, 0.0);
     float2 param_15 = src - float2(px.x, 0.0);
     float2 param_16 = src + float2(0.0, px.y);
     float2 param_17 = src - float2(0.0, px.y);
-    float4 around = (((prevAt(param_14, _20, t_prev, t_prevSmplr) + prevAt(param_15, _20, t_prev, t_prevSmplr)) + prevAt(param_16, _20, t_prev, t_prevSmplr)) + prevAt(param_17, _20, t_prev, t_prevSmplr)) * 0.25;
-    float4 s = mix(here, around, float4(_20.a.w));
+    float4 around = (((prevAt(param_14, _37, t_prev, t_prevSmplr) + prevAt(param_15, _37, t_prev, t_prevSmplr)) + prevAt(param_16, _37, t_prev, t_prevSmplr)) + prevAt(param_17, _37, t_prev, t_prevSmplr)) * 0.25;
+    float4 s = mix(here, around, float4(_37.a.w));
     float h = 1.0 - s.x;
     float carved = 1.0 - fast::max(h - ((h * div) * dt), 0.0);
-    carved *= exp((-_20.a.y) * dt);
-    float2 v = (s.yz + (((grad_carved * (_20.b.x * _20.b.x)) + confinement) * dt)) * exp((-_20.a.z) * dt);
-    float carve_k = 1.0 - exp((-_20.b.z) * dt);
-    float inject_k = 1.0 - exp((-_20.b.w) * dt);
+    carved *= exp((-_37.a.y) * dt);
+    float2 v = (s.yz + (((grad_carved * (_37.b.x * _37.b.x)) + confinement) * dt)) * exp((-_37.a.z) * dt);
+    float carve_k = 1.0 - exp((-_37.b.z) * dt);
+    float inject_k = 1.0 - exp((-_37.b.w) * dt);
     float burst_k = 1.0 - exp((-12.0) * dt);
-    int count = int(_20.d.y);
+    int count = int(_37.d.y);
     for (int i = 0; i < count; i++)
     {
-        float4 s0 = _20.stamps[i * 3];
-        float4 s1 = _20.stamps[(i * 3) + 1];
-        float4 s2 = _20.stamps[(i * 3) + 2];
+        float4 s0 = _37.stamps[i * 3];
+        float4 s1 = _37.stamps[(i * 3) + 1];
+        float4 s2 = _37.stamps[(i * 3) + 2];
         float2 ab = s0.zw - s0.xy;
         float t = fast::clamp(dot(in.uv - s0.xy, ab) / fast::max(dot(ab, ab), 9.9999999600419720025001879548654e-13), 0.0, 1.0);
         float2 offset = in.uv - (s0.xy + (ab * t));
         float dist = length(offset);
         if (s2.x < 0.5)
         {
-            if (dist > (((s1.x * 2.0) + _20.c.w) + px.x))
+            if (dist > (((s1.x * 2.0) + _37.c.w) + px.x))
             {
                 continue;
             }
-            float cover = 1.0 - smoothstep(s1.x * 0.699999988079071044921875, (s1.x * 1.10000002384185791015625) + px.x, dist);
+            float param_18 = s1.x * 0.699999988079071044921875;
+            float param_19 = (s1.x * 1.10000002384185791015625) + px.x;
+            float param_20 = dist;
+            float cover = 1.0 - sstep(param_18, param_19, param_20);
             carved = mix(carved, 1.0, (cover * s1.y) * carve_k);
-            float m = (1.0 - smoothstep(s1.x, (s1.x * 2.0) + _20.c.w, dist)) * s1.y;
+            float param_21 = s1.x;
+            float param_22 = (s1.x * 2.0) + _37.c.w;
+            float param_23 = dist;
+            float m = (1.0 - sstep(param_21, param_22, param_23)) * s1.y;
             float speed = length(s1.zw);
-            m *= smoothstep(0.0, _20.b.x, speed);
+            float param_24 = 0.0;
+            float param_25 = _37.b.x;
+            float param_26 = speed;
+            m *= sstep(param_24, param_25, param_26);
             float2 outward = offset / float2(fast::max(dist, 9.9999997473787516355514526367188e-06));
-            v = mix(v, (s1.zw * _20.d.z) + (outward * fast::min(speed, _20.c.z)), float2(m * inject_k));
+            v = mix(v, (s1.zw * _37.d.z) + (outward * fast::min(speed, _37.c.z)), float2(m * inject_k));
         }
         else
         {
@@ -146,7 +161,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _20 [[buffer
                 {
                     continue;
                 }
-                float cover_1 = 1.0 - smoothstep(s1.x * (1.0 - s2.y), s1.x, length(in.uv - s0.xy));
+                float param_27 = s1.x * (1.0 - s2.y);
+                float param_28 = s1.x;
+                float param_29 = length(in.uv - s0.xy);
+                float cover_1 = 1.0 - sstep(param_27, param_28, param_29);
                 carved = mix(carved, 1.0, (cover_1 * s1.y) * carve_k);
             }
             else
@@ -157,9 +175,13 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _20 [[buffer
                     continue;
                 }
                 float2 out_dir = (in.uv - s0.xy) / float2(fast::max(rd0, 9.9999997473787516355514526367188e-06));
-                float ring = exp(-powr((rd0 - s1.x) / fast::max(s2.y, 9.9999997473787516355514526367188e-06), 2.0));
+                float ring_x = (rd0 - s1.x) / fast::max(s2.y, 9.9999997473787516355514526367188e-06);
+                float ring = exp((-ring_x) * ring_x);
                 v = mix(v, out_dir * s2.w, float2((ring * s1.y) * burst_k));
-                carved = mix(carved, 1.0, ((1.0 - smoothstep(s1.x * 0.4000000059604644775390625, s1.x, rd0)) * s1.y) * burst_k);
+                float param_30 = s1.x * 0.4000000059604644775390625;
+                float param_31 = s1.x;
+                float param_32 = rd0;
+                carved = mix(carved, 1.0, ((1.0 - sstep(param_30, param_31, param_32)) * s1.y) * burst_k);
             }
         }
     }

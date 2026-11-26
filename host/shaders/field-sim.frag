@@ -20,6 +20,11 @@ layout(set=3,binding=0,std140) uniform Params {
     vec4 stamps[192];
 };
 
+// smoothstep with its edges in order: equal edges (a zero radius, softness or wave speed) are 0/0 in smoothstep.
+float sstep(float a, float b, float x) {
+    return smoothstep(a, max(b, a + 1e-6), x);
+}
+
 // Outside the window the field is at rest: nobody has been there yet.
 vec4 prevAt(vec2 p) {
     if (d.w > 0.5 || any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) return vec4(0.0);
@@ -90,26 +95,28 @@ void main() {
             if (dist > s1.x * 2.0 + c.w + px.x) continue;
             // Capsule: carves its own shape, and drags the fog along and shoves it out as fast as the body moves (capped at
             // the push speed); a body that stands still leaves the flow alone.
-            float cover = 1.0 - smoothstep(s1.x * 0.7, s1.x * 1.1 + px.x, dist);
+            float cover = 1.0 - sstep(s1.x * 0.7, s1.x * 1.1 + px.x, dist);
             carved = mix(carved, 1.0, cover * s1.y * carve_k);
-            float m = (1.0 - smoothstep(s1.x, s1.x * 2.0 + c.w, dist)) * s1.y;
+            float m = (1.0 - sstep(s1.x, s1.x * 2.0 + c.w, dist)) * s1.y;
             float speed = length(s1.zw);
-            m *= smoothstep(0.0, b.x, speed);
+            m *= sstep(0.0, b.x, speed);
             vec2 outward = offset / max(dist, 1e-5);
             v = mix(v, s1.zw * d.z + outward * min(speed, c.z), m * inject_k);
         } else if (s2.x < 1.5) {
             // Disc: a sustained clear, full inside and soft toward the rim.
             if (length(uv - s0.xy) > s1.x) continue;
-            float cover = 1.0 - smoothstep(s1.x * (1.0 - s2.y), s1.x, length(uv - s0.xy));
+            float cover = 1.0 - sstep(s1.x * (1.0 - s2.y), s1.x, length(uv - s0.xy));
             carved = mix(carved, 1.0, cover * s1.y * carve_k);
         } else {
             // Ring: a burst's front pushes outward and clears inside, so the fog piles at the rim.
             float rd0 = length(uv - s0.xy);
             if (rd0 > s1.x + 3.0 * s2.y) continue;
             vec2 out_dir = (uv - s0.xy) / max(rd0, 1e-5);
-            float ring = exp(-pow((rd0 - s1.x) / max(s2.y, 1e-5), 2.0));
+            // exp(-x * x), not pow(x, 2): pow of a negative base is undefined (NaN on real drivers), and a NaN stays in the field.
+            float ring_x = (rd0 - s1.x) / max(s2.y, 1e-5);
+            float ring = exp(-ring_x * ring_x);
             v = mix(v, out_dir * s2.w, ring * s1.y * burst_k);
-            carved = mix(carved, 1.0, (1.0 - smoothstep(s1.x * 0.4, s1.x, rd0)) * s1.y * burst_k);
+            carved = mix(carved, 1.0, (1.0 - sstep(s1.x * 0.4, s1.x, rd0)) * s1.y * burst_k);
         }
     }
 

@@ -26,6 +26,8 @@ pub const max_stamps = 64;
 pub const max_bursts = 16;
 /// The state's format: signed floats for the carved amount and the velocity, and a spare alpha for later channels.
 pub const state_format = hdr_format;
+/// The smallest radius of a stamp, metres: a zero one has no area to carve.
+const min_radius: f32 = 0.02;
 const min_resolution = 32;
 const max_resolution = 1024;
 
@@ -38,7 +40,8 @@ pub const Params = struct {
     damping: f32 = 0.8,
     /// How fast a disturbance travels at rest height, metres per second (0 to 50).
     wave_speed: f32 = 1.5,
-    /// A blur of the advected state, 0 to 1.
+    /// A blur of the advected state, 0.05 to 1. The blur, the damping and the clamps on carved and velocity are what bound the
+    /// explicit sim, so it keeps a floor.
     diffusion: f32 = 0.2,
     /// Vorticity confinement, metres: it gives energy back to the eddies the damping and the blur keep killing (0 to 50).
     vorticity: f32 = 1.0,
@@ -59,7 +62,7 @@ pub const Params = struct {
             .refill = clampOr(p.refill, def.refill, 0, 100),
             .damping = clampOr(p.damping, def.damping, 0, 100),
             .wave_speed = clampOr(p.wave_speed, def.wave_speed, 0, 50),
-            .diffusion = clampOr(p.diffusion, def.diffusion, 0, 1),
+            .diffusion = clampOr(p.diffusion, def.diffusion, 0.05, 1),
             .vorticity = clampOr(p.vorticity, def.vorticity, 0, 50),
             .carve_rate = clampOr(p.carve_rate, def.carve_rate, 0, 200),
             .inject_rate = clampOr(p.inject_rate, def.inject_rate, 0, 200),
@@ -149,10 +152,15 @@ pub const Stats = struct {
     steps: u64 = 0,
     resets: u64 = 0,
     bursts_replaced: u64 = 0,
-    /// The stamps of the last `begin`, the ones it dropped for lack of room, and the total dropped.
+    /// The stamps of the last `begin`, the ones it dropped for lack of room, and the total dropped; the stamps whose reach
+    /// misses the window are culled before they take a slot (`culled`, `culled_total`).
     stamps: u32 = 0,
     dropped: u32 = 0,
     dropped_total: u64 = 0,
+    culled: u32 = 0,
+    culled_total: u64 = 0,
+    /// Sim passes of the last step (1 to `max_substeps`).
+    substeps: u32 = 1,
     /// The window's last scroll in texels, and the live bursts.
     scroll: [2]i32 = .{ 0, 0 },
     bursts_live: u32 = 0,
@@ -168,8 +176,11 @@ fn clampOr(v: f32, fallback: f32, lo: f32, hi: f32) f32 {
     return std.math.clamp(finiteOr(v, fallback), lo, hi);
 }
 
-/// The largest dt a step takes: the explicit pressure wave needs `wave_speed * dt` under half a texel, and it never runs a step
-/// longer than 1/30 s (a slow frame slows the field instead of blowing it up).
+/// Sim passes a frame may take. A frame longer than `max_substeps * maxStep` (a hitch) is the only one that runs slower than real time.
+pub const max_substeps = 4;
+
+/// The largest dt one sim pass takes: the explicit pressure wave crosses at most half a texel (`wave_speed * dt <= texel / 2`), and
+/// never more than 1/30 s. A longer frame is split into equal passes (`Step.substeps`), so the field keeps real time.
 pub fn maxStep(texel: f32, wave_speed: f32) f32 {
     const cfl = if (wave_speed > 1e-3) 0.5 * texel / wave_speed else 1;
     return @min(@as(f32, 1.0 / 30.0), cfl);
@@ -183,7 +194,11 @@ pub const Step = struct {
     shift: [2]i32 = .{ 0, 0 },
     /// Last state is not read: the first step, a reset, or a move of a whole window or more.
     reset: bool = false,
+    /// The frame's seconds (finite, 0 to 1): what stamp velocities are measured over.
+    frame_dt: f32 = 0,
+    /// One sim pass's seconds and the number of passes: `dt * substeps` is the frame's time up to the hitch cap.
     dt: f32 = 0,
+    substeps: u32 = 1,
 };
 
 const Live = struct { burst: Burst, age: f32 };
@@ -199,6 +214,7 @@ pub const Core = struct {
     stamps: [max_stamps]Stamp = undefined,
     count: u32 = 0,
     dropped: u32 = 0,
+    culled: u32 = 0,
     bursts: [max_bursts]Live = undefined,
     burst_count: u32 = 0,
     stats: Stats = .{},
@@ -231,10 +247,15 @@ pub const Core = struct {
     }
 
     /// Starts a step: snaps the window to `center`, works out the scroll since the last committed step, clears the stamps and
-    /// ages the bursts into stamps. `dt` is clamped to what the sim can take (`maxStep`); a non-finite one is 0.
+    /// stamps the live bursts where they are (they age when the step is committed, so a step that did not run repeats). `dt` is
+    /// the frame's seconds (a non-finite one is 0): it is split into up to `max_substeps` equal passes of at most `maxStep`.
     pub fn begin(c: *Core, center: [2]f32, dt: f32) void {
         const origin = c.originFor(center);
-        var step: Step = .{ .origin = origin, .dt = std.math.clamp(finiteOr(dt, 0), 0, maxStep(c.texel, c.config.params.wave_speed)) };
+        const frame_dt = clampOr(dt, 0, 0, 1);
+        const stable = maxStep(c.texel, c.config.params.wave_speed);
+        const total = @min(frame_dt, stable * max_substeps);
+        const passes: u32 = if (total <= 0) 1 else @min(max_substeps, @as(u32, @intFromFloat(@ceil(total / stable))));
+        var step: Step = .{ .origin = origin, .frame_dt = frame_dt, .dt = total / @as(f32, @floatFromInt(passes)), .substeps = passes };
         if (c.committed == null or c.force_reset) {
             step.reset = true;
         } else {
@@ -251,20 +272,10 @@ pub const Core = struct {
         c.step = step;
         c.count = 0;
         c.dropped = 0;
+        c.culled = 0;
         c.stats.scroll = step.shift;
-        // A live burst ages by the step and leaves a ring where it is now.
-        var i: u32 = 0;
-        while (i < c.burst_count) {
-            const live = &c.bursts[i];
-            live.age += step.dt;
-            if (live.age >= live.burst.life) {
-                c.burst_count -= 1;
-                c.bursts[i] = c.bursts[c.burst_count];
-                continue;
-            }
-            c.pushRing(live.burst, live.age);
-            i += 1;
-        }
+        c.stats.substeps = passes;
+        for (c.bursts[0..c.burst_count]) |*live| c.pushRing(live.burst, live.age);
         c.stats.bursts_live = c.burst_count;
         c.refreshStats();
     }
@@ -272,14 +283,28 @@ pub const Core = struct {
     fn refreshStats(c: *Core) void {
         c.stats.stamps = c.count;
         c.stats.dropped = c.dropped;
+        c.stats.culled = c.culled;
     }
 
-    /// The step ran on the GPU: its window is now the one the next step scrolls from.
+    /// The step ran on the GPU: its window is now the one the next step scrolls from, and the bursts have lived through it.
     pub fn commit(c: *Core) void {
         c.committed = c.step.origin;
         if (c.step.reset) c.stats.resets += 1;
         c.force_reset = false;
         c.stats.steps += 1;
+        const lived = c.step.dt * @as(f32, @floatFromInt(c.step.substeps));
+        var i: u32 = 0;
+        while (i < c.burst_count) {
+            const live = &c.bursts[i];
+            live.age += lived;
+            if (live.age >= live.burst.life) {
+                c.burst_count -= 1;
+                c.bursts[i] = c.bursts[c.burst_count];
+                continue;
+            }
+            i += 1;
+        }
+        c.stats.bursts_live = c.burst_count;
     }
 
     /// The next step ignores the last state: the field starts from rest (a teleport, a level change).
@@ -294,7 +319,32 @@ pub const Core = struct {
         return .{ (finiteOr(p[0], r[0]) - r[0]) * inv, (finiteOr(p[1], r[1]) - r[1]) * inv };
     }
 
+    /// Whether a stamp's reach touches the window [0, 1]^2 (uv): the capsule's shove and the disc's and ring's rims included.
+    fn reaches(c: *const Core, s: Stamp) bool {
+        const inv = 1 / c.config.size;
+        const px = 1 / @as(f32, @floatFromInt(c.config.resolution));
+        var lo = [2]f32{ s.from[0], s.from[1] };
+        var hi = lo;
+        var pad: f32 = undefined;
+        switch (@as(u32, @intFromFloat(s.kind))) {
+            0 => {
+                lo = .{ @min(s.from[0], s.to[0]), @min(s.from[1], s.to[1]) };
+                hi = .{ @max(s.from[0], s.to[0]), @max(s.from[1], s.to[1]) };
+                pad = 2 * s.radius + c.config.params.push_reach * inv + px;
+            },
+            1 => pad = s.radius,
+            else => pad = s.radius + 3 * s.aux,
+        }
+        return hi[0] + pad >= 0 and lo[0] - pad <= 1 and hi[1] + pad >= 0 and lo[1] - pad <= 1;
+    }
+
     fn push(c: *Core, s: Stamp) void {
+        if (!c.reaches(s)) {
+            c.culled += 1;
+            c.stats.culled_total += 1;
+            c.refreshStats();
+            return;
+        }
         if (c.count >= max_stamps) {
             c.dropped += 1;
             c.stats.dropped_total += 1;
@@ -308,7 +358,8 @@ pub const Core = struct {
 
     pub fn capsule(c: *Core, k: Capsule) void {
         const inv = 1 / c.config.size;
-        const dt = c.step.dt;
+        // The velocity is measured over the frame's own seconds, not the (possibly split) sim step.
+        const dt = c.step.frame_dt;
         const vel: [2]f32 = if (k.velocity) |v| .{ finiteOr(v[0], 0), finiteOr(v[1], 0) } else if (dt > 1e-6) .{
             finiteOr((k.to[0] - k.from[0]) / dt, 0),
             finiteOr((k.to[1] - k.from[1]) / dt, 0),
@@ -316,7 +367,7 @@ pub const Core = struct {
         c.push(.{
             .from = c.uv(k.from),
             .to = c.uv(k.to),
-            .radius = clampOr(k.radius, 0.5, 0, c.config.size) * inv,
+            .radius = clampOr(k.radius, 0.5, min_radius, c.config.size) * inv,
             .strength = clampOr(k.strength, 1, 0, 1),
             .velocity = .{ vel[0] * inv, vel[1] * inv },
             .kind = @floatFromInt(@intFromEnum(Kind.capsule)),
@@ -329,7 +380,7 @@ pub const Core = struct {
         c.push(.{
             .from = p,
             .to = p,
-            .radius = clampOr(k.radius, 2, 0, c.config.size) / c.config.size,
+            .radius = clampOr(k.radius, 2, min_radius, c.config.size) / c.config.size,
             .strength = clampOr(k.strength, 1, 0, 1),
             .velocity = .{ 0, 0 },
             .kind = @floatFromInt(@intFromEnum(Kind.disc)),
@@ -341,7 +392,7 @@ pub const Core = struct {
     pub fn burst(c: *Core, k: Burst) void {
         var b = k;
         b.center = .{ finiteOr(k.center[0], 0), finiteOr(k.center[1], 0) };
-        b.radius = clampOr(k.radius, 0.5, 0, c.config.size);
+        b.radius = clampOr(k.radius, 0.5, min_radius, c.config.size);
         b.reach = clampOr(k.reach, 3, 0, c.config.size);
         b.life = clampOr(k.life, 0.6, 0.05, 30);
         b.strength = clampOr(k.strength, 1, 0, 1);
@@ -350,7 +401,7 @@ pub const Core = struct {
         if (c.burst_count == max_bursts) {
             // The oldest is the one with the most age.
             var oldest: u32 = 0;
-            for (c.bursts[0..c.burst_count], 0..) |live, i| {
+            for (c.bursts[0..c.burst_count], 0..) |*live, i| {
                 if (live.age > c.bursts[oldest].age) oldest = @intCast(i);
             }
             c.bursts[oldest] = c.bursts[c.burst_count - 1];
@@ -393,12 +444,19 @@ const SimUniform = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(SimUniform) == 64 + 48 * max_stamps);
+    // SDL GPU's uniform block section is 4096 bytes.
+    std.debug.assert(@sizeOf(SimUniform) <= 4096);
+    // The shader's array is three vec4 per stamp: it must be the stamp capacity times three.
+    @setEvalBranchQuota(1_000_000);
+    const decl = std.fmt.comptimePrint("vec4 stamps[{d}];", .{max_stamps * 3});
+    if (std.mem.indexOf(u8, @embedFile("../../shaders/field-sim.frag"), decl) == null) @compileError("shaders/field-sim.frag must declare `" ++ decl ++ "` for max_stamps");
 }
 
 const DebugUniform = extern struct { a: [4]f32 };
 
-/// The uniform of one step: the parameters in uv units and the stamps. Pure, so a test can read it.
-pub fn simUniform(core: *const Core) SimUniform {
+/// The uniform of sim pass `pass` of a step: the parameters in uv units and the stamps. The scroll and the reset belong to the
+/// first pass (the later ones read the state it wrote). Pure, so a test can read it.
+pub fn simUniform(core: *const Core, pass: u32) SimUniform {
     const p = core.config.params;
     const n: f32 = @floatFromInt(core.config.resolution);
     const inv = 1 / core.config.size;
@@ -406,12 +464,12 @@ pub fn simUniform(core: *const Core) SimUniform {
         .a = .{ core.step.dt, p.refill, p.damping, p.diffusion },
         .b = .{ p.wave_speed * inv, p.vorticity * inv, p.carve_rate, p.inject_rate },
         .c = .{
-            @as(f32, @floatFromInt(core.step.shift[0])) / n,
-            @as(f32, @floatFromInt(core.step.shift[1])) / n,
+            if (pass == 0) @as(f32, @floatFromInt(core.step.shift[0])) / n else 0,
+            if (pass == 0) @as(f32, @floatFromInt(core.step.shift[1])) / n else 0,
             p.push_speed * inv,
             p.push_reach * inv,
         },
-        .d = .{ 1 / n, @floatFromInt(core.count), p.drag, if (core.step.reset) 1 else 0 },
+        .d = .{ 1 / n, @floatFromInt(core.count), p.drag, if (core.step.reset and pass == 0) 1 else 0 },
         .stamps = undefined,
     };
     @memcpy(u.stamps[0..core.count], core.stamps[0..core.count]);
@@ -433,6 +491,8 @@ pub const Field = struct {
     debug_pipe: ?*sdl.SDL_GPUGraphicsPipeline = null,
     /// `begin` ran and the step has not been committed yet.
     pending: bool = false,
+    /// `prepare` recorded every sim pass of the pending step; only such a step is committed.
+    recorded: bool = false,
 
     /// Creates the textures (cleared to rest) and the pipelines. Frame boundary only (`error.FieldCreatedWhileComposing`); a
     /// headless drawer has no GPU (`error.Headless`: use `Core`). `error.FieldUnsupported` when the device cannot render to
@@ -526,6 +586,7 @@ pub const Field = struct {
     pub fn begin(f: *Field, center: [2]f32, dt: f32) void {
         f.core.begin(center, dt);
         f.pending = true;
+        f.recorded = false;
     }
 
     pub fn capsule(f: *Field, k: Capsule) void {
@@ -561,11 +622,11 @@ pub const Field = struct {
     }
 
     /// The state the frame's step writes (and the one a consumer in the same frame reads): RGBA16F, R carved, GB velocity in
-    /// uv/s, A reserved (0). The handle changes every frame (ping-pong): take it again each frame, after `begin`.
+    /// uv/s, A reserved (0). The handle changes every frame (ping-pong, once per sim pass): take it again each frame, after `begin`.
     pub fn texture(f: *const Field) Texture {
         const n = f.core.config.resolution;
-        // Between `begin` and the frame's submit the step writes the other state; after it that one is the newest.
-        const i: usize = if (f.pending) 1 - @as(usize, f.cur) else f.cur;
+        // Between `begin` and the frame's submit the passes end in the state `substeps` flips away; after it that one is the newest.
+        const i: usize = if (f.pending) (f.cur +% @as(u1, @truncate(f.core.step.substeps))) else f.cur;
         return .{ .handle = f.state[i], .width = n, .height = n, .owner = f.device.handle };
     }
 
@@ -604,13 +665,21 @@ pub const Field = struct {
     fn prepareFn(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, _: u32) anyerror!void {
         const f: *Field = @ptrCast(@alignCast(owner));
         if (!f.pending) return;
-        const uniform = simUniform(&f.core);
-        const prev = f.state[f.cur];
-        const next = f.state[1 - @as(usize, f.cur)];
-        stepPass(cmd, next, f.sim_pipe, prev, f.sampler, &uniform, @sizeOf(SimUniform));
+        var at = f.cur;
+        for (0..f.core.step.substeps) |pass| {
+            const uniform = simUniform(&f.core, @intCast(pass));
+            const next = at +% 1;
+            if (!stepPass(cmd, f.state[next], f.sim_pipe, f.state[at], f.sampler, &uniform, @sizeOf(SimUniform))) {
+                // The second pass onward overwrote the last committed state: the field starts from rest next time.
+                if (pass > 0) f.core.force_reset = true;
+                return error.FieldPass;
+            }
+            at = next;
+        }
+        f.recorded = true;
         if (f.debug) |t| {
             const du: DebugUniform = .{ .a = .{ f.core.config.size, 0, 0, 0 } };
-            stepPass(cmd, t, f.debug_pipe.?, next, f.sampler, &du, @sizeOf(DebugUniform));
+            _ = stepPass(cmd, t, f.debug_pipe.?, f.state[at], f.sampler, &du, @sizeOf(DebugUniform));
         }
     }
 
@@ -618,23 +687,27 @@ pub const Field = struct {
         const f: *Field = @ptrCast(@alignCast(owner));
         if (!f.pending) return;
         f.pending = false;
-        if (!submitted) return;
+        const recorded = f.recorded;
+        f.recorded = false;
+        // A step that was not recorded (an earlier owner's prepare failed, a pass could not begin) or not submitted never ran.
+        if (!submitted or !recorded) return;
+        f.cur +%= @as(u1, @truncate(f.core.step.substeps));
         f.core.commit();
-        f.cur = 1 - f.cur;
     }
 
-    /// One fullscreen triangle into `target`, reading `input`.
-    fn stepPass(cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture, p: *sdl.SDL_GPUGraphicsPipeline, input: *sdl.SDL_GPUTexture, sampler: *sdl.SDL_GPUSampler, data: *const anyopaque, bytes: u32) void {
+    /// One fullscreen triangle into `target`, reading `input`; false when the pass could not begin.
+    fn stepPass(cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture, p: *sdl.SDL_GPUGraphicsPipeline, input: *sdl.SDL_GPUTexture, sampler: *sdl.SDL_GPUSampler, data: *const anyopaque, bytes: u32) bool {
         const rp = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = target,
             .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
             .store_op = sdl.SDL_GPU_STOREOP_STORE,
-        }, 1, null) orelse return;
+        }, 1, null) orelse return false;
         defer sdl.SDL_EndGPURenderPass(rp);
         sdl.SDL_BindGPUGraphicsPipeline(rp, p);
         sdl.SDL_BindGPUFragmentSamplers(rp, 0, &[1]sdl.SDL_GPUTextureSamplerBinding{.{ .texture = input, .sampler = sampler }}, 1);
         sdl.SDL_PushGPUFragmentUniformData(cmd, 0, data, bytes);
         sdl.SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+        return true;
     }
 };
 
@@ -680,7 +753,7 @@ test "the scroll is the snapped move since the last committed step" {
     try std.testing.expectEqual([2]i32{ 0, 0 }, c.step.shift);
     // The uniform carries it in uv: texels over the resolution.
     c.begin(.{ 8.2 * c.texel, -1.5 * c.texel }, 1.0 / 60.0);
-    const u = simUniform(&c);
+    const u = simUniform(&c, 0);
     try std.testing.expectApproxEqAbs(@as(f32, 5.0 / 256.0), u.c[0], 1e-7);
     // A move of a whole window or more is a reset; so is `reset()`.
     c.begin(.{ 100, 0 }, 1.0 / 60.0);
@@ -691,7 +764,7 @@ test "the scroll is the snapped move since the last committed step" {
     c.reset();
     c.begin(.{ 100, 0 }, 1.0 / 60.0);
     try std.testing.expect(c.step.reset);
-    try std.testing.expectEqual(@as(f32, 1), simUniform(&c).d[3]);
+    try std.testing.expectEqual(@as(f32, 1), simUniform(&c, 0).d[3]);
 }
 
 test "stamps pack in the window's uv with a derived velocity" {
@@ -716,7 +789,7 @@ test "stamps pack in the window's uv with a derived velocity" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), c.stamps[2].from[1], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), c.stamps[2].aux, 1e-6);
     // The uniform holds them in order, and the count.
-    const u = simUniform(&c);
+    const u = simUniform(&c, 0);
     try std.testing.expectEqual(@as(f32, 3), u.d[1]);
     try std.testing.expectEqual(c.stamps[2].radius, u.stamps[2].radius);
 }
@@ -724,12 +797,10 @@ test "stamps pack in the window's uv with a derived velocity" {
 test "stamps past the capacity are counted, not failed" {
     var c = Core.init(.{});
     c.begin(.{ 0, 0 }, 1.0 / 60.0);
-    for (0..max_stamps + 10) |i| c.disc(.{ .center = .{ @floatFromInt(i), 0 } });
+    for (0..max_stamps + 10) |i| c.disc(.{ .center = .{ @as(f32, @floatFromInt(i % 20)) - 10, 0 } });
     try std.testing.expectEqual(@as(u32, max_stamps), c.count);
     try std.testing.expectEqual(@as(u32, 10), c.stats.dropped);
     try std.testing.expectEqual(@as(u64, 10), c.stats.dropped_total);
-    // The last kept one is the 64th, in order.
-    try std.testing.expect(c.stamps[max_stamps - 1].from[0] > c.stamps[0].from[0]);
     // The next step starts empty again; the total keeps counting.
     c.begin(.{ 0, 0 }, 1.0 / 60.0);
     try std.testing.expectEqual(@as(u32, 0), c.count);
@@ -737,7 +808,28 @@ test "stamps past the capacity are counted, not failed" {
     try std.testing.expectEqual(@as(u64, 10), c.stats.dropped_total);
 }
 
-test "a burst leaves a growing, fading ring until its life is over" {
+test "a stamp whose reach misses the window takes no slot" {
+    var c = Core.init(.{ .size = 24 });
+    c.begin(.{ 0, 0 }, 1.0 / 60.0);
+    c.disc(.{ .center = .{ 40, 0 }, .radius = 2 });
+    c.capsule(.{ .from = .{ -30, 0 }, .to = .{ -29, 0 }, .radius = 0.5 });
+    c.burst(.{ .center = .{ 0, 60 }, .radius = 1, .reach = 3, .life = 1 });
+    try std.testing.expectEqual(@as(u32, 0), c.count);
+    try std.testing.expectEqual(@as(u32, 3), c.stats.culled);
+    try std.testing.expectEqual(@as(u32, 0), c.stats.dropped);
+    // The burst is still alive (the window may reach it); its ring is stamped once it is in range.
+    try std.testing.expectEqual(@as(u32, 1), c.stats.bursts_live);
+    // Just outside by less than the reach: kept (the shove reaches in); the middle and the edge of the window: kept.
+    var k = Core.init(.{ .size = 24 });
+    k.begin(.{ 0, 0 }, 1.0 / 60.0);
+    k.disc(.{ .center = .{ 13, 0 }, .radius = 2 });
+    k.disc(.{ .center = .{ 0, 0 }, .radius = 2 });
+    k.capsule(.{ .from = .{ 12.5, 0 }, .to = .{ 13, 0 }, .radius = 0.5 });
+    try std.testing.expectEqual(@as(u32, 3), k.count);
+    try std.testing.expectEqual(@as(u32, 0), k.stats.culled);
+}
+
+test "a burst leaves a growing, fading ring until its life is over, aging only when committed" {
     var c = Core.init(.{ .size = 24 });
     c.begin(.{ 0, 0 }, 0.02);
     c.burst(.{ .center = .{ 0, 0 }, .radius = 1, .reach = 6, .life = 0.07, .strength = 0.8 });
@@ -747,18 +839,24 @@ test "a burst leaves a growing, fading ring until its life is over" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.8), c.stamps[0].strength, 1e-6);
     var last_radius = c.stamps[0].radius;
     var last_strength: f32 = 0.8;
+    c.commit();
     for (0..3) |_| {
         c.begin(.{ 0, 0 }, 0.02);
         try std.testing.expectEqual(@as(u32, 1), c.count);
         try std.testing.expect(c.stamps[0].radius > last_radius);
         try std.testing.expect(c.stamps[0].strength < last_strength);
+        // A step that did not run (no commit) leaves the ring where it was.
+        const again_radius = c.stamps[0].radius;
+        c.begin(.{ 0, 0 }, 0.02);
+        try std.testing.expectEqual(again_radius, c.stamps[0].radius);
         last_radius = c.stamps[0].radius;
         last_strength = c.stamps[0].strength;
+        c.commit();
     }
-    // Age 0.08 s is past its life.
+    // 0.08 s have been lived: past its life, gone at the commit.
+    try std.testing.expectEqual(@as(u32, 0), c.stats.bursts_live);
     c.begin(.{ 0, 0 }, 0.02);
     try std.testing.expectEqual(@as(u32, 0), c.count);
-    try std.testing.expectEqual(@as(u32, 0), c.stats.bursts_live);
     // More bursts than the pool replace the oldest and say so.
     for (0..max_bursts + 3) |i| c.burst(.{ .center = .{ @floatFromInt(i), 0 }, .life = 5 });
     try std.testing.expectEqual(@as(u32, max_bursts), c.stats.bursts_live);
@@ -797,22 +895,67 @@ test "parameters that are not finite fall back to the defaults and the ranges ho
         const floats: *const [12]f32 = @ptrCast(&s);
         for (floats) |v| try std.testing.expect(std.math.isFinite(v));
     }
-    const u = simUniform(&core);
+    const u = simUniform(&core, 0);
     try std.testing.expect(std.math.isFinite(u.b[0]) and std.math.isFinite(u.c[2]));
 }
 
-test "dt is clamped to what the explicit wave can take" {
+test "a long frame is split into passes that keep real time" {
     var c = Core.init(.{ .size = 24, .resolution = 256 });
+    const stable: f32 = 0.5 * (24.0 / 256.0) / 1.5;
+    // A 60 fps frame fits one pass at 256 texels.
+    c.begin(.{ 0, 0 }, 1.0 / 60.0);
+    try std.testing.expectEqual(@as(u32, 1), c.step.substeps);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 60.0), c.step.dt, 1e-7);
+    // 512 texels: the stable pass is 1/64 s, so a 1/30 s frame takes three and still lasts 1/30 s.
+    var fine = Core.init(.{ .size = 24, .resolution = 512 });
+    fine.begin(.{ 0, 0 }, 1.0 / 30.0);
+    try std.testing.expectEqual(@as(u32, 3), fine.step.substeps);
+    try std.testing.expect(fine.step.dt <= 0.5 * (24.0 / 512.0) / 1.5 + 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 30.0), fine.step.dt * 3, 1e-6);
+    // The passes are capped; only a hitch beyond the cap runs slower than real time, and no pass is above the stable step.
     c.begin(.{ 0, 0 }, 1.0);
-    // 1.5 m/s over a 9.4 cm texel: half a texel per step is 0.031 s; the 1/30 s cap is above it.
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5 * (24.0 / 256.0) / 1.5), c.step.dt, 1e-6);
+    try std.testing.expectEqual(@as(u32, max_substeps), c.step.substeps);
+    try std.testing.expect(c.step.dt <= stable + 1e-7);
+    try std.testing.expectEqual(@as(f32, 1), c.step.frame_dt);
+    // A negative or non-finite dt is no time at all, one pass that only scrolls.
     c.begin(.{ 0, 0 }, -1);
     try std.testing.expectEqual(@as(f32, 0), c.step.dt);
-    var fine = Core.init(.{ .size = 24, .resolution = 512 });
-    fine.begin(.{ 0, 0 }, 1.0);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5 * (24.0 / 512.0) / 1.5), fine.step.dt, 1e-6);
-    // No wave at all: only the 1/30 s cap.
+    try std.testing.expectEqual(@as(u32, 1), c.step.substeps);
+    c.begin(.{ 0, 0 }, std.math.nan(f32));
+    try std.testing.expectEqual(@as(f32, 0), c.step.frame_dt);
+    // No wave at all: only the 1/30 s cap per pass.
     var still = Core.init(.{ .params = .{ .wave_speed = 0 } });
-    still.begin(.{ 0, 0 }, 1.0);
+    still.begin(.{ 0, 0 }, 1.0 / 30.0);
+    try std.testing.expectEqual(@as(u32, 1), still.step.substeps);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 30.0), still.step.dt, 1e-7);
+    // The later passes carry neither the scroll nor the reset.
+    var s2 = Core.init(.{ .size = 24, .resolution = 512 });
+    s2.begin(.{ 0, 0 }, 1.0 / 30.0);
+    s2.commit();
+    s2.begin(.{ 3 * s2.texel, 0 }, 1.0 / 30.0);
+    try std.testing.expect(simUniform(&s2, 0).c[0] > 0 and simUniform(&s2, 1).c[0] == 0);
+    s2.reset();
+    s2.begin(.{ 0, 0 }, 1.0 / 30.0);
+    try std.testing.expect(simUniform(&s2, 0).d[3] == 1 and simUniform(&s2, 1).d[3] == 0);
+}
+
+test "a capsule's velocity is measured over the frame, not the clamped sim step" {
+    var c = Core.init(.{ .size = 24, .resolution = 512 });
+    // A 1/30 s frame; the walker covered 1 m: 30 m/s = 1.25 uv/s, whatever the number of passes.
+    c.begin(.{ 0, 0 }, 1.0 / 30.0);
+    c.capsule(.{ .from = .{ 0, 0 }, .to = .{ 1, 0 }, .radius = 0.5 });
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0 / 24.0), c.stamps[0].velocity[0], 1e-4);
+    // Past the hitch cap the sim runs slow but the body's speed is still its distance over the frame.
+    c.begin(.{ 0, 0 }, 0.5);
+    c.capsule(.{ .from = .{ 0, 0 }, .to = .{ 1, 0 }, .radius = 0.5 });
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 24.0), c.stamps[0].velocity[0], 1e-5);
+}
+
+test "the diffusion has a floor and radii have a minimum" {
+    try std.testing.expectEqual(@as(f32, 0.05), (Params{ .diffusion = 0 }).sanitize().diffusion);
+    var c = Core.init(.{});
+    c.begin(.{ 0, 0 }, 1.0 / 60.0);
+    c.disc(.{ .center = .{ 0, 0 }, .radius = 0, .softness = 0 });
+    c.capsule(.{ .from = .{ 0, 0 }, .to = .{ 0, 0 }, .radius = 0 });
+    try std.testing.expect(c.stamps[0].radius > 0 and c.stamps[1].radius > 0);
 }
