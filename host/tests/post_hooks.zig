@@ -185,3 +185,252 @@ test "the example effects sanitize non-finite settings before they reach a shade
     for (hp.payloadAs([8]f32, list.items).*) |v| try std.testing.expect(std.math.isFinite(v));
     try std.testing.expect(hp.payloadAs([8]f32, list.items)[5] >= 1);
 }
+
+// ---- the picture: copy-only effects change nothing --------------------------------------------------------------------------------
+
+const picture = 128;
+
+fn cells(a: std.mem.Allocator) ![]gpu.World {
+    const n = 8;
+    const out = try a.alloc(gpu.World, n * n);
+    var prng = std.Random.DefaultPrng.init(11);
+    for (0..n) |cy| for (0..n) |cx| {
+        const c: Color = .{ .r = prng.random().int(u8), .g = prng.random().int(u8), .b = prng.random().int(u8), .a = 255 };
+        out[cy * n + cx] = solid(@floatFromInt(cx * picture / n), @floatFromInt(cy * picture / n), picture / n, picture / n, c);
+    };
+    return out;
+}
+
+/// Everything the composite does that depends on the pixel it runs for, so a composite at the wrong size or filter shows.
+const look_params: gpu.PostParams = .{
+    .bloom = .{ .threshold = 0.2, .intensity = 0.6 },
+    .vignette = .{ .intensity = 0.3 },
+    .grain = .{ .strength = 0.03, .seed = 5 },
+    .posterize = .{ .levels = 24, .dither = 0.6 },
+    .subpixel = .{ 0.25, 0.5 },
+};
+
+const Mode = struct { name: []const u8, config: gpu.PostConfig };
+const modes = [_]Mode{
+    .{ .name = "plain hdr", .config = .{ .quality = .medium, .hdr = true } },
+    .{ .name = "plain rgba8", .config = .{ .quality = .medium } },
+    .{ .name = "pixel-art", .config = .{ .quality = .medium, .hdr = true, .pixel_height = 32 } },
+    .{ .name = "scale 0.5", .config = .{ .quality = .medium, .hdr = true, .scale = 0.5 } },
+};
+const stages = [_]hp.Stage{ .hdr_scene, .hdr_pre_composite, .ldr, .final };
+
+test "copy-only effects leave the picture byte for byte as it was, in every stage and mode" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    const baseline = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(baseline);
+    const pixels = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(pixels);
+    for (modes) |mode| {
+        var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+        defer drawer.deinit();
+        try drawer.enablePost(mode.config);
+        var target = try gpu.Offscreen.init(device, picture, picture);
+        defer target.deinit();
+        var storage: [3]gpu.Layer = undefined;
+        _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, look_params, &storage) });
+        try target.readRgba(baseline);
+        // An empty list creates nothing and costs nothing: the targets and their bytes are what the frame without a list had.
+        const created = drawer.post.created;
+        const bytes = drawer.post.bytes();
+        var empty = look_params;
+        empty.effects = &[_]gpu.PostEffect{};
+        _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, empty, &storage) });
+        try std.testing.expectEqual(created, drawer.post.created);
+        try std.testing.expectEqual(bytes, drawer.post.bytes());
+        try target.readRgba(pixels);
+        try std.testing.expectEqualSlices(u8, baseline, pixels);
+
+        var copy: modkit.Copy = .{};
+        defer copy.deinit(device);
+        for (stages) |stage| {
+            for ([_]usize{ 1, 2 }) |n| {
+                var list: [2]gpu.PostEffect = undefined;
+                for (list[0..n], 0..) |*e, i| e.* = copy.effect(stage, @intCast(i));
+                for (list[0..n]) |e| try drawer.preparePostEffect(e, .{ .drawable = .{ picture, picture } });
+                var params = look_params;
+                params.effects = list[0..n];
+                const stats = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+                try target.readRgba(pixels);
+                std.testing.expectEqualSlices(u8, baseline, pixels) catch |err| {
+                    std.debug.print("{s}, stage {s}, {d} effect(s): the picture changed\n", .{ mode.name, @tagName(stage), n });
+                    return err;
+                };
+                try std.testing.expectEqual(n, stats.post_effects);
+                try std.testing.expectEqual(@as(usize, 0), stats.post_effects_skipped);
+            }
+        }
+    }
+}
+
+test "depth of field with a copy at hdr_scene is the frame without it, with and without HDR" {
+    const base = @import("scene3d.zig");
+    const g3 = host.scene3d;
+    const Vec3 = g3.Vec3;
+    const Mat4 = g3.Mat4;
+    for ([_]bool{ true, false }) |hdr| {
+        const rig = try base.Rig.init(std.testing.allocator);
+        defer rig.deinit(std.testing.allocator);
+        try rig.drawer.enablePost(.{ .quality = .medium, .hdr = hdr });
+        const list = [_]gpu.Instance3d{
+            .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(-0.9, 0, 0), .scale = Vec3.init(0.3, 6, 0.1) }) },
+            .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(2.4, 0, -10), .scale = Vec3.init(0.15, 12, 0.1) }) },
+        };
+        var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+        cam.lookAt(Vec3.init(0, 0, 6), Vec3.zero, Vec3.unit_y);
+        const lens: gpu.DofLens3d = .{ .focus_distance = 6, .focal_length = 0.1, .f_number = 0.7, .sensor_height = 0.024 };
+        const scene: gpu.Scene3d = .{
+            .camera = cam,
+            .clear = .{ .color_depth = clear },
+            .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 0.8, 0.8, 0.8 } } },
+            .instances = &list,
+            .dof = .{ .focus = .{ .lens = lens }, .max_radius = 8 },
+        };
+        var params = look_params;
+        params.tonemap = .none;
+        var layers: [3]gpu.Layer = .{ .post_world, .{ .scene3d = scene }, .{ .post = params } };
+        try rig.render(.{ .layers = &layers });
+        try std.testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().dof_scenes);
+        const baseline = rig.pixels;
+        var copy: modkit.Copy = .{};
+        defer copy.deinit(rig.device);
+        const fx = [_]gpu.PostEffect{ copy.effect(.hdr_scene, 0), copy.effect(.hdr_scene, 1) };
+        for (fx) |e| try rig.drawer.preparePostEffect(e, .{ .drawable = .{ base.size, base.size } });
+        params.effects = &fx;
+        layers[2] = .{ .post = params };
+        try rig.render(.{ .layers = &layers });
+        try std.testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().dof_scenes);
+        try std.testing.expectEqualSlices(u8, &baseline, &rig.pixels);
+    }
+}
+
+// ---- prepare: ensure, format slots, idempotence, targets by mode ------------------------------------------------------------------
+
+test "prepare runs ensure, is idempotent, and follows the HDR format slot as HDR is toggled" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium });
+    var probe: modkit.Probe = .{};
+    const s: modkit.Probe.Settings = .{};
+    const probe_fx = probe.effect(&s, .hdr_scene, 0);
+    try drawer.preparePostEffect(probe_fx, .{});
+    try std.testing.expectEqual(@as(u32, 1), probe.ensured);
+    try std.testing.expect(probe.formats[hp.slot_hdr] == sdl.SDL_GPU_TEXTUREFORMAT_INVALID);
+    try std.testing.expect(probe.formats[hp.slot_rgba8] != sdl.SDL_GPU_TEXTUREFORMAT_INVALID);
+
+    var shock: examples.Shockwave = .{};
+    defer shock.deinit(device);
+    const shock_settings: examples.Shockwave.Settings = .{};
+    const shock_fx = shock.effect(&shock_settings, 0);
+    try drawer.preparePostEffect(shock_fx, .{});
+    try std.testing.expect(shock.pipes.pipeline(hp.slot_rgba8) != null);
+    try std.testing.expect(shock.pipes.pipeline(hp.slot_hdr) == null);
+
+    // HDR on: the HDR slot now has a format, and preparing again builds that slot only.
+    try drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    const rgba8_pipe = shock.pipes.pipeline(hp.slot_rgba8);
+    try drawer.preparePostEffect(probe_fx, .{});
+    try drawer.preparePostEffect(shock_fx, .{});
+    try std.testing.expectEqual(@as(u32, 2), probe.ensured);
+    try std.testing.expect(probe.formats[hp.slot_hdr] == hp.hdr_format);
+    try std.testing.expect(shock.pipes.pipeline(hp.slot_hdr) != null);
+    try std.testing.expect(shock.pipes.pipeline(hp.slot_rgba8) == rgba8_pipe);
+
+    // Preparing again, warm, builds nothing and makes no target.
+    var target = try gpu.Offscreen.init(device, 64, 64);
+    defer target.deinit();
+    try drawer.preparePostEffect(shock_fx, .{ .drawable = .{ 64, 64 } });
+    const created = drawer.post.created;
+    const bytes = drawer.post.bytes();
+    const hdr_pipe = shock.pipes.pipeline(hp.slot_hdr);
+    try drawer.preparePostEffect(shock_fx, .{ .drawable = .{ 64, 64 } });
+    try std.testing.expectEqual(created, drawer.post.created);
+    try std.testing.expectEqual(bytes, drawer.post.bytes());
+    try std.testing.expect(shock.pipes.pipeline(hp.slot_hdr) == hdr_pipe);
+}
+
+test "a pipeline slot whose format changed is rebuilt, and an unchanged one is kept" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var scan: examples.Scanline = .{};
+    defer scan.deinit(device);
+    const invalid = sdl.SDL_GPU_TEXTUREFORMAT_INVALID;
+    const rgba8 = hp.rgba;
+    const bgra8 = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    var p: hp.EnsureParams = .{ .device = device, .formats = .{ rgba8, rgba8, invalid } };
+    try scan.pipes.ensure(&p, host.shaders.post_scanline, 1, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
+    const first = scan.pipes.pipeline(hp.slot_swapchain).?;
+    try scan.pipes.ensure(&p, host.shaders.post_scanline, 1, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
+    try std.testing.expect(scan.pipes.pipeline(hp.slot_swapchain).? == first);
+    p.formats[hp.slot_swapchain] = bgra8;
+    try scan.pipes.ensure(&p, host.shaders.post_scanline, 1, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
+    try std.testing.expect(scan.pipes.built[hp.slot_swapchain] == bgra8);
+    try std.testing.expect(scan.pipes.pipeline(hp.slot_swapchain).? != first);
+    try std.testing.expect(scan.pipes.pipeline(hp.slot_hdr) == null);
+}
+
+test "targets follow the mode: final needs a pair only in pixel-art mode, and a mode change releases what is no longer used" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var copy: modkit.Copy = .{};
+    defer copy.deinit(device);
+    const fx = copy.effect(.final, 0);
+    // Plain: the look pair at the drawable's size and no drawable-sized pair.
+    try drawer.enablePost(.{ .quality = .medium });
+    try drawer.preparePostEffect(fx, .{ .drawable = .{ picture, picture } });
+    try std.testing.expect(drawer.post.look != null and drawer.post.fx.ldr != null);
+    try std.testing.expect(drawer.post.fx.final[0] == null);
+    try std.testing.expectEqual(@as(u32, picture), drawer.post.look_w);
+    // Pixel-art mode: the look pair at the low-res size and the drawable-sized pair.
+    try drawer.setPostConfig(.{ .quality = .medium, .pixel_height = 32 });
+    try drawer.preparePostEffect(fx, .{ .drawable = .{ picture, picture } });
+    try std.testing.expect(drawer.post.fx.final[0] != null and drawer.post.fx.ldr == null);
+    try std.testing.expect(drawer.post.look_h < picture);
+    // Back to plain: the pair that is no longer used is released.
+    try drawer.setPostConfig(.{ .quality = .medium });
+    try drawer.preparePostEffect(fx, .{ .drawable = .{ picture, picture } });
+    try std.testing.expect(drawer.post.fx.final[0] == null and drawer.post.fx.ldr != null);
+    // A stage that needs no extra target makes none.
+    var other = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+    defer other.deinit();
+    try other.enablePost(.{ .quality = .medium });
+    try other.preparePostEffect(copy.effect(.hdr_scene, 0), .{ .drawable = .{ picture, picture } });
+    try std.testing.expect(other.post.fx.hdr != null and other.post.look == null and other.post.fx.ldr == null and other.post.fx.final[0] == null);
+}
+
+test "the effect shaders' Metal source binds uniforms at buffer(0) and no storage buffer" {
+    inline for (.{
+        .{ host.shaders.post_shockwave, 1 },
+        .{ host.shaders.post_scanline, 1 },
+        .{ host.shaders.post_copy, 0 },
+    }) |row| {
+        const msl: []const u8 = row[0][1];
+        var count: usize = 0;
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, msl, at, "[[buffer(")) |i| : (at = i + 1) {
+            // The first (the only) one is the uniform block: constant address space, index 0 (a storage buffer would be `device`).
+            try std.testing.expect(std.mem.startsWith(u8, msl[i..], "[[buffer(0)]]"));
+            const line_start = std.mem.lastIndexOfScalar(u8, msl[0..i], '(') orelse 0;
+            try std.testing.expect(std.mem.indexOf(u8, msl[line_start..i], "device ") == null);
+            count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, row[1]), count);
+    }
+}

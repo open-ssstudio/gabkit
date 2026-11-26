@@ -933,6 +933,8 @@ const FxPlan = struct {
 
 /// Capacity `preparePostEffect` reserves for effects and their payloads, so a game that prepares its modules allocates nothing in a frame.
 const fx_reserve = 8;
+/// A bracket's passes with the most bloom levels, a DOF pass, the resolve, `fx_reserve` effects, the scaling pass and the primary pass.
+const fx_pass_reserve = 2 * postfx.max_mips + 3 + fx_reserve + 2;
 const fx_payload_reserve = 16 << 10;
 
 /// Fingerprint every layer each frame and panic when contents changed without a revision bump: debug builds, or the
@@ -2766,14 +2768,21 @@ pub const Drawer = struct {
         const hdr = drawer.post.wantsHdr();
         var plan: FxPlan = .{};
         const drawable: [2]u32 = .{ main.width, main.height };
-        plan.final_in = pixel_art or size[0] != drawable[0] or size[1] != drawable[1];
+        // Outside pixel-art mode everything after the composite is at the drawable's size (the look target is), so `final` runs on the look
+        // pair and no scaling pass is needed; in pixel-art mode the picture is scaled up before the `final` effects.
+        plan.final_in = pixel_art;
+        const look_size = if (pixel_art) size else drawable;
         for (drawer.fx_order.items) |k| {
             const e = list[k];
             if (std.debug.runtime_safety) std.debug.assert(e.vtable.tag == e.tag);
             const on_world = e.stage.onWorld();
             const params: hookpost.AcceptParams = .{
                 .stage = e.stage,
-                .size = if (e.stage == .final and plan.final_in) drawable else size,
+                .size = switch (e.stage) {
+                    .hdr_scene, .hdr_pre_composite => size,
+                    .ldr => look_size,
+                    .final => drawable,
+                },
                 .format = if (on_world and hdr) postfx.hdr_format else dev.rgba,
                 .format_slot = if (on_world and hdr) hook.slot_hdr else hook.slot_rgba8,
                 .hdr = hdr,
@@ -2793,14 +2802,13 @@ pub const Drawer = struct {
             if (plan.end[st] == plan.begin[st]) plan.begin[st] = @intCast(slot);
             plan.end[st] = @intCast(slot + 1);
         }
-        const want: postfx.FxWant = .{
+        const stages: postfx.FxStages = .{
             .hdr = plan.count(.hdr_scene) + plan.count(.hdr_pre_composite) != 0,
-            .look = plan.count(.ldr) + plan.count(.final) != 0,
-            .ldr = plan.count(.ldr) != 0 or (plan.count(.final) != 0 and !plan.final_in),
-            .final = plan.count(.final) != 0 and plan.final_in,
+            .ldr = plan.count(.ldr) != 0,
+            .final = plan.count(.final) != 0,
         };
-        plan.final_in = plan.final_in and plan.count(.final) != 0;
-        drawer.post.fx_frame = drawer.post.fx_frame.merge(want);
+        plan.final_in = plan.final_in and stages.final;
+        drawer.post.fx_frame = drawer.post.fx_frame.merge(stages);
         return plan;
     }
 
@@ -4245,8 +4253,8 @@ pub const Drawer = struct {
         try drawer.fx_list.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.fx_order.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.fx_bytes.ensureTotalCapacity(drawer.allocator, fx_payload_reserve);
-        try drawer.passes.ensureTotalCapacity(drawer.allocator, drawer.passes.capacity + fx_reserve + 1);
-        drawer.post.fx_sticky = drawer.post.fx_sticky.merge(postfx.FxWant.forStage(effect.stage));
+        try drawer.passes.ensureTotalCapacity(drawer.allocator, fx_pass_reserve);
+        drawer.post.fx_sticky = drawer.post.fx_sticky.merge(postfx.FxStages.of(effect.stage));
         if (hint.drawable[0] != 0 and hint.drawable[1] != 0 and drawer.post.on()) {
             try drawer.post.ensure(drawer.device, hint.drawable[0], hint.drawable[1]);
             try drawer.post.ensureFx(drawer.device);
@@ -5107,6 +5115,7 @@ pub const Drawer = struct {
                 } else {
                     const partner = drawer.post.fx.ldr orelse break :blk false;
                     target = if (input == look) partner else look;
+                    size = .{ drawer.post.look_w, drawer.post.look_h };
                 }
                 break :blk true;
             },
@@ -5191,13 +5200,14 @@ pub const Drawer = struct {
                 std.debug.assert(false); // enablePost builds it for every format the drawer has
                 return 0;
             };
-            // The picture the chain ended with: a `final` target is already the drawable's size (a 1:1 copy), else the look target or its
-            // partner at the world target's size, upscaled by the pixel-art mode's sub-pixel shift (none outside that mode).
+            // The picture the chain ended with. Outside pixel-art mode it is at the drawable's size (the look pair or a `final` target) and
+            // the pass is a 1:1 copy. In pixel-art mode it is the look target or its partner at the world target's size, upscaled with the
+            // camera's sub-pixel shift (a `final` target there is the drawable's size already: a 1:1 copy).
             const source = d.cur orelse look;
-            const uniform = if (drawer.finalIndex(source) != null)
-                postfx.upscaleUniform(drawer.post.fx.final_size[0], drawer.post.fx.final_size[1], drawer.post.fx.final_size[0], drawer.post.fx.final_size[1], drawer.post.fx.final_size, .{ 0, 0 })
+            const uniform = if (!d.pixel_art or drawer.finalIndex(source) != null)
+                postfx.upscaleUniform(drawer.post.out_w, drawer.post.out_h, drawer.post.out_w, drawer.post.out_h, .{ drawer.post.out_w, drawer.post.out_h }, .{ 0, 0 })
             else
-                postfx.upscaleUniform(drawer.post.width, drawer.post.height, drawer.post.out_w, drawer.post.out_h, drawer.postLogical(), if (d.pixel_art) d.params.subpixel else .{ 0, 0 });
+                postfx.upscaleUniform(drawer.post.width, drawer.post.height, drawer.post.out_w, drawer.post.out_h, drawer.postLogical(), d.params.subpixel);
             sdl.SDL_BindGPUGraphicsPipeline(pass, up);
             sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = source, .sampler = drawer.samplers[1] }, 1);
             sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.UpscaleUniform));

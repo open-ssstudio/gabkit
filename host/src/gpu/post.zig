@@ -471,33 +471,50 @@ pub fn mipCount(config: Config, w: u32, h: u32) u8 {
     return @intCast(@min(@as(u32, resolved.mips), limit));
 }
 
-/// Which targets of the post effects a frame needs: `hdr` the second world-format target (the world pair's partner), `look` the RGBA8 look
-/// target outside pixel-art mode, `ldr` its RGBA8 partner at the same size, `final` the two drawable-sized RGBA8 targets.
+/// The stages a frame's (or a prepared) post effects use. What targets that needs depends on the mode (`FxWant.of`).
+pub const FxStages = packed struct {
+    hdr: bool = false,
+    ldr: bool = false,
+    final: bool = false,
+
+    pub fn merge(a: FxStages, b: FxStages) FxStages {
+        return @bitCast(@as(u3, @bitCast(a)) | @as(u3, @bitCast(b)));
+    }
+
+    pub fn any(a: FxStages) bool {
+        return @as(u3, @bitCast(a)) != 0;
+    }
+
+    pub fn of(stage: hookpost.Stage) FxStages {
+        return switch (stage) {
+            .hdr_scene, .hdr_pre_composite => .{ .hdr = true },
+            .ldr => .{ .ldr = true },
+            .final => .{ .final = true },
+        };
+    }
+};
+
+/// Which targets of the post effects the stages need in a mode: `hdr` the second world-format target (the world pair's partner), `look` the
+/// RGBA8 look target outside pixel-art mode (at the drawable's size, so the composite runs as it does without effects), `ldr` its RGBA8
+/// partner, `final` the two drawable-sized RGBA8 targets, which only pixel-art mode needs (outside it `final` runs on the look pair, already
+/// at the drawable's size, and no scaling pass runs).
 pub const FxWant = packed struct {
     hdr: bool = false,
     look: bool = false,
     ldr: bool = false,
     final: bool = false,
 
-    pub fn merge(a: FxWant, b: FxWant) FxWant {
-        return @bitCast(@as(u4, @bitCast(a)) | @as(u4, @bitCast(b)));
-    }
-
-    pub fn any(a: FxWant) bool {
-        return @as(u4, @bitCast(a)) != 0;
-    }
-
-    /// The targets a stage reads and writes, besides the ones the chain has anyway.
-    pub fn forStage(stage: hookpost.Stage) FxWant {
-        return switch (stage) {
-            .hdr_scene, .hdr_pre_composite => .{ .hdr = true },
-            .ldr => .{ .look = true, .ldr = true },
-            .final => .{ .look = true, .ldr = true, .final = true },
+    pub fn of(stages: FxStages, pixel: bool) FxWant {
+        return .{
+            .hdr = stages.hdr,
+            .look = stages.ldr or stages.final,
+            .ldr = stages.ldr or (stages.final and !pixel),
+            .final = stages.final and pixel,
         };
     }
 };
 
-/// The targets of the post effects. `hdr` is the world target's partner (same size and format); `ldr` the look target's (RGBA8, the world
+/// The targets of the post effects. `hdr` is the world target's partner (same size and format); `ldr` the look target's (RGBA8, the look
 /// target's size); `final` two RGBA8 targets of the drawable's size.
 pub const Fx = struct {
     hdr: ?*sdl.SDL_GPUTexture = null,
@@ -525,11 +542,14 @@ pub const State = struct {
     /// composite makes it outside pixel-art mode too (`look_fx`): the composite then draws into it and the primary pass copies it.
     look: ?*sdl.SDL_GPUTexture = null,
     look_fx: bool = false,
+    /// The look target's size: the world target's in pixel-art mode, the drawable's when it is there for effects.
+    look_w: u32 = 0,
+    look_h: u32 = 0,
     /// The post effects' targets (`Fx`), made only for the stages a prepared or drawn effect uses.
     fx: Fx = .{},
     /// What the frame being prepared needs (`Drawer.finishPost` sets it) and what `Drawer.preparePostEffect` asked for. Nothing set: no target.
-    fx_frame: FxWant = .{},
-    fx_sticky: FxWant = .{},
+    fx_frame: FxStages = .{},
+    fx_sticky: FxStages = .{},
     /// The world target and the bloom levels are RGBA16F (the request was granted: `worldFormat`).
     hdr: bool = false,
     /// What the GPU can do with RGBA16F; `Drawer.enablePost` queries it. A test sets it to force the RGBA8 fallback.
@@ -567,6 +587,8 @@ pub const State = struct {
         if (state.look) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
         state.look = null;
         state.look_fx = false;
+        state.look_w = 0;
+        state.look_h = 0;
         state.fx.release(device);
         state.hdr = false;
         state.world = null;
@@ -587,8 +609,11 @@ pub const State = struct {
         const hdr = state.wantsHdr();
         const pixel = pixelArt(config, out_h);
         // A post effect after the composite needs the look target outside pixel-art mode too; once made it stays, so an effect that comes and goes does not rebuild the world.
-        const look_fx = !pixel and (state.fx_frame.merge(state.fx_sticky).look or state.look_fx);
-        if (state.world != null and state.width == size[0] and state.height == size[1] and state.mip_count == mips and state.hdr == hdr and (state.look != null) == (pixel or look_fx) and state.look_fx == look_fx) {
+        const stages = state.fx_frame.merge(state.fx_sticky);
+        const look_fx = !pixel and (stages.ldr or stages.final or state.look_fx);
+        const look_size: [2]u32 = if (look_fx) .{ out_w, out_h } else size;
+        const look_same = state.look == null or (state.look_w == look_size[0] and state.look_h == look_size[1]);
+        if (state.world != null and state.width == size[0] and state.height == size[1] and state.mip_count == mips and state.hdr == hdr and (state.look != null) == (pixel or look_fx) and state.look_fx == look_fx and look_same) {
             state.out_w = out_w;
             state.out_h = out_h;
             return;
@@ -607,8 +632,10 @@ pub const State = struct {
             next.mip_count = @intCast(i + 1);
         }
         if (pixel or look_fx) {
-            next.look = try device.image(size[0], size[1], 1, dev.rgba, usage, false);
+            next.look = try device.image(look_size[0], look_size[1], 1, dev.rgba, usage, false);
             next.look_fx = look_fx;
+            next.look_w = look_size[0];
+            next.look_h = look_size[1];
             next.created += 1;
         }
         next.width = size[0];
@@ -625,17 +652,32 @@ pub const State = struct {
         state.* = next;
     }
 
-    /// Makes the post effects' targets the frame (or a prepared effect) needs, after `ensure` (they follow its size and format). Creates textures: frame boundary only.
+    /// Makes the post effects' targets the frame (or a prepared effect) needs, after `ensure` (they follow its size and format), and releases
+    /// the ones a change of mode made unneeded (pixel-art mode toggled) while some stage is in use. With no stage in use the targets made earlier
+    /// are kept, so an effect that comes and goes does not rebuild them. Creates textures: frame boundary only.
     pub fn ensureFx(state: *State, device: dev.Device) !void {
-        const want = state.fx_frame.merge(state.fx_sticky);
-        if (!want.any() or state.world == null) return;
+        const stages = state.fx_frame.merge(state.fx_sticky);
+        if (state.world == null or !stages.any()) return;
+        const want = FxWant.of(stages, state.pixelMode());
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        if (!want.hdr) if (state.fx.hdr) |t| {
+            sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            state.fx.hdr = null;
+        };
+        if (!want.ldr) if (state.fx.ldr) |t| {
+            sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            state.fx.ldr = null;
+        };
+        if (!want.final) for (&state.fx.final) |*t| if (t.*) |old| {
+            sdl.SDL_ReleaseGPUTexture(device.handle, old);
+            t.* = null;
+        };
         if (want.hdr and state.fx.hdr == null) {
             state.fx.hdr = try device.image(state.width, state.height, 1, state.worldTargetFormat(), usage, false);
             state.created += 1;
         }
         if (want.ldr and state.fx.ldr == null) {
-            state.fx.ldr = try device.image(state.width, state.height, 1, dev.rgba, usage, false);
+            state.fx.ldr = try device.image(state.look_w, state.look_h, 1, dev.rgba, usage, false);
             state.created += 1;
         }
         if (want.final) {
@@ -656,6 +698,11 @@ pub const State = struct {
         }
     }
 
+    /// Pixel-art mode is on for the targets made (the look target exists for it rather than for effects).
+    pub fn pixelMode(state: State) bool {
+        return state.look != null and !state.look_fx;
+    }
+
     /// GPU memory of the targets now.
     pub fn bytes(state: State) u64 {
         if (state.world == null) return 0;
@@ -665,9 +712,9 @@ pub const State = struct {
             const s = mipSize(state.width, state.height, i);
             total += dev.textureBytes(s[0], s[1], 1, 1, format);
         }
-        if (state.look != null) total += dev.textureBytes(state.width, state.height, 1, 1, dev.rgba);
+        if (state.look != null) total += dev.textureBytes(state.look_w, state.look_h, 1, 1, dev.rgba);
         if (state.fx.hdr != null) total += dev.textureBytes(state.width, state.height, 1, 1, format);
-        if (state.fx.ldr != null) total += dev.textureBytes(state.width, state.height, 1, 1, dev.rgba);
+        if (state.fx.ldr != null) total += dev.textureBytes(state.look_w, state.look_h, 1, 1, dev.rgba);
         if (state.fx.final[0] != null) total += 2 * dev.textureBytes(state.fx.final_size[0], state.fx.final_size[1], 1, 1, dev.rgba);
         return total;
     }
@@ -953,6 +1000,8 @@ test "the RGBA16F format fallback" {
     try std.testing.expectEqual(@as(u64, 100 * 50 * 8), hdr.bytes());
     try std.testing.expectEqual(@as(u64, 100 * 50 * 4), ldr.bytes());
     hdr.look = @ptrFromInt(2);
+    hdr.look_w = 100;
+    hdr.look_h = 50;
     try std.testing.expectEqual(@as(u64, 100 * 50 * 12), hdr.bytes());
 }
 

@@ -25,20 +25,20 @@ pub fn composed(drawer: *gpu.Drawer, target: gpu.Offscreen, frame: gpu.Frame) !g
 }
 
 /// A post effect that draws nothing and records its calls: `accept` appends `Settings.id` to `accepted` in the order the renderer offered
-/// the effects, and writes it as the payload. `value` is checked for finiteness the way a real effect sanitizes its settings.
+/// the effects, and writes it as the payload; `ensure` counts its calls and keeps the formats it was given.
 pub const Probe = struct {
     accepted: [16]u32 = undefined,
     accepted_n: usize = 0,
     ensured: u32 = 0,
+    formats: [hp.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
 
     pub const Settings = struct {
         id: u32 = 0,
-        value: f32 = 1,
         /// False: `accept` declines (an intensity of 0).
         shows: bool = true,
     };
 
-    pub fn accept(self: *Probe, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *Probe, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) !bool {
         _ = p;
         if (self.accepted_n < self.accepted.len) {
             self.accepted[self.accepted_n] = s.id;
@@ -50,7 +50,7 @@ pub const Probe = struct {
     }
 
     pub fn ensure(self: *Probe, p: *const hp.EnsureParams) anyerror!void {
-        _ = p;
+        self.formats = p.formats;
         self.ensured += 1;
     }
 
@@ -71,5 +71,39 @@ pub const Probe = struct {
 
     pub fn ids(self: *const Probe) []const u32 {
         return self.accepted[0..self.accepted_n];
+    }
+};
+
+/// A post effect that copies its input to its target unchanged (`post-copy.frag`: a pixel-exact `texelFetch`, one sampler, no uniform): a
+/// frame with copies in any stage must read back byte for byte as the frame without them.
+pub const Copy = struct {
+    pipes: hp.FullscreenPipes = .{},
+
+    pub const Settings = struct {};
+
+    pub fn accept(self: *Copy, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) !bool {
+        _ = self;
+        _ = s;
+        _ = p;
+        try out.put(@as(u32, 0));
+        return true;
+    }
+
+    pub fn ensure(self: *Copy, p: *const hp.EnsureParams) !void {
+        try self.pipes.ensure(p, host.shaders.post_copy, 1, 0, &.{ hp.slot_rgba8, hp.slot_hdr });
+    }
+
+    pub fn draw(self: *Copy, payload: []align(16) const u8, p: *const hp.PassParams) bool {
+        _ = payload;
+        return hp.drawFullscreen(p, &self.pipes, &.{});
+    }
+
+    pub fn effect(self: *Copy, stage: hp.Stage, order: i16) hp.PostEffect {
+        const settings: *const Settings = &.{};
+        return hp.effect(Copy, self, settings, stage, order);
+    }
+
+    pub fn deinit(self: *Copy, device: hp.Device) void {
+        self.pipes.deinit(device);
     }
 };

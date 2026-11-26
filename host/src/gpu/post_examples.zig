@@ -43,9 +43,8 @@ pub const Shockwave = struct {
     }
 
     pub fn draw(self: *Shockwave, payload: []align(16) const u8, p: *const hp.PassParams) bool {
-        const pipe = self.pipes.pipeline(p.format_slot) orelse return false;
         const record = hp.payloadAs(Record, payload);
-        return hp.drawFullscreen(p, pipe, std.mem.asBytes(record));
+        return hp.drawFullscreen(p, &self.pipes, std.mem.asBytes(record));
     }
 
     pub fn deinit(self: *Shockwave, device: hp.Device) void {
@@ -89,9 +88,8 @@ pub const Scanline = struct {
     }
 
     pub fn draw(self: *Scanline, payload: []align(16) const u8, p: *const hp.PassParams) bool {
-        const pipe = self.pipes.pipeline(p.format_slot) orelse return false;
         const record = hp.payloadAs(Record, payload);
-        return hp.drawFullscreen(p, pipe, std.mem.asBytes(record));
+        return hp.drawFullscreen(p, &self.pipes, std.mem.asBytes(record));
     }
 
     pub fn deinit(self: *Scanline, device: hp.Device) void {

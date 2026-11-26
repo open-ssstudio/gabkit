@@ -7,6 +7,8 @@
 //!   zig build hdr-demo -- --shockwave [--shot ... | --check]          adds the post hook's example effects (a shockwave before the bloom, a
 //!                                                                     scanline tint after the composite); --check then asserts them instead
 //!
+//! The step runs from the GabKit repo root, so a relative FILE or `--shot` path resolves there (use an absolute path to put it elsewhere).
+//!
 //! Variants compare the R3/R4 path (RGBA8 world, lights multiply and clamp) with HDR and each tonemap; the composite order is
 //! exposure, bloom, tonemap, grade, vignette, flash, grain, posterize + dither (docs/host.md "HDR post").
 const std = @import("std");

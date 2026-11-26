@@ -1778,18 +1778,22 @@ effects of this API, and X1c lets a game replace the composite.
 |---|---|---|
 | `hdr_scene` | the world colour, world target size, RGBA16F (HDR) or RGBA8 | before the bloom, so the bloom follows a distortion or a tint; after depth of field; not seen by the 2D lights' multiply (inside the world pass) |
 | `hdr_pre_composite` | the same | after the bloom, before the composite: the composite (exposure, tonemap, grade, vignette, flash, grain, posterize) still applies |
-| `ldr` | the tonemapped RGBA8 picture at the world target's size (low-res in pixel-art mode) | after the composite; the composite then draws into the RGBA8 look target in place of the primary target |
-| `final` | RGBA8 at the drawable's size | after the upscale (a scaling pass runs when the world target is not the drawable's size), before the UI layers that follow the bracket |
+| `ldr` | the tonemapped RGBA8 picture at the drawable's size (the low-res world's size in pixel-art mode) | after the composite; the composite then draws into the RGBA8 look target in place of the primary target, at the same size and with the same grain and dither as without effects, and the primary pass copies it 1:1 |
+| `final` | RGBA8 at the drawable's size | the post bracket's final world image: after the pixel-art upscale, below any UI layer drawn after the bracket (the UI is not in it). Outside pixel-art mode it shares the `ldr` targets; in pixel-art mode a scaling pass runs first. A frame-level stage after the last layer is planned (X7), not built |
 
 Within a stage effects run by `order` (lower first), then list position. The composite stays one fused pass; effects run around it, never inside it.
 
 **Targets.** The drawer owns the ping-pong targets per format and size and creates them only for a stage that has an effect: the world target and a
-partner of its format (`hdr_*`), the look target and an RGBA8 partner (`ldr`), two drawable-sized RGBA8 targets (`final`). An effect reads
-`PassParams.input` and writes `PassParams.target`, never the same texture, and writes every pixel. Depth of field's texture is never written.
+partner of its format (`hdr_*`), the look target and an RGBA8 partner (`ldr`, and `final` outside pixel-art mode; at the drawable's size, or the low-res
+world's in pixel-art mode), two drawable-sized RGBA8 targets (`final` in pixel-art mode). An effect reads
+`PassParams.input` and writes `PassParams.target`, never the same texture, and writes every pixel. Depth of field's texture is never written. A target made
+for a stage stays while the stage is used or nothing is (an effect that comes and goes does not rebuild them); a change of mode (pixel-art toggled) releases the
+ones no stage needs any more. `PassParams.format` and `format_slot` follow the targets actually used and are authoritative over `AcceptParams.format_slot`.
+Multi-pass effects with their own targets, and a resize call, arrive in X1b with bloom and depth of field as the first consumers.
 
 **Lifetime.** `PostParams.effects` and the settings its effects point to are read during the `render` or `present` call that takes the layers (while
 composing), and not after: they need to outlive that call only, like `Scene3d.effects`. The payload `accept` writes is kept by the drawer for the frame
-(a `warm` frame draws it again).
+(a `warm` frame draws it again). It is plain data (no pointers or handles): the digest hashes its bytes.
 
 **The module.** A module declares `pub const Settings`, and `accept`, `ensure`, `draw`; `hookpost.vtableOf` checks the declarations at compile time
 and builds the vtable (`hookpost.effect(M, owner, settings, stage, order)` is the list entry).
@@ -1817,14 +1821,15 @@ try drawer.preparePostEffect(list[0], .{ .drawable = .{ w, h } }); // once, at a
 ```
 
 **Cost.** One fullscreen pass per effect (`passes` and `post_passes` count them; a frame with `ldr` or `final` effects adds the composite's
-resolve into the look target, and `final` with a scaled world a scaling pass). A tile-based GPU pays a load and a store of the target per
+resolve into the look target, and `final` in pixel-art mode a scaling pass). A tile-based GPU pays a load and a store of the target per
 effect: keep a chain short, and fold what can be folded into one shader. The digest adds the effects' records only when the frame has some.
 
 **Examples and tests.** `gpu.post_examples` (`host/src/gpu/post_examples.zig`) is a shockwave distortion (`hdr_scene`) and a scanline tint (`ldr`),
 written against `hookpost` only; copy one as the pattern of an effect. `zig build hdr-demo -- --shockwave [--shot FILE.png]` draws them over the HDR demo,
 and `--shockwave --check` asserts them. `host/tests/post_hooks.zig` (with `host/tests/modkit.zig`, the kit for module-hook tests) covers the empty list
-against none, stage and order sorting, the pass count by stage, the digest, prepare, the skip stat, zero allocation over 64 warm frames and
-sanitized settings.
+against none (including `post.created` and `post.bytes()`), stage and order sorting, the pass count by stage, the digest, prepare (`ensure`, idempotence,
+the HDR format slot, targets by mode), the skip stat, zero allocation over 64 warm frames, sanitized settings, the Metal bindings of the effect shaders, and a
+copy-only effect that must read back byte for byte as the frame without it in every stage, for a plain, an RGBA8, a pixel-art and a `scale = 0.5` post, and with depth of field.
 
 ## 2D lighting
 

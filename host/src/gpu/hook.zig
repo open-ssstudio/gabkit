@@ -104,7 +104,10 @@ fn thunk(comptime M: type, comptime Fn: type, comptime f: anytype) *const Fn {
         if (Adapted(M, want.?) != have.?)
             @compileError(@typeName(M) ++ ": a parameter is " ++ @typeName(have.?) ++ ", the hook wants " ++ @typeName(Adapted(M, want.?)));
     }
-    if (given.return_type.? != R) @compileError(@typeName(M) ++ ": the return type is " ++ @typeName(given.return_type.?) ++ ", the hook wants " ++ @typeName(R));
+    // An error union with the hook's payload is accepted whatever its error set (`!bool` for `anyerror!bool`: it coerces).
+    const same_return = given.return_type.? == R or (@typeInfo(R) == .error_union and @typeInfo(given.return_type.?) == .error_union and
+        @typeInfo(R).error_union.payload == @typeInfo(given.return_type.?).error_union.payload);
+    if (!same_return) @compileError(@typeName(M) ++ ": the return type is " ++ @typeName(given.return_type.?) ++ ", the hook wants " ++ @typeName(R));
     return switch (P.len) {
         2 => &struct {
             fn call(a: P[0].?, b: P[1].?) R {

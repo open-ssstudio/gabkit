@@ -29,6 +29,7 @@ pub const EnsureFn = hook.EnsureFn;
 pub const slot_rgba8 = hook.slot_rgba8;
 pub const slot_swapchain = hook.slot_swapchain;
 pub const slot_hdr = hook.slot_hdr;
+pub const slot_count = hook.slot_count;
 pub const vtableOf = hook.vtableOf;
 pub const clampFinite = hook.clampFinite;
 
@@ -44,7 +45,9 @@ pub const Stage = enum(u8) {
     /// After the composite, on the tonemapped RGBA8 picture at the world target's size (the low-res picture in pixel-art mode), before
     /// the pixel-art resolve and upscale.
     ldr,
-    /// After the pixel-art upscale (or the scaled copy), RGBA8 at the drawable's size, before the UI layers that follow the bracket.
+    /// The post bracket's final world image: RGBA8 at the drawable's size, after the pixel-art upscale, below any UI layer drawn after the
+    /// bracket (that UI is not seen by it). Outside pixel-art mode it shares the `ldr` targets (they are at the drawable's size already);
+    /// in pixel-art mode a scaling pass runs first. A frame-level stage after the last layer is planned (X7), not built.
     final,
 
     /// The effect reads and writes the world target's format (RGBA16F or RGBA8), not RGBA8.
@@ -53,12 +56,14 @@ pub const Stage = enum(u8) {
     }
 };
 
-/// What `accept` is told: all CPU, valid for the call only.
+/// What `accept` is told: all CPU, valid for the call only. `size` is the size of the textures the stage reads and writes: the world target's
+/// for the `hdr_*` stages, the look target's for `ldr` (the drawable's, except in pixel-art mode where it is the low-res world's), the
+/// drawable's for `final`.
 pub const AcceptParams = struct {
     stage: Stage,
-    /// The size in physical pixels of the textures this stage reads and writes (the world target's, or for `final` the drawable's).
     size: [2]u32,
-    /// Their format and its format slot (`EnsureParams.formats`): RGBA16F in the HDR slot for an HDR world, else RGBA8.
+    /// Their format and its format slot (`EnsureParams.formats`): RGBA16F in the HDR slot for an HDR world, else RGBA8. `PassParams.format`
+    /// and `format_slot` are what `draw` is given and are authoritative: they follow the targets actually used.
     format: sdl.SDL_GPUTextureFormat,
     format_slot: usize,
     /// The world target is RGBA16F.
@@ -95,7 +100,8 @@ pub const VTable = struct {
     tag: usize,
     /// While composing (CPU only; no GPU object may be created): the stage's numbers in, the effect's record written with
     /// `PayloadWriter.put`. Returns true to draw, false when the settings cannot show (an intensity of 0). `settings` is the pointer of
-    /// `PostEffect.settings`, valid for this call only.
+    /// `PostEffect.settings`, valid for this call only. The record is plain data: no pointers or handles (the digest hashes its bytes, and
+    /// it is copied around), so the same inputs give the same digest.
     accept: *const fn (owner: *anyopaque, settings: *const anyopaque, p: *const AcceptParams, out: PayloadWriter) anyerror!bool,
     /// From `Drawer.preparePostEffect`, once per owner: create the GPU objects for `EnsureParams.formats`. Runs inside `Boundary`.
     ensure: EnsureFn,
@@ -161,12 +167,16 @@ pub fn fullscreenPipeline(device: Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_G
 /// The pipelines of a fullscreen effect, one per format slot (`EnsureParams.formats`): what a one-shader effect keeps as its state. `ensure`
 /// builds the slots in `wanted` whose format is known and changed (the vertex shader is built and released inside), `pipeline(slot)` is the
 /// one `draw` binds, null when that slot was never built (`draw` then returns false and the frame counts a skip). The fragment shader is
-/// described by its pair of files and its sampler and uniform counts (uniforms before storage, no storage here).
+/// described by its pair of files and its sampler and uniform counts; `drawFullscreen` binds one sampler (the input) and at most one uniform.
 pub const FullscreenPipes = struct {
     pipes: [hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     built: [hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
+    samplers: u32 = 0,
+    uniforms: u32 = 0,
 
     pub fn ensure(self: *FullscreenPipes, p: *const hook.EnsureParams, fragment: [2][]const u8, samplers: u32, uniforms: u32, wanted: []const usize) !void {
+        self.samplers = samplers;
+        self.uniforms = uniforms;
         var vs: ?*sdl.SDL_GPUShader = null;
         var fs: ?*sdl.SDL_GPUShader = null;
         defer {
@@ -194,17 +204,22 @@ pub const FullscreenPipes = struct {
             if (pipe.*) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, old);
             pipe.* = null;
         }
+        self.built = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID);
     }
 };
 
-/// Binds `pipe`, `p.input` (linear) and the uniform record, and draws the fullscreen triangle into a fresh pass on `p.target`: the whole
-/// draw of a one-shader effect. False (nothing recorded, the chain unchanged) when SDL refuses the pass.
-pub fn drawFullscreen(p: *const PassParams, pipe: *sdl.SDL_GPUGraphicsPipeline, uniform: []const u8) bool {
+/// Draws the whole of a one-shader effect: opens a pass on `p.target`, binds the pipeline of `p.format_slot` from `pipes`, `p.input` (linear)
+/// and the uniform record (none when `uniform` is empty), and draws the fullscreen triangle. The pipes must have been built with one
+/// sampler and one uniform (none with an empty `uniform`): asserted. False (nothing recorded, the chain unchanged) when the slot has no
+/// pipeline or SDL refuses the pass.
+pub fn drawFullscreen(p: *const PassParams, pipes: *const FullscreenPipes, uniform: []const u8) bool {
+    const pipe = pipes.pipeline(p.format_slot) orelse return false;
+    std.debug.assert(pipes.samplers == 1 and pipes.uniforms == @intFromBool(uniform.len != 0));
     const pass = begin(p) orelse return false;
     defer sdl.SDL_EndGPURenderPass(pass);
     sdl.SDL_BindGPUGraphicsPipeline(pass, pipe);
     sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = p.input, .sampler = p.linear }, 1);
-    sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform.ptr, @intCast(uniform.len));
+    if (uniform.len != 0) sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform.ptr, @intCast(uniform.len));
     sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     return true;
 }
