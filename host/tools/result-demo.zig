@@ -89,6 +89,8 @@ const lower_row: f32 = 2300;
 const upper_row: f32 = 220;
 const mask_h: f32 = 2520;
 const header_edge: f32 = 281; // the settled lower edge, 13 percent of the height
+const hero_feet: f32 = 1771; // the hero picture's lowest row on the canvas while it holds (placeholder and real art alike)
+const badge_mid: f32 = 1790;
 const upper_hold: f32 = 300; // where the upper edge sits while the hero holds
 
 const close_at: f32 = 7.0;
@@ -100,6 +102,7 @@ const rewards = [_]Reward{ .{ .icon = "icon-0.png", .count = "520" }, .{ .icon =
 const max_slots = 4;
 const slot_w: f32 = 200;
 const slot_gap: f32 = 40;
+const slot_y: f32 = 1526;
 const slot_first: f32 = 2.6;
 const slot_stagger: f32 = 0.2;
 
@@ -336,7 +339,7 @@ const Demo = struct {
             }
             const fi: f32 = @floatFromInt(i);
             try d.screen.node(slot).set(.x, left + fi * (slot_w + slot_gap));
-            try d.screen.node(slot).set(.y, 1440);
+            try d.screen.node(slot).set(.y, slot_y);
             const count = d.screen.node(d.find(try std.fmt.bufPrint(&name, "Fade/Slots/Slot{d}/Count", .{i})));
             @memcpy(buf[i][0..rewards[i].count.len], rewards[i].count);
             try count.set(.text, .{ .literal = rewards[i].count });
@@ -350,7 +353,9 @@ const Demo = struct {
         const invisible: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 0 };
         try d.node("Fade/CoverLower").setPaintTransform(.{ .py = lower_row / mask_h, .dy = 2560 - header_edge });
         try d.node("Fade/CoverUpper").setPaintTransform(.{ .py = upper_row / mask_h, .dy = -400 - upper_hold });
-        for ([_][]const u8{ "Fade/Band", "Fade/Band/Hero", "Fade/Band/Badge", "Fade/TitleHold", "Fade/TitleTone", "Fade/Duo", "Fade/RewardsHead", "Fade/Glyph", "Fade/TapPulse/TapClose" }) |path| {
+        // The hero squashes about its feet: a paint pivot at the picture's lowest row (feet 1771 of a 1928 px node at 330).
+        try d.node("Fade/Band/Hero").setPaintTransform(.{ .py = (hero_feet - 330) / 1928, .tint = invisible });
+        for ([_][]const u8{ "Fade/Band", "Fade/Band/Badge", "Fade/TitleHold", "Fade/TitleTone", "Fade/Duo", "Fade/RewardsHead", "Fade/Glyph", "Fade/TapPulse/TapClose" }) |path| {
             try d.node(path).setPaintTransform(.{ .tint = invisible });
         }
         var name: [32]u8 = undefined;
@@ -406,19 +411,21 @@ const Demo = struct {
         const title = "Fade/TitleHold";
         try d.tw(seq, title, .paint_tint, Rgba, transparent, opaque_white, 1.10, 0.10, .out_quad);
         try d.tw(seq, title, .scale_uniform, f32, 1.6, 1.0, 1.10, 0.20, .out_back);
-        try d.tw(seq, title, .paint_rotation, f32, 9, 0, 1.10, 0.20, .out_back);
+        try d.tw(seq, title, .paint_rotation, f32, 14, 0, 1.10, 0.20, .out_back);
         try d.tw(seq, badge, .paint_tint, Rgba, transparent, opaque_white, 1.15, 0.05, .linear);
         try d.tw(seq, badge, .scale_uniform, f32, 1.4, 1.0, 1.15, 0.20, .out_back);
         // 6. The gold streak sweeps the ribbon once.
         try d.tw(seq, "Fade/CoverLower/Drift/Streak/Glint", .paint_offset, V2, .{ 0, 0 }, .{ 1920, 0 }, 1.30, 0.70, .in_out_sine);
-        // 7. Collapse: the lower edge rises to the header line, the upper one leaves, the hero and the stamp ride up and fade.
+        // 7. Collapse: the band's content folds up with the rising edge. The hero squashes about its feet and travels up
+        // with the lower edge, the stamp rides the ribbon to the header line, shrinking; both fade in the last 40 percent.
         try d.tw(seq, lower, .paint_offset, V2, .{ 0, 2050 - drop }, .{ 0, 0 }, 2.05, 0.20, .in_out_cubic);
         try d.tw(seq, upper, .paint_offset, V2, .{ 0, 0 }, .{ 0, -400 - upper_hold }, 2.05, 0.20, .in_out_cubic);
-        try d.tw(seq, hero, .paint_offset, V2, .{ 0, 0 }, .{ 0, -500 }, 2.05, 0.20, .in_cubic);
-        try d.tw(seq, hero, .scale_uniform, f32, 1.0, 0.92, 2.05, 0.20, .in_out_sine);
-        try d.tw(seq, hero, .paint_tint, Rgba, opaque_white, transparent, 2.05, 0.15, .linear);
-        try d.tw(seq, badge, .paint_offset, V2, .{ 0, 0 }, .{ 0, -330 }, 2.05, 0.20, .in_out_cubic);
-        try d.tw(seq, badge, .paint_tint, Rgba, opaque_white, transparent, 2.05, 0.15, .linear);
+        try d.tw(seq, hero, .paint_offset, V2, .{ 0, 0 }, .{ 0, header_edge - hero_feet }, 2.05, 0.20, .in_out_cubic);
+        try d.tw(seq, hero, .scale, V2, .{ 1, 1 }, .{ 1, 0.6 }, 2.05, 0.20, .in_out_cubic);
+        try d.tw(seq, hero, .paint_tint, Rgba, opaque_white, transparent, 2.17, 0.08, .linear);
+        try d.tw(seq, badge, .paint_offset, V2, .{ 0, 0 }, .{ 0, header_edge - badge_mid }, 2.05, 0.20, .in_out_cubic);
+        try d.tw(seq, badge, .scale_uniform, f32, 1.0, 0.6, 2.05, 0.20, .in_out_cubic);
+        try d.tw(seq, badge, .paint_tint, Rgba, opaque_white, transparent, 2.17, 0.08, .linear);
         // 8. Settled: the title becomes two-tone, the duo walks in, "Rewards", slots, "Tap to close".
         try d.tw(seq, title, .paint_tint, Rgba, opaque_white, transparent, 2.20, 0.10, .linear);
         try d.fadeIn(seq, "Fade/TitleTone", 2.20, 0.10);
@@ -620,6 +627,7 @@ fn video(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, de
 const Rgb = [3]u8;
 const cream: Rgb = .{ 0xF3, 0xEB, 0xDD };
 const title_cream: Rgb = .{ 0xFF, 0xF6, 0xDF };
+const title_outline: Rgb = .{ 0x9A, 0x45, 0x1B };
 const title_orange: Rgb = .{ 0xE8, 0x89, 0x2B };
 const backdrop: Rgb = .{ 0xC9, 0x6F, 0x3B };
 
@@ -710,11 +718,15 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
 
     try Walk.to(demo, &counter, &per_second, 1.60);
     try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-1.60.png");
-    var orange: usize = 0;
+    // The hero-phase title is cream with a brown outline (readable on the orange backdrop).
+    var cream_px: usize = 0;
+    var outline_px: usize = 0;
     for (130..440) |y| for (60..1020) |x| {
-        if (near(c.at(@floatFromInt(x), @floatFromInt(y)), title_orange, 10)) orange += 1;
+        const p = c.at(@floatFromInt(x), @floatFromInt(y));
+        if (near(p, title_cream, 4)) cream_px += 1;
+        if (near(p, title_outline, 12)) outline_px += 1;
     };
-    c.expect(orange > 4000, "t=1.60: the title is on screen ({d} orange px)", .{orange});
+    c.expect(cream_px > 6000 and outline_px > 1500, "t=1.60: the title is on screen ({d} cream, {d} outline px)", .{ cream_px, outline_px });
     c.expect(demo.fx.liveCount(demo.fx_title) > 0, "t=1.60: the title twinkles are alive", .{});
 
     try Walk.to(demo, &counter, &per_second, 2.70);
@@ -742,7 +754,7 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     var icons_ok: usize = 0;
     for (0..rewards.len) |i| {
         const left = canvas[0] / 2 - (@as(f32, rewards.len) * slot_w + (rewards.len - 1) * slot_gap) / 2;
-        const p = c.at(left + @as(f32, @floatFromInt(i)) * (slot_w + slot_gap) + 100, 1440 + 94);
+        const p = c.at(left + @as(f32, @floatFromInt(i)) * (slot_w + slot_gap) + 100, slot_y + 94);
         if (!near(p, .{ 255, 255, 255 }, 20) and !near(p, frame_fill, 20) and !near(p, cream, 20)) icons_ok += 1;
     }
     c.expect(icons_ok == rewards.len, "t=3.20: both reward icons are visible ({d} of {d})", .{ icons_ok, rewards.len });
