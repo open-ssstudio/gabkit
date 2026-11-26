@@ -210,12 +210,14 @@ pub const Screen = struct {
     }
 
     /// Every text starts its effects at `seconds` (null: at the clock when it first draws). Set it before the first
-    /// frame of a shot or replay so the output depends only on the clock; see `Tree.setFxStart`.
+    /// frame of a shot or replay so the output depends only on the clock; see `Tree.setFxStart`. The override stays
+    /// set: every later new text or restart starts at that time too, so pass `null` after the shot or replay.
     pub fn setTextFxStart(s: *Screen, seconds: ?f64) void {
         s.runtime.setFxStart(seconds);
     }
 
-    /// Whether a visible text has an effect that changes with time, so the host should keep calling `step`.
+    /// Whether a visible text had an effect that changes with time at its last emission, so the host should keep
+    /// calling `step`. It reflects the last emission: call it after `frame`, not between a change and the next frame.
     pub fn textFxLive(s: *const Screen) bool {
         return s.runtime.textFxLive();
     }

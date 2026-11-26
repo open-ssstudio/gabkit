@@ -524,7 +524,8 @@ One engine for all text, every script, English included. The U3 [text implementa
     the phase.
     `Typewriter{ chars_per_second 30, delay 0, fade 0 characters }` reveals the characters of its `<fx>` span in logical order from the text's
     start time (right-to-left text reveals in reading order); `Reward: <fx=typewriter>100</fx>` starts at once and settles
-    when the span is out. A `fade` ramps the alpha of the arriving glyphs.
+    when the span is out. Two separate spans with the same id reveal in sequence, the gap between them counting as
+    time. A `fade` ramps the alpha of the arriving glyphs.
     `Rainbow{ speed 0.5 cycles/s, spread 0.06 cycles/character, saturation 1, value 1 }` writes a hue to the colour
     multiply, so on white text it is the hue and on tinted text it tints. Under reduced motion wave and shake stand
     still, the typewriter shows everything at once and the rainbow freezes at its spread. Non-finite or non-positive
@@ -544,7 +545,9 @@ One engine for all text, every script, English included. The U3 [text implementa
     ```
     `apply` is called once per contiguous run of glyph quads that share an fx id (a text of three runs calls three
     times, never once per glyph). `RunCtx` carries the id, `time`, the text's `start_time`, `first` (the run's first
-    quad index in the text), `glyph_count`, `order_end` (one past the largest logical order) and `reduced_motion`.
+    quad index in the text), `glyph_count`, `order_end` (one past the largest logical order), `span_first` and `span_end` (the logical orders covered by all
+    quads with this run's id, so a right-to-left span that wraps into several visual runs is still one range) and
+    `reduced_motion`.
     `GlyphXform` starts as the identity; `index` (the quad's position, which counts rules, icons and the separate quads
     of a cluster) and `order` (the logical codepoint order) are read-only: key anything that must treat a character's
     quads alike on `order`. `offset` (node-local canvas px: a paint transform or rotation on the node scales and turns

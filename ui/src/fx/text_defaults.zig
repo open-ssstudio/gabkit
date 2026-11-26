@@ -91,17 +91,14 @@ pub const Typewriter = struct {
 
     pub fn apply(t: *Typewriter, ctx: RunCtx, glyphs: []GlyphXform) bool {
         if (ctx.reduced_motion or glyphs.len == 0) return false;
-        // The run's own range of logical orders (visual order can run backwards in right-to-left text).
-        var first: u32 = std.math.maxInt(u32);
-        var end: u32 = 0;
-        for (glyphs) |g| {
-            first = @min(first, g.order);
-            end = @max(end, g.order +| 1);
-        }
+        // The reveal runs over the whole span of this id (a wrapped right-to-left span arrives as several visual runs),
+        // from its first logical character; two spans with one id reveal in sequence, the gap counting as characters.
+        const first = ctx.span_first;
+        const end = ctx.span_end;
         const shown = t.revealed(age(ctx));
         const fade = if (std.math.isFinite(t.fade) and t.fade > 0) t.fade else 0;
         for (glyphs) |*g| {
-            const at: f32 = @floatFromInt(g.order - first);
+            const at: f32 = @floatFromInt(g.order -| first);
             if (fade > 0) {
                 g.alpha = std.math.clamp((shown - at) / fade, 0, 1);
                 g.visible = g.alpha > 0;

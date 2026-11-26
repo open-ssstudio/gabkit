@@ -17,10 +17,15 @@ const Fixture = struct {
     buffers: ui.rich.Buffers,
 
     fn init() !Fixture {
+        return initWith("fixture.ttf", @embedFile("testdata/rich/fixture.ttf"));
+    }
+
+    /// The same fixture with another font (the Arabic test face for right-to-left text).
+    fn initWith(comptime path: []const u8, comptime bytes: []const u8) !Fixture {
         var project = try ui.Project.load(a, @embedFile("rich.uib"));
         errdefer project.deinit();
-        const assets: []const shaped.FontAsset = &.{.{ .path = "fixture.ttf", .bytes = @embedFile("testdata/rich/fixture.ttf") }};
-        const files: []const shaped.FontFile = &.{.{ .path = "fixture.ttf" }};
+        const assets: []const shaped.FontAsset = &.{.{ .path = path, .bytes = bytes }};
+        const files: []const shaped.FontFile = &.{.{ .path = path }};
         var engine = try shaped.Engine.init(a, .failing, .{ .assets = assets, .default_fonts = files });
         errdefer engine.deinit();
         _ = try engine.addStyle(.{ .name = "body", .fonts = files, .size = 19 });
@@ -642,4 +647,79 @@ test "a quad's turn composes with a rotated and with a mirrored node" {
         // The other quads keep the node's own affine.
         try std.testing.expectEqualDeep(plain.g[4].affine, turned.g[4].affine);
     }
+}
+
+test "a typewriter span split into visual runs by a nested span reveals in reading order (Arabic, right to left)" {
+    var f = try Fixture.initWith("arabic.ttf", @embedFile("arabic.ttf"));
+    defer f.deinit();
+    var set: fxm.text.Set = .{ .typewriter = .{ .chars_per_second = 10 } };
+    var entries: [4]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){.{ .name = "typewriter", .value = 1 }};
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var screen = try f.open(a, &reg, false);
+    defer screen.deinit();
+    const node = labelOf(&screen);
+    // Six letters of one typewriter span with the middle two under another id (plain): the span is two visual runs.
+    var b = ui.rich.Builder.init(f.buffers);
+    try b.push(.{ .fx = 1 });
+    try b.text("\u{628}\u{628}");
+    try b.push(.{ .fx = 2 });
+    try b.text("\u{628}\u{628}");
+    try b.pop();
+    try b.text("\u{628}\u{628}");
+    try b.pop();
+    try node.setRich(b.result());
+    var q = try quadsOf(&screen, node);
+    try expect(q.n >= 6);
+    // Right to left: the logically first letters are rightmost. Quads of id 2 are always drawn.
+    var left: usize = 0;
+    var right: usize = 0;
+    for (0..q.n) |i| {
+        if (q.g[i].dst.x < q.g[left].dst.x) left = i;
+        if (q.g[i].dst.x > q.g[right].dst.x) right = i;
+    }
+    _ = screen.step(0.05);
+    q = try quadsOf(&screen, node);
+    // Half a character in: the first letter shows, the last letter of the span (leftmost) does not, as one span.
+    try expect(q.g[right].tint.a > 0);
+    try expect(q.g[left].tint.a == 0);
+    _ = screen.step(0.4);
+    q = try quadsOf(&screen, node);
+    try expect(q.g[right].tint.a > 0);
+    try expect(q.g[left].tint.a == 0);
+    // Past the span's end everything shows.
+    _ = screen.step(5);
+    q = try quadsOf(&screen, node);
+    try equal(q.n, q.visible());
+}
+
+test "twin: incremental and rebuilt lists agree with a registry, effect text and a stepping clock" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var set: fxm.text.Set = .{ .typewriter = .{ .chars_per_second = 12, .fade = 2 } };
+    var entries: [4]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){ .{ .name = "wave", .value = 1 }, .{ .name = "shake", .value = 2 }, .{ .name = "typewriter", .value = 3 }, .{ .name = "rainbow", .value = 4 } };
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var twin = try ui.twin.Twin.init(a, f.project.model, "Rich", f.engine.apiEngine(), .{ 320, 120 });
+    defer twin.deinit();
+    twin.incremental.text_fx = &reg;
+    var b = ui.rich.Builder.init(f.buffers);
+    for ([_][]const u8{ "wave ", "shake ", "typed ", "hue" }, 1..) |word, id| {
+        try b.push(.{ .fx = @intCast(id), .underline = id == 1 });
+        try b.text(word);
+        try b.pop();
+    }
+    const label = twin.incremental.find("Label").?;
+    try twin.incremental.setRich(label, b.result());
+    try twin.reference.setRich(label, b.result());
+    var prng = std.Random.DefaultPrng.init(11);
+    for (0..120) |i| {
+        errdefer std.debug.print("fx twin step {d}\n", .{i});
+        _ = twin.incremental.stepTransitions(1.0 / 30.0);
+        if (i % 7 == 6) try twin.step(prng.random());
+        try twin.check();
+    }
+    // The copies were exercised: effects ran on both trees at a clock past the start.
+    try expect(twin.incremental.fx_clock > 3);
+    try expect(twin.reference.fx_stats.applied_runs > 0);
 }

@@ -1553,8 +1553,8 @@ pub const Tree = struct {
         if (any) t.revision +%= 1;
     }
 
-    /// Whether a text that shows has an effect that changes with the clock: a host that steps only while something
-    /// moves keeps stepping while this is true.
+    /// Whether a text that shows had an effect that changes with the clock at its last emission: a host that steps only
+    /// while something moves keeps stepping while this is true. It reflects the last emission.
     pub fn textFxLive(t: *const Tree) bool {
         if (t.text_fx == null or t.fx_live == 0) return false;
         for (t.nodes, 0..) |*n, i| {
@@ -1571,8 +1571,8 @@ pub const Tree = struct {
     }
 
     /// Make every text start its effects at `seconds` (finite) instead of at its first draw: the ones that have drawn
-    /// are rebased now, the others and any new text start at it. Null goes back to starting at the clock at first
-    /// draw. Shots, replays and scrubbing set this first, so a frame does not depend on which frames came before.
+    /// are rebased now, the others and any new text start at it. The override stays set until it is cleared, so pass
+    /// null after a shot or replay: null goes back to starting at the clock at first draw. Shots, replays and scrubbing set this first, so a frame does not depend on which frames came before.
     pub fn setFxStart(t: *Tree, seconds: ?f64) void {
         if (seconds) |v| if (!std.math.isFinite(v)) return;
         t.fx_start_at = seconds;

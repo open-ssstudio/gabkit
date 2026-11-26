@@ -14,7 +14,7 @@ fn run(comptime n: usize) [n]fx.GlyphXform {
 }
 
 fn ctx(time: f64, n: u32) fx.RunCtx {
-    return .{ .fx = 1, .time = time, .start_time = 0, .first = 0, .glyph_count = n, .order_end = n, .reduced_motion = false };
+    return .{ .fx = 1, .time = time, .start_time = 0, .first = 0, .glyph_count = n, .order_end = n, .span_first = 0, .span_end = n, .reduced_motion = false };
 }
 
 test "wave lifts each glyph by a sine along the text" {
@@ -193,6 +193,8 @@ test "typewriter runs on its own span of the text" {
     var span = [_]fx.GlyphXform{ .{ .index = 8, .order = 8 }, .{ .index = 9, .order = 9 }, .{ .index = 10, .order = 10 } };
     var c = ctx(0.05, 11);
     c.first = 8;
+    c.span_first = 8;
+    c.span_end = 11;
     try testing.expect(t.apply(c, &span));
     try testing.expect(span[0].visible and !span[1].visible and !span[2].visible);
     var done = [_]fx.GlyphXform{ .{ .index = 8, .order = 8 }, .{ .index = 9, .order = 9 }, .{ .index = 10, .order = 10 } };

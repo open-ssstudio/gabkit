@@ -388,6 +388,7 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
         },
     });
     text_fx_module.addAnonymousImport("rich.uib", .{ .root_source_file = rich_blob });
+    text_fx_module.addAnonymousImport("arabic.ttf", .{ .root_source_file = b.path("src/text/testdata/arabic.ttf") });
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = text_fx_module })).step);
 
     // A loc key in a .ui.zon text node renders the translation: catalogs baked by gk-loc-bake from the GabKit fixture.

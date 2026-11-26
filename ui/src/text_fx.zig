@@ -67,6 +67,12 @@ pub const RunCtx = struct {
     glyph_count: u32,
     /// One past the largest logical order in the text (`GlyphXform.order` is below it).
     order_end: u32,
+    /// The logical orders the text's quads with this run's id cover, over every run of that id: `span_first` is the
+    /// smallest, `span_end` one past the largest. Right-to-left text that wraps splits one `<fx>` span into several
+    /// visual runs; this is the whole span. Two separate spans with the same id are one range here, the gap between
+    /// them included.
+    span_first: u32,
+    span_end: u32,
     /// The screen's reduced-motion switch (`Screen.setReducedMotion`). An effect that moves or flashes stands down.
     reduced_motion: bool,
 };
@@ -182,6 +188,12 @@ pub fn applyRuns(reg: *const Registry, rich: []const text.RichGlyph, xf: []Glyph
         };
         stats.applied_runs += 1;
         if (state == .none) state = .settled;
+        var span_first: u32 = std.math.maxInt(u32);
+        var span_end: u32 = 0;
+        for (rich) |g| if (g.fx == id) {
+            span_first = @min(span_first, g.order);
+            span_end = @max(span_end, g.order +| 1);
+        };
         const live = fx.vtable.apply(fx.owner, .{
             .fx = id,
             .time = env.time,
@@ -189,6 +201,8 @@ pub fn applyRuns(reg: *const Registry, rich: []const text.RichGlyph, xf: []Glyph
             .first = @intCast(i),
             .glyph_count = @intCast(rich.len),
             .order_end = order_end,
+            .span_first = span_first,
+            .span_end = span_end,
             .reduced_motion = env.reduced_motion,
         }, xf[i..j]);
         if (live) state = .live;
