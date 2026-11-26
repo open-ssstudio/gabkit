@@ -1,0 +1,90 @@
+// GabKit source SHA-256: 3abe11e6ef2d8e254c6f4bf133d8a61a7db592891666f4ec05231f2896d54413
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 look;
+    float4 vignette;
+    float4 shape;
+    float4 flash;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float scrub1(thread const float& x, thread const float& hi)
+{
+    uint u = as_type<uint>(x);
+    uint b = u & 2147483647u;
+    if (b > 2139095040u)
+    {
+        return 0.0;
+    }
+    if (b == 2139095040u)
+    {
+        return ((u >> uint(31)) != 0u) ? 0.0 : hi;
+    }
+    return fast::clamp(x, 0.0, hi);
+}
+
+static inline __attribute__((always_inline))
+float3 scrub(thread const float3& c)
+{
+    float param = c.x;
+    float param_1 = 65000.0;
+    float param_2 = c.y;
+    float param_3 = 65000.0;
+    float param_4 = c.z;
+    float param_5 = 65000.0;
+    return float3(scrub1(param, param_1), scrub1(param_2, param_3), scrub1(param_4, param_5));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _92 [[buffer(0)]], texture2d<float> world [[texture(0)]], texture2d<float> bloom [[texture(1)]], sampler worldSmplr [[sampler(0)]], sampler bloomSmplr [[sampler(1)]])
+{
+    main0_out out = {};
+    float3 param = world.sample(worldSmplr, in.uv).xyz;
+    float3 c = scrub(param);
+    if (_92.look.z > 0.0)
+    {
+        float3 param_1 = bloom.sample(bloomSmplr, in.uv).xyz;
+        c += (scrub(param_1) * _92.look.z);
+    }
+    c = fast::min(c * _92.look.x, float3(65000.0));
+    float3 lin = powr(c, float3(2.2000000476837158203125));
+    float3 mapped = (lin * (float3(1.0) + (lin / float3(fast::max(_92.look.y, 0.00999999977648258209228515625))))) / (float3(1.0) + lin);
+    c = powr(mapped, float3(0.4545454680919647216796875));
+    if (_92.vignette.w > 0.0)
+    {
+        float d = length(in.uv - float2(0.5)) * 1.41421353816986083984375;
+        float _166;
+        if (_92.shape.y > _92.shape.x)
+        {
+            _166 = smoothstep(_92.shape.x, _92.shape.y, d);
+        }
+        else
+        {
+            _166 = step(_92.shape.y, d);
+        }
+        float t = _166;
+        c = mix(c, _92.vignette.xyz, float3(t * _92.vignette.w));
+    }
+    if (_92.flash.w > 0.0)
+    {
+        c = mix(c, _92.flash.xyz, float3(_92.flash.w));
+    }
+    out.pixel = float4(fast::clamp(c, float3(0.0), float3(1.0)), 1.0);
+    return out;
+}

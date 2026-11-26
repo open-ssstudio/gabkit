@@ -143,6 +143,8 @@ pub const bloom_effect = @import("defaults/bloom.zig");
 pub const dof_effect = @import("defaults/dof.zig");
 pub const PostEffect = hookpost.PostEffect;
 pub const PostStage = hookpost.Stage;
+/// A composite override (`PostParams.composite`, `Drawer.prepareComposite`): replaces the fused composite's draw (docs/host.md "Replace the composite").
+pub const Composite = hookpost.Composite;
 /// Example post effects (a shockwave and a scanline tint) written against the public hook files only.
 pub const post_examples = @import("post_examples.zig");
 
@@ -927,6 +929,23 @@ const PostDraw = struct {
     cur: ?*sdl.SDL_GPUTexture = null,
     /// The bloom slot an effect of the bracket filled while encoding (the built-in bloom, or a game's): the composite adds it. Reset by `encodeFrame`.
     bloom_slot: ?hookpost.BloomSlot = null,
+    /// The bracket's accepted composite override (`PostParams.composite`), null when it has none or declined.
+    composite: ?CompositeRef = null,
+};
+
+/// An accepted composite override of a bracket: the module's owner and vtable, and where its payload sits in `Drawer.fx_bytes`.
+const CompositeRef = struct {
+    owner: *anyopaque,
+    vtable: *const hookpost.CompositeVTable,
+    at: u32,
+    len: u32,
+};
+
+/// A composite override `prepareComposite` was given: re-ensured at the frame boundary when a format it was built for changed.
+const PreparedComposite = struct {
+    owner: *anyopaque,
+    ensure: hook.EnsureFn,
+    formats: [hook.slot_count]sdl.SDL_GPUTextureFormat,
 };
 
 /// An accepted post effect of the frame (`PostParams.effects`), listed in run order: the module's owner and vtable, and where its payload
@@ -1094,6 +1113,10 @@ pub const Stats = struct {
     /// `Drawer.preparePostEffect`) or the effect declined while drawing. Both 0 without effects.
     post_effects: usize = 0,
     post_effects_skipped: usize = 0,
+    /// Composite overrides (`PostParams.composite`) that drew this frame, and the ones whose bracket got the renderer's own composite instead
+    /// (not prepared, a pipeline of another format, or `accept` or `draw` returned false). Both 0 without an override.
+    composite_overrides: usize = 0,
+    composite_overrides_skipped: usize = 0,
 };
 
 /// What the drawer can observe about the window swapchain through SDL 3.4, which exposes neither
@@ -1267,6 +1290,14 @@ pub const Drawer = struct {
     /// Effects drawn and skipped by the last encoded frame (`Stats.post_effects`, `post_effects_skipped`).
     fx_drawn: u32 = 0,
     fx_skipped: u32 = 0,
+    /// Composite overrides drawn and skipped by the last encoded frame (`Stats.composite_overrides`, `composite_overrides_skipped`), and the ones
+    /// whose `accept` declined while composing (counted as skipped).
+    comp_drawn: u32 = 0,
+    comp_skipped: u32 = 0,
+    comp_refused: u32 = 0,
+    /// The overrides `prepareComposite` was given, and whether a failed `ensure` at the boundary was logged.
+    composite_prepared: std.ArrayList(PreparedComposite) = .empty,
+    logged_composite_ensure: bool = false,
     post: postfx.State = .{},
     /// The prepared frame has a world pass: `ensurePost` makes its targets before the command buffer.
     frame_post: bool = false,
@@ -1520,6 +1551,7 @@ pub const Drawer = struct {
         drawer.fx_input.deinit(drawer.allocator);
         drawer.fx_idle.deinit(drawer.allocator);
         drawer.fx_order.deinit(drawer.allocator);
+        drawer.composite_prepared.deinit(drawer.allocator);
         drawer.frame_materials.deinit(drawer.allocator);
         for (drawer.materials.owned) |bytes| drawer.allocator.free(bytes);
         drawer.command_positions.deinit(drawer.allocator);
@@ -1556,6 +1588,7 @@ pub const Drawer = struct {
         // A boot frame with a masked UI layer builds the mask pipelines here, off the first real frame.
         if (options.frame) |boot| try drawer.ensureMasks(boot);
         _ = try drawer.pipelinesForFormat(format);
+        drawer.refreshComposites();
         if (options.frame) |boot| try drawer.ensureScene3d(boot, format);
         drawer.atlas_slot = null;
         drawer.prefix = null;
@@ -2495,6 +2528,7 @@ pub const Drawer = struct {
         drawer.fx_list.clearRetainingCapacity();
         drawer.fx_idle.clearRetainingCapacity();
         drawer.fx_refused = 0;
+        drawer.comp_refused = 0;
         drawer.fx_bytes.clearRetainingCapacity();
         drawer.bracket_depth = null;
         drawer.builtin.bloom.wanted = 0;
@@ -2809,6 +2843,7 @@ pub const Drawer = struct {
         const input = try drawer.builtinEffects(params, levels, dof, size);
         const plan: FxPlan = if (input.len != 0) try drawer.acceptPostEffects(input, index, size, main, pixel_art) else .{};
         const through_look = pixel_art or plan.count(.ldr) + plan.count(.final) != 0;
+        const composite: ?CompositeRef = if (params.composite != null and drawer.post.on()) try drawer.acceptComposite(params.composite.?, index, size, main, pixel_art, through_look) else null;
         drawer.appendFx(plan, .hdr_scene, at, index);
         drawer.appendFx(plan, .hdr_pre_composite, at, index);
         // Pixel-art mode, or an effect after the composite: the chain runs at the world target's size into the look target, the primary pass only upscales or copies it.
@@ -2821,7 +2856,8 @@ pub const Drawer = struct {
         drawer.batch.beginPass(main.width, main.height);
         var stored = params;
         stored.effects = &.{};
-        drawer.post_draws.appendAssumeCapacity(.{ .params = stored, .bloom = levels != 0, .depth_scene = depth_scene, .look = through_look, .pixel_art = pixel_art });
+        stored.composite = null;
+        drawer.post_draws.appendAssumeCapacity(.{ .params = stored, .bloom = levels != 0, .depth_scene = depth_scene, .look = through_look, .pixel_art = pixel_art, .composite = composite });
         drawer.batch.postRun(drawer.solid.?, index);
     }
 
@@ -2914,6 +2950,34 @@ pub const Drawer = struct {
         plan.final_in = plan.final_in and plan.count(.final) != 0;
         drawer.post.fx_frame = drawer.post.fx_frame.merge(needs);
         return plan;
+    }
+
+    /// Offers the bracket's composite override to its owner (`accept`, CPU only) and keeps its record in `fx_bytes`. Null when it declines (counted
+    /// as skipped: the renderer's own composite draws).
+    fn acceptComposite(drawer: *Drawer, c: hookpost.Composite, index: u32, size: [2]u32, main: Target, pixel_art: bool, through_look: bool) !?CompositeRef {
+        if (std.debug.runtime_safety) std.debug.assert(c.vtable.tag == c.tag);
+        const drawable: [2]u32 = .{ main.width, main.height };
+        const format: sdl.SDL_GPUTextureFormat = if (through_look) dev.rgba else main.format;
+        const params: hookpost.CompositeAccept = .{
+            .size = if (through_look) (if (pixel_art) size else drawable) else drawable,
+            .format = format,
+            .format_slot = if (format == dev.rgba) hook.slot_rgba8 else hook.slot_swapchain,
+            .look = through_look,
+            .hdr = drawer.post.wantsHdr(),
+            .pixel_art = pixel_art,
+            .drawable = drawable,
+            .index = index,
+            .frame = drawer.frame_serial,
+        };
+        const at = drawer.fx_bytes.items.len;
+        errdefer drawer.fx_bytes.shrinkRetainingCapacity(at);
+        const shows = try c.vtable.accept(c.owner, c.settings, &params, .{ .list = &drawer.fx_bytes, .a = drawer.allocator });
+        if (!shows) {
+            drawer.fx_bytes.shrinkRetainingCapacity(at);
+            drawer.comp_refused += 1;
+            return null;
+        }
+        return .{ .owner = c.owner, .vtable = c.vtable, .at = @intCast(at), .len = @intCast(drawer.fx_bytes.items.len - at) };
     }
 
     /// Lists the passes of one stage's accepted effects.
@@ -4039,6 +4103,7 @@ pub const Drawer = struct {
         try drawer.queueFrameText(frame.text);
         try drawer.ensureMasks(frame);
         const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
+        drawer.refreshComposites();
         try drawer.ensureScene3d(frame, drawer.swapchain_format);
         const pixels = try drawer.drawableSize(window);
         const ready = Profile.mark(prof, .setup, .prepare, start);
@@ -4479,6 +4544,58 @@ pub const Drawer = struct {
         }
     }
 
+    /// The format slots a composite override is built for: RGBA8 (the look target, an RGBA8 render target) and the swapchain's. The composite is never
+    /// drawn in the HDR slot, so toggling HDR changes nothing for it.
+    fn compositeFormats(drawer: *const Drawer) [hook.slot_count]sdl.SDL_GPUTextureFormat {
+        return .{ dev.rgba, drawer.swapchain_format, sdl.SDL_GPU_TEXTUREFORMAT_INVALID };
+    }
+
+    /// Builds what a composite override draws with, now (docs/host.md "Replace the composite"): `ensure` of the override's owner inside the
+    /// frame-boundary marker, for the RGBA8 slot (the look target, drawn into in pixel-art mode and when an `ldr` or `final` effect follows) and the
+    /// swapchain's (the primary pass). The drawer remembers the override and calls `ensure` again at the next boundary when the swapchain's format
+    /// changed (`present`, `warm`), so a format change is never met by a creation while a frame records; call it once the swapchain's format is known
+    /// or let that do it. Also makes the post targets for `hint.drawable`. An override that was not prepared (or whose `ensure` failed) is replaced by the
+    /// renderer's own composite and counted (`Stats.composite_overrides_skipped`), never created while a frame records.
+    /// Frame boundary only (`error.PostPreparedWhileComposing`); needs `enablePost` (`error.PostNotEnabled`); a no-op on a headless drawer.
+    pub fn prepareComposite(drawer: *Drawer, composite: Composite, hint: PostHint) !void {
+        if (dev.Guard.composing()) return error.PostPreparedWhileComposing;
+        if (std.debug.runtime_safety) std.debug.assert(composite.vtable.tag == composite.tag);
+        if (drawer.headless) return;
+        if (!drawer.post.enabled) return error.PostNotEnabled;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        const formats = drawer.compositeFormats();
+        const entry: *PreparedComposite = for (drawer.composite_prepared.items) |*e| {
+            if (e.owner == composite.owner) break e;
+        } else blk: {
+            try drawer.composite_prepared.append(drawer.allocator, .{ .owner = composite.owner, .ensure = composite.vtable.ensure, .formats = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID) });
+            break :blk &drawer.composite_prepared.items[drawer.composite_prepared.items.len - 1];
+        };
+        // Remembered even when `ensure` fails: the next boundary retries only when a format changed.
+        entry.formats = formats;
+        try composite.vtable.ensure(composite.owner, &.{ .device = drawer.device, .formats = formats });
+        if (hint.drawable[0] != 0 and hint.drawable[1] != 0 and drawer.post.on()) try drawer.post.ensure(drawer.device, hint.drawable[0], hint.drawable[1]);
+    }
+
+    /// At a frame boundary, after the swapchain's format is known: calls `ensure` again for the prepared composite overrides built for another
+    /// format. A failure is logged once and never fails the frame: the override then draws nothing, and its bracket gets the renderer's composite.
+    fn refreshComposites(drawer: *Drawer) void {
+        if (drawer.composite_prepared.items.len == 0) return;
+        const formats = drawer.compositeFormats();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        for (drawer.composite_prepared.items) |*e| {
+            if (std.mem.eql(sdl.SDL_GPUTextureFormat, &e.formats, &formats)) continue;
+            e.formats = formats;
+            e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
+                if (!drawer.logged_composite_ensure) {
+                    drawer.logged_composite_ensure = true;
+                    sdl.SDL_Log("GabKit composite override not rebuilt for a new format: %s", @errorName(err).ptr);
+                }
+            };
+        }
+    }
+
     /// The depth texture of the frame's scene with `Scene3d.soft_particles`, which the effects layers after its pass sample; null
     /// when the frame has none, and for a layer drawn before that pass (its fade is then off).
     pub fn softDepth(drawer: *const Drawer) ?*sdl.SDL_GPUTexture {
@@ -4906,6 +5023,13 @@ pub const Drawer = struct {
                     for (words) |w| digest.add(w);
                 }
             }
+            // A composite override adds to the digest only when a bracket has one: its tag and record.
+            for (drawer.post_draws.items) |d| if (d.composite) |c| {
+                digest.add(0x636f6d70);
+                digest.value(.{ c.vtable.tag, c.len }, 1);
+                const words = std.mem.bytesAsSlice(u64, @as([]align(8) const u8, @alignCast(drawer.fx_bytes.items[c.at..][0..c.len])));
+                for (words) |w| digest.add(w);
+            };
         }
         // The lights are in the vertices and runs above; the ambient colour and the light target's tier are not.
         if (drawer.light_frame) |lit| {
@@ -5095,6 +5219,8 @@ pub const Drawer = struct {
             .lights_dropped = if (drawer.light_frame) |lit| lit.dropped else 0,
             .post_effects = drawer.fx_drawn,
             .post_effects_skipped = drawer.fx_skipped + drawer.fx_refused,
+            .composite_overrides = drawer.comp_drawn,
+            .composite_overrides_skipped = drawer.comp_skipped + drawer.comp_refused,
         };
         if (profiler.enabled) {
             const t = if (profile) |p| p.times else Profile.Times{};
@@ -5175,6 +5301,8 @@ pub const Drawer = struct {
         var draws: usize = 0;
         drawer.fx_drawn = 0;
         drawer.fx_skipped = 0;
+        drawer.comp_drawn = 0;
+        drawer.comp_skipped = 0;
         drawer.fx_surplus = 0;
         for (drawer.post_draws.items) |*d| {
             d.hdr_cur = null;
@@ -5184,7 +5312,7 @@ pub const Drawer = struct {
         for (drawer.passes.items) |pass| {
             if (pass.post.isChain()) {
                 draws += switch (pass.post) {
-                    .resolve => drawer.encodeResolve(cmd, pass),
+                    .resolve => drawer.encodeResolve(cmd, drawer.slotIndex(slot), pass),
                     .fx => |k| drawer.encodeFx(cmd, drawer.slotIndex(slot), pass, k),
                     .final_in => drawer.encodeFinalIn(cmd, pass),
                     else => unreachable,
@@ -5383,10 +5511,41 @@ pub const Drawer = struct {
         return uniform;
     }
 
+    /// Draws the bracket's composite override inside the open `pass` (the primary pass, or the resolve pass into the look target) from the values
+    /// `compositeInputs` resolved. False (the override declined, or is not prepared for the format): the caller draws the renderer's own composite.
+    fn drawCompositeOverride(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, frame_slot: usize, d: PostDraw, bindings: *const [3]sdl.SDL_GPUTextureSamplerBinding, uniform: *const postfx.CompositeUniform, format: sdl.SDL_GPUTextureFormat, size: [2]u32) bool {
+        const ref = d.composite.?;
+        const solid = drawer.solid.?.handle;
+        const lut = bindings[2].texture.?;
+        const payload: []align(16) const u8 = @alignCast(drawer.fx_bytes.items[ref.at..][0..ref.len]);
+        const drew = ref.vtable.draw(ref.owner, payload, &.{
+            .cmd = cmd,
+            .pass = pass,
+            .frame_slot = frame_slot,
+            .format = format,
+            .format_slot = if (format == dev.rgba) hook.slot_rgba8 else hook.slot_swapchain,
+            .size = size,
+            .source = bindings[0].texture.?,
+            .bloom = d.bloom_slot,
+            .lut = if (lut != solid) lut else null,
+            .lut_size = if (lut != solid) @intFromFloat(@max(uniform.grade[0], 0)) else 0,
+            .solid = solid,
+            .builtin = uniform,
+            .hdr = drawer.post.hdr,
+            .pixel_art = d.pixel_art,
+            .look = d.look,
+            .frame = drawer.frame_serial,
+            .linear = drawer.samplers[1].?,
+            .nearest = drawer.samplers[0].?,
+        });
+        if (drew) drawer.comp_drawn += 1 else drawer.comp_skipped += 1;
+        return drew;
+    }
+
     /// The fused composite: the world target (plus bloom level 0), exposure, tonemap, the grade, vignette, flash, grain and
     /// posterize, written opaque. In pixel-art mode the composite already ran in the resolve pass, and this draws the
     /// sharp-bilinear upscale of its result instead.
-    fn drawComposite(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, pipelines: pipeline.Set, d: PostDraw) usize {
+    fn drawComposite(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, frame_slot: usize, target: Target, pipelines: pipeline.Set, d: PostDraw) usize {
         if (d.look) {
             const look = drawer.post.look orelse return 0;
             const up = pipelines.post.upscale orelse {
@@ -5413,6 +5572,7 @@ pub const Drawer = struct {
         };
         var bindings: [3]sdl.SDL_GPUTextureSamplerBinding = undefined;
         const uniform = drawer.compositeInputs(d, &bindings);
+        if (d.composite != null and drawer.drawCompositeOverride(cmd, pass, frame_slot, d, &bindings, &uniform, target.format, .{ target.physW(), target.physH() })) return 1;
         sdl.SDL_BindGPUGraphicsPipeline(pass, p);
         sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
         sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.CompositeUniform));
@@ -5422,20 +5582,22 @@ pub const Drawer = struct {
 
     /// Pixel-art mode's resolve pass: the composite at the world target's size into the RGBA8 look target, so posterize and
     /// dither work on low-res pixels. The upscale in the primary pass then only resamples it.
-    fn encodeResolve(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: RenderPass) usize {
+    fn encodeResolve(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, frame_slot: usize, pass: RenderPass) usize {
         const p = drawer.pipelines.post.composite orelse {
             std.debug.assert(false);
             return 0;
         };
         const look = drawer.post.look orelse return 0;
         var bindings: [3]sdl.SDL_GPUTextureSamplerBinding = undefined;
-        const uniform = drawer.compositeInputs(drawer.post_draws.items[pass.post_draw], &bindings);
+        const d = drawer.post_draws.items[pass.post_draw];
+        const uniform = drawer.compositeInputs(d, &bindings);
         const resolve_pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = look,
             .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
             .store_op = sdl.SDL_GPU_STOREOP_STORE,
         }, 1, null) orelse return 0;
         defer sdl.SDL_EndGPURenderPass(resolve_pass);
+        if (d.composite != null and drawer.drawCompositeOverride(cmd, resolve_pass, frame_slot, d, &bindings, &uniform, dev.rgba, .{ drawer.post.look_w, drawer.post.look_h })) return 1;
         sdl.SDL_BindGPUGraphicsPipeline(resolve_pass, p);
         sdl.SDL_BindGPUFragmentSamplers(resolve_pass, 0, &bindings, bindings.len);
         sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.CompositeUniform));
@@ -5527,7 +5689,7 @@ pub const Drawer = struct {
                 if (run.post) {
                     const full: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else .full(target.physW(), target.physH());
                     sdl.SDL_SetGPUScissor(pass, &.{ .x = full.left, .y = full.top, .w = full.right - full.left, .h = full.bottom - full.top });
-                    draws += drawer.drawComposite(cmd, pass.?, pipelines, drawer.post_draws.items[run.first]);
+                    draws += drawer.drawComposite(cmd, pass.?, drawer.slotIndex(slot), target, pipelines, drawer.post_draws.items[run.first]);
                     active_pipeline = null;
                     active_clip = null;
                     active_texture = null;

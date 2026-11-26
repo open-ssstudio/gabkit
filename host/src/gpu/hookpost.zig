@@ -14,6 +14,7 @@ const sdl = host.sdl;
 const dev = @import("device.zig");
 const hook = @import("hook.zig");
 const pipeline = @import("pipeline.zig");
+const post = @import("post.zig");
 
 pub const Device = dev.Device;
 /// The compose-window guard and the frame-boundary marker (`Boundary.enter`) an effect's GPU creation runs inside.
@@ -22,6 +23,11 @@ pub const Boundary = dev.Boundary;
 pub const rgba = dev.rgba;
 /// Bytes of a texture, for an effect that reports its memory.
 pub const textureBytes = dev.textureBytes;
+/// The block the renderer's own composite shader (`post-composite.frag`) is given, resolved for the bracket: what a composite override can
+/// reuse (`CompositeParams.builtin`). Four-float rows: `flash` (rgb, amount), `vignette` (rgb, intensity), `shape` (vignette radius, vignette
+/// end, bloom intensity, grade strength), `grade` (LUT size, nearest, dither, world is RGBA16F), `look` (exposure as a linear scale, tonemap
+/// code, posterize steps, posterize dither) and `fx` (grain strength, grain seed, dither origin). A neutral value is 0 (1 for the exposure).
+pub const CompositeUniform = post.CompositeUniform;
 /// The format of the HDR world target (RGBA16F).
 pub const hdr_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 /// A shader of the pair `{ spirv, msl }` the host embeds for each backend.
@@ -336,5 +342,112 @@ pub fn drawFullscreen(p: *const PassParams, pipes: *const FullscreenPipes, unifo
     sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = p.input, .sampler = p.linear }, 1);
     if (uniform.len != 0) sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform.ptr, @intCast(uniform.len));
     sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    return true;
+}
+
+// The composite override (docs/host.md "Replace the composite"). The composite stays one fused pass (tonemap, grade, vignette, flash, grain,
+// posterize and the bloom-slot add); a game or module replaces the **whole draw**, not a piece of it, and reads what it wants from `builtin`.
+
+/// What a composite override's `accept` is told: all CPU, valid for the call only. The composite is drawn in one of two places: in the primary
+/// pass (`look` false: the drawable's size, in the swapchain's or the render target's format) or, in pixel-art mode and when an `ldr` or `final`
+/// effect follows it, in a pass into the RGBA8 look target (`look` true: the look target's size, RGBA8).
+pub const CompositeAccept = struct {
+    /// The size, format and format slot (`EnsureParams.formats`) of the target the composite writes; `CompositeParams` repeats them for `draw`.
+    size: [2]u32,
+    format: sdl.SDL_GPUTextureFormat,
+    format_slot: usize,
+    /// The composite writes the RGBA8 look target (else the primary target).
+    look: bool,
+    /// The world target is RGBA16F.
+    hdr: bool,
+    pixel_art: bool,
+    /// The drawable's size, and which post bracket of the frame this is (0 for the first).
+    drawable: [2]u32,
+    index: u32,
+    /// The drawer's frame serial, the same for every call of a frame and different from the last frame's.
+    frame: u64,
+};
+
+/// What `draw` is given. The composite is drawn **inside a render pass the renderer owns** (`pass`, already open on the target, viewport and
+/// scissor the whole target): `draw` binds its pipeline, samplers and uniform and draws the fullscreen triangle (`drawFullscreenComposite`),
+/// and never begins or ends a pass, changes the viewport or scissor, or creates a GPU object. It returns true when it drew; false (nothing
+/// recorded: an unprepared slot, a pipeline of another format) makes the renderer draw its own composite instead, so the picture is never
+/// blank, and counts it in `Stats.composite_overrides_skipped`.
+pub const CompositeParams = struct {
+    cmd: *sdl.SDL_GPUCommandBuffer,
+    pass: *sdl.SDL_GPURenderPass,
+    /// The frame in flight's slot (`Drawer`'s ring), not to be mixed up with `format_slot`.
+    frame_slot: usize,
+    /// The target's format and its format slot: `slot_rgba8` for the look target and for an RGBA8 primary target, else `slot_swapchain`.
+    format: sdl.SDL_GPUTextureFormat,
+    format_slot: usize,
+    size: [2]u32,
+    /// The world picture the composite reads: the world target, or the last `hdr_*` effect's result. RGBA16F with HDR, else RGBA8.
+    source: *sdl.SDL_GPUTexture,
+    /// The bloom slot an effect of the bracket filled (the built-in bloom's level 0, or a game's), null when none did.
+    bloom: ?BloomSlot,
+    /// The bracket's colour-grade LUT (a strip of `lut_size` cubed cells, `Grade.lut`) when the grade is on, else null.
+    lut: ?*sdl.SDL_GPUTexture,
+    lut_size: u32,
+    /// A 1 x 1 texture to bind in a sampler slot the override does not use (`drawFullscreenComposite` does it for the bloom and the LUT).
+    solid: *sdl.SDL_GPUTexture,
+    /// The built-in composite's resolved values for this bracket (exposure, tonemap code, vignette, flash, grain and so on), for an override that
+    /// reuses some of them. Valid for the call only.
+    builtin: *const CompositeUniform,
+    hdr: bool,
+    pixel_art: bool,
+    look: bool,
+    /// The drawer's frame serial, for an effect that varies by frame.
+    frame: u64,
+    /// A linear and a nearest sampler, both clamped to the edge.
+    linear: *sdl.SDL_GPUSampler,
+    nearest: *sdl.SDL_GPUSampler,
+};
+
+pub const CompositeVTable = struct {
+    /// A debug-only check compares `tag` with `Composite.tag` (`typeTag` of the settings type) before `accept`.
+    tag: usize,
+    /// While composing (CPU only; no GPU object may be created): the numbers in, the override's record written with `PayloadWriter.put` (plain
+    /// data: no pointers or handles; the digest hashes its bytes). Returns false when the settings cannot show; the renderer then draws its own
+    /// composite and counts it in `Stats.composite_overrides_skipped`.
+    accept: *const fn (owner: *anyopaque, settings: *const anyopaque, p: *const CompositeAccept, out: PayloadWriter) anyerror!bool,
+    /// From `Drawer.prepareComposite`, and again at the frame boundary when a format changed: create the GPU objects for `EnsureParams.formats`
+    /// (the `slot_rgba8` and `slot_swapchain` slots only: the composite is never drawn in the HDR slot). Runs inside `Boundary`.
+    ensure: EnsureFn,
+    /// While encoding, inside the open pass, with the record `accept` wrote.
+    draw: *const fn (owner: *anyopaque, payload: []align(16) const u8, p: *const CompositeParams) bool,
+};
+
+/// A composite override (`PostParams.composite`): the module's owner object, the settings of this frame and the vtable. It replaces the
+/// bracket's composite draw one for one (same pass, one draw); a frame without one is byte for byte as without this hook.
+pub const Composite = struct {
+    owner: *anyopaque,
+    settings: *const anyopaque,
+    /// `typeTag(T)` of the type `settings` points to; the renderer asserts it equals the vtable's (safe builds only).
+    tag: usize,
+    vtable: *const CompositeVTable,
+
+    /// A `Composite` of module type `M` (see `vtableOf`: `M.Settings`, `accept`, `ensure`, `draw`).
+    pub fn of(comptime M: type, owner: *M, settings: *const M.Settings) Composite {
+        return .{ .owner = owner, .settings = settings, .tag = typeTag(M.Settings), .vtable = vtableOf(CompositeVTable, M) };
+    }
+};
+
+/// Draws the whole of a composite override: binds the pipeline of `p.format_slot` from `pipes` (built for `p.format`, else false and nothing is
+/// recorded), the first `pipes.samplers` (1 to 3) of the world picture, the bloom slot (a placeholder when empty) and the LUT (a placeholder when
+/// none), all linear, and the uniform record (none when `uniform` is empty), then draws the fullscreen triangle in the open pass.
+pub fn drawFullscreenComposite(p: *const CompositeParams, pipes: *const FullscreenPipes, uniform: []const u8) bool {
+    const pipe = pipes.pipeline(p.format_slot) orelse return false;
+    if (pipes.built[p.format_slot] != p.format) return false;
+    std.debug.assert(pipes.samplers >= 1 and pipes.samplers <= 3 and pipes.uniforms == @intFromBool(uniform.len != 0));
+    const bindings = [3]sdl.SDL_GPUTextureSamplerBinding{
+        .{ .texture = p.source, .sampler = p.linear },
+        .{ .texture = if (p.bloom) |slot| slot.texture else p.solid, .sampler = p.linear },
+        .{ .texture = p.lut orelse p.solid, .sampler = p.linear },
+    };
+    sdl.SDL_BindGPUGraphicsPipeline(p.pass, pipe);
+    sdl.SDL_BindGPUFragmentSamplers(p.pass, 0, &bindings, pipes.samplers);
+    if (uniform.len != 0) sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform.ptr, @intCast(uniform.len));
+    sdl.SDL_DrawGPUPrimitives(p.pass, 3, 1, 0, 0);
     return true;
 }

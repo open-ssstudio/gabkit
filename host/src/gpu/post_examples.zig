@@ -1,5 +1,5 @@
 //! Example consumers of the post-processing hook (docs/host.md "Post-processing hooks"), written against `hookpost` only: a shockwave
-//! distortion at `hdr_scene` and a scanline and tint at `ldr`. A game copies one as the pattern of its own effect: `Settings` the game fills
+//! distortion at `hdr_scene`, a scanline and tint at `ldr`, and a Reinhard composite that replaces the renderer's. A game copies one as the pattern of its own effect: `Settings` the game fills
 //! each frame, `accept` (CPU: sanitize, write the record), `ensure` (pipelines, from `Drawer.preparePostEffect`) and `draw` (one pass).
 const std = @import("std");
 const host = @import("../../root.zig");
@@ -184,6 +184,55 @@ pub const QuickBloom = struct {
     pub fn deinit(self: *QuickBloom, device: hp.Device) void {
         if (self.glow) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
         self.glow = null;
+        self.pipes.deinit(device);
+    }
+};
+
+/// A composite override (`PostParams.composite`, docs/host.md "Replace the composite"): an extended Reinhard tonemap with a white point of the
+/// game's choosing instead of the renderer's tonemaps, multiplied by the renderer's exposure, adding the bloom slot and reusing the renderer's
+/// vignette and flash. It draws no grade, grain or posterize (an override drops what it does not draw) and tonemaps an RGBA8 world too. The pattern
+/// for a custom tonemap: `Settings` (sanitized in `accept`), `ensure` for the RGBA8 and swapchain slots, and one draw in the pass the renderer opened.
+pub const ReinhardComposite = struct {
+    pipes: hp.FullscreenPipes = .{},
+
+    pub const Settings = struct {
+        /// The linear value that maps to white, 0.1 to 64 (4 when non-finite).
+        white_point: f32 = 4,
+    };
+
+    const Record = extern struct { white_sq: [4]f32 };
+    const Uniform = extern struct { look: [4]f32, vignette: [4]f32, shape: [4]f32, flash: [4]f32 };
+
+    /// The override as `PostParams.composite`.
+    pub fn composite(owner: *ReinhardComposite, settings: *const Settings) hp.Composite {
+        return hp.Composite.of(ReinhardComposite, owner, settings);
+    }
+
+    pub fn accept(self: *ReinhardComposite, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) anyerror!bool {
+        _ = self;
+        if (p.size[0] == 0 or p.size[1] == 0) return false;
+        const white = hp.clampFinite(s.white_point, 0.1, 64, 4);
+        try out.put(Record{ .white_sq = .{ white * white, 0, 0, 0 } });
+        return true;
+    }
+
+    pub fn ensure(self: *ReinhardComposite, p: *const hp.EnsureParams) anyerror!void {
+        try self.pipes.ensure(p, host.shaders.post_composite_reinhard, 2, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
+    }
+
+    pub fn draw(self: *ReinhardComposite, payload: []align(16) const u8, p: *const hp.CompositeParams) bool {
+        const record = hp.payloadAs(Record, payload);
+        const b = p.builtin;
+        const uniform: Uniform = .{
+            .look = .{ hp.clampFinite(b.look[0], 0, 65000, 1), record.white_sq[0], hp.clampFinite(b.shape[2], 0, 1e6, 0), 0 },
+            .vignette = b.vignette,
+            .shape = .{ hp.clampFinite(b.shape[0], -1e4, 1e4, 0), hp.clampFinite(b.shape[1], -1e4, 1e4, 1), 0, 0 },
+            .flash = b.flash,
+        };
+        return hp.drawFullscreenComposite(p, &self.pipes, std.mem.asBytes(&uniform));
+    }
+
+    pub fn deinit(self: *ReinhardComposite, device: hp.Device) void {
         self.pipes.deinit(device);
     }
 };

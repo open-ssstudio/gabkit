@@ -6,6 +6,8 @@
 //!   zig build hdr-demo -- --check                                     asserts (brightening, tonemaps, smooth pan, zero allocation)
 //!   zig build hdr-demo -- --shockwave [--shot ... | --check]          adds the post hook's example effects (a shockwave before the bloom, a
 //!                                                                     scanline tint after the composite); --check then asserts them instead
+//!   zig build hdr-demo -- --composite [--shot ... | --check]          replaces the fused composite with the example extended-Reinhard override
+//!                                                                     (the hook's composite override); --check then asserts it instead
 //!
 //! The step runs from the GabKit repo root, so a relative FILE or `--shot` path resolves there (use an absolute path to put it elsewhere).
 //!
@@ -23,7 +25,7 @@ const canvas_w = 1280;
 const canvas_h = 720;
 const pixel_height = 360;
 const fps = 60;
-const usage = "usage: zig build hdr-demo -- [--shot FILE.png] [--video FILE.mp4 --seconds S] [--variant NAME] [--check] [--shockwave]\n";
+const usage = "usage: zig build hdr-demo -- [--shot FILE.png] [--video FILE.mp4 --seconds S] [--variant NAME] [--check] [--shockwave] [--composite]\n";
 const examples = gpu.post_examples;
 
 /// The post hook's example effects at time `t` (the ring grows and fades every two seconds); a frame lists them in `effects`.
@@ -214,6 +216,10 @@ const Rig = struct {
     /// The hook's example effects (`--shockwave`), owners kept here for the drawer's life.
     fx: Fx = .{},
     fx_on: bool = false,
+    /// The composite override (`--composite`): the example's owner and settings, listed on every frame's post layer while `comp_on`.
+    rein: examples.ReinhardComposite = .{},
+    rein_settings: examples.ReinhardComposite.Settings = .{ .white_point = 2.5 },
+    comp_on: bool = false,
 
     fn init(a: std.mem.Allocator, w: u32, h: u32, fx_on: bool) !*Rig {
         const rig = try a.create(Rig);
@@ -231,8 +237,15 @@ const Rig = struct {
         return rig;
     }
 
+    /// Turns the composite override on: prepared at the boundary, listed from the next frame.
+    fn enableComposite(rig: *Rig) !void {
+        try rig.drawer.prepareComposite(rig.rein.composite(&rig.rein_settings), .{ .drawable = .{ rig.target.width, rig.target.height } });
+        rig.comp_on = true;
+    }
+
     fn deinit(rig: *Rig, a: std.mem.Allocator) void {
         rig.target.deinit();
+        rig.rein.deinit(rig.device);
         rig.fx.deinit(rig.device);
         rig.drawer.deinit();
         rig.device.deinit();
@@ -253,6 +266,7 @@ const Rig = struct {
         if (rig.snap) rig.scene.subpixel = .{ 0, 0 };
         var storage: [5]gpu.Layer = undefined;
         const layers = rig.scene.layers(v, t, rig.frame, &storage, if (rig.fx_on) rig.fx.at(t) else &.{});
+        if (rig.comp_on) storage[4].post.composite = rig.rein.composite(&rig.rein_settings);
         rig.frame += 1;
         gpu.Guard.compose_open = true;
         defer gpu.Guard.compose_open = false;
@@ -280,11 +294,12 @@ fn writePng(init: std.process.Init, rig: *Rig, path: []const u8) !void {
     try rig.target.writePng(init.gpa, path_z);
 }
 
-fn runShot(init: std.process.Init, path: []const u8, variant: usize, fx_on: bool) !void {
+fn runShot(init: std.process.Init, path: []const u8, variant: usize, fx_on: bool, comp_on: bool) !void {
     try initOffscreen();
     defer sdl.SDL_Quit();
     const rig = try Rig.init(init.gpa, canvas_w, canvas_h, fx_on);
     defer rig.deinit(init.gpa);
+    if (comp_on) try rig.enableComposite();
     try rig.drawer.warm(.{ .target = rig.target });
     const stem = if (std.mem.endsWith(u8, path, ".png")) path[0 .. path.len - 4] else path;
     for (variants, 0..) |v, i| {
@@ -302,11 +317,12 @@ fn runShot(init: std.process.Init, path: []const u8, variant: usize, fx_on: bool
     std.debug.print("hdr-demo: wrote {s} ({s})\n", .{ path, variants[variant].name });
 }
 
-fn runVideo(init: std.process.Init, path: []const u8, seconds: f32, variant: usize, fx_on: bool) !void {
+fn runVideo(init: std.process.Init, path: []const u8, seconds: f32, variant: usize, fx_on: bool, comp_on: bool) !void {
     try initOffscreen();
     defer sdl.SDL_Quit();
     const rig = try Rig.init(init.gpa, canvas_w, canvas_h, fx_on);
     defer rig.deinit(init.gpa);
+    if (comp_on) try rig.enableComposite();
     try rig.select(variant);
     try rig.drawer.warm(.{ .target = rig.target });
     const arena = init.arena.allocator();
@@ -461,6 +477,123 @@ fn runFxCheck(init: std.process.Init) !void {
     std.debug.print("hdr-demo shockwave check: {d} checks passed on {s}; the ring changed {d} pixels, the tint {d}\n", .{ checks, rig.device.name(), changed, tinted });
 }
 
+/// The extended Reinhard override's shader in f64 (docs/host.md "Replace the composite"): the encoded value `c` (0 to 1) through gamma 2.2, the curve
+/// with white point `white`, and back.
+fn reinhardRef(c: f64, white: f64) u8 {
+    const lin = std.math.pow(f64, c, 2.2);
+    const mapped = lin * (1 + lin / (white * white)) / (1 + lin);
+    return @intFromFloat(@round(std.math.clamp(std.math.pow(f64, mapped, 1.0 / 2.2), 0, 1) * 255));
+}
+
+/// `--composite --check`: the composite override against the same frame without it. Headless: a different digest, the same one for the same frame,
+/// and the same pass count; on the GPU: drawn once and none skipped, the picture changed, a flat region of a plain frame equal (within one level) to the
+/// CPU reference of the Reinhard curve, no allocation and no new target when warm, and an unprepared override skipped and counted.
+fn runCompositeCheck(init: std.process.Init) !void {
+    var checks: usize = 0;
+    var reinhard: examples.ReinhardComposite = .{};
+    const settings: examples.ReinhardComposite.Settings = .{ .white_point = 2.5 };
+    {
+        var headless = try gpu.HeadlessDrawer.init(init.gpa, .{ .max_quads = 4096 });
+        defer headless.deinit();
+        try headless.enableLighting(.{ .quality = .medium, .scale = 1 });
+        try headless.enablePost(variants[hero].config);
+        var scene: Scene = .{};
+        var storage: [5]gpu.Layer = undefined;
+        scene.build(3.0, 2);
+        const none = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = scene.layers(variants[hero], 3.0, 0, &storage, &.{}) });
+        const digest_none = headless.digest();
+        const layers = scene.layers(variants[hero], 3.0, 0, &storage, &.{});
+        storage[4].post.composite = reinhard.composite(&settings);
+        const with = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers });
+        const digest_with = headless.digest();
+        try expect(with.passes == none.passes and with.draws == none.draws, "{d} passes and {d} draws with the override, {d} and {d} without", .{ with.passes, with.draws, none.passes, none.draws });
+        try expect(digest_with != digest_none, "the digest ignores the override", .{});
+        _ = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers });
+        try expect(headless.digest() == digest_with, "an unstable digest with the override", .{});
+        checks += 3;
+    }
+    try initOffscreen();
+    defer sdl.SDL_Quit();
+    var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+    const rig = Rig.init(counter.allocator(), canvas_w, canvas_h, false) catch |err| {
+        std.debug.print("hdr-demo composite check: no GPU device ({s}); headless checks passed ({d})\n", .{ @errorName(err), checks });
+        return;
+    };
+    defer rig.deinit(counter.allocator());
+    try rig.drawer.warm(.{ .target = rig.target });
+    const pixels = try init.gpa.alloc(u8, @as(usize, canvas_w) * canvas_h * 4);
+    defer init.gpa.free(pixels);
+    const reference = try init.gpa.alloc(u8, pixels.len);
+    defer init.gpa.free(reference);
+    // The hero frame without the override, then with it: the picture changes (another tonemap, no grade), drawn once, in place of the built-in draw.
+    rig.snap = true;
+    rig.frame = 7;
+    const plain = try rig.render(3.0);
+    try rig.target.readRgba(reference);
+    try expect(plain.composite_overrides == 0 and plain.composite_overrides_skipped == 0, "no override listed: {d} drawn, {d} skipped", .{ plain.composite_overrides, plain.composite_overrides_skipped });
+    try rig.enableComposite();
+    rig.frame = 7;
+    const stats = try rig.render(3.0);
+    try rig.target.readRgba(pixels);
+    try expect(stats.composite_overrides == 1 and stats.composite_overrides_skipped == 0, "override: {d} drawn, {d} skipped", .{ stats.composite_overrides, stats.composite_overrides_skipped });
+    try expect(stats.passes == plain.passes and stats.draws == plain.draws, "{d} passes and {d} draws with the override, {d} and {d} without", .{ stats.passes, stats.draws, plain.passes, plain.draws });
+    var changed: usize = 0;
+    for (0..pixels.len / 4) |p| changed += @intFromBool(!std.mem.eql(u8, pixels[p * 4 ..][0..4], reference[p * 4 ..][0..4]));
+    try expect(changed > pixels.len / 4 / 2, "the override changed only {d} pixels", .{changed});
+    checks += 3;
+    // A flat frame (the pixel-art look path): every pixel is the CPU reference of the curve, for two white points.
+    const flat_color = rgb(200, 120, 40);
+    const flat = [_]gpu.World{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = canvas_w, .h = canvas_h }, .tint = flat_color } }};
+    for ([_]f32{ 0.5, 2.5 }) |white| {
+        rig.rein_settings.white_point = white;
+        var storage: [3]gpu.Layer = .{ .post_world, .{ .world = &flat }, .{ .post = .{ .bloom = .{ .intensity = 0 }, .composite = rig.rein.composite(&rig.rein_settings) } } };
+        gpu.Guard.compose_open = true;
+        const flat_stats = rig.drawer.render(rig.target, .{ .clear = rgb(0, 0, 0), .layers = &storage });
+        gpu.Guard.compose_open = false;
+        try expect(!std.meta.isError(flat_stats), "flat frame failed", .{});
+        try rig.drawer.wait();
+        try expect((try flat_stats).composite_overrides == 1, "flat frame: override not drawn", .{});
+        try rig.target.readRgba(pixels);
+        const channels = [3]u8{ flat_color.r, flat_color.g, flat_color.b };
+        for ([_][2]usize{ .{ 4, 4 }, .{ canvas_w / 2, canvas_h / 2 }, .{ canvas_w - 5, canvas_h - 5 } }) |at| {
+            for (0..3) |c| {
+                const got = pixels[(at[1] * canvas_w + at[0]) * 4 + c];
+                const want = reinhardRef(@as(f64, @floatFromInt(channels[c])) / 255.0, white);
+                try expect(@abs(@as(i16, got) - @as(i16, want)) <= 1, "white {d}, pixel {d},{d}, channel {d}: got {d}, want {d}", .{ white, at[0], at[1], c, got, want });
+            }
+        }
+        checks += 1;
+    }
+    rig.rein_settings.white_point = 2.5;
+    // Warm: no allocation and no new GPU target.
+    _ = try rig.render(0);
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    const created = rig.drawer.post.created;
+    for (0..30) |i| {
+        const warm = try rig.render(@as(f32, @floatFromInt(i)) / fps);
+        try expect(warm.composite_overrides == 1, "warm frame {d}: override not drawn", .{i});
+    }
+    try expect(counter.allocations == allocations and counter.resize_index == resizes, "allocation while rendering with the override", .{});
+    try expect(rig.drawer.post.created == created, "targets recreated with the override", .{});
+    // An unprepared override is skipped and counted, never created in the frame.
+    var stray: examples.ReinhardComposite = .{};
+    defer stray.deinit(rig.device);
+    var storage: [5]gpu.Layer = undefined;
+    rig.scene.build(3.0, 2);
+    const layers = rig.scene.layers(variants[rig.current], 3.0, 0, &storage, &.{});
+    storage[4].post.composite = stray.composite(&rig.rein_settings);
+    {
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        const skipped = try rig.drawer.render(rig.target, .{ .clear = rgb(0, 0, 0), .layers = layers });
+        try expect(skipped.composite_overrides == 0 and skipped.composite_overrides_skipped == 1, "unprepared: {d} drawn, {d} skipped", .{ skipped.composite_overrides, skipped.composite_overrides_skipped });
+    }
+    rig.snap = false;
+    checks += 4;
+    std.debug.print("hdr-demo composite check: {d} checks passed on {s}; the override changed {d} pixels\n", .{ checks, rig.device.name(), changed });
+}
+
 fn runCheck(init: std.process.Init) !void {
     var checks: usize = 0;
     // Headless: pass counts and a stable digest for every variant, no GPU involved.
@@ -606,6 +739,7 @@ pub fn main(init: std.process.Init) !void {
     var variant: usize = hero;
     var check = false;
     var shockwave = false;
+    var composite = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -613,6 +747,8 @@ pub fn main(init: std.process.Init) !void {
             check = true;
         } else if (std.mem.eql(u8, arg, "--shockwave")) {
             shockwave = true;
+        } else if (std.mem.eql(u8, arg, "--composite")) {
+            composite = true;
         } else if (std.mem.eql(u8, arg, "--shot") or std.mem.eql(u8, arg, "--video") or std.mem.eql(u8, arg, "--seconds") or std.mem.eql(u8, arg, "--variant")) {
             i += 1;
             if (i >= args.len) {
@@ -633,8 +769,8 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArguments;
         }
     }
-    if (check) return if (shockwave) runFxCheck(init) else runCheck(init);
-    if (shot) |path| return runShot(init, path, variant, shockwave);
-    if (video) |path| return runVideo(init, path, seconds, variant, shockwave);
+    if (check) return if (composite) runCompositeCheck(init) else if (shockwave) runFxCheck(init) else runCheck(init);
+    if (shot) |path| return runShot(init, path, variant, shockwave, composite);
+    if (video) |path| return runVideo(init, path, seconds, variant, shockwave, composite);
     std.debug.print("{s}", .{usage});
 }

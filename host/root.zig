@@ -70,6 +70,8 @@ pub const shaders = struct {
     pub const post_down_first_hdr = .{ @embedFile("shaders/post-down-first-hdr.frag.spv"), @embedFile("shaders/post-down-first-hdr.frag.msl") };
     pub const post_up = .{ @embedFile("shaders/post-up.frag.spv"), @embedFile("shaders/post-up.frag.msl") };
     pub const post_composite = .{ @embedFile("shaders/post-composite.frag.spv"), @embedFile("shaders/post-composite.frag.msl") };
+    /// The example composite override (`gpu.post_examples.ReinhardComposite`).
+    pub const post_composite_reinhard = .{ @embedFile("shaders/post-composite-reinhard.frag.spv"), @embedFile("shaders/post-composite-reinhard.frag.msl") };
     /// The pixel-art upscale (sharp bilinear with the camera's sub-pixel shift) from the RGBA8 look target to the screen.
     pub const post_upscale = .{ @embedFile("shaders/post-upscale.frag.spv"), @embedFile("shaders/post-upscale.frag.msl") };
     pub const post_shockwave = .{ @embedFile("shaders/post-shockwave.frag.spv"), @embedFile("shaders/post-shockwave.frag.msl") };
@@ -167,6 +169,7 @@ test {
     _ = @import("tests/drawer.zig");
     _ = @import("tests/post.zig");
     _ = @import("tests/post_hooks.zig");
+    _ = @import("tests/composite_hook.zig");
     _ = @import("src/gpu/hook.zig");
     _ = @import("tests/lighting.zig");
     _ = @import("tests/scene3d_cpu.zig");
@@ -233,6 +236,7 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "post-down-first-hdr.frag", "post-down.frag" },
         .{ "post-up.frag", "post-up.frag" },
         .{ "post-composite.frag", "post-composite.frag" },
+        .{ "post-composite-reinhard.frag", "post-composite-reinhard.frag" },
         .{ "post-upscale.frag", "post-upscale.frag" },
         .{ "post-shockwave.frag", "post-shockwave.frag" },
         .{ "post-scanline.frag", "post-scanline.frag" },

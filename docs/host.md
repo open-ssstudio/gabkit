@@ -1768,8 +1768,8 @@ pixel-art upscale (G3-1 did this: [3D scenes](#3d-scenes)).
 
 A game or a module (like `gk_env3d`) adds fullscreen passes to the post chain without the renderer importing it: `PostParams.effects` lists
 `gpu.PostEffect`s (`{ owner, settings, tag, vtable, stage, order }`). Nothing is added to the renderer for an effect; an empty list (the default) adds no pass, no
-target, no digest value, and the frame is byte for byte what it was. The renderer's own bloom and depth of field are effects of this API too (below), and X1c
-lets a game replace the composite.
+target, no digest value, and the frame is byte for byte what it was. The renderer's own bloom and depth of field are effects of this API too (below), and a game
+can replace the composite ("Replace the composite", at the end of this section).
 
 **Stages.** The chain is the world pass, **`hdr_scene`** (the built-in depth of field first, then the game's effects, the built-in bloom last), **`hdr_pre_composite`**, the composite,
 **`ldr`**, the pixel-art upscale (or, with a `final` effect, the upscale or copy to the drawable's size), **`final`**.
@@ -1869,6 +1869,44 @@ the HDR format slot, targets by mode), the skip stat, zero allocation over 64 wa
 copy-only effect that must read back byte for byte as the frame without it in every stage, for a plain, an RGBA8, a pixel-art and a `scale = 0.5` post, and with depth of field.
 It also holds the built-in effects: a game-owned `Bloom` against the sugar in every mode, the `QuickBloom` replacement and its skip when unprepared, the levels following the
 drawable, `Config.scale` and HDR with zero allocation over 64 warm frames, the up passes' accumulation on a flat field, and the import check of `defaults/`.
+
+#### Replace the composite
+
+`PostParams.composite` (a `gpu.Composite`, default `null`) replaces the fused composite draw of its bracket, for instance with a custom tonemap. It is one draw in the
+pass the built-in composite draws in (the primary pass, or the resolve pass into the RGBA8 look target when an `ldr` or `final` effect follows or in pixel-art mode), so
+the pass and draw counts, the targets and the order of the chain do not change. With `composite == null` the frame is byte for byte what it was (pixels, digest, stats).
+
+**The module.** `Composite{ owner, settings, tag, vtable }`, made with `gpu.Composite.of(M, owner, settings)`; `M` declares `Settings`, `accept`, `ensure` and `draw`
+(`hookpost.CompositeVTable`, checked at compile time like an effect's).
+
+- `accept(owner, settings, *const CompositeAccept, PayloadWriter) !bool`: while composing, CPU only; the same rules as an effect's (sanitize, write a plain record, return
+  false to decline). `CompositeAccept` carries the picture's `size`, `format` and `format_slot`, `look` (drawn into the look target), `hdr`, `pixel_art`, and the frame serial.
+- `ensure(owner, *const EnsureParams) !void`: build the pipelines for the format slots. The composite is drawn in the RGBA8 slot (the look target) or the swapchain slot
+  (the primary pass); the HDR slot is never asked (the composite writes LDR), so toggling HDR asks nothing again.
+- `draw(owner, payload, *const CompositeParams) bool`: while encoding, inside the open pass, nothing created. `CompositeParams` has the open `cmd` and `pass`, the `format`
+  and `format_slot` of the target, `size`, the world colour `source` (exposure not applied), the `bloom` slot (null when no bloom), the `lut` (null with no grade) and its
+  size, a 1x1 `solid`, the renderer's own record `builtin` (`*const CompositeUniform`: exposure, bloom intensity, vignette, flash, grade, grain, posterize: reuse what you like
+  and drop the rest), `hdr`, `pixel_art`, `look`, `frame` (the serial: keep your own time in `Settings`), and the shared `linear` and `nearest` samplers.
+  `hookpost.drawFullscreenComposite(p, &pipes, uniform_bytes)` binds the slot's pipeline, the source, the bloom or the solid texture and the lut or the solid texture
+  (the first 1 to 3 samplers the pipeline declares), pushes the uniform and draws the fullscreen triangle. Return false when nothing was drawn.
+
+**Fallbacks, never failures.** A composite that was not prepared, whose pipeline is missing or built for another format than the target's, whose `accept` declines or whose
+`draw` returns false draws the built-in composite instead, and the frame counts it in `Stats.composite_overrides_skipped` (a drawn override is `Stats.composite_overrides`).
+An override is ignored (and not offered) when post is off.
+
+**Prepare.** `try drawer.prepareComposite(composite, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing,
+`error.PostNotEnabled` without post) runs `ensure` for the RGBA8 and swapchain slots and registers the composite. At every later boundary (`warm`, `present`) the drawer asks
+again when the swapchain's format changed; a failing `ensure` there is logged once and counted, never a failed `present`, and the frames fall back.
+`prepareComposite` returns an `ensure` error to its caller, like `preparePostEffect`.
+
+**Digest.** The digest adds the override's tag and record only when the frame has one.
+
+**Example.** `gpu.post_examples.ReinhardComposite` (`host/shaders/post-composite-reinhard.frag`) is an extended Reinhard on linear light with a white point from its
+`Settings` (sanitized with `clampFinite`), times the built-in exposure, plus the bloom slot, with the built-in vignette and flash; it drops the grade, grain and posterize.
+Its Metal source has the uniform at `buffer(0)` and no storage buffer. `zig build hdr-demo -- --composite [--shot FILE.png]` draws it over the HDR demo, and
+`--composite --check` asserts it (drawn once, the picture changed, a flat region against the curve's CPU reference). `host/tests/composite_hook.zig` covers the absent override
+against none in every mode, the CPU reference, the unprepared, declining and failing-`ensure` fallbacks, the look-target path (pixel-art and an `ldr` effect), two brackets,
+format-slot rebuilds, and zero allocation and creation over 64 warm frames.
 
 ## 2D lighting
 

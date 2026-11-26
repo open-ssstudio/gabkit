@@ -241,6 +241,9 @@ pub const Params = struct {
     /// the settings its effects point to are read during the `render` or `present` call that takes the layers (while composing) and not
     /// after, like `Scene3d.effects`: they need to outlive that call only.
     effects: []const hookpost.PostEffect = &.{},
+    /// A composite override of the bracket (docs/host.md "Replace the composite"): replaces the fused composite's draw, in the pass the renderer
+    /// opens for it; null draws the renderer's own, byte for byte as without the hook. Read while composing, like `effects`; with post off it is ignored.
+    composite: ?hookpost.Composite = null,
 
     /// A parameter of the HDR and look additions is set (the digest then covers them; frames without them keep their golden).
     pub fn extended(p: Params) bool {
