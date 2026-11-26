@@ -124,6 +124,14 @@ test "distance fog inputs are sanitised: nothing non-finite or inverted reaches 
     const over: Fog = .{ .max_opacity = 7 };
     try testing.expectEqual(@as(f32, 1), over.sanitized().max_opacity);
     try testing.expect(std.math.isFinite(bad.factor(10)));
+    // A start so large that start + 0.001 is start in f32, with an inverted end: the ramp still has a finite reciprocal.
+    const huge: Fog = .{ .start = 1e6, .end = 0 };
+    const h = huge.sanitized();
+    try testing.expect(h.end > h.start);
+    try testing.expect(std.math.isFinite(1 / (h.end - h.start)));
+    try testing.expect(std.math.isFinite(huge.factor(1e6)) and std.math.isFinite(huge.factor(2e6)));
+    const big: Fog = .{ .start = 40000, .end = 100 };
+    try testing.expect(std.math.isFinite(1 / (big.sanitized().end - big.sanitized().start)));
 }
 
 // -- The pixels ------------------------------------------------------------------------------------------------------
@@ -319,6 +327,51 @@ test "billboards are fogged" {
     }
 }
 
+/// A fully fogged billboard (centre) against the `Clear.fog` pixel (corner) of the same scene.
+fn expectBillboardSeamless(shot: *const Shot) !void {
+    try expectNear(at(shot, 64, 64), at(shot, 4, 4), 1);
+    try expectNear(at(shot, 50, 70), at(shot, 4, 4), 1);
+}
+
+test "a fully fogged billboard is the Clear.fog colour on every target and with per-vertex fog" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const white: [64]u8 = @splat(255);
+    const tex = try rig.drawer.loadRgba(&white, 4, 4, 16);
+    const cam = lookCamera(Vec3.init(0, 0, 5), Vec3.zero, 0.9);
+    const fog: Fog = .{ .color = .{ 0.02, 0.3, 0.8 }, .start = 0.01, .end = 0.02 };
+    // 8-bit sRGB and linear output first, then the HDR world once the post chain is on.
+    for ([2]bool{ false, true }) |hdr| {
+        if (hdr) try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+        for ([2]bool{ false, true }) |blend| {
+            const bills = [_]gpu.Billboard3d{.{ .texture = tex, .src = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .position = .{ 0, 0, 0 }, .size = .{ 3, 3 }, .pivot = .{ 0.5, 0.5 }, .blend = blend }};
+            for ([2]bool{ false, true }) |per_vertex| {
+                var f = fog;
+                f.per_vertex = per_vertex;
+                const scene: gpu.Scene3d = .{ .camera = cam, .clear = .fog, .lighting = dark, .billboards = &bills, .distance_fog = f };
+                if (hdr) {
+                    // The HDR world (gamma 2.2), through the post chain without a tonemap.
+                    const layers = [_]gpu.Layer{ .post_world, .{ .scene3d = scene }, .{ .post = .{ .tonemap = .none } } };
+                    try rig.renderComposed(.{ .layers = &layers, .clear = grey });
+                    const shot = rig.pixels;
+                    try expectBillboardSeamless(&shot);
+                    continue;
+                }
+                const srgb = try shoot(rig, scene);
+                try expectBillboardSeamless(&srgb);
+                try expectNear(at(&srgb, 64, 64), pixelOf(f), 1);
+                // Linear output: written raw.
+                var lin_scene = scene;
+                lin_scene.lighting.output = .linear;
+                const lin = try shoot(rig, lin_scene);
+                try expectBillboardSeamless(&lin);
+                try expectNear(at(&lin, 64, 64), .{ byte(fog.color[0]), byte(fog.color[1]), byte(fog.color[2]) }, 1);
+            }
+        }
+    }
+}
+
 test "a UI 3D view is fogged by its own scene's fog" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
@@ -391,7 +444,7 @@ test "fully fogged geometry and the Clear.fog background are one colour, 8-bit" 
     defer rig.deinit(a);
     const mesh = try blackMesh(rig, .{});
     var list: [1]gpu.Instance3d = undefined;
-    const fog: Fog = .{ .color = .{ 0.62, 0.7, 0.8 }, .start = 5, .end = 20 };
+    const fog: Fog = .{ .color = .{ 0.02, 0.3, 0.8 }, .start = 5, .end = 20 };
     const shot = try shoot(rig, horizonScene(mesh, &list, fog));
     try expectSeamless(&shot, 1);
     try expectNear(at(&shot, 108, 64), pixelOf(fog), 1);
@@ -409,7 +462,7 @@ test "the horizon is seamless through HDR, the tonemap, the grade chain and pixe
     defer rig.deinit(a);
     const mesh = try blackMesh(rig, .{});
     var list: [1]gpu.Instance3d = undefined;
-    const fog: Fog = .{ .color = .{ 0.62, 0.7, 0.8 }, .start = 5, .end = 20 };
+    const fog: Fog = .{ .color = .{ 0.02, 0.3, 0.8 }, .start = 5, .end = 20 };
     const Case = struct { config: gpu.PostConfig, params: gpu.PostParams };
     const cases = [_]Case{
         .{ .config = .{ .quality = .medium, .hdr = true }, .params = .{ .tonemap = .none } },

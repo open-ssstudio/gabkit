@@ -314,7 +314,7 @@ pub const DistanceFogMetric = enum {
 pub const DistanceFog3d = struct {
     /// Linear, the space the scene renders in (0 to 64 a channel). To match the background use `Clear.fog`.
     color: [3]f32 = .{ 0.6, 0.65, 0.7 },
-    /// Metres of distance (see `distance`) where the fog starts (0 to 1e6) and where it is complete (`start` + 0.001 to 1e7).
+    /// Metres of distance (see `distance`) where the fog starts (0 to 1e6) and where it is complete (`start` plus 0.001, or 1e-6 of `start` if larger, to 1e7).
     start: f32 = 10,
     end: f32 = 100,
     curve: DistanceFogCurve = .linear,
@@ -335,7 +335,8 @@ pub const DistanceFog3d = struct {
         var f = in;
         for (&f.color, d.color) |*c, fallback| c.* = std.math.clamp(if (std.math.isFinite(c.*)) c.* else fallback, 0, 64);
         f.start = std.math.clamp(if (std.math.isFinite(f.start)) f.start else d.start, 0, 1e6);
-        f.end = std.math.clamp(if (std.math.isFinite(f.end)) f.end else d.end, f.start + 0.001, 1e7);
+        // The ramp must stay representable: from start 32768 on, start + 0.001 is start in f32, so the gap scales with start.
+        f.end = std.math.clamp(if (std.math.isFinite(f.end)) f.end else d.end, f.start + @max(0.001, f.start * 1e-6), 1e7);
         f.density = std.math.clamp(if (std.math.isFinite(f.density)) f.density else d.density, 0.05, 32);
         f.max_opacity = std.math.clamp(if (std.math.isFinite(f.max_opacity)) f.max_opacity else d.max_opacity, 0, 1);
         return f;
