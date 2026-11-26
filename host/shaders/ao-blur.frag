@@ -65,7 +65,8 @@ void main() {
     vec2 f = (vec2(frag) - vec2(t0 * scale)) / float(scale);
     float sum = 0.0;
     float weight = 0.0;
-    for (int m = -3; m <= 4; ++m) {
+    // Rows -3..3 around the pixel's own (an upper texel row only when the pixel sits between two), so the kernel is symmetric.
+    for (int m = -3; m <= (f.y > 0.0 ? 4 : 3); ++m) {
         float dy = float(m) - f.y;
         float wy = exp(-0.18 * dy * dy);
         for (int c = 0; c < 2; ++c) {

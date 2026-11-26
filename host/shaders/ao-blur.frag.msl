@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 442f4b10412a0dd81487b1fea78867d57cbdb7538a7674d7c77d2214efb7db8a
+// GabKit source SHA-256: 0e3fb6d4d877083613803ea8a47cfb0ff7589e7361afcf394e810407691663df
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -98,8 +98,8 @@ fragment main0_out main0(constant Params& _30 [[buffer(0)]], texture2d<float> t_
     float2 f = (float2(frag) - float2(t0 * int2(scale))) / float2(float(scale));
     float sum_1 = 0.0;
     float weight_1 = 0.0;
-    float _288;
-    for (int m = -3; m <= 4; m++)
+    float _292;
+    for (int m = -3; m <= ((f.y > 0.0) ? 4 : 3); m++)
     {
         float dy = float(m) - f.y;
         float wy = exp(((-0.180000007152557373046875) * dy) * dy);
@@ -107,13 +107,13 @@ fragment main0_out main0(constant Params& _30 [[buffer(0)]], texture2d<float> t_
         {
             if (c == 0)
             {
-                _288 = 1.0 - f.x;
+                _292 = 1.0 - f.x;
             }
             else
             {
-                _288 = f.x;
+                _292 = f.x;
             }
-            float wx = _288;
+            float wx = _292;
             if (wx <= 0.0)
             {
                 continue;
@@ -133,16 +133,16 @@ fragment main0_out main0(constant Params& _30 [[buffer(0)]], texture2d<float> t_
             weight_1 += w_1;
         }
     }
-    float _348;
+    float _352;
     if (weight_1 > 9.9999997473787516355514526367188e-05)
     {
-        _348 = sum_1 / weight_1;
+        _352 = sum_1 / weight_1;
     }
     else
     {
         int2 param_13 = t0 + int2(int(f.x >= 0.5), int(f.y >= 0.5));
-        _348 = aoAt(param_13, t_ao, t_aoSmplr);
+        _352 = aoAt(param_13, t_ao, t_aoSmplr);
     }
-    out.out_ao = float4(_348);
+    out.out_ao = float4(_352);
     return out;
 }

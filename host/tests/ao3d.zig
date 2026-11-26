@@ -530,3 +530,55 @@ test "prepareSoftParticles builds the kept depth, so the first soft frame create
     try testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
     try testing.expectEqual(before.textures_created, counters.textures_created);
 }
+
+test "boot order: enablePost then the prepare calls, with no frame between, build the HDR world's resources and the first frame creates nothing" {
+    var device = try base.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    if (!drawer.hdr_ready) return error.SkipZigTest;
+    const world = drawer.worldPixels(size, size);
+    const bytes = try host.shapes.cube(testing.allocator, 1, .{}, &.{});
+    defer testing.allocator.free(bytes);
+    const mesh = try drawer.loadMesh(bytes, null);
+    var list: [2]gpu.Instance3d = undefined;
+    var scene = crowdScene(mesh, &list, 0);
+    scene.soft_particles = true;
+    try drawer.prepareAo(.{ .viewport = world, .lit = false, .dof = true, .soft_particles = true });
+    try drawer.prepareDof(.{ .viewport = world });
+    try drawer.prepareSoftParticles(.{ .viewport = world });
+    if (drawer.aoInfo().state == .unsupported) return error.SkipZigTest;
+    const state = &drawer.scene;
+    // The world target is RGBA16F: that set's occlusion variants and the blur of that format, not RGBA8's.
+    try testing.expect(state.pipes[2].ao.mesh[0] != null and state.pipes[0].ao.mesh[0] == null);
+    try testing.expect(state.dof_pipes[1] != null and state.dof_format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    try drawer.wait();
+    const ao_pipelines = drawer.aoInfo().pipelines;
+    const dof_pipe = state.dof_pipes[1];
+    const dof_tex = state.dof_tex;
+    const kept = state.kept_depth.texture;
+    const ao_final = state.ao_tex[2];
+    const counters = gpu.gpu_counters;
+    const before = counters.*;
+    for (0..2) |_| {
+        const layers = [_]gpu.Layer{ .post_world, .{ .scene3d = scene }, .{ .post = .{} } };
+        {
+            gpu.Guard.compose_open = true;
+            defer gpu.Guard.compose_open = false;
+            _ = try drawer.render(target, .{ .layers = &layers });
+        }
+    }
+    try drawer.wait();
+    try testing.expectEqual(@as(u32, 1), drawer.scene3dStats().ao_scenes);
+    try testing.expectEqual(@as(u32, 1), drawer.scene3dStats().dof_scenes);
+    try testing.expectEqual(@as(u32, 1), drawer.scene3dStats().soft_scenes);
+    try testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    // The world target and the bloom chain are the first frame's own; what the prepare calls built must be the very objects it uses.
+    try testing.expectEqual(ao_pipelines, drawer.aoInfo().pipelines);
+    try testing.expect(state.dof_pipes[1] == dof_pipe and state.dof_tex == dof_tex and state.kept_depth.texture == kept and state.ao_tex[2] == ao_final);
+    try testing.expect(state.dof_format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+}

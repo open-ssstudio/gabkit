@@ -1199,8 +1199,6 @@ pub const Drawer = struct {
     /// (`prepareHdr`), and the 1 x 1 RGBA16F target `warm` binds them on (made by `warm` when the set exists).
     hdr_pipelines: pipeline.Set = .{},
     hdr_ready: bool = false,
-    /// The pass of the frame's scene with soft particles has been encoded: only the effects layers after it see its depth.
-    soft_depth_ready: bool = false,
     warm_hdr_target: ?*sdl.SDL_GPUTexture = null,
     /// Test hook: while set, every `prepareHdr` that would build the set fails as if the GPU refused the RGBA16F pipelines.
     /// Nothing clears it; the test that sets it owns the drawer.
@@ -4010,7 +4008,7 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         var h = hint;
-        h.hdr = hint.hdr orelse (drawer.post.hdr and drawer.hdr_ready);
+        h.hdr = hint.hdr orelse (drawer.postWorldFormat() == postfx.hdr_format);
         try drawer.scene.prepareDof(drawer.device, h);
     }
 
@@ -4028,7 +4026,6 @@ pub const Drawer = struct {
     /// The depth texture of the frame's scene with `Scene3d.soft_particles`, which the effects layers after its pass sample; null
     /// when the frame has none, and for a layer drawn before that pass (its fade is then off).
     pub fn softDepth(drawer: *const Drawer) ?*sdl.SDL_GPUTexture {
-        if (!drawer.soft_depth_ready) return null;
         return drawer.scene.softDepth();
     }
 
@@ -4695,7 +4692,6 @@ pub const Drawer = struct {
             sdl.SDL_EndGPUCopyPass(copy);
         }
         var draws: usize = 0;
-        drawer.soft_depth_ready = false;
         for (drawer.passes.items) |pass| {
             if (pass.post.isChain()) {
                 draws += switch (pass.post) {
@@ -4714,7 +4710,6 @@ pub const Drawer = struct {
                     const format: sdl.SDL_GPUTextureFormat = if (offscreen != null or pass.post == .world) pass_target.format else if (pass_target.window == null) dev.rgba else drawer.swapchain_format;
                     const resolver: s3.Resolver = .{ .ctx = drawer, .resolve = resolveTexture };
                     draws += drawer.scene.encode(cmd, drawer.slotIndex(slot), pass_target.texture.?, pass_target.physW(), pass_target.physH(), format, pass.clear, index, drawer.index, drawer.solid.?.handle, resolver);
-                    if (drawer.scene.soft_frame == index) drawer.soft_depth_ready = true;
                 }
                 continue;
             }

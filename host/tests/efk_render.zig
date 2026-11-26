@@ -1013,3 +1013,58 @@ test "soft particles fade where an effect meets the geometry of the scene under 
     try rig.render(&.{ .{ .scene3d = scene }, .{ .external = try rig.manager.externalLayer(0) } }, dark);
     try std.testing.expectEqual(@as(u32, 0), rig.drawn()[0].soft_offset);
 }
+
+test "setSceneCamera takes the aspect from the scene's size: on a wide target the effect lands where the scene's own projection puts it" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    const g3 = host.scene3d;
+    // A 2:1 target; the camera is built with aspect 1, which the scene (and so the effect's camera) must not keep.
+    rig.target.deinit();
+    rig.target = try gpu.Offscreen.init(rig.device, size, size / 2);
+    const bytes = try host.shapes.cube(std.testing.allocator, 1, .{ .metallic = 0, .roughness = 1 }, &.{});
+    defer std.testing.allocator.free(bytes);
+    const mesh = try rig.drawer.loadMesh(bytes, null);
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(g3.Vec3.init(0, 2, 6), g3.Vec3.init(0, 0.4, 0), g3.Vec3.unit_y);
+    const ground = [_]gpu.Instance3d{.{ .mesh = mesh, .world = g3.Mat4.fromTrs(.{ .translation = g3.Vec3.init(0, -0.1, 0), .scale = g3.Vec3.init(40, 0.2, 40) }) }};
+    const scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = dark }, .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 0.8, 0.8, 0.8 } } }, .instances = &ground };
+    const effect = try rig.load(square_r, 0.1);
+    defer effect.release();
+    _ = rig.manager.play(effect, 2, 0, 0);
+    for (0..3) |_| rig.manager.update(1.0 / 60.0);
+    rig.manager.setSceneCamera(cam, size, size / 2);
+    _ = try rig.drawer.render(rig.target, .{ .layers = &.{ .{ .scene3d = scene }, .{ .external = try rig.manager.externalLayer(0) } }, .clear = dark });
+    try rig.drawer.wait();
+    var wide: [size * (size / 2) * 4]u8 = undefined;
+    try rig.target.readRgba(&wide);
+    var view = cam;
+    view.setAspect(2.0);
+    const at = struct {
+        fn of(pixels: []const u8, c3: g3.Camera, p: g3.Vec3) [3]u8 {
+            const s = c3.project(p, .{ .width = size, .height = size / 2 }).?;
+            return pixels[((@as(usize, @intFromFloat(s.y)) * size) + @as(usize, @intFromFloat(s.x))) * 4 ..][0..3].*;
+        }
+    };
+    const inside = at.of(&wide, view, g3.Vec3.init(1.4, 0.1, 0));
+    const outside = at.of(&wide, view, g3.Vec3.init(3.2, 0.1, 0));
+    try std.testing.expect(inside[0] > 200 and inside[1] < 40);
+    try std.testing.expect(!(outside[0] > 200 and outside[1] < 40));
+}
+
+test "a reloaded effect keeps its soft particle distances and the unsupported flag follows them" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    const effect = try rig.load(square_r, 4);
+    defer effect.release();
+    try std.testing.expect(!effect.unsupported().soft_particles);
+    effect.setSoftDistance(2, 0, 0);
+    try std.testing.expect(effect.unsupported().soft_particles);
+    try rig.manager.reloadEffect(effect, @embedFile("data/efk/square_b.efkefc"), Files.loader);
+    try std.testing.expect(effect.unsupported().soft_particles);
+    effect.setSoftDistance(0, 0, 0);
+    try std.testing.expect(!effect.unsupported().soft_particles);
+    try rig.manager.reloadEffect(effect, @embedFile("data/efk/square_r.efkefc"), Files.loader);
+    try std.testing.expect(!effect.unsupported().soft_particles);
+}

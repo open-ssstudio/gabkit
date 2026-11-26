@@ -324,6 +324,8 @@ pub const AoHint = struct {
     /// The scene is fogged.
     fog: bool = false,
     /// The scene also has depth of field or soft particles: its depth is then the kept texture, and no readable pooled one is made.
+    /// A frame whose scene ends up with occlusion only (the others dropped or refused) creates the pooled readable depth at its
+    /// own first frame boundary instead.
     dof: bool = false,
     soft_particles: bool = false,
     /// The pipeline sets the pass target uses, as bits of `State.pipeBit` (0 RGBA8, 1 swapchain, 2 RGBA16F); `Drawer.prepareAo` adds
@@ -1014,6 +1016,8 @@ pub const State = struct {
     kept_depth: DepthTarget = .{},
     /// The frame's one scene with soft particles.
     soft_frame: ?u32 = null,
+    /// That scene's pass has run and cleared and stored its depth this frame (a scene that could not draw leaves it false).
+    soft_written: bool = false,
 
     pub fn init(a: std.mem.Allocator, headless: bool) State {
         return .{ .a = a, .headless = headless };
@@ -1125,6 +1129,7 @@ pub const State = struct {
         s.dof_ran = false;
         s.dof_need = .{ 0, 0 };
         s.soft_frame = null;
+        s.soft_written = false;
         s.stats = .{};
     }
 
@@ -2655,6 +2660,7 @@ pub const State = struct {
 
     /// The depth of the frame's scene with soft particles, for the effects layers drawn after it; null without one.
     pub fn softDepth(s: *const State) ?*sdl.SDL_GPUTexture {
+        if (!s.soft_written) return null;
         const index = s.soft_frame orelse return null;
         return s.scenes.items[index].depth;
     }
@@ -2702,7 +2708,11 @@ pub const State = struct {
     fn aoPipesFor(s: *const State, format: sdl.SDL_GPUTextureFormat, fog: bool) ?Pipes {
         const set = s.pipes[pipeIndex(format)];
         if (set.format != format) return null;
-        return if (fog) set.ao_fog else set.ao;
+        const p = if (fog) set.ao_fog else set.ao;
+        // A set built without occlusion variants (its format was not in `ao_formats`) draws the scene the plain way.
+        for (p.mesh) |h| if (h != null) return p;
+        for (p.lit) |h| if (h != null) return p;
+        return null;
     }
 
     pub const AoInfo = struct { state: FogState, size: [2]u32, half: bool, bytes: u64, pipelines: u32 };
@@ -2715,6 +2725,7 @@ pub const State = struct {
             for (p.vat) |h| n += @intFromBool(h != null);
             for (p.lit) |h| n += @intFromBool(h != null);
         };
+        for (s.ao_depth_pipes) |h| n += @intFromBool(h != null);
         return .{ .state = s.ao_state, .size = s.ao_size, .half = s.ao_half, .bytes = s.ao_bytes, .pipelines = n };
     }
 
@@ -4041,6 +4052,7 @@ pub const State = struct {
         const pass = sdl.SDL_BeginGPURenderPass(cmd, &color_info, 1, if (drawable) &depth_info else null);
         defer sdl.SDL_EndGPURenderPass(pass);
         if (!drawable) return 0;
+        if (s.soft_frame == scene_index) s.soft_written = true;
         // SDL (debug mode) rejects a viewport that leaves the target, so the viewport is the clipped rectangle and the
         // crop is folded into clip space: the image lands where the full viewport would put it.
         const box = scissor.?;
