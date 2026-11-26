@@ -16,6 +16,9 @@ const hook = @import("hook.zig");
 const pipeline = @import("pipeline.zig");
 const post = @import("post.zig");
 
+/// The tonemap and effect-flag types `CompositeLook` carries.
+pub const Tonemap = post.Tonemap;
+pub const Effects = post.Effects;
 pub const Device = dev.Device;
 /// The compose-window guard and the frame-boundary marker (`Boundary.enter`) an effect's GPU creation runs inside.
 pub const Guard = dev.Guard;
@@ -370,7 +373,7 @@ pub const CompositeLook = struct {
     /// The exposure as a linear factor (`2^exposure_ev`; 1 when the tier has no tonemap stage).
     exposure: f32,
     /// The tonemap the renderer would apply, `.auto` already resolved (`.none` when the tier drops the tonemap).
-    tonemap: post.Tonemap,
+    tonemap: Tonemap,
     /// The bloom slot's intensity, 0 when no effect filled the slot.
     bloom_intensity: f32,
     /// Colour in 0..1; `radius` and `end` as the vignette's smoothstep edges (`end` > `radius`); `intensity` 0 when off.
@@ -383,7 +386,7 @@ pub const CompositeLook = struct {
     /// `steps` is the number of quantization steps (levels - 1), 0 when off; `origin` is the dither origin modulo 8.
     posterize: struct { steps: u32, dither: f32, origin: [2]u32 },
     /// The tier's resolved effect flags.
-    effects: post.Effects,
+    effects: Effects,
 };
 
 /// What `draw` is given. The composite is drawn **inside a render pass the renderer owns** (`pass`, already open on the target, viewport and

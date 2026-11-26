@@ -523,13 +523,14 @@ test "a pipeline built for another format than the target's is not drawn: the bu
     var owner: Reinhard = .{};
     defer owner.deinit(rig.device);
     defer rig.drawer.releaseComposite(&owner);
-    const bgra8 = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
-    // The RGBA8 slot is built for a format that is not RGBA8, as if the format of a slot had changed and nothing rebuilt it.
-    var wrong: hp.EnsureParams = .{ .device = rig.device, .formats = .{ bgra8, bgra8, invalid } };
-    try owner.pipes.ensure(&wrong, host.shaders.post_composite_reinhard, 2, 1, &.{hp.slot_rgba8});
     const settings: Reinhard.Settings = .{};
     var params = plain_params;
     params.composite = owner.composite(&settings);
+    try rig.prepare(params.composite.?);
+    const bgra8 = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    // The RGBA8 slot is rebuilt for a format that is not RGBA8, as if the format of a slot had changed and nothing rebuilt it.
+    var wrong: hp.EnsureParams = .{ .device = rig.device, .formats = .{ bgra8, bgra8, invalid } };
+    try owner.pipes.ensure(&wrong, host.shaders.post_composite_reinhard, 2, 1, &.{hp.slot_rgba8});
     const stats = try rig.frame(scene, params, rig.pixels);
     try std.testing.expectEqualSlices(u8, baseline, rig.pixels);
     try std.testing.expectEqual(@as(usize, 1), stats.composite_overrides_skipped);
@@ -962,11 +963,6 @@ test "release: a released owner is not asked again at a format change, and relea
     try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra8 });
     try std.testing.expectEqual(@as(u32, 2), kept.ensured);
     try std.testing.expectEqual(@as(u32, 1), gone.ensured);
-    // A frame that still lists a released override draws the renderer's composite (its owner is its own business: here it is still alive).
-    const flat = [_]gpu.World{solid(0, 0, picture, picture, .{ .r = 90, .g = 90, .b = 90, .a = 255 })};
-    var params: gpu.PostParams = .{};
-    params.composite = gone.composite(&settings);
-    _ = try rig.frame(&flat, params, null);
     // Released and prepared again, it is asked again.
     try rig.prepare(gone.composite(&settings));
     try std.testing.expectEqual(@as(u32, 2), gone.ensured);
@@ -975,6 +971,39 @@ test "release: a released owner is not asked again at a format change, and relea
     try std.testing.expectEqual(@as(usize, 0), rig.drawer.composite_count);
     try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB });
     try std.testing.expectEqual(@as(u32, 2), kept.ensured);
+}
+
+test "a frame that still lists a released override is not offered to it: the renderer's composite draws, pixel for pixel, and it is counted" {
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    const baseline = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(baseline);
+    for ([_]Mode{ modes[0], modes[2] }) |mode| {
+        var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var rig = try Rig.init(&counter, mode.config);
+        defer rig.deinit();
+        _ = try rig.frame(scene, plain_params, baseline);
+        var owner: Reinhard = .{};
+        defer owner.deinit(rig.device);
+        const settings: Reinhard.Settings = .{};
+        var params = plain_params;
+        params.composite = owner.composite(&settings);
+        try rig.prepare(params.composite.?);
+        const live = try rig.frame(scene, params, rig.pixels);
+        try std.testing.expectEqual(@as(usize, 1), live.composite_overrides);
+        try std.testing.expect(!std.mem.eql(u8, baseline, rig.pixels));
+        // Released, the owner still alive with its pipelines built: it must not draw.
+        rig.drawer.releaseComposite(&owner);
+        const released = try rig.frame(scene, params, rig.pixels);
+        try std.testing.expectEqualSlices(u8, baseline, rig.pixels);
+        try std.testing.expectEqual(@as(usize, 0), released.composite_overrides);
+        try std.testing.expectEqual(@as(usize, 1), released.composite_overrides_skipped);
+        // Prepared again, it draws again.
+        try rig.prepare(params.composite.?);
+        defer rig.drawer.releaseComposite(&owner);
+        const again = try rig.frame(scene, params, rig.pixels);
+        try std.testing.expectEqual(@as(usize, 1), again.composite_overrides);
+    }
 }
 
 test "an owner prepared again at the same address, as another module type, is asked through its new ensure" {
@@ -1045,12 +1074,21 @@ test "a presented frame draws the override in the swapchain's slot and format (s
     var storage: [3]gpu.Layer = undefined;
     gpu.Guard.compose_open = true;
     defer gpu.Guard.compose_open = false;
-    _ = try rig.drawer.present(window, .{ .clear = clear, .layers = bracket(&flat, params, &storage) });
+    _ = rig.drawer.present(window, .{ .clear = clear, .layers = bracket(&flat, params, &storage) }) catch |err| switch (err) {
+        error.SwapchainUnavailable, error.SwapchainAcquire => return error.SkipZigTest,
+        else => return err,
+    };
     try std.testing.expectEqual(@as(u32, 1), spy.drawn);
     try std.testing.expect(!spy.seen_look);
     const format = rig.drawer.swapchain_format;
     try std.testing.expect(spy.seen_format == format);
-    try std.testing.expectEqual(if (format == hp.rgba) hp.slot_rgba8 else hp.slot_swapchain, spy.seen_slot);
+    // Which path this machine's swapchain exercised: an RGBA8 swapchain takes the RGBA8 slot, any other format the swapchain slot.
+    if (format == hp.rgba) {
+        std.debug.print("composite swapchain test: the swapchain is RGBA8, so this checked the RGBA8 slot, not the swapchain slot\n", .{});
+        try std.testing.expectEqual(hp.slot_rgba8, spy.seen_slot);
+    } else {
+        try std.testing.expectEqual(hp.slot_swapchain, spy.seen_slot);
+    }
     // The format the module's `ensure` was given for that slot is the swapchain's.
     try std.testing.expect(spy.formats[hp.slot_swapchain] == format);
 }
@@ -1089,4 +1127,15 @@ test "the renderer's values reach draw as a named, finite record: exposure, tone
     for ([_]f32{ b.vignette.radius, b.vignette.end, b.vignette.intensity, b.exposure, b.grain.strength, b.flash.amount, b.posterize.dither }) |v|
         try std.testing.expect(std.math.isFinite(v));
     try std.testing.expect(b.vignette.end > b.vignette.radius);
+    // A huge radius (softness 0) keeps a gap between its edges: the record's radius is bounded and `end` stays above it.
+    for ([_]f32{ 5000, 2e4, -2e4, 16, 15.9999 }) |radius| {
+        params.vignette.radius = radius;
+        params.vignette.softness = 0;
+        _ = try rig.frame(&flat, params, null);
+        const v = spy.seen_builtin.?.vignette;
+        std.testing.expect(v.end > v.radius and std.math.isFinite(v.radius) and std.math.isFinite(v.end) and @abs(v.radius) <= 16) catch |err| {
+            std.debug.print("radius {d}: record radius {d}, end {d}\n", .{ radius, v.radius, v.end });
+            return err;
+        };
+    }
 }

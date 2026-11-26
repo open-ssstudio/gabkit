@@ -1306,6 +1306,8 @@ pub const Drawer = struct {
     /// `accept` was logged.
     composite_prepared: [composite_slots]PreparedComposite = undefined,
     composite_count: usize = 0,
+    /// True while `refreshComposites` calls owners' `ensure`: `prepareComposite` and `releaseComposite` are not allowed from there.
+    composites_refreshing: bool = false,
     logged_composite_accept: bool = false,
     post: postfx.State = .{},
     /// The prepared frame has a world pass: `ensurePost` makes its targets before the command buffer.
@@ -2965,6 +2967,9 @@ pub const Drawer = struct {
     /// as skipped: the renderer's own composite draws).
     fn acceptComposite(drawer: *Drawer, c: hookpost.Composite, index: u32, size: [2]u32, main: Target, pixel_art: bool, through_look: bool) ?CompositeRef {
         if (std.debug.runtime_safety) std.debug.assert(c.vtable.tag == c.tag);
+        // An owner that is not registered (never prepared, or released) is not asked: it may be about to be freed. A headless drawer registers
+        // nobody (`prepareComposite` is a no-op there), so it offers every override and its digest is the GPU drawer's for a prepared one.
+        if (!drawer.headless and !drawer.compositeRegistered(c.owner)) return drawer.refuseComposite();
         const drawable: [2]u32 = .{ main.width, main.height };
         const format: sdl.SDL_GPUTextureFormat = if (through_look) dev.rgba else main.format;
         const params: hookpost.CompositeAccept = .{
@@ -2995,6 +3000,11 @@ pub const Drawer = struct {
             return null;
         }
         return .{ .owner = c.owner, .vtable = c.vtable, .at = @intCast(at), .len = @intCast(drawer.fx_bytes.items.len - at) };
+    }
+
+    fn compositeRegistered(drawer: *const Drawer, owner: *anyopaque) bool {
+        for (drawer.composite_prepared[0..drawer.composite_count]) |e| if (e.owner == owner) return true;
+        return false;
     }
 
     /// A composite override the frame cannot offer (post is off, or the bracket only lights): the renderer draws what it draws, and the override is counted.
@@ -4590,6 +4600,7 @@ pub const Drawer = struct {
         if (dev.Guard.composing()) return error.PostPreparedWhileComposing;
         if (std.debug.runtime_safety) std.debug.assert(composite.vtable.tag == composite.tag);
         if (drawer.headless) return;
+        std.debug.assert(!drawer.composites_refreshing); // not from an `ensure` the drawer is calling at a boundary
         if (!drawer.post.enabled) return error.PostNotEnabled;
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
@@ -4609,8 +4620,10 @@ pub const Drawer = struct {
 
     /// Forgets a composite override's owner (`prepareComposite`): the drawer stops calling its `ensure` at frame boundaries. Call it before the
     /// owner is freed (and before its `deinit`, which releases its GPU objects but cannot reach the drawer). Safe for an owner that was never
-    /// prepared, or already released. Any frame boundary; a frame that still lists the override draws the renderer's composite instead.
+    /// prepared, or already released. Any frame boundary, but never from inside an `ensure` the drawer calls at a boundary (`prepareComposite` neither);
+    /// a frame that still lists a released override is not offered to it: the renderer's composite draws and the frame counts it skipped.
     pub fn releaseComposite(drawer: *Drawer, owner: *anyopaque) void {
+        std.debug.assert(!drawer.composites_refreshing); // not from an `ensure` the drawer is calling at a boundary
         for (drawer.composite_prepared[0..drawer.composite_count], 0..) |e, i| {
             if (e.owner != owner) continue;
             drawer.composite_count -= 1;
@@ -4627,6 +4640,8 @@ pub const Drawer = struct {
         const formats = drawer.compositeFormats();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
+        drawer.composites_refreshing = true;
+        defer drawer.composites_refreshing = false;
         for (drawer.composite_prepared[0..drawer.composite_count]) |*e| {
             if (std.mem.eql(sdl.SDL_GPUTextureFormat, &e.formats, &formats)) continue;
             e.formats = formats;
@@ -5564,12 +5579,14 @@ pub const Drawer = struct {
             4 => .neutral_2d,
             else => .none,
         };
-        const end = f(u.shape[1], -1e4, 1e4, 1);
+        // The pixel's distance from the centre is 0 to 1.42: a radius beyond 16 means the same, and `end` stays distinguishable above it in fp32.
+        const radius = f(u.shape[0], -16, 16, 0);
+        const end = @max(f(u.shape[1], -1e4, 1e4, 1), radius + 1e-3);
         return .{
             .exposure = f(u.look[0], 0, 65000, 1),
             .tonemap = tonemap,
             .bloom_intensity = f(u.shape[2], 0, 1e6, 0),
-            .vignette = .{ .color = .{ f(u.vignette[0], 0, 1, 0), f(u.vignette[1], 0, 1, 0), f(u.vignette[2], 0, 1, 0) }, .intensity = f(u.vignette[3], 0, 1, 0), .radius = f(u.shape[0], -1e4, 1e4, 0), .end = end },
+            .vignette = .{ .color = .{ f(u.vignette[0], 0, 1, 0), f(u.vignette[1], 0, 1, 0), f(u.vignette[2], 0, 1, 0) }, .intensity = f(u.vignette[3], 0, 1, 0), .radius = radius, .end = end },
             .flash = .{ .color = .{ f(u.flash[0], 0, 1, 0), f(u.flash[1], 0, 1, 0), f(u.flash[2], 0, 1, 0) }, .amount = f(u.flash[3], 0, 1, 0) },
             .grade = .{ .strength = f(u.shape[3], 0, 1, 0), .lut_size = if (has_lut) @intFromFloat(f(u.grade[0], 0, 64, 0)) else 0, .nearest = u.grade[1] > 0, .dither = f(u.grade[2], 0, 1, 0) },
             .grain = .{ .strength = f(u.fx[0], 0, 1e6, 0), .seed = @intFromFloat(f(u.fx[1], 0, 16777215, 0)) },
