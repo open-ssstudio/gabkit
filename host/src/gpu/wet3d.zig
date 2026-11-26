@@ -106,7 +106,8 @@ pub const Wet3d = struct {
     /// wetness, and show the same reflections and ripples.
     pools: []const Pool = &.{},
     /// The occlusion map this scene asks for (wetness and puddles are masked by it: a point under a roof is dry). Null: the map an effect of
-    /// the scene asks for is used, and with none the whole scene is exposed. When both ask, this one decides the map (the effect samples it).
+    /// the scene asks for is used, and with none the whole scene is exposed. When both ask, this one decides the map (the effect samples it, whatever its window or resolution:
+    /// `Rain3d.wetFor` leaves it null so the effect's request decides).
     occlusion: ?Occlusion = null,
 };
 

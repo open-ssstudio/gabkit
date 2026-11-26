@@ -48,12 +48,15 @@ pub const Rain3d = struct {
     occlusion: ?Occlusion = .{},
     drops: Drops = .{},
 
-    /// `base` with `intensity` and `time` of this rain and the volume's floor, so the wet surfaces follow the rain.
+    /// `base` with `intensity` and `time` of this rain and the volume's floor, so the wet surfaces follow the rain. `occlusion` is cleared:
+    /// the effect's request (`Rain3d.occlusion`, sized to the volume and `prepare`d) decides the map, and the wet surfaces sample that one.
+    /// (A `Wet3d.occlusion` of your own, set after this call, would decide the map instead, with its own window and resolution.)
     pub fn wetFor(r: Rain3d, base: gpu.Wet3d) gpu.Wet3d {
         var w = base;
         w.intensity = r.intensity;
         w.time = r.time;
         w.floor = r.volume.floor;
+        w.occlusion = null;
         return w;
     }
 };
@@ -411,6 +414,17 @@ pub const RainEffect = struct {
         r.mask |= if (hint.fog) 3 else 1;
         try drawer.prepareSceneEffect(r, ensure, .{ 0, 0 });
         if (hint.resolution != 0) try drawer.prepareOcclusion(hint.resolution);
+    }
+
+    /// The pipelines built so far (streaks and splashes, plain and fogged, over every format slot): constant once `prepare` has run for the
+    /// formats the frames use. Tests and profilers watch it for a creation after the warm-up.
+    pub fn pipelineCount(r: *const RainEffect) u32 {
+        var n: u32 = 0;
+        for (r.sets) |set| {
+            for (set.streak) |pipe| n += @intFromBool(pipe != null);
+            for (set.splash) |pipe| n += @intFromBool(pipe != null);
+        }
+        return n;
     }
 
     fn count(r: *RainEffect, frame: u64) *Stats {

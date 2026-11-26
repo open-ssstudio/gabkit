@@ -154,6 +154,9 @@ test "non-finite rain values are sanitized, not propagated" {
     try testing.expectEqual(@as(f32, 3), w.time);
     try testing.expectEqual(@as(f32, 2), w.floor);
     try testing.expectEqual(@as(f32, 0.5), w.wetness);
+    // The effect's request decides the map: a base's own `occlusion` is cleared.
+    const owned = (env.Rain3d{}).wetFor(.{ .occlusion = .{ .resolution = 256, .reach = 10 } });
+    try testing.expect(owned.occlusion == null);
 }
 
 // -- the GPU half (lavapipe in CI) ------------------------------------------------------------------------------------------
@@ -202,7 +205,9 @@ test "the drops are drawn over the scene, in its pass, and the effect's map is s
     try testing.expectEqual(@as(u32, 0), st.occlusion_refused);
     try testing.expect(total(rig) > without);
     // Intensity 0 draws no drops: the frame is the wet scene's, byte for byte (the wet settings ask for the same map the effect does).
-    try shoot(rig, gpuScene(rig, &list, dry.wetFor(.{ .occlusion = .{ .resolution = 1024, .reach = 36, .range = 512 } }), &.{}));
+    var dry_wet = dry.wetFor(.{});
+    dry_wet.occlusion = .{ .resolution = 1024, .reach = 36, .range = 512 };
+    try shoot(rig, gpuScene(rig, &list, dry_wet, &.{}));
     const dry_pixels = rig.pixels;
     try shoot(rig, gpuScene(rig, &list, dry.wetFor(.{}), &.{rig.rain.effect(&dry)}));
     try testing.expectEqualSlices(u8, &dry_pixels, &rig.pixels);
@@ -244,11 +249,14 @@ test "a pre-warmed first rain frame creates nothing, and rain frames allocate no
     };
     try drawer.prepareLights(.{});
     try fx.prepare(&drawer, .{});
+    // `prepare` built the pipelines (a frame that built them itself would have to be caught below, so see them here) and the map.
+    const pipelines = fx.pipelineCount();
+    try testing.expect(pipelines > 0);
+    var plain = scene;
+    plain.wet = null;
+    plain.effects = &.{};
     // A frame without rain first builds the targets that are not the rain's (the depth of this size).
     {
-        var plain = scene;
-        plain.wet = null;
-        plain.effects = &.{};
         const layers = [_]gpu.Layer{.{ .scene3d = plain }};
         gpu.Guard.compose_open = true;
         defer gpu.Guard.compose_open = false;
@@ -284,4 +292,26 @@ test "a pre-warmed first rain frame creates nothing, and rain frames allocate no
     try testing.expectEqual(allocations, counter.allocations);
     try testing.expectEqual(resizes, counter.resize_index);
     try testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    try testing.expectEqual(pipelines, fx.pipelineCount());
+    // Rain on, off, on again (the game's weather changing): the off frames are the plain scene, the on frames come back to the same map
+    // and pipelines, and nothing is allocated or created on the way.
+    const toggled_allocations = counter.allocations;
+    const toggled_resizes = counter.resize_index;
+    const toggled = counters.*;
+    for (0..12) |i| {
+        const on = (i / 3) % 2 == 0;
+        const layers = [_]gpu.Layer{.{ .scene3d = if (on) scene else plain }};
+        {
+            gpu.Guard.compose_open = true;
+            defer gpu.Guard.compose_open = false;
+            _ = try drawer.render(target, .{ .layers = &layers });
+        }
+        try drawer.wait();
+        try testing.expectEqual(@as(u32, @intFromBool(on)), fx.stats(&drawer).scenes);
+    }
+    try testing.expectEqual(toggled_allocations, counter.allocations);
+    try testing.expectEqual(toggled_resizes, counter.resize_index);
+    try testing.expectEqual(toggled.violations, counters.violations);
+    try testing.expectEqual(toggled.textures_created, counters.textures_created);
+    try testing.expectEqual(pipelines, fx.pipelineCount());
 }

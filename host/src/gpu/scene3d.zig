@@ -1236,9 +1236,10 @@ pub const State = struct {
     /// The map holds a drawn frame (false after it is created), the frame of the last refresh and what that refresh covered.
     occ_valid: bool = false,
     occ_last: ?u64 = null,
-    /// The frame a scene was last granted the map in: a map is reused only when that was the frame before (a frame without it, or a
-    /// different scene in between, leaves it stale).
+    /// The frame and the scene index the map was last granted to: a map is reused only by the same scene on the frame after (a frame without
+    /// it, or a different scene in its place, leaves it stale).
     occ_seen: ?u64 = null,
+    occ_owner: ?u32 = null,
     occ_win: wet3d.Window = .{ .x = 0, .z = 0, .half = 1, .texel = 1 },
     occ_top: f32 = 0,
     occ_range: f32 = 1,
@@ -2624,7 +2625,7 @@ pub const State = struct {
             .refresh = o.refresh,
             .refresh_now = o.refresh_now,
         } else effects.occlusion) else effects.occlusion;
-        const occ_set: ?OccDraw = if (occ_request) |r| try s.acceptOcclusion(&scene, r, lit_surface, index, prim_bound) else null;
+        const occ_set: ?OccDraw = if (occ_request) |r| try s.acceptOcclusion(&scene, r, lit_surface, draws_end != draws_begin, index, prim_bound) else null;
         if (ao_set != null) {
             for (s.draws.items[draws_begin..draws_end]) |*d| {
                 s.noteAoDraw(d, lit_surface, fog_on);
@@ -4112,7 +4113,8 @@ pub const State = struct {
             s.shadow_mask |= shadowBit(kind, mask);
             s.shadow_draws.appendAssumeCapacity(.{ .kind = g.kind, .mesh = g.mesh, .prim = g.prim, .variant = g.variant, .first = first + g.base, .count = g.count, .aux = g.aux });
         }
-        s.stats.shadow_draws += @intCast(s.sh_groups.items.len);
+        // The occlusion map's groups are counted as `occlusion_draws` when drawn, not as shadow draws.
+        if (!occluders_only) s.stats.shadow_draws += @intCast(s.sh_groups.items.len);
         return .{ .begin = begin, .end = @intCast(s.shadow_draws.items.len), .count = casters };
     }
 
@@ -4368,17 +4370,19 @@ pub const State = struct {
     }
 
     /// Accepts the scene's request for the occlusion map: the first scene of the frame to ask owns it (the later ones, and a scene that is not lit,
-    /// are refused: `OccDraw.granted` false, `Stats.occlusion_refused`). Decides whether the map is drawn this frame and builds its casters (the
+    /// are refused: `OccDraw.granted` false, `Stats.occlusion_refused`; a scene that draws nothing is not granted either, but takes nothing
+    /// and is not counted). Decides whether the map is drawn this frame and builds its casters (the
     /// `Instance.occluder` instances, culled against the map's window). Creates no GPU object.
-    fn acceptOcclusion(s: *State, scene: *const Scene3d, in: wet3d.Request, lit_surface: bool, index: u32, prim_bound: usize) !OccDraw {
+    fn acceptOcclusion(s: *State, scene: *const Scene3d, in: wet3d.Request, lit_surface: bool, draws: bool, index: u32, prim_bound: usize) !OccDraw {
         const r = wet3d.sanitizedRequest(in);
+        if (!draws) return .{ .request = r, .granted = false };
         if (!lit_surface or s.occ_frame != null) {
             s.stats.occlusion_refused += 1;
             return .{ .request = r, .granted = false };
         }
         const res = r.resolution;
         const half = wet3d.mapHalf(r.reach);
-        const have = s.occ_valid and s.occ_size == res and s.occ_seen != null and s.occ_seen.? +% 1 == s.frame;
+        const have = s.occ_valid and s.occ_size == res and s.occ_seen != null and s.occ_seen.? +% 1 == s.frame and s.occ_owner == index;
         // A changed height range invalidates what the map holds.
         const moved = have and (s.occ_top != r.floor + r.range or s.occ_range != r.range);
         const stale = have and wet3d.mapStale(s.occ_win, r.centre, r.reach);
@@ -4400,6 +4404,7 @@ pub const State = struct {
         }
         s.occ_frame = index;
         s.occ_seen = s.frame;
+        s.occ_owner = index;
         s.occ_need = res;
         s.stats.occlusion_scenes += 1;
         s.stats.occlusion_bytes = @as(u64, res) * res * 4;
@@ -4768,7 +4773,7 @@ pub const State = struct {
             const fog_pass: ?hooks.FogPass = if (fog_texture) |volume| .{ .volume = volume, .sampler = s.fog_sampler.?, .apply = fog_apply } else null;
             var params = s.passParams(cmd, slot, &scene, occ, target, format, pw, ph, box, vp, view_proj, lit, cfog, fog_pass, solid, resolver);
             const list = s.effects.items[scene.effects_begin..scene.effects_end];
-            for (list) |e| if (e.vtable.draw_in_pass) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), &params, pass.?);
+            if (pass) |rp| for (list) |e| if (e.vtable.draw_in_pass) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), &params, rp);
             sdl.SDL_EndGPURenderPass(pass);
             pass_open = false;
             // The depth is stored and sampleable only when an effect asked for it (`Needs.depth`); one that did cannot draw without it.

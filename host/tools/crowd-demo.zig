@@ -2393,7 +2393,7 @@ fn checkRain(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, 
     try expect(peak > 0.7 and crowd_rain.Rain.flashAt(0.5) == 0, "the schedule flashes, and not at the start");
     // 6. The default schedule (every 8th frame): a frame between refreshes draws no map and looks like an every-frame render, and a
     // camera that leaves the window's margin makes the next frame draw it by itself. No texture is created on the way and R1 holds
-    // (the allocation count is asserted in tests/rain3d.zig, which owns a counting allocator).
+    // (the allocation count is asserted in tests/env3d/rain3d.zig and tests/wet3d.zig, which own a counting allocator).
     const counters = gpu.gpu_counters;
     const sched = base;
     var every = sched;
