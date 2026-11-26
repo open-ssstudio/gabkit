@@ -1936,8 +1936,10 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
 - Ground fog ([Ground fog](3d.md#ground-fog-g3-4d)): `ground-fog.vert` and `ground-fog.frag` (and `ground-fog-lit.frag`, the same source with
   `-DSHADOW`) with the include `ground-fog.glsl`, which declares the `Fog` block (the view-projection, the grid, the noise offsets, the disc,
   colour, camera, the sun, the disturbance's world rectangle and eight carvers, the scene's classic distance fog, plus the lit scene's shadow
-  fields) and `fogDepth`, the fog's height field. The vertex shader has no vertex input and there is no index buffer: the draw is `6 * resolution^2`
-  non-indexed vertices and a vertex's quad and corner come from `gl_VertexIndex`, so each scene draws its own resolution. Samplers are the noise
+  fields) and `fogDepth`, the fog's height field. The vertex shader has no vertex input: a vertex's position comes from `gl_VertexIndex`, over an
+  index buffer of (`resolution` + 1)^2 unique vertices (a cache of up to 4 resolutions, built by `prepareGroundFog` from `GroundFogHint.resolutions`;
+  `fwd.w` = 1) or, for a resolution not in it, `6 * resolution^2` non-indexed vertices (`fwd.w` = 0, counted in `Stats.ground_fog_unindexed`);
+  each scene draws its own resolution. Samplers are the noise
   (repeat, one level), the disturbance (clamp) and, in the fragment, the scene's depth, then the shadow atlas and the light buffer for the lit
   variant. Two pipelines per target format (plain and lit), created by `State.ensureGroundFog` at the frame boundary (`Drawer.prepareGroundFog`
   warms them), with a colour target only (straight alpha blend), no depth target and back-face culling; the scene's own pass is ended and the

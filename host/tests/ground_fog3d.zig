@@ -187,18 +187,37 @@ test "the noise texture is seamless, spans the range, and is the same bytes for 
     try testing.expect(worst_wrap <= worst_inside + 2);
 }
 
-test "scenes of one frame draw each their own grid resolution" {
-    const a = testing.allocator;
-    const rig = try Rig.init(a);
-    defer rig.deinit(a);
+test "the grid's indices are two counter-clockwise triangles a quad over (res + 1)^2 vertices" {
+    const res = 5;
+    const indices = try gpu.ground_fog_indices(testing.allocator, res);
+    defer testing.allocator.free(indices);
+    try testing.expectEqual(@as(usize, res * res * 6), indices.len);
+    const side = res + 1;
+    var area: f32 = 0;
+    var t: usize = 0;
+    while (t < indices.len) : (t += 3) {
+        var p: [3][2]f32 = undefined;
+        for (0..3) |k| {
+            try testing.expect(indices[t + k] < side * side);
+            p[k] = .{ @floatFromInt(indices[t + k] % side), @floatFromInt(indices[t + k] / side) };
+        }
+        const cross = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+        try testing.expect(cross < 0); // x right, z toward the viewer: counter-clockwise from above
+        area += @abs(cross) / 2;
+    }
+    try testing.expectEqual(@as(f32, res * res), area);
+}
+
+/// Two scenes of different resolutions in one frame and the pixels of each: their lift over the bare frame.
+fn twoResolutions(rig: *Rig, left_res: u16, right_res: u16) !struct { fogged: Shot, off: Shot } {
     const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
     var left = floorScene(topDown(), &list, solidFog());
     left.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
-    left.ground_fog.?.resolution = 160;
+    left.ground_fog.?.resolution = left_res;
     var right = left;
     right.viewport = .{ .x = 64, .y = 64, .width = 64, .height = 64 };
     right.clear = .depth; // a colour clear would wipe the first scene's viewport too
-    right.ground_fog.?.resolution = 64;
+    right.ground_fog.?.resolution = right_res;
     const both = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
     try rig.render(.{ .layers = &both });
     const fogged = rig.pixels;
@@ -206,12 +225,70 @@ test "scenes of one frame draw each their own grid resolution" {
     right.ground_fog = null;
     const bare = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
     try rig.render(.{ .layers = &bare });
-    const off = rig.pixels;
-    try testing.expect(lift(&fogged, &off, 0, 0, 64, 64) > 0);
-    try testing.expect(lift(&fogged, &off, 64, 64, 128, 128) > 0);
-    // Alternating the resolutions frame to frame never leaves a scene without fog.
-    try rig.render(.{ .layers = &both });
-    try testing.expect(sameShot(&rig.pixels, &fogged));
+    return .{ .fogged = fogged, .off = rig.pixels };
+}
+
+test "scenes of one frame draw each their own grid resolution, indexed when warmed and non-indexed when not, to the same pixels" {
+    const a = testing.allocator;
+    var warm_shot: Shot = undefined;
+    {
+        const rig = try Rig.init(a);
+        defer rig.deinit(a);
+        try rig.drawer.prepareGroundFog(.{ .shadows = false, .resolutions = &.{ 64, 160 } });
+        const shots = try twoResolutions(rig, 160, 64);
+        warm_shot = shots.fogged;
+        try testing.expect(lift(&shots.fogged, &shots.off, 0, 0, 64, 64) > 0);
+        try testing.expect(lift(&shots.fogged, &shots.off, 64, 64, 128, 128) > 0);
+        // (The counter is of the last render, which was the bare frame; the fogged frame's is read below.)
+    }
+    {
+        // Only 64 warmed: the 160 scene is drawn from vertex ids alone, counted, and looks the same.
+        const rig = try Rig.init(a);
+        defer rig.deinit(a);
+        try rig.drawer.prepareGroundFog(.{ .shadows = false, .resolutions = &.{64} });
+        const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+        var left = floorScene(topDown(), &list, solidFog());
+        left.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
+        left.ground_fog.?.resolution = 160;
+        var right = left;
+        right.viewport = .{ .x = 64, .y = 64, .width = 64, .height = 64 };
+        right.clear = .depth;
+        right.ground_fog.?.resolution = 64;
+        const both = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
+        try rig.render(.{ .layers = &both });
+        try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().ground_fog_unindexed);
+        try testing.expectEqual(@as(u32, 2), rig.drawer.scene3dStats().ground_fog_scenes);
+        try testing.expect(sameShot(&rig.pixels, &warm_shot));
+    }
+    {
+        // Nothing warmed but the default: every scene still draws.
+        const rig = try Rig.init(a);
+        defer rig.deinit(a);
+        const shots = try twoResolutions(rig, 160, 64);
+        try testing.expect(lift(&shots.fogged, &shots.off, 0, 0, 64, 64) > 0);
+        try testing.expect(lift(&shots.fogged, &shots.off, 64, 64, 128, 128) > 0);
+        try testing.expect(sameShot(&shots.fogged, &warm_shot));
+    }
+}
+
+test "alternating the resolutions frame to frame never leaves a scene without fog" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.drawer.prepareGroundFog(.{ .shadows = false, .resolutions = &.{ 64, 160 } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var first: ?Shot = null;
+    for (0..4) |frame| {
+        var scene = floorScene(topDown(), &list, solidFog());
+        scene.ground_fog.?.resolution = if (frame % 2 == 0) 64 else 160;
+        const shot = try shoot(rig, scene);
+        try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().ground_fog_scenes);
+        try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().ground_fog_unindexed);
+        try testing.expect(total(&shot) > 0);
+        if (frame % 2 == 0) {
+            if (first) |f| try testing.expect(sameShot(&f, &shot)) else first = shot;
+        }
+    }
 }
 
 // -- The pixels ----------------------------------------------------------------------------------------------------------------
@@ -455,14 +532,25 @@ test "the sun's cascades shadow the fog when shadows is on, and it does nothing 
     try testing.expect(rig.drawer.scene3dStats().shadow_views >= 2);
     // The shadow darkens the fog somewhere and brightens nothing.
     var darker: u32 = 0;
+    var fogged: u32 = 0;
+    var in_sun: u32 = 0;
     var i: usize = 0;
     while (i < lit.len) : (i += 4) {
         const sh: i32 = shadowed[i + 1];
         const li: i32 = lit[i + 1];
         try testing.expect(sh <= li + 1);
         if (sh + 12 < li) darker += 1;
+        if (li > 30) {
+            fogged += 1;
+            if (sh + 2 > li) in_sun += 1;
+        }
     }
     try testing.expect(darker > 30);
+    // And only the shadow: a lookup that darkened all the fog would pass the lower bound, so most of the fogged pixels (those the
+    // pillar's shadow cannot reach) must keep the unshadowed value to within 1 level.
+    try testing.expect(fogged > 2000);
+    try testing.expect(in_sun * 10 >= fogged * 9);
+    try testing.expect(darker * 4 < fogged);
     // Without `shadows` on the scene the unlit pipeline draws, and the flag does nothing.
     const plain = try shoot(rig, shadowScene(cam, &list, f, null));
     var off_flag = f;

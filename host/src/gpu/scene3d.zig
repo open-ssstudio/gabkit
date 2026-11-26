@@ -603,8 +603,16 @@ pub const SoftHint = struct {
     viewport: [2]u32 = .{ 0, 0 },
 };
 
-/// What `Drawer.prepareGroundFog` builds ahead of a frame with ground fog: the noise texture, the samplers and the pipelines (the grid is drawn from vertex ids, with no buffer).
+/// The grid resolutions whose index buffers `State` keeps (`GroundFogHint.resolutions`); a resolution beyond them is drawn non-indexed.
+pub const gfog_max_grids = 4;
+
+/// What `Drawer.prepareGroundFog` builds ahead of a frame with ground fog: the noise texture, the samplers, the pipelines and the index
+/// buffer of each grid resolution a scene will use.
 pub const GroundFogHint = struct {
+    /// The `GroundFog3d.resolution` values the game will draw (clamped to 32 to 512, at most `gfog_max_grids` distinct, the first ones win):
+    /// each gets an index buffer now (about 1.6 MB at 256), so its scenes draw indexed. A scene with another resolution still draws, from
+    /// vertex ids alone (`Stats.ground_fog_unindexed`): the vertex shader then runs 6 times a quad instead of about once.
+    resolutions: []const u32 = &.{256},
     /// Whether they take the sun's shadow (the lit pipeline; call `prepareLights` for the atlas).
     shadows: bool = true,
     /// The world target's size in physical pixels (`Drawer.worldPixels`; 0: unknown): when set, the readable depth texture the fog samples
@@ -721,6 +729,7 @@ const GroundFogUniform = extern struct {
     cfog: ClassicFogUniform = .{},
 };
 /// A scene's ground fog as `addScene` built it (all that does not depend on the target).
+const GfogGrid = struct { res: u32 = 0, buffer: ?*sdl.SDL_GPUBuffer = null };
 const GroundFogDraw = struct { frag: GroundFogUniform, resolution: u32, shadows: bool, field: ?Texture = null };
 
 /// The VAT vertex shader's uniform (pbr-vat.vert): draw is first instance, 0, vertices per frame and the primitive's first
@@ -1138,6 +1147,8 @@ pub const Stats = struct {
     distance_fog_scenes: u32 = 0,
     /// Scenes with a `ground_fog` that draws something (any number per frame).
     ground_fog_scenes: u32 = 0,
+    /// Of those, the scenes drawn without an index buffer because their resolution was not in `GroundFogHint.resolutions`.
+    ground_fog_unindexed: u32 = 0,
     fog_refused: u32 = 0,
     fog_unsupported: u32 = 0,
     /// Fog scenes whose `FogModulation` was ignored: an array texture cannot be bound as the 2D modulation.
@@ -1229,9 +1240,11 @@ pub const State = struct {
     bb_textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
     stats: Stats = .{},
 
-    /// The ground fog's pipelines some frame has needed (bit 0 without the sun shadow, bit 1 with), and what `ensureGroundFog` built
-    /// (all together or not at all): the noise texture, the 1 x 1 disturbance texture a simulation will replace, and the samplers.
+    /// The ground fog's pipelines some frame has needed (bit 0 without the sun shadow, bit 1 with), and what `ensureGroundFog` built:
+    /// the noise texture, the 1 x 1 disturbance texture a simulation will replace and the samplers (all together or not at all), and the
+    /// index buffers of the grid resolutions `prepareGroundFog` was given (`res` 0: free).
     gfog_mask: u8 = 0,
+    gfog_grids: [gfog_max_grids]GfogGrid = @splat(.{}),
     gfog_noise: ?*sdl.SDL_GPUTexture = null,
     gfog_zero: ?*sdl.SDL_GPUTexture = null,
     gfog_samplers: [2]?*sdl.SDL_GPUSampler = @splat(null),
@@ -1357,6 +1370,7 @@ pub const State = struct {
             for (s.ao_depth_pipes) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             if (s.gfog_noise) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (s.gfog_zero) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            for (s.gfog_grids) |grid| if (grid.buffer) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (s.atlas) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (s.atlas_sampler) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
             if (s.fog_sampler) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
@@ -4721,6 +4735,48 @@ pub const State = struct {
         return texture;
     }
 
+    /// The grid's index buffer: `res` x `res` quads over (res + 1)^2 vertices, two counter-clockwise (seen from above) triangles each.
+    /// The vertex shader finds a vertex's position from its id.
+    pub fn groundFogIndices(a: std.mem.Allocator, res: u32) ![]u32 {
+        const out = try a.alloc(u32, res * res * 6);
+        const side = res + 1;
+        var at: usize = 0;
+        for (0..res) |gz| for (0..res) |gx| {
+            const v00: u32 = @intCast(gz * side + gx);
+            const v01 = v00 + side;
+            const quad = [6]u32{ v00, v01, v00 + 1, v00 + 1, v01, v01 + 1 };
+            @memcpy(out[at..][0..6], &quad);
+            at += 6;
+        };
+        return out;
+    }
+
+    /// Builds the index buffer of `res` into a free cache entry (nothing when it is there or the cache is full). Frame boundary only.
+    fn ensureGroundFogGrid(s: *State, device: dev.Device, res: u32) !void {
+        var free: ?*GfogGrid = null;
+        for (&s.gfog_grids) |*g| {
+            if (g.res == res) return;
+            if (g.res == 0 and free == null) free = g;
+        }
+        const slot = free orelse return;
+        const indices = try groundFogIndices(s.a, res);
+        defer s.a.free(indices);
+        const bytes = std.mem.sliceAsBytes(indices);
+        const buffer = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_INDEX, .size = @intCast(bytes.len) }) orelse return error.BufferCreation;
+        errdefer sdl.SDL_ReleaseGPUBuffer(device.handle, buffer);
+        const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, @intCast(bytes.len));
+        defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
+        const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
+        @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes.len], bytes);
+        sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
+        const cmd = try device.command();
+        const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+        sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = staging }, &.{ .buffer = buffer, .size = @intCast(bytes.len) }, false);
+        sdl.SDL_EndGPUCopyPass(copy);
+        if (!device.submit(cmd)) return error.GpuSubmit;
+        slot.* = .{ .res = res, .buffer = buffer };
+    }
+
     /// Builds what the ground fog draws with, for the scenes this frame added (and `prepareGroundFog`): the textures once, the pipelines of the formats the drawer has built. Frame boundary only (`stage` runs it).
     fn ensureGroundFog(s: *State, device: dev.Device) !void {
         if (s.gfog_mask == 0) return;
@@ -4769,10 +4825,11 @@ pub const State = struct {
         }) orelse error.PipelineCreation;
     }
 
-    /// Builds the ground fog's textures, grid and pipelines now (`Drawer.prepareGroundFog`). Frame boundary only.
+    /// Builds the ground fog's textures, index buffers and pipelines now (`Drawer.prepareGroundFog`). Frame boundary only.
     pub fn prepareGroundFog(s: *State, device: dev.Device, hint: GroundFogHint) !void {
         s.gfog_mask |= if (hint.shadows) 3 else 1;
         try s.ensureGroundFog(device);
+        for (hint.resolutions) |r| try s.ensureGroundFogGrid(device, std.math.clamp(r, 32, 512));
         if (hint.viewport[0] > 0 and hint.viewport[1] > 0) _ = try s.depthFor(device, hint.viewport[0], hint.viewport[1], true);
     }
 
@@ -4796,6 +4853,11 @@ pub const State = struct {
         u.screen[1] = @floatFromInt(ph);
         u.screen[2] = if (shadowed) 1 else 0;
         u.shading[3] = encoding;
+        var grid: ?*sdl.SDL_GPUBuffer = null;
+        for (s.gfog_grids) |entry| if (entry.res == g.resolution) {
+            grid = entry.buffer;
+        };
+        u.fwd[3] = if (grid != null) 1 else 0; // the vertex shader reads unique vertices (indexed) or 6 a quad
         if (shadowed) {
             const e = scene.lit_extra;
             u.lit_info = e.lit_info;
@@ -4821,8 +4883,14 @@ pub const State = struct {
         };
         sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (shadowed) 4 else 3);
         if (shadowed) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &s.bufs[slot].lit.buffer, 1);
-        // Two triangles a quad from vertex ids alone (`ground-fog.vert`): the scene's own resolution, no shared buffer.
-        sdl.SDL_DrawGPUPrimitives(pass, g.resolution * g.resolution * 6, 1, 0, 0);
+        if (grid) |buffer| {
+            sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = buffer }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            sdl.SDL_DrawGPUIndexedPrimitives(pass, g.resolution * g.resolution * 6, 1, 0, 0, 0);
+        } else {
+            // A resolution `prepareGroundFog` did not get: two triangles a quad from vertex ids alone (`ground-fog.vert`), no creation mid-frame.
+            s.stats.ground_fog_unindexed += 1;
+            sdl.SDL_DrawGPUPrimitives(pass, g.resolution * g.resolution * 6, 1, 0, 0);
+        }
     }
 
     /// The material's five textures, for a lit scene the shadow atlas with its comparison sampler as the sixth, for a fogged

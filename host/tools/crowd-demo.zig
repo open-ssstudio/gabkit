@@ -42,7 +42,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--seed N]] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--no-grid] [--seed N]] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -999,6 +999,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var iso = false;
     var ground = false;
     var ground_ref = false;
+    var ground_unindexed = false;
     var ground_seed: u32 = gf_seed;
     var seed_given = false;
     var effects_off = false;
@@ -1066,6 +1067,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             iso = true;
         } else if (std.mem.eql(u8, arg, "--ground-fog")) {
             ground = true;
+        } else if (std.mem.eql(u8, arg, "--no-grid")) {
+            ground_unindexed = true;
         } else if (std.mem.eql(u8, arg, "--ref")) {
             ground = true;
             ground_ref = true;
@@ -1137,7 +1140,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
     if (ground) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
-    if (ground) try drawer.prepareGroundFog(.{ .shadows = true, .viewport = world_px }); // the noise, samplers, both pipelines and the sampled depth before the first frame
+    if (ground) try drawer.prepareGroundFog(.{ .shadows = true, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} }); // the noise, samplers, both pipelines and the sampled depth before the first frame
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {
@@ -1227,7 +1230,7 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
             @as(f64, @floatFromInt(info.bytes)) / 1048576.0, scene.fog_scenes, scene.fog_refused, scene.fog_unsupported,
         });
     }
-    if (demo.gfog) std.debug.print("  ground fog: {d} scenes ({s} camera, {s})\n", .{ scene.ground_fog_scenes, if (demo.iso) "orthographic" else "perspective", if (demo.effectsOn()) "on" else "off" });
+    if (demo.gfog) std.debug.print("  ground fog: {d} scenes ({s} camera, {s}, {d} drawn non-indexed)\n", .{ scene.ground_fog_scenes, if (demo.iso) "orthographic" else "perspective", if (demo.effectsOn()) "on" else "off", scene.ground_fog_unindexed });
     if (demo.classic != .none) std.debug.print("  classic fog: {d} scenes ({s}, per-vertex {s}); the volumetric fog: {d} scenes\n", .{ scene.distance_fog_scenes, @tagName(demo.classic), if (demo.classic == .retro) "on" else "off", scene.fog_scenes });
     if (demo.ao or demo.dof != .none) {
         std.debug.print("  ao pipelines: {d}\n", .{drawer.aoInfo().pipelines});
@@ -1962,11 +1965,13 @@ fn groundShot(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8
     try target.readRgba(px);
 }
 
-const ShadowProbe = struct { drop: i32, lit: [3]u8, shadowed: [3]u8, darkened: usize };
+const ShadowProbe = struct { drop: i32, lit: [3]u8, shadowed: [3]u8, darkened: usize, fogged: usize };
 
 /// The box whose shadow, 0.4 m up, lies on the thickest fog: its pixel with the sun's shadow on the fog and with it off (`sun_lit = false`),
-/// and how many pixels of the whole frame the fog's shadow darkens by more than 2 levels of luma.
-fn shadowProbe(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, other: []u8, t: f32) !ShadowProbe {
+/// how many pixels of the frame the fog's shadow darkens by more than 2 levels of luma (`darkened`), and how many pixels the fog covers at
+/// all (`fogged`: brighter than the same frame without fog by more than 8 levels; `off` is scratch for that frame), so the shadow can be
+/// bounded from above: a lookup that shadows every fog pixel is as wrong as one that shadows none.
+fn shadowProbe(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, other: []u8, off: []u8, t: f32) !ShadowProbe {
     const w: usize = target.width;
     const h: usize = target.height;
     const vp: g3.Viewport = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
@@ -1975,10 +1980,13 @@ fn shadowProbe(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u
     const sun = Vec3.init(gf_sun[0], gf_sun[1], gf_sun[2]).normalize(Vec3.unit_y);
     try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = pitch, .yaw = yaw, .carve = false });
     try groundShot(drawer, target, demo, other, .{ .t = t, .pitch = pitch, .yaw = yaw, .carve = false, .sun_lit = false });
-    var out: ShadowProbe = .{ .drop = -1000, .lit = .{ 0, 0, 0 }, .shadowed = .{ 0, 0, 0 }, .darkened = 0 };
+    try groundShot(drawer, target, demo, off, .{ .t = t, .off = true, .pitch = pitch, .yaw = yaw, .carve = false });
+    var out: ShadowProbe = .{ .drop = -1000, .lit = .{ 0, 0, 0 }, .shadowed = .{ 0, 0, 0 }, .darkened = 0, .fogged = 0 };
     var k: usize = 0;
     while (k < w * h) : (k += 1) {
-        if (@as(i32, lumaOf(other[k * 4 ..][0..3].*)) - @as(i32, lumaOf(px[k * 4 ..][0..3].*)) > 2) out.darkened += 1;
+        const unshadowed: i32 = lumaOf(other[k * 4 ..][0..3].*);
+        if (unshadowed - @as(i32, lumaOf(px[k * 4 ..][0..3].*)) > 2) out.darkened += 1;
+        if (unshadowed - @as(i32, lumaOf(off[k * 4 ..][0..3].*)) > 8) out.fogged += 1;
     }
     for (gf_boxes) |box| {
         const top = Vec3.init(box[0], box[3], box[1]);
@@ -1987,7 +1995,7 @@ fn shadowProbe(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u
         const l = windowMean(other, w, h, at.x, at.y, 3);
         const sd = windowMean(px, w, h, at.x, at.y, 3);
         const drop = @as(i32, lumaOf(l)) - @as(i32, lumaOf(sd));
-        if (drop > out.drop) out = .{ .drop = drop, .lit = l, .shadowed = sd, .darkened = out.darkened };
+        if (drop > out.drop) out = .{ .drop = drop, .lit = l, .shadowed = sd, .darkened = out.darkened, .fogged = out.fogged };
     }
     return out;
 }
@@ -2124,16 +2132,19 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     }
 
     // The sun's shadow: a box's shadow falls on the fog's surface (0.4 m up) and darkens it against the same frame with the shadow off.
-    const probe = try shadowProbe(drawer, target, demo, px, other, t);
+    const probe = try shadowProbe(drawer, target, demo, px, other, off, t);
     const lit = probe.lit;
     const shadowed = probe.shadowed;
     try expect(demo.iso or lumaOf(shadowed) + 1 < lumaOf(lit), "the sun's shadow darkens the fog under a box");
     // Over the whole frame (both cameras): the boxes' and pillar's shadows darken hundreds of fog pixels, not one window.
     try expect(probe.darkened >= (if (demo.iso) @as(usize, 200) else 1000), "the sun's shadow darkens many fog pixels");
+    // ... and only some of them: the sun is on most of the fog, so the shadow stays a minority of what the fog covers.
+    try expect(probe.fogged >= w * h / 8, "the fog covers a good part of the frame");
+    try expect(probe.darkened * 4 <= probe.fogged, "the sun's shadow darkens only part of the fog");
     try expect(meanLuma(px) + 0.05 < meanLuma(other), "shadows darken the fog overall");
 
     std.debug.print("crowd-demo ground fog check ({s}): passed ({d} of {d} heroes submerged; hole {any} vs {any} vs {any} clear; shadow {any} vs {any} lit", .{
         if (demo.iso) "iso" else "perspective", submerged.feet, gf_heroes, hole, plain, clear_floor, shadowed, lit,
     });
-    std.debug.print(")\n", .{});
+    std.debug.print("; shadow pixels {d} of {d} fogged)\n", .{ probe.darkened, probe.fogged });
 }

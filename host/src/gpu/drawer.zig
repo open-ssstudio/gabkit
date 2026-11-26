@@ -99,6 +99,7 @@ pub const ground_fog_max_carvers = s3.ground_fog_max_carvers;
 /// The ground fog's CPU half, which the tests pin: its seamless noise texture (`ground_fog_noise_size` squared bytes for a seed) and the
 /// grid's index list for `res` quads a side.
 pub const ground_fog_noise = s3.State.groundFogNoise;
+pub const ground_fog_indices = s3.State.groundFogIndices;
 pub const ground_fog_noise_size = s3.State.gfog_noise_size;
 pub const DistanceFogCurve3d = s3.DistanceFogCurve;
 pub const DistanceFogMetric3d = s3.DistanceFogMetric;
@@ -4053,8 +4054,8 @@ pub const Drawer = struct {
         try drawer.scene.prepareSoft(drawer.device, hint);
     }
 
-    /// Builds what scenes with `Scene3d.ground_fog` need, now: the noise texture, the grid's index buffer for `hint.resolution` and the
-    /// ground fog pipelines (with the sun shadow when `hint.shadows`; call `prepareLights` for its atlas), so the first fogged frame
+    /// Builds what scenes with `Scene3d.ground_fog` need, now: the noise texture, an index buffer for each of `hint.resolutions` (a scene with another resolution
+    /// draws non-indexed) and the ground fog pipelines (with the sun shadow when `hint.shadows`; call `prepareLights` for its atlas), so the first fogged frame
     /// creates nothing (docs/3d.md "Ground fog (G3-4d)"). It calls `prepare3d` first; call it again after the swapchain format is known
     /// if the first call ran before the window's first frame. Frame boundary only (`error.Scene3dPreparedWhileComposing`); idempotent;
     /// a no-op on a headless drawer.

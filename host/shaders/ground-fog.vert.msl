@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 04db011e826be4abfb4a655c1395f0f3e23297a62ca60ece92d2bdc6be3aab05
+// GabKit source SHA-256: 18ccb1096c2f7f5c76d932f81215d93ef34965888f7bb7c20d3e26e9c636f33c
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -123,11 +123,20 @@ vertex main0_out main0(constant Fog& _41 [[buffer(0)]], texture2d<float> t_noise
     main0_out out = {};
     uint res = uint(_41.grid.w);
     uint id = uint(int(gl_VertexIndex));
-    uint quad = id / 6u;
-    uint corner = id % 6u;
-    uint cx = uint(((corner == 2u) || (corner == 3u)) || (corner == 5u));
-    uint cz = uint(((corner == 1u) || (corner == 4u)) || (corner == 5u));
-    float2 cell = float2(float((quad % res) + cx), float((quad / res) + cz));
+    float2 cell;
+    if (_41.fwd.w > 0.5)
+    {
+        uint side = res + 1u;
+        cell = float2(float(id % side), float(id / side));
+    }
+    else
+    {
+        uint quad = id / 6u;
+        uint corner = id % 6u;
+        uint cx = uint(((corner == 2u) || (corner == 3u)) || (corner == 5u));
+        uint cz = uint(((corner == 1u) || (corner == 4u)) || (corner == 5u));
+        cell = float2(float((quad % res) + cx), float((quad / res) + cz));
+    }
     float2 xz = _41.grid.xy + (((cell / float2(_41.grid.w)) - float2(0.5)) * _41.grid.z);
     float2 param = xz;
     float3 world = float3(xz.x, (_41.look.y + 0.0199999995529651641845703125) + fogDepth(param, t_noise, t_noiseSmplr, _41, t_disturb, t_disturbSmplr), xz.y);
