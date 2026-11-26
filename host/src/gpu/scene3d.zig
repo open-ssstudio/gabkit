@@ -44,7 +44,12 @@ pub const MeshId = enum(u32) { _ };
 
 /// What a scene does to the target before drawing. Depth is always cleared (to 0: reversed-Z); `color_depth` also clears
 /// the whole target, not only the viewport.
-pub const Clear = union(enum) { none, depth, color_depth: draw.Color };
+///
+/// `fog` is `color_depth` with the colour of the scene's `distance_fog`, encoded exactly as the shaders encode a fully fogged
+/// surface on this target (sRGB on an 8-bit target, gamma 2.2 on the HDR world, nothing for `Lighting.output = .linear`), so the
+/// background and the fogged horizon are one colour on screen through the tonemap and the grade (docs/3d.md "Distance fog").
+/// Without a `distance_fog` it only clears depth, like `.depth`.
+pub const Clear = union(enum) { none, depth, color_depth: draw.Color, fog };
 
 pub const Sun = struct {
     /// The direction the light travels (from the sun to the scene). Need not be normalised.
@@ -279,6 +284,94 @@ pub const Fog3d = struct {
     history_reset: bool = false,
 };
 
+/// The ramp of a classic distance fog between `start` and `end` (`DistanceFog3d.curve`).
+pub const DistanceFogCurve = enum {
+    /// Straight from 0 at `start` to the full amount at `end`: the N64 fog.
+    linear,
+    /// `1 - exp(-density * t)` over the ramp `t` (0 at `start`, 1 at `end`), scaled so it still ends at the full amount: a quick
+    /// start that flattens out. Small densities approach `linear`.
+    exp,
+    /// `1 - exp(-(density * t)^2)`, scaled the same: a slow start that closes in toward `end`.
+    exp2,
+};
+
+/// What distance the classic fog measures (`DistanceFog3d.distance`).
+pub const DistanceFogMetric = enum {
+    /// The distance from the eye to the point: the fog does not change when the camera turns in place, and an object does not slide
+    /// in or out of it toward the screen edges. An orthographic camera has no eye, so it uses `depth`.
+    radial,
+    /// The planar distance along the view axis (the view depth), as an N64 fog was: the fog is thinner toward the screen edges
+    /// than the same distance along a ray, and an object at the edge of the view swims as the camera turns.
+    depth,
+};
+
+/// Classic distance fog of a scene, the cheap per-scene fog of N64-era games (docs/3d.md "Distance fog"): one flat colour, nothing
+/// up to `start`, a ramp, and a surface at `end` or beyond is that colour (times `max_opacity`). It is applied to the shaded colour
+/// of every 3D fragment (static, skinned and VAT meshes, opaque, mask and blended, lit and unlit, and billboards) after the lighting,
+/// the occlusion and the volumetric fog, as `mix(color, fog.color, factor)`; a blended fragment keeps its alpha. Null on
+/// `Scene3d.distance_fog` adds nothing and renders byte-identically to before. Inputs are sanitised like the volumetric fog's:
+/// non-finite values fall back to the defaults and the limits below apply.
+pub const DistanceFog3d = struct {
+    /// Linear, the space the scene renders in (0 to 64 a channel). To match the background use `Clear.fog`.
+    color: [3]f32 = .{ 0.6, 0.65, 0.7 },
+    /// Metres of distance (see `distance`) where the fog starts (0 to 1e6) and where it is complete (`start` + 0.001 to 1e7).
+    start: f32 = 10,
+    end: f32 = 100,
+    curve: DistanceFogCurve = .linear,
+    /// The shape of `exp` and `exp2` (0.05 to 32; ignored by `linear`).
+    density: f32 = 3,
+    /// Radial by default: the fog is a function of the distance to the camera, so it does not swim as the camera turns, and a
+    /// ground that reaches `end` metres around the eye is enough to hide its edge. `depth` is the N64's.
+    distance: DistanceFogMetric = .radial,
+    /// The most fog there is, 0 to 1. Below 1 the horizon never reaches the fog colour; 0 turns the fog off.
+    max_opacity: f32 = 1,
+    /// Compute the factor in the vertex stage and interpolate it across the triangle: the soft, coarse fog of a large N64 polygon (a
+    /// vertex that is already past `end` fogs the whole long edge). False: per pixel.
+    per_vertex: bool = false,
+
+    /// This fog with every field inside its limits (non-finite values take the defaults).
+    pub fn sanitized(in: DistanceFog3d) DistanceFog3d {
+        const d: DistanceFog3d = .{};
+        var f = in;
+        for (&f.color, d.color) |*c, fallback| c.* = std.math.clamp(if (std.math.isFinite(c.*)) c.* else fallback, 0, 64);
+        f.start = std.math.clamp(if (std.math.isFinite(f.start)) f.start else d.start, 0, 1e6);
+        f.end = std.math.clamp(if (std.math.isFinite(f.end)) f.end else d.end, f.start + 0.001, 1e7);
+        f.density = std.math.clamp(if (std.math.isFinite(f.density)) f.density else d.density, 0.05, 32);
+        f.max_opacity = std.math.clamp(if (std.math.isFinite(f.max_opacity)) f.max_opacity else d.max_opacity, 0, 1);
+        return f;
+    }
+
+    /// What the shaders mix at distance `d` (the CPU reference of `classic-fog.glsl`): 0 up to `start`, `max_opacity` from `end`.
+    pub fn factor(in: DistanceFog3d, distance_m: f32) f32 {
+        const f = in.sanitized();
+        const t = std.math.clamp((distance_m - f.start) / (f.end - f.start), 0, 1);
+        if (!(t < 1)) return f.max_opacity;
+        const shaped = switch (f.curve) {
+            .linear => t,
+            .exp => (1 - @exp(-f.density * t)) / (1 - @exp(-f.density)),
+            .exp2 => (1 - @exp(-(f.density * t) * (f.density * t))) / (1 - @exp(-f.density * f.density)),
+        };
+        return @min(shaped, 1) * f.max_opacity;
+    }
+
+    /// The colour a fully fogged fragment is written as on a target: what `Clear.fog` clears to. `float_target` is the HDR world
+    /// (RGBA16F: gamma 2.2, unclamped), else an 8-bit target (sRGB, clamped); `Lighting.output = .linear` writes it raw.
+    pub fn encoded(in: DistanceFog3d, float_target: bool, output: Output) [3]f32 {
+        const f = in.sanitized();
+        var out: [3]f32 = undefined;
+        for (&out, f.color) |*o, c| o.* = switch (output) {
+            .linear => c,
+            .srgb => if (float_target) std.math.pow(f32, @max(c, 0), 1.0 / 2.2) else linearToSrgbScalar(c),
+        };
+        return out;
+    }
+};
+
+fn linearToSrgbScalar(v: f32) f32 {
+    const c = std.math.clamp(v, 0, 1);
+    return if (c < 0.0031308) c * 12.92 else 1.055 * std.math.pow(f32, c, 1.0 / 2.4) - 0.055;
+}
+
 /// What `Drawer.prepareFog` should get ready: the fog pipelines (the unlit and billboard ones always, the lit ones, skinned and VAT
 /// on request), the volumes for a viewport of `viewport` physical pixels at `quality` and the lit chunk a fog scene uses (the
 /// shadow atlas at its least size), so the first fogged frame creates nothing. Call `Drawer.prepareLights` too for a scene
@@ -400,6 +493,10 @@ pub const Scene3d = struct {
     /// Volumetric fog lit by the sun, the lights and the ambient and drawn into every pass of the scene. Null: none. One fogged
     /// scene per frame shares the volume; a second one draws unfogged (`Stats.fog_refused`).
     fog: ?Fog3d = null,
+    /// Classic distance fog (see `DistanceFog3d`): one flat colour by distance, over every 3D fragment, after the volumetric fog if
+    /// the scene has both. Unlike `fog` it needs no compute, no volume and no pipeline of its own, works in several scenes of a
+    /// frame and in UI 3D views, and is the fog to use where `fog` is unsupported. Null: none.
+    distance_fog: ?DistanceFog3d = null,
     /// Screen-space ambient occlusion, applied to the ambient light before the fog. Null: none. One scene per frame has it; a
     /// second one draws without (`Stats.ao_refused`).
     ao: ?Ao3d = null,
@@ -439,10 +536,26 @@ const MaterialUniform = extern struct {
 };
 
 /// The vertex uniform (set 1, binding 0) of both vertex shaders and the fragment scene block of pbr.frag.
-const VertexUniform = extern struct { view_proj: [16]f32, draw: [4]u32 };
+const VertexUniform = extern struct { view_proj: [16]f32, draw: [4]u32, cfog: ClassicFogUniform = .{} };
+/// The classic distance fog's block (`ClassicFog` in classic-fog.glsl): the last member of the scene block of every 3D vertex and
+/// fragment shader. All zero is the fog off; a vertex shader gets it only in a per-vertex fog's scene.
+const ClassicFogUniform = extern struct {
+    /// Linear fog colour, and the largest amount (0: off).
+    color: [4]f32 = @splat(0),
+    /// Start, 1 / (end - start), the curve (0 linear, 1 exp, 2 exp2) and the density.
+    curve: [4]f32 = @splat(0),
+    /// 1 for the eye distance, 1 for per-vertex, the target's output encoding (set at encode), the exp normaliser.
+    mode: [4]f32 = @splat(0),
+    /// The view depth of a world point is dot(view_z.xyz, p) + view_z.w.
+    view_z: [4]f32 = @splat(0),
+    eye: [4]f32 = @splat(0),
+};
+/// What the fragment shaders take in slot 0: the scene block, then the classic fog (the lit shaders' fields sit between).
+const SceneFull = extern struct { base: SceneUniform, cfog: ClassicFogUniform };
+const LitFull = extern struct { base: LitUniform, cfog: ClassicFogUniform };
 /// The VAT vertex shader's uniform (pbr-vat.vert): draw is first instance, 0, vertices per frame and the primitive's first
 /// vertex in a frame; then the quantisation box.
-const VatUniform = extern struct { view_proj: [16]f32, draw: [4]u32, bound_min: [4]f32, bound_size: [4]f32 };
+const VatUniform = extern struct { view_proj: [16]f32, draw: [4]u32, bound_min: [4]f32, bound_size: [4]f32, cfog: ClassicFogUniform = .{} };
 const SceneUniform = extern struct {
     sun_dir: [4]f32,
     sun_color: [4]f32,
@@ -759,6 +872,11 @@ pub const SceneDraw = struct {
     shadow_end: u32 = 0,
     /// The scene has the frame's fog: its passes draw through the fog pipelines.
     fog: bool = false,
+    /// The scene's classic distance fog (all zero: none), whether the vertex stage computes its factor, and whether `Clear.fog`
+    /// clears the colour (the scene has a distance fog at all, even one with no opacity).
+    cfog: ClassicFogUniform = .{},
+    cfog_per_vertex: bool = false,
+    cfog_clear: ?[3]f32 = null,
     /// The scene keeps its depth for the effects layers after it.
     soft: bool = false,
     /// The occlusion and depth of field the scene was accepted with (sanitised), with what their passes need: the projection
@@ -829,6 +947,8 @@ pub const Stats = struct {
     /// Fog: scenes drawn with fog, scenes whose fog was refused (a second fogged scene in the frame) or unsupported (the
     /// device lacks compute or RGBA16F storage volumes, or the fog pipelines failed), the grid and the volumes' bytes.
     fog_scenes: u32 = 0,
+    /// Scenes with a classic `distance_fog` (any number per frame; none is refused or unsupported).
+    distance_fog_scenes: u32 = 0,
     fog_refused: u32 = 0,
     fog_unsupported: u32 = 0,
     /// Fog scenes whose `FogModulation` was ignored: an array texture cannot be bound as the 2D modulation.
@@ -1646,7 +1766,8 @@ pub const State = struct {
         }
         const sprite = [2][2][]const u8{ host.shaders.billboard, host.shaders.billboard_blend };
         for (sprite, 0..) |files, blend| {
-            const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+            // The sprite; the classic fog's block is the only fragment uniform.
+            const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             made.billboard[blend] = try createBillboard(device, bvs, fs, format, blend == 1);
         }
@@ -2274,6 +2395,30 @@ pub const State = struct {
         const eye = cam.position() orelse Vec3.zero;
         const back = Vec3.init(view.m[2], view.m[6], view.m[10]);
         const camera_vec = if (ortho) back else eye;
+        // The classic distance fog: sanitised, and turned into the shaders' block (the target's encoding is filled at encode).
+        var cfog: ClassicFogUniform = .{};
+        var cfog_clear: ?[3]f32 = null;
+        if (scene.distance_fog) |df| {
+            const f = df.sanitized();
+            s.stats.distance_fog_scenes += 1;
+            cfog_clear = f.color;
+            if (f.max_opacity > 0) {
+                const k = f.density;
+                const norm: f32 = switch (f.curve) {
+                    .linear => 0,
+                    .exp => 1 / (1 - @exp(-k)),
+                    .exp2 => 1 / (1 - @exp(-k * k)),
+                };
+                cfog = .{
+                    .color = .{ f.color[0], f.color[1], f.color[2], f.max_opacity },
+                    .curve = .{ f.start, 1 / (f.end - f.start), @floatFromInt(@intFromEnum(f.curve)), k },
+                    // An orthographic camera has no eye to measure from: it takes the view depth.
+                    .mode = .{ if (f.distance == .radial and !ortho) 1 else 0, if (f.per_vertex) 1 else 0, 0, norm },
+                    .view_z = .{ -view.m[2], -view.m[6], -view.m[10], -view.m[14] },
+                    .eye = .{ eye.x, eye.y, eye.z, 0 },
+                };
+            }
+        }
         const draws_end: u32 = @intCast(s.draws.items.len);
         // Lights and shadows: the cluster grid, the shadow maps and their casters; null leaves the scene as it always was.
         const travel: ?Vec3 = if (sun) |l| Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0)) else null;
@@ -2334,6 +2479,9 @@ pub const State = struct {
             .shadow_begin = if (lit) |l| l.shadow_begin else 0,
             .shadow_end = if (lit) |l| l.shadow_end else 0,
             .fog = fog_on,
+            .cfog = cfog,
+            .cfog_per_vertex = scene.distance_fog != null and cfog.color[3] > 0 and cfog.mode[1] > 0.5,
+            .cfog_clear = cfog_clear,
             .ao = ao_set,
             .dof = dof_set,
             .proj = cam.projectionMatrix().m,
@@ -3408,8 +3556,8 @@ pub const State = struct {
         const sprite = [2][2][]const u8{ host.shaders.billboard_fog, host.shaders.billboard_fog_blend };
         for (sprite, 0..) |files, blend| {
             if (f.billboard[blend] != null) continue;
-            // The sprite and the fog volume; FogApply is the only fragment uniform.
-            const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+            // The sprite and the fog volume; the classic fog's block (binding 0) and FogApply (binding 1).
+            const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 2, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             f.billboard[blend] = try createBillboard(device, bvs, fs, set.format, blend == 1);
         }
@@ -4007,10 +4155,17 @@ pub const State = struct {
     /// list drawn inside the scene's viewport. Returns the draw calls issued.
     pub fn encode(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, target: *sdl.SDL_GPUTexture, pw: u32, ph: u32, format: sdl.SDL_GPUTextureFormat, clear: ?draw.Color, scene_index: u32, quad_indices: ?*sdl.SDL_GPUBuffer, solid: *sdl.SDL_GPUTexture, resolver: Resolver) usize {
         const scene = s.scenes.items[scene_index];
-        const clear_color: [4]f32 = if (clear) |c| .{
+        const float_target = format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        var clear_color: [4]f32 = if (clear) |c| .{
             @as(f32, @floatFromInt(c.r)) / 255, @as(f32, @floatFromInt(c.g)) / 255,
             @as(f32, @floatFromInt(c.b)) / 255, @as(f32, @floatFromInt(c.a)) / 255,
         } else .{ 0, 0, 0, 1 };
+        // `Clear.fog`: the fog colour encoded as the shaders encode a fully fogged fragment (`scene.scene.misc[0]` is the output).
+        if (clear != null and scene.clear == .fog) if (scene.cfog_clear) |c| {
+            const out: DistanceFog3d = .{ .color = c };
+            const e = out.encoded(float_target, if (scene.scene.misc[0] == 0) .linear else .srgb);
+            clear_color = .{ e[0], e[1], e[2], 1 };
+        };
         const color_info: sdl.SDL_GPUColorTargetInfo = .{
             .texture = target,
             .load_op = if (clear != null) sdl.SDL_GPU_LOADOP_CLEAR else sdl.SDL_GPU_LOADOP_LOAD,
@@ -4062,7 +4217,12 @@ pub const State = struct {
         // A float target is the HDR world: its composite decodes gamma 2.2 and tonemaps, so the sRGB output encodes as
         // unclamped gamma 2.2 there (misc.x 2), and 3D highlights above 1 reach the tonemap.
         var scene_uniform = scene.scene;
-        if (format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT and scene_uniform.misc[0] == 1) scene_uniform.misc[0] = 2;
+        if (float_target and scene_uniform.misc[0] == 1) scene_uniform.misc[0] = 2;
+        // The classic fog's block knows the target's encoding (billboards decode and encode their display colours with it); the
+        // vertex stage gets it only for a per-vertex fog.
+        var cfog = scene.cfog;
+        cfog.mode[2] = scene_uniform.misc[0];
+        const vertex_cfog: ClassicFogUniform = if (scene.cfog_per_vertex) cfog else .{};
         // The clusters tile the whole (unclipped) viewport; the shader finds its cell from gl_FragCoord.
         var lit_uniform: LitUniform = .{ .base = scene_uniform, .extra = scene.lit_extra };
         if (lit) {
@@ -4070,17 +4230,20 @@ pub const State = struct {
             lit_uniform.extra.shadow_bias[2] = 1 / @as(f32, @floatFromInt(s.atlas_size[0]));
             lit_uniform.extra.shadow_bias[3] = 1 / @as(f32, @floatFromInt(s.atlas_size[1]));
         }
+        const lit_full: LitFull = .{ .base = lit_uniform, .cfog = cfog };
+        const scene_full: SceneFull = .{ .base = scene_uniform, .cfog = cfog };
         const pushScene = struct {
-            fn run(c: *sdl.SDL_GPUCommandBuffer, is_lit: bool, lu: *const LitUniform, su: *const SceneUniform) void {
-                if (is_lit) sdl.SDL_PushGPUFragmentUniformData(c, 0, lu, @sizeOf(LitUniform)) else sdl.SDL_PushGPUFragmentUniformData(c, 0, su, @sizeOf(SceneUniform));
+            fn run(c: *sdl.SDL_GPUCommandBuffer, is_lit: bool, lu: *const LitFull, su: *const SceneFull) void {
+                if (is_lit) sdl.SDL_PushGPUFragmentUniformData(c, 0, lu, @sizeOf(LitFull)) else sdl.SDL_PushGPUFragmentUniformData(c, 0, su, @sizeOf(SceneFull));
             }
         }.run;
-        pushScene(cmd, lit, &lit_uniform, &scene_uniform);
+        pushScene(cmd, lit, &lit_full, &scene_full);
         // The fog's fragment uniform: the viewport and the depth and slice mapping of the volume. The surface shaders take it
-        // in slot 2; the billboard shader, which has no other, in slot 0 (`slot0_fog` tracks what slot 0 holds).
+        // in slot 2; the billboard shader in slot 1, behind its classic fog block in slot 0 (`slot0_billboard` tracks that slot 0
+        // holds the billboards' block, not the scene's).
         var fog_apply: FogApply = undefined;
         var fog_texture: ?*sdl.SDL_GPUTexture = null;
-        var slot0_fog = false;
+        var slot0_billboard = false;
         if (fog_on) {
             const frame = s.fog_frame.?;
             fog_apply = .{
@@ -4104,14 +4267,14 @@ pub const State = struct {
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
-                    if (slot0_fog) {
-                        pushScene(cmd, lit, &lit_uniform, &scene_uniform);
-                        slot0_fog = false;
+                    if (slot0_billboard) {
+                        pushScene(cmd, lit, &lit_full, &scene_full);
+                        slot0_billboard = false;
                     }
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1);
                     if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                 }
-                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
+                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 }, .cfog = vertex_cfog };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
                 s.bindMaterial(pass, &prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null);
@@ -4128,15 +4291,15 @@ pub const State = struct {
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
-                    if (slot0_fog) {
-                        pushScene(cmd, lit, &lit_uniform, &scene_uniform);
-                        slot0_fog = false;
+                    if (slot0_billboard) {
+                        pushScene(cmd, lit, &lit_full, &scene_full);
+                        slot0_billboard = false;
                     }
                     if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                     const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
                 }
-                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 } };
+                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 }, .cfog = vertex_cfog };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
                 s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null);
@@ -4155,9 +4318,9 @@ pub const State = struct {
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
-                    if (slot0_fog) {
-                        pushScene(cmd, lit, &lit_uniform, &scene_uniform);
-                        slot0_fog = false;
+                    if (slot0_billboard) {
+                        pushScene(cmd, lit, &lit_full, &scene_full);
+                        slot0_billboard = false;
                     }
                     if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                 }
@@ -4169,6 +4332,7 @@ pub const State = struct {
                     .draw = .{ d.first, 0, vat.vertex_count, vat.bases[prim.gk_index] },
                     .bound_min = vat.bound_min,
                     .bound_size = vat.bound_size,
+                    .cfog = vertex_cfog,
                 };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
@@ -4183,12 +4347,11 @@ pub const State = struct {
                 if (active != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active = p;
-                    if (fog_on) {
-                        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &fog_apply, @sizeOf(FogApply));
-                        slot0_fog = true;
-                    }
+                    sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &cfog, @sizeOf(ClassicFogUniform));
+                    if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &fog_apply, @sizeOf(FogApply));
+                    slot0_billboard = true;
                 }
-                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ 0, 0, 0, 0 } };
+                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ 0, 0, 0, 0 }, .cfog = vertex_cfog };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 const filter: sdl.SDL_GPUFilter = if (d.filter == .point) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
                 const smp = s.billboardSampler(filter);

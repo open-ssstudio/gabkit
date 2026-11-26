@@ -1,13 +1,34 @@
-// GabKit source SHA-256: 1d63a02c91b8337810b6e17c0aff51570a8f43d98263522df9b8782f01041096
+// GabKit source SHA-256: d9e9e793fd95ee7562d5d6134e424204646eed9fd55708a709bde2abbf4aac32
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
 #include <metal_stdlib>
 #include <simd/simd.h>
 
 using namespace metal;
 
+struct ClassicFog
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct ClassicFog_1
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
 struct Scene
 {
     float4x4 view_proj;
     uint4 draw;
+    ClassicFog_1 cfog;
 };
 
 struct Instances
@@ -29,6 +50,7 @@ struct main0_out
     float4 v_color [[user(locn4)]];
     float2 v_override [[user(locn5)]];
     float3 v_emissive [[user(locn6)]];
+    float v_cfog [[user(locn7)]];
     float4 gl_Position [[position]];
 };
 
@@ -43,23 +65,56 @@ struct main0_in
     float4 a_weights [[attribute(6)]];
 };
 
-vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _15 [[buffer(0)]], const device Instances& _35 [[buffer(1)]], const device Palette& _138 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]])
+static inline __attribute__((always_inline))
+float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
+{
+    float _28;
+    if (f.mode.x > 0.5)
+    {
+        _28 = distance(world, f.eye.xyz);
+    }
+    else
+    {
+        _28 = dot(f.view_z.xyz, world) + f.view_z.w;
+    }
+    float d = _28;
+    float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
+    if (t >= 1.0)
+    {
+        return f.color.w;
+    }
+    if (f.curve.z > 1.5)
+    {
+        float u = f.curve.w * t;
+        t = (1.0 - exp((-u) * u)) * f.mode.w;
+    }
+    else
+    {
+        if (f.curve.z > 0.5)
+        {
+            t = (1.0 - exp((-f.curve.w) * t)) * f.mode.w;
+        }
+    }
+    return fast::min(t, 1.0) * f.color.w;
+}
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _122 [[buffer(0)]], const device Instances& _137 [[buffer(1)]], const device Palette& _235 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
-    uint at = (_15.draw.x + uint(int(gl_InstanceIndex))) * 24u;
-    float3 c0 = float3(_35.inst[at], _35.inst[at + 1u], _35.inst[at + 2u]);
-    float3 c1 = float3(_35.inst[at + 3u], _35.inst[at + 4u], _35.inst[at + 5u]);
-    float3 c2 = float3(_35.inst[at + 6u], _35.inst[at + 7u], _35.inst[at + 8u]);
-    float3 t = float3(_35.inst[at + 9u], _35.inst[at + 10u], _35.inst[at + 11u]);
-    float4 tint = float4(_35.inst[at + 12u], _35.inst[at + 13u], _35.inst[at + 14u], _35.inst[at + 15u]);
-    uint base = uint(_35.inst[at + 21u]);
-    float4x4 _154 = _138.palette[base + in.a_joints.x] * in.a_weights.x;
-    float4x4 _163 = _138.palette[base + in.a_joints.y] * in.a_weights.y;
-    float4x4 _176 = float4x4(_154[0] + _163[0], _154[1] + _163[1], _154[2] + _163[2], _154[3] + _163[3]);
-    float4x4 _185 = _138.palette[base + in.a_joints.z] * in.a_weights.z;
-    float4x4 _198 = float4x4(_176[0] + _185[0], _176[1] + _185[1], _176[2] + _185[2], _176[3] + _185[3]);
-    float4x4 _207 = _138.palette[base + in.a_joints.w] * in.a_weights.w;
-    float4x4 skin = float4x4(_198[0] + _207[0], _198[1] + _207[1], _198[2] + _207[2], _198[3] + _207[3]);
+    uint at = (_122.draw.x + uint(int(gl_InstanceIndex))) * 24u;
+    float3 c0 = float3(_137.inst[at], _137.inst[at + 1u], _137.inst[at + 2u]);
+    float3 c1 = float3(_137.inst[at + 3u], _137.inst[at + 4u], _137.inst[at + 5u]);
+    float3 c2 = float3(_137.inst[at + 6u], _137.inst[at + 7u], _137.inst[at + 8u]);
+    float3 t = float3(_137.inst[at + 9u], _137.inst[at + 10u], _137.inst[at + 11u]);
+    float4 tint = float4(_137.inst[at + 12u], _137.inst[at + 13u], _137.inst[at + 14u], _137.inst[at + 15u]);
+    uint base = uint(_137.inst[at + 21u]);
+    float4x4 _251 = _235.palette[base + in.a_joints.x] * in.a_weights.x;
+    float4x4 _260 = _235.palette[base + in.a_joints.y] * in.a_weights.y;
+    float4x4 _273 = float4x4(_251[0] + _260[0], _251[1] + _260[1], _251[2] + _260[2], _251[3] + _260[3]);
+    float4x4 _282 = _235.palette[base + in.a_joints.z] * in.a_weights.z;
+    float4x4 _295 = float4x4(_273[0] + _282[0], _273[1] + _282[1], _273[2] + _282[2], _273[3] + _282[3]);
+    float4x4 _304 = _235.palette[base + in.a_joints.w] * in.a_weights.w;
+    float4x4 skin = float4x4(_295[0] + _304[0], _295[1] + _304[1], _295[2] + _304[2], _295[3] + _304[3]);
     float3x3 skin3 = float3x3(skin[0].xyz, skin[1].xyz, skin[2].xyz);
     float3 local = (skin * float4(in.a_position, 1.0)).xyz;
     float3 world = (float3x3(float3(c0), float3(c1), float3(c2)) * local) + t;
@@ -71,8 +126,25 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _15 [[buffer(0)
     out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * (skin3 * in.a_tangent.xyz), in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
-    out.v_override = float2(_35.inst[at + 16u], _35.inst[at + 17u]);
-    out.v_emissive = float3(_35.inst[at + 18u], _35.inst[at + 19u], _35.inst[at + 20u]);
-    out.gl_Position = _15.view_proj * float4(world, 1.0);
+    out.v_override = float2(_137.inst[at + 16u], _137.inst[at + 17u]);
+    out.v_emissive = float3(_137.inst[at + 18u], _137.inst[at + 19u], _137.inst[at + 20u]);
+    float _481;
+    if (_122.cfog.mode.y > 0.5)
+    {
+        ClassicFog param;
+        param.color = _122.cfog.color;
+        param.curve = _122.cfog.curve;
+        param.mode = _122.cfog.mode;
+        param.view_z = _122.cfog.view_z;
+        param.eye = _122.cfog.eye;
+        float3 param_1 = world;
+        _481 = classicFogFactor(param, param_1);
+    }
+    else
+    {
+        _481 = 0.0;
+    }
+    out.v_cfog = _481;
+    out.gl_Position = _122.view_proj * float4(world, 1.0);
     return out;
 }

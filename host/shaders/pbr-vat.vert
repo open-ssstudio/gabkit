@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "classic-fog.glsl"
 // Vertex-animation-texture PBR mesh vertex stage (docs/3d.md "VAT crowds", docs/formats/vat.md). The vertex stream is
 // the GKMS 40-byte vertex (position and normal are not read from it: they come from the atlas; the normal, tangent, uv
 // and colour attributes of the bind pose are). The atlas is the GKVT texels (8 bytes each, RGBA16 little-endian) in a
@@ -21,6 +23,7 @@ layout(location=3) out vec2 v_uv;
 layout(location=4) out vec4 v_color;
 layout(location=5) flat out vec2 v_override;
 layout(location=6) flat out vec3 v_emissive;
+layout(location=7) out float v_cfog;
 layout(set=0,binding=0,std430) readonly buffer Instances { float inst[]; };
 layout(set=0,binding=1,std430) readonly buffer Atlas { uvec2 texel[]; };
 layout(set=1,binding=0,std140) uniform Scene {
@@ -28,6 +31,7 @@ layout(set=1,binding=0,std140) uniform Scene {
     uvec4 draw;      // x: first instance, z: vertices per frame, w: this primitive's first vertex in a frame
     vec4 bound_min;  // xyz: the quantisation box
     vec4 bound_size;
+    ClassicFog cfog; // zero but in a per-vertex distance fog's scene (docs/3d.md "Distance fog")
 };
 
 vec3 oct_decode(uint v) {
@@ -90,5 +94,6 @@ void main() {
     v_color = a_color * tint;
     v_override = vec2(-1.0);
     v_emissive = vec3(0.0);
+    v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);
 }

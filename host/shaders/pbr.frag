@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "classic-fog.glsl"
 // Metal-rough PBR fragment stage: the glTF 2.0 specification's metallic-roughness BRDF (Appendix B: Lambert diffuse
 // weighted by 1 - F, GGX normal distribution, height-correlated Smith visibility, Schlick Fresnel) under one directional
 // light, with a flat or hemispheric ambient. The ambient specular uses the analytic environment BRDF fit of
@@ -9,6 +11,8 @@
 // atlas rect, bias) and the cluster grid; one comparison sampler reads the shadow atlas. Without LIGHTS the shader is the
 // sun and the ambient only. FOG (the pbr-fog* and pbr-lit-fog* variants, docs/3d.md "Volumetric fog") applies the integrated fog
 // volume to the shaded colour, in linear radiance before the output encoding: colour * transmittance + in-scattered light.
+// The classic distance fog (docs/3d.md "Distance fog") is a uniform of every variant, not a variant: it mixes the shaded colour with one
+// flat colour by the distance, per pixel or from the vertex stage, after the volumetric fog.
 // AO multiplies the screen-space ambient occlusion into the ambient and indirect term, never the direct sun or point lights.
 layout(location=0) in vec3 v_world;
 layout(location=1) in vec3 v_normal;
@@ -17,6 +21,7 @@ layout(location=3) in vec2 v_uv;
 layout(location=4) in vec4 v_color;
 layout(location=5) flat in vec2 v_override;
 layout(location=6) flat in vec3 v_emissive;
+layout(location=7) in float v_cfog;
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_base;
 layout(set=2,binding=1) uniform sampler2D t_mr;
@@ -40,6 +45,7 @@ layout(set=3,binding=0,std140) uniform Scene {
     vec4 splits;     // the far view depth of each cascade
     vec4 shadow_bias; // x: normal offset in texels, y: offset toward the light in texels, zw: 1 / atlas size
 #endif
+    ClassicFog cfog; // last, so its offset follows the lit fields (docs/3d.md "Distance fog")
 };
 // AO (the pbr-*-ao* variants, docs/3d.md "Ambient occlusion") multiplies the screen-space ambient occlusion into the ambient term
 // only: the sampler sits behind the variant's other samplers and the light buffer behind it.
@@ -326,6 +332,11 @@ void main() {
         color = color * fg.a + fg.rgb;
     }
 #endif
+    // Classic distance fog goes last: after the lighting, the occlusion and the volumetric fog, as one flat mix.
+    if (cfog.color.w > 0.0) {
+        float cf = cfog.mode.y > 0.5 ? v_cfog : classicFogFactor(cfog, v_world);
+        color = mix(color, cfog.color.rgb, cf);
+    }
     // 1: sRGB, clamped (an 8-bit target). 2: gamma 2.2 unclamped (an RGBA16F target: the post composite decodes with 2.2 and
     // tonemaps, so a lit highlight above 1 survives).
     if (misc.x > 1.5) color = pow(max(color, vec3(0.0)), vec3(1.0 / 2.2));

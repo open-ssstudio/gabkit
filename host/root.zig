@@ -167,6 +167,7 @@ test {
     _ = @import("tests/scene3d.zig");
     _ = @import("tests/lights3d.zig");
     _ = @import("tests/fog3d.zig");
+    _ = @import("tests/classic_fog3d.zig");
     _ = @import("tests/ao3d.zig");
     _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/post.zig");
@@ -199,20 +200,20 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "sprite-mask-array.frag", "sprite-mask.frag", "mask.glsl" },
         .{ "sprite-mask-shared.frag", "sprite-mask-shared.frag", "mask.glsl" },
         .{ "glyph-mask.frag", "glyph-mask.frag", "mask.glsl" },
-        .{ "pbr.vert", "pbr.vert" },
-        .{ "pbr-skin.vert", "pbr-skin.vert" },
-        .{ "pbr-vat.vert", "pbr-vat.vert" },
-        .{ "pbr-lit.frag", "pbr.frag" },
-        .{ "pbr-lit-mask.frag", "pbr.frag" },
-        .{ "pbr-lit-blend.frag", "pbr.frag" },
-        .{ "pbr-fog.frag", "pbr.frag" },
-        .{ "pbr-fog-mask.frag", "pbr.frag" },
-        .{ "pbr-fog-blend.frag", "pbr.frag" },
-        .{ "pbr-lit-fog.frag", "pbr.frag" },
-        .{ "pbr-lit-fog-mask.frag", "pbr.frag" },
-        .{ "pbr-lit-fog-blend.frag", "pbr.frag" },
-        .{ "billboard-fog.frag", "billboard.frag" },
-        .{ "billboard-fog-blend.frag", "billboard.frag" },
+        .{ "pbr.vert", "pbr.vert", "classic-fog.glsl" },
+        .{ "pbr-skin.vert", "pbr-skin.vert", "classic-fog.glsl" },
+        .{ "pbr-vat.vert", "pbr-vat.vert", "classic-fog.glsl" },
+        .{ "pbr-lit.frag", "pbr.frag", "classic-fog.glsl" },
+        .{ "pbr-lit-mask.frag", "pbr.frag", "classic-fog.glsl" },
+        .{ "pbr-lit-blend.frag", "pbr.frag", "classic-fog.glsl" },
+        .{ "pbr-fog.frag", "pbr.frag", "classic-fog.glsl" },
+        .{ "pbr-fog-mask.frag", "pbr.frag", "classic-fog.glsl" },
+        .{ "pbr-fog-blend.frag", "pbr.frag", "classic-fog.glsl" },
+        .{ "pbr-lit-fog.frag", "pbr.frag", "classic-fog.glsl" },
+        .{ "pbr-lit-fog-mask.frag", "pbr.frag", "classic-fog.glsl" },
+        .{ "pbr-lit-fog-blend.frag", "pbr.frag", "classic-fog.glsl" },
+        .{ "billboard-fog.frag", "billboard.frag", "classic-fog.glsl" },
+        .{ "billboard-fog-blend.frag", "billboard.frag", "classic-fog.glsl" },
         .{ "fog-inject.comp", "fog-inject.comp" },
         .{ "fog-integrate.comp", "fog-integrate.comp" },
         .{ "shadow.frag", "shadow.frag" },

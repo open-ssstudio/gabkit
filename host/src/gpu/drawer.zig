@@ -89,6 +89,9 @@ pub const FogNoise3d = s3.FogNoise;
 pub const FogModulation3d = s3.FogModulation;
 pub const FogQuality3d = s3.FogQuality;
 pub const FogHint3d = s3.FogHint;
+pub const DistanceFog3d = s3.DistanceFog3d;
+pub const DistanceFogCurve3d = s3.DistanceFogCurve;
+pub const DistanceFogMetric3d = s3.DistanceFogMetric;
 pub const FogState3d = s3.FogState;
 pub const Ao3d = s3.Ao3d;
 pub const AoQuality3d = s3.AoQuality;
@@ -2516,6 +2519,10 @@ pub const Drawer = struct {
         }
         switch (scene.clear) {
             .color_depth => |c| pass.clear = c,
+            // The colour itself is the fog's, encoded for the target when the pass is encoded (`State.encode`).
+            .fog => if (scene.distance_fog != null) {
+                pass.clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+            },
             else => {},
         }
         pass.first_run = at;
@@ -2559,6 +2566,7 @@ pub const Drawer = struct {
             // The texture holds premultiplied colour, so the clear is premultiplied too.
             const clear: draw.Color = switch (scene.clear) {
                 .color_depth => |c| premultiplied(c),
+                .fog => if (scene.distance_fog != null) draw.Color{ .r = 0, .g = 0, .b = 0, .a = 255 } else .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 else => .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             };
             drawer.passes.appendAssumeCapacity(.{

@@ -1,8 +1,33 @@
-// GabKit source SHA-256: 2655e41f0c6f821114f58b9cc3c18812cf2881e5416575db1fd099d949469ac4
+// GabKit source SHA-256: 6e4df3ccd10f9b1cf841134371afd3503458a6917814630883ddd839ff6d82d6
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
 #include <metal_stdlib>
 #include <simd/simd.h>
 
 using namespace metal;
+
+struct ClassicFog
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct ClassicFog_1
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct Classic
+{
+    ClassicFog_1 cfog;
+};
 
 struct main0_out
 {
@@ -13,9 +38,44 @@ struct main0_in
 {
     float2 v_uv [[user(locn0)]];
     float4 v_color [[user(locn1)]];
+    float3 v_world [[user(locn2)]];
+    float v_cfog [[user(locn3)]];
 };
 
-fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> t_sprite [[texture(0)]], sampler t_spriteSmplr [[sampler(0)]])
+static inline __attribute__((always_inline))
+float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
+{
+    float _28;
+    if (f.mode.x > 0.5)
+    {
+        _28 = distance(world, f.eye.xyz);
+    }
+    else
+    {
+        _28 = dot(f.view_z.xyz, world) + f.view_z.w;
+    }
+    float d = _28;
+    float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
+    if (t >= 1.0)
+    {
+        return f.color.w;
+    }
+    if (f.curve.z > 1.5)
+    {
+        float u = f.curve.w * t;
+        t = (1.0 - exp((-u) * u)) * f.mode.w;
+    }
+    else
+    {
+        if (f.curve.z > 0.5)
+        {
+            t = (1.0 - exp((-f.curve.w) * t)) * f.mode.w;
+        }
+    }
+    return fast::min(t, 1.0) * f.color.w;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _147 [[buffer(0)]], texture2d<float> t_sprite [[texture(0)]], sampler t_spriteSmplr [[sampler(0)]])
 {
     main0_out out = {};
     float4 c = t_sprite.sample(t_spriteSmplr, in.v_uv) * in.v_color;
@@ -24,5 +84,46 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> t_sprite [[t
         discard_fragment();
     }
     out.out_color = float4(c.xyz, 1.0);
+    if (_147.cfog.color.w > 0.0)
+    {
+        float _158;
+        if (_147.cfog.mode.y > 0.5)
+        {
+            _158 = in.v_cfog;
+        }
+        else
+        {
+            ClassicFog param;
+            param.color = _147.cfog.color;
+            param.curve = _147.cfog.curve;
+            param.mode = _147.cfog.mode;
+            param.view_z = _147.cfog.view_z;
+            param.eye = _147.cfog.eye;
+            float3 param_1 = in.v_world;
+            _158 = classicFogFactor(param, param_1);
+        }
+        float cf = _158;
+        float3 c_1 = out.out_color.xyz;
+        if (_147.cfog.mode.z > 1.5)
+        {
+            c_1 = powr(mix(powr(c_1, float3(2.2000000476837158203125)), _147.cfog.color.xyz, float3(cf)), float3(0.4545454680919647216796875));
+        }
+        else
+        {
+            if (_147.cfog.mode.z > 0.5)
+            {
+                float3 lin = mix(c_1 / float3(12.9200000762939453125), powr((c_1 + float3(0.054999999701976776123046875)) / float3(1.05499994754791259765625), float3(2.400000095367431640625)), step(float3(0.040449999272823333740234375), c_1));
+                lin = fast::clamp(mix(lin, _147.cfog.color.xyz, float3(cf)), float3(0.0), float3(1.0));
+                c_1 = mix(lin * 12.9200000762939453125, (powr(lin, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), lin));
+            }
+            else
+            {
+                c_1 = mix(c_1, _147.cfog.color.xyz, float3(cf));
+            }
+        }
+        out.out_color.x = c_1.x;
+        out.out_color.y = c_1.y;
+        out.out_color.z = c_1.z;
+    }
     return out;
 }

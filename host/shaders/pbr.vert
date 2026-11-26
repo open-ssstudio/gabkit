@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "classic-fog.glsl"
 // Metal-rough PBR mesh vertex stage (docs/3d.md "Renderer"). The vertex is the GKMS 40-byte vertex; the per-instance
 // record is 24 floats in a storage buffer: world matrix (three columns, then the translation), tint, metallic and
 // roughness overrides (negative: use the material), additive emissive.
@@ -14,9 +16,11 @@ layout(location=3) out vec2 v_uv;
 layout(location=4) out vec4 v_color;
 layout(location=5) flat out vec2 v_override;
 layout(location=6) flat out vec3 v_emissive;
+layout(location=7) out float v_cfog;
 layout(set=1,binding=0,std140) uniform Scene {
     mat4 view_proj;
     uvec4 draw;      // x: first instance (the Metal instance id does not include the draw's base instance)
+    ClassicFog cfog; // zero but in a per-vertex distance fog's scene (docs/3d.md "Distance fog")
 };
 layout(set=0,binding=0,std430) readonly buffer Instances { float inst[]; };
 
@@ -39,5 +43,6 @@ void main() {
     v_color = a_color * tint;
     v_override = vec2(inst[at + 16u], inst[at + 17u]);
     v_emissive = vec3(inst[at + 18u], inst[at + 19u], inst[at + 20u]);
+    v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);
 }

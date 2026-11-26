@@ -519,6 +519,17 @@ pub fn build(b: *std.Build) void {
         effects_check.setCwd(b.path("."));
         test_step.dependOn(&effects_check.step);
     }
+    // Classic distance fog (G3-4 phase 3): the field, the forest, the pixel-art retro look and the isometric orthographic camera.
+    for ([_][]const []const u8{ &.{"--classic-fog"}, &.{ "--classic-fog", "--forest" }, &.{ "--classic-fog", "--retro" }, &.{ "--classic-fog", "--iso" } }, 0..) |flags, n| {
+        const classic_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
+        classic_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+        classic_check.addArgs(flags);
+        classic_check.addArgs(&.{ "--check", "--work" });
+        classic_check.addArg(b.fmt("artifacts/classic-fog-check-{d}", .{n}));
+        classic_check.stdio = .inherit;
+        classic_check.setCwd(b.path("."));
+        test_step.dependOn(&classic_check.step);
+    }
     const controls_debug = addControlsDemo(b, debug, gallery);
     const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");

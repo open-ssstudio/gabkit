@@ -1919,6 +1919,19 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   volume, set 2 the `Fog` block). Compute entry point is `main` in SPIR-V and `main0` in MSL; the MSL texture and buffer indices
   are patched in `scripts/shaders.sh` like the lit fragment's. The fog pipelines are created with the others at a frame
   boundary (`Drawer.prepareFog` or the first fogged frame), never mid-frame.
+- Classic distance fog ([Distance fog](3d.md#distance-fog-g3-4-phase-3)): `classic-fog.glsl`, included by `pbr.vert`, `pbr-skin.vert`,
+  `pbr-vat.vert`, `billboard.vert`, `pbr.frag` (all its variants) and `billboard.frag`, defines the `ClassicFog` block (five vec4: the colour
+  and the maximum amount, the curve, the mode and the target's output encoding, the view-depth vector and the eye) and
+  `classicFogFactor`. It is appended as the last member of the existing scene block in every fragment shader (set 3 binding 0; after
+  the lit block's `LitExtra` fields, so the compute shaders that share the lit block keep their layout) and of the vertex uniform
+  (set 1 binding 0, filled only for `per_vertex`; the mesh vertex shaders output the factor at location 7, the billboard one at location 3,
+  with its world position at 2). The billboard fragment shaders gain a fragment uniform block (set 3 binding 0); the volumetric billboard
+  variants' `FogApply` moves to binding 1. A zero amount (`color.w`) skips the fog, so a scene without `distance_fog` pushes zeros and
+  renders as before. There is no variant, so no pipeline is created for it (`host/tests/classic_fog3d.zig` compares the pipeline sets with
+  the fog on and off); `scripts/shaders.sh` records the include's hash in every shader that includes it. The surface shaders
+  encode the fog colour like their own output (sRGB, gamma 2.2 on the HDR world, raw for `Lighting.output = .linear`), the billboard
+  shader decodes its display colour with the target's transfer function (`mode.z`) before the mix and encodes it back, and `Clear.fog`
+  clears to the same encoded colour (`DistanceFog3d.encoded`).
 - Ambient occlusion and depth of field shaders ([Ambient occlusion](3d.md#ambient-occlusion-g3-4-phase-2), [Depth of field](3d.md#depth-of-field-g3-4-phase-2)):
   `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (mode 0: the 7-tap
   bilateral blur along x at the occlusion's size; mode 1: the y pass, a bilateral upsample that `texelFetch`es the nearest
