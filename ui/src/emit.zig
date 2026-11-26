@@ -132,18 +132,18 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
                 if (attrs.em > 0) em = attrs.em;
             }
             // Use the common em size so equal SDF styles produce identical parameters.
-            var texels = if (g.mode != .sdf or g.dst.h <= 0)
+            const texels = if (g.mode != .sdf or g.dst.h <= 0)
                 1
             else if (block.sdf_base > 0 and em > 0)
                 block.sdf_base / em
             else
                 g.src.h / g.dst.h;
-            // A scaled quad covers more or fewer canvas pixels with the same texels.
-            if (g.mode == .sdf and (fx.scale[0] != 1 or fx.scale[1] != 1)) texels /= (fx.scale[0] + fx.scale[1]) / 2;
             const sdf_bold = if (bold == 0 or g.mode != .sdf) 0 else blk: {
                 const raster_em = if (block.sdf_base > 0) block.sdf_base else if (em > 0) texels * em else text.sdf_px;
                 break :blk bold * (raster_em / 2);
             };
+            // A scaled quad covers more or fewer canvas pixels with the same texels (after the bold, which is the style's).
+            const canvas_texels = if (g.mode == .sdf) texels / ((fx.scale[0] + fx.scale[1]) / 2) else texels;
             commands.appendAssumeCapacity(.{ .glyph = .{
                 .atlas = g.atlas,
                 .mode = g.mode,
@@ -154,8 +154,8 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
                 .sdf_bold = sdf_bold,
                 .tint = tint,
                 .outline = glyph_outline,
-                .sdf_texels_per_canvas = texels,
-                .sdf_texels_per_device_pixel = if (device_scale > 0) texels / device_scale else texels,
+                .sdf_texels_per_canvas = canvas_texels,
+                .sdf_texels_per_device_pixel = if (device_scale > 0) canvas_texels / device_scale else canvas_texels,
             } });
         }
     }
@@ -165,19 +165,20 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
 /// The scratch grows only while a text is larger than any seen before.
 fn textFx(t: *Tree, n: *Node, registry: *const text_fx.Registry, rich: []const text.RichGlyph) Error![]const text_fx.GlyphXform {
     if (!text_fx.hasFx(rich)) {
-        n.fx_state = .none;
+        t.setFxState(n, .none);
         return &.{};
     }
     try t.fx_scratch.resize(t.a, rich.len);
     if (!n.fx_started) {
         n.fx_started = true;
-        n.fx_start = t.fx_clock;
+        n.fx_start = t.fx_start_at orelse t.fx_clock;
     }
-    n.fx_state = text_fx.applyRuns(registry, rich, t.fx_scratch.items, .{
+    const state = text_fx.applyRuns(registry, rich, t.fx_scratch.items, .{
         .time = t.fx_clock,
         .start_time = n.fx_start,
         .reduced_motion = t.fx_reduced_motion,
     }, &t.fx_stats);
+    t.setFxState(n, state);
     return t.fx_scratch.items;
 }
 
@@ -211,7 +212,8 @@ fn fxColor(c: draw.Color, x: text_fx.GlyphXform) draw.Color {
     };
 }
 
-/// `base` (the node's affine, or none) after a turn of the quad `dst` by `angle` radians about its centre.
+/// `base` (the node's affine, or none) after a turn of the quad `dst` by `angle` radians about its centre. A mirrored base
+/// stays mirrored; the result is no longer an axis-aligned reflection of snapped vertices, so `snapped` is false.
 fn rotated(base: ?draw.Affine, dst: draw.Rect, angle: f32) draw.Affine {
     const c = @cos(angle);
     const s = @sin(angle);
@@ -721,8 +723,13 @@ pub const Cache = struct {
         c.scratch.clearRetainingCapacity();
         const masks = if (c.mask_active) maskChain(t, n) else draw.no_masks;
         if (n.mask_entry != 0) c.masks.items[n.mask_entry - 1] = maskEntry(t, n, p.map, slot);
+        const stats = t.fx_stats;
         try own(t, n, p.map, slot, masks, c.a, &c.scratch);
-        if (c.scratch.items.len != n.cmd_self_end - n.cmd_begin) return false;
+        if (c.scratch.items.len != n.cmd_self_end - n.cmd_begin) {
+            // The caller rebuilds and emits this node again: count its text effects once.
+            t.fx_stats = stats;
+            return false;
+        }
         var end = n.cmd_self_end;
         @memcpy(c.commands.items[n.cmd_begin..end], c.scratch.items);
         if (n.p.clip and !mixed_root) {

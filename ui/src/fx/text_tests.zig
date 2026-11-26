@@ -152,3 +152,55 @@ test "the set binds the built-ins a catalog declares" {
     _ = reg.find(7).?.vtable.apply(reg.find(7).?.owner, ctx(0.2, 1), &g);
     try testing.expect(@abs(g[0].offset[1]) > 4);
 }
+
+/// Four quads of two characters: a base and its combining mark or underline share an order but not an index.
+fn marked() [4]fx.GlyphXform {
+    return .{
+        .{ .index = 0, .order = 3 },
+        .{ .index = 1, .order = 3 },
+        .{ .index = 2, .order = 4 },
+        .{ .index = 3, .order = 4 },
+    };
+}
+
+test "wave, shake and rainbow treat the quads of one character alike" {
+    var wave: d.Wave = .{ .amplitude = 4, .speed = 1, .period = 8 };
+    var shake: d.Shake = .{};
+    var rainbow: d.Rainbow = .{};
+    var w = marked();
+    var s = marked();
+    var r = marked();
+    _ = wave.apply(ctx(0.3, 4), &w);
+    _ = shake.apply(ctx(0.3, 4), &s);
+    _ = rainbow.apply(ctx(0.3, 4), &r);
+    inline for (.{ w, s, r }) |set| {
+        try testing.expectEqual(set[0].offset, set[1].offset);
+        try testing.expectEqual(set[2].offset, set[3].offset);
+        try testing.expectEqual(set[0].color, set[1].color);
+    }
+    try testing.expect(w[0].offset[1] != w[2].offset[1]);
+    try testing.expect(s[0].offset[0] != s[2].offset[0]);
+    // The wavelength is in characters: a mark does not advance the phase.
+    var plain = [_]fx.GlyphXform{ .{ .index = 3, .order = 3 }, .{ .index = 4, .order = 4 } };
+    _ = wave.apply(ctx(0.3, 4), &plain);
+    try testing.expectEqual(plain[0].offset, w[0].offset);
+    try testing.expectEqual(plain[1].offset, w[2].offset);
+}
+
+test "typewriter runs on its own span of the text" {
+    var t: d.Typewriter = .{ .chars_per_second = 10 };
+    // "Reward: " is eight plain characters, then a three-character span.
+    var span = [_]fx.GlyphXform{ .{ .index = 8, .order = 8 }, .{ .index = 9, .order = 9 }, .{ .index = 10, .order = 10 } };
+    var c = ctx(0.05, 11);
+    c.first = 8;
+    try testing.expect(t.apply(c, &span));
+    try testing.expect(span[0].visible and !span[1].visible and !span[2].visible);
+    var done = [_]fx.GlyphXform{ .{ .index = 8, .order = 8 }, .{ .index = 9, .order = 9 }, .{ .index = 10, .order = 10 } };
+    c.time = 0.5;
+    try testing.expect(!t.apply(c, &done));
+    for (done) |x| try testing.expect(x.visible);
+    // Right-to-left: visual order runs backwards, the reveal follows the logical order.
+    var rtl = [_]fx.GlyphXform{ .{ .index = 0, .order = 2 }, .{ .index = 1, .order = 1 }, .{ .index = 2, .order = 0 } };
+    _ = t.apply(ctx(0.05, 3), &rtl);
+    try testing.expect(!rtl[0].visible and !rtl[1].visible and rtl[2].visible);
+}

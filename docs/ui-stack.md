@@ -504,15 +504,28 @@ One engine for all text, every script, English included. The U3 [text implementa
     `Screen.textFxStats().unknown_runs`.
   - *Clock.* Effects read the UI runtime clock, the sum of the positive `dt` given to `Screen.step` (the tick that
     advances transitions; `Screen.setFxClock(seconds)` sets it for shots and replays). A text node also carries its
-    start time, the clock at its first draw; new text, a locale change or `Screen.restartTextFx(id)` restart it, a resize
-    does not. `Screen.setReducedMotion(bool)` (or `Options.reduced_motion`) sets the reduced-motion switch effects see.
+    start time, the clock at its first draw; new text, a locale change or `Screen.restartTextFx(id)` (start = the clock
+    now) restart it, a resize does not. `Screen.setReducedMotion(bool)` (or `Options.reduced_motion`) sets the
+    reduced-motion switch effects see.
+  - *Shots and replays.* The start time latches at the first draw, so a frame depends on when the text first drew:
+    a tool that draws a frame before it sets the clock, or a replay that scrubs, gets different ages from one that does
+    not. Call `Screen.setTextFxStart(0)` (any finite time) before the first frame: it rebases the texts that have drawn
+    and starts new ones at that time, so a frame is a function of the clock alone (`setTextFxStart(null)` goes back to
+    the first-draw start). The twin harness (`twin.zig`) copies the incremental tree's start times to its reference, so
+    it compares like with like. `Screen.textFxLive()` is true while a visible text has an effect that still changes with
+    time: a host that ticks only while something moves keeps calling `step` while it holds. A text that is hidden, fully
+    transparent or culled is not re-emitted and does not count; it re-emits when it shows again.
   - *Built-ins* (canvas pixels, seconds; every parameter has the default shown):
-    `Wave{ amplitude 4, speed 0.8 cycles/s, period 10 glyphs }` lifts each glyph by a sine along the text.
-    `Shake{ amplitude 1.5, rate 30 steps/s, seed }` jitters each glyph by a `gk_rng` draw seeded from the seed, the
-    glyph index and the quantized time step, so it is the same for the same clock and independent of the frame rate.
-    `Typewriter{ chars_per_second 30, delay 0, fade 0 characters }` reveals glyphs in logical order from the text's
-    start time (right-to-left text reveals in reading order); a `fade` ramps the alpha of the arriving glyphs.
-    `Rainbow{ speed 0.5 cycles/s, spread 0.06 cycles/glyph, saturation 1, value 1 }` writes a hue to the colour
+    `Wave{ amplitude 4, speed 0.8 cycles/s, period 10 characters }` lifts each character by a sine along the text.
+    `Shake{ amplitude 1.5, rate 30 steps/s, seed }` jitters each character by a `gk_rng` draw seeded from the seed, its
+    logical order and the quantized time step, so it is the same for the same clock and independent of the frame rate.
+    Wave, shake and rainbow key on the logical codepoint order, not the quad index: the quads of one cluster (a base
+    letter and its marks) and the underline or strike under it move and colour together, and a mark does not advance
+    the phase.
+    `Typewriter{ chars_per_second 30, delay 0, fade 0 characters }` reveals the characters of its `<fx>` span in logical order from the text's
+    start time (right-to-left text reveals in reading order); `Reward: <fx=typewriter>100</fx>` starts at once and settles
+    when the span is out. A `fade` ramps the alpha of the arriving glyphs.
+    `Rainbow{ speed 0.5 cycles/s, spread 0.06 cycles/character, saturation 1, value 1 }` writes a hue to the colour
     multiply, so on white text it is the hue and on tinted text it tints. Under reduced motion wave and shake stand
     still, the typewriter shows everything at once and the rainbow freezes at its spread. Non-finite or non-positive
     parameters fall back to the defaults.
@@ -532,15 +545,18 @@ One engine for all text, every script, English included. The U3 [text implementa
     `apply` is called once per contiguous run of glyph quads that share an fx id (a text of three runs calls three
     times, never once per glyph). `RunCtx` carries the id, `time`, the text's `start_time`, `first` (the run's first
     quad index in the text), `glyph_count`, `order_end` (one past the largest logical order) and `reduced_motion`.
-    `GlyphXform` starts as the identity; `index` and `order` (the logical codepoint order, for reveals) are read-only;
-    `offset` (canvas px), `scale` and `rotation` (radians, clockwise, about the quad's centre), `color` (RGB multiply),
-    `alpha` and `visible` are written. Icons and underline or strike quads of the run are transformed too. The result
+    `GlyphXform` starts as the identity; `index` (the quad's position, which counts rules, icons and the separate quads
+    of a cluster) and `order` (the logical codepoint order) are read-only: key anything that must treat a character's
+    quads alike on `order`. `offset` (node-local canvas px: a paint transform or rotation on the node scales and turns
+    it with the text), `scale` and `rotation` (radians, clockwise, about the quad's centre), `color` (RGB multiply),
+    `alpha` (the glyph outline follows it; there is no shadow) and `visible` are written. Icons and underline or strike quads of the run are transformed too. The result
     is sanitized (non-finite fields become the identity, ranges are clamped, a scale of zero hides) so a faulty effect
     cannot corrupt a frame. `apply` returns whether it can still change with time: a text whose effects all return
     false stays in the cached display list until its next change (a finished typewriter costs nothing). It must be a
     pure function of its arguments and parameters (the same clock gives the same output), must not allocate, and must
     not call back into the screen. A hidden quad keeps its command, drawn with zero alpha, so a patch keeps its length.
-  - *Cost.* A text with a registered effect re-emits its glyph commands on every `step` while one of its effects is
+  - *Cost.* With a registry set, `step` scans the node table only while some text is live (a counter the emission
+    keeps; none live: no scan). A text with a registered effect re-emits its glyph commands on every `step` while one of its effects is
     live: one pass over its quads, `apply` calls per run, a patch of that node's commands in the cached list, and a
     changed frame for the renderer (no layout, no reshaping). The transform scratch is part of the screen and grows to
     the largest effect text once, then allocates nothing. Hit testing and link cells use the unmoved layout, so a

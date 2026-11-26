@@ -75,7 +75,20 @@ pub const Twin = struct {
 
     pub fn check(twin: *Twin) !void {
         _ = try layout.ensure(&twin.incremental, twin.view);
-        for (twin.reference.nodes) |*node| twin.reference.invalidateText(node);
+        // The reference draws the same text effects at the same clock, from the same start times.
+        const reference = &twin.reference;
+        reference.text_fx = twin.incremental.text_fx;
+        reference.fx_clock = twin.incremental.fx_clock;
+        reference.fx_start_at = twin.incremental.fx_start_at;
+        reference.fx_reduced_motion = twin.incremental.fx_reduced_motion;
+        const same_nodes = twin.incremental.nodes.len == reference.nodes.len;
+        for (reference.nodes, 0..) |*node, i| {
+            reference.invalidateText(node);
+            if (same_nodes) {
+                node.fx_started = twin.incremental.nodes[i].fx_started;
+                node.fx_start = twin.incremental.nodes[i].fx_start;
+            }
+        }
         try layout.full(&twin.reference, twin.view);
         const actual = try twin.cache.get(&twin.incremental);
         const expected = try twin.full_cache.get(&twin.reference);

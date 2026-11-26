@@ -62,6 +62,9 @@ const max_glyphs = 16;
 const Quads = struct {
     n: usize = 0,
     g: [max_glyphs]draw.Glyph = undefined,
+    /// Underline and strike rules, in order.
+    rules: usize = 0,
+    r: [max_glyphs]draw.Solid = undefined,
 
     fn items(q: *const Quads) []const draw.Glyph {
         return q.g[0..q.n];
@@ -78,9 +81,16 @@ fn quadsOf(screen: *ui.Screen, node: ui.NodeHandle) !Quads {
     const frame = try screen.frame();
     const span = screen.commands(node.id).?;
     var q: Quads = .{};
-    for (frame.list.commands[span.begin..span.end]) |c| if (c == .glyph) {
-        q.g[q.n] = c.glyph;
-        q.n += 1;
+    for (frame.list.commands[span.begin..span.end]) |c| switch (c) {
+        .glyph => |g| {
+            q.g[q.n] = g;
+            q.n += 1;
+        },
+        .solid => |r| {
+            q.r[q.rules] = r;
+            q.rules += 1;
+        },
+        else => {},
     };
     return q;
 }
@@ -329,4 +339,307 @@ test "live effects re-emit without allocating over 64 warm frames" {
     try equal(bytes, ui_counts.allocated_bytes);
     try equal(64, changed);
     try expect(screen.textFxStats().applied_runs >= calls + 64 * 4 - 64);
+}
+
+fn at(m: ?draw.Affine, x: f32, y: f32) [2]f32 {
+    return if (m) |a_| a_.point(x, y) else .{ x, y };
+}
+
+/// A text of `id` with underlines, to see rules next to their glyphs.
+fn setUnderlined(f: *Fixture, node: ui.NodeHandle, text: []const u8, id: u16) !void {
+    var b = ui.rich.Builder.init(f.buffers);
+    try b.push(.{ .fx = id, .underline = true });
+    try b.text(text);
+    try b.pop();
+    try node.setRich(b.result());
+}
+
+test "a wave keeps each rule on its character and follows codepoints, not quads" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Two characters per cycle: a rule keyed by its quad index would sit half a cycle from its glyph.
+    var set: fxm.text.Set = .{ .wave = .{ .amplitude = 8, .speed = 1, .period = 2 } };
+    var entries: [4]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){.{ .name = "wave", .value = 1 }};
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var plain_screen = try f.open(a, null, false);
+    defer plain_screen.deinit();
+    var screen = try f.open(a, &reg, false);
+    defer screen.deinit();
+    try setUnderlined(&f, labelOf(&plain_screen), "WAVES", 1);
+    try setUnderlined(&f, labelOf(&screen), "WAVES", 1);
+    const plain = try quadsOf(&plain_screen, labelOf(&plain_screen));
+    screen.setFxClock(0.2);
+    const waved = try quadsOf(&screen, labelOf(&screen));
+    try equal(5, plain.n);
+    try equal(5, plain.rules);
+    try equal(plain.n, waved.n);
+    try equal(plain.rules, waved.rules);
+    var moved = false;
+    for (0..plain.n) |i| {
+        const dg = waved.g[i].dst.y - plain.g[i].dst.y;
+        const dr = waved.r[i].dst.y - plain.r[i].dst.y;
+        try std.testing.expectApproxEqAbs(dg, dr, 1.01);
+        moved = moved or @abs(dg) > 2;
+    }
+    try expect(moved);
+    // Neighbouring characters are a half cycle apart.
+    try expect(@abs((waved.g[0].dst.y - plain.g[0].dst.y) - (waved.g[1].dst.y - plain.g[1].dst.y)) > 4);
+}
+
+test "an underline shakes with its character" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var set: fxm.text.Set = .{ .shake = .{ .amplitude = 6 } };
+    var entries: [4]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){.{ .name = "shake", .value = 1 }};
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var plain_screen = try f.open(a, null, false);
+    defer plain_screen.deinit();
+    var screen = try f.open(a, &reg, false);
+    defer screen.deinit();
+    try setUnderlined(&f, labelOf(&plain_screen), "abc", 1);
+    try setUnderlined(&f, labelOf(&screen), "abc", 1);
+    const plain = try quadsOf(&plain_screen, labelOf(&plain_screen));
+    screen.setFxClock(0.4);
+    const shaken = try quadsOf(&screen, labelOf(&screen));
+    try equal(3, shaken.n);
+    try equal(3, shaken.rules);
+    var differ = false;
+    for (0..3) |i| {
+        const gx = shaken.g[i].dst.x - plain.g[i].dst.x;
+        const gy = shaken.g[i].dst.y - plain.g[i].dst.y;
+        try std.testing.expectApproxEqAbs(gx, shaken.r[i].dst.x - plain.r[i].dst.x, 1.01);
+        try std.testing.expectApproxEqAbs(gy, shaken.r[i].dst.y - plain.r[i].dst.y, 1.01);
+        differ = differ or @abs(gx) > 0.5 or @abs(gy) > 0.5;
+    }
+    try expect(differ);
+}
+
+test "a text that is hidden, transparent or culled stops re-emitting until it shows again" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var set: fxm.text.Set = .{};
+    var entries: [4]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){.{ .name = "shake", .value = 2 }};
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var screen = try f.open(a, &reg, false);
+    defer screen.deinit();
+    const node = labelOf(&screen);
+    const root = screen.node(screen.runtime.find("").?);
+    try f.setText(node, "Shaky", 2);
+    _ = try screen.frame();
+    try expect(screen.textFxLive());
+    for ([_]enum { hidden, transparent, ancestor }{ .hidden, .transparent, .ancestor }) |how| {
+        switch (how) {
+            .hidden => try node.set(.visible, false),
+            .transparent => try node.set(.alpha, 0),
+            .ancestor => try root.set(.visible, false),
+        }
+        _ = try screen.frame();
+        _ = screen.step(1.0 / 60.0);
+        _ = try screen.frame();
+        // Settled: further steps neither mark the tree nor bump its revision, and the host may stop stepping.
+        try expect(!screen.textFxLive());
+        const revision = screen.runtime.revision;
+        for (0..5) |_| {
+            _ = screen.step(1.0 / 60.0);
+            _ = try screen.frame();
+        }
+        try equal(revision, screen.runtime.revision);
+        // Showing it again re-emits it, live.
+        switch (how) {
+            .hidden => try node.set(.visible, true),
+            .transparent => try node.set(.alpha, 255),
+            .ancestor => try root.set(.visible, true),
+        }
+        const before = try quadsOf(&screen, node);
+        try expect(screen.textFxLive());
+        _ = screen.step(0.1);
+        const after = try quadsOf(&screen, node);
+        try equal(before.n, after.n);
+        try expect(before.n > 0);
+        try expect(!std.meta.eql(before.g[0].dst, after.g[0].dst) or !std.meta.eql(before.g[1].dst, after.g[1].dst));
+    }
+}
+
+test "the node table is not scanned or marked when no text is live" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var set: fxm.text.Set = .{ .typewriter = .{ .chars_per_second = 10 } };
+    var entries: [4]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){.{ .name = "typewriter", .value = 1 }};
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var screen = try f.open(a, &reg, false);
+    defer screen.deinit();
+    // The baked rich text has no effect: a registry alone makes nothing live.
+    _ = try screen.frame();
+    try equal(@as(u32, 0), screen.runtime.fx_live);
+    var revision = screen.runtime.revision;
+    _ = screen.step(0.1);
+    try equal(revision, screen.runtime.revision);
+    try f.setText(labelOf(&screen), "ABC", 1);
+    _ = try screen.frame();
+    try equal(@as(u32, 1), screen.runtime.fx_live);
+    _ = screen.step(5);
+    _ = try screen.frame();
+    _ = screen.step(0.1);
+    _ = try screen.frame();
+    try equal(@as(u32, 0), screen.runtime.fx_live);
+    try expect(!screen.textFxLive());
+    revision = screen.runtime.revision;
+    _ = screen.step(0.1);
+    try equal(revision, screen.runtime.revision);
+}
+
+test "an explicit start makes a frame independent of the frames before it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var set: fxm.text.Set = .{ .typewriter = .{ .chars_per_second = 10 } };
+    var entries: [4]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){.{ .name = "typewriter", .value = 1 }};
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var history = try f.open(a, &reg, false);
+    defer history.deinit();
+    var fresh = try f.open(a, &reg, false);
+    defer fresh.deinit();
+    var naive = try f.open(a, &reg, false);
+    defer naive.deinit();
+    for ([_]*ui.Screen{ &history, &fresh, &naive }) |screen| try f.setText(labelOf(screen), "ABCDEFGH", 1);
+    history.setTextFxStart(0);
+    fresh.setTextFxStart(0);
+    _ = try history.frame();
+    history.setFxClock(0.35);
+    const a_q = try quadsOf(&history, labelOf(&history));
+    fresh.setFxClock(0.35);
+    const b_q = try quadsOf(&fresh, labelOf(&fresh));
+    naive.setFxClock(0.35);
+    const c_q = try quadsOf(&naive, labelOf(&naive));
+    try equal(4, a_q.visible());
+    try equal(4, b_q.visible());
+    for (a_q.items(), b_q.items()) |x, y| try std.testing.expectEqualDeep(x, y);
+    // Without it the text starts when it first draws.
+    try equal(0, c_q.visible());
+    // Rebasing a started text moves its age: 0.25 s of text at 10 characters a second is three glyphs.
+    history.setTextFxStart(0.1);
+    try equal(3, (try quadsOf(&history, labelOf(&history))).visible());
+    history.setTextFxStart(null);
+    // A restart begins at the clock whatever was set.
+    try history.restartTextFx(labelOf(&history).id);
+    try equal(0, (try quadsOf(&history, labelOf(&history))).visible());
+}
+
+test "a resize keeps the text's age and a locale change restarts it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var set: fxm.text.Set = .{ .typewriter = .{ .chars_per_second = 10 } };
+    var entries: [4]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){.{ .name = "typewriter", .value = 1 }};
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var screen = try f.open(a, &reg, false);
+    defer screen.deinit();
+    const node = labelOf(&screen);
+    try f.setText(node, "ABCDEFGH", 1);
+    _ = try screen.frame();
+    _ = screen.step(0.35);
+    try equal(4, (try quadsOf(&screen, node)).visible());
+    screen.setZoom(1.25);
+    const resized = try quadsOf(&screen, node);
+    try equal(8, resized.n);
+    try equal(4, resized.visible());
+    screen.setLocale("fr", false, null);
+    try equal(0, (try quadsOf(&screen, node)).visible());
+}
+
+test "after many steps the patched list equals a fresh rebuild at the same clock" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var set: fxm.text.Set = .{ .typewriter = .{ .chars_per_second = 12, .fade = 2 } };
+    var entries: [4]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){ .{ .name = "wave", .value = 1 }, .{ .name = "shake", .value = 2 }, .{ .name = "typewriter", .value = 3 }, .{ .name = "rainbow", .value = 4 } };
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    const Setup = enum { plain, paint_transform, dynamic_paint, no_table };
+    for ([_]Setup{ .plain, .paint_transform, .dynamic_paint, .no_table }) |setup| {
+        var patched = try f.open(a, &reg, false);
+        defer patched.deinit();
+        var rebuilt = try f.open(a, &reg, false);
+        defer rebuilt.deinit();
+        const table = setup != .no_table;
+        for ([_]*ui.Screen{ &patched, &rebuilt }) |screen| {
+            const node = labelOf(screen);
+            var b = ui.rich.Builder.init(f.buffers);
+            for ([_][]const u8{ "wave ", "shake ", "typed ", "hue" }, 1..) |word, id| {
+                try b.push(.{ .fx = @intCast(id), .underline = id == 1 });
+                try b.text(word);
+                try b.pop();
+            }
+            try node.setRich(b.result());
+            switch (setup) {
+                .paint_transform => try node.setPaintTransform(.{ .dx = 5, .dy = 3, .sx = 1.1, .sy = 1.1 }),
+                .dynamic_paint => {
+                    try node.setDynamicPaint(.{ .transform = true });
+                    try node.setPaintTransform(.{ .dx = 2, .dy = -2 });
+                },
+                else => {},
+            }
+            screen.setTextFxStart(0);
+        }
+        _ = try patched.collectPaint(table);
+        var patches: u64 = 0;
+        for (0..24) |_| {
+            _ = patched.step(1.0 / 60.0);
+            const frame = try patched.collectPaint(table);
+            patches += @intFromBool(frame.patched != null);
+        }
+        // The steps went through the patch path, not full rebuilds.
+        try expect(patches > 0);
+        rebuilt.setFxClock(patched.runtime.fx_clock);
+        const want = try rebuilt.collectPaint(table);
+        const got = try patched.collectPaint(table);
+        try std.testing.expectEqualDeep(want.list.commands, got.list.commands);
+        try std.testing.expectEqualDeep(want.list.paint_table, got.list.paint_table);
+        if (setup == .paint_transform or setup == .dynamic_paint) try expect(got.list.paint_table.len > 1);
+    }
+}
+
+test "a quad's turn composes with a rotated and with a mirrored node" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var probe: Probe = .{};
+    const entries = [_]fx.Entry{.{ .id = 1, .fx = fx.TextFx.of(Probe, &probe, "probe") }};
+    const reg: fx.Registry = .{ .entries = &entries };
+    for ([_]enum { rotated, mirrored, both }{ .rotated, .mirrored, .both }) |how| {
+        var plain_screen = try f.open(a, null, false);
+        defer plain_screen.deinit();
+        var screen = try f.open(a, &reg, false);
+        defer screen.deinit();
+        for ([_]*ui.Screen{ &plain_screen, &screen }) |s| {
+            const node = labelOf(s);
+            try f.setText(node, "ABCDEF", 1);
+            if (how != .mirrored) try node.set(.rotation, 15);
+            if (how != .rotated) try node.setPaintTransform(.{ .sx = -1 });
+        }
+        const plain = try quadsOf(&plain_screen, labelOf(&plain_screen));
+        const turned = try quadsOf(&screen, labelOf(&screen));
+        const base = plain.g[2];
+        const quad = turned.g[2];
+        try std.testing.expectEqualDeep(base.dst, quad.dst);
+        try expect(quad.affine != null);
+        // Turning about the quad's centre leaves the centre where the node put it.
+        const cx = base.dst.x + base.dst.w / 2;
+        const cy = base.dst.y + base.dst.h / 2;
+        const want = at(base.affine, cx, cy);
+        const got = at(quad.affine, cx, cy);
+        try std.testing.expectApproxEqAbs(want[0], got[0], 0.01);
+        try std.testing.expectApproxEqAbs(want[1], got[1], 0.01);
+        // The linear part keeps its area (a quarter turn) and differs from the untouched quad's.
+        const m = quad.affine.?;
+        const area = m.xx * m.yy - m.xy * m.yx;
+        const n: draw.Affine = base.affine orelse .{ .xx = 1, .xy = 0, .yx = 0, .yy = 1, .dx = 0, .dy = 0 };
+        try std.testing.expectApproxEqAbs(n.xx * n.yy - n.xy * n.yx, area, 0.001);
+        try expect(!m.snapped);
+        try expect(@abs(m.xx - n.xx) > 0.01 or @abs(m.xy - n.xy) > 0.01);
+        // The other quads keep the node's own affine.
+        try std.testing.expectEqualDeep(plain.g[4].affine, turned.g[4].affine);
+    }
 }

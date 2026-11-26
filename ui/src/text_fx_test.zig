@@ -59,7 +59,8 @@ test "settled and unknown-only texts report no live effect" {
     var xf: [2]fx.GlyphXform = undefined;
     try testing.expectEqual(fx.State.settled, fx.applyRuns(&reg, &rich, &xf, .{ .time = 0, .start_time = 0, .reduced_motion = false }, &stats));
     const unknown = quads(&.{ 9, 9 });
-    try testing.expectEqual(fx.State.settled, fx.applyRuns(&reg, &unknown, &xf, .{ .time = 0, .start_time = 0, .reduced_motion = false }, &stats));
+    // Only unknown ids: plain text, not an effect text.
+    try testing.expectEqual(fx.State.none, fx.applyRuns(&reg, &unknown, &xf, .{ .time = 0, .start_time = 0, .reduced_motion = false }, &stats));
     try testing.expectEqual(1, stats.unknown_runs);
     try testing.expect(!fx.hasFx(&quads(&.{ 0, 0 })));
     try testing.expect(fx.hasFx(&unknown));

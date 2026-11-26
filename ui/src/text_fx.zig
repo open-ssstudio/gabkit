@@ -11,9 +11,12 @@ const std = @import("std");
 const text = @import("gk_ui_text_api");
 
 /// The mutable transform of one glyph quad. An effect writes the run's slice; it starts as the identity.
-/// Offsets are in canvas pixels, rotation in radians (positive turns clockwise on screen) about the quad's centre.
+/// Offsets are node-local canvas pixels, so the node's paint transform and rotation scale and turn them with the text.
+/// Rotation is in radians (positive turns clockwise on screen) about the quad's centre.
 pub const GlyphXform = struct {
-    /// Read-only: the quad's index in the text, and its logical (codepoint) order.
+    /// Read-only: the quad's index in the text, and its logical (codepoint) order. Quads of one codepoint's cluster,
+    /// and the underline or strike rule drawn under it, share an `order` but not an `index`: key an effect that must
+    /// treat them alike (a wave, a shake, a reveal) on `order`.
     index: u32 = 0,
     order: u32 = 0,
     offset: [2]f32 = .{ 0, 0 },
@@ -21,7 +24,7 @@ pub const GlyphXform = struct {
     rotation: f32 = 0,
     /// Multiplies the quad's RGB, 0 to 1 per channel.
     color: [3]f32 = .{ 1, 1, 1 },
-    /// Multiplies the quad's alpha, 0 to 1. Outline and shadow follow it.
+    /// Multiplies the quad's alpha, 0 to 1. The glyph outline follows it.
     alpha: f32 = 1,
     /// False draws nothing. The quad keeps its place in the display list, so a patch keeps its command count.
     visible: bool = true,
@@ -146,7 +149,8 @@ pub const Stats = struct {
     unknown_runs: u64 = 0,
 };
 
-/// How a text's effects stand after an emission.
+/// How a text's effects stand after an emission: `none` when no run found an effect (plain text), `settled` when every
+/// applied effect returned false, `live` when one may still change.
 pub const State = enum(u8) { none, settled, live };
 
 pub fn hasFx(rich: []const text.RichGlyph) bool {
@@ -164,7 +168,7 @@ pub fn applyRuns(reg: *const Registry, rich: []const text.RichGlyph, xf: []Glyph
         x.* = .{ .index = @intCast(i), .order = g.order };
         order_end = @max(order_end, g.order +| 1);
     }
-    var state: State = .settled;
+    var state: State = .none;
     var i: usize = 0;
     while (i < rich.len) {
         const id = rich[i].fx;
@@ -177,6 +181,7 @@ pub fn applyRuns(reg: *const Registry, rich: []const text.RichGlyph, xf: []Glyph
             continue;
         };
         stats.applied_runs += 1;
+        if (state == .none) state = .settled;
         const live = fx.vtable.apply(fx.owner, .{
             .fx = id,
             .time = env.time,

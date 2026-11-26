@@ -255,6 +255,11 @@ pub const Tree = struct {
     /// (the sum of the positive steps), the reduced-motion switch and the per-text transform scratch.
     text_fx: ?*const text_fx.Registry = null,
     fx_clock: f64 = 0,
+    /// When set, a text's effects start at this time instead of the clock at its first draw (`setFxStart`).
+    fx_start_at: ?f64 = null,
+    /// Texts whose effects were live at their last emission. An upper bound the scan in `touchTextFx` corrects; zero
+    /// lets `step` skip the node table.
+    fx_live: u32 = 0,
     fx_reduced_motion: bool = false,
     fx_scratch: std.ArrayList(text_fx.GlyphXform) = .empty,
     fx_stats: text_fx.Stats = .{},
@@ -1507,17 +1512,55 @@ pub const Tree = struct {
         return .{ .running = keep, .finished = finished };
     }
 
+    /// Whether a text node's effects can show now: it and its ancestors are visible, it is not culled, and its alpha
+    /// is not zero. A node that fails this keeps its commands until it shows again, and re-emits then.
+    fn fxShows(t: *const Tree, index: usize) bool {
+        if (t.nodes[index].p.alpha == 0) return false;
+        var at: ?usize = index;
+        while (at) |i| : (at = if (t.nodes[i].parent) |p| @as(usize, p) else null) {
+            if (!t.nodes[i].p.visible or t.nodes[i].paint_skipped) return false;
+        }
+        return true;
+    }
+
+    /// Record how a text's effects stood at its emission.
+    pub fn setFxState(t: *Tree, n: *Node, state: text_fx.State) void {
+        if (n.fx_state != .live and state == .live) t.fx_live +|= 1;
+        if (n.fx_state == .live and state != .live) t.fx_live -|= 1;
+        n.fx_state = state;
+    }
+
     /// Mark the text nodes whose effects change with the clock (or, with `all`, every text with an effect) for
-    /// re-emission. Does nothing without a registry. Allocation-free.
+    /// re-emission, those that show. Does nothing without a registry. Allocation-free; with no live text it does not
+    /// scan the node table.
     fn touchTextFx(t: *Tree, all: bool) void {
-        if (t.text_fx == null) return;
+        if (t.text_fx == null or (!all and t.fx_live == 0)) return;
         var any = false;
+        var live: u32 = 0;
         for (t.nodes, 0..) |*n, i| {
-            if (n.fx_state == .none or (!all and n.fx_state != .live)) continue;
+            if (n.fx_state == .none) continue;
+            if (!t.fxShows(i)) {
+                // It keeps its commands until it shows again, which re-emits it and sets its state anew.
+                n.fx_state = .settled;
+                continue;
+            }
+            if (n.fx_state == .live) live +|= 1;
+            if (!all and n.fx_state != .live) continue;
             t.markPaint(@intCast(i));
             any = true;
         }
+        t.fx_live = live;
         if (any) t.revision +%= 1;
+    }
+
+    /// Whether a text that shows has an effect that changes with the clock: a host that steps only while something
+    /// moves keeps stepping while this is true.
+    pub fn textFxLive(t: *const Tree) bool {
+        if (t.text_fx == null or t.fx_live == 0) return false;
+        for (t.nodes, 0..) |*n, i| {
+            if (n.fx_state == .live and t.fxShows(i)) return true;
+        }
+        return false;
     }
 
     /// Set the text-effect clock to `seconds` (finite, not negative). The next frame re-emits every text with an effect.
@@ -1527,16 +1570,29 @@ pub const Tree = struct {
         t.touchTextFx(true);
     }
 
+    /// Make every text start its effects at `seconds` (finite) instead of at its first draw: the ones that have drawn
+    /// are rebased now, the others and any new text start at it. Null goes back to starting at the clock at first
+    /// draw. Shots, replays and scrubbing set this first, so a frame does not depend on which frames came before.
+    pub fn setFxStart(t: *Tree, seconds: ?f64) void {
+        if (seconds) |v| if (!std.math.isFinite(v)) return;
+        t.fx_start_at = seconds;
+        if (seconds) |v| for (t.nodes) |*n| if (n.fx_started) {
+            n.fx_start = v;
+        };
+        t.touchTextFx(true);
+    }
+
     pub fn setReducedMotion(t: *Tree, on: bool) void {
         if (t.fx_reduced_motion == on) return;
         t.fx_reduced_motion = on;
         t.touchTextFx(true);
     }
 
-    /// Restart the effects of one text, so a typewriter begins again at the next frame.
+    /// Restart the effects of one text at the current clock, so a typewriter begins again at the next frame.
     pub fn restartTextFx(t: *Tree, node_id: Id) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
-        t.nodes[id].fx_started = false;
+        t.nodes[id].fx_started = true;
+        t.nodes[id].fx_start = t.fx_clock;
         t.markPaint(id);
         t.revision +%= 1;
     }
@@ -1929,7 +1985,7 @@ pub const Tree = struct {
 
     pub fn invalidateText(t: *Tree, n: *Node) void {
         n.text_dirty = true;
-        n.fx_state = .none;
+        t.setFxState(n, .none);
         n.fx_started = false;
         n.text_block = null;
         for (&n.text_cache) |*cached| {

@@ -209,6 +209,17 @@ pub const Screen = struct {
         s.runtime.setFxClock(seconds);
     }
 
+    /// Every text starts its effects at `seconds` (null: at the clock when it first draws). Set it before the first
+    /// frame of a shot or replay so the output depends only on the clock; see `Tree.setFxStart`.
+    pub fn setTextFxStart(s: *Screen, seconds: ?f64) void {
+        s.runtime.setFxStart(seconds);
+    }
+
+    /// Whether a visible text has an effect that changes with time, so the host should keep calling `step`.
+    pub fn textFxLive(s: *const Screen) bool {
+        return s.runtime.textFxLive();
+    }
+
     pub fn setReducedMotion(s: *Screen, on: bool) void {
         s.runtime.setReducedMotion(on);
     }

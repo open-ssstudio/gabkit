@@ -326,8 +326,9 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     // Determinism: a second demo at the same clock draws the same pixels.
     var twin = try Demo.init(a, io, nodes, false);
     defer twin.deinit();
-    // Both texts started at clock zero (the twin's first frame), so the same clock means the same age.
-    _ = try drawer.render(target.*, try twin.frame(0));
+    // The live demo's texts started at clock zero (its first frame). The twin never drew at zero: an explicit start
+    // gives it the same ages, so the frame depends on the clock alone.
+    twin.screen.setTextFxStart(0);
     live.screen.setFxClock(2.0);
     twin.screen.setFxClock(2.0);
     _ = try drawer.render(target.*, try live.frame(0));
