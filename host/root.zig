@@ -116,6 +116,9 @@ pub const shaders = struct {
     pub const ao = .{ @embedFile("shaders/ao.frag.spv"), @embedFile("shaders/ao.frag.msl") };
     pub const ao_blur = .{ @embedFile("shaders/ao-blur.frag.spv"), @embedFile("shaders/ao-blur.frag.msl") };
     pub const dof = .{ @embedFile("shaders/dof.frag.spv"), @embedFile("shaders/dof.frag.msl") };
+    /// The interaction field (docs/3d.md "Interaction field (G3-5a)"): the sim step and the debug view of its state.
+    pub const field_sim = .{ @embedFile("shaders/field-sim.frag.spv"), @embedFile("shaders/field-sim.frag.msl") };
+    pub const field_debug = .{ @embedFile("shaders/field-debug.frag.spv"), @embedFile("shaders/field-debug.frag.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };

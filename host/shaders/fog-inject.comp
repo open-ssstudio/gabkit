@@ -43,7 +43,7 @@ layout(set=2,binding=1,std140) uniform Fog {
     vec4 f0;         // density at the ground, ground height, height falloff, anisotropy g
     vec4 f1;         // rgb: albedo, w: ambient scale
     vec4 f2;         // x: sun scale, y: lights scale, z: noise scale, w: noise speed
-    vec4 f3;         // x: noise strength, y: time, z: 1 when a modulation texture is bound, w: modulation outside its rectangle
+    vec4 f3;         // x: noise strength, y: time, z: 1 when a modulation texture is bound (2: its red channel is carved, so the density is 1 - red), w: modulation outside its rectangle
     vec4 rect;       // the modulation rectangle: x, y: its minimum corner (x, z), zw: 1 / its size
 };
 
@@ -95,7 +95,12 @@ float densityAt(vec3 p) {
     }
     if (f3.z > 0.5) {
         vec2 m = (p.xz - rect.xy) * rect.zw;
-        float k = (m.x >= 0.0 && m.x <= 1.0 && m.y >= 0.0 && m.y <= 1.0) ? textureLod(t_modulation, m, 0.0).r : f3.w;
+        float k = f3.w;
+        if (m.x >= 0.0 && m.x <= 1.0 && m.y >= 0.0 && m.y <= 1.0) {
+            k = textureLod(t_modulation, m, 0.0).r;
+            // 2: the interaction field's carved amount (docs/3d.md "Interaction field (G3-5a)"): the density is what it leaves, 1 - carved.
+            if (f3.z > 1.5) k = 1.0 - k;
+        }
         dens *= clamp(k, 0.0, 1e3);
     }
     return max(dens, 0.0);

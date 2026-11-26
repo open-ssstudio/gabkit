@@ -1,0 +1,29 @@
+// GabKit source SHA-256: dcb500dd7c34909455ed7ff273695e64412fc9ad657662a18f8db6ec5c5aeac4
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 a;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 uv [[user(locn0)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _28 [[buffer(0)]], texture2d<float> t_state [[texture(0)]], sampler t_stateSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float4 s = t_state.sample(t_stateSmplr, in.uv, level(0.0));
+    float speed = length(s.yz) * _28.a.x;
+    out.out_color = float4(fast::clamp(s.x, 0.0, 1.0), fast::clamp((-s.x) * 4.0, 0.0, 1.0), fast::clamp(speed * 0.5, 0.0, 1.0), 1.0);
+    return out;
+}

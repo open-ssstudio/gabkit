@@ -15,6 +15,7 @@ const postfx = @import("post.zig");
 const lighting = @import("light.zig");
 const materials = @import("materials.zig");
 const s3 = @import("scene3d.zig");
+const field3d = @import("field3d.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
 
@@ -114,6 +115,18 @@ pub const View3d = s3.View;
 pub const View3dCallback = s3.ViewCallback;
 pub const MeshTextureResolver = s3.TextureResolver;
 pub const Scene3dStats = s3.Stats;
+/// The interaction field (docs/3d.md "Interaction field (G3-5a)"): a window of the ground that follows a point, a one-pass sim and the
+/// stamps a game pushes into it. `Field3d.layer()` steps it inside a frame; `Field3d.modulation()` plugs it into `Fog3d`.
+pub const Field3d = field3d.Field;
+pub const FieldCore3d = field3d.Core;
+pub const FieldConfig3d = field3d.Config;
+pub const FieldParams3d = field3d.Params;
+pub const FieldCapsule3d = field3d.Capsule;
+pub const FieldDisc3d = field3d.Disc;
+pub const FieldBurst3d = field3d.Burst;
+pub const FieldStats3d = field3d.Stats;
+/// The stamps one field step takes (`Field3d.capsule`, `disc`, `burst`); the ones past it are counted in `FieldStats3d.dropped`.
+pub const field_max_stamps = field3d.max_stamps;
 
 /// One instanced sprite. Position is the sprite's pivot anchor in layer units.
 pub const SpriteInstance = extern struct {
@@ -5437,4 +5450,5 @@ pub const Offscreen = struct {
 test {
     _ = image;
     _ = atlas;
+    _ = field3d;
 }

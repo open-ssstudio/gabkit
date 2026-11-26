@@ -1,0 +1,118 @@
+#version 450
+// The interaction field's step (docs/3d.md "Interaction field (G3-5a)"): a shallow-water sim in one fragment pass over the
+// last state, written to the next. R = carved (0 rest, 1 cleared, < 0 piled), GB = velocity in uv/s, A reserved (0).
+// The fog height is h = 1 - R. Velocity moves it (continuity), height differences push it back (pressure), a stamp carves
+// and stirs it, and it relaxes to rest by itself (refill).
+//
+// Ported from "Cheap Interactive Ground Fog" by OrdinaryCicada (CC0), fog_trail.gdshader: the sim, the vorticity
+// confinement, the capsule brush and the burst ring are that shader's; the body mask camera is replaced by the disc and
+// capsule stamps (a stamp carves by its own shape), and the window scroll is the same read-shifted-by-the-scroll.
+layout(location=0) in vec2 uv;
+layout(location=0) out vec4 out_state;
+layout(set=2,binding=0) uniform sampler2D t_prev;
+layout(set=3,binding=0,std140) uniform Params {
+    vec4 a;          // x: dt, y: refill rate (1/s), z: velocity damping (1/s), w: diffusion 0..1
+    vec4 b;          // x: wave speed (uv/s), y: vorticity confinement (uv), z: carve rate (1/s), w: inject rate (1/s)
+    vec4 c;          // xy: the window's scroll since the last step (uv), z: push speed (uv/s), w: push reach (uv)
+    vec4 d;          // x: 1 / resolution, y: stamp count, z: drag 0..1, w: 1 to ignore the previous state (a reset)
+    // Three vec4 per stamp: [0] xy from, zw to (uv); [1] x radius (uv), y strength, zw velocity (uv/s);
+    // [2] x kind (0 capsule, 1 disc, 2 ring), y disc softness or ring width (uv), z unused, w ring push speed (uv/s).
+    vec4 stamps[192];
+};
+
+// Outside the window the field is at rest: nobody has been there yet.
+vec4 prevAt(vec2 p) {
+    if (d.w > 0.5 || any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) return vec4(0.0);
+    return textureLod(t_prev, p, 0.0);
+}
+
+void main() {
+    float dt = a.x;
+    vec2 px = vec2(d.x);
+    vec2 base = uv + c.xy;
+    vec2 vel = prevAt(base).gb;
+    vec4 nl = prevAt(base - vec2(px.x, 0.0));
+    vec4 nr = prevAt(base + vec2(px.x, 0.0));
+    vec4 nd = prevAt(base - vec2(0.0, px.y));
+    vec4 nu = prevAt(base + vec2(0.0, px.y));
+    float div = (nr.g - nl.g) / (2.0 * px.x) + (nu.b - nd.b) / (2.0 * px.y);
+    // The gradient of carved is minus the gradient of the height.
+    vec2 grad_carved = vec2(nr.r - nl.r, nu.r - nd.r) / (2.0 * px);
+    // Curl at the four neighbours with a wider stencil.
+    vec2 c0 = vel;
+    vec2 r2 = prevAt(base + vec2(2.0 * px.x, 0.0)).gb;
+    vec2 l2 = prevAt(base - vec2(2.0 * px.x, 0.0)).gb;
+    vec2 u2 = prevAt(base + vec2(0.0, 2.0 * px.y)).gb;
+    vec2 d2 = prevAt(base - vec2(0.0, 2.0 * px.y)).gb;
+    vec2 ru = prevAt(base + px).gb;
+    vec2 rd = prevAt(base + vec2(px.x, -px.y)).gb;
+    vec2 lu = prevAt(base + vec2(-px.x, px.y)).gb;
+    vec2 ld = prevAt(base - px).gb;
+    vec2 inv2 = 1.0 / (2.0 * px);
+    float curl = (nr.b - nl.b) * inv2.x - (nu.g - nd.g) * inv2.y;
+    float curl_r = (r2.y - c0.y) * inv2.x - (ru.x - rd.x) * inv2.y;
+    float curl_l = (c0.y - l2.y) * inv2.x - (lu.x - ld.x) * inv2.y;
+    float curl_u = (ru.y - lu.y) * inv2.x - (u2.x - c0.x) * inv2.y;
+    float curl_d = (rd.y - ld.y) * inv2.x - (c0.x - d2.x) * inv2.y;
+    // Points toward the stronger eddies; the force spins the flow around them so they do not die out.
+    vec2 grad_curl = vec2(abs(curl_r) - abs(curl_l), abs(curl_u) - abs(curl_d));
+    vec2 n_curl = grad_curl / max(length(grad_curl), 1e-5);
+    vec2 confinement = b.y * vec2(n_curl.y, -n_curl.x) * curl;
+
+    // Semi-Lagrangian advection plus a little blur: look back where the fog came from.
+    vec2 src = base - vel * dt;
+    vec4 here = prevAt(src);
+    vec4 around = (prevAt(src + vec2(px.x, 0.0)) + prevAt(src - vec2(px.x, 0.0)) + prevAt(src + vec2(0.0, px.y)) + prevAt(src - vec2(0.0, px.y))) * 0.25;
+    vec4 s = mix(here, around, a.w);
+
+    // Continuity: spreading flow thins the fog and converging flow piles it up.
+    float h = 1.0 - s.r;
+    float carved = 1.0 - max(h - h * div * dt, 0.0);
+    // The slow relax back to rest height: it fills what the stamps took and flattens a leftover pile.
+    carved *= exp(-a.y * dt);
+    vec2 v = (s.gb + (b.x * b.x * grad_carved + confinement) * dt) * exp(-a.z * dt);
+
+    float carve_k = 1.0 - exp(-b.z * dt);
+    float inject_k = 1.0 - exp(-b.w * dt);
+    float burst_k = 1.0 - exp(-12.0 * dt);
+    int count = int(d.y);
+    for (int i = 0; i < count; i++) {
+        vec4 s0 = stamps[i * 3];
+        vec4 s1 = stamps[i * 3 + 1];
+        vec4 s2 = stamps[i * 3 + 2];
+        vec2 ab = s0.zw - s0.xy;
+        float t = clamp(dot(uv - s0.xy, ab) / max(dot(ab, ab), 1e-12), 0.0, 1.0);
+        vec2 offset = uv - (s0.xy + ab * t);
+        float dist = length(offset);
+        // Past a stamp's reach (the capsule's shove, the disc's rim, three widths beyond a ring's front) it does nothing:
+        // skip its smoothsteps and exponentials, which is most of the stamps for most texels.
+        if (s2.x < 0.5) {
+            if (dist > s1.x * 2.0 + c.w + px.x) continue;
+            // Capsule: carves its own shape, and drags the fog along and shoves it out as fast as the body moves (capped at
+            // the push speed); a body that stands still leaves the flow alone.
+            float cover = 1.0 - smoothstep(s1.x * 0.7, s1.x * 1.1 + px.x, dist);
+            carved = mix(carved, 1.0, cover * s1.y * carve_k);
+            float m = (1.0 - smoothstep(s1.x, s1.x * 2.0 + c.w, dist)) * s1.y;
+            float speed = length(s1.zw);
+            m *= smoothstep(0.0, b.x, speed);
+            vec2 outward = offset / max(dist, 1e-5);
+            v = mix(v, s1.zw * d.z + outward * min(speed, c.z), m * inject_k);
+        } else if (s2.x < 1.5) {
+            // Disc: a sustained clear, full inside and soft toward the rim.
+            if (length(uv - s0.xy) > s1.x) continue;
+            float cover = 1.0 - smoothstep(s1.x * (1.0 - s2.y), s1.x, length(uv - s0.xy));
+            carved = mix(carved, 1.0, cover * s1.y * carve_k);
+        } else {
+            // Ring: a burst's front pushes outward and clears inside, so the fog piles at the rim.
+            float rd0 = length(uv - s0.xy);
+            if (rd0 > s1.x + 3.0 * s2.y) continue;
+            vec2 out_dir = (uv - s0.xy) / max(rd0, 1e-5);
+            float ring = exp(-pow((rd0 - s1.x) / max(s2.y, 1e-5), 2.0));
+            v = mix(v, out_dir * s2.w, ring * s1.y * burst_k);
+            carved = mix(carved, 1.0, (1.0 - smoothstep(s1.x * 0.4, s1.x, rd0)) * s1.y * burst_k);
+        }
+    }
+
+    v *= min(1.0, 0.5 / max(length(v), 1e-5));
+    out_state = vec4(clamp(carved, -1.0, 1.0), v, 0.0);
+}

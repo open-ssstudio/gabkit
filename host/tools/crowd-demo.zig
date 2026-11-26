@@ -11,6 +11,7 @@
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
 //!   zig build crowd-demo -- --classic-fog [--forest | --retro | --iso] ...  classic distance fog (G3-4 phase 3), see below
+//!   zig build crowd-demo -- --field [--field-debug] ...        the fogged night over the interaction field (G3-5a), see below
 //!   zig build crowd-bench                                      the bench at 1,200 units (add `-- --units N` to change it)
 const std = @import("std");
 const host = @import("gk_host");
@@ -18,6 +19,7 @@ const fixture = @import("fixture_gltf");
 const assets = @import("gk_assets");
 const gk_mesh = @import("gk_mesh");
 const anim = @import("gabkit_anim3d");
+const gk_rng = @import("gk_rng");
 const demo_common = @import("demo-common.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
@@ -34,7 +36,7 @@ const Mat4 = g3.Mat4;
 // invisible. `--forest` is a greenish haze at a closer range among trees; `--retro` renders at 240 pixels tall with the posterize and
 // Bayer dither of the post chain and per-vertex fog; `--iso` is the isometric orthographic camera of the horde game (the radial
 // distance degrades to the depth there). `--off` shows the same scene without the fog; the camera creeps forward with the clock.
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--classic-fog [--forest | --retro | --iso]] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N]] [--classic-fog [--forest | --retro | --iso]] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -49,6 +51,13 @@ const crowd_lights = 200;
 /// Half the side of the fog modulation square (m).
 const fog_rect_half: f32 = 14;
 const night_lights = crowd_lights + 2;
+/// `--field`: the field steps at the video's rate whatever the clock does (fixed dt, so every run is the same).
+const field_dt: f32 = 1.0 / 60.0;
+const field_size: f32 = 24;
+const field_resolution: u32 = 256;
+/// A burst every 2.5 s, the first at 1.67 s.
+const burst_every = 150;
+const burst_at = 100;
 
 /// The baked humanoids: the hero (heroes are skinned live from its rig; its VAT is the reference of the check) and the soldier
 /// (the same body with a rigid sword on its right hand: the crowd's VAT, which bakes the sword with the hand). Mesh and VAT
@@ -210,6 +219,18 @@ const Demo = struct {
     /// True: every fog frame ignores the history (deterministic frames for the check).
     fog_reset: bool = false,
     fog_texture: ?gpu.Texture = null,
+    /// `--field` (G3-5a): the interaction field the fog reads instead of the handmade disc: the lantern burns a moving hole, the
+    /// marching units carve trails and a burst goes off every few seconds. Heap-held with the demo: its layer keeps the address.
+    field: ?gpu.Field3d = null,
+    field_overlay: bool = false,
+    /// The check's: draw the fog without the field's modulation, and do not step the field (the frame is the last step again).
+    field_mod_off: bool = false,
+    field_hold: bool = false,
+    canvas_h: f32 = full_h,
+    field_layers: [5]gpu.Layer = undefined,
+    field_debug_sprite: [1]gpu.World = undefined,
+    /// Burst offsets come from here, seeded by the burst's number, so any step order gives the same bursts.
+    field_seed: u64 = 0x5eed_f1e1d,
     lights: [night_lights]gpu.Light3d = undefined,
     time: f32 = 0,
     aspect: f32 = 16.0 / 9.0,
@@ -300,6 +321,10 @@ const Demo = struct {
     }
 
     fn deinit(d: *Demo) void {
+        if (d.field) |*f| {
+            d.drawer.wait() catch {};
+            f.deinit();
+        }
         if (d.fog_texture) |t| d.drawer.releaseTexture(t);
         for (&d.heroes) |*h| h.inst.deinit(d.a);
         d.a.free(d.crowd);
@@ -353,20 +378,38 @@ const Demo = struct {
         };
     }
 
+    /// Where unit `n` stands at `t` seconds and how fast it marches (0: an attacker, which stands).
+    fn unitAt(n: u32, t: f32) struct { x: f32, z: f32, speed: f32 } {
+        const x0 = (unit01(n * 4 + 0) - 0.5) * field[0];
+        const z0 = (unit01(n * 4 + 1) - 0.5) * field[1];
+        if (hash(n * 4 + 3) % 4 == 0) return .{ .x = x0, .z = z0, .speed = 0 };
+        // Marchers advance toward the heroes (-x) at about 1.2 m/s.
+        const speed: f32 = 0.9 + 0.5 * unit01(n * 4 + 3);
+        return .{ .x = wrap(x0 - speed * t, field[0]), .z = z0, .speed = speed };
+    }
+
+    /// The lantern's place on the ground at `t`: with `--field` it walks up and down beside the heroes, so the hole it burns
+    /// has to refill behind it; otherwise it hangs at the fourth hero's side.
+    fn lanternXz(d: *const Demo, t: f32) [2]f32 {
+        if (d.field != null) return .{ -23.5 + 2.5 * @sin(t * 0.37), 7.5 * @sin(t * 0.45) };
+        const hero = &d.heroes[3];
+        return .{ hero.home[0] + 0.7 + 0.1 * @sin(t * 3), hero.home[1] + 0.1 * @cos(t * 2.3) };
+    }
+
     /// Poses everything for `t` seconds and returns the frame's layers.
     fn frame(d: *Demo, t: f32) !gpu.Frame {
         d.time = t;
+        if (d.field != null and !d.field_hold) d.fieldBegin(t);
         const as = d.assets;
         for (d.crowd, 0..) |*u, i| {
             const n: u32 = @intCast(i);
-            const x0 = (unit01(n * 4 + 0) - 0.5) * field[0];
-            const z0 = (unit01(n * 4 + 1) - 0.5) * field[1];
             const phase = unit01(n * 4 + 2) * 4;
             const kind = hash(n * 4 + 3);
             const attacker = kind % 4 == 0;
-            // Marchers advance toward the heroes (-x) at about 1.2 m/s; attackers stand and strike (a one-shot every 1.6 s).
-            const speed: f32 = 0.9 + 0.5 * unit01(n * 4 + 3);
-            const x = if (attacker) x0 else wrap(x0 - speed * t, field[0]);
+            const at = unitAt(n, t);
+            const speed = at.speed;
+            const x = at.x;
+            const z0 = at.z;
             const clip: u32 = if (attacker) as.soldier_attack else as.soldier_walk;
             const clip_time = if (attacker) @mod(t + phase, 1.6) else t * (speed / 1.2) + phase;
             u.* = .{
@@ -406,7 +449,10 @@ const Demo = struct {
             };
         }
         if (d.classic != .retro or d.iso) d.list[hero_count] = .{ .mesh = d.ground };
-        if (d.night) return d.nightFrame(t);
+        if (d.night) {
+            const inner = d.nightFrame(t);
+            return if (d.field != null) d.fieldFrame(inner) else inner;
+        }
         if (d.classic != .none) return d.classicFrame();
         d.layers = .{
             .post_world,
@@ -470,7 +516,7 @@ const Demo = struct {
             .ambient = 0.9,
             .sun_scale = 12.0,
             .lights_scale = 0.4,
-            .modulation = .{
+            .modulation = if (d.field_mod_off) null else if (d.field) |*f| f.modulation() else .{
                 .texture = d.fog_texture.?,
                 .rect = .{ lantern[0] - fog_rect_half, lantern[2] - fog_rect_half, lantern[0] + fog_rect_half, lantern[2] + fog_rect_half },
                 .outside = 1,
@@ -481,12 +527,78 @@ const Demo = struct {
         };
     }
 
+    /// One field step for the frame at `t`: the window follows the lantern, which burns a disc; a burst goes off every 2.5 s;
+    /// the marchers inside the window leave capsules from where they were a step ago. Disc and bursts go in first, so the
+    /// units are what the 64-stamp budget cuts (`Stats.dropped`).
+    fn fieldBegin(d: *Demo, t: f32) void {
+        const f = &d.field.?;
+        const lamp = d.lanternXz(t);
+        f.begin(lamp, field_dt);
+        f.disc(.{ .center = lamp, .radius = 3.2, .softness = 0.55 });
+        const step: u32 = @intFromFloat(@round(t * 60));
+        if (step % burst_every == burst_at) {
+            var rng = gk_rng.Rng.init(d.field_seed +% step / burst_every);
+            const ox = (rng.float01() * 2 - 1) * 5;
+            const oz = (rng.float01() * 2 - 1) * 5;
+            f.burst(.{ .center = .{ lamp[0] + ox, lamp[1] + oz }, .radius = 0.6, .reach = 4.5, .life = 0.8, .strength = 1, .speed = 4, .width = 0.7 });
+        }
+        const r = f.rect();
+        for (0..d.units) |i| {
+            const u = unitAt(@intCast(i), t);
+            if (u.speed == 0 or u.x < r[0] - 1 or u.x > r[2] + 1 or u.z < r[1] - 1 or u.z > r[3] + 1) continue;
+            f.capsule(.{ .from = .{ u.x + u.speed * field_dt, u.z }, .to = .{ u.x, u.z }, .radius = 0.55, .strength = 0.9 });
+        }
+    }
+
+    /// The steps before `t` that a single shot needs: the field is a history, so frames 0 to `t` run with only its layer in
+    /// them (the scene is not drawn) and the shot is the next one.
+    fn warmField(d: *Demo, drawer: *gpu.Drawer, t: f32) !void {
+        const f = &d.field.?;
+        const small = try gpu.Offscreen.init(drawer.device, 16, 16);
+        defer small.deinit();
+        const last: u32 = @intFromFloat(@round(t * 60));
+        for (0..last) |n| {
+            d.time = @as(f32, @floatFromInt(n)) / 60.0;
+            d.fieldBegin(d.time);
+            const layers = [_]gpu.Layer{f.layer()};
+            _ = try drawer.render(small, .{ .layers = &layers });
+        }
+        try drawer.wait();
+    }
+
+    /// The frame wrapped for `--field`: the step first (it writes the texture the fog reads), then the scene, then the debug view.
+    fn fieldFrame(d: *Demo, inner: gpu.Frame) gpu.Frame {
+        const f = &d.field.?;
+        var n: usize = 0;
+        d.field_layers[n] = f.layer();
+        n += 1;
+        for (inner.layers) |l| {
+            d.field_layers[n] = l;
+            n += 1;
+        }
+        if (d.field_overlay) {
+            const side: f32 = 360;
+            d.field_debug_sprite[0] = .{ .sprite = .{
+                .texture = f.debugTexture().?,
+                .src = .{ .x = 0, .y = 0, .w = @floatFromInt(f.core.config.resolution), .h = @floatFromInt(f.core.config.resolution) },
+                .dst = .{ .x = 16, .y = d.canvas_h - side - 16, .w = side, .h = side },
+                .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+                .blend = .straight_alpha,
+            } };
+            d.field_layers[n] = .{ .world = &d.field_debug_sprite };
+            n += 1;
+        }
+        var out = inner;
+        out.layers = d.field_layers[0..n];
+        return out;
+    }
+
     /// The night variant of `frame`: the crowd and the heroes are posed already.
     fn nightFrame(d: *Demo, t: f32) gpu.Frame {
-        const hero = &d.heroes[3];
         // The lantern hangs at the hero's side, swaying a little; the only light that casts from a point.
+        const lamp = d.lanternXz(t);
         d.lights[0] = .{
-            .position = .{ hero.home[0] + 0.7 + 0.1 * @sin(t * 3), 2.2, hero.home[1] + 0.1 * @cos(t * 2.3) },
+            .position = .{ lamp[0], 2.2, lamp[1] },
             .range = 13,
             .color = .{ 1, 0.68, 0.32 },
             .intensity = 40 + 4 * @sin(t * 9),
@@ -567,6 +679,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var units: usize = 1200;
     var night = false;
     var fog = false;
+    var field_on = false;
+    var field_debug = false;
+    var field_res: u32 = field_resolution;
     var ao = false;
     var dof: Dof = .none;
     var classic = false;
@@ -605,6 +720,18 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--fog")) {
             night = true;
             fog = true;
+        } else if (std.mem.eql(u8, arg, "--field")) {
+            night = true;
+            fog = true;
+            field_on = true;
+        } else if (std.mem.eql(u8, arg, "--field-res") and has_value) {
+            i += 1;
+            field_res = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--field-debug")) {
+            night = true;
+            fog = true;
+            field_on = true;
+            field_debug = true;
         } else if (std.mem.eql(u8, arg, "--ao")) {
             ao = true;
         } else if (std.mem.eql(u8, arg, "--dof")) {
@@ -661,6 +788,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const demo = try Demo.init(a, &drawer, loaded, if (small) 1200 else units, night, fog);
     defer demo.deinit();
     demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
+    demo.canvas_h = @floatFromInt(h);
+    if (field_on) {
+        demo.field = try gpu.Field3d.init(&drawer, .{ .size = field_size, .resolution = field_res, .debug_view = field_debug or chosen == .check });
+        demo.field_overlay = field_debug;
+    }
     demo.post_height = post_height;
     try demo.setClassic(look, iso);
     demo.ao = ao;
@@ -673,13 +805,17 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {
+            if (field_on) try demo.warmField(&drawer, at);
             _ = try drawer.render(target, try demo.frame(at));
             try demo_common.ensureParent(init.io, path);
             try target.writePng(a, path);
         },
         .video => |path| try video(init, &drawer, &target, demo, path, seconds),
-        .bench => try bench(a, &drawer, &target, demo, frames, w, h),
-        .check => if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+        .bench => {
+            if (field_on) try benchField(&drawer, demo, frames);
+            try bench(a, &drawer, &target, demo, frames, w, h);
+        },
+        .check => if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
 }
 
@@ -971,6 +1107,191 @@ fn checkFog(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, d
     std.debug.print("crowd-demo fog check: passed (grid {d}x{d}x{d}, {d} bytes of volumes, {d} lights, {d} shadow views)\n", .{
         stats.fog_grid[0], stats.fog_grid[1], stats.fog_grid[2], stats.fog_bytes, stats.lights_submitted, stats.shadow_views,
     });
+}
+
+/// The sim's cost: frames that carry only the field layer (the step with this demo's stamps, a 16 x 16 target) against empty
+/// frames, each through the end of the GPU's work, so the difference is the step alone plus its uniform upload.
+fn benchField(drawer: *gpu.Drawer, demo: *Demo, frames: usize) !void {
+    const a = demo.a;
+    const f = &demo.field.?;
+    const tiny = try gpu.Offscreen.init(drawer.device, 16, 16);
+    defer tiny.deinit();
+    const with = try a.alloc(u64, frames);
+    defer a.free(with);
+    const without = try a.alloc(u64, frames);
+    defer a.free(without);
+    const layers = [_]gpu.Layer{f.layer()};
+    for (0..frames + 30) |n| {
+        demo.fieldBegin(@as(f32, @floatFromInt(n)) / 60.0);
+        const start = wallTime();
+        _ = try drawer.render(tiny, .{ .layers = &layers });
+        try drawer.wait();
+        if (n >= 30) with[n - 30] = wallTime() - start;
+    }
+    for (0..frames + 30) |n| {
+        const start = wallTime();
+        _ = try drawer.render(tiny, .{});
+        try drawer.wait();
+        if (n >= 30) without[n - 30] = wallTime() - start;
+    }
+    const st = f.stats();
+    const m_with = ms(percentile(with, 50));
+    const m_without = ms(percentile(without, 50));
+    std.debug.print("crowd-demo field bench: {d} x {d} texels over {d} m, {d} frames; step frame median {d:.4} ms (p95 {d:.4}), empty frame median {d:.4} ms (p95 {d:.4}): sim {d:.4} ms; {d} stamps last step, {d} dropped in total, {d} bytes\n", .{
+        f.core.config.resolution, f.core.config.resolution, @as(u32, @intFromFloat(f.size())), frames, m_with, ms(percentile(with, 95)), m_without, ms(percentile(without, 95)), m_with - m_without, st.stamps, st.dropped_total, st.bytes,
+    });
+}
+
+/// The field's own pixels, on a lab of its own (128 texels over 24 m) read back through the debug view (RGBA8, R carved, G piled
+/// times 4, B speed): the lantern's disc clears and a stopped one refills, a walker leaves a trail that fills back, a burst
+/// clears inside and piles at its rim, and the stamp budget counts what it cuts. Then the scene: the fog reads the field.
+fn checkField(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
+    const res = 128;
+    var lab = try gpu.Field3d.init(drawer, .{ .size = 24, .resolution = res, .debug_view = true });
+    defer {
+        drawer.wait() catch {};
+        lab.deinit();
+    }
+    var view = try gpu.Offscreen.init(drawer.device, res, res);
+    defer view.deinit();
+    const px = try a.alloc(u8, res * res * 4);
+    defer a.free(px);
+    var sprite = [1]gpu.World{.{ .sprite = .{
+        .texture = lab.debugTexture().?,
+        .src = .{ .x = 0, .y = 0, .w = res, .h = res },
+        .dst = .{ .x = 0, .y = 0, .w = res, .h = res },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .blend = .straight_alpha,
+    } }};
+    const layers = [_]gpu.Layer{ lab.layer(), .{ .world = &sprite } };
+    const Lab = struct {
+        fn run(dr: *gpu.Drawer, v: gpu.Offscreen, ls: []const gpu.Layer) !void {
+            _ = try dr.render(v, .{ .layers = ls });
+        }
+        fn read(dr: *gpu.Drawer, v: *gpu.Offscreen, out: []u8) !void {
+            try dr.wait();
+            try v.readRgba(out);
+        }
+        /// The debug pixel under world (x, z): the window is 24 m centred on the origin, 128 texels.
+        fn at(out: []const u8, x: f32, z: f32) [3]u8 {
+            const i: usize = @intFromFloat(@floor((x + 12) / 24 * res));
+            const j: usize = @intFromFloat(@floor((z + 12) / 24 * res));
+            const o = (j * res + i) * 4;
+            return .{ out[o], out[o + 1], out[o + 2] };
+        }
+    };
+    const dt = 1.0 / 60.0;
+    // 1. A lantern burning at the origin: the hole is clear at its middle and the ground 7 m off is not touched.
+    for (0..120) |_| {
+        lab.begin(.{ 0, 0 }, dt);
+        lab.disc(.{ .center = .{ 0, 0 }, .radius = 2.5 });
+        try Lab.run(drawer, view, &layers);
+    }
+    try Lab.read(drawer, &view, px);
+    const lit = Lab.at(px, 0, 0);
+    const far = Lab.at(px, 7, 0);
+    std.debug.print("  lantern: centre R {d}, 7 m off R {d}\n", .{ lit[0], far[0] });
+    try expect(lit[0] >= 230, "the lantern's disc clears the fog at its middle");
+    try expect(far[0] <= 10, "the fog 7 m from the lantern is untouched");
+    // The lantern moves on: 4 s later the hole has filled back.
+    for (0..240) |_| {
+        lab.begin(.{ 0, 0 }, dt);
+        try Lab.run(drawer, view, &layers);
+    }
+    try Lab.read(drawer, &view, px);
+    const filled = Lab.at(px, 0, 0);
+    std.debug.print("  lantern gone for 4 s: centre R {d}\n", .{filled[0]});
+    try expect(filled[0] <= 45, "the hole refills once the lantern has moved on");
+    // 2. A walker crosses at 3 m/s: a trail with a flow in it, filling back after it has gone.
+    lab.reset();
+    var x: f32 = -4;
+    var max_speed: u8 = 0;
+    for (0..100) |_| {
+        const to = x + 3 * dt;
+        lab.begin(.{ 0, 0 }, dt);
+        lab.capsule(.{ .from = .{ x, 0 }, .to = .{ to, 0 }, .radius = 0.6 });
+        try Lab.run(drawer, view, &layers);
+        x = to;
+    }
+    try Lab.read(drawer, &view, px);
+    for (0..res * res) |k| max_speed = @max(max_speed, px[k * 4 + 2]);
+    const trail = Lab.at(px, -1, 0);
+    const beside = Lab.at(px, -1, 5);
+    std.debug.print("  walker at x {d:.2}: trail R {d} at x -1, 5 m beside it R {d}, fastest flow B {d}\n", .{ x, trail[0], beside[0], max_speed });
+    try expect(trail[0] >= 80, "a walker carves a trail behind it");
+    try expect(beside[0] <= 10, "the fog off its path is untouched");
+    try expect(max_speed >= 10, "a walker stirs the flow");
+    for (0..330) |_| {
+        lab.begin(.{ 0, 0 }, dt);
+        try Lab.run(drawer, view, &layers);
+    }
+    try Lab.read(drawer, &view, px);
+    const gone = Lab.at(px, -1, 0);
+    std.debug.print("  walker gone for 5.5 s: trail R {d}\n", .{gone[0]});
+    try expect(gone[0] <= 25, "the trail fills back");
+    // 3. A burst at the origin: clear inside, a pile at the rim.
+    lab.reset();
+    for (0..40) |n| {
+        lab.begin(.{ 0, 0 }, dt);
+        if (n == 0) lab.burst(.{ .center = .{ 0, 0 }, .radius = 0.5, .reach = 5, .life = 0.8, .speed = 4, .width = 0.7 });
+        try Lab.run(drawer, view, &layers);
+    }
+    try Lab.read(drawer, &view, px);
+    var pile: u8 = 0;
+    var pile_r: f32 = 0;
+    for (0..res) |j| for (0..res) |i| {
+        const bx = (@as(f32, @floatFromInt(i)) + 0.5) / res * 24 - 12;
+        const bz = (@as(f32, @floatFromInt(j)) + 0.5) / res * 24 - 12;
+        const r = @sqrt(bx * bx + bz * bz);
+        const g = px[(j * res + i) * 4 + 1];
+        if (r > 1 and g > pile) {
+            pile = g;
+            pile_r = r;
+        }
+    };
+    const centre = Lab.at(px, 0, 0);
+    std.debug.print("  burst after 0.67 s: centre R {d}, strongest pile G {d} at {d:.1} m\n", .{ centre[0], pile, pile_r });
+    try expect(centre[0] >= 100, "a burst clears inside its ring");
+    try expect(pile >= 6 and pile_r > 1.5, "a burst piles the fog up at its rim");
+    // 4. The stamp budget: 70 discs in one step keep 64 and count the rest.
+    lab.reset();
+    lab.begin(.{ 0, 0 }, dt);
+    for (0..70) |k| lab.disc(.{ .center = .{ @as(f32, @floatFromInt(k)) * 0.1 - 3, 0 }, .radius = 0.3 });
+    try Lab.run(drawer, view, &layers);
+    const st = lab.stats();
+    try expect(st.stamps == gpu.field_max_stamps and st.dropped == 6 and st.dropped_total == 6, "stamps past 64 are counted, not failed");
+    // 5. The scene: the fog reads the field. The demo's steps run first (frames without the scene), then one full frame.
+    demo.fog_reset = true;
+    const last: u32 = burst_at;
+    try demo.warmField(drawer, @as(f32, @floatFromInt(last)) / 60.0);
+    const img = try a.alloc(u8, @as(usize, target.width) * target.height * 4);
+    defer a.free(img);
+    const img2 = try a.alloc(u8, img.len);
+    defer a.free(img2);
+    _ = try drawer.render(target.*, try demo.frame(@as(f32, @floatFromInt(last)) / 60.0));
+    try drawer.wait();
+    try target.readRgba(img);
+    const stats = drawer.scene3dStats();
+    const dstats = demo.field.?.stats();
+    try expect(stats.fog_scenes == 1 and stats.fog_refused == 0 and stats.fog_unsupported == 0, "one fogged scene");
+    try expect(dstats.steps == last + 1 and dstats.stamps <= gpu.field_max_stamps and dstats.bursts_live == 1, "the demo stepped the field once per frame and the burst is alive");
+    // The same step again with no field modulation: the picture changes, so the fog did read the field.
+    demo.field_mod_off = true;
+    demo.field_hold = true;
+    _ = try drawer.render(target.*, try demo.frame(@as(f32, @floatFromInt(last)) / 60.0));
+    try drawer.wait();
+    try target.readRgba(img2);
+    demo.field_mod_off = false;
+    demo.field_hold = false;
+    try expect(pixelHash(img) != pixelHash(img2), "the fog reads the field's texture");
+    // A frozen frame with the modulation on is the same picture as the stepped one: the field and the fog agree on the newest state.
+    demo.field_hold = true;
+    _ = try drawer.render(target.*, try demo.frame(@as(f32, @floatFromInt(last)) / 60.0));
+    try drawer.wait();
+    try target.readRgba(img2);
+    demo.field_hold = false;
+    try expect(pixelHash(img) == pixelHash(img2), "a held frame reads the state the last step wrote");
+    std.debug.print("crowd-demo field check: passed ({d} stamps in the last step, {d} dropped in total, {d} bytes of field textures)\n", .{ dstats.stamps, dstats.dropped_total, dstats.bytes });
 }
 
 fn pixelAt(px: []const u8, w: usize, x: usize, y: usize) [3]u8 {

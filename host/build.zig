@@ -507,6 +507,13 @@ pub fn build(b: *std.Build) void {
     fog_check.stdio = .inherit;
     fog_check.setCwd(b.path("."));
     test_step.dependOn(&fog_check.step);
+    // The interaction field (G3-5a): the fogged night with the field stepping inside the frame; the check reads its pixels.
+    const field_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
+    field_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    field_check.addArgs(&.{ "--field", "--check", "--work", "artifacts/field-demo-check" });
+    field_check.stdio = .inherit;
+    field_check.setCwd(b.path("."));
+    test_step.dependOn(&field_check.step);
     // Ambient occlusion and depth of field over the same crowd (G3-4 phase 2): the night with occlusion, the isometric tilt-shift
     // band and the perspective thin lens.
     for ([_][]const []const u8{ &.{ "--night", "--ao" }, &.{"--dof"}, &.{"--dof-persp"} }, 0..) |flags, n| {
@@ -1577,6 +1584,7 @@ fn addCrowdDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     exe.root_module.addImport("fixture_gltf", b.createModule(.{ .root_source_file = m.gabkit.path("tools/asset-bake/fixture_gltf.zig") }));
     exe.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);
     exe.root_module.addImport("gk_mesh", m.host.import_table.get("gk_mesh").?);
+    exe.root_module.addImport("gk_rng", m.rng);
     return exe;
 }
 

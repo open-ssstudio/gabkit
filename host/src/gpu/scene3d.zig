@@ -240,13 +240,16 @@ pub const FogNoise = struct {
     strength: f32 = 0.4,
 };
 
-/// A top-down density modulation (G3-5's interaction field plugs in here): the red channel of a 2D texture covers the world
+/// A top-down density modulation (G3-5's interaction field plugs in here, `carved`): the red channel of a 2D texture covers the world
 /// rectangle `rect` on the ground plane (u from x, v from z, `rect` = min x, min z, max x, max z) and multiplies the fog density
 /// where it lies; outside the rectangle the density is multiplied by `outside`. 0 clears the fog, 1 leaves it.
 pub const FogModulation = struct {
     texture: Texture,
     rect: [4]f32,
     outside: f32 = 1,
+    /// The red channel is a carved amount (0 rest, 1 cleared, < 0 piled), as the interaction field writes it (`Field.modulation`): the
+    /// density is multiplied by `1 - red` (clamped at 0) instead of by `red`. `outside` still multiplies outside the rectangle.
+    carved: bool = false,
 };
 
 /// Volumetric fog of a scene (docs/3d.md "Volumetric fog"). Null on `Scene3d.fog` means no fog at all and a byte-identical
@@ -3362,7 +3365,7 @@ pub const State = struct {
             const w = m.rect[2] - m.rect[0];
             const h = m.rect[3] - m.rect[1];
             if (std.math.isFinite(w) and std.math.isFinite(h) and std.math.isFinite(m.rect[0]) and std.math.isFinite(m.rect[1]) and w > 0 and h > 0) {
-                mod_on = 1;
+                mod_on = if (m.carved) 2 else 1;
                 rect = .{ m.rect[0], m.rect[1], 1 / w, 1 / h };
             }
         }
