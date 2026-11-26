@@ -750,3 +750,30 @@ test "the built-in effects import only the public hook files" {
         }
     }
 }
+
+test "the built-in bloom's up passes add into the levels they load: more levels give a brighter glow on a flat field" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const field = [_]gpu.World{solid(0, 0, picture, picture, .{ .r = 90, .g = 90, .b = 90, .a = 255 })};
+    const pixels = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(pixels);
+    var means: [3]u32 = undefined;
+    for (&means, 1..) |*mean, levels| {
+        var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+        defer drawer.deinit();
+        try drawer.enablePost(.{ .quality = .medium, .bloom_mips = @intCast(levels) });
+        var target = try gpu.Offscreen.init(device, picture, picture);
+        defer target.deinit();
+        var storage: [3]gpu.Layer = undefined;
+        const params: gpu.PostParams = .{ .bloom = .{ .threshold = 0.05, .knee = 0.1, .intensity = 0.6 }, .tonemap = .none };
+        const stats = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(&field, params, &storage) });
+        // The world pass, the downs, the ups and the composite.
+        try std.testing.expectEqual(2 + (2 * levels - 1), stats.passes);
+        try target.readRgba(pixels);
+        mean.* = pixels[(picture / 2 * picture + picture / 2) * 4 ..][0];
+    }
+    try std.testing.expect(means[0] > 90);
+    try std.testing.expect(means[1] > means[0]);
+    try std.testing.expect(means[2] > means[1]);
+}
