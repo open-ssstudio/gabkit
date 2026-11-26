@@ -104,6 +104,22 @@ pub const DofPlane3d = s3.DofPlane;
 pub const DofQuality3d = s3.DofQuality;
 pub const DofHint3d = s3.DofHint;
 pub const SoftHint3d = s3.SoftHint;
+/// Rain, wetness, puddles, ripples and lightning (docs/3d.md "Rain (G3-5b)"): `Scene3d.rain`, `Instance3d.rain_occluder`,
+/// `Drawer.prepareRain`, `Drawer.setMeshPorosity`.
+pub const Rain3d = s3.Rain3d;
+pub const RainVolume3d = s3.RainVolume3d;
+pub const RainOcclusion3d = s3.RainOcclusion3d;
+pub const RainRefresh3d = s3.RainRefresh3d;
+pub const RainPuddles3d = s3.RainPuddles3d;
+pub const RainStamp3d = s3.RainStamp3d;
+pub const RainPool3d = s3.RainPool3d;
+pub const RainHint3d = s3.RainHint;
+pub const RainFx3d = s3.RainFx3d;
+const rain_fx = @import("rain3d.zig");
+pub const Flash3d = rain_fx.Flash;
+pub const FlashLook3d = rain_fx.FlashLook;
+pub const flashLevel3d = rain_fx.flashLevel;
+pub const flashLighting3d = rain_fx.flashLighting;
 pub const BillboardMode = s3.BillboardMode;
 pub const Lighting3d = s3.Lighting;
 pub const Sun3d = s3.Sun;
@@ -4024,6 +4040,19 @@ pub const Drawer = struct {
         try drawer.scene.prepareDof(drawer.device, h);
     }
 
+    /// Builds what a scene with `Scene3d.rain` needs, now: the occlusion map at `hint.resolution` and the streak and splash pipelines
+    /// for every built target format (the fogged ones with `hint.fog`), so the first rainy frame creates nothing (docs/3d.md "Rain
+    /// (G3-5b)"). A rainy scene draws through the lit pipelines: call `prepareLights` for them. Frame boundary only
+    /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer. Call it again after the swapchain format is known.
+    pub fn prepareRain(drawer: *Drawer, hint: RainHint3d) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.prepare3d();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.prepareRain(drawer.device, hint);
+    }
+
     /// Builds the depth texture a scene with `Scene3d.soft_particles` keeps, now, so the first frame with soft particles creates
     /// nothing. Frame boundary only; idempotent; a no-op on a headless drawer.
     pub fn prepareSoftParticles(drawer: *Drawer, hint: SoftHint3d) !void {
@@ -4109,6 +4138,12 @@ pub const Drawer = struct {
     /// of the longest edge of that box); an animation that reaches farther than that needs a larger margin, or `Instance3d.skin_margin`.
     pub fn setSkinMargin(drawer: *Drawer, id: MeshId, metres: f32) void {
         drawer.scene.setSkinMargin(id, metres);
+    }
+
+    /// Sets how much of the rain's darkening a model takes (0 to 1; the default 1): a metal or sealed surface takes less. It sets every
+    /// primitive of the model and only matters in a scene with `Scene3d.rain` (docs/3d.md "Rain (G3-5b)").
+    pub fn setMeshPorosity(drawer: *Drawer, id: MeshId, porosity: f32) void {
+        drawer.scene.setPorosity(id, porosity);
     }
 
     /// Registers (or with null removes) the scene that UI 3D view `id` (`draw.Command.view3d`, the node property
@@ -5219,6 +5254,10 @@ pub const HeadlessDrawer = struct {
 
     pub fn setSkinMargin(h: *HeadlessDrawer, id: MeshId, metres: f32) void {
         h.inner.setSkinMargin(id, metres);
+    }
+
+    pub fn setMeshPorosity(h: *HeadlessDrawer, id: MeshId, porosity: f32) void {
+        h.inner.setMeshPorosity(id, porosity);
     }
 
     pub fn setView3d(h: *HeadlessDrawer, id: u16, view: ?View3d) !void {

@@ -44,6 +44,12 @@ layout(set=3,binding=0,std140) uniform Scene {
     vec4 sun_shadow; // x: cascade count (0: none), y: fade start depth, z: fade end depth
     vec4 splits;     // the far view depth of each cascade
     vec4 shadow_bias; // x: normal offset in texels, y: offset toward the light in texels, zw: 1 / atlas size
+    vec4 wet;        // x: wetness 0 to 1 (0: the wet path is off and the shading is untouched), y: puddle cover, z: puddle noise scale (1 / m), w: ripple strength
+    vec4 wet2;       // x: the puddles' sky reflection boost, y: a light's glint radius (m), z: the clock (s), w: ripple density (the rain's intensity)
+    vec4 wet_map;    // xy: the rain occlusion map's window centre (x, z), z: 1 / its side (m), w: 1 when the map holds
+    vec4 wet_map2;   // x: the map's top (the world y of stored depth 1), y: its depth range (m), z: footstep ripples used
+    vec4 wet_stamp[8]; // xy: a footstep ripple's place (x, z), z: its age (s), w: its strength
+    vec4 wet_pool[4];  // xy: a pool the game placed (x, z), z: its radius (m); used up to wet_map2.w
 #endif
     ClassicFog cfog; // last, so its offset follows the lit fields (docs/3d.md "Distance fog")
 };
@@ -55,16 +61,20 @@ layout(set=2,binding=5) uniform sampler2DShadow t_shadow;
 layout(set=2,binding=6) uniform sampler3D t_fog;
 #ifdef AO
 layout(set=2,binding=7) uniform sampler2D t_ao;
-layout(set=2,binding=8,std430) readonly buffer Lit { uvec4 lit[]; };
+layout(set=2,binding=8) uniform sampler2D t_rain;
+layout(set=2,binding=9,std430) readonly buffer Lit { uvec4 lit[]; };
 #else
-layout(set=2,binding=7,std430) readonly buffer Lit { uvec4 lit[]; };
+layout(set=2,binding=7) uniform sampler2D t_rain;
+layout(set=2,binding=8,std430) readonly buffer Lit { uvec4 lit[]; };
 #endif
 #else
 #ifdef AO
 layout(set=2,binding=6) uniform sampler2D t_ao;
-layout(set=2,binding=7,std430) readonly buffer Lit { uvec4 lit[]; };
+layout(set=2,binding=7) uniform sampler2D t_rain;
+layout(set=2,binding=8,std430) readonly buffer Lit { uvec4 lit[]; };
 #else
-layout(set=2,binding=6,std430) readonly buffer Lit { uvec4 lit[]; };
+layout(set=2,binding=6) uniform sampler2D t_rain;
+layout(set=2,binding=7,std430) readonly buffer Lit { uvec4 lit[]; };
 #endif
 #endif
 #elif defined(FOG)
@@ -80,6 +90,9 @@ layout(set=3,binding=1,std140) uniform Material {
     vec4 emissive;   // rgb factor, w: occlusion strength
     vec4 params;     // metallic, roughness, normal scale, alpha cutoff
     uvec4 flags;     // x: bit 0 normal map, bit 1 base colour is sRGB, bit 2 emissive is sRGB
+#ifdef LIGHTS
+    vec4 wet_params; // x: porosity (how much of the rain's darkening the material takes; 1 default)
+#endif
 };
 #ifdef FOG
 // The integrated fog volume (docs/3d.md "Volumetric fog"): a view-aligned grid over the viewport, one texel per column and
@@ -128,6 +141,110 @@ vec3 envBrdf(vec3 f0, float roughness, float n_dot_v) {
 }
 
 #ifdef LIGHTS
+// Rain (G3-5b, docs/3d.md "Rain (G3-5b)"): wetness, puddles and ripples. Everything below runs only when `wet.x > 0`, so a scene
+// without rain shades exactly as it did.
+uint wetHash(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float wetUnit(uint h) { return float(h >> 8) * (1.0 / 16777216.0); }
+
+float wetCell(ivec2 c) { return wetUnit(wetHash(uint(c.x) * 0x9E3779B1u + wetHash(uint(c.y) + 0x7F4A7C15u))); }
+
+float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    ivec2 c = ivec2(i);
+    return mix(mix(wetCell(c), wetCell(c + ivec2(1, 0)), u.x), mix(wetCell(c + ivec2(0, 1)), wetCell(c + ivec2(1, 1)), u.x), u.y);
+}
+
+// The ground's puddle noise in 0..1, in world space so a puddle stays where it is.
+float puddleNoise(vec2 p) {
+    return 0.5 * valueNoise(p) + 0.3 * valueNoise(p * 2.03 + vec2(17.0, 5.0)) + 0.2 * valueNoise(p * 4.11 + vec2(3.0, 29.0));
+}
+
+// How far inside a puddle the ground point `p` is, in noise units (0 at the edge, negative outside): the world noise against a threshold
+// that falls as the wetness rises and shifts with a low-frequency patch term (so puddles gather in places and vary in size), and the
+// pools the game placed, each an irregular disc.
+float puddleDepth(vec2 p, float cover) {
+    float patch_v = valueNoise(p * wet.z * 0.3 + vec2(5.3, 9.1));
+    float thr = mix(0.85, 0.42, cover) + (0.5 - patch_v) * 0.2;
+    float d = puddleNoise(p * wet.z) - thr;
+    int pools = int(wet_map2.w);
+    for (int i = 0; i < 4; ++i) {
+        if (i >= pools) break;
+        vec4 q = wet_pool[i];
+        float r = max(q.z, 0.01);
+        float edge = r * (0.8 + 0.4 * valueNoise(p * 1.7 + q.xy));
+        d = max(d, 0.6 * (edge - length(p - q.xy)) / r);
+    }
+    return d;
+}
+
+// 1 where rain reaches the surface point `p` (normal `n`), 0 under an occluder of the rain map: the point is compared with the
+// highest occluder over it, four taps blended. A wall is read one step out from its face, where the open air is, and the underside of
+// a thin awning (a face looking down) is read below it, where it is dry, not at its own height, which is the occluder's top.
+float rainExposure(vec3 p0, vec3 n) {
+    if (wet_map.w < 0.5) return 1.0;
+    vec3 p = vec3(p0.x, p0.y + min(n.y, 0.0) * 0.35, p0.z);
+    vec2 xz = p.xz + n.xz * 0.35;
+    vec2 q = (xz - wet_map.xy) * wet_map.z + 0.5;
+    if (q.x < 0.0 || q.x > 1.0 || q.y < 0.0 || q.y > 1.0) return 1.0;
+    vec2 size = vec2(textureSize(t_rain, 0));
+    vec2 t = q * size - 0.5;
+    vec2 f = fract(t);
+    vec2 px = 1.0 / size;
+    vec2 b = (floor(t) + 0.5) * px;
+    vec4 h = vec4(textureLod(t_rain, b, 0.0).r, textureLod(t_rain, b + vec2(px.x, 0.0), 0.0).r,
+                  textureLod(t_rain, b + vec2(0.0, px.y), 0.0).r, textureLod(t_rain, b + px, 0.0).r);
+    vec4 top = wet_map2.x - (1.0 - h) * wet_map2.y;
+    vec4 e = vec4(smoothstep(-0.25, -0.02, p.y - top.x), smoothstep(-0.25, -0.02, p.y - top.y),
+                  smoothstep(-0.25, -0.02, p.y - top.z), smoothstep(-0.25, -0.02, p.y - top.w));
+    return mix(mix(e.x, e.y, f.x), mix(e.z, e.w, f.x), f.y);
+}
+
+// The slope of the water's surface from the rain's rings and the footsteps' (dh/dx, dh/dz): two layers of rings on a hashed grid,
+// each cell holding one ring that expands to 0.3 of the cell and fades, and the stamps' rings.
+vec2 rippleSlope(vec2 p) {
+    vec2 g = vec2(0.0);
+    for (int layer = 0; layer < 2; ++layer) {
+        float cs = layer == 0 ? 0.9 : 1.37;
+        vec2 q = p / cs + (layer == 0 ? vec2(0.0) : vec2(37.2, 11.9));
+        vec2 local = fract(q);
+        uint hh = wetHash(uint(ivec2(floor(q)).x) * 0x9E3779B1u + wetHash(uint(ivec2(floor(q)).y) + 0x7F4A7C15u * uint(layer + 1)));
+        uint h1 = wetHash(hh + 1u);
+        uint h2 = wetHash(hh + 2u);
+        uint h3 = wetHash(hh + 3u);
+        // The rain's intensity decides how many cells ring.
+        if (wetUnit(h3) > wet2.w) continue;
+        vec2 centre = 0.35 + 0.3 * vec2(wetUnit(hh), wetUnit(h1));
+        float period = 0.8 + 0.6 * wetUnit(h2);
+        float age = fract(wet2.z / period + wetUnit(wetHash(h3 + 7u)));
+        vec2 d = (local - centre) * cs;
+        float dist = length(d);
+        float x = dist - age * 0.3 * cs;
+        float amp = (1.0 - age) * (1.0 - age);
+        float tilt = amp * exp(-x * x / 0.0012) * sin(x * 70.0) * 0.5;
+        g += d / max(dist, 1e-4) * tilt;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (float(i) >= wet_map2.z) break;
+        vec4 s = wet_stamp[i];
+        vec2 d = p - s.xy;
+        float dist = length(d);
+        float x = dist - s.z * 1.6;
+        float tilt = s.w * exp(-s.z * 2.2) * exp(-x * x / 0.004) * sin(x * 55.0) * 0.7;
+        g += d / max(dist, 1e-4) * tilt;
+    }
+    return g * wet.w;
+}
+
 // One light's diffuse and specular on the surface: `l` points to the light, `light_color` is its radiance scale (the sun's
 // intensity, or a point light's intensity times its falloff and shadow); 1 lights a white diffuse surface facing it to 1.
 vec3 surfaceLight(vec3 l, vec3 light_color, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, float a2, float n_dot_v) {
@@ -192,7 +309,7 @@ float sunShadow(vec3 world, vec3 n, vec3 l, float n_dot_l, float depth) {
 }
 
 // Point and spot lights of the fragment's cluster. `world` is the fragment, `n` the shading normal.
-vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, float a2, float n_dot_v, float depth) {
+vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, float rough_a, float a2, float n_dot_v, float depth, float widen) {
     vec3 sum = vec3(0.0);
     uint nx = uint(grid.x);
     uint ny = uint(grid.y);
@@ -238,7 +355,13 @@ vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, floa
             }
             atten *= shadowSlice(slice_id, shadowReceiver(slice_id, world, n, l, n_dot_l, dist), false);
         }
-        sum += surfaceLight(l, b.rgb * atten, n, v, f0, diffuse_color, a2, n_dot_v);
+        // A mirror-like puddle: a light is a lantern of some size, not a point, so the lobe widens with the light's angular radius.
+        float a2l = a2;
+        if (widen > 0.0) {
+            float aw = min(rough_a + widen / (2.0 * max(dist, 0.3)), 1.0);
+            a2l = aw * aw;
+        }
+        sum += surfaceLight(l, b.rgb * atten, n, v, f0, diffuse_color, a2l, n_dot_v);
     }
     return sum;
 }
@@ -281,6 +404,42 @@ void main() {
     float roughness = v_override.y >= 0.0 ? v_override.y : mr.g * params.y;
     metallic = clamp(metallic, 0.0, 1.0);
     roughness = clamp(roughness, 0.045, 1.0);
+#ifdef LIGHTS
+    float spec_boost = 1.0;
+    float puddle_w = 0.0;
+    if (wet.x > 0.0) {
+        // The geometric normal of the face seen decides what rain does to the surface; the normal map does not.
+        vec3 ng = normalize(v_normal);
+        if (!gl_FrontFacing) ng = -ng;
+        float expo = rainExposure(v_world, ng);
+        float w = wet.x * expo * mix(0.5, 1.0, clamp(ng.y, 0.0, 1.0));
+        // Wet: darker albedo (by the material's porosity), a glossier surface and a stronger specular.
+        base.rgb *= 1.0 - 0.5 * w * wet_params.x;
+        roughness = mix(roughness, max(roughness * 0.4, 0.07), w * 0.9);
+        spec_boost = 1.0 + 0.6 * w;
+        // Puddles on flat, exposed ground: where a world-space noise passes a threshold that falls as the wetness rises.
+        // Puddles form on the ground only (the volume's floor, which is the map's top less its range), not on a roof or a crate's lid.
+        float flat_ground = smoothstep(0.88, 0.985, ng.y) * expo * (1.0 - smoothstep(0.15, 0.5, v_world.y - (wet_map2.x - wet_map2.y)));
+        float rim = 0.0;
+        if (flat_ground > 0.0) {
+            float cover = wet.y * smoothstep(0.35, 1.0, wet.x);
+            float depth_in = puddleDepth(v_world.xz, cover);
+            puddle_w = smoothstep(0.0, 0.09, depth_in) * flat_ground;
+            // The water's edge catches the sky at a grazing angle: a thin bright rim where the puddle begins.
+            rim = smoothstep(0.0, 0.02, depth_in) * (1.0 - smoothstep(0.02, 0.1, depth_in)) * flat_ground;
+        }
+        if (puddle_w > 0.0) {
+            vec2 slope = rippleSlope(v_world.xz);
+            vec3 flat_n = normalize(vec3(-slope.x, 1.0, -slope.y));
+            n = normalize(mix(n, flat_n, puddle_w));
+            // Water is dark under what it reflects; a ripple tilts the surface and catches more of the sky.
+            base.rgb *= 1.0 - 0.72 * puddle_w;
+            roughness = mix(roughness, 0.05, puddle_w);
+            metallic = mix(metallic, 0.0, puddle_w);
+            spec_boost = mix(spec_boost, wet2.x * (1.0 + 1.5 * rim + 5.0 * min(length(slope), 1.0)), puddle_w);
+        }
+    }
+#endif
     float ao = 1.0 + emissive.w * (texture(t_occlusion, v_uv).r - 1.0);
 #ifdef AO
     // The screen-space occlusion texture covers the whole target: its texel is the fragment's.
@@ -303,7 +462,12 @@ void main() {
 #ifdef LIGHTS
         float sun_n_dot_l = clamp(dot(n, sun_dir.xyz), 0.0, 1.0);
         float sun_lit = sunShadow(v_world, n, sun_dir.xyz, sun_n_dot_l, depth);
-        color += surfaceLight(sun_dir.xyz, sun_color.rgb * sun_lit, n, v, f0, diffuse_color, a2, n_dot_v);
+        float a2_sun = a2;
+        if (puddle_w > 0.0) {
+            float as = min(a + 0.02 * puddle_w, 1.0);
+            a2_sun = as * as;
+        }
+        color += surfaceLight(sun_dir.xyz, sun_color.rgb * sun_lit, n, v, f0, diffuse_color, a2_sun, n_dot_v);
 #else
         vec3 l = sun_dir.xyz;
         vec3 h = normalize(l + v);
@@ -320,11 +484,15 @@ void main() {
 #endif
     }
 #ifdef LIGHTS
-    color += clusterLights(v_world, n, v, f0, diffuse_color, a2, n_dot_v, depth);
+    color += clusterLights(v_world, n, v, f0, diffuse_color, a, a2, n_dot_v, depth, wet2.y * puddle_w);
 #endif
     vec3 r = reflect(-v, n);
     vec3 env = ambientAt(normalize(mix(r, n, a)));
+#ifdef LIGHTS
+    color += (ambientAt(n) * diffuse_color + env * envBrdf(f0, roughness, n_dot_v) * spec_boost) * ao;
+#else
     color += (ambientAt(n) * diffuse_color + env * envBrdf(f0, roughness, n_dot_v)) * ao;
+#endif
     color += glow;
 #ifdef FOG
     {

@@ -186,6 +186,10 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       source=pbr.frag
       set -- "$@" -DLIGHTS -DFOG -DAO -DALPHA_MASK
       ;;
+    rain-fog.frag)
+      source=rain.frag
+      set -- "$@" -DFOG
+      ;;
     billboard-fog.frag)
       source=billboard.frag
       set -- "$@" -DFOG
@@ -209,24 +213,25 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       grep -q 'Regions& [[:alnum:]_]* \[\[buffer(1)\]\].*Instances& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
       ;;
     pbr-lit-fog-ao*.frag)
-      # As pbr-lit-fog*.frag with the screen-space occlusion sampler (binding 7) before the lights' storage buffer (binding 8).
-      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(8\)\]\]/\1 [[buffer(3)]]/' "$artifact.msl"
+      # As pbr-lit-fog*.frag with the screen-space occlusion sampler (binding 7) and the rain map (binding 8) before the lights'
+      # storage buffer (binding 9).
+      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(9\)\]\]/\1 [[buffer(3)]]/' "$artifact.msl"
       grep -q 'Lit& [[:alnum:]_]* \[\[buffer(3)\]\]' "$artifact.msl"
       ;;
     pbr-lit-ao*.frag)
-      # As pbr-lit*.frag with the occlusion sampler (binding 6) before the storage buffer (binding 7).
-      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(7\)\]\]/\1 [[buffer(2)]]/' "$artifact.msl"
+      # As pbr-lit*.frag with the occlusion sampler (binding 6) and the rain map (binding 7) before the storage buffer (binding 8).
+      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(8\)\]\]/\1 [[buffer(2)]]/' "$artifact.msl"
       grep -q 'Lit& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
       ;;
     pbr-lit-fog*.frag)
-      # The lights' storage buffer (set 2, after the six samplers and the fog volume) sits behind the Scene, Material and
-      # FogApply uniform blocks.
-      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(7\)\]\]/\1 [[buffer(3)]]/' "$artifact.msl"
+      # The lights' storage buffer (set 2, after the six samplers, the fog volume and the rain map) sits behind the Scene,
+      # Material and FogApply uniform blocks.
+      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(8\)\]\]/\1 [[buffer(3)]]/' "$artifact.msl"
       grep -q 'Lit& [[:alnum:]_]* \[\[buffer(3)\]\]' "$artifact.msl"
       ;;
     pbr-lit*.frag)
-      # The lights' storage buffer (set 2, after the six samplers) sits behind the Scene and Material uniform blocks.
-      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(6\)\]\]/\1 [[buffer(2)]]/' "$artifact.msl"
+      # The lights' storage buffer (set 2, after the six samplers and the rain map) sits behind the Scene and Material uniform blocks.
+      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(7\)\]\]/\1 [[buffer(2)]]/' "$artifact.msl"
       grep -q 'Lit& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
       ;;
     fog-inject.comp)

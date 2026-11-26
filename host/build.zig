@@ -512,6 +512,24 @@ pub fn build(b: *std.Build) void {
     fog_check.stdio = .inherit;
     fog_check.setCwd(b.path("."));
     test_step.dependOn(&fog_check.step);
+    // Rain (G3-5b): the wet street under rain, a roof, two lanterns and lightning; the check reads its pixels.
+    const rain_run = b.addRunArtifact(crowd_demo);
+    rain_run.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    rain_run.addArg("--rain");
+    rain_run.addPassthruArgs();
+    rain_run.stdio = .inherit;
+    rain_run.setCwd(b.path("."));
+    b.step("rain-demo", "Render the rain demo: rain-demo -- [--iso] [--night] [--shot out.png [--t S] | --video out.mp4 --seconds S | --bench | --check]").dependOn(&rain_run.step);
+    for ([_][]const []const u8{ &.{"--rain"}, &.{ "--rain", "--iso" }, &.{ "--rain", "--iso", "--night" } }, 0..) |flags, n| {
+        const rain_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
+        rain_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+        rain_check.addArgs(flags);
+        rain_check.addArgs(&.{ "--check", "--work" });
+        rain_check.addArg(b.fmt("artifacts/rain-demo-check-{d}", .{n}));
+        rain_check.stdio = .inherit;
+        rain_check.setCwd(b.path("."));
+        test_step.dependOn(&rain_check.step);
+    }
     // The interaction field (G3-5a): the fogged night with the field stepping inside the frame; the check reads its pixels.
     const field_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
     field_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));

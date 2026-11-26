@@ -14,6 +14,7 @@
 //!   zig build crowd-demo -- --field [--field-debug] ...        the fogged night over the interaction field (G3-5a), see below
 //!   zig build crowd-demo -- --field-showcase ...               five walkers on curving paths and a lantern in untouched fog: the trails are readable
 //!   zig build crowd-demo -- --ground-fog [--iso] ...           Zelda-style ground fog (G3-4d), see below
+//!   zig build crowd-demo -- --rain [--iso] [--night] ...      rain, wet ground, puddles, ripples and lightning (G3-5b), see below
 //!   zig build crowd-bench                                      the bench at 1,200 units (add `-- --units N` to change it)
 const std = @import("std");
 const host = @import("gk_host");
@@ -24,6 +25,7 @@ const anim = @import("gabkit_anim3d");
 const gk_rng = @import("gk_rng");
 const env3d = @import("gk_env3d");
 const demo_common = @import("demo-common.zig");
+const crowd_rain = @import("crowd-rain.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const g3 = host.scene3d;
@@ -43,7 +45,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--no-grid] [--seed N]] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--no-grid] [--seed N]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -351,6 +353,8 @@ const Demo = struct {
     /// `--off`: the same scene with the effects off (the "before" shot). `--ab`: they alternate every two seconds.
     effects_off: bool = false,
     alternate: bool = false,
+    /// `--rain` (G3-5b): the wet street scene (`crowd-rain.zig`); heap-held with the demo, its layers keep the address.
+    rain: ?crowd_rain.Rain = null,
 
     fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize, night: bool, fog: bool) !*Demo {
         const d = try a.create(Demo);
@@ -635,6 +639,7 @@ const Demo = struct {
             };
         }
         if (d.classic != .retro or d.iso) d.list[hero_count] = .{ .mesh = d.ground };
+        if (d.rain) |*r| return r.frame(d.list[0 .. hero_count + 1], d.crowd, t, d.aspect);
         if (d.night) {
             const inner = d.nightFrame(t);
             return if (d.field != null) d.fieldFrame(inner) else inner;
@@ -999,6 +1004,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var seconds: f32 = 8;
     var frames: usize = 600;
     var units: usize = 1200;
+    var units_set = false;
     var night = false;
     var fog = false;
     var field_on = false;
@@ -1016,6 +1022,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var ground_unindexed = false;
     var ground_seed: u32 = gf_seed;
     var seed_given = false;
+    var rain = false;
+    var rain_look: crowd_rain.Look = .{};
     var effects_off = false;
     var alternate = false;
     var i: usize = 1;
@@ -1040,6 +1048,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--units") and has_value) {
             i += 1;
             units = @min(try std.fmt.parseInt(usize, args[i], 10), max_units);
+            units_set = true;
         } else if (std.mem.eql(u8, arg, "--work") and has_value) {
             i += 1;
             work = args[i];
@@ -1077,6 +1086,22 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             forest = true;
         } else if (std.mem.eql(u8, arg, "--retro")) {
             retro = true;
+        } else if (std.mem.eql(u8, arg, "--wet") and has_value) {
+            i += 1;
+            rain_look.wet = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--puddles") and has_value) {
+            i += 1;
+            rain_look.puddles = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--intensity") and has_value) {
+            i += 1;
+            rain_look.intensity = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--flash") and has_value) {
+            i += 1;
+            rain_look.flash = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--no-drops")) {
+            rain_look.drops = false;
+        } else if (std.mem.eql(u8, arg, "--rain")) {
+            rain = true;
         } else if (std.mem.eql(u8, arg, "--iso")) {
             iso = true;
         } else if (std.mem.eql(u8, arg, "--ground-fog")) {
@@ -1104,7 +1129,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         }
     }
     const look: Classic = if (!classic) .none else if (retro) .retro else if (forest) .forest else .field;
-    if ((!classic and !ground and (forest or retro or iso)) or (!classic and ground and (forest or retro)) or (classic and (night or ao or dof != .none)) or (forest and retro) or (ground and (classic or night or ao or dof != .none))) {
+    if ((!classic and !ground and !rain and (forest or retro or iso)) or (!classic and ground and !rain and (forest or retro)) or (rain and (classic or fog or field_on or ao or dof != .none or showcase)) or (classic and (night or ao or dof != .none)) or (forest and retro) or (ground and !rain and (classic or night or ao or dof != .none))) {
         std.debug.print("{s}", .{usage});
         return error.InvalidArguments;
     }
@@ -1127,10 +1152,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const h: u32 = if (small) 360 else full_h;
     var target = try gpu.Offscreen.init(device, w, h);
     defer target.deinit();
-    const post_height: u32 = if (look == .retro) retro_pixel_height else if (look != .none) 0 else if (ground and !iso) 0 else pixel_height;
+    const post_height: u32 = if (look == .retro) retro_pixel_height else if (look != .none) 0 else if ((ground or rain) and !iso) 0 else pixel_height;
     try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = post_height });
     if (showcase and chosen == .check) return error.InvalidArguments;
-    const demo = try Demo.init(a, &drawer, loaded, if (showcase) walker_count else if (small) 1200 else units, night, fog);
+    const demo = try Demo.init(a, &drawer, loaded, if (showcase) walker_count else if (rain and !units_set) 90 else if (small and !rain) 1200 else units, night, fog);
     demo.showcase = showcase;
     defer demo.deinit();
     demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
@@ -1150,6 +1175,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.dof = dof;
     demo.effects_off = effects_off;
     demo.alternate = alternate;
+    if (rain) {
+        demo.rain = try crowd_rain.Rain.init(a, &drawer, night, iso);
+        demo.rain.?.look = rain_look;
+        // The lit pipelines the rain's scene draws through, and the occlusion map and the streak pipelines, before the first frame.
+        try drawer.prepareLights(.{ .sun = true, .skinned = true, .vat = true });
+        try drawer.prepareRain(.{ .resolution = 1024 });
+    }
     const world_px = drawer.worldPixels(w, h);
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
@@ -1166,9 +1198,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         .video => |path| try video(init, &drawer, &target, demo, path, seconds),
         .bench => {
             if (field_on) try benchField(&drawer, demo, frames);
+            if (rain) try benchRain(a, &drawer, &target, demo, frames);
             try bench(a, &drawer, &target, demo, frames, w, h);
         },
-        .check => if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+        .check => if (rain) try checkRain(a, &drawer, &target, demo) else if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
 }
 
@@ -1979,6 +2012,28 @@ fn groundShot(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8
     try target.readRgba(px);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// `--rain` (G3-5b)
+
+const Px = struct { x: usize, y: usize };
+
+/// The pixel a world point lands on in the rain scene's current camera.
+fn rainPixel(demo: *Demo, target: *const gpu.Offscreen, p: Vec3) Px {
+    const cam = demo.rain.?.camera(demo.aspect);
+    const at = cam.project(p, .{ .width = @floatFromInt(target.width), .height = @floatFromInt(target.height) }) orelse return .{ .x = 0, .y = 0 };
+    return .{
+        .x = @intFromFloat(std.math.clamp(at.x, 0, @as(f32, @floatFromInt(target.width - 1)))),
+        .y = @intFromFloat(std.math.clamp(at.y, 0, @as(f32, @floatFromInt(target.height - 1)))),
+    };
+}
+
+fn rainShot(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, look: crowd_rain.Look, t: f32, px: []u8) !void {
+    demo.rain.?.look = look;
+    _ = try drawer.render(target.*, try demo.frame(t));
+    try drawer.wait();
+    try target.readRgba(px);
+}
+
 const ShadowProbe = struct { drop: i32, lit: [3]u8, shadowed: [3]u8, darkened: usize, fogged: usize };
 
 /// The box whose shadow, 0.4 m up, lies on the thickest fog: its pixel with the sun's shadow on the fog and with it off (`sun_lit = false`),
@@ -2161,4 +2216,229 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
         if (demo.iso) "iso" else "perspective", submerged.feet, gf_heroes, hole, plain, clear_floor, shadowed, lit,
     });
     std.debug.print("; shadow pixels {d} of {d} fogged)\n", .{ probe.darkened, probe.fogged });
+}
+
+fn sum3(px: []const u8, w: usize, x: usize, y: usize) i32 {
+    const p = pixelAt(px, w, x, y);
+    return @as(i32, p[0]) + p[1] + p[2];
+}
+
+/// How many pixels of the frame differ by more than `threshold` (the channel sum) between two renders, in the window `x0..x1`, `y0..y1`.
+fn diffCount(a: []const u8, b: []const u8, w: usize, x0: usize, y0: usize, x1: usize, y1: usize, threshold: i32) usize {
+    var n: usize = 0;
+    for (y0..y1) |y| for (x0..x1) |x| {
+        if (@abs(sum3(a, w, x, y) - sum3(b, w, x, y)) > threshold) n += 1;
+    };
+    return n;
+}
+
+fn meanSum(px: []const u8, w: usize, x0: usize, y0: usize, x1: usize, y1: usize) f64 {
+    var total: u64 = 0;
+    for (y0..y1) |y| for (x0..x1) |x| {
+        total += @intCast(sum3(px, w, x, y));
+    };
+    return @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt((x1 - x0) * (y1 - y0)));
+}
+
+/// `--rain`: the street's rain does what it says. Streaks fall in the open and none under the roof (a camera under it, with the roof
+/// in the occlusion map and without); the ground is darker wet and stays dry under the roof; a puddle near the lantern carries its
+/// glint; a flash raises the frame's brightness; the frames are deterministic. Cheap enough for a software rasteriser.
+fn checkRain(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
+    const w: usize = target.width;
+    const h: usize = target.height;
+    const px = try a.alloc(u8, w * h * 4);
+    defer a.free(px);
+    const b = try a.alloc(u8, px.len);
+    defer a.free(b);
+    const c = try a.alloc(u8, px.len);
+    defer a.free(c);
+    const t: f32 = 5.0;
+    const base: crowd_rain.Look = .{ .flash = 0, .stamps = false, .refresh = .every_frame };
+    var look = base;
+
+    // 1. Streaks in the open: the same frame with and without the drops differs in many pixels.
+    look.drops = false;
+    try rainShot(drawer, target, demo, look, t, px);
+    look.drops = true;
+    try rainShot(drawer, target, demo, look, t, b);
+    const stats = drawer.scene3dStats();
+    try expect(stats.rain_scenes == 1 and stats.rain_refused == 0, "one rain scene is drawn");
+    try expect(stats.rain_streaks > 1000 and stats.rain_splashes > 100, "the drops are counted");
+    try expect(stats.rain_map_casters == 7 and stats.rain_bytes == 1024 * 1024 * 4, "the roof, its posts and the crates are in the occlusion map");
+    const open = diffCount(px, b, w, 0, 0, w, h, 12);
+    try expect(open > w * h / 400, "streaks and splashes are drawn in the open");
+    // The streaks alone (no splashes) show too, and the splashes are an addition to them.
+    look.splashes = false;
+    try rainShot(drawer, target, demo, look, t, c);
+    look.splashes = true;
+    try expect(diffCount(px, c, w, 0, 0, w, h, 12) > w * h / 800, "the streaks are drawn without the splashes");
+    try expect(pixelHash(b) != pixelHash(c), "the splashes add to the streaks");
+    try rainShot(drawer, target, demo, look, t, c);
+    try expect(pixelHash(b) == pixelHash(c), "the same time renders the same pixels");
+    try rainShot(drawer, target, demo, look, t + 0.3, c);
+    try expect(pixelHash(b) != pixelHash(c), "a later time renders different pixels");
+
+    // 2. None under the roof: from under it every ray stays under it, so any streak is one the map failed to stop.
+    var roofed = base;
+    roofed.under_roof = true;
+    roofed.intensity = 1;
+    roofed.density = 4;
+    roofed.drops = false;
+    try rainShot(drawer, target, demo, roofed, t, px);
+    roofed.drops = true;
+    try rainShot(drawer, target, demo, roofed, t, b);
+    const stopped = diffCount(px, b, w, 0, 0, w, h, 12);
+    // The control: the same two frames with the roof out of the occlusion map.
+    roofed.occluders = false;
+    roofed.drops = false;
+    try rainShot(drawer, target, demo, roofed, t, px);
+    roofed.drops = true;
+    try rainShot(drawer, target, demo, roofed, t, c);
+    const unstopped = diffCount(px, c, w, 0, 0, w, h, 12);
+    try expect(unstopped >= 60, "without the occlusion map the rain falls through the roof (the control)");
+    try expect(stopped * 12 <= unstopped and stopped <= 6, "the occlusion map stops the rain under the roof");
+
+    // 3. The ground is darker wet, dry under the roof.
+    var dry = base;
+    dry.drops = false;
+    dry.puddles = 0;
+    dry.wet = 0;
+    var wet = dry;
+    wet.wet = 1;
+    try rainShot(drawer, target, demo, dry, t, px);
+    try rainShot(drawer, target, demo, wet, t, b);
+    // The lower part of the frame is ground in both cameras: most of the pixels that change got darker.
+    var darker: usize = 0;
+    var lighter: usize = 0;
+    for (h / 2..h) |y| for (0..w) |x| {
+        const d = sum3(px, w, x, y) - sum3(b, w, x, y);
+        if (d > 6) darker += 1 else if (d < -6) lighter += 1;
+    };
+    const dry_mean = meanSum(px, w, 0, h / 2, w, h);
+    const wet_mean = meanSum(b, w, 0, h / 2, w, h);
+    try expect(darker > 3 * lighter and darker > w * h / 40 and wet_mean < dry_mean, "wet ground is darker than dry ground");
+    var wet_roof = wet;
+    wet_roof.under_roof = true;
+    var dry_roof = dry;
+    dry_roof.under_roof = true;
+    try rainShot(drawer, target, demo, dry_roof, t, px);
+    try rainShot(drawer, target, demo, wet_roof, t, b);
+    const dry_under = meanSum(px, w, 0, 0, w, h);
+    const wet_under = meanSum(b, w, 0, 0, w, h);
+    wet_roof.occluders = false;
+    try rainShot(drawer, target, demo, wet_roof, t, c);
+    const wet_open = meanSum(c, w, 0, 0, w, h);
+    try expect(@abs(wet_under - dry_under) < dry_under * 0.01 + 0.5, "the ground under the roof stays dry");
+    try expect(wet_open < dry_under * 0.95, "the same ground wets without the occlusion map (the control)");
+
+    // 4. The lantern's glint in a puddle (at night: the lantern is the light that matters).
+    const was_night = demo.rain.?.night;
+    demo.rain.?.night = true;
+    var flat = base;
+    flat.drops = false;
+    flat.puddles = 0;
+    var pools = flat;
+    pools.puddles = 1;
+    try rainShot(drawer, target, demo, flat, t, px);
+    try rainShot(drawer, target, demo, pools, t, b);
+    // Where a flat mirror shows the lantern: the demo's pool for it (the bulb itself is not a puddle).
+    const mirror = demo.rain.?.glintPool(crowd_rain.lantern).position;
+    const lamp = rainPixel(demo, target, Vec3.init(mirror[0], 0, mirror[1]));
+    const radius: i32 = @intCast(w / 20);
+    // The pool's window holds water (ground much darker than the same ground wet without a puddle) and a bright highlight lifted
+    // above that wet ground: the lantern's mirror image.
+    var bright_pool: usize = 0;
+    var dark_pool: usize = 0;
+    var lifted: usize = 0;
+    for (0..h) |y| for (0..w) |x| {
+        const dx = @as(i32, @intCast(x)) - @as(i32, @intCast(lamp.x));
+        const dy = @as(i32, @intCast(y)) - @as(i32, @intCast(lamp.y));
+        if (dx * dx + dy * dy >= radius * radius) continue;
+        const vb = sum3(b, w, x, y);
+        const vf = sum3(px, w, x, y);
+        bright_pool += @intFromBool(vb >= 560);
+        dark_pool += @intFromBool(vb < vf - 60);
+        lifted += @intFromBool(vb > vf + 15);
+    };
+    demo.rain.?.night = was_night;
+    try expect(dark_pool >= 200, "there is a puddle where the lantern's mirror image lands");
+    try expect(bright_pool >= 50 and lifted >= 50, "the puddle carries the lantern's glint");
+
+    // 5. A flash raises the frame's brightness.
+    var calm = base;
+    var flashed = base;
+    flashed.flash = 1;
+    try rainShot(drawer, target, demo, calm, t, px);
+    try rainShot(drawer, target, demo, flashed, t, b);
+    const calm_mean = meanSum(px, w, 0, 0, w, h);
+    const flash_mean = meanSum(b, w, 0, 0, w, h);
+    try expect(flash_mean > calm_mean * 1.2 + 4, "a lightning flash raises the frame's brightness");
+    calm.flash = null;
+    var peak: f32 = 0;
+    var s: f32 = 0;
+    while (s < 12) : (s += 1.0 / 60.0) peak = @max(peak, crowd_rain.Rain.flashAt(s));
+    try expect(peak > 0.7 and crowd_rain.Rain.flashAt(0.5) == 0, "the schedule flashes, and not at the start");
+    // 6. The default schedule (every 8th frame): a frame between refreshes draws no map and looks like an every-frame render, and a
+    // camera that leaves the window's margin makes the next frame draw it by itself. No texture is created on the way and R1 holds
+    // (the allocation count is asserted in tests/rain3d.zig, which owns a counting allocator).
+    const counters = gpu.gpu_counters;
+    const sched = base;
+    var every = sched;
+    every.refresh = .{ .every = 8 };
+    var always = sched;
+    always.refresh = .every_frame;
+    var moved = every;
+    moved.pan = 6;
+    var moved_always = always;
+    moved_always.pan = 6;
+    try rainShot(drawer, target, demo, every, t, px); // draws the map (or an earlier frame did)
+    try rainShot(drawer, target, demo, always, t, px); // an every-frame render of this view, for the comparison
+    const before = counters.*;
+    try rainShot(drawer, target, demo, every, t, b);
+    try expect(drawer.scene3dStats().rain_map_draws == 0, "the frame between refreshes draws no occlusion map");
+    try expect(pixelHash(px) == pixelHash(b), "a frame without a map refresh equals an every-frame render");
+    try rainShot(drawer, target, demo, moved, t, b);
+    try expect(drawer.scene3dStats().rain_map_draws > 0, "a camera that leaves the window's margin redraws the map by itself");
+    try rainShot(drawer, target, demo, moved_always, t, px);
+    try expect(pixelHash(px) == pixelHash(b), "the redrawn map equals an every-frame render at the new place");
+    try rainShot(drawer, target, demo, moved, t, b);
+    try expect(drawer.scene3dStats().rain_map_draws == 0, "and the next frame there is a between-refresh frame again");
+    try expect(counters.violations == before.violations and counters.textures_created == before.textures_created, "rain frames create no texture and break no rule (R1)");
+
+    std.debug.print("crowd-demo rain check: passed (streak pixels {d} in the open, {d} under the roof ({d} without the map); wet ground {d:.0} vs dry {d:.0}; under the roof {d:.1} vs {d:.1}; glint {d} bright and {d} darkened pixels in the pool; flash {d:.0} vs {d:.0}; {d} streaks, {d} splashes, {d} map casters)\n", .{
+        open,        stopped,   unstopped,  wet_mean,  dry_mean,           wet_under,           dry_under,
+        bright_pool, dark_pool, flash_mean, calm_mean, stats.rain_streaks, stats.rain_splashes, stats.rain_map_casters,
+    });
+}
+
+/// The cost table of the rain scene: the same street with the rain off, wet only, with the drops, and with the map drawn every frame.
+fn benchRain(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, frames: usize) !void {
+    const samples = try a.alloc(u64, frames);
+    defer a.free(samples);
+    const Variant = struct { name: []const u8, look: crowd_rain.Look };
+    const variants = [_]Variant{
+        .{ .name = "no rain (the dry street)", .look = .{ .off = true } },
+        .{ .name = "wet only (wetness, puddles, ripples; no drops; map refreshed every 8; intensity 1.0)", .look = .{ .drops = false, .intensity = 1 } },
+        .{ .name = "wet + map every frame (intensity 1.0)", .look = .{ .drops = false, .refresh = .every_frame, .intensity = 1 } },
+        .{ .name = "wet + streaks (intensity 1.0)", .look = .{ .splashes = false, .intensity = 1 } },
+        .{ .name = "wet + streaks + splashes (the whole rain, intensity 0.5)", .look = .{ .intensity = 0.5 } },
+        .{ .name = "wet + streaks + splashes (the whole rain, intensity 1.0)", .look = .{ .intensity = 1 } },
+    };
+    std.debug.print("crowd-demo rain bench: {d} frames per row, iso {s}, GPU {s}\n", .{ frames, if (demo.rain.?.iso) "yes" else "no", std.mem.span(drawer.device.name()) });
+    for (variants) |v| {
+        demo.rain.?.look = v.look;
+        for (0..30) |n| {
+            _ = try drawer.render(target.*, try demo.frame(@as(f32, @floatFromInt(n)) / 60.0));
+            try drawer.wait();
+        }
+        for (samples, 0..) |*sample, n| {
+            const frame = try demo.frame(@as(f32, @floatFromInt(n + 30)) / 60.0);
+            const start = wallTime();
+            _ = try drawer.render(target.*, frame);
+            try drawer.wait();
+            sample.* = wallTime() - start;
+        }
+        const s = drawer.scene3dStats();
+        std.debug.print("  {s}: median {d:.3} ms, p95 {d:.3} ms ({d} streaks, {d} splashes, {d} map draws)\n", .{ v.name, ms(percentile(samples, 50)), ms(percentile(samples, 95)), s.rain_streaks, s.rain_splashes, s.rain_map_draws });
+    }
 }

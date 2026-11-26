@@ -11,6 +11,8 @@ const g3 = @import("gk_scene3d");
 const gk_rng = @import("gk_rng");
 const dev = @import("device.zig");
 const lights3d = @import("lights3d.zig");
+const wet3d = @import("wet3d.zig");
+const rain3d = @import("rain3d.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
 const hooks = @import("hooks3d.zig");
@@ -21,6 +23,14 @@ pub const Filter = batch.Filter;
 pub const Mat4 = g3.Mat4;
 pub const Vec3 = g3.Vec3;
 pub const Camera = g3.Camera;
+pub const Rain3d = wet3d.Rain3d;
+pub const RainVolume3d = wet3d.Volume;
+pub const RainOcclusion3d = wet3d.Occlusion;
+pub const RainRefresh3d = wet3d.Refresh;
+pub const RainPuddles3d = wet3d.Puddles;
+pub const RainStamp3d = wet3d.Stamp;
+pub const RainPool3d = wet3d.Pool;
+pub const RainFx3d = rain3d.Fx;
 
 /// GPU slots in flight; the drawer asserts it matches its own.
 pub const slots = 3;
@@ -102,6 +112,9 @@ pub const Instance = struct {
     /// Metres added on every side of the skinned bound for culling, overriding the model's margin
     /// (`State.setSkinMargin`). Animation can reach outside the bind pose, and the bound does not follow it.
     skin_margin: ?f32 = null,
+    /// The instance is in the rain's occlusion map (`Scene3d.rain`): drops stop at it, and the ground under it stays dry. Mark roofs,
+    /// awnings, canopies and walls; not the ground. Only static and skinned instances count (not VAT crowds).
+    rain_occluder: bool = false,
 };
 
 /// A loaded vertex-animation texture (`Drawer.loadVat`): the baked clips of one skinned model. Like `MeshId`, the low 16 bits
@@ -485,6 +498,14 @@ pub const SoftHint = struct {
     viewport: [2]u32 = .{ 0, 0 },
 };
 
+/// What `Drawer.prepareRain` builds ahead of a frame with rain: the occlusion map and the rain pipelines.
+pub const RainHint = struct {
+    /// The occlusion map's side in texels (`Rain3d.occlusion.resolution`).
+    resolution: u32 = 1024,
+    /// The scene has `fog`: build the fogged rain pipelines too.
+    fog: bool = false,
+};
+
 pub const Scene3d = struct {
     /// Its projection and view; the aspect is replaced by the viewport's and the clip space by the drawer's.
     camera: Camera,
@@ -516,6 +537,14 @@ pub const Scene3d = struct {
     ao: ?Ao3d = null,
     /// Depth of field on the world colour; see `Dof3d`. Null: none.
     dof: ?Dof3d = null,
+    /// Wetness, puddles, ripples and the rain occlusion map (docs/3d.md "Rain (G3-5b)"): the renderer's built-in half of rain, which
+    /// every lit PBR surface reads. A wet scene that is not raining is `intensity = 0`. It lights the scene's surfaces through the lit
+    /// pipelines (even a scene without lights). One scene per frame has it; a second draws dry (`Stats.rain_refused`). Null: nothing
+    /// changes, byte for byte.
+    rain: ?Rain3d = null,
+    /// The rain's streaks and splashes (`rain3d.zig`, the effect layer); drawn only in a scene that also has `rain`, over the same volume,
+    /// occlusion map, clock and intensity. Null: no drops.
+    rain_fx: ?RainFx3d = null,
     /// The scene's depth is kept for the Effekseer layers after it, which fade soft particles against it (docs/effects.md
     /// "Soft particles"; `efk.Manager.setSceneCamera`). It costs the depth's store and its memory, like depth of field; one scene
     /// per frame has it (`Stats.soft_refused`), and not together with depth of field on another scene.
@@ -547,6 +576,8 @@ const MaterialUniform = extern struct {
     emissive: [4]f32,
     params: [4]f32,
     flags: [4]u32,
+    /// Lit variants only: x is the porosity (how much of the rain's darkening the material takes; 1 default).
+    wet: [4]f32 = .{ 1, 0, 0, 0 },
 };
 
 /// The vertex uniform (set 1, binding 0) of both vertex shaders and the fragment scene block of pbr.frag.
@@ -566,7 +597,43 @@ pub const ClassicFogUniform = extern struct {
 };
 /// What the fragment shaders take in slot 0: the scene block, then the classic fog (the lit shaders' fields sit between).
 const SceneFull = extern struct { base: SceneUniform, cfog: ClassicFogUniform };
-const LitFull = extern struct { base: LitUniform, cfog: ClassicFogUniform };
+const LitFull = extern struct { base: LitUniform, wet: WetUniform, cfog: ClassicFogUniform };
+/// What the lit fragment shaders add to the scene block for rain (pbr.frag `wet`..`wet_stamp`): all zero is dry, and the wet path does not run.
+const WetUniform = extern struct {
+    wet: [4]f32 = @splat(0),
+    wet2: [4]f32 = @splat(0),
+    map: [4]f32 = @splat(0),
+    map2: [4]f32 = @splat(0),
+    stamps: [wet3d.max_stamps][4]f32 = @splat(@splat(0)),
+    pools: [wet3d.max_pools][4]f32 = @splat(@splat(0)),
+};
+/// A scene's rain, sanitised, with what the draw needs (`State.acceptRain`).
+const RainDraw = struct {
+    settings: Rain3d,
+    centre: [2]f32,
+    /// The window the map has after this frame: the new one when `refresh`, else the stored one.
+    window: wet3d.Window,
+    /// The map is drawn this frame: `map_begin..map_end` of `shadow_draws` with `map_matrix`.
+    refresh: bool,
+    map_matrix: [16]f32,
+    map_begin: u32 = 0,
+    map_end: u32 = 0,
+    view_z: [4]f32,
+    /// The two point lights that light the streaks (position and 1 / range, colour times intensity and 1 when used).
+    pl: [2][2][4]f32,
+    stamps: [wet3d.max_stamps][4]f32,
+    stamp_count: u32,
+    pools: [wet3d.max_pools][4]f32,
+    pool_count: u32,
+    fx: rain3d.Fx,
+    streaks: u32,
+    splashes: u32,
+};
+/// The rain pipelines of one target format: streaks and splashes, plain and fogged.
+const RainPipes = struct {
+    streak: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    splash: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+};
 /// The VAT vertex shader's uniform (pbr-vat.vert): draw is first instance, 0, vertices per frame and the primitive's first
 /// vertex in a frame; then the quantisation box.
 const VatUniform = extern struct { view_proj: [16]f32, draw: [4]u32, bound_min: [4]f32, bound_size: [4]f32, cfog: ClassicFogUniform = .{} };
@@ -924,6 +991,8 @@ pub const SceneDraw = struct {
     ortho: bool = false,
     /// The scene's depth texture is sampled (by the occlusion, the depth of field or a soft particle layer) and so stored.
     depth_sampled: bool = false,
+    /// The scene's rain (the frame's one), and the clip-space crop of its viewport.
+    rain: ?RainDraw = null,
 };
 
 /// Bytes `stage` left in the slot's staging buffers, for the copy pass.
@@ -1011,6 +1080,15 @@ pub const Stats = struct {
     soft_refused: u32 = 0,
     dof_passes: u32 = 0,
     dof_bytes: u64 = 0,
+    /// Rain: scenes drawn with it, scenes refused (a second one in the frame), the streaks and splashes of the scene, the occlusion
+    /// map's casters (instances) and draw calls this frame (0 when the map was not refreshed) and the map's bytes.
+    rain_scenes: u32 = 0,
+    rain_refused: u32 = 0,
+    rain_streaks: u32 = 0,
+    rain_splashes: u32 = 0,
+    rain_map_casters: u32 = 0,
+    rain_map_draws: u32 = 0,
+    rain_bytes: u64 = 0,
 };
 
 pub const max_lights = lights3d.max_lights;
@@ -1030,6 +1108,9 @@ const FroxelKey = struct { grid: lights3d.Grid, proj: [16]f32 };
 const LitOut = struct { extra: LitExtra, shadow_begin: u32, shadow_end: u32, surface: bool };
 const CullKind = union(enum) { cascade: *lights3d.Cascade, frustum: g3.Frustum };
 
+/// The target formats a scene is built for (RGBA8, the other 8-bit one, RGBA16F): `State.pipes` and `State.rain_pipes` have one set each.
+const pipe_sets = 3;
+
 pub const State = struct {
     a: std.mem.Allocator,
     /// No GPU object is ever created (HeadlessDrawer).
@@ -1044,7 +1125,7 @@ pub const State = struct {
     /// built target format at the frame boundary, so encoding never creates one.
     anim_mask: u32 = 0,
     /// By target format: RGBA8, the swapchain's, and the HDR world's RGBA16F (`pipeIndex`).
-    pipes: [3]PipeSet = @splat(.{}),
+    pipes: [pipe_sets]PipeSet = @splat(.{}),
     ready: bool = false,
     samplers: [36]?*sdl.SDL_GPUSampler = @splat(null),
     depth: [max_depth_targets]DepthTarget = @splat(.{}),
@@ -1112,6 +1193,9 @@ pub const State = struct {
     l_counts: std.ArrayList(u16) = .empty,
     l_cells: std.ArrayList(u32) = .empty,
     l_indices: std.ArrayList(u32) = .empty,
+    /// The frame and scene index `sh_mesh` and `sh_vat` hold the bounds of.
+    sh_bounds_frame: ?u64 = null,
+    sh_bounds_index: u32 = 0,
     sh_mesh: std.ArrayList(CasterBound) = .empty,
     sh_vat: std.ArrayList(CasterBound) = .empty,
     sh_items: std.ArrayList(CasterItem) = .empty,
@@ -1160,6 +1244,26 @@ pub const State = struct {
     ao_plain: bool = false,
     ao_fogged: bool = false,
 
+    // Rain (docs/3d.md "Rain (G3-5b)").
+    /// The frame's one scene with rain, and the occlusion map side this frame wants (0: none).
+    rain_frame: ?u32 = null,
+    rain_need: u32 = 0,
+    /// The fog and plain rain pipelines some frame (or `prepareRain`) has asked for: bit 0 plain, bit 1 fogged.
+    rain_mask: u8 = 0,
+    /// The occlusion map: a depth texture of its own (the shadow atlas is redrawn every frame; this one persists between refreshes).
+    rain_tex: ?*sdl.SDL_GPUTexture = null,
+    rain_size: u32 = 0,
+    /// The map holds a drawn frame (false after it is created), the frame of the last refresh and what that refresh covered.
+    rain_valid: bool = false,
+    rain_last: ?u64 = null,
+    /// The frame a rain scene was last accepted in: a map is reused only when that was the frame before (a frame without rain, or a
+    /// different scene in between, leaves it stale).
+    rain_seen: ?u64 = null,
+    rain_win: wet3d.Window = .{ .x = 0, .z = 0, .half = 1, .texel = 1 },
+    rain_top: f32 = 0,
+    rain_range: f32 = 1,
+    rain_pipes: [pipe_sets]RainPipes = @splat(.{}),
+
     // Depth of field (docs/3d.md "Depth of field").
     dof_state: FogState = .unknown,
     /// The frame's one scene with depth of field; the world target's size and format it wants (0: none).
@@ -1200,6 +1304,8 @@ pub const State = struct {
             if (s.dof_tex) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (s.kept_depth.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             for (s.shadow_pipes) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+            for (s.rain_pipes) |set| for ([_][2]?*sdl.SDL_GPUGraphicsPipeline{ set.streak, set.splash }) |pair| for (pair) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+            if (s.rain_tex) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             for (s.ao_depth_pipes) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             if (s.atlas) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (s.atlas_sampler) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
@@ -1291,6 +1397,8 @@ pub const State = struct {
         s.fog_need = .{ 0, 0, 0 };
         s.ao_frame = null;
         s.ao_need = .{ 0, 0 };
+        s.rain_frame = null;
+        s.rain_need = 0;
         s.dof_frame = null;
         s.dof_ran = false;
         s.dof_need = .{ 0, 0 };
@@ -1349,7 +1457,7 @@ pub const State = struct {
     }
 
     /// The model of a live id; null for an id that was unloaded, even when a later model reuses its slot.
-    fn meshRec(s: *const State, id: MeshId) ?*const MeshRec {
+    pub fn meshRec(s: *const State, id: MeshId) ?*const MeshRec {
         const at = s.slotOf(id) orelse return null;
         const slot = &s.meshes.items[at];
         if (slot.dead or slot.gen != @as(u16, @truncate(@backingInt(id) >> 16))) return null;
@@ -1928,8 +2036,8 @@ pub const State = struct {
             const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
             defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
             for (fragments, 0..) |files, mode| {
-                // Six samplers (the material's five and the shadow atlas) and the light buffer.
-                const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 6, 2, 1);
+                // Seven samplers (the material's five, the shadow atlas and the rain map) and the light buffer.
+                const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7, 2, 1);
                 defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
                 for (0..2) |double| {
                     const variant: u8 = @intCast(mode * 2 + double);
@@ -2526,6 +2634,7 @@ pub const State = struct {
         const ao_set = s.acceptAo(scene.ao, draws_end != draws_begin, index);
         const dof_set = s.acceptDof(scene.dof, draws_end != draws_begin, index);
         const soft_set = s.acceptSoft(scene.soft_particles, draws_end != draws_begin, index);
+        const rain_set: ?RainDraw = if (scene.rain) |r| try s.acceptRain(&scene, r, view, lit_surface, fog_on, index, prim_bound) else null;
         if (ao_set != null) {
             for (s.draws.items[draws_begin..draws_end]) |*d| {
                 s.noteAoDraw(d, lit_surface, fog_on);
@@ -2567,6 +2676,7 @@ pub const State = struct {
             .ortho = ortho,
             .soft = soft_set,
             .depth_sampled = ao_set != null or dof_set != null or soft_set or effects.depth,
+            .rain = rain_set,
         });
         return index;
     }
@@ -2643,7 +2753,7 @@ pub const State = struct {
         const sun_on = travel != null and scene.shadows != null;
         s.stats.lights_submitted +|= @intCast(@min(scene.lights.len, std.math.maxInt(u32)));
         // A fog-only scene builds the chunk too (no lights, no shadow maps): the fog's light pass reads the sun and the clusters.
-        if (scene.lights.len == 0 and !sun_on and !fog) return null;
+        if (scene.lights.len == 0 and !sun_on and !fog and scene.rain == null) return null;
         const settings = scene.shadows orelse Shadows{};
         const have_shadows = scene.shadows != null;
         const cascades: u32 = if (sun_on) std.math.clamp(@as(u32, settings.cascades), 1, lights3d.max_cascades) else 0;
@@ -2748,13 +2858,13 @@ pub const State = struct {
         // Shadow maps: cull and gather each one's casters (cascades first), then publish the views.
         const shadow_begin: u32 = @intCast(s.shadow_views.items.len);
         if (slice_count != 0) {
-            try s.buildCasterBounds(scene);
+            try s.buildCasterBounds(scene, @intCast(s.scenes.items.len));
             try s.shadow_views.ensureUnusedCapacity(s.a, slice_count);
             for (0..slice_count) |k| {
                 const casters = if (k < cascades)
-                    try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound)
+                    try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound, false)
                 else
-                    try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound);
+                    try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound, false);
                 if (k < cascades) {
                     const r = layout.cascadeRect(@intCast(k));
                     slices[k] = .{ .matrix = casc[k].matrix, .rect = r, .params = .{ casc[k].texel, 0, 0, 0 } };
@@ -2838,7 +2948,7 @@ pub const State = struct {
             },
             .shadow_begin = shadow_begin,
             .shadow_end = shadow_end,
-            .surface = scene.lights.len != 0 or sun_on,
+            .surface = scene.lights.len != 0 or sun_on or scene.rain != null,
         };
     }
 
@@ -3158,8 +3268,8 @@ pub const State = struct {
             // The material's five textures, the fog volume, the occlusion; Scene, Material and, fogged, FogApply.
             const ufs = try pipeline.shader(device, unlit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 6 + extra, 2 + extra, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, ufs);
-            // Plus the shadow atlas, and the light buffer.
-            const lfs = try pipeline.shader(device, lit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7 + extra, 2 + extra, 1);
+            // Plus the shadow atlas and the rain map, and the light buffer.
+            const lfs = try pipeline.shader(device, lit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 8 + extra, 2 + extra, 1);
             defer sdl.SDL_ReleaseGPUShader(device.handle, lfs);
             for (0..2) |double| {
                 const variant: u8 = @intCast(mode * 2 + double);
@@ -3692,8 +3802,8 @@ pub const State = struct {
             // The material's five textures and the fog volume, three uniforms (Scene, Material, FogApply).
             const ufs = try pipeline.shader(device, unlit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 6, 3, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, ufs);
-            // Plus the shadow atlas, and the light buffer.
-            const lfs = try pipeline.shader(device, lit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7, 3, 1);
+            // Plus the shadow atlas and the rain map, and the light buffer.
+            const lfs = try pipeline.shader(device, lit[mode], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 8, 3, 1);
             defer sdl.SDL_ReleaseGPUShader(device.handle, lfs);
             for (0..2) |double| {
                 const variant: u8 = @intCast(mode * 2 + double);
@@ -3801,7 +3911,11 @@ pub const State = struct {
     }
 
     /// World bounds of every instance as a shadow caster, ignoring the camera: a caster outside the view still shadows it.
-    fn buildCasterBounds(s: *State, scene: *const Scene3d) !void {
+    fn buildCasterBounds(s: *State, scene: *const Scene3d, index: u32) !void {
+        // The sun's shadows and the rain map of one scene take the same bounds: built once a frame for a scene.
+        if (s.sh_bounds_frame == s.frame and s.sh_bounds_index == index) return;
+        s.sh_bounds_frame = s.frame;
+        s.sh_bounds_index = index;
         s.sh_mesh.clearRetainingCapacity();
         s.sh_vat.clearRetainingCapacity();
         try s.sh_mesh.ensureTotalCapacity(s.a, scene.instances.len);
@@ -3911,7 +4025,7 @@ pub const State = struct {
     /// Culls the scene's instances against one shadow map and appends their records and draws (one per mesh primitive, the
     /// instances of a primitive consecutive). A cascade's depth range grows to its nearest caster and its matrix is final on
     /// return. Blended materials do not cast. Returns the draws' range and the casters (instances) drawn.
-    fn addShadowView(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize) !struct { begin: u32, end: u32, count: u32 } {
+    fn addShadowView(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, rain_only: bool) !struct { begin: u32, end: u32, count: u32 } {
         s.sh_items.clearRetainingCapacity();
         s.sh_groups.clearRetainingCapacity();
         try s.sh_items.ensureTotalCapacity(s.a, prim_bound);
@@ -3922,6 +4036,7 @@ pub const State = struct {
         var casters: u32 = 0;
         for (scene.instances, s.sh_mesh.items, 0..) |*inst, *b, n| {
             if (!b.ok) continue;
+            if (rain_only and !inst.rain_occluder) continue;
             const t = casterTest(cull, b) orelse continue;
             const rec = s.meshRec(inst.mesh).?;
             const slot: u32 = @intCast(s.slotOf(inst.mesh).?);
@@ -3948,7 +4063,7 @@ pub const State = struct {
             }
         }
         for (scene.vat_instances, s.sh_vat.items, 0..) |*inst, *b, n| {
-            if (!b.ok) continue;
+            if (!b.ok or rain_only) continue;
             const t = casterTest(cull, b) orelse continue;
             const vat = s.vatRec(inst.vat).?;
             const rec = s.meshRec(vat.mesh).?;
@@ -4230,6 +4345,277 @@ pub const State = struct {
         return null;
     }
 
+    // -- rain ---------------------------------------------------------------------------------------------------------
+
+    /// The radius of a splash's ring at full size and the height of its crown (metres).
+    const rain_ring_radius: f32 = 0.22;
+    const rain_crown_height: f32 = 0.16;
+
+    /// Where the rain's volume is centred on the ground: `Volume.center` when set, else where the camera's axis meets the floor (an
+    /// orthographic camera) or that point pulled in to at most the volume's reach from the eye (a perspective one), else ahead of the eye.
+    fn rainCentre(r: *const Rain3d, view: Mat4, ortho: bool) [2]f32 {
+        if (r.volume.center) |c| return c;
+        const m = view.m;
+        const eye = Vec3.init(
+            -(m[0] * m[12] + m[1] * m[13] + m[2] * m[14]),
+            -(m[4] * m[12] + m[5] * m[13] + m[6] * m[14]),
+            -(m[8] * m[12] + m[9] * m[13] + m[10] * m[14]),
+        );
+        const fwd = Vec3.init(-m[2], -m[6], -m[10]);
+        const reach = @max(r.volume.half_extent[0], r.volume.half_extent[1]);
+        var out: [2]f32 = .{ eye.x, eye.z };
+        if (fwd.y < -0.05) {
+            const t = (r.volume.floor - eye.y) / fwd.y;
+            var dx = fwd.x * t;
+            var dz = fwd.z * t;
+            // A perspective camera far from the ground sees its horizon: keep the centre within reach of the eye.
+            const d = @sqrt(dx * dx + dz * dz);
+            if (!ortho and d > reach * 0.9) {
+                dx *= reach * 0.9 / d;
+                dz *= reach * 0.9 / d;
+            }
+            out = .{ eye.x + dx, eye.z + dz };
+        } else {
+            const d = @sqrt(fwd.x * fwd.x + fwd.z * fwd.z);
+            if (d > 1e-4) out = .{ eye.x + fwd.x / d * reach * 0.5, eye.z + fwd.z / d * reach * 0.5 };
+        }
+        return if (std.math.isFinite(out[0]) and std.math.isFinite(out[1])) out else .{ 0, 0 };
+    }
+
+    /// Accepts the scene's rain: sanitises it, finds the volume's centre, decides whether the occlusion map is drawn this frame and
+    /// builds its casters (the `rain_occluder` instances, culled against the map's window), and ranks the point lights that light the
+    /// streaks. Null when the scene is not lit or the frame already has a rain scene. Creates no GPU object.
+    fn acceptRain(s: *State, scene: *const Scene3d, in: Rain3d, view: Mat4, lit_surface: bool, fog_on: bool, index: u32, prim_bound: usize) !?RainDraw {
+        if (!lit_surface) return null;
+        if (s.rain_frame != null) {
+            s.stats.rain_refused += 1;
+            return null;
+        }
+        var r = wet3d.sanitized(in);
+        const fx = rain3d.sanitized(scene.rain_fx orelse .{});
+        r.stamps = &.{};
+        r.pools = &.{};
+        const centre = rainCentre(&r, view, scene.camera.projection == .ortho);
+        const half = wet3d.mapHalf(r);
+        const range = wet3d.mapRange(r);
+        const res = r.occlusion.resolution;
+        const have = s.rain_valid and s.rain_size == res and s.rain_seen != null and s.rain_seen.? +% 1 == s.frame;
+        const stale = have and wet3d.mapStale(s.rain_win, centre, @max(r.volume.half_extent[0], r.volume.half_extent[1]));
+        const due = wet3d.refreshDue(r.occlusion.refresh, s.frame, s.rain_last, have, r.occlusion.refresh_now or stale);
+        const window = if (due) wet3d.mapWindow(centre, half, res) else s.rain_win;
+        var rd: RainDraw = .{
+            .settings = r,
+            .centre = centre,
+            .window = window,
+            .refresh = due,
+            .map_matrix = wet3d.mapMatrix(window, r.volume.floor, range),
+            .view_z = .{ -view.m[2], -view.m[6], -view.m[10], -view.m[14] },
+            .pl = std.mem.zeroes([2][2][4]f32),
+            .stamps = std.mem.zeroes([wet3d.max_stamps][4]f32),
+            .stamp_count = 0,
+            .pools = std.mem.zeroes([wet3d.max_pools][4]f32),
+            .pool_count = 0,
+            .fx = fx,
+            .streaks = if (scene.rain_fx != null) rain3d.streakCount(fx, r) else 0,
+            .splashes = if (scene.rain_fx != null) rain3d.splashCount(fx, r) else 0,
+        };
+        if (due) {
+            try s.buildCasterBounds(scene, index);
+            const v = try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = rd.map_matrix }) }, prim_bound, true);
+            rd.map_begin = v.begin;
+            rd.map_end = v.end;
+            s.stats.rain_map_casters += v.count;
+        }
+        // The two point lights that count most for the streaks: bright and near the volume's centre.
+        var best: [2]f32 = .{ 0, 0 };
+        for (scene.lights) |*l| {
+            if (l.kind != .point or !validLight(l)) continue;
+            const luma = (0.2126 * l.color[0] + 0.7152 * l.color[1] + 0.0722 * l.color[2]) * l.intensity;
+            const dx = l.position[0] - centre[0];
+            const dy = l.position[1] - r.volume.floor;
+            const dz = l.position[2] - centre[1];
+            const score = rain3d.lightScore(luma, dx * dx + dy * dy + dz * dz);
+            if (score <= best[1]) continue;
+            const entry: [2][4]f32 = .{
+                .{ l.position[0], l.position[1], l.position[2], 1 / l.range },
+                .{ l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity, 1 },
+            };
+            if (score > best[0]) {
+                best[1] = best[0];
+                rd.pl[1] = rd.pl[0];
+                best[0] = score;
+                rd.pl[0] = entry;
+            } else {
+                best[1] = score;
+                rd.pl[1] = entry;
+            }
+        }
+        for (in.stamps) |st| {
+            if (rd.stamp_count == wet3d.max_stamps) break;
+            if (!std.math.isFinite(st.position[0]) or !std.math.isFinite(st.position[1]) or !std.math.isFinite(st.age) or !std.math.isFinite(st.strength)) continue;
+            rd.stamps[rd.stamp_count] = .{ st.position[0], st.position[1], @max(st.age, 0), std.math.clamp(st.strength, 0, 4) };
+            rd.stamp_count += 1;
+        }
+        for (in.pools) |pl| {
+            if (rd.pool_count == wet3d.max_pools) break;
+            if (!std.math.isFinite(pl.position[0]) or !std.math.isFinite(pl.position[1]) or !std.math.isFinite(pl.radius) or pl.radius <= 0) continue;
+            rd.pools[rd.pool_count] = .{ pl.position[0], pl.position[1], @min(pl.radius, 100), 0 };
+            rd.pool_count += 1;
+        }
+        s.rain_frame = index;
+        s.rain_seen = s.frame;
+        s.rain_need = res;
+        s.rain_mask |= if (fog_on) 2 else 1;
+        s.stats.rain_scenes += 1;
+        s.stats.rain_streaks += rd.streaks;
+        s.stats.rain_splashes += rd.splashes;
+        s.stats.rain_bytes = @as(u64, res) * res * 4;
+        return rd;
+    }
+
+    /// Creates the occlusion map at its size, and the rain pipelines of every built target format a scene (or `prepareRain`) asked for.
+    /// Frame boundary only.
+    fn ensureRain(s: *State, device: dev.Device) !void {
+        if (s.rain_need != 0 and (s.rain_tex == null or s.rain_size != s.rain_need)) {
+            const n = s.rain_need;
+            const texture = try device.image(n, n, 1, depth_format, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+            // A frame in flight may still read the old one; SDL frees it when those finish.
+            if (s.rain_tex) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
+            s.rain_tex = texture;
+            s.rain_size = n;
+            s.rain_valid = false;
+            s.rain_last = null;
+        }
+        if (s.rain_mask == 0) return;
+        for (&s.pipes, 0..) |*set, i| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            const rp = &s.rain_pipes[i];
+            for (0..2) |fog| {
+                if (s.rain_mask & (@as(u8, 1) << @intCast(fog)) == 0) continue;
+                if (rp.streak[fog] != null and rp.splash[fog] != null) continue;
+                dev.Guard.pipelineCreation();
+                const vs_streak = try pipeline.shader(device, host.shaders.rain_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 1, 1, 0);
+                defer sdl.SDL_ReleaseGPUShader(device.handle, vs_streak);
+                const vs_splash = try pipeline.shader(device, host.shaders.splash_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 1, 1, 0);
+                defer sdl.SDL_ReleaseGPUShader(device.handle, vs_splash);
+                // The fogged fragment shader samples the fog volume and takes FogApply behind the classic fog block.
+                const fs = try pipeline.shader(device, if (fog == 1) host.shaders.rain_fog else host.shaders.rain, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, @intCast(fog), 1 + @as(u32, @intCast(fog)), 0);
+                defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+                if (rp.streak[fog] == null) rp.streak[fog] = try createPipeline(device, vs_streak, fs, set.format, true, sdl.SDL_GPU_CULLMODE_NONE, &.{}, &.{});
+                if (rp.splash[fog] == null) rp.splash[fog] = try createPipeline(device, vs_splash, fs, set.format, true, sdl.SDL_GPU_CULLMODE_NONE, &.{}, &.{});
+            }
+        }
+    }
+
+    /// Builds the occlusion map and the rain pipelines now (`Drawer.prepareRain`). Frame boundary only; idempotent.
+    pub fn prepareRain(s: *State, device: dev.Device, hint: RainHint) !void {
+        s.rain_need = std.math.clamp(hint.resolution, wet3d.map_min, wet3d.map_max);
+        s.rain_mask |= if (hint.fog) 3 else 1;
+        defer s.rain_need = 0;
+        try s.ensureRain(device);
+    }
+
+    /// Sets how much of the rain's darkening a model takes (0 to 1; 1 is the default): a metal or a sealed surface takes less, a bare
+    /// stone or cloth takes all. It sets every primitive of the model. Read by the lit shaders only.
+    pub fn setPorosity(s: *State, id: MeshId, porosity: f32) void {
+        const rec = s.meshRec(id) orelse return;
+        const mutable: *MeshRec = @constCast(rec);
+        const v = if (std.math.isFinite(porosity)) std.math.clamp(porosity, 0, 1) else 1;
+        for (mutable.prims) |*p| p.material.wet[0] = v;
+    }
+
+    /// The lit shaders' rain fields for the scene's rain, after this frame's map refresh.
+    pub fn wetUniform(s: *const State, rd: *const RainDraw) WetUniform {
+        const r = &rd.settings;
+        return .{
+            .wet = .{ r.wetness, r.puddles.cover, r.puddles.scale, r.ripples },
+            .wet2 = .{ r.puddles.reflect, r.light_size, r.time, r.intensity },
+            .map = .{ s.rain_win.x, s.rain_win.z, 1 / (2 * s.rain_win.half), if (s.rain_valid) 1 else 0 },
+            .map2 = .{ s.rain_top, s.rain_range, @floatFromInt(rd.stamp_count), @floatFromInt(rd.pool_count) },
+            .stamps = rd.stamps,
+            .pools = rd.pools,
+        };
+    }
+
+    /// One depth-only pass over the rain's occlusion map: clears it and draws the occluders from above.
+    fn encodeRainMap(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, rd: *const RainDraw, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
+        const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
+            .texture = s.rain_tex,
+            .clear_depth = 0,
+            .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+            .stencil_load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
+            .stencil_store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
+        };
+        const pass = sdl.SDL_BeginGPURenderPass(cmd, null, 0, &depth_info);
+        defer sdl.SDL_EndGPURenderPass(pass);
+        const bufs = s.bufs[slot];
+        var active: ?*sdl.SDL_GPUGraphicsPipeline = null;
+        for (s.shadow_draws.items[rd.map_begin..rd.map_end]) |*d| s.depthOnly(cmd, pass, &bufs, d, &rd.map_matrix, solid, resolver, &active, false);
+        s.stats.rain_map_draws += rd.map_end - rd.map_begin;
+        const range = wet3d.mapRange(rd.settings);
+        s.rain_valid = true;
+        s.rain_last = s.frame;
+        s.rain_win = rd.window;
+        s.rain_top = rd.settings.volume.floor + range;
+        s.rain_range = range;
+    }
+
+    /// The streaks and the splashes: two instanced draws with no vertex data, blended over the scene, depth tested, in the scene's pass.
+    fn encodeRain(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, pass: ?*sdl.SDL_GPURenderPass, scene: *const SceneDraw, rd: *const RainDraw, view_proj: [16]f32, vp_h: f32, format: sdl.SDL_GPUTextureFormat, cfog: *const ClassicFogUniform, fog_texture: ?*sdl.SDL_GPUTexture, fog_apply: *const FogApply, solid: *sdl.SDL_GPUTexture) usize {
+        const r = &rd.settings;
+        const fx = &rd.fx;
+        const set = &s.rain_pipes[pipeIndex(format)];
+        const fi: usize = @intFromBool(fog_texture != null);
+        const streak = if (rd.streaks != 0) set.streak[fi] else null;
+        const splash = if (rd.splashes != 0) set.splash[fi] else null;
+        if (streak == null and splash == null) return 0;
+        // Metres per pixel (per metre of depth for a perspective camera): the projection's scale over the viewport's height.
+        const k = 2 / @max(@abs(scene.proj[5]) * vp_h, 1e-6);
+        const v = r.volume;
+        const u: rain3d.Uniform = .{
+            .view_proj = view_proj,
+            .camera = scene.scene.camera,
+            .view_z = rd.view_z,
+            .box = .{ rd.centre[0], rd.centre[1], v.half_extent[0], v.half_extent[1] },
+            .fall = .{ v.floor, v.height, r.time, rain3d.splash_life },
+            .vel = .{ fx.wind[0], -fx.fall_speed, fx.wind[1], fx.drop_length },
+            .shape = .{ fx.drop_width, fx.opacity, k, k },
+            .tint = .{ fx.color[0], fx.color[1], fx.color[2], fx.glow },
+            .sun_dir = scene.scene.sun_dir,
+            .sun_color = scene.scene.sun_color,
+            .sky = scene.scene.sky,
+            .ground = scene.scene.ground,
+            .pl0 = rd.pl[0][0],
+            .pl0c = rd.pl[0][1],
+            .pl1 = rd.pl[1][0],
+            .pl1c = rd.pl[1][1],
+            .map = .{ s.rain_win.x, s.rain_win.z, 1 / (2 * s.rain_win.half), if (s.rain_valid) 1 else 0 },
+            .map2 = .{ s.rain_top, s.rain_range, rain_ring_radius, rain_crown_height },
+            .ids = .{ fx.seed, 0, 0, 0 },
+        };
+        const map_binding: sdl.SDL_GPUTextureSamplerBinding = .{ .texture = if (s.rain_valid) s.rain_tex else solid, .sampler = s.billboardSampler(sdl.SDL_GPU_FILTER_NEAREST) };
+        var draws: usize = 0;
+        const pipes = [2]struct { p: ?*sdl.SDL_GPUGraphicsPipeline, verts: u32, count: u32 }{
+            .{ .p = streak, .verts = 6, .count = rd.streaks },
+            .{ .p = splash, .verts = 24, .count = rd.splashes },
+        };
+        for (pipes) |d| {
+            const p = d.p orelse continue;
+            sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+            sdl.SDL_PushGPUVertexUniformData(cmd, 0, &u, @sizeOf(rain3d.Uniform));
+            sdl.SDL_PushGPUFragmentUniformData(cmd, 0, cfog, @sizeOf(ClassicFogUniform));
+            sdl.SDL_BindGPUVertexSamplers(pass, 0, &map_binding, 1);
+            if (fog_texture) |volume| {
+                sdl.SDL_PushGPUFragmentUniformData(cmd, 1, fog_apply, @sizeOf(FogApply));
+                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = volume, .sampler = s.fog_sampler }, 1);
+            }
+            sdl.SDL_DrawGPUPrimitives(pass, d.verts, d.count, 0, 0);
+            draws += 1;
+        }
+        return draws;
+    }
+
     /// Stages the frame's records and billboard vertices into `slot`'s buffers (the slot's fence has been waited on).
     pub fn stage(s: *State, device: dev.Device, slot: usize) !void {
         s.sizeFog();
@@ -4239,6 +4625,7 @@ pub const State = struct {
         try s.ensureShadow(device);
         try s.ensureAtlas(device);
         try s.ensureEffects(device);
+        try s.ensureRain(device);
         s.sizeAo();
         try s.ensureAo(device);
         try s.ensureDof(device);
@@ -4316,6 +4703,10 @@ pub const State = struct {
         const pipes = if (fog_pipes) |f| f else base_pipes;
         // The shadow maps first: a depth-only pass over the atlas, before the colour pass that samples it.
         if (lit and drawable and scene.shadow_end != scene.shadow_begin) s.encodeShadow(cmd, slot, &scene, solid, resolver);
+        // The rain's occlusion map, drawn again when it is due, before the colour pass that samples it.
+        const rain: ?*const RainDraw = if (lit and drawable and scene.rain != null and s.rain_tex != null and s.rain_size == scene.rain.?.settings.occlusion.resolution) &scene.rain.? else null;
+        if (rain) |rd| if (rd.refresh) s.encodeRainMap(cmd, slot, rd, solid, resolver);
+        const rain_texture: ?*sdl.SDL_GPUTexture = if (rain != null and s.rain_valid) s.rain_tex else null;
         if (fog_on) s.encodeFog(cmd, slot, &scene, solid, resolver);
         // The occlusion: the depth prepass, the horizon search and the blur, before the colour pass that samples the result.
         const ao_pipes: ?Pipes = if (drawable and s.aoReady(&scene, pw, ph)) s.aoPipesFor(format, fog_on) else null;
@@ -4356,7 +4747,7 @@ pub const State = struct {
             lit_uniform.extra.shadow_bias[2] = 1 / @as(f32, @floatFromInt(s.atlas_size[0]));
             lit_uniform.extra.shadow_bias[3] = 1 / @as(f32, @floatFromInt(s.atlas_size[1]));
         }
-        const lit_full: LitFull = .{ .base = lit_uniform, .cfog = cfog };
+        const lit_full: LitFull = .{ .base = lit_uniform, .wet = if (rain) |rd| s.wetUniform(rd) else .{}, .cfog = cfog };
         const scene_full: SceneFull = .{ .base = scene_uniform, .cfog = cfog };
         const pushScene = struct {
             fn run(c: *sdl.SDL_GPUCommandBuffer, is_lit: bool, lu: *const LitFull, su: *const SceneFull) void {
@@ -4403,7 +4794,7 @@ pub const State = struct {
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 }, .cfog = vertex_cfog };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, &prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null);
+                s.bindMaterial(pass, &prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, rain_texture);
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
                 sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
@@ -4428,7 +4819,7 @@ pub const State = struct {
                 const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 }, .cfog = vertex_cfog };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null);
+                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, rain_texture);
                 const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
@@ -4462,7 +4853,7 @@ pub const State = struct {
                 };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null);
+                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, rain_texture);
                 sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
                 sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
                 sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
@@ -4492,6 +4883,8 @@ pub const State = struct {
                 draws += 1;
             },
         };
+        // The rain over everything the scene drew: blended, depth tested against the scene's depth.
+        if (rain) |rd| draws += s.encodeRain(cmd, pass, &scene, rd, view_proj, vp[3], format, &cfog, fog_texture, &fog_apply, solid);
         // The environment effects follow, in passes of their own: they sample the depth this one stored.
         if (scene.effects_begin != scene.effects_end) {
             sdl.SDL_EndGPURenderPass(pass);
@@ -4545,9 +4938,9 @@ pub const State = struct {
     }
 
     /// The material's five textures, for a lit scene the shadow atlas with its comparison sampler as the sixth, for a fogged
-    /// one the fog volume after those and, for one with occlusion, the occlusion texture last.
-    fn bindMaterial(s: *State, pass: ?*sdl.SDL_GPURenderPass, prim: *const PrimRec, solid: *sdl.SDL_GPUTexture, resolver: Resolver, lit: bool, fog: ?*sdl.SDL_GPUTexture, ao: ?*sdl.SDL_GPUTexture) void {
-        var bindings: [8]sdl.SDL_GPUTextureSamplerBinding = undefined;
+    /// one the fog volume after those, for one with occlusion the occlusion texture, and for a lit scene the rain's map last.
+    fn bindMaterial(s: *State, pass: ?*sdl.SDL_GPURenderPass, prim: *const PrimRec, solid: *sdl.SDL_GPUTexture, resolver: Resolver, lit: bool, fog: ?*sdl.SDL_GPUTexture, ao: ?*sdl.SDL_GPUTexture, rain: ?*sdl.SDL_GPUTexture) void {
+        var bindings: [9]sdl.SDL_GPUTextureSamplerBinding = undefined;
         for (bindings[0..5], prim.textures, prim.samplers) |*b, t, smp| b.* = .{
             .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
             .sampler = smp,
@@ -4563,6 +4956,11 @@ pub const State = struct {
         }
         if (ao) |texture| {
             bindings[count] = .{ .texture = texture, .sampler = s.billboardSampler(sdl.SDL_GPU_FILTER_LINEAR) };
+            count += 1;
+        }
+        // Every lit variant ends with the rain's occlusion map (the dummy texture when the scene has no rain: its fields are zero).
+        if (lit) {
+            bindings[count] = .{ .texture = rain orelse solid, .sampler = s.billboardSampler(sdl.SDL_GPU_FILTER_NEAREST) };
             count += 1;
         }
         sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, count);

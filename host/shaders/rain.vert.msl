@@ -1,0 +1,289 @@
+// GabKit source SHA-256: 2109d0bc81fd5b7efe4a3b8500c6d8d77006d83262e4a636b000a21ad8a462ae
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
+
+struct Rain
+{
+    float4x4 view_proj;
+    float4 camera;
+    float4 view_z;
+    float4 box;
+    float4 fall;
+    float4 vel;
+    float4 shape;
+    float4 tint;
+    float4 sun_dir;
+    float4 sun_color;
+    float4 sky;
+    float4 ground;
+    float4 pl0;
+    float4 pl0c;
+    float4 pl1;
+    float4 pl1c;
+    float4 map;
+    float4 map2;
+    uint4 ids;
+};
+
+struct main0_out
+{
+    float2 v_uv [[user(locn0)]];
+    float4 v_color [[user(locn1)]];
+    float3 v_world [[user(locn2)]];
+    float v_kind [[user(locn3)]];
+    float4 gl_Position [[position]];
+};
+
+static inline __attribute__((always_inline))
+uint hash(thread uint& x)
+{
+    x ^= (x >> uint(16));
+    x *= 2146121005u;
+    x ^= (x >> uint(15));
+    x *= 2221713035u;
+    x ^= (x >> uint(16));
+    return x;
+}
+
+static inline __attribute__((always_inline))
+float hash01(thread const uint& index, thread const uint& seed, thread const uint& channel)
+{
+    uint param = (seed * 2246822507u) + (channel * 3266489909u);
+    uint _87 = hash(param);
+    uint param_1 = (index * 2654435761u) + _87;
+    uint _90 = hash(param_1);
+    uint h = _90;
+    return float(h >> uint(8)) * 5.9604644775390625e-08;
+}
+
+static inline __attribute__((always_inline))
+float wrapAround(thread const float& x, thread const float& centre, thread const float& period)
+{
+    return (centre + mod((x - centre) + (period * 0.5), period)) - (period * 0.5);
+}
+
+static inline __attribute__((always_inline))
+float landingHeight(thread const float2& xz, constant Rain& _121, texture2d<float> t_rain, sampler t_rainSmplr)
+{
+    float h = _121.fall.x;
+    if (_121.map.w > 0.5)
+    {
+        float2 uv = ((xz - _121.map.xy) * _121.map.z) + float2(0.5);
+        bool _150 = uv.x >= 0.0;
+        bool _157;
+        if (_150)
+        {
+            _157 = uv.x <= 1.0;
+        }
+        else
+        {
+            _157 = _150;
+        }
+        bool _164;
+        if (_157)
+        {
+            _164 = uv.y >= 0.0;
+        }
+        else
+        {
+            _164 = _157;
+        }
+        bool _170;
+        if (_164)
+        {
+            _170 = uv.y <= 1.0;
+        }
+        else
+        {
+            _170 = _164;
+        }
+        if (_170)
+        {
+            float d = t_rain.sample(t_rainSmplr, uv, level(0.0)).x;
+            h = fast::max(h, _121.map2.x - ((1.0 - d) * _121.map2.y));
+        }
+    }
+    return h;
+}
+
+static inline __attribute__((always_inline))
+float3 toCamera(thread const float3& p, constant Rain& _121)
+{
+    float3 _401;
+    if (_121.camera.w > 0.5)
+    {
+        _401 = _121.camera.xyz;
+    }
+    else
+    {
+        _401 = fast::normalize((_121.camera.xyz - p) + float3(0.0, 9.9999997473787516355514526367188e-05, 0.0));
+    }
+    return _401;
+}
+
+static inline __attribute__((always_inline))
+float metresPerPixel(thread const float& depth, constant Rain& _121)
+{
+    float _382;
+    if (_121.camera.w > 0.5)
+    {
+        _382 = _121.shape.z;
+    }
+    else
+    {
+        _382 = _121.shape.w * fast::max(depth, 0.100000001490116119384765625);
+    }
+    return _382;
+}
+
+static inline __attribute__((always_inline))
+float edgeFade(thread const float3& p, constant Rain& _121)
+{
+    float2 q = abs(p.xz - _121.box.xy) / _121.box.zw;
+    float side = (1.0 - smoothstep(0.800000011920928955078125, 1.0, q.x)) * (1.0 - smoothstep(0.800000011920928955078125, 1.0, q.y));
+    return side;
+}
+
+static inline __attribute__((always_inline))
+float3 rainLight(thread const float3& p, thread const float3& to_cam, constant Rain& _121)
+{
+    float3 e = (_121.sky.xyz + _121.ground.xyz) * 0.5;
+    if (_121.sun_dir.w > 0.5)
+    {
+        float f = fast::max(-dot(_121.sun_dir.xyz, to_cam), 0.0);
+        e += (_121.sun_color.xyz * (0.119999997317790985107421875 + ((0.87999999523162841796875 * f) * f)));
+    }
+    float4 _249;
+    float4 _263;
+    for (int i = 0; i < 2; i++)
+    {
+        if (i == 0)
+        {
+            _249 = _121.pl0;
+        }
+        else
+        {
+            _249 = _121.pl1;
+        }
+        float4 pl = _249;
+        if (i == 0)
+        {
+            _263 = _121.pl0c;
+        }
+        else
+        {
+            _263 = _121.pl1c;
+        }
+        float4 pc = _263;
+        if (pc.w < 0.5)
+        {
+            continue;
+        }
+        float3 d = pl.xyz - p;
+        float d2 = dot(d, d);
+        float ratio = (d2 * pl.w) * pl.w;
+        float window = fast::clamp(1.0 - (ratio * ratio), 0.0, 1.0);
+        float atten = (window * window) / (d2 + 0.0625);
+        float3 l = d * rsqrt(fast::max(d2, 9.9999999747524270787835121154785e-07));
+        float f_1 = fast::max(-dot(l, to_cam), 0.0);
+        e += ((pc.xyz * atten) * (0.300000011920928955078125 + ((0.699999988079071044921875 * f_1) * f_1)));
+    }
+    return (_121.tint.xyz * e) + float3(_121.tint.w);
+}
+
+vertex main0_out main0(constant Rain& _121 [[buffer(0)]], texture2d<float> t_rain [[texture(0)]], sampler t_rainSmplr [[sampler(0)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    uint corner = uint(int(gl_VertexIndex)) % 6u;
+    float cx = (((corner == 1u) || (corner == 2u)) || (corner == 4u)) ? 1.0 : (-1.0);
+    float ty = float(((corner == 2u) || (corner == 4u)) || (corner == 5u));
+    uint i = uint(int(gl_InstanceIndex));
+    uint seed = _121.ids.x;
+    float2 e = _121.box.zw * 2.0;
+    uint param = i;
+    uint param_1 = seed;
+    uint param_2 = 0u;
+    float param_3 = (hash01(param, param_1, param_2) * e.x) + (_121.vel.x * _121.fall.z);
+    float param_4 = _121.box.x;
+    float param_5 = e.x;
+    float x = wrapAround(param_3, param_4, param_5);
+    uint param_6 = i;
+    uint param_7 = seed;
+    uint param_8 = 1u;
+    float y = _121.fall.x + mod((hash01(param_6, param_7, param_8) * _121.fall.y) + (_121.vel.y * _121.fall.z), _121.fall.y);
+    uint param_9 = i;
+    uint param_10 = seed;
+    uint param_11 = 2u;
+    float param_12 = (hash01(param_9, param_10, param_11) * e.y) + (_121.vel.z * _121.fall.z);
+    float param_13 = _121.box.y;
+    float param_14 = e.y;
+    float z = wrapAround(param_12, param_13, param_14);
+    out.v_uv = float2(cx, ty);
+    out.v_kind = 0.0;
+    out.v_color = float4(0.0);
+    out.v_world = float3(x, y, z);
+    float2 param_15 = float2(x, z);
+    float land = landingHeight(param_15, _121, t_rain, t_rainSmplr);
+    if (y < land)
+    {
+        out.gl_Position = float4(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    float3 axis = fast::normalize(_121.vel.xyz);
+    uint param_16 = i;
+    uint param_17 = seed;
+    uint param_18 = 3u;
+    float len = fast::min(_121.vel.w * (0.75 + (0.5 * hash01(param_16, param_17, param_18))), (y - land) / fast::max(-axis.y, 0.001000000047497451305389404296875));
+    float3 head = float3(x, y, z);
+    float3 mid = head - (axis * (len * 0.5));
+    float3 param_19 = mid;
+    float3 to_cam = toCamera(param_19, _121);
+    float3 side = cross(axis, to_cam);
+    float side_len = length(side);
+    float3 _623;
+    if (side_len > 9.9999997473787516355514526367188e-05)
+    {
+        _623 = side / float3(side_len);
+    }
+    else
+    {
+        _623 = float3(1.0, 0.0, 0.0);
+    }
+    side = _623;
+    float depth = dot(_121.view_z.xyz, mid) + _121.view_z.w;
+    float param_20 = depth;
+    float wpp = metresPerPixel(param_20, _121);
+    float width = fast::max(_121.shape.x, 1.25 * wpp);
+    float opacity = _121.shape.y * fast::clamp(_121.shape.x / width, 0.550000011920928955078125, 1.0);
+    float top = 1.0 - smoothstep(_121.fall.y - 2.0, _121.fall.y, y - _121.fall.x);
+    float _679;
+    if (_121.camera.w > 0.5)
+    {
+        _679 = 1.0;
+    }
+    else
+    {
+        _679 = smoothstep(0.60000002384185791015625, 2.599999904632568359375, depth);
+    }
+    float near_fade = _679;
+    float3 param_21 = head;
+    opacity *= ((edgeFade(param_21, _121) * top) * near_fade);
+    float3 p = mix(head - (axis * len), head, float3(ty)) + (side * ((cx * width) * 0.5));
+    float3 param_22 = mid;
+    float3 param_23 = to_cam;
+    out.v_color = float4(rainLight(param_22, param_23, _121), opacity);
+    out.v_world = p;
+    out.gl_Position = _121.view_proj * float4(p, 1.0);
+    return out;
+}
