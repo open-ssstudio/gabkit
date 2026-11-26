@@ -1935,14 +1935,16 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   clears to the same encoded colour (`DistanceFog3d.encoded`).
 - Ground fog ([Ground fog](3d.md#ground-fog-g3-4d)): `ground-fog.vert` and `ground-fog.frag` (and `ground-fog-lit.frag`, the same source with
   `-DSHADOW`) with the include `ground-fog.glsl`, which declares the `Fog` block (the view-projection, the grid, the noise offsets, the disc,
-  colour, camera, the sun, the disturbance's world rectangle and eight carvers, plus the lit scene's shadow fields) and `fogDepth`, the fog's
-  height field. The vertex shader has no vertex input: a vertex's grid cell comes from `gl_VertexIndex`, and the index buffer (one `u32`
-  list for `resolution` quads a side) is built once. Samplers are the noise (repeat), the disturbance (clamp) and, in the fragment, the
-  scene's depth, then the shadow atlas and the light buffer for the lit variant. One pipeline per target format and variant, created by
-  `State.ensureGroundFog` at the frame boundary (`Drawer.prepareGroundFog` warms it), with a colour target only (straight alpha blend), no
-  depth target and back-face culling; the scene's own pass is ended and the fog's begun over the same target, which makes the scene's
-  depth a stored (`depth_sampled`) one. The surface shaders are untouched, so a scene without ground fog is byte-identical. `scripts/shaders.sh`
-  and the digest test in `root.zig` hash the include (and `classic-fog.glsl`, which `ground-fog.glsl` includes for the `dfog` block: the scene's classic distance fog applied to the fog's colour) with the shaders that use it. The noise texture has a CPU-built box-filtered mip chain (`makeNoiseMips`, uploaded in one copy pass at init) that the fragment shader samples.
+  colour, camera, the sun, the disturbance's world rectangle and eight carvers, the scene's classic distance fog, plus the lit scene's shadow
+  fields) and `fogDepth`, the fog's height field. The vertex shader has no vertex input and there is no index buffer: the draw is `6 * resolution^2`
+  non-indexed vertices and a vertex's quad and corner come from `gl_VertexIndex`, so each scene draws its own resolution. Samplers are the noise
+  (repeat, one level), the disturbance (clamp) and, in the fragment, the scene's depth, then the shadow atlas and the light buffer for the lit
+  variant. Two pipelines per target format (plain and lit), created by `State.ensureGroundFog` at the frame boundary (`Drawer.prepareGroundFog`
+  warms them), with a colour target only (straight alpha blend), no depth target and back-face culling; the scene's own pass is ended and the
+  fog's begun over the same target, which makes the scene's depth a stored (`depth_sampled`) one. The surface shaders are untouched, so a scene
+  without ground fog is byte-identical. On Metal the lit fragment's light buffer is the first storage buffer behind the one uniform block
+  (`[[buffer(1)]]`, rewritten by `scripts/shaders.sh` with a `grep -q` guard like the `pbr-lit` shaders). `scripts/shaders.sh` and the digest test in
+  `root.zig` hash the include and `classic-fog.glsl` (which `ground-fog.glsl` includes) with the shaders that use them.
 - Ambient occlusion and depth of field shaders ([Ambient occlusion](3d.md#ambient-occlusion-g3-4-phase-2), [Depth of field](3d.md#depth-of-field-g3-4-phase-2)):
   `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (mode 0: the 7-tap
   bilateral blur along x at the occlusion's size; mode 1: the y pass, a bilateral upsample that `texelFetch`es the nearest

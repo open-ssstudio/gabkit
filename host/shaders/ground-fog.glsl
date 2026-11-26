@@ -31,13 +31,9 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     ClassicFog dfog;  // the scene's classic distance fog (color.w == 0: off), which the fog surface takes like any other surface
 };
 
-// The vertex stage reads level 0; the fragment stage lets the hardware pick the level from the screen-space derivatives of the uv (the
-// noise has a box-filtered mip chain), like the Godot project's filter_linear_mipmap sampler.
-#ifdef GFOG_FRAGMENT
-float noiseAt(vec2 uv) { return texture(t_noise, uv).r; }
-#else
+// Level 0 in both stages, as the Godot project's `fog_depth` does (`textureLod(noise_tex, ..., 0.0)`): its fragment taps never use the
+// mip chain either, and a mip would soften the lumps.
 float noiseAt(vec2 uv) { return textureLod(t_noise, uv, 0.0).r; }
-#endif
 
 // How thick the fog is above the ground at a world point (metres).
 float fogDepth(vec2 world_xz) {
@@ -50,13 +46,13 @@ float fogDepth(vec2 world_xz) {
     for (int i = 0; i < carvers; ++i) {
         vec4 c = carver[i];
         // A wide, smooth falloff (flat at the centre and at the rim): a dent, not a crater wall.
-        carved = max(carved, c.w * (1.0 - smoothstep(0.0, c.z, distance(world_xz, c.xy))));
+        carved = max(carved, c.w * (1.0 - smoothstep(0.0, max(c.z, 1e-3), distance(world_xz, c.xy))));
     }
     vec2 p = world_xz * look.z;
     float n = noiseAt(p + drift.xy) * 0.6 + noiseAt(p * 1.7 + drift.zw) * 0.4;
     float hills = smoothstep(0.2, 0.8, n);
-    float coverage = smoothstep(cover.z, cover.z + cover.w, noiseAt(world_xz * look.w + cover.xy));
-    float edge = 1.0 - smoothstep(disc.z - disc.w, disc.z, distance(world_xz, disc.xy));
+    float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(world_xz * look.w + cover.xy));
+    float edge = 1.0 - smoothstep(disc.z - max(disc.w, 1e-3), disc.z, distance(world_xz, disc.xy));
     float amount = clamp(1.0 - carved, 0.0, 2.0) * edge * coverage;
     return look.x * amount * mix(0.4, 1.2, hills);
 }

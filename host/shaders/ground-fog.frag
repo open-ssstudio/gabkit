@@ -15,7 +15,6 @@ layout(set=2,binding=3) uniform sampler2DShadow t_shadow;
 layout(set=2,binding=4,std430) readonly buffer Lit { uvec4 lit[]; };
 #endif
 #define GFOG_UBO_SET 3
-#define GFOG_FRAGMENT
 #include "ground-fog.glsl"
 
 #ifdef SHADOW
@@ -95,7 +94,7 @@ void main() {
     float slab = max(layer, 0.001);
     float t_base = slab / descent;
     float thickness = ray_len <= t_base ? ray_len * ray_len * descent / slab : ray_len;
-    float alpha = (1.0 - exp(-thickness * tint.a)) * smoothstep(0.0, shading.y, layer) * smoothstep(0.0, shading.z, frag_dist);
+    float alpha = (1.0 - exp(-thickness * tint.a)) * smoothstep(0.0, max(shading.y, 1e-3), layer) * smoothstep(0.0, max(shading.z, 1e-3), frag_dist);
     if (alpha < 0.002) discard;
 
     vec3 sun_light = vec3(0.0);

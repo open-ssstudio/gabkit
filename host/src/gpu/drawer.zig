@@ -100,7 +100,6 @@ pub const ground_fog_max_carvers = s3.ground_fog_max_carvers;
 /// grid's index list for `res` quads a side.
 pub const ground_fog_noise = s3.State.groundFogNoise;
 pub const ground_fog_noise_size = s3.State.gfog_noise_size;
-pub const ground_fog_indices = s3.State.groundFogIndices;
 pub const DistanceFogCurve3d = s3.DistanceFogCurve;
 pub const DistanceFogMetric3d = s3.DistanceFogMetric;
 pub const FogState3d = s3.FogState;

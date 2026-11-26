@@ -211,8 +211,6 @@ const gf_ref_tile = 2.0;
 const gf_ref_tiles = 32;
 const gf_ref_hero_scale = 0.65;
 /// The `--ref` hero's carver radius (m): a wide, soft dent standing in for the Godot project's simulated trail.
-// The recorded reference shows the Godot shader's own ground_softness (0.3); the project script's 1.0 melts the fog far thinner.
-const gf_ref_softness: f32 = 0.3;
 /// The `--ref` hero's trail stamp radius (m) in the interaction field.
 // The field window covers the fog disc (2 x its radius 24).
 const gf_ref_field_size: f32 = 48;
@@ -698,7 +696,6 @@ const Demo = struct {
         if (d.gf_ref) {
             const p = gfRefHero(t);
             f.center = .{ p.x, p.z };
-            f.ground_softness = gf_ref_softness;
             if (d.field) |*fl| {
                 f.field = .{ .texture = fl.texture(), .rect = fl.rect() };
             } else {
@@ -708,7 +705,7 @@ const Demo = struct {
             return f;
         }
         if (d.gf_over.field) |tex| {
-            f.field = .{ .texture = tex, .rect = .{ -12, -12, 12, 12 } };
+            f.field = .{ .texture = tex, .rect = .{ -30, -30, 30, 30 } }; // covers the whole fog disc (radius 24)
         } else if (d.gf_over.carver) |c| {
             f.carvers[0] = .{ .x = c[0], .z = c[1], .radius = 2.4, .strength = 1 };
             f.carver_count = 1;
@@ -1140,6 +1137,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
     if (ground) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
+    if (ground) try drawer.prepareGroundFog(.{ .shadows = true, .viewport = world_px }); // the noise, samplers, both pipelines and the sampled depth before the first frame
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {
@@ -1954,30 +1952,6 @@ fn meanLuma(px: []const u8) f64 {
     return sum / @as(f64, @floatFromInt(px.len / 4));
 }
 
-/// The mean colour change the fog makes at floor points on a grid around the middle (skipping the ones near a hero): how much of the
-/// floor the fog hides, as seen from the camera of the last shot.
-fn floorGap(demo: *Demo, on: []const u8, off: []const u8, w: usize, h: usize, t: f32) f64 {
-    const cam = demo.camera();
-    const vp: g3.Viewport = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
-    var sum: f64 = 0;
-    var n: f64 = 0;
-    for ([_]f32{ -4, -2, 0, 2, 4 }) |gx| for ([_]f32{ -4, -2, 0, 2, 4 }) |gz| {
-        var near_hero = false;
-        for (0..gf_heroes) |i| {
-            const hp = gfHeroPath(i, t);
-            if ((hp.x - gx) * (hp.x - gx) + (hp.z - gz) * (hp.z - gz) < 2.5 * 2.5) near_hero = true;
-        }
-        for (gf_boxes) |b| if ((b[0] - gx) * (b[0] - gx) + (b[1] - gz) * (b[1] - gz) < 2.5 * 2.5) {
-            near_hero = true;
-        };
-        const at = cam.project(Vec3.init(gx, 0, gz), vp) orelse continue;
-        if (near_hero or at.x < 4 or at.y < 4 or at.x > @as(f32, @floatFromInt(w)) - 5 or at.y > @as(f32, @floatFromInt(h)) - 5) continue;
-        sum += @floatFromInt(colorDist(windowMean(on, w, h, at.x, at.y, 2), windowMean(off, w, h, at.x, at.y, 2)));
-        n += 1;
-    };
-    return if (n > 0) sum / n else 0;
-}
-
 const GroundShot = struct { t: f32, off: bool = false, sun_lit: bool = true, carve: bool = true, carver: ?[2]f32 = null, field: ?gpu.Texture = null, pitch: ?f32 = null, yaw: ?f32 = null };
 
 fn groundShot(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, shot: GroundShot) !void {
@@ -1988,9 +1962,10 @@ fn groundShot(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8
     try target.readRgba(px);
 }
 
-const ShadowProbe = struct { drop: i32, lit: [3]u8, shadowed: [3]u8 };
+const ShadowProbe = struct { drop: i32, lit: [3]u8, shadowed: [3]u8, darkened: usize };
 
-/// The box whose shadow, 0.4 m up, lies on the thickest fog: its pixel with the sun's shadow on the fog and with it off (`sun_lit = false`).
+/// The box whose shadow, 0.4 m up, lies on the thickest fog: its pixel with the sun's shadow on the fog and with it off (`sun_lit = false`),
+/// and how many pixels of the whole frame the fog's shadow darkens by more than 2 levels of luma.
 fn shadowProbe(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, other: []u8, t: f32) !ShadowProbe {
     const w: usize = target.width;
     const h: usize = target.height;
@@ -2000,7 +1975,11 @@ fn shadowProbe(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u
     const sun = Vec3.init(gf_sun[0], gf_sun[1], gf_sun[2]).normalize(Vec3.unit_y);
     try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = pitch, .yaw = yaw, .carve = false });
     try groundShot(drawer, target, demo, other, .{ .t = t, .pitch = pitch, .yaw = yaw, .carve = false, .sun_lit = false });
-    var out: ShadowProbe = .{ .drop = -1000, .lit = .{ 0, 0, 0 }, .shadowed = .{ 0, 0, 0 } };
+    var out: ShadowProbe = .{ .drop = -1000, .lit = .{ 0, 0, 0 }, .shadowed = .{ 0, 0, 0 }, .darkened = 0 };
+    var k: usize = 0;
+    while (k < w * h) : (k += 1) {
+        if (@as(i32, lumaOf(other[k * 4 ..][0..3].*)) - @as(i32, lumaOf(px[k * 4 ..][0..3].*)) > 2) out.darkened += 1;
+    }
     for (gf_boxes) |box| {
         const top = Vec3.init(box[0], box[3], box[1]);
         const shadow_at = top.add(sun.scale((0.4 - top.y) / sun.y));
@@ -2008,7 +1987,7 @@ fn shadowProbe(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u
         const l = windowMean(other, w, h, at.x, at.y, 3);
         const sd = windowMean(px, w, h, at.x, at.y, 3);
         const drop = @as(i32, lumaOf(l)) - @as(i32, lumaOf(sd));
-        if (drop > out.drop) out = .{ .drop = drop, .lit = l, .shadowed = sd };
+        if (drop > out.drop) out = .{ .drop = drop, .lit = l, .shadowed = sd, .darkened = out.darkened };
     }
     return out;
 }
@@ -2075,6 +2054,22 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     const submerged = try heroesInFog(drawer, target, demo, px, off, t, view_pitch);
     try expect(submerged.feet >= 1, "a hero's feet are submerged in the fog");
     try expect(submerged.heads == 0, "a hero's head is above the fog");
+    // The depth cut: the top of a tall box stands above the layer and is not fogged (the fog's alpha is zero where the scene is nearer
+    // than the fog's surface), while its foot, behind the layer from this camera, is. (`heroesInFog` left the fogged frame in `px`, the bare one in `off`.)
+    {
+        const cam = demo.camera();
+        var tops: usize = 0;
+        var feet: usize = 0;
+        for (gf_boxes) |box| {
+            if (box[3] < 1.0) continue;
+            const top = cam.project(Vec3.init(box[0], box[3] - 0.02, box[1]), vp) orelse continue;
+            const foot = cam.project(Vec3.init(box[0], 0.1, box[1] + box[2] * 0.5 + 0.05), vp) orelse continue;
+            if (colorDist(windowMean(px, w, h, top.x, top.y, 1), windowMean(off, w, h, top.x, top.y, 1)) <= 8) tops += 1;
+            if (colorDist(windowMean(px, w, h, foot.x, foot.y, 1), windowMean(off, w, h, foot.x, foot.y, 1)) > 20) feet += 1;
+        }
+        try expect(tops >= 1, "the top of a box above the layer is not fogged (the depth cuts it)");
+        try expect(feet >= 1, "the foot of a box inside the layer is fogged");
+    }
 
     // A carver clears a hole: at the floor spot where the fog is thickest (found on a grid, away from the heroes) the fogged view is
     // far from the unfogged one, and with a carver there it is close to it.
@@ -2132,8 +2127,10 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     const probe = try shadowProbe(drawer, target, demo, px, other, t);
     const lit = probe.lit;
     const shadowed = probe.shadowed;
-    try expect(demo.iso or lumaOf(shadowed) + 1 < lumaOf(lit), "the sun's shadow darkens the fog");
-    try expect(demo.iso or meanLuma(px) + 0.05 < meanLuma(other), "shadows darken the fog overall");
+    try expect(demo.iso or lumaOf(shadowed) + 1 < lumaOf(lit), "the sun's shadow darkens the fog under a box");
+    // Over the whole frame (both cameras): the boxes' and pillar's shadows darken hundreds of fog pixels, not one window.
+    try expect(probe.darkened >= (if (demo.iso) @as(usize, 200) else 1000), "the sun's shadow darkens many fog pixels");
+    try expect(meanLuma(px) + 0.05 < meanLuma(other), "shadows darken the fog overall");
 
     std.debug.print("crowd-demo ground fog check ({s}): passed ({d} of {d} heroes submerged; hole {any} vs {any} vs {any} clear; shadow {any} vs {any} lit", .{
         if (demo.iso) "iso" else "perspective", submerged.feet, gf_heroes, hole, plain, clear_floor, shadowed, lit,

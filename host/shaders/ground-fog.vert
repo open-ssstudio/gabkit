@@ -1,8 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Ground fog: the displaced grid. The index buffer is a grid of quads over the vertices' ids and the position comes from the id (no
-// vertex buffer); the height is the fog's thickness over the flat ground (`look.y`). The mesh is centred on the player, snapped
-// to a texel by the CPU.
+// Ground fog: the displaced grid, drawn non-indexed (6 vertices a quad, two counter-clockwise triangles seen from above). The quad and
+// its corner come from gl_VertexIndex (no vertex or index buffer), so each scene draws its own resolution; the height is the fog's
+// thickness over the flat ground (`look.y`). The mesh is centred on the player, snapped to a texel by the CPU.
 layout(location=0) out vec3 v_world;
 layout(set=0,binding=0) uniform sampler2D t_noise;
 layout(set=0,binding=1) uniform sampler2D t_disturb;
@@ -10,9 +10,14 @@ layout(set=0,binding=1) uniform sampler2D t_disturb;
 #include "ground-fog.glsl"
 
 void main() {
-    uint side = uint(grid.w) + 1u;
+    uint res = uint(grid.w);
     uint id = uint(gl_VertexIndex);
-    vec2 cell = vec2(float(id % side), float(id / side));
+    uint quad = id / 6u;
+    uint corner = id % 6u;
+    // (0,0) (0,1) (1,0) (1,0) (0,1) (1,1): a cell's corners as (x, z).
+    uint cx = (corner == 2u || corner == 3u || corner == 5u) ? 1u : 0u;
+    uint cz = (corner == 1u || corner == 4u || corner == 5u) ? 1u : 0u;
+    vec2 cell = vec2(float(quad % res + cx), float(quad / res + cz));
     vec2 xz = grid.xy + (cell / grid.w - 0.5) * grid.z;
     // A small lift keeps a cleared surface from z-fighting with the ground.
     vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz), xz.y);

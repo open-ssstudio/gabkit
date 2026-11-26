@@ -420,8 +420,9 @@ pub const GroundFog3d = struct {
     color: [3]f32 = .{ 0.6445, 0.6231, 0.5395 },
     /// 0 is the flat colour, 1 is lit and shadowed by the scene's sun and ambient (the rest stays the flat colour).
     lighting: f32 = 0.8,
-    /// Fog thinner than this (m) fades out, so it melts into the ground instead of ending in a hard edge (0.01 to 10).
-    ground_softness: f32 = 1.0,
+    /// Fog thinner than this (m) fades out, so it melts into the ground instead of ending in a hard edge (0.01 to 10). The Godot shader's
+    /// own default and what the recorded reference shows; the project script's export is 1.0, which gives a far thinner fog.
+    ground_softness: f32 = 0.3,
     /// The hills: 1 / metres of noise (0.001 to 0.5), the wind's drift in noise-uv per second and how fast the second layer, which
     /// goes the other way, changes shape (0 to 1).
     hill_scale: f32 = 0.03,
@@ -455,7 +456,7 @@ pub const GroundFog3d = struct {
         const d: GroundFog3d = .{};
         var f = in;
         f.radius = std.math.clamp(finiteOrDefault(f.radius, d.radius), 2, 64);
-        f.edge_softness = std.math.clamp(finiteOrDefault(f.edge_softness, d.edge_softness), 0, f.radius);
+        f.edge_softness = std.math.clamp(finiteOrDefault(f.edge_softness, d.edge_softness), 1e-3, f.radius);
         f.resolution = std.math.clamp(f.resolution, 32, 512);
         f.base_y = std.math.clamp(finiteOrDefault(f.base_y, d.base_y), -1e6, 1e6);
         f.fog_height = std.math.clamp(finiteOrDefault(f.fog_height, d.fog_height), 0, 100);
@@ -470,7 +471,7 @@ pub const GroundFog3d = struct {
         for (&f.coverage_drift, d.coverage_drift) |*c, fallback| c.* = std.math.clamp(finiteOrDefault(c.*, fallback), -10, 10);
         f.coverage_cutoff = std.math.clamp(finiteOrDefault(f.coverage_cutoff, d.coverage_cutoff), 0, 1);
         f.coverage_softness = std.math.clamp(finiteOrDefault(f.coverage_softness, d.coverage_softness), 0.01, 1);
-        f.camera_fade = std.math.clamp(finiteOrDefault(f.camera_fade, d.camera_fade), 0, 100);
+        f.camera_fade = std.math.clamp(finiteOrDefault(f.camera_fade, d.camera_fade), 1e-3, 100);
         for (&f.center, d.center) |*c, fallback| c.* = std.math.clamp(finiteOrDefault(c.*, fallback), -1e6, 1e6);
         f.time = std.math.clamp(finiteOrDefault(f.time, d.time), -1e6, 1e6);
         f.carver_count = @min(f.carver_count, ground_fog_max_carvers);
@@ -602,12 +603,13 @@ pub const SoftHint = struct {
     viewport: [2]u32 = .{ 0, 0 },
 };
 
-/// What `Drawer.prepareGroundFog` builds ahead of a frame with ground fog: the noise texture, the grid's index buffer and the pipelines.
+/// What `Drawer.prepareGroundFog` builds ahead of a frame with ground fog: the noise texture, the samplers and the pipelines (the grid is drawn from vertex ids, with no buffer).
 pub const GroundFogHint = struct {
-    /// The grid resolution the scenes will ask for (`GroundFog3d.resolution`).
-    resolution: u16 = 256,
     /// Whether they take the sun's shadow (the lit pipeline; call `prepareLights` for the atlas).
     shadows: bool = true,
+    /// The world target's size in physical pixels (`Drawer.worldPixels`; 0: unknown): when set, the readable depth texture the fog samples
+    /// is built for that size now, so the first fogged frame creates no texture. A size not warmed here is built by the first frame that has it.
+    viewport: [2]u32 = .{ 0, 0 },
 };
 
 pub const Scene3d = struct {
@@ -1227,15 +1229,11 @@ pub const State = struct {
     bb_textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
     stats: Stats = .{},
 
-    /// The ground fog's pipelines some frame has needed (bit 0 without the sun shadow, bit 1 with), the grid resolution the last scene
-    /// asked for, and what `ensureGroundFog` built: the noise texture, the 1 x 1 disturbance texture a simulation will replace, the
-    /// grid's index buffer for `gfog_res` quads a side, and the samplers.
+    /// The ground fog's pipelines some frame has needed (bit 0 without the sun shadow, bit 1 with), and what `ensureGroundFog` built
+    /// (all together or not at all): the noise texture, the 1 x 1 disturbance texture a simulation will replace, and the samplers.
     gfog_mask: u8 = 0,
-    gfog_want_res: u32 = 0,
-    gfog_res: u32 = 0,
     gfog_noise: ?*sdl.SDL_GPUTexture = null,
     gfog_zero: ?*sdl.SDL_GPUTexture = null,
-    gfog_grid: ?*sdl.SDL_GPUBuffer = null,
     gfog_samplers: [2]?*sdl.SDL_GPUSampler = @splat(null),
     /// The lit and shadow pipelines some frame has needed (`ensureLit`, `ensureShadow` build them at the frame boundary).
     lit_mask: u32 = 0,
@@ -1359,7 +1357,6 @@ pub const State = struct {
             for (s.ao_depth_pipes) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             if (s.gfog_noise) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (s.gfog_zero) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
-            if (s.gfog_grid) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (s.atlas) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (s.atlas_sampler) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
             if (s.fog_sampler) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
@@ -2713,7 +2710,6 @@ pub const State = struct {
         s.stats.draws += draws_end - draws_begin;
         if (gfog) |g| {
             s.gfog_mask |= if (lit_surface and g.shadows) 2 else 1;
-            s.gfog_want_res = g.resolution;
         }
         const index: u32 = @intCast(s.scenes.items.len);
         const ao_set = s.acceptAo(scene.ao, draws_end != draws_begin, index);
@@ -4725,98 +4721,23 @@ pub const State = struct {
         return texture;
     }
 
-    /// Levels of the noise's mip chain, 256 down to 1.
-    const gfog_noise_levels = std.math.log2_int(u32, gfog_noise_size) + 1;
-
-    /// The noise texture with its box-filtered mip chain (the periodic noise stays periodic), uploaded once at init. `base` is
-    /// `gfog_noise_size` squared bytes.
-    fn makeNoiseMips(a: std.mem.Allocator, device: dev.Device, base: []const u8) !*sdl.SDL_GPUTexture {
-        const size: usize = gfog_noise_size;
-        var total: usize = 0;
-        for (0..gfog_noise_levels) |l| total += (size >> @intCast(l)) * (size >> @intCast(l));
-        const all = try a.alloc(u8, total);
-        defer a.free(all);
-        @memcpy(all[0..base.len], base);
-        var offset: usize = 0;
-        for (1..gfog_noise_levels) |l| {
-            const w: usize = size >> @intCast(l);
-            const src = all[offset..][0 .. w * 2 * w * 2];
-            offset += w * 2 * w * 2;
-            const dst = all[offset..][0 .. w * w];
-            for (0..w) |y| for (0..w) |x| {
-                const sum: u32 = @as(u32, src[(2 * y) * 2 * w + 2 * x]) + src[(2 * y) * 2 * w + 2 * x + 1] + src[(2 * y + 1) * 2 * w + 2 * x] + src[(2 * y + 1) * 2 * w + 2 * x + 1];
-                dst[y * w + x] = @intCast((sum + 2) / 4);
-            };
-        }
-        const texture = try device.imageWithLevels(gfog_noise_size, gfog_noise_size, 1, sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false, gfog_noise_levels);
-        errdefer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
-        const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, @intCast(all.len));
-        defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
-        const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
-        @memcpy(@as([*]u8, @ptrCast(raw))[0..all.len], all);
-        sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
-        const cmd = try device.command();
-        const copy = sdl.SDL_BeginGPUCopyPass(cmd);
-        var at: u32 = 0;
-        for (0..gfog_noise_levels) |l| {
-            const w: u32 = @intCast(size >> @intCast(l));
-            sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = staging, .offset = at }, &.{ .texture = texture, .mip_level = @intCast(l), .w = w, .h = w, .d = 1 }, false);
-            at += w * w;
-        }
-        sdl.SDL_EndGPUCopyPass(copy);
-        if (!device.submit(cmd)) return error.GpuSubmit;
-        return texture;
-    }
-
-    /// The grid's index buffer: `res` x `res` quads over (res + 1)^2 vertices, two counter-clockwise (seen from above) triangles each.
-    /// The vertex shader finds a vertex's position from its id.
-    pub fn groundFogIndices(a: std.mem.Allocator, res: u32) ![]u32 {
-        const out = try a.alloc(u32, res * res * 6);
-        const side = res + 1;
-        var at: usize = 0;
-        for (0..res) |gz| for (0..res) |gx| {
-            const v00: u32 = @intCast(gz * side + gx);
-            const v01 = v00 + side;
-            const quad = [6]u32{ v00, v01, v00 + 1, v00 + 1, v01, v01 + 1 };
-            @memcpy(out[at..][0..6], &quad);
-            at += 6;
-        };
-        return out;
-    }
-
-    /// Builds what the ground fog draws with, for the scenes this frame added (and `prepareGroundFog`): the textures once, the grid when
-    /// its resolution changes, the pipelines of the formats the drawer has built. Frame boundary only (`stage` runs it).
+    /// Builds what the ground fog draws with, for the scenes this frame added (and `prepareGroundFog`): the textures once, the pipelines of the formats the drawer has built. Frame boundary only (`stage` runs it).
     fn ensureGroundFog(s: *State, device: dev.Device) !void {
         if (s.gfog_mask == 0) return;
         if (s.gfog_noise == null) {
+            // Everything is built into locals and committed together, so a failure leaves nothing half-made to be retried or unwrapped.
             const bytes = try s.a.alloc(u8, gfog_noise_size * gfog_noise_size);
             defer s.a.free(bytes);
             try groundFogNoise(s.a, bytes, 0x6f_67_66_6f_67_01);
-            s.gfog_noise = try makeNoiseMips(s.a, device, bytes);
-            s.gfog_zero = try makeTexture(device, 1, 1, dev.rgba, &.{ 0, 0, 0, 0 });
-            s.gfog_samplers[0] = try s.sampler(device, .repeat, .repeat, .linear, true);
-            s.gfog_samplers[1] = try s.sampler(device, .clamp, .clamp, .linear, false);
-        }
-        if (s.gfog_want_res != 0 and s.gfog_res != s.gfog_want_res) {
-            const indices = try groundFogIndices(s.a, s.gfog_want_res);
-            defer s.a.free(indices);
-            const bytes = std.mem.sliceAsBytes(indices);
-            const buffer = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_INDEX, .size = @intCast(bytes.len) }) orelse return error.BufferCreation;
-            errdefer sdl.SDL_ReleaseGPUBuffer(device.handle, buffer);
-            const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, @intCast(bytes.len));
-            defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
-            const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
-            @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes.len], bytes);
-            sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
-            const cmd = try device.command();
-            const copy = sdl.SDL_BeginGPUCopyPass(cmd);
-            sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = staging }, &.{ .buffer = buffer, .size = @intCast(bytes.len) }, false);
-            sdl.SDL_EndGPUCopyPass(copy);
-            if (!device.submit(cmd)) return error.GpuSubmit;
-            // The old buffer may still be in a frame in flight: SDL releases it when the GPU is done with it.
-            if (s.gfog_grid) |old| sdl.SDL_ReleaseGPUBuffer(device.handle, old);
-            s.gfog_grid = buffer;
-            s.gfog_res = s.gfog_want_res;
+            const noise = try makeTexture(device, gfog_noise_size, gfog_noise_size, sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM, bytes);
+            errdefer sdl.SDL_ReleaseGPUTexture(device.handle, noise);
+            const zero = try makeTexture(device, 1, 1, dev.rgba, &.{ 0, 0, 0, 0 });
+            errdefer sdl.SDL_ReleaseGPUTexture(device.handle, zero);
+            const repeat = try s.sampler(device, .repeat, .repeat, .linear, false);
+            const clamped = try s.sampler(device, .clamp, .clamp, .linear, false);
+            s.gfog_noise = noise;
+            s.gfog_zero = zero;
+            s.gfog_samplers = .{ repeat, clamped };
         }
         for (&s.pipes) |*set| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
@@ -4851,11 +4772,11 @@ pub const State = struct {
     /// Builds the ground fog's textures, grid and pipelines now (`Drawer.prepareGroundFog`). Frame boundary only.
     pub fn prepareGroundFog(s: *State, device: dev.Device, hint: GroundFogHint) !void {
         s.gfog_mask |= if (hint.shadows) 3 else 1;
-        s.gfog_want_res = std.math.clamp(hint.resolution, 32, 512);
         try s.ensureGroundFog(device);
+        if (hint.viewport[0] > 0 and hint.viewport[1] > 0) _ = try s.depthFor(device, hint.viewport[0], hint.viewport[1], true);
     }
 
-    /// The ground fog pass of a scene: one indexed draw of the grid over the target the scene just drew into, sampling the depth its
+    /// The ground fog pass of a scene: one non-indexed draw of the grid over the target the scene just drew into, sampling the depth its
     /// pass stored. Skipped (the scene shows without fog) when anything it needs is missing.
     fn encodeGroundFog(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, g: GroundFogDraw, target: *sdl.SDL_GPUTexture, format: sdl.SDL_GPUTextureFormat, pw: u32, ph: u32, box: [4]i32, view_proj: [16]f32, lit: bool, encoding: f32, resolver: Resolver) void {
         const shadowed = lit and g.shadows;
@@ -4865,10 +4786,10 @@ pub const State = struct {
         const pipe = set.gfog[k] orelse return;
         const noise = s.gfog_noise orelse return;
         const zero = s.gfog_zero orelse return;
-        const grid = s.gfog_grid orelse return;
+        const repeat = s.gfog_samplers[0] orelse return;
+        const clamped = s.gfog_samplers[1] orelse return;
         const disturb = if (g.field) |t| resolver.resolve(resolver.ctx, t.handle) else zero;
         const depth = scene.depth orelse return;
-        if (g.resolution != s.gfog_res) return;
         var u = g.frag;
         u.view_proj = view_proj;
         u.screen[0] = @floatFromInt(pw);
@@ -4890,8 +4811,6 @@ pub const State = struct {
         sdl.SDL_BindGPUGraphicsPipeline(pass, pipe);
         sdl.SDL_PushGPUVertexUniformData(cmd, 0, &u, @sizeOf(GroundFogUniform));
         sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &u, @sizeOf(GroundFogUniform));
-        const repeat = s.gfog_samplers[0].?;
-        const clamped = s.gfog_samplers[1].?;
         const vertex_bindings = [2]sdl.SDL_GPUTextureSamplerBinding{ .{ .texture = noise, .sampler = repeat }, .{ .texture = disturb, .sampler = clamped } };
         sdl.SDL_BindGPUVertexSamplers(pass, 0, &vertex_bindings, 2);
         var bindings: [4]sdl.SDL_GPUTextureSamplerBinding = .{
@@ -4902,8 +4821,8 @@ pub const State = struct {
         };
         sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (shadowed) 4 else 3);
         if (shadowed) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &s.bufs[slot].lit.buffer, 1);
-        sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = grid }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
-        sdl.SDL_DrawGPUIndexedPrimitives(pass, s.gfog_res * s.gfog_res * 6, 1, 0, 0, 0);
+        // Two triangles a quad from vertex ids alone (`ground-fog.vert`): the scene's own resolution, no shared buffer.
+        sdl.SDL_DrawGPUPrimitives(pass, g.resolution * g.resolution * 6, 1, 0, 0);
     }
 
     /// The material's five textures, for a lit scene the shadow atlas with its comparison sampler as the sixth, for a fogged

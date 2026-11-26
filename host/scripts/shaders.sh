@@ -207,6 +207,11 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       sed -i -E 's/(const device PaintTable\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
       grep -q 'PaintTable.*\[\[buffer(1)\]\]' "$artifact.msl"
       ;;
+    ground-fog-lit.frag)
+      # One uniform block (buffer 0), so the light buffer is the first storage buffer behind it: SDL Metal puts storage after uniforms.
+      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(4\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
+      grep -q 'Lit& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
+      ;;
     sprite-instanced.vert | sprite-instanced-material.vert | sprite-particle.vert)
       # Same shift for the two storage buffers (regions, instances) behind the uniform block.
       sed -i -E 's/(const device [[:alnum:]_]+\& [[:alnum:]_]+) \[\[buffer\(1\)\]\]/\1 [[buffer(2)]]/; s/(const device [[:alnum:]_]+\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
