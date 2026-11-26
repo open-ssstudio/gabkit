@@ -22,6 +22,7 @@ const assets = @import("gk_assets");
 const gk_mesh = @import("gk_mesh");
 const anim = @import("gabkit_anim3d");
 const gk_rng = @import("gk_rng");
+const env3d = @import("gk_env3d");
 const demo_common = @import("demo-common.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
@@ -216,7 +217,7 @@ const gf_ref_hero_scale = 0.65;
 const gf_ref_field_size: f32 = 48;
 const gf_ref_trail: f32 = 1.0;
 // The project script never refills (its refill_speed is 0): the trail closes by the waves alone, so the demo's refill is slow.
-const gf_ref_field_params: gpu.FieldParams3d = .{ .refill = 0.2 };
+const gf_ref_field_params: env3d.FieldParams3d = .{ .refill = 0.2 };
 const gf_ref_carver: f32 = 1.4;
 /// x, z, width, height of the boxes: the pile of 0.8 m boxes and the 1.2 m wide, 3 m tall pillar.
 const gf_ref_boxes = [_][4]f32{ .{ -2.0, -5.0, 0.8, 0.8 }, .{ -1.2, -4.5, 0.8, 0.8 }, .{ 3.2, -3.0, 1.2, 3.0 }, .{ 2.6, 2.4, 0.8, 0.8 } };
@@ -314,6 +315,10 @@ const Demo = struct {
     gf_list: []gpu.Instance3d = &.{},
     gf_count: usize = 0,
     gf_over: GroundOverride = .{},
+    /// The ground fog effect (`gk_env3d`), and what a frame lists in the scene: the frame's settings and the one-effect list.
+    gfx: env3d.GroundFogEffect,
+    gf_settings: env3d.GroundFog3d = .{},
+    gf_effects: [1]gpu.SceneEffect3d = undefined,
     night: bool = false,
     /// `--fog` (G3-4): the night scene in a volumetric fog the lantern burns back; the modulation texture is a cleared disc.
     fog: bool = false,
@@ -322,7 +327,7 @@ const Demo = struct {
     fog_texture: ?gpu.Texture = null,
     /// `--field` (G3-5a): the interaction field the fog reads instead of the handmade disc: the lantern burns a moving hole, the
     /// marching units carve trails and a burst goes off every few seconds. Heap-held with the demo: its layer keeps the address.
-    field: ?gpu.Field3d = null,
+    field: ?env3d.Field3d = null,
     field_overlay: bool = false,
     /// The check's: draw the fog without the field's modulation, and do not step the field (the frame is the last step again).
     field_mod_off: bool = false,
@@ -350,7 +355,7 @@ const Demo = struct {
     fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize, night: bool, fog: bool) !*Demo {
         const d = try a.create(Demo);
         errdefer a.destroy(d);
-        d.* = .{ .a = a, .drawer = drawer, .assets = loaded, .mesh = undefined, .vat = undefined, .soldier = undefined, .soldier_vat = undefined, .ground = undefined, .units = units, .night = night, .fog = fog, .crowd = try a.alloc(gpu.VatInstance3d, units) };
+        d.* = .{ .a = a, .gfx = env3d.GroundFogEffect.init(a), .drawer = drawer, .assets = loaded, .mesh = undefined, .vat = undefined, .soldier = undefined, .soldier_vat = undefined, .ground = undefined, .units = units, .night = night, .fog = fog, .crowd = try a.alloc(gpu.VatInstance3d, units) };
         errdefer a.free(d.crowd);
         d.mesh = try drawer.loadMesh(loaded.mesh_bytes, null);
         d.vat = try drawer.loadVat(d.mesh, loaded.vat_bytes);
@@ -430,6 +435,8 @@ const Demo = struct {
             d.drawer.wait() catch {};
             f.deinit();
         }
+        d.drawer.wait() catch {};
+        d.gfx.deinit();
         d.a.free(d.gf_list);
         if (d.fog_texture) |t| d.drawer.releaseTexture(t);
         for (&d.heroes) |*h| h.inst.deinit(d.a);
@@ -691,8 +698,8 @@ const Demo = struct {
 
     /// The fog of `--ground-fog` at time `t`: the Godot project's defaults, following the hero (`--ref`) with a carver on it, or the
     /// lantern bearer's carver (or the check's) on the walking heroes' circles; the sun's shadow.
-    fn groundFogSettings(d: *const Demo, t: f32) gpu.GroundFog3d {
-        var f: gpu.GroundFog3d = .{ .time = t, .shadows = d.gf_over.sun_lit, .seed = d.gf_seed };
+    fn groundFogSettings(d: *const Demo, t: f32) env3d.GroundFog3d {
+        var f: env3d.GroundFog3d = .{ .time = t, .shadows = d.gf_over.sun_lit, .seed = d.gf_seed };
         if (d.gf_ref) {
             const p = gfRefHero(t);
             f.center = .{ p.x, p.z };
@@ -715,6 +722,13 @@ const Demo = struct {
             f.carver_count = 1;
         }
         return f;
+    }
+
+    /// The frame's ground fog effect: the settings at time `t`, held by the demo until the frame has been rendered.
+    fn groundFogEffects(d: *Demo, t: f32) []const gpu.SceneEffect3d {
+        d.gf_settings = d.groundFogSettings(t);
+        d.gf_effects[0] = d.gfx.effect(&d.gf_settings);
+        return &d.gf_effects;
     }
 
     /// The `--ground-fog` frame: heroes on their circles, the sun low and shadowed, the dark sky; `--off` drops the fog only.
@@ -749,7 +763,7 @@ const Demo = struct {
                 .shadows = gfShadows(d.iso, d.gf_ref),
                 .ao = d.aoSettings(),
                 .distance_fog = if (ref and d.effectsOn()) .{ .color = .{ gf_ref_fog_color, gf_ref_fog_color, gf_ref_fog_color }, .start = 10, .end = 30, .distance = .depth } else null,
-                .ground_fog = if (d.effectsOn()) d.groundFogSettings(t) else null,
+                .effects = if (d.effectsOn()) d.groundFogEffects(t) else &.{},
             } },
             .{ .post = if (ref) .{ .tonemap = .agx, .exposure_ev = -0.7, .bloom = .{ .threshold = 1.0, .intensity = 0.3 } } else .{} },
         };
@@ -1123,7 +1137,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.canvas_h = @floatFromInt(h);
     if (ground and ground_ref) field_on = true; // the reference hero's trail is a real interaction field
     if (field_on) {
-        demo.field = try gpu.Field3d.init(&drawer, .{ .size = if (showcase) 40 else if (ground_ref) gf_ref_field_size else field_size, .params = if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_ref) gf_ref_field_params else .{}, .resolution = field_res, .debug_view = field_debug or chosen == .check });
+        demo.field = try env3d.Field3d.init(&drawer, .{ .size = if (showcase) 40 else if (ground_ref) gf_ref_field_size else field_size, .params = if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_ref) gf_ref_field_params else .{}, .resolution = field_res, .debug_view = field_debug or chosen == .check });
         demo.field_overlay = field_debug;
     }
     demo.post_height = post_height;
@@ -1140,7 +1154,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
     if (ground) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
-    if (ground) try drawer.prepareGroundFog(.{ .shadows = true, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} }); // the noise, samplers, both pipelines and the sampled depth before the first frame
+    if (ground) try demo.gfx.prepare(&drawer, .{ .shadows = true, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} }); // the noise, samplers, both pipelines and the sampled depth before the first frame
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {
@@ -1230,7 +1244,7 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
             @as(f64, @floatFromInt(info.bytes)) / 1048576.0, scene.fog_scenes, scene.fog_refused, scene.fog_unsupported,
         });
     }
-    if (demo.gfog) std.debug.print("  ground fog: {d} scenes ({s} camera, {s}, {d} drawn non-indexed)\n", .{ scene.ground_fog_scenes, if (demo.iso) "orthographic" else "perspective", if (demo.effectsOn()) "on" else "off", scene.ground_fog_unindexed });
+    if (demo.gfog) std.debug.print("  ground fog: {d} scenes ({s} camera, {s}, {d} drawn non-indexed)\n", .{ demo.gfx.stats(drawer).scenes, if (demo.iso) "orthographic" else "perspective", if (demo.effectsOn()) "on" else "off", demo.gfx.stats(drawer).unindexed });
     if (demo.classic != .none) std.debug.print("  classic fog: {d} scenes ({s}, per-vertex {s}); the volumetric fog: {d} scenes\n", .{ scene.distance_fog_scenes, @tagName(demo.classic), if (demo.classic == .retro) "on" else "off", scene.fog_scenes });
     if (demo.ao or demo.dof != .none) {
         std.debug.print("  ao pipelines: {d}\n", .{drawer.aoInfo().pipelines});
@@ -1489,7 +1503,7 @@ const PassProbe = struct { middle: u8, rim: u8, outside: u8, hole: u8, mirror: u
 /// Runs a lab of `res` texels with every frame `dt` long and reads what it did through the debug view. It is the only GPU check
 /// of more than one sim pass in a frame: it asserts the number of passes, and `checkField` compares the results across counts.
 fn labPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, res: u32, dt: f32, passes: u32) !PassProbe {
-    var lab = try gpu.Field3d.init(drawer, .{ .size = 24, .resolution = res, .debug_view = true });
+    var lab = try env3d.Field3d.init(drawer, .{ .size = 24, .resolution = res, .debug_view = true });
     defer {
         drawer.wait() catch {};
         lab.deinit();
@@ -1557,7 +1571,7 @@ fn labPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, res: u32, dt: f32, passe
 /// clears inside and piles at its rim, and the stamp budget counts what it cuts. Then the scene: the fog reads the field.
 fn checkField(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
     const res = 128;
-    var lab = try gpu.Field3d.init(drawer, .{ .size = 24, .resolution = res, .debug_view = true });
+    var lab = try env3d.Field3d.init(drawer, .{ .size = 24, .resolution = res, .debug_view = true });
     defer {
         drawer.wait() catch {};
         lab.deinit();
@@ -1704,7 +1718,7 @@ fn checkField(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     for (0..70) |k| lab.disc(.{ .center = .{ @as(f32, @floatFromInt(k)) * 0.1 - 3, 0 }, .radius = 0.3 });
     try Lab.run(drawer, view, &layers);
     const st = lab.stats();
-    try expect(st.stamps == gpu.field_max_stamps and st.dropped == 6 and st.dropped_total == 6, "stamps past 64 are counted, not failed");
+    try expect(st.stamps == env3d.field_max_stamps and st.dropped == 6 and st.dropped_total == 6, "stamps past 64 are counted, not failed");
     // 5. The scene: the fog reads the field. The demo's steps run first (frames without the scene), then one full frame.
     demo.fog_reset = true;
     const last: u32 = burst_at;
@@ -1720,7 +1734,7 @@ fn checkField(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     const dstats = demo.field.?.stats();
     try expect(stats.fog_scenes == 1 and stats.fog_refused == 0 and stats.fog_unsupported == 0, "one fogged scene");
     // The lantern's disc and the burst's ring go in first, then the marchers fill the rest of the 64 (about 200 are in the window).
-    try expect(dstats.steps == last + 1 and dstats.stamps == gpu.field_max_stamps and dstats.dropped > 0 and dstats.bursts_live == 1, "the demo stepped the field once per frame, the budget is full and the burst is alive");
+    try expect(dstats.steps == last + 1 and dstats.stamps == env3d.field_max_stamps and dstats.dropped > 0 and dstats.bursts_live == 1, "the demo stepped the field once per frame, the budget is full and the burst is alive");
     // The same step again with no field modulation: the picture changes, so the fog did read the field.
     demo.field_mod_off = true;
     demo.field_hold = true;
@@ -2044,7 +2058,7 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
     const stats = drawer.scene3dStats();
     try expect(drawer.hdrActive(), "the HDR world target is active");
-    try expect(stats.ground_fog_scenes == 1 and stats.fog_scenes == 0 and stats.distance_fog_scenes == 0, "one ground-fogged scene and no other fog");
+    try expect(demo.gfx.stats(drawer).scenes == 1 and stats.fog_scenes == 0 and stats.distance_fog_scenes == 0, "one ground-fogged scene and no other fog");
     try expect(stats.skinned == gf_heroes, "the heroes are drawn");
     try expect(stats.shadow_views >= 2, "the sun's cascades are rendered");
     // Deterministic, and animated by the time input.
@@ -2054,7 +2068,7 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     try expect(pixelHash(px) != pixelHash(other), "a later time renders different pixels");
     // Differs from off, and off is the plain scene.
     try groundShot(drawer, target, demo, off, .{ .t = t, .off = true, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
-    try expect(drawer.scene3dStats().ground_fog_scenes == 0, "off means no fog");
+    try expect(demo.gfx.stats(drawer).scenes == 0, "off means no fog");
     try expect(pixelHash(px) != pixelHash(off), "the fog changes the picture");
     try expect(meanLuma(px) > meanLuma(off) + 1.0, "the fog brightens the dark floor");
 

@@ -1,0 +1,184 @@
+//! The hooks the 3D renderer offers environment modules (docs/3d.md "Environment module hooks"): code outside the host that
+//! draws into a scene after the scene's main pass (`gk_env3d`: ground fog, and later rain, snow and water) without the renderer
+//! importing it. A scene lists `SceneEffect`s; for each, the renderer calls the effect's `accept` while composing (CPU only, the
+//! scene's numbers in `SceneParams`), its `ensure` at the frame boundary (create GPU objects for the target formats the renderer
+//! has built) and its `draw` after the scene's main pass has ended, with the scene's depth stored and sampleable.
+//! A scene with no effect pays nothing.
+const std = @import("std");
+const host = @import("../../root.zig");
+const sdl = host.sdl;
+const dev = @import("device.zig");
+const batch = @import("batch.zig");
+const pipeline = @import("pipeline.zig");
+const post = @import("post.zig");
+const s3 = @import("scene3d.zig");
+
+pub const Texture = batch.Texture;
+pub const Device = dev.Device;
+/// The compose-window guard and the frame-boundary marker an effect's GPU creation runs inside (`Boundary.enter`).
+pub const Guard = dev.Guard;
+pub const Boundary = dev.Boundary;
+pub const rgba = dev.rgba;
+pub const coverage = dev.coverage;
+pub const textureBytes = dev.textureBytes;
+/// The format of the HDR world target (RGBA16F).
+pub const hdr_format = post.hdr_format;
+/// A shader of the pair `{ spirv, msl }` the host embeds for each backend.
+pub const shader = pipeline.shader;
+pub const Light = s3.Light;
+
+/// The classic distance fog's block (`ClassicFog` in classic-fog.glsl): the last member of the scene block of every 3D shader. All zero is the fog off.
+pub const ClassicFog = s3.ClassicFogUniform;
+/// The scene block the surface shaders take: the sun (xyz direction towards it, w 1 when there is one; colour times intensity), the ambient (sky and
+/// ground), the camera (xyz the eye, or the back axis of an orthographic view; w 1 when orthographic) and `misc[0]`, the output encoding.
+pub const SceneBlock = s3.SceneUniform;
+/// The volumetric fog's fragment uniform (FogApply in pbr.frag): the viewport, the depth mapping and the slice mapping of the volume.
+pub const FogApply = s3.FogApply;
+/// Maps a texture handle the game holds (a `Texture.handle`) to the GPU texture to bind; use it for every texture an effect takes from the game.
+pub const Resolver = s3.Resolver;
+
+/// What an accepted effect needs from the renderer.
+pub const Needs = struct {
+    /// The scene's depth is stored and sampleable in `PassParams.depth` (it costs the depth's store, like depth of field).
+    depth: bool = false,
+};
+
+/// What `accept` is told about the scene it is added to: all CPU, and valid for the call only.
+pub const SceneParams = struct {
+    /// `Scene3dStats.frame`: counts frames. A per-frame counter of the effect resets when it changes.
+    frame: u64,
+    /// The scene's index in the frame.
+    index: u32,
+    /// The sun, the ambient, the camera and the output encoding, as the surface shaders read them.
+    scene: SceneBlock,
+    ortho: bool,
+    /// The camera's view-projection (the scene's whole viewport, not cropped to the target: `PassParams.view_proj` is), its projection alone and the
+    /// projection's x and y scales (a world length of `l` at view depth `d` covers `l * proj_scale[1] / d` of the half viewport height in perspective).
+    view_proj: [16]f32,
+    proj: [16]f32,
+    proj_scale: [2]f32,
+    /// The view depth of a world point `p` is dot(view_z.xyz, p) + view_z.w.
+    view_z: [4]f32,
+    /// The coefficients a, b, c, e of `clip z = a * d + b`, `clip w = c * d + e` for a point at view depth `d` on the view axis.
+    clip_map: [4]f32,
+    /// The camera's forward axis and position.
+    forward: [3]f32,
+    eye: [3]f32,
+    /// The scene's viewport in its target's logical pixels (x, y, width, height; `viewport[3]` is the viewport's height) and the target's size.
+    viewport: [4]f32,
+    target: [2]u32,
+    /// The scene's classic distance fog (`mode[2]`, the encoding, is zero here; `PassParams.cfog` has it).
+    cfog: ClassicFog,
+    /// The scene draws through the lit pipelines (it has lights or shadows): `PassParams.lit` is set when the pass can read them.
+    lit: bool,
+    /// The frame's volumetric fog applies to this scene.
+    fog: bool,
+    /// The scene's own light list, for an effect that selects among them (valid for the `accept` call only).
+    lights: []const Light,
+};
+
+/// The lit scene's light buffer and sun shadow, for a scene drawn through the lit pipelines whose shadow atlas and light buffer exist.
+pub const LitPass = struct {
+    /// Where the scene's chunk of the light buffer is (the first words the lit shaders read).
+    info: [4]u32,
+    /// The sun's cascade matrices' mapping, the cascade splits and the bias (`z`, `w` hold the atlas' texel size).
+    sun_shadow: [4]f32,
+    splits: [4]f32,
+    shadow_bias: [4]f32,
+    /// The shadow atlas (a depth texture) and its comparison sampler, and the storage buffer of the frame's lights (`GRAPHICS_STORAGE_READ`).
+    atlas: *sdl.SDL_GPUTexture,
+    atlas_sampler: *sdl.SDL_GPUSampler,
+    lights: *sdl.SDL_GPUBuffer,
+};
+
+/// The volumetric fog volume the scene was drawn with.
+pub const FogPass = struct {
+    /// The integrated volume (RGBA16F 3D) and its sampler, and the uniform the fog's apply code reads.
+    volume: *sdl.SDL_GPUTexture,
+    sampler: *sdl.SDL_GPUSampler,
+    apply: FogApply,
+};
+
+/// What `draw` is given. The scene's main pass has ended: its colour is in `target` and its depth, stored, is `depth`. `draw` records its own
+/// render passes on `cmd` (loading `target`, so what the scene drew stays) and creates no GPU object.
+pub const PassParams = struct {
+    cmd: *sdl.SDL_GPUCommandBuffer,
+    /// The GPU slot in flight.
+    slot: usize,
+    frame: u64,
+    target: *sdl.SDL_GPUTexture,
+    format: sdl.SDL_GPUTextureFormat,
+    /// The target's size in physical pixels.
+    size: [2]u32,
+    /// The scene's viewport clipped to the target: x, y, width, height in physical pixels. Set both the viewport and the scissor to it.
+    box: [4]i32,
+    /// The view-projection cropped to `box` (the one the scene's own draws used), so a world point lands where the scene's did.
+    view_proj: [16]f32,
+    /// The scene's depth (D32, reversed-Z: 0 far, 1 near), stored: sample it. Present for an effect that asked `Needs.depth`.
+    depth: *sdl.SDL_GPUTexture,
+    /// The output encoding of the target: 0 linear, 1 sRGB, 2 sRGB on the HDR world.
+    encoding: f32,
+    /// The scene's classic distance fog with `mode[2]` set to `encoding`.
+    cfog: ClassicFog,
+    lit: ?LitPass,
+    fog: ?FogPass,
+    /// A 1 x 1 white texture and a nearest, clamped sampler: bind them where a shader's slot has nothing (a vertex-stage texture of an effect
+    /// that has no map this frame) and for sampling `depth` unfiltered.
+    solid: *sdl.SDL_GPUTexture,
+    nearest: *sdl.SDL_GPUSampler,
+    resolver: Resolver,
+};
+
+/// What `ensure` is given: the target formats the renderer has built its 3D pipelines for, by slot (RGBA8, the swapchain's, the HDR world's;
+/// `SDL_GPU_TEXTUREFORMAT_INVALID`: not built). Keep an effect's pipelines per slot and rebuild a slot whose format changed (the swapchain's can).
+pub const EnsureParams = struct {
+    device: Device,
+    formats: [3]sdl.SDL_GPUTextureFormat,
+};
+
+pub const EnsureFn = *const fn (owner: *anyopaque, p: *const EnsureParams) anyerror!void;
+
+/// A scene's per-effect record `accept` writes and `draw` reads back: the renderer keeps the bytes for the frame (16-byte aligned, a multiple of 16).
+pub const PayloadWriter = struct {
+    list: *std.ArrayListAligned(u8, .@"16"),
+    a: std.mem.Allocator,
+
+    /// Appends `value` (any type of alignment up to 16).
+    pub fn put(w: PayloadWriter, value: anytype) !void {
+        const T = @TypeOf(value);
+        comptime std.debug.assert(@alignOf(T) <= 16);
+        const padded = std.mem.alignForward(usize, @sizeOf(T), 16);
+        try w.list.ensureUnusedCapacity(w.a, padded);
+        const at = w.list.items.len;
+        w.list.items.len += padded;
+        @memset(w.list.items[at..][0..padded], 0);
+        @memcpy(w.list.items[at..][0..@sizeOf(T)], std.mem.asBytes(&value));
+    }
+};
+
+/// The first record of `bytes` as a `T` (what one `PayloadWriter.put` of a `T` wrote).
+pub fn payloadAs(comptime T: type, bytes: []align(16) const u8) *const T {
+    std.debug.assert(bytes.len >= @sizeOf(T));
+    return @ptrCast(@alignCast(bytes.ptr));
+}
+
+pub const VTable = struct {
+    /// While composing (CPU only; no GPU object may be created): the scene's numbers in, the effect's record for this scene written with
+    /// `PayloadWriter.put`. Returns what the draw needs, or null when the effect draws nothing in this scene (settings that cannot show).
+    /// `settings` is the pointer of `SceneEffect.settings`, valid for this call only.
+    accept: *const fn (owner: *anyopaque, settings: *const anyopaque, scene: *const SceneParams, out: PayloadWriter) anyerror!?Needs,
+    /// At the frame boundary, once per owner for each frame that has an accepted effect of it (and from `Drawer.prepareSceneEffect`):
+    /// create the GPU objects for `EnsureParams.formats`. Runs inside `Boundary`, so creation is allowed.
+    ensure: EnsureFn,
+    /// After the scene's main pass, outside any pass, with the record `accept` wrote (it may run again for the same record when a frame is
+    /// encoded more than once, as in `Drawer.warm`). Skip (draw nothing) when anything it needs is missing; never create.
+    draw: *const fn (owner: *anyopaque, payload: []align(16) const u8, p: *const PassParams) void,
+};
+
+/// One effect of a scene (`Scene3d.effects`): the module's owner object (pipelines, textures, counters; one per module and effect type, shared
+/// by every scene that uses it), the settings for this scene and the vtable.
+pub const SceneEffect = struct {
+    owner: *anyopaque,
+    settings: *const anyopaque,
+    vtable: *const VTable,
+};

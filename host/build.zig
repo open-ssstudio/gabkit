@@ -31,11 +31,16 @@ pub fn build(b: *std.Build) void {
     const profiler = b.option(bool, "profiler", "Compile the frame profiler (CPU scopes, per-frame counters, overlay, gk-ctl profile, profile expects); default on for debug builds only. Off, every profiler call is a no-op with no storage");
     const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
+    // The optional environment module (ground fog, the interaction field): a game imports it beside gk_host; a game that does not compiles none of it.
+    b.modules.put(b.allocator, "gk_env3d", addEnv3d(b, native)) catch @panic("out of memory");
     if (!b.isRoot()) return;
 
     const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    // The environment module's own tests (its shader digests, the field's core and the ground fog's CPU and GPU checks) run on the debug host.
+    const env3d_tests = b.addTest(.{ .root_module = addEnv3d(b, debug) });
+    test_step.dependOn(&b.addRunArtifact(env3d_tests).step);
 
     // Pure checks of the build-time glue helpers (android_gradle.zig).
     const gradle_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_gradle.zig"), .target = b.graph.host }) });
@@ -1589,9 +1594,24 @@ fn addMaskDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "mask-demo", "tools/mask-demo.zig");
 }
 
+/// `gk_env3d` over host `m`: it reaches the renderer through the public hooks only (docs/3d.md "Environment module hooks"), so the host builds
+/// and tests without it.
+fn addEnv3d(b: *std.Build, m: Modules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("env3d.zig"),
+        .target = m.host.resolved_target.?,
+        .optimize = m.host.optimize.?,
+        .imports = &.{
+            .{ .name = "gk_host", .module = m.host },
+            .{ .name = "gk_rng", .module = m.rng },
+        },
+    });
+}
+
 /// The 3D renderer demo; its art is generated in code.
 fn addCrowdDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     const exe = executable(b, m, "crowd-demo", "tools/crowd-demo.zig");
+    exe.root_module.addImport("gk_env3d", addEnv3d(b, m));
     exe.root_module.addImport("gabkit_anim3d", m.gabkit.module("gk_anim3d"));
     exe.root_module.addImport("fixture_gltf", b.createModule(.{ .root_source_file = m.gabkit.path("tools/asset-bake/fixture_gltf.zig") }));
     exe.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);

@@ -5,13 +5,14 @@
 //! Surfaces are black under no light unless a test says otherwise and the fog is white with `lighting` 0 (its flat colour), so a pixel
 //! is the fog's opacity (through the sRGB encode: only its order matters, and 0 is the unfogged pixel).
 const std = @import("std");
-const host = @import("../root.zig");
+const host = @import("gk_host");
+const env = @import("../../src/env3d/ground_fog.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const g3 = host.scene3d;
 const Vec3 = g3.Vec3;
 const Mat4 = g3.Mat4;
-const base = @import("scene3d.zig");
+const base = @import("rig.zig");
 const Rig = base.Rig;
 const size = base.size;
 
@@ -19,7 +20,7 @@ const testing = std.testing;
 
 const grey: host.ui.draw.Color = .{ .r = 60, .g = 60, .b = 60, .a = 255 };
 const dark: gpu.Lighting3d = .{ .sun = null, .ambient = .{ .flat = .{ 0, 0, 0 } } };
-const Fog = gpu.GroundFog3d;
+const Fog = env.GroundFog3d;
 const Shot = [size * size * 4]u8;
 
 /// The Godot project's fog in white and flat (`lighting` 0), on the whole disc: a covered black pixel is as bright as the fog is opaque.
@@ -95,8 +96,38 @@ fn shoot(rig: *Rig, scene: gpu.Scene3d) !Shot {
     return rig.pixels;
 }
 
+/// The fog settings and effect lists of the scenes the tests build: a scene value holds a slice of `fx_slots` (the effect points to its `fog_slots`
+/// entry), so copies of a scene share its fog until `ownFog` gives the copy its own. The ring is far larger than any test's live scenes.
+var fog_slots: [64]Fog = undefined;
+var fx_slots: [64]gpu.SceneEffect3d = undefined;
+var slot_next: usize = 0;
+
+/// `scene` with `fog` as its ground fog effect (none for null), drawn by the active effect object (`rig.active`).
+fn withFog(scene: gpu.Scene3d, fog: ?Fog) gpu.Scene3d {
+    var out = scene;
+    out.effects = &.{};
+    if (fog) |f| {
+        const i = slot_next;
+        slot_next = (slot_next + 1) % fog_slots.len;
+        fog_slots[i] = f;
+        fx_slots[i] = base.active.effect(&fog_slots[i]);
+        out.effects = fx_slots[i..][0..1];
+    }
+    return out;
+}
+
+/// The settings of the scene's ground fog.
+fn fogOf(scene: *const gpu.Scene3d) *Fog {
+    return @ptrCast(@alignCast(@constCast(scene.effects[0].settings)));
+}
+
+/// A copy of `scene` whose fog is a copy of its fog, so the two change apart.
+fn ownFog(scene: gpu.Scene3d) gpu.Scene3d {
+    return withFog(scene, fogOf(&scene).*);
+}
+
 fn floorScene(cam: g3.Camera, list: []const gpu.Instance3d, fog: ?Fog) gpu.Scene3d {
-    return .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = dark, .instances = list, .ground_fog = fog };
+    return withFog(.{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = dark, .instances = list }, fog);
 }
 
 // -- The CPU half --------------------------------------------------------------------------------------------------------------
@@ -143,7 +174,7 @@ test "ground fog inputs are sanitised: nothing non-finite or out of range reache
     // A zero edge softness or camera fade would make the shader's smoothstep edges equal (NaN): both keep a floor.
     try testing.expect((Fog{ .edge_softness = 0 }).sanitized().edge_softness >= 1e-3 and (Fog{ .camera_fade = 0 }).sanitized().camera_fade >= 1e-3);
     try testing.expectEqual(@as(f32, 0), f.time);
-    try testing.expectEqual(@as(u8, gpu.ground_fog_max_carvers), f.carver_count);
+    try testing.expectEqual(@as(u8, env.ground_fog_max_carvers), f.carver_count);
     try testing.expect(std.math.isFinite(f.center[0]) and std.math.isFinite(f.center[1]) and @abs(f.center[1]) <= 1e6);
     try testing.expect(std.math.isFinite(f.carvers[0].x) and f.carvers[0].radius > 0 and f.carvers[0].strength == 1);
     for (f.color) |c| try testing.expect(std.math.isFinite(c) and c >= 0 and c <= 64);
@@ -154,16 +185,16 @@ test "ground fog inputs are sanitised: nothing non-finite or out of range reache
 
 test "the noise texture is seamless, spans the range, and is the same bytes for a seed" {
     const a = testing.allocator;
-    const n = gpu.ground_fog_noise_size;
+    const n = env.gfog_noise_size;
     const first = try a.alloc(u8, n * n);
     defer a.free(first);
     const second = try a.alloc(u8, n * n);
     defer a.free(second);
     const other = try a.alloc(u8, n * n);
     defer a.free(other);
-    try gpu.ground_fog_noise(a, first, 7);
-    try gpu.ground_fog_noise(a, second, 7);
-    try gpu.ground_fog_noise(a, other, 8);
+    try env.groundFogNoise(a, first, 7);
+    try env.groundFogNoise(a, second, 7);
+    try env.groundFogNoise(a, other, 8);
     try testing.expectEqualSlices(u8, first, second);
     try testing.expect(!std.mem.eql(u8, first, other));
     var lo: u8 = 255;
@@ -189,7 +220,7 @@ test "the noise texture is seamless, spans the range, and is the same bytes for 
 
 test "the grid's indices are two counter-clockwise triangles a quad over (res + 1)^2 vertices" {
     const res = 5;
-    const indices = try gpu.ground_fog_indices(testing.allocator, res);
+    const indices = try env.groundFogIndices(testing.allocator, res);
     defer testing.allocator.free(indices);
     try testing.expectEqual(@as(usize, res * res * 6), indices.len);
     const side = res + 1;
@@ -213,16 +244,16 @@ fn twoResolutions(rig: *Rig, left_res: u16, right_res: u16) !struct { fogged: Sh
     const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
     var left = floorScene(topDown(), &list, solidFog());
     left.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
-    left.ground_fog.?.resolution = left_res;
-    var right = left;
+    fogOf(&left).resolution = left_res;
+    var right = ownFog(left);
     right.viewport = .{ .x = 64, .y = 64, .width = 64, .height = 64 };
     right.clear = .depth; // a colour clear would wipe the first scene's viewport too
-    right.ground_fog.?.resolution = right_res;
+    fogOf(&right).resolution = right_res;
     const both = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
     try rig.render(.{ .layers = &both });
     const fogged = rig.pixels;
-    left.ground_fog = null;
-    right.ground_fog = null;
+    left.effects = &.{};
+    right.effects = &.{};
     const bare = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
     try rig.render(.{ .layers = &bare });
     return .{ .fogged = fogged, .off = rig.pixels };
@@ -234,7 +265,7 @@ test "scenes of one frame draw each their own grid resolution, indexed when warm
     {
         const rig = try Rig.init(a);
         defer rig.deinit(a);
-        try rig.drawer.prepareGroundFog(.{ .shadows = false, .resolutions = &.{ 64, 160 } });
+        try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 160 } });
         const shots = try twoResolutions(rig, 160, 64);
         warm_shot = shots.fogged;
         try testing.expect(lift(&shots.fogged, &shots.off, 0, 0, 64, 64) > 0);
@@ -245,19 +276,19 @@ test "scenes of one frame draw each their own grid resolution, indexed when warm
         // Only 64 warmed: the 160 scene is drawn from vertex ids alone, counted, and looks the same.
         const rig = try Rig.init(a);
         defer rig.deinit(a);
-        try rig.drawer.prepareGroundFog(.{ .shadows = false, .resolutions = &.{64} });
+        try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{64} });
         const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
         var left = floorScene(topDown(), &list, solidFog());
         left.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
-        left.ground_fog.?.resolution = 160;
-        var right = left;
+        fogOf(&left).resolution = 160;
+        var right = ownFog(left);
         right.viewport = .{ .x = 64, .y = 64, .width = 64, .height = 64 };
         right.clear = .depth;
-        right.ground_fog.?.resolution = 64;
+        fogOf(&right).resolution = 64;
         const both = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
         try rig.render(.{ .layers = &both });
-        try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().ground_fog_unindexed);
-        try testing.expectEqual(@as(u32, 2), rig.drawer.scene3dStats().ground_fog_scenes);
+        try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).unindexed);
+        try testing.expectEqual(@as(u32, 2), rig.fx.stats(&rig.drawer).scenes);
         try testing.expect(sameShot(&rig.pixels, &warm_shot));
     }
     {
@@ -275,15 +306,15 @@ test "alternating the resolutions frame to frame never leaves a scene without fo
     const a = testing.allocator;
     const rig = try Rig.init(a);
     defer rig.deinit(a);
-    try rig.drawer.prepareGroundFog(.{ .shadows = false, .resolutions = &.{ 64, 160 } });
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 160 } });
     const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
     var first: ?Shot = null;
     for (0..4) |frame| {
         var scene = floorScene(topDown(), &list, solidFog());
-        scene.ground_fog.?.resolution = if (frame % 2 == 0) 64 else 160;
+        fogOf(&scene).resolution = if (frame % 2 == 0) 64 else 160;
         const shot = try shoot(rig, scene);
-        try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().ground_fog_scenes);
-        try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().ground_fog_unindexed);
+        try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).scenes);
+        try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).unindexed);
         try testing.expect(total(&shot) > 0);
         if (frame % 2 == 0) {
             if (first) |f| try testing.expect(sameShot(&f, &shot)) else first = shot;
@@ -299,10 +330,10 @@ test "off is identical: a null fog, no density and no height draw the same bytes
     defer rig.deinit(a);
     const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
     const off = try shoot(rig, floorScene(grazing(), &list, null));
-    try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().ground_fog_scenes);
+    try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).scenes);
     const on = try shoot(rig, floorScene(grazing(), &list, solidFog()));
     try testing.expect(!sameShot(&off, &on));
-    try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().ground_fog_scenes);
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).scenes);
     // Off after on: the first shot again, byte for byte. A fog that cannot show changes nothing, and counts as no scene.
     const again = try shoot(rig, floorScene(grazing(), &list, null));
     try testing.expect(sameShot(&off, &again));
@@ -312,7 +343,7 @@ test "off is identical: a null fog, no density and no height draw the same bytes
         f.fog_height = dud.fog_height;
         const none = try shoot(rig, floorScene(grazing(), &list, f));
         try testing.expect(sameShot(&off, &none));
-        try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().ground_fog_scenes);
+        try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).scenes);
     }
 }
 
@@ -496,14 +527,13 @@ test "an orthographic camera is fogged too" {
 }
 
 fn shadowScene(cam: g3.Camera, list: []const gpu.Instance3d, fog: ?Fog, shadows: ?gpu.Shadows3d) gpu.Scene3d {
-    return .{
+    return withFog(.{
         .camera = cam,
         .clear = .{ .color_depth = grey },
         .lighting = .{ .sun = .{ .direction = .{ -0.5, -1, -0.2 }, .intensity = 1 }, .ambient = .{ .flat = .{ 0, 0, 0 } } },
         .instances = list,
         .shadows = shadows,
-        .ground_fog = fog,
-    };
+    }, fog);
 }
 
 test "the sun's cascades shadow the fog when shadows is on, and it does nothing without them" {
@@ -600,10 +630,10 @@ test "every scene with a ground fog counts, and a scene's viewport keeps its own
     two.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
     var other = one;
     other.viewport = .{ .x = 64, .y = 64, .width = 64, .height = 64 };
-    other.ground_fog = null;
+    other.effects = &.{};
     const layers = [_]gpu.Layer{ .{ .scene3d = two }, .{ .scene3d = other }, .{ .scene3d = one } };
     try rig.render(.{ .layers = &layers });
-    try testing.expectEqual(@as(u32, 2), rig.drawer.scene3dStats().ground_fog_scenes);
+    try testing.expectEqual(@as(u32, 2), rig.fx.stats(&rig.drawer).scenes);
 }
 
 // -- The steady state --------------------------------------------------------------------------------------------------------------
@@ -623,8 +653,11 @@ test "ground fog frames are allocation free once warm and create no GPU object m
     const white: [64]u8 = @splat(255);
     const tex = try drawer.loadRgba(&white, 4, 4, 16);
     // The hint builds the noise, the samplers and the pipeline, so the very first fogged frame creates nothing.
+    var fx = env.GroundFogEffect.init(testing.allocator);
+    defer fx.deinit();
+    base.active = &fx;
     try drawer.prepare3d();
-    try drawer.prepareGroundFog(.{ .shadows = false, .viewport = .{ size, size } });
+    try fx.prepare(&drawer, .{ .shadows = false, .viewport = .{ size, size } });
     const list = [_]gpu.Instance3d{.{ .mesh = floor }};
     const counters = gpu.gpu_counters;
     {
@@ -662,5 +695,5 @@ test "ground fog frames are allocation free once warm and create no GPU object m
         }
     }
     try drawer.wait();
-    try testing.expectEqual(@as(u32, 1), drawer.scene3dStats().ground_fog_scenes);
+    try testing.expectEqual(@as(u32, 1), fx.stats(&drawer).scenes);
 }

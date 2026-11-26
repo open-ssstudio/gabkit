@@ -1,0 +1,608 @@
+//! Ground fog (docs/3d.md "Ground fog (G3-4d)") as an environment effect: the settings and their sanitising, the noise texture, the grid and its
+//! index buffers, the pipelines and the pass. The renderer knows none of it: a scene lists `GroundFogEffect.effect(&settings)` in
+//! `Scene3d.effects` (docs/3d.md "Environment module hooks"), and the effect draws after the scene's main pass, sampling the depth it stored.
+const std = @import("std");
+const host = @import("gk_host");
+const gk_rng = @import("gk_rng");
+const shaders = @import("shaders.zig");
+const sdl = host.sdl;
+const gpu = host.gpu;
+const hooks = gpu.hooks3d;
+
+pub const Texture = hooks.Texture;
+
+fn finiteOrDefault(v: f32, fallback: f32) f32 {
+    return if (std.math.isFinite(v)) v else fallback;
+}
+
+/// A top-down disturbance texture for the ground fog (G3-5's interaction field): `rect` is the world rectangle it covers
+/// (min x, min z, max x, max z; u from x, v from z). R is the carved amount (0 rest, 1 cleared, below 0 piled up); GB, the velocity
+/// in uv per second, is not read yet. Outside the rectangle the fog is undisturbed. A 2D texture (not an array) that is
+/// sampled linearly and clamped; the static carvers of `GroundFog3d` stand in while there is none.
+pub const GroundFogField = struct {
+    texture: Texture,
+    rect: [4]f32,
+};
+
+/// How many carvers a ground fog takes (`GroundFog3d.carvers`).
+pub const ground_fog_max_carvers = 8;
+
+/// A circle that clears the ground fog (`GroundFog3d.carvers`): the carved amount is `strength` at the centre and eases to nothing
+/// from 40% of `radius` out to the rim. It feeds the same slot as the disturbance texture a later simulation writes (the fog's
+/// thickness is scaled by `1 - carved`), so a carver is a hole down to the floor.
+pub const GroundFogCarver = struct {
+    x: f32 = 0,
+    z: f32 = 0,
+    /// Metres from the centre to the rim (0.001 to 1000).
+    radius: f32 = 1,
+    /// 0 (nothing) to 1 (cleared to the floor at the centre).
+    strength: f32 = 1,
+};
+
+/// Ground fog of a scene (docs/3d.md "Ground fog (G3-4d)"), ported from OrdinaryCicada's "Cheap Interactive Ground Fog" (CC0): one
+/// displaced grid mesh around the player, drawn after the scene's opaque geometry in a pass of its own. The height of each vertex is
+/// the fog's thickness, made of two scrolling samples of a seamless noise texture (the hills), a slow coverage noise and the disc's
+/// soft edge; every pixel recomputes it with four taps for a smooth normal and layer depth. The opacity is a fake volume, the length of
+/// the view ray between the fog's surface and the scene's depth behind it. The fog is lit by the sun (with its cascaded shadow) and
+/// the ambient. It needs the scene's depth kept for sampling (the scene's pass stores it); a scene without it renders byte for byte as
+/// before. The field names and defaults are the Godot project's; inputs are sanitised like the other fogs' (non-finite values fall
+/// back to the defaults and the limits below apply).
+pub const GroundFog3d = struct {
+    /// Radius (m) of the fog disc around `center` (2 to 64) and the width of its soft edge (0 to `radius`).
+    radius: f32 = 24,
+    edge_softness: f32 = 16,
+    /// Quads per side of the grid mesh (32 to 512): the mesh covers `2 * radius`; the pixel shader keeps the shape smooth below it.
+    resolution: u16 = 256,
+    /// World Y of the flat ground the fog sits on.
+    base_y: f32 = 0,
+    /// The fog's greatest height above the ground (0 to 100 m; the hills vary it from 0.4 to 1.2 times) and the extinction per
+    /// metre of view ray (0 to 100). Either at 0 is no fog.
+    fog_height: f32 = 0.46,
+    density: f32 = 7.6,
+    /// Linear colour, 0 to 64 a channel, in the scene's render space (the default is the project's (0.82, 0.81, 0.76) sRGB).
+    color: [3]f32 = .{ 0.6445, 0.6231, 0.5395 },
+    /// 0 is the flat colour, 1 is lit and shadowed by the scene's sun and ambient (the rest stays the flat colour).
+    lighting: f32 = 0.8,
+    /// Fog thinner than this (m) fades out, so it melts into the ground instead of ending in a hard edge (0.01 to 10). The Godot shader's
+    /// own default and what the recorded reference shows; the project script's export is 1.0, which gives a far thinner fog.
+    ground_softness: f32 = 0.3,
+    /// The hills: 1 / metres of noise (0.001 to 0.5), the wind's drift in noise-uv per second and how fast the second layer, which
+    /// goes the other way, changes shape (0 to 1).
+    hill_scale: f32 = 0.03,
+    wind: [2]f32 = .{ 0.03, 0.012 },
+    morph_speed: f32 = 0.05,
+    /// Big slow patches that thin the fog out: the noise's scale (1 / m) and drift, and the smoothstep cutoff and softness it passes
+    /// through (the defaults are the Godot shader's; the cutoff 0 and softness 1 of the project make it barely active).
+    coverage_scale: f32 = 0.015,
+    coverage_drift: [2]f32 = .{ 0.006, 0.004 },
+    coverage_cutoff: f32 = 0,
+    coverage_softness: f32 = 1,
+    /// The fog fades out within this many metres of the camera (0 to 100).
+    camera_fade: f32 = 1.5,
+    /// The disc's centre (the player), world x and z. The mesh follows it snapped to a texel of the grid, and the noise is a function of
+    /// the world position, so it does not swim as the player moves.
+    center: [2]f32 = .{ 0, 0 },
+    /// The sun's cascaded shadow darkens the fog (needs `Scene3d.shadows`; without it, or without a sun, it does nothing).
+    shadows: bool = true,
+    /// Moves the noise to another place (the same fog, elsewhere): a fixed value is a fixed picture at a fixed `time`.
+    seed: u32 = 0,
+    /// Seconds, the game's clock: the noise is a pure function of position and this (the renderer reads no clock).
+    time: f32 = 0,
+    /// Circles that clear the fog (the player, a lantern); only the first `carver_count` count.
+    carvers: [ground_fog_max_carvers]GroundFogCarver = @splat(.{}),
+    carver_count: u8 = 0,
+    /// The disturbance a simulation feeds instead of the carvers (which are then ignored): null uses the carvers.
+    field: ?GroundFogField = null,
+
+    /// This fog with every field inside its limits (non-finite values take the defaults).
+    pub fn sanitized(in: GroundFog3d) GroundFog3d {
+        const d: GroundFog3d = .{};
+        var f = in;
+        f.radius = std.math.clamp(finiteOrDefault(f.radius, d.radius), 2, 64);
+        f.edge_softness = std.math.clamp(finiteOrDefault(f.edge_softness, d.edge_softness), 1e-3, f.radius);
+        f.resolution = std.math.clamp(f.resolution, 32, 512);
+        f.base_y = std.math.clamp(finiteOrDefault(f.base_y, d.base_y), -1e6, 1e6);
+        f.fog_height = std.math.clamp(finiteOrDefault(f.fog_height, d.fog_height), 0, 100);
+        f.density = std.math.clamp(finiteOrDefault(f.density, d.density), 0, 100);
+        for (&f.color, d.color) |*c, fallback| c.* = std.math.clamp(finiteOrDefault(c.*, fallback), 0, 64);
+        f.lighting = std.math.clamp(finiteOrDefault(f.lighting, d.lighting), 0, 1);
+        f.ground_softness = std.math.clamp(finiteOrDefault(f.ground_softness, d.ground_softness), 0.01, 10);
+        f.hill_scale = std.math.clamp(finiteOrDefault(f.hill_scale, d.hill_scale), 0.001, 0.5);
+        for (&f.wind, d.wind) |*c, fallback| c.* = std.math.clamp(finiteOrDefault(c.*, fallback), -10, 10);
+        f.morph_speed = std.math.clamp(finiteOrDefault(f.morph_speed, d.morph_speed), 0, 1);
+        f.coverage_scale = std.math.clamp(finiteOrDefault(f.coverage_scale, d.coverage_scale), 0.0005, 0.5);
+        for (&f.coverage_drift, d.coverage_drift) |*c, fallback| c.* = std.math.clamp(finiteOrDefault(c.*, fallback), -10, 10);
+        f.coverage_cutoff = std.math.clamp(finiteOrDefault(f.coverage_cutoff, d.coverage_cutoff), 0, 1);
+        f.coverage_softness = std.math.clamp(finiteOrDefault(f.coverage_softness, d.coverage_softness), 0.01, 1);
+        f.camera_fade = std.math.clamp(finiteOrDefault(f.camera_fade, d.camera_fade), 1e-3, 100);
+        for (&f.center, d.center) |*c, fallback| c.* = std.math.clamp(finiteOrDefault(c.*, fallback), -1e6, 1e6);
+        f.time = std.math.clamp(finiteOrDefault(f.time, d.time), -1e6, 1e6);
+        f.carver_count = @min(f.carver_count, ground_fog_max_carvers);
+        for (&f.carvers) |*c| {
+            c.x = std.math.clamp(finiteOrDefault(c.x, 0), -1e6, 1e6);
+            c.z = std.math.clamp(finiteOrDefault(c.z, 0), -1e6, 1e6);
+            c.radius = std.math.clamp(finiteOrDefault(c.radius, 1), 0.001, 1000);
+            c.strength = std.math.clamp(finiteOrDefault(c.strength, 1), 0, 1);
+        }
+        return f;
+    }
+
+    /// Whether the fog draws anything at all (a sanitised fog with density and height).
+    pub fn active(in: GroundFog3d) bool {
+        const f = in.sanitized();
+        return f.density > 0 and f.fog_height > 0;
+    }
+};
+
+/// The grid resolutions whose index buffers the effect keeps (`GroundFogHint.resolutions`); a resolution beyond them is drawn non-indexed.
+pub const gfog_max_grids = 4;
+
+/// What `GroundFogEffect.prepare` builds ahead of a frame with ground fog: the noise texture, the samplers, the pipelines and the index
+/// buffer of each grid resolution a scene will use.
+pub const GroundFogHint = struct {
+    /// The `GroundFog3d.resolution` values the game will draw (clamped to 32 to 512, at most `gfog_max_grids` distinct, the first ones win):
+    /// each gets an index buffer now (about 1.6 MB at 256), so its scenes draw indexed. A scene with another resolution still draws, from
+    /// vertex ids alone (`Stats.unindexed`): the vertex shader then runs 6 times a quad instead of about once.
+    resolutions: []const u32 = &.{256},
+    /// Whether they take the sun's shadow (the lit pipeline; call `prepareLights` for the atlas).
+    shadows: bool = true,
+    /// The world target's size in physical pixels (`Drawer.worldPixels`; 0: unknown): when set, the readable depth texture the fog samples
+    /// is built for that size now, so the first fogged frame creates no texture. A size not warmed here is built by the first frame that has it.
+    viewport: [2]u32 = .{ 0, 0 },
+};
+
+/// The uniform (the `Fog` block of ground-fog.glsl, std140), pushed to both stages. `view_proj` (cropped to the scene's
+/// viewport), `screen`, the output encoding and the lit fields are filled at encode, when the target and the light buffer are known.
+const Uniform = extern struct {
+    view_proj: [16]f32 = @splat(0),
+    grid: [4]f32 = @splat(0),
+    look: [4]f32 = @splat(0),
+    drift: [4]f32 = @splat(0),
+    cover: [4]f32 = @splat(0),
+    disc: [4]f32 = @splat(0),
+    tint: [4]f32 = @splat(0),
+    shading: [4]f32 = @splat(0),
+    eye: [4]f32 = @splat(0),
+    fwd: [4]f32 = @splat(0),
+    clip_map: [4]f32 = @splat(0),
+    screen: [4]f32 = @splat(0),
+    sun: [4]f32 = @splat(0),
+    sun_color: [4]f32 = @splat(0),
+    sky: [4]f32 = @splat(0),
+    ground: [4]f32 = @splat(0),
+    field: [4]f32 = @splat(0),
+    carver: [ground_fog_max_carvers][4]f32 = @splat(@splat(0)),
+    lit_info: [4]u32 = @splat(0),
+    sun_shadow: [4]f32 = @splat(0),
+    splits: [4]f32 = @splat(0),
+    shadow_bias: [4]f32 = @splat(0),
+    cfog: hooks.ClassicFog = .{},
+};
+
+pub const gfog_noise_size = 256;
+/// The noise lattice's cells across the texture: the base octave and the second (twice as fine), as FastNoiseLite's 2-octave fBm at
+/// a frequency of 0.02 over 256 texels covers about 5 cells.
+const gfog_noise_cells = 5;
+
+/// The ground fog's seamless noise: periodic gradient noise, two octaves (the second at twice the frequency and half the weight),
+/// stretched to the full 0..255 range like the Godot noise texture it replaces. Pure: the same bytes for the same `seed`.
+/// `out` is `gfog_noise_size` squared bytes.
+pub fn groundFogNoise(a: std.mem.Allocator, out: []u8, seed: u64) !void {
+    const size = gfog_noise_size;
+    std.debug.assert(out.len == size * size);
+    const field = try a.alloc(f32, size * size);
+    defer a.free(field);
+    const cells2 = gfog_noise_cells * 2;
+    const grads = try a.alloc([2]f32, gfog_noise_cells * gfog_noise_cells + cells2 * cells2);
+    defer a.free(grads);
+    var rng = gk_rng.Rng.init(seed);
+    for (grads) |*g| {
+        const angle = rng.float01() * std.math.tau;
+        g.* = .{ @cos(angle), @sin(angle) };
+    }
+    const fade = struct {
+        fn f(t: f32) f32 {
+            return t * t * t * (t * (t * 6 - 15) + 10);
+        }
+    }.f;
+    var lo: f32 = std.math.floatMax(f32);
+    var hi: f32 = -std.math.floatMax(f32);
+    for (0..size) |y| for (0..size) |x| {
+        var sum: f32 = 0;
+        for ([2]u32{ gfog_noise_cells, cells2 }, [2]usize{ 0, gfog_noise_cells * gfog_noise_cells }, [2]f32{ 1, 0.5 }) |n, base, weight| {
+            const fx = @as(f32, @floatFromInt(x)) * @as(f32, @floatFromInt(n)) / size;
+            const fy = @as(f32, @floatFromInt(y)) * @as(f32, @floatFromInt(n)) / size;
+            const ix: u32 = @intFromFloat(@floor(fx));
+            const iy: u32 = @intFromFloat(@floor(fy));
+            const tx = fx - @as(f32, @floatFromInt(ix));
+            const ty = fy - @as(f32, @floatFromInt(iy));
+            var corner: [4]f32 = undefined;
+            for (0..4) |k| {
+                const cx: u32 = (ix + @as(u32, @intCast(k & 1))) % n;
+                const cy: u32 = (iy + @as(u32, @intCast(k >> 1))) % n;
+                const g = grads[base + cy * n + cx];
+                const dx = tx - @as(f32, @floatFromInt(k & 1));
+                const dy = ty - @as(f32, @floatFromInt(k >> 1));
+                corner[k] = g[0] * dx + g[1] * dy;
+            }
+            const u = fade(tx);
+            const v = fade(ty);
+            const top = std.math.lerp(corner[0], corner[1], u);
+            const bottom = std.math.lerp(corner[2], corner[3], u);
+            sum += weight * std.math.lerp(top, bottom, v);
+        }
+        field[y * size + x] = sum;
+        lo = @min(lo, sum);
+        hi = @max(hi, sum);
+    };
+    const span = @max(hi - lo, 1e-6);
+    for (out, field) |*o, v| o.* = @intFromFloat(@round(std.math.clamp((v - lo) / span, 0, 1) * 255));
+}
+
+/// The grid's index buffer: `res` x `res` quads over (res + 1)^2 vertices, two counter-clockwise (seen from above) triangles each.
+/// The vertex shader finds a vertex's position from its id.
+pub fn groundFogIndices(a: std.mem.Allocator, res: u32) ![]u32 {
+    const out = try a.alloc(u32, res * res * 6);
+    const side = res + 1;
+    var at: usize = 0;
+    for (0..res) |gz| for (0..res) |gx| {
+        const v00: u32 = @intCast(gz * side + gx);
+        const v01 = v00 + side;
+        const quad = [6]u32{ v00, v01, v00 + 1, v00 + 1, v01, v01 + 1 };
+        @memcpy(out[at..][0..6], &quad);
+        at += 6;
+    };
+    return out;
+}
+
+/// A scene's ground fog as `accept` built it (all that does not depend on the target): the record the renderer keeps for the frame.
+const Record = struct { frag: Uniform, resolution: u32, shadows: bool, field: ?Texture = null };
+const Grid = struct { res: u32 = 0, buffer: ?*sdl.SDL_GPUBuffer = null };
+/// The pipeline without and with the sun shadow, for the target format of one renderer slot.
+const PipeSet = struct {
+    format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
+    pipes: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+
+    fn release(set: *PipeSet, device: hooks.Device) void {
+        for (&set.pipes) |*h| {
+            if (h.*) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+            h.* = null;
+        }
+    }
+};
+
+/// Per frame: the scenes with a ground fog that draws something (any number per frame), and of those the ones drawn without an index
+/// buffer because their resolution was not in `GroundFogHint.resolutions`.
+pub const Stats = struct { scenes: u32 = 0, unindexed: u32 = 0 };
+
+/// The ground fog effect: owns the noise texture, the samplers, the index buffers and the pipelines. One per game (or per drawer); it must not
+/// move once a frame holds `effect()`. `prepare` builds everything ahead of the first frame; without it the first fogged frame builds it at the
+/// frame boundary.
+pub const GroundFogEffect = struct {
+    a: std.mem.Allocator,
+    device: ?hooks.Device = null,
+    /// The pipelines some frame has needed (bit 0 without the sun shadow, bit 1 with), and what `ensure` built: the noise texture, the 1 x 1
+    /// disturbance texture a simulation will replace and the samplers (all together or not at all), and the index buffers of the grid
+    /// resolutions `prepare` was given (`res` 0: free).
+    mask: u8 = 0,
+    grids: [gfog_max_grids]Grid = @splat(.{}),
+    noise: ?*sdl.SDL_GPUTexture = null,
+    zero: ?*sdl.SDL_GPUTexture = null,
+    /// Repeat and clamp, both linear.
+    samplers: [2]?*sdl.SDL_GPUSampler = @splat(null),
+    /// The pipelines by the renderer's slot (`EnsureParams.formats`).
+    sets: [3]PipeSet = @splat(.{}),
+    /// The grid resolutions `prepare` asked for, built by the next `ensure`.
+    wanted: [gfog_max_grids]u32 = @splat(0),
+    counted: u64 = 0,
+    counts: Stats = .{},
+
+    pub fn init(a: std.mem.Allocator) GroundFogEffect {
+        return .{ .a = a };
+    }
+
+    /// Frees the GPU objects. Wait for the drawer first (`Drawer.wait`): frames in flight may still use them.
+    pub fn deinit(g: *GroundFogEffect) void {
+        if (g.device) |device| {
+            for (&g.sets) |*set| set.release(device);
+            for (g.samplers) |s| if (s) |x| sdl.SDL_ReleaseGPUSampler(device.handle, x);
+            if (g.noise) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            if (g.zero) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            for (g.grids) |grid| if (grid.buffer) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+        }
+        g.* = undefined;
+    }
+
+    /// The effect to list in `Scene3d.effects`. `settings` must stay valid until the `addScene` that takes it has returned.
+    pub fn effect(g: *GroundFogEffect, settings: *const GroundFog3d) gpu.SceneEffect3d {
+        return .{ .owner = g, .settings = settings, .vtable = &vtable };
+    }
+
+    /// This frame's counters (zero when no scene of the frame used the effect).
+    pub fn stats(g: *const GroundFogEffect, drawer: *const gpu.Drawer) Stats {
+        return if (g.counted == drawer.scene3dStats().frame) g.counts else .{};
+    }
+
+    /// Builds what scenes with this effect need, now: the noise texture, an index buffer for each of `hint.resolutions` (a scene with another
+    /// resolution draws non-indexed) and the pipelines (with the sun shadow when `hint.shadows`; call `prepareLights` for its atlas), so the first
+    /// fogged frame creates nothing (docs/3d.md "Ground fog (G3-4d)"). It calls `prepare3d` first; call it again after the swapchain format is
+    /// known if the first call ran before the window's first frame. Frame boundary only (`error.Scene3dPreparedWhileComposing`); idempotent;
+    /// a no-op on a headless drawer.
+    pub fn prepare(g: *GroundFogEffect, drawer: *gpu.Drawer, hint: GroundFogHint) !void {
+        if (drawer.headless) return;
+        g.mask |= if (hint.shadows) 3 else 1;
+        var n: usize = 0;
+        for (hint.resolutions) |r| {
+            if (n == g.wanted.len) break;
+            g.wanted[n] = std.math.clamp(r, 32, 512);
+            n += 1;
+        }
+        try drawer.prepareSceneEffect(g, ensure, hint.viewport);
+    }
+
+    fn count(g: *GroundFogEffect, frame: u64) *Stats {
+        if (g.counted != frame) {
+            g.counted = frame;
+            g.counts = .{};
+        }
+        return &g.counts;
+    }
+
+    const vtable: hooks.VTable = .{ .accept = accept, .ensure = ensure, .draw = draw };
+
+    /// The settings sanitised and turned into the fog pass's uniform (the target's size and the lit fields are filled at draw).
+    fn accept(owner: *anyopaque, settings: *const anyopaque, p: *const hooks.SceneParams, out: hooks.PayloadWriter) anyerror!?hooks.Needs {
+        const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
+        const f = @as(*const GroundFog3d, @ptrCast(@alignCast(settings))).sanitized();
+        if (!(f.density > 0 and f.fog_height > 0)) return null;
+        g.count(p.frame).scenes += 1;
+        const t: f64 = f.time;
+        const seed: f64 = @floatFromInt(f.seed % 65536);
+        const size = f.radius * 2;
+        const texel = size / @as(f32, @floatFromInt(f.resolution));
+        // The mesh follows the player snapped to a texel, so the grid vertices sit still in the world.
+        const origin: [2]f32 = .{ @floor(f.center[0] / texel) * texel, @floor(f.center[1] / texel) * texel };
+        // The noise offsets stay in 0..1 (the texture repeats): a day of play must not cost the low bits.
+        const hills: [4]f32 = .{
+            @floatCast(@mod(f.wind[0] * t + seed * 0.1237, 1.0)),
+            @floatCast(@mod(f.wind[1] * t + seed * 0.3891, 1.0)),
+            @floatCast(@mod(-f.wind[1] * t * f.morph_speed * 10 + seed * 0.5113, 1.0)),
+            @floatCast(@mod(f.wind[0] * t * f.morph_speed * 10 + seed * 0.7757, 1.0)),
+        };
+        const cover_drift: [2]f32 = .{
+            @floatCast(@mod(f.coverage_drift[0] * t + seed * 0.2371, 1.0)),
+            @floatCast(@mod(f.coverage_drift[1] * t + seed * 0.6113, 1.0)),
+        };
+        var rec: Record = .{
+            .frag = .{
+                .grid = .{ origin[0], origin[1], size, @floatFromInt(f.resolution) },
+                .look = .{ f.fog_height, f.base_y, f.hill_scale, f.coverage_scale },
+                .drift = hills,
+                .cover = .{ cover_drift[0], cover_drift[1], f.coverage_cutoff, f.coverage_softness },
+                .disc = .{ f.center[0], f.center[1], f.radius, f.edge_softness },
+                .tint = .{ f.color[0], f.color[1], f.color[2], f.density },
+                .shading = .{ f.lighting, f.ground_softness, f.camera_fade, 0 },
+                .eye = p.scene.camera,
+                .fwd = .{ p.forward[0], p.forward[1], p.forward[2], 0 },
+                .clip_map = p.clip_map,
+                .screen = .{ 0, 0, 0, @floatFromInt(f.carver_count) },
+                .sun = p.scene.sun_dir,
+                .sun_color = p.scene.sun_color,
+                .sky = p.scene.sky,
+                .ground = p.scene.ground,
+                .cfog = p.cfog,
+            },
+            .resolution = f.resolution,
+            .shadows = f.shadows and p.scene.sun_dir[3] != 0,
+        };
+        if (f.field) |fl| {
+            const rw = fl.rect[2] - fl.rect[0];
+            const rh = fl.rect[3] - fl.rect[1];
+            const finite = std.math.isFinite(rw) and std.math.isFinite(rh) and std.math.isFinite(fl.rect[0]) and std.math.isFinite(fl.rect[1]);
+            if (finite and rw > 0 and rh > 0 and fl.texture.layers == 0) {
+                rec.field = fl.texture;
+                rec.frag.field = .{ fl.rect[0], fl.rect[1], 1 / rw, 1 / rh };
+                rec.frag.screen[3] = 0;
+            }
+        }
+        if (rec.field == null) {
+            for (&rec.frag.carver, f.carvers[0..]) |*dst, c| dst.* = .{ c.x, c.z, c.radius, c.strength };
+        }
+        try out.put(rec);
+        g.mask |= if (p.lit and rec.shadows) 2 else 1;
+        return .{ .depth = true };
+    }
+
+    /// A one-level texture of `format`, uploaded now with a command buffer of its own. Frame boundary only.
+    fn makeTexture(device: hooks.Device, w: u32, h: u32, format: sdl.SDL_GPUTextureFormat, bytes: []const u8) !*sdl.SDL_GPUTexture {
+        const texture = try device.image(w, h, 1, format, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+        errdefer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+        const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, @intCast(bytes.len));
+        defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
+        const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
+        @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes.len], bytes);
+        sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
+        const cmd = try device.command();
+        const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+        sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = staging }, &.{ .texture = texture, .w = w, .h = h, .d = 1 }, false);
+        sdl.SDL_EndGPUCopyPass(copy);
+        if (!device.submit(cmd)) return error.GpuSubmit;
+        return texture;
+    }
+
+    /// A linear sampler without mips, clamped or repeated (the renderer's own for the same use).
+    fn makeSampler(device: hooks.Device, repeat: bool) !*sdl.SDL_GPUSampler {
+        const mode: sdl.SDL_GPUSamplerAddressMode = if (repeat) sdl.SDL_GPU_SAMPLERADDRESSMODE_REPEAT else sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        return sdl.SDL_CreateGPUSampler(device.handle, &.{
+            .min_filter = sdl.SDL_GPU_FILTER_LINEAR,
+            .mag_filter = sdl.SDL_GPU_FILTER_LINEAR,
+            .mipmap_mode = sdl.SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+            .max_lod = 0,
+            .address_mode_u = mode,
+            .address_mode_v = mode,
+            .address_mode_w = sdl.SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        }) orelse error.SamplerCreation;
+    }
+
+    /// Builds the index buffer of `res` into a free cache entry (nothing when it is there or the cache is full). Frame boundary only.
+    fn ensureGrid(g: *GroundFogEffect, device: hooks.Device, res: u32) !void {
+        var free: ?*Grid = null;
+        for (&g.grids) |*entry| {
+            if (entry.res == res) return;
+            if (entry.res == 0 and free == null) free = entry;
+        }
+        const slot = free orelse return;
+        const indices = try groundFogIndices(g.a, res);
+        defer g.a.free(indices);
+        const bytes = std.mem.sliceAsBytes(indices);
+        const buffer = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_INDEX, .size = @intCast(bytes.len) }) orelse return error.BufferCreation;
+        errdefer sdl.SDL_ReleaseGPUBuffer(device.handle, buffer);
+        const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, @intCast(bytes.len));
+        defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
+        const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
+        @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes.len], bytes);
+        sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
+        const cmd = try device.command();
+        const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+        sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = staging }, &.{ .buffer = buffer, .size = @intCast(bytes.len) }, false);
+        sdl.SDL_EndGPUCopyPass(copy);
+        if (!device.submit(cmd)) return error.GpuSubmit;
+        slot.* = .{ .res = res, .buffer = buffer };
+    }
+
+    /// Builds what the ground fog draws with, for the scenes this frame added (and `prepare`): the textures once, the pipelines of the formats
+    /// the renderer has built. Frame boundary only.
+    fn ensure(owner: *anyopaque, p: *const hooks.EnsureParams) anyerror!void {
+        const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
+        const device = p.device;
+        if (g.mask == 0) return;
+        g.device = device;
+        if (g.noise == null) {
+            // Everything is built into locals and committed together, so a failure leaves nothing half-made to be retried or unwrapped.
+            const bytes = try g.a.alloc(u8, gfog_noise_size * gfog_noise_size);
+            defer g.a.free(bytes);
+            try groundFogNoise(g.a, bytes, 0x6f_67_66_6f_67_01);
+            const noise = try makeTexture(device, gfog_noise_size, gfog_noise_size, sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM, bytes);
+            errdefer sdl.SDL_ReleaseGPUTexture(device.handle, noise);
+            const zero = try makeTexture(device, 1, 1, hooks.rgba, &.{ 0, 0, 0, 0 });
+            errdefer sdl.SDL_ReleaseGPUTexture(device.handle, zero);
+            const repeat = try makeSampler(device, true);
+            errdefer sdl.SDL_ReleaseGPUSampler(device.handle, repeat);
+            const clamped = try makeSampler(device, false);
+            g.noise = noise;
+            g.zero = zero;
+            g.samplers = .{ repeat, clamped };
+        }
+        for (&g.sets, p.formats) |*set, format| {
+            // The swapchain's format can change: the slot's pipelines are for the old one.
+            if (set.format != format) {
+                set.release(device);
+                set.* = .{ .format = format };
+            }
+            if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            var missing = false;
+            for (set.pipes, 0..) |pipe, k| missing = missing or (pipe == null and g.mask & (@as(u8, 1) << @intCast(k)) != 0);
+            if (!missing) continue;
+            hooks.Guard.pipelineCreation();
+            const vs = try hooks.shader(device, shaders.ground_fog_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 2, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+            const fragments = [2][2][]const u8{ shaders.ground_fog, shaders.ground_fog_lit };
+            for (fragments, 0..) |files, k| {
+                if (set.pipes[k] != null or g.mask & (@as(u8, 1) << @intCast(k)) == 0) continue;
+                // Noise, disturbance and depth (and the shadow atlas, with the light buffer).
+                const fs = try hooks.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 3 + @as(u32, @intCast(k)), 1, @intCast(k));
+                defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+                set.pipes[k] = try createPipeline(device, vs, fs, format);
+            }
+        }
+        for (&g.wanted) |*res| {
+            if (res.* == 0) continue;
+            try g.ensureGrid(device, res.*);
+            res.* = 0;
+        }
+    }
+
+    fn createPipeline(device: hooks.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
+        const inv = sdl.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        const blend: sdl.SDL_GPUColorTargetBlendState = .{
+            .enable_blend = true,
+            .src_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+            .dst_color_blendfactor = inv,
+            .color_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+            .src_alpha_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+            .dst_alpha_blendfactor = inv,
+            .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+        };
+        const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format, .blend_state = blend }};
+        return sdl.SDL_CreateGPUGraphicsPipeline(device.handle, &.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
+            .primitive_type = sdl.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+            .rasterizer_state = .{ .cull_mode = sdl.SDL_GPU_CULLMODE_BACK, .front_face = sdl.SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE, .enable_depth_clip = true },
+            .target_info = .{ .color_target_descriptions = &color, .num_color_targets = 1 },
+        }) orelse error.PipelineCreation;
+    }
+
+    /// The ground fog pass of a scene: one draw of the grid over the target the scene just drew into, sampling the depth its pass stored.
+    /// Skipped (the scene shows without fog) when anything it needs is missing.
+    fn draw(owner: *anyopaque, payload: []align(16) const u8, p: *const hooks.PassParams) void {
+        const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
+        const rec = hooks.payloadAs(Record, payload);
+        const shadowed = p.lit != null and rec.shadows;
+        var set: ?*const PipeSet = null;
+        for (&g.sets) |*candidate| {
+            if (candidate.format == p.format) set = candidate;
+        }
+        const pipe = (set orelse return).pipes[if (shadowed) 1 else 0] orelse return;
+        const noise = g.noise orelse return;
+        const zero = g.zero orelse return;
+        const repeat = g.samplers[0] orelse return;
+        const clamped = g.samplers[1] orelse return;
+        const disturb = if (rec.field) |t| p.resolver.resolve(p.resolver.ctx, t.handle) else zero;
+        var u = rec.frag;
+        u.view_proj = p.view_proj;
+        u.screen[0] = @floatFromInt(p.size[0]);
+        u.screen[1] = @floatFromInt(p.size[1]);
+        u.screen[2] = if (shadowed) 1 else 0;
+        u.shading[3] = p.encoding;
+        var grid: ?*sdl.SDL_GPUBuffer = null;
+        for (g.grids) |entry| if (entry.res == rec.resolution) {
+            grid = entry.buffer;
+        };
+        u.fwd[3] = if (grid != null) 1 else 0; // the vertex shader reads unique vertices (indexed) or 6 a quad
+        if (p.lit) |l| if (shadowed) {
+            u.lit_info = l.info;
+            u.sun_shadow = l.sun_shadow;
+            u.splits = l.splits;
+            u.shadow_bias = l.shadow_bias;
+        };
+        const box = p.box;
+        const color_info: sdl.SDL_GPUColorTargetInfo = .{ .texture = p.target, .load_op = sdl.SDL_GPU_LOADOP_LOAD, .store_op = sdl.SDL_GPU_STOREOP_STORE };
+        const pass = sdl.SDL_BeginGPURenderPass(p.cmd, &color_info, 1, null);
+        defer sdl.SDL_EndGPURenderPass(pass);
+        sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(box[0]), .y = @floatFromInt(box[1]), .w = @floatFromInt(box[2]), .h = @floatFromInt(box[3]), .min_depth = 0, .max_depth = 1 });
+        sdl.SDL_SetGPUScissor(pass, &.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
+        sdl.SDL_BindGPUGraphicsPipeline(pass, pipe);
+        sdl.SDL_PushGPUVertexUniformData(p.cmd, 0, &u, @sizeOf(Uniform));
+        sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &u, @sizeOf(Uniform));
+        const vertex_bindings = [2]sdl.SDL_GPUTextureSamplerBinding{ .{ .texture = noise, .sampler = repeat }, .{ .texture = disturb, .sampler = clamped } };
+        sdl.SDL_BindGPUVertexSamplers(pass, 0, &vertex_bindings, 2);
+        var bindings: [4]sdl.SDL_GPUTextureSamplerBinding = .{
+            .{ .texture = noise, .sampler = repeat },
+            .{ .texture = disturb, .sampler = clamped },
+            .{ .texture = p.depth, .sampler = p.nearest },
+            undefined,
+        };
+        if (shadowed) bindings[3] = .{ .texture = p.lit.?.atlas, .sampler = p.lit.?.atlas_sampler };
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (shadowed) 4 else 3);
+        if (shadowed) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &p.lit.?.lights, 1);
+        if (grid) |buffer| {
+            sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = buffer }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            sdl.SDL_DrawGPUIndexedPrimitives(pass, rec.resolution * rec.resolution * 6, 1, 0, 0, 0);
+        } else {
+            // A resolution `prepare` did not get: two triangles a quad from vertex ids alone (`ground-fog.vert`), no creation mid-frame.
+            g.count(p.frame).unindexed += 1;
+            sdl.SDL_DrawGPUPrimitives(pass, rec.resolution * rec.resolution * 6, 1, 0, 0);
+        }
+    }
+};

@@ -11,14 +11,24 @@
 //! `Core` is everything that needs no GPU (window snap and scroll, stamp packing, bursts, parameter sanitising) and is what
 //! the tests run; `Field` adds the textures, the pipelines and the `ExternalLayer` that steps it inside a frame.
 const std = @import("std");
-const host = @import("../../root.zig");
+const host = @import("gk_host");
+const shaders = @import("shaders.zig");
 const sdl = host.sdl;
-const dev = @import("device.zig");
-const pipeline = @import("pipeline.zig");
-const batch = @import("batch.zig");
-const hdr_format = @import("post.zig").hdr_format;
+const hooks = host.gpu.hooks3d;
+/// The GPU helpers the host's drawer shares with environment modules (`gpu.hooks3d`).
+const dev = struct {
+    const Device = hooks.Device;
+    const Guard = hooks.Guard;
+    const Boundary = hooks.Boundary;
+    const rgba = hooks.rgba;
+    const textureBytes = hooks.textureBytes;
+};
+const pipeline = struct {
+    const shader = hooks.shader;
+};
+const hdr_format = hooks.hdr_format;
 
-pub const Texture = batch.Texture;
+pub const Texture = hooks.Texture;
 
 /// Stamps one step takes; the ones past it are counted in `Stats.dropped` and skipped.
 pub const max_stamps = 64;
@@ -449,7 +459,7 @@ comptime {
     // The shader's array is three vec4 per stamp: it must be the stamp capacity times three.
     @setEvalBranchQuota(1_000_000);
     const decl = std.fmt.comptimePrint("vec4 stamps[{d}];", .{max_stamps * 3});
-    if (std.mem.indexOf(u8, @embedFile("../../shaders/field-sim.frag"), decl) == null) @compileError("shaders/field-sim.frag must declare `" ++ decl ++ "` for max_stamps");
+    if (std.mem.indexOf(u8, @embedFile("../../shaders/env3d/field-sim.frag"), decl) == null) @compileError("shaders/field-sim.frag must declare `" ++ decl ++ "` for max_stamps");
 }
 
 const DebugUniform = extern struct { a: [4]f32 };
@@ -526,13 +536,13 @@ pub const Field = struct {
         dev.Guard.pipelineCreation();
         const vs = try pipeline.shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const sim_fs = try pipeline.shader(device, host.shaders.field_sim, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        const sim_fs = try pipeline.shader(device, shaders.field_sim, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, sim_fs);
         const sim_pipe = try fullscreen(device, vs, sim_fs, state_format);
         errdefer sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, sim_pipe);
         var debug_pipe: ?*sdl.SDL_GPUGraphicsPipeline = null;
         if (debug != null) {
-            const fs = try pipeline.shader(device, host.shaders.field_debug, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+            const fs = try pipeline.shader(device, shaders.field_debug, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             debug_pipe = try fullscreen(device, vs, fs, dev.rgba);
         }

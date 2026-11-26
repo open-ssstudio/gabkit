@@ -103,9 +103,6 @@ pub const shaders = struct {
     pub const pbr_lit_fog_blend = .{ @embedFile("shaders/pbr-lit-fog-blend.frag.spv"), @embedFile("shaders/pbr-lit-fog-blend.frag.msl") };
     pub const billboard_fog = .{ @embedFile("shaders/billboard-fog.frag.spv"), @embedFile("shaders/billboard-fog.frag.msl") };
     pub const billboard_fog_blend = .{ @embedFile("shaders/billboard-fog-blend.frag.spv"), @embedFile("shaders/billboard-fog-blend.frag.msl") };
-    pub const ground_fog_vertex = .{ @embedFile("shaders/ground-fog.vert.spv"), @embedFile("shaders/ground-fog.vert.msl") };
-    pub const ground_fog = .{ @embedFile("shaders/ground-fog.frag.spv"), @embedFile("shaders/ground-fog.frag.msl") };
-    pub const ground_fog_lit = .{ @embedFile("shaders/ground-fog-lit.frag.spv"), @embedFile("shaders/ground-fog-lit.frag.msl") };
     pub const fog_inject = .{ @embedFile("shaders/fog-inject.comp.spv"), @embedFile("shaders/fog-inject.comp.msl") };
     pub const fog_integrate = .{ @embedFile("shaders/fog-integrate.comp.spv"), @embedFile("shaders/fog-integrate.comp.msl") };
     pub const pbr_ao = .{ @embedFile("shaders/pbr-ao.frag.spv"), @embedFile("shaders/pbr-ao.frag.msl") };
@@ -119,9 +116,6 @@ pub const shaders = struct {
     pub const ao = .{ @embedFile("shaders/ao.frag.spv"), @embedFile("shaders/ao.frag.msl") };
     pub const ao_blur = .{ @embedFile("shaders/ao-blur.frag.spv"), @embedFile("shaders/ao-blur.frag.msl") };
     pub const dof = .{ @embedFile("shaders/dof.frag.spv"), @embedFile("shaders/dof.frag.msl") };
-    /// The interaction field (docs/3d.md "Interaction field (G3-5a)"): the sim step and the debug view of its state.
-    pub const field_sim = .{ @embedFile("shaders/field-sim.frag.spv"), @embedFile("shaders/field-sim.frag.msl") };
-    pub const field_debug = .{ @embedFile("shaders/field-debug.frag.spv"), @embedFile("shaders/field-debug.frag.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
@@ -174,7 +168,6 @@ test {
     _ = @import("tests/lights3d.zig");
     _ = @import("tests/fog3d.zig");
     _ = @import("tests/classic_fog3d.zig");
-    _ = @import("tests/ground_fog3d.zig");
     _ = @import("tests/ao3d.zig");
     _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/post.zig");
@@ -221,9 +214,6 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "pbr-lit-fog-blend.frag", "pbr.frag", "classic-fog.glsl" },
         .{ "billboard-fog.frag", "billboard.frag", "classic-fog.glsl" },
         .{ "billboard-fog-blend.frag", "billboard.frag", "classic-fog.glsl" },
-        .{ "ground-fog.vert", "ground-fog.vert", "ground-fog.glsl", "classic-fog.glsl" },
-        .{ "ground-fog.frag", "ground-fog.frag", "ground-fog.glsl", "classic-fog.glsl" },
-        .{ "ground-fog-lit.frag", "ground-fog.frag", "ground-fog.glsl", "classic-fog.glsl" },
         .{ "fog-inject.comp", "fog-inject.comp" },
         .{ "fog-integrate.comp", "fog-integrate.comp" },
         .{ "shadow.frag", "shadow.frag" },

@@ -82,7 +82,7 @@ fi
 cd "$shaders"
 build_material "$PWD/sprite-material.frag" "$PWD"
 for f in custom/*.frag; do build_material "$PWD/$f" "$PWD/custom"; done
-for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag sprite-mask-shared.frag sprite-mask-premul.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-down-first-hdr.frag post-up.frag post-composite.frag post-upscale.frag light-point.frag light-apply.frag pbr.vert pbr-skin.vert pbr-vat.vert pbr.frag pbr-mask.frag pbr-blend.frag pbr-lit.frag pbr-lit-mask.frag pbr-lit-blend.frag shadow.frag shadow-mask.frag billboard.vert billboard.frag billboard-blend.frag pbr-fog.frag pbr-fog-mask.frag pbr-fog-blend.frag pbr-lit-fog.frag pbr-lit-fog-mask.frag pbr-lit-fog-blend.frag billboard-fog.frag billboard-fog-blend.frag ground-fog.vert ground-fog.frag ground-fog-lit.frag fog-inject.comp fog-integrate.comp pbr-ao.frag pbr-ao-mask.frag pbr-lit-ao.frag pbr-lit-ao-mask.frag pbr-fog-ao.frag pbr-fog-ao-mask.frag pbr-lit-fog-ao.frag pbr-lit-fog-ao-mask.frag ao.frag ao-blur.frag dof.frag field-sim.frag field-debug.frag; do
+for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag sprite-mask-shared.frag sprite-mask-premul.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-down-first-hdr.frag post-up.frag post-composite.frag post-upscale.frag light-point.frag light-apply.frag pbr.vert pbr-skin.vert pbr-vat.vert pbr.frag pbr-mask.frag pbr-blend.frag pbr-lit.frag pbr-lit-mask.frag pbr-lit-blend.frag shadow.frag shadow-mask.frag billboard.vert billboard.frag billboard-blend.frag pbr-fog.frag pbr-fog-mask.frag pbr-fog-blend.frag pbr-lit-fog.frag pbr-lit-fog-mask.frag pbr-lit-fog-blend.frag billboard-fog.frag billboard-fog-blend.frag fog-inject.comp fog-integrate.comp pbr-ao.frag pbr-ao-mask.frag pbr-lit-ao.frag pbr-lit-ao-mask.frag pbr-fog-ao.frag pbr-fog-ao-mask.frag pbr-lit-fog-ao.frag pbr-lit-fog-ao-mask.frag ao.frag ao-blur.frag dof.frag; do
   source=$artifact
   set -- "-I$PWD"
   case "$artifact" in
@@ -194,10 +194,6 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       source=billboard.frag
       set -- "$@" -DFOG -DBLEND
       ;;
-    ground-fog-lit.frag)
-      source=ground-fog.frag
-      set -- "$@" -DSHADOW
-      ;;
   esac
   "$glslang_bin" --target-env vulkan1.0 -V "$@" "$source" -o "$artifact.spv"
   "$cross_bin" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$artifact.msl"
@@ -206,11 +202,6 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       # SPIR-V has separate descriptor sets. SDL Metal puts storage after uniforms.
       sed -i -E 's/(const device PaintTable\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
       grep -q 'PaintTable.*\[\[buffer(1)\]\]' "$artifact.msl"
-      ;;
-    ground-fog-lit.frag)
-      # One uniform block (buffer 0), so the light buffer is the first storage buffer behind it: SDL Metal puts storage after uniforms.
-      sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(4\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
-      grep -q 'Lit& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
       ;;
     sprite-instanced.vert | sprite-instanced-material.vert | sprite-particle.vert)
       # Same shift for the two storage buffers (regions, instances) behind the uniform block.
@@ -269,6 +260,33 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
   sed -i '${/^$/d;}' "$artifact.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$artifact"
 done
+# The environment module's shaders (gk_env3d, docs/3d.md "Environment module hooks"): host/shaders/env3d, with its own SHA256SUMS. A source
+# includes the host's shared classic-fog.glsl through -I.
+(
+  cd env3d
+  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag field-sim.frag field-debug.frag; do
+    source=$artifact
+    set -- "-I$PWD" "-I$shaders"
+    case "$artifact" in
+      ground-fog-lit.frag)
+        source=ground-fog.frag
+        set -- "$@" -DSHADOW
+        ;;
+    esac
+    "$glslang_bin" --target-env vulkan1.0 -V "$@" "$source" -o "$artifact.spv"
+    "$cross_bin" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$artifact.msl"
+    case "$artifact" in
+      ground-fog-lit.frag)
+        # One uniform block (buffer 0), so the light buffer is the first storage buffer behind it: SDL Metal puts storage after uniforms.
+        sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(4\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
+        grep -q 'Lit& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
+        ;;
+    esac
+    sed -i '${/^$/d;}' "$artifact.msl"
+    python3 ../../scripts/shader-source-hash.py "-I$shaders" "$source" "$artifact"
+  done
+  sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* field-sim.frag* field-debug.frag* > SHA256SUMS
+)
 mkdir -p "$work/efk-metal"
 for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
   # Effekseer's sources are already in SDL's SPIR-V layout (scripts/efk-shaders.py). SDL Metal wants storage
@@ -281,4 +299,4 @@ for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
   sed -i '${/^$/d;}' "$source.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$source"
 done
-sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* sprite-mask*.frag* glyph-mask.frag* mask.glsl classic-fog.glsl ground-fog.glsl post.vert* post-down.frag* post-down-first.frag.* post-down-first-hdr.frag.* post-up.frag* post-composite.frag* post-upscale.frag* light-point.frag* light-apply.frag* pbr.vert* pbr-skin.vert* pbr-vat.vert* pbr.frag* pbr-mask.frag* pbr-blend.frag* pbr-lit.frag* pbr-lit-mask.frag* pbr-lit-blend.frag* shadow.frag* shadow-mask.frag* billboard.vert* billboard.frag* billboard-blend.frag* pbr-fog.frag* pbr-fog-mask.frag* pbr-fog-blend.frag* pbr-lit-fog.frag* pbr-lit-fog-mask.frag* pbr-lit-fog-blend.frag* billboard-fog.frag* billboard-fog-blend.frag* ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* fog-inject.comp* fog-integrate.comp* pbr-ao.frag* pbr-ao-mask.frag* pbr-lit-ao.frag* pbr-lit-ao-mask.frag* pbr-fog-ao.frag* pbr-fog-ao-mask.frag* pbr-lit-fog-ao.frag* pbr-lit-fog-ao-mask.frag* ao.frag* ao-blur.frag* dof.frag* field-sim.frag* field-debug.frag* material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS
+sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* sprite-mask*.frag* glyph-mask.frag* mask.glsl classic-fog.glsl post.vert* post-down.frag* post-down-first.frag.* post-down-first-hdr.frag.* post-up.frag* post-composite.frag* post-upscale.frag* light-point.frag* light-apply.frag* pbr.vert* pbr-skin.vert* pbr-vat.vert* pbr.frag* pbr-mask.frag* pbr-blend.frag* pbr-lit.frag* pbr-lit-mask.frag* pbr-lit-blend.frag* shadow.frag* shadow-mask.frag* billboard.vert* billboard.frag* billboard-blend.frag* pbr-fog.frag* pbr-fog-mask.frag* pbr-fog-blend.frag* pbr-lit-fog.frag* pbr-lit-fog-mask.frag* pbr-lit-fog-blend.frag* billboard-fog.frag* billboard-fog-blend.frag* fog-inject.comp* fog-integrate.comp* pbr-ao.frag* pbr-ao-mask.frag* pbr-lit-ao.frag* pbr-lit-ao-mask.frag* pbr-fog-ao.frag* pbr-fog-ao-mask.frag* pbr-lit-fog-ao.frag* pbr-lit-fog-ao-mask.frag* ao.frag* ao-blur.frag* dof.frag* material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS
