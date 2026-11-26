@@ -1919,6 +1919,7 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   volume, set 2 the `Fog` block). Compute entry point is `main` in SPIR-V and `main0` in MSL; the MSL texture and buffer indices
   are patched in `scripts/shaders.sh` like the lit fragment's. The fog pipelines are created with the others at a frame
   boundary (`Drawer.prepareFog` or the first fogged frame), never mid-frame.
+- Interaction field shaders ([Interaction field](3d.md#interaction-field-g3-5a)): `field-sim.frag` (the sim step: fullscreen pass over `post.vert`; the previous state is the sampler at set 2 binding 0, the `Params` block with the stamps is the fragment uniform at set 3 binding 0, 3.1 KB std140) and `field-debug.frag` (the RGBA8 data view of the state). Both render to a colour target (RGBA16F and RGBA8) with no depth and no blend; `Field3d.init` builds them at a frame boundary, never mid-frame. `fog-inject.comp` reads the modulation flag in `f3.z`: 0 off, 1 the red channel is a multiplier, 2 it is a carved amount (density times `1 - red`).
 - Classic distance fog ([Distance fog](3d.md#distance-fog-g3-4-phase-3)): `classic-fog.glsl`, included by `pbr.vert`, `pbr-skin.vert`,
   `pbr-vat.vert`, `billboard.vert`, `pbr.frag` (all its variants) and `billboard.frag`, defines the `ClassicFog` block (five vec4: the colour
   and the maximum amount, the curve, the mode and the target's output encoding, the view-depth vector and the eye) and
