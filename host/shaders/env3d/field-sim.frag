@@ -16,7 +16,7 @@ layout(set=3,binding=0,std140) uniform Params {
     vec4 c;          // xy: the window's scroll since the last step (uv), z: push speed (uv/s), w: push reach (uv)
     vec4 d;          // x: 1 / resolution, y: stamp count, z: drag 0..1, w: 1 to ignore the previous state (a reset)
     // Three vec4 per stamp: [0] xy from, zw to (uv); [1] x radius (uv), y strength, zw velocity (uv/s);
-    // [2] x kind (0 capsule, 1 disc, 2 ring), y disc softness or ring width (uv), z unused, w ring push speed (uv/s).
+    // [2] x kind (0 capsule, 1 disc, 2 ring), y disc softness or ring width (uv), z ring pile 0..1 (0 = none), w ring push speed (uv/s).
     vec4 stamps[192];
 };
 
@@ -117,6 +117,8 @@ void main() {
             float ring = exp(-ring_x * ring_x);
             v = mix(v, out_dir * s2.w, ring * s1.y * burst_k);
             carved = mix(carved, 1.0, (1.0 - sstep(s1.x * 0.4, s1.x, rd0)) * s1.y * burst_k);
+            // A landing poof: the rim also heaps up to -pile (carved < 0 is fog above rest). Off at 0.
+            if (s2.z > 0.0) carved = mix(carved, -s2.z, ring * s1.y * burst_k);
         }
     }
 

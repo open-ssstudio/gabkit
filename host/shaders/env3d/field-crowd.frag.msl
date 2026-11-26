@@ -1,0 +1,61 @@
+// GabKit source SHA-256: 2e96bba725ef891b80204a9733630e1e1809c229b11f5926ac84ab6b34e8d1ec
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Splat
+{
+    float4 a;
+    float4 b;
+};
+
+struct main0_out
+{
+    float4 out_c [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 rel [[user(locn0)]];
+    float2 vel [[user(locn1), flat]];
+};
+
+static inline __attribute__((always_inline))
+float sstep(thread const float& lo, thread const float& hi, thread const float& x)
+{
+    return smoothstep(lo, fast::max(hi, lo + 9.9999999747524270787835121154785e-07), x);
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Splat& _28 [[buffer(0)]])
+{
+    main0_out out = {};
+    float r = _28.a.y;
+    float dist = length(in.rel);
+    if (_28.a.x < 0.5)
+    {
+        float param = r * 0.699999988079071044921875;
+        float param_1 = (r * 1.10000002384185791015625) + _28.a.w;
+        float param_2 = dist;
+        float cover = 1.0 - sstep(param, param_1, param_2);
+        out.out_c = float4(1.0, 0.0, 0.0, cover * _28.a.z);
+    }
+    else
+    {
+        float speed = length(in.vel);
+        float param_3 = r;
+        float param_4 = (r * 2.0) + _28.b.w;
+        float param_5 = dist;
+        float param_6 = 0.0;
+        float param_7 = _28.b.z;
+        float param_8 = speed;
+        float m = (1.0 - sstep(param_3, param_4, param_5)) * sstep(param_6, param_7, param_8);
+        float2 outward = in.rel / float2(fast::max(dist, 9.9999997473787516355514526367188e-06));
+        float2 t = (in.vel * _28.b.x) + (outward * fast::min(speed, _28.b.y));
+        t *= fast::min(1.0, 0.449999988079071044921875 / fast::max(length(t), 9.9999997473787516355514526367188e-06));
+        out.out_c = float4(0.0, t, m * _28.a.z);
+    }
+    return out;
+}

@@ -1,0 +1,33 @@
+// GabKit source SHA-256: 1ea83d1f18312ae1bbffa218cebc1de1243d9241bcc8f3f2ecbc4dcfc965a3a1
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Quad
+{
+    float4 a;
+};
+
+struct main0_out
+{
+    float2 rel [[user(locn0)]];
+    float2 vel [[user(locn1)]];
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float4 inst [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Quad& _33 [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    float2 corner = (float2(float(int(gl_VertexIndex) & 1), float((int(gl_VertexIndex) >> 1) & 1)) * 2.0) - float2(1.0);
+    out.rel = corner * _33.a.x;
+    out.vel = in.inst.zw;
+    float2 p = in.inst.xy + out.rel;
+    out.gl_Position = float4((p.x * 2.0) - 1.0, 1.0 - (p.y * 2.0), 0.0, 1.0);
+    return out;
+}

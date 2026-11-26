@@ -183,6 +183,135 @@ test "ground fog inputs are sanitised: nothing non-finite or out of range reache
     try testing.expect(!(Fog{ .density = 0 }).active() and !(Fog{ .fog_height = 0 }).active());
 }
 
+test "the G3-4e settings are sanitised, off by default, and the uniform sizes are pinned" {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const d: Fog = .{};
+    try testing.expect(d.light_diffuse == 0 and d.light_glow == 0 and d.flow == 0);
+    try testing.expectEqual(@as(f32, 0.6), d.glow_height);
+    try testing.expectEqual(@as(f32, 0.5), d.glow_core);
+    try testing.expectEqual(@as(f32, 1.6), d.flow_period);
+    try testing.expectEqual(@as(f32, 1.2), d.flow_max);
+    var h: Fog = .{};
+    h.light_diffuse = nan;
+    h.light_glow = inf;
+    h.glow_height = -2;
+    h.glow_core = 0;
+    h.flow = nan;
+    h.flow_period = 0;
+    h.flow_max = -inf;
+    const f = h.sanitized();
+    try testing.expectEqual(@as(f32, 0), f.light_diffuse); // not finite: the default
+    try testing.expectEqual(d.light_glow, f.light_glow);
+    try testing.expectEqual(@as(f32, 0), f.glow_height);
+    try testing.expect(f.glow_core >= 0.01);
+    try testing.expectEqual(@as(f32, 0), f.flow);
+    try testing.expect(f.flow_period >= 0.2);
+    try testing.expectEqual(d.flow_max, f.flow_max);
+    var big: Fog = .{ .light_diffuse = 1e9, .light_glow = 1e9, .glow_height = 9, .glow_core = 1e9, .flow = 1e9, .flow_period = 1e9, .flow_max = 1e9 };
+    big = big.sanitized();
+    try testing.expect(big.light_diffuse == 64 and big.light_glow == 64 and big.glow_height == 1 and big.glow_core == 100);
+    try testing.expect(big.flow == 16 and big.flow_period == 30 and big.flow_max == 20);
+    // The plain pipelines keep their uniform; the FX block is appended after it (16 lights of 3 vec4s and 3 vec4s of settings).
+    try testing.expectEqual(env.uniform_bytes + 3 * 16 + env.fog_max_lights * 48, env.fx_uniform_bytes);
+    try testing.expect(env.fog_max_lights >= 8 and env.fx_uniform_bytes <= 4096);
+}
+
+test "the FX pipelines are used only when flow has a field to read or a light was picked" {
+    var f: Fog = .{};
+    try testing.expect(!env.fxActive(f, true, 5)); // all gains 0: the plain pipelines, whatever is there
+    f.flow = 1;
+    try testing.expect(!env.fxActive(f, false, 0)); // flow without a field does nothing
+    try testing.expect(env.fxActive(f, true, 0));
+    f.flow = 0;
+    f.light_glow = 1;
+    try testing.expect(!env.fxActive(f, true, 0)); // lights wanted but none picked
+    try testing.expect(env.fxActive(f, false, 1));
+    f.light_glow = 0;
+    f.light_diffuse = 1;
+    try testing.expect(env.fxActive(f, false, 1));
+}
+
+fn lamp(x: f32, y: f32, z: f32, range: f32, intensity: f32) gpu.Light3d {
+    return .{ .position = .{ x, y, z }, .range = range, .intensity = intensity };
+}
+
+test "light selection: invalid and out-of-reach lights are dropped, the strongest N stay, the order is deterministic" {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    // The fog disc: centre (10, 0), radius 8, ground 0, 1.2 m tall.
+    const centre: [2]f32 = .{ 10, 0 };
+    var spot_nan = lamp(10, 1, 0, 5, 1);
+    spot_nan.kind = .spot;
+    spot_nan.direction = .{ nan, 0, 0 };
+    var bad_colour = lamp(10, 1, 0, 5, 1);
+    bad_colour.color = .{ 1, inf, 1 };
+    var overflow = lamp(10, 1, 0, 5, 3e38);
+    overflow.color = .{ 4, 4, 4 };
+    const list = [_]gpu.Light3d{
+        lamp(nan, 1, 0, 5, 1), // non-finite position
+        lamp(10, 1, 0, nan, 1), // non-finite range
+        lamp(10, 1, 0, 0, 1), // range 0
+        lamp(10, 1, 0, -2, 1), // negative range
+        lamp(10, 1, 0, 5, -1), // negative intensity
+        lamp(10, 1, 0, 5, inf),
+        spot_nan,
+        bad_colour,
+        overflow,
+        lamp(10, 1, 0, 5, 0), // dark
+        lamp(40, 1, 0, 5, 1), // 22 m past the rim, range 5
+        lamp(10, 30, 0, 5, 1), // far above the layer
+        lamp(10, -9, 0, 5, 1), // far below it
+        lamp(20, 1, 0, 5, 1), // 2 m from the rim: its sphere reaches in
+    };
+    const pick = env.selectLights(&list, centre, 8, 0, 1.2);
+    try testing.expectEqual(@as(u32, list.len), pick.considered);
+    try testing.expectEqual(@as(u32, 1), pick.count);
+    try testing.expectEqual(@as(f32, 20), pick.lights[0].pos[0]);
+    try testing.expectEqual(@as(f32, 1.0 / 5.0), pick.lights[0].pos[3]);
+    try testing.expectEqual(@as(f32, 0), pick.lights[0].axis[3]); // a point light
+
+    // More than N: the strongest N by intensity / (1 + d^2 / range^2), in that order, and the same on every call.
+    var many: [env.fog_max_lights + 6]gpu.Light3d = undefined;
+    for (&many, 0..) |*l, i| l.* = lamp(10, 0.5, 0, 6, 1 + @as(f32, @floatFromInt(i)) * 0.25);
+    const top = env.selectLights(&many, centre, 8, 0, 1.2);
+    try testing.expectEqual(@as(u32, env.fog_max_lights), top.count);
+    try testing.expectEqual(@as(u32, many.len), top.considered);
+    for (top.lights[0..top.count], 0..) |l, i| {
+        // Colour is intensity times colour, strongest first: the six weakest (indices 0 to 5) are dropped.
+        try testing.expectEqual(1 + @as(f32, @floatFromInt(many.len - 1 - i)) * 0.25, l.col[0]);
+    }
+    const again = env.selectLights(&many, centre, 8, 0, 1.2);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&top), std.mem.asBytes(&again));
+
+    // Equal scores (the same strength and place, a marker in the green channel): the earlier lights keep their slots in order and the last is dropped.
+    var ties: [env.fog_max_lights + 1]gpu.Light3d = undefined;
+    for (&ties, 0..) |*l, i| {
+        l.* = lamp(10, 0.5, 0, 6, 2);
+        l.color = .{ 1, 0.01 * @as(f32, @floatFromInt(i + 1)), 0 };
+    }
+    const tie_pick = env.selectLights(&ties, centre, 8, 0, 1.2);
+    try testing.expectEqual(@as(u32, env.fog_max_lights), tie_pick.count);
+    for (tie_pick.lights[0..tie_pick.count], 0..) |l, i| try testing.expectApproxEqAbs(0.02 * @as(f32, @floatFromInt(i + 1)), l.col[1], 1e-5);
+
+    // A nearer light beats a farther one of the same power, and a spot light packs the renderer's cone terms.
+    var spot = lamp(10, 1, 0, 6, 2);
+    spot.kind = .spot;
+    spot.direction = .{ 0, -2, 0 };
+    spot.inner_angle = 0.2;
+    spot.outer_angle = 0.5;
+    const pair = [_]gpu.Light3d{ lamp(16, 1, 0, 6, 2), spot };
+    const ordered = env.selectLights(&pair, centre, 8, 0, 1.2);
+    try testing.expectEqual(@as(u32, 2), ordered.count);
+    try testing.expectEqual(@as(f32, 10), ordered.lights[0].pos[0]);
+    const scale = 1 / (@cos(@as(f32, 0.2)) - @cos(@as(f32, 0.5)));
+    try testing.expectApproxEqAbs(scale, ordered.lights[0].axis[3], 1e-3);
+    try testing.expectApproxEqAbs(-@cos(@as(f32, 0.5)) * scale, ordered.lights[0].col[3], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, -1), ordered.lights[0].axis[1], 1e-6); // normalised
+    // No lights, no pick.
+    try testing.expectEqual(@as(u32, 0), env.selectLights(&.{}, centre, 8, 0, 1.2).count);
+}
+
 test "the noise texture is seamless, spans the range, and is the same bytes for a seed" {
     const a = testing.allocator;
     const n = env.gfog_noise_size;
@@ -696,4 +825,260 @@ test "ground fog frames are allocation free once warm and create no GPU object m
     }
     try drawer.wait();
     try testing.expectEqual(@as(u32, 1), fx.stats(&drawer).scenes);
+}
+
+// -- G3-4e: lights in the fog and flow advection ------------------------------------------------------------------------------
+
+/// A grey, flat fog (lighting 0) whose pixels brighten where a light scatters in it, over the floor, seen from the top.
+fn glowFog() Fog {
+    var f = solidFog();
+    f.color = .{ 0.15, 0.15, 0.15 };
+    f.light_glow = 1;
+    return f;
+}
+
+fn withLights(scene: gpu.Scene3d, lights: []const gpu.Light3d) gpu.Scene3d {
+    var out = scene;
+    out.lights = lights;
+    return out;
+}
+
+test "a light inside the fog brightens it nearby with light_glow, and nothing changes with the gain at 0 or no light picked" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const cam = topDown();
+    const lamps = [_]gpu.Light3d{lamp(0, 0.5, 0, 2.2, 0.15)};
+    var f = glowFog();
+    const off_gain = blk: {
+        var g = f;
+        g.light_glow = 0;
+        break :blk try shoot(rig, withLights(floorScene(cam, &list, g), &lamps));
+    };
+    try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).fx_scenes);
+    try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).lights_considered); // gains 0: nothing looked at
+    // (A lit scene with a gain of 0 is the same picture as a scene with no light at all, for the fog.)
+    f.light_glow = 0;
+    const no_lamp = try shoot(rig, floorScene(cam, &list, f));
+    try testing.expect(sameShot(&off_gain, &no_lamp));
+    const glow = try shoot(rig, withLights(floorScene(cam, &list, glowFog()), &lamps));
+    const st = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 1), st.fx_scenes);
+    try testing.expectEqual(@as(u32, 1), st.lights_considered);
+    try testing.expectEqual(@as(u32, 1), st.lights_selected);
+    try testing.expectEqual(@as(u32, 0), st.lights_dropped);
+    // Brighter around the lamp, and the same far from it (the lamp reaches 2.2 m; the view's corners are 4 m out).
+    const mid = size / 2;
+    try testing.expect(lift(&glow, &off_gain, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
+    try testing.expectEqual(@as(i64, 0), lift(&glow, &off_gain, 0, 0, 12, 12));
+    try testing.expectEqual(@as(i64, 0), lift(&glow, &off_gain, size - 12, size - 12, size, size));
+    // A light that cannot reach the fog is not picked: the plain pipelines, the same bytes as no light.
+    const far = [_]gpu.Light3d{lamp(60, 0.5, 0, 2.2, 3)};
+    const none = try shoot(rig, withLights(floorScene(cam, &list, glowFog()), &far));
+    try testing.expect(sameShot(&none, &off_gain));
+    const st_far = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 0), st_far.fx_scenes);
+    try testing.expectEqual(@as(u32, 1), st_far.lights_considered);
+    try testing.expectEqual(@as(u32, 0), st_far.lights_selected);
+    try testing.expectEqual(@as(u32, 1), st_far.lights_dropped);
+    // A smaller glow gain is dimmer.
+    var less = glowFog();
+    less.light_glow = 0.3;
+    const dim = try shoot(rig, withLights(floorScene(cam, &list, less), &lamps));
+    try testing.expect(lift(&dim, &off_gain, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
+    try testing.expect(lift(&glow, &dim, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
+}
+
+test "light_diffuse lights the fog's surface, and a neutral FX draw is the plain picture to the byte" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const cam = topDown();
+    var f = solidFog();
+    f.color = .{ 0.15, 0.15, 0.15 };
+    f.lighting = 1;
+    const lamps = [_]gpu.Light3d{lamp(0, 1.4, 0, 3, 3)};
+    const plain = try shoot(rig, withLights(floorScene(cam, &list, f), &lamps));
+    var d = f;
+    d.light_diffuse = 1;
+    const diffuse = try shoot(rig, withLights(floorScene(cam, &list, d), &lamps));
+    const mid = size / 2;
+    try testing.expect(lift(&diffuse, &plain, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
+    try testing.expectEqual(@as(i64, 0), lift(&diffuse, &plain, 0, 0, 10, 10));
+    // A spot that points away from everything in view lights nothing: the FX variant draws (counted) and matches the plain pipeline.
+    var away = lamp(0, 1.4, 0, 3, 3);
+    away.kind = .spot;
+    away.direction = .{ 0, 1, 0 };
+    away.inner_angle = 0.1;
+    away.outer_angle = 0.2;
+    const away_list = [_]gpu.Light3d{away};
+    var g = f;
+    g.light_diffuse = 1;
+    g.light_glow = 1;
+    const neutral = try shoot(rig, withLights(floorScene(cam, &list, g), &away_list));
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).fx_scenes);
+    const baseline = try shoot(rig, withLights(floorScene(cam, &list, f), &away_list));
+    try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).fx_scenes);
+    try testing.expect(sameShot(&neutral, &baseline));
+}
+
+test "the sun-shadow FX variant: a neutral FX draw matches the plain lit fog, and a light glows in the shadowed fog" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.color = .{ 0.15, 0.15, 0.15 };
+    f.lighting = 1;
+    f.shadows = true;
+    const cascades: gpu.Shadows3d = .{ .cascades = 2, .sun_resolution = 512, .max_distance = 40 };
+    const cam = topDown();
+    var away = lamp(0, 1.4, 0, 3, 3);
+    away.kind = .spot;
+    away.direction = .{ 0, 1, 0 };
+    away.inner_angle = 0.1;
+    away.outer_angle = 0.2;
+    const away_list = [_]gpu.Light3d{away};
+    const baseline = try shoot(rig, withLights(shadowScene(cam, &list, f, cascades), &away_list));
+    var g = f;
+    g.light_glow = 1;
+    g.light_diffuse = 1;
+    const neutral = try shoot(rig, withLights(shadowScene(cam, &list, g, cascades), &away_list));
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).fx_scenes);
+    try testing.expect(sameShot(&neutral, &baseline));
+    const lamps = [_]gpu.Light3d{lamp(0, 0.5, 0, 2.2, 0.15)};
+    const plain = try shoot(rig, withLights(shadowScene(cam, &list, f, cascades), &lamps));
+    var glowing = f;
+    glowing.light_glow = 1;
+    const glow = try shoot(rig, withLights(shadowScene(cam, &list, glowing, cascades), &lamps));
+    const mid = size / 2;
+    try testing.expect(lift(&glow, &plain, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
+    try testing.expectEqual(@as(i64, 0), lift(&glow, &plain, 0, 0, 12, 12));
+}
+
+/// A 4 x 4 field texture whose velocity (GB, 8 bits so it cannot be negative) is `g` and `b` out of 255 and that carves nothing.
+fn flowTexture(rig: *Rig, g: u8, b: u8) !gpu.Texture {
+    var px: [4 * 4 * 4]u8 = undefined;
+    for (0..16) |i| px[i * 4 ..][0..4].* = .{ 0, g, b, 255 };
+    return rig.drawer.loadRgba(&px, 4, 4, 16);
+}
+
+test "flow advects the fog along the field's velocity: pixels change with the gain, not at 0, not without a field or velocity" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const cam = topDown();
+    const moving = try flowTexture(rig, 160, 100);
+    const still = try flowTexture(rig, 0, 0);
+    // A thin fog, so the hills show in the opacity (a saturated one would hide any shift).
+    var f = white_fog;
+    f.fog_height = 1;
+    f.density = 3;
+    f.coverage_softness = 0.01;
+    f.time = 5;
+    f.field = .{ .texture = moving, .rect = .{ -50, -50, 50, 50 } };
+    const off = try shoot(rig, floorScene(cam, &list, f));
+    try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).fx_scenes);
+    var on = f;
+    on.flow = 1;
+    const flowing = try shoot(rig, floorScene(cam, &list, on));
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).fx_scenes);
+    try testing.expect(!sameShot(&off, &flowing));
+    // Deterministic: the same clock, the same pixels; another clock, another picture.
+    const again = try shoot(rig, floorScene(cam, &list, on));
+    try testing.expect(sameShot(&flowing, &again));
+    var later = on;
+    later.time = 5.4;
+    try testing.expect(!sameShot(&flowing, &try shoot(rig, floorScene(cam, &list, later))));
+    // A gain of 0 is the plain fog's bytes (the same as before the feature); so is no field, and a field with no velocity.
+    var zero = on;
+    zero.flow = 0;
+    try testing.expect(sameShot(&off, &try shoot(rig, floorScene(cam, &list, zero))));
+    var no_field = on;
+    no_field.field = null;
+    var plain_no_field = f;
+    plain_no_field.field = null;
+    const nf = try shoot(rig, floorScene(cam, &list, no_field));
+    try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).fx_scenes);
+    try testing.expect(sameShot(&nf, &try shoot(rig, floorScene(cam, &list, plain_no_field))));
+    var calm = on;
+    calm.field = .{ .texture = still, .rect = .{ -50, -50, 50, 50 } };
+    var calm_off = calm;
+    calm_off.flow = 0;
+    const calm_shot = try shoot(rig, floorScene(cam, &list, calm));
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).fx_scenes); // the FX variant draws, and leaves the picture alone
+    try testing.expect(sameShot(&calm_shot, &try shoot(rig, floorScene(cam, &list, calm_off))));
+    // The displacement is compressed: a huge gain moves the noise no further than flow_max, so it is the same picture as a modest gain
+    // that already saturates, up to a few levels.
+    var strong = on;
+    strong.flow = 16;
+    strong.flow_max = 0.05;
+    var weaker = strong;
+    weaker.flow = 8;
+    const s1 = try shoot(rig, floorScene(cam, &list, strong));
+    const s2 = try shoot(rig, floorScene(cam, &list, weaker));
+    var worst: u32 = 0;
+    var i: usize = 0;
+    while (i < s1.len) : (i += 4) worst = @max(worst, @abs(@as(i32, s1[i + 1]) - @as(i32, s2[i + 1])));
+    try testing.expect(worst < 40);
+}
+
+test "the FX pipelines warmed by the hint create nothing mid-frame, and allocate nothing once warm" {
+    var device = try base.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const floor_bytes = try host.shapes.plane(testing.allocator, 100, 1, blackMaterial(), &.{});
+    defer testing.allocator.free(floor_bytes);
+    const floor = try drawer.loadMesh(floor_bytes, null);
+    var px: [4 * 4 * 4]u8 = undefined;
+    for (0..16) |i| px[i * 4 ..][0..4].* = .{ 0, 160, 100, 255 };
+    const tex = try drawer.loadRgba(&px, 4, 4, 16);
+    var fx = env.GroundFogEffect.init(counter.allocator());
+    defer fx.deinit();
+    base.active = &fx;
+    try drawer.prepare3d();
+    try fx.prepare(&drawer, .{ .shadows = false, .viewport = .{ size, size }, .fx = true });
+    const list = [_]gpu.Instance3d{.{ .mesh = floor }};
+    const lamps = [_]gpu.Light3d{ lamp(0, 0.5, 0, 3, 2), lamp(1, 0.5, 1, 3, 2) };
+    const counters = gpu.gpu_counters;
+    {
+        // (With the lights: the scene path's own light lists grow on their first frame too.)
+        const bare = [_]gpu.Layer{.{ .scene3d = withLights(floorScene(grazing(), &list, null), &lamps) }};
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        _ = try drawer.render(target, .{ .layers = &bare });
+    }
+    for (0..16) |t| {
+        const x: f32 = @floatFromInt(t);
+        var fog = white_fog;
+        fog.time = x * 0.3;
+        fog.field = .{ .texture = tex, .rect = .{ -5, -5, 5, 5 } };
+        fog.flow = if (t % 2 == 0) 1 else 0;
+        fog.light_glow = if (t % 3 == 0) 1 else 0;
+        fog.light_diffuse = if (t % 4 == 0) 1 else 0;
+        const scene = withLights(floorScene(grazing(), &list, fog), &lamps);
+        const layers = [_]gpu.Layer{.{ .scene3d = scene }};
+        if (t == 8) try drawer.wait();
+        const allocations = counter.allocations;
+        const resizes = counter.resize_index;
+        const before = counters.*;
+        {
+            gpu.Guard.compose_open = true;
+            defer gpu.Guard.compose_open = false;
+            _ = try drawer.render(target, .{ .layers = &layers });
+        }
+        try testing.expectEqual(allocations, counter.allocations);
+        try testing.expectEqual(resizes, counter.resize_index);
+        try testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+        try testing.expectEqual(before.textures_created, counters.textures_created);
+    }
+    try drawer.wait();
 }

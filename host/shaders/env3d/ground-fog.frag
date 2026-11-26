@@ -54,6 +54,24 @@ float sunShadowAt(vec3 world, vec3 n, float n_dot_l, float depth) {
 }
 #endif
 
+#ifdef FX
+// pbr.frag's light falloff (the windowed inverse square, softened by `core`) and spot cone for the light at fx_lights[3 * i].
+float fxAtten(int i, vec3 to_light, float core) {
+    vec4 a = fx_lights[i * 3];
+    vec4 b = fx_lights[i * 3 + 1];
+    vec4 c = fx_lights[i * 3 + 2];
+    float dist2 = dot(to_light, to_light);
+    float ratio = dist2 * a.w * a.w;
+    float window = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+    float atten = window * window / (dist2 + core);
+    if (c.w > 0.0) {
+        float cone = clamp(dot(-to_light, c.xyz) * inversesqrt(max(dist2, 1e-8)) * c.w + b.w, 0.0, 1.0);
+        atten *= cone * cone;
+    }
+    return atten;
+}
+#endif
+
 float viewDepth(float z) {
     return (z * clip_map.w - clip_map.y) / (clip_map.x - z * clip_map.z);
 }
@@ -110,6 +128,29 @@ void main() {
     }
     vec3 ambient = mix(ground.rgb, sky.rgb, n.y * 0.5 + 0.5);
     vec3 c = tint.rgb * shading.x * (sun_light + ambient) + tint.rgb * (1.0 - shading.x);
+#ifdef FX
+    int n_lights = min(int(fx_phase.z), 16);
+    if (n_lights > 0) {
+        // The lights near the fog (the top few of the scene's, chosen on the CPU): a wrapped Lambert on the surface like the sun's, and an
+        // in-scatter glow evaluated inside the column with a softer core so a lantern does not hot-spot. Unshadowed.
+        vec3 diffuse = vec3(0.0);
+        vec3 glow = vec3(0.0);
+        vec3 inside = vec3(v_world.x, look.y + 0.02 + fx_light.z * layer, v_world.z);
+        for (int i = 0; i < n_lights; ++i) {
+            vec3 colour = fx_lights[i * 3 + 1].rgb;
+            vec3 lp = fx_lights[i * 3].xyz;
+            if (fx_light.x > 0.0) {
+                vec3 to_light = lp - v_world;
+                float atten = fxAtten(i, to_light, 0.0625);
+                float l_dot = dot(n, to_light) * inversesqrt(max(dot(to_light, to_light), 1e-8));
+                diffuse += colour * atten * (clamp(l_dot, -1.0, 1.0) + 1.0) * 0.25;
+            }
+            if (fx_light.y > 0.0) glow += colour * fxAtten(i, lp - inside, max(fx_light.w, 1e-3));
+        }
+        vec3 albedo = mix(vec3(1.0), tint.rgb / max(max(tint.r, max(tint.g, tint.b)), 1e-4), 0.5);
+        c += tint.rgb * shading.x * fx_light.x * diffuse + albedo * glow * fx_light.y;
+    }
+#endif
     if (dfog.color.w > 0.0) c = mix(c, dfog.color.rgb, classicFogFactor(dfog, v_world));
     out_color = vec4(encodeOut(c), alpha);
 }

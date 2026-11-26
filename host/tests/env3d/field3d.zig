@@ -1,0 +1,246 @@
+//! GPU tests of the interaction field's crowd splat and landing poof (docs/3d.md "Interaction field (G3-5a)"): they run the real passes on the
+//! test device (lavapipe in CI) and read the state texture back (RGBA16F, so alpha, which the debug view hides, can be checked).
+const std = @import("std");
+const host = @import("gk_host");
+const gpu = host.gpu;
+const sdl = host.sdl;
+const field = @import("../../src/env3d/field3d.zig");
+const rig = @import("rig.zig");
+const testing = std.testing;
+
+const res = 128;
+const dt = 1.0 / 60.0;
+
+/// The tools of one field test: a drawer and an offscreen target, and the readback of a field's state.
+const Lab = struct {
+    device: gpu.Device,
+    drawer: gpu.Drawer,
+    target: gpu.Offscreen,
+
+    fn init(a: std.mem.Allocator) !*Lab {
+        var device = try rig.gpuDevice();
+        errdefer sdl.SDL_Quit();
+        errdefer device.deinit();
+        const l = try a.create(Lab);
+        errdefer a.destroy(l);
+        l.device = device;
+        l.drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 64 });
+        errdefer l.drawer.deinit();
+        l.target = try gpu.Offscreen.init(device, 16, 16);
+        return l;
+    }
+
+    fn deinit(l: *Lab, a: std.mem.Allocator) void {
+        l.drawer.wait() catch {};
+        l.target.deinit();
+        l.drawer.deinit();
+        l.device.deinit();
+        sdl.SDL_Quit();
+        a.destroy(l);
+    }
+
+    /// One frame that carries only the field's layer.
+    fn step(l: *Lab, f: *field.Field) !void {
+        const layers = [_]gpu.Layer{f.layer()};
+        _ = try l.drawer.render(l.target, .{ .layers = &layers });
+    }
+
+    /// The newest state, `res * res * 4` floats (R carved, G and B velocity, A reserved).
+    fn state(l: *Lab, f: *field.Field, out: []f32) !void {
+        try l.drawer.wait();
+        const bytes = res * res * 8;
+        const transfer = try l.device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, bytes);
+        defer sdl.SDL_ReleaseGPUTransferBuffer(l.device.handle, transfer);
+        const cmd = try l.device.command();
+        const pass = sdl.SDL_BeginGPUCopyPass(cmd);
+        sdl.SDL_DownloadFromGPUTexture(pass, &.{ .texture = f.texture().handle, .w = res, .h = res, .d = 1 }, &.{ .transfer_buffer = transfer });
+        sdl.SDL_EndGPUCopyPass(pass);
+        const fence = l.device.submitFenced(cmd) orelse return error.GpuSubmit;
+        defer sdl.SDL_ReleaseGPUFence(l.device.handle, fence);
+        if (!l.device.waitFence(fence)) return error.GpuWait;
+        const raw = sdl.SDL_MapGPUTransferBuffer(l.device.handle, transfer, false) orelse return error.TransferMap;
+        defer sdl.SDL_UnmapGPUTransferBuffer(l.device.handle, transfer);
+        const halves: [*]const u16 = @ptrCast(@alignCast(raw));
+        for (out, 0..) |*v, i| v.* = @floatCast(@as(f16, @bitCast(halves[i])));
+    }
+};
+
+/// The state's texel under world (x, z) in the window `r`, as four floats.
+fn texel(out: []const f32, r: [4]f32, size: f32, x: f32, z: f32) [4]f32 {
+    const i: usize = @intFromFloat(@floor((x - r[0]) / size * res));
+    const j: usize = @intFromFloat(@floor((z - r[1]) / size * res));
+    return out[(j * res + i) * 4 ..][0..4].*;
+}
+
+const cols = 14;
+const rows = 12;
+const count = cols * rows;
+const spacing = 1.6;
+
+/// A 14 x 12 grid of points 1.6 m apart (168: well past the 64 stamps) around the origin.
+fn grid(out: *[count][2]f32) void {
+    for (out, 0..) |*p, i| p.* = .{ (@as(f32, @floatFromInt(i % cols)) - 6.5) * spacing, (@as(f32, @floatFromInt(i / cols)) - 5.5) * spacing };
+}
+
+test "a crowd beyond the 64 stamps carves texels under its points, leaves the gaps, and never writes alpha" {
+    const a = testing.allocator;
+    const l = try Lab.init(a);
+    defer l.deinit(a);
+    var f = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 256 });
+    defer {
+        l.drawer.wait() catch {};
+        f.deinit();
+    }
+    try testing.expect(f.stats().crowd_enabled);
+    var pts: [count][2]f32 = undefined;
+    grid(&pts);
+    for (0..30) |_| {
+        f.begin(.{ 0, 0 }, dt);
+        f.crowd(&pts, 0.3, 1);
+        try l.step(&f);
+    }
+    const st = f.stats();
+    try testing.expectEqual(@as(u32, count), st.crowd_points);
+    try testing.expectEqual(@as(u32, 0), st.crowd_dropped);
+    try testing.expectEqual(@as(u32, 0), st.stamps);
+    const out = try a.alloc(f32, res * res * 4);
+    defer a.free(out);
+    try l.state(&f, out);
+    // Every point's texel is mostly carved; the middle of a gap (1.13 m from each of four points) is not.
+    var carved: usize = 0;
+    for (pts) |p| {
+        const t = texel(out, f.rect(), 24, p[0], p[1]);
+        if (t[0] > 0.6) carved += 1;
+    }
+    try testing.expectEqual(@as(usize, count), carved);
+    var gap_max: f32 = -1;
+    for (0..cols - 1) |i| {
+        for (0..rows - 1) |j| {
+            const t = texel(out, f.rect(), 24, (@as(f32, @floatFromInt(i)) - 6) * spacing, (@as(f32, @floatFromInt(j)) - 5) * spacing);
+            gap_max = @max(gap_max, t[0]);
+        }
+    }
+    try testing.expect(gap_max < 0.3);
+    // Alpha is reserved: not one texel of the whole window has it written.
+    var alpha: f32 = 0;
+    for (0..res * res) |i| alpha = @max(alpha, @abs(out[i * 4 + 3]));
+    try testing.expectEqual(@as(f32, 0), alpha);
+    // Everything is finite and within the sim's clamps.
+    for (out) |v| try testing.expect(std.math.isFinite(v) and @abs(v) <= 1.0001);
+}
+
+test "a moving crowd stirs the flow along its motion and a standing one does not add any" {
+    const a = testing.allocator;
+    const l = try Lab.init(a);
+    defer l.deinit(a);
+    var pts: [count][2]f32 = undefined;
+    var prev: [count][2]f32 = undefined;
+    grid(&pts);
+    // Walking toward +x at 4 m/s: the previous position is 4 / 60 m behind.
+    for (pts, &prev) |p, *q| q.* = .{ p[0] - 4.0 * dt, p[1] };
+    const out = try a.alloc(f32, res * res * 4);
+    defer a.free(out);
+    var mean: [2]f32 = undefined;
+    for ([2]bool{ true, false }) |moving| {
+        var lab_field = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 256, .params = .{ .refill = 0.2 } });
+        defer {
+            l.drawer.wait() catch {};
+            lab_field.deinit();
+        }
+        for (0..20) |_| {
+            lab_field.begin(.{ 0, 0 }, dt);
+            if (moving) lab_field.crowdMoving(&pts, &prev, 0.35, 1) else lab_field.crowd(&pts, 0.35, 1);
+            try l.step(&lab_field);
+        }
+        try l.state(&lab_field, out);
+        var sum: [2]f32 = .{ 0, 0 };
+        for (pts) |p| {
+            const t = texel(out, lab_field.rect(), 24, p[0], p[1]);
+            sum[0] += t[1];
+            sum[1] += @abs(t[2]);
+        }
+        var alpha: f32 = 0;
+        for (0..res * res) |i| alpha = @max(alpha, @abs(out[i * 4 + 3]));
+        try testing.expectEqual(@as(f32, 0), alpha);
+        for (out) |v| try testing.expect(std.math.isFinite(v));
+        // The speed stays under the sim's own clamp.
+        for (0..res * res) |i| try testing.expect(@abs(out[i * 4 + 1]) <= 0.5001 and @abs(out[i * 4 + 2]) <= 0.5001);
+        if (moving) mean = .{ sum[0] / count, sum[1] / count } else {
+            // A standing crowd carves; its mean flow along x is far below the walking one's.
+            try testing.expect(mean[0] > 0.02);
+            try testing.expect(@abs(sum[0] / count) < mean[0] * 0.25);
+        }
+    }
+}
+
+test "no crowd capacity creates nothing and leaves the field exactly as it was" {
+    const a = testing.allocator;
+    const l = try Lab.init(a);
+    defer l.deinit(a);
+    var plain = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res });
+    defer {
+        l.drawer.wait() catch {};
+        plain.deinit();
+    }
+    var armed = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 64 });
+    defer {
+        l.drawer.wait() catch {};
+        armed.deinit();
+    }
+    try testing.expect(plain.crowd_gpu == null and !plain.stats().crowd_enabled);
+    try testing.expect(armed.crowd_gpu != null);
+    // A crowd call on the field without one is counted and harmless.
+    var pts: [count][2]f32 = undefined;
+    grid(&pts);
+    const one = try a.alloc(f32, res * res * 4);
+    defer a.free(one);
+    const two = try a.alloc(f32, res * res * 4);
+    defer a.free(two);
+    for (0..25) |n| {
+        for ([2]*field.Field{ &plain, &armed }) |f| {
+            f.begin(.{ 0, 0 }, dt);
+            f.disc(.{ .center = .{ 2, 1 }, .radius = 1.5 });
+            f.capsule(.{ .from = .{ -3, 0 }, .to = .{ -3 + 0.1 * @as(f32, @floatFromInt(n)), 0 }, .radius = 0.6 });
+            f.burst(.{ .center = .{ 0, -4 }, .life = 0.3 });
+            if (f == &plain) f.crowd(&pts, 0.3, 1);
+            try l.step(f);
+        }
+    }
+    try testing.expectEqual(@as(u32, count), plain.stats().crowd_dropped);
+    try testing.expectEqual(@as(u32, 0), plain.stats().crowd_points);
+    try l.state(&plain, one);
+    try l.state(&armed, two);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(one), std.mem.sliceAsBytes(two));
+}
+
+test "a landing poof heaps fog up at the rim; without a pile the ring is what it was" {
+    const a = testing.allocator;
+    const l = try Lab.init(a);
+    defer l.deinit(a);
+    const out = try a.alloc(f32, res * res * 4);
+    defer a.free(out);
+    var lowest: [2]f32 = undefined;
+    for ([2]f32{ 0, 0.6 }, 0..) |pile, k| {
+        var f = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res });
+        defer {
+            l.drawer.wait() catch {};
+            f.deinit();
+        }
+        var min_r: f32 = 0;
+        for (0..24) |n| {
+            f.begin(.{ 0, 0 }, dt);
+            if (n == 0) {
+                var b = field.Core.poofBurst(.{ 0, 0 }, 0.6, 8);
+                b.pile = pile;
+                f.burst(b);
+            }
+            try l.step(&f);
+            try l.state(&f, out);
+            for (0..res * res) |i| min_r = @min(min_r, out[i * 4]);
+        }
+        lowest[k] = min_r;
+    }
+    // Both piled something (the shove of the ring); the poof piles clearly more, and never past the sim's -1.
+    try testing.expect(lowest[1] < lowest[0] - 0.05);
+    try testing.expect(lowest[1] >= -1.0001);
+}

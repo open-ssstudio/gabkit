@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 55019061dc0c78fffb3c806734e05a950763abc4ca61fe11dd7c667ee675e475
+// GabKit source SHA-256: 8611d5626e7cc047e97c8cb5c00410ab2bce8b5f57d3578f3ab9d1522bd8372d
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -182,6 +182,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _37 [[buffer
                 float param_31 = s1.x;
                 float param_32 = rd0;
                 carved = mix(carved, 1.0, ((1.0 - sstep(param_30, param_31, param_32)) * s1.y) * burst_k);
+                if (s2.z > 0.0)
+                {
+                    carved = mix(carved, -s2.z, (ring * s1.y) * burst_k);
+                }
             }
         }
     }

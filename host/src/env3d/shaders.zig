@@ -2,6 +2,10 @@
 pub const ground_fog_vertex = .{ @embedFile("../../shaders/env3d/ground-fog.vert.spv"), @embedFile("../../shaders/env3d/ground-fog.vert.msl") };
 pub const ground_fog = .{ @embedFile("../../shaders/env3d/ground-fog.frag.spv"), @embedFile("../../shaders/env3d/ground-fog.frag.msl") };
 pub const ground_fog_lit = .{ @embedFile("../../shaders/env3d/ground-fog-lit.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-lit.frag.msl") };
+/// The FX variants (G3-4e: flow advection and the lights in the fog): the same fog with the appended uniform block.
+pub const ground_fog_fx_vertex = .{ @embedFile("../../shaders/env3d/ground-fog-fx.vert.spv"), @embedFile("../../shaders/env3d/ground-fog-fx.vert.msl") };
+pub const ground_fog_fx = .{ @embedFile("../../shaders/env3d/ground-fog-fx.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-fx.frag.msl") };
+pub const ground_fog_fx_lit = .{ @embedFile("../../shaders/env3d/ground-fog-fx-lit.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-fx-lit.frag.msl") };
 /// The interaction field (docs/3d.md "Interaction field (G3-5a)"): the sim step and the debug view of its state.
 pub const field_sim = .{ @embedFile("../../shaders/env3d/field-sim.frag.spv"), @embedFile("../../shaders/env3d/field-sim.frag.msl") };
 pub const field_debug = .{ @embedFile("../../shaders/env3d/field-debug.frag.spv"), @embedFile("../../shaders/env3d/field-debug.frag.msl") };
@@ -10,3 +14,6 @@ pub const rain_vertex = .{ @embedFile("../../shaders/env3d/rain.vert.spv"), @emb
 pub const splash_vertex = .{ @embedFile("../../shaders/env3d/splash.vert.spv"), @embedFile("../../shaders/env3d/splash.vert.msl") };
 pub const rain = .{ @embedFile("../../shaders/env3d/rain.frag.spv"), @embedFile("../../shaders/env3d/rain.frag.msl") };
 pub const rain_fog = .{ @embedFile("../../shaders/env3d/rain-fog.frag.spv"), @embedFile("../../shaders/env3d/rain-fog.frag.msl") };
+/// The field's crowd splat (instanced discs blended into the state after each sim pass): vertex (instance-rate input, one uniform block) and fragment (one uniform block).
+pub const field_crowd_vertex = .{ @embedFile("../../shaders/env3d/field-crowd.vert.spv"), @embedFile("../../shaders/env3d/field-crowd.vert.msl") };
+pub const field_crowd = .{ @embedFile("../../shaders/env3d/field-crowd.frag.spv"), @embedFile("../../shaders/env3d/field-crowd.frag.msl") };

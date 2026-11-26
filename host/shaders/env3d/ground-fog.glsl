@@ -29,19 +29,46 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     vec4 splits;     // the far view depth of each cascade
     vec4 shadow_bias; // x: normal offset in texels, y: offset toward the light in texels, zw: 1 / atlas size
     ClassicFog dfog;  // the scene's classic distance fog (color.w == 0: off), which the fog surface takes like any other surface
+#ifdef FX
+    // G3-4e, the FX variants only (the block above is unchanged): flow-map advection and the lights in the fog.
+    vec4 fx_flow;     // x: flow gain (0: off), y: period (s), z: largest displacement (m), w: weight of phase b
+    vec4 fx_phase;    // x: phase a (0..1), y: phase b, z: light count
+    vec4 fx_light;    // x: diffuse gain, y: glow gain, z: glow height (fraction of the layer), w: glow core (m^2)
+    vec4 fx_lights[48]; // 16 lights of 3 vec4s: xyz position, w 1 / range; rgb colour * intensity, w spot offset; xyz spot axis, w spot scale (> 0: a spot)
+#endif
 };
 
 // Level 0 in both stages, as the Godot project's `fog_depth` does (`textureLod(noise_tex, ..., 0.0)`): its fragment taps never use the
 // mip chain either, and a mip would soften the lumps.
 float noiseAt(vec2 uv) { return textureLod(t_noise, uv, 0.0).r; }
 
+#ifdef FX
+// The flow map's displacement (m) of one phase: the field's velocity (m/s) over the phase's age, compressed smoothly towards `fx_flow.z`
+// so a fast flow never stretches the noise.
+vec2 flowOffset(vec2 vel_ms, float phase) {
+    vec2 off = vel_ms * (fx_flow.x * phase * fx_flow.y);
+    return off / (1.0 + length(off) / max(fx_flow.z, 1e-3));
+}
+#endif
+
 // How thick the fog is above the ground at a world point (metres).
 float fogDepth(vec2 world_xz) {
     // The disturbance texture (G3-5's interaction field): R is carved, 0 at rest, 1 cleared, below 0 piled up. The static carvers
     // stand in when there is no texture (the host sends none of them with one).
     float carved = 0.0;
+#ifdef FX
+    vec2 vel = vec2(0.0); // the field's flow in metres per second (GB is uv per second over the window)
+#endif
     vec2 fuv = (world_xz - field.xy) * field.zw;
-    if (field.z > 0.0 && fuv.x >= 0.0 && fuv.x <= 1.0 && fuv.y >= 0.0 && fuv.y <= 1.0) carved = textureLod(t_disturb, fuv, 0.0).r;
+    if (field.z > 0.0 && fuv.x >= 0.0 && fuv.x <= 1.0 && fuv.y >= 0.0 && fuv.y <= 1.0) {
+#ifdef FX
+        vec3 d = textureLod(t_disturb, fuv, 0.0).rgb;
+        carved = d.r;
+        vel = d.gb / max(field.zw, vec2(1e-6));
+#else
+        carved = textureLod(t_disturb, fuv, 0.0).r;
+#endif
+    }
     int carvers = int(screen.w);
     for (int i = 0; i < carvers; ++i) {
         vec4 c = carver[i];
@@ -49,7 +76,21 @@ float fogDepth(vec2 world_xz) {
         carved = max(carved, c.w * (1.0 - smoothstep(0.0, max(c.z, 1e-3), distance(world_xz, c.xy))));
     }
     vec2 p = world_xz * look.z;
+#ifdef FX
+    float n;
+    if (fx_flow.x > 0.0 && dot(vel, vel) > 1e-8) {
+        // Two phases offset by half a period, cross-faded as one resets (a flow map): the noise is carried along the flow.
+        vec2 oa = flowOffset(vel, fx_phase.x) * look.z;
+        vec2 ob = flowOffset(vel, fx_phase.y) * look.z;
+        float n1 = mix(noiseAt(p + drift.xy - oa), noiseAt(p + drift.xy - ob), fx_flow.w);
+        float n2 = mix(noiseAt(p * 1.7 + drift.zw - oa * 1.7), noiseAt(p * 1.7 + drift.zw - ob * 1.7), fx_flow.w);
+        n = n1 * 0.6 + n2 * 0.4;
+    } else {
+        n = noiseAt(p + drift.xy) * 0.6 + noiseAt(p * 1.7 + drift.zw) * 0.4;
+    }
+#else
     float n = noiseAt(p + drift.xy) * 0.6 + noiseAt(p * 1.7 + drift.zw) * 0.4;
+#endif
     float hills = smoothstep(0.2, 0.8, n);
     float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(world_xz * look.w + cover.xy));
     float edge = 1.0 - smoothstep(disc.z - max(disc.w, 1e-3), disc.z, distance(world_xz, disc.xy));

@@ -22,6 +22,9 @@ pub const FieldBurst3d = field3d.Burst;
 pub const FieldStats3d = field3d.Stats;
 /// The stamps one field step takes (`Field3d.capsule`, `disc`, `burst`); the ones past it are counted in `FieldStats3d.dropped`.
 pub const field_max_stamps = field3d.max_stamps;
+/// The crowd splat's limits (`FieldConfig3d.crowd_capacity`, `Field3d.crowd`): points a field takes (at most) and batches a step takes.
+pub const field_max_crowd_capacity = field3d.max_crowd_capacity;
+pub const field_max_crowd_batches = field3d.max_crowd_batches;
 
 /// Ground fog: `GroundFogEffect` is the effect object (one per game); `GroundFog3d` the settings of a scene.
 pub const GroundFogEffect = ground_fog.GroundFogEffect;
@@ -61,6 +64,7 @@ test {
     _ = rain;
     _ = @import("tests/env3d/ground_fog3d.zig");
     _ = @import("tests/env3d/rain3d.zig");
+    _ = @import("tests/env3d/field3d.zig");
 }
 
 test "committed env3d shaders match the recorded SHA-256 digests" {
@@ -76,6 +80,8 @@ test "committed env3d shaders match the recorded SHA-256 digests" {
         .{ "splash.vert", "splash.vert", "rain.glsl" },
         .{ "rain.frag", "rain.frag", "../classic-fog.glsl" },
         .{ "rain-fog.frag", "rain.frag", "../classic-fog.glsl" },
+        .{ "field-crowd.vert", "field-crowd.vert" },
+        .{ "field-crowd.frag", "field-crowd.frag" },
     }) |pair| {
         const name = pair[0];
         const source_name = pair[1];

@@ -265,7 +265,7 @@ done
 # includes the host's shared classic-fog.glsl through -I.
 (
   cd env3d
-  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag field-sim.frag field-debug.frag rain.vert splash.vert rain.frag rain-fog.frag; do
+  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag ground-fog-fx.vert ground-fog-fx.frag ground-fog-fx-lit.frag field-sim.frag field-debug.frag field-crowd.vert field-crowd.frag rain.vert splash.vert rain.frag rain-fog.frag; do
     source=$artifact
     set -- "-I$PWD" "-I$shaders"
     case "$artifact" in
@@ -277,11 +277,24 @@ done
         source=ground-fog.frag
         set -- "$@" -DSHADOW
         ;;
+      # G3-4e: flow advection and fog lights (docs/3d.md "Ground fog (G3-4d)"); the variants without FX stay byte-identical.
+      ground-fog-fx.vert)
+        source=ground-fog.vert
+        set -- "$@" -DFX
+        ;;
+      ground-fog-fx.frag)
+        source=ground-fog.frag
+        set -- "$@" -DFX
+        ;;
+      ground-fog-fx-lit.frag)
+        source=ground-fog.frag
+        set -- "$@" -DFX -DSHADOW
+        ;;
     esac
     "$glslang_bin" --target-env vulkan1.0 -V "$@" "$source" -o "$artifact.spv"
     "$cross_bin" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$artifact.msl"
     case "$artifact" in
-      ground-fog-lit.frag)
+      ground-fog-lit.frag | ground-fog-fx-lit.frag)
         # One uniform block (buffer 0), so the light buffer is the first storage buffer behind it: SDL Metal puts storage after uniforms.
         sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(4\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
         grep -q 'Lit& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
@@ -290,7 +303,7 @@ done
     sed -i '${/^$/d;}' "$artifact.msl"
     python3 ../../scripts/shader-source-hash.py "-I$shaders" "$source" "$artifact"
   done
-  sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* field-sim.frag* field-debug.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* > SHA256SUMS
+  sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* ground-fog-fx.vert* ground-fog-fx.frag* ground-fog-fx-lit.frag* field-sim.frag* field-debug.frag* field-crowd.vert* field-crowd.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* > SHA256SUMS
 )
 mkdir -p "$work/efk-metal"
 for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
