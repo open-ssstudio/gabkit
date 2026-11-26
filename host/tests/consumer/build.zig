@@ -60,6 +60,21 @@ pub fn build(b: *std.Build) void {
         material_check.use_lld = true;
         material_check.use_llvm = true;
     }
+    // `gk_env3d` is an optional module of the host package: one file that imports it through the dependency proves a consumer that pulls the package
+    // by URL or git (only `.paths` of build.zig.zon arrive) still gets it. Built with the consumer, never run.
+    if (!target.result.abi.isAndroid()) {
+        const env3d_check = b.addExecutable(.{ .name = "env3d-check", .root_module = b.createModule(.{
+            .root_source_file = b.path("src/env3d_check.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "gk_host", .module = host_module }, .{ .name = "gk_env3d", .module = dep.module("gk_env3d") } },
+        }) });
+        if (target.result.os.tag == .linux) {
+            env3d_check.use_lld = true;
+            env3d_check.use_llvm = true;
+        }
+        b.installArtifact(env3d_check);
+    }
     if (!target.result.abi.isAndroid()) {
         const run_check = b.addRunArtifact(material_check);
         b.step("material-check", "Register and draw the consumer's own custom sprite material (needs a GPU; skips without one)").dependOn(&run_check.step);

@@ -653,7 +653,7 @@ test "ground fog frames are allocation free once warm and create no GPU object m
     const white: [64]u8 = @splat(255);
     const tex = try drawer.loadRgba(&white, 4, 4, 16);
     // The hint builds the noise, the samplers and the pipeline, so the very first fogged frame creates nothing.
-    var fx = env.GroundFogEffect.init(testing.allocator);
+    var fx = env.GroundFogEffect.init(counter.allocator());
     defer fx.deinit();
     base.active = &fx;
     try drawer.prepare3d();

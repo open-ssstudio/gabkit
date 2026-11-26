@@ -23,6 +23,8 @@ pub const coverage = dev.coverage;
 pub const textureBytes = dev.textureBytes;
 /// The format of the HDR world target (RGBA16F).
 pub const hdr_format = post.hdr_format;
+/// The format of the scene's depth texture (D32, reversed-Z).
+pub const depth_format = s3.depth_format;
 /// A shader of the pair `{ spirv, msl }` the host embeds for each backend.
 pub const shader = pipeline.shader;
 pub const Light = s3.Light;
@@ -103,19 +105,25 @@ pub const FogPass = struct {
 /// render passes on `cmd` (loading `target`, so what the scene drew stays) and creates no GPU object.
 pub const PassParams = struct {
     cmd: *sdl.SDL_GPUCommandBuffer,
-    /// The GPU slot in flight.
-    slot: usize,
+    /// The frame in flight's slot (`Drawer`'s ring), not to be mixed up with `format_slot`.
+    frame_slot: usize,
     frame: u64,
     target: *sdl.SDL_GPUTexture,
     format: sdl.SDL_GPUTextureFormat,
+    /// Which of the renderer's three format slots `format` is (the index into `EnsureParams.formats`): pick the pipeline set by it.
+    format_slot: usize,
     /// The target's size in physical pixels.
     size: [2]u32,
     /// The scene's viewport clipped to the target: x, y, width, height in physical pixels. Set both the viewport and the scissor to it.
     box: [4]i32,
+    /// The scene's viewport as the scene gave it, scaled to the target's physical pixels and not clipped (x, y, width, height; may hang over the
+    /// target's edge): for a size in pixels, such as metres per pixel with `SceneParams.proj_scale` and `viewport[3]`.
+    viewport: [4]f32,
     /// The view-projection cropped to `box` (the one the scene's own draws used), so a world point lands where the scene's did.
     view_proj: [16]f32,
-    /// The scene's depth (D32, reversed-Z: 0 far, 1 near), stored: sample it. Present for an effect that asked `Needs.depth`.
-    depth: *sdl.SDL_GPUTexture,
+    /// The scene's depth (`depth_format`, reversed-Z: 0 far, 1 near), stored: sample it. Set only when some accepted effect of the scene returned
+    /// `Needs.depth` (the depth is not kept for the others); null otherwise.
+    depth: ?*sdl.SDL_GPUTexture,
     /// The output encoding of the target: 0 linear, 1 sRGB, 2 sRGB on the HDR world.
     encoding: f32,
     /// The scene's classic distance fog with `mode[2]` set to `encoding`.
@@ -129,8 +137,8 @@ pub const PassParams = struct {
     resolver: Resolver,
 };
 
-/// What `ensure` is given: the target formats the renderer has built its 3D pipelines for, by slot (RGBA8, the swapchain's, the HDR world's;
-/// `SDL_GPU_TEXTUREFORMAT_INVALID`: not built). Keep an effect's pipelines per slot and rebuild a slot whose format changed (the swapchain's can).
+/// What `ensure` is given: the target formats the renderer has built its 3D pipelines for, by format slot (`PassParams.format_slot`: RGBA8, the swapchain's, the HDR world's;
+/// `SDL_GPU_TEXTUREFORMAT_INVALID`: not built). Keep an effect's pipelines per format slot and rebuild a slot whose format changed (the swapchain's can).
 pub const EnsureParams = struct {
     device: Device,
     formats: [3]sdl.SDL_GPUTextureFormat,
@@ -166,6 +174,8 @@ pub const VTable = struct {
     /// While composing (CPU only; no GPU object may be created): the scene's numbers in, the effect's record for this scene written with
     /// `PayloadWriter.put`. Returns what the draw needs, or null when the effect draws nothing in this scene (settings that cannot show).
     /// `settings` is the pointer of `SceneEffect.settings`, valid for this call only.
+    /// A debug-only check compares `tag` with `SceneEffect.tag` (`typeTag` of the settings type) before the call.
+    tag: usize,
     accept: *const fn (owner: *anyopaque, settings: *const anyopaque, scene: *const SceneParams, out: PayloadWriter) anyerror!?Needs,
     /// At the frame boundary, once per owner for each frame that has an accepted effect of it (and from `Drawer.prepareSceneEffect`):
     /// create the GPU objects for `EnsureParams.formats`. Runs inside `Boundary`, so creation is allowed.
@@ -180,5 +190,12 @@ pub const VTable = struct {
 pub const SceneEffect = struct {
     owner: *anyopaque,
     settings: *const anyopaque,
+    /// `typeTag(T)` of the type `settings` points to; the renderer asserts it equals the vtable's (safe builds only).
+    tag: usize,
     vtable: *const VTable,
 };
+
+/// A tag for a settings type, for `VTable.tag` and `SceneEffect.tag`.
+pub fn typeTag(comptime T: type) usize {
+    return @truncate(std.hash.Wyhash.hash(0, @typeName(T)));
+}

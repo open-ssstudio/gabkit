@@ -31,7 +31,7 @@ const max_depth_targets = 12;
 const max_prims = 8191;
 /// Bucket of a view texture's sides: a view that tweens its size reallocates once per bucket, not once per frame.
 const view_bucket = 64;
-const depth_format = sdl.SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+pub const depth_format = sdl.SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 /// The most bytes of VAT atlas one `loadVat` takes: the guaranteed minimum `maxStorageBufferRange` of Vulkan (128 MiB; Metal
 /// and D3D12 allow more). The atlas is read from a storage buffer (docs/3d.md "VAT crowds"), so this is the device limit.
 const default_max_vat_bytes: usize = 128 << 20;
@@ -776,9 +776,13 @@ const Pipes = struct {
 };
 
 /// An accepted environment effect of a scene: the module's owner and vtable, and where its payload sits in `State.effect_bytes`.
+/// The effects one scene accepted (a range of `State.effects`) and whether any asked for the depth.
+const EffectRange = struct { begin: u32, end: u32, depth: bool };
+
 const EffectRef = struct { owner: *anyopaque, vtable: *const hooks.VTable, at: u32, len: u32 };
 
-/// Capacity `reserve` keeps for effects, so a scene with a few effects allocates nothing once the first frame has run.
+/// Capacity `prepareEffect` reserves for effects and their payloads, so a game that prepares its modules allocates nothing in a frame. Without a prepare the
+/// lists grow once, on the first frame that has effects, and keep their capacity (a frame without effects never reserves).
 const effect_reserve = 8;
 const effect_payload_reserve = 16 << 10;
 
@@ -907,6 +911,8 @@ pub const SceneDraw = struct {
     /// The scene's accepted environment effects: a range of `State.effects`.
     effects_begin: u32 = 0,
     effects_end: u32 = 0,
+    /// An accepted effect asked for the scene's depth (`Needs.depth`): it is stored and `PassParams.depth` is set.
+    effects_depth: bool = false,
     /// The scene keeps its depth for the effects layers after it.
     soft: bool = false,
     /// The occlusion and depth of field the scene was accepted with (sanitised), with what their passes need: the projection
@@ -2155,8 +2161,6 @@ pub const State = struct {
         try s.vertices.ensureUnusedCapacity(s.a, billboards * 4);
         try s.draws.ensureUnusedCapacity(s.a, prims + billboards);
         try s.scenes.ensureUnusedCapacity(s.a, 1);
-        try s.effects.ensureTotalCapacity(s.a, effect_reserve);
-        try s.effect_bytes.ensureTotalCapacity(s.a, effect_payload_reserve);
     }
 
     /// Builds the draw list of one scene for a target of `w` x `h` logical pixels: frustum
@@ -2491,7 +2495,8 @@ pub const State = struct {
         s.stats.draws += draws_end - draws_begin;
         // The environment effects: each module reads the scene's numbers and writes its record (CPU only).
         const proj_m = cam.projectionMatrix().m;
-        const effects = try s.acceptEffects(scene.effects, &.{
+        const none: EffectRange = .{ .begin = @intCast(s.effects.items.len), .end = @intCast(s.effects.items.len), .depth = false };
+        const effects = if (scene.effects.len == 0) none else try s.acceptEffects(scene.effects, &.{
             .frame = s.frame,
             .index = @intCast(s.scenes.items.len),
             .scene = .{
@@ -2554,6 +2559,7 @@ pub const State = struct {
             .cfog_clear = cfog_clear,
             .effects_begin = effects.begin,
             .effects_end = effects.end,
+            .effects_depth = effects.depth,
             .ao = ao_set,
             .dof = dof_set,
             .proj = cam.projectionMatrix().m,
@@ -2566,7 +2572,7 @@ pub const State = struct {
     }
 
     /// Offers the scene to each of its environment effects (`Scene3d.effects`) and keeps the records of those that draw. A failure leaves none of this scene's.
-    fn acceptEffects(s: *State, list: []const hooks.SceneEffect, params: *const hooks.SceneParams) !struct { begin: u32, end: u32, depth: bool } {
+    fn acceptEffects(s: *State, list: []const hooks.SceneEffect, params: *const hooks.SceneParams) !EffectRange {
         const begin: u32 = @intCast(s.effects.items.len);
         const bytes_begin = s.effect_bytes.items.len;
         errdefer {
@@ -2575,6 +2581,7 @@ pub const State = struct {
         }
         var depth = false;
         for (list) |*e| {
+            if (std.debug.runtime_safety) std.debug.assert(e.vtable.tag == e.tag);
             const at = s.effect_bytes.items.len;
             const needs = (try e.vtable.accept(e.owner, e.settings, params, .{ .list = &s.effect_bytes, .a = s.a })) orelse {
                 s.effect_bytes.shrinkRetainingCapacity(at);
@@ -2604,6 +2611,8 @@ pub const State = struct {
 
     /// `Drawer.prepareSceneEffect`: builds what `ensure` makes now, and the readable depth for a viewport of `viewport` pixels.
     pub fn prepareEffect(s: *State, device: dev.Device, owner: *anyopaque, ensure: hooks.EnsureFn, viewport: [2]u32) !void {
+        try s.effects.ensureTotalCapacity(s.a, effect_reserve);
+        try s.effect_bytes.ensureTotalCapacity(s.a, effect_payload_reserve);
         try s.ensureEffect(device, owner, ensure);
         if (viewport[0] > 0 and viewport[1] > 0) _ = try s.depthFor(device, viewport[0], viewport[1], true);
     }
@@ -4488,22 +4497,25 @@ pub const State = struct {
             sdl.SDL_EndGPURenderPass(pass);
             pass_open = false;
             const fog_pass: ?hooks.FogPass = if (fog_texture) |volume| .{ .volume = volume, .sampler = s.fog_sampler.?, .apply = fog_apply } else null;
-            s.encodeEffects(cmd, slot, &scene, target, format, pw, ph, box, view_proj, lit, cfog, fog_pass, solid, resolver);
+            s.encodeEffects(cmd, slot, &scene, target, format, pw, ph, box, vp, view_proj, lit, cfog, fog_pass, solid, resolver);
         }
         return draws;
     }
 
     /// The scene's environment effects, each with the pass parameters (`hooks.PassParams`): the scene's depth is stored, the colour is in `target`.
-    fn encodeEffects(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, target: *sdl.SDL_GPUTexture, format: sdl.SDL_GPUTextureFormat, pw: u32, ph: u32, box: [4]i32, view_proj: [16]f32, lit: bool, cfog: ClassicFogUniform, fog: ?hooks.FogPass, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
-        const depth = scene.depth orelse return;
+    fn encodeEffects(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, target: *sdl.SDL_GPUTexture, format: sdl.SDL_GPUTextureFormat, pw: u32, ph: u32, box: [4]i32, viewport: [4]f32, view_proj: [16]f32, lit: bool, cfog: ClassicFogUniform, fog: ?hooks.FogPass, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
+        // The depth is stored and sampleable only when an effect asked for it (`Needs.depth`); one that did cannot draw without it.
+        const depth: ?*sdl.SDL_GPUTexture = if (scene.effects_depth) (scene.depth orelse return) else null;
         var params: hooks.PassParams = .{
             .cmd = cmd,
-            .slot = slot,
+            .frame_slot = slot,
             .frame = s.frame,
             .target = target,
             .format = format,
+            .format_slot = pipeIndex(format),
             .size = .{ pw, ph },
             .box = box,
+            .viewport = viewport,
             .view_proj = view_proj,
             .depth = depth,
             .encoding = cfog.mode[2],

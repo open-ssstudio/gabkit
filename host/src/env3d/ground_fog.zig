@@ -275,7 +275,8 @@ const PipeSet = struct {
 /// buffer because their resolution was not in `GroundFogHint.resolutions`.
 pub const Stats = struct { scenes: u32 = 0, unindexed: u32 = 0 };
 
-/// The ground fog effect: owns the noise texture, the samplers, the index buffers and the pipelines. One per game (or per drawer); it must not
+/// The ground fog effect: owns the noise texture, the samplers, the index buffers and the pipelines. **One per drawer** (its objects belong to one GPU
+/// device: `ensure` asserts the device does not change, and `stats` answers for that drawer only); it must not
 /// move once a frame holds `effect()`. `prepare` builds everything ahead of the first frame; without it the first fogged frame builds it at the
 /// frame boundary.
 pub const GroundFogEffect = struct {
@@ -294,6 +295,9 @@ pub const GroundFogEffect = struct {
     sets: [3]PipeSet = @splat(.{}),
     /// The grid resolutions `prepare` asked for, built by the next `ensure`.
     wanted: [gfog_max_grids]u32 = @splat(0),
+    /// `prepare` is running: only then does `ensure` build index buffers, so a grid that fails to build fails that call alone (the scenes
+    /// fall back to the non-indexed draw) and never a frame.
+    preparing: bool = false,
     counted: u64 = 0,
     counts: Stats = .{},
 
@@ -315,11 +319,12 @@ pub const GroundFogEffect = struct {
 
     /// The effect to list in `Scene3d.effects`. `settings` must stay valid until the `addScene` that takes it has returned.
     pub fn effect(g: *GroundFogEffect, settings: *const GroundFog3d) gpu.SceneEffect3d {
-        return .{ .owner = g, .settings = settings, .vtable = &vtable };
+        return .{ .owner = g, .settings = settings, .tag = hooks.typeTag(GroundFog3d), .vtable = &vtable };
     }
 
     /// This frame's counters (zero when no scene of the frame used the effect).
     pub fn stats(g: *const GroundFogEffect, drawer: *const gpu.Drawer) Stats {
+        if (g.device) |d| if (d.handle != drawer.device.handle) return .{};
         return if (g.counted == drawer.scene3dStats().frame) g.counts else .{};
     }
 
@@ -337,6 +342,11 @@ pub const GroundFogEffect = struct {
             g.wanted[n] = std.math.clamp(r, 32, 512);
             n += 1;
         }
+        g.preparing = true;
+        defer {
+            g.preparing = false;
+            g.wanted = @splat(0);
+        }
         try drawer.prepareSceneEffect(g, ensure, hint.viewport);
     }
 
@@ -348,7 +358,7 @@ pub const GroundFogEffect = struct {
         return &g.counts;
     }
 
-    const vtable: hooks.VTable = .{ .accept = accept, .ensure = ensure, .draw = draw };
+    const vtable: hooks.VTable = .{ .tag = hooks.typeTag(GroundFog3d), .accept = accept, .ensure = ensure, .draw = draw };
 
     /// The settings sanitised and turned into the fog pass's uniform (the target's size and the lit fields are filled at draw).
     fn accept(owner: *anyopaque, settings: *const anyopaque, p: *const hooks.SceneParams, out: hooks.PayloadWriter) anyerror!?hooks.Needs {
@@ -476,6 +486,7 @@ pub const GroundFogEffect = struct {
         const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
         const device = p.device;
         if (g.mask == 0) return;
+        if (g.device) |d| std.debug.assert(d.handle == device.handle); // one effect object per drawer
         g.device = device;
         if (g.noise == null) {
             // Everything is built into locals and committed together, so a failure leaves nothing half-made to be retried or unwrapped.
@@ -515,11 +526,12 @@ pub const GroundFogEffect = struct {
                 set.pipes[k] = try createPipeline(device, vs, fs, format);
             }
         }
-        for (&g.wanted) |*res| {
+        if (g.preparing) for (&g.wanted) |*res| {
             if (res.* == 0) continue;
-            try g.ensureGrid(device, res.*);
+            const wanted = res.*;
             res.* = 0;
-        }
+            try g.ensureGrid(device, wanted);
+        };
     }
 
     fn createPipeline(device: hooks.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
@@ -549,11 +561,10 @@ pub const GroundFogEffect = struct {
         const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
         const rec = hooks.payloadAs(Record, payload);
         const shadowed = p.lit != null and rec.shadows;
-        var set: ?*const PipeSet = null;
-        for (&g.sets) |*candidate| {
-            if (candidate.format == p.format) set = candidate;
-        }
-        const pipe = (set orelse return).pipes[if (shadowed) 1 else 0] orelse return;
+        const set = &g.sets[p.format_slot];
+        if (set.format != p.format) return;
+        const pipe = set.pipes[if (shadowed) 1 else 0] orelse return;
+        const depth = p.depth orelse return;
         const noise = g.noise orelse return;
         const zero = g.zero orelse return;
         const repeat = g.samplers[0] orelse return;
@@ -590,7 +601,7 @@ pub const GroundFogEffect = struct {
         var bindings: [4]sdl.SDL_GPUTextureSamplerBinding = .{
             .{ .texture = noise, .sampler = repeat },
             .{ .texture = disturb, .sampler = clamped },
-            .{ .texture = p.depth, .sampler = p.nearest },
+            .{ .texture = depth, .sampler = p.nearest },
             undefined,
         };
         if (shadowed) bindings[3] = .{ .texture = p.lit.?.atlas, .sampler = p.lit.?.atlas_sampler };

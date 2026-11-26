@@ -1,7 +1,7 @@
 //! gk_env3d: the optional environment-effects module of the 3D renderer (docs/3d.md "Environment module hooks"): the interaction field (G3-5a)
 //! and the ground fog (G3-4d), and the home of the weather to come (rain, snow, water). It depends on the host's gpu module (`gk_host`) and is
 //! reached only through the renderer's public hooks (`gpu.hooks3d`); the renderer never imports it, so a game that does not import `gk_env3d`
-//! compiles none of this code or its shaders. A game adds it in its build: `exe.root_module.addImport("gk_env3d", gabkit.module("gk_env3d"))`.
+//! compiles none of this code or its shaders. A game adds it in its build: `exe.root_module.addImport("gk_env3d", host_dep.module("gk_env3d"))`.
 const std = @import("std");
 
 const field3d = @import("src/env3d/field3d.zig");
