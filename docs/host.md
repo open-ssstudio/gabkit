@@ -1768,16 +1768,16 @@ pixel-art upscale (G3-1 did this: [3D scenes](#3d-scenes)).
 
 A game or a module (like `gk_env3d`) adds fullscreen passes to the post chain without the renderer importing it: `PostParams.effects` lists
 `gpu.PostEffect`s (`{ owner, settings, tag, vtable, stage, order }`). Nothing is added to the renderer for an effect; an empty list (the default) adds no pass, no
-target, no digest value, and the frame is byte for byte what it was. Bloom and depth of field stay in the renderer for now; X1b moves them into built-in
-effects of this API, and X1c lets a game replace the composite.
+target, no digest value, and the frame is byte for byte what it was. The renderer's own bloom and depth of field are effects of this API too (below), and X1c
+lets a game replace the composite.
 
-**Stages.** The chain is the world pass, depth of field, **`hdr_scene`**, the bloom levels, **`hdr_pre_composite`**, the composite,
+**Stages.** The chain is the world pass, **`hdr_scene`** (the built-in depth of field first, then the game's effects, the built-in bloom last), **`hdr_pre_composite`**, the composite,
 **`ldr`**, the pixel-art upscale (or, with a `final` effect, the upscale or copy to the drawable's size), **`final`**.
 
 | Stage | Reads and writes | Why there |
 |---|---|---|
-| `hdr_scene` | the world colour, world target size, RGBA16F (HDR) or RGBA8 | before the bloom, so the bloom follows a distortion or a tint; after depth of field; not seen by the 2D lights' multiply (inside the world pass) |
-| `hdr_pre_composite` | the same | after the bloom, before the composite: the composite (exposure, tonemap, grade, vignette, flash, grain, posterize) still applies |
+| `hdr_scene` | the world colour, world target size, RGBA16F (HDR) or RGBA8 | before the built-in bloom (it has the last `order` of the stage), so the bloom follows a distortion or a tint; after the built-in depth of field (the first); not seen by the 2D lights' multiply (inside the world pass) |
+| `hdr_pre_composite` | the same | after the bloom's passes, before the composite: the composite (exposure, tonemap, grade, vignette, flash, grain, posterize) still applies |
 | `ldr` | the tonemapped RGBA8 picture at the drawable's size (the low-res world's size in pixel-art mode) | after the composite; the composite then draws into the RGBA8 look target in place of the primary target, at the same size and with the same grain and dither as without effects, and the primary pass copies it 1:1 |
 | `final` | RGBA8 at the drawable's size | the post bracket's final world image: after the pixel-art upscale, below any UI layer drawn after the bracket (the UI is not in it). Outside pixel-art mode it shares the `ldr` targets; in pixel-art mode a scaling pass runs first. A frame-level stage after the last layer is planned (X7), not built |
 
@@ -1786,10 +1786,10 @@ Within a stage effects run by `order` (lower first), then list position. The com
 **Targets.** The drawer owns the ping-pong targets per format and size and creates them only for a stage that has an effect: the world target and a
 partner of its format (`hdr_*`), the look target and an RGBA8 partner (`ldr`, and `final` outside pixel-art mode; at the drawable's size, or the low-res
 world's in pixel-art mode), two drawable-sized RGBA8 targets (`final` in pixel-art mode). An effect reads
-`PassParams.input` and writes `PassParams.target`, never the same texture, and writes every pixel. Depth of field's texture is never written. A target made
+`PassParams.input` and writes `PassParams.target`, never the same texture, and writes every pixel. A target made
 for a stage stays while the stage is used or nothing is (an effect that comes and goes does not rebuild them); a change of mode (pixel-art toggled) releases the
 ones no stage needs any more. `PassParams.format` and `format_slot` follow the targets actually used and are authoritative over `AcceptParams.format_slot`.
-Multi-pass effects with their own targets, and a resize call, arrive in X1b with bloom and depth of field as the first consumers.
+An effect with targets of its own (the bloom's levels) makes them in `resize`, below.
 
 **Lifetime.** `PostParams.effects` and the settings its effects point to are read during the `render` or `present` call that takes the layers (while
 composing), and not after: they need to outlive that call only, like `Scene3d.effects`. The payload `accept` writes is kept by the drawer for the frame
@@ -1804,6 +1804,34 @@ and builds the vtable (`hookpost.effect(M, owner, settings, stage, order)` is th
   (`hookpost.FullscreenPipes` keeps one per slot). Never called while a frame records.
 - `draw(owner, payload, *const PassParams) bool`: while encoding, outside a pass. Open a pass on the target (`hookpost.begin`), draw, return true;
   return false when it could not (the chain keeps its texture).
+- Optional `resize(owner, *const ResizeParams) !void`: at the frame boundary (`Drawer.ensurePost`, and `preparePostEffect` when it is given a drawable), after the
+  post targets are made, for every effect the frame accepted: `size`, `format` and `format_slot` of the stage's picture (the numbers `draw` will get), `hdr`,
+  `pixel_art`, the drawable's size. Make, resize or release the effect's own textures here (compare with what you hold: it is called every frame); GPU creation is
+  allowed (it is the boundary), and `draw` creates nothing. Its textures are the effect's: it releases them in its own `deinit`.
+- Optional `pub const passthrough = true`: the effect keeps the chain's picture. Its `draw` writes targets of its own, `PassParams.target` is `input`, the chain
+  does not advance, and no second target is made for it. The bloom is one.
+- `PayloadWriter.declarePasses(n)` (in `accept`): the render passes `draw` records, when more than one (counted in `Stats.passes`, `post_passes`, `draws`);
+  default 1.
+
+**Passes, depth, the bloom slot.** `hookpost.beginOn(p, texture, load)` opens a pass on a texture of the effect's own (`Load` is `.dont_care`, `.load` or
+`.{ .clear = rgba }`; `begin(p)` is `beginOn(p, p.target, .dont_care)`) and counts it in `PassParams.ctx.passes`; one effect records as many as it declared. A `load` pass
+on a level it wrote before blends onto it (`FullscreenPipes.blend`, `hookpost.additive_blend`). `PassParams.depth` is the scene depth of a `hdr_*` effect at the world
+target's size when the bracket's 3D scene has depth of field or soft particles (read-only, null otherwise: check it). `hookpost.publishBloom(p, texture, intensity)` fills the **bloom
+slot**: the composite adds that texture, once, at that intensity, as it adds the built-in bloom's level 0 (the last effect to publish wins). An effect that wrote
+no slot leaves the composite without a bloom.
+
+**The built-in bloom and depth of field.** `PostParams.bloom` and `Scene3d.dof` are sugar: while composing the drawer appends the effects of `host/src/gpu/defaults/bloom.zig`
+(`gpu.bloom_effect.Bloom`, `hdr_scene`, `order` maxInt, `passthrough`: the prefilter and downsamples, the additive upsamples, then `publishBloom` of level 0; it
+declares `2 * levels - 1` passes, as the fixed chain had) and `defaults/dof.zig` (`gpu.dof_effect.Dof`, `hdr_scene`, `order` minInt: one pass over the world colour and the
+scene depth, writing the chain's partner target). They import only the public hook files (`hook.zig`, `hookpost.zig`; a test enforces it), draw the same shaders with the same
+numbers and give the same picture byte for byte, and are not counted in `Stats.post_effects`, `post_effects_skipped` or the digest (their settings are in it already).
+Their pipelines and targets follow the same rules: the bloom's with `enablePost`, the depth of field's with `prepareDof` or its first frame; `resize` follows the
+drawable, `Config.scale`, `Config.pixel_height` and HDR at the boundary; the off tier gives the bloom's levels back.
+
+**Retune or replace.** To retune, keep `PostParams.bloom.intensity` at 0 and put a `gpu.bloom_effect.Bloom` of your own in `effects` with your `Settings` (a game-owned
+`Bloom` is the sugar, byte for byte: the identity test). To replace, leave the intensity at 0 and put your own effect in `effects` that publishes the bloom slot:
+`gpu.post_examples.QuickBloom` is a one-level bloom with a texture of its own made in `resize`, a prefilter pass and `publishBloom`. Replacing depth of field is the same
+with an effect that reads `PassParams.depth`. Keeping `PostParams.bloom.intensity` above 0 as well adds the built-in bloom after yours, and its slot wins.
 
 **Prepare.** `try drawer.preparePostEffect(effect, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing) builds the
 HDR pipelines when the config asks for HDR, runs `ensure` and makes the stage's targets for a drawable of that size (`.{}`: they are made at the first
@@ -1824,12 +1852,14 @@ try drawer.preparePostEffect(list[0], .{ .drawable = .{ w, h } }); // once, at a
 resolve into the look target, and `final` in pixel-art mode a scaling pass). A tile-based GPU pays a load and a store of the target per
 effect: keep a chain short, and fold what can be folded into one shader. The digest adds the effects' records only when the frame has some.
 
-**Examples and tests.** `gpu.post_examples` (`host/src/gpu/post_examples.zig`) is a shockwave distortion (`hdr_scene`) and a scanline tint (`ldr`),
-written against `hookpost` only; copy one as the pattern of an effect. `zig build hdr-demo -- --shockwave [--shot FILE.png]` draws them over the HDR demo,
+**Examples and tests.** `gpu.post_examples` (`host/src/gpu/post_examples.zig`) is a shockwave distortion (`hdr_scene`), a scanline tint (`ldr`) and the one-level
+`QuickBloom` that claims the bloom slot, written against `hookpost` only; copy one as the pattern of an effect. `zig build hdr-demo -- --shockwave [--shot FILE.png]` draws them over the HDR demo,
 and `--shockwave --check` asserts them. `host/tests/post_hooks.zig` (with `host/tests/modkit.zig`, the kit for module-hook tests) covers the empty list
 against none (including `post.created` and `post.bytes()`), stage and order sorting, the pass count by stage, the digest, prepare (`ensure`, idempotence,
 the HDR format slot, targets by mode), the skip stat, zero allocation over 64 warm frames, sanitized settings, the Metal bindings of the effect shaders, and a
 copy-only effect that must read back byte for byte as the frame without it in every stage, for a plain, an RGBA8, a pixel-art and a `scale = 0.5` post, and with depth of field.
+It also holds the built-in effects: a game-owned `Bloom` against the sugar in every mode, the `QuickBloom` replacement and its skip when unprepared, the levels following the
+drawable, `Config.scale` and HDR with zero allocation over 64 warm frames, the up passes' accumulation on a flat field, and the import check of `defaults/`.
 
 ## 2D lighting
 
