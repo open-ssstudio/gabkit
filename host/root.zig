@@ -169,9 +169,8 @@ test {
     _ = @import("tests/fog3d.zig");
     _ = @import("tests/classic_fog3d.zig");
     _ = @import("tests/ao3d.zig");
-    _ = @import("tests/rain3d.zig");
+    _ = @import("tests/wet3d.zig");
     _ = @import("src/gpu/lights3d.zig");
-    _ = @import("src/gpu/rain3d.zig");
     _ = @import("src/gpu/wet3d.zig");
     _ = @import("src/gpu/post.zig");
     _ = @import("src/gpu/light.zig");
@@ -217,10 +216,6 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "pbr-lit-fog-blend.frag", "pbr.frag", "classic-fog.glsl" },
         .{ "billboard-fog.frag", "billboard.frag", "classic-fog.glsl" },
         .{ "billboard-fog-blend.frag", "billboard.frag", "classic-fog.glsl" },
-        .{ "rain.vert", "rain.vert", "rain.glsl" },
-        .{ "splash.vert", "splash.vert", "rain.glsl" },
-        .{ "rain.frag", "rain.frag", "classic-fog.glsl" },
-        .{ "rain-fog.frag", "rain.frag", "classic-fog.glsl" },
         .{ "fog-inject.comp", "fog-inject.comp" },
         .{ "fog-integrate.comp", "fog-integrate.comp" },
         .{ "shadow.frag", "shadow.frag" },

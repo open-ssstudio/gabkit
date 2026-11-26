@@ -4,6 +4,7 @@ const host = @import("gk_host");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const env = @import("../../src/env3d/ground_fog.zig");
+const rain_env = @import("../../src/env3d/rain.zig");
 const testing = std.testing;
 pub const size = 128;
 
@@ -26,6 +27,7 @@ pub const Rig = struct {
     target: gpu.Offscreen,
     cube: gpu.MeshId,
     fx: env.GroundFogEffect,
+    rain: rain_env.RainEffect,
     pixels: [size * size * 4]u8 = undefined,
 
     pub fn init(a: std.mem.Allocator) !*Rig {
@@ -43,6 +45,7 @@ pub const Rig = struct {
         defer a.free(bytes);
         r.cube = try r.drawer.loadMesh(bytes, null);
         r.fx = env.GroundFogEffect.init(a);
+        r.rain = rain_env.RainEffect.init();
         active = &r.fx;
         return r;
     }
@@ -50,6 +53,7 @@ pub const Rig = struct {
     pub fn deinit(r: *Rig, a: std.mem.Allocator) void {
         r.drawer.wait() catch {};
         r.fx.deinit();
+        r.rain.deinit();
         r.target.deinit();
         r.drawer.deinit();
         r.device.deinit();

@@ -1,11 +1,12 @@
 //! gk_env3d: the optional environment-effects module of the 3D renderer (docs/3d.md "Environment module hooks"): the interaction field (G3-5a)
-//! and the ground fog (G3-4d), and the home of the weather to come (rain, snow, water). It depends on the host's gpu module (`gk_host`) and is
+//! and the ground fog (G3-4d), and rain (G3-5b), and the home of the weather to come (snow, water). It depends on the host's gpu module (`gk_host`) and is
 //! reached only through the renderer's public hooks (`gpu.hooks3d`); the renderer never imports it, so a game that does not import `gk_env3d`
 //! compiles none of this code or its shaders. A game adds it in its build: `exe.root_module.addImport("gk_env3d", host_dep.module("gk_env3d"))`.
 const std = @import("std");
 
 const field3d = @import("src/env3d/field3d.zig");
 const ground_fog = @import("src/env3d/ground_fog.zig");
+const rain = @import("src/env3d/rain.zig");
 
 pub const shaders = @import("src/env3d/shaders.zig");
 
@@ -36,10 +37,30 @@ pub const ground_fog_noise = ground_fog.groundFogNoise;
 pub const ground_fog_indices = ground_fog.groundFogIndices;
 pub const ground_fog_noise_size = ground_fog.gfog_noise_size;
 
+/// Rain: `RainEffect` is the effect object (one per game); `Rain3d` the settings of a scene (`Scene3d.effects`, with `Scene3d.wet` for the wet
+/// surfaces and `Instance3d.occluder` for the roofs). `Rain3d.wetFor` gives the scene's `Wet3d` the rain's intensity, clock and floor.
+pub const RainEffect = rain.RainEffect;
+pub const RainStats = rain.Stats;
+pub const RainHint3d = rain.Hint;
+pub const Rain3d = rain.Rain3d;
+pub const RainDrops3d = rain.Drops;
+pub const RainVolume3d = rain.Volume;
+pub const RainOcclusion3d = rain.Occlusion;
+/// Lightning: `Flash3d{ start, duration, seed }`, `flashLevel3d` (the 0 to 1 envelope) and `flashLighting3d` (the `Lighting3d` with a flash added).
+pub const Flash3d = rain.Flash;
+pub const FlashLook3d = rain.FlashLook;
+pub const flashLevel3d = rain.flashLevel;
+pub const flashLighting3d = rain.flashLighting;
+/// The rain's CPU half, which the tests pin: where a drop is and how many there are.
+pub const rain_streak_count = rain.streakCount;
+pub const rain_splash_count = rain.splashCount;
+
 test {
     _ = field3d;
     _ = ground_fog;
+    _ = rain;
     _ = @import("tests/env3d/ground_fog3d.zig");
+    _ = @import("tests/env3d/rain3d.zig");
 }
 
 test "committed env3d shaders match the recorded SHA-256 digests" {
@@ -51,6 +72,10 @@ test "committed env3d shaders match the recorded SHA-256 digests" {
         .{ "ground-fog-lit.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
         .{ "field-sim.frag", "field-sim.frag" },
         .{ "field-debug.frag", "field-debug.frag" },
+        .{ "rain.vert", "rain.vert", "rain.glsl" },
+        .{ "splash.vert", "splash.vert", "rain.glsl" },
+        .{ "rain.frag", "rain.frag", "../classic-fog.glsl" },
+        .{ "rain-fog.frag", "rain.frag", "../classic-fog.glsl" },
     }) |pair| {
         const name = pair[0];
         const source_name = pair[1];

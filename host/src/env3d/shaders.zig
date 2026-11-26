@@ -5,3 +5,8 @@ pub const ground_fog_lit = .{ @embedFile("../../shaders/env3d/ground-fog-lit.fra
 /// The interaction field (docs/3d.md "Interaction field (G3-5a)"): the sim step and the debug view of its state.
 pub const field_sim = .{ @embedFile("../../shaders/env3d/field-sim.frag.spv"), @embedFile("../../shaders/env3d/field-sim.frag.msl") };
 pub const field_debug = .{ @embedFile("../../shaders/env3d/field-debug.frag.spv"), @embedFile("../../shaders/env3d/field-debug.frag.msl") };
+/// Rain (docs/3d.md "Rain (G3-5b)"): the streak and splash vertex shaders and the fragment shader, plain and fogged.
+pub const rain_vertex = .{ @embedFile("../../shaders/env3d/rain.vert.spv"), @embedFile("../../shaders/env3d/rain.vert.msl") };
+pub const splash_vertex = .{ @embedFile("../../shaders/env3d/splash.vert.spv"), @embedFile("../../shaders/env3d/splash.vert.msl") };
+pub const rain = .{ @embedFile("../../shaders/env3d/rain.frag.spv"), @embedFile("../../shaders/env3d/rain.frag.msl") };
+pub const rain_fog = .{ @embedFile("../../shaders/env3d/rain-fog.frag.spv"), @embedFile("../../shaders/env3d/rain-fog.frag.msl") };

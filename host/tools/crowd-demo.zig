@@ -311,6 +311,8 @@ const Demo = struct {
     layers: [3]gpu.Layer = undefined,
     /// `--ground-fog`: the tiles, boxes and heroes of the scene (`gf_list`), the carved lantern and the check's overrides.
     gfog: bool = false,
+    /// `--rain --ground-fog`: the street's frame, with the ground fog beside the rain in its effects.
+    gf_rain: bool = false,
     /// `--ground-fog --ref`: the reference-like scene and camera.
     gf_ref: bool = false,
     gf_seed: u32 = gf_seed,
@@ -441,6 +443,7 @@ const Demo = struct {
         }
         d.drawer.wait() catch {};
         d.gfx.deinit();
+        if (d.rain) |*r| r.fx.deinit();
         d.a.free(d.gf_list);
         if (d.fog_texture) |t| d.drawer.releaseTexture(t);
         for (&d.heroes) |*h| h.inst.deinit(d.a);
@@ -639,7 +642,15 @@ const Demo = struct {
             };
         }
         if (d.classic != .retro or d.iso) d.list[hero_count] = .{ .mesh = d.ground };
-        if (d.rain) |*r| return r.frame(d.list[0 .. hero_count + 1], d.crowd, t, d.aspect);
+        if (d.rain) |*r| {
+            if (d.gf_rain) {
+                // `--rain --ground-fog`: the fog's disc on the street's middle, after the rain in the scene's effect list.
+                d.gf_settings = .{ .time = t, .center = .{ -17, 0 }, .radius = 30, .fog_height = 0.6, .density = 3, .shadows = false };
+                if (d.night) d.gf_settings.color = .{ 0.05, 0.06, 0.09 }; // the default is a daylight fog
+                r.extra = d.gfx.effect(&d.gf_settings);
+            }
+            return r.frame(d.list[0 .. hero_count + 1], d.crowd, t, d.aspect);
+        }
         if (d.night) {
             const inner = d.nightFrame(t);
             return if (d.field != null) d.fieldFrame(inner) else inner;
@@ -1169,7 +1180,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     try demo.setClassic(look, iso);
     demo.gf_ref = ground_ref;
     demo.gf_seed = if (ground_ref and !seed_given) 0 else ground_seed;
-    if (ground) try demo.setGroundFog(iso);
+    if (ground and !rain) try demo.setGroundFog(iso);
+    demo.gf_rain = ground and rain;
     if (ground and ground_ref) ao = true; // the Godot scene has SSAO on
     demo.ao = ao;
     demo.dof = dof;
@@ -1180,13 +1192,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         demo.rain.?.look = rain_look;
         // The lit pipelines the rain's scene draws through, and the occlusion map and the streak pipelines, before the first frame.
         try drawer.prepareLights(.{ .sun = true, .skinned = true, .vat = true });
-        try drawer.prepareRain(.{ .resolution = 1024 });
+        try demo.rain.?.fx.prepare(&drawer, .{ .resolution = 1024 }); // the occlusion map and the streak pipelines
     }
     const world_px = drawer.worldPixels(w, h);
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
-    if (ground) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
-    if (ground) try demo.gfx.prepare(&drawer, .{ .shadows = true, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} }); // the noise, samplers, both pipelines and the sampled depth before the first frame
+    if (ground and !rain) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
+    if (ground) try demo.gfx.prepare(&drawer, .{ .shadows = !rain, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} }); // the noise, samplers, both pipelines and the sampled depth before the first frame
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {
@@ -2262,9 +2274,10 @@ fn checkRain(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, 
     look.drops = true;
     try rainShot(drawer, target, demo, look, t, b);
     const stats = drawer.scene3dStats();
-    try expect(stats.rain_scenes == 1 and stats.rain_refused == 0, "one rain scene is drawn");
-    try expect(stats.rain_streaks > 1000 and stats.rain_splashes > 100, "the drops are counted");
-    try expect(stats.rain_map_casters == 7 and stats.rain_bytes == 1024 * 1024 * 4, "the roof, its posts and the crates are in the occlusion map");
+    const rs = demo.rain.?.fx.stats(drawer);
+    try expect(stats.wet_scenes == 1 and rs.scenes == 1 and rs.occlusion_refused == 0 and stats.occlusion_refused == 0, "one rain scene is drawn");
+    try expect(rs.streaks > 1000 and rs.splashes > 100, "the drops are counted");
+    try expect(stats.occlusion_casters == 7 and stats.occlusion_bytes == 1024 * 1024 * 4, "the roof, its posts and the crates are in the occlusion map");
     const open = diffCount(px, b, w, 0, 0, w, h, 12);
     try expect(open > w * h / 400, "streaks and splashes are drawn in the open");
     // The streaks alone (no splashes) show too, and the splashes are an addition to them.
@@ -2395,19 +2408,19 @@ fn checkRain(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, 
     try rainShot(drawer, target, demo, always, t, px); // an every-frame render of this view, for the comparison
     const before = counters.*;
     try rainShot(drawer, target, demo, every, t, b);
-    try expect(drawer.scene3dStats().rain_map_draws == 0, "the frame between refreshes draws no occlusion map");
+    try expect(drawer.scene3dStats().occlusion_draws == 0, "the frame between refreshes draws no occlusion map");
     try expect(pixelHash(px) == pixelHash(b), "a frame without a map refresh equals an every-frame render");
     try rainShot(drawer, target, demo, moved, t, b);
-    try expect(drawer.scene3dStats().rain_map_draws > 0, "a camera that leaves the window's margin redraws the map by itself");
+    try expect(drawer.scene3dStats().occlusion_draws > 0, "a camera that leaves the window's margin redraws the map by itself");
     try rainShot(drawer, target, demo, moved_always, t, px);
     try expect(pixelHash(px) == pixelHash(b), "the redrawn map equals an every-frame render at the new place");
     try rainShot(drawer, target, demo, moved, t, b);
-    try expect(drawer.scene3dStats().rain_map_draws == 0, "and the next frame there is a between-refresh frame again");
+    try expect(drawer.scene3dStats().occlusion_draws == 0, "and the next frame there is a between-refresh frame again");
     try expect(counters.violations == before.violations and counters.textures_created == before.textures_created, "rain frames create no texture and break no rule (R1)");
 
     std.debug.print("crowd-demo rain check: passed (streak pixels {d} in the open, {d} under the roof ({d} without the map); wet ground {d:.0} vs dry {d:.0}; under the roof {d:.1} vs {d:.1}; glint {d} bright and {d} darkened pixels in the pool; flash {d:.0} vs {d:.0}; {d} streaks, {d} splashes, {d} map casters)\n", .{
-        open,        stopped,   unstopped,  wet_mean,  dry_mean,           wet_under,           dry_under,
-        bright_pool, dark_pool, flash_mean, calm_mean, stats.rain_streaks, stats.rain_splashes, stats.rain_map_casters,
+        open,        stopped,   unstopped,  wet_mean,  dry_mean,   wet_under,   dry_under,
+        bright_pool, dark_pool, flash_mean, calm_mean, rs.streaks, rs.splashes, stats.occlusion_casters,
     });
 }
 
@@ -2439,6 +2452,6 @@ fn benchRain(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, 
             sample.* = wallTime() - start;
         }
         const s = drawer.scene3dStats();
-        std.debug.print("  {s}: median {d:.3} ms, p95 {d:.3} ms ({d} streaks, {d} splashes, {d} map draws)\n", .{ v.name, ms(percentile(samples, 50)), ms(percentile(samples, 95)), s.rain_streaks, s.rain_splashes, s.rain_map_draws });
+        std.debug.print("  {s}: median {d:.3} ms, p95 {d:.3} ms ({d} streaks, {d} splashes, {d} map draws)\n", .{ v.name, ms(percentile(samples, 50)), ms(percentile(samples, 95)), demo.rain.?.fx.stats(drawer).streaks, demo.rain.?.fx.stats(drawer).splashes, s.occlusion_draws });
     }
 }

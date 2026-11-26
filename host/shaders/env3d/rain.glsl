@@ -1,5 +1,5 @@
 // Rain (G3-5b, docs/3d.md "Rain (G3-5b)"): what the streak and splash vertex shaders share. A drop is its index and the clock:
-// `hash01` mirrors host/src/gpu/rain3d.zig, so the CPU tests check the formulas the GPU runs. The block is the vertex uniform
+// `hash01` mirrors host/src/env3d/rain.zig, so the CPU tests check the formulas the GPU runs. The block is the vertex uniform
 // (set 1, binding 0) of rain.vert and splash.vert; the occlusion map is a vertex sampler (set 0, binding 0).
 layout(set=0,binding=0) uniform sampler2D t_rain;
 layout(set=1,binding=0,std140) uniform Rain {

@@ -1,10 +1,11 @@
 //! The scene of `crowd-demo --rain` (G3-5b, docs/3d.md "Rain (G3-5b)"): a wet street under rain with a roof the units walk under, two
 //! lanterns, puddles that mirror them, ripples under the walkers and a lightning flash every few seconds. It is the effect module's
-//! demo glue: it uses the public `Scene3d.rain` / `Scene3d.rain_fx`, `flashLevel` and `flashLighting` and nothing of the drawer's
-//! internals. `crowd-demo.zig` poses the heroes and the crowd, then asks this file for the frame.
+//! demo glue: it uses the public `Scene3d.wet`, the `gk_env3d` `RainEffect` in `Scene3d.effects`, `flashLevel` and `flashLighting` and nothing
+//! of the drawer's internals. `crowd-demo.zig` poses the heroes and the crowd, then asks this file for the frame.
 const std = @import("std");
 const host = @import("gk_host");
 const gk_rng = @import("gk_rng");
+const env3d = @import("gk_env3d");
 const gpu = host.gpu;
 const g3 = host.scene3d;
 const Vec3 = g3.Vec3;
@@ -30,12 +31,12 @@ const day_sky: host.ui.draw.Color = .{ .r = 58, .g = 66, .b = 78, .a = 255 };
 
 /// What a check varies; the defaults are the demo's look.
 pub const Look = struct {
-    /// `Rain3d.wetness` and `intensity`.
+    /// `Wet3d.wetness` and the rain's `intensity`.
     wet: f32 = 1,
     intensity: f32 = 0.85,
-    /// The streaks and splashes (`Scene3d.rain_fx`) at all.
+    /// The streaks and splashes (the `RainEffect` in `Scene3d.effects`) at all.
     drops: bool = true,
-    /// `RainFx.density`; null: the demo's.
+    /// `RainDrops3d.density`; null: the demo's.
     density: ?f32 = null,
     /// `Puddles.cover` (0: no puddles, the wet ground alone).
     puddles: f32 = 0.45,
@@ -48,7 +49,7 @@ pub const Look = struct {
     /// The splashes among the drops.
     splashes: bool = true,
     /// The occlusion map's schedule.
-    refresh: gpu.RainRefresh3d = .{ .every = 8 },
+    refresh: gpu.OcclusionRefresh3d = .{ .every = 8 },
     /// The roof and the crates are in the rain's occlusion map (the check turns it off to see what the roof stops).
     occluders: bool = true,
     /// A camera under the roof, looking at the ground inside its footprint: every ray stays under the roof, so rain there is rain the
@@ -56,7 +57,7 @@ pub const Look = struct {
     under_roof: bool = false,
     /// The camera moves this far along x (metres): the rain volume follows it, and the occlusion map goes stale past its margin.
     pan: f32 = 0,
-    /// No rain at all (`Scene3d.rain` null): the same street, dry; the cost table's baseline.
+    /// No rain at all (`Scene3d.wet` null, no effect): the same street, dry; the cost table's baseline.
     off: bool = false,
 };
 
@@ -69,10 +70,16 @@ pub const Rain = struct {
     list: [24]gpu.Instance3d = undefined,
     count: usize = 0,
     lights: [2]gpu.Light3d = undefined,
-    stamps: [8]gpu.RainStamp3d = undefined,
-    pools: [2]gpu.RainPool3d = undefined,
+    stamps: [8]gpu.WetStamp3d = undefined,
+    pools: [2]gpu.WetPool3d = undefined,
     layers: [3]gpu.Layer = undefined,
     look: Look = .{},
+    /// The effect object (one per game), the frame's settings it points at and the effect list of the scene.
+    fx: env3d.RainEffect = env3d.RainEffect.init(),
+    settings: env3d.Rain3d = .{},
+    effects: [2]gpu.SceneEffect3d = undefined,
+    /// Effects of other modules that go in the scene after the rain's (the composed `--ground-fog` shot).
+    extra: ?gpu.SceneEffect3d = null,
     all: [64]gpu.Instance3d = undefined,
 
     pub fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, night: bool, iso: bool) !Rain {
@@ -88,7 +95,7 @@ pub const Rain = struct {
     }
 
     fn boxAt(r: *Rain, mesh: gpu.MeshId, centre: Vec3, size: Vec3, occluder: bool) void {
-        r.list[r.count] = .{ .mesh = mesh, .world = Mat4.fromTrs(.{ .translation = centre, .scale = size }), .rain_occluder = occluder };
+        r.list[r.count] = .{ .mesh = mesh, .world = Mat4.fromTrs(.{ .translation = centre, .scale = size }), .occluder = occluder };
         r.count += 1;
     }
 
@@ -120,8 +127,8 @@ pub const Rain = struct {
         var level: f32 = 0;
         var k = @max(k0 - 1, 0);
         while (k <= k0 + 1) : (k += 1) {
-            const f: gpu.Flash3d = .{ .start = flashStart(@intCast(k)), .duration = 0.55, .seed = @intCast(k + 1) };
-            level = @max(level, gpu.flashLevel3d(f, t));
+            const f: env3d.Flash3d = .{ .start = flashStart(@intCast(k)), .duration = 0.55, .seed = @intCast(k + 1) };
+            level = @max(level, env3d.flashLevel3d(f, t));
         }
         return level;
     }
@@ -148,7 +155,7 @@ pub const Rain = struct {
     }
 
     /// The pool whose surface mirrors `lamp` (x, y, z) for the demo's camera.
-    pub fn glintPool(r: *const Rain, lamp: [3]f32) gpu.RainPool3d {
+    pub fn glintPool(r: *const Rain, lamp: [3]f32) gpu.WetPool3d {
         if (r.iso) {
             // Orthographic: the reflection sits `h / tan(pitch)` from the lamp's foot, toward the camera.
             const pitch: f32 = 35.0 * std.math.pi / 180.0;
@@ -174,7 +181,7 @@ pub const Rain = struct {
         }
         for (r.list[0..r.count]) |inst| {
             all[n] = inst;
-            all[n].rain_occluder = inst.rain_occluder and lk.occluders;
+            all[n].occluder = inst.occluder and lk.occluders;
             n += 1;
         }
         if (lk.lamps) {
@@ -209,7 +216,33 @@ pub const Rain = struct {
             .sun = .{ .direction = .{ -0.5, -1, -0.35 }, .color = .{ 0.8, 0.86, 1 }, .intensity = 0.55 },
             .ambient = .{ .hemisphere = .{ .sky = .{ 0.28, 0.31, 0.37 }, .ground = .{ 0.1, 0.1, 0.1 } } },
         };
-        const lighting = gpu.flashLighting3d(base_light, flash, .{});
+        const lighting = env3d.flashLighting3d(base_light, flash, .{});
+        // The rain: its settings (the wet surfaces follow them through `wetFor`), then whatever else the demo composes.
+        r.settings = .{
+            .intensity = lk.intensity,
+            .time = t,
+            .volume = .{ .center = .{ r.look.pan, 0 }, .half_extent = .{ 34, 34 }, .height = 12 },
+            .occlusion = .{ .resolution = 1024, .refresh = lk.refresh },
+            .drops = .{
+                .density = lk.density orelse if (r.iso) 0.1 else 0.07,
+                .opacity = if (r.iso) 0.8 else 0.6,
+                .glow = if (r.night) 0.2 else 0.1,
+                .splashes = lk.splashes,
+            },
+        };
+        if (!lk.drops) {
+            r.settings.drops.density = 0;
+            r.settings.drops.splash_density = 0;
+        }
+        var ne: usize = 0;
+        if (!lk.off) {
+            r.effects[ne] = r.fx.effect(&r.settings);
+            ne += 1;
+            if (r.extra) |e| {
+                r.effects[ne] = e;
+                ne += 1;
+            }
+        }
         const clear = if (r.night) night_sky else day_sky;
         r.layers = .{
             .post_world,
@@ -221,17 +254,14 @@ pub const Rain = struct {
                 .vat_instances = crowd,
                 .lights = &r.lights,
 
-                .rain = if (lk.off) null else .{
-                    .intensity = lk.intensity,
-                    .time = t,
-                    .volume = .{ .center = .{ r.look.pan, 0 }, .half_extent = .{ 34, 34 }, .height = 12 },
-                    .occlusion = .{ .resolution = 1024, .refresh = lk.refresh },
+                .wet = if (lk.off) null else r.settings.wetFor(.{
                     .wetness = lk.wet,
                     .puddles = .{ .cover = lk.puddles, .scale = 0.4, .reflect = 1.8 },
                     .pools = if (lk.puddles > 0) &r.pools else &.{},
                     .stamps = r.stamps[0..ns],
-                },
-                .rain_fx = if (lk.drops and !lk.off) .{ .density = lk.density orelse if (r.iso) 0.1 else 0.07, .opacity = if (r.iso) 0.8 else 0.6, .glow = if (r.night) 0.2 else 0.1, .splashes = lk.splashes } else null,
+                    .occlusion = null,
+                }),
+                .effects = r.effects[0..ne],
             } },
             .{ .post = if (r.night) .{ .bloom = .{ .threshold = 0.9, .intensity = 0.55 } } else .{} },
         };

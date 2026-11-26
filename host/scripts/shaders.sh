@@ -186,10 +186,6 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       source=pbr.frag
       set -- "$@" -DLIGHTS -DFOG -DAO -DALPHA_MASK
       ;;
-    rain-fog.frag)
-      source=rain.frag
-      set -- "$@" -DFOG
-      ;;
     billboard-fog.frag)
       source=billboard.frag
       set -- "$@" -DFOG
@@ -269,10 +265,14 @@ done
 # includes the host's shared classic-fog.glsl through -I.
 (
   cd env3d
-  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag field-sim.frag field-debug.frag; do
+  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag field-sim.frag field-debug.frag rain.vert splash.vert rain.frag rain-fog.frag; do
     source=$artifact
     set -- "-I$PWD" "-I$shaders"
     case "$artifact" in
+      rain-fog.frag)
+        source=rain.frag
+        set -- "$@" -DFOG
+        ;;
       ground-fog-lit.frag)
         source=ground-fog.frag
         set -- "$@" -DSHADOW
@@ -290,7 +290,7 @@ done
     sed -i '${/^$/d;}' "$artifact.msl"
     python3 ../../scripts/shader-source-hash.py "-I$shaders" "$source" "$artifact"
   done
-  sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* field-sim.frag* field-debug.frag* > SHA256SUMS
+  sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* field-sim.frag* field-debug.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* > SHA256SUMS
 )
 mkdir -p "$work/efk-metal"
 for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do

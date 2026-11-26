@@ -4,6 +4,9 @@
 //! scene's numbers in `SceneParams`), its `ensure` at the frame boundary (create GPU objects for the target formats the renderer
 //! has built) and its `draw` after the scene's main pass has ended, with the scene's depth stored and sampleable.
 //! A scene with no effect pays nothing.
+//! An effect may also draw inside the scene's main pass (`VTable.draw_in_pass`, after the blended draws, with the depth attached and not
+//! sampled) and ask the renderer for the top-down occlusion map (`Needs.occlusion`: roofs and walls marked `Instance3d.occluder` seen from
+//! above), which the renderer draws before the pass and hands back in `PassParams.occlusion`.
 const std = @import("std");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
@@ -12,6 +15,8 @@ const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
 const post = @import("post.zig");
 const s3 = @import("scene3d.zig");
+/// The occlusion map's pure maths (window, matrix, `groundCentre`): what a requester needs to build an `OcclusionRequest` and read an `OcclusionPass`.
+pub const wet3d = @import("wet3d.zig");
 
 pub const Texture = batch.Texture;
 pub const Device = dev.Device;
@@ -28,6 +33,10 @@ pub const depth_format = s3.depth_format;
 /// A shader of the pair `{ spirv, msl }` the host embeds for each backend.
 pub const shader = pipeline.shader;
 pub const Light = s3.Light;
+/// What an effect asks of the occlusion map (`Needs.occlusion`), the map's window as the renderer keeps it, and its refresh schedule.
+pub const OcclusionRequest = wet3d.Request;
+pub const OcclusionWindow = wet3d.Window;
+pub const OcclusionRefresh = wet3d.Refresh;
 
 /// The classic distance fog's block (`ClassicFog` in classic-fog.glsl): the last member of the scene block of every 3D shader. All zero is the fog off.
 pub const ClassicFog = s3.ClassicFogUniform;
@@ -43,6 +52,11 @@ pub const Resolver = s3.Resolver;
 pub const Needs = struct {
     /// The scene's depth is stored and sampleable in `PassParams.depth` (it costs the depth's store, like depth of field).
     depth: bool = false,
+    /// The top-down occlusion map of the scene's `Instance3d.occluder` instances (docs/3d.md "Occlusion map"), drawn before the main pass and
+    /// handed back in `PassParams.occlusion`. One map per frame, for the first scene (in scene order) that asks: a later scene's request is
+    /// refused (`OcclusionPass.valid` false). Served only to a scene drawn through the lit pipelines (`SceneParams.lit`). A scene that sets
+    /// `Scene3d.wet` with its own `occlusion` request decides the map; the effect's request is used when it does not.
+    occlusion: ?OcclusionRequest = null,
 };
 
 /// What `accept` is told about the scene it is added to: all CPU, and valid for the call only.
@@ -63,9 +77,11 @@ pub const SceneParams = struct {
     view_z: [4]f32,
     /// The coefficients a, b, c, e of `clip z = a * d + b`, `clip w = c * d + e` for a point at view depth `d` on the view axis.
     clip_map: [4]f32,
-    /// The camera's forward axis and position.
+    /// The camera's forward axis and `eye`: the camera's position for a perspective camera, the unit axis towards it for an orthographic one (what the
+    /// surface shaders read). `position` is the camera's position either way.
     forward: [3]f32,
     eye: [3]f32,
+    position: [3]f32,
     /// The scene's viewport in its target's logical pixels (x, y, width, height; `viewport[3]` is the viewport's height) and the target's size.
     viewport: [4]f32,
     target: [2]u32,
@@ -101,8 +117,28 @@ pub const FogPass = struct {
     apply: FogApply,
 };
 
+/// The occlusion map as a scene sees it (`PassParams.occlusion`, set when the scene asked for one through `Needs.occlusion` or `Scene3d.wet`).
+/// The map is a top-down orthographic depth texture (`depth_format`, reversed-Z, 32-bit float) whose texel at depth `d` holds a surface at the world height
+/// `top - (1 - d) * range` (a texel nothing was drawn in reads 0: the height `top - range`, the request's `floor`).
+pub const OcclusionPass = struct {
+    /// Sample it with `PassParams.nearest` (or bilinear taps of your own); `PassParams.solid` when `valid` is false, so it is always bindable.
+    texture: *sdl.SDL_GPUTexture,
+    /// The window it covers (centre x, z, half side in metres, texel size) and the column-major matrix it was drawn with.
+    window: OcclusionWindow,
+    matrix: [16]f32,
+    /// The centre the request had.
+    centre: [2]f32,
+    /// The map holds this scene's data: false when the request was refused (a second scene asked), the scene is not lit, or the map could not
+    /// be created. The map persists between refreshes (`OcclusionRequest.refresh`), so true does not mean it was drawn this frame.
+    valid: bool,
+    /// The height of depth 1 and the span of the depth: height = `top - (1 - depth) * range`.
+    top: f32,
+    range: f32,
+};
+
 /// What `draw` is given. The scene's main pass has ended: its colour is in `target` and its depth, stored, is `depth`. `draw` records its own
-/// render passes on `cmd` (loading `target`, so what the scene drew stays) and creates no GPU object.
+/// render passes on `cmd` (loading `target`, so what the scene drew stays) and creates no GPU object. For `draw_in_pass` the pass is still open:
+/// `depth` is null there (it is attached to the pass, not sampleable) and `pass` of the call is the open pass.
 pub const PassParams = struct {
     cmd: *sdl.SDL_GPUCommandBuffer,
     /// The frame in flight's slot (`Drawer`'s ring), not to be mixed up with `format_slot`.
@@ -124,6 +160,8 @@ pub const PassParams = struct {
     /// The scene's depth (`depth_format`, reversed-Z: 0 far, 1 near), stored: sample it. Set only when some accepted effect of the scene returned
     /// `Needs.depth` (the depth is not kept for the others); null otherwise.
     depth: ?*sdl.SDL_GPUTexture,
+    /// The occlusion map, when the scene asked for one (`Needs.occlusion`, `Scene3d.wet`); see `OcclusionPass`.
+    occlusion: ?OcclusionPass,
     /// The output encoding of the target: 0 linear, 1 sRGB, 2 sRGB on the HDR world.
     encoding: f32,
     /// The scene's classic distance fog with `mode[2]` set to `encoding`.
@@ -183,6 +221,11 @@ pub const VTable = struct {
     /// After the scene's main pass, outside any pass, with the record `accept` wrote (it may run again for the same record when a frame is
     /// encoded more than once, as in `Drawer.warm`). Skip (draw nothing) when anything it needs is missing; never create.
     draw: *const fn (owner: *anyopaque, payload: []align(16) const u8, p: *const PassParams) void,
+    /// Optional (null for an effect that samples the scene's depth): called inside the scene's main pass after the blended draws, with the same
+    /// payload and `PassParams` (`depth` null: the depth is attached to the pass, loaded and tested against, not sampled), so a thin effect (rain
+    /// streaks) costs no extra colour load and store on a tile GPU. Draw with the open `pass`; do not end it, do not begin another, create nothing.
+    /// The viewport and scissor are the scene's (`PassParams.box`) already. It runs again with the frame when a frame is encoded twice.
+    draw_in_pass: ?*const fn (owner: *anyopaque, payload: []align(16) const u8, p: *const PassParams, pass: *sdl.SDL_GPURenderPass) void = null,
 };
 
 /// One effect of a scene (`Scene3d.effects`): the module's owner object (pipelines, textures, counters; one per module and effect type, shared

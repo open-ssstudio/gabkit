@@ -104,22 +104,14 @@ pub const DofPlane3d = s3.DofPlane;
 pub const DofQuality3d = s3.DofQuality;
 pub const DofHint3d = s3.DofHint;
 pub const SoftHint3d = s3.SoftHint;
-/// Rain, wetness, puddles, ripples and lightning (docs/3d.md "Rain (G3-5b)"): `Scene3d.rain`, `Instance3d.rain_occluder`,
-/// `Drawer.prepareRain`, `Drawer.setMeshPorosity`.
-pub const Rain3d = s3.Rain3d;
-pub const RainVolume3d = s3.RainVolume3d;
-pub const RainOcclusion3d = s3.RainOcclusion3d;
-pub const RainRefresh3d = s3.RainRefresh3d;
-pub const RainPuddles3d = s3.RainPuddles3d;
-pub const RainStamp3d = s3.RainStamp3d;
-pub const RainPool3d = s3.RainPool3d;
-pub const RainHint3d = s3.RainHint;
-pub const RainFx3d = s3.RainFx3d;
-const rain_fx = @import("rain3d.zig");
-pub const Flash3d = rain_fx.Flash;
-pub const FlashLook3d = rain_fx.FlashLook;
-pub const flashLevel3d = rain_fx.flashLevel;
-pub const flashLighting3d = rain_fx.flashLighting;
+/// Wetness, puddles, ripples and the occlusion map (docs/3d.md "Wet surfaces and the occlusion map"): `Scene3d.wet`, `Instance3d.occluder`,
+/// `Drawer.prepareOcclusion`, `Drawer.setMeshPorosity`. The streaks, splashes and lightning are `gk_env3d`'s `RainEffect`.
+pub const Wet3d = s3.Wet3d;
+pub const WetOcclusion3d = s3.WetOcclusion3d;
+pub const OcclusionRefresh3d = s3.OcclusionRefresh3d;
+pub const WetPuddles3d = s3.WetPuddles3d;
+pub const WetStamp3d = s3.WetStamp3d;
+pub const WetPool3d = s3.WetPool3d;
 pub const BillboardMode = s3.BillboardMode;
 pub const Lighting3d = s3.Lighting;
 pub const Sun3d = s3.Sun;
@@ -4040,17 +4032,16 @@ pub const Drawer = struct {
         try drawer.scene.prepareDof(drawer.device, h);
     }
 
-    /// Builds what a scene with `Scene3d.rain` needs, now: the occlusion map at `hint.resolution` and the streak and splash pipelines
-    /// for every built target format (the fogged ones with `hint.fog`), so the first rainy frame creates nothing (docs/3d.md "Rain
-    /// (G3-5b)"). A rainy scene draws through the lit pipelines: call `prepareLights` for them. Frame boundary only
-    /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer. Call it again after the swapchain format is known.
-    pub fn prepareRain(drawer: *Drawer, hint: RainHint3d) !void {
+    /// Builds the occlusion map at `resolution` texels now (`Wet3d.occlusion`, an effect's `Needs.occlusion`), so the first frame with a map creates
+    /// nothing (docs/3d.md "Occlusion map"). A scene with a map draws through the lit pipelines: call `prepareLights` for them. Frame boundary only
+    /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer.
+    pub fn prepareOcclusion(drawer: *Drawer, resolution: u32) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
         try drawer.prepare3d();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        try drawer.scene.prepareRain(drawer.device, hint);
+        try drawer.scene.prepareOcclusion(drawer.device, resolution);
     }
 
     /// Builds the depth texture a scene with `Scene3d.soft_particles` keeps, now, so the first frame with soft particles creates
@@ -4141,7 +4132,7 @@ pub const Drawer = struct {
     }
 
     /// Sets how much of the rain's darkening a model takes (0 to 1; the default 1): a metal or sealed surface takes less. It sets every
-    /// primitive of the model and only matters in a scene with `Scene3d.rain` (docs/3d.md "Rain (G3-5b)").
+    /// primitive of the model and only matters in a scene with `Scene3d.wet` (docs/3d.md "Wet surfaces and the occlusion map").
     pub fn setMeshPorosity(drawer: *Drawer, id: MeshId, porosity: f32) void {
         drawer.scene.setPorosity(id, porosity);
     }
