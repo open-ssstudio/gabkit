@@ -213,6 +213,12 @@ const gf_ref_hero_scale = 0.65;
 /// The `--ref` hero's carver radius (m): a wide, soft dent standing in for the Godot project's simulated trail.
 // The recorded reference shows the Godot shader's own ground_softness (0.3); the project script's 1.0 melts the fog far thinner.
 const gf_ref_softness: f32 = 0.3;
+/// The `--ref` hero's trail stamp radius (m) in the interaction field.
+// The field window covers the fog disc (2 x its radius 24).
+const gf_ref_field_size: f32 = 48;
+const gf_ref_trail: f32 = 1.0;
+// The project script never refills (its refill_speed is 0): the trail closes by the waves alone, so the demo's refill is slow.
+const gf_ref_field_params: gpu.FieldParams3d = .{ .refill = 0.2 };
 const gf_ref_carver: f32 = 1.4;
 /// x, z, width, height of the boxes: the pile of 0.8 m boxes and the 1.2 m wide, 3 m tall pillar.
 const gf_ref_boxes = [_][4]f32{ .{ -2.0, -5.0, 0.8, 0.8 }, .{ -1.2, -4.5, 0.8, 0.8 }, .{ 3.2, -3.0, 1.2, 3.0 }, .{ 2.6, 2.4, 0.8, 0.8 } };
@@ -568,8 +574,11 @@ const Demo = struct {
     /// Poses everything for `t` seconds and returns the frame's layers.
     fn frame(d: *Demo, t: f32) !gpu.Frame {
         d.time = t;
-        if (d.gfog) return d.groundFogFrame(t);
         if (d.field != null and !d.field_hold) d.fieldBegin(t);
+        if (d.gfog) {
+            const inner = try d.groundFogFrame(t);
+            return if (d.field != null) d.fieldFrame(inner) else inner;
+        }
         const as = d.assets;
         if (d.showcase) {
             d.poseWalkers(t);
@@ -690,8 +699,12 @@ const Demo = struct {
             const p = gfRefHero(t);
             f.center = .{ p.x, p.z };
             f.ground_softness = gf_ref_softness;
-            f.carvers[0] = .{ .x = p.x, .z = p.z, .radius = gf_ref_carver, .strength = 1 };
-            f.carver_count = 1;
+            if (d.field) |*fl| {
+                f.field = .{ .texture = fl.texture(), .rect = fl.rect() };
+            } else {
+                f.carvers[0] = .{ .x = p.x, .z = p.z, .radius = gf_ref_carver, .strength = 1 };
+                f.carver_count = 1;
+            }
             return f;
         }
         if (d.gf_over.field) |tex| {
@@ -806,6 +819,14 @@ const Demo = struct {
     /// units are what the 64-stamp budget cuts (`Stats.dropped`).
     fn fieldBegin(d: *Demo, t: f32) void {
         const f = &d.field.?;
+        if (d.gfog) {
+            // `--ground-fog --ref`: the window follows the hero, who stamps a capsule from where it was a step ago.
+            const p = gfRefHero(t);
+            const q = gfRefHero(t - field_dt);
+            f.begin(.{ p.x, p.z }, field_dt);
+            f.capsule(.{ .from = .{ q.x, q.z }, .to = .{ p.x, p.z }, .radius = gf_ref_trail });
+            return;
+        }
         const lamp = d.lanternXz(t);
         if (d.field_quiet) {
             f.reset();
@@ -1100,8 +1121,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer demo.deinit();
     demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
     demo.canvas_h = @floatFromInt(h);
+    if (ground and ground_ref) field_on = true; // the reference hero's trail is a real interaction field
     if (field_on) {
-        demo.field = try gpu.Field3d.init(&drawer, .{ .size = if (showcase) 40 else field_size, .params = if (showcase) .{ .refill = 0.15, .vorticity = 2 } else .{}, .resolution = field_res, .debug_view = field_debug or chosen == .check });
+        demo.field = try gpu.Field3d.init(&drawer, .{ .size = if (showcase) 40 else if (ground_ref) gf_ref_field_size else field_size, .params = if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_ref) gf_ref_field_params else .{}, .resolution = field_res, .debug_view = field_debug or chosen == .check });
         demo.field_overlay = field_debug;
     }
     demo.post_height = post_height;

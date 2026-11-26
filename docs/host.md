@@ -1942,7 +1942,7 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   `State.ensureGroundFog` at the frame boundary (`Drawer.prepareGroundFog` warms it), with a colour target only (straight alpha blend), no
   depth target and back-face culling; the scene's own pass is ended and the fog's begun over the same target, which makes the scene's
   depth a stored (`depth_sampled`) one. The surface shaders are untouched, so a scene without ground fog is byte-identical. `scripts/shaders.sh`
-  and the digest test in `root.zig` hash the include with the shaders that use it.
+  and the digest test in `root.zig` hash the include (and `classic-fog.glsl`, which `ground-fog.glsl` includes for the `dfog` block: the scene's classic distance fog applied to the fog's colour) with the shaders that use it. The noise texture has a CPU-built box-filtered mip chain (`makeNoiseMips`, uploaded in one copy pass at init) that the fragment shader samples.
 - Ambient occlusion and depth of field shaders ([Ambient occlusion](3d.md#ambient-occlusion-g3-4-phase-2), [Depth of field](3d.md#depth-of-field-g3-4-phase-2)):
   `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (mode 0: the 7-tap
   bilateral blur along x at the occlusion's size; mode 1: the y pass, a bilateral upsample that `texelFetch`es the nearest
