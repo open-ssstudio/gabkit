@@ -8,5 +8,5 @@ layout(location=0) out vec4 pixel;
 layout(set=2,binding=0) uniform sampler2D scene;
 
 void main() {
-    pixel = texelFetch(scene, ivec2(gl_FragCoord.xy), 0);
+    pixel = texelFetch(scene, min(ivec2(gl_FragCoord.xy), textureSize(scene, 0) - 1), 0);
 }

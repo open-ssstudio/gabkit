@@ -545,8 +545,10 @@ pub const State = struct {
     /// The look target's size: the world target's in pixel-art mode, the drawable's when it is there for effects.
     look_w: u32 = 0,
     look_h: u32 = 0,
-    /// The post effects' targets (`Fx`), made only for the stages a prepared or drawn effect uses.
+    /// The post effects' targets (`Fx`), made only for the stages a prepared or drawn effect uses, and the mode (pixel-art or not) they were
+    /// last sized for: a change of it releases the targets the new mode does not use.
     fx: Fx = .{},
+    fx_pixel: ?bool = null,
     /// What the frame being prepared needs (`Drawer.finishPost` sets it) and what `Drawer.preparePostEffect` asked for. Nothing set: no target.
     fx_frame: FxStages = .{},
     fx_sticky: FxStages = .{},
@@ -590,6 +592,7 @@ pub const State = struct {
         state.look_w = 0;
         state.look_h = 0;
         state.fx.release(device);
+        state.fx_pixel = null;
         state.hdr = false;
         state.world = null;
         state.mip_count = 0;
@@ -658,20 +661,25 @@ pub const State = struct {
     pub fn ensureFx(state: *State, device: dev.Device) !void {
         const stages = state.fx_frame.merge(state.fx_sticky);
         if (state.world == null or !stages.any()) return;
-        const want = FxWant.of(stages, state.pixelMode());
+        const pixel = state.pixelMode();
+        const want = FxWant.of(stages, pixel);
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        if (!want.hdr) if (state.fx.hdr) |t| {
-            sdl.SDL_ReleaseGPUTexture(device.handle, t);
-            state.fx.hdr = null;
+        // Only a change of mode releases what the new mode does not use; an unprepared effect that comes and goes keeps its targets.
+        if (state.fx_pixel) |was| if (was != pixel) {
+            if (!want.hdr) if (state.fx.hdr) |t| {
+                sdl.SDL_ReleaseGPUTexture(device.handle, t);
+                state.fx.hdr = null;
+            };
+            if (!want.ldr) if (state.fx.ldr) |t| {
+                sdl.SDL_ReleaseGPUTexture(device.handle, t);
+                state.fx.ldr = null;
+            };
+            if (!want.final) for (&state.fx.final) |*t| if (t.*) |old| {
+                sdl.SDL_ReleaseGPUTexture(device.handle, old);
+                t.* = null;
+            };
         };
-        if (!want.ldr) if (state.fx.ldr) |t| {
-            sdl.SDL_ReleaseGPUTexture(device.handle, t);
-            state.fx.ldr = null;
-        };
-        if (!want.final) for (&state.fx.final) |*t| if (t.*) |old| {
-            sdl.SDL_ReleaseGPUTexture(device.handle, old);
-            t.* = null;
-        };
+        state.fx_pixel = pixel;
         if (want.hdr and state.fx.hdr == null) {
             state.fx.hdr = try device.image(state.width, state.height, 1, state.worldTargetFormat(), usage, false);
             state.created += 1;

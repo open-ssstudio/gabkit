@@ -74,36 +74,45 @@ pub const Probe = struct {
     }
 };
 
+fn Fullscreen(comptime shader: anytype) type {
+    return struct {
+        const Self = @This();
+        pipes: hp.FullscreenPipes = .{},
+
+        pub const Settings = struct {};
+
+        pub fn accept(self: *Self, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) !bool {
+            _ = self;
+            _ = s;
+            _ = p;
+            try out.put(@as(u32, 0));
+            return true;
+        }
+
+        pub fn ensure(self: *Self, p: *const hp.EnsureParams) !void {
+            try self.pipes.ensure(p, shader, 1, 0, &.{ hp.slot_rgba8, hp.slot_hdr });
+        }
+
+        pub fn draw(self: *Self, payload: []align(16) const u8, p: *const hp.PassParams) bool {
+            _ = payload;
+            return hp.drawFullscreen(p, &self.pipes, &.{});
+        }
+
+        pub fn effect(self: *Self, stage: hp.Stage, order: i16) hp.PostEffect {
+            const settings: *const Settings = &.{};
+            return hp.effect(Self, self, settings, stage, order);
+        }
+
+        pub fn deinit(self: *Self, device: hp.Device) void {
+            self.pipes.deinit(device);
+        }
+    };
+}
+
 /// A post effect that copies its input to its target unchanged (`post-copy.frag`: a pixel-exact `texelFetch`, one sampler, no uniform): a
 /// frame with copies in any stage must read back byte for byte as the frame without them.
-pub const Copy = struct {
-    pipes: hp.FullscreenPipes = .{},
+pub const Copy = Fullscreen(host.shaders.post_copy);
 
-    pub const Settings = struct {};
-
-    pub fn accept(self: *Copy, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) !bool {
-        _ = self;
-        _ = s;
-        _ = p;
-        try out.put(@as(u32, 0));
-        return true;
-    }
-
-    pub fn ensure(self: *Copy, p: *const hp.EnsureParams) !void {
-        try self.pipes.ensure(p, host.shaders.post_copy, 1, 0, &.{ hp.slot_rgba8, hp.slot_hdr });
-    }
-
-    pub fn draw(self: *Copy, payload: []align(16) const u8, p: *const hp.PassParams) bool {
-        _ = payload;
-        return hp.drawFullscreen(p, &self.pipes, &.{});
-    }
-
-    pub fn effect(self: *Copy, stage: hp.Stage, order: i16) hp.PostEffect {
-        const settings: *const Settings = &.{};
-        return hp.effect(Copy, self, settings, stage, order);
-    }
-
-    pub fn deinit(self: *Copy, device: hp.Device) void {
-        self.pipes.deinit(device);
-    }
-};
+/// A post effect that rotates the colour channels, rgb to gbr with alpha kept (`post-rotate.frag`): exact in RGBA8 and RGBA16F, so it changes
+/// the picture, and three of them in a chain give it back. A copy cannot tell a dropped ping-pong result from a kept one; this can.
+pub const Rotate = Fullscreen(host.shaders.post_rotate);

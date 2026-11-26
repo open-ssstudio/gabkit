@@ -1,0 +1,19 @@
+// GabKit source SHA-256: 335b913367115508016b8fbfe7581e6756677e0f53f651ea5408d4fcd30271f5
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+fragment main0_out main0(texture2d<float> scene [[texture(0)]], sampler sceneSmplr [[sampler(0)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int2 p = min(int2(gl_FragCoord.xy), (int2(scene.get_width(), scene.get_height()) - int2(1)));
+    float4 c = scene.read(uint2(p), 0);
+    out.pixel = float4(c.y, c.z, c.x, c.w);
+    return out;
+}

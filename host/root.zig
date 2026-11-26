@@ -73,6 +73,7 @@ pub const shaders = struct {
     /// The pixel-art upscale (sharp bilinear with the camera's sub-pixel shift) from the RGBA8 look target to the screen.
     pub const post_upscale = .{ @embedFile("shaders/post-upscale.frag.spv"), @embedFile("shaders/post-upscale.frag.msl") };
     pub const post_shockwave = .{ @embedFile("shaders/post-shockwave.frag.spv"), @embedFile("shaders/post-shockwave.frag.msl") };
+    pub const post_rotate = .{ @embedFile("shaders/post-rotate.frag.spv"), @embedFile("shaders/post-rotate.frag.msl") };
     pub const post_copy = .{ @embedFile("shaders/post-copy.frag.spv"), @embedFile("shaders/post-copy.frag.msl") };
     pub const post_scanline = .{ @embedFile("shaders/post-scanline.frag.spv"), @embedFile("shaders/post-scanline.frag.msl") };
     /// 2D lighting (docs/host.md "2D lighting"): the point light's falloff quad and the multiply of the light target onto the world.
@@ -236,6 +237,7 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "post-shockwave.frag", "post-shockwave.frag" },
         .{ "post-scanline.frag", "post-scanline.frag" },
         .{ "post-copy.frag", "post-copy.frag" },
+        .{ "post-rotate.frag", "post-rotate.frag" },
         .{ "light-point.frag", "light-point.frag" },
         .{ "light-apply.frag", "light-apply.frag" },
         // Material shaders hash their source and material.glsl.

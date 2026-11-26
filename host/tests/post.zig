@@ -2,6 +2,7 @@
 //! references, the world/UI split, the frame-boundary rule, tier pass counts and the post-off default path.
 const std = @import("std");
 const host = @import("../root.zig");
+const gk_rng = @import("gk_rng");
 const gpu = host.gpu;
 const ui = host.ui;
 const sdl = host.sdl;
@@ -75,9 +76,9 @@ const Scene = struct {
         const cell = size / cells;
         const commands = try a.alloc(gpu.World, cells * cells);
         const pixels = try a.alloc(u8, size * size * 4);
-        var prng = std.Random.DefaultPrng.init(seed);
+        var prng = gk_rng.Rng.init(seed);
         for (0..cells) |cy| for (0..cells) |cx| {
-            const c = rgb(prng.random().int(u8), prng.random().int(u8), prng.random().int(u8));
+            const c = rgb(@as(u8, @truncate(prng.next() >> 8)), @as(u8, @truncate(prng.next() >> 8)), @as(u8, @truncate(prng.next() >> 8)));
             commands[cy * cells + cx] = solid(@floatFromInt(cx * cell), @floatFromInt(cy * cell), @floatFromInt(cell), @floatFromInt(cell), c);
             for (0..cell) |y| for (0..cell) |x| {
                 const at = ((cy * cell + y) * size + cx * cell + x) * 4;

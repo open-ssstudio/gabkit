@@ -7,6 +7,7 @@ const gpu = host.gpu;
 const ui = host.ui;
 const sdl = host.sdl;
 const hp = gpu.hookpost;
+const gk_rng = @import("gk_rng");
 const modkit = @import("modkit.zig");
 const examples = gpu.post_examples;
 
@@ -193,9 +194,9 @@ const picture = 128;
 fn cells(a: std.mem.Allocator) ![]gpu.World {
     const n = 8;
     const out = try a.alloc(gpu.World, n * n);
-    var prng = std.Random.DefaultPrng.init(11);
+    var rng = gk_rng.Rng.init(11);
     for (0..n) |cy| for (0..n) |cx| {
-        const c: Color = .{ .r = prng.random().int(u8), .g = prng.random().int(u8), .b = prng.random().int(u8), .a = 255 };
+        const c: Color = .{ .r = @truncate(rng.next() >> 8), .g = @truncate(rng.next() >> 8), .b = @truncate(rng.next() >> 8), .a = 255 };
         out[cy * n + cx] = solid(@floatFromInt(cx * picture / n), @floatFromInt(cy * picture / n), picture / n, picture / n, c);
     };
     return out;
@@ -266,6 +267,76 @@ test "copy-only effects leave the picture byte for byte as it was, in every stag
                 };
                 try std.testing.expectEqual(n, stats.post_effects);
                 try std.testing.expectEqual(@as(usize, 0), stats.post_effects_skipped);
+            }
+        }
+    }
+}
+
+/// `src` with its colour channels rotated rgb to gbr (what `modkit.Rotate` does), `times` times, into `dst`.
+fn rotated(dst: []u8, src: []const u8, times: usize) void {
+    @memcpy(dst, src);
+    for (0..times) |_| {
+        var i: usize = 0;
+        while (i < dst.len) : (i += 4) {
+            const r, const g, const b = .{ dst[i], dst[i + 1], dst[i + 2] };
+            dst[i..][0..3].* = .{ g, b, r };
+        }
+    }
+}
+
+const Chain = struct { name: []const u8, stages: []const hp.Stage, exact: bool };
+
+test "channel rotations change the picture, three of them give it back, and the chain keeps every result" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    const size = picture * picture * 4;
+    const buffers = try std.testing.allocator.alloc(u8, 3 * size);
+    defer std.testing.allocator.free(buffers);
+    const baseline = buffers[0..size];
+    const pixels = buffers[size..][0..size];
+    const expected = buffers[2 * size ..][0..size];
+    // `exact`: every rotation runs after the composite, so n of them are the baseline rotated n times. Before it the composite is not symmetric in
+    // the channels (bloom keys on luminance), so those chains only have to differ, and three of them are the baseline in every case.
+    const chains = [_]Chain{
+        .{ .name = "hdr_scene", .stages = &.{.hdr_scene}, .exact = false },
+        .{ .name = "hdr_pre_composite", .stages = &.{.hdr_pre_composite}, .exact = false },
+        .{ .name = "ldr", .stages = &.{.ldr}, .exact = true },
+        .{ .name = "final", .stages = &.{.final}, .exact = true },
+        .{ .name = "ldr + final", .stages = &.{ .ldr, .final }, .exact = true },
+    };
+    for (modes) |mode| {
+        var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+        defer drawer.deinit();
+        try drawer.enablePost(mode.config);
+        var target = try gpu.Offscreen.init(device, picture, picture);
+        defer target.deinit();
+        var storage: [3]gpu.Layer = undefined;
+        _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, look_params, &storage) });
+        try target.readRgba(baseline);
+
+        var rotate: modkit.Rotate = .{};
+        defer rotate.deinit(device);
+        for (chains) |chain| {
+            for ([_]usize{ 1, 2, 3 }) |n| {
+                var list: [3]gpu.PostEffect = undefined;
+                // n effects, spread over the chain's stages in order (the last stage takes the rest).
+                for (list[0..n], 0..) |*e, i| e.* = rotate.effect(chain.stages[@min(i, chain.stages.len - 1)], @intCast(i));
+                for (list[0..n]) |e| try drawer.preparePostEffect(e, .{ .drawable = .{ picture, picture } });
+                var params = look_params;
+                params.effects = list[0..n];
+                const stats = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+                try target.readRgba(pixels);
+                try std.testing.expectEqual(n, stats.post_effects);
+                const same = std.mem.eql(u8, baseline, pixels);
+                rotated(expected, baseline, n);
+                const ok = if (n == 3) same else !same and (!chain.exact or std.mem.eql(u8, expected, pixels));
+                if (!ok) {
+                    std.debug.print("{s}, {s}, {d} rotation(s): wrong picture (equals the baseline: {})\n", .{ mode.name, chain.name, n, same });
+                    return error.TestUnexpectedResult;
+                }
             }
         }
     }
