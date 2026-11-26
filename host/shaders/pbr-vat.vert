@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "classic-fog.glsl"
+#include "pbr-flash.glsl"
 // Vertex-animation-texture PBR mesh vertex stage (docs/3d.md "VAT crowds", docs/formats/vat.md). The vertex stream is
 // the GKMS 40-byte vertex (position and normal are not read from it: they come from the atlas; the normal, tangent, uv
 // and colour attributes of the bind pose are). The atlas is the GKVT texels (8 bytes each, RGBA16 little-endian) in a
@@ -95,7 +96,7 @@ void main() {
     v_color = a_color * tint;
     v_override = vec2(-1.0);
     v_emissive = vec3(0.0);
-    v_flash = vec4(0.0); // a crowd member has no colour flash: float 22 is the clip weight
+    v_flash = instanceFlash(0.0, 0.0); // a crowd member has no colour flash: float 22 is the clip weight
     v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);
 }

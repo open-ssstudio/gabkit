@@ -453,7 +453,7 @@ pub fn build(b: *std.Build) void {
     scene3d_run.addPassthruArgs();
     scene3d_run.stdio = .inherit;
     scene3d_run.setCwd(b.path("."));
-    b.step("scene3d-demo", "Render the 3D demo: scene3d-demo -- [--shot out.png [--ortho] | --video out.mp4 --seconds S | --bench | --check | --cards [--shot out.png | --check]]").dependOn(&scene3d_run.step);
+    b.step("scene3d-demo", "Render the 3D demo: scene3d-demo -- [--shot out.png [--ortho] | --video out.mp4 --seconds S | --bench | --check | --cards [--shot out.png [--t S] | --video out.mp4 --seconds S | --check]]").dependOn(&scene3d_run.step);
     const scene3d_check = b.addRunArtifact(addScene3dDemo(b, debug));
     scene3d_check.addArg("--check");
     scene3d_check.stdio = .inherit;

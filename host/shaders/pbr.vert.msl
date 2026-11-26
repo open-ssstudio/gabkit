@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 464048e6553514d2de6fcb74e64d20e04c844d8614d026a9fea5c0f163bca8f7
+// GabKit source SHA-256: 8ddb2ea08f25cf98bfb6656fe5e9385ca5d8dc0670dba1c042d4af5077ec6c29
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -60,18 +60,26 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
+float4 instanceFlash(thread const float& packed_rg, thread const float& packed_ba)
+{
+    uint fa = uint(packed_rg);
+    uint fb = uint(packed_ba);
+    return float4(float(fa >> 12u), float(fa & 4095u), float(fb >> 12u), float(fb & 4095u)) * 0.00024420025874860584735870361328125;
+}
+
+static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _28;
+    float _33;
     if (f.mode.x > 0.5)
     {
-        _28 = distance(world, f.eye.xyz);
+        _33 = distance(world, f.eye.xyz);
     }
     else
     {
-        _28 = dot(f.view_z.xyz, world) + f.view_z.w;
+        _33 = dot(f.view_z.xyz, world) + f.view_z.w;
     }
-    float d = _28;
+    float d = _33;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -92,15 +100,15 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
     return fast::min(t, 1.0) * f.color.w;
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _122 [[buffer(0)]], const device Instances& _137 [[buffer(1)]], uint gl_InstanceIndex [[instance_id]])
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _152 [[buffer(0)]], const device Instances& _167 [[buffer(1)]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
-    uint at = (_122.draw.x + uint(int(gl_InstanceIndex))) * 24u;
-    float3 c0 = float3(_137.inst[at], _137.inst[at + 1u], _137.inst[at + 2u]);
-    float3 c1 = float3(_137.inst[at + 3u], _137.inst[at + 4u], _137.inst[at + 5u]);
-    float3 c2 = float3(_137.inst[at + 6u], _137.inst[at + 7u], _137.inst[at + 8u]);
-    float3 t = float3(_137.inst[at + 9u], _137.inst[at + 10u], _137.inst[at + 11u]);
-    float4 tint = float4(_137.inst[at + 12u], _137.inst[at + 13u], _137.inst[at + 14u], _137.inst[at + 15u]);
+    uint at = (_152.draw.x + uint(int(gl_InstanceIndex))) * 24u;
+    float3 c0 = float3(_167.inst[at], _167.inst[at + 1u], _167.inst[at + 2u]);
+    float3 c1 = float3(_167.inst[at + 3u], _167.inst[at + 4u], _167.inst[at + 5u]);
+    float3 c2 = float3(_167.inst[at + 6u], _167.inst[at + 7u], _167.inst[at + 8u]);
+    float3 t = float3(_167.inst[at + 9u], _167.inst[at + 10u], _167.inst[at + 11u]);
+    float4 tint = float4(_167.inst[at + 12u], _167.inst[at + 13u], _167.inst[at + 14u], _167.inst[at + 15u]);
     float3 world = (float3x3(float3(c0), float3(c1), float3(c2)) * in.a_position) + t;
     float3 n0 = cross(c1, c2);
     float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
@@ -110,28 +118,28 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _122 [[buffer(0
     out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * in.a_tangent.xyz, in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
-    out.v_override = float2(_137.inst[at + 16u], _137.inst[at + 17u]);
-    out.v_emissive = float3(_137.inst[at + 18u], _137.inst[at + 19u], _137.inst[at + 20u]);
-    uint fa = uint(_137.inst[at + 22u]);
-    uint fb = uint(_137.inst[at + 23u]);
-    out.v_flash = float4(float(fa >> 12u), float(fa & 4095u), float(fb >> 12u), float(fb & 4095u)) * 0.00024420025874860584735870361328125;
-    float _397;
-    if (_122.cfog.mode.y > 0.5)
+    out.v_override = float2(_167.inst[at + 16u], _167.inst[at + 17u]);
+    out.v_emissive = float3(_167.inst[at + 18u], _167.inst[at + 19u], _167.inst[at + 20u]);
+    float param = _167.inst[at + 22u];
+    float param_1 = _167.inst[at + 23u];
+    out.v_flash = instanceFlash(param, param_1);
+    float _409;
+    if (_152.cfog.mode.y > 0.5)
     {
-        ClassicFog param;
-        param.color = _122.cfog.color;
-        param.curve = _122.cfog.curve;
-        param.mode = _122.cfog.mode;
-        param.view_z = _122.cfog.view_z;
-        param.eye = _122.cfog.eye;
-        float3 param_1 = world;
-        _397 = classicFogFactor(param, param_1);
+        ClassicFog param_2;
+        param_2.color = _152.cfog.color;
+        param_2.curve = _152.cfog.curve;
+        param_2.mode = _152.cfog.mode;
+        param_2.view_z = _152.cfog.view_z;
+        param_2.eye = _152.cfog.eye;
+        float3 param_3 = world;
+        _409 = classicFogFactor(param_2, param_3);
     }
     else
     {
-        _397 = 0.0;
+        _409 = 0.0;
     }
-    out.v_cfog = _397;
-    out.gl_Position = _122.view_proj * float4(world, 1.0);
+    out.v_cfog = _409;
+    out.gl_Position = _152.view_proj * float4(world, 1.0);
     return out;
 }

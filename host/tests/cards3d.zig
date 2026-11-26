@@ -8,6 +8,7 @@ const g3 = host.scene3d;
 const Vec3 = g3.Vec3;
 const Mat4 = g3.Mat4;
 const scene3d_gpu = @import("scene3d.zig");
+const fixture = @import("anim_fixture.zig");
 
 const testing = std.testing;
 const tol: f32 = 2e-5;
@@ -127,9 +128,11 @@ test "an eye straight above the foot falls back to the camera's direction, and a
     const down = gpu.BillboardBasis3d.of(&cam).cardAxes(Vec3.zero, null);
     try near(down.right, Vec3.unit_x);
     try near(down.up, Vec3.init(0, 0, -1));
-    // Any other foot still yaws toward the eye.
+    // Any other foot turns toward the eye but stays inside the camera's frame: here `b` is +Z, `r` is +X, the foot is beside the eye's
+    // nadir (tf = 0, ts = -4), so the heading is 45 degrees off the camera's and the card does not mirror.
     const aside = gpu.BillboardBasis3d.of(&cam).cardAxes(Vec3.init(4, 0, 0), null);
-    try near(aside.right, Vec3.init(0, 0, 1));
+    try near(aside.right, Vec3.init(@sqrt(0.5), 0, @sqrt(0.5)));
+    try testing.expect(aside.right.x > 0);
 
     // Not finite: no NaN comes out.
     const bad = gpu.BillboardBasis3d.of(&cam).cardAxes(Vec3.init(std.math.nan(f32), 0, 0), null);
@@ -287,19 +290,19 @@ test "a flash of amount zero leaves the instance record and the billboard vertic
     try testing.expectEqual(@as(usize, 1), clamped);
     try testing.expectEqual(@as(usize, 1), half);
 
-    // Billboards: the flash is four unorm bytes per vertex, zero by default.
+    // Billboards: the flash is a `Color` (rgb and the weight in alpha), four bytes per vertex, weight 0 by default.
     const cards = [_]gpu.Billboard3d{
         bill(rig.tex, .{ 0, 0, 0 }),
         blk: {
             var b = bill(rig.tex, .{ 1, 0, 0 });
-            b.flash = .{ 1, 2, nan, 0.5 };
+            b.flash = .{ .r = 255, .g = 255, .b = 0, .a = 128 };
             break :blk b;
         },
     };
     try rig.prepare(.{ .camera = gameCamera(), .billboards = &cards });
     const vertices = rig.h.inner.scene.vertices.items;
     try testing.expectEqual(@as(usize, 8), vertices.len);
-    for (vertices[0..4]) |v| try testing.expectEqual([4]u8{ 0, 0, 0, 0 }, v.flash);
+    for (vertices[0..4]) |v| try testing.expectEqual([4]u8{ 255, 255, 255, 0 }, v.flash);
     for (vertices[4..8]) |v| try testing.expectEqual([4]u8{ 255, 255, 0, 128 }, v.flash);
 }
 
@@ -335,7 +338,7 @@ test "a warm card frame with flashes is steady-state allocation free, and pickin
         const f: f32 = @floatFromInt(i);
         c.* = bill(rig.tex, .{ @mod(f, 8) - 4, 0, -@floor(f / 8) });
         c.blend = i % 2 == 0;
-        c.flash = .{ 1, 1, 1, @mod(f, 3) / 2 };
+        c.flash = .{ .r = 255, .g = 255, .b = 255, .a = @as(u8, @intCast(i % 3)) * 127 };
     }
     var cubes: [8]gpu.Instance3d = undefined;
     for (&cubes, 0..) |*c, i| c.* = .{ .mesh = rig.cube, .world = Mat4.translation(Vec3.init(@floatFromInt(i), 0, 0)), .flash = .{ 1, 0, 0, 0.5 } };
@@ -411,15 +414,15 @@ test "a card draws on the GPU, a flash of amount zero changes no pixel, and the 
         try testing.expect(@abs(@as(i32, base[1]) - 160) <= 1 and @abs(@as(i32, base[0]) - 40) <= 1);
         const base_pixels = rig.pixels;
         // Amount 0 with a colour: the same frame.
-        card.flash = .{ 1, 0, 0, 0 };
+        card.flash = .{ .r = 255, .g = 0, .b = 0, .a = 0 };
         try renderCard(rig, cam, clear, card);
         try testing.expectEqualSlices(u8, &base_pixels, &rig.pixels);
         // Full red, then half: display colours mixed.
-        card.flash = .{ 1, 0, 0, 1 };
+        card.flash = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
         try renderCard(rig, cam, clear, card);
         const red = pixelAt(rig, centre);
         try testing.expect(red[0] >= 254 and red[1] <= 1 and red[2] <= 1);
-        card.flash = .{ 1, 0, 0, 0.5 };
+        card.flash = .{ .r = 255, .g = 0, .b = 0, .a = 128 };
         try renderCard(rig, cam, clear, card);
         const half = pixelAt(rig, centre);
         try testing.expect(@abs(@as(i32, half[0]) - 148) <= 2 and @abs(@as(i32, half[1]) - 80) <= 2 and @abs(@as(i32, half[2]) - 40) <= 2);
@@ -467,4 +470,128 @@ test "an instance's flash mixes the lit colour toward its colour in linear light
     try run(rig, cam, clear, &cube);
     const wild = rig.px(64, 64);
     try testing.expect(wild[0] == 255 and wild[1] == 0 and wild[2] == 0);
+}
+
+test "a steep camera never mirrors or flips a card across the eye's nadir, and the heading is continuous" {
+    // Pitch 80.5 degrees, over the 76 degrees (90 - fov / 2) from which a foot can lie between the nadir and the screen's bottom.
+    var cam = g3.Camera.perspective(std.math.degreesToRadians(28), vw / vh, 0.5, 80, .metal);
+    cam.lookAt(Vec3.init(0, 12, 1), Vec3.init(0, 0, -1), Vec3.unit_y);
+    const basis = gpu.BillboardBasis3d.of(&cam);
+    // Feet on both sides of the nadir (z = 1), left and right of the eye. The screen's right is +X, its up is -Z.
+    for ([_]f32{ -2, -0.3, 0.3, 2 }) |x| {
+        var prev: ?gpu.BillboardAxes3d = null;
+        var z: f32 = -4;
+        while (z <= 8) : (z += 0.05) {
+            const axes = basis.cardAxes(Vec3.init(x, 0, z), null);
+            try testing.expect(axes.right.isFinite() and axes.up.isFinite());
+            try testing.expectApproxEqAbs(@as(f32, 1), axes.right.length(), tol);
+            // Never opposes the screen's right: the sprite is not mirrored, `flip_x` keeps its meaning.
+            try testing.expect(axes.right.x > 0.5);
+            // The top leans away from the heading and rises: it is never upside down.
+            try testing.expect(axes.up.y > 0);
+            if (prev) |p| {
+                // Continuous: a 5 cm step of the foot turns the card by a few degrees at most, with no snap across the nadir.
+                try testing.expect(axes.right.dot(p.right) > 0.97);
+                try testing.expect(axes.up.dot(p.up) > 0.97);
+            }
+            prev = axes;
+        }
+    }
+    // Straight under the eye: the camera's own heading.
+    try near(basis.cardAxes(Vec3.init(0, 0, 1), null).right, Vec3.unit_x);
+}
+
+test "picking uses the viewport's aspect, as the drawer does, whatever the camera's was" {
+    const cam = gameCamera();
+    var wrong = cam;
+    wrong.setAspect(2.5); // the caller's camera was built for another window
+    const vp: g3.Viewport = .{ .width = vw, .height = vh };
+    const card: gpu.Billboard3d = .{ .texture = undefined, .src = undefined, .position = .{ 1.5, 0, -2 }, .size = .{ 1, 1 }, .mode = .card };
+    const list = [_]gpu.Billboard3d{card};
+    const axes = gpu.BillboardBasis3d.of(&cam).axes(&card);
+    const mid = cam.project(Vec3.init(1.5, 0, -2).add(axes.up.scale(0.5)), vp).?;
+    const right = gpu.pickBillboards3d(&cam, vp, mid.x, mid.y, &list, .{});
+    const mismatched = gpu.pickBillboards3d(&wrong, vp, mid.x, mid.y, &list, .{});
+    try testing.expect(right != null and mismatched != null);
+    try testing.expectEqual(right.?.index, mismatched.?.index);
+    try testing.expectApproxEqAbs(right.?.t, mismatched.?.t, 1e-3);
+    // An empty viewport keeps the camera's own aspect and never crashes.
+    _ = gpu.pickBillboards3d(&wrong, .{ .width = 0, .height = 0 }, 1, 1, &list, .{});
+}
+
+fn stripCamera() g3.Camera {
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 0, 3.5), Vec3.zero, Vec3.unit_y);
+    return cam;
+}
+
+test "a skinned instance flashes: full red is pure red, amount zero changes no pixel" {
+    const a = testing.allocator;
+    const rig = try scene3d_gpu.Rig.init(a);
+    defer rig.deinit(a);
+    const bytes = try fixture.skinnedBlob(a, false, .{ 0.9, 0.6, 0.3, 1 });
+    defer a.free(bytes);
+    const skinned = try rig.drawer.loadMesh(bytes, null);
+    defer rig.drawer.unloadMesh(skinned);
+    const pal = try fixture.palette(a, false, 0.9, 0.4);
+    defer a.free(pal);
+    const clear: gpu.Clear3d = .{ .color_depth = .{ .r = 60, .g = 60, .b = 60, .a = 255 } };
+    var inst: gpu.Instance3d = .{ .mesh = skinned, .world = Mat4.translation(Vec3.init(0, -1, 0)), .skin = pal };
+    const run = struct {
+        fn go(r: *scene3d_gpu.Rig, i: *const gpu.Instance3d, k: gpu.Clear3d) !void {
+            const list = [_]gpu.Instance3d{i.*};
+            try renderScene(r, .{ .camera = stripCamera(), .clear = k, .lighting = flatLight(), .instances = &list });
+        }
+    }.go;
+    try run(rig, &inst, clear);
+    const base = rig.pixels;
+    const mid = rig.px(size / 2, size / 2);
+    try testing.expect(!(mid[0] == 60 and mid[1] == 60 and mid[2] == 60)); // the strip covers the centre
+    inst.flash = .{ 0, 1, 0, 0 };
+    try run(rig, &inst, clear);
+    try testing.expectEqualSlices(u8, &base, &rig.pixels);
+    inst.flash = .{ 1, 0, 0, 1 };
+    try run(rig, &inst, clear);
+    try testing.expectEqual([3]u8{ 255, 0, 0 }, rig.px(size / 2, size / 2));
+    try testing.expect(!std.mem.eql(u8, &base, &rig.pixels));
+}
+
+test "the flash survives the lit and the fogged pipelines" {
+    const a = testing.allocator;
+    const rig = try scene3d_gpu.Rig.init(a);
+    defer rig.deinit(a);
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 0, 6), Vec3.zero, Vec3.unit_y);
+    const clear: gpu.Clear3d = .{ .color_depth = .{ .r = 60, .g = 60, .b = 60, .a = 255 } };
+    var cube: gpu.Instance3d = .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.zero, .scale = Vec3.splat(3) }) };
+    const dark: gpu.Lighting3d = .{ .sun = null, .ambient = .{ .flat = .{ 0.1, 0.1, 0.1 } } };
+    const point = [_]gpu.Light3d{.{ .position = .{ 0, 0, 4 }, .range = 12, .intensity = 2, .color = .{ 1, 1, 1 } }};
+    const Lit = struct {
+        fn go(r: *scene3d_gpu.Rig, c: g3.Camera, k: gpu.Clear3d, inst: *const gpu.Instance3d, lighting: gpu.Lighting3d, lights: []const gpu.Light3d, fog: ?gpu.DistanceFog3d) !void {
+            const list = [_]gpu.Instance3d{inst.*};
+            try renderScene(r, .{ .camera = c, .clear = k, .lighting = lighting, .instances = &list, .lights = lights, .distance_fog = fog });
+        }
+    }.go;
+    // Lit by a point light: the flash is after the lighting.
+    try Lit(rig, cam, clear, &cube, dark, &point, null);
+    const lit_base = rig.pixels;
+    try testing.expect(rig.px(64, 64)[0] > 60);
+    cube.flash = .{ 0, 1, 0, 0 };
+    try Lit(rig, cam, clear, &cube, dark, &point, null);
+    try testing.expectEqualSlices(u8, &lit_base, &rig.pixels);
+    cube.flash = .{ 1, 0, 0, 1 };
+    try Lit(rig, cam, clear, &cube, dark, &point, null);
+    try testing.expectEqual([3]u8{ 255, 0, 0 }, rig.px(64, 64));
+    // Distance fog: the flash is before the fog, so half fog toward blue mixes the red flash with it (linear 0.5 is sRGB 188).
+    const fog: gpu.DistanceFog3d = .{ .color = .{ 0, 0, 1 }, .start = 0.01, .end = 0.02, .max_opacity = 0.5 };
+    cube.flash = .{ 0, 0, 0, 0 };
+    try Lit(rig, cam, clear, &cube, flatLight(), &.{}, fog);
+    const fog_base = rig.pixels;
+    cube.flash = .{ 1, 0, 0, 0 };
+    try Lit(rig, cam, clear, &cube, flatLight(), &.{}, fog);
+    try testing.expectEqualSlices(u8, &fog_base, &rig.pixels);
+    cube.flash = .{ 1, 0, 0, 1 };
+    try Lit(rig, cam, clear, &cube, flatLight(), &.{}, fog);
+    const px = rig.px(64, 64);
+    try testing.expect(@abs(@as(i32, px[0]) - 188) <= 3 and px[1] <= 1 and @abs(@as(i32, px[2]) - 188) <= 3);
 }

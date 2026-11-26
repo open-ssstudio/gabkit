@@ -172,11 +172,10 @@ pub const Billboard = struct {
     /// `.card` only: the lean in radians (positive tilts the top away from the eye) in place of the camera's pitch. Null, or a
     /// non-finite value: the camera's.
     pitch: ?f32 = null,
-    /// A colour flash (docs/3d.md "Colour flash"): rgb and an amount, all 0 to 1 (clamped; a non-finite component is 0). After the
-    /// texture, the tint and the alpha test, the sprite's display colour is mixed toward `rgb` by the amount (the sprite's own
-    /// display colour space, not linear), before the fog. Alpha is untouched. Amount 0 changes nothing. Each component reaches
-    /// the shader in 8 bits.
-    flash: [4]f32 = .{ 0, 0, 0, 0 },
+    /// A colour flash (docs/3d.md "Colour flash"), as `tint` and the 2D `Sprite` flash are: rgb is the colour and alpha the weight. After
+    /// the texture, the tint and the alpha test, the sprite's display colour is mixed toward `rgb` by `a / 255` (display colour
+    /// space, not linear), before the fog. The sprite's own alpha is untouched. Alpha 0 (the default) changes nothing.
+    flash: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 0 },
 };
 
 /// The axes a billboard's quad is built on, unit length: the quad's point (x, y) metres from the pivot is
@@ -215,16 +214,25 @@ pub const BillboardBasis = struct {
         }
     }
 
-    /// The sprite card's axes at the foot `p`. The yaw is toward the eye on the XZ plane (the camera's forward reversed for an
-    /// orthographic camera, and when the eye is straight above the foot; for a camera looking straight down, the reverse of its
-    /// up axis, and last +Z). `right = Y x heading`, and the card leans back by the pitch about it:
+    /// The sprite card's axes at the foot `p`. The yaw is toward the eye on the XZ plane, kept inside the camera's frame: with `b`
+    /// the camera's back vector on XZ (for a camera looking straight down, the reverse of its up axis, and last +Z), `r = Y x b`,
+    /// `toward = eye - p` on XZ, `ts = toward . r` and `tf = toward . b`, the heading is
+    /// `normalize(r * ts + b * max(tf, |ts|))`: a foot in front of the eye turns toward it, one beside or behind the eye (a steep
+    /// camera, a foot between the eye's nadir and the bottom of the screen) turns no more than 45 degrees off the camera's own
+    /// heading, so the card never mirrors or flips, and the heading is continuous across the nadir. An orthographic camera, and a
+    /// foot straight under the eye, use `b`. `right = Y x heading`, and the card leans back by the pitch about it:
     /// `up = Y * cos(pitch) - heading * sin(pitch)`. The camera's pitch comes from its forward vector, so it holds at any yaw.
     pub fn cardAxes(basis: BillboardBasis, p: Vec3, pitch: ?f32) BillboardAxes {
         const forward = basis.to_camera.neg().normalize(Vec3.init(0, 0, -1));
-        const back = Vec3.init(-forward.x, 0, -forward.z);
-        const toward = if (basis.ortho) back else Vec3.init(basis.eye.x - p.x, 0, basis.eye.z - p.z);
-        const h = toward.normalizeOrNull() orelse back.normalizeOrNull() orelse
+        const b = Vec3.init(-forward.x, 0, -forward.z).normalizeOrNull() orelse
             Vec3.init(-basis.up.x, 0, -basis.up.z).normalizeOrNull() orelse Vec3.unit_z;
+        const r = Vec3.unit_y.cross(b);
+        const h = if (basis.ortho) b else blk: {
+            const toward = Vec3.init(basis.eye.x - p.x, 0, basis.eye.z - p.z);
+            const ts = toward.dot(r);
+            const tf = toward.dot(b);
+            break :blk r.scale(ts).add(b.scale(@max(tf, @abs(ts)))).normalizeOrNull() orelse b;
+        };
         const right = Vec3.unit_y.cross(h).normalize(Vec3.unit_x);
         const heading = right.cross(Vec3.unit_y);
         var rise = std.math.hypot(forward.x, forward.z);
@@ -251,8 +259,11 @@ pub const PickOptions = struct {
 /// the distance along that ray (which starts on the near plane). Edges count as inside; the texture's alpha and the tint do
 /// not. Null for a miss, an empty viewport or a non-finite point. Allocation-free.
 pub fn pickBillboards(camera: *const Camera, viewport: g3.Viewport, x: f32, y: f32, billboards: []const Billboard, options: PickOptions) ?BillboardHit {
-    const ray = camera.unproject(x, y, viewport) orelse return null;
-    return pickBillboardsRay(camera, ray, billboards, options);
+    // The drawer sets the camera's aspect from the viewport (`addScene`); so does the pick, whatever aspect the caller's camera has.
+    var cam = camera.*;
+    if (viewport.width > 0 and viewport.height > 0) cam.setAspect(viewport.width / viewport.height);
+    const ray = cam.unproject(x, y, viewport) orelse return null;
+    return pickBillboardsRay(&cam, ray, billboards, options);
 }
 
 /// `pickBillboards` for a ray the caller already has (to share it with a ground test).
@@ -295,10 +306,8 @@ fn flashUnit(x: f32) f32 {
 }
 
 /// A billboard's flash as four unorm bytes.
-fn flashBytes(f: [4]f32) [4]u8 {
-    var out: [4]u8 = undefined;
-    for (f, 0..) |c, i| out[i] = @intFromFloat(@round(flashUnit(c) * 255));
-    return out;
+fn flashBytes(f: draw.Color) [4]u8 {
+    return .{ f.r, f.g, f.b, f.a };
 }
 
 /// An instance's flash as the two record floats (pbr.vert): 12 bits each of red and green in the first, blue and the amount in the

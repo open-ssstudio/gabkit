@@ -12,7 +12,7 @@
 //!   zig build scene3d-demo -- --video FILE.mp4 --seconds S               60 fps, perspective then isometric
 //!   zig build scene3d-demo -- --bench                                    CPU ms per frame to build and cull 5,000 instances
 //!   zig build scene3d-demo -- --check                                    asserts and pixel probes (part of `zig build test`)
-//!   zig build scene3d-demo -- --cards [--shot FILE.png | --check]        sprite cards (G3-1c), 360 x 800, see below
+//!   zig build scene3d-demo -- --cards [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --check]   sprite cards (G3-1c), 360 x 800
 //!
 //! `--cards` (docs/3d.md "Sprite cards"): the portrait game camera (45 degrees down, 28 degrees of vertical field of view) over a
 //! checker ground, six pixel-art cards in `BillboardMode.card` (one opaque magenta probe, two faded and blended, one flashing white, one
@@ -30,7 +30,7 @@ const g3 = host.scene3d;
 const Vec3 = g3.Vec3;
 const Mat4 = g3.Mat4;
 
-const usage = "usage: zig build scene3d-demo -- [--shot FILE.png [--ortho] [--t S] | --video FILE.mp4 --seconds S | --bench | --check | --cards [--shot FILE.png | --check]]\n";
+const usage = "usage: zig build scene3d-demo -- [--shot FILE.png [--ortho] [--t S] | --video FILE.mp4 --seconds S | --bench | --check | --cards [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --check]]\n";
 const width = 960;
 const height = 540;
 const canvas: [2]f32 = .{ 480, 270 };
@@ -509,6 +509,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var ortho = false;
     var cards = false;
     var at: f32 = 1.5;
+    var at_given = false;
     var seconds: f32 = 6;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -525,6 +526,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--t") and i + 1 < args.len) {
             i += 1;
             at = try std.fmt.parseFloat(f32, args[i]);
+            at_given = true;
         } else if (std.mem.eql(u8, arg, "--ortho")) {
             ortho = true;
         } else if (std.mem.eql(u8, arg, "--cards")) {
@@ -544,7 +546,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     };
     const a = init.gpa;
     if (cards) return switch (chosen) {
-        .shot, .check => runCards(init, chosen),
+        .shot, .check, .video => runCards(init, chosen, if (at_given) at else null, seconds),
         else => error.InvalidArguments,
     };
     if (chosen == .bench) return bench(a);
@@ -740,8 +742,17 @@ const cards_h = 800;
 /// The portrait game's camera: perspective, 45 degrees down (eye 13.04 up and 10.30 back of the aim point), 28 degrees of vertical field
 /// of view.
 fn cardsCamera() g3.Camera {
+    return cardsCameraAt(0);
+}
+
+/// The same camera orbited by `yaw` radians about its aim point (the video's sweep): the cards turn with it.
+fn cardsCameraAt(yaw: f32) g3.Camera {
     var cam = g3.Camera.perspective(std.math.degreesToRadians(28), @as(f32, cards_w) / @as(f32, cards_h), 0.5, 80, .metal);
-    cam.lookAt(Vec3.init(0, 13.04, 10.30), Vec3.init(0, 0, -2.74), Vec3.unit_y);
+    if (yaw == 0) {
+        cam.lookAt(Vec3.init(0, 13.04, 10.30), Vec3.init(0, 0, -2.74), Vec3.unit_y);
+    } else {
+        cam.lookAt(Vec3.init(@sin(yaw) * 13.04, 13.04, -2.74 + @cos(yaw) * 13.04), Vec3.init(0, 0, -2.74), Vec3.unit_y);
+    }
     return cam;
 }
 
@@ -786,7 +797,7 @@ const Cards = struct {
             .{ .texture = c.cat, .src = src, .position = .{ -1.1, 0, 1.4 }, .size = .{ 1.6, 1.6 }, .mode = .card },
             .{ .texture = c.cat, .src = src, .position = .{ 1.2, 0, -3 }, .size = .{ 1.6, 1.6 }, .mode = .card, .blend = true, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 140 } },
             .{ .texture = c.cat, .src = src, .position = .{ -1.5, 0, -6.5 }, .size = .{ 1.6, 1.6 }, .mode = .card, .blend = true, .flip_x = true, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 90 } },
-            .{ .texture = c.cat, .src = src, .position = .{ 1.4, 0, -9 }, .size = .{ 1.6, 1.6 }, .mode = .card, .flash = .{ 1, 1, 1, 0.65 } },
+            .{ .texture = c.cat, .src = src, .position = .{ 1.4, 0, -9 }, .size = .{ 1.6, 1.6 }, .mode = .card, .flash = .{ .r = 255, .g = 255, .b = 255, .a = 166 } },
             .{ .texture = c.cat, .src = src, .position = .{ 1.2, 0, 1.0 }, .size = .{ 1.6, 1.6 }, .mode = .card, .pitch = 0 },
         };
         return c;
@@ -798,8 +809,12 @@ const Cards = struct {
     }
 
     fn scene(list: []const gpu.Billboard3d, instances: []const gpu.Instance3d) gpu.Scene3d {
+        return sceneAt(0, list, instances);
+    }
+
+    fn sceneAt(yaw: f32, list: []const gpu.Billboard3d, instances: []const gpu.Instance3d) gpu.Scene3d {
         return .{
-            .camera = cardsCamera(),
+            .camera = cardsCameraAt(yaw),
             .clear = .{ .color_depth = sky },
             .lighting = .{
                 .sun = .{ .direction = .{ -0.4, -0.9, -0.5 }, .color = .{ 1, 0.96, 0.9 }, .intensity = 1.4 },
@@ -811,7 +826,7 @@ const Cards = struct {
     }
 };
 
-fn runCards(init: std.process.Init, mode: Mode) !void {
+fn runCards(init: std.process.Init, mode: Mode, t: ?f32, seconds: f32) !void {
     const a = init.gpa;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
@@ -826,14 +841,50 @@ fn runCards(init: std.process.Init, mode: Mode) !void {
     const instances = [_]gpu.Instance3d{.{ .mesh = cards.ground }};
     switch (mode) {
         .shot => |path| {
-            const layers = [_]gpu.Layer{.{ .scene3d = Cards.scene(&cards.list, &instances) }};
+            var list = cards.list;
+            const scene = if (t) |at| cardsFrame(&list, at, &instances) else Cards.scene(&list, &instances);
+            const layers = [_]gpu.Layer{.{ .scene3d = scene }};
             _ = try drawer.render(target, .{ .layers = &layers, .clear = sky });
             try demo_common.ensureParent(init.io, path);
             try target.writePng(a, path);
         },
+        .video => |path| try cardsVideo(init, &drawer, &target, cards, &instances, path, seconds),
         .check => try checkCards(a, &drawer, &target, cards, &instances),
         else => unreachable,
     }
+}
+
+/// The cards at time `t`: the camera sweeps +-35 degrees about its aim point, and the flashing card pulses its white flash.
+fn cardsFrame(list: []gpu.Billboard3d, t: f32, instances: []const gpu.Instance3d) gpu.Scene3d {
+    const pulse = 0.5 + 0.5 * @sin(t * std.math.tau);
+    list[flashing_card].flash.a = @intFromFloat(@round(pulse * 255));
+    return Cards.sceneAt(0.61 * @sin(t * 0.8), list, instances);
+}
+
+fn cardsVideo(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, cards: *Cards, instances: []const gpu.Instance3d, path: []const u8, seconds: f32) !void {
+    const arena = init.arena.allocator();
+    try demo_common.ensureParent(init.io, path);
+    const argv = [_][]const u8{
+        "ffmpeg",     "-hide_banner", "-loglevel",                                        "warning", "-nostdin",    "-y",
+        "-f",         "rawvideo",     "-pixel_format",                                    "rgba",    "-video_size", "360x800",
+        "-framerate", "30",           "-i",                                               "pipe:0",  "-c:v",        "libx264",
+        "-preset",    "veryfast",     "-crf",                                             "16",      "-pix_fmt",    "yuv420p",
+        "-movflags",  "+faststart",   try std.fmt.allocPrint(arena, "file:{s}", .{path}),
+    };
+    var encoder = try std.process.spawn(init.io, .{ .argv = &argv, .stdin = .pipe, .stdout = .ignore, .stderr = .inherit });
+    defer encoder.kill(init.io);
+    const pixels = try init.gpa.alloc(u8, cards_w * cards_h * 4);
+    defer init.gpa.free(pixels);
+    var list = cards.list;
+    const frames: usize = @intFromFloat(seconds * 30);
+    for (0..frames) |n| {
+        const layers = [_]gpu.Layer{.{ .scene3d = cardsFrame(&list, @as(f32, @floatFromInt(n)) / 30.0, instances) }};
+        _ = try drawer.render(target.*, .{ .layers = &layers, .clear = sky });
+        try drawer.wait();
+        try target.readRgba(pixels);
+        try encoder.stdin.?.writeStreamingAll(init.io, pixels);
+    }
+    try demo_common.finishEncoder(init.io, &encoder);
 }
 
 fn cardPixels(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, scene: gpu.Scene3d) ![]u8 {
@@ -899,11 +950,11 @@ fn checkCards(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     const flashing = cards.list[flashing_card];
     const flash_at = middle(basis, cam, vp, flashing);
     var list = cards.list;
-    list[flashing_card].flash = .{ 1, 1, 1, 0 };
+    list[flashing_card].flash = .{ .r = 255, .g = 255, .b = 255, .a = 0 };
     const off = try cardPixels(a, drawer, target, Cards.scene(&list, instances));
     defer a.free(off);
     var plain = cards.list;
-    plain[flashing_card].flash = .{ 0, 0, 0, 0 };
+    plain[flashing_card].flash = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
     const none = try cardPixels(a, drawer, target, Cards.scene(&plain, instances));
     defer a.free(none);
     try expect(std.mem.eql(u8, off, none), "a flash of amount zero changes no pixel");

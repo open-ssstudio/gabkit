@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "classic-fog.glsl"
+#include "pbr-flash.glsl"
 // Metal-rough PBR mesh vertex stage (docs/3d.md "Renderer"). The vertex is the GKMS 40-byte vertex; the per-instance
 // record is 24 floats in a storage buffer: world matrix (three columns, then the translation), tint, metallic and
 // roughness overrides (negative: use the material), additive emissive, and in floats 22 and 23 the colour flash (12 bits each of r, g, b and
@@ -45,10 +46,7 @@ void main() {
     v_color = a_color * tint;
     v_override = vec2(inst[at + 16u], inst[at + 17u]);
     v_emissive = vec3(inst[at + 18u], inst[at + 19u], inst[at + 20u]);
-    // The colour flash (Instance.flash): floats 22 and 23 hold 12 bits each of r, g and b, a as integers; zero is no flash.
-    uint fa = uint(inst[at + 22u]);
-    uint fb = uint(inst[at + 23u]);
-    v_flash = vec4(float(fa >> 12u), float(fa & 4095u), float(fb >> 12u), float(fb & 4095u)) * (1.0 / 4095.0);
+    v_flash = instanceFlash(inst[at + 22u], inst[at + 23u]); // Instance.flash; zero is no flash
     v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);
 }
