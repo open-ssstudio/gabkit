@@ -81,7 +81,7 @@ pub const AcceptParams = struct {
     drawable: [2]u32,
     index: u32,
     /// The drawer's frame serial: the same for every `accept` of a frame, different from the last frame's (state that spans a frame's brackets
-    /// resets when it changes).
+    /// resets when it changes). The drawer always fills it; 0 means "not tracked", and the built-in bloom then keeps the highest level count it has seen.
     frame: u64 = 0,
 };
 

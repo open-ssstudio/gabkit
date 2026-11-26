@@ -1808,9 +1808,9 @@ and builds the vtable (`hookpost.effect(M, owner, settings, stage, order)` is th
   post targets are made, for every effect the frame accepted: `size`, `format` and `format_slot` of the stage's picture (the numbers `draw` will get), `hdr`,
   `pixel_art`, the drawable's size. Make, resize or release the effect's own textures here (compare with what you hold: it is called every frame); GPU creation is
   allowed (it is the boundary), and `draw` creates nothing. Its textures are the effect's: it releases them in its own `deinit`. A **`size` of `{ 0, 0 }` means release**:
-  it is sent once, when the drawer releases the post targets (post goes off, or the off tier), to the effects the frame lists. An effect that only declines in `accept`
-  (an intensity that touches 0, a pulse, a fade) keeps its textures, so nothing is freed and made again at gameplay boundaries. An owner that stops listing its effect
-  releases in its own `deinit`. Release must be idempotent (it can come twice when the effect is listed twice, and after a `deinit`). A game-owned `Bloom` releases on it. `ResizeParams.settings` is the effect's settings of the frame. A game effect whose
+  it is sent once, when the drawer releases the post targets, to the effects the frame lists. That is post going off (or the off tier) with no 2D lights on: while 2D lights stay on, the world target is kept, and so are the effects' textures. An effect that only declines in `accept`
+  (an intensity that touches 0, a pulse, a fade) keeps its textures, so nothing is freed and made again at gameplay boundaries. An owner that stops listing its effect,
+  or a game that drops its post layers when post goes off (so no effect is listed on the release frame), releases in its own `deinit`. Release must be idempotent (it can come twice when the effect is listed twice, and after a `deinit`). A game-owned `Bloom` releases on it. `ResizeParams.settings` is the effect's settings of the frame. A game effect whose
   `resize` fails is logged once and skipped for the frame (counted in `Stats.post_effects_skipped`), never a failed `present`; the built-ins' failures stay errors.
 - Optional `pub const passthrough = true`: the effect keeps the chain's picture. Its `draw` writes targets of its own, `PassParams.target` is `input` (never write a
   texture you also read: `beginOn` asserts it), the chain does not advance, and no second target is made for it. The bloom is one. Only the `hdr_*` stages have a
