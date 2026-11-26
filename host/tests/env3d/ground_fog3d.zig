@@ -190,6 +190,10 @@ test "the G3-4e settings are sanitised, off by default, and the uniform sizes ar
     try testing.expect(d.light_diffuse == 0 and d.light_glow == 0 and d.flow == 0);
     try testing.expectEqual(@as(f32, 0.6), d.glow_height);
     try testing.expectEqual(@as(f32, 0.5), d.glow_core);
+    try testing.expectEqual(@as(f32, 0), d.glow_max);
+    for ([_]f32{ nan, inf, -inf, -1, 65, 0.82 }, [_]f32{ 0, 0, 0, 0, 64, 0.82 }) |input, expected| {
+        try testing.expectEqual(expected, (Fog{ .glow_max = input }).sanitized().glow_max);
+    }
     try testing.expectEqual(@as(f32, 1.6), d.flow_period);
     try testing.expectEqual(@as(f32, 1.2), d.flow_max);
     var h: Fog = .{};
@@ -308,6 +312,19 @@ test "light selection: invalid and out-of-reach lights are dropped, the stronges
     try testing.expectApproxEqAbs(scale, ordered.lights[0].axis[3], 1e-3);
     try testing.expectApproxEqAbs(-@cos(@as(f32, 0.5)) * scale, ordered.lights[0].col[3], 1e-3);
     try testing.expectApproxEqAbs(@as(f32, -1), ordered.lights[0].axis[1], 1e-6); // normalised
+    var up = lamp(10, 2.2, 0, 3, 1);
+    up.kind = .spot;
+    up.direction = .{ 0, 1, 0 };
+    var out = lamp(19, 1, 0, 3, 1);
+    out.kind = .spot;
+    out.direction = .{ 1, 0, 0 };
+    var across = lamp(19, 2.2, 0, 1.5, 1);
+    across.kind = .spot;
+    across.direction = .{ 0, 0, 1 };
+    across.outer_angle = 0.8;
+    const piled = lamp(10, 2.2, 0, 0.2, 1);
+    try testing.expectEqual(@as(u32, 0), env.selectLights(&.{ up, out, across, piled }, centre, 8, 0, 1.2).count);
+    try testing.expectEqual(@as(u32, 1), env.selectLights(&.{piled}, centre, 8, 0, 2.4).count);
     // No lights, no pick.
     try testing.expectEqual(@as(u32, 0), env.selectLights(&.{}, centre, 8, 0, 1.2).count);
 }
@@ -890,6 +907,79 @@ test "a light inside the fog brightens it nearby with light_glow, and nothing ch
     try testing.expect(lift(&glow, &dim, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
 }
 
+test "an FX prepare failure draws plain fog once per scene until the target format changes" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    rig.fx.inject_fx_failures = 1;
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .viewport = .{ size, size }, .fx = true });
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).fx_prepare_failures);
+
+    const cam = topDown();
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const lamps = [_]gpu.Light3d{lamp(0, 0.5, 0, 3, 2)};
+    const no_fog = try shoot(rig, withLights(floorScene(cam, &list, null), &lamps));
+    var plain = glowFog();
+    plain.light_glow = 0;
+    const plain_shot = try shoot(rig, withLights(floorScene(cam, &list, plain), &lamps));
+    try testing.expect(!sameShot(&plain_shot, &no_fog));
+
+    const fx = glowFog();
+    const scene = withLights(floorScene(cam, &list, fx), &lamps);
+    // Replay each accepted payload's draw as warm can do. Use render to stage the 3D scene's depth and light buffers.
+    const DrawTwice = struct {
+        fn draw(owner: *anyopaque, payload: []align(16) const u8, pass: *const gpu.hooks3d.PassParams) void {
+            const fog: *env.GroundFogEffect = @ptrCast(@alignCast(owner));
+            const encode = fog.effect(&.{}).vtable.draw;
+            encode(owner, payload, pass);
+            encode(owner, payload, pass);
+        }
+    };
+    var effect = rig.fx.effect(&fx);
+    var replay = effect.vtable.*;
+    replay.draw = DrawTwice.draw;
+    effect.vtable = &replay;
+    var repeated_scene = scene;
+    repeated_scene.effects = (&effect)[0..1];
+    const layers = [_]gpu.Layer{ .{ .scene3d = repeated_scene }, .{ .scene3d = repeated_scene } };
+    try rig.render(.{ .layers = &layers });
+    var st = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 2), st.scenes);
+    try testing.expectEqual(@as(u32, 2), st.fx_fallbacks);
+    try testing.expectEqual(@as(u32, 0), st.fx_scenes);
+
+    for (0..3) |_| {
+        const fallback = try shoot(rig, scene);
+        try testing.expect(sameShot(&fallback, &plain_shot));
+        st = rig.fx.stats(&rig.drawer);
+        try testing.expectEqual(@as(u32, 1), st.fx_fallbacks);
+        try testing.expectEqual(@as(u32, 0), st.fx_scenes);
+        try testing.expectEqual(@as(u32, 1), st.fx_prepare_failures);
+    }
+    try rig.drawer.wait();
+
+    // Change the same pipeline slot's format at the boundary. Rendering to RGBA8 then rebuilds it with FX.
+    {
+        const boundary = gpu.hooks3d.Boundary.enter();
+        defer boundary.leave();
+        try effect.vtable.ensure(effect.owner, &.{
+            .device = rig.device,
+            .formats = .{ sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, sdl.SDL_GPU_TEXTUREFORMAT_INVALID, sdl.SDL_GPU_TEXTUREFORMAT_INVALID },
+        });
+    }
+    const lit = try shoot(rig, scene);
+    try testing.expect(!sameShot(&lit, &plain_shot));
+    st = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 1), st.fx_scenes);
+    try testing.expectEqual(@as(u32, 0), st.fx_fallbacks);
+    try testing.expectEqual(@as(u32, 1), st.fx_prepare_failures);
+
+    try rig.render(.{ .layers = &layers });
+    st = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 2), st.fx_scenes);
+    try testing.expectEqual(@as(u32, 0), st.fx_fallbacks);
+}
+
 test "light_diffuse lights the fog's surface, and a neutral FX draw is the plain picture to the byte" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
@@ -907,19 +997,14 @@ test "light_diffuse lights the fog's surface, and a neutral FX draw is the plain
     const mid = size / 2;
     try testing.expect(lift(&diffuse, &plain, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
     try testing.expectEqual(@as(i64, 0), lift(&diffuse, &plain, 0, 0, 10, 10));
-    // A spot that points away from everything in view lights nothing: the FX variant draws (counted) and matches the plain pipeline.
-    var away = lamp(0, 1.4, 0, 3, 3);
-    away.kind = .spot;
-    away.direction = .{ 0, 1, 0 };
-    away.inner_angle = 0.1;
-    away.outer_angle = 0.2;
-    const away_list = [_]gpu.Light3d{away};
+    // A field at rest selects the FX shader without advecting the noise.
+    const rest = try rig.drawer.loadRgba(&.{ 0, 0, 0, 0 }, 1, 1, 4);
+    f.field = .{ .texture = rest, .rect = .{ -10, -10, 10, 10 } };
     var g = f;
-    g.light_diffuse = 1;
-    g.light_glow = 1;
-    const neutral = try shoot(rig, withLights(floorScene(cam, &list, g), &away_list));
+    g.flow = 1;
+    const neutral = try shoot(rig, floorScene(cam, &list, g));
     try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).fx_scenes);
-    const baseline = try shoot(rig, withLights(floorScene(cam, &list, f), &away_list));
+    const baseline = try shoot(rig, floorScene(cam, &list, f));
     try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).fx_scenes);
     try testing.expect(sameShot(&neutral, &baseline));
 }
@@ -935,17 +1020,12 @@ test "the sun-shadow FX variant: a neutral FX draw matches the plain lit fog, an
     f.shadows = true;
     const cascades: gpu.Shadows3d = .{ .cascades = 2, .sun_resolution = 512, .max_distance = 40 };
     const cam = topDown();
-    var away = lamp(0, 1.4, 0, 3, 3);
-    away.kind = .spot;
-    away.direction = .{ 0, 1, 0 };
-    away.inner_angle = 0.1;
-    away.outer_angle = 0.2;
-    const away_list = [_]gpu.Light3d{away};
-    const baseline = try shoot(rig, withLights(shadowScene(cam, &list, f, cascades), &away_list));
+    const rest = try rig.drawer.loadRgba(&.{ 0, 0, 0, 0 }, 1, 1, 4);
+    f.field = .{ .texture = rest, .rect = .{ -10, -10, 10, 10 } };
+    const baseline = try shoot(rig, shadowScene(cam, &list, f, cascades));
     var g = f;
-    g.light_glow = 1;
-    g.light_diffuse = 1;
-    const neutral = try shoot(rig, withLights(shadowScene(cam, &list, g, cascades), &away_list));
+    g.flow = 1;
+    const neutral = try shoot(rig, shadowScene(cam, &list, g, cascades));
     try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).fx_scenes);
     try testing.expect(sameShot(&neutral, &baseline));
     const lamps = [_]gpu.Light3d{lamp(0, 0.5, 0, 2.2, 0.15)};

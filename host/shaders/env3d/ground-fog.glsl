@@ -32,7 +32,7 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
 #ifdef FX
     // G3-4e, the FX variants only (the block above is unchanged): flow-map advection and the lights in the fog.
     vec4 fx_flow;     // x: flow gain (0: off), y: period (s), z: largest displacement (m), w: weight of phase b
-    vec4 fx_phase;    // x: phase a (0..1), y: phase b, z: light count
+    vec4 fx_phase;    // x: phase a (0..1), y: phase b, z: light count, w: glow limit (0: off)
     vec4 fx_light;    // x: diffuse gain, y: glow gain, z: glow height (fraction of the layer), w: glow core (m^2)
     vec4 fx_lights[48]; // 16 lights of 3 vec4s: xyz position, w 1 / range; rgb colour * intensity, w spot offset; xyz spot axis, w spot scale (> 0: a spot)
 #endif

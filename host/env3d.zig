@@ -33,6 +33,7 @@ pub const GroundFog3d = ground_fog.GroundFog3d;
 pub const GroundFogCarver3d = ground_fog.GroundFogCarver;
 pub const GroundFogField3d = ground_fog.GroundFogField;
 pub const GroundFogHint3d = ground_fog.GroundFogHint;
+pub const ground_fog_max_lights = ground_fog.fog_max_lights;
 pub const ground_fog_max_carvers = ground_fog.ground_fog_max_carvers;
 /// The ground fog's CPU half, which the tests pin: its seamless noise texture (`ground_fog_noise_size` squared bytes for a seed) and the
 /// grid's index buffer for a resolution.
@@ -74,6 +75,9 @@ test "committed env3d shaders match the recorded SHA-256 digests" {
         .{ "ground-fog.vert", "ground-fog.vert", "ground-fog.glsl", "../classic-fog.glsl" },
         .{ "ground-fog.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
         .{ "ground-fog-lit.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
+        .{ "ground-fog-fx.vert", "ground-fog.vert", "ground-fog.glsl", "../classic-fog.glsl" },
+        .{ "ground-fog-fx.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
+        .{ "ground-fog-fx-lit.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
         .{ "field-sim.frag", "field-sim.frag" },
         .{ "field-debug.frag", "field-debug.frag" },
         .{ "rain.vert", "rain.vert", "rain.glsl" },

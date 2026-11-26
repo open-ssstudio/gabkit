@@ -63,6 +63,8 @@ pub const Params = struct {
     vorticity: f32 = 1.0,
     /// How fast a stamp carves, per second (0 to 200).
     carve_rate: f32 = 14,
+    /// Scales the crowd's carve strength independently of the velocity splat.
+    crowd_carve_scale: f32 = 1,
     /// How fast a moving capsule drags the flow to its velocity, per second (0 to 200).
     inject_rate: f32 = 6,
     /// How much of a capsule's velocity the flow takes, 0 to 1.
@@ -81,6 +83,7 @@ pub const Params = struct {
             .diffusion = clampOr(p.diffusion, def.diffusion, 0.05, 1),
             .vorticity = clampOr(p.vorticity, def.vorticity, 0, 50),
             .carve_rate = clampOr(p.carve_rate, def.carve_rate, 0, 200),
+            .crowd_carve_scale = clampOr(p.crowd_carve_scale, def.crowd_carve_scale, 0, 1),
             .inject_rate = clampOr(p.inject_rate, def.inject_rate, 0, 200),
             .drag = clampOr(p.drag, def.drag, 0, 1),
             .push_speed = clampOr(p.push_speed, def.push_speed, 0, 50),
@@ -196,14 +199,14 @@ pub const Stats = struct {
     /// Batches of the last `begin`, and whether the crowd splat exists (capacity > 0 and the device blends RGBA16F).
     crowd_batches: u32 = 0,
     crowd_enabled: bool = false,
-    /// Frames whose crowd upload could not be recorded (the crowd was skipped, the sim ran).
+    /// Crowd initialization or frame upload failures. The field itself keeps running.
     crowd_failed: u64 = 0,
     /// Sim passes of the last step (1 to `max_substeps`).
     substeps: u32 = 1,
     /// The window's last scroll in texels, and the live bursts.
     scroll: [2]i32 = .{ 0, 0 },
     bursts_live: u32 = 0,
-    /// GPU bytes of the textures.
+    /// GPU bytes of the textures and crowd buffers, excluding SDL's cycled copies.
     bytes: u64 = 0,
 };
 
@@ -422,7 +425,7 @@ pub const Core = struct {
             .radius = clampOr(k.radius, 0.5, min_radius, c.config.size) * inv,
             .strength = clampOr(k.strength, 1, 0, 1),
             .velocity = .{ vel[0] * inv, vel[1] * inv },
-            .kind = @floatFromInt(@backingInt(Kind.capsule)),
+            .kind = @floatFromInt(@intFromEnum(Kind.capsule)),
             .aux = 0,
         });
     }
@@ -435,7 +438,7 @@ pub const Core = struct {
             .radius = clampOr(k.radius, 2, min_radius, c.config.size) / c.config.size,
             .strength = clampOr(k.strength, 1, 0, 1),
             .velocity = .{ 0, 0 },
-            .kind = @floatFromInt(@backingInt(Kind.disc)),
+            .kind = @floatFromInt(@intFromEnum(Kind.disc)),
             .aux = clampOr(k.softness, 0.5, 0, 1),
         });
     }
@@ -479,7 +482,7 @@ pub const Core = struct {
             .radius = (b.radius + b.reach * grow) * inv,
             .strength = b.strength * (1 - t),
             .velocity = .{ 0, 0 },
-            .kind = @floatFromInt(@backingInt(Kind.ring)),
+            .kind = @floatFromInt(@intFromEnum(Kind.ring)),
             .aux = b.width * inv,
             .pile = b.pile,
             .push = b.speed * inv,
@@ -570,9 +573,12 @@ pub const Core = struct {
             var v: [2]f32 = .{ 0, 0 };
             if (previous) |prev| {
                 if (i < prev.len and frame_dt > 1e-6) {
-                    v = .{ finiteOr((p[0] - prev[i][0]) * inv / frame_dt, 0), finiteOr((p[1] - prev[i][1]) * inv / frame_dt, 0) };
-                    const len = @sqrt(v[0] * v[0] + v[1] * v[1]);
-                    if (len > crowd_max_speed) v = .{ v[0] * (crowd_max_speed / len), v[1] * (crowd_max_speed / len) };
+                    const dx = @as(f64, p[0]) - finiteOr(prev[i][0], p[0]);
+                    const dz = @as(f64, p[1]) - finiteOr(prev[i][1], p[1]);
+                    const len = std.math.hypot(dx, dz);
+                    const speed_scale = @as(f64, inv) / frame_dt;
+                    const scale = if (len * speed_scale > crowd_max_speed) crowd_max_speed / len else speed_scale;
+                    v = .{ @floatCast(dx * scale), @floatCast(dz * scale) };
                 }
             }
             c.crowd_buf[c.crowd_count] = .{ .uv = u, .vel = v };
@@ -580,7 +586,7 @@ pub const Core = struct {
         }
         const taken = c.crowd_count - first;
         if (taken == 0) return;
-        c.crowd_batch[c.crowd_batch_count] = .{ .first = first, .count = taken, .radius = r, .strength = clampOr(strength, 1, 0, 1), .moving = moving };
+        c.crowd_batch[c.crowd_batch_count] = .{ .first = first, .count = taken, .radius = r, .strength = clampOr(strength, 0, 0, 1), .moving = moving };
         c.crowd_batch_count += 1;
         st.crowd_points += taken;
         st.crowd_points_total += taken;
@@ -612,7 +618,7 @@ pub fn crowdDraw(core: *const Core, b: CrowdBatch, velocity: bool) CrowdDraw {
     const k = 1 - @exp(-rate * core.step.dt);
     return .{
         .quad = .{ if (velocity) 2 * b.radius + reach + px else 1.1 * b.radius + px, 0, 0, 0 },
-        .splat = .{ if (velocity) 1 else 0, b.radius, b.strength * k, px, p.drag, p.push_speed * inv, p.wave_speed * inv, reach },
+        .splat = .{ if (velocity) 1 else 0, b.radius, b.strength * k * (if (velocity) @as(f32, 1) else p.crowd_carve_scale), px, p.drag, p.push_speed * inv, p.wave_speed * inv, reach },
     };
 }
 
@@ -727,9 +733,15 @@ pub const Field = struct {
         // The crowd splat: a failure to make it (no RGBA16F blend, no memory for the buffers) turns the crowd off, it never fails the field.
         // The probe is the creation of the two blending pipelines: SDL has no other query for blend support of a format.
         var splat: ?CrowdGpu = null;
-        if (core.config.crowd_capacity > 0) splat = makeCrowd(device, core.config.crowd_capacity) catch null;
+        if (core.config.crowd_capacity > 0) {
+            splat = makeCrowd(device, core.config.crowd_capacity) catch null;
+            if (splat) |g| core.allocCrowd(drawer.allocator) catch {
+                releaseCrowd(device.handle, g);
+                splat = null;
+            };
+            if (splat == null) core.stats.crowd_failed += 1;
+        }
         errdefer if (splat) |g| releaseCrowd(device.handle, g);
-        if (splat != null) try core.allocCrowd(drawer.allocator);
         errdefer core.freeCrowd(drawer.allocator);
         if (debug != null) {
             const fs = try pipeline.shader(device, shaders.field_debug, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
@@ -776,7 +788,7 @@ pub const Field = struct {
     /// The vertex buffer (instance rate), the upload buffer and the two blending pipelines of the crowd splat. Frame boundary only.
     fn makeCrowd(device: dev.Device, capacity: u32) !CrowdGpu {
         const bytes = capacity * @sizeOf(CrowdPoint);
-        const vertices = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_VERTEX, .size = bytes }) orelse return error.BufferCreation;
+        const vertices = try device.buffer(sdl.SDL_GPU_BUFFERUSAGE_VERTEX, bytes);
         errdefer sdl.SDL_ReleaseGPUBuffer(device.handle, vertices);
         const upload = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
         errdefer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, upload);
@@ -1371,6 +1383,11 @@ test "a moving crowd measures velocity over the frame, clamps it, and sanitizes 
     try std.testing.expectApproxEqAbs(@as(f32, 0.45), c.crowd_buf[1].vel[0], 1e-5);
     try std.testing.expectEqual([2]f32{ 0, 0 }, c.crowd_buf[2].vel);
     try std.testing.expectEqual([2]f32{ 0, 0 }, c.crowd_buf[3].vel);
+    c.begin(.{ 0, 0 }, 1.0 / 60.0);
+    c.crowdMoving(&.{.{ 0, 0 }}, &.{.{ -3e38, -3e38 }}, 0.4, 1);
+    const huge = c.crowd_buf[0].vel;
+    try std.testing.expect(huge[0] > 0 and huge[1] > 0);
+    try std.testing.expectApproxEqAbs(crowd_max_speed, std.math.hypot(huge[0], huge[1]), 1e-6);
     // A short previous array leaves the rest still; a zero frame dt is no motion at all.
     c.begin(.{ 0, 0 }, 1.0 / 30.0);
     c.crowdMoving(pos[0..2], prev[0..1], 0.4, 1);
@@ -1409,6 +1426,11 @@ test "a crowd draw's rates are per second of the pass, and the velocity draw rea
     try std.testing.expect(vel.quad[0] > carve.quad[0]);
     try std.testing.expectEqual(@as(f32, 0.5), vel.splat[4]);
     try std.testing.expectApproxEqAbs(@as(f32, 0.48 / 24.0), vel.splat[5], 1e-7);
+    c.config.params.crowd_carve_scale = 0.25;
+    var scaled_carve = carve;
+    scaled_carve.splat[2] *= 0.25;
+    try std.testing.expectEqualDeep(scaled_carve, crowdDraw(&c, b, false));
+    try std.testing.expectEqualDeep(vel, crowdDraw(&c, b, true));
     // A pass of no time changes nothing.
     c.begin(.{ 0, 0 }, 0);
     try std.testing.expectEqual(@as(f32, 0), crowdDraw(&c, b, false).splat[2]);

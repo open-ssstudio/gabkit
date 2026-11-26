@@ -173,6 +173,94 @@ test "a moving crowd stirs the flow along its motion and a standing one does not
     }
 }
 
+test "standing crowdMoving points preserve pre-existing flow" {
+    const a = testing.allocator;
+    const l = try Lab.init(a);
+    defer l.deinit(a);
+    var plain = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 16 });
+    defer plain.deinit();
+    var standing = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 16 });
+    defer standing.deinit();
+    defer l.drawer.wait() catch {};
+    const pts = [_][2]f32{ .{ -1, 0 }, .{ 0, 0 }, .{ 1, 0 } };
+    for ([_]*field.Field{ &plain, &standing }) |f| {
+        for (0..6) |_| {
+            f.begin(.{ 0, 0 }, dt);
+            f.capsule(.{ .from = .{ -2, 0 }, .to = .{ 2, 0 }, .radius = 0.6 });
+            try l.step(f);
+        }
+        f.begin(.{ 0, 0 }, dt);
+        if (f == &standing) f.crowdMoving(&pts, &pts, 0.4, 1);
+        try l.step(f);
+    }
+    try testing.expectEqual(@as(u32, pts.len), standing.stats().crowd_points);
+    const one = try a.alloc(f32, res * res * 4);
+    defer a.free(one);
+    const two = try a.alloc(f32, res * res * 4);
+    defer a.free(two);
+    try l.state(&plain, one);
+    try l.state(&standing, two);
+    for (pts) |p2| {
+        const ref = texel(one, plain.rect(), 24, p2[0], p2[1]);
+        const test_texel = texel(two, standing.rect(), 24, p2[0], p2[1]);
+        try testing.expect(@abs(ref[1]) > 0.001);
+        try testing.expectEqualSlices(f32, ref[1..3], test_texel[1..3]);
+    }
+}
+
+test "crowd staging OOM leaves the regular field usable" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const a = failing.allocator();
+    const l = try Lab.init(a);
+    defer l.deinit(a);
+    failing.fail_index = failing.alloc_index;
+    var f = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 16 });
+    defer f.deinit();
+    defer l.drawer.wait() catch {};
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expect(!f.stats().crowd_enabled);
+    try testing.expectEqual(@as(u64, 1), f.stats().crowd_failed);
+    f.begin(.{ 0, 0 }, dt);
+    f.disc(.{ .center = .{ 0, 0 } });
+    try l.step(&f);
+    try testing.expectEqual(@as(u64, 1), f.stats().steps);
+}
+
+test "warm crowd frames allocate no memory or GPU objects" {
+    var counter = testing.FailingAllocator.init(testing.allocator, .{});
+    const a = counter.allocator();
+    const l = try Lab.init(a);
+    defer l.deinit(a);
+    var f = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 256 });
+    defer f.deinit();
+    defer l.drawer.wait() catch {};
+    var pts: [count][2]f32 = undefined;
+    var prev: [count][2]f32 = undefined;
+    grid(&pts);
+    for (pts, &prev) |p2, *q| q.* = .{ p2[0] - dt, p2[1] };
+    for (0..12) |n| {
+        const before = gpu.gpu_counters.*;
+        const allocations = counter.allocations;
+        const resizes = counter.resize_index;
+        f.begin(.{ 0, 0 }, dt);
+        f.crowdMoving(&pts, &prev, 0.35, 1);
+        {
+            gpu.Guard.compose_open = true;
+            defer gpu.Guard.compose_open = false;
+            try l.step(&f);
+        }
+        try testing.expectEqual(@as(u32, count), f.stats().crowd_points);
+        try testing.expectEqual(@as(u64, 0), f.stats().crowd_failed);
+        if (n < 4) continue;
+        try testing.expectEqual(allocations, counter.allocations);
+        try testing.expectEqual(resizes, counter.resize_index);
+        try testing.expectEqual(before.violations, gpu.gpu_counters.violations);
+        try testing.expectEqual(before.textures_created, gpu.gpu_counters.textures_created);
+        try testing.expectEqual(before.buffers_created, gpu.gpu_counters.buffers_created);
+    }
+}
+
 test "no crowd capacity creates nothing and leaves the field exactly as it was" {
     const a = testing.allocator;
     const l = try Lab.init(a);

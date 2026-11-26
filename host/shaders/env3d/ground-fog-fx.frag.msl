@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 8115edb2c077d20d2924e41c7a9c52235a79e78f967299b41e628dd2eafb36b0
+// GabKit source SHA-256: 56dfe8d611caa138730420bf24ce7ce5f96cc23750f5bb880012e77e04f2bfec
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -348,7 +348,14 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _165 [[buffer(0
             }
         }
         float3 albedo = mix(float3(1.0), _165.tint.xyz / float3(fast::max(fast::max(_165.tint.x, fast::max(_165.tint.y, _165.tint.z)), 9.9999997473787516355514526367188e-05)), float3(0.5));
-        c += ((((_165.tint.xyz * _165.shading.x) * _165.fx_light.x) * diffuse) + ((albedo * glow) * _165.fx_light.y));
+        float3 scatter = (albedo * glow) * _165.fx_light.y;
+        if (_165.fx_phase.w > 0.0)
+        {
+            scatter = fast::clamp(scatter, float3(0.0), float3(100000002004087734272.0));
+            float peak = fast::max(scatter.x, fast::max(scatter.y, scatter.z));
+            scatter *= (_165.fx_phase.w / fast::max(_165.fx_phase.w + peak, 9.9999999747524270787835121154785e-07));
+        }
+        c += ((((_165.tint.xyz * _165.shading.x) * _165.fx_light.x) * diffuse) + scatter);
     }
     if (_165.dfog.color.w > 0.0)
     {
@@ -362,7 +369,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _165 [[buffer(0
         c = mix(c, _165.dfog.color.xyz, float3(classicFogFactor(param_13, param_14)));
     }
     float3 param_15 = c;
-    float3 _1044 = encodeOut(param_15, _165);
-    out.out_color = float4(_1044, alpha);
+    float3 _1074 = encodeOut(param_15, _165);
+    out.out_color = float4(_1074, alpha);
     return out;
 }

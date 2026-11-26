@@ -148,7 +148,13 @@ void main() {
             if (fx_light.y > 0.0) glow += colour * fxAtten(i, lp - inside, max(fx_light.w, 1e-3));
         }
         vec3 albedo = mix(vec3(1.0), tint.rgb / max(max(tint.r, max(tint.g, tint.b)), 1e-4), 0.5);
-        c += tint.rgb * shading.x * fx_light.x * diffuse + albedo * glow * fx_light.y;
+        vec3 scatter = albedo * glow * fx_light.y;
+        if (fx_phase.w > 0.0) {
+            scatter = clamp(scatter, vec3(0.0), vec3(1e20));
+            float peak = max(scatter.r, max(scatter.g, scatter.b));
+            scatter *= fx_phase.w / max(fx_phase.w + peak, 1e-6);
+        }
+        c += tint.rgb * shading.x * fx_light.x * diffuse + scatter;
     }
 #endif
     if (dfog.color.w > 0.0) c = mix(c, dfog.color.rgb, classicFogFactor(dfog, v_world));

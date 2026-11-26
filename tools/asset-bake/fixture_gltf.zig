@@ -379,6 +379,15 @@ pub const Prop = enum {
 
 /// `humanoidGltf`, with a prop on the right hand (`prop`).
 pub fn humanoidGltfWith(a: Allocator, prop: Prop) ![]u8 {
+    return buildHumanoid(a, prop, false);
+}
+
+/// The sword-bearing humanoid with emissive eyes attached to the head joint.
+pub fn humanoidGltfWithEyes(a: Allocator) ![]u8 {
+    return buildHumanoid(a, .hand, true);
+}
+
+fn buildHumanoid(a: Allocator, prop: Prop, eyes: bool) ![]u8 {
     const weapon = prop != .none;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -469,6 +478,21 @@ pub fn humanoidGltfWith(a: Allocator, prop: Prop) ![]u8 {
         a_widx = try b.data(std.mem.sliceAsBytes(&widx), 34963, 5123, widx.len, "SCALAR");
     }
 
+    var eye_accessors: [3]usize = undefined;
+    if (eyes) {
+        const positions = [24]f32{
+            -0.077, 0.105, 0.104, -0.024, 0.105, 0.104, -0.024, 0.147, 0.104, -0.077, 0.147, 0.104,
+            0.024,  0.105, 0.104, 0.077,  0.105, 0.104, 0.077,  0.147, 0.104, 0.024,  0.147, 0.104,
+        };
+        const normals = [24]f32{ 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1 };
+        const indices = [12]u16{ 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
+        eye_accessors = .{
+            try b.floats(&positions, "VEC3", 34962),
+            try b.floats(&normals, "VEC3", 34962),
+            try b.data(std.mem.sliceAsBytes(&indices), 34963, 5123, indices.len, "SCALAR"),
+        };
+    }
+
     // Clips. Joint numbers: 0 hips, 1 spine, 2 chest, 3 head, 4/5 upper/lower arm L, 6/7 R, 8/9 upper/lower leg L, 10/11 R.
     var chans: std.ArrayList(std.ArrayList(HumanoidChan)) = .empty;
     const X = 0;
@@ -523,6 +547,7 @@ pub fn humanoidGltfWith(a: Allocator, prop: Prop) ![]u8 {
     for (0..12) |j| {
         try w.print(",{{\"name\":\"{s}\",\"translation\":[{d},{d},{d}]", .{ humanoid_joints[j], humanoid_local[j][0], humanoid_local[j][1], humanoid_local[j][2] });
         if (prop == .joint and j + 1 == weapon_parent_node) try w.writeAll(",\"mesh\":1");
+        if (eyes and j == 3) try w.writeAll(",\"mesh\":2");
         var first = true;
         for (0..12) |c| if (humanoid_parent[c] == @as(i8, @intCast(j))) {
             try w.writeAll(if (first) ",\"children\":[" else ",");
@@ -554,7 +579,9 @@ pub fn humanoidGltfWith(a: Allocator, prop: Prop) ![]u8 {
     try w.print("],\"meshes\":[{{\"name\":\"humanoid\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d}}}]}}", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
     if (weapon) try w.print(",{{\"name\":\"sword\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d}}},\"indices\":{d}}}]}}", .{ a_wpos, a_wnrm, a_widx });
     if (prop == .warned) try w.print(",{{\"name\":\"stray\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d}}},\"indices\":{d}}}]}}", .{ a_wpos, a_wnrm, a_widx });
+    if (eyes) try w.print(",{{\"name\":\"eyes\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d}}},\"indices\":{d},\"material\":0}}]}}", .{ eye_accessors[0], eye_accessors[1], eye_accessors[2] });
     try w.writeAll("],");
+    if (eyes) try w.writeAll("\"materials\":[{\"emissiveFactor\":[0.06,0.55,0.8],\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.02,0.02,0.02,1]}}],");
     try w.writeAll("\"skins\":[{\"name\":\"humanoid\",\"joints\":[");
     for (0..12) |j| try w.print("{s}{d}", .{ if (j == 0) "" else ",", j + 1 });
     try w.print("],\"inverseBindMatrices\":{d}}}],\"animations\":[", .{a_ibm});
@@ -577,6 +604,7 @@ pub fn humanoidGltfWith(a: Allocator, prop: Prop) ![]u8 {
     for (b.accs.items, 0..) |ac, i| {
         if (i != 0) try w.writeAll(",");
         try w.print("{{\"bufferView\":{d},\"componentType\":{d},\"count\":{d},\"type\":\"{s}\"", .{ ac.view, ac.comp, ac.count, ac.kind });
+        if (eyes and i == eye_accessors[0]) try w.writeAll(",\"min\":[-0.077,0.105,0.104],\"max\":[0.077,0.147,0.104]");
         if (i == a_pos) try w.print(",\"min\":[{d},{d},{d}],\"max\":[{d},{d},{d}]", .{ lo[0], lo[1], lo[2], hi[0], hi[1], hi[2] });
         if (weapon and i == a_wpos) try w.print(",\"min\":[{d},{d},{d}],\"max\":[{d},{d},{d}]", .{ wlo[0], wlo[1], wlo[2], whi[0], whi[1], whi[2] });
         try w.writeAll("}");
@@ -587,6 +615,27 @@ pub fn humanoidGltfWith(a: Allocator, prop: Prop) ![]u8 {
     _ = enc.encode(text, b.bin.items);
     try w.print("],\"buffers\":[{{\"byteLength\":{d},\"uri\":\"data:application/octet-stream;base64,{s}\"}}]}}", .{ b.bin.items.len, text });
     return a.dupe(u8, out.written());
+}
+
+test "the humanoid fixture matches the original bytes for every prop" {
+    const a = std.testing.allocator;
+    for (std.enums.values(Prop)) |prop| {
+        // SHA-256 of the unmodified fixture output at 95af5b2.
+        const expected = switch (prop) {
+            .none => "9401ff457146cc3b444c0735400360776f311c39f746f9f75d361914276da7d3",
+            .hand => "06ed30941749eca7e477bf73badd0ee4d5bcee1d095cd02895eaa16a4348d200",
+            .grip => "f66f174e50317bae5953b0d8199081a11e6898b91a1434b06a9e43ffd6cedb4b",
+            .joint => "3e7315fe6dbf6c801f73fbfa8e2906fc0324b01794ee0c984d4a01ee26f6cbd7",
+            .warned => "2e90b602aaccd9f2fef7d8dc80c7b9b455b8deaffcc4765a849a7c0cbfd3fd98",
+        };
+        const bytes = try humanoidGltfWith(a, prop);
+        defer a.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const actual = std.fmt.bytesToHex(digest, .lower);
+        errdefer std.debug.print("humanoid fixture prop: {s}\n", .{@tagName(prop)});
+        try std.testing.expectEqualStrings(expected, &actual);
+    }
 }
 
 test "the humanoid fixture is valid JSON with the expected rig" {

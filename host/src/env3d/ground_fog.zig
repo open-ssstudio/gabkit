@@ -2,6 +2,7 @@
 //! index buffers, the pipelines and the pass. The renderer knows none of it: a scene lists `GroundFogEffect.effect(&settings)` in
 //! `Scene3d.effects` (docs/3d.md "Environment module hooks"), and the effect draws after the scene's main pass, sampling the depth it stored.
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("gk_host");
 const gk_rng = @import("gk_rng");
 const shaders = @import("shaders.zig");
@@ -102,6 +103,10 @@ pub const GroundFog3d = struct {
     light_glow: f32 = 0,
     glow_height: f32 = 0.6,
     glow_core: f32 = 0.5,
+    /// Peak linear channel of in-scatter after soft limiting. Zero leaves the glow unchanged.
+    glow_max: f32 = 0,
+    /// Keeps the first submitted light in slot zero when it reaches the slab. Other lights compete by score.
+    prioritize_first_light: bool = false,
     /// Flow advection from the field's velocity (GB; only with a `field`): a gain 0 to 16 on the flow (0 is off) that carries both noise
     /// layers along it in two cross-faded phases of `flow_period` seconds (0.2 to 30), the displacement compressed smoothly towards
     /// `flow_max` metres (0.01 to 20). The clock is `time`.
@@ -137,6 +142,7 @@ pub const GroundFog3d = struct {
         f.light_glow = std.math.clamp(finiteOrDefault(f.light_glow, d.light_glow), 0, 64);
         f.glow_height = std.math.clamp(finiteOrDefault(f.glow_height, d.glow_height), 0, 1);
         f.glow_core = std.math.clamp(finiteOrDefault(f.glow_core, d.glow_core), 0.01, 100);
+        f.glow_max = std.math.clamp(finiteOrDefault(f.glow_max, d.glow_max), 0, 64);
         f.flow = std.math.clamp(finiteOrDefault(f.flow, d.flow), 0, 16);
         f.flow_period = std.math.clamp(finiteOrDefault(f.flow_period, d.flow_period), 0.2, 30);
         f.flow_max = std.math.clamp(finiteOrDefault(f.flow_max, d.flow_max), 0.01, 20);
@@ -246,13 +252,18 @@ fn validLight(l: *const hooks.Light) bool {
     return true;
 }
 
-/// Picks the lights that matter to a fog disc (`center`, `radius`; a layer over `base_y` up to `height`) from a scene's list: the renderer's
-/// validity rules, a sphere that reaches the disc, then the best `fog_max_lights` by `intensity * max(colour) / (1 + d^2 / range^2)` with `d`
-/// the distance to the disc's centre, ties to the earlier light. Deterministic, allocation free.
+/// Picks the lights that reach the fog disc and its slab from `base_y` to `base_y + height`. Ground fog uses `2.4 * fog_height` for `height`.
+/// Lights must pass validation and their range sphere must reach the slab. A spot's ranged cone must also be able to reach it.
+/// The best `fog_max_lights` rank by `intensity * max(colour) / (1 + d^2 / range^2)`, where `d` is the distance to the disc's centre.
+/// Earlier lights win ties. Deterministic, allocation free.
 pub fn selectLights(list: []const hooks.Light, center: [2]f32, radius: f32, base_y: f32, height: f32) LightPick {
+    return selectFogLights(list, center, radius, base_y, height, false);
+}
+
+fn selectFogLights(list: []const hooks.Light, center: [2]f32, radius: f32, base_y: f32, height: f32, prioritize_first: bool) LightPick {
     var out: LightPick = .{ .considered = @intCast(@min(list.len, std.math.maxInt(u32))) };
     var scores: [fog_max_lights]f32 = undefined;
-    for (list) |*l| {
+    for (list, 0..) |*l, index| {
         if (!validLight(l)) continue;
         const tint = [3]f32{ l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity };
         if (!std.math.isFinite(tint[0] + tint[1] + tint[2])) continue;
@@ -263,10 +274,13 @@ pub fn selectLights(list: []const hooks.Light, center: [2]f32, radius: f32, base
         const out_h = @max(@sqrt(dx * dx + dz * dz) - radius, 0);
         const out_v = @max(@max(-dy, dy - height), 0);
         if (!(out_h * out_h + out_v * out_v <= l.range * l.range)) continue;
+        const packed_light = fogLight(l, tint);
+        if (l.kind == .spot and !spotReachesSlab(packed_light, l.range, .{ dx, dy, dz }, radius, height)) continue;
         const d2 = dx * dx + dy * dy + dz * dz;
         const strength = l.intensity * @max(l.color[0], @max(l.color[1], l.color[2]));
-        const score = strength / (1 + d2 / (l.range * l.range));
-        if (!(score > 0) or !std.math.isFinite(score)) continue;
+        const attenuated = strength / (1 + d2 / (l.range * l.range));
+        if (!(attenuated > 0) or !std.math.isFinite(attenuated)) continue;
+        const score = if (prioritize_first and index == 0) std.math.floatMax(f32) else attenuated;
         // Insert before the first lower score: an equal score stays behind the earlier light.
         var at: usize = out.count;
         for (scores[0..out.count], 0..) |s, i| if (s < score) {
@@ -281,10 +295,52 @@ pub fn selectLights(list: []const hooks.Light, center: [2]f32, radius: f32, base
             out.lights[i] = out.lights[i - 1];
         }
         scores[at] = score;
-        out.lights[at] = fogLight(l, tint);
+        out.lights[at] = packed_light;
         if (out.count < fog_max_lights) out.count += 1;
     }
     return out;
+}
+
+test "a nominated first light keeps its slot ahead of a full set of brighter lights" {
+    var lights: [fog_max_lights + 1]hooks.Light = @splat(.{ .position = .{ 0, 0.8, 0 }, .range = 6, .intensity = 2 });
+    lights[0].position[0] = 1;
+    lights[0].intensity = 0.1;
+    const ranked = selectLights(&lights, .{ 0, 0 }, 12, 0, 2.4);
+    const priority = selectFogLights(&lights, .{ 0, 0 }, 12, 0, 2.4, true);
+    try std.testing.expectEqual(@as(u32, fog_max_lights), priority.count);
+    try std.testing.expectEqual(@as(f32, 0), ranked.lights[0].pos[0]);
+    try std.testing.expectEqual(@as(f32, 1), priority.lights[0].pos[0]);
+    try std.testing.expectEqual(@as(f32, 0), priority.lights[1].pos[0]);
+
+    for ([_]f32{ 40, std.math.nan(f32) }) |x| {
+        lights[0].position[0] = x;
+        const normal = selectLights(&lights, .{ 0, 0 }, 12, 0, 2.4);
+        const nominated = selectFogLights(&lights, .{ 0, 0 }, 12, 0, 2.4, true);
+        try std.testing.expectEqualDeep(normal, nominated);
+    }
+}
+
+/// Compare support intervals of the ranged cone and the slab along the vertical and horizontal directions.
+fn spotReachesSlab(light: FogLight, range: f32, from_base: [3]f32, radius: f32, height: f32) bool {
+    const cos_outer = -light.col[3] / light.axis[3];
+    const sin_outer = @sqrt(@max(0, 1 - cos_outer * cos_outer));
+    const horiz = std.math.hypot(from_base[0], from_base[2]);
+    if (from_base[1] > height and from_base[1] - height > coneReach(-light.axis[1], cos_outer, sin_outer, range)) return false;
+    if (from_base[1] < 0 and -from_base[1] > coneReach(light.axis[1], cos_outer, sin_outer, range)) return false;
+    if (horiz <= radius) return true;
+    const toward = -(from_base[0] / horiz * light.axis[0] + from_base[2] / horiz * light.axis[2]);
+    const across = horiz - radius;
+    if (across > coneReach(toward, cos_outer, sin_outer, range)) return false;
+    // Outside both the rim and the height interval, the normal at the nearest corner separates more tightly.
+    const vertical = std.math.clamp(from_base[1], 0, height) - from_base[1];
+    const distance = std.math.hypot(across, vertical);
+    const axis_dot = (across * toward + vertical * light.axis[1]) / distance;
+    return distance <= coneReach(axis_dot, cos_outer, sin_outer, range);
+}
+
+fn coneReach(dot: f32, cos_outer: f32, sin_outer: f32, range: f32) f32 {
+    if (dot >= cos_outer) return range;
+    return range * @max(0, dot * cos_outer + @sqrt(@max(0, 1 - dot * dot)) * sin_outer);
 }
 
 /// The renderer's record of a light (scene3d.zig `buildLighting`) without the shadow slice.
@@ -390,12 +446,62 @@ pub fn groundFogIndices(a: std.mem.Allocator, res: u32) ![]u32 {
 }
 
 /// A scene's ground fog as `accept` built it (all that does not depend on the target): the record the renderer keeps for the frame.
-const Record = struct { frag: Uniform, fx: FxBlock, use_fx: bool, resolution: u32, shadows: bool, field: ?Texture = null };
+const Record = struct { frag: Uniform, resolution: u32, ordinal: u32, shadows: bool, field: ?Texture = null };
+const fx_offset = std.mem.alignForward(usize, @sizeOf(Record), 16);
+
+test "the FX uniform carries the glow limit only with lighting" {
+    const a = std.testing.allocator;
+    var g = GroundFogEffect.init(a);
+    defer g.deinit();
+    var bytes: std.ArrayListAligned(u8, .@"16") = .empty;
+    defer bytes.deinit(a);
+    const out: hooks.PayloadWriter = .{ .list = &bytes, .a = a };
+    const lamp: hooks.Light = .{ .position = .{ 0, 0.8, 0 }, .range = 2, .intensity = 1 };
+    const field: GroundFogField = .{ .texture = .{ .handle = @ptrFromInt(1), .width = 1, .height = 1 }, .rect = .{ -1, -1, 1, 1 } };
+    var fog: GroundFog3d = .{ .field = field, .flow = 1 };
+    var scene = std.mem.zeroes(hooks.SceneParams);
+    for ([_]f32{ 0, 0.82 }) |limit| {
+        fog.glow_max = limit;
+        for (0..3) |mode| {
+            bytes.clearRetainingCapacity();
+            fog.light_glow = if (mode == 0) 0 else 1;
+            scene.lights = if (mode == 1) &.{} else (&lamp)[0..1];
+            _ = try GroundFogEffect.accept(&g, &fog, &scene, out);
+            const block = hooks.payloadAs(FxBlock, bytes.items[fx_offset..]);
+            try std.testing.expectEqual(if (mode == 2) limit else 0, block.phase[3]);
+        }
+    }
+}
+
+/// The two phase ages and the second phase's blend weight.
+fn flowPhases(t: f64, period: f64) struct { a: f32, b: f32, blend: f32 } {
+    const turns = t / period;
+    const a = turns - @floor(turns);
+    const b = (turns + 0.5) - @floor(turns + 0.5);
+    return .{ .a = @floatCast(a), .b = @floatCast(b), .blend = @floatCast(@abs(2 * a - 1)) };
+}
+
+test "flow phases reset only at zero weight and the blended ages are continuous" {
+    const period = 1.6;
+    const eps = 0.00001;
+    const a = flowPhases(period, period);
+    const b = flowPhases(period * 0.5, period);
+    try std.testing.expectEqual(@as(f32, 0), a.a);
+    try std.testing.expectEqual(@as(f32, 0), 1 - a.blend);
+    try std.testing.expectEqual(@as(f32, 0), b.b);
+    try std.testing.expectEqual(@as(f32, 0), b.blend);
+    for ([_]f64{ period * 0.5, period }) |wrap| {
+        const l = flowPhases(wrap - eps, period);
+        const r = flowPhases(wrap + eps, period);
+        try std.testing.expectApproxEqAbs(l.a * (1 - l.blend) + l.b * l.blend, r.a * (1 - r.blend) + r.b * r.blend, 0.0001);
+    }
+}
 const Grid = struct { res: u32 = 0, buffer: ?*sdl.SDL_GPUBuffer = null };
 /// The pipelines for the target format of one renderer slot, by index `(sun shadow ? 1 : 0) + (FX ? 2 : 0)`.
 const PipeSet = struct {
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     pipes: [4]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    failed_fx: u8 = 0,
 
     fn release(set: *PipeSet, device: hooks.Device) void {
         for (&set.pipes) |*h| {
@@ -405,11 +511,19 @@ const PipeSet = struct {
     }
 };
 
-/// Per frame: the scenes with a ground fog that draws something (any number per frame), and of those the ones drawn without an index
-/// buffer because their resolution was not in `GroundFogHint.resolutions`, and the ones drawn through the FX pipelines (flow or lights in the
-/// fog). For the scenes with `light_diffuse` or `light_glow` above 0: the scene lights looked at, the ones picked for the fog (at most
-/// `fog_max_lights` a scene) and the rest (invalid, out of reach, weaker than the picked or past the cap).
-pub const Stats = struct { scenes: u32 = 0, unindexed: u32 = 0, fx_scenes: u32 = 0, lights_considered: u32 = 0, lights_selected: u32 = 0, lights_dropped: u32 = 0 };
+/// Per-frame counts of fog scenes, non-indexed draws, FX draws, and `fx_fallbacks` for scenes that drew plain fog after an FX pipeline failed.
+/// The light counts cover scenes with positive diffuse or glow gains and count submitted, selected (up to `fog_max_lights` per scene),
+/// and discarded lights. `fx_prepare_failures` counts individual FX pipeline creation failures in `prepare` over the effect's lifetime.
+pub const Stats = struct {
+    scenes: u32 = 0,
+    unindexed: u32 = 0,
+    fx_scenes: u32 = 0,
+    lights_considered: u32 = 0,
+    lights_selected: u32 = 0,
+    lights_dropped: u32 = 0,
+    fx_fallbacks: u32 = 0,
+    fx_prepare_failures: u32 = 0,
+};
 
 /// The ground fog effect: owns the noise texture, the samplers, the index buffers and the pipelines. **One per drawer** (its objects belong to one GPU
 /// device: `ensure` asserts the device does not change, and `stats` answers for that drawer only); it must not
@@ -436,6 +550,9 @@ pub const GroundFogEffect = struct {
     preparing: bool = false,
     counted: u64 = 0,
     counts: Stats = .{},
+    drawn: u64 = 0,
+    drawn_overflow: std.ArrayList(u64) = .empty,
+    inject_fx_failures: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
 
     pub fn init(a: std.mem.Allocator) GroundFogEffect {
         return .{ .a = a };
@@ -450,6 +567,7 @@ pub const GroundFogEffect = struct {
             if (g.zero) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             for (g.grids) |grid| if (grid.buffer) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
         }
+        g.drawn_overflow.deinit(g.a);
         g.* = undefined;
     }
 
@@ -458,17 +576,17 @@ pub const GroundFogEffect = struct {
         return .{ .owner = g, .settings = settings, .tag = hooks.typeTag(GroundFog3d), .vtable = &vtable };
     }
 
-    /// This frame's counters (zero when no scene of the frame used the effect).
+    /// This frame's counters and the lifetime count of FX pipeline creation failures in `prepare`.
     pub fn stats(g: *const GroundFogEffect, drawer: *const gpu.Drawer) Stats {
         if (g.device) |d| if (d.handle != drawer.device.handle) return .{};
-        return if (g.counted == drawer.scene3dStats().frame) g.counts else .{};
+        return if (g.counted == drawer.scene3dStats().frame) g.counts else .{ .fx_prepare_failures = g.counts.fx_prepare_failures };
     }
 
     /// Builds what scenes with this effect need, now: the noise texture, an index buffer for each of `hint.resolutions` (a scene with another
     /// resolution draws non-indexed) and the pipelines (with the sun shadow when `hint.shadows`; call `prepareLights` for its atlas), so the first
     /// fogged frame creates nothing (docs/3d.md "Ground fog (G3-4d)"). It calls `prepare3d` first; call it again after the swapchain format is
     /// known if the first call ran before the window's first frame. Frame boundary only (`error.Scene3dPreparedWhileComposing`); idempotent;
-    /// a no-op on a headless drawer.
+    /// a no-op on a headless drawer. Failed optional FX pipelines are counted in `stats` and retried when their target format changes.
     pub fn prepare(g: *GroundFogEffect, drawer: *gpu.Drawer, hint: GroundFogHint) !void {
         if (drawer.headless) return;
         g.mask |= if (hint.shadows) 3 else 1;
@@ -490,7 +608,9 @@ pub const GroundFogEffect = struct {
     fn count(g: *GroundFogEffect, frame: u64) *Stats {
         if (g.counted != frame) {
             g.counted = frame;
-            g.counts = .{};
+            g.counts = .{ .fx_prepare_failures = g.counts.fx_prepare_failures };
+            g.drawn = 0;
+            g.drawn_overflow.clearRetainingCapacity();
         }
         return &g.counts;
     }
@@ -502,7 +622,10 @@ pub const GroundFogEffect = struct {
         const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
         const f = @as(*const GroundFog3d, @ptrCast(@alignCast(settings))).sanitized();
         if (!(f.density > 0 and f.fog_height > 0)) return null;
-        g.count(p.frame).scenes += 1;
+        const st = g.count(p.frame);
+        const ordinal = st.scenes;
+        if (ordinal >= 64 and ordinal % 64 == 0) try g.drawn_overflow.append(g.a, 0);
+        st.scenes += 1;
         const t: f64 = f.time;
         const seed: f64 = @floatFromInt(f.seed % 65536);
         const size = f.radius * 2;
@@ -539,9 +662,8 @@ pub const GroundFogEffect = struct {
                 .ground = p.scene.ground,
                 .cfog = p.cfog,
             },
-            .fx = .{},
-            .use_fx = false,
             .resolution = f.resolution,
+            .ordinal = ordinal,
             .shadows = f.shadows and p.scene.sun_dir[3] != 0,
         };
         if (f.field) |fl| {
@@ -560,33 +682,32 @@ pub const GroundFogEffect = struct {
         const lit_gain = f.light_diffuse > 0 or f.light_glow > 0;
         var pick: LightPick = .{};
         if (lit_gain) {
-            pick = selectLights(p.lights, f.center, f.radius, f.base_y, f.fog_height * 1.2);
-            const st = g.count(p.frame);
+            pick = selectFogLights(p.lights, f.center, f.radius, f.base_y, f.fog_height * 2.4, f.prioritize_first_light);
             st.lights_considered += pick.considered;
             st.lights_selected += pick.count;
             st.lights_dropped += pick.considered - pick.count;
         }
-        rec.use_fx = fxActive(f, rec.field != null, pick.count);
-        if (rec.use_fx) {
-            g.count(p.frame).fx_scenes += 1;
-            if (rec.field != null and f.flow > 0) {
-                // Two phases half a period apart, the second one's weight rising as the first resets (a flow map).
-                const turns = t / @as(f64, f.flow_period);
-                const a = turns - @floor(turns);
-                const b = (turns + 0.5) - @floor(turns + 0.5);
-                rec.fx.flow = .{ f.flow, f.flow_period, f.flow_max, @floatCast(@abs(2 * a - 1)) };
-                rec.fx.phase[0] = @floatCast(a);
-                rec.fx.phase[1] = @floatCast(b);
-            }
-            if (lit_gain) {
-                rec.fx.phase[2] = @floatFromInt(pick.count);
-                rec.fx.light = .{ f.light_diffuse, f.light_glow, f.glow_height, f.glow_core };
-                rec.fx.lights = pick.lights;
-            }
-        }
+        const use_fx = fxActive(f, rec.field != null, pick.count);
         try out.put(rec);
-        const kind: u3 = (if (p.lit and rec.shadows) @as(u3, 1) else 0) + (if (rec.use_fx) @as(u3, 2) else 0);
-        g.mask |= @as(u8, 1) << kind;
+        const plain: u3 = if (p.lit and rec.shadows) 1 else 0;
+        g.mask |= @as(u8, 1) << plain;
+        if (use_fx) {
+            var fx: FxBlock = .{};
+            if (rec.field != null and f.flow > 0) {
+                const phase = flowPhases(t, f.flow_period);
+                fx.flow = .{ f.flow, f.flow_period, f.flow_max, phase.blend };
+                fx.phase[0] = phase.a;
+                fx.phase[1] = phase.b;
+            }
+            if (pick.count > 0) {
+                fx.phase[2] = @floatFromInt(pick.count);
+                fx.phase[3] = f.glow_max;
+                fx.light = .{ f.light_diffuse, f.light_glow, f.glow_height, f.glow_core };
+                fx.lights = pick.lights;
+            }
+            try out.put(fx);
+            g.mask |= @as(u8, 1) << (plain + 2);
+        }
         return .{ .depth = true };
     }
 
@@ -679,7 +800,7 @@ pub const GroundFogEffect = struct {
             }
             if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
             var missing = false;
-            for (set.pipes, 0..) |pipe, k| missing = missing or (pipe == null and g.mask & (@as(u8, 1) << @intCast(k)) != 0);
+            for (set.pipes, 0..) |pipe, k| missing = missing or (pipe == null and (g.mask & ~set.failed_fx) & (@as(u8, 1) << @intCast(k)) != 0);
             if (!missing) continue;
             hooks.Guard.pipelineCreation();
             // The vertex shader of the plain variants and of the FX ones (the same uniform block, the FX one with the appended block).
@@ -687,14 +808,19 @@ pub const GroundFogEffect = struct {
             defer for (vertex) |v| if (v) |x| sdl.SDL_ReleaseGPUShader(device.handle, x);
             const fragments = [4][2][]const u8{ shaders.ground_fog, shaders.ground_fog_lit, shaders.ground_fog_fx, shaders.ground_fog_fx_lit };
             for (fragments, 0..) |files, k| {
-                if (set.pipes[k] != null or g.mask & (@as(u8, 1) << @intCast(k)) == 0) continue;
+                const bit = @as(u8, 1) << @intCast(k);
+                if (set.pipes[k] != null or (g.mask & ~set.failed_fx & bit) == 0) continue;
                 const fx = k >> 1;
-                const lit: u32 = @intCast(k & 1);
-                if (vertex[fx] == null) vertex[fx] = try hooks.shader(device, if (fx == 1) shaders.ground_fog_fx_vertex else shaders.ground_fog_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 2, 1, 0);
-                // Noise, disturbance and depth (and the shadow atlas, with the light buffer).
-                const fs = try hooks.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 3 + lit, 1, lit);
-                defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-                set.pipes[k] = try createPipeline(device, vertex[fx].?, fs, format);
+                const pipeline = if (builtin.is_test and fx != 0 and g.inject_fx_failures > 0) failed: {
+                    g.inject_fx_failures -= 1;
+                    break :failed error.InjectedFxPipelineFailure;
+                } else buildPipeline(device, &vertex[fx], files, format, fx != 0, @intCast(k & 1));
+                set.pipes[k] = pipeline catch |err| {
+                    if (fx == 0) return err;
+                    set.failed_fx |= bit;
+                    if (g.preparing) g.counts.fx_prepare_failures += 1;
+                    continue;
+                };
             }
         }
         if (g.preparing) for (&g.wanted) |*res| {
@@ -703,6 +829,13 @@ pub const GroundFogEffect = struct {
             res.* = 0;
             try g.ensureGrid(device, wanted);
         };
+    }
+
+    fn buildPipeline(device: hooks.Device, vertex: *?*sdl.SDL_GPUShader, files: [2][]const u8, format: sdl.SDL_GPUTextureFormat, fx: bool, lit: u32) !*sdl.SDL_GPUGraphicsPipeline {
+        if (vertex.* == null) vertex.* = try hooks.shader(device, if (fx) shaders.ground_fog_fx_vertex else shaders.ground_fog_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 2, 1, 0);
+        const fs = try hooks.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 3 + lit, 1, lit);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+        return createPipeline(device, vertex.*.?, fs, format);
     }
 
     fn createPipeline(device: hooks.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
@@ -736,7 +869,8 @@ pub const GroundFogEffect = struct {
         if (set.format != p.format) return;
         const lit_k: usize = if (shadowed) 1 else 0;
         // An FX pipeline that is not there (its creation failed) falls back to the plain fog: the picture stays, without the FX.
-        const fx_pipe = if (rec.use_fx) set.pipes[lit_k + 2] else null;
+        const use_fx = payload.len >= fx_offset + @sizeOf(FxBlock);
+        const fx_pipe = if (use_fx) set.pipes[lit_k + 2] else null;
         const pipe = fx_pipe orelse set.pipes[lit_k] orelse return;
         const depth = p.depth orelse return;
         const noise = g.noise orelse return;
@@ -761,6 +895,19 @@ pub const GroundFogEffect = struct {
             u.splits = l.splits;
             u.shadow_bias = l.shadow_bias;
         };
+        // Warm encodes the same payload more than once. Count each accepted record on its first draw.
+        const st = g.count(p.frame);
+        const word = if (rec.ordinal < 64) &g.drawn else &g.drawn_overflow.items[rec.ordinal / 64 - 1];
+        const bit = @as(u64, 1) << @as(u6, @truncate(rec.ordinal));
+        if (word.* & bit == 0) {
+            word.* |= bit;
+            if (grid == null) st.unindexed += 1;
+            if (fx_pipe != null) {
+                st.fx_scenes += 1;
+            } else if (use_fx) {
+                st.fx_fallbacks += 1;
+            }
+        }
         const box = p.box;
         const color_info: sdl.SDL_GPUColorTargetInfo = .{ .texture = p.target, .load_op = sdl.SDL_GPU_LOADOP_LOAD, .store_op = sdl.SDL_GPU_STOREOP_STORE };
         const pass = sdl.SDL_BeginGPURenderPass(p.cmd, &color_info, 1, null);
@@ -769,7 +916,7 @@ pub const GroundFogEffect = struct {
         sdl.SDL_SetGPUScissor(pass, &.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
         sdl.SDL_BindGPUGraphicsPipeline(pass, pipe);
         if (fx_pipe != null) {
-            const ux: UniformFx = .{ .base = u, .fx = rec.fx };
+            const ux: UniformFx = .{ .base = u, .fx = hooks.payloadAs(FxBlock, payload[fx_offset..]).* };
             sdl.SDL_PushGPUVertexUniformData(p.cmd, 0, &ux, @sizeOf(UniformFx));
             sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &ux, @sizeOf(UniformFx));
         } else {
@@ -792,7 +939,6 @@ pub const GroundFogEffect = struct {
             sdl.SDL_DrawGPUIndexedPrimitives(pass, rec.resolution * rec.resolution * 6, 1, 0, 0, 0);
         } else {
             // A resolution `prepare` did not get: two triangles a quad from vertex ids alone (`ground-fog.vert`), no creation mid-frame.
-            g.count(p.frame).unindexed += 1;
             sdl.SDL_DrawGPUPrimitives(pass, rec.resolution * rec.resolution * 6, 1, 0, 0);
         }
     }

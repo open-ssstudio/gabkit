@@ -43,6 +43,8 @@ pub const Counters = struct {
     /// Textures created through `Device.image*`, and the bytes they were created with (all mip levels, block-aware).
     textures_created: u64 = 0,
     texture_bytes_created: u64 = 0,
+    /// Counts only buffers created through `Device.buffer` and `Device.transfer`. Direct `SDL_CreateGPUBuffer` calls are excluded.
+    buffers_created: u64 = 0,
     /// GPU creates or submits attempted inside the compose window outside a frame boundary, or a texture created while
     /// one of our command buffers was being recorded: a bug in the caller.
     violations: u64 = 0,
@@ -275,6 +277,17 @@ pub const Device = struct {
         return created;
     }
 
+    pub fn buffer(device: Device, usage: sdl.SDL_GPUBufferUsageFlags, bytes: u32) !*sdl.SDL_GPUBuffer {
+        if (Health.lost()) return error.DeviceLost;
+        Guard.checkCreate();
+        const created = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = usage, .size = bytes }) orelse {
+            Health.failed("buffer creation");
+            return if (Health.lost()) error.DeviceLost else error.BufferCreation;
+        };
+        bump(&counters.buffers_created, 1);
+        return created;
+    }
+
     pub fn transfer(device: Device, usage: sdl.SDL_GPUTransferBufferUsage, bytes: u32) !*sdl.SDL_GPUTransferBuffer {
         if (Health.lost()) return error.DeviceLost;
         if (builtin.is_test and Health.inject_transfer_failures > 0) {
@@ -283,10 +296,12 @@ pub const Device = struct {
             Health.failed("transfer buffer creation");
             return error.TransferCreation;
         }
-        return sdl.SDL_CreateGPUTransferBuffer(device.handle, &.{ .usage = usage, .size = bytes }) orelse {
+        const created = sdl.SDL_CreateGPUTransferBuffer(device.handle, &.{ .usage = usage, .size = bytes }) orelse {
             Health.failed("transfer buffer creation");
             return if (Health.lost()) error.DeviceLost else error.TransferCreation;
         };
+        bump(&counters.buffers_created, 1);
+        return created;
     }
 
     pub fn command(device: Device) !*sdl.SDL_GPUCommandBuffer {
