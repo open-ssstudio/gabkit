@@ -241,6 +241,8 @@ const Demo = struct {
     diag: host.particles.Diag = .{},
     // Nodes the code drives directly.
     fade: ui.host.Id = 0,
+    /// The screen punch's shake, read by `--check` to prove it moved the root.
+    punch: mb.Handle = undefined,
     fx_title: ui.host.Id = 0,
     fx_edge: ui.host.Id = 0,
     fx_header: ui.host.Id = 0,
@@ -416,7 +418,7 @@ const Demo = struct {
         const invisible: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 0 };
         try d.node("Fade/CoverLower").setPaintTransform(.{ .py = lower_row / mask_h, .dy = 2560 - header_edge });
         try d.node("Fade/CoverUpper").setPaintTransform(.{ .py = upper_row / mask_h, .dy = -400 - upper_hold });
-        // The hero squashes about its feet: a paint pivot at the picture's lowest row (feet 1771 of a 1928 px node at 330).
+        // The hero squashes about its feet: a paint pivot at the picture's lowest row (`hero_feet` of a `hero_h` px node at `hero_top`).
         try d.node("Fade/Band/Hero").setPaintTransform(.{ .py = (hero_feet - hero_top) / hero_h, .tint = invisible });
         // The title is hidden by its wipe mask parked off the left edge (the counter group cancels it), the stamp and the ring by tint.
         try d.node("Fade/TitleReveal").setPaintTransform(.{ .dx = -1360 });
@@ -504,7 +506,7 @@ const Demo = struct {
         try d.tw(seq, "Fade/Band/Ring", .paint_tint, Rgba, opaque_white, transparent, stamp_at, 0.25, .linear);
         try d.tw(seq, "Fade/Band/Ring", .scale_uniform, f32, 0.6, 1.4, stamp_at, 0.25, .out_cubic);
         // The screen punch: a GabKit `Rng` shake (a motion shake draws its noise from `Rng` with this seed), +-8 px for 0.15 s.
-        _ = try d.screen.node(d.fade).shake(&d.bank, .paint_offset, V2{ 8, 8 }, .{ .duration = 0.15, .delay = title_at + 0.12, .frequency = 40, .seed = 0x5EED });
+        d.punch = try d.screen.node(d.fade).shake(&d.bank, .paint_offset, V2{ 8, 8 }, .{ .duration = 0.15, .delay = title_at + 0.12, .frequency = 40, .seed = 0x5EED });
         // 6. The gold streak sweeps the ribbon once.
         try d.tw(seq, "Fade/CoverLower/Drift/Streak/Glint", .paint_offset, V2, .{ 0, 0 }, .{ 1920, 0 }, 1.30, 0.70, .in_out_sine);
         // 7. Collapse: the band's content folds up with the rising edge. The hero squashes about its feet and travels up
@@ -943,10 +945,23 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     try Walk.to(demo, &counter, &per_second, 1.05);
     try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-1.05.png");
     c.expect(titleCream(&c) < 30, "t=1.05: the title has not appeared yet", .{});
-    try Walk.to(demo, &counter, &per_second, 1.30);
+    // The screen punch: the shake moves the whole root while it runs (1.22-1.37 s), by at most its 8 px strength.
+    var punch_max: f32 = 0;
+    while (demo.time + dt / 2 < 1.30) {
+        try Walk.to(demo, &counter, &per_second, demo.time + dt);
+        if (demo.bank.get([2]f32, demo.punch)) |o| punch_max = @max(punch_max, @max(@abs(o[0]), @abs(o[1])));
+    }
+    c.expect(punch_max > 2 and punch_max <= 8.5, "t=1.22-1.30: the punch shakes the screen ({d:.2} px)", .{punch_max});
     try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-1.30.png");
-    // The screen punch shifts the whole root by at most 8 px: the corners never show the clear colour.
-    c.expect(!near(c.at(1, 1), clear_rgb, 10) and !near(c.at(1078, 2158), clear_rgb, 10) and !near(c.at(1, 2158), clear_rgb, 10), "t=1.30: the punch does not expose the clear colour", .{});
+    // The enlarged backdrop covers the shake: no edge pixel shows the battle background behind the root.
+    var exposed: usize = 0;
+    for (0..2160) |y| for ([_]f32{ 0, 4, 1075, 1079 }) |x| {
+        if (near(c.at(x, @floatFromInt(y)), Check.pixel(c.reference, x, @floatFromInt(y)), 3)) exposed += 1;
+    };
+    for (0..1080) |x| for ([_]f32{ 0, 4, 2155, 2159 }) |y| {
+        if (near(c.at(@floatFromInt(x), y), Check.pixel(c.reference, @floatFromInt(x), y), 3)) exposed += 1;
+    };
+    c.expect(exposed < 40, "t=1.30: the punch does not expose the battle background at the edges ({d} px)", .{exposed});
 
     try Walk.to(demo, &counter, &per_second, 1.60);
     try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-1.60.png");
@@ -956,15 +971,11 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
         if (near(c.at(@floatFromInt(x), @floatFromInt(y)), title_outline, 12)) outline_px += 1;
     };
     const cream_px = titleCream(&c);
-    c.expect(cream_px > 6000 and outline_px > 1500, "t=1.60: the title is fully revealed ({d} cream, {d} outline px)", .{ cream_px, outline_px });
+    c.expect(cream_px > 80000 and outline_px > 1500, "t=1.60: the title is fully revealed ({d} cream, {d} outline px)", .{ cream_px, outline_px });
     // The stamp is opaque on its disc; the title stays inside the canvas (the tilt must not clip the "V" or the "y").
     const disc = c.at(220, 1730);
     c.expect(near(disc, badge_disc, 12), "t=1.60: the MVP stamp shows ({d},{d},{d})", .{ disc[0], disc[1], disc[2] });
-    var clipped = false;
-    for (130..440) |y| {
-        if (near(c.at(0, @floatFromInt(y)), title_cream, 4) or near(c.at(1079, @floatFromInt(y)), title_cream, 4)) clipped = true;
-    }
-    c.expect(!clipped, "t=1.60: the title does not touch the canvas edges", .{});
+    c.expect(!clippedTitle(&c), "t=1.60: the title does not touch the canvas edges", .{});
     c.expect(demo.fx.liveCount(demo.fx_title) > 0, "t=1.60: the title twinkles are alive", .{});
 
     try Walk.to(demo, &counter, &per_second, 2.70);
