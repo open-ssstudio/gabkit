@@ -1,0 +1,23 @@
+// A 4-point star that grows, hangs and shrinks again: gold, orange and pale yellow, in the node's rectangle.
+.{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .range = .{ 0.7, 1.1 } },
+    .speed = .{ .constant = 0 },
+    .size = .{ .range = .{ 40, 90 } },
+    .rotation = .{ .range = .{ -12, 12 } },
+    .color = .{ .gradient = .{
+        .{ 0, 1, 0.80, 0.28, 1 },
+        .{ 0.5, 1, 0.56, 0.16, 1 },
+        .{ 1, 1, 0.90, 0.50, 1 },
+    } },
+    .emission = .{ .rate = 9 },
+    .shape = .{ .random_direction = true },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 0.1 }, .{ 0.4, 1 }, .{ 1, 0.1 } } },
+        .alpha = .{ .curve = .{ .{ 0, 0 }, .{ 0.25, 1 }, .{ 0.75, 1 }, .{ 1, 0 } } },
+        .angular_velocity = .{ .range = .{ -20, 20 } },
+    },
+    .texture = .{ .clip = "star" },
+    .max_particles = 32,
+}

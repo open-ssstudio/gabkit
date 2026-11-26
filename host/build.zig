@@ -717,6 +717,15 @@ pub fn build(b: *std.Build) void {
     uiparticles_run.stdio = .inherit;
     uiparticles_run.setCwd(b.path("."));
     b.step("uiparticles-demo", "Run the UI particles demo: uiparticles-demo -- [--shot out.png] [--video out.mp4 --seconds S] [--check] [--bench]").dependOn(&uiparticles_run.step);
+    // The result demo: an animated battle-result screen from masks (U8), motions (U10) and UI particles (U11).
+    const result_ui = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = b.path("tools/result"), .out_name = "result.uib" });
+    const result_demo = addResultDemo(b, native, gabkit_dep, fx_set, result_ui);
+    b.installArtifact(result_demo);
+    const result_run = b.addRunArtifact(result_demo);
+    result_run.addPassthruArgs();
+    result_run.stdio = .inherit;
+    result_run.setCwd(b.path("."));
+    b.step("result-demo", "Run the battle-result demo: result-demo -- [--shot out.png --time T] [--video out.mp4 --seconds S] [--check] [--art DIR]").dependOn(&result_run.step);
     const fx_bench_step = b.step("fx-bench", "Benchmark GabKit particles against Effekseer (needs -Deffekseer=true): fx-bench -- [--counts 500,2000,10000] [--frames N] [--shot-dir DIR] [--shot-count N]");
     if (effekseer) {
         const bench = executable(b, native, "fx-bench", "tools/fx-bench.zig");
@@ -802,6 +811,12 @@ pub fn build(b: *std.Build) void {
     uiparticles_check.stdio = .inherit;
     uiparticles_check.setCwd(b.path("."));
     test_step.dependOn(&uiparticles_check.step);
+
+    const result_check = b.addRunArtifact(addResultDemo(b, debug, debug_gabkit, fx_set, result_ui));
+    result_check.addArg("--check");
+    result_check.stdio = .inherit;
+    result_check.setCwd(b.path("."));
+    test_step.dependOn(&result_check.step);
 
     const model_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/anim-edit/model.zig"),
@@ -1633,6 +1648,18 @@ fn addUiParticlesDemo(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, 
     exe.root_module.addImport("gk_ui_fx", m.ui.module("gk_ui_fx"));
     exe.root_module.addAnonymousImport("uiparticles_blob", .{ .root_source_file = set.blob });
     exe.root_module.addAnonymousImport("uiparticles_page_0", .{ .root_source_file = set.pages[0] });
+    return exe;
+}
+
+/// The result demo: the baked screen, the shared `fx` sprite set for its particles and the placeholder art.
+fn addResultDemo(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, set: gabkit_build.BakedSpriteSet, bake: gabkit_ui_build.UiBake) *std.Build.Step.Compile {
+    const exe = executable(b, m, "result-demo", "tools/result-demo.zig");
+    exe.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
+    exe.root_module.addImport("gk_particles", gabkit.module("gk_particles"));
+    exe.root_module.addImport("gk_ui_fx", m.ui.module("gk_ui_fx"));
+    exe.root_module.addAnonymousImport("result.uib", .{ .root_source_file = bake.uib });
+    exe.root_module.addAnonymousImport("result_blob", .{ .root_source_file = set.blob });
+    exe.root_module.addAnonymousImport("result_page_0", .{ .root_source_file = set.pages[0] });
     return exe;
 }
 

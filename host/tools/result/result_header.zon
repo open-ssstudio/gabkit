@@ -1,0 +1,20 @@
+// A few small stars twinkling in the header, for ever.
+.{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .range = .{ 0.9, 1.6 } },
+    .speed = .{ .constant = 0 },
+    .size = .{ .range = .{ 22, 52 } },
+    .color = .{ .gradient = .{
+        .{ 0, 1, 0.85, 0.35, 1 },
+        .{ 1, 1, 0.62, 0.2, 1 },
+    } },
+    .emission = .{ .rate = 2.5 },
+    .shape = .{ .random_direction = true },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 0.1 }, .{ 0.45, 1 }, .{ 1, 0.1 } } },
+        .alpha = .{ .curve = .{ .{ 0, 0 }, .{ 0.3, 1 }, .{ 0.7, 1 }, .{ 1, 0 } } },
+    },
+    .texture = .{ .clip = "star" },
+    .max_particles = 12,
+}
