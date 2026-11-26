@@ -7,25 +7,28 @@
 //!   zig build result-demo -- ... --art DIR                    real art: bg, hero, duo-a, duo-b, icon-0, icon-1 (.png), title.ttf
 //!
 //! The beats (T = 0 at start), all `gk_motion` items of one sequence bound to nodes, plus a few endless loops:
-//!   0.00-0.20  the battle background is seen through a band between two S-shaped edges; it slides up and thins away
-//!   0.20-0.45  the hero band opens: the lower edge sweeps down while its mask flexes (Y scale 0.6 -> 1), the hero slides in
-//!   0.45-1.00  hold (breathing), 1.00-1.15 the lower edge drops to 95 percent, 1.10-1.35 title slam and MVP stamp
+//!   0.00-0.15  wipe: the battle background is seen through a band between two S-shaped edges that close to a sliver
+//!   0.07-0.45  the hero band opens to about 58 percent (the content shows in the sliver 0.05 s before, no blank frame)
+//!   0.35-1.00  frozen hold: slow push-in (1.0 -> 1.06) with an upward drift, a small bob, both edges travelling sideways
+//!   1.00-1.18  the camera pulls back (hero 1.06 -> 1.0) while the lower edge drops to 95 percent (out_back)
+//!   1.10-1.28  title slam: a soft left-to-right wipe plus scale 1.25 -> 1; landing punches the screen (+-8 px, `Rng`) and bursts
+//!   1.34-1.54  MVP stamp (scale 1.8 -> 0.92 -> 1.0, rotation -12 -> -6), a ring and a burst
 //!   1.30-2.00  star twinkles (UI particles) and a gold streak along the ribbon, 2.05-2.25 the band folds into the header
-//!   2.25 on    two-tone title (one wave mask, two copies), duo, "Rewards", reward slots, "Tap to close"
-//!   close      on a tap, or at 7.0 s when not interactive: the screen fades back to the battle background
+//!   2.25 on    two-tone title (two mask nodes, one title copy each), duo, "Rewards", reward slots, "Tap to close"
+//!   7.00       the screen fades back to the battle background (there is no tap path in this offline demo)
 //!
 //! How the wave works: the two covers are inverted soft masks whose texture is solid on one side of an S edge; each carries
 //! cream paper and its stripe ribbon, so what the covers do not hide is the band. Moving a cover only changes its paint pose
-//! (a mask pose change does not re-emit anything but its own slot), and the lower cover's Y scale is the flex.
+//! (a mask pose change does not re-emit anything but its own slot), and the lower cover's Y scale is the flex. The mask
+//! textures are 60 px wider than the canvas on each side so a cover can slide sideways.
 //!
 //! The placeholder art is drawn by `tools/result/gen-art.py` and embedded; `--art DIR` replaces the six pictures and the
-//! title font at run time (any size: the baked texture sizes are patched from the PNG headers).
+//! title font at run time (the pictures are plain sprites with explicit node sizes, so any pixel size works).
 const std = @import("std");
 const host = @import("gk_host");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const ui = host.ui;
-const uib = ui.uib;
 const anim = @import("gk_anim");
 const particles = @import("gk_particles");
 const fxm = @import("gk_ui_fx");
@@ -72,12 +75,15 @@ const pictures = [_]Picture{
     .{ .path = "shadow.png", .bytes = @embedFile("result/shadow.png") },
     .{ .path = "dotline.png", .bytes = @embedFile("result/dotline.png") },
     .{ .path = "glyph.png", .bytes = @embedFile("result/glyph.png") },
+    .{ .path = "softwipe.png", .bytes = @embedFile("result/softwipe.png") },
+    .{ .path = "ring.png", .bytes = @embedFile("result/ring.png") },
 };
 const replaceable = 6;
 
 const effect_sources = [_]struct { id: []const u8, source: [:0]const u8 }{
     .{ .id = "result_twinkle", .source = @embedFile("result/result_twinkle.zon") },
     .{ .id = "result_header", .source = @embedFile("result/result_header.zon") },
+    .{ .id = "result_burst", .source = @embedFile("result/result_burst.zon") },
 };
 
 // The wave: y(x) = amp * cos(2 pi (x - phase) / period), lower on the left, higher on the right (gen-art.py).
@@ -89,7 +95,14 @@ const lower_row: f32 = 2300;
 const upper_row: f32 = 220;
 const mask_h: f32 = 2520;
 const header_edge: f32 = 281; // the settled lower edge, 13 percent of the height
-const hero_feet: f32 = 1771; // the hero picture's lowest row on the canvas while it holds (placeholder and real art alike)
+/// The title slams at `title_at` and lands about 0.12 s later; the stamp follows 0.12 s after that.
+const title_at: f32 = 1.10;
+const stamp_at: f32 = title_at + 0.24;
+/// While the band is a short window the hero sits this far up (eyes about a third down it); the drop tilts the camera back down.
+const hold_lift: f32 = -100;
+const hero_top: f32 = 230;
+const hero_h: f32 = 1928;
+const hero_feet: f32 = hero_top + 1441; // the hero picture's lowest row: the node is 1350 wide, the art 458 x 489
 const badge_mid: f32 = 1790;
 const upper_hold: f32 = 300; // where the upper edge sits while the hero holds
 
@@ -122,6 +135,14 @@ const Art = struct {
         for (&art.bytes, pictures) |*slot, p| slot.* = p.bytes;
         errdefer art.deinit();
         const root = dir orelse return art;
+        {
+            // A mistyped --art DIR is an error, not a silent fall back to the placeholders.
+            var opened = std.Io.Dir.cwd().openDir(io, root, .{}) catch |failure| {
+                std.debug.print("result-demo: --art {s}: cannot open the directory ({s})\n", .{ root, @errorName(failure) });
+                return error.ArtDirMissing;
+            };
+            opened.close(io);
+        }
         for (pictures[0..replaceable], 0..) |p, i| {
             const path = try std.fs.path.join(a, &.{ root, p.path });
             defer a.free(path);
@@ -131,6 +152,7 @@ const Art = struct {
             };
             art.bytes[i] = bytes;
             art.owned[i] = true;
+            std.debug.print("result-demo: art {s}: replaced {s}\n", .{ root, p.path });
         }
         const font = try std.fs.path.join(a, &.{ root, "title.ttf" });
         defer a.free(font);
@@ -138,6 +160,7 @@ const Art = struct {
             error.FileNotFound => null,
             else => return failure,
         };
+        if (art.title_font != null) std.debug.print("result-demo: art {s}: replaced title.ttf\n", .{root});
         return art;
     }
 
@@ -151,12 +174,6 @@ const Art = struct {
         return null;
     }
 };
-
-/// Width and height from a PNG's IHDR.
-fn pngSize(bytes: []const u8) ![2]u32 {
-    if (bytes.len < 24 or !std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return error.NotPng;
-    return .{ std.mem.readInt(u32, bytes[16..20], .big), std.mem.readInt(u32, bytes[20..24], .big) };
-}
 
 /// The loaded effects and the sprite set they draw with (the shared `fx` set: its `star` clip is a 4-point star).
 const Assets = struct {
@@ -192,7 +209,7 @@ const Demo = struct {
     art: *Art,
     assets: *Assets,
     engine: *host.text.Engine,
-    font_assets: []host.text.FontAsset,
+    font_assets: []const host.text.FontAsset = &.{},
     title_files: []const host.text.FontFile = &.{},
     project: ui.Project,
     screen: ui.Screen,
@@ -204,8 +221,6 @@ const Demo = struct {
     revision: u64 = 1,
     time: f32 = 0,
     closing: bool = false,
-    /// Interactive runs close on a tap instead of at `close_at`.
-    auto_close: bool = true,
     stage: u8 = 0,
     batches: []gpu.UiParticles,
     records: []gpu.ParticleInstance,
@@ -215,53 +230,61 @@ const Demo = struct {
     fx_title: ui.host.Id = 0,
     fx_edge: ui.host.Id = 0,
     fx_header: ui.host.Id = 0,
+    fx_burst_title: ui.host.Id = 0,
+    fx_burst_stamp: ui.host.Id = 0,
+    burst_stage: u8 = 0,
 
     fn create(a: std.mem.Allocator, io: std.Io, drawer: *gpu.Drawer, art: *Art, assets: *Assets) !*Demo {
         const d = try a.create(Demo);
         errdefer a.destroy(d);
-        d.* = .{ .a = a, .art = art, .assets = assets, .engine = undefined, .font_assets = &.{}, .project = undefined, .screen = undefined, .bank = undefined, .fx = undefined, .sheet = undefined, .textures = &.{}, .batches = &.{}, .records = &.{} };
+        d.* = .{ .a = a, .art = art, .assets = assets, .engine = undefined, .project = undefined, .screen = undefined, .bank = undefined, .fx = undefined, .sheet = undefined, .textures = &.{}, .batches = &.{}, .records = &.{} };
+
+        // The motion bank first: the screen cancels its bound motions when it is freed, so on every path the bank is freed
+        // after the screen (errdefers run in reverse order).
+        d.bank = try mb.Motions.init(a, .{ .capacity = 256, .event_capacity = 64 });
+        errdefer d.bank.deinit(a);
 
         // Text: the title style uses the art's font when there is one, the bundled one otherwise.
         d.engine = try a.create(host.text.Engine);
         errdefer a.destroy(d.engine);
         var title_fonts: []const host.text.FontFile = host.text.bundled_fonts;
-        var font_assets: []host.text.FontAsset = &.{};
+        var font_assets: []const host.text.FontAsset = host.text.bundled_assets;
         if (art.title_font) |bytes| {
-            font_assets = try a.alloc(host.text.FontAsset, host.text.bundled_assets.len + 1);
-            @memcpy(font_assets[0..host.text.bundled_assets.len], host.text.bundled_assets);
-            font_assets[host.text.bundled_assets.len] = .{ .path = "title.ttf", .bytes = bytes };
-            const files = try a.alloc(host.text.FontFile, host.text.bundled_fonts.len + 1);
-            files[0] = .{ .path = "title.ttf" };
-            @memcpy(files[1..], host.text.bundled_fonts);
-            title_fonts = files;
+            const assets_own = try a.alloc(host.text.FontAsset, host.text.bundled_assets.len + 1);
+            errdefer a.free(assets_own);
+            @memcpy(assets_own[0..host.text.bundled_assets.len], host.text.bundled_assets);
+            assets_own[host.text.bundled_assets.len] = .{ .path = "title.ttf", .bytes = bytes };
+            const files_own = try a.alloc(host.text.FontFile, host.text.bundled_fonts.len + 1);
+            errdefer a.free(files_own);
+            files_own[0] = .{ .path = "title.ttf" };
+            @memcpy(files_own[1..], host.text.bundled_fonts);
+            d.font_assets = assets_own;
+            d.title_files = files_own;
+            font_assets = assets_own;
+            title_fonts = files_own;
         }
-        d.font_assets = font_assets;
-        d.title_files = if (art.title_font != null) title_fonts else &.{};
         errdefer if (art.title_font != null) {
-            a.free(font_assets);
-            a.free(title_fonts);
+            a.free(d.font_assets);
+            a.free(d.title_files);
         };
-        const assets_slice: []const host.text.FontAsset = if (art.title_font != null) font_assets else host.text.bundled_assets;
-        d.engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = assets_slice, .fallback = .none });
+        d.engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = font_assets, .fallback = .none });
         errdefer d.engine.deinit();
-        _ = try d.engine.addStyle(.{ .name = "title", .fonts = title_fonts, .size = 310, .mode = .sdf, .weight = if (art.title_font != null) 400 else 900 });
+        _ = try d.engine.addStyle(.{ .name = "title", .fonts = title_fonts, .size = 270, .mode = .sdf, .weight = if (art.title_font != null) 400 else 900 });
         _ = try d.engine.addStyle(.{ .name = "badge", .fonts = host.text.bundled_fonts, .size = 110, .mode = .sdf, .weight = 900 });
         _ = try d.engine.addStyle(.{ .name = "label", .fonts = host.text.bundled_fonts, .size = 36, .mode = .sdf, .weight = 500 });
         _ = try d.engine.addStyle(.{ .name = "count", .fonts = host.text.bundled_fonts, .size = 34, .mode = .sdf, .weight = 800 });
 
-        // The baked project, with the texture sizes of the art actually in use.
+        // The baked project; every texture is loaded from the placeholder or the `--art` bytes (the pictures are plain
+        // sprites with explicit node sizes, so the baked model's texture sizes are not needed to draw them).
         d.project = try ui.Project.load(a, blob);
         errdefer d.project.deinit();
-        const model_textures: []uib.Texture = @constCast(d.project.model.textures);
+        const model_textures = d.project.model.textures;
         d.textures = try a.alloc(?gpu.Texture, model_textures.len);
         @memset(d.textures, null);
         errdefer a.free(d.textures);
         errdefer for (d.textures) |t| if (t) |texture| drawer.releaseTexture(texture);
-        for (model_textures, d.textures) |*t, *slot| {
+        for (model_textures, d.textures) |t, *slot| {
             const i = Art.index(t.path) orelse return error.UnknownTexture;
-            const size = try pngSize(art.bytes[i]);
-            t.width = size[0];
-            t.height = size[1];
             slot.* = try drawer.loadImage(art.bytes[i], .{});
         }
         d.screen = try d.project.create(a, "Result", .{ .pixels = canvas, .engine = d.engine.apiEngine() });
@@ -277,8 +300,6 @@ const Demo = struct {
         errdefer a.free(d.records);
 
         try d.screen.reserveMotionBinds(160);
-        d.bank = try mb.Motions.init(a, .{ .capacity = 256, .event_capacity = 64 });
-        errdefer d.bank.deinit(a);
         try d.layoutRewards();
         // Pre-warm: one collection with everything visible sizes the display list, so no beat appends past its capacity.
         try d.screen.reserveCommands(4096, 128);
@@ -289,6 +310,8 @@ const Demo = struct {
         d.fx_title = d.find("Fade/FxTitle");
         d.fx_edge = d.find("Fade/FxEdge");
         d.fx_header = d.find("Fade/FxHeader");
+        d.fx_burst_title = d.find("Fade/FxBurstTitle");
+        d.fx_burst_stamp = d.find("Fade/FxBurstStamp");
         try d.script();
         // Write the motions' first values so frame 0 shows the start pose.
         _ = d.bank.step(0, 0);
@@ -329,7 +352,6 @@ const Demo = struct {
     fn layoutRewards(d: *Demo) !void {
         const n: f32 = @floatFromInt(rewards.len);
         const left = canvas[0] / 2 - (n * slot_w + (n - 1) * slot_gap) / 2;
-        var buf: [max_slots][24]u8 = undefined;
         var name: [32]u8 = undefined;
         for (0..max_slots) |i| {
             const slot = d.find(try std.fmt.bufPrint(&name, "Fade/Slots/Slot{d}", .{i}));
@@ -341,7 +363,6 @@ const Demo = struct {
             try d.screen.node(slot).set(.x, left + fi * (slot_w + slot_gap));
             try d.screen.node(slot).set(.y, slot_y);
             const count = d.screen.node(d.find(try std.fmt.bufPrint(&name, "Fade/Slots/Slot{d}/Count", .{i})));
-            @memcpy(buf[i][0..rewards[i].count.len], rewards[i].count);
             try count.set(.text, .{ .literal = rewards[i].count });
             const icon = d.screen.node(d.find(try std.fmt.bufPrint(&name, "Fade/Slots/Slot{d}/Icon", .{i})));
             try icon.set(.tex, rewards[i].icon);
@@ -354,8 +375,11 @@ const Demo = struct {
         try d.node("Fade/CoverLower").setPaintTransform(.{ .py = lower_row / mask_h, .dy = 2560 - header_edge });
         try d.node("Fade/CoverUpper").setPaintTransform(.{ .py = upper_row / mask_h, .dy = -400 - upper_hold });
         // The hero squashes about its feet: a paint pivot at the picture's lowest row (feet 1771 of a 1928 px node at 330).
-        try d.node("Fade/Band/Hero").setPaintTransform(.{ .py = (hero_feet - 330) / 1928, .tint = invisible });
-        for ([_][]const u8{ "Fade/Band", "Fade/Band/Badge", "Fade/TitleHold", "Fade/TitleTone", "Fade/Duo", "Fade/RewardsHead", "Fade/Glyph", "Fade/TapPulse/TapClose" }) |path| {
+        try d.node("Fade/Band/Hero").setPaintTransform(.{ .py = (hero_feet - hero_top) / hero_h, .tint = invisible });
+        // The title is hidden by its wipe mask parked off the left edge (the counter group cancels it), the stamp and the ring by tint.
+        try d.node("Fade/TitleReveal").setPaintTransform(.{ .dx = -1360 });
+        try d.node("Fade/TitleReveal/TitleCounter").setPaintTransform(.{ .dx = 1360 });
+        for ([_][]const u8{ "Fade/Band", "Fade/Band/Badge", "Fade/Band/Ring", "Fade/TitleTone", "Fade/Duo", "Fade/RewardsHead", "Fade/Glyph", "Fade/TapPulse/TapClose" }) |path| {
             try d.node(path).setPaintTransform(.{ .tint = invisible });
         }
         var name: [32]u8 = undefined;
@@ -383,37 +407,62 @@ const Demo = struct {
         const hero = "Fade/Band/Hero";
         const badge = "Fade/Band/Badge";
         const drop = header_edge; // paint dy = edge y - header_edge for the lower cover
-        // 1. Wipe out of the battle: both edges meet at about 40 percent, then vanish.
-        try d.tw(seq, lower, .paint_offset, V2, .{ 0, 2560 - drop }, .{ 0, 880 - drop }, 0.00, 0.20, .in_out_cubic);
-        try d.tw(seq, upper, .paint_offset, V2, .{ 0, -400 - upper_hold }, .{ 0, 850 - upper_hold }, 0.00, 0.20, .in_out_cubic);
-        try d.tw(seq, lower, .scale, V2, .{ 1, 1 }, .{ 1, 0.6 }, 0.10, 0.10, .in_out_sine);
-        // 2. The hero band opens from the sliver: the lower edge sweeps down while the mask flexes, the upper one goes up.
-        try d.tw(seq, lower, .paint_offset, V2, .{ 0, 880 - drop }, .{ 0, 972 - drop }, 0.20, 0.25, .out_cubic);
-        try d.tw(seq, lower, .scale, V2, .{ 1, 0.6 }, .{ 1, 1 }, 0.20, 0.25, .out_cubic);
-        try d.tw(seq, upper, .paint_offset, V2, .{ 0, 850 - upper_hold }, .{ 0, 0 }, 0.20, 0.25, .out_cubic);
-        try d.tw(seq, upper, .scale, V2, .{ 1, 1 }, .{ 1, 1.6 }, 0.20, 0.25, .out_cubic);
-        try d.fadeIn(seq, "Fade/Band", 0.19, 0.02);
-        try d.tw(seq, hero, .paint_tint, Rgba, transparent, opaque_white, 0.19, 0.02, .linear);
-        try d.tw(seq, hero, .paint_offset, V2, .{ 80, -80 }, .{ 0, 0 }, 0.20, 0.25, .out_cubic);
-        try d.tw(seq, hero, .scale_uniform, f32, 1.08, 1.0, 0.20, 0.25, .out_cubic);
-        // 3. Hold: the hero breathes (about 1 percent) and turns a hair.
-        const half: f32 = 0.2667;
-        const rots = [_]f32{ 0, 0.6, 0, -0.6, 0, 0.6, 0 };
-        for (0..6) |k| {
-            const at = 0.45 + half * @as(f32, @floatFromInt(k));
-            const up = k % 2 == 0;
-            try d.tw(seq, hero, .scale_uniform, f32, if (up) 1.0 else 1.012, if (up) 1.012 else 1.0, at, half, .in_out_sine);
-            try d.tw(seq, hero, .paint_rotation, f32, rots[k], rots[k + 1], at, half, .in_out_sine);
-        }
-        // 4. Second drop: the lower edge falls to 95 percent.
-        try d.tw(seq, lower, .paint_offset, V2, .{ 0, 972 - drop }, .{ 0, 2050 - drop }, 1.00, 0.15, .in_out_quad);
-        // 5. Title slam and the MVP stamp.
-        const title = "Fade/TitleHold";
-        try d.tw(seq, title, .paint_tint, Rgba, transparent, opaque_white, 1.10, 0.10, .out_quad);
-        try d.tw(seq, title, .scale_uniform, f32, 1.6, 1.0, 1.10, 0.20, .out_back);
-        try d.tw(seq, title, .paint_rotation, f32, 14, 0, 1.10, 0.20, .out_back);
-        try d.tw(seq, badge, .paint_tint, Rgba, transparent, opaque_white, 1.15, 0.05, .linear);
-        try d.tw(seq, badge, .scale_uniform, f32, 1.4, 1.0, 1.15, 0.20, .out_back);
+        // 1. Wipe out of the battle: both edges meet in a thin sliver at about 40 percent. The band's content already shows in
+        // the sliver for the last 0.05 s (no blank frame), then the new band opens from it.
+        const sliver_lo: f32 = 884;
+        const sliver_hi: f32 = 844;
+        try d.tw(seq, lower, .paint_offset, V2, .{ 0, 2560 - drop }, .{ 0, sliver_lo - drop }, 0.00, 0.15, .in_out_quad);
+        try d.tw(seq, upper, .paint_offset, V2, .{ 0, -400 - upper_hold }, .{ 0, sliver_hi - upper_hold }, 0.00, 0.15, .in_out_quad);
+        try d.tw(seq, lower, .scale, V2, .{ 1, 1 }, .{ 1, 0.6 }, 0.05, 0.10, .in_out_sine);
+        try d.fadeIn(seq, "Fade/Band", 0.07, 0.002); // opaque at once: no ghost of the band over the battle
+        // 2. The band opens to about 58 percent while the lower mask flexes (Y scale 0.6 -> 1); both edges keep sliding
+        // sideways during the hold (the covers carry their ribbons, so the whole S travels about 30 px/s).
+        const open_lo: f32 = 1253;
+        try d.tw(seq, lower, .paint_offset, V2, .{ 0, sliver_lo - drop }, .{ 10, open_lo - drop }, 0.15, 0.30, .out_cubic);
+        try d.tw(seq, lower, .scale, V2, .{ 1, 0.6 }, .{ 1, 1 }, 0.15, 0.30, .out_cubic);
+        try d.tw(seq, upper, .paint_offset, V2, .{ 0, sliver_hi - upper_hold }, .{ -10, 0 }, 0.15, 0.30, .out_cubic);
+        try d.tw(seq, upper, .scale, V2, .{ 1, 1 }, .{ 1, 1.6 }, 0.15, 0.30, .out_cubic);
+        try d.tw(seq, lower, .paint_offset, V2, .{ 10, open_lo - drop }, .{ 25, open_lo - drop }, 0.45, 0.55, .linear);
+        try d.tw(seq, upper, .paint_offset, V2, .{ -10, 0 }, .{ -25, 0 }, 0.45, 0.55, .linear);
+        // The hero slides in, pushes in slowly (1.0 -> 1.06 with an upward drift) and bobs and sways a little.
+        try d.tw(seq, hero, .paint_tint, Rgba, transparent, opaque_white, 0.07, 0.002, .linear);
+        try d.tw(seq, hero, .paint_offset, V2, .{ 80, -80 + hold_lift }, .{ 0, hold_lift }, 0.07, 0.28, .out_cubic);
+        try d.tw(seq, hero, .scale_uniform, f32, 1.08, 1.0, 0.07, 0.28, .out_cubic);
+        try d.tw(seq, hero, .scale_uniform, f32, 1.0, 1.06, 0.35, 0.65, .in_out_sine);
+        try d.tw(seq, hero, .paint_offset, V2, .{ 0, hold_lift }, .{ 0, hold_lift - 12 }, 0.35, 0.25, .in_out_sine);
+        try d.tw(seq, hero, .paint_offset, V2, .{ 0, hold_lift - 12 }, .{ 0, hold_lift - 3 }, 0.60, 0.25, .in_out_sine);
+        try d.tw(seq, hero, .paint_offset, V2, .{ 0, hold_lift - 3 }, .{ 0, hold_lift - 14 }, 0.85, 0.15, .in_out_sine);
+        try d.tw(seq, hero, .paint_rotation, f32, 0, 0.7, 0.35, 0.33, .in_out_sine);
+        try d.tw(seq, hero, .paint_rotation, f32, 0.7, -0.5, 0.68, 0.32, .in_out_sine);
+        // 3. The drop at 1.0 s: the camera pulls back (hero 1.06 -> 1.0) while the lower edge falls to 95 percent with a
+        // small overshoot, and the covers' sideways travel settles back to the header's position.
+        try d.tw(seq, lower, .paint_offset, V2, .{ 25, open_lo - drop }, .{ 0, 2050 - drop }, 1.00, 0.18, .out_back);
+        try d.tw(seq, upper, .paint_offset, V2, .{ -25, 0 }, .{ 0, 0 }, 1.00, 0.18, .in_out_sine);
+        try d.tw(seq, hero, .scale_uniform, f32, 1.06, 1.0, 1.00, 0.18, .out_cubic);
+        try d.tw(seq, hero, .paint_offset, V2, .{ 0, hold_lift - 14 }, .{ 0, 0 }, 1.00, 0.18, .out_cubic);
+        try d.tw(seq, hero, .paint_rotation, f32, -0.5, 0, 1.00, 0.18, .out_cubic);
+        // Then the hero idles: breathing and a small bob until the collapse.
+        try d.tw(seq, hero, .scale_uniform, f32, 1.0, 1.012, 1.18, 0.435, .in_out_sine);
+        try d.tw(seq, hero, .scale_uniform, f32, 1.012, 1.0, 1.615, 0.435, .in_out_sine);
+        try d.tw(seq, hero, .paint_offset, V2, .{ 0, 0 }, .{ 0, -6 }, 1.18, 0.435, .in_out_sine);
+        try d.tw(seq, hero, .paint_offset, V2, .{ 0, -6 }, .{ 0, 0 }, 1.615, 0.435, .in_out_sine);
+        // 4. Title slam, fully opaque from its first frame: a soft left-to-right wipe (the moving mask, with the counter
+        // group cancelling its travel so the letters stand still), scale 1.25 -> 1 out_back; the whole screen punches on landing.
+        const title = "Fade/TitleReveal/TitleCounter/TitleHold";
+        try d.tw(seq, "Fade/TitleReveal", .paint_offset, V2, .{ -1360, 0 }, .{ 0, 0 }, title_at, 0.15, .out_cubic);
+        try d.tw(seq, "Fade/TitleReveal/TitleCounter", .paint_offset, V2, .{ 1360, 0 }, .{ 0, 0 }, title_at, 0.15, .out_cubic);
+        try d.tw(seq, title, .scale_uniform, f32, 1.25, 1.0, title_at, 0.18, .out_back);
+        try d.tw(seq, title, .paint_rotation, f32, 12, 0, title_at, 0.18, .out_back);
+        // 5. The MVP stamp, 0.12 s after the title lands: opaque at once, scale 1.8 -> 0.92 -> 1.0, rotation -12 -> -6 degrees,
+        // a white ring behind it growing 0.6 -> 1.4 while it fades, and a star burst on the impact.
+        try d.tw(seq, badge, .paint_tint, Rgba, transparent, opaque_white, stamp_at, 0.002, .linear);
+        try d.tw(seq, badge, .scale_uniform, f32, 1.8, 0.92, stamp_at, 0.12, .out_quad);
+        try d.tw(seq, badge, .scale_uniform, f32, 0.92, 1.0, stamp_at + 0.12, 0.08, .out_sine);
+        try d.tw(seq, badge, .paint_rotation, f32, -12, -6, stamp_at, 0.20, .out_back);
+        try d.tw(seq, "Fade/Band/Ring", .paint_tint, Rgba, opaque_white, transparent, stamp_at, 0.25, .linear);
+        try d.tw(seq, "Fade/Band/Ring", .scale_uniform, f32, 0.6, 1.4, stamp_at, 0.25, .out_cubic);
+        // The screen punch: a GabKit `Rng` shake (a motion shake draws its noise from `Rng` with this seed), +-8 px for 0.15 s.
+        _ = try d.screen.node(d.fade).shake(&d.bank, .paint_offset, V2{ 8, 8 }, .{ .duration = 0.15, .delay = title_at + 0.12, .frequency = 40, .seed = 0x5EED });
         // 6. The gold streak sweeps the ribbon once.
         try d.tw(seq, "Fade/CoverLower/Drift/Streak/Glint", .paint_offset, V2, .{ 0, 0 }, .{ 1920, 0 }, 1.30, 0.70, .in_out_sine);
         // 7. Collapse: the band's content folds up with the rising edge. The hero squashes about its feet and travels up
@@ -484,7 +533,16 @@ const Demo = struct {
             try d.fx.play(d.fx_header);
             d.stage = 3;
         }
-        if (d.auto_close and d.time >= close_at) try d.close();
+        // Impact bursts: the title when it lands, the stamp when it hits.
+        if (d.burst_stage == 0 and d.time >= title_at + 0.12) {
+            _ = try d.fx.burst(d.fx_burst_title, 18);
+            d.burst_stage = 1;
+        }
+        if (d.burst_stage == 1 and d.time >= stamp_at + 0.10) {
+            _ = try d.fx.burst(d.fx_burst_stamp, 12);
+            d.burst_stage = 2;
+        }
+        if (d.time >= close_at) try d.close();
         _ = d.bank.step(dt, dt);
         _ = d.screen.applyMotions();
         while (d.bank.pollEvent()) |_| {}
@@ -522,6 +580,7 @@ const Demo = struct {
 const Options = struct {
     shot: ?[:0]const u8 = null,
     time: f32 = 0,
+    time_given: bool = false,
     video: ?[:0]const u8 = null,
     seconds: f32 = 8,
     check: bool = false,
@@ -547,9 +606,16 @@ const Options = struct {
             } else if (std.mem.eql(u8, arg, "--time") or std.mem.eql(u8, arg, "--seconds")) {
                 const v = std.fmt.parseFloat(f32, args[i]) catch return error.InvalidArguments;
                 if (!(v >= 0 and v <= 600)) return error.InvalidArguments;
-                if (arg[2] == 't') o.time = v else o.seconds = v;
+                if (arg[2] == 't') {
+                    o.time = v;
+                    o.time_given = true;
+                } else o.seconds = v;
             } else return error.InvalidArguments;
         }
+        // Combinations that would silently ignore an option are errors.
+        if (o.check and o.art != null) return error.InvalidArguments; // the check asserts the placeholder art's pixels
+        if (o.time_given and o.shot == null) return error.InvalidArguments;
+        if (o.shot != null and o.video != null) return error.InvalidArguments;
         return o;
     }
 };
@@ -630,6 +696,9 @@ const title_cream: Rgb = .{ 0xFF, 0xF6, 0xDF };
 const title_outline: Rgb = .{ 0x9A, 0x45, 0x1B };
 const title_orange: Rgb = .{ 0xE8, 0x89, 0x2B };
 const backdrop: Rgb = .{ 0xC9, 0x6F, 0x3B };
+const hero_fur: Rgb = .{ 233, 162, 75 };
+const badge_disc: Rgb = .{ 0xC8, 0x55, 0x3D };
+const clear_rgb: Rgb = .{ clear.r, clear.g, clear.b };
 
 fn near(p: Rgb, q: Rgb, tol: u8) bool {
     for (p, q) |x, y| if (@abs(@as(i16, x) - @as(i16, y)) > tol) return false;
@@ -662,6 +731,24 @@ const Check = struct {
     }
 };
 
+/// Cream title pixels in the title's rows.
+fn titleCream(c: *const Check) usize {
+    var n: usize = 0;
+    for (130..440) |y| for (60..1020) |x| {
+        if (near(c.at(@floatFromInt(x), @floatFromInt(y)), title_cream, 4)) n += 1;
+    };
+    return n;
+}
+
+/// The title's cream and outline colours in the canvas edge columns (the ribbon stripes share its orange, so that is not tested).
+fn clippedTitle(c: *const Check) bool {
+    for (130..440) |y| {
+        const fy: f32 = @floatFromInt(y);
+        for ([_]f32{ 0, 1079 }) |x| if (near(c.at(x, fy), title_cream, 4) or near(c.at(x, fy), title_outline, 8)) return true;
+    }
+    return false;
+}
+
 /// The settled lower edge's y at canvas x.
 fn edgeY(x: f32) f32 {
     return header_edge + wave_amp * @cos(2 * std.math.pi * (x - wave_phase) / wave_period);
@@ -680,15 +767,20 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     const demo = try Demo.create(counter.allocator(), io, drawer, art, assets);
     defer demo.destroy(drawer);
     const size = @as(usize, target.width) * target.height * 4;
-    var c: Check = .{ .pixels = try a.alloc(u8, size), .reference = try a.alloc(u8, size) };
+    var c: Check = .{ .pixels = try a.alloc(u8, size), .reference = undefined };
     defer a.free(c.pixels);
+    c.reference = try a.alloc(u8, size);
     defer a.free(c.reference);
     const keep = try a.alloc(u8, size);
     defer a.free(keep);
 
     // t = 0: the battle background, nothing else; kept as the reference for "back to the background".
     try render(a, drawer, target, demo, c.reference, null);
-    c.expect(near(Check.pixel(c.reference, 540, 1000), cream, 2) == false, "the start frame shows the battle background, not paper", .{});
+    const start = Check.pixel(c.reference, 540, 1000);
+    c.expect(!near(start, cream, 2) and !near(start, clear_rgb, 10), "the start frame shows the battle background, not paper or the clear colour ({d},{d},{d})", .{ start[0], start[1], start[2] });
+    // No GPU object is created while the timeline plays: the texture counter holds from the first frame to the end.
+    const textures_first = gpu.gpu_counters.textures_created;
+    const violations_first = gpu.gpu_counters.violations;
 
     // Allocation per second of the timeline: ticks plus the paint collection, never the drawer.
     var per_second: [9]usize = @splat(0);
@@ -705,28 +797,45 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
         }
     };
 
-    try Walk.to(demo, &counter, &per_second, 0.10);
-    try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-0.10.png");
-    c.expect(near(c.at(540, 1000), Check.pixel(c.reference, 540, 1000), 3), "t=0.10: the battle background shows through the band", .{});
-    c.expect(near(c.at(540, 100), cream, 3) and near(c.at(540, 2100), cream, 3), "t=0.10: paper above and below the band", .{});
+    try Walk.to(demo, &counter, &per_second, 0.05);
+    try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-0.05.png");
+    c.expect(near(c.at(540, 1000), Check.pixel(c.reference, 540, 1000), 3), "t=0.05: the battle background shows through the wipe", .{});
+    try Walk.to(demo, &counter, &per_second, 0.12);
+    try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-0.12.png");
+    c.expect(near(c.at(540, 100), cream, 3) and near(c.at(540, 2100), cream, 3), "t=0.12: paper above and below the sliver", .{});
 
     try Walk.to(demo, &counter, &per_second, 0.60);
     try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-0.60.png");
-    const head = c.at(540, 755);
-    c.expect(!near(head, cream, 12) and !near(head, backdrop, 14), "t=0.60: the hero shows inside the band ({d},{d},{d})", .{ head[0], head[1], head[2] });
+    const head = c.at(540, 600);
+    c.expect(near(head, hero_fur, 12), "t=0.60: the hero's fur shows inside the band ({d},{d},{d})", .{ head[0], head[1], head[2] });
     c.expect(near(c.at(540, 1500), cream, 3) and near(c.at(60, 1700), cream, 3), "t=0.60: paper outside the band", .{});
+
+    // The title is hidden by its wipe until it slams in, then fully revealed.
+    try Walk.to(demo, &counter, &per_second, 1.05);
+    try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-1.05.png");
+    c.expect(titleCream(&c) < 30, "t=1.05: the title has not appeared yet", .{});
+    try Walk.to(demo, &counter, &per_second, 1.30);
+    try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-1.30.png");
+    // The screen punch shifts the whole root by at most 8 px: the corners never show the clear colour.
+    c.expect(!near(c.at(1, 1), clear_rgb, 10) and !near(c.at(1078, 2158), clear_rgb, 10) and !near(c.at(1, 2158), clear_rgb, 10), "t=1.30: the punch does not expose the clear colour", .{});
 
     try Walk.to(demo, &counter, &per_second, 1.60);
     try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-1.60.png");
     // The hero-phase title is cream with a brown outline (readable on the orange backdrop).
-    var cream_px: usize = 0;
     var outline_px: usize = 0;
     for (130..440) |y| for (60..1020) |x| {
-        const p = c.at(@floatFromInt(x), @floatFromInt(y));
-        if (near(p, title_cream, 4)) cream_px += 1;
-        if (near(p, title_outline, 12)) outline_px += 1;
+        if (near(c.at(@floatFromInt(x), @floatFromInt(y)), title_outline, 12)) outline_px += 1;
     };
-    c.expect(cream_px > 6000 and outline_px > 1500, "t=1.60: the title is on screen ({d} cream, {d} outline px)", .{ cream_px, outline_px });
+    const cream_px = titleCream(&c);
+    c.expect(cream_px > 6000 and outline_px > 1500, "t=1.60: the title is fully revealed ({d} cream, {d} outline px)", .{ cream_px, outline_px });
+    // The stamp is opaque on its disc; the title stays inside the canvas (the tilt must not clip the "V" or the "y").
+    const disc = c.at(220, 1730);
+    c.expect(near(disc, badge_disc, 12), "t=1.60: the MVP stamp shows ({d},{d},{d})", .{ disc[0], disc[1], disc[2] });
+    var clipped = false;
+    for (130..440) |y| {
+        if (near(c.at(0, @floatFromInt(y)), title_cream, 4) or near(c.at(1079, @floatFromInt(y)), title_cream, 4)) clipped = true;
+    }
+    c.expect(!clipped, "t=1.60: the title does not touch the canvas edges", .{});
     c.expect(demo.fx.liveCount(demo.fx_title) > 0, "t=1.60: the title twinkles are alive", .{});
 
     try Walk.to(demo, &counter, &per_second, 2.70);
@@ -758,6 +867,25 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
         if (!near(p, .{ 255, 255, 255 }, 20) and !near(p, frame_fill, 20) and !near(p, cream, 20)) icons_ok += 1;
     }
     c.expect(icons_ok == rewards.len, "t=3.20: both reward icons are visible ({d} of {d})", .{ icons_ok, rewards.len });
+    c.expect(near(c.at(220, 1850), cream, 3), "t=3.20: the stamp's place is back to paper", .{});
+    var duo_px: usize = 0;
+    for (800..1300) |y| for (200..880) |px| {
+        if (!near(c.at(@floatFromInt(px), @floatFromInt(y)), cream, 20)) duo_px += 1;
+    };
+    c.expect(duo_px > 12000, "t=3.20: the duo stands in the middle ({d} px)", .{duo_px});
+    c.expect(!clippedTitle(&c), "t=3.20: the settled title does not touch the canvas edges", .{});
+
+    try Walk.to(demo, &counter, &per_second, 4.50);
+    try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-4.50.png");
+    var tap_px: usize = 0;
+    for (1985..2035) |y| for (300..780) |px| {
+        if (!near(c.at(@floatFromInt(px), @floatFromInt(y)), cream, 30)) tap_px += 1;
+    };
+    var glyph_px: usize = 0;
+    for (1870..1966) |y| for (492..588) |px| {
+        if (!near(c.at(@floatFromInt(px), @floatFromInt(y)), cream, 30)) glyph_px += 1;
+    };
+    c.expect(tap_px > 60 and glyph_px > 300, "t=4.50: 'Tap to close' and the glyph are shown ({d}, {d} px)", .{ tap_px, glyph_px });
 
     try Walk.to(demo, &counter, &per_second, 7.50);
     try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-7.50.png");
@@ -767,6 +895,8 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
         same += 1;
     };
     c.expect(same == samples.len, "t=7.50: faded back to the battle background ({d} of {d} samples)", .{ same, samples.len });
+
+    c.expect(gpu.gpu_counters.textures_created == textures_first and gpu.gpu_counters.violations == violations_first and gpu.gpu_counters.violations == 0, "no GPU object was created while the timeline played (textures {d} -> {d}, violations {d})", .{ textures_first, gpu.gpu_counters.textures_created, gpu.gpu_counters.violations });
 
     // Allocation: setup reserves and pre-warms everything, so no second of the timeline allocates.
     var total: usize = 0;

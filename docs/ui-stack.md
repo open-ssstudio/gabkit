@@ -965,14 +965,20 @@ rotating, breathing parent); `-- --video out.mp4 --seconds 8`, `-- --bench` and 
 
 The result demo (`cd host && zig build result-demo -- [--shot out.png --time T] [--video out.mp4 --seconds S] [--check] [--art DIR]`,
 `host/tools/result-demo.zig` and `host/tools/result/`) shows the three features together: an animated "Victory" screen
-(wipe out of the battle, a hero band whose lower edge sweeps and drops, title slam, MVP stamp, star twinkles, a collapse
-into a striped wavy header, two-tone title, reward slots with a white-flash reveal, a pulsing "Tap to close", fade back).
-Every beat is a `gk_motion` item bound to a node; the wave edges are two inverted soft masks (texture masks, so the
-flex is the mask's Y scale and the wave travel a horizontal scroll of a wider ribbon texture) that carry cream paper over
-unmasked band content, because a mask's pose moves its whole subtree. The two-tone title is one wave mask drawn twice, once
-inverted. Group fades use the paint tint, since an `alpha` property write re-emits geometry. `reserveCommands` plus one
-warm collection make the whole timeline allocation-free. `--art DIR` swaps the placeholder pictures (`bg`, `hero`,
-`duo-a`, `duo-b`, `icon-0`, `icon-1` PNG, `title.ttf`); `--check` is part of `zig build test`.
+(wipe out of the battle, a hero band that opens, holds with a slow push-in and drifting edges and then drops, a title that a
+soft mask wipes in with a screen shake on landing, a stamp with a ring and star bursts, a collapse into a striped wavy
+header, two-tone title, reward slots with a white-flash reveal, a pulsing "Tap to close", fade back).
+Every beat is a `gk_motion` item bound to a node, except the particle start and stop and the impact bursts, which are
+time gates in the demo's `tick()` (`Fx.play`, `stop`, `burst`), and the screen shake, a standalone `NodeHandle.shake`
+whose noise comes from the GabKit `Rng`. The wave edges are two inverted soft masks (texture masks, so the flex is the
+mask's Y scale and the sideways travel a horizontal move of a mask 120 px wider than the canvas) that carry cream paper
+over unmasked band content, because a mask's pose moves its whole subtree. The title's wipe is a mask moving across with
+a counter-moving child that cancels its travel. The two-tone title is two mask nodes (one `Above`, one `Below` and
+inverted), each with its own copy of the title. Group fades use the paint tint, since an `alpha` property write re-emits
+geometry. The whole timeline is allocation-free, which relies on `reserveCommands` plus one warm collection, on
+`reserveMotionBinds(160)` and on the motion bank's capacities (`--check` counts it, and asserts no GPU object is created
+while it plays). `--art DIR` swaps the placeholder pictures (`bg`, `hero`, `duo-a`, `duo-b`, `icon-0`, `icon-1` PNG,
+`title.ttf`) and fails on a missing directory; `--check` is part of `zig build test`.
 
 ### Button behaviours and feel (U9)
 

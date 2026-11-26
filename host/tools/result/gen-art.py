@@ -18,9 +18,11 @@ PHASE = 180.0
 MASK_H = 2520
 LOWER_ROW = 2300  # the lower mask's edge, solid above
 UPPER_ROW = 220  # the upper mask's edge, solid below
-RIB_W, RIB_H = 1440, 260
-LOWER_RIB_ROW = 90  # the ribbon's edge row: stripes hang below
-UPPER_RIB_ROW = 170  # stripes rise above
+MASK_W = 1200  # the masks are 60 px wider than the canvas on each side, so a cover can slide sideways
+MARGIN = 60
+RIB_W, RIB_H = 1440, 340
+LOWER_RIB_ROW = 110  # the ribbon's edge row: stripes hang below
+UPPER_RIB_ROW = 230  # stripes rise above
 
 
 def wave(x):
@@ -40,46 +42,58 @@ def down(img, size):
 
 
 def mask_texture(name, row, solid_above):
-    big = Image.new("L", (W * SS, MASK_H * SS), 0)
+    big = Image.new("L", (MASK_W * SS, MASK_H * SS), 0)
     d = ImageDraw.Draw(big)
-    edge = [(x * SS, (row + wave(x)) * SS) for x in range(0, W + 1)]
+    edge = [(u * SS, (row + wave(u - MARGIN)) * SS) for u in range(0, MASK_W + 1)]
     if solid_above:
-        poly = [(0, 0), (W * SS, 0)] + list(reversed(edge))
+        poly = [(0, 0), (MASK_W * SS, 0)] + list(reversed(edge))
     else:
-        poly = [(0, MASK_H * SS), (W * SS, MASK_H * SS)] + list(reversed(edge))
+        poly = [(0, MASK_H * SS), (MASK_W * SS, MASK_H * SS)] + list(reversed(edge))
     d.polygon(poly, fill=255)
-    a = big.resize((W, MASK_H), Image.LANCZOS)
-    img = Image.new("RGBA", (W, MASK_H), (255, 255, 255, 0))
+    a = big.resize((MASK_W, MASK_H), Image.LANCZOS)
+    img = Image.new("RGBA", (MASK_W, MASK_H), (255, 255, 255, 0))
     img.putalpha(a)
     save(img, name)
 
 
-# Stripes, outward from the band: offset below the edge, thickness, phase shift (brush-stroke look), colour.
+# Stripes, outward from the band: offset from the edge, thickness, phase shift (brush-stroke look), colour.
 STRIPES = [
-    (10, 10, 0, (0xF4, 0xC9, 0x6B, 255)),  # pale yellow
-    (23, 13, 16, (0xE8, 0x89, 0x2B, 255)),  # orange
-    (39, 8, 34, (0xC8, 0x55, 0x3D, 255)),  # red
-    (51, 5, 52, (0x5B, 0xA8, 0x9A, 255)),  # teal
+    (4, 20, 0, (0xF4, 0xC9, 0x6B, 255)),  # pale yellow
+    (28, 26, 16, (0xE8, 0x89, 0x2B, 255)),  # orange
+    (58, 16, 34, (0xC8, 0x55, 0x3D, 255)),  # red
+    (78, 9, 52, (0x5B, 0xA8, 0x9A, 255)),  # teal
 ]
+TAPER = 140  # the strokes thin out over this many columns at both ends of the texture
 
 
 def ribbon(name, row, down_side):
     big = ss_image((RIB_W, RIB_H))
+    shadow = Image.new("L", big.size, 0)
+    sd = ImageDraw.Draw(shadow)
     d = ImageDraw.Draw(big)
+    lift = 6 if down_side else -6  # the shadow falls onto the paper, away from the band
     for i, (off, thick, phi, col) in enumerate(STRIPES):
-        top, bot = [], []
+        top, bot, stop, sbot = [], [], [], []
         for u in range(0, RIB_W + 1):
             x = u - 180  # screen x of texture column u when the ribbon node sits at x = -180
-            t = thick * (1 + 0.3 * math.cos(2 * math.pi * (u + 200 * i) / PERIOD))
+            # Irregular width: two slow waves, and a taper at both ends like a brush stroke lifting off.
+            t = thick * (1 + 0.28 * math.cos(2 * math.pi * (u + 200 * i) / PERIOD) + 0.14 * math.cos(2 * math.pi * (u * 3 + 90 * i) / PERIOD))
+            e = min(u, RIB_W - u) / TAPER
+            if e < 1:
+                t *= max(0.15, e * e * (3 - 2 * e))
             c = row + wave(x - phi)
-            if down_side:
-                top.append((u * SS, (c + off) * SS))
-                bot.append((u * SS, (c + off + t) * SS))
-            else:
-                top.append((u * SS, (c - off - t) * SS))
-                bot.append((u * SS, (c - off) * SS))
-        d.polygon(top + list(reversed(bot)), fill=col)
-    save(down(big, (RIB_W, RIB_H)), name)
+            a0, a1 = (c + off, c + off + t) if down_side else (c - off - t, c - off)
+            top.append((u * SS, a0 * SS))
+            bot.append((u * SS, a1 * SS))
+        poly = top + list(reversed(bot))
+        d.polygon(poly, fill=col)
+        sd.polygon([(x, y + lift * SS) for x, y in poly], fill=255)
+    # A soft drop shadow (about 12 px, 20 percent warm brown) under all the strokes, drawn behind them.
+    soft = shadow.filter(ImageFilter.GaussianBlur(6 * SS)).point(lambda v: int(v * 0.20))
+    under = Image.new("RGBA", big.size, (0x4A, 0x2A, 0x14, 0))
+    under.putalpha(soft)
+    out_img = Image.alpha_composite(under, big)
+    save(down(out_img, (RIB_W, RIB_H)), name)
 
 
 def glint():
@@ -265,7 +279,31 @@ def icons():
     save(down(big, (n, n)), "icon-1.png")
 
 
+def softwipe():
+    # A left-to-right reveal mask: solid, then a soft 240 px edge on the right (moving it sweeps the edge across).
+    w, h = 1800, 16
+    img = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+    px = img.load()
+    for x in range(w):
+        a = 255 if x < w - 240 else int(255 * (1 - (x - (w - 240)) / 240.0) ** 1.5)
+        for y in range(h):
+            px[x, y] = (255, 255, 255, max(0, a))
+    save(img, "softwipe.png")
+
+
+def ring():
+    n = 256
+    big = ss_image((n, n))
+    d = ImageDraw.Draw(big)
+    c = n / 2 * SS
+    for r, a in ((118, 60), (110, 150), (102, 255), (94, 150), (86, 60)):
+        d.ellipse((c - r * SS, c - r * SS, c + r * SS, c + r * SS), outline=(255, 255, 255, a), width=3 * SS)
+    save(down(big, (n, n)), "ring.png")
+
+
 white()
+softwipe()
+ring()
 mask_texture("wave-lower.png", LOWER_ROW, True)
 mask_texture("wave-upper.png", UPPER_ROW, False)
 ribbon("ribbon.png", LOWER_RIB_ROW, True)

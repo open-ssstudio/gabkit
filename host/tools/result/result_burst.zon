@@ -1,0 +1,23 @@
+// A short spray of stars from a point: the impact of the title and of the MVP stamp (fired with `Fx.burst`).
+.{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .range = .{ 0.45, 0.8 } },
+    .speed = .{ .range = .{ 260, 560 } },
+    .size = .{ .range = .{ 30, 64 } },
+    .rotation = .{ .range = .{ -30, 30 } },
+    .color = .{ .gradient = .{
+        .{ 0, 1, 0.85, 0.35, 1 },
+        .{ 0.5, 1, 0.62, 0.2, 1 },
+        .{ 1, 1, 0.92, 0.55, 1 },
+    } },
+    .emission = .{ .rate = 0 },
+    .shape = .{ .random_direction = true },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 0.5 }, .{ 0.2, 1 }, .{ 1, 0.1 } } },
+        .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 0.6, 1 }, .{ 1, 0 } } },
+        .angular_velocity = .{ .range = .{ -120, 120 } },
+    },
+    .texture = .{ .clip = "star" },
+    .max_particles = 32,
+}

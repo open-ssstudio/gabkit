@@ -15,7 +15,7 @@
             .{
                 .name = "Fade",
                 .size = .{ .w = 1080, .h = 2160 },
-                .dynamic = .{ .color = true },
+                .dynamic = .{ .transform = true, .color = true },
                 .children = .{
                     // The band's content: header fill, faint watermark, the hero, the MVP stamp. Under the covers.
                     .{
@@ -23,15 +23,17 @@
                         .size = .{ .w = 1080, .h = 2160 },
                         .dynamic = .{ .color = true },
                         .children = .{
-                            .{ .name = "Backdrop", .size = .{ .w = 1080, .h = 2160 }, .sprite = .{ .tex = "white.png", .tint = "#C96F3B" } },
+                            .{ .name = "Backdrop", .offset = .{ -16, -16 }, .size = .{ .w = 1112, .h = 2192 }, .sprite = .{ .tex = "white.png", .tint = "#C96F3B" } },
                             .{ .name = "Watermark", .size = .{ .w = 1080, .h = 560 }, .alpha = 26, .sprite = .{ .tex = "watermark.png", .tint = "#FFE2C0" } },
                             .{
                                 .name = "Hero",
-                                .offset = .{ -170, 330 },
+                                .offset = .{ -170, 230 },
                                 .size = .{ .w = 1350, .h = 1928 },
                                 .dynamic = .{ .transform = true, .color = true },
                                 .sprite = .{ .tex = "hero.png" },
                             },
+                            // The flash behind the stamp: a white ring that grows and fades.
+                            .{ .name = "Ring", .offset = .{ 20, 1590 }, .size = .{ .w = 400, .h = 400 }, .dynamic = .{ .transform = true, .color = true }, .sprite = .{ .tex = "ring.png" } },
                             .{
                                 .name = "Badge",
                                 .offset = .{ 70, 1640 },
@@ -51,58 +53,72 @@
                     // Upper cover: cream above the band's upper edge. Solid below its S, shown inverted.
                     .{
                         .name = "CoverUpper",
-                        .offset = .{ 0, 80 },
-                        .size = .{ .w = 1080, .h = 2520 },
+                        .offset = .{ -60, 80 },
+                        .size = .{ .w = 1200, .h = 2520 },
                         .mask = true,
                         .mask_invert = true,
                         .dynamic = .{ .transform = true },
                         .sprite = .{ .tex = "wave-upper.png" },
                         .children = .{
-                            .{ .name = "Cream", .offset = .{ -40, -2660 }, .size = .{ .w = 1160, .h = 3000 }, .sprite = .{ .tex = "white.png", .tint = "#F3EBDD" } },
-                            .{ .name = "Ribbon", .offset = .{ -180, 50 }, .size = .{ .w = 1440, .h = 260 }, .sprite = .{ .tex = "ribbon-up.png" } },
+                            .{ .name = "Cream", .offset = .{ -240, -2660 }, .size = .{ .w = 1680, .h = 3000 }, .sprite = .{ .tex = "white.png", .tint = "#F3EBDD" } },
+                            .{ .name = "Ribbon", .offset = .{ -120, -10 }, .size = .{ .w = 1440, .h = 340 }, .sprite = .{ .tex = "ribbon-up.png" } },
                         },
                     },
                     // Lower cover: cream below the band's lower edge. Its ribbon drifts sideways inside the window.
                     .{
                         .name = "CoverLower",
-                        .offset = .{ 0, -2019 },
-                        .size = .{ .w = 1080, .h = 2520 },
+                        .offset = .{ -60, -2019 },
+                        .size = .{ .w = 1200, .h = 2520 },
                         .mask = true,
                         .mask_invert = true,
                         .dynamic = .{ .transform = true },
                         .sprite = .{ .tex = "wave-lower.png" },
                         .children = .{
-                            .{ .name = "Cream", .offset = .{ -40, 2200 }, .size = .{ .w = 1160, .h = 3000 }, .sprite = .{ .tex = "white.png", .tint = "#F3EBDD" } },
+                            .{ .name = "Cream", .offset = .{ -240, 2200 }, .size = .{ .w = 1680, .h = 3000 }, .sprite = .{ .tex = "white.png", .tint = "#F3EBDD" } },
                             .{
                                 .name = "Drift",
-                                .size = .{ .w = 1080, .h = 2520 },
+                                .size = .{ .w = 1200, .h = 2520 },
                                 .dynamic = .{ .transform = true },
                                 .children = .{
-                                    .{ .name = "Ribbon", .offset = .{ -180, 2210 }, .size = .{ .w = 1440, .h = 260 }, .sprite = .{ .tex = "ribbon.png" } },
+                                    .{ .name = "Ribbon", .offset = .{ -120, 2190 }, .size = .{ .w = 1440, .h = 340 }, .sprite = .{ .tex = "ribbon.png" } },
                                     // The gold streak: a glint sliding inside a mask shaped like the ribbon (the second mask of the chain).
                                     .{
                                         .name = "Streak",
-                                        .offset = .{ -180, 2210 },
-                                        .size = .{ .w = 1440, .h = 260 },
+                                        .offset = .{ -120, 2190 },
+                                        .size = .{ .w = 1440, .h = 340 },
                                         .mask = true,
                                         .sprite = .{ .tex = "ribbon.png" },
                                         .children = .{
-                                            .{ .name = "Glint", .offset = .{ -480, 0 }, .size = .{ .w = 480, .h = 260 }, .dynamic = .{ .transform = true }, .sprite = .{ .tex = "glint.png" } },
+                                            .{ .name = "Glint", .offset = .{ -480, 0 }, .size = .{ .w = 480, .h = 340 }, .dynamic = .{ .transform = true }, .sprite = .{ .tex = "glint.png" } },
                                         },
                                     },
                                 },
                             },
                         },
                     },
-                    // The title while it slams in and holds: orange, tilted, on the paper and the band.
+                    // The title while it slams in and holds: revealed by a soft left-to-right wipe (a moving mask; the counter group
+                    // cancels the mask's own travel so the title stands still), cream with an outline.
                     .{
-                        .name = "TitleHold",
-                        .offset = .{ 540, 281 },
-                        .pivot = .{ 0.5, 0.5 },
-                        .size = .{ .w = 1040, .h = 300 },
-                        .rotation = 6,
-                        .dynamic = .{ .transform = true, .color = true },
-                        .text = .{ .style = "title", .str = "Victory", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFF6DF", .outline = .{ .width = 9, .color = .{ 0x9A, 0x45, 0x1B } } },
+                        .name = "TitleReveal",
+                        .offset = .{ -440, 0 },
+                        .size = .{ .w = 1800, .h = 700 },
+                        .mask = true,
+                        .dynamic = .{ .transform = true },
+                        .sprite = .{ .tex = "softwipe.png" },
+                        .children = .{.{
+                            .name = "TitleCounter",
+                            .size = .{ .w = 1800, .h = 700 },
+                            .dynamic = .{ .transform = true },
+                            .children = .{.{
+                                .name = "TitleHold",
+                                .offset = .{ 980, 281 },
+                                .pivot = .{ 0.5, 0.5 },
+                                .size = .{ .w = 1000, .h = 280 },
+                                .rotation = 6,
+                                .dynamic = .{ .transform = true, .color = true },
+                                .text = .{ .style = "title", .str = "Victory", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFF6DF", .outline = .{ .width = 9, .color = .{ 0x9A, 0x45, 0x1B } } },
+                            }},
+                        }},
                     },
                     // The settled title: the same text twice under the header's wave mask, cream above the line and orange below.
                     .{
@@ -112,31 +128,31 @@
                         .children = .{
                             .{
                                 .name = "Above",
-                                .offset = .{ 0, -2019 },
-                                .size = .{ .w = 1080, .h = 2520 },
+                                .offset = .{ -60, -2019 },
+                                .size = .{ .w = 1200, .h = 2520 },
                                 .mask = true,
                                 .sprite = .{ .tex = "wave-lower.png" },
                                 .children = .{.{
                                     .name = "Title",
-                                    .offset = .{ 540, 2300 },
+                                    .offset = .{ 600, 2300 },
                                     .pivot = .{ 0.5, 0.5 },
-                                    .size = .{ .w = 1040, .h = 300 },
+                                    .size = .{ .w = 1000, .h = 280 },
                                     .rotation = 6,
                                     .text = .{ .style = "title", .str = "Victory", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFF6DF", .outline = .{ .width = 9, .color = .{ 0x9A, 0x45, 0x1B } } },
                                 }},
                             },
                             .{
                                 .name = "Below",
-                                .offset = .{ 0, -2019 },
-                                .size = .{ .w = 1080, .h = 2520 },
+                                .offset = .{ -60, -2019 },
+                                .size = .{ .w = 1200, .h = 2520 },
                                 .mask = true,
                                 .mask_invert = true,
                                 .sprite = .{ .tex = "wave-lower.png" },
                                 .children = .{.{
                                     .name = "Title",
-                                    .offset = .{ 540, 2300 },
+                                    .offset = .{ 600, 2300 },
                                     .pivot = .{ 0.5, 0.5 },
-                                    .size = .{ .w = 1040, .h = 300 },
+                                    .size = .{ .w = 1000, .h = 280 },
                                     .rotation = 6,
                                     .text = .{ .style = "title", .str = "Victory", .halign = .center, .valign = .center, .wrap = .none, .tint = "#E8892B", .outline = .{ .width = 9, .color = .{ 0x9A, 0x45, 0x1B } } },
                                 }},
@@ -270,6 +286,8 @@
                     // UI particles: twinkles around the title and the band's lower edge while the hero holds, then in the header.
                     .{ .name = "FxTitle", .offset = .{ 60, 120 }, .size = .{ .w = 960, .h = 330 }, .particles = .{ .effect = "result_twinkle", .emit = .area, .play = false, .seed = 11 } },
                     .{ .name = "FxEdge", .offset = .{ 0, 1900 }, .size = .{ .w = 1080, .h = 240 }, .particles = .{ .effect = "result_twinkle", .emit = .area, .play = false, .seed = 23 } },
+                    .{ .name = "FxBurstTitle", .offset = .{ 540, 281 }, .size = .{ .w = 4, .h = 4 }, .particles = .{ .effect = "result_burst", .emit = .area, .play = false, .seed = 41 } },
+                    .{ .name = "FxBurstStamp", .offset = .{ 220, 1790 }, .size = .{ .w = 4, .h = 4 }, .particles = .{ .effect = "result_burst", .emit = .area, .play = false, .seed = 43 } },
                     .{ .name = "FxHeader", .offset = .{ 0, 0 }, .size = .{ .w = 1080, .h = 260 }, .particles = .{ .effect = "result_header", .emit = .area, .play = false, .seed = 37 } },
                 },
             },
