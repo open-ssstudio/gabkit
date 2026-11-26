@@ -1078,7 +1078,9 @@ Masked runs use `Set.masked` pipelines with shaders `sprite-mask.frag`, `sprite-
 sprite, then a 2D and an array sampler per mask level, with 1x1 white dummies for unused ones) and a fragment uniform block at set 3. A mask texture is
 sampled with the linear sampler, at layer 0 of an array texture (a mask must be a plain texture or sit on layer 0). A material run draws unmasked. The mask pipelines and the dummy array texture are built lazily, at the first frame boundary (the top of `render`, `present` or `warm`) whose frame has a masked UI layer, never mid-frame; a game without masks pays for neither. A game with masks calls `Drawer.prepareMasks()` at a loading screen (a frame boundary, outside `Game.frame`; it fails with `error.MasksPreparedWhileComposing` inside the compose window) so the first masked frame does not compile pipelines on a phone. A run without a mask
 takes the old pipelines and bytes, so unmasked frames, shots and draw digests are unchanged. The frame digest includes mask data only for masked runs. **A host must forward `list.mask_table`** with `list.commands` (`UiLayer.mask_table`, or `Frame.ui_mask_table` in the flat form): the emitter always gives masked commands their references, and a missing table fails the frame with `error.BadMaskRef`. Hits are never alpha-tested.
-After editing `shaders/*.frag`, run `zig build shaders -Dregenerate-shaders=true` and commit the spv, msl and `SHA256SUMS`.
+After editing `shaders/*.frag` (or `shaders/env3d/*`, the optional `gk_env3d` module's, with their own `shaders/env3d/SHA256SUMS`), run `zig build shaders -Dregenerate-shaders=true` and commit the spv, msl and `SHA256SUMS`.
+
+**Optional modules of the host package.** The host package also exports `gk_env3d` ([Environment module hooks](3d.md#environment-module-hooks)): the interaction field and the ground fog, built only for a game that imports it. The renderer reaches it through `gpu.hooks3d` (a scene's `effects`, `Drawer.prepareSceneEffect`) and never imports it; a game adds `exe.root_module.addImport("gk_env3d", dep.module("gk_env3d"))` beside `gk_host`.
 
 ### Instanced sprite layers
 
@@ -1919,7 +1921,7 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   volume, set 2 the `Fog` block). Compute entry point is `main` in SPIR-V and `main0` in MSL; the MSL texture and buffer indices
   are patched in `scripts/shaders.sh` like the lit fragment's. The fog pipelines are created with the others at a frame
   boundary (`Drawer.prepareFog` or the first fogged frame), never mid-frame.
-- Interaction field shaders ([Interaction field](3d.md#interaction-field-g3-5a)): `field-sim.frag` (the sim step: fullscreen pass over `post.vert`; the previous state is the sampler at set 2 binding 0, the `Params` block with the stamps is the fragment uniform at set 3 binding 0, 3.1 KB std140, pushed once per sim pass) and `field-debug.frag` (the RGBA8 data view of the state). Both render to a colour target (RGBA16F and RGBA8) with no depth and no blend; `Field3d.init` builds them at a frame boundary, never mid-frame. `fog-inject.comp` reads the modulation flag in `f3.z`: 0 off, 1 the red channel is a multiplier, 2 it is a carved amount (density times `1 - red`).
+- Interaction field shaders ([Interaction field](3d.md#interaction-field-g3-5a); in the optional module `gk_env3d`, so they live in `shaders/env3d/`, embedded by `src/env3d/shaders.zig`, with their own `shaders/env3d/SHA256SUMS`): `field-sim.frag` (the sim step: fullscreen pass over `post.vert`; the previous state is the sampler at set 2 binding 0, the `Params` block with the stamps is the fragment uniform at set 3 binding 0, 3.1 KB std140, pushed once per sim pass) and `field-debug.frag` (the RGBA8 data view of the state). Both render to a colour target (RGBA16F and RGBA8) with no depth and no blend; `env3d.Field3d.init` builds them at a frame boundary, never mid-frame. `fog-inject.comp` reads the modulation flag in `f3.z`: 0 off, 1 the red channel is a multiplier, 2 it is a carved amount (density times `1 - red`).
 - Classic distance fog ([Distance fog](3d.md#distance-fog-g3-4-phase-3)): `classic-fog.glsl`, included by `pbr.vert`, `pbr-skin.vert`,
   `pbr-vat.vert`, `billboard.vert`, `pbr.frag` (all its variants) and `billboard.frag`, defines the `ClassicFog` block (five vec4: the colour
   and the maximum amount, the curve, the mode and the target's output encoding, the view-depth vector and the eye) and
@@ -1933,20 +1935,20 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   encode the fog colour like their own output (sRGB, gamma 2.2 on the HDR world, raw for `Lighting.output = .linear`), the billboard
   shader decodes its display colour with the target's transfer function (`mode.z`) before the mix and encodes it back, and `Clear.fog`
   clears to the same encoded colour (`DistanceFog3d.encoded`).
-- Ground fog ([Ground fog](3d.md#ground-fog-g3-4d)): `ground-fog.vert` and `ground-fog.frag` (and `ground-fog-lit.frag`, the same source with
+- Ground fog ([Ground fog](3d.md#ground-fog-g3-4d); in the optional module `gk_env3d`: `shaders/env3d/`, embedded by `src/env3d/shaders.zig`, listed in `shaders/env3d/SHA256SUMS`): `ground-fog.vert` and `ground-fog.frag` (and `ground-fog-lit.frag`, the same source with
   `-DSHADOW`) with the include `ground-fog.glsl`, which declares the `Fog` block (the view-projection, the grid, the noise offsets, the disc,
   colour, camera, the sun, the disturbance's world rectangle and eight carvers, the scene's classic distance fog, plus the lit scene's shadow
   fields) and `fogDepth`, the fog's height field. The vertex shader has no vertex input: a vertex's position comes from `gl_VertexIndex`, over an
-  index buffer of (`resolution` + 1)^2 unique vertices (a cache of up to 4 resolutions, built by `prepareGroundFog` from `GroundFogHint.resolutions`;
-  `fwd.w` = 1) or, for a resolution not in it, `6 * resolution^2` non-indexed vertices (`fwd.w` = 0, counted in `Stats.ground_fog_unindexed`);
+  index buffer of (`resolution` + 1)^2 unique vertices (a cache of up to 4 resolutions, built by `GroundFogEffect.prepare` from `GroundFogHint.resolutions`;
+  `fwd.w` = 1) or, for a resolution not in it, `6 * resolution^2` non-indexed vertices (`fwd.w` = 0, counted in `GroundFogEffect.stats(&drawer).unindexed`);
   each scene draws its own resolution. Samplers are the noise
   (repeat, one level), the disturbance (clamp) and, in the fragment, the scene's depth, then the shadow atlas and the light buffer for the lit
-  variant. Two pipelines per target format (plain and lit), created by `State.ensureGroundFog` at the frame boundary (`Drawer.prepareGroundFog`
+  variant. Two pipelines per target format (plain and lit), created by the effect's `ensure` hook at the frame boundary (`GroundFogEffect.prepare`, through `Drawer.prepareSceneEffect`
   warms them), with a colour target only (straight alpha blend), no depth target and back-face culling; the scene's own pass is ended and the
   fog's begun over the same target, which makes the scene's depth a stored (`depth_sampled`) one. The surface shaders are untouched, so a scene
   without ground fog is byte-identical. On Metal the lit fragment's light buffer is the first storage buffer behind the one uniform block
   (`[[buffer(1)]]`, rewritten by `scripts/shaders.sh` with a `grep -q` guard like the `pbr-lit` shaders). `scripts/shaders.sh` and the digest test in
-  `root.zig` hash the include and `classic-fog.glsl` (which `ground-fog.glsl` includes) with the shaders that use them.
+  `env3d.zig` hash the include and `classic-fog.glsl` (which `ground-fog.glsl` includes) with the shaders that use them.
 - Ambient occlusion and depth of field shaders ([Ambient occlusion](3d.md#ambient-occlusion-g3-4-phase-2), [Depth of field](3d.md#depth-of-field-g3-4-phase-2)):
   `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (mode 0: the 7-tap
   bilateral blur along x at the occlusion's size; mode 1: the y pass, a bilateral upsample that `texelFetch`es the nearest
