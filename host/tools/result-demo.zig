@@ -23,7 +23,9 @@
 //! textures are 60 px wider than the canvas on each side so a cover can slide sideways.
 //!
 //! The placeholder art is drawn by `tools/result/gen-art.py` and embedded; `--art DIR` replaces the six pictures and the
-//! title font at run time (the pictures are plain sprites with explicit node sizes, so any pixel size works).
+//! title font at run time. A replaced picture of any pixel size is registered as a runtime texture of its real size
+//! (`Screen.registerTexture`) and its nodes are rebound to it, so the full image maps into the node rect; `--check` renders
+//! resampled copies of the placeholders (other sizes and aspects) and compares them with the placeholder render.
 const std = @import("std");
 const host = @import("gk_host");
 const gpu = host.gpu;
@@ -100,6 +102,8 @@ const title_at: f32 = 1.10;
 const stamp_at: f32 = title_at + 0.24;
 /// While the band is a short window the hero sits this far up (eyes about a third down it); the drop tilts the camera back down.
 const hold_lift: f32 = -100;
+/// The battle background shows in the closing band until this moment; the hero band takes over in the sliver, 0.01 s before it opens.
+const band_in: f32 = 0.14;
 const hero_top: f32 = 230;
 const hero_h: f32 = 1928;
 const hero_feet: f32 = hero_top + 1441; // the hero picture's lowest row: the node is 1350 wide, the art 458 x 489
@@ -122,6 +126,13 @@ const slot_stagger: f32 = 0.2;
 const main_user: u64 = 1;
 const transparent: Rgba = .{ .r = 255, .g = 255, .b = 255, .a = 0 };
 const opaque_white: Rgba = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+
+/// The runtime texture name of each picture replaced by `--art`.
+const art_names = blk: {
+    var names: [pictures.len][]const u8 = undefined;
+    for (pictures, 0..) |p, i| names[i] = "art-" ++ p.path;
+    break :blk names;
+};
 
 /// The art the demo draws with: the placeholders, or `--art` files over the first six, and the title font.
 const Art = struct {
@@ -217,6 +228,9 @@ const Demo = struct {
     fx: fxm.Fx,
     sheet: gpu.SpriteSheet,
     textures: []?gpu.Texture,
+    /// How many of `textures` are the baked ones (the rest alias them under their real size).
+    model_textures: usize = 0,
+    rebound: [pictures.len]bool = @splat(false),
     layer: [1]gpu.Layer = undefined,
     revision: u64 = 1,
     time: f32 = 0,
@@ -274,21 +288,43 @@ const Demo = struct {
         _ = try d.engine.addStyle(.{ .name = "label", .fonts = host.text.bundled_fonts, .size = 36, .mode = .sdf, .weight = 500 });
         _ = try d.engine.addStyle(.{ .name = "count", .fonts = host.text.bundled_fonts, .size = 34, .mode = .sdf, .weight = 800 });
 
-        // The baked project; every texture is loaded from the placeholder or the `--art` bytes (the pictures are plain
-        // sprites with explicit node sizes, so the baked model's texture sizes are not needed to draw them).
+        // The baked project. A baked texture knows the placeholder's pixel size, and a sprite samples that rectangle of the
+        // texture it is given, so a replaced picture of another size would show a cropped corner. Each replaced picture is
+        // therefore also registered as a runtime texture of its real size (`Screen.registerTexture`, sharing the same GPU
+        // handle) and the nodes that draw it are rebound to that name: the full image maps into the node rect.
         d.project = try ui.Project.load(a, blob);
         errdefer d.project.deinit();
-        const model_textures = d.project.model.textures;
-        d.textures = try a.alloc(?gpu.Texture, model_textures.len);
-        @memset(d.textures, null);
-        errdefer a.free(d.textures);
-        errdefer for (d.textures) |t| if (t) |texture| drawer.releaseTexture(texture);
-        for (model_textures, d.textures) |t, *slot| {
-            const i = Art.index(t.path) orelse return error.UnknownTexture;
-            slot.* = try drawer.loadImage(art.bytes[i], .{});
-        }
         d.screen = try d.project.create(a, "Result", .{ .pixels = canvas, .engine = d.engine.apiEngine() });
         errdefer d.screen.deinit();
+        const model_textures = d.project.model.textures;
+        var replaced: usize = 0;
+        for (model_textures) |t| {
+            if (art.owned[Art.index(t.path) orelse return error.UnknownTexture]) replaced += 1;
+        }
+        d.model_textures = model_textures.len;
+        d.textures = try a.alloc(?gpu.Texture, model_textures.len + replaced);
+        @memset(d.textures, null);
+        errdefer a.free(d.textures);
+        errdefer for (d.textures[0..d.model_textures]) |t| if (t) |texture| drawer.releaseTexture(texture);
+        var next = model_textures.len;
+        for (model_textures, 0..) |t, slot| {
+            const i = Art.index(t.path).?;
+            const texture = try drawer.loadImage(art.bytes[i], .{});
+            d.textures[slot] = texture;
+            if (!art.owned[i]) continue;
+            const id = try d.screen.registerTexture(art_names[i], texture.width, texture.height, null);
+            std.debug.assert(id == next);
+            d.textures[next] = texture; // the same handle: only the baked slot is released
+            next += 1;
+            d.rebound[i] = true;
+        }
+        std.debug.assert(d.textures.len == d.screen.runtime.textureTableLen());
+        for ([_]struct { path: []const u8, picture: []const u8 }{
+            .{ .path = "Bg", .picture = "bg.png" },
+            .{ .path = "Fade/Band/Hero", .picture = "hero.png" },
+            .{ .path = "Fade/Duo/A", .picture = "duo-a.png" },
+            .{ .path = "Fade/Duo/B", .picture = "duo-b.png" },
+        }) |b| try d.node(b.path).set(.tex, d.textureName(b.picture));
 
         d.fx = try fxm.Fx.init(a, .{ .effects = &assets.entries, .sprites = assets.set, .seed = 7 });
         errdefer d.fx.deinit();
@@ -321,7 +357,7 @@ const Demo = struct {
 
     fn destroy(d: *Demo, drawer: *gpu.Drawer) void {
         const a = d.a;
-        for (d.textures) |t| if (t) |texture| drawer.releaseTexture(texture);
+        for (d.textures[0..d.model_textures]) |t| if (t) |texture| drawer.releaseTexture(texture);
         a.free(d.textures);
         a.free(d.records);
         a.free(d.batches);
@@ -338,6 +374,12 @@ const Demo = struct {
         }
         a.destroy(d.engine);
         a.destroy(d);
+    }
+
+    /// The texture name a picture is drawn under: its runtime registration when it was replaced, else the baked name.
+    fn textureName(d: *const Demo, picture: []const u8) []const u8 {
+        const i = Art.index(picture).?;
+        return if (d.rebound[i]) art_names[i] else picture;
     }
 
     fn find(d: *Demo, path: []const u8) ui.host.Id {
@@ -365,7 +407,7 @@ const Demo = struct {
             const count = d.screen.node(d.find(try std.fmt.bufPrint(&name, "Fade/Slots/Slot{d}/Count", .{i})));
             try count.set(.text, .{ .literal = rewards[i].count });
             const icon = d.screen.node(d.find(try std.fmt.bufPrint(&name, "Fade/Slots/Slot{d}/Icon", .{i})));
-            try icon.set(.tex, rewards[i].icon);
+            try icon.set(.tex, d.textureName(rewards[i].icon));
         }
     }
 
@@ -414,7 +456,7 @@ const Demo = struct {
         try d.tw(seq, lower, .paint_offset, V2, .{ 0, 2560 - drop }, .{ 0, sliver_lo - drop }, 0.00, 0.15, .in_out_quad);
         try d.tw(seq, upper, .paint_offset, V2, .{ 0, -400 - upper_hold }, .{ 0, sliver_hi - upper_hold }, 0.00, 0.15, .in_out_quad);
         try d.tw(seq, lower, .scale, V2, .{ 1, 1 }, .{ 1, 0.6 }, 0.05, 0.10, .in_out_sine);
-        try d.fadeIn(seq, "Fade/Band", 0.07, 0.002); // opaque at once: no ghost of the band over the battle
+        try d.fadeIn(seq, "Fade/Band", band_in, 0.002); // opaque at once: no ghost of the band over the battle
         // 2. The band opens to about 58 percent while the lower mask flexes (Y scale 0.6 -> 1); both edges keep sliding
         // sideways during the hold (the covers carry their ribbons, so the whole S travels about 30 px/s).
         const open_lo: f32 = 1253;
@@ -425,9 +467,9 @@ const Demo = struct {
         try d.tw(seq, lower, .paint_offset, V2, .{ 10, open_lo - drop }, .{ 25, open_lo - drop }, 0.45, 0.55, .linear);
         try d.tw(seq, upper, .paint_offset, V2, .{ -10, 0 }, .{ -25, 0 }, 0.45, 0.55, .linear);
         // The hero slides in, pushes in slowly (1.0 -> 1.06 with an upward drift) and bobs and sways a little.
-        try d.tw(seq, hero, .paint_tint, Rgba, transparent, opaque_white, 0.07, 0.002, .linear);
-        try d.tw(seq, hero, .paint_offset, V2, .{ 80, -80 + hold_lift }, .{ 0, hold_lift }, 0.07, 0.28, .out_cubic);
-        try d.tw(seq, hero, .scale_uniform, f32, 1.08, 1.0, 0.07, 0.28, .out_cubic);
+        try d.tw(seq, hero, .paint_tint, Rgba, transparent, opaque_white, band_in, 0.002, .linear);
+        try d.tw(seq, hero, .paint_offset, V2, .{ 80, -80 + hold_lift }, .{ 0, hold_lift }, band_in, 0.35 - band_in, .out_cubic);
+        try d.tw(seq, hero, .scale_uniform, f32, 1.08, 1.0, band_in, 0.35 - band_in, .out_cubic);
         try d.tw(seq, hero, .scale_uniform, f32, 1.0, 1.06, 0.35, 0.65, .in_out_sine);
         try d.tw(seq, hero, .paint_offset, V2, .{ 0, hold_lift }, .{ 0, hold_lift - 12 }, 0.35, 0.25, .in_out_sine);
         try d.tw(seq, hero, .paint_offset, V2, .{ 0, hold_lift - 12 }, .{ 0, hold_lift - 3 }, 0.60, 0.25, .in_out_sine);
@@ -761,6 +803,88 @@ fn render(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, dem
     if (png) |path| try target.writePng(a, path);
 }
 
+/// The placeholders resampled to other pixel sizes, as real art would be: the pictures drawn from them must match the
+/// placeholders' own render. Guards the full-image mapping of replaced art (a baked texture size would crop it).
+const variants = [_]struct { path: []const u8, w_num: u32, w_den: u32, h_num: u32, h_den: u32 }{
+    .{ .path = "bg.png", .w_num = 3, .w_den = 2, .h_num = 1, .h_den = 1 }, // another aspect: stretched into the node rect
+    .{ .path = "hero.png", .w_num = 2, .w_den = 1, .h_num = 2, .h_den = 1 },
+    .{ .path = "duo-a.png", .w_num = 2, .w_den = 1, .h_num = 2, .h_den = 1 },
+    .{ .path = "duo-b.png", .w_num = 2, .w_den = 1, .h_num = 2, .h_den = 1 },
+    .{ .path = "icon-0.png", .w_num = 2, .w_den = 1, .h_num = 2, .h_den = 1 },
+    .{ .path = "icon-1.png", .w_num = 3, .w_den = 2, .h_num = 2, .h_den = 1 },
+};
+
+fn writeVariants(io: std.Io, a: std.mem.Allocator, dir: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    for (variants) |v| {
+        const decoded = try host.image.decodeCpu(a, pictures[Art.index(v.path).?].bytes);
+        defer decoded.deinit(a);
+        const w = decoded.width * v.w_num / v.w_den;
+        const h = decoded.height * v.h_num / v.h_den;
+        const out = try a.alloc(u8, @as(usize, w) * h * 4);
+        defer a.free(out);
+        for (0..h) |y| for (0..w) |x| {
+            const sx = x * decoded.width / w;
+            const sy = y * decoded.height / h;
+            @memcpy(out[(y * w + x) * 4 ..][0..4], decoded.rgba[(sy * decoded.width + sx) * 4 ..][0..4]);
+        };
+        const surface = sdl.SDL_CreateSurfaceFrom(@intCast(w), @intCast(h), sdl.SDL_PIXELFORMAT_RGBA32, out.ptr, @intCast(w * 4)) orelse return error.PngSurface;
+        defer sdl.SDL_DestroySurface(surface);
+        const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, v.path }, 0);
+        defer a.free(path);
+        if (!sdl.SDL_SavePNG(surface, path)) return error.PngEncode;
+    }
+}
+
+/// Mean absolute RGB difference of two frames over a canvas rectangle (every third pixel).
+fn meanDiff(p: []const u8, q: []const u8, x0: usize, x1: usize, y0: usize, y1: usize) f32 {
+    var sum: u64 = 0;
+    var n: u64 = 0;
+    var y = y0;
+    while (y < y1) : (y += 3) {
+        var x = x0;
+        while (x < x1) : (x += 3) {
+            const i = (y * @as(usize, @intFromFloat(canvas[0])) + x) * 4;
+            for (0..3) |k| sum += @abs(@as(i16, p[i + k]) - @as(i16, q[i + k]));
+            n += 3;
+        }
+    }
+    return @as(f32, @floatFromInt(sum)) / @as(f32, @floatFromInt(n));
+}
+
+fn artRegression(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, assets: *Assets, c: *Check) !void {
+    const dir = "artifacts/result/check-art";
+    try writeVariants(io, a, dir);
+    var variant_art = try Art.load(a, io, dir);
+    defer variant_art.deinit();
+    var plain_art = try Art.load(a, io, null);
+    defer plain_art.deinit();
+    const plain = try Demo.create(a, io, drawer, &plain_art, assets);
+    defer plain.destroy(drawer);
+    const other = try Demo.create(a, io, drawer, &variant_art, assets);
+    defer other.destroy(drawer);
+    const size = @as(usize, target.width) * target.height * 4;
+    const left = try a.alloc(u8, size);
+    defer a.free(left);
+    const right = try a.alloc(u8, size);
+    defer a.free(right);
+    const Spot = struct { t: f32, name: []const u8, x0: usize, x1: usize, y0: usize, y1: usize };
+    const spots = [_]Spot{
+        .{ .t = 0.0, .name = "battle background (another aspect)", .x0 = 0, .x1 = 1080, .y0 = 0, .y1 = 2160 },
+        .{ .t = 0.8, .name = "hero (2x)", .x0 = 0, .x1 = 1080, .y0 = 300, .y1 = 1200 },
+        .{ .t = 3.2, .name = "duo (2x)", .x0 = 200, .x1 = 880, .y0 = 780, .y1 = 1300 },
+        .{ .t = 3.2, .name = "reward icons (2x, another aspect)", .x0 = 240, .x1 = 840, .y0 = 1540, .y1 = 1700 },
+    };
+    for (spots) |spot| {
+        try plain.advance(spot.t);
+        try other.advance(spot.t);
+        try render(a, drawer, target, plain, left, null);
+        try render(a, drawer, target, other, right, null);
+        const diff = meanDiff(left, right, spot.x0, spot.x1, spot.y0, spot.y1);
+        c.expect(diff < 2.5, "replaced art at another pixel size draws like the placeholder: {s} at t={d:.1} (mean diff {d:.2})", .{ spot.name, spot.t, diff });
+    }
+}
+
 fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, art: *Art, assets: *Assets) !void {
     try std.Io.Dir.cwd().createDirPath(io, "artifacts/result");
     var counter = std.testing.FailingAllocator.init(a, .{});
@@ -797,12 +921,17 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
         }
     };
 
-    try Walk.to(demo, &counter, &per_second, 0.05);
-    try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-0.05.png");
-    c.expect(near(c.at(540, 1000), Check.pixel(c.reference, 540, 1000), 3), "t=0.05: the battle background shows through the wipe", .{});
-    try Walk.to(demo, &counter, &per_second, 0.12);
-    try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-0.12.png");
-    c.expect(near(c.at(540, 100), cream, 3) and near(c.at(540, 2100), cream, 3), "t=0.12: paper above and below the sliver", .{});
+    try Walk.to(demo, &counter, &per_second, 0.10);
+    try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-0.10.png");
+    // The closing band still shows the battle background (the hero band takes over only at `band_in`).
+    var bg_same: usize = 0;
+    var bg_rows: usize = 0;
+    for ([_]f32{ 700, 800, 900, 1000, 1100 }) |y| for ([_]f32{ 300, 540, 780 }) |x| {
+        bg_rows += 1;
+        if (near(c.at(x, y), Check.pixel(c.reference, x, y), 3)) bg_same += 1;
+    };
+    c.expect(bg_same >= bg_rows - 2, "t=0.10: the battle background shows inside the closing band ({d} of {d} samples)", .{ bg_same, bg_rows });
+    c.expect(near(c.at(540, 100), cream, 3) and near(c.at(540, 2100), cream, 3), "t=0.10: paper above and below the band", .{});
 
     try Walk.to(demo, &counter, &per_second, 0.60);
     try render(a, drawer, target, demo, c.pixels, "artifacts/result/check-0.60.png");
@@ -914,6 +1043,8 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     }
     try render(a, drawer, target, twin, c.pixels, null);
     c.expect(std.mem.eql(u8, c.pixels, keep), "two runs render identical pixels at t=2.70", .{});
+
+    try artRegression(io, a, drawer, target, assets, &c);
 
     if (c.failed != 0) {
         std.debug.print("result-demo: {d} checks passed, {d} FAILED\n", .{ c.passed, c.failed });

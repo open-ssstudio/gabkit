@@ -978,7 +978,7 @@ inverted), each with its own copy of the title. Group fades use the paint tint, 
 geometry. The whole timeline is allocation-free, which relies on `reserveCommands` plus one warm collection, on
 `reserveMotionBinds(160)` and on the motion bank's capacities (`--check` counts it, and asserts no GPU object is created
 while it plays). `--art DIR` swaps the placeholder pictures (`bg`, `hero`, `duo-a`, `duo-b`, `icon-0`, `icon-1` PNG,
-`title.ttf`) and fails on a missing directory; `--check` is part of `zig build test`.
+`title.ttf`; each is registered as a runtime texture of its real size, since a baked texture size would crop a larger image) and fails on a missing directory; `--check` is part of `zig build test`.
 
 ### Button behaviours and feel (U9)
 
