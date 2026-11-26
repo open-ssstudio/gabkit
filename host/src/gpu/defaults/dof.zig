@@ -24,7 +24,9 @@ pub const Dof = struct {
     pipes: hp.FullscreenPipes = .{},
 
     pub const Settings = struct {
-        uniform: Uniform,
+        /// The blur's numbers for the frame (`State.dofUniform`); null when the scene's viewport misses the target: the effect is listed and
+        /// counted as a pass (as the fixed chain counted it) and draws nothing.
+        uniform: ?Uniform,
     };
 
     /// Where the depth of field sits among the effects of `hdr_scene`: before all of them.
@@ -37,7 +39,7 @@ pub const Dof = struct {
     pub fn accept(self: *Dof, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
         _ = self;
         if (p.size[0] == 0 or p.size[1] == 0) return false;
-        try out.put(s.uniform);
+        if (s.uniform) |u| try out.put(u);
         return true;
     }
 
@@ -46,6 +48,7 @@ pub const Dof = struct {
     }
 
     pub fn draw(self: *Dof, payload: []align(16) const u8, p: *const hp.PassParams) bool {
+        if (payload.len < @sizeOf(Uniform)) return false;
         const depth = p.depth orelse return false;
         const pipe = self.pipes.pipeline(p.format_slot) orelse return false;
         const uniform = hp.payloadAs(Uniform, payload);
@@ -60,6 +63,11 @@ pub const Dof = struct {
         sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform, @sizeOf(Uniform));
         sdl.SDL_DrawGPUPrimitives(render, 3, 1, 0, 0);
         return true;
+    }
+
+    /// Binds the pipelines of `slot` so SDL tracks them (`Drawer.warm`).
+    pub fn bindAll(self: *const Dof, pass: *sdl.SDL_GPURenderPass, slot: usize) void {
+        self.pipes.bindAll(pass, slot);
     }
 
     pub fn deinit(self: *Dof, device: hp.Device) void {

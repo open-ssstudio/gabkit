@@ -777,3 +777,242 @@ test "the built-in bloom's up passes add into the levels they load: more levels 
     try std.testing.expect(means[1] > means[0]);
     try std.testing.expect(means[2] > means[1]);
 }
+
+// ---- review round: release, tier sizing, publishers, depth per bracket, failing resize, passthrough ---------------------------------
+
+/// A passthrough effect that draws nothing and records what the hook gave it: the depth, how often it drew, and (optionally) a `resize` that
+/// fails or that sees a size of 0.
+const Spy = struct {
+    depth: ?bool = null,
+    draws: u32 = 0,
+    fail_resize: bool = false,
+    released: u32 = 0,
+
+    pub const Settings = struct {};
+    pub const passthrough = true;
+
+    pub fn accept(self: *Spy, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+        _ = self;
+        _ = s;
+        _ = p;
+        try out.put(@as(u32, 0));
+        return true;
+    }
+
+    pub fn ensure(self: *Spy, p: *const hp.EnsureParams) anyerror!void {
+        _ = self;
+        _ = p;
+    }
+
+    pub fn resize(self: *Spy, p: *const hp.ResizeParams) anyerror!void {
+        if (p.size[0] == 0) self.released += 1;
+        if (self.fail_resize) return error.SpyResizeFailed;
+    }
+
+    pub fn draw(self: *Spy, payload: []align(16) const u8, p: *const hp.PassParams) bool {
+        _ = payload;
+        self.depth = p.depth != null;
+        self.draws += 1;
+        return true;
+    }
+
+    pub fn effect(self: *Spy, stage: hp.Stage, order: i16) hp.PostEffect {
+        const settings: *const Settings = &.{};
+        return hp.effect(Spy, self, settings, stage, order);
+    }
+};
+
+test "the built-in bloom's levels follow the tier: made before a bloom is asked for, freed when the tier or the effects drop it" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const counters = gpu.gpu_counters;
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var storage: [3]gpu.Layer = undefined;
+    const bloom = &drawer.builtin.bloom;
+    var off = look_params;
+    off.bloom.intensity = 0;
+    // A frame with no bloom asked for still makes the tier's levels, so a bloom that fades in later creates nothing (and `warm` covers it).
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, off, &storage) });
+    try std.testing.expectEqual(@as(u8, 3), bloom.mip_count);
+    const made = counters.textures_created;
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, look_params, &storage) });
+    try std.testing.expectEqual(made, counters.textures_created);
+    try std.testing.expectEqual(@as(u8, 3), bloom.mip_count);
+    // The tier's bloom effect off: the levels are given back, and the resident bytes drop.
+    const resident = drawer.residentBytes();
+    var effects = (gpu.PostConfig{ .quality = .medium }).resolve().effects;
+    effects.bloom = false;
+    try drawer.setPostConfig(.{ .quality = .medium, .hdr = true, .effects = effects });
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, look_params, &storage) });
+    try std.testing.expectEqual(@as(u8, 0), bloom.mip_count);
+    try std.testing.expect(drawer.residentBytes() < resident);
+    // And a tier with no bloom levels at all.
+    try drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, look_params, &storage) });
+    try std.testing.expectEqual(@as(u8, 3), bloom.mip_count);
+    try drawer.setPostConfig(.{ .quality = .medium, .hdr = true, .bloom_mips = 0 });
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, look_params, &storage) });
+    try std.testing.expectEqual(@as(u8, 0), bloom.mip_count);
+}
+
+test "a game effect that publishes the bloom wins over the sugar: its slot composites, and the stats stay as without the sugar" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    const without = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(without);
+    const with = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(with);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var quick: examples.QuickBloom = .{};
+    defer quick.deinit(device);
+    const settings: examples.QuickBloom.Settings = .{ .threshold = 0.2, .intensity = 0.8 };
+    const list = [_]gpu.PostEffect{quick.effect(&settings, 0)};
+    try drawer.preparePostEffect(list[0], .{ .drawable = .{ picture, picture } });
+    var storage: [3]gpu.Layer = undefined;
+    var params = look_params;
+    params.bloom.intensity = 0;
+    params.effects = &list;
+    const base = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try target.readRgba(without);
+    // The sugar on as well: the game's effect runs first and fills the slot, the built-in bloom stands down.
+    params.bloom.intensity = look_params.bloom.intensity;
+    const sugar = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try target.readRgba(with);
+    try std.testing.expectEqualSlices(u8, without, with);
+    try std.testing.expectEqual(base.passes, sugar.passes);
+    try std.testing.expectEqual(base.post_passes, sugar.post_passes);
+    try std.testing.expectEqual(base.draws, sugar.draws);
+    try std.testing.expectEqual(@as(usize, 1), sugar.post_effects);
+}
+
+test "PassParams.depth is offered to the bracket whose scene kept it, not to an earlier bracket of the frame" {
+    const base = @import("scene3d.zig");
+    const g3 = host.scene3d;
+    const Vec3 = g3.Vec3;
+    const Mat4 = g3.Mat4;
+    const rig = try base.Rig.init(std.testing.allocator);
+    defer rig.deinit(std.testing.allocator);
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    const list = [_]gpu.Instance3d{
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(-0.9, 0, 0), .scale = Vec3.init(0.3, 6, 0.1) }) },
+    };
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 0, 6), Vec3.zero, Vec3.unit_y);
+    const lens: gpu.DofLens3d = .{ .focus_distance = 6, .focal_length = 0.1, .f_number = 0.7, .sensor_height = 0.024 };
+    const plain: gpu.Scene3d = .{
+        .camera = cam,
+        .clear = .{ .color_depth = clear },
+        .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 0.8, 0.8, 0.8 } } },
+        .instances = &list,
+    };
+    var with_dof = plain;
+    with_dof.dof = .{ .focus = .{ .lens = lens }, .max_radius = 8 };
+    var first: Spy = .{};
+    var second: Spy = .{};
+    const first_list = [_]gpu.PostEffect{first.effect(.hdr_scene, 0)};
+    const second_list = [_]gpu.PostEffect{second.effect(.hdr_scene, 0)};
+    for (first_list ++ second_list) |e| try rig.drawer.preparePostEffect(e, .{ .drawable = .{ base.size, base.size } });
+    var one = look_params;
+    one.effects = &first_list;
+    var two = look_params;
+    two.effects = &second_list;
+    var layers: [6]gpu.Layer = .{ .post_world, .{ .scene3d = plain }, .{ .post = one }, .post_world, .{ .scene3d = with_dof }, .{ .post = two } };
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().dof_scenes);
+    try std.testing.expectEqual(@as(u32, 1), first.draws);
+    try std.testing.expectEqual(@as(u32, 1), second.draws);
+    try std.testing.expectEqual(@as(?bool, false), first.depth);
+    try std.testing.expectEqual(@as(?bool, true), second.depth);
+}
+
+test "a game effect whose resize fails is skipped and counted, never a failed frame" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var bad: Spy = .{ .fail_resize = true };
+    var good: Spy = .{};
+    const list = [_]gpu.PostEffect{ bad.effect(.hdr_scene, 0), good.effect(.hdr_scene, 1) };
+    var params = look_params;
+    params.effects = &list;
+    var storage: [3]gpu.Layer = undefined;
+    const stats = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try std.testing.expectEqual(@as(u32, 0), bad.draws);
+    try std.testing.expectEqual(@as(u32, 1), good.draws);
+    try std.testing.expectEqual(@as(usize, 1), stats.post_effects);
+    try std.testing.expectEqual(@as(usize, 1), stats.post_effects_skipped);
+}
+
+test "a passthrough effect is for the world stages: refused when prepared after the composite, skipped when listed there" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var spy: Spy = .{};
+    const late = spy.effect(.ldr, 0);
+    try std.testing.expectError(error.PassthroughOffWorld, drawer.preparePostEffect(late, .{ .drawable = .{ picture, picture } }));
+    const list = [_]gpu.PostEffect{late};
+    var params = look_params;
+    params.effects = &list;
+    var storage: [3]gpu.Layer = undefined;
+    const stats = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try std.testing.expectEqual(@as(u32, 0), spy.draws);
+    try std.testing.expectEqual(@as(usize, 0), stats.post_effects);
+    try std.testing.expectEqual(@as(usize, 1), stats.post_effects_skipped);
+}
+
+test "a game-owned bloom releases its levels when post goes off, and a game effect hears a size of 0" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var owner: BloomEffect = .{};
+    defer owner.deinit(device);
+    var spy: Spy = .{};
+    const settings = ownedBloomSettings(look_params, 3);
+    const list = [_]gpu.PostEffect{ owner.effect(&settings), spy.effect(.hdr_scene, 1) };
+    var params = look_params;
+    params.bloom.intensity = 0;
+    params.effects = &list;
+    var storage: [3]gpu.Layer = undefined;
+    for (list) |e| try drawer.preparePostEffect(e, .{ .drawable = .{ picture, picture } });
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try std.testing.expectEqual(@as(u8, 3), owner.mip_count);
+    try std.testing.expectEqual(@as(u32, 0), spy.released);
+    try drawer.setPostConfig(.{ .quality = .off });
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try std.testing.expectEqual(@as(u8, 0), owner.mip_count);
+    try std.testing.expect(spy.released >= 1);
+}

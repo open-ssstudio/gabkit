@@ -1620,7 +1620,7 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     if (demo.classic != .none) std.debug.print("  classic fog: {d} scenes ({s}, per-vertex {s}); the volumetric fog: {d} scenes\n", .{ scene.distance_fog_scenes, @tagName(demo.classic), if (demo.classic == .retro) "on" else "off", scene.fog_scenes });
     if (demo.ao or demo.dof != .none) {
         std.debug.print("  ao pipelines: {d}\n", .{drawer.aoInfo().pipelines});
-        std.debug.print("  ao: {d} scenes, {d} refused, {d} passes, {d} prepass draws, {d} bytes of textures; dof: {d} scenes, {d} refused, {d} passes, {d} bytes (target and kept depth)\n", .{ scene.ao_scenes, scene.ao_refused, scene.ao_passes, scene.ao_prepass_draws, scene.ao_bytes, scene.dof_scenes, scene.dof_refused, scene.dof_passes, scene.dof_bytes });
+        std.debug.print("  ao: {d} scenes, {d} refused, {d} passes, {d} prepass draws, {d} bytes of textures; dof: {d} scenes, {d} refused, {d} passes, {d} bytes (the kept depth; the blur writes the post chain's second world target)\n", .{ scene.ao_scenes, scene.ao_refused, scene.ao_passes, scene.ao_prepass_draws, scene.ao_bytes, scene.dof_scenes, scene.dof_refused, scene.dof_passes, scene.dof_bytes });
     }
     std.debug.print(
         "crowd-demo bench: {d} x {d} drawable, pixel_height {d}, HDR {s}, driver {s}, GPU {s}\n" ++

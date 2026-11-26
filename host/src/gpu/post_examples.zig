@@ -144,6 +144,13 @@ pub const QuickBloom = struct {
 
     /// The glow target follows the world target's size and format.
     pub fn resize(self: *QuickBloom, p: *const hp.ResizeParams) anyerror!void {
+        // A size of 0 asks every effect to release what it holds (the post targets are gone).
+        if (p.size[0] == 0 or p.size[1] == 0) {
+            if (self.glow) |old| sdl.SDL_ReleaseGPUTexture(p.device.handle, old);
+            self.glow = null;
+            self.size = .{ 0, 0 };
+            return;
+        }
         const half: [2]u32 = .{ @max(1, (p.size[0] + 1) / 2), @max(1, (p.size[1] + 1) / 2) };
         if (self.glow != null and std.mem.eql(u32, &self.size, &half) and self.format == p.format) return;
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;

@@ -29,11 +29,18 @@ pub const Bloom = struct {
     down: hp.FullscreenPipes = .{},
     up: hp.FullscreenPipes = .{ .blend = hp.additive_blend },
     mips: [max_mips]?*sdl.SDL_GPUTexture = @splat(null),
-    /// The levels made, the world target's size and format they were made for, and the levels the last `accept` asked for.
+    /// The levels made, and the world target's size and format they were made for.
     mip_count: u8 = 0,
     size: [2]u32 = .{ 0, 0 },
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
+    /// The most levels any bracket of the frame asked for (`accept`; a bracket index that does not rise starts a new frame), so two brackets with
+    /// different `levels` both draw. `resize` makes `@max(wanted, floor)` levels.
     wanted: u8 = 0,
+    last_index: u32 = std.math.maxInt(u32),
+    /// Levels kept whether or not a bracket asks for them this frame: the tier's (`Drawer` sets it for the built-in bloom, so a bloom that
+    /// fades in later finds its levels made, and `warm` covers it). 0 for a game-owned `Bloom`, which is not tier-gated: it makes what it is
+    /// asked for and releases them when it draws nothing.
+    floor: u8 = 0,
     /// Textures made over the owner's life (a resize shows here).
     created: u32 = 0,
 
@@ -67,7 +74,9 @@ pub const Bloom = struct {
         const limit = std.math.log2_int(u32, @max(1, @min(p.size[0], p.size[1])));
         const levels: u32 = @min(@min(s.levels, max_mips), limit);
         if (levels == 0) return false;
-        self.wanted = @intCast(levels);
+        if (p.index <= self.last_index) self.wanted = 0;
+        self.last_index = p.index;
+        self.wanted = @max(self.wanted, @as(u8, @intCast(levels)));
         try out.put(Record{
             .threshold = .{ hp.clampFinite(s.threshold, -1e4, 1e4, 0.8), @max(hp.clampFinite(s.knee, 0, 1e4, 0.3), 0.0001), 0, 0 },
             .shape = .{ hp.clampFinite(s.scatter, 0, 1e4, 0.7), intensity, 0, 0 },
@@ -84,26 +93,36 @@ pub const Bloom = struct {
         try self.up.ensure(p, host.shaders.post_up, 1, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
     }
 
-    /// Makes the levels for the world target's size and format when they are not there already (every level in the world target's format).
+    /// Makes the levels for the world target's size and format when they are not there already (every level in the world target's format), and
+    /// releases them for a size of 0 (`ResizeParams`). The count is `@max(wanted, floor)`, never more than the size allows.
     pub fn resize(self: *Bloom, p: *const hp.ResizeParams) anyerror!void {
-        if (self.mip_count == self.wanted and self.format == p.format and std.mem.eql(u32, &self.size, &p.size)) return;
+        if (p.size[0] == 0 or p.size[1] == 0) {
+            self.releaseLevels(p.device);
+            self.wanted = 0;
+            return;
+        }
+        const limit: u8 = @intCast(std.math.log2_int(u32, @max(1, @min(p.size[0], p.size[1]))));
+        const count: u8 = @min(@max(self.wanted, self.floor), @min(limit, max_mips));
+        if (self.mip_count == count and self.format == p.format and std.mem.eql(u32, &self.size, &p.size)) return;
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
         var next: [max_mips]?*sdl.SDL_GPUTexture = @splat(null);
         errdefer for (next) |t| if (t) |texture| sdl.SDL_ReleaseGPUTexture(p.device.handle, texture);
-        for (0..self.wanted) |i| {
+        for (0..count) |i| {
             const s = mipSize(p.size[0], p.size[1], i);
             next[i] = try p.device.image(s[0], s[1], 1, p.format, usage, false);
         }
         self.releaseLevels(p.device);
         self.mips = next;
-        self.mip_count = self.wanted;
+        self.mip_count = count;
         self.size = p.size;
         self.format = p.format;
-        self.created += self.wanted;
+        self.created += count;
     }
 
     pub fn draw(self: *Bloom, payload: []align(16) const u8, p: *const hp.PassParams) bool {
         const record = hp.payloadAs(Record, payload);
+        // An effect before this one (a game's, at an earlier `order`) filled the bloom slot: its bloom stands, and this draws nothing.
+        if (p.ctx.bloom != null) return false;
         const levels: usize = record.levels;
         if (levels == 0 or levels > self.mip_count or !std.mem.eql(u32, &self.size, &p.size) or self.format != p.format) return false;
         const down_first = self.down_first.pipeline(p.format_slot) orelse return false;
@@ -152,6 +171,13 @@ pub const Bloom = struct {
             total += hp.textureBytes(s[0], s[1], 1, 1, self.format);
         }
         return total;
+    }
+
+    /// Binds the pipelines of `slot` so SDL tracks them (`Drawer.warm`).
+    pub fn bindAll(self: *const Bloom, render: *sdl.SDL_GPURenderPass, slot: usize) void {
+        self.down_first.bindAll(render, slot);
+        self.down.bindAll(render, slot);
+        self.up.bindAll(render, slot);
     }
 
     /// Releases the levels (the pipelines stay); `resize` makes them again.

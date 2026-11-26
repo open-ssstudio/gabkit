@@ -293,7 +293,7 @@ fn runShot(init: std.process.Init, path: []const u8, variant: usize, fx_on: bool
         const out = try std.fmt.allocPrint(init.arena.allocator(), "{s}-{s}.png", .{ stem, v.name });
         try writePng(init, rig, out);
         std.debug.print("hdr-demo: {s}: {d} passes, {d} draws, hdr {}, world {d} x {d}, {d} KiB of targets on {s}\n", .{
-            v.name, stats.passes, stats.draws, rig.drawer.hdrActive(), rig.drawer.post.width, rig.drawer.post.height, rig.drawer.post.bytes() / 1024, rig.device.name(),
+            v.name, stats.passes, stats.draws, rig.drawer.hdrActive(), rig.drawer.post.width, rig.drawer.post.height, (rig.drawer.post.bytes() + rig.drawer.builtin.bloom.bytes()) / 1024, rig.device.name(),
         });
     }
     try rig.select(variant);

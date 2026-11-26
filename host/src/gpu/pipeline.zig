@@ -352,7 +352,7 @@ pub const LightPipes = struct {
 };
 
 /// One plus one on every channel: the bloom upsample and the point lights.
-const additive: sdl.SDL_GPUColorTargetBlendState = .{
+pub const additive: sdl.SDL_GPUColorTargetBlendState = .{
     .enable_blend = true,
     .src_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
     .dst_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,

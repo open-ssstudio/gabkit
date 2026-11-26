@@ -1807,18 +1807,23 @@ and builds the vtable (`hookpost.effect(M, owner, settings, stage, order)` is th
 - Optional `resize(owner, *const ResizeParams) !void`: at the frame boundary (`Drawer.ensurePost`, and `preparePostEffect` when it is given a drawable), after the
   post targets are made, for every effect the frame accepted: `size`, `format` and `format_slot` of the stage's picture (the numbers `draw` will get), `hdr`,
   `pixel_art`, the drawable's size. Make, resize or release the effect's own textures here (compare with what you hold: it is called every frame); GPU creation is
-  allowed (it is the boundary), and `draw` creates nothing. Its textures are the effect's: it releases them in its own `deinit`.
-- Optional `pub const passthrough = true`: the effect keeps the chain's picture. Its `draw` writes targets of its own, `PassParams.target` is `input`, the chain
-  does not advance, and no second target is made for it. The bloom is one.
+  allowed (it is the boundary), and `draw` creates nothing. Its textures are the effect's: it releases them in its own `deinit`. A **`size` of `{ 0, 0 }` means release**:
+  it is sent when the post targets are freed (post off or the off tier) or when the frame does not accept the effect (it draws nothing) while its textures exist, so an
+  effect gives its textures back, and a game-owned `Bloom` does on the off tier. `ResizeParams.settings` is the effect's settings of the frame. A game effect whose
+  `resize` fails is logged once and skipped for the frame (counted in `Stats.post_effects_skipped`), never a failed `present`; the built-ins' failures stay errors.
+- Optional `pub const passthrough = true`: the effect keeps the chain's picture. Its `draw` writes targets of its own, `PassParams.target` is `input` (never write a
+  texture you also read: `beginOn` asserts it), the chain does not advance, and no second target is made for it. The bloom is one. Only the `hdr_*` stages have a
+  picture to keep: `preparePostEffect` refuses a passthrough effect at `ldr` or `final` (`error.PassthroughOffWorld`) and a frame skips and counts it.
 - `PayloadWriter.declarePasses(n)` (in `accept`): the render passes `draw` records, when more than one (counted in `Stats.passes`, `post_passes`, `draws`);
   default 1.
 
 **Passes, depth, the bloom slot.** `hookpost.beginOn(p, texture, load)` opens a pass on a texture of the effect's own (`Load` is `.dont_care`, `.load` or
 `.{ .clear = rgba }`; `begin(p)` is `beginOn(p, p.target, .dont_care)`) and counts it in `PassParams.ctx.passes`; one effect records as many as it declared. A `load` pass
 on a level it wrote before blends onto it (`FullscreenPipes.blend`, `hookpost.additive_blend`). `PassParams.depth` is the scene depth of a `hdr_*` effect at the world
-target's size when the bracket's 3D scene has depth of field or soft particles (read-only, null otherwise: check it). `hookpost.publishBloom(p, texture, intensity)` fills the **bloom
-slot**: the composite adds that texture, once, at that intensity, as it adds the built-in bloom's level 0 (the last effect to publish wins). An effect that wrote
-no slot leaves the composite without a bloom.
+target's size when **the effect's own bracket's** 3D scene kept it, for depth of field or soft particles (read-only; null in another bracket of the frame and otherwise: check it). `hookpost.publishBloom(p, texture, intensity)` fills the **bloom
+slot**: the composite adds that texture, once, at that intensity, as it adds the built-in bloom's level 0 (the last effect to publish wins, and publishing is for the `hdr_*`
+stages). The built-in bloom comes last in `hdr_scene`, so it stands down (draws nothing, records no pass) when an effect before it has published; the stats count what was
+recorded. An effect that wrote no slot leaves the composite without a bloom.
 
 **The built-in bloom and depth of field.** `PostParams.bloom` and `Scene3d.dof` are sugar: while composing the drawer appends the effects of `host/src/gpu/defaults/bloom.zig`
 (`gpu.bloom_effect.Bloom`, `hdr_scene`, `order` maxInt, `passthrough`: the prefilter and downsamples, the additive upsamples, then `publishBloom` of level 0; it
@@ -1826,12 +1831,15 @@ declares `2 * levels - 1` passes, as the fixed chain had) and `defaults/dof.zig`
 scene depth, writing the chain's partner target). They import only the public hook files (`hook.zig`, `hookpost.zig`; a test enforces it), draw the same shaders with the same
 numbers and give the same picture byte for byte, and are not counted in `Stats.post_effects`, `post_effects_skipped` or the digest (their settings are in it already).
 Their pipelines and targets follow the same rules: the bloom's with `enablePost`, the depth of field's with `prepareDof` or its first frame; `resize` follows the
-drawable, `Config.scale`, `Config.pixel_height` and HDR at the boundary; the off tier gives the bloom's levels back.
+drawable, `Config.scale`, `Config.pixel_height` and HDR at the boundary. The bloom's levels are sized from the tier (`Config.bloom_mips`) whenever post is on, so a bloom
+that fades in later finds them made (and `warm` covers it); they are freed when the tier, `Config.effects.bloom` or the off tier drops the bloom. `Drawer.warm` binds the
+built-ins' pipelines; a game's effects are warmed by the frame it passes (a `VTable.warm` hook and a registry of prepared effects are not built).
 
 **Retune or replace.** To retune, keep `PostParams.bloom.intensity` at 0 and put a `gpu.bloom_effect.Bloom` of your own in `effects` with your `Settings` (a game-owned
 `Bloom` is the sugar, byte for byte: the identity test). To replace, leave the intensity at 0 and put your own effect in `effects` that publishes the bloom slot:
 `gpu.post_examples.QuickBloom` is a one-level bloom with a texture of its own made in `resize`, a prefilter pass and `publishBloom`. Replacing depth of field is the same
-with an effect that reads `PassParams.depth`. Keeping `PostParams.bloom.intensity` above 0 as well adds the built-in bloom after yours, and its slot wins.
+with an effect that reads `PassParams.depth`. Keeping `PostParams.bloom.intensity` above 0 as well changes nothing: the built-in bloom stands down for the effect that published first. A game-owned `Bloom` is
+**not tier-gated**: it matches the sugar only when its `Settings.levels` is the tier's count (`postfx.mipCount`), and the stats count its declared passes as given.
 
 **Prepare.** `try drawer.preparePostEffect(effect, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing) builds the
 HDR pipelines when the config asks for HDR, runs `ensure` and makes the stage's targets for a drawable of that size (`.{}`: they are made at the first

@@ -3538,13 +3538,16 @@ pub const State = struct {
         return total;
     }
 
-    /// The depth a post effect of the frame may sample: the depth of the scene with depth of field, else the scene with soft particles
-    /// (the kept ones), when it is a depth at `size`, the world target's. Null otherwise.
-    pub fn postDepth(s: *const State, size: [2]u32) ?*sdl.SDL_GPUTexture {
-        const index = s.dof_frame orelse blk: {
-            if (!s.soft_written) return null;
-            break :blk s.soft_frame orelse return null;
-        };
+    /// Scene `index` of the frame keeps its depth for depth of field or soft particles (accepted by `addScene`).
+    pub fn keepsDepth(s: *const State, index: u32) bool {
+        return (s.dof_frame != null and s.dof_frame.? == index) or (s.soft_frame != null and s.soft_frame.? == index);
+    }
+
+    /// The depth a post effect of the bracket whose scene is `index` may sample: that scene's depth when it keeps it (depth of field, or soft
+    /// particles once its pass was encoded: `soft_written`) and it is a depth at `size`, the world target's. Null otherwise.
+    pub fn postDepth(s: *const State, index: u32, size: [2]u32) ?*sdl.SDL_GPUTexture {
+        const kept = (s.dof_frame != null and s.dof_frame.? == index) or (s.soft_frame != null and s.soft_frame.? == index and s.soft_written);
+        if (!kept or index >= s.scenes.items.len) return null;
         const scene = &s.scenes.items[index];
         if (scene.dof == null and !scene.soft) return null;
         if (scene.depth_size[0] != size[0] or scene.depth_size[1] != size[1]) return null;
@@ -4353,8 +4356,8 @@ pub const State = struct {
         return texture;
     }
 
-    /// Gives scene `index` the depth texture for a target of `pw` x `ph` physical pixels (a scene with depth of field a texture
-    /// of its own) and, for one with depth of field, notes the size and `format` of the world target its pass will blur.
+    /// Gives scene `index` the depth texture for a target of `pw` x `ph` physical pixels (a scene that keeps its depth, for depth of field or
+    /// soft particles, the kept one) and notes `format`, the target's, for the occlusion variants it needs.
     pub fn bindDepth(s: *State, device: dev.Device, index: u32, pw: u32, ph: u32, format: sdl.SDL_GPUTextureFormat) !void {
         const scene = &s.scenes.items[index];
         scene.depth = if (scene.dof != null or scene.soft) try s.keptDepth(device, pw, ph) else try s.depthFor(device, pw, ph, scene.depth_sampled);
