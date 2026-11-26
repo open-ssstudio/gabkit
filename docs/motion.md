@@ -9,6 +9,10 @@ counting up.
 Demo: `host/tools/motion-demo.zig` (`zig build motion-demo`, `-- --shot`, `-- --video FILE.mp4 --seconds S`,
 `-- --check`). It is also part of `zig build test` in `host/`.
 
+UI motion in every game follows the [UI motion standard](ui-motion-standard.md) (owner 2026-11-26): wave wipes,
+opaque entries, impacts in beats, live holds, exits that fold into the next layout. `host/tools/result-demo.zig` is its
+reference implementation.
+
 ## The bank
 
 ```zig

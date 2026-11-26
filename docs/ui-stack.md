@@ -968,6 +968,7 @@ The result demo (`cd host && zig build result-demo -- [--shot out.png --time T] 
 (wipe out of the battle, a hero band that opens, holds with a slow push-in and drifting edges and then drops, a title that a
 soft mask wipes in with a screen shake on landing, a stamp with a ring and star bursts, a collapse into a striped wavy
 header, two-tone title, reward slots with a white-flash reveal, a pulsing "Tap to close", fade back).
+It is the reference implementation of the [UI motion standard](ui-motion-standard.md).
 Every beat is a `gk_motion` item bound to a node, except the particle start and stop and the impact bursts, which are
 time gates in the demo's `tick()` (`Fx.play`, `stop`, `burst`), and the screen shake, a standalone `NodeHandle.shake`
 whose noise comes from the GabKit `Rng`. The wave edges are two inverted soft masks (texture masks, so the flex is the
