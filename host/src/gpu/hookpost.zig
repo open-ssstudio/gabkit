@@ -80,6 +80,9 @@ pub const AcceptParams = struct {
     /// The drawable's size, and which post bracket of the frame this is (0 for the first).
     drawable: [2]u32,
     index: u32,
+    /// The drawer's frame serial: the same for every `accept` of a frame, different from the last frame's (state that spans a frame's brackets
+    /// resets when it changes).
+    frame: u64 = 0,
 };
 
 /// The bloom slot: the texture the composite adds to the picture (in the world target's format, any size: it is sampled bilinearly) and the
@@ -102,8 +105,9 @@ pub const ResizeParams = struct {
     /// The effect's settings of this frame (`PostEffect.settings`; the type `typeTag` names), valid for the call only.
     settings: *const anyopaque,
     /// The stage's picture: its size and format (`AcceptParams.size`, `format`, `format_slot`; the numbers the next `draw` gets). A size of
-    /// `.{ 0, 0 }` means **release**: the post targets are gone (post is off) or the effect draws nothing this frame (its `accept` declined,
-    /// or its stage is not run); the effect frees the textures it made for a size. It is called again with a size when it draws.
+    /// `.{ 0, 0 }` means **release**: the post targets are gone (post went off or the off tier), sent once on that transition to the effects the
+    /// frame lists; the effect frees the textures it made for a size (idempotently). An effect whose `accept` merely declines keeps them. It is
+    /// called again with a size when it draws.
     size: [2]u32,
     format: sdl.SDL_GPUTextureFormat,
     format_slot: usize,

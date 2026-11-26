@@ -33,13 +33,13 @@ pub const Bloom = struct {
     mip_count: u8 = 0,
     size: [2]u32 = .{ 0, 0 },
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
-    /// The most levels any bracket of the frame asked for (`accept`; a bracket index that does not rise starts a new frame), so two brackets with
-    /// different `levels` both draw. `resize` makes `@max(wanted, floor)` levels.
+    /// The most levels any entry of the frame asked for (`accept`; `AcceptParams.frame` says when a new frame starts), so two entries or brackets with
+    /// different `levels` all draw. `resize` makes `@max(wanted, floor)` levels.
     wanted: u8 = 0,
-    last_index: u32 = std.math.maxInt(u32),
+    last_frame: u64 = std.math.maxInt(u64),
     /// Levels kept whether or not a bracket asks for them this frame: the tier's (`Drawer` sets it for the built-in bloom, so a bloom that
     /// fades in later finds its levels made, and `warm` covers it). 0 for a game-owned `Bloom`, which is not tier-gated: it makes what it is
-    /// asked for and releases them when it draws nothing.
+    /// asked for (a later frame with fewer levels remakes them) and releases them for a size of 0.
     floor: u8 = 0,
     /// Textures made over the owner's life (a resize shows here).
     created: u32 = 0,
@@ -74,8 +74,8 @@ pub const Bloom = struct {
         const limit = std.math.log2_int(u32, @max(1, @min(p.size[0], p.size[1])));
         const levels: u32 = @min(@min(s.levels, max_mips), limit);
         if (levels == 0) return false;
-        if (p.index <= self.last_index) self.wanted = 0;
-        self.last_index = p.index;
+        if (p.frame != self.last_frame) self.wanted = 0;
+        self.last_frame = p.frame;
         self.wanted = @max(self.wanted, @as(u8, @intCast(levels)));
         try out.put(Record{
             .threshold = .{ hp.clampFinite(s.threshold, -1e4, 1e4, 0.8), @max(hp.clampFinite(s.knee, 0, 1e4, 0.3), 0.0001), 0, 0 },
