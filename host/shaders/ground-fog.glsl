@@ -1,0 +1,62 @@
+// Ground fog (docs/3d.md "Ground fog (G3-4d)"), shared by ground-fog.vert and ground-fog.frag: the fog's height field. Ported from
+// OrdinaryCicada's "Cheap Interactive Ground Fog" (CC0): two scrolling samples of a seamless noise texture make the hills, a slow
+// coverage noise thins them out, the disc's edge fades them, and a disturbance (the carved amount: a texture a simulation feeds,
+// or the static carvers) pushes them down. The including shader declares t_noise (set 0 / 2, binding 0), t_disturb (binding 1)
+// and defines GFOG_UBO_SET (the uniform block's set) before the include, which declares the `Fog` block.
+#include "classic-fog.glsl"
+
+layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
+    mat4 view_proj;
+    vec4 grid;       // xy: the mesh centre (snapped to a texel), z: its size in metres, w: quads per side
+    vec4 look;       // x: fog height, y: ground y, z: hill scale, w: coverage scale
+    vec4 drift;      // xy: the hills' offset in noise-uv, zw: the second layer's
+    vec4 cover;      // xy: the coverage offset in noise-uv, z: cutoff, w: softness
+    vec4 disc;       // xy: the player (the disc's centre), z: radius, w: edge softness
+    vec4 tint;       // rgb: fog colour (linear), a: density
+    vec4 shading;    // x: lighting, y: ground softness, z: camera fade, w: output encoding (0 linear, 1 sRGB, 2 gamma 2.2)
+    vec4 eye;        // xyz: the camera, or the unit vector towards an orthographic one; w: 1 when orthographic
+    vec4 fwd;        // xyz: the camera's forward axis
+    vec4 clip_map;   // clip z = x * d + y and clip w = z * d + w at view depth d
+    vec4 screen;     // xy: the target's size in pixels, z: 1 when the sun shadow is on, w: carver count
+    vec4 sun;        // xyz: unit vector towards the sun, w: 1 when it is on
+    vec4 sun_color;
+    vec4 sky;
+    vec4 ground;
+    vec4 field;      // the disturbance texture's world rect: xy: min x and z, zw: 1 / size (zw = 0: no texture)
+    vec4 carver[8];  // x, y: centre, z: radius, w: strength
+    uvec4 lit_info;  // y: the scene's shadow slice table (absolute vec4 offset into lit[])
+    vec4 sun_shadow; // x: cascade count (0: none), y: fade start depth, z: fade end depth
+    vec4 splits;     // the far view depth of each cascade
+    vec4 shadow_bias; // x: normal offset in texels, y: offset toward the light in texels, zw: 1 / atlas size
+    ClassicFog dfog;  // the scene's classic distance fog (color.w == 0: off), which the fog surface takes like any other surface
+};
+
+// The vertex stage reads level 0; the fragment stage lets the hardware pick the level from the screen-space derivatives of the uv (the
+// noise has a box-filtered mip chain), like the Godot project's filter_linear_mipmap sampler.
+#ifdef GFOG_FRAGMENT
+float noiseAt(vec2 uv) { return texture(t_noise, uv).r; }
+#else
+float noiseAt(vec2 uv) { return textureLod(t_noise, uv, 0.0).r; }
+#endif
+
+// How thick the fog is above the ground at a world point (metres).
+float fogDepth(vec2 world_xz) {
+    // The disturbance texture (G3-5's interaction field): R is carved, 0 at rest, 1 cleared, below 0 piled up. The static carvers
+    // stand in when there is no texture (the host sends none of them with one).
+    float carved = 0.0;
+    vec2 fuv = (world_xz - field.xy) * field.zw;
+    if (field.z > 0.0 && fuv.x >= 0.0 && fuv.x <= 1.0 && fuv.y >= 0.0 && fuv.y <= 1.0) carved = textureLod(t_disturb, fuv, 0.0).r;
+    int carvers = int(screen.w);
+    for (int i = 0; i < carvers; ++i) {
+        vec4 c = carver[i];
+        // A wide, smooth falloff (flat at the centre and at the rim): a dent, not a crater wall.
+        carved = max(carved, c.w * (1.0 - smoothstep(0.0, c.z, distance(world_xz, c.xy))));
+    }
+    vec2 p = world_xz * look.z;
+    float n = noiseAt(p + drift.xy) * 0.6 + noiseAt(p * 1.7 + drift.zw) * 0.4;
+    float hills = smoothstep(0.2, 0.8, n);
+    float coverage = smoothstep(cover.z, cover.z + cover.w, noiseAt(world_xz * look.w + cover.xy));
+    float edge = 1.0 - smoothstep(disc.z - disc.w, disc.z, distance(world_xz, disc.xy));
+    float amount = clamp(1.0 - carved, 0.0, 2.0) * edge * coverage;
+    return look.x * amount * mix(0.4, 1.2, hills);
+}

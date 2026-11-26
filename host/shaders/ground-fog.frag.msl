@@ -1,0 +1,275 @@
+// GabKit source SHA-256: 59784fd660c7497763fe70b7ab77cd1dfd3375aaef7a9e38c5be0f5eb8fff4bf
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct ClassicFog
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct ClassicFog_1
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct Fog
+{
+    float4x4 view_proj;
+    float4 grid;
+    float4 look;
+    float4 drift;
+    float4 cover;
+    float4 disc;
+    float4 tint;
+    float4 shading;
+    float4 eye;
+    float4 fwd;
+    float4 clip_map;
+    float4 screen;
+    float4 sun;
+    float4 sun_color;
+    float4 sky;
+    float4 ground;
+    float4 field;
+    float4 carver[8];
+    uint4 lit_info;
+    float4 sun_shadow;
+    float4 splits;
+    float4 shadow_bias;
+    ClassicFog_1 dfog;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float3 v_world [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float noiseAt(thread const float2& uv, texture2d<float> t_noise, sampler t_noiseSmplr)
+{
+    return t_noise.sample(t_noiseSmplr, uv).x;
+}
+
+static inline __attribute__((always_inline))
+float fogDepth(thread const float2& world_xz, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _152, texture2d<float> t_disturb, sampler t_disturbSmplr)
+{
+    float carved = 0.0;
+    float2 fuv = (world_xz - _152.field.xy) * _152.field.zw;
+    bool _166 = _152.field.z > 0.0;
+    bool _172;
+    if (_166)
+    {
+        _172 = fuv.x >= 0.0;
+    }
+    else
+    {
+        _172 = _166;
+    }
+    bool _178;
+    if (_172)
+    {
+        _178 = fuv.x <= 1.0;
+    }
+    else
+    {
+        _178 = _172;
+    }
+    bool _184;
+    if (_178)
+    {
+        _184 = fuv.y >= 0.0;
+    }
+    else
+    {
+        _184 = _178;
+    }
+    bool _190;
+    if (_184)
+    {
+        _190 = fuv.y <= 1.0;
+    }
+    else
+    {
+        _190 = _184;
+    }
+    if (_190)
+    {
+        carved = t_disturb.sample(t_disturbSmplr, fuv, level(0.0)).x;
+    }
+    int carvers = int(_152.screen.w);
+    for (int i = 0; i < carvers; i++)
+    {
+        float4 c = _152.carver[i];
+        carved = fast::max(carved, c.w * (1.0 - smoothstep(0.0, c.z, distance(world_xz, c.xy))));
+    }
+    float2 p = world_xz * _152.look.z;
+    float2 param = p + _152.drift.xy;
+    float2 param_1 = (p * 1.7000000476837158203125) + _152.drift.zw;
+    float n = (noiseAt(param, t_noise, t_noiseSmplr) * 0.60000002384185791015625) + (noiseAt(param_1, t_noise, t_noiseSmplr) * 0.4000000059604644775390625);
+    float hills = smoothstep(0.20000000298023223876953125, 0.800000011920928955078125, n);
+    float2 param_2 = (world_xz * _152.look.w) + _152.cover.xy;
+    float coverage = smoothstep(_152.cover.z, _152.cover.z + _152.cover.w, noiseAt(param_2, t_noise, t_noiseSmplr));
+    float edge = 1.0 - smoothstep(_152.disc.z - _152.disc.w, _152.disc.z, distance(world_xz, _152.disc.xy));
+    float amount = (fast::clamp(1.0 - carved, 0.0, 2.0) * edge) * coverage;
+    return (_152.look.x * amount) * mix(0.4000000059604644775390625, 1.2000000476837158203125, hills);
+}
+
+static inline __attribute__((always_inline))
+float viewDepth(thread const float& z, constant Fog& _152)
+{
+    return ((z * _152.clip_map.w) - _152.clip_map.y) / (_152.clip_map.x - (z * _152.clip_map.z));
+}
+
+static inline __attribute__((always_inline))
+float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
+{
+    float _45;
+    if (f.mode.x > 0.5)
+    {
+        _45 = distance(world, f.eye.xyz);
+    }
+    else
+    {
+        _45 = dot(f.view_z.xyz, world) + f.view_z.w;
+    }
+    float d = _45;
+    float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
+    if (t >= 1.0)
+    {
+        return f.color.w;
+    }
+    if (f.curve.z > 1.5)
+    {
+        float u = f.curve.w * t;
+        t = (1.0 - exp((-u) * u)) * f.mode.w;
+    }
+    else
+    {
+        if (f.curve.z > 0.5)
+        {
+            t = (1.0 - exp((-f.curve.w) * t)) * f.mode.w;
+        }
+    }
+    return fast::min(t, 1.0) * f.color.w;
+}
+
+static inline __attribute__((always_inline))
+float3 encodeOut(thread float3& c, constant Fog& _152)
+{
+    if (_152.shading.w > 1.5)
+    {
+        return powr(fast::max(c, float3(0.0)), float3(0.4545454680919647216796875));
+    }
+    if (_152.shading.w > 0.5)
+    {
+        c = fast::clamp(c, float3(0.0), float3(1.0));
+        return mix(c * 12.9200000762939453125, (powr(c, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), c));
+    }
+    return c;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _152 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], texture2d<float> t_depth [[texture(2)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], sampler t_depthSmplr [[sampler(2)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float e = _152.grid.z / _152.grid.w;
+    float2 xz = in.v_world.xz;
+    float2 param = xz + float2(e, 0.0);
+    float d0 = fogDepth(param, t_noise, t_noiseSmplr, _152, t_disturb, t_disturbSmplr);
+    float2 param_1 = xz - float2(e, 0.0);
+    float d1 = fogDepth(param_1, t_noise, t_noiseSmplr, _152, t_disturb, t_disturbSmplr);
+    float2 param_2 = xz + float2(0.0, e);
+    float d2 = fogDepth(param_2, t_noise, t_noiseSmplr, _152, t_disturb, t_disturbSmplr);
+    float2 param_3 = xz - float2(0.0, e);
+    float d3 = fogDepth(param_3, t_noise, t_noiseSmplr, _152, t_disturb, t_disturbSmplr);
+    float layer = (((d0 + d1) + d2) + d3) * 0.25;
+    float hx = fast::clamp(d0 - d1, (-4.0) * e, 4.0 * e);
+    float hz = fast::clamp(d2 - d3, (-4.0) * e, 4.0 * e);
+    float3 n = fast::normalize(float3(-hx, 2.0 * e, -hz));
+    bool ortho = _152.eye.w > 0.5;
+    float3 to_frag = in.v_world - _152.eye.xyz;
+    float _472;
+    if (ortho)
+    {
+        float param_4 = gl_FragCoord.z;
+        _472 = viewDepth(param_4, _152);
+    }
+    else
+    {
+        _472 = length(to_frag);
+    }
+    float frag_dist = _472;
+    float3 _488;
+    if (ortho)
+    {
+        _488 = _152.fwd.xyz;
+    }
+    else
+    {
+        _488 = to_frag / float3(fast::max(frag_dist, 9.9999997473787516355514526367188e-05));
+    }
+    float3 dir = _488;
+    float param_5 = t_depth.sample(t_depthSmplr, (gl_FragCoord.xy / _152.screen.xy)).x;
+    float scene_depth = viewDepth(param_5, _152);
+    float param_6 = gl_FragCoord.z;
+    float frag_depth = viewDepth(param_6, _152);
+    float ray_len = fast::max(scene_depth - frag_depth, 0.0) / fast::max(dot(dir, _152.fwd.xyz), 9.9999997473787516355514526367188e-05);
+    float descent = fast::max(-dir.y, 0.0199999995529651641845703125);
+    float slab = fast::max(layer, 0.001000000047497451305389404296875);
+    float t_base = slab / descent;
+    float _551;
+    if (ray_len <= t_base)
+    {
+        _551 = ((ray_len * ray_len) * descent) / slab;
+    }
+    else
+    {
+        _551 = ray_len;
+    }
+    float thickness = _551;
+    float alpha = ((1.0 - exp((-thickness) * _152.tint.w)) * smoothstep(0.0, _152.shading.y, layer)) * smoothstep(0.0, _152.shading.z, frag_dist);
+    if (alpha < 0.00200000009499490261077880859375)
+    {
+        discard_fragment();
+    }
+    float3 sun_light = float3(0.0);
+    if (_152.sun.w > 0.5)
+    {
+        float n_dot_l = dot(n, _152.sun.xyz);
+        float shadow = 1.0;
+        sun_light = ((_152.sun_color.xyz * (fast::clamp(n_dot_l, -1.0, 1.0) + 1.0)) * 0.25) * shadow;
+    }
+    float3 ambient = mix(_152.ground.xyz, _152.sky.xyz, float3((n.y * 0.5) + 0.5));
+    float3 c = ((_152.tint.xyz * _152.shading.x) * (sun_light + ambient)) + (_152.tint.xyz * (1.0 - _152.shading.x));
+    if (_152.dfog.color.w > 0.0)
+    {
+        ClassicFog param_7;
+        param_7.color = _152.dfog.color;
+        param_7.curve = _152.dfog.curve;
+        param_7.mode = _152.dfog.mode;
+        param_7.view_z = _152.dfog.view_z;
+        param_7.eye = _152.dfog.eye;
+        float3 param_8 = in.v_world;
+        c = mix(c, _152.dfog.color.xyz, float3(classicFogFactor(param_7, param_8)));
+    }
+    float3 param_9 = c;
+    float3 _682 = encodeOut(param_9, _152);
+    out.out_color = float4(_682, alpha);
+    return out;
+}

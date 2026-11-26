@@ -537,6 +537,17 @@ pub fn build(b: *std.Build) void {
         classic_check.setCwd(b.path("."));
         test_step.dependOn(&classic_check.step);
     }
+    // Ground fog (G3-4d): the perspective orbit and the isometric orthographic camera.
+    for ([_][]const []const u8{ &.{"--ground-fog"}, &.{ "--ground-fog", "--iso" } }, 0..) |flags, n| {
+        const ground_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
+        ground_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+        ground_check.addArgs(flags);
+        ground_check.addArgs(&.{ "--check", "--work" });
+        ground_check.addArg(b.fmt("artifacts/ground-fog-check-{d}", .{n}));
+        ground_check.stdio = .inherit;
+        ground_check.setCwd(b.path("."));
+        test_step.dependOn(&ground_check.step);
+    }
     const controls_debug = addControlsDemo(b, debug, gallery);
     const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");
@@ -1257,6 +1268,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_auth", .module = gabkit.module("gk_auth") },
             .{ .name = "gk_mesh", .module = gabkit.module("gk_mesh") },
             .{ .name = "gk_scene3d", .module = gabkit.module("gk_scene3d") },
+            .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
         },
     });
     host.addIncludePath(source.path("include"));

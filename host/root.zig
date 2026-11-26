@@ -103,6 +103,9 @@ pub const shaders = struct {
     pub const pbr_lit_fog_blend = .{ @embedFile("shaders/pbr-lit-fog-blend.frag.spv"), @embedFile("shaders/pbr-lit-fog-blend.frag.msl") };
     pub const billboard_fog = .{ @embedFile("shaders/billboard-fog.frag.spv"), @embedFile("shaders/billboard-fog.frag.msl") };
     pub const billboard_fog_blend = .{ @embedFile("shaders/billboard-fog-blend.frag.spv"), @embedFile("shaders/billboard-fog-blend.frag.msl") };
+    pub const ground_fog_vertex = .{ @embedFile("shaders/ground-fog.vert.spv"), @embedFile("shaders/ground-fog.vert.msl") };
+    pub const ground_fog = .{ @embedFile("shaders/ground-fog.frag.spv"), @embedFile("shaders/ground-fog.frag.msl") };
+    pub const ground_fog_lit = .{ @embedFile("shaders/ground-fog-lit.frag.spv"), @embedFile("shaders/ground-fog-lit.frag.msl") };
     pub const fog_inject = .{ @embedFile("shaders/fog-inject.comp.spv"), @embedFile("shaders/fog-inject.comp.msl") };
     pub const fog_integrate = .{ @embedFile("shaders/fog-integrate.comp.spv"), @embedFile("shaders/fog-integrate.comp.msl") };
     pub const pbr_ao = .{ @embedFile("shaders/pbr-ao.frag.spv"), @embedFile("shaders/pbr-ao.frag.msl") };
@@ -171,6 +174,7 @@ test {
     _ = @import("tests/lights3d.zig");
     _ = @import("tests/fog3d.zig");
     _ = @import("tests/classic_fog3d.zig");
+    _ = @import("tests/ground_fog3d.zig");
     _ = @import("tests/ao3d.zig");
     _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/post.zig");
@@ -217,6 +221,9 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "pbr-lit-fog-blend.frag", "pbr.frag", "classic-fog.glsl" },
         .{ "billboard-fog.frag", "billboard.frag", "classic-fog.glsl" },
         .{ "billboard-fog-blend.frag", "billboard.frag", "classic-fog.glsl" },
+        .{ "ground-fog.vert", "ground-fog.vert", "ground-fog.glsl", "classic-fog.glsl" },
+        .{ "ground-fog.frag", "ground-fog.frag", "ground-fog.glsl", "classic-fog.glsl" },
+        .{ "ground-fog-lit.frag", "ground-fog.frag", "ground-fog.glsl", "classic-fog.glsl" },
         .{ "fog-inject.comp", "fog-inject.comp" },
         .{ "fog-integrate.comp", "fog-integrate.comp" },
         .{ "shadow.frag", "shadow.frag" },
@@ -246,7 +253,8 @@ test "committed shaders match the recorded SHA-256 digests" {
     } ++ @import("src/efk/shaders.zig").artifact_pairs) |pair| {
         const name = pair[0];
         const source_name = pair[1];
-        const source = @embedFile("shaders/" ++ source_name) ++ (if (pair.len == 3) @embedFile("shaders/" ++ pair[2]) else "");
+        const source = @embedFile("shaders/" ++ source_name) ++ (if (pair.len >= 3) @embedFile("shaders/" ++ pair[2]) else "") ++
+            (if (pair.len == 4) @embedFile("shaders/" ++ pair[3]) else "");
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
         var header_buf: [3 + "GabKit source SHA-256: ".len + 64 + 1]u8 = undefined;

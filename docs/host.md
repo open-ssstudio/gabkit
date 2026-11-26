@@ -1933,6 +1933,16 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   encode the fog colour like their own output (sRGB, gamma 2.2 on the HDR world, raw for `Lighting.output = .linear`), the billboard
   shader decodes its display colour with the target's transfer function (`mode.z`) before the mix and encodes it back, and `Clear.fog`
   clears to the same encoded colour (`DistanceFog3d.encoded`).
+- Ground fog ([Ground fog](3d.md#ground-fog-g3-4d)): `ground-fog.vert` and `ground-fog.frag` (and `ground-fog-lit.frag`, the same source with
+  `-DSHADOW`) with the include `ground-fog.glsl`, which declares the `Fog` block (the view-projection, the grid, the noise offsets, the disc,
+  colour, camera, the sun, the disturbance's world rectangle and eight carvers, plus the lit scene's shadow fields) and `fogDepth`, the fog's
+  height field. The vertex shader has no vertex input: a vertex's grid cell comes from `gl_VertexIndex`, and the index buffer (one `u32`
+  list for `resolution` quads a side) is built once. Samplers are the noise (repeat), the disturbance (clamp) and, in the fragment, the
+  scene's depth, then the shadow atlas and the light buffer for the lit variant. One pipeline per target format and variant, created by
+  `State.ensureGroundFog` at the frame boundary (`Drawer.prepareGroundFog` warms it), with a colour target only (straight alpha blend), no
+  depth target and back-face culling; the scene's own pass is ended and the fog's begun over the same target, which makes the scene's
+  depth a stored (`depth_sampled`) one. The surface shaders are untouched, so a scene without ground fog is byte-identical. `scripts/shaders.sh`
+  and the digest test in `root.zig` hash the include with the shaders that use it.
 - Ambient occlusion and depth of field shaders ([Ambient occlusion](3d.md#ambient-occlusion-g3-4-phase-2), [Depth of field](3d.md#depth-of-field-g3-4-phase-2)):
   `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (mode 0: the 7-tap
   bilateral blur along x at the occlusion's size; mode 1: the y pass, a bilateral upsample that `texelFetch`es the nearest

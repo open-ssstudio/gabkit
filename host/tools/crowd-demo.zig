@@ -13,6 +13,7 @@
 //!   zig build crowd-demo -- --classic-fog [--forest | --retro | --iso] ...  classic distance fog (G3-4 phase 3), see below
 //!   zig build crowd-demo -- --field [--field-debug] ...        the fogged night over the interaction field (G3-5a), see below
 //!   zig build crowd-demo -- --field-showcase ...               five walkers on curving paths and a lantern in untouched fog: the trails are readable
+//!   zig build crowd-demo -- --ground-fog [--iso] ...           Zelda-style ground fog (G3-4d), see below
 //!   zig build crowd-bench                                      the bench at 1,200 units (add `-- --units N` to change it)
 const std = @import("std");
 const host = @import("gk_host");
@@ -37,7 +38,11 @@ const Mat4 = g3.Mat4;
 // invisible. `--forest` is a greenish haze at a closer range among trees; `--retro` renders at 240 pixels tall with the posterize and
 // Bayer dither of the post chain and per-vertex fog; `--iso` is the isometric orthographic camera of the horde game (the radial
 // distance degrades to the depth there). `--off` shows the same scene without the fog; the camera creeps forward with the clock.
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
+// `--ground-fog` (G3-4d, docs/3d.md "Ground fog (G3-4d)"): four heroes walking circles through a thin rolling cloud layer on a dark
+// checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
+// a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
+// through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--seed N]] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -192,6 +197,86 @@ fn classicFog(look: Classic, iso: bool) gpu.DistanceFog3d {
 
 const Hero = struct { inst: anim.Instance, home: [2]f32, phase: f32 };
 
+// -- ground fog scene ---------------------------------------------------------------------------------------------------------
+
+const gf_heroes = 4;
+const gf_tile = 3.0;
+const gf_tiles = 22;
+const gf_boxes = [_][4]f32{ .{ 3.6, 1.0, 0.8, 0.8 }, .{ -3.2, 3.3, 0.7, 1.5 }, .{ 1.0, -3.8, 1.0, 0.5 }, .{ -4.3, -2.2, 0.8, 1.1 } };
+/// `--ground-fog --ref`: the Godot project's debug scene (`debug_scene.tscn`): the plush (a 1.3 m hero) under an orbit camera 8 m back
+/// (fov 50), a dark checker floor (`grid_mat`: albedo 0.25 with `grid.svg` at uv scale 0.25 triplanar, so a texture repeat is 4 m and a
+/// square 2 m), a few 0.8 m boxes and a pillar, a grey 0.36 (sRGB) ambient, one sun (energy 1, shadows to 20 m), a 0.15 grey background with
+/// a linear depth fog to it from 10 to 30 m, the AgX tonemap at -0.7 EV (the Godot filmic crushes the darks more than AgX does), the occlusion and a little bloom. The fog keeps its defaults.
+const gf_ref_tile = 2.0;
+const gf_ref_tiles = 32;
+const gf_ref_hero_scale = 0.65;
+/// The `--ref` hero's carver radius (m): a wide, soft dent standing in for the Godot project's simulated trail.
+// The recorded reference shows the Godot shader's own ground_softness (0.3); the project script's 1.0 melts the fog far thinner.
+const gf_ref_softness: f32 = 0.3;
+const gf_ref_carver: f32 = 1.4;
+/// x, z, width, height of the boxes: the pile of 0.8 m boxes and the 1.2 m wide, 3 m tall pillar.
+const gf_ref_boxes = [_][4]f32{ .{ -2.0, -5.0, 0.8, 0.8 }, .{ -1.2, -4.5, 0.8, 0.8 }, .{ 3.2, -3.0, 1.2, 3.0 }, .{ 2.6, 2.4, 0.8, 0.8 } };
+/// The grid material's colours (linear): albedo 0.25 (sRGB) times the texture's 0xff and 0xe5 squares.
+const gf_ref_floor = [2]f32{ 0.0508, 0.0398 };
+/// The background and the depth fog colour. The scene's colours are sRGB (Godot converts them for the environment): 0.15 is the byte 38
+/// and 0.0196 linear; the ambient 0.359 is 0.106 linear.
+const gf_ref_sky: host.ui.draw.Color = .{ .r = 38, .g = 38, .b = 38, .a = 255 };
+const gf_ref_ambient: f32 = 0.106;
+const gf_ref_fog_color: f32 = 0.0196;
+/// The sun's direction of travel in the Godot scene: its transform's -Z axis.
+const gf_ref_sun = [3]f32{ 0.640856, -0.707107, -0.298836 };
+/// The noise place and the time the `--check` runs at: one fixed picture.
+const gf_seed: u32 = 2;
+const gf_check_time: f32 = 3.0;
+const gf_sky: host.ui.draw.Color = .{ .r = 24, .g = 25, .b = 28, .a = 255 };
+/// The sun's cascades: an orthographic camera is 60 m from the floor, so its range is its whole near to far.
+fn gfShadows(iso: bool, ref: bool) gpu.Shadows3d {
+    return .{ .cascades = 2, .sun_resolution = 2048, .max_distance = if (iso) 0 else if (ref) 20 else 45 };
+}
+/// The sun's direction of travel: low, from the side of the heroes' circles.
+const gf_sun = [3]f32{ -0.55, -0.5, -0.6 };
+
+/// What the checks pin: a camera, whether the fog and its parts are on, and a fixed carver.
+const GroundOverride = struct {
+    pitch: ?f32 = null,
+    yaw: ?f32 = null,
+    sun_lit: bool = true,
+    carve_lantern: bool = true,
+    carver: ?[2]f32 = null,
+    /// A disturbance texture over a 24 m square around the origin (the field a simulation would feed), instead of the carvers.
+    field: ?gpu.Texture = null,
+};
+
+const HeroPath = struct { x: f32, z: f32, yaw: f32 };
+
+/// Hero `i` on its circle at time `t`: radius 1.7 to 4.4 m, alternating directions, walking at about 0.5 to 0.8 m/s.
+fn gfHeroPath(i: usize, t: f32) HeroPath {
+    const fi: f32 = @floatFromInt(i);
+    const r = 1.7 + 0.9 * fi;
+    const w: f32 = (if (i % 2 == 0) @as(f32, 0.32) else -0.26) * 2.2 / (1.0 + 0.45 * fi);
+    const a = t * w + fi * 1.7;
+    const dir: f32 = if (w > 0) 1 else -1;
+    return .{ .x = r * @cos(a), .z = r * @sin(a), .yaw = std.math.atan2(-@sin(a) * dir, @cos(a) * dir) };
+}
+
+/// The camera's yaw (radians) and its pitch above the floor at time `t`: a 12 second cycle from a grazing 12 degrees (the layer is
+/// dense along the view) to a near top-down 80 (the floor shows through) and back.
+fn gfPitch(t: f32) f32 {
+    return (46.0 - 34.0 * @cos(t * std.math.pi * 2.0 / 12.0)) * std.math.pi / 180.0;
+}
+
+/// The `--ref` hero on a 1 m circle, walking slowly.
+fn gfRefHero(t: f32) HeroPath {
+    const a = t * 0.4;
+    return .{ .x = 1.0 * @cos(a), .z = 1.0 * @sin(a), .yaw = std.math.atan2(-@sin(a), @cos(a)) };
+}
+
+/// The `--ref` camera's pitch above the floor: about 28 degrees behind the hero, rising toward top-down from 4 s to 12 s and back.
+fn gfRefPitch(t: f32) f32 {
+    const s = @sin(std.math.pi * std.math.clamp((t - 3.5) / 9.0, 0, 1));
+    return (28.0 + 44.0 * s * s) * std.math.pi / 180.0;
+}
+
 const Demo = struct {
     a: std.mem.Allocator,
     drawer: *gpu.Drawer,
@@ -217,6 +302,14 @@ const Demo = struct {
     /// The pixel-art height the post chain runs at (0: full resolution), for the bench's report.
     post_height: u32 = pixel_height,
     layers: [3]gpu.Layer = undefined,
+    /// `--ground-fog`: the tiles, boxes and heroes of the scene (`gf_list`), the carved lantern and the check's overrides.
+    gfog: bool = false,
+    /// `--ground-fog --ref`: the reference-like scene and camera.
+    gf_ref: bool = false,
+    gf_seed: u32 = gf_seed,
+    gf_list: []gpu.Instance3d = &.{},
+    gf_count: usize = 0,
+    gf_over: GroundOverride = .{},
     night: bool = false,
     /// `--fog` (G3-4): the night scene in a volumetric fog the lantern burns back; the modulation texture is a cleared disc.
     fog: bool = false,
@@ -333,6 +426,7 @@ const Demo = struct {
             d.drawer.wait() catch {};
             f.deinit();
         }
+        d.a.free(d.gf_list);
         if (d.fog_texture) |t| d.drawer.releaseTexture(t);
         for (&d.heroes) |*h| h.inst.deinit(d.a);
         d.a.free(d.crowd);
@@ -344,6 +438,37 @@ const Demo = struct {
     }
 
     fn camera(d: *const Demo) g3.Camera {
+        if (d.gfog) {
+            const target = Vec3.init(0, 0.35, 0);
+            if (d.iso) {
+                // resss04's view: orthographic, 35 degrees down, 45 around, 12 m tall.
+                var cam = g3.Camera.ortho(12, d.aspect, 35, 85, .metal);
+                const pitch: f32 = 35.0 * std.math.pi / 180.0;
+                const yaw: f32 = (d.gf_over.yaw orelse 45.0 * std.math.pi / 180.0);
+                const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(60).add(target);
+                cam.lookAt(eye, target, Vec3.unit_y);
+                return cam;
+            }
+            if (d.gf_ref) {
+                // The Godot orbit view: a spring arm 8 m long on a pivot 1 m above the player, fov 50.
+                const hero = gfRefHero(d.time);
+                const t0 = Vec3.init(hero.x, 1.0, hero.z);
+                const pitch = d.gf_over.pitch orelse gfRefPitch(d.time);
+                const yaw = d.gf_over.yaw orelse 0.8 + d.time * 0.22;
+                var cam = g3.Camera.perspective(50.0 * std.math.pi / 180.0, d.aspect, 0.1, 100, .metal);
+                const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(8).add(t0);
+                cam.lookAt(eye, t0, Vec3.unit_y);
+                return cam;
+            }
+            // Orbits slowly, dips from a grazing to a top-down view and back (`gfPitch`), and breathes in distance.
+            const pitch = d.gf_over.pitch orelse gfPitch(d.time);
+            const yaw = d.gf_over.yaw orelse 0.5 + d.time * 0.17;
+            const dist: f32 = 9.5 + 1.5 * @sin(d.time * 0.4);
+            var cam = g3.Camera.perspective(0.85, d.aspect, 0.2, 140, .metal);
+            const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(dist).add(target);
+            cam.lookAt(eye, target, Vec3.unit_y);
+            return cam;
+        }
         if (d.classic != .none and !d.iso) {
             // A low view down the field from behind the heroes; the eye creeps forward with the clock (1.2 m/s).
             var cam = g3.Camera.perspective(0.8, d.aspect, 0.5, 300, .metal);
@@ -443,6 +568,7 @@ const Demo = struct {
     /// Poses everything for `t` seconds and returns the frame's layers.
     fn frame(d: *Demo, t: f32) !gpu.Frame {
         d.time = t;
+        if (d.gfog) return d.groundFogFrame(t);
         if (d.field != null and !d.field_hold) d.fieldBegin(t);
         const as = d.assets;
         if (d.showcase) {
@@ -517,6 +643,107 @@ const Demo = struct {
             .{ .post = .{} },
         };
         return .{ .layers = &d.layers, .clear = sky };
+    }
+
+    /// `--ground-fog`: the floor (dark checker tiles), the boxes and the slots of the heroes.
+    fn setGroundFog(d: *Demo, iso: bool) !void {
+        d.gfog = true;
+        d.iso = iso;
+        const ref = d.gf_ref;
+        const gf_tile_size: f32 = if (ref) gf_ref_tile else gf_tile;
+        const tiles: usize = if (ref) gf_ref_tiles else gf_tiles;
+        const box_list: []const [4]f32 = if (ref) &gf_ref_boxes else &gf_boxes;
+        d.gf_list = try d.a.alloc(gpu.Instance3d, gf_heroes + box_list.len + tiles * tiles);
+        const tile = try host.shapes.plane(d.a, gf_tile_size, gf_tile_size, .{ .base_color = .{ 1, 1, 1, 1 }, .metallic = 0, .roughness = if (ref) 1.0 else 0.9 }, &.{});
+        defer d.a.free(tile);
+        const floor = try d.drawer.loadMesh(tile, null);
+        const box_color: [4]f32 = if (ref) .{ gf_ref_floor[0], gf_ref_floor[0], gf_ref_floor[0], 1 } else .{ 0.16, 0.155, 0.15, 1 };
+        const cube = try host.shapes.cube(d.a, 1, .{ .base_color = box_color, .metallic = 0, .roughness = if (ref) 1.0 else 0.8 }, &.{});
+        defer d.a.free(cube);
+        const box = try d.drawer.loadMesh(cube, null);
+        var n: usize = d.gfHeroCount();
+        for (box_list) |b| {
+            d.gf_list[n] = .{ .mesh = box, .world = Mat4.fromTrs(.{ .translation = Vec3.init(b[0], b[3] / 2, b[1]), .scale = Vec3.init(b[2], b[3], b[2]) }) };
+            n += 1;
+        }
+        for (0..tiles) |iz| for (0..tiles) |ix| {
+            const half: f32 = @as(f32, @floatFromInt(tiles)) / 2.0;
+            const at = Vec3.init((@as(f32, @floatFromInt(ix)) + 0.5 - half) * gf_tile_size, 0, (@as(f32, @floatFromInt(iz)) + 0.5 - half) * gf_tile_size);
+            const light = (ix + iz) % 2 == 0;
+            const v: f32 = if (ref) (if (light) gf_ref_floor[0] else gf_ref_floor[1]) else (if (light) 0.05 else 0.02);
+            d.gf_list[n] = .{ .mesh = floor, .world = Mat4.translation(at), .tint = .{ v, v, if (ref) v else v * 1.04, 1 } };
+            n += 1;
+        };
+        d.gf_count = n;
+    }
+
+    /// The heroes the scene draws: all of `gf_heroes`, or the one of `--ref`.
+    fn gfHeroCount(d: *const Demo) usize {
+        return if (d.gf_ref) 1 else gf_heroes;
+    }
+
+    /// The fog of `--ground-fog` at time `t`: the Godot project's defaults, following the hero (`--ref`) with a carver on it, or the
+    /// lantern bearer's carver (or the check's) on the walking heroes' circles; the sun's shadow.
+    fn groundFogSettings(d: *const Demo, t: f32) gpu.GroundFog3d {
+        var f: gpu.GroundFog3d = .{ .time = t, .shadows = d.gf_over.sun_lit, .seed = d.gf_seed };
+        if (d.gf_ref) {
+            const p = gfRefHero(t);
+            f.center = .{ p.x, p.z };
+            f.ground_softness = gf_ref_softness;
+            f.carvers[0] = .{ .x = p.x, .z = p.z, .radius = gf_ref_carver, .strength = 1 };
+            f.carver_count = 1;
+            return f;
+        }
+        if (d.gf_over.field) |tex| {
+            f.field = .{ .texture = tex, .rect = .{ -12, -12, 12, 12 } };
+        } else if (d.gf_over.carver) |c| {
+            f.carvers[0] = .{ .x = c[0], .z = c[1], .radius = 2.4, .strength = 1 };
+            f.carver_count = 1;
+        } else if (d.gf_over.carve_lantern) {
+            const p = gfHeroPath(1, t);
+            f.carvers[0] = .{ .x = p.x, .z = p.z, .radius = 1.5, .strength = 0.95 };
+            f.carver_count = 1;
+        }
+        return f;
+    }
+
+    /// The `--ground-fog` frame: heroes on their circles, the sun low and shadowed, the dark sky; `--off` drops the fog only.
+    fn groundFogFrame(d: *Demo, t: f32) !gpu.Frame {
+        const as = d.assets;
+        const nh = d.gfHeroCount();
+        for (d.heroes[0..nh], d.gf_list[0..nh], 0..) |*h, *inst, i| {
+            const p = if (d.gf_ref) gfRefHero(t) else gfHeroPath(i, t);
+            try h.inst.evaluate(&.{.{ .clip = as.walk, .time = t * 1.0 + h.phase, .weight = 1 }});
+            inst.* = .{
+                .mesh = d.mesh,
+                .world = trs(Vec3.init(p.x, 0, p.z), p.yaw, if (d.gf_ref) gf_ref_hero_scale else 0.75),
+                .tint = .{ 0.35, 0.55, 0.95, 1 },
+                .skin = h.inst.skinMatrices(),
+            };
+        }
+        const ref = d.gf_ref;
+        const backdrop = if (ref) gf_ref_sky else gf_sky;
+        d.layers = .{
+            .post_world,
+            .{ .scene3d = .{
+                .camera = d.camera(),
+                .clear = .{ .color_depth = backdrop },
+                .lighting = if (ref) .{
+                    .sun = .{ .direction = gf_ref_sun, .color = .{ 1, 1, 1 }, .intensity = 1 },
+                    .ambient = .{ .flat = .{ gf_ref_ambient, gf_ref_ambient, gf_ref_ambient } },
+                } else .{
+                    .sun = .{ .direction = gf_sun, .color = .{ 1, 0.96, 0.9 }, .intensity = 1.5 },
+                    .ambient = .{ .hemisphere = .{ .sky = .{ 0.07, 0.075, 0.09 }, .ground = .{ 0.03, 0.03, 0.035 } } },
+                },
+                .instances = d.gf_list[0..d.gf_count],
+                .shadows = gfShadows(d.iso, d.gf_ref),
+                .ao = d.aoSettings(),
+                .distance_fog = if (ref and d.effectsOn()) .{ .color = .{ gf_ref_fog_color, gf_ref_fog_color, gf_ref_fog_color }, .start = 10, .end = 30, .distance = .depth } else null,
+                .ground_fog = if (d.effectsOn()) d.groundFogSettings(t) else null,
+            } },
+            .{ .post = if (ref) .{ .tonemap = .agx, .exposure_ev = -0.7, .bloom = .{ .threshold = 1.0, .intensity = 0.3 } } else .{} },
+        };
+        return .{ .layers = &d.layers, .clear = backdrop };
     }
 
     /// The `--classic-fog` frame: the day scene, the horde fading into a haze that is also the sky (`Clear.fog`), so the ground's
@@ -752,6 +979,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var forest = false;
     var retro = false;
     var iso = false;
+    var ground = false;
+    var ground_ref = false;
+    var ground_seed: u32 = gf_seed;
+    var seed_given = false;
     var effects_off = false;
     var alternate = false;
     var i: usize = 1;
@@ -815,6 +1046,15 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             retro = true;
         } else if (std.mem.eql(u8, arg, "--iso")) {
             iso = true;
+        } else if (std.mem.eql(u8, arg, "--ground-fog")) {
+            ground = true;
+        } else if (std.mem.eql(u8, arg, "--ref")) {
+            ground = true;
+            ground_ref = true;
+        } else if (std.mem.eql(u8, arg, "--seed") and has_value) {
+            i += 1;
+            ground_seed = try std.fmt.parseInt(u32, args[i], 10);
+            seed_given = true;
         } else if (std.mem.eql(u8, arg, "--off")) {
             effects_off = true;
         } else if (std.mem.eql(u8, arg, "--ab")) {
@@ -829,7 +1069,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         }
     }
     const look: Classic = if (!classic) .none else if (retro) .retro else if (forest) .forest else .field;
-    if ((!classic and (forest or retro or iso)) or (classic and (night or ao or dof != .none)) or (forest and retro)) {
+    if ((!classic and !ground and (forest or retro or iso)) or (!classic and ground and (forest or retro)) or (classic and (night or ao or dof != .none)) or (forest and retro) or (ground and (classic or night or ao or dof != .none))) {
         std.debug.print("{s}", .{usage});
         return error.InvalidArguments;
     }
@@ -852,7 +1092,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const h: u32 = if (small) 360 else full_h;
     var target = try gpu.Offscreen.init(device, w, h);
     defer target.deinit();
-    const post_height: u32 = if (look == .retro) retro_pixel_height else if (look != .none) 0 else pixel_height;
+    const post_height: u32 = if (look == .retro) retro_pixel_height else if (look != .none) 0 else if (ground and !iso) 0 else pixel_height;
     try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = post_height });
     if (showcase and chosen == .check) return error.InvalidArguments;
     const demo = try Demo.init(a, &drawer, loaded, if (showcase) walker_count else if (small) 1200 else units, night, fog);
@@ -866,6 +1106,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
     demo.post_height = post_height;
     try demo.setClassic(look, iso);
+    demo.gf_ref = ground_ref;
+    demo.gf_seed = if (ground_ref and !seed_given) 0 else ground_seed;
+    if (ground) try demo.setGroundFog(iso);
+    if (ground and ground_ref) ao = true; // the Godot scene has SSAO on
     demo.ao = ao;
     demo.dof = dof;
     demo.effects_off = effects_off;
@@ -873,6 +1117,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const world_px = drawer.worldPixels(w, h);
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
+    if (ground) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {
@@ -886,7 +1131,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             if (field_on) try benchField(&drawer, demo, frames);
             try bench(a, &drawer, &target, demo, frames, w, h);
         },
-        .check => if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+        .check => if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
 }
 
@@ -962,6 +1207,7 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
             @as(f64, @floatFromInt(info.bytes)) / 1048576.0, scene.fog_scenes, scene.fog_refused, scene.fog_unsupported,
         });
     }
+    if (demo.gfog) std.debug.print("  ground fog: {d} scenes ({s} camera, {s})\n", .{ scene.ground_fog_scenes, if (demo.iso) "orthographic" else "perspective", if (demo.effectsOn()) "on" else "off" });
     if (demo.classic != .none) std.debug.print("  classic fog: {d} scenes ({s}, per-vertex {s}); the volumetric fog: {d} scenes\n", .{ scene.distance_fog_scenes, @tagName(demo.classic), if (demo.classic == .retro) "on" else "off", scene.fog_scenes });
     if (demo.ao or demo.dof != .none) {
         std.debug.print("  ao pipelines: {d}\n", .{drawer.aoInfo().pipelines});
@@ -1653,4 +1899,222 @@ fn checkEffects(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscree
     std.debug.print("crowd-demo effects check: passed (ao {s}, dof {s}; luma {d} vs {d} off, detail {d} vs {d} off; {d} AO bytes, {d} DOF bytes)\n", .{
         if (demo.ao) "on" else "off", @tagName(demo.dof), on.luma, off.luma, on.detail, off.detail, stats.ao_bytes, stats.dof_bytes,
     });
+}
+
+fn lumaOf(p: [3]u8) i32 {
+    return @divTrunc(2 * @as(i32, p[0]) + 5 * @as(i32, p[1]) + @as(i32, p[2]), 8);
+}
+
+fn colorDist(p: [3]u8, q: [3]u8) i32 {
+    var sum: i32 = 0;
+    for (p, q) |u, v| sum += @intCast(@abs(@as(i16, u) - @as(i16, v)));
+    return sum;
+}
+
+/// Mean pixel of the (2r+1)-square window around (x, y), clamped to the frame.
+fn windowMean(px: []const u8, w: usize, h: usize, x: f32, y: f32, r: usize) [3]u8 {
+    const cx: usize = @intFromFloat(std.math.clamp(x, @as(f32, @floatFromInt(r)), @as(f32, @floatFromInt(w - r - 1))));
+    const cy: usize = @intFromFloat(std.math.clamp(y, @as(f32, @floatFromInt(r)), @as(f32, @floatFromInt(h - r - 1))));
+    var sum = [3]u32{ 0, 0, 0 };
+    var n: u32 = 0;
+    for (cy - r..cy + r + 1) |yy| for (cx - r..cx + r + 1) |xx| {
+        const p = pixelAt(px, w, xx, yy);
+        for (&sum, p) |*acc, c| acc.* += c;
+        n += 1;
+    };
+    return .{ @intCast(sum[0] / n), @intCast(sum[1] / n), @intCast(sum[2] / n) };
+}
+
+fn meanLuma(px: []const u8) f64 {
+    var sum: f64 = 0;
+    var i: usize = 0;
+    while (i < px.len) : (i += 4) sum += @floatFromInt(lumaOf(px[i..][0..3].*));
+    return sum / @as(f64, @floatFromInt(px.len / 4));
+}
+
+/// The mean colour change the fog makes at floor points on a grid around the middle (skipping the ones near a hero): how much of the
+/// floor the fog hides, as seen from the camera of the last shot.
+fn floorGap(demo: *Demo, on: []const u8, off: []const u8, w: usize, h: usize, t: f32) f64 {
+    const cam = demo.camera();
+    const vp: g3.Viewport = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
+    var sum: f64 = 0;
+    var n: f64 = 0;
+    for ([_]f32{ -4, -2, 0, 2, 4 }) |gx| for ([_]f32{ -4, -2, 0, 2, 4 }) |gz| {
+        var near_hero = false;
+        for (0..gf_heroes) |i| {
+            const hp = gfHeroPath(i, t);
+            if ((hp.x - gx) * (hp.x - gx) + (hp.z - gz) * (hp.z - gz) < 2.5 * 2.5) near_hero = true;
+        }
+        for (gf_boxes) |b| if ((b[0] - gx) * (b[0] - gx) + (b[1] - gz) * (b[1] - gz) < 2.5 * 2.5) {
+            near_hero = true;
+        };
+        const at = cam.project(Vec3.init(gx, 0, gz), vp) orelse continue;
+        if (near_hero or at.x < 4 or at.y < 4 or at.x > @as(f32, @floatFromInt(w)) - 5 or at.y > @as(f32, @floatFromInt(h)) - 5) continue;
+        sum += @floatFromInt(colorDist(windowMean(on, w, h, at.x, at.y, 2), windowMean(off, w, h, at.x, at.y, 2)));
+        n += 1;
+    };
+    return if (n > 0) sum / n else 0;
+}
+
+const GroundShot = struct { t: f32, off: bool = false, sun_lit: bool = true, carve: bool = true, carver: ?[2]f32 = null, field: ?gpu.Texture = null, pitch: ?f32 = null, yaw: ?f32 = null };
+
+fn groundShot(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, shot: GroundShot) !void {
+    demo.effects_off = shot.off;
+    demo.gf_over = .{ .pitch = shot.pitch, .yaw = shot.yaw, .sun_lit = shot.sun_lit, .carve_lantern = shot.carve, .carver = shot.carver, .field = shot.field };
+    _ = try drawer.render(target.*, try demo.frame(shot.t));
+    try drawer.wait();
+    try target.readRgba(px);
+}
+
+const ShadowProbe = struct { drop: i32, lit: [3]u8, shadowed: [3]u8 };
+
+/// The box whose shadow, 0.4 m up, lies on the thickest fog: its pixel with the sun's shadow on the fog and with it off (`sun_lit = false`).
+fn shadowProbe(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, other: []u8, t: f32) !ShadowProbe {
+    const w: usize = target.width;
+    const h: usize = target.height;
+    const vp: g3.Viewport = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
+    const yaw: ?f32 = if (demo.iso) null else 0.9;
+    const pitch: f32 = 50.0 * std.math.pi / 180.0;
+    const sun = Vec3.init(gf_sun[0], gf_sun[1], gf_sun[2]).normalize(Vec3.unit_y);
+    try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = pitch, .yaw = yaw, .carve = false });
+    try groundShot(drawer, target, demo, other, .{ .t = t, .pitch = pitch, .yaw = yaw, .carve = false, .sun_lit = false });
+    var out: ShadowProbe = .{ .drop = -1000, .lit = .{ 0, 0, 0 }, .shadowed = .{ 0, 0, 0 } };
+    for (gf_boxes) |box| {
+        const top = Vec3.init(box[0], box[3], box[1]);
+        const shadow_at = top.add(sun.scale((0.4 - top.y) / sun.y));
+        const at = demo.camera().project(shadow_at, vp) orelse continue;
+        const l = windowMean(other, w, h, at.x, at.y, 3);
+        const sd = windowMean(px, w, h, at.x, at.y, 3);
+        const drop = @as(i32, lumaOf(l)) - @as(i32, lumaOf(sd));
+        if (drop > out.drop) out = .{ .drop = drop, .lit = l, .shadowed = sd };
+    }
+    return out;
+}
+
+const HeroFog = struct { feet: usize, heads: usize };
+
+/// Renders the frame at `t` with and without the fog and counts the heroes whose foot pixel the fog changed and whose head pixel it changed.
+fn heroesInFog(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, off: []u8, t: f32, pitch: f32) !HeroFog {
+    const w: usize = target.width;
+    const h: usize = target.height;
+    const vp: g3.Viewport = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
+    const yaw: ?f32 = if (demo.iso) null else 0.9;
+    try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = pitch, .yaw = yaw });
+    try groundShot(drawer, target, demo, off, .{ .t = t, .off = true, .pitch = pitch, .yaw = yaw });
+    const cam = demo.camera();
+    var out: HeroFog = .{ .feet = 0, .heads = 0 };
+    for (0..gf_heroes) |i| {
+        const hero = gfHeroPath(i, t);
+        const foot = cam.project(Vec3.init(hero.x, 0.12, hero.z), vp) orelse return error.CheckFailed;
+        const head = cam.project(Vec3.init(hero.x, 1.1, hero.z), vp) orelse return error.CheckFailed;
+        const foot_gap = colorDist(windowMean(px, w, h, foot.x, foot.y, 1), windowMean(off, w, h, foot.x, foot.y, 1));
+        const head_gap = colorDist(windowMean(px, w, h, head.x, head.y, 1), windowMean(off, w, h, head.x, head.y, 1));
+        if (foot_gap > 20) out.feet += 1;
+        if (head_gap > 6) out.heads += 1;
+    }
+    return out;
+}
+
+/// `--ground-fog`: the fog runs, is deterministic and animated, differs from the same frame without it,
+/// covers a hero's feet but not its head, is darkened by the sun's shadow, has a hole where a carver is and takes a disturbance texture.
+fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
+    const w: usize = target.width;
+    const h: usize = target.height;
+    const vp: g3.Viewport = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
+    const px = try a.alloc(u8, w * h * 4);
+    defer a.free(px);
+    const off = try a.alloc(u8, px.len);
+    defer a.free(off);
+    const other = try a.alloc(u8, px.len);
+    defer a.free(other);
+    defer demo.gf_over = .{};
+    // A camera that sees the heroes from the side, 22 degrees down (orthographic: its own 35).
+    const view_pitch: f32 = 22.0 * std.math.pi / 180.0;
+    // One fixed picture: the demo's noise seed at `gf_check_time`.
+    const t: f32 = gf_check_time;
+    try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
+    const stats = drawer.scene3dStats();
+    try expect(drawer.hdrActive(), "the HDR world target is active");
+    try expect(stats.ground_fog_scenes == 1 and stats.fog_scenes == 0 and stats.distance_fog_scenes == 0, "one ground-fogged scene and no other fog");
+    try expect(stats.skinned == gf_heroes, "the heroes are drawn");
+    try expect(stats.shadow_views >= 2, "the sun's cascades are rendered");
+    // Deterministic, and animated by the time input.
+    try groundShot(drawer, target, demo, other, .{ .t = t, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
+    try expect(pixelHash(px) == pixelHash(other), "the same time renders the same pixels");
+    try groundShot(drawer, target, demo, other, .{ .t = t + 0.5, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
+    try expect(pixelHash(px) != pixelHash(other), "a later time renders different pixels");
+    // Differs from off, and off is the plain scene.
+    try groundShot(drawer, target, demo, off, .{ .t = t, .off = true, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
+    try expect(drawer.scene3dStats().ground_fog_scenes == 0, "off means no fog");
+    try expect(pixelHash(px) != pixelHash(off), "the fog changes the picture");
+    try expect(meanLuma(px) > meanLuma(off) + 1.0, "the fog brightens the dark floor");
+
+    // The heroes' feet and heads: the fog covers the feet of most of them (the pixel changed), never a head (it did not).
+    const submerged = try heroesInFog(drawer, target, demo, px, off, t, view_pitch);
+    try expect(submerged.feet >= 1, "a hero's feet are submerged in the fog");
+    try expect(submerged.heads == 0, "a hero's head is above the fog");
+
+    // A carver clears a hole: at the floor spot where the fog is thickest (found on a grid, away from the heroes) the fogged view is
+    // far from the unfogged one, and with a carver there it is close to it.
+    const hole_pitch: f32 = 62.0 * std.math.pi / 180.0;
+    const yaw: ?f32 = if (demo.iso) null else 0.9;
+    try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = hole_pitch, .yaw = yaw, .carve = false });
+    try groundShot(drawer, target, demo, off, .{ .t = t, .off = true, .pitch = hole_pitch, .yaw = yaw });
+    const hole_cam = demo.camera();
+    var spot_at = [2]f32{ 0, 0 };
+    var spot_gap: i32 = -1;
+    for ([_]f32{ -4, -2, 0, 2, 4 }) |gx| for ([_]f32{ -4, -2, 0, 2, 4 }) |gz| {
+        var near_hero = false;
+        for (0..gf_heroes) |i| {
+            const hp = gfHeroPath(i, t);
+            if ((hp.x - gx) * (hp.x - gx) + (hp.z - gz) * (hp.z - gz) < 2.5 * 2.5) near_hero = true;
+        }
+        const at = hole_cam.project(Vec3.init(gx, 0, gz), vp) orelse continue;
+        if (near_hero) continue;
+        const gap = colorDist(windowMean(px, w, h, at.x, at.y, 3), windowMean(off, w, h, at.x, at.y, 3));
+        if (gap > spot_gap) {
+            spot_gap = gap;
+            spot_at = .{ gx, gz };
+        }
+    };
+    try expect(spot_gap >= 12, "the fog is thick enough somewhere on the floor");
+    try groundShot(drawer, target, demo, other, .{ .t = t, .pitch = hole_pitch, .yaw = yaw, .carve = false, .carver = spot_at });
+    const spot = hole_cam.project(Vec3.init(spot_at[0], 0, spot_at[1]), vp) orelse return expect(false, "the carved spot is on screen");
+    const hole = windowMean(other, w, h, spot.x, spot.y, 3);
+    const plain = windowMean(px, w, h, spot.x, spot.y, 3);
+    const clear_floor = windowMean(off, w, h, spot.x, spot.y, 3);
+    try expect(colorDist(hole, clear_floor) * 4 < colorDist(plain, clear_floor), "a carver clears a hole in the fog");
+
+    // The disturbance texture (the slot G3-5's field feeds): all rest (R = 0) is the fog with no carvers; all cleared (R = 1) is the
+    // plain scene; the carvers are ignored while it is set.
+    {
+        var rest: [256]u8 = @splat(0);
+        var cleared: [256]u8 = undefined;
+        for (0..64) |i| cleared[i * 4 ..][0..4].* = .{ 255, 0, 0, 255 };
+        for (0..64) |i| rest[i * 4 + 3] = 255;
+        const rest_tex = try drawer.loadRgba(&rest, 8, 8, 32);
+        defer drawer.releaseTexture(rest_tex);
+        const cleared_tex = try drawer.loadRgba(&cleared, 8, 8, 32);
+        defer drawer.releaseTexture(cleared_tex);
+        const fog_pitch: f32 = view_pitch;
+        const fyaw: ?f32 = if (demo.iso) null else 0.9;
+        try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = fog_pitch, .yaw = fyaw, .carve = false });
+        try groundShot(drawer, target, demo, other, .{ .t = t, .pitch = fog_pitch, .yaw = fyaw, .field = rest_tex });
+        try expect(pixelHash(px) == pixelHash(other), "a texture at rest is the fog without carvers");
+        try groundShot(drawer, target, demo, other, .{ .t = t, .pitch = fog_pitch, .yaw = fyaw, .field = cleared_tex });
+        try groundShot(drawer, target, demo, off, .{ .t = t, .off = true, .pitch = fog_pitch, .yaw = fyaw });
+        try expect(meanLuma(other) < meanLuma(off) + 0.35 and meanLuma(px) > meanLuma(other) + 0.5, "a cleared texture is the scene without fog");
+    }
+
+    // The sun's shadow: a box's shadow falls on the fog's surface (0.4 m up) and darkens it against the same frame with the shadow off.
+    const probe = try shadowProbe(drawer, target, demo, px, other, t);
+    const lit = probe.lit;
+    const shadowed = probe.shadowed;
+    try expect(demo.iso or lumaOf(shadowed) + 1 < lumaOf(lit), "the sun's shadow darkens the fog");
+    try expect(demo.iso or meanLuma(px) + 0.05 < meanLuma(other), "shadows darken the fog overall");
+
+    std.debug.print("crowd-demo ground fog check ({s}): passed ({d} of {d} heroes submerged; hole {any} vs {any} vs {any} clear; shadow {any} vs {any} lit", .{
+        if (demo.iso) "iso" else "perspective", submerged.feet, gf_heroes, hole, plain, clear_floor, shadowed, lit,
+    });
+    std.debug.print(")\n", .{});
 }

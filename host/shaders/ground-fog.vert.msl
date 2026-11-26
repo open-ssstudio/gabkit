@@ -1,0 +1,133 @@
+// GabKit source SHA-256: 0c12a7dd3e76b7a6e151a0190a57750e4c96c5d8e02b2da8f1dc7a30eb37fb91
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct ClassicFog
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct Fog
+{
+    float4x4 view_proj;
+    float4 grid;
+    float4 look;
+    float4 drift;
+    float4 cover;
+    float4 disc;
+    float4 tint;
+    float4 shading;
+    float4 eye;
+    float4 fwd;
+    float4 clip_map;
+    float4 screen;
+    float4 sun;
+    float4 sun_color;
+    float4 sky;
+    float4 ground;
+    float4 field;
+    float4 carver[8];
+    uint4 lit_info;
+    float4 sun_shadow;
+    float4 splits;
+    float4 shadow_bias;
+    ClassicFog dfog;
+};
+
+struct main0_out
+{
+    float3 v_world [[user(locn0)]];
+    float4 gl_Position [[position]];
+};
+
+static inline __attribute__((always_inline))
+float noiseAt(thread const float2& uv, texture2d<float> t_noise, sampler t_noiseSmplr)
+{
+    return t_noise.sample(t_noiseSmplr, uv, level(0.0)).x;
+}
+
+static inline __attribute__((always_inline))
+float fogDepth(thread const float2& world_xz, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _41, texture2d<float> t_disturb, sampler t_disturbSmplr)
+{
+    float carved = 0.0;
+    float2 fuv = (world_xz - _41.field.xy) * _41.field.zw;
+    bool _58 = _41.field.z > 0.0;
+    bool _64;
+    if (_58)
+    {
+        _64 = fuv.x >= 0.0;
+    }
+    else
+    {
+        _64 = _58;
+    }
+    bool _71;
+    if (_64)
+    {
+        _71 = fuv.x <= 1.0;
+    }
+    else
+    {
+        _71 = _64;
+    }
+    bool _78;
+    if (_71)
+    {
+        _78 = fuv.y >= 0.0;
+    }
+    else
+    {
+        _78 = _71;
+    }
+    bool _84;
+    if (_78)
+    {
+        _84 = fuv.y <= 1.0;
+    }
+    else
+    {
+        _84 = _78;
+    }
+    if (_84)
+    {
+        carved = t_disturb.sample(t_disturbSmplr, fuv, level(0.0)).x;
+    }
+    int carvers = int(_41.screen.w);
+    for (int i = 0; i < carvers; i++)
+    {
+        float4 c = _41.carver[i];
+        carved = fast::max(carved, c.w * (1.0 - smoothstep(0.0, c.z, distance(world_xz, c.xy))));
+    }
+    float2 p = world_xz * _41.look.z;
+    float2 param = p + _41.drift.xy;
+    float2 param_1 = (p * 1.7000000476837158203125) + _41.drift.zw;
+    float n = (noiseAt(param, t_noise, t_noiseSmplr) * 0.60000002384185791015625) + (noiseAt(param_1, t_noise, t_noiseSmplr) * 0.4000000059604644775390625);
+    float hills = smoothstep(0.20000000298023223876953125, 0.800000011920928955078125, n);
+    float2 param_2 = (world_xz * _41.look.w) + _41.cover.xy;
+    float coverage = smoothstep(_41.cover.z, _41.cover.z + _41.cover.w, noiseAt(param_2, t_noise, t_noiseSmplr));
+    float edge = 1.0 - smoothstep(_41.disc.z - _41.disc.w, _41.disc.z, distance(world_xz, _41.disc.xy));
+    float amount = (fast::clamp(1.0 - carved, 0.0, 2.0) * edge) * coverage;
+    return (_41.look.x * amount) * mix(0.4000000059604644775390625, 1.2000000476837158203125, hills);
+}
+
+vertex main0_out main0(constant Fog& _41 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    uint side = uint(_41.grid.w) + 1u;
+    uint id = uint(int(gl_VertexIndex));
+    float2 cell = float2(float(id % side), float(id / side));
+    float2 xz = _41.grid.xy + (((cell / float2(_41.grid.w)) - float2(0.5)) * _41.grid.z);
+    float2 param = xz;
+    float3 world = float3(xz.x, (_41.look.y + 0.0199999995529651641845703125) + fogDepth(param, t_noise, t_noiseSmplr, _41, t_disturb, t_disturbSmplr), xz.y);
+    out.v_world = world;
+    out.gl_Position = _41.view_proj * float4(world, 1.0);
+    return out;
+}

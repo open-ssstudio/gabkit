@@ -91,6 +91,16 @@ pub const FogModulation3d = s3.FogModulation;
 pub const FogQuality3d = s3.FogQuality;
 pub const FogHint3d = s3.FogHint;
 pub const DistanceFog3d = s3.DistanceFog3d;
+pub const GroundFog3d = s3.GroundFog3d;
+pub const GroundFogCarver3d = s3.GroundFogCarver;
+pub const GroundFogField3d = s3.GroundFogField;
+pub const GroundFogHint3d = s3.GroundFogHint;
+pub const ground_fog_max_carvers = s3.ground_fog_max_carvers;
+/// The ground fog's CPU half, which the tests pin: its seamless noise texture (`ground_fog_noise_size` squared bytes for a seed) and the
+/// grid's index list for `res` quads a side.
+pub const ground_fog_noise = s3.State.groundFogNoise;
+pub const ground_fog_noise_size = s3.State.gfog_noise_size;
+pub const ground_fog_indices = s3.State.groundFogIndices;
 pub const DistanceFogCurve3d = s3.DistanceFogCurve;
 pub const DistanceFogMetric3d = s3.DistanceFogMetric;
 pub const FogState3d = s3.FogState;
@@ -4042,6 +4052,20 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         try drawer.scene.prepareSoft(drawer.device, hint);
+    }
+
+    /// Builds what scenes with `Scene3d.ground_fog` need, now: the noise texture, the grid's index buffer for `hint.resolution` and the
+    /// ground fog pipelines (with the sun shadow when `hint.shadows`; call `prepareLights` for its atlas), so the first fogged frame
+    /// creates nothing (docs/3d.md "Ground fog (G3-4d)"). It calls `prepare3d` first; call it again after the swapchain format is known
+    /// if the first call ran before the window's first frame. Frame boundary only (`error.Scene3dPreparedWhileComposing`); idempotent;
+    /// a no-op on a headless drawer.
+    pub fn prepareGroundFog(drawer: *Drawer, hint: GroundFogHint3d) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.prepare3d();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.prepareGroundFog(drawer.device, hint);
     }
 
     /// The depth texture of the frame's scene with `Scene3d.soft_particles`, which the effects layers after its pass sample; null
