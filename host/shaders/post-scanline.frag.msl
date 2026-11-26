@@ -1,0 +1,42 @@
+// GabKit source SHA-256: 90cdeb8f470ee0eeb7fa1212f014ca54e6bbb57d38c598020728a4ac248c085f
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
+
+struct Params
+{
+    float4 tint;
+    float4 scan;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 uv [[user(locn0)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _25 [[buffer(0)]], texture2d<float> scene [[texture(0)]], sampler sceneSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float3 c = scene.sample(sceneSmplr, in.uv).xyz;
+    c = mix(c, _25.tint.xyz, float3(_25.tint.w));
+    float row = floor(in.uv.y * _25.scan.z);
+    float on = float(mod(row, _25.scan.y) < 1.0);
+    c *= (1.0 - (_25.scan.x * on));
+    out.pixel = float4(c, 1.0);
+    return out;
+}

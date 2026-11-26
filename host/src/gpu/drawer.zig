@@ -133,6 +133,17 @@ pub const Scene3dStats = s3.Stats;
 /// GPU code shares with the drawer (docs/3d.md "Environment module hooks").
 pub const hooks3d = @import("hooks3d.zig");
 pub const SceneEffect3d = hooks3d.SceneEffect;
+/// The shared kit of the renderer's hooks, and the post-processing hook (docs/host.md "Post-processing hooks"): `PostParams.effects` lists
+/// `PostEffect`s, which run by `PostStage` around the composite; `Drawer.preparePostEffect` builds what an effect draws with.
+pub const hook = @import("hook.zig");
+pub const hookpost = @import("hookpost.zig");
+pub const PostEffect = hookpost.PostEffect;
+pub const PostStage = hookpost.Stage;
+/// Example post effects (a shockwave and a scanline tint) written against the public hook files only.
+pub const post_examples = @import("post_examples.zig");
+
+/// What `Drawer.preparePostEffect` is told about the frames to come: the drawable's size in pixels the post targets are made for (0: none now).
+pub const PostHint = struct { drawable: [2]u32 = .{ 0, 0 } };
 
 /// One instanced sprite. Position is the sprite's pivot anchor in layer units.
 pub const SpriteInstance = extern struct {
@@ -895,7 +906,34 @@ const PostDraw = struct {
     bloom: bool,
     /// The bracket has a 3D scene with depth of field: the bloom and the composite read its result, when it ran, in place of the world target.
     dof: bool = false,
+    /// The composite runs into the look target (pixel-art mode, or a post effect follows it) and the primary pass draws that picture.
+    look: bool = false,
+    pixel_art: bool = false,
+    /// The chain's current texture while encoding: after the world-format effects (`hdr_cur`) and after the RGBA8 ones (`cur`); null before the
+    /// first one ran. Reset by `encodeFrame`; `encodeFx` and `encodeFinalIn` advance them.
+    hdr_cur: ?*sdl.SDL_GPUTexture = null,
+    cur: ?*sdl.SDL_GPUTexture = null,
 };
+
+/// An accepted post effect of the frame (`PostParams.effects`), listed in run order: the module's owner and vtable, and where its payload
+/// sits in `Drawer.fx_bytes`.
+const FxRef = struct { owner: *anyopaque, vtable: *const hookpost.VTable, stage: hookpost.Stage, order: i16, post_draw: u32, at: u32, len: u32 };
+
+/// What `acceptPostEffects` made of a bracket's effects: the accepted range of `Drawer.fx_list` per stage.
+const FxPlan = struct {
+    begin: [4]u32 = @splat(0),
+    end: [4]u32 = @splat(0),
+    /// The picture is scaled to the drawable's size before the `final` effects (pixel-art mode, or a world target that is not the drawable's size).
+    final_in: bool = false,
+
+    fn count(plan: FxPlan, stage: hookpost.Stage) u32 {
+        return plan.end[@intFromEnum(stage)] - plan.begin[@intFromEnum(stage)];
+    }
+};
+
+/// Capacity `preparePostEffect` reserves for effects and their payloads, so a game that prepares its modules allocates nothing in a frame.
+const fx_reserve = 8;
+const fx_payload_reserve = 16 << 10;
 
 /// Fingerprint every layer each frame and panic when contents changed without a revision bump: debug builds, or the
 /// host build option `check-revision`. Off (and free) otherwise.
@@ -1009,6 +1047,10 @@ pub const Stats = struct {
     light_passes: usize = 0,
     lights: usize = 0,
     lights_dropped: usize = 0,
+    /// Post effects (`PostParams.effects`) drawn this frame, and the ones skipped because a target or pipeline was missing (not prepared:
+    /// `Drawer.preparePostEffect`) or the effect declined while drawing. Both 0 without effects.
+    post_effects: usize = 0,
+    post_effects_skipped: usize = 0,
 };
 
 /// What the drawer can observe about the window swapchain through SDL 3.4, which exposes neither
@@ -1155,6 +1197,14 @@ pub const Drawer = struct {
     external_draws: std.ArrayList(ExternalLayer) = .empty,
     /// Post composites of the frame being prepared (`Run.post` indexes it) and the post state: tier, targets.
     post_draws: std.ArrayList(PostDraw) = .empty,
+    /// The accepted post effects of the frame in run order, their payloads (`hook.PayloadWriter`) and the scratch of the sort. Cleared each
+    /// frame; a frame without effects never touches them. Grown once on the first frame with effects, or by `preparePostEffect`.
+    fx_list: std.ArrayList(FxRef) = .empty,
+    fx_bytes: std.ArrayListAligned(u8, .@"16") = .empty,
+    fx_order: std.ArrayList(u32) = .empty,
+    /// Effects drawn and skipped by the last encoded frame (`Stats.post_effects`, `post_effects_skipped`).
+    fx_drawn: u32 = 0,
+    fx_skipped: u32 = 0,
     post: postfx.State = .{},
     /// The prepared frame has a world pass: `ensurePost` makes its targets before the command buffer.
     frame_post: bool = false,
@@ -1401,6 +1451,9 @@ pub const Drawer = struct {
         drawer.particle_scratch.deinit(drawer.allocator);
         drawer.external_draws.deinit(drawer.allocator);
         drawer.post_draws.deinit(drawer.allocator);
+        drawer.fx_list.deinit(drawer.allocator);
+        drawer.fx_bytes.deinit(drawer.allocator);
+        drawer.fx_order.deinit(drawer.allocator);
         drawer.frame_materials.deinit(drawer.allocator);
         for (drawer.materials.owned) |bytes| drawer.allocator.free(bytes);
         drawer.command_positions.deinit(drawer.allocator);
@@ -2373,6 +2426,9 @@ pub const Drawer = struct {
         drawer.particle_scratch.clearRetainingCapacity();
         drawer.external_draws.clearRetainingCapacity();
         drawer.post_draws.clearRetainingCapacity();
+        drawer.fx_list.clearRetainingCapacity();
+        drawer.fx_bytes.clearRetainingCapacity();
+        drawer.post.fx_frame = .{};
         drawer.frame_post = false;
         drawer.frame_dof = false;
         if (drawer.frame_materials.items.len > 1) @memset(&drawer.material_index, 0);
@@ -2669,20 +2725,90 @@ pub const Drawer = struct {
         const at = drawer.batch.run_count;
         const dof = drawer.frame_dof;
         drawer.frame_dof = false;
+        const pixel_art = postfx.pixelArt(config, main.height);
+        // The effects are accepted (CPU) before the passes are listed: their stages say where each goes.
+        const plan: FxPlan = if (params.effects.len != 0 and drawer.post.on()) try drawer.acceptPostEffects(params.effects, index, size, main, pixel_art) else .{};
+        const through_look = pixel_art or plan.count(.ldr) + plan.count(.final) != 0;
         if (dof) drawer.passes.appendAssumeCapacity(.{ .post = .dof, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
+        drawer.appendFx(plan, .hdr_scene, at, index);
         for (0..levels) |i| drawer.passes.appendAssumeCapacity(.{ .post = .{ .down = @intCast(i) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
         var i: usize = levels;
         while (i > 1) {
             i -= 1;
             drawer.passes.appendAssumeCapacity(.{ .post = .{ .up = @intCast(i - 1) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
         }
-        // Pixel-art mode: the chain runs at the world target's size into the look target, the primary pass only upscales it.
-        if (postfx.pixelArt(config, main.height))
+        drawer.appendFx(plan, .hdr_pre_composite, at, index);
+        // Pixel-art mode, or an effect after the composite: the chain runs at the world target's size into the look target, the primary pass only upscales or copies it.
+        if (through_look)
             drawer.passes.appendAssumeCapacity(.{ .post = .resolve, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
+        drawer.appendFx(plan, .ldr, at, index);
+        if (plan.final_in) drawer.passes.appendAssumeCapacity(.{ .post = .final_in, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
+        drawer.appendFx(plan, .final, at, index);
         active.* = .{ .clear = if (main_started.*) null else clear, .first_run = at };
         drawer.batch.beginPass(main.width, main.height);
-        drawer.post_draws.appendAssumeCapacity(.{ .params = params, .bloom = levels != 0, .dof = dof });
+        var stored = params;
+        stored.effects = &.{};
+        drawer.post_draws.appendAssumeCapacity(.{ .params = stored, .bloom = levels != 0, .dof = dof, .look = through_look, .pixel_art = pixel_art });
         drawer.batch.postRun(drawer.solid.?, index);
+    }
+
+    /// Offers the bracket's effects, in stage, order and list order, to their owners (`accept`, CPU only) and lists those that draw in
+    /// `fx_list` with their payloads. Records which post targets the frame needs. A failure leaves none of this bracket's.
+    fn acceptPostEffects(drawer: *Drawer, list: []const hookpost.PostEffect, index: u32, size: [2]u32, main: Target, pixel_art: bool) !FxPlan {
+        const begin = drawer.fx_list.items.len;
+        const bytes_begin = drawer.fx_bytes.items.len;
+        errdefer {
+            drawer.fx_list.shrinkRetainingCapacity(begin);
+            drawer.fx_bytes.shrinkRetainingCapacity(bytes_begin);
+        }
+        try drawer.fx_order.resize(drawer.allocator, list.len);
+        hook.sortedIndices(list, drawer.fx_order.items);
+        const hdr = drawer.post.wantsHdr();
+        var plan: FxPlan = .{};
+        const drawable: [2]u32 = .{ main.width, main.height };
+        plan.final_in = pixel_art or size[0] != drawable[0] or size[1] != drawable[1];
+        for (drawer.fx_order.items) |k| {
+            const e = list[k];
+            if (std.debug.runtime_safety) std.debug.assert(e.vtable.tag == e.tag);
+            const on_world = e.stage.onWorld();
+            const params: hookpost.AcceptParams = .{
+                .stage = e.stage,
+                .size = if (e.stage == .final and plan.final_in) drawable else size,
+                .format = if (on_world and hdr) postfx.hdr_format else dev.rgba,
+                .format_slot = if (on_world and hdr) hook.slot_hdr else hook.slot_rgba8,
+                .hdr = hdr,
+                .pixel_art = pixel_art,
+                .drawable = drawable,
+                .index = index,
+            };
+            const at = drawer.fx_bytes.items.len;
+            const draws = try e.vtable.accept(e.owner, e.settings, &params, .{ .list = &drawer.fx_bytes, .a = drawer.allocator });
+            if (!draws) {
+                drawer.fx_bytes.shrinkRetainingCapacity(at);
+                continue;
+            }
+            const slot = drawer.fx_list.items.len;
+            try drawer.fx_list.append(drawer.allocator, .{ .owner = e.owner, .vtable = e.vtable, .stage = e.stage, .order = e.order, .post_draw = index, .at = @intCast(at), .len = @intCast(drawer.fx_bytes.items.len - at) });
+            const st = @intFromEnum(e.stage);
+            if (plan.end[st] == plan.begin[st]) plan.begin[st] = @intCast(slot);
+            plan.end[st] = @intCast(slot + 1);
+        }
+        const want: postfx.FxWant = .{
+            .hdr = plan.count(.hdr_scene) + plan.count(.hdr_pre_composite) != 0,
+            .look = plan.count(.ldr) + plan.count(.final) != 0,
+            .ldr = plan.count(.ldr) != 0 or (plan.count(.final) != 0 and !plan.final_in),
+            .final = plan.count(.final) != 0 and plan.final_in,
+        };
+        plan.final_in = plan.final_in and plan.count(.final) != 0;
+        drawer.post.fx_frame = drawer.post.fx_frame.merge(want);
+        return plan;
+    }
+
+    /// Lists the passes of one stage's accepted effects.
+    fn appendFx(drawer: *Drawer, plan: FxPlan, stage: hookpost.Stage, at: usize, index: u32) void {
+        const st = @intFromEnum(stage);
+        for (plan.begin[st]..plan.end[st]) |k|
+            drawer.passes.appendAssumeCapacity(.{ .post = .{ .fx = @intCast(k) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
     }
 
     /// The first `lights` layer before the next `post` in `layers` (the rest of an open bracket), if any.
@@ -2792,6 +2918,7 @@ pub const Drawer = struct {
         // The HDR pipelines come first: a setPostConfig made while composing could not build them.
         drawer.prepareHdr();
         try drawer.post.ensure(drawer.device, width, height);
+        try drawer.post.ensureFx(drawer.device);
         if (drawer.light_frame != null) try drawer.light.ensure(drawer.device, drawer.post.width, drawer.post.height, drawer.post.hdr);
     }
 
@@ -2855,6 +2982,8 @@ pub const Drawer = struct {
             .down, .up => |level| drawer.post.mips[level],
             .resolve => drawer.post.look,
             .dof => drawer.scene.dofTexture(),
+            // The effects pick their own pair (`encodeFx`).
+            .fx, .final_in => null,
         };
     }
 
@@ -2889,7 +3018,7 @@ pub const Drawer = struct {
     fn countPostPasses(drawer: *const Drawer) usize {
         var n: usize = drawer.post_draws.items.len;
         for (drawer.passes.items) |pass| switch (pass.post) {
-            .down, .up, .resolve, .dof => n += 1,
+            .down, .up, .resolve, .dof, .fx, .final_in => n += 1,
             else => {},
         };
         return n;
@@ -3419,6 +3548,8 @@ pub const Drawer = struct {
         var scratch_instances: usize = 0;
         var external_layers: usize = 0;
         var post_layers: usize = 0;
+        var fx_total: usize = 0;
+        var fx_most: usize = 0;
         for (layers) |layer| switch (layer) {
             .world => |commands| quads = try std.math.add(usize, quads, commands.len),
             // An instanced run takes a run slot but no vertices.
@@ -3461,10 +3592,16 @@ pub const Drawer = struct {
                 passes = try std.math.add(usize, passes, 1);
             },
             // A world pass, up to `max_mips` down and `max_mips - 1` up passes, the pixel-art resolve and the resumed primary pass.
-            .post => {
+            .post => |params| {
                 quads = try std.math.add(usize, quads, 1);
                 passes = try std.math.add(usize, passes, 2 * postfx.max_mips + 3);
                 post_layers += 1;
+                // The effects' passes and the scaling pass before the `final` ones.
+                if (params.effects.len != 0) {
+                    passes = try std.math.add(usize, passes, params.effects.len + 1);
+                    fx_total = try std.math.add(usize, fx_total, params.effects.len);
+                    fx_most = @max(fx_most, params.effects.len);
+                }
             },
         };
         // A registered 3D view takes one pass per UI view command; the table is small and fixed.
@@ -3481,6 +3618,10 @@ pub const Drawer = struct {
         try drawer.particle_scratch.ensureTotalCapacity(drawer.allocator, scratch_instances);
         try drawer.external_draws.ensureTotalCapacity(drawer.allocator, external_layers);
         try drawer.post_draws.ensureTotalCapacity(drawer.allocator, post_layers);
+        if (fx_total != 0) {
+            try drawer.fx_list.ensureTotalCapacity(drawer.allocator, fx_total);
+            try drawer.fx_order.ensureTotalCapacity(drawer.allocator, fx_most);
+        }
         if (quads > drawer.batch.vertices.len / 4) {
             const capacity = @max(quads, drawer.batch.vertices.len / 2);
             const vertex_bytes = std.math.cast(u32, try std.math.mul(usize, capacity, 4 * @sizeOf(batch.Vertex))) orelse
@@ -4076,6 +4217,42 @@ pub const Drawer = struct {
         try drawer.scene.prepareEffect(drawer.device, owner, ensure, viewport);
     }
 
+    /// The target formats a post effect's `ensure` builds for, by format slot (`hook.EnsureParams`): RGBA8, the swapchain's and the HDR world's
+    /// (invalid: not built yet).
+    fn postFormats(drawer: *const Drawer) [hook.slot_count]sdl.SDL_GPUTextureFormat {
+        return .{
+            dev.rgba,
+            drawer.swapchain_format,
+            if (drawer.hdr_ready) postfx.hdr_format else sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
+        };
+    }
+
+    /// Builds what a post effect draws with, now (docs/host.md "Post-processing hooks"): the HDR pipelines when the config asks for HDR,
+    /// `ensure` of the effect's owner inside the frame-boundary marker (its pipelines for the formats the drawer has built: call it again
+    /// after the swapchain format is known if the first call ran before the window's first frame), the reserve for the frame's effect lists,
+    /// and the targets of the effect's stage for a drawable of `hint.drawable` (0: made when a frame first draws it, at its boundary).
+    /// An effect that was not prepared is skipped and counted (`Stats.post_effects_skipped`), never created while a frame records.
+    /// Frame boundary only (`error.PostPreparedWhileComposing`); needs `enablePost` (`error.PostNotEnabled`); a no-op on a headless drawer.
+    pub fn preparePostEffect(drawer: *Drawer, effect: PostEffect, hint: PostHint) !void {
+        if (dev.Guard.composing()) return error.PostPreparedWhileComposing;
+        if (std.debug.runtime_safety) std.debug.assert(effect.vtable.tag == effect.tag);
+        if (drawer.headless) return;
+        if (!drawer.post.enabled) return error.PostNotEnabled;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        drawer.prepareHdr();
+        try effect.vtable.ensure(effect.owner, &.{ .device = drawer.device, .formats = drawer.postFormats() });
+        try drawer.fx_list.ensureTotalCapacity(drawer.allocator, fx_reserve);
+        try drawer.fx_order.ensureTotalCapacity(drawer.allocator, fx_reserve);
+        try drawer.fx_bytes.ensureTotalCapacity(drawer.allocator, fx_payload_reserve);
+        try drawer.passes.ensureTotalCapacity(drawer.allocator, drawer.passes.capacity + fx_reserve + 1);
+        drawer.post.fx_sticky = drawer.post.fx_sticky.merge(postfx.FxWant.forStage(effect.stage));
+        if (hint.drawable[0] != 0 and hint.drawable[1] != 0 and drawer.post.on()) {
+            try drawer.post.ensure(drawer.device, hint.drawable[0], hint.drawable[1]);
+            try drawer.post.ensureFx(drawer.device);
+        }
+    }
+
     /// The depth texture of the frame's scene with `Scene3d.soft_particles`, which the effects layers after its pass sample; null
     /// when the frame has none, and for a layer drawn before that pass (its fade is then off).
     pub fn softDepth(drawer: *const Drawer) ?*sdl.SDL_GPUTexture {
@@ -4486,6 +4663,16 @@ pub const Drawer = struct {
                     digest.value(.{ resolved.hdr, resolved.effects.grain, resolved.effects.posterize, resolved.effects.tonemap }, 1);
                 }
             }
+            // The effects add to the digest only when the frame has some: what runs, where, in which order, with which record.
+            if (drawer.fx_list.items.len != 0) {
+                digest.add(0x706678);
+                digest.add(drawer.fx_list.items.len);
+                for (drawer.fx_list.items) |e| {
+                    digest.value(.{ e.vtable.tag, e.stage, e.order, e.post_draw, e.len }, 1);
+                    const words = std.mem.bytesAsSlice(u64, @as([]align(8) const u8, @alignCast(drawer.fx_bytes.items[e.at..][0..e.len])));
+                    for (words) |w| digest.add(w);
+                }
+            }
         }
         // The lights are in the vertices and runs above; the ambient colour and the light target's tier are not.
         if (drawer.light_frame) |lit| {
@@ -4673,6 +4860,8 @@ pub const Drawer = struct {
             .light_passes = drawer.countLightPasses(),
             .lights = drawer.lightsDrawn(),
             .lights_dropped = if (drawer.light_frame) |lit| lit.dropped else 0,
+            .post_effects = drawer.fx_drawn,
+            .post_effects_skipped = drawer.fx_skipped,
         };
         if (profiler.enabled) {
             const t = if (profile) |p| p.times else Profile.Times{};
@@ -4751,11 +4940,19 @@ pub const Drawer = struct {
             sdl.SDL_EndGPUCopyPass(copy);
         }
         var draws: usize = 0;
+        drawer.fx_drawn = 0;
+        drawer.fx_skipped = 0;
+        for (drawer.post_draws.items) |*d| {
+            d.hdr_cur = null;
+            d.cur = null;
+        }
         for (drawer.passes.items) |pass| {
             if (pass.post.isChain()) {
                 draws += switch (pass.post) {
                     .resolve => drawer.encodeResolve(cmd, pass),
                     .dof => drawer.scene.encodeDof(cmd, drawer.post.world.?),
+                    .fx => |k| drawer.encodeFx(cmd, drawer.slotIndex(slot), pass, k),
+                    .final_in => drawer.encodeFinalIn(cmd, pass),
                     else => drawer.encodeBloom(cmd, pass),
                 };
                 continue;
@@ -4866,10 +5063,108 @@ pub const Drawer = struct {
         return if (drawer.post.hdr and drawer.hdr_ready) drawer.hdr_pipelines else drawer.pipelines;
     }
 
-    /// The colour the bloom and the composite of `d` read: the depth of field's result when it ran this frame, else the world target.
+    /// The colour the bloom and the composite of `d` read: the last world-format effect's result, else the depth of field's when it ran
+    /// this frame, else the world target.
     fn postSource(drawer: *const Drawer, d: PostDraw) *sdl.SDL_GPUTexture {
+        if (d.hdr_cur) |t| return t;
+        return drawer.postBase(d);
+    }
+
+    /// The colour before any world-format effect: the depth of field's result when it ran this frame, else the world target.
+    fn postBase(drawer: *const Drawer, d: PostDraw) *sdl.SDL_GPUTexture {
         if (d.dof and drawer.scene.dof_ran) return drawer.scene.dofTexture().?;
         return drawer.post.world.?;
+    }
+
+    /// One post effect's pass (`PostParams.effects`): reads the chain's current texture of its stage, writes the stage's other texture of the
+    /// pair, and makes that the current one when the effect drew. The pairs are the world target and its partner (the world-format stages,
+    /// which never write the depth of field's texture), the look target and its partner (`ldr`, and `final` when no scaling pass ran) and the
+    /// two drawable-sized targets (`final` after `encodeFinalIn`). An effect with no target or pipeline is skipped and counted, never created.
+    fn encodeFx(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, frame_slot: usize, pass: RenderPass, k: u32) usize {
+        const ref = drawer.fx_list.items[k];
+        const d = &drawer.post_draws.items[pass.post_draw];
+        var input: *sdl.SDL_GPUTexture = undefined;
+        var target: *sdl.SDL_GPUTexture = undefined;
+        var size: [2]u32 = .{ drawer.post.width, drawer.post.height };
+        var format: sdl.SDL_GPUTextureFormat = dev.rgba;
+        var format_slot: usize = hook.slot_rgba8;
+        const found = switch (ref.stage) {
+            .hdr_scene, .hdr_pre_composite => blk: {
+                const partner = drawer.post.fx.hdr orelse break :blk false;
+                const base = drawer.post.world orelse break :blk false;
+                input = d.hdr_cur orelse drawer.postBase(d.*);
+                target = if (input == partner) base else partner;
+                format = drawer.post.worldTargetFormat();
+                if (drawer.post.hdr) format_slot = hook.slot_hdr;
+                break :blk true;
+            },
+            .ldr, .final => blk: {
+                const look = drawer.post.look orelse break :blk false;
+                input = d.cur orelse look;
+                if (drawer.finalIndex(input)) |i| {
+                    target = drawer.post.fx.final[1 - i] orelse break :blk false;
+                    size = drawer.post.fx.final_size;
+                } else {
+                    const partner = drawer.post.fx.ldr orelse break :blk false;
+                    target = if (input == look) partner else look;
+                }
+                break :blk true;
+            },
+        };
+        if (!found) {
+            drawer.fx_skipped += 1;
+            return 0;
+        }
+        const payload: []align(16) const u8 = @alignCast(drawer.fx_bytes.items[ref.at..][0..ref.len]);
+        const drew = ref.vtable.draw(ref.owner, payload, &.{
+            .cmd = cmd,
+            .frame_slot = frame_slot,
+            .stage = ref.stage,
+            .input = input,
+            .target = target,
+            .format = format,
+            .format_slot = format_slot,
+            .size = size,
+            .linear = drawer.samplers[1].?,
+            .nearest = drawer.samplers[0].?,
+        });
+        if (!drew) {
+            drawer.fx_skipped += 1;
+            return 0;
+        }
+        drawer.fx_drawn += 1;
+        if (ref.stage.onWorld()) d.hdr_cur = target else d.cur = target;
+        return 1;
+    }
+
+    /// The index of `texture` among the two drawable-sized `final` targets, or null.
+    fn finalIndex(drawer: *const Drawer, texture: *sdl.SDL_GPUTexture) ?usize {
+        for (drawer.post.fx.final, 0..) |t, i| if (t == texture) return i;
+        return null;
+    }
+
+    /// Scales the picture to the drawable's size ahead of the `final` effects: the pixel-art upscale (or the plain copy of a scaled world
+    /// target) from the chain's RGBA8 picture into the first `final` target.
+    fn encodeFinalIn(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: RenderPass) usize {
+        const d = &drawer.post_draws.items[pass.post_draw];
+        const look = drawer.post.look orelse return 0;
+        const target = drawer.post.fx.final[0] orelse return 0;
+        const up = drawer.pipelines.post.upscale orelse return 0;
+        const input = d.cur orelse look;
+        const sub: [2]f32 = if (d.pixel_art) d.params.subpixel else .{ 0, 0 };
+        const uniform = postfx.upscaleUniform(drawer.post.width, drawer.post.height, drawer.post.out_w, drawer.post.out_h, drawer.postLogical(), sub);
+        const scale_pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
+            .texture = target,
+            .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+        }, 1, null) orelse return 0;
+        defer sdl.SDL_EndGPURenderPass(scale_pass);
+        sdl.SDL_BindGPUGraphicsPipeline(scale_pass, up);
+        sdl.SDL_BindGPUFragmentSamplers(scale_pass, 0, &.{ .texture = input, .sampler = drawer.samplers[1] }, 1);
+        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.UpscaleUniform));
+        sdl.SDL_DrawGPUPrimitives(scale_pass, 3, 1, 0, 0);
+        d.cur = target;
+        return 1;
     }
 
     /// Fills the composite's uniform block and sampler bindings for `d`.
@@ -4890,14 +5185,21 @@ pub const Drawer = struct {
     /// posterize, written opaque. In pixel-art mode the composite already ran in the resolve pass, and this draws the
     /// sharp-bilinear upscale of its result instead.
     fn drawComposite(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, pipelines: pipeline.Set, d: PostDraw) usize {
-        if (drawer.post.look) |look| {
+        if (d.look) {
+            const look = drawer.post.look orelse return 0;
             const up = pipelines.post.upscale orelse {
                 std.debug.assert(false); // enablePost builds it for every format the drawer has
                 return 0;
             };
-            const uniform = postfx.upscaleUniform(drawer.post.width, drawer.post.height, drawer.post.out_w, drawer.post.out_h, drawer.postLogical(), d.params.subpixel);
+            // The picture the chain ended with: a `final` target is already the drawable's size (a 1:1 copy), else the look target or its
+            // partner at the world target's size, upscaled by the pixel-art mode's sub-pixel shift (none outside that mode).
+            const source = d.cur orelse look;
+            const uniform = if (drawer.finalIndex(source) != null)
+                postfx.upscaleUniform(drawer.post.fx.final_size[0], drawer.post.fx.final_size[1], drawer.post.fx.final_size[0], drawer.post.fx.final_size[1], drawer.post.fx.final_size, .{ 0, 0 })
+            else
+                postfx.upscaleUniform(drawer.post.width, drawer.post.height, drawer.post.out_w, drawer.post.out_h, drawer.postLogical(), if (d.pixel_art) d.params.subpixel else .{ 0, 0 });
             sdl.SDL_BindGPUGraphicsPipeline(pass, up);
-            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = look, .sampler = drawer.samplers[1] }, 1);
+            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = source, .sampler = drawer.samplers[1] }, 1);
             sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.UpscaleUniform));
             sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
             return 1;

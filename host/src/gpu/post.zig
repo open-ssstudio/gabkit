@@ -7,6 +7,7 @@ const sdl = host.sdl;
 const draw = host.ui.draw;
 const batch = @import("batch.zig");
 const dev = @import("device.zig");
+const hookpost = @import("hookpost.zig");
 
 pub const Texture = batch.Texture;
 
@@ -232,6 +233,11 @@ pub const Params = struct {
     /// the camera snapped to the low-res grid), 0 to 1 (clamped: the target has one overscan texel to slide into view). The upscale slides the image by it:
     /// positive moves the picture left and up.
     subpixel: [2]f32 = .{ 0, 0 },
+    /// Post effects of the frame's bracket (docs/host.md "Post-processing hooks"): fullscreen passes of a game or module, run by stage, then
+    /// `order`, then list position, around the composite. Empty: nothing changes, byte for byte, and no pass or target exists. The slice and
+    /// the settings its effects point to are read during the `render` or `present` call that takes the layers (while composing) and not
+    /// after, like `Scene3d.effects`: they need to outlive that call only.
+    effects: []const hookpost.PostEffect = &.{},
 
     /// A parameter of the HDR and look additions is set (the digest then covers them; frames without them keep their golden).
     pub fn extended(p: Params) bool {
@@ -257,11 +263,16 @@ pub const Pass = union(enum) {
     /// Depth of field (docs/3d.md "Depth of field"): blurs the world target by the 3D scene's depth into a target of its own,
     /// which the bloom and the composite then read in place of the world target. After the world pass, before the bloom.
     dof,
+    /// A post effect (`PostParams.effects`): the index into the frame's accepted effects, which the drawer lists in run order.
+    fx: u32,
+    /// After the `ldr` effects, before the `final` ones: the picture scaled to the drawable's size (the pixel-art upscale, or a copy of a
+    /// scaled world target) into the first of the `final` targets. Only a frame with a `final` effect has it.
+    final_in,
 
-    /// A pass the shader draws alone (a fullscreen triangle, no runs): the bloom levels and the resolve.
+    /// A pass the shader draws alone (a fullscreen triangle, no runs): the bloom levels, the resolve and the effects.
     pub fn isChain(pass: Pass) bool {
         return switch (pass) {
-            .down, .up, .resolve, .dof => true,
+            .down, .up, .resolve, .dof, .fx, .final_in => true,
             else => false,
         };
     }
@@ -460,6 +471,48 @@ pub fn mipCount(config: Config, w: u32, h: u32) u8 {
     return @intCast(@min(@as(u32, resolved.mips), limit));
 }
 
+/// Which targets of the post effects a frame needs: `hdr` the second world-format target (the world pair's partner), `look` the RGBA8 look
+/// target outside pixel-art mode, `ldr` its RGBA8 partner at the same size, `final` the two drawable-sized RGBA8 targets.
+pub const FxWant = packed struct {
+    hdr: bool = false,
+    look: bool = false,
+    ldr: bool = false,
+    final: bool = false,
+
+    pub fn merge(a: FxWant, b: FxWant) FxWant {
+        return @bitCast(@as(u4, @bitCast(a)) | @as(u4, @bitCast(b)));
+    }
+
+    pub fn any(a: FxWant) bool {
+        return @as(u4, @bitCast(a)) != 0;
+    }
+
+    /// The targets a stage reads and writes, besides the ones the chain has anyway.
+    pub fn forStage(stage: hookpost.Stage) FxWant {
+        return switch (stage) {
+            .hdr_scene, .hdr_pre_composite => .{ .hdr = true },
+            .ldr => .{ .look = true, .ldr = true },
+            .final => .{ .look = true, .ldr = true, .final = true },
+        };
+    }
+};
+
+/// The targets of the post effects. `hdr` is the world target's partner (same size and format); `ldr` the look target's (RGBA8, the world
+/// target's size); `final` two RGBA8 targets of the drawable's size.
+pub const Fx = struct {
+    hdr: ?*sdl.SDL_GPUTexture = null,
+    ldr: ?*sdl.SDL_GPUTexture = null,
+    final: [2]?*sdl.SDL_GPUTexture = @splat(null),
+    final_size: [2]u32 = .{ 0, 0 },
+
+    fn release(fx: *Fx, device: dev.Device) void {
+        if (fx.hdr) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+        if (fx.ldr) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+        for (fx.final) |t| if (t) |texture| sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+        fx.* = .{};
+    }
+};
+
 /// The drawer's post state: the configuration and the GPU targets, created and resized only at a frame boundary
 /// (`Drawer.ensurePost`).
 pub const State = struct {
@@ -468,8 +521,15 @@ pub const State = struct {
     world: ?*sdl.SDL_GPUTexture = null,
     mips: [max_mips]?*sdl.SDL_GPUTexture = @splat(null),
     mip_count: u8 = 0,
-    /// Pixel-art mode's RGBA8 look target (the chain's result at the world target's size); null otherwise.
+    /// Pixel-art mode's RGBA8 look target (the chain's result at the world target's size); null otherwise. A frame with a post effect after the
+    /// composite makes it outside pixel-art mode too (`look_fx`): the composite then draws into it and the primary pass copies it.
     look: ?*sdl.SDL_GPUTexture = null,
+    look_fx: bool = false,
+    /// The post effects' targets (`Fx`), made only for the stages a prepared or drawn effect uses.
+    fx: Fx = .{},
+    /// What the frame being prepared needs (`Drawer.finishPost` sets it) and what `Drawer.preparePostEffect` asked for. Nothing set: no target.
+    fx_frame: FxWant = .{},
+    fx_sticky: FxWant = .{},
     /// The world target and the bloom levels are RGBA16F (the request was granted: `worldFormat`).
     hdr: bool = false,
     /// What the GPU can do with RGBA16F; `Drawer.enablePost` queries it. A test sets it to force the RGBA8 fallback.
@@ -506,6 +566,8 @@ pub const State = struct {
         }
         if (state.look) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
         state.look = null;
+        state.look_fx = false;
+        state.fx.release(device);
         state.hdr = false;
         state.world = null;
         state.mip_count = 0;
@@ -524,12 +586,14 @@ pub const State = struct {
         const mips = mipCount(config, size[0], size[1]);
         const hdr = state.wantsHdr();
         const pixel = pixelArt(config, out_h);
-        if (state.world != null and state.width == size[0] and state.height == size[1] and state.mip_count == mips and state.hdr == hdr and (state.look != null) == pixel) {
+        // A post effect after the composite needs the look target outside pixel-art mode too; once made it stays, so an effect that comes and goes does not rebuild the world.
+        const look_fx = !pixel and (state.fx_frame.merge(state.fx_sticky).look or state.look_fx);
+        if (state.world != null and state.width == size[0] and state.height == size[1] and state.mip_count == mips and state.hdr == hdr and (state.look != null) == (pixel or look_fx) and state.look_fx == look_fx) {
             state.out_w = out_w;
             state.out_h = out_h;
             return;
         }
-        var next: State = .{ .enabled = state.enabled, .config = state.config, .support = state.support, .created = state.created, .calls = state.calls, .last_made = state.last_made, .streak = state.streak, .warned = state.warned };
+        var next: State = .{ .enabled = state.enabled, .config = state.config, .support = state.support, .created = state.created, .calls = state.calls, .last_made = state.last_made, .streak = state.streak, .warned = state.warned, .fx_frame = state.fx_frame, .fx_sticky = state.fx_sticky };
         errdefer next.release(device);
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
         const format = formatOf(if (hdr) .rgba16f else .rgba8);
@@ -542,8 +606,9 @@ pub const State = struct {
             next.created += 1;
             next.mip_count = @intCast(i + 1);
         }
-        if (pixel) {
+        if (pixel or look_fx) {
             next.look = try device.image(size[0], size[1], 1, dev.rgba, usage, false);
+            next.look_fx = look_fx;
             next.created += 1;
         }
         next.width = size[0];
@@ -560,6 +625,37 @@ pub const State = struct {
         state.* = next;
     }
 
+    /// Makes the post effects' targets the frame (or a prepared effect) needs, after `ensure` (they follow its size and format). Creates textures: frame boundary only.
+    pub fn ensureFx(state: *State, device: dev.Device) !void {
+        const want = state.fx_frame.merge(state.fx_sticky);
+        if (!want.any() or state.world == null) return;
+        const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        if (want.hdr and state.fx.hdr == null) {
+            state.fx.hdr = try device.image(state.width, state.height, 1, state.worldTargetFormat(), usage, false);
+            state.created += 1;
+        }
+        if (want.ldr and state.fx.ldr == null) {
+            state.fx.ldr = try device.image(state.width, state.height, 1, dev.rgba, usage, false);
+            state.created += 1;
+        }
+        if (want.final) {
+            if (state.fx.final[0] != null and (state.fx.final_size[0] != state.out_w or state.fx.final_size[1] != state.out_h)) {
+                for (&state.fx.final) |*t| {
+                    if (t.*) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
+                    t.* = null;
+                }
+            }
+            if (state.fx.final[0] == null) {
+                var made: [2]?*sdl.SDL_GPUTexture = @splat(null);
+                errdefer for (made) |t| if (t) |texture| sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+                for (&made) |*t| t.* = try device.image(state.out_w, state.out_h, 1, dev.rgba, usage, false);
+                state.fx.final = made;
+                state.fx.final_size = .{ state.out_w, state.out_h };
+                state.created += 2;
+            }
+        }
+    }
+
     /// GPU memory of the targets now.
     pub fn bytes(state: State) u64 {
         if (state.world == null) return 0;
@@ -570,6 +666,9 @@ pub const State = struct {
             total += dev.textureBytes(s[0], s[1], 1, 1, format);
         }
         if (state.look != null) total += dev.textureBytes(state.width, state.height, 1, 1, dev.rgba);
+        if (state.fx.hdr != null) total += dev.textureBytes(state.width, state.height, 1, 1, format);
+        if (state.fx.ldr != null) total += dev.textureBytes(state.width, state.height, 1, 1, dev.rgba);
+        if (state.fx.final[0] != null) total += 2 * dev.textureBytes(state.fx.final_size[0], state.fx.final_size[1], 1, 1, dev.rgba);
         return total;
     }
 

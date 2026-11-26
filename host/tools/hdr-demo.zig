@@ -4,6 +4,8 @@
 //!   zig build hdr-demo -- --shot FILE.png [--variant NAME]            one frame (t = 3 s) of the variant, plus FILE-<name>.png for every variant
 //!   zig build hdr-demo -- --video FILE.mp4 --seconds S [--variant N]  the camera pans slowly, 60 fps, piped to ffmpeg
 //!   zig build hdr-demo -- --check                                     asserts (brightening, tonemaps, smooth pan, zero allocation)
+//!   zig build hdr-demo -- --shockwave [--shot ... | --check]          adds the post hook's example effects (a shockwave before the bloom, a
+//!                                                                     scanline tint after the composite); --check then asserts them instead
 //!
 //! Variants compare the R3/R4 path (RGBA8 world, lights multiply and clamp) with HDR and each tonemap; the composite order is
 //! exposure, bloom, tonemap, grade, vignette, flash, grain, posterize + dither (docs/host.md "HDR post").
@@ -19,7 +21,34 @@ const canvas_w = 1280;
 const canvas_h = 720;
 const pixel_height = 360;
 const fps = 60;
-const usage = "usage: zig build hdr-demo -- [--shot FILE.png] [--video FILE.mp4 --seconds S] [--variant NAME] [--check]\n";
+const usage = "usage: zig build hdr-demo -- [--shot FILE.png] [--video FILE.mp4 --seconds S] [--variant NAME] [--check] [--shockwave]\n";
+const examples = gpu.post_examples;
+
+/// The post hook's example effects at time `t` (the ring grows and fades every two seconds); a frame lists them in `effects`.
+const Fx = struct {
+    shock: examples.Shockwave = .{},
+    scan: examples.Scanline = .{},
+    shock_settings: examples.Shockwave.Settings = .{},
+    scan_settings: examples.Scanline.Settings = .{},
+    list: [2]gpu.PostEffect = undefined,
+
+    fn at(fx: *Fx, t: f32) []const gpu.PostEffect {
+        const phase = @mod(t, 2.0) / 2.0;
+        fx.shock_settings = .{ .center = .{ 0.4, 0.5 }, .radius = 0.05 + 0.4 * phase, .width = 0.04, .strength = 0.05 * (1 - phase) };
+        fx.list = .{ fx.shock.effect(&fx.shock_settings, 0), fx.scan.effect(&fx.scan_settings, 0) };
+        return &fx.list;
+    }
+
+    fn prepare(fx: *Fx, drawer: *gpu.Drawer, drawable: [2]u32) !void {
+        const list = fx.at(0);
+        for (list) |e| try drawer.preparePostEffect(e, .{ .drawable = drawable });
+    }
+
+    fn deinit(fx: *Fx, device: gpu.Device) void {
+        fx.shock.deinit(device);
+        fx.scan.deinit(device);
+    }
+};
 
 fn rgb(r: u8, g: u8, b: u8) Color {
     return .{ .r = r, .g = g, .b = b, .a = 255 };
@@ -151,7 +180,7 @@ const Scene = struct {
     }
 
     /// The layers of one frame into `storage`.
-    fn layers(s: *const Scene, v: Variant, t: f32, frame_index: u32, storage: *[5]gpu.Layer) []const gpu.Layer {
+    fn layers(s: *const Scene, v: Variant, t: f32, frame_index: u32, storage: *[5]gpu.Layer, effects: []const gpu.PostEffect) []const gpu.Layer {
         const params: gpu.PostParams = .{
             .bloom = .{ .threshold = 0.6, .knee = 0.3, .intensity = 1.2, .scatter = 0.8 },
             .vignette = .{ .intensity = 0.4 },
@@ -159,6 +188,7 @@ const Scene = struct {
             .posterize = if (v.posterize) .{ .levels = 12, .dither = 0.9 } else .{},
             .grain = .{ .strength = if (v.posterize) 0.012 else 0, .seed = frame_index },
             .subpixel = s.subpixel,
+            .effects = effects,
         };
         _ = t;
         storage[0] = .post_world;
@@ -179,8 +209,11 @@ const Rig = struct {
     current: usize = 255,
     /// Draw on the snapped camera with no sub-pixel offset (the check counts posterize levels, which the seams would blend).
     snap: bool = false,
+    /// The hook's example effects (`--shockwave`), owners kept here for the drawer's life.
+    fx: Fx = .{},
+    fx_on: bool = false,
 
-    fn init(a: std.mem.Allocator, w: u32, h: u32) !*Rig {
+    fn init(a: std.mem.Allocator, w: u32, h: u32, fx_on: bool) !*Rig {
         const rig = try a.create(Rig);
         errdefer a.destroy(rig);
         rig.* = .{ .device = try gpu.Device.init(), .drawer = undefined, .target = undefined };
@@ -191,11 +224,14 @@ const Rig = struct {
         try rig.drawer.enablePost(variants[hero].config);
         rig.current = hero;
         rig.target = try gpu.Offscreen.init(rig.device, w, h);
+        rig.fx_on = fx_on;
+        if (fx_on) try rig.fx.prepare(&rig.drawer, .{ w, h });
         return rig;
     }
 
     fn deinit(rig: *Rig, a: std.mem.Allocator) void {
         rig.target.deinit();
+        rig.fx.deinit(rig.device);
         rig.drawer.deinit();
         rig.device.deinit();
         a.destroy(rig);
@@ -214,7 +250,7 @@ const Rig = struct {
         rig.scene.build(t, scale[0]);
         if (rig.snap) rig.scene.subpixel = .{ 0, 0 };
         var storage: [5]gpu.Layer = undefined;
-        const layers = rig.scene.layers(v, t, rig.frame, &storage);
+        const layers = rig.scene.layers(v, t, rig.frame, &storage, if (rig.fx_on) rig.fx.at(t) else &.{});
         rig.frame += 1;
         gpu.Guard.compose_open = true;
         defer gpu.Guard.compose_open = false;
@@ -242,10 +278,10 @@ fn writePng(init: std.process.Init, rig: *Rig, path: []const u8) !void {
     try rig.target.writePng(init.gpa, path_z);
 }
 
-fn runShot(init: std.process.Init, path: []const u8, variant: usize) !void {
+fn runShot(init: std.process.Init, path: []const u8, variant: usize, fx_on: bool) !void {
     try initOffscreen();
     defer sdl.SDL_Quit();
-    const rig = try Rig.init(init.gpa, canvas_w, canvas_h);
+    const rig = try Rig.init(init.gpa, canvas_w, canvas_h, fx_on);
     defer rig.deinit(init.gpa);
     try rig.drawer.warm(.{ .target = rig.target });
     const stem = if (std.mem.endsWith(u8, path, ".png")) path[0 .. path.len - 4] else path;
@@ -264,10 +300,10 @@ fn runShot(init: std.process.Init, path: []const u8, variant: usize) !void {
     std.debug.print("hdr-demo: wrote {s} ({s})\n", .{ path, variants[variant].name });
 }
 
-fn runVideo(init: std.process.Init, path: []const u8, seconds: f32, variant: usize) !void {
+fn runVideo(init: std.process.Init, path: []const u8, seconds: f32, variant: usize, fx_on: bool) !void {
     try initOffscreen();
     defer sdl.SDL_Quit();
-    const rig = try Rig.init(init.gpa, canvas_w, canvas_h);
+    const rig = try Rig.init(init.gpa, canvas_w, canvas_h, fx_on);
     defer rig.deinit(init.gpa);
     try rig.select(variant);
     try rig.drawer.warm(.{ .target = rig.target });
@@ -324,6 +360,105 @@ fn expect(ok: bool, comptime msg: []const u8, args: anytype) !void {
     }
 }
 
+/// `--shockwave --check`: the hook's example effects against the same frame without them. Headless: one more pass per effect, a different
+/// digest, the same one for the same frame, and the empty list's digest equal to no list; on the GPU: both effects drawn, none skipped, pixels
+/// changed in the ring and by the tint, the rest of the picture unchanged under the shockwave only, no allocation and no new target when warm,
+/// and an effect that was not prepared skipped and counted.
+fn runFxCheck(init: std.process.Init) !void {
+    var checks: usize = 0;
+    {
+        var headless = try gpu.HeadlessDrawer.init(init.gpa, .{ .max_quads = 4096 });
+        defer headless.deinit();
+        try headless.enableLighting(.{ .quality = .medium, .scale = 1 });
+        try headless.enablePost(variants[hero].config);
+        var scene: Scene = .{};
+        var storage: [5]gpu.Layer = undefined;
+        var fx: Fx = .{};
+        scene.build(3.0, 2);
+        const none = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = scene.layers(variants[hero], 3.0, 0, &storage, &.{}) });
+        const digest_none = headless.digest();
+        const empty = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = scene.layers(variants[hero], 3.0, 0, &storage, &[_]gpu.PostEffect{}) });
+        try expect(empty.passes == none.passes and headless.digest() == digest_none, "an empty list changed the frame", .{});
+        const with = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = scene.layers(variants[hero], 3.0, 0, &storage, fx.at(3.0)) });
+        const digest_with = headless.digest();
+        try expect(with.passes == none.passes + 2, "{d} passes with effects, {d} without", .{ with.passes, none.passes });
+        try expect(digest_with != digest_none, "the digest ignores the effects", .{});
+        _ = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = scene.layers(variants[hero], 3.0, 0, &storage, fx.at(3.0)) });
+        try expect(headless.digest() == digest_with, "an unstable digest with effects", .{});
+        checks += 4;
+    }
+    try initOffscreen();
+    defer sdl.SDL_Quit();
+    var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+    const rig = Rig.init(counter.allocator(), canvas_w, canvas_h, true) catch |err| {
+        std.debug.print("hdr-demo shockwave check: no GPU device ({s}); headless checks passed ({d})\n", .{ @errorName(err), checks });
+        return;
+    };
+    defer rig.deinit(counter.allocator());
+    try rig.drawer.warm(.{ .target = rig.target });
+    const pixels = try init.gpa.alloc(u8, @as(usize, canvas_w) * canvas_h * 4);
+    defer init.gpa.free(pixels);
+    const reference = try init.gpa.alloc(u8, pixels.len);
+    defer init.gpa.free(reference);
+    // The scanline tint off: only the shockwave changes the picture, and only in a ring around its centre.
+    rig.fx.scan_settings = .{ .amount = 0, .dim = 0 };
+    rig.fx_on = false;
+    rig.snap = true;
+    // The grain follows the frame index: render the compared frames with the same one.
+    rig.frame = 7;
+    _ = try rig.render(3.0);
+    try rig.target.readRgba(reference);
+    rig.fx_on = true;
+    rig.frame = 7;
+    const stats = try rig.render(3.0);
+    try rig.target.readRgba(pixels);
+    try expect(stats.post_effects == 1 and stats.post_effects_skipped == 0, "shockwave only: {d} drawn, {d} skipped", .{ stats.post_effects, stats.post_effects_skipped });
+    var changed: usize = 0;
+    var far: usize = 0;
+    for (0..pixels.len / 4) |p| {
+        if (!std.mem.eql(u8, pixels[p * 4 ..][0..4], reference[p * 4 ..][0..4])) {
+            changed += 1;
+            const x: f32 = @floatFromInt(p % canvas_w);
+            const y: f32 = @floatFromInt(p / canvas_w);
+            const dx = (x / canvas_w - 0.4) * (@as(f32, canvas_w) / canvas_h);
+            const dy = y / canvas_h - 0.5;
+            if (@abs(@sqrt(dx * dx + dy * dy) - rig.fx.shock_settings.radius) > 0.04 * 4) far += 1;
+        }
+    }
+    try expect(changed > 2000 and far * 10 < changed, "the shockwave changed {d} pixels, {d} of them far from its ring", .{ changed, far });
+    // Both effects: the tint and scanlines run after the composite and change the whole picture.
+    rig.fx.scan_settings = .{};
+    rig.frame = 7;
+    const both = try rig.render(3.0);
+    try rig.target.readRgba(pixels);
+    try expect(both.post_effects == 2 and both.post_effects_skipped == 0, "both: {d} drawn, {d} skipped", .{ both.post_effects, both.post_effects_skipped });
+    var tinted: usize = 0;
+    for (0..pixels.len / 4) |p| tinted += @intFromBool(!std.mem.eql(u8, pixels[p * 4 ..][0..4], reference[p * 4 ..][0..4]));
+    try expect(tinted > pixels.len / 4 / 2, "the scanline tint changed only {d} pixels", .{tinted});
+    // Warm: no allocation and no new GPU target.
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    const created = rig.drawer.post.created;
+    for (0..30) |i| _ = try rig.render(@as(f32, @floatFromInt(i)) / fps);
+    try expect(counter.allocations == allocations and counter.resize_index == resizes, "allocation while rendering with effects", .{});
+    try expect(rig.drawer.post.created == created, "targets recreated with effects", .{});
+    // An unprepared module is skipped and counted, never created in the frame.
+    var stray: examples.Scanline = .{};
+    const stray_settings: examples.Scanline.Settings = .{};
+    const list = [_]gpu.PostEffect{stray.effect(&stray_settings, 0)};
+    var storage: [5]gpu.Layer = undefined;
+    rig.scene.build(3.0, 2);
+    {
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        const skipped = try rig.drawer.render(rig.target, .{ .clear = rgb(0, 0, 0), .layers = rig.scene.layers(variants[rig.current], 3.0, 0, &storage, &list) });
+        try expect(skipped.post_effects == 0 and skipped.post_effects_skipped == 1, "unprepared: {d} drawn, {d} skipped", .{ skipped.post_effects, skipped.post_effects_skipped });
+    }
+    rig.snap = false;
+    checks += 6;
+    std.debug.print("hdr-demo shockwave check: {d} checks passed on {s}; the ring changed {d} pixels, the tint {d}\n", .{ checks, rig.device.name(), changed, tinted });
+}
+
 fn runCheck(init: std.process.Init) !void {
     var checks: usize = 0;
     // Headless: pass counts and a stable digest for every variant, no GPU involved.
@@ -338,7 +473,7 @@ fn runCheck(init: std.process.Init) !void {
         for (variants, 0..) |v, i| {
             try headless.setPostConfig(v.config);
             scene.build(3.0, 2);
-            const layers = scene.layers(v, 3.0, 0, &storage);
+            const layers = scene.layers(v, 3.0, 0, &storage, &.{});
             const stats = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers });
             // Light pass, world pass, 3 bloom downs, 2 ups, the resolve, the primary pass.
             try expect(stats.passes == 1 + 1 + 3 + 2 + 1 + 1, "{s}: {d} passes", .{ v.name, stats.passes });
@@ -352,7 +487,7 @@ fn runCheck(init: std.process.Init) !void {
     try initOffscreen();
     defer sdl.SDL_Quit();
     var counter = std.testing.FailingAllocator.init(init.gpa, .{});
-    const rig = Rig.init(counter.allocator(), canvas_w, canvas_h) catch |err| {
+    const rig = Rig.init(counter.allocator(), canvas_w, canvas_h, false) catch |err| {
         std.debug.print("hdr-demo check: no GPU device ({s}); headless checks passed ({d})\n", .{ @errorName(err), checks });
         return;
     };
@@ -468,11 +603,14 @@ pub fn main(init: std.process.Init) !void {
     var seconds: f32 = 8;
     var variant: usize = hero;
     var check = false;
+    var shockwave = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--check")) {
             check = true;
+        } else if (std.mem.eql(u8, arg, "--shockwave")) {
+            shockwave = true;
         } else if (std.mem.eql(u8, arg, "--shot") or std.mem.eql(u8, arg, "--video") or std.mem.eql(u8, arg, "--seconds") or std.mem.eql(u8, arg, "--variant")) {
             i += 1;
             if (i >= args.len) {
@@ -493,8 +631,8 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArguments;
         }
     }
-    if (check) return runCheck(init);
-    if (shot) |path| return runShot(init, path, variant);
-    if (video) |path| return runVideo(init, path, seconds, variant);
+    if (check) return if (shockwave) runFxCheck(init) else runCheck(init);
+    if (shot) |path| return runShot(init, path, variant, shockwave);
+    if (video) |path| return runVideo(init, path, seconds, variant, shockwave);
     std.debug.print("{s}", .{usage});
 }

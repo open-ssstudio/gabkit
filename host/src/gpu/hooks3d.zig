@@ -14,6 +14,7 @@ const dev = @import("device.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
 const post = @import("post.zig");
+const hook = @import("hook.zig");
 const s3 = @import("scene3d.zig");
 /// The occlusion map's pure maths (window, matrix, `groundCentre`): what a requester needs to build an `OcclusionRequest` and read an `OcclusionPass`.
 pub const wet3d = @import("wet3d.zig");
@@ -177,36 +178,14 @@ pub const PassParams = struct {
 
 /// What `ensure` is given: the target formats the renderer has built its 3D pipelines for, by format slot (`PassParams.format_slot`: RGBA8, the swapchain's, the HDR world's;
 /// `SDL_GPU_TEXTUREFORMAT_INVALID`: not built). Keep an effect's pipelines per format slot and rebuild a slot whose format changed (the swapchain's can).
-pub const EnsureParams = struct {
-    device: Device,
-    formats: [3]sdl.SDL_GPUTextureFormat,
-};
-
-pub const EnsureFn = *const fn (owner: *anyopaque, p: *const EnsureParams) anyerror!void;
+pub const EnsureParams = hook.EnsureParams;
+pub const EnsureFn = hook.EnsureFn;
 
 /// A scene's per-effect record `accept` writes and `draw` reads back: the renderer keeps the bytes for the frame (16-byte aligned, a multiple of 16).
-pub const PayloadWriter = struct {
-    list: *std.ArrayListAligned(u8, .@"16"),
-    a: std.mem.Allocator,
-
-    /// Appends `value` (any type of alignment up to 16).
-    pub fn put(w: PayloadWriter, value: anytype) !void {
-        const T = @TypeOf(value);
-        comptime std.debug.assert(@alignOf(T) <= 16);
-        const padded = std.mem.alignForward(usize, @sizeOf(T), 16);
-        try w.list.ensureUnusedCapacity(w.a, padded);
-        const at = w.list.items.len;
-        w.list.items.len += padded;
-        @memset(w.list.items[at..][0..padded], 0);
-        @memcpy(w.list.items[at..][0..@sizeOf(T)], std.mem.asBytes(&value));
-    }
-};
+pub const PayloadWriter = hook.PayloadWriter;
 
 /// The first record of `bytes` as a `T` (what one `PayloadWriter.put` of a `T` wrote).
-pub fn payloadAs(comptime T: type, bytes: []align(16) const u8) *const T {
-    std.debug.assert(bytes.len >= @sizeOf(T));
-    return @ptrCast(@alignCast(bytes.ptr));
-}
+pub const payloadAs = hook.payloadAs;
 
 pub const VTable = struct {
     /// While composing (CPU only; no GPU object may be created): the scene's numbers in, the effect's record for this scene written with
@@ -238,7 +217,5 @@ pub const SceneEffect = struct {
     vtable: *const VTable,
 };
 
-/// A tag for a settings type, for `VTable.tag` and `SceneEffect.tag`.
-pub fn typeTag(comptime T: type) usize {
-    return @truncate(std.hash.Wyhash.hash(0, @typeName(T)));
-}
+/// A tag for a settings type, for `VTable.tag` and `SceneEffect.tag` (the shared kit's, `hook.typeTag`).
+pub const typeTag = hook.typeTag;

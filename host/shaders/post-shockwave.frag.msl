@@ -1,0 +1,45 @@
+// GabKit source SHA-256: 6a9a642342f6ce6357393d51440a2913857860ba66fe15c6fcd2d464e3f46ddb
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 ring;
+    float4 shape;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 uv [[user(locn0)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _16 [[buffer(0)]], texture2d<float> scene [[texture(0)]], sampler sceneSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float2 d = in.uv - _16.ring.xy;
+    d.x *= _16.shape.y;
+    float dist = length(d);
+    float k = (dist - _16.ring.z) / _16.ring.w;
+    float amount = (_16.shape.x * exp((-k) * k)) * sign(k);
+    float2 _66;
+    if (dist > 9.9999997473787516355514526367188e-06)
+    {
+        _66 = d / float2(dist);
+    }
+    else
+    {
+        _66 = float2(0.0);
+    }
+    float2 dir = _66;
+    float2 shift = dir * amount;
+    shift.x /= _16.shape.y;
+    out.pixel = scene.sample(sceneSmplr, (in.uv - shift));
+    return out;
+}

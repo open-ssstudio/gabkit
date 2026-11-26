@@ -72,6 +72,8 @@ pub const shaders = struct {
     pub const post_composite = .{ @embedFile("shaders/post-composite.frag.spv"), @embedFile("shaders/post-composite.frag.msl") };
     /// The pixel-art upscale (sharp bilinear with the camera's sub-pixel shift) from the RGBA8 look target to the screen.
     pub const post_upscale = .{ @embedFile("shaders/post-upscale.frag.spv"), @embedFile("shaders/post-upscale.frag.msl") };
+    pub const post_shockwave = .{ @embedFile("shaders/post-shockwave.frag.spv"), @embedFile("shaders/post-shockwave.frag.msl") };
+    pub const post_scanline = .{ @embedFile("shaders/post-scanline.frag.spv"), @embedFile("shaders/post-scanline.frag.msl") };
     /// 2D lighting (docs/host.md "2D lighting"): the point light's falloff quad and the multiply of the light target onto the world.
     pub const light_point = .{ @embedFile("shaders/light-point.frag.spv"), @embedFile("shaders/light-point.frag.msl") };
     pub const light_apply = .{ @embedFile("shaders/light-apply.frag.spv"), @embedFile("shaders/light-apply.frag.msl") };
@@ -162,6 +164,8 @@ test {
     _ = @import("src/gpu/materials.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/post.zig");
+    _ = @import("tests/post_hooks.zig");
+    _ = @import("src/gpu/hook.zig");
     _ = @import("tests/lighting.zig");
     _ = @import("tests/scene3d_cpu.zig");
     _ = @import("tests/scene3d.zig");
@@ -228,6 +232,8 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "post-up.frag", "post-up.frag" },
         .{ "post-composite.frag", "post-composite.frag" },
         .{ "post-upscale.frag", "post-upscale.frag" },
+        .{ "post-shockwave.frag", "post-shockwave.frag" },
+        .{ "post-scanline.frag", "post-scanline.frag" },
         .{ "light-point.frag", "light-point.frag" },
         .{ "light-apply.frag", "light-apply.frag" },
         // Material shaders hash their source and material.glsl.

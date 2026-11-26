@@ -1764,6 +1764,68 @@ sizes, the Bayer matrix and the formulas.
 into the same HDR world target and go through this chain, so a 3D game and a 2D game share tonemap, grade and
 pixel-art upscale (G3-1 did this: [3D scenes](#3d-scenes)).
 
+### Post-processing hooks
+
+A game or a module (like `gk_env3d`) adds fullscreen passes to the post chain without the renderer importing it: `PostParams.effects` lists
+`gpu.PostEffect`s (`{ owner, settings, tag, vtable, stage, order }`). Nothing is added to the renderer for an effect; an empty list (the default) adds no pass, no
+target, no digest value, and the frame is byte for byte what it was. Bloom and depth of field stay in the renderer for now; X1b moves them into built-in
+effects of this API, and X1c lets a game replace the composite.
+
+**Stages.** The chain is the world pass, depth of field, **`hdr_scene`**, the bloom levels, **`hdr_pre_composite`**, the composite,
+**`ldr`**, the pixel-art upscale (or, with a `final` effect, the upscale or copy to the drawable's size), **`final`**.
+
+| Stage | Reads and writes | Why there |
+|---|---|---|
+| `hdr_scene` | the world colour, world target size, RGBA16F (HDR) or RGBA8 | before the bloom, so the bloom follows a distortion or a tint; after depth of field; not seen by the 2D lights' multiply (inside the world pass) |
+| `hdr_pre_composite` | the same | after the bloom, before the composite: the composite (exposure, tonemap, grade, vignette, flash, grain, posterize) still applies |
+| `ldr` | the tonemapped RGBA8 picture at the world target's size (low-res in pixel-art mode) | after the composite; the composite then draws into the RGBA8 look target in place of the primary target |
+| `final` | RGBA8 at the drawable's size | after the upscale (a scaling pass runs when the world target is not the drawable's size), before the UI layers that follow the bracket |
+
+Within a stage effects run by `order` (lower first), then list position. The composite stays one fused pass; effects run around it, never inside it.
+
+**Targets.** The drawer owns the ping-pong targets per format and size and creates them only for a stage that has an effect: the world target and a
+partner of its format (`hdr_*`), the look target and an RGBA8 partner (`ldr`), two drawable-sized RGBA8 targets (`final`). An effect reads
+`PassParams.input` and writes `PassParams.target`, never the same texture, and writes every pixel. Depth of field's texture is never written.
+
+**Lifetime.** `PostParams.effects` and the settings its effects point to are read during the `render` or `present` call that takes the layers (while
+composing), and not after: they need to outlive that call only, like `Scene3d.effects`. The payload `accept` writes is kept by the drawer for the frame
+(a `warm` frame draws it again).
+
+**The module.** A module declares `pub const Settings`, and `accept`, `ensure`, `draw`; `hookpost.vtableOf` checks the declarations at compile time
+and builds the vtable (`hookpost.effect(M, owner, settings, stage, order)` is the list entry).
+
+- `accept(owner, settings, *const AcceptParams, PayloadWriter) !bool`: while composing, CPU only. Sanitize the settings (clamp, replace non-finite
+  values, guard every division and normalize the shader does), write the record with `PayloadWriter.put`, return false to draw nothing.
+- `ensure(owner, *const EnsureParams) !void`: called from `Drawer.preparePostEffect`; build the pipelines for the format slots in `EnsureParams.formats`
+  (`hookpost.FullscreenPipes` keeps one per slot). Never called while a frame records.
+- `draw(owner, payload, *const PassParams) bool`: while encoding, outside a pass. Open a pass on the target (`hookpost.begin`), draw, return true;
+  return false when it could not (the chain keeps its texture).
+
+**Prepare.** `try drawer.preparePostEffect(effect, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing) builds the
+HDR pipelines when the config asks for HDR, runs `ensure` and makes the stage's targets for a drawable of that size (`.{}`: they are made at the first
+frame that draws the effect, at its boundary). Call it again after the swapchain format is known if the first call ran before the window's first frame. An
+effect that was not prepared is skipped and counted (`Stats.post_effects`, `Stats.post_effects_skipped`), never created while a frame records.
+
+```zig
+const gpu = host.gpu;
+var shock: gpu.post_examples.Shockwave = .{};
+defer shock.deinit(device);
+const settings: gpu.post_examples.Shockwave.Settings = .{ .center = .{ 0.4, 0.5 }, .radius = 0.2, .strength = 0.04 };
+const list = [_]gpu.PostEffect{shock.effect(&settings, 0)};
+try drawer.preparePostEffect(list[0], .{ .drawable = .{ w, h } }); // once, at a frame boundary
+// each frame: layers = .post_world, the world layers, .{ .post = .{ .effects = &list } }
+```
+
+**Cost.** One fullscreen pass per effect (`passes` and `post_passes` count them; a frame with `ldr` or `final` effects adds the composite's
+resolve into the look target, and `final` with a scaled world a scaling pass). A tile-based GPU pays a load and a store of the target per
+effect: keep a chain short, and fold what can be folded into one shader. The digest adds the effects' records only when the frame has some.
+
+**Examples and tests.** `gpu.post_examples` (`host/src/gpu/post_examples.zig`) is a shockwave distortion (`hdr_scene`) and a scanline tint (`ldr`),
+written against `hookpost` only; copy one as the pattern of an effect. `zig build hdr-demo -- --shockwave [--shot FILE.png]` draws them over the HDR demo,
+and `--shockwave --check` asserts them. `host/tests/post_hooks.zig` (with `host/tests/modkit.zig`, the kit for module-hook tests) covers the empty list
+against none, stage and order sorting, the pass count by stage, the digest, prepare, the skip stat, zero allocation over 64 warm frames and
+sanitized settings.
+
 ## 2D lighting
 
 Opt-in lighting for the world: a low-resolution **light target** is cleared to the game's ambient colour, lights add into
