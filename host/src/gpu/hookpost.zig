@@ -23,11 +23,6 @@ pub const Boundary = dev.Boundary;
 pub const rgba = dev.rgba;
 /// Bytes of a texture, for an effect that reports its memory.
 pub const textureBytes = dev.textureBytes;
-/// The block the renderer's own composite shader (`post-composite.frag`) is given, resolved for the bracket: what a composite override can
-/// reuse (`CompositeParams.builtin`). Four-float rows: `flash` (rgb, amount), `vignette` (rgb, intensity), `shape` (vignette radius, vignette
-/// end, bloom intensity, grade strength), `grade` (LUT size, nearest, dither, world is RGBA16F), `look` (exposure as a linear scale, tonemap
-/// code, posterize steps, posterize dither) and `fx` (grain strength, grain seed, dither origin). A neutral value is 0 (1 for the exposure).
-pub const CompositeUniform = post.CompositeUniform;
 /// The format of the HDR world target (RGBA16F).
 pub const hdr_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 /// A shader of the pair `{ spirv, msl }` the host embeds for each backend.
@@ -368,6 +363,29 @@ pub const CompositeAccept = struct {
     frame: u64,
 };
 
+/// The renderer's own composite values for the bracket, resolved and sanitized (every float finite and in range), for an override that reuses some
+/// of them and drops the rest: a named record, not the layout of any shader's uniform. A neutral value is 0 (1 for `exposure`). What an override
+/// draws from it must also be in the record `accept` wrote when it changes the picture: `CompositeParams.builtin` is not in the digest (see "Replace the composite").
+pub const CompositeLook = struct {
+    /// The exposure as a linear factor (`2^exposure_ev`; 1 when the tier has no tonemap stage).
+    exposure: f32,
+    /// The tonemap the renderer would apply, `.auto` already resolved (`.none` when the tier drops the tonemap).
+    tonemap: post.Tonemap,
+    /// The bloom slot's intensity, 0 when no effect filled the slot.
+    bloom_intensity: f32,
+    /// Colour in 0..1; `radius` and `end` as the vignette's smoothstep edges (`end` > `radius`); `intensity` 0 when off.
+    vignette: struct { color: [3]f32, intensity: f32, radius: f32, end: f32 },
+    flash: struct { color: [3]f32, amount: f32 },
+    /// `lut_size` is the LUT's N when `CompositeParams.lut` is set (0 otherwise); `strength` 0 when the grade is off.
+    grade: struct { strength: f32, lut_size: u32, nearest: bool, dither: f32 },
+    /// `strength` 0 when off; `seed` is the 24-bit seed.
+    grain: struct { strength: f32, seed: u32 },
+    /// `steps` is the number of quantization steps (levels - 1), 0 when off; `origin` is the dither origin modulo 8.
+    posterize: struct { steps: u32, dither: f32, origin: [2]u32 },
+    /// The tier's resolved effect flags.
+    effects: post.Effects,
+};
+
 /// What `draw` is given. The composite is drawn **inside a render pass the renderer owns** (`pass`, already open on the target, viewport and
 /// scissor the whole target): `draw` binds its pipeline, samplers and uniform and draws the fullscreen triangle (`drawFullscreenComposite`),
 /// and never begins or ends a pass, changes the viewport or scissor, or creates a GPU object. It returns true when it drew; false (nothing
@@ -386,14 +404,12 @@ pub const CompositeParams = struct {
     source: *sdl.SDL_GPUTexture,
     /// The bloom slot an effect of the bracket filled (the built-in bloom's level 0, or a game's), null when none did.
     bloom: ?BloomSlot,
-    /// The bracket's colour-grade LUT (a strip of `lut_size` cubed cells, `Grade.lut`) when the grade is on, else null.
+    /// The bracket's colour-grade LUT (a strip of `builtin.grade.lut_size` cubed cells, `Grade.lut`) when the grade is on, else null.
     lut: ?*sdl.SDL_GPUTexture,
-    lut_size: u32,
     /// A 1 x 1 texture to bind in a sampler slot the override does not use (`drawFullscreenComposite` does it for the bloom and the LUT).
     solid: *sdl.SDL_GPUTexture,
-    /// The built-in composite's resolved values for this bracket (exposure, tonemap code, vignette, flash, grain and so on), for an override that
-    /// reuses some of them. Valid for the call only.
-    builtin: *const CompositeUniform,
+    /// The built-in composite's resolved, sanitized values for this bracket, for an override that reuses some of them.
+    builtin: CompositeLook,
     hdr: bool,
     pixel_art: bool,
     look: bool,

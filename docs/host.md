@@ -1881,32 +1881,46 @@ the pass and draw counts, the targets and the order of the chain do not change. 
 
 - `accept(owner, settings, *const CompositeAccept, PayloadWriter) !bool`: while composing, CPU only; the same rules as an effect's (sanitize, write a plain record, return
   false to decline). `CompositeAccept` carries the picture's `size`, `format` and `format_slot`, `look` (drawn into the look target), `hdr`, `pixel_art`, and the frame serial.
-- `ensure(owner, *const EnsureParams) !void`: build the pipelines for the format slots. The composite is drawn in the RGBA8 slot (the look target) or the swapchain slot
-  (the primary pass); the HDR slot is never asked (the composite writes LDR), so toggling HDR asks nothing again.
+  An `accept` that returns an error is a skipped override, not a failed frame: the record is rolled back, the failure is logged once per drawer, and the renderer's
+  composite draws.
+- `ensure(owner, *const EnsureParams) !void`: build the pipelines for the format slots. The composite is drawn in the RGBA8 slot (the look target, and an RGBA8 primary
+  target such as an `Offscreen`) or the swapchain slot (the primary pass on a swapchain whose format is not RGBA8); the HDR slot is never asked (the composite writes LDR),
+  so toggling HDR asks nothing again.
 - `draw(owner, payload, *const CompositeParams) bool`: while encoding, inside the open pass, nothing created. `CompositeParams` has the open `cmd` and `pass`, the `format`
-  and `format_slot` of the target, `size`, the world colour `source` (exposure not applied), the `bloom` slot (null when no bloom), the `lut` (null with no grade) and its
-  size, a 1x1 `solid`, the renderer's own record `builtin` (`*const CompositeUniform`: exposure, bloom intensity, vignette, flash, grade, grain, posterize: reuse what you like
-  and drop the rest), `hdr`, `pixel_art`, `look`, `frame` (the serial: keep your own time in `Settings`), and the shared `linear` and `nearest` samplers.
+  and `format_slot` of the target, `size`, the world colour `source` (exposure not applied), the `bloom` slot (null when no bloom), the `lut` (null with no grade), a 1x1 `solid`,
+  `builtin` (`hookpost.CompositeLook`), `hdr`, `pixel_art`, `look`, `frame` (the serial: keep your own time in `Settings`), and the shared `linear` and `nearest` samplers.
+  `builtin` is the renderer's own resolved values for the bracket as a **named, sanitized record** (every float finite and in range): `exposure` (a linear factor), `tonemap`
+  (`.auto` resolved), `bloom_intensity`, `vignette` (colour, intensity, radius, end), `flash`, `grade` (strength, LUT size, nearest, dither), `grain`, `posterize` (steps, dither,
+  origin) and the tier's `effects` flags. Reuse what you like and drop the rest; it is not the layout of any shader's uniform, which stays internal.
   `hookpost.drawFullscreenComposite(p, &pipes, uniform_bytes)` binds the slot's pipeline, the source, the bloom or the solid texture and the lut or the solid texture
-  (the first 1 to 3 samplers the pipeline declares), pushes the uniform and draws the fullscreen triangle. Return false when nothing was drawn.
+  (the first 1 to 3 samplers the pipeline declares), pushes the uniform and draws the fullscreen triangle. Return false when nothing was drawn (a `draw` that bound
+  state and then returns false leaves the renderer's composite to draw over it: the pass is rebound from scratch).
 
-**Fallbacks, never failures.** A composite that was not prepared, whose pipeline is missing or built for another format than the target's, whose `accept` declines or whose
-`draw` returns false draws the built-in composite instead, and the frame counts it in `Stats.composite_overrides_skipped` (a drawn override is `Stats.composite_overrides`).
-An override is ignored (and not offered) when post is off.
+**Fallbacks, never failures.** A composite that was not prepared, whose pipeline is missing or built for another format than the target's, whose `accept` declines or fails,
+or whose `draw` returns false draws the built-in composite instead, and the frame counts it in `Stats.composite_overrides_skipped` (a drawn override is `Stats.composite_overrides`).
+An override on a bracket the renderer does not composite (post off, or the off tier with 2D lights only) is dropped, not offered, and counted the same way.
 
-**Prepare.** `try drawer.prepareComposite(composite, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing,
-`error.PostNotEnabled` without post) runs `ensure` for the RGBA8 and swapchain slots and registers the composite. At every later boundary (`warm`, `present`) the drawer asks
-again when the swapchain's format changed; a failing `ensure` there is logged once and counted, never a failed `present`, and the frames fall back.
-`prepareComposite` returns an `ensure` error to its caller, like `preparePostEffect`.
+**Prepare and release.** `try drawer.prepareComposite(composite, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing,
+`error.PostNotEnabled` without post) runs `ensure` for the RGBA8 and swapchain slots and registers the owner. The registry has a fixed capacity,
+`Drawer.composite_capacity` (16) owners, allocated with the drawer and never grown: a 17th owner is `error.CompositeRegistryFull`; preparing a known owner again always
+works. At every later boundary (`warm`, `present`) the drawer calls the owner's `ensure` again when the swapchain's format changed; a failing `ensure` there is logged once
+per owner and format set, never a failed `present`, and the frames fall back. `prepareComposite` returns an `ensure` error to its caller, like `preparePostEffect`.
+Preparing the same owner address again replaces what was remembered (including its `ensure`, if the module type changed).
 
-**Digest.** The digest adds the override's tag and record only when the frame has one.
+**The owner must call `drawer.releaseComposite(owner)` before it is freed**: the drawer keeps the pointer to call `ensure` at those boundaries. `ReinhardComposite.deinit(device)`
+releases the example's GPU objects but cannot reach the drawer, so it does **not** release the registration; the game calls `releaseComposite` first (it is a no-op for an owner that
+was never prepared or is already released, and a frame that still lists a released override draws the renderer's composite). This keeps `deinit` independent of the drawer's lifetime.
+
+**Digest.** The digest adds the override's bracket index, tag and record only when the frame has one, so moving an override to another bracket is another frame. It hashes the
+record `accept` wrote and **nothing `draw` reads**: `CompositeParams` (the sources, `builtin`, the frame serial) is not in the digest. Anything that changes the pixels must therefore
+go through the record written in `accept`, or two frames that differ would hash alike (the renderer's own values it reuses are in the digest through their own params).
 
 **Example.** `gpu.post_examples.ReinhardComposite` (`host/shaders/post-composite-reinhard.frag`) is an extended Reinhard on linear light with a white point from its
 `Settings` (sanitized with `clampFinite`), times the built-in exposure, plus the bloom slot, with the built-in vignette and flash; it drops the grade, grain and posterize.
 Its Metal source has the uniform at `buffer(0)` and no storage buffer. `zig build hdr-demo -- --composite [--shot FILE.png]` draws it over the HDR demo, and
 `--composite --check` asserts it (drawn once, the picture changed, a flat region against the curve's CPU reference). `host/tests/composite_hook.zig` covers the absent override
-against none in every mode, the CPU reference, the unprepared, declining and failing-`ensure` fallbacks, the look-target path (pixel-art and an `ldr` effect), two brackets,
-format-slot rebuilds, and zero allocation and creation over 64 warm frames.
+against none in every mode, the CPU reference, the unprepared, declining, failing-`accept`, failing-`ensure` and give-up-after-binding fallbacks, the look-target path (pixel-art and
+an `ldr` effect), two brackets and the digest's bracket, format-slot rebuilds, the registry (release, address reuse, capacity), post off, and zero allocation and creation over 64 warm frames.
 
 ## 2D lighting
 

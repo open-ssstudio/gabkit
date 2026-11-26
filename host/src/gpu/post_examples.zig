@@ -224,10 +224,10 @@ pub const ReinhardComposite = struct {
         const record = hp.payloadAs(Record, payload);
         const b = p.builtin;
         const uniform: Uniform = .{
-            .look = .{ hp.clampFinite(b.look[0], 0, 65000, 1), record.white_sq[0], hp.clampFinite(b.shape[2], 0, 1e6, 0), 0 },
-            .vignette = b.vignette,
-            .shape = .{ hp.clampFinite(b.shape[0], -1e4, 1e4, 0), hp.clampFinite(b.shape[1], -1e4, 1e4, 1), 0, 0 },
-            .flash = b.flash,
+            .look = .{ b.exposure, record.white_sq[0], b.bloom_intensity, 0 },
+            .vignette = .{ b.vignette.color[0], b.vignette.color[1], b.vignette.color[2], b.vignette.intensity },
+            .shape = .{ b.vignette.radius, b.vignette.end, 0, 0 },
+            .flash = .{ b.flash.color[0], b.flash.color[1], b.flash.color[2], b.flash.amount },
         };
         return hp.drawFullscreenComposite(p, &self.pipes, std.mem.asBytes(&uniform));
     }

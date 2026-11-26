@@ -245,6 +245,7 @@ const Rig = struct {
 
     fn deinit(rig: *Rig, a: std.mem.Allocator) void {
         rig.target.deinit();
+        rig.drawer.releaseComposite(&rig.rein);
         rig.rein.deinit(rig.device);
         rig.fx.deinit(rig.device);
         rig.drawer.deinit();

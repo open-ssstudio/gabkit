@@ -941,11 +941,18 @@ const CompositeRef = struct {
     len: u32,
 };
 
-/// A composite override `prepareComposite` was given: re-ensured at the frame boundary when a format it was built for changed.
+/// The registry of `Drawer.prepareComposite` (`Drawer.composite_capacity`).
+const composite_slots = 16;
+
+/// A composite override `prepareComposite` was given: re-ensured at the frame boundary when a format it was built for changed. Gone after
+/// `releaseComposite`.
 const PreparedComposite = struct {
     owner: *anyopaque,
     ensure: hook.EnsureFn,
+    /// The formats `ensure` last ran for.
     formats: [hook.slot_count]sdl.SDL_GPUTextureFormat,
+    /// The formats a failed `ensure` was logged for (invalid: none yet), so a failure is logged once per owner and format set.
+    failed: [hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
 };
 
 /// An accepted post effect of the frame (`PostParams.effects`), listed in run order: the module's owner and vtable, and where its payload
@@ -1295,9 +1302,11 @@ pub const Drawer = struct {
     comp_drawn: u32 = 0,
     comp_skipped: u32 = 0,
     comp_refused: u32 = 0,
-    /// The overrides `prepareComposite` was given, and whether a failed `ensure` at the boundary was logged.
-    composite_prepared: std.ArrayList(PreparedComposite) = .empty,
-    logged_composite_ensure: bool = false,
+    /// The overrides `prepareComposite` was given (the first `composite_count` entries; fixed capacity, never allocated), and whether a failed
+    /// `accept` was logged.
+    composite_prepared: [composite_slots]PreparedComposite = undefined,
+    composite_count: usize = 0,
+    logged_composite_accept: bool = false,
     post: postfx.State = .{},
     /// The prepared frame has a world pass: `ensurePost` makes its targets before the command buffer.
     frame_post: bool = false,
@@ -1551,7 +1560,6 @@ pub const Drawer = struct {
         drawer.fx_input.deinit(drawer.allocator);
         drawer.fx_idle.deinit(drawer.allocator);
         drawer.fx_order.deinit(drawer.allocator);
-        drawer.composite_prepared.deinit(drawer.allocator);
         drawer.frame_materials.deinit(drawer.allocator);
         for (drawer.materials.owned) |bytes| drawer.allocator.free(bytes);
         drawer.command_positions.deinit(drawer.allocator);
@@ -2643,6 +2651,7 @@ pub const Drawer = struct {
                 post_open = false;
                 if (!bracket_on) {
                     try drawer.noteIdle(params.effects);
+                    if (params.composite != null) _ = drawer.refuseComposite();
                     continue;
                 }
                 try drawer.finishPost(&active, &main_started, params, main, clear);
@@ -2843,7 +2852,7 @@ pub const Drawer = struct {
         const input = try drawer.builtinEffects(params, levels, dof, size);
         const plan: FxPlan = if (input.len != 0) try drawer.acceptPostEffects(input, index, size, main, pixel_art) else .{};
         const through_look = pixel_art or plan.count(.ldr) + plan.count(.final) != 0;
-        const composite: ?CompositeRef = if (params.composite != null and drawer.post.on()) try drawer.acceptComposite(params.composite.?, index, size, main, pixel_art, through_look) else null;
+        const composite: ?CompositeRef = if (params.composite) |c| (if (drawer.post.on()) drawer.acceptComposite(c, index, size, main, pixel_art, through_look) else drawer.refuseComposite()) else null;
         drawer.appendFx(plan, .hdr_scene, at, index);
         drawer.appendFx(plan, .hdr_pre_composite, at, index);
         // Pixel-art mode, or an effect after the composite: the chain runs at the world target's size into the look target, the primary pass only upscales or copies it.
@@ -2954,7 +2963,7 @@ pub const Drawer = struct {
 
     /// Offers the bracket's composite override to its owner (`accept`, CPU only) and keeps its record in `fx_bytes`. Null when it declines (counted
     /// as skipped: the renderer's own composite draws).
-    fn acceptComposite(drawer: *Drawer, c: hookpost.Composite, index: u32, size: [2]u32, main: Target, pixel_art: bool, through_look: bool) !?CompositeRef {
+    fn acceptComposite(drawer: *Drawer, c: hookpost.Composite, index: u32, size: [2]u32, main: Target, pixel_art: bool, through_look: bool) ?CompositeRef {
         if (std.debug.runtime_safety) std.debug.assert(c.vtable.tag == c.tag);
         const drawable: [2]u32 = .{ main.width, main.height };
         const format: sdl.SDL_GPUTextureFormat = if (through_look) dev.rgba else main.format;
@@ -2970,14 +2979,28 @@ pub const Drawer = struct {
             .frame = drawer.frame_serial,
         };
         const at = drawer.fx_bytes.items.len;
-        errdefer drawer.fx_bytes.shrinkRetainingCapacity(at);
-        const shows = try c.vtable.accept(c.owner, c.settings, &params, .{ .list = &drawer.fx_bytes, .a = drawer.allocator });
+        // An `accept` that fails (its own error, or the record's allocation) is a skipped override, never a failed frame.
+        const shows = c.vtable.accept(c.owner, c.settings, &params, .{ .list = &drawer.fx_bytes, .a = drawer.allocator }) catch |err| {
+            drawer.fx_bytes.shrinkRetainingCapacity(at);
+            if (!drawer.logged_composite_accept) {
+                drawer.logged_composite_accept = true;
+                sdl.SDL_Log("GabKit composite override skipped, its accept failed: %s", @errorName(err).ptr);
+            }
+            drawer.comp_refused += 1;
+            return null;
+        };
         if (!shows) {
             drawer.fx_bytes.shrinkRetainingCapacity(at);
             drawer.comp_refused += 1;
             return null;
         }
         return .{ .owner = c.owner, .vtable = c.vtable, .at = @intCast(at), .len = @intCast(drawer.fx_bytes.items.len - at) };
+    }
+
+    /// A composite override the frame cannot offer (post is off, or the bracket only lights): the renderer draws what it draws, and the override is counted.
+    fn refuseComposite(drawer: *Drawer) ?CompositeRef {
+        drawer.comp_refused += 1;
+        return null;
     }
 
     /// Lists the passes of one stage's accepted effects.
@@ -4550,12 +4573,18 @@ pub const Drawer = struct {
         return .{ dev.rgba, drawer.swapchain_format, sdl.SDL_GPU_TEXTUREFORMAT_INVALID };
     }
 
+    /// The most composite overrides `prepareComposite` keeps at once (a game has a handful: one per post bracket it replaces the composite of).
+    pub const composite_capacity = composite_slots;
+
     /// Builds what a composite override draws with, now (docs/host.md "Replace the composite"): `ensure` of the override's owner inside the
-    /// frame-boundary marker, for the RGBA8 slot (the look target, drawn into in pixel-art mode and when an `ldr` or `final` effect follows) and the
-    /// swapchain's (the primary pass). The drawer remembers the override and calls `ensure` again at the next boundary when the swapchain's format
-    /// changed (`present`, `warm`), so a format change is never met by a creation while a frame records; call it once the swapchain's format is known
-    /// or let that do it. Also makes the post targets for `hint.drawable`. An override that was not prepared (or whose `ensure` failed) is replaced by the
-    /// renderer's own composite and counted (`Stats.composite_overrides_skipped`), never created while a frame records.
+    /// frame-boundary marker, for the RGBA8 slot (the look target, drawn into in pixel-art mode and when an `ldr` or `final` effect follows, and an
+    /// RGBA8 primary target) and the swapchain's (the primary pass). The drawer remembers the owner (at most `composite_capacity` at once,
+    /// `error.CompositeRegistryFull` beyond) and calls `ensure` again at the next boundary when the swapchain's format changed (`present`, `warm`),
+    /// so a format change is never met by a creation while a frame records; call it once the swapchain's format is known or let that do it. Also
+    /// makes the post targets for `hint.drawable`. An override that was not prepared (or whose `ensure` failed) is replaced by the renderer's own
+    /// composite and counted (`Stats.composite_overrides_skipped`), never created while a frame records.
+    /// **The owner must call `releaseComposite` before it is freed**: the drawer holds its pointer for those boundary calls. Preparing the same
+    /// owner again (the same address, even of another module type) replaces what was remembered.
     /// Frame boundary only (`error.PostPreparedWhileComposing`); needs `enablePost` (`error.PostNotEnabled`); a no-op on a headless drawer.
     pub fn prepareComposite(drawer: *Drawer, composite: Composite, hint: PostHint) !void {
         if (dev.Guard.composing()) return error.PostPreparedWhileComposing;
@@ -4565,31 +4594,45 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         const formats = drawer.compositeFormats();
-        const entry: *PreparedComposite = for (drawer.composite_prepared.items) |*e| {
+        const entry: *PreparedComposite = for (drawer.composite_prepared[0..drawer.composite_count]) |*e| {
             if (e.owner == composite.owner) break e;
         } else blk: {
-            try drawer.composite_prepared.append(drawer.allocator, .{ .owner = composite.owner, .ensure = composite.vtable.ensure, .formats = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID) });
-            break :blk &drawer.composite_prepared.items[drawer.composite_prepared.items.len - 1];
+            if (drawer.composite_count == composite_capacity) return error.CompositeRegistryFull;
+            drawer.composite_count += 1;
+            break :blk &drawer.composite_prepared[drawer.composite_count - 1];
         };
         // Remembered even when `ensure` fails: the next boundary retries only when a format changed.
-        entry.formats = formats;
+        entry.* = .{ .owner = composite.owner, .ensure = composite.vtable.ensure, .formats = formats };
         try composite.vtable.ensure(composite.owner, &.{ .device = drawer.device, .formats = formats });
         if (hint.drawable[0] != 0 and hint.drawable[1] != 0 and drawer.post.on()) try drawer.post.ensure(drawer.device, hint.drawable[0], hint.drawable[1]);
     }
 
+    /// Forgets a composite override's owner (`prepareComposite`): the drawer stops calling its `ensure` at frame boundaries. Call it before the
+    /// owner is freed (and before its `deinit`, which releases its GPU objects but cannot reach the drawer). Safe for an owner that was never
+    /// prepared, or already released. Any frame boundary; a frame that still lists the override draws the renderer's composite instead.
+    pub fn releaseComposite(drawer: *Drawer, owner: *anyopaque) void {
+        for (drawer.composite_prepared[0..drawer.composite_count], 0..) |e, i| {
+            if (e.owner != owner) continue;
+            drawer.composite_count -= 1;
+            drawer.composite_prepared[i] = drawer.composite_prepared[drawer.composite_count];
+            return;
+        }
+    }
+
     /// At a frame boundary, after the swapchain's format is known: calls `ensure` again for the prepared composite overrides built for another
-    /// format. A failure is logged once and never fails the frame: the override then draws nothing, and its bracket gets the renderer's composite.
+    /// format. A failure is logged once per owner and format set and never fails the frame: the override then draws nothing, and its bracket gets
+    /// the renderer's composite.
     fn refreshComposites(drawer: *Drawer) void {
-        if (drawer.composite_prepared.items.len == 0) return;
+        if (drawer.composite_count == 0) return;
         const formats = drawer.compositeFormats();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        for (drawer.composite_prepared.items) |*e| {
+        for (drawer.composite_prepared[0..drawer.composite_count]) |*e| {
             if (std.mem.eql(sdl.SDL_GPUTextureFormat, &e.formats, &formats)) continue;
             e.formats = formats;
             e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
-                if (!drawer.logged_composite_ensure) {
-                    drawer.logged_composite_ensure = true;
+                if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
+                    e.failed = formats;
                     sdl.SDL_Log("GabKit composite override not rebuilt for a new format: %s", @errorName(err).ptr);
                 }
             };
@@ -5024,9 +5067,9 @@ pub const Drawer = struct {
                 }
             }
             // A composite override adds to the digest only when a bracket has one: its tag and record.
-            for (drawer.post_draws.items) |d| if (d.composite) |c| {
+            for (drawer.post_draws.items, 0..) |d, bracket| if (d.composite) |c| {
                 digest.add(0x636f6d70);
-                digest.value(.{ c.vtable.tag, c.len }, 1);
+                digest.value(.{ bracket, c.vtable.tag, c.len }, 1);
                 const words = std.mem.bytesAsSlice(u64, @as([]align(8) const u8, @alignCast(drawer.fx_bytes.items[c.at..][0..c.len])));
                 for (words) |w| digest.add(w);
             };
@@ -5511,6 +5554,30 @@ pub const Drawer = struct {
         return uniform;
     }
 
+    /// The named, sanitized form of the composite's resolved block (`hookpost.CompositeLook`): the shader's uniform layout stays internal.
+    fn compositeLook(u: *const postfx.CompositeUniform, has_lut: bool, effects: postfx.Effects) hookpost.CompositeLook {
+        const f = hook.clampFinite;
+        const tonemap: postfx.Tonemap = switch (@as(u8, @intFromFloat(f(u.look[1], 0, 4, 0)))) {
+            1 => .pbr_neutral,
+            2 => .agx,
+            3 => .agx_punchy,
+            4 => .neutral_2d,
+            else => .none,
+        };
+        const end = f(u.shape[1], -1e4, 1e4, 1);
+        return .{
+            .exposure = f(u.look[0], 0, 65000, 1),
+            .tonemap = tonemap,
+            .bloom_intensity = f(u.shape[2], 0, 1e6, 0),
+            .vignette = .{ .color = .{ f(u.vignette[0], 0, 1, 0), f(u.vignette[1], 0, 1, 0), f(u.vignette[2], 0, 1, 0) }, .intensity = f(u.vignette[3], 0, 1, 0), .radius = f(u.shape[0], -1e4, 1e4, 0), .end = end },
+            .flash = .{ .color = .{ f(u.flash[0], 0, 1, 0), f(u.flash[1], 0, 1, 0), f(u.flash[2], 0, 1, 0) }, .amount = f(u.flash[3], 0, 1, 0) },
+            .grade = .{ .strength = f(u.shape[3], 0, 1, 0), .lut_size = if (has_lut) @intFromFloat(f(u.grade[0], 0, 64, 0)) else 0, .nearest = u.grade[1] > 0, .dither = f(u.grade[2], 0, 1, 0) },
+            .grain = .{ .strength = f(u.fx[0], 0, 1e6, 0), .seed = @intFromFloat(f(u.fx[1], 0, 16777215, 0)) },
+            .posterize = .{ .steps = @intFromFloat(f(u.look[2], 0, 255, 0)), .dither = f(u.look[3], 0, 1, 0), .origin = .{ @intFromFloat(f(u.fx[2], 0, 7, 0)), @intFromFloat(f(u.fx[3], 0, 7, 0)) } },
+            .effects = effects,
+        };
+    }
+
     /// Draws the bracket's composite override inside the open `pass` (the primary pass, or the resolve pass into the look target) from the values
     /// `compositeInputs` resolved. False (the override declined, or is not prepared for the format): the caller draws the renderer's own composite.
     fn drawCompositeOverride(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, frame_slot: usize, d: PostDraw, bindings: *const [3]sdl.SDL_GPUTextureSamplerBinding, uniform: *const postfx.CompositeUniform, format: sdl.SDL_GPUTextureFormat, size: [2]u32) bool {
@@ -5528,9 +5595,8 @@ pub const Drawer = struct {
             .source = bindings[0].texture.?,
             .bloom = d.bloom_slot,
             .lut = if (lut != solid) lut else null,
-            .lut_size = if (lut != solid) @intFromFloat(@max(uniform.grade[0], 0)) else 0,
             .solid = solid,
-            .builtin = uniform,
+            .builtin = compositeLook(uniform, lut != solid, drawer.post.effective().resolve().effects),
             .hdr = drawer.post.hdr,
             .pixel_art = d.pixel_art,
             .look = d.look,

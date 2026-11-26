@@ -68,6 +68,8 @@ const Spy = struct {
     drawn: u32 = 0,
     fail_ensure: bool = false,
     accept_ok: bool = true,
+    /// `accept` returns an error (what a module's own failure, or the record's allocation, looks like).
+    accept_error: bool = false,
     formats: [hp.slot_count]sdl.SDL_GPUTextureFormat = @splat(invalid),
     seen_id: u32 = 0,
     seen_look: bool = false,
@@ -76,12 +78,14 @@ const Spy = struct {
     seen_format: sdl.SDL_GPUTextureFormat = invalid,
     seen_size: [2]u32 = .{ 0, 0 },
     seen_accept_look: bool = false,
+    seen_builtin: ?hp.CompositeLook = null,
 
     pub const Settings = struct { id: u32 = 0 };
 
     pub fn accept(self: *Spy, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) anyerror!bool {
         self.accepted += 1;
         self.seen_accept_look = p.look;
+        if (self.accept_error) return error.Injected;
         if (!self.accept_ok) return false;
         try out.put(s.id);
         return true;
@@ -101,11 +105,59 @@ const Spy = struct {
         self.seen_slot = p.format_slot;
         self.seen_format = p.format;
         self.seen_size = p.size;
+        self.seen_builtin = p.builtin;
         return false;
     }
 
     fn composite(self: *Spy, settings: *const Settings) hp.Composite {
         return hp.Composite.of(Spy, self, settings);
+    }
+};
+
+/// Another module type, to be prepared at the address of a `Spy`: its `ensure` calls land in `other_ensured`.
+var other_ensured: u32 = 0;
+const Other = struct {
+    pub const Settings = struct { id: u32 = 0 };
+
+    pub fn accept(self: *Other, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) anyerror!bool {
+        _ = self;
+        _ = p;
+        try out.put(s.id);
+        return true;
+    }
+
+    pub fn ensure(self: *Other, p: *const hp.EnsureParams) anyerror!void {
+        _ = self;
+        _ = p;
+        other_ensured += 1;
+    }
+
+    pub fn draw(self: *Other, payload: []align(16) const u8, p: *const hp.CompositeParams) bool {
+        _ = self;
+        _ = payload;
+        _ = p;
+        return false;
+    }
+};
+
+/// The Reinhard override that draws, leaving its pipeline, samplers and uniform bound on the pass, and then reports that it did not: the renderer's
+/// composite must draw over it as if it had never been there.
+const Dirty = struct {
+    inner: Reinhard = .{},
+
+    pub const Settings = Reinhard.Settings;
+
+    pub fn accept(self: *Dirty, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) anyerror!bool {
+        return self.inner.accept(s, p, out);
+    }
+
+    pub fn ensure(self: *Dirty, p: *const hp.EnsureParams) anyerror!void {
+        return self.inner.ensure(p);
+    }
+
+    pub fn draw(self: *Dirty, payload: []align(16) const u8, p: *const hp.CompositeParams) bool {
+        _ = self.inner.draw(payload, p);
+        return false;
     }
 };
 
@@ -115,7 +167,7 @@ const Rig = struct {
     target: gpu.Offscreen,
     pixels: []u8,
 
-    fn init(counter: *std.testing.FailingAllocator, config: gpu.PostConfig) !Rig {
+    fn init(counter: *std.testing.FailingAllocator, config: ?gpu.PostConfig) !Rig {
         var device = try modkit.gpuDevice();
         errdefer {
             device.deinit();
@@ -126,7 +178,7 @@ const Rig = struct {
         errdefer a.destroy(drawer);
         drawer.* = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = 128 });
         errdefer drawer.deinit();
-        try drawer.enablePost(config);
+        if (config) |c| try drawer.enablePost(c);
         const target = try gpu.Offscreen.init(device, picture, picture);
         errdefer target.deinit();
         return .{ .device = device, .drawer = drawer, .target = target, .pixels = try a.alloc(u8, picture * picture * 4) };
@@ -187,6 +239,7 @@ test "an absent composite is the frame without the hook: pixels, stats and passe
         const first = try rig.frame(scene, plain_params, baseline);
         var reinhard_owner: Reinhard = .{};
         defer reinhard_owner.deinit(rig.device);
+        defer rig.drawer.releaseComposite(&reinhard_owner);
         const settings: Reinhard.Settings = .{};
         try rig.prepare(reinhard_owner.composite(&settings));
         // A prepared override that a frame does not list changes nothing.
@@ -265,6 +318,29 @@ test "a headless frame: no composite and a declined one share a digest and passe
     try std.testing.expectEqual(accepted, spy.accepted);
 }
 
+test "the digest names the bracket: the same override in another bracket is another frame, and an absent one is the frame of main" {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 16 });
+    defer headless.deinit();
+    try headless.enablePost(.{ .quality = .medium });
+    const block = [_]gpu.World{solid(0, 0, 32, 32, .{ .r = 200, .g = 90, .b = 40, .a = 255 })};
+    var spy: Spy = .{};
+    const s: Spy.Settings = .{ .id = 5 };
+    var storage: [6]gpu.Layer = .{ .post_world, .{ .world = &block }, .{ .post = .{} }, .post_world, .{ .world = &block }, .{ .post = .{} } };
+    _ = try headless.prepare(64, 64, .{ .clear = clear, .layers = &storage });
+    const none = headless.digest();
+    storage[2] = .{ .post = .{ .composite = spy.composite(&s) } };
+    _ = try headless.prepare(64, 64, .{ .clear = clear, .layers = &storage });
+    const first = headless.digest();
+    storage[2] = .{ .post = .{} };
+    storage[5] = .{ .post = .{ .composite = spy.composite(&s) } };
+    _ = try headless.prepare(64, 64, .{ .clear = clear, .layers = &storage });
+    const second = headless.digest();
+    try std.testing.expect(first != none and second != none and first != second);
+    storage[5] = .{ .post = .{} };
+    _ = try headless.prepare(64, 64, .{ .clear = clear, .layers = &storage });
+    try std.testing.expectEqual(none, headless.digest());
+}
+
 // ---- the Reinhard example against its CPU reference ------------------------------------------------------------------------------------
 
 test "a prepared override draws, matches the CPU reference of its shader on a flat world, and follows its white point and the exposure" {
@@ -277,6 +353,7 @@ test "a prepared override draws, matches the CPU reference of its shader on a fl
         defer rig.deinit();
         var owner: Reinhard = .{};
         defer owner.deinit(rig.device);
+        defer rig.drawer.releaseComposite(&owner);
         var settings: Reinhard.Settings = .{ .white_point = 2 };
         try rig.prepare(owner.composite(&settings));
         var params: gpu.PostParams = .{};
@@ -324,6 +401,7 @@ test "the override replaces the built-in tonemap and grade, adds the bloom slot,
     defer rig.deinit();
     var owner: Reinhard = .{};
     defer owner.deinit(rig.device);
+    defer rig.drawer.releaseComposite(&owner);
     const settings: Reinhard.Settings = .{};
     try rig.prepare(owner.composite(&settings));
     var params = plain_params;
@@ -355,6 +433,7 @@ test "the example sanitizes non-finite settings before they reach the shader" {
     defer rig.deinit();
     var owner: Reinhard = .{};
     defer owner.deinit(rig.device);
+    defer rig.drawer.releaseComposite(&owner);
     var settings: Reinhard.Settings = .{ .white_point = std.math.nan(f32) };
     try rig.prepare(owner.composite(&settings));
     const params: gpu.PostParams = .{ .composite = owner.composite(&settings) };
@@ -382,6 +461,7 @@ test "an unprepared override falls back to the built-in composite, pixel for pix
         _ = try rig.frame(scene, plain_params, baseline);
         var owner: Reinhard = .{};
         defer owner.deinit(rig.device);
+        defer rig.drawer.releaseComposite(&owner);
         const settings: Reinhard.Settings = .{};
         var params = plain_params;
         params.composite = owner.composite(&settings);
@@ -408,6 +488,7 @@ test "a draw that returns false, or an accept that declines, gets the built-in c
         defer rig.deinit();
         _ = try rig.frame(scene, plain_params, baseline);
         var spy: Spy = .{};
+        defer rig.drawer.releaseComposite(&spy);
         const settings: Spy.Settings = .{ .id = 7 };
         var params = plain_params;
         params.composite = spy.composite(&settings);
@@ -441,6 +522,7 @@ test "a pipeline built for another format than the target's is not drawn: the bu
     _ = try rig.frame(scene, plain_params, baseline);
     var owner: Reinhard = .{};
     defer owner.deinit(rig.device);
+    defer rig.drawer.releaseComposite(&owner);
     const bgra8 = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
     // The RGBA8 slot is built for a format that is not RGBA8, as if the format of a slot had changed and nothing rebuilt it.
     var wrong: hp.EnsureParams = .{ .device = rig.device, .formats = .{ bgra8, bgra8, invalid } };
@@ -467,6 +549,7 @@ test "a failing ensure never fails a frame: the frame falls back and is counted"
     defer rig.deinit();
     _ = try rig.frame(scene, plain_params, baseline);
     var spy: Spy = .{ .fail_ensure = true };
+    defer rig.drawer.releaseComposite(&spy);
     const settings: Spy.Settings = .{};
     var params = plain_params;
     params.composite = spy.composite(&settings);
@@ -476,10 +559,16 @@ test "a failing ensure never fails a frame: the frame falls back and is counted"
     try std.testing.expectEqualSlices(u8, baseline, rig.pixels);
     try std.testing.expectEqual(@as(usize, 1), stats.composite_overrides_skipped);
     // At the boundary a new format asks it again; a failure there is logged once and the frame goes on.
-    try std.testing.expect(!rig.drawer.logged_composite_ensure);
-    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM });
+    const bgra8 = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    try std.testing.expect(rig.drawer.composite_prepared[0].failed[hp.slot_swapchain] == invalid);
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra8 });
     try std.testing.expectEqual(@as(u32, 2), spy.ensured);
-    try std.testing.expect(rig.drawer.logged_composite_ensure);
+    try std.testing.expect(rig.drawer.composite_prepared[0].failed[hp.slot_swapchain] == bgra8);
+    // The same format again asks nothing; another format asks and logs again (per owner and format set).
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra8 });
+    try std.testing.expectEqual(@as(u32, 2), spy.ensured);
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB });
+    try std.testing.expectEqual(@as(u32, 3), spy.ensured);
     const again = try rig.frame(scene, params, rig.pixels);
     try std.testing.expectEqualSlices(u8, baseline, rig.pixels);
     try std.testing.expectEqual(@as(usize, 1), again.composite_overrides_skipped);
@@ -514,6 +603,7 @@ test "in pixel-art mode and when an ldr or final effect follows, the override is
         const base = try rig.frame(&flat, params, null);
         // Where the override is asked to draw.
         var spy: Spy = .{};
+        defer rig.drawer.releaseComposite(&spy);
         const spy_settings: Spy.Settings = .{ .id = 3 };
         params.composite = spy.composite(&spy_settings);
         try rig.prepare(params.composite.?);
@@ -531,6 +621,7 @@ test "in pixel-art mode and when an ldr or final effect follows, the override is
         // The Reinhard override draws there, in place of the composite: one for one, and the CPU reference holds on a flat world.
         var owner: Reinhard = .{};
         defer owner.deinit(rig.device);
+        defer rig.drawer.releaseComposite(&owner);
         const settings: Reinhard.Settings = .{ .white_point = 3 };
         params.composite = owner.composite(&settings);
         try rig.prepare(params.composite.?);
@@ -569,8 +660,11 @@ test "two brackets: each has its own override and record, and each composites wi
     defer rig.deinit();
     var owner: Reinhard = .{};
     defer owner.deinit(rig.device);
+    defer rig.drawer.releaseComposite(&owner);
     var spy_a: Spy = .{};
     var spy_b: Spy = .{};
+    defer rig.drawer.releaseComposite(&spy_a);
+    defer rig.drawer.releaseComposite(&spy_b);
     const id_a: Spy.Settings = .{ .id = 11 };
     const id_b: Spy.Settings = .{ .id = 22 };
     const white: Reinhard.Settings = .{ .white_point = 2 };
@@ -626,6 +720,7 @@ test "prepare runs ensure for the RGBA8 and swapchain slots only, again when the
     var rig = try Rig.init(&counter, .{ .quality = .medium });
     defer rig.deinit();
     var spy: Spy = .{};
+    defer rig.drawer.releaseComposite(&spy);
     const settings: Spy.Settings = .{};
     const c = spy.composite(&settings);
     try rig.prepare(c);
@@ -635,7 +730,7 @@ test "prepare runs ensure for the RGBA8 and swapchain slots only, again when the
     // A repeated prepare calls it again (an `ensure` is idempotent) and keeps a single registration.
     try rig.prepare(c);
     try std.testing.expectEqual(@as(u32, 2), spy.ensured);
-    try std.testing.expectEqual(@as(usize, 1), rig.drawer.composite_prepared.items.len);
+    try std.testing.expectEqual(@as(usize, 1), rig.drawer.composite_count);
     // HDR on: the composite is never drawn in the HDR slot, so nothing is asked again, and frames ask nothing.
     try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
     const flat = [_]gpu.World{solid(0, 0, picture, picture, .{ .r = 90, .g = 90, .b = 90, .a = 255 })};
@@ -686,6 +781,7 @@ test "modkit: a warm frame allocates and creates nothing over 64 frames, warm an
         defer rig.deinit();
         var owner: Reinhard = .{};
         defer owner.deinit(rig.device);
+        defer rig.drawer.releaseComposite(&owner);
         const settings: Reinhard.Settings = .{};
         var params = plain_params;
         params.composite = owner.composite(&settings);
@@ -743,4 +839,254 @@ test "the example's Metal source binds its uniform at buffer(0) and no storage b
     try std.testing.expectEqual(@as(usize, 1), count);
     try std.testing.expect(std.mem.indexOf(u8, msl, "[[texture(1)]]") != null and std.mem.indexOf(u8, msl, "[[sampler(1)]]") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl, "[[texture(2)]]") == null);
+}
+
+// ---- accept failures, draws that give up, post off -------------------------------------------------------------------------------------
+
+test "an accept that returns an error is a skipped override, not a failed frame; its record is rolled back" {
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    const baseline = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(baseline);
+    for ([_]Mode{ modes[0], modes[2] }) |mode| {
+        var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var rig = try Rig.init(&counter, mode.config);
+        defer rig.deinit();
+        _ = try rig.frame(scene, plain_params, baseline);
+        var spy: Spy = .{ .accept_error = true };
+        defer rig.drawer.releaseComposite(&spy);
+        const settings: Spy.Settings = .{ .id = 9 };
+        var params = plain_params;
+        params.composite = spy.composite(&settings);
+        try rig.prepare(params.composite.?);
+        const failed = try rig.frame(scene, params, rig.pixels);
+        try std.testing.expectEqualSlices(u8, baseline, rig.pixels);
+        try std.testing.expectEqual(@as(u32, 1), spy.accepted);
+        try std.testing.expectEqual(@as(u32, 0), spy.drawn);
+        try std.testing.expectEqual(@as(usize, 0), failed.composite_overrides);
+        try std.testing.expectEqual(@as(usize, 1), failed.composite_overrides_skipped);
+        // The next frame is a frame like any other: the failure left nothing behind (the digest is that of a frame with a record, so it is the
+        // override that is drawn once `accept` works).
+        spy.accept_error = false;
+        spy.accept_ok = true;
+        const again = try rig.frame(scene, params, rig.pixels);
+        try std.testing.expectEqual(@as(u32, 1), spy.drawn);
+        try std.testing.expectEqual(@as(u32, 9), spy.seen_id);
+        try std.testing.expectEqual(@as(usize, 1), again.composite_overrides_skipped);
+    }
+}
+
+test "a draw that binds its own pipeline, samplers and uniform and then returns false leaves the built-in composite pixel-equal to the absent case" {
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    const baseline = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(baseline);
+    for (modes) |mode| {
+        var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var rig = try Rig.init(&counter, mode.config);
+        defer rig.deinit();
+        const absent = try rig.frame(scene, plain_params, baseline);
+        var dirty: Dirty = .{};
+        defer dirty.inner.deinit(rig.device);
+        defer rig.drawer.releaseComposite(&dirty);
+        const settings: Dirty.Settings = .{ .white_point = 1 };
+        var params = plain_params;
+        params.composite = hp.Composite.of(Dirty, &dirty, &settings);
+        try rig.prepare(params.composite.?);
+        const stats = try rig.frame(scene, params, rig.pixels);
+        std.testing.expectEqualSlices(u8, baseline, rig.pixels) catch |err| {
+            std.debug.print("{s}: a draw that gave up left its state in the picture\n", .{mode.name});
+            return err;
+        };
+        try std.testing.expectEqual(@as(usize, 0), stats.composite_overrides);
+        try std.testing.expectEqual(@as(usize, 1), stats.composite_overrides_skipped);
+        try std.testing.expectEqual(absent.passes, stats.passes);
+        try std.testing.expectEqual(absent.draws, stats.draws);
+    }
+}
+
+test "with post off, or a bracket that only lights, an override is dropped and counted; preparing needs post" {
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    var spy: Spy = .{};
+    const settings: Spy.Settings = .{};
+    // No post at all: `prepareComposite` says so, and a frame with the override counts it skipped.
+    {
+        var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var rig = try Rig.init(&counter, null);
+        defer rig.deinit();
+        try std.testing.expectError(error.PostNotEnabled, rig.prepare(spy.composite(&settings)));
+        try std.testing.expectEqual(@as(usize, 0), rig.drawer.composite_count);
+        var params: gpu.PostParams = .{};
+        params.composite = spy.composite(&settings);
+        const stats = try rig.frame(scene, params, null);
+        try std.testing.expectEqual(@as(usize, 0), stats.composite_overrides);
+        try std.testing.expectEqual(@as(usize, 1), stats.composite_overrides_skipped);
+        try std.testing.expectEqual(@as(u32, 0), spy.accepted);
+    }
+    // Lighting on, post off (the off tier): the bracket runs for its lights only, and the override is dropped and counted.
+    {
+        var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var rig = try Rig.init(&counter, .{ .quality = .off });
+        defer rig.deinit();
+        try rig.drawer.enableLighting(.{ .quality = .medium, .scale = 1 });
+        var params: gpu.PostParams = .{};
+        params.composite = spy.composite(&settings);
+        var storage: [4]gpu.Layer = .{ .post_world, .{ .world = scene }, .{ .lights = .{ .ambient = .{ .r = 80, .g = 80, .b = 80, .a = 255 }, .point = &.{} } }, .{ .post = params } };
+        const stats = try modkit.composed(rig.drawer, rig.target, .{ .clear = clear, .layers = &storage });
+        try std.testing.expectEqual(@as(usize, 0), stats.composite_overrides);
+        try std.testing.expectEqual(@as(usize, 1), stats.composite_overrides_skipped);
+        try std.testing.expectEqual(@as(u32, 0), spy.accepted);
+    }
+}
+
+// ---- the registry ----------------------------------------------------------------------------------------------------------------------
+
+test "release: a released owner is not asked again at a format change, and releasing twice or an unknown owner is harmless" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rig = try Rig.init(&counter, .{ .quality = .medium });
+    defer rig.deinit();
+    var kept: Spy = .{};
+    var gone: Spy = .{};
+    var never: Spy = .{};
+    defer rig.drawer.releaseComposite(&kept);
+    const settings: Spy.Settings = .{};
+    try rig.prepare(kept.composite(&settings));
+    try rig.prepare(gone.composite(&settings));
+    try std.testing.expectEqual(@as(usize, 2), rig.drawer.composite_count);
+    rig.drawer.releaseComposite(&gone);
+    rig.drawer.releaseComposite(&gone);
+    rig.drawer.releaseComposite(&never);
+    try std.testing.expectEqual(@as(usize, 1), rig.drawer.composite_count);
+    const bgra8 = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra8 });
+    try std.testing.expectEqual(@as(u32, 2), kept.ensured);
+    try std.testing.expectEqual(@as(u32, 1), gone.ensured);
+    // A frame that still lists a released override draws the renderer's composite (its owner is its own business: here it is still alive).
+    const flat = [_]gpu.World{solid(0, 0, picture, picture, .{ .r = 90, .g = 90, .b = 90, .a = 255 })};
+    var params: gpu.PostParams = .{};
+    params.composite = gone.composite(&settings);
+    _ = try rig.frame(&flat, params, null);
+    // Released and prepared again, it is asked again.
+    try rig.prepare(gone.composite(&settings));
+    try std.testing.expectEqual(@as(u32, 2), gone.ensured);
+    rig.drawer.releaseComposite(&gone);
+    rig.drawer.releaseComposite(&kept);
+    try std.testing.expectEqual(@as(usize, 0), rig.drawer.composite_count);
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB });
+    try std.testing.expectEqual(@as(u32, 2), kept.ensured);
+}
+
+test "an owner prepared again at the same address, as another module type, is asked through its new ensure" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rig = try Rig.init(&counter, .{ .quality = .medium });
+    defer rig.deinit();
+    const Storage = extern struct { bytes: [@max(@sizeOf(Spy), @sizeOf(Other))]u8 align(16) };
+    var storage: Storage = .{ .bytes = undefined };
+    const as_spy: *Spy = @ptrCast(&storage);
+    as_spy.* = .{};
+    const as_other: *Other = @ptrCast(&storage);
+    defer rig.drawer.releaseComposite(&storage);
+    const spy_settings: Spy.Settings = .{};
+    const other_settings: Other.Settings = .{};
+    try rig.prepare(hp.Composite.of(Spy, as_spy, &spy_settings));
+    try std.testing.expectEqual(@as(u32, 1), as_spy.ensured);
+    other_ensured = 0;
+    try rig.prepare(hp.Composite.of(Other, as_other, &other_settings));
+    try std.testing.expectEqual(@as(u32, 1), other_ensured);
+    try std.testing.expectEqual(@as(usize, 1), rig.drawer.composite_count);
+    // The boundary asks the new module, not the old one.
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM });
+    try std.testing.expectEqual(@as(u32, 2), other_ensured);
+}
+
+test "the registry has a fixed capacity: one more owner is an error, a known owner can always be prepared again, and a release frees a place" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rig = try Rig.init(&counter, .{ .quality = .medium });
+    defer rig.deinit();
+    const capacity = gpu.Drawer.composite_capacity;
+    var spies: [capacity + 1]Spy = @splat(.{});
+    defer for (&spies) |*spy| rig.drawer.releaseComposite(spy);
+    const settings: Spy.Settings = .{};
+    try rig.prepare(spies[0].composite(&settings));
+    const allocations = counter.allocations;
+    for (spies[1..capacity]) |*spy| try rig.prepare(spy.composite(&settings));
+    try std.testing.expectEqual(allocations, counter.allocations);
+    try std.testing.expectEqual(capacity, rig.drawer.composite_count);
+    try std.testing.expectError(error.CompositeRegistryFull, rig.prepare(spies[capacity].composite(&settings)));
+    try std.testing.expectEqual(@as(u32, 0), spies[capacity].ensured);
+    try rig.prepare(spies[3].composite(&settings));
+    try std.testing.expectEqual(@as(u32, 2), spies[3].ensured);
+    try std.testing.expectEqual(capacity, rig.drawer.composite_count);
+    rig.drawer.releaseComposite(&spies[0]);
+    try rig.prepare(spies[capacity].composite(&settings));
+    try std.testing.expectEqual(capacity, rig.drawer.composite_count);
+    try std.testing.expectEqual(@as(u32, 1), spies[capacity].ensured);
+    try std.testing.expectEqual(allocations, counter.allocations);
+}
+
+// ---- the swapchain's slot --------------------------------------------------------------------------------------------------------------
+
+test "a presented frame draws the override in the swapchain's slot and format (skipped where no window can be claimed)" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rig = try Rig.init(&counter, .{ .quality = .medium, .hdr = true });
+    defer rig.deinit();
+    const window = sdl.SDL_CreateWindow("composite", picture, picture, 0) orelse return error.SkipZigTest;
+    defer sdl.SDL_DestroyWindow(window);
+    if (!sdl.SDL_ClaimWindowForGPUDevice(rig.device.handle, window)) return error.SkipZigTest;
+    defer sdl.SDL_ReleaseWindowFromGPUDevice(rig.device.handle, window);
+    var spy: Spy = .{};
+    defer rig.drawer.releaseComposite(&spy);
+    const settings: Spy.Settings = .{ .id = 4 };
+    var params: gpu.PostParams = .{};
+    params.composite = spy.composite(&settings);
+    try rig.prepare(params.composite.?);
+    const flat = [_]gpu.World{solid(0, 0, picture, picture, .{ .r = 90, .g = 90, .b = 90, .a = 255 })};
+    var storage: [3]gpu.Layer = undefined;
+    gpu.Guard.compose_open = true;
+    defer gpu.Guard.compose_open = false;
+    _ = try rig.drawer.present(window, .{ .clear = clear, .layers = bracket(&flat, params, &storage) });
+    try std.testing.expectEqual(@as(u32, 1), spy.drawn);
+    try std.testing.expect(!spy.seen_look);
+    const format = rig.drawer.swapchain_format;
+    try std.testing.expect(spy.seen_format == format);
+    try std.testing.expectEqual(if (format == hp.rgba) hp.slot_rgba8 else hp.slot_swapchain, spy.seen_slot);
+    // The format the module's `ensure` was given for that slot is the swapchain's.
+    try std.testing.expect(spy.formats[hp.slot_swapchain] == format);
+}
+
+test "the renderer's values reach draw as a named, finite record: exposure, tonemap, vignette, flash, grain, posterize" {
+    const flat = [_]gpu.World{solid(0, 0, picture, picture, .{ .r = 90, .g = 90, .b = 90, .a = 255 })};
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rig = try Rig.init(&counter, .{ .quality = .medium, .hdr = true });
+    defer rig.deinit();
+    var spy: Spy = .{};
+    defer rig.drawer.releaseComposite(&spy);
+    const settings: Spy.Settings = .{};
+    var params: gpu.PostParams = .{
+        .exposure_ev = 1,
+        .tonemap = .agx,
+        .vignette = .{ .color = .{ .r = 255, .g = 0, .b = 0, .a = 255 }, .intensity = 0.5, .radius = std.math.nan(f32), .softness = std.math.inf(f32) },
+        .flash = .{ .color = .{ .r = 0, .g = 255, .b = 0, .a = 255 }, .amount = 0.25 },
+        .grain = .{ .strength = std.math.inf(f32), .seed = 77 },
+        .posterize = .{ .levels = 8, .dither = 0.5 },
+        .bloom = .{ .intensity = 0 },
+    };
+    params.composite = spy.composite(&settings);
+    try rig.prepare(params.composite.?);
+    _ = try rig.frame(&flat, params, null);
+    const b = spy.seen_builtin.?;
+    try std.testing.expectApproxEqAbs(@as(f32, 2), b.exposure, 1e-6);
+    try std.testing.expectEqual(gpu.PostTonemap.agx, b.tonemap);
+    try std.testing.expectEqual(@as(f32, 0), b.bloom_intensity);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), b.vignette.intensity, 1e-6);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 0, 0 }, &b.vignette.color);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), b.flash.amount, 1e-6);
+    try std.testing.expectEqual(@as(f32, 0), b.grain.strength);
+    try std.testing.expectEqual(@as(u32, 77), b.grain.seed);
+    try std.testing.expectEqual(@as(u32, 7), b.posterize.steps);
+    try std.testing.expectEqual(@as(u32, 0), b.grade.lut_size);
+    for ([_]f32{ b.vignette.radius, b.vignette.end, b.vignette.intensity, b.exposure, b.grain.strength, b.flash.amount, b.posterize.dither }) |v|
+        try std.testing.expect(std.math.isFinite(v));
+    try std.testing.expect(b.vignette.end > b.vignette.radius);
 }
