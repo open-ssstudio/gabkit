@@ -64,7 +64,10 @@ float fogDepth(vec2 world_xz) {
 #ifdef FX
         vec3 d = textureLod(t_disturb, fuv, 0.0).rgb;
         carved = d.r;
-        vel = d.gb / max(field.zw, vec2(1e-6));
+        // Bring advection to rest before the field window ends, leaving the carve channel unchanged.
+        vec2 to_edge = min(fuv, 1.0 - fuv);
+        float flow_fade = smoothstep(0.0, 0.05, min(to_edge.x, to_edge.y));
+        vel = (d.gb / max(field.zw, vec2(1e-6))) * flow_fade;
 #else
         carved = textureLod(t_disturb, fuv, 0.0).r;
 #endif

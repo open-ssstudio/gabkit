@@ -86,7 +86,7 @@ test "a crowd beyond the 64 stamps carves texels under its points, leaves the ga
     const a = testing.allocator;
     const l = try Lab.init(a);
     defer l.deinit(a);
-    var f = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 256 });
+    var f = try field.Field.init(a, &l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 256 });
     defer {
         l.drawer.wait() catch {};
         f.deinit();
@@ -142,7 +142,7 @@ test "a moving crowd stirs the flow along its motion and a standing one does not
     defer a.free(out);
     var mean: [2]f32 = undefined;
     for ([2]bool{ true, false }) |moving| {
-        var lab_field = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 256, .params = .{ .refill = 0.2 } });
+        var lab_field = try field.Field.init(a, &l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 256, .params = .{ .refill = 0.2 } });
         defer {
             l.drawer.wait() catch {};
             lab_field.deinit();
@@ -177,9 +177,9 @@ test "standing crowdMoving points preserve pre-existing flow" {
     const a = testing.allocator;
     const l = try Lab.init(a);
     defer l.deinit(a);
-    var plain = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 16 });
+    var plain = try field.Field.init(a, &l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 16 });
     defer plain.deinit();
-    var standing = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 16 });
+    var standing = try field.Field.init(a, &l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 16 });
     defer standing.deinit();
     defer l.drawer.wait() catch {};
     const pts = [_][2]f32{ .{ -1, 0 }, .{ 0, 0 }, .{ 1, 0 } };
@@ -211,10 +211,10 @@ test "standing crowdMoving points preserve pre-existing flow" {
 test "crowd staging OOM leaves the regular field usable" {
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
     const a = failing.allocator();
-    const l = try Lab.init(a);
-    defer l.deinit(a);
+    const l = try Lab.init(testing.allocator);
+    defer l.deinit(testing.allocator);
     failing.fail_index = failing.alloc_index;
-    var f = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 16 });
+    var f = try field.Field.init(a, &l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 16 });
     defer f.deinit();
     defer l.drawer.wait() catch {};
     failing.fail_index = std.math.maxInt(usize);
@@ -227,19 +227,47 @@ test "crowd staging OOM leaves the regular field usable" {
     try testing.expectEqual(@as(u64, 1), f.stats().steps);
 }
 
-test "warm crowd frames allocate no memory or GPU objects" {
+test "warm crowd frames in flight allocate no memory or GPU buffers and never request SDL cycling" {
+    // The public counters cannot see new backing buffers SDL might allocate internally.
+    const source = @embedFile("../../src/env3d/field3d.zig");
+    for ([_][]const u8{ "SDL_MapGPUTransferBuffer(", "SDL_UploadToGPUBuffer(" }) |call| {
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        var calls: usize = 0;
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, call) == null) continue;
+            try testing.expect(std.mem.indexOf(u8, line, ", false)") != null);
+            calls += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), calls);
+    }
     var counter = testing.FailingAllocator.init(testing.allocator, .{});
     const a = counter.allocator();
     const l = try Lab.init(a);
     defer l.deinit(a);
-    var f = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 256 });
+    var f = try field.Field.init(a, &l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 256 });
     defer f.deinit();
     defer l.drawer.wait() catch {};
     var pts: [count][2]f32 = undefined;
     var prev: [count][2]f32 = undefined;
     grid(&pts);
     for (pts, &prev) |p2, *q| q.* = .{ p2[0] - dt, p2[1] };
-    for (0..12) |n| {
+    const CheckSlot = struct {
+        fn reserve(owner: *anyopaque, drawer: *const gpu.Drawer, frame_slot: usize) anyerror!void {
+            const f_check: *field.Field = @ptrCast(@alignCast(owner));
+            try f_check.layer().external.vtable.reserve_frame.?(owner, drawer, frame_slot);
+            try testing.expectEqual(@as(?usize, frame_slot), f_check.crowd_staged);
+        }
+    };
+    var layer = f.layer();
+    var vtable = layer.external.vtable.*;
+    vtable.reserve_frame = CheckSlot.reserve;
+    layer.external.vtable = &vtable;
+    const layers = [_]gpu.Layer{layer};
+
+    const slots = gpu.Drawer.frame_slot_count;
+    // Submit through every slot several times without a readback or a wait on the whole drawer.
+    for (0..4 * slots) |n| {
+        try testing.expectEqual(n % slots, l.drawer.next_slot);
         const before = gpu.gpu_counters.*;
         const allocations = counter.allocations;
         const resizes = counter.resize_index;
@@ -248,29 +276,34 @@ test "warm crowd frames allocate no memory or GPU objects" {
         {
             gpu.Guard.compose_open = true;
             defer gpu.Guard.compose_open = false;
-            try l.step(&f);
+            _ = try l.drawer.render(l.target, .{ .layers = &layers });
         }
         try testing.expectEqual(@as(u32, count), f.stats().crowd_points);
         try testing.expectEqual(@as(u64, 0), f.stats().crowd_failed);
-        if (n < 4) continue;
+        if (n < slots) continue;
         try testing.expectEqual(allocations, counter.allocations);
         try testing.expectEqual(resizes, counter.resize_index);
         try testing.expectEqual(before.violations, gpu.gpu_counters.violations);
         try testing.expectEqual(before.textures_created, gpu.gpu_counters.textures_created);
         try testing.expectEqual(before.buffers_created, gpu.gpu_counters.buffers_created);
     }
+    var other = try gpu.Drawer.init(a, l.device, .{ .max_quads = 64 });
+    defer other.deinit();
+    f.begin(.{ 0, 0 }, dt);
+    f.crowdMoving(&pts, &prev, 0.35, 1);
+    try testing.expectError(error.FieldWrongDrawer, other.render(l.target, .{ .layers = &layers }));
 }
 
 test "no crowd capacity creates nothing and leaves the field exactly as it was" {
     const a = testing.allocator;
     const l = try Lab.init(a);
     defer l.deinit(a);
-    var plain = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res });
+    var plain = try field.Field.init(a, &l.drawer, .{ .size = 24, .resolution = res });
     defer {
         l.drawer.wait() catch {};
         plain.deinit();
     }
-    var armed = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 64 });
+    var armed = try field.Field.init(a, &l.drawer, .{ .size = 24, .resolution = res, .crowd_capacity = 64 });
     defer {
         l.drawer.wait() catch {};
         armed.deinit();
@@ -309,7 +342,7 @@ test "a landing poof heaps fog up at the rim; without a pile the ring is what it
     defer a.free(out);
     var lowest: [2]f32 = undefined;
     for ([2]f32{ 0, 0.6 }, 0..) |pile, k| {
-        var f = try field.Field.init(&l.drawer, .{ .size = 24, .resolution = res });
+        var f = try field.Field.init(a, &l.drawer, .{ .size = 24, .resolution = res });
         defer {
             l.drawer.wait() catch {};
             f.deinit();

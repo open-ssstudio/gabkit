@@ -1498,7 +1498,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.canvas_h = @floatFromInt(h);
     if (ground and ground_ref) field_on = true; // the reference hero's trail is a real interaction field
     if (field_on) {
-        demo.field = try env3d.Field3d.init(&drawer, .{ .size = if (thick) thick_size else if (showcase) 40 else if (ground_ref) gf_ref_field_size else field_size, .crowd_capacity = if (thick and !thick_plain) thick_capacity else 0, .params = if (thick) thick_field_params else if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_ref) gf_ref_field_params else .{}, .resolution = field_res, .debug_view = field_debug or chosen == .check });
+        demo.field = try env3d.Field3d.init(a, &drawer, .{ .size = if (thick) thick_size else if (showcase) 40 else if (ground_ref) gf_ref_field_size else field_size, .crowd_capacity = if (thick and !thick_plain) thick_capacity else 0, .params = if (thick) thick_field_params else if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_ref) gf_ref_field_params else .{}, .resolution = field_res, .debug_view = field_debug or chosen == .check });
         demo.field_overlay = field_debug;
     }
     demo.post_height = post_height;
@@ -1652,7 +1652,7 @@ fn benchThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     };
     const baseline = &demo.field.?;
     if (demo.units < thick_units or !baseline.stats().crowd_enabled) return error.ThickBenchNeedsCrowd;
-    var candidate = try env3d.Field3d.init(drawer, baseline.core.config);
+    var candidate = try env3d.Field3d.init(a, drawer, baseline.core.config);
     defer candidate.deinit();
     defer drawer.wait() catch {};
     defer demo.thick.?.bench_field = null;
@@ -2009,7 +2009,7 @@ const PassProbe = struct { middle: u8, rim: u8, outside: u8, hole: u8, mirror: u
 /// Runs a lab of `res` texels with every frame `dt` long and reads what it did through the debug view. It is the only GPU check
 /// of more than one sim pass in a frame: it asserts the number of passes, and `checkField` compares the results across counts.
 fn labPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, res: u32, dt: f32, passes: u32) !PassProbe {
-    var lab = try env3d.Field3d.init(drawer, .{ .size = 24, .resolution = res, .debug_view = true });
+    var lab = try env3d.Field3d.init(a, drawer, .{ .size = 24, .resolution = res, .debug_view = true });
     defer {
         drawer.wait() catch {};
         lab.deinit();
@@ -2077,7 +2077,7 @@ fn labPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, res: u32, dt: f32, passe
 /// clears inside and piles at its rim, and the stamp budget counts what it cuts. Then the scene: the fog reads the field.
 fn checkField(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
     const res = 128;
-    var lab = try env3d.Field3d.init(drawer, .{ .size = 24, .resolution = res, .debug_view = true });
+    var lab = try env3d.Field3d.init(a, drawer, .{ .size = 24, .resolution = res, .debug_view = true });
     defer {
         drawer.wait() catch {};
         lab.deinit();
@@ -2600,7 +2600,7 @@ fn checkThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     const y1 = @min(centre.y + 51, target.height);
     const halo = meanSum(px, target.width, x0, y0, x1, y1) - meanSum(other, target.width, x0, y0, x1, y1);
     std.debug.print("  lantern halo: +{d:.3} RGB\n", .{halo});
-    try expect(halo > 0.15, "the lantern's fog is brighter with local fog lights");
+    try expect(halo > 40, "the lantern's fog is brighter with local fog lights");
 
     thick.options.flow = false;
     try thickShot(drawer, target, demo, px, t);
@@ -2612,10 +2612,10 @@ fn checkThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
         if (pixelAt(debug, thick_res, xy.x, xy.y)[2] < 8) continue;
         const screen = thickPixel(demo, target, Vec3.init(u[0], 0.75, u[1])) orelse continue;
         moving_probes += 1;
-        moved = @max(moved, thickRegion(px, other, target, screen, 8, 1));
+        moved = @max(moved, thickRegion(px, other, target, screen, 10, 3));
     }
     std.debug.print("  velocity probes {d}, changed pixels in one probe {d}\n", .{ moving_probes, moved });
-    try expect(moving_probes > 0 and moved > 6, "flow changes fog pixels where the field is moving");
+    try expect(moving_probes > 0 and moved > 15, "flow changes fog pixels where the field is moving");
     thick.options = .{};
     try checkThickRim(drawer, target, demo, &debug_target, debug, px);
     thick.options.fog_lights = false;
@@ -2768,7 +2768,7 @@ fn checkThickOcclusion(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo,
 
 fn checkThickPoof(a: std.mem.Allocator, drawer: *gpu.Drawer) ![2]u8 {
     const side = 128;
-    var f = try env3d.Field3d.init(drawer, .{ .size = 24, .resolution = side, .debug_view = true, .params = .{ .refill = 0.25 } });
+    var f = try env3d.Field3d.init(a, drawer, .{ .size = 24, .resolution = side, .debug_view = true, .params = .{ .refill = 0.25 } });
     defer f.deinit();
     var view = try gpu.Offscreen.init(drawer.device, side, side);
     defer view.deinit();

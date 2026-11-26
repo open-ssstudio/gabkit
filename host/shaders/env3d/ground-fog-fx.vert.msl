@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 803529b3b33eb5e79d94e51407d0d63ba317db36324f0cbc11803fb47b055dcf
+// GabKit source SHA-256: 0a9653e17093622ac86273bb94d07585641d531919a3f8fe1795703fde32d3f2
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -112,7 +112,9 @@ float fogDepth(thread const float2& world_xz, texture2d<float> t_noise, sampler 
     {
         float3 d = t_disturb.sample(t_disturbSmplr, fuv, level(0.0)).xyz;
         carved = d.x;
-        vel = d.yz / fast::max(_47.field.zw, float2(9.9999999747524270787835121154785e-07));
+        float2 to_edge = fast::min(fuv, float2(1.0) - fuv);
+        float flow_fade = smoothstep(0.0, 0.0500000007450580596923828125, fast::min(to_edge.x, to_edge.y));
+        vel = (d.yz / fast::max(_47.field.zw, float2(9.9999999747524270787835121154785e-07))) * flow_fade;
     }
     int carvers = int(_47.screen.w);
     for (int i = 0; i < carvers; i++)
@@ -121,18 +123,18 @@ float fogDepth(thread const float2& world_xz, texture2d<float> t_noise, sampler 
         carved = fast::max(carved, c.w * (1.0 - smoothstep(0.0, fast::max(c.z, 0.001000000047497451305389404296875), distance(world_xz, c.xy))));
     }
     float2 p = world_xz * _47.look.z;
-    bool _187 = _47.fx_flow.x > 0.0;
-    bool _195;
-    if (_187)
+    bool _203 = _47.fx_flow.x > 0.0;
+    bool _211;
+    if (_203)
     {
-        _195 = dot(vel, vel) > 9.9999999392252902907785028219223e-09;
+        _211 = dot(vel, vel) > 9.9999999392252902907785028219223e-09;
     }
     else
     {
-        _195 = _187;
+        _211 = _203;
     }
     float n;
-    if (_195)
+    if (_211)
     {
         float2 param = vel;
         float param_1 = _47.fx_phase.x;

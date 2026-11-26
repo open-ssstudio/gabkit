@@ -11,7 +11,7 @@ const rain = @import("src/env3d/rain.zig");
 pub const shaders = @import("src/env3d/shaders.zig");
 
 /// The interaction field: a window of the ground that follows a point, a fragment sim and the stamps a game pushes into it.
-/// `Field3d.layer()` steps it inside a frame; `Field3d.modulation()` plugs it into `Fog3d`.
+/// Create it with `Field3d.init(allocator, &drawer, config)`. `Field3d.layer()` steps it inside a frame; `Field3d.modulation()` plugs it into `Fog3d`.
 pub const Field3d = field3d.Field;
 pub const FieldCore3d = field3d.Core;
 pub const FieldConfig3d = field3d.Config;

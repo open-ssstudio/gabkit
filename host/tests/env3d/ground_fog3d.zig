@@ -7,6 +7,7 @@
 const std = @import("std");
 const host = @import("gk_host");
 const env = @import("../../src/env3d/ground_fog.zig");
+const sim_field = @import("../../src/env3d/field3d.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const g3 = host.scene3d;
@@ -1104,6 +1105,105 @@ test "flow advects the fog along the field's velocity: pixels change with the ga
     var i: usize = 0;
     while (i < s1.len) : (i += 4) worst = @max(worst, @abs(@as(i32, s1[i + 1]) - @as(i32, s2[i + 1])));
     try testing.expect(worst < 40);
+}
+
+test "flow fades to rest at the field edge and reaches full strength inside" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const cam = topDown();
+    var fog = white_fog;
+    fog.density = 3;
+    fog.radius = 8;
+    fog.hill_scale = 0.2;
+    fog.coverage_cutoff = 0;
+    fog.time = 5;
+    // Hold the pipeline constant and compare against zero velocity.
+    fog.flow = 0.35;
+    fog.field = .{ .texture = try flowTexture(rig, 0, 0), .rect = .{ 0, -15, 30, 15 } };
+    const still = try shoot(rig, floorScene(cam, &list, fog));
+    fog.field.?.texture = try flowTexture(rig, 160, 100);
+    const edge = try shoot(rig, floorScene(cam, &list, fog));
+    fog.field.?.rect = .{ -15, -15, 15, 15 };
+    const full = try shoot(rig, floorScene(cam, &list, fog));
+
+    var outside: u32 = 0;
+    var near_edge: u32 = 0;
+    var full_near_edge: u32 = 0;
+    var inside: u32 = 0;
+    var full_inside: u32 = 0;
+    for (16..size - 16) |y| {
+        // Keep the outside samples beyond the fog-depth shader's neighbouring taps.
+        for (size / 2 - 12..size / 2 - 8) |x| {
+            outside += @abs(@as(i32, at(&edge, x, y)[1]) - at(&still, x, y)[1]);
+        }
+        for (size / 2..size / 2 + 4) |x| {
+            const rest: i32 = at(&still, x, y)[1];
+            near_edge += @abs(@as(i32, at(&edge, x, y)[1]) - rest);
+            full_near_edge += @abs(@as(i32, at(&full, x, y)[1]) - rest);
+        }
+        for (size - 12..size - 6) |x| {
+            inside += @abs(@as(i32, at(&edge, x, y)[1]) - at(&full, x, y)[1]);
+            full_inside += @abs(@as(i32, at(&full, x, y)[1]) - at(&still, x, y)[1]);
+        }
+    }
+    errdefer std.debug.print("flow edge readback: outside {d}, edge {d}/{d}, inside residual {d}/{d}\n", .{
+        outside, near_edge, full_near_edge, inside, full_inside,
+    });
+    try testing.expectEqual(@as(u32, 0), outside);
+    try testing.expect(full_near_edge > 100 and near_edge * 4 < full_near_edge);
+    try testing.expect(full_inside > 100 and inside * 20 < full_inside);
+}
+
+test "an injected crowd buffer failure keeps regular field stamps and fog working" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const cam = topDown();
+    const undisturbed = try shoot(rig, floorScene(cam, &list, solidFog()));
+    var plain = try sim_field.Field.init(a, &rig.drawer, .{});
+    defer plain.deinit();
+    var failed = failed: {
+        gpu.Health.quiet = true;
+        defer gpu.Health.quiet = false;
+        gpu.Health.inject_buffer_failures = 1;
+        defer gpu.Health.inject_buffer_failures = 0;
+        var f = try sim_field.Field.init(a, &rig.drawer, .{ .crowd_capacity = 4 });
+        errdefer {
+            rig.drawer.wait() catch {};
+            f.deinit();
+        }
+        try testing.expectEqual(@as(u32, 0), gpu.Health.inject_buffer_failures);
+        break :failed f;
+    };
+    defer failed.deinit();
+    defer rig.drawer.wait() catch {};
+    try testing.expect(!failed.stats().crowd_enabled);
+    try testing.expectEqual(@as(u64, 1), failed.stats().crowd_failed);
+
+    var plain_shot: Shot = undefined;
+    for ([_]*sim_field.Field{ &plain, &failed }, 0..) |f, i| {
+        for (0..8) |_| {
+            f.begin(.{ 0, 0 }, @as(f32, 1.0 / 60.0));
+            f.disc(.{ .center = .{ 0, 0 }, .radius = 1.5 });
+            if (i == 1) f.crowd(&.{.{ 2, 0 }}, 0.5, 1);
+            var fog = solidFog();
+            fog.field = .{ .texture = f.texture(), .rect = f.rect() };
+            const layers = [_]gpu.Layer{ f.layer(), .{ .scene3d = floorScene(cam, &list, fog) } };
+            _ = try rig.drawer.render(rig.target, .{ .layers = &layers });
+        }
+        try rig.drawer.wait();
+        try rig.target.readRgba(&rig.pixels);
+        if (i == 0) plain_shot = rig.pixels;
+    }
+    const mid = size / 2;
+    try testing.expect(lift(&undisturbed, &plain_shot, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
+    try testing.expect(sameShot(&plain_shot, &rig.pixels));
+    try testing.expectEqual(@as(u64, 8), failed.stats().steps);
+    try testing.expectEqual(@as(u32, 0), failed.stats().crowd_points);
+    try testing.expectEqual(@as(u32, 1), failed.stats().crowd_dropped);
 }
 
 test "the FX pipelines warmed by the hint create nothing mid-frame, and allocate nothing once warm" {

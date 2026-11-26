@@ -196,7 +196,7 @@ pub const Stats = struct {
     crowd_culled_total: u64 = 0,
     crowd_dropped_total: u64 = 0,
     crowd_invalid_total: u64 = 0,
-    /// Batches of the last `begin`, and whether the crowd splat exists (capacity > 0 and the device blends RGBA16F).
+    /// Batches of the last `begin`, and whether the requested crowd resources were initialized.
     crowd_batches: u32 = 0,
     crowd_enabled: bool = false,
     /// Crowd initialization or frame upload failures. The field itself keeps running.
@@ -206,7 +206,7 @@ pub const Stats = struct {
     /// The window's last scroll in texels, and the live bursts.
     scroll: [2]i32 = .{ 0, 0 },
     bursts_live: u32 = 0,
-    /// GPU bytes of the textures and crowd buffers, excluding SDL's cycled copies.
+    /// GPU bytes of the textures and the per-slot crowd buffers.
     bytes: u64 = 0,
 };
 
@@ -622,9 +622,18 @@ pub fn crowdDraw(core: *const Core, b: CrowdBatch, velocity: bool) CrowdDraw {
     };
 }
 
-const CrowdGpu = struct {
+const CrowdSlot = struct {
     vertices: *sdl.SDL_GPUBuffer,
     upload: *sdl.SDL_GPUTransferBuffer,
+
+    fn release(slot: CrowdSlot, device: *sdl.SDL_GPUDevice) void {
+        sdl.SDL_ReleaseGPUTransferBuffer(device, slot.upload);
+        sdl.SDL_ReleaseGPUBuffer(device, slot.vertices);
+    }
+};
+
+const CrowdGpu = struct {
+    slots: [host.gpu.Drawer.frame_slot_count]CrowdSlot,
     /// R only (carve), then GB only (velocity).
     pipes: [2]*sdl.SDL_GPUGraphicsPipeline,
 };
@@ -674,7 +683,7 @@ pub fn simUniform(core: *const Core, pass: u32) SimUniform {
 
 /// The field on the GPU. Create it at a frame boundary (`init`), call `begin` once per frame before pushing stamps, put
 /// `layer()` in the frame before the scene that reads it, and hand `modulation()` to `Fog3d`. It must not move after
-/// `layer()` was taken (the frame holds its address).
+/// `layer()` was taken (the frame holds its address). Once crowd data is staged, its drawer must stay at the same address.
 pub const Field = struct {
     core: Core,
     device: dev.Device,
@@ -689,14 +698,18 @@ pub const Field = struct {
     pending: bool = false,
     /// `prepare` recorded every sim pass of the pending step; only such a step is committed.
     recorded: bool = false,
-    /// The crowd splat's GPU objects (`Config.crowd_capacity` > 0 and the device blends RGBA16F); all made in `init`.
+    /// The crowd splat's GPU objects (`Config.crowd_capacity` > 0); all made in `init` if available.
     crowd_gpu: ?CrowdGpu = null,
+    /// The drawer whose fences protect the crowd buffers.
+    crowd_drawer: ?*const host.gpu.Drawer = null,
+    /// Set by `reserve` after staging the pending step, cleared by `finish`.
+    crowd_staged: ?usize = null,
     allocator: std.mem.Allocator,
 
     /// Creates the textures (cleared to rest) and the pipelines. Frame boundary only (`error.FieldCreatedWhileComposing`); a
     /// headless drawer has no GPU (`error.Headless`: use `Core`). `error.FieldUnsupported` when the device cannot render to
     /// and sample RGBA16F.
-    pub fn init(drawer: *host.gpu.Drawer, config: Config) !Field {
+    pub fn init(allocator: std.mem.Allocator, drawer: *const host.gpu.Drawer, config: Config) !Field {
         if (dev.Guard.composing()) return error.FieldCreatedWhileComposing;
         if (drawer.headless) return error.Headless;
         const device = drawer.device;
@@ -730,19 +743,18 @@ pub const Field = struct {
         const sim_pipe = try fullscreen(device, vs, sim_fs, state_format);
         errdefer sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, sim_pipe);
         var debug_pipe: ?*sdl.SDL_GPUGraphicsPipeline = null;
-        // The crowd splat: a failure to make it (no RGBA16F blend, no memory for the buffers) turns the crowd off, it never fails the field.
-        // The probe is the creation of the two blending pipelines: SDL has no other query for blend support of a format.
+        // A failed crowd buffer or pipeline disables the crowd splat. Regular field stamps still work.
         var splat: ?CrowdGpu = null;
         if (core.config.crowd_capacity > 0) {
             splat = makeCrowd(device, core.config.crowd_capacity) catch null;
-            if (splat) |g| core.allocCrowd(drawer.allocator) catch {
+            if (splat) |g| core.allocCrowd(allocator) catch {
                 releaseCrowd(device.handle, g);
                 splat = null;
             };
             if (splat == null) core.stats.crowd_failed += 1;
         }
         errdefer if (splat) |g| releaseCrowd(device.handle, g);
-        errdefer core.freeCrowd(drawer.allocator);
+        errdefer core.freeCrowd(allocator);
         if (debug != null) {
             const fs = try pipeline.shader(device, shaders.field_debug, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
@@ -767,9 +779,9 @@ pub const Field = struct {
         if (!device.submit(cmd)) return error.GpuSubmit;
         var bytes = 2 * dev.textureBytes(n, n, 1, 1, state_format);
         if (debug != null) bytes += dev.textureBytes(n, n, 1, 1, dev.rgba);
-        if (splat != null) bytes += 2 * @as(u64, core.config.crowd_capacity) * @sizeOf(CrowdPoint);
+        if (splat) |g| bytes += 2 * g.slots.len * @as(u64, core.config.crowd_capacity) * @sizeOf(CrowdPoint);
         core.stats.bytes = bytes;
-        return .{ .core = core, .device = device, .state = .{ t0, t1 }, .debug = debug, .sampler = sampler, .sim_pipe = sim_pipe, .debug_pipe = debug_pipe, .crowd_gpu = splat, .allocator = drawer.allocator };
+        return .{ .core = core, .device = device, .state = .{ t0, t1 }, .debug = debug, .sampler = sampler, .sim_pipe = sim_pipe, .debug_pipe = debug_pipe, .crowd_gpu = splat, .allocator = allocator };
     }
 
     /// Frees the GPU objects. Wait for the drawer first (`Drawer.wait`): frames in flight may still read the textures.
@@ -785,13 +797,18 @@ pub const Field = struct {
         f.* = undefined;
     }
 
-    /// The vertex buffer (instance rate), the upload buffer and the two blending pipelines of the crowd splat. Frame boundary only.
+    /// The crowd splat's per-slot buffers and two blending pipelines. Frame boundary only.
     fn makeCrowd(device: dev.Device, capacity: u32) !CrowdGpu {
         const bytes = capacity * @sizeOf(CrowdPoint);
-        const vertices = try device.buffer(sdl.SDL_GPU_BUFFERUSAGE_VERTEX, bytes);
-        errdefer sdl.SDL_ReleaseGPUBuffer(device.handle, vertices);
-        const upload = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
-        errdefer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, upload);
+        var slots: [host.gpu.Drawer.frame_slot_count]CrowdSlot = undefined;
+        var made: usize = 0;
+        errdefer for (slots[0..made]) |slot| slot.release(device.handle);
+        for (&slots) |*slot| {
+            const vertices = try device.buffer(sdl.SDL_GPU_BUFFERUSAGE_VERTEX, bytes);
+            errdefer sdl.SDL_ReleaseGPUBuffer(device.handle, vertices);
+            slot.* = .{ .vertices = vertices, .upload = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes) };
+            made += 1;
+        }
         dev.Guard.pipelineCreation();
         const vs = try pipeline.shader(device, shaders.field_crowd_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
@@ -800,13 +817,12 @@ pub const Field = struct {
         const carve = try crowdPipeline(device, vs, fs, sdl.SDL_GPU_COLORCOMPONENT_R);
         errdefer sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, carve);
         const velocity = try crowdPipeline(device, vs, fs, sdl.SDL_GPU_COLORCOMPONENT_G | sdl.SDL_GPU_COLORCOMPONENT_B);
-        return .{ .vertices = vertices, .upload = upload, .pipes = .{ carve, velocity } };
+        return .{ .slots = slots, .pipes = .{ carve, velocity } };
     }
 
     fn releaseCrowd(h: *sdl.SDL_GPUDevice, g: CrowdGpu) void {
         for (g.pipes) |p| sdl.SDL_ReleaseGPUGraphicsPipeline(h, p);
-        sdl.SDL_ReleaseGPUTransferBuffer(h, g.upload);
-        sdl.SDL_ReleaseGPUBuffer(h, g.vertices);
+        for (g.slots) |slot| slot.release(h);
     }
 
     /// Instanced quads (a triangle strip) into the state format, blended by the shader's alpha (src * a + dst * (1 - a)) into the channels of
@@ -938,12 +954,36 @@ pub const Field = struct {
 
     const vtable: host.gpu.ExternalLayer.VTable = .{
         .reserve = reserveFn,
+        .reserve_frame = reserveFrame,
         .prepare = prepareFn,
         .finish = finishFn,
         .draw = drawFn,
     };
 
     fn reserveFn(_: *anyopaque) anyerror!void {}
+
+    fn reserveFrame(owner: *anyopaque, drawer: *const host.gpu.Drawer, frame_slot: usize) anyerror!void {
+        const f: *Field = @ptrCast(@alignCast(owner));
+        f.crowd_staged = null;
+        if (drawer.device.handle != f.device.handle) return error.FieldWrongDrawer;
+        const g = if (f.crowd_gpu) |*g| g else return;
+        if (!f.pending or f.core.crowd_count == 0 or f.core.step.dt <= 0) return;
+        if (f.crowd_drawer) |bound| {
+            if (bound != drawer) return error.FieldWrongDrawer;
+        }
+        f.crowd_drawer = drawer;
+        const upload = g.slots[frame_slot].upload;
+        const h = f.device.handle;
+        // The slot's fence has been waited. Stage once even if warm-up records this step several times.
+        const raw = sdl.SDL_MapGPUTransferBuffer(h, upload, false) orelse {
+            f.core.stats.crowd_failed += 1;
+            return;
+        };
+        const bytes = std.mem.sliceAsBytes(f.core.crowd_buf[0..f.core.crowd_count]);
+        @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes.len], bytes);
+        sdl.SDL_UnmapGPUTransferBuffer(h, upload);
+        f.crowd_staged = frame_slot;
+    }
 
     fn drawFn(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: *sdl.SDL_GPURenderPass, _: u5, _: sdl.SDL_GPUTextureFormat) anyerror!u32 {
         return 0;
@@ -952,7 +992,8 @@ pub const Field = struct {
     fn prepareFn(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, _: u32) anyerror!void {
         const f: *Field = @ptrCast(@alignCast(owner));
         if (!f.pending) return;
-        const drawn = f.uploadCrowd(cmd);
+        const crowd_slot = if (f.crowd_staged) |slot| &f.crowd_gpu.?.slots[slot] else null;
+        const drawn = if (crowd_slot) |slot| f.uploadCrowd(cmd, slot.*) else false;
         var at = f.cur;
         for (0..f.core.step.substeps) |pass| {
             const uniform = simUniform(&f.core, @intCast(pass));
@@ -964,7 +1005,7 @@ pub const Field = struct {
                 return error.FieldPass;
             }
             // The crowd lands on the pass's own output, with that pass's dt, before the next pass reads it.
-            if (drawn and !f.crowdPass(cmd, f.state[next])) {
+            if (drawn and !f.crowdPass(cmd, f.state[next], crowd_slot.?.vertices)) {
                 if (pass + 1 >= 2) f.core.force_reset = true;
                 return error.FieldPass;
             }
@@ -977,34 +1018,22 @@ pub const Field = struct {
         }
     }
 
-    /// Copies this step's crowd points into the instance buffer (one copy pass, before the sim passes). False: nothing to draw, or the upload
-    /// could not be recorded (counted in `crowd_failed`; the sim runs without the crowd).
-    fn uploadCrowd(f: *Field, cmd: *sdl.SDL_GPUCommandBuffer) bool {
-        const g = f.crowd_gpu orelse return false;
-        const n = f.core.crowd_count;
-        if (n == 0 or f.core.step.dt <= 0) return false;
-        const bytes = std.mem.sliceAsBytes(f.core.crowd_buf[0..n]);
-        const h = f.device.handle;
-        // Cycled: the previous frame's copy of the buffer may still be in flight.
-        const raw = sdl.SDL_MapGPUTransferBuffer(h, g.upload, true) orelse {
-            f.core.stats.crowd_failed += 1;
-            return false;
-        };
-        @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes.len], bytes);
-        sdl.SDL_UnmapGPUTransferBuffer(h, g.upload);
+    /// Copies the staged points into the same fenced slot's instance buffer before the sim passes.
+    fn uploadCrowd(f: *Field, cmd: *sdl.SDL_GPUCommandBuffer, slot: CrowdSlot) bool {
         const copy = sdl.SDL_BeginGPUCopyPass(cmd) orelse {
             f.core.stats.crowd_failed += 1;
             return false;
         };
-        sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = g.upload }, &.{ .buffer = g.vertices, .size = @intCast(bytes.len) }, true);
+        const byte_count = f.core.crowd_count * @sizeOf(CrowdPoint);
+        sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.upload }, &.{ .buffer = slot.vertices, .size = byte_count }, false);
         sdl.SDL_EndGPUCopyPass(copy);
         return true;
     }
 
     /// The crowd's discs over `target` (a sim pass's output, LOAD): per batch one instanced draw of the carve (R) and, for a moving batch,
     /// one of the velocity (GB). False when the pass could not begin.
-    fn crowdPass(f: *Field, cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture) bool {
-        const g = f.crowd_gpu orelse return true;
+    fn crowdPass(f: *Field, cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture, vertices: *sdl.SDL_GPUBuffer) bool {
+        const pipes = f.crowd_gpu.?.pipes;
         const rp = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = target,
             .load_op = sdl.SDL_GPU_LOADOP_LOAD,
@@ -1015,8 +1044,8 @@ pub const Field = struct {
             for ([2]bool{ false, true }) |velocity| {
                 if (velocity and !b.moving) continue;
                 const d = crowdDraw(&f.core, b, velocity);
-                sdl.SDL_BindGPUGraphicsPipeline(rp, g.pipes[@intFromBool(velocity)]);
-                sdl.SDL_BindGPUVertexBuffers(rp, 0, &[1]sdl.SDL_GPUBufferBinding{.{ .buffer = g.vertices, .offset = b.first * @sizeOf(CrowdPoint) }}, 1);
+                sdl.SDL_BindGPUGraphicsPipeline(rp, pipes[@intFromBool(velocity)]);
+                sdl.SDL_BindGPUVertexBuffers(rp, 0, &[1]sdl.SDL_GPUBufferBinding{.{ .buffer = vertices, .offset = b.first * @sizeOf(CrowdPoint) }}, 1);
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &d.quad, @sizeOf(@TypeOf(d.quad)));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &d.splat, @sizeOf(@TypeOf(d.splat)));
                 sdl.SDL_DrawGPUPrimitives(rp, 4, b.count, 0, 0);
@@ -1027,6 +1056,7 @@ pub const Field = struct {
 
     fn finishFn(owner: *anyopaque, submitted: bool) void {
         const f: *Field = @ptrCast(@alignCast(owner));
+        f.crowd_staged = null;
         if (!f.pending) return;
         f.pending = false;
         const recorded = f.recorded;

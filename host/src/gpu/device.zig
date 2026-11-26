@@ -77,6 +77,8 @@ pub const Health = struct {
     pub var inject_command_failures: u32 = 0;
     /// Test builds only: the next N transfer buffer creations fail.
     pub var inject_transfer_failures: u32 = 0;
+    /// Test builds only: the next N vertex or other GPU buffer creations fail.
+    pub var inject_buffer_failures: u32 = 0;
 
     pub fn report(comptime fmt: []const u8, args: anytype) void {
         if (quiet) std.log.debug(fmt, args) else std.log.err(fmt, args);
@@ -153,12 +155,12 @@ pub const Guard = struct {
         if (composing() or frame_recording) bump(&counters.violations, 1);
     }
 
-    /// A texture created while our command buffer is open is a separate allocation inside the frame: keep it out.
-    fn checkCreate() void {
-        check("texture creation");
+    /// Keep allocations out of the frame's command buffer recording window.
+    fn checkCreate(what: []const u8) void {
+        check(what);
         if (!frame_recording) return;
         bump(&counters.violations, 1);
-        if (panic_on_violation) std.debug.panic("GPU texture creation while a command buffer is being recorded (docs/host.md)", .{});
+        if (panic_on_violation) std.debug.panic("GPU {s} while a command buffer is being recorded (docs/host.md)", .{what});
     }
 };
 
@@ -259,7 +261,7 @@ pub const Device = struct {
     /// Creates any texture through the guard and the counters; every texture the host makes goes through here.
     pub fn texture(device: Device, info: sdl.SDL_GPUTextureCreateInfo) !*sdl.SDL_GPUTexture {
         if (Health.lost()) return error.DeviceLost;
-        Guard.checkCreate();
+        Guard.checkCreate("texture creation");
         if (builtin.is_test and Health.inject_create_failures > 0) {
             Health.inject_create_failures -= 1;
             _ = sdl.SDL_SetError("injected texture failure");
@@ -279,7 +281,13 @@ pub const Device = struct {
 
     pub fn buffer(device: Device, usage: sdl.SDL_GPUBufferUsageFlags, bytes: u32) !*sdl.SDL_GPUBuffer {
         if (Health.lost()) return error.DeviceLost;
-        Guard.checkCreate();
+        Guard.checkCreate("buffer creation");
+        if (builtin.is_test and Health.inject_buffer_failures > 0) {
+            Health.inject_buffer_failures -= 1;
+            _ = sdl.SDL_SetError("injected buffer failure");
+            Health.failed("buffer creation");
+            return error.BufferCreation;
+        }
         const created = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = usage, .size = bytes }) orelse {
             Health.failed("buffer creation");
             return if (Health.lost()) error.DeviceLost else error.BufferCreation;

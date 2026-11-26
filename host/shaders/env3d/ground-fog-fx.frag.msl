@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 56dfe8d611caa138730420bf24ce7ce5f96cc23750f5bb880012e77e04f2bfec
+// GabKit source SHA-256: f593f3921cc501f69b48b109e786798e00dc251551e1c24833a6316c10d78835
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -125,7 +125,9 @@ float fogDepth(thread const float2& world_xz, texture2d<float> t_noise, sampler 
     {
         float3 d = t_disturb.sample(t_disturbSmplr, fuv, level(0.0)).xyz;
         carved = d.x;
-        vel = d.yz / fast::max(_165.field.zw, float2(9.9999999747524270787835121154785e-07));
+        float2 to_edge = fast::min(fuv, float2(1.0) - fuv);
+        float flow_fade = smoothstep(0.0, 0.0500000007450580596923828125, fast::min(to_edge.x, to_edge.y));
+        vel = (d.yz / fast::max(_165.field.zw, float2(9.9999999747524270787835121154785e-07))) * flow_fade;
     }
     int carvers = int(_165.screen.w);
     for (int i = 0; i < carvers; i++)
@@ -134,18 +136,18 @@ float fogDepth(thread const float2& world_xz, texture2d<float> t_noise, sampler 
         carved = fast::max(carved, c.w * (1.0 - smoothstep(0.0, fast::max(c.z, 0.001000000047497451305389404296875), distance(world_xz, c.xy))));
     }
     float2 p = world_xz * _165.look.z;
-    bool _292 = _165.fx_flow.x > 0.0;
-    bool _300;
-    if (_292)
+    bool _308 = _165.fx_flow.x > 0.0;
+    bool _316;
+    if (_308)
     {
-        _300 = dot(vel, vel) > 9.9999999392252902907785028219223e-09;
+        _316 = dot(vel, vel) > 9.9999999392252902907785028219223e-09;
     }
     else
     {
-        _300 = _292;
+        _316 = _308;
     }
     float n;
-    if (_300)
+    if (_316)
     {
         float2 param = vel;
         float param_1 = _165.fx_phase.x;
@@ -266,27 +268,27 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _165 [[buffer(0
     float3 n = fast::normalize(float3(-hx, 2.0 * e, -hz));
     bool ortho = _165.eye.w > 0.5;
     float3 to_frag = in.v_world - _165.eye.xyz;
-    float _688;
+    float _704;
     if (ortho)
     {
         float param_4 = gl_FragCoord.z;
-        _688 = viewDepth(param_4, _165);
+        _704 = viewDepth(param_4, _165);
     }
     else
     {
-        _688 = length(to_frag);
+        _704 = length(to_frag);
     }
-    float frag_dist = _688;
-    float3 _704;
+    float frag_dist = _704;
+    float3 _720;
     if (ortho)
     {
-        _704 = _165.fwd.xyz;
+        _720 = _165.fwd.xyz;
     }
     else
     {
-        _704 = to_frag / float3(fast::max(frag_dist, 9.9999997473787516355514526367188e-05));
+        _720 = to_frag / float3(fast::max(frag_dist, 9.9999997473787516355514526367188e-05));
     }
-    float3 dir = _704;
+    float3 dir = _720;
     float param_5 = t_depth.sample(t_depthSmplr, (gl_FragCoord.xy / _165.screen.xy)).x;
     float scene_depth = viewDepth(param_5, _165);
     float param_6 = gl_FragCoord.z;
@@ -295,16 +297,16 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _165 [[buffer(0
     float descent = fast::max(-dir.y, 0.0199999995529651641845703125);
     float slab = fast::max(layer, 0.001000000047497451305389404296875);
     float t_base = slab / descent;
-    float _766;
+    float _782;
     if (ray_len <= t_base)
     {
-        _766 = ((ray_len * ray_len) * descent) / slab;
+        _782 = ((ray_len * ray_len) * descent) / slab;
     }
     else
     {
-        _766 = ray_len;
+        _782 = ray_len;
     }
-    float thickness = _766;
+    float thickness = _782;
     float alpha = ((1.0 - exp((-thickness) * _165.tint.w)) * smoothstep(0.0, fast::max(_165.shading.y, 0.001000000047497451305389404296875), layer)) * smoothstep(0.0, fast::max(_165.shading.z, 0.001000000047497451305389404296875), frag_dist);
     if (alpha < 0.00200000009499490261077880859375)
     {
@@ -369,7 +371,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _165 [[buffer(0
         c = mix(c, _165.dfog.color.xyz, float3(classicFogFactor(param_13, param_14)));
     }
     float3 param_15 = c;
-    float3 _1074 = encodeOut(param_15, _165);
-    out.out_color = float4(_1074, alpha);
+    float3 _1090 = encodeOut(param_15, _165);
+    out.out_color = float4(_1090, alpha);
     return out;
 }

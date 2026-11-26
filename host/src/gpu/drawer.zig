@@ -365,6 +365,8 @@ pub const ExternalLayer = struct {
         prepare: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) anyerror!void,
         finish: *const fn (owner: *anyopaque, submitted: bool) void,
         draw: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32,
+        /// When set, runs in place of `reserve` after the frame slot has been waited. Warm-up can encode these staged contents more than once.
+        reserve_frame: ?*const fn (owner: *anyopaque, drawer: *const Drawer, frame_slot: usize) anyerror!void = null,
     };
 };
 
@@ -1181,6 +1183,9 @@ const lazy_staging_keep = 4 << 20;
 const LazyBuffer = struct { buffer: *sdl.SDL_GPUBuffer, bytes: []u8, offset: u32 = 0 };
 
 pub const Drawer = struct {
+    /// Number of fenced slots for resources updated each frame.
+    pub const frame_slot_count = slot_count;
+
     device: Device,
     allocator: std.mem.Allocator,
     options: Options,
@@ -3400,7 +3405,12 @@ pub const Drawer = struct {
             const seen = for (layers[0..i]) |earlier| {
                 if (earlier.owner == layer.owner) break true;
             } else false;
-            if (!seen) try layer.vtable.reserve(layer.owner);
+            if (seen) continue;
+            if (layer.vtable.reserve_frame) |reserve| {
+                try reserve(layer.owner, drawer, drawer.next_slot);
+            } else {
+                try layer.vtable.reserve(layer.owner);
+            }
         }
     }
 
