@@ -623,6 +623,7 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
         });
     }
     if (demo.ao or demo.dof != .none) {
+        std.debug.print("  ao pipelines: {d}\n", .{drawer.aoInfo().pipelines});
         std.debug.print("  ao: {d} scenes, {d} refused, {d} passes, {d} prepass draws, {d} bytes of textures; dof: {d} scenes, {d} refused, {d} passes, {d} bytes (target and kept depth)\n", .{ scene.ao_scenes, scene.ao_refused, scene.ao_passes, scene.ao_prepass_draws, scene.ao_bytes, scene.dof_scenes, scene.dof_refused, scene.dof_passes, scene.dof_bytes });
     }
     std.debug.print(

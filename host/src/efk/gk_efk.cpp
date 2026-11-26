@@ -242,6 +242,26 @@ uint32_t find_unsupported(Effect* effect, bool gpu_particles) {
     return flags;
 }
 
+// The soft particle distances in world units on every rendered node. The renderer multiplies them by the effect's magnification
+// again: divide it out.
+void apply_soft_distance(Effect* effect, const float (&distance)[3]) {
+    auto* root = static_cast<EffectNodeImplemented*>(effect->GetRoot());
+    if (root == nullptr) return;
+    const float magnification = effect->GetMaginification();
+    const float scale = magnification > 0.0f ? 1.0f / magnification : 1.0f;
+    root->Traverse([&](EffectNodeImplemented* node) {
+        const auto type = node->GetType();
+        if (type == EffectNodeType::Sprite || type == EffectNodeType::Ribbon || type == EffectNodeType::Ring ||
+            type == EffectNodeType::Model || type == EffectNodeType::Track) {
+            auto& basic = node->RendererCommon.BasicParameter;
+            basic.SoftParticleDistanceFar = distance[0] * scale;
+            basic.SoftParticleDistanceNear = distance[1] * scale;
+            basic.SoftParticleDistanceNearOffset = distance[2] * scale;
+        }
+        return true;
+    });
+}
+
 } // namespace
 
 struct gk_efk_manager {
@@ -264,6 +284,9 @@ struct gk_efk_effect {
     std::string name;
     // Identity only, for the play assert: the manager may be gone, so never dereference it.
     const gk_efk_manager* owner;
+    // The last gk_efk_effect_set_soft_distance, applied again after a reload (which restores the file's own distances).
+    bool soft_set = false;
+    float soft[3] = {0.0f, 0.0f, 0.0f};
 };
 
 extern "C" {
@@ -360,6 +383,7 @@ gk_efk_status gk_efk_effect_reload(gk_efk_manager* m, gk_efk_effect* e, const vo
         const bool ok = e->effect->Reload(managers, 1, data, static_cast<int32_t>(size));
         m->file->current = nullptr;
         if (!ok) return GK_EFK_BAD_EFFECT;
+        if (e->soft_set) apply_soft_distance(e->effect.Get(), e->soft);
         e->unsupported = find_unsupported(e->effect.Get(), m->gpu_particles);
         e->name = to_utf8(e->effect->GetName());
         return GK_EFK_OK;
@@ -375,22 +399,13 @@ gk_efk_status gk_efk_effect_reload(gk_efk_manager* m, gk_efk_effect* e, const vo
 uint32_t gk_efk_effect_unsupported(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->unsupported; }
 
 void gk_efk_effect_set_soft_distance(gk_efk_effect* e, float far_distance, float near_distance, float near_offset) GK_EFK_NOEXCEPT {
-    auto* root = static_cast<EffectNodeImplemented*>(e->effect->GetRoot());
-    if (root == nullptr) return;
-    // The renderer multiplies the distances by the effect's magnification again: divide it out so the arguments are world units.
-    const float magnification = e->effect->GetMaginification();
-    const float scale = magnification > 0.0f ? 1.0f / magnification : 1.0f;
-    root->Traverse([&](EffectNodeImplemented* node) {
-        const auto type = node->GetType();
-        if (type == EffectNodeType::Sprite || type == EffectNodeType::Ribbon || type == EffectNodeType::Ring ||
-            type == EffectNodeType::Model || type == EffectNodeType::Track) {
-            auto& basic = node->RendererCommon.BasicParameter;
-            basic.SoftParticleDistanceFar = far_distance * scale;
-            basic.SoftParticleDistanceNear = near_distance * scale;
-            basic.SoftParticleDistanceNearOffset = near_offset * scale;
-        }
-        return true;
-    });
+    e->soft_set = true;
+    e->soft[0] = far_distance;
+    e->soft[1] = near_distance;
+    e->soft[2] = near_offset;
+    apply_soft_distance(e->effect.Get(), e->soft);
+    // The flag follows the distances (the manager's gpu_particles setting does not matter for it).
+    e->unsupported = (e->unsupported & ~GK_EFK_UNSUPPORTED_SOFT_PARTICLES) | (find_unsupported(e->effect.Get(), true) & GK_EFK_UNSUPPORTED_SOFT_PARTICLES);
 }
 const char* gk_efk_effect_name(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->name.c_str(); }
 

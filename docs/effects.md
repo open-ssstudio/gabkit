@@ -200,7 +200,7 @@ Effekseer's soft-particle fade (a node's `SoftParticleDistance`, set in the effe
 it meets the geometry behind it. It works for effects drawn **after a 3D scene** that keeps its depth:
 
 ```zig
-manager.setSceneCamera(camera);                 // the scene's Camera: its view and projection, and soft particles on
+manager.setSceneCamera(camera, w, h);          // the scene's Camera and viewport size (its aspect): view, projection, soft particles on
 effect.setSoftDistance(1.2, 0, 0);              // far (the fade length where it meets geometry), near, near offset: world units
 layers = .{ .{ .scene3d = .{ .camera = camera, ..., .soft_particles = true } }, .{ .external = try manager.externalLayer(0) } };
 try drawer.prepareSoftParticles(.{ .viewport = .{ w, h } });   // optional pre-warm of the kept depth
@@ -212,12 +212,17 @@ try drawer.prepareSoftParticles(.{ .viewport = .{ w, h } });   // optional pre-w
   `depth = (z * v44 - v34) / (v33 - z * v43)` reconstruction is the view depth, and the vertical texture style of the background is flipped
   to match the Vulkan-clip camera Effekseer's shaders want.
 - `Effect.setSoftDistance(far, near, near_offset)` replaces the distances of every rendered node of the effect (all zero turns the fade off).
-  Effekseer multiplies them by the effect's magnification; the setter divides that out, so the arguments are world units.
+  Effekseer multiplies them by the effect's magnification; the setter divides that out, so the arguments are world units. The effect
+  remembers the last values and applies them again after `reloadEffect` (a reload otherwise restores the file's own), and
+  `unsupported().soft_particles` is refreshed by the setter and by a reload.
+- `setSceneCamera(camera, w, h)` takes the aspect from the scene's viewport `w` x `h` like the drawer does for the scene, so the effect and
+  the scene project alike; pass the viewport's logical size (0 keeps the camera's own aspect).
 - `setCamera` and `setPixelCamera` turn the fade off again. A frame with no scene that keeps depth before the layer draws the effect whole,
   with no depth sampler bound, byte for byte as before. The scene must fill the target (the fade reads the depth by screen position). One
-  soft scene per frame; a draw of an effect layer that comes before the scene is not soft.
+  soft scene per frame. The scene's depth is bound only for effect layers drawn after the scene's pass; a layer before it (or in a pass
+  before it) draws whole, on the zero-weight path, so it never samples a depth that was not written this frame.
 - `effect.unsupported().soft_particles` now only says that a node has a soft distance, so the fade needs a scene depth (it is drawn whole without one).
-- Tests: `tests/efk_render.zig` (the effect is whole with the flag off, faded below the ground and partly faded at the contact with it on, whole above it, and still whole with `setCamera`); `zig build efk-demo -Deffekseer=true -- --soft [--off | --ab] [--shot | --video | --check]`.
+- Tests: `tests/efk_render.zig` (the effect is whole with the flag off, faded below the ground and partly faded at the contact with it on, whole above it, still whole with `setCamera`, and whole for a layer drawn before the scene); `zig build efk-demo -Deffekseer=true -- --soft [--off | --ab] [--shot | --video | --check]`.
 - Limits: the depth is the **opaque** depth (blended meshes and billboards are not in it); no soft fade between two effects; Metal, Mali and Adreno untested.
 
 ## GPU particles

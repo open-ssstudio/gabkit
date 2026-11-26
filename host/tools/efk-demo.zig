@@ -247,7 +247,7 @@ const Soft = struct {
         d.effect = try d.manager.loadEffect(bytes, .{ .magnification = 0.2, .loader = .{ .context = &d.files, .read = Files.read } });
         errdefer d.effect.release();
         d.effect.setSoftDistance(1.2, 0, 0);
-        d.manager.setSceneCamera(d.camera(0));
+        d.manager.setSceneCamera(d.camera(0), soft_w, soft_h);
         try d.manager.warm(&.{d.effect}, .{});
         try d.drawer.prepareSoftParticles(.{ .viewport = .{ soft_w, soft_h } });
         for (&d.handles, positions) |*h, p| h.* = d.manager.play(d.effect, p[0], p[1], p[2]);
@@ -283,7 +283,7 @@ const Soft = struct {
 
     fn render(d: *Soft, target: gpu.Offscreen) !gpu.Stats {
         const cam = d.camera(d.time);
-        d.manager.setSceneCamera(cam);
+        d.manager.setSceneCamera(cam, soft_w, soft_h);
         const world = struct {
             fn at(x: f32, z: f32, sx: f32, sy: f32, sz: f32) g3.Mat4 {
                 return g3.Mat4.fromTrs(.{ .translation = g3.Vec3.init(x, sy / 2, z), .scale = g3.Vec3.init(sx, sy, sz) });

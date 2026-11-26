@@ -1199,6 +1199,8 @@ pub const Drawer = struct {
     /// (`prepareHdr`), and the 1 x 1 RGBA16F target `warm` binds them on (made by `warm` when the set exists).
     hdr_pipelines: pipeline.Set = .{},
     hdr_ready: bool = false,
+    /// The pass of the frame's scene with soft particles has been encoded: only the effects layers after it see its depth.
+    soft_depth_ready: bool = false,
     warm_hdr_target: ?*sdl.SDL_GPUTexture = null,
     /// Test hook: while set, every `prepareHdr` that would build the set fails as if the GPU refused the RGBA16F pipelines.
     /// Nothing clears it; the test that sets it owns the drawer.
@@ -2549,10 +2551,11 @@ pub const Drawer = struct {
             // The view renders into the corner of its (bucket-sized) texture that its pixel size covers.
             scene.viewport = .{ .x = 0, .y = 0, .width = @floatFromInt(w), .height = @floatFromInt(h) };
             // The frame's one fog volume belongs to the world's scene, not to a UI view (docs/3d.md "Volumetric fog"); so do
-            // the occlusion and the depth of field.
+            // the occlusion, the depth of field and the soft particles.
             scene.fog = null;
             scene.ao = null;
             scene.dof = null;
+            scene.soft_particles = false;
             const index = try drawer.scene.addScene(scene, target.tw, target.th);
             const at = drawer.batch.run_count;
             // The texture holds premultiplied colour, so the clear is premultiplied too.
@@ -3990,7 +3993,11 @@ pub const Drawer = struct {
         try drawer.prepare3d();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        try drawer.scene.prepareAo(drawer.device, hint);
+        var h = hint;
+        // The target the occluded scene's pass will draw into: the world target with post on, else the drawable (RGBA8 without a window).
+        const format: sdl.SDL_GPUTextureFormat = if (drawer.post.enabled) drawer.postWorldFormat() else if (drawer.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) dev.rgba else drawer.swapchain_format;
+        h.formats |= s3.State.pipeBit(format);
+        try drawer.scene.prepareAo(drawer.device, h);
     }
 
     /// Builds what a scene with `Scene3d.dof` needs, now: the blur pass and its target for a world target of `hint.viewport`
@@ -4002,7 +4009,9 @@ pub const Drawer = struct {
         try drawer.prepare3d();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        try drawer.scene.prepareDof(drawer.device, hint);
+        var h = hint;
+        h.hdr = hint.hdr orelse (drawer.post.hdr and drawer.hdr_ready);
+        try drawer.scene.prepareDof(drawer.device, h);
     }
 
     /// Builds the depth texture a scene with `Scene3d.soft_particles` keeps, now, so the first frame with soft particles creates
@@ -4016,9 +4025,10 @@ pub const Drawer = struct {
         try drawer.scene.prepareSoft(drawer.device, hint);
     }
 
-    /// The depth texture of the frame's scene with `Scene3d.soft_particles`, which the effects layers after it sample; null
-    /// when the frame has none.
+    /// The depth texture of the frame's scene with `Scene3d.soft_particles`, which the effects layers after its pass sample; null
+    /// when the frame has none, and for a layer drawn before that pass (its fade is then off).
     pub fn softDepth(drawer: *const Drawer) ?*sdl.SDL_GPUTexture {
+        if (!drawer.soft_depth_ready) return null;
         return drawer.scene.softDepth();
     }
 
@@ -4685,6 +4695,7 @@ pub const Drawer = struct {
             sdl.SDL_EndGPUCopyPass(copy);
         }
         var draws: usize = 0;
+        drawer.soft_depth_ready = false;
         for (drawer.passes.items) |pass| {
             if (pass.post.isChain()) {
                 draws += switch (pass.post) {
@@ -4703,6 +4714,7 @@ pub const Drawer = struct {
                     const format: sdl.SDL_GPUTextureFormat = if (offscreen != null or pass.post == .world) pass_target.format else if (pass_target.window == null) dev.rgba else drawer.swapchain_format;
                     const resolver: s3.Resolver = .{ .ctx = drawer, .resolve = resolveTexture };
                     draws += drawer.scene.encode(cmd, drawer.slotIndex(slot), pass_target.texture.?, pass_target.physW(), pass_target.physH(), format, pass.clear, index, drawer.index, drawer.solid.?.handle, resolver);
+                    if (drawer.scene.soft_frame == index) drawer.soft_depth_ready = true;
                 }
                 continue;
             }
@@ -4802,7 +4814,7 @@ pub const Drawer = struct {
 
     /// The colour the bloom and the composite of `d` read: the depth of field's result when it ran this frame, else the world target.
     fn postSource(drawer: *const Drawer, d: PostDraw) *sdl.SDL_GPUTexture {
-        if (d.dof and drawer.scene.dofReady()) return drawer.scene.dofTexture().?;
+        if (d.dof and drawer.scene.dof_ran) return drawer.scene.dofTexture().?;
         return drawer.post.world.?;
     }
 

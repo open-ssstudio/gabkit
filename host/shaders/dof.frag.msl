@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 3514f946ec77478a756debdae083fd1917cae4d53301eaca9abe1552d4285c2e
+// GabKit source SHA-256: 65021bb15145930559d0ee9a4986effa41992995f04016e7d42290f5a9c85f6f
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -15,6 +15,7 @@ struct Params
     float4 a;
     float4 plane;
     float4 b;
+    float4 view;
 };
 
 struct main0_out
@@ -44,7 +45,7 @@ float cocAt(thread const int2& p, thread const float& z, constant Params& _30)
     }
     if (m < 1.5)
     {
-        float y = ((float(p.y) + 0.5) - _30.box.y) / _30.box.w;
+        float y = ((float(p.y) + 0.5) - _30.view.y) / _30.view.w;
         float s = (abs(y - _30.a.x) - _30.a.y) / fast::max(_30.a.z, 9.9999997473787516355514526367188e-05);
         float r = _30.mode.y * smoothstep(0.0, 1.0, s);
         float _149;
@@ -63,16 +64,16 @@ float cocAt(thread const int2& p, thread const float& z, constant Params& _30)
     float4 h = _30.inv_view_proj * float4(ndc, z, 1.0);
     float s_1 = dot(_30.plane.xyz, h.xyz / float3(h.w)) + _30.plane.w;
     float r_1 = _30.mode.y * smoothstep(0.0, 1.0, (abs(s_1) - _30.b.x) / fast::max(_30.b.y, 9.9999997473787516355514526367188e-05));
-    float _225;
+    float _226;
     if (s_1 > 0.0)
     {
-        _225 = r_1;
+        _226 = r_1;
     }
     else
     {
-        _225 = -r_1;
+        _226 = -r_1;
     }
-    return _225;
+    return _226;
 }
 
 static inline __attribute__((always_inline))
@@ -84,52 +85,68 @@ float _noise2(thread const float2& p)
 fragment main0_out main0(constant Params& _30 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
-    int2 size = int2(t_color.get_width(), t_color.get_height());
+    int2 lo = int2(floor(_30.box.xy));
+    int2 hi = int2(ceil(_30.box.xy + _30.box.zw)) - int2(1);
     int2 p = int2(gl_FragCoord.xy);
     float4 c0 = t_color.read(uint2(p), 0);
+    bool _273 = any(p < lo);
+    bool _281;
+    if (!_273)
+    {
+        _281 = any(p > hi);
+    }
+    else
+    {
+        _281 = _273;
+    }
+    if (_281)
+    {
+        out.out_color = c0;
+        return out;
+    }
     float z0 = t_depth.read(uint2(p), 0).x;
     int2 param = p;
     float param_1 = z0;
     float r0 = abs(cocAt(param, param_1, _30));
-    float _272;
+    float _306;
     if (_30.mode.w > 0.5)
     {
-        _272 = fast::max(r0, _30.mode.y);
+        _306 = fast::max(r0, _30.mode.y);
     }
     else
     {
-        _272 = r0;
+        _306 = r0;
     }
-    float rs = _272;
+    float rs = _306;
     if (rs < 0.5)
     {
         out.out_color = c0;
         return out;
     }
-    float _293;
+    float _325;
     if (z0 > 0.0)
     {
         float param_2 = z0;
-        _293 = linearDepth(param_2, _30);
+        _325 = linearDepth(param_2, _30);
     }
     else
     {
-        _293 = 1000000015047466219876688855040.0;
+        _325 = 1000000015047466219876688855040.0;
     }
-    float d0 = _293;
+    float d0 = _325;
     float3 sum = c0.xyz;
     float total = 1.0;
     float taps = _30.mode.z;
     float2 param_3 = float2(p);
     float turn = _noise2(param_3) * 6.283185482025146484375;
-    float _377;
-    float _389;
+    float _407;
+    float _419;
     for (float i = 0.0; i < taps; i += 1.0)
     {
         float r = sqrt((i + 0.5) / taps) * rs;
         float ang = (i * 2.3999631404876708984375) + turn;
         float2 o = float2(cos(ang), sin(ang)) * r;
-        int2 q = clamp(p + int2(floor(o + float2(0.5))), int2(0), size - int2(1));
+        int2 q = clamp(p + int2(floor(o + float2(0.5))), lo, hi);
         float zq = t_depth.read(uint2(q), 0).x;
         int2 param_4 = q;
         float param_5 = zq;
@@ -137,22 +154,22 @@ fragment main0_out main0(constant Params& _30 [[buffer(0)]], texture2d<float> t_
         if (zq > 0.0)
         {
             float param_6 = zq;
-            _377 = linearDepth(param_6, _30);
+            _407 = linearDepth(param_6, _30);
         }
         else
         {
-            _377 = 1000000015047466219876688855040.0;
+            _407 = 1000000015047466219876688855040.0;
         }
-        float dq = _377;
+        float dq = _407;
         if (dq > d0)
         {
-            _389 = fast::min(rq, r0);
+            _419 = fast::min(rq, r0);
         }
         else
         {
-            _389 = rq;
+            _419 = rq;
         }
-        float reach = _389;
+        float reach = _419;
         float w = fast::clamp((reach - r) + 1.0, 0.0, 1.0) * step(0.5, reach);
         sum += (t_color.read(uint2(q), 0).xyz * w);
         total += w;

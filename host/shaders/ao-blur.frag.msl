@@ -1,4 +1,4 @@
-// GabKit source SHA-256: cc0396737e622757be327e711659a2a8264a14ab85a59266501d057f42a91e63
+// GabKit source SHA-256: 442f4b10412a0dd81487b1fea78867d57cbdb7538a7674d7c77d2214efb7db8a
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -8,7 +8,7 @@ using namespace metal;
 
 struct Params
 {
-    float4 step_uv;
+    float4 setup;
     float4 clip_map;
 };
 
@@ -17,58 +17,132 @@ struct main0_out
     float4 out_ao [[color(0)]];
 };
 
-struct main0_in
-{
-    float2 uv [[user(locn0)]];
-};
-
 static inline __attribute__((always_inline))
-float depthAt(thread const float2& at, texture2d<float> t_depth, sampler t_depthSmplr)
+float depthAtPixel(thread const int2& p, texture2d<float> t_depth, sampler t_depthSmplr)
 {
-    int2 size = int2(t_depth.get_width(), t_depth.get_height());
-    int2 p = clamp(int2(at * float2(size)), int2(0), size - int2(1));
-    return t_depth.read(uint2(p), 0).x;
+    return t_depth.read(uint2(clamp(p, int2(0), int2(t_depth.get_width(), t_depth.get_height()) - int2(1))), 0).x;
 }
 
 static inline __attribute__((always_inline))
-float linearDepth(thread const float& z, constant Params& _21)
+float linearDepth(thread const float& z, constant Params& _30)
 {
-    return (_21.clip_map.y - (z * _21.clip_map.w)) / ((z * _21.clip_map.z) - _21.clip_map.x);
+    return (_30.clip_map.y - (z * _30.clip_map.w)) / ((z * _30.clip_map.z) - _30.clip_map.x);
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Params& _21 [[buffer(0)]], texture2d<float> t_ao [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_aoSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]])
+static inline __attribute__((always_inline))
+float aoAt(thread const int2& t, texture2d<float> t_ao, sampler t_aoSmplr)
+{
+    return t_ao.read(uint2(clamp(t, int2(0), int2(t_ao.get_width(), t_ao.get_height()) - int2(1))), 0).x;
+}
+
+static inline __attribute__((always_inline))
+float depthWeight(thread const float& z, thread const float& dc, constant Params& _30)
+{
+    float param = z;
+    float dd = (linearDepth(param, _30) - dc) / (_30.setup.z + (_30.setup.w * dc));
+    return exp((-dd) * dd);
+}
+
+fragment main0_out main0(constant Params& _30 [[buffer(0)]], texture2d<float> t_ao [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_aoSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
-    float2 param = in.uv;
-    float zc = depthAt(param, t_depth, t_depthSmplr);
-    if (zc <= 0.0)
+    int scale = int(_30.setup.x + 0.5);
+    int2 frag = int2(gl_FragCoord.xy);
+    if (_30.setup.y < 0.5)
+    {
+        int2 src = frag * int2(scale);
+        int2 param = src;
+        float zc = depthAtPixel(param, t_depth, t_depthSmplr);
+        if (zc <= 0.0)
+        {
+            out.out_ao = float4(1.0);
+            return out;
+        }
+        float param_1 = zc;
+        float dc = linearDepth(param_1, _30);
+        int2 param_2 = frag;
+        float sum = aoAt(param_2, t_ao, t_aoSmplr);
+        float weight = 1.0;
+        for (int k = -3; k <= 3; k++)
+        {
+            if (k == 0)
+            {
+                continue;
+            }
+            int2 param_3 = (frag + int2(k, 0)) * int2(scale);
+            float z = depthAtPixel(param_3, t_depth, t_depthSmplr);
+            if (z <= 0.0)
+            {
+                continue;
+            }
+            float param_4 = z;
+            float param_5 = dc;
+            float w = exp((-0.180000007152557373046875) * float(k * k)) * depthWeight(param_4, param_5, _30);
+            int2 param_6 = frag + int2(k, 0);
+            sum += (aoAt(param_6, t_ao, t_aoSmplr) * w);
+            weight += w;
+        }
+        out.out_ao = float4(sum / weight);
+        return out;
+    }
+    int2 param_7 = frag;
+    float zc_1 = depthAtPixel(param_7, t_depth, t_depthSmplr);
+    if (zc_1 <= 0.0)
     {
         out.out_ao = float4(1.0);
         return out;
     }
-    float param_1 = zc;
-    float dc = linearDepth(param_1, _21);
-    float sum = t_ao.sample(t_aoSmplr, in.uv).x;
-    float weight = 1.0;
-    for (int k = -3; k <= 3; k++)
+    float param_8 = zc_1;
+    float dc_1 = linearDepth(param_8, _30);
+    int2 t0 = frag / int2(scale);
+    float2 f = (float2(frag) - float2(t0 * int2(scale))) / float2(float(scale));
+    float sum_1 = 0.0;
+    float weight_1 = 0.0;
+    float _288;
+    for (int m = -3; m <= 4; m++)
     {
-        if (k == 0)
+        float dy = float(m) - f.y;
+        float wy = exp(((-0.180000007152557373046875) * dy) * dy);
+        for (int c = 0; c < 2; c++)
         {
-            continue;
+            if (c == 0)
+            {
+                _288 = 1.0 - f.x;
+            }
+            else
+            {
+                _288 = f.x;
+            }
+            float wx = _288;
+            if (wx <= 0.0)
+            {
+                continue;
+            }
+            int2 t = t0 + int2(c, m);
+            int2 param_9 = t * int2(scale);
+            float z_1 = depthAtPixel(param_9, t_depth, t_depthSmplr);
+            if (z_1 <= 0.0)
+            {
+                continue;
+            }
+            float param_10 = z_1;
+            float param_11 = dc_1;
+            float w_1 = (wx * wy) * depthWeight(param_10, param_11, _30);
+            int2 param_12 = t;
+            sum_1 += (aoAt(param_12, t_ao, t_aoSmplr) * w_1);
+            weight_1 += w_1;
         }
-        float2 at = in.uv + (_21.step_uv.xy * float(k));
-        float2 param_2 = at;
-        float z = depthAt(param_2, t_depth, t_depthSmplr);
-        if (z <= 0.0)
-        {
-            continue;
-        }
-        float param_3 = z;
-        float dd = (linearDepth(param_3, _21) - dc) / (_21.step_uv.z + (_21.step_uv.w * dc));
-        float w = exp((-0.180000007152557373046875) * float(k * k)) * exp((-dd) * dd);
-        sum += (t_ao.sample(t_aoSmplr, at).x * w);
-        weight += w;
     }
-    out.out_ao = float4(sum / weight);
+    float _348;
+    if (weight_1 > 9.9999997473787516355514526367188e-05)
+    {
+        _348 = sum_1 / weight_1;
+    }
+    else
+    {
+        int2 param_13 = t0 + int2(int(f.x >= 0.5), int(f.y >= 0.5));
+        _348 = aoAt(param_13, t_ao, t_aoSmplr);
+    }
+    out.out_ao = float4(_348);
     return out;
 }

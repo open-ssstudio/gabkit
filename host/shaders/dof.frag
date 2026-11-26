@@ -17,6 +17,7 @@ layout(set=3,binding=0,std140) uniform Params {
     vec4 a;              // lens: x focus distance, y radius pixels per unit of (1 / focus - 1 / depth); band: x focus, y half width, z falloff (fractions of the viewport height)
     vec4 plane;          // plane: xyz unit normal, w offset (signed distance = dot(n, p) + w)
     vec4 b;              // plane: x half width, y falloff (world units)
+    vec4 view;           // the scene's whole viewport in target pixels (xy origin, zw size; box is its clipped part): the band's fractions are of it
 };
 
 float linearDepth(float z) {
@@ -36,7 +37,7 @@ float cocAt(ivec2 p, float z) {
         return clamp(a.y * (1.0 / a.x - 1.0 / d), -mode.y, mode.y);
     }
     if (m < 1.5) {
-        float y = (float(p.y) + 0.5 - box.y) / box.w;
+        float y = (float(p.y) + 0.5 - view.y) / view.w;
         float s = (abs(y - a.x) - a.y) / max(a.z, 1e-4);
         float r = mode.y * smoothstep(0.0, 1.0, s);
         return y > a.x ? -r : r;
@@ -50,9 +51,14 @@ float cocAt(ivec2 p, float z) {
 }
 
 void main() {
-    ivec2 size = textureSize(t_color, 0);
+    ivec2 lo = ivec2(floor(box.xy));
+    ivec2 hi = ivec2(ceil(box.xy + box.zw)) - 1;
     ivec2 p = ivec2(gl_FragCoord.xy);
     vec4 c0 = texelFetch(t_color, p, 0);
+    if (any(lessThan(p, lo)) || any(greaterThan(p, hi))) {
+        out_color = c0;
+        return;
+    }
     float z0 = texelFetch(t_depth, p, 0).r;
     float r0 = abs(cocAt(p, z0));
     float rs = mode.w > 0.5 ? max(r0, mode.y) : r0;
@@ -69,7 +75,7 @@ void main() {
         float r = sqrt((i + 0.5) / taps) * rs;
         float ang = i * 2.39996323 + turn;
         vec2 o = vec2(cos(ang), sin(ang)) * r;
-        ivec2 q = clamp(p + ivec2(floor(o + 0.5)), ivec2(0), size - 1);
+        ivec2 q = clamp(p + ivec2(floor(o + 0.5)), lo, hi);
         float zq = texelFetch(t_depth, q, 0).r;
         float rq = abs(cocAt(q, zq));
         float dq = zq > 0.0 ? linearDepth(zq) : 1e30;

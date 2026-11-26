@@ -197,6 +197,41 @@ test "a region the modulation texture zeroes has no fog" {
     try testing.expectApproxEqAbs(clear, lumAt(rig, cam, Vec3.init(0, 2, -6)), 1.5);
 }
 
+test "a non-finite FogModulation.outside falls back to 1 and a huge one is clamped to the cap" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cube = try blackCube(rig);
+    const list = [_]gpu.Instance3d{box(cube, Vec3.init(0, 0, -6), Vec3.init(60, 60, 0.2))};
+    const cam = lookCamera(Vec3.init(0, 2, 12), Vec3.init(0, 2, 0));
+    var lamp = [_]gpu.Light3d{.{ .position = .{ 0, 2, 0 }, .range = 12, .intensity = 20 }};
+    const zero = [16]u8{ 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255 };
+    const tex = try rig.drawer.loadRgba(&zero, 2, 2, 8);
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = dark, .instances = &list, .lights = &lamp, .fog = plain(0.1) };
+    try shoot(rig, scene);
+    try skipIfUnsupported(rig);
+    const fogged = lumAt(rig, cam, Vec3.init(0, 2, -6));
+    // The rectangle is far from the view, so every voxel takes the outside factor.
+    var fog = plain(0.1);
+    fog.modulation = .{ .texture = tex, .rect = .{ 40, 40, 50, 50 }, .outside = std.math.nan(f32) };
+    scene.fog = fog;
+    try shoot(rig, scene);
+    try testing.expectApproxEqAbs(fogged, lumAt(rig, cam, Vec3.init(0, 2, -6)), 2);
+    // Infinity is not finite: it falls back to 1 like NaN. A finite huge value is clamped to the cap (1000): the same picture.
+    fog.modulation.?.outside = std.math.inf(f32);
+    scene.fog = fog;
+    try shoot(rig, scene);
+    try testing.expectApproxEqAbs(fogged, lumAt(rig, cam, Vec3.init(0, 2, -6)), 2);
+    fog.modulation.?.outside = 1000;
+    scene.fog = fog;
+    try shoot(rig, scene);
+    const capped = rig.pixels;
+    fog.modulation.?.outside = 1e30;
+    scene.fog = fog;
+    try shoot(rig, scene);
+    try testing.expectEqualSlices(u8, &capped, &rig.pixels);
+}
+
 fn historyRun(a: std.mem.Allocator, frames: usize) ![size * size * 4]u8 {
     const rig = try Rig.init(a);
     defer rig.deinit(a);
@@ -502,7 +537,8 @@ test "extreme fog settings store nothing that is not finite" {
     const list = [_]gpu.Instance3d{box(cube, Vec3.init(0, 0, -6), Vec3.init(60, 60, 0.2))};
     const cam = lookCamera(Vec3.init(0, 2, 12), Vec3.init(0, 2, 0));
     var lamp = [_]gpu.Light3d{.{ .position = .{ 0, 2, 0 }, .range = 20, .intensity = 1e6 }};
-    var fog = plain(0.3);
+    // The densest fog: the transmittance underflows to 0 within a few slices, so an infinite scattered value would meet 0 * inf.
+    var fog = plain(10);
     fog.anisotropy = 0.95;
     fog.lights_scale = 1e9;
     fog.sun_scale = 1e9;
@@ -579,7 +615,7 @@ test "a UI 3D view never takes the frame's fog volume from the world scene" {
             _ = w;
             _ = h;
             const self: *const @This() = @ptrCast(@alignCast(ctx.?));
-            return .{ .camera = self.cam, .clear = .{ .color_depth = black }, .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } }, .instances = self.list, .fog = self.fog };
+            return .{ .camera = self.cam, .clear = .{ .color_depth = black }, .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } }, .instances = self.list, .fog = self.fog, .ao = .{}, .dof = .{ .focus = .{ .lens = .{} } }, .soft_particles = true };
         }
     };
     var ctx: Ctx = .{ .list = &list, .fog = fog, .cam = cam };
@@ -593,6 +629,8 @@ test "a UI 3D view never takes the frame's fog volume from the world scene" {
     const stats = rig.drawer.scene3dStats();
     try testing.expectEqual(@as(u32, 1), stats.fog_scenes);
     try testing.expectEqual(@as(u32, 0), stats.fog_refused);
+    // Nor the occlusion, the depth of field or the soft particles: the view's were dropped, and nothing was refused or ignored for them.
+    try testing.expectEqual(@as(u32, 0), stats.ao_scenes + stats.ao_refused + stats.dof_scenes + stats.dof_refused + stats.dof_ignored + stats.soft_scenes + stats.soft_refused);
     // The world is fogged (the wall is white without fog), the view in the corner is not.
     try testing.expect(lum(rig.px(size / 2, size - 8)) < 250);
     try testing.expect(lum(rig.px(size / 2, size / 2)) < 250);

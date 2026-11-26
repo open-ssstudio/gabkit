@@ -1,7 +1,7 @@
 #version 450
 // Ground-truth ambient occlusion (docs/3d.md "Ambient occlusion"): a horizon search over a few screen-space slices through the
 // depth buffer, after J. Jimenez, X. Wu, A. Pesce, A. Jarabo, "Practical Real-Time Strategies for Accurate Indirect Occlusion"
-// (SIGGRAPH 2016) and the structure of Intel's XeGTAO (MIT licence, Copyright (C) 2016-2021, Intel Corporation): the cosine-weighted
+// (SIGGRAPH 2016) and the structure of Intel's XeGTAO (MIT licence; docs/3d.md "Libraries" records its notice): the cosine-weighted
 // visibility integral of the arc between the two horizons, clamped to the normal's hemisphere, with the samples' influence
 // fading out over the last part of the radius. Written from the paper and that public description. The normal comes from the depth
 // (the neighbour closer in depth on each axis); the slice and step offsets rotate per pixel with an interleaved gradient noise, which

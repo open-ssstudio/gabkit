@@ -346,13 +346,16 @@ pub const Manager = struct {
     /// distance fade where they meet the geometry of the scene drawn under them. The scene must have
     /// `Scene3d.soft_particles` set, the effects' layer must come after the scene's in the frame, and the scene must fill
     /// the target (docs/effects.md "Soft particles"); with no such scene in the frame the effects draw without the fade.
-    /// `setCamera` and `setPixelCamera` turn the fade off again.
-    pub fn setSceneCamera(self: Manager, camera: host.scene3d.Camera) void {
+    /// `width` x `height` is the scene's viewport (the target's logical size, as `Scene3d.viewport` resolves): the camera takes its
+    /// aspect from it the way `Drawer` does for the scene, so both project alike. `setCamera` and `setPixelCamera` turn the fade
+    /// off again.
+    pub fn setSceneCamera(self: Manager, camera: host.scene3d.Camera, width: f32, height: f32) void {
         // Effekseer's vertex shaders negate clip y (see `setPixelCamera`), so the matrix is the Vulkan-clip one: the same
         // reversed-Z depth as the scene's, with y flipped.
         var cam = camera;
         cam.clip = .vulkan;
-        const view = camera.viewMatrix().m;
+        if (width > 0 and height > 0) cam.setAspect(width / height);
+        const view = cam.viewMatrix().m;
         const projection = cam.projectionMatrix().m;
         c.gk_efk_set_camera(self.ptr, &view, &projection);
         c.gk_efk_set_soft_particles(self.ptr, true);

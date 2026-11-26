@@ -1920,8 +1920,10 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   are patched in `scripts/shaders.sh` like the lit fragment's. The fog pipelines are created with the others at a frame
   boundary (`Drawer.prepareFog` or the first fogged frame), never mid-frame.
 - Ambient occlusion and depth of field shaders ([Ambient occlusion](3d.md#ambient-occlusion-g3-4-phase-2), [Depth of field](3d.md#depth-of-field-g3-4-phase-2)):
-  `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (one axis of the 7-tap
-  bilateral blur and, on the y pass at half resolution, the depth-aware upsample; set 2 the occlusion and the depth), `dof.frag` (the
+  `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (mode 0: the 7-tap
+  bilateral blur along x at the occlusion's size; mode 1: the y pass, a bilateral upsample that `texelFetch`es the nearest
+  occlusion texels and weights each by the full-resolution depth at its source pixel; set 2 the occlusion and the depth, set 3 the
+  `Params` block with the scale, the mode and the depth tolerance), `dof.frag` (the
   gather blur; set 2 the world colour and the depth, set 3 the `Params` block) and the eight `-DAO` variants of `pbr.frag`
   (`pbr-ao`, `pbr-ao-mask`, `pbr-lit-ao`, `pbr-lit-ao-mask`, `pbr-fog-ao`, `pbr-fog-ao-mask`, `pbr-lit-fog-ao`, `pbr-lit-fog-ao-mask`),
   each of which adds the full-size R8 occlusion as the last fragment sampler and multiplies it into the ambient term only. They use

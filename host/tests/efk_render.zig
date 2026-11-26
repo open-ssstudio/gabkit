@@ -963,7 +963,7 @@ test "soft particles fade where an effect meets the geometry of the scene under 
     const below = g3.Vec3.init(0, -0.4, 0);
     const near = g3.Vec3.init(0, 0.1, 0);
     const high = g3.Vec3.init(0, 0.6, 0);
-    rig.manager.setSceneCamera(cam);
+    rig.manager.setSceneCamera(cam, size, size);
     effect.setSoftDistance(2, 0, 0);
 
     // The scene does not ask for the fade: the effect draws whole, over the ground it is partly under.
@@ -987,8 +987,28 @@ test "soft particles fade where an effect meets the geometry of the scene under 
     try std.testing.expect(soft_high[1] < soft_near[1]);
     try std.testing.expect(soft_high[0] > 150 and soft_high[1] < 120);
 
+    // A layer drawn before the soft scene's pass does not see its depth (the kept texture still holds the frame before's): it draws
+    // as it does with the fade off, whatever the scene after it asks for.
+    // The scene after the layer draws one small cube off to the side (and keeps the effect visible); the kept depth still holds the
+    // ground of the frames before, which a stale read would fade the effect against.
+    const corner = [_]gpu.Instance3d{.{ .mesh = mesh, .world = g3.Mat4.fromTrs(.{ .translation = g3.Vec3.init(-3, 0.5, 0), .scale = g3.Vec3.init(0.2, 0.2, 0.2) }) }};
+    var over = scene;
+    over.instances = &corner;
+    over.clear = .none;
+    over.soft_particles = false;
+    const before = [_]gpu.Layer{ .{ .external = try rig.manager.externalLayer(0) }, .{ .scene3d = over } };
+    try rig.render(&before, dark);
+    const without = rig.pixels;
+    over.soft_particles = true;
+    const soft_before = [_]gpu.Layer{ .{ .external = try rig.manager.externalLayer(0) }, .{ .scene3d = over } };
+    try rig.render(&soft_before, dark);
+    try std.testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().soft_scenes);
+    try std.testing.expect(rig.drawer.softDepth() != null);
+    try std.testing.expectEqualSlices(u8, &without, &rig.pixels);
+    try std.testing.expect(rig.changed(dark).count > 40);
+
     // A camera set the plain way turns the fade off again: the effect draws whole.
-    rig.manager.setSceneCamera(cam);
+    rig.manager.setSceneCamera(cam, size, size);
     rig.manager.setCamera(&efk.lookAt(.{ 0, 2, 6 }, .{ 0, 0.4, 0 }, .{ 0, 1, 0 }), &efk.orthographic(8, 8, 0.1, 100));
     try rig.render(&.{ .{ .scene3d = scene }, .{ .external = try rig.manager.externalLayer(0) } }, dark);
     try std.testing.expectEqual(@as(u32, 0), rig.drawn()[0].soft_offset);

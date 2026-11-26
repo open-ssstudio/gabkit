@@ -102,6 +102,95 @@ test "occlusion darkens a contact and leaves open ground alone: orthographic" {
         try occlusionCase(rig, cam, Vec3.init(0.62, 0, 0.62), Vec3.init(-2, 0, 2), half);
 }
 
+/// The occlusion of a floor and a pillar with `extra` drawn as well (the luminance of the floor next to the pillar's base).
+fn contactLum(rig: *Rig, cam: g3.Camera, extra: []const gpu.Instance3d, ao: bool) !f32 {
+    var list: [3]gpu.Instance3d = undefined;
+    pillarScene(rig, list[0..2]);
+    for (extra, 0..) |e, i| list[2 + i] = e;
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = ambient, .instances = list[0 .. 2 + extra.len] };
+    if (ao) scene.ao = .{ .radius = 0.6, .intensity = 2 };
+    try shoot(rig, scene);
+    if (ao) try skipIfNoAo(rig);
+    return lumAt(rig, cam, Vec3.init(0, 0, 0.58));
+}
+
+test "the depth prepass culls like the colour pass: a back-facing single-sided quad in front of a contact does not hide its occlusion" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cam = perspective(Vec3.init(0, 3, 6), Vec3.init(0, 0.3, 0));
+    const open = try contactLum(rig, cam, &.{}, false);
+    const dark = try contactLum(rig, cam, &.{}, true);
+    try testing.expect(dark < open * 0.95);
+    // A plane facing down, 1 m up on the line of sight to the contact: the colour pass culls it (the picture is the same), so the
+    // prepass must not store its depth either.
+    const bytes = try host.shapes.plane(a, 1, 1, .{ .metallic = 0, .roughness = 1 }, &.{});
+    defer a.free(bytes);
+    const plane = try rig.drawer.loadMesh(bytes, null);
+    const flip = g3.Quat.fromAxisAngle(Vec3.unit_x, std.math.pi);
+    const down: gpu.Instance3d = .{ .mesh = plane, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 1, 2.4), .rotation = flip, .scale = Vec3.init(3, 1, 3) }) };
+    try testing.expectApproxEqAbs(open, try contactLum(rig, cam, &.{down}, false), 0.01);
+    try testing.expectApproxEqAbs(dark, try contactLum(rig, cam, &.{down}, true), dark * 0.02 + 0.5);
+    // Facing the camera it does hide it (the same plane, no flip): the contact is no longer what the camera sees.
+    var up = down;
+    up.world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 1, 2.4), .scale = Vec3.init(3, 1, 3) });
+    try testing.expect(try contactLum(rig, cam, &.{up}, true) != dark);
+}
+
+test "an alpha-tested material whose alpha is cut out does not occlude in the prepass" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cam = perspective(Vec3.init(0, 3, 6), Vec3.init(0, 0.3, 0));
+    const dark = try contactLum(rig, cam, &.{}, true);
+    // Both sides, so the quad is a double-sided mask variant whichever way it faces; its alpha is below the cutoff everywhere.
+    const bytes = try host.shapes.plane(a, 1, 1, .{ .metallic = 0, .roughness = 1, .alpha_mode = .mask, .alpha_cutoff = 0.5, .base_color = .{ 1, 1, 1, 0 }, .double_sided = true }, &.{});
+    defer a.free(bytes);
+    const plane = try rig.drawer.loadMesh(bytes, null);
+    const cut: gpu.Instance3d = .{ .mesh = plane, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 1, 2.4), .scale = Vec3.init(3, 1, 3) }) };
+    try testing.expectApproxEqAbs(dark, try contactLum(rig, cam, &.{cut}, true), dark * 0.02 + 0.5);
+    // The same quad opaque does hide the contact's occlusion (it is the surface the camera sees... through the mask path).
+    const solid_bytes = try host.shapes.plane(a, 1, 1, .{ .metallic = 0, .roughness = 1, .alpha_mode = .mask, .alpha_cutoff = 0.5, .double_sided = true }, &.{});
+    defer a.free(solid_bytes);
+    const solid_plane = try rig.drawer.loadMesh(solid_bytes, null);
+    var whole = cut;
+    whole.mesh = solid_plane;
+    try testing.expect(try contactLum(rig, cam, &.{whole}, true) > dark + 1);
+}
+
+/// A wall 3 m behind a floating box, seen from above: the wall's crease with the floor is dark, the box's face is open. At half
+/// resolution the dark texels beside the box's vertical edge must not leak onto its face.
+fn silhouetteRow(rig: *Rig, half: bool, face: *[8]f32, wall: *f32) !void {
+    const wall_ground = box(rig.cube, Vec3.init(0, -0.1, 0), Vec3.init(40, 0.2, 40));
+    const back = box(rig.cube, Vec3.init(0, 3, -3.1), Vec3.init(40, 6, 0.2));
+    const floating = box(rig.cube, Vec3.init(0, 2, 0), Vec3.init(1, 2, 1));
+    const list = [_]gpu.Instance3d{ wall_ground, back, floating };
+    const cam = perspective(Vec3.init(0, 6, 6), Vec3.init(0, 1, 0));
+    const scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = ambient, .instances = &list, .ao = .{ .radius = 1.2, .intensity = 3, .half_resolution = half } };
+    try shoot(rig, scene);
+    try skipIfNoAo(rig);
+    const row: usize = @intFromFloat(cam.project(Vec3.init(0, 0.15, -3), .{ .width = size, .height = size }).?.y);
+    const edge: usize = @intFromFloat(@round(cam.project(Vec3.init(-0.5, 2.2, 0.5), .{ .width = size, .height = size }).?.x));
+    wall.* = lum(rig.px(edge - 8, row));
+    for (face, 0..) |*f, k| f.* = lum(rig.px(edge + 2 + k, row));
+}
+
+test "the half-resolution upsample keeps the occlusion of one side of a vertical silhouette off the other" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    var reference: [8]f32 = undefined;
+    var wall: f32 = 0;
+    try silhouetteRow(rig, false, &reference, &wall);
+    // The wall beside the box really is occluded here, or the test proves nothing.
+    try testing.expect(wall < reference[7] * 0.9);
+    var face: [8]f32 = undefined;
+    try silhouetteRow(rig, true, &face, &wall);
+    try testing.expect(wall < face[7] * 0.9);
+    // From the third pixel on, the box's face reads the same as at full resolution: no dark fringe beyond one pixel.
+    for (face, reference) |f, r| try testing.expect(f > r * 0.95);
+}
+
 test "occlusion scales the ambient term only: direct sun and point light are untouched" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
@@ -312,8 +401,8 @@ test "occlusion and depth of field frames are allocation free once warm, and a p
         const layers = [_]gpu.Layer{ .post_world, .{ .scene3d = scene }, .{ .post = .{} } };
         _ = try drawer.render(target, .{ .layers = &layers });
     }
-    try drawer.prepareAo(.{ .viewport = world, .lit = false });
-    try drawer.prepareDof(.{ .viewport = world, .hdr = true });
+    try drawer.prepareAo(.{ .viewport = world, .lit = false, .dof = true });
+    try drawer.prepareDof(.{ .viewport = world });
     if (drawer.aoInfo().state == .unsupported) return error.SkipZigTest;
     try testing.expect(drawer.aoInfo().bytes > 0);
     const state = &drawer.scene;
@@ -368,4 +457,76 @@ test "prepareAo and prepareDof refuse inside the compose window and are idempote
     defer gpu.Guard.compose_open = false;
     try testing.expectError(error.Scene3dPreparedWhileComposing, rig.drawer.prepareAo(.{}));
     try testing.expectError(error.Scene3dPreparedWhileComposing, rig.drawer.prepareDof(.{}));
+}
+
+test "a pre-warmed first occlusion frame creates no texture and no pipeline, and the hint builds only the formats it uses" {
+    var device = try base.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const bytes = try host.shapes.cube(testing.allocator, 1, .{}, &.{});
+    defer testing.allocator.free(bytes);
+    const mesh = try drawer.loadMesh(bytes, null);
+    var list: [2]gpu.Instance3d = undefined;
+    var scene = crowdScene(mesh, &list, 0);
+    scene.dof = null;
+    try drawer.prepareAo(.{ .viewport = .{ size, size }, .lit = false });
+    if (drawer.aoInfo().state == .unsupported) return error.SkipZigTest;
+    const ao_pipelines = drawer.aoInfo().pipelines;
+    // The offscreen target is RGBA8: only its set has variants, and the swapchain's and the HDR world's have none.
+    try testing.expect(drawer.scene.pipes[0].ao.mesh[0] != null);
+    try testing.expect(drawer.scene.pipes[2].ao.mesh[0] == null and drawer.scene.pipes[1].ao.mesh[0] == null);
+    try drawer.wait();
+    const counters = gpu.gpu_counters;
+    const before = counters.*;
+    for (0..2) |_| {
+        const layers = [_]gpu.Layer{.{ .scene3d = scene }};
+        {
+            gpu.Guard.compose_open = true;
+            defer gpu.Guard.compose_open = false;
+            _ = try drawer.render(target, .{ .layers = &layers });
+        }
+    }
+    try drawer.wait();
+    try testing.expectEqual(@as(u32, 1), drawer.scene3dStats().ao_scenes);
+    try testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    try testing.expectEqual(before.textures_created, counters.textures_created);
+    try testing.expectEqual(ao_pipelines, drawer.aoInfo().pipelines);
+}
+
+test "prepareSoftParticles builds the kept depth, so the first soft frame creates no texture" {
+    var device = try base.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const bytes = try host.shapes.cube(testing.allocator, 1, .{}, &.{});
+    defer testing.allocator.free(bytes);
+    const mesh = try drawer.loadMesh(bytes, null);
+    var list: [2]gpu.Instance3d = undefined;
+    var scene = crowdScene(mesh, &list, 0);
+    scene.dof = null;
+    scene.ao = null;
+    scene.soft_particles = true;
+    try drawer.prepareSoftParticles(.{ .viewport = .{ size, size } });
+    try testing.expect(drawer.scene.kept_depth.texture != null);
+    try drawer.wait();
+    const counters = gpu.gpu_counters;
+    const before = counters.*;
+    const layers = [_]gpu.Layer{.{ .scene3d = scene }};
+    {
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        _ = try drawer.render(target, .{ .layers = &layers });
+    }
+    try drawer.wait();
+    try testing.expectEqual(@as(u32, 1), drawer.scene3dStats().soft_scenes);
+    try testing.expect(drawer.softDepth() != null);
+    try testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    try testing.expectEqual(before.textures_created, counters.textures_created);
 }
