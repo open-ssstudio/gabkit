@@ -9,6 +9,7 @@ layout(location=0) in vec2 v_uv;
 layout(location=1) in vec4 v_color;
 layout(location=2) in vec3 v_world;
 layout(location=3) in float v_cfog;
+layout(location=4) flat in vec4 v_flash;
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_sprite;
 // The classic distance fog (classic-fog.glsl), the only block of the plain variants.
@@ -42,6 +43,9 @@ void main() {
     if (c.a < 0.5) discard;
     out_color = vec4(c.rgb, 1.0);
 #endif
+    // The colour flash (Billboard.flash): the display colour mixed toward the flash colour, after the alpha test and before the fogs. A zero
+    // amount skips it, so the output is untouched.
+    if (v_flash.a > 0.0) out_color.rgb = mix(out_color.rgb, v_flash.rgb, v_flash.a);
 #ifdef FOG
     vec4 fg = fogAt();
     out_color.rgb = pow(max(pow(out_color.rgb, vec3(2.2)) * fg.a + fg.rgb, vec3(0.0)), vec3(1.0 / 2.2));

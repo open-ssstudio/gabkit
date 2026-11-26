@@ -113,6 +113,12 @@ pub const Instance = struct {
     /// under it is covered (rain stops at it, the ground under it stays dry). Mark roofs, awnings, canopies and walls; not the ground. Only
     /// static and skinned instances count (not VAT crowds).
     occluder: bool = false,
+    /// A colour flash (docs/3d.md "Colour flash"): rgb and an amount, all 0 to 1 (clamped; a non-finite component is 0). After the
+    /// lighting and the emissive, the shaded colour is mixed toward `rgb` by the amount, in linear radiance, before the fog and the
+    /// output encoding, so a white or red hit flash needs no second texture. Amount 0 (the default) leaves the shading, the draw
+    /// list and the output as they were. Static and skinned instances only (a `VatInstance` has no flash). rgb and amount each
+    /// reach the shader in 12 bits.
+    flash: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
 /// A loaded vertex-animation texture (`Drawer.loadVat`): the baked clips of one skinned model. Like `MeshId`, the low 16 bits
@@ -139,6 +145,11 @@ pub const BillboardMode = enum {
     camera,
     /// The quad turns around the world Y axis to face the camera and stays upright.
     axis_y,
+    /// A sprite card standing on the ground (docs/3d.md "Sprite cards"): the quad turns around the world Y axis toward the eye
+    /// position (the camera's forward direction for an orthographic camera) and leans back by the camera's pitch around its own
+    /// right axis, so every card shares the camera's tilt and no card rolls. Height runs along the tilted up axis from the feet, so
+    /// the bottom edge stays on the ground at pivot y = 0.
+    card,
 };
 
 /// A sprite in the scene: a region of a texture on a quad that faces the camera, depth tested with the meshes. Unlit,
@@ -158,7 +169,146 @@ pub const Billboard = struct {
     tint: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
     blend: bool = false,
     filter: Filter = .point,
+    /// `.card` only: the lean in radians (positive tilts the top away from the eye) in place of the camera's pitch. Null, or a
+    /// non-finite value: the camera's.
+    pitch: ?f32 = null,
+    /// A colour flash (docs/3d.md "Colour flash"): rgb and an amount, all 0 to 1 (clamped; a non-finite component is 0). After the
+    /// texture, the tint and the alpha test, the sprite's display colour is mixed toward `rgb` by the amount (the sprite's own
+    /// display colour space, not linear), before the fog. Alpha is untouched. Amount 0 changes nothing. Each component reaches
+    /// the shader in 8 bits.
+    flash: [4]f32 = .{ 0, 0, 0, 0 },
 };
+
+/// The axes a billboard's quad is built on, unit length: the quad's point (x, y) metres from the pivot is
+/// `position + right * x + up * y`. Its normal is `right x up`.
+pub const BillboardAxes = struct { right: Vec3, up: Vec3 };
+
+/// What the billboard axes depend on: the camera's view axes and position. One value serves a whole scene.
+pub const BillboardBasis = struct {
+    right: Vec3,
+    up: Vec3,
+    to_camera: Vec3,
+    eye: Vec3,
+    ortho: bool,
+
+    pub fn of(camera: *const Camera) BillboardBasis {
+        const view = camera.view;
+        return .{
+            .right = Vec3.init(view.m[0], view.m[4], view.m[8]),
+            .up = Vec3.init(view.m[1], view.m[5], view.m[9]),
+            .to_camera = Vec3.init(view.m[2], view.m[6], view.m[10]),
+            .eye = camera.position() orelse Vec3.zero,
+            .ortho = camera.projection == .ortho,
+        };
+    }
+
+    /// The axes of `bb`: the one function the vertex builder and `pickBillboards` share.
+    pub fn axes(basis: BillboardBasis, bb: *const Billboard) BillboardAxes {
+        const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
+        switch (bb.mode) {
+            .camera => return .{ .right = basis.right, .up = basis.up },
+            .axis_y => {
+                const to = if (basis.ortho) basis.to_camera else basis.eye.sub(p);
+                return .{ .right = Vec3.unit_y.cross(to).normalize(basis.right), .up = Vec3.unit_y };
+            },
+            .card => return basis.cardAxes(p, bb.pitch),
+        }
+    }
+
+    /// The sprite card's axes at the foot `p`. The yaw is toward the eye on the XZ plane (the camera's forward reversed for an
+    /// orthographic camera, and when the eye is straight above the foot; for a camera looking straight down, the reverse of its
+    /// up axis, and last +Z). `right = Y x heading`, and the card leans back by the pitch about it:
+    /// `up = Y * cos(pitch) - heading * sin(pitch)`. The camera's pitch comes from its forward vector, so it holds at any yaw.
+    pub fn cardAxes(basis: BillboardBasis, p: Vec3, pitch: ?f32) BillboardAxes {
+        const forward = basis.to_camera.neg().normalize(Vec3.init(0, 0, -1));
+        const back = Vec3.init(-forward.x, 0, -forward.z);
+        const toward = if (basis.ortho) back else Vec3.init(basis.eye.x - p.x, 0, basis.eye.z - p.z);
+        const h = toward.normalizeOrNull() orelse back.normalizeOrNull() orelse
+            Vec3.init(-basis.up.x, 0, -basis.up.z).normalizeOrNull() orelse Vec3.unit_z;
+        const right = Vec3.unit_y.cross(h).normalize(Vec3.unit_x);
+        const heading = right.cross(Vec3.unit_y);
+        var rise = std.math.hypot(forward.x, forward.z);
+        var lean = -forward.y;
+        if (pitch) |angle| if (std.math.isFinite(angle)) {
+            rise = @cos(angle);
+            lean = @sin(angle);
+        };
+        return .{ .right = right, .up = Vec3.unit_y.scale(rise).sub(heading.scale(lean)) };
+    }
+};
+
+/// The nearest billboard `pickBillboards` found: its index in the list and the distance `t` along the picking ray.
+pub const BillboardHit = struct { index: usize, t: f32 };
+
+pub const PickOptions = struct {
+    /// Hits farther along the ray than this are rejected: pass the distance to the ground along the same ray
+    /// (`Ray.intersectPlane`) to ignore a card behind the point the player tapped.
+    max_t: f32 = std.math.inf(f32),
+};
+
+/// The nearest billboard under the screen point (`x`, `y`, pixels in `viewport`) for `camera`: each billboard's real quad, built
+/// from the same axes as the vertex path (`BillboardBasis.axes`), tested against the camera ray `Camera.unproject` gives. `t` is
+/// the distance along that ray (which starts on the near plane). Edges count as inside; the texture's alpha and the tint do
+/// not. Null for a miss, an empty viewport or a non-finite point. Allocation-free.
+pub fn pickBillboards(camera: *const Camera, viewport: g3.Viewport, x: f32, y: f32, billboards: []const Billboard, options: PickOptions) ?BillboardHit {
+    const ray = camera.unproject(x, y, viewport) orelse return null;
+    return pickBillboardsRay(camera, ray, billboards, options);
+}
+
+/// `pickBillboards` for a ray the caller already has (to share it with a ground test).
+pub fn pickBillboardsRay(camera: *const Camera, ray: g3.Ray, billboards: []const Billboard, options: PickOptions) ?BillboardHit {
+    const basis = BillboardBasis.of(camera);
+    var best: ?BillboardHit = null;
+    for (billboards, 0..) |*bb, index| {
+        const t = quadHit(basis, bb, ray) orelse continue;
+        if (!(t <= options.max_t)) continue;
+        if (best == null or t < best.?.t) best = .{ .index = index, .t = t };
+    }
+    return best;
+}
+
+fn quadHit(basis: BillboardBasis, bb: *const Billboard, ray: g3.Ray) ?f32 {
+    const axes = basis.axes(bb);
+    const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
+    const normal = axes.right.cross(axes.up);
+    const denom = ray.dir.dot(normal);
+    if (!(@abs(denom) > 1e-9)) return null;
+    const t = p.sub(ray.origin).dot(normal) / denom;
+    if (!(t >= 0)) return null;
+    const d = ray.at(t).sub(p);
+    const rr = axes.right.dot(axes.right);
+    const uu = axes.up.dot(axes.up);
+    if (!(rr > 0) or !(uu > 0)) return null;
+    const lx = d.dot(axes.right) / rr;
+    const ly = d.dot(axes.up) / uu;
+    const x0 = -bb.pivot[0] * bb.size[0];
+    const x1 = (1 - bb.pivot[0]) * bb.size[0];
+    const y0 = -bb.pivot[1] * bb.size[1];
+    const y1 = (1 - bb.pivot[1]) * bb.size[1];
+    if (lx >= @min(x0, x1) and lx <= @max(x0, x1) and ly >= @min(y0, y1) and ly <= @max(y0, y1)) return t;
+    return null;
+}
+
+/// 0 to 1 for a component of a flash; a non-finite one is 0.
+fn flashUnit(x: f32) f32 {
+    return if (std.math.isFinite(x)) std.math.clamp(x, 0, 1) else 0;
+}
+
+/// A billboard's flash as four unorm bytes.
+fn flashBytes(f: [4]f32) [4]u8 {
+    var out: [4]u8 = undefined;
+    for (f, 0..) |c, i| out[i] = @intFromFloat(@round(flashUnit(c) * 255));
+    return out;
+}
+
+/// An instance's flash as the two record floats (pbr.vert): 12 bits each of red and green in the first, blue and the amount in the
+/// second, as integers a float holds exactly. An amount that rounds to zero is two zeros, whatever the colour.
+fn flashFloats(f: [4]f32) [2]f32 {
+    var q: [4]u32 = undefined;
+    for (f, 0..) |c, i| q[i] = @intFromFloat(@round(flashUnit(c) * 4095));
+    if (q[3] == 0) return .{ 0, 0 };
+    return .{ @floatFromInt(q[0] << 12 | q[1]), @floatFromInt(q[2] << 12 | q[3]) };
+}
 
 pub const LightKind = enum { point, spot };
 
@@ -717,7 +867,7 @@ comptime {
     std.debug.assert(@sizeOf(Record) == record_floats * 4);
 }
 
-const BillboardVertex = extern struct { pos: [3]f32, uv: [2]f32, color: [4]u8 };
+const BillboardVertex = extern struct { pos: [3]f32, uv: [2]f32, color: [4]u8, flash: [4]u8 };
 
 const PrimRec = struct {
     vertices: ?*sdl.SDL_GPUBuffer = null,
@@ -2204,6 +2354,7 @@ pub const State = struct {
             .{ .location = 0, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = @offsetOf(BillboardVertex, "pos") },
             .{ .location = 1, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = @offsetOf(BillboardVertex, "uv") },
             .{ .location = 2, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, .offset = @offsetOf(BillboardVertex, "color") },
+            .{ .location = 3, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, .offset = @offsetOf(BillboardVertex, "flash") },
         };
         return createPipeline(device, vs, fs, format, blend, sdl.SDL_GPU_CULLMODE_NONE, &streams, &attrs);
     }
@@ -2441,7 +2592,7 @@ pub const State = struct {
             last_key = group;
         }
         // Billboards: alpha-tested ones now, blended ones with the blended meshes.
-        const toward = cameraBasis(view, cam);
+        const toward = BillboardBasis.of(&cam);
         s.items.clearRetainingCapacity();
         s.bb_textures.clearRetainingCapacity();
         for (scene.billboards, 0..) |bb, n| {
@@ -4126,27 +4277,11 @@ pub const State = struct {
         return std.math.hypot(x, y);
     }
 
-    const Basis = struct { right: Vec3, up: Vec3, to_camera: Vec3, eye: Vec3, ortho: bool };
-
-    fn cameraBasis(view: Mat4, cam: Camera) Basis {
-        return .{
-            .right = Vec3.init(view.m[0], view.m[4], view.m[8]),
-            .up = Vec3.init(view.m[1], view.m[5], view.m[9]),
-            .to_camera = Vec3.init(view.m[2], view.m[6], view.m[10]),
-            .eye = cam.position() orelse Vec3.zero,
-            .ortho = cam.projection == .ortho,
-        };
-    }
-
-    fn addBillboard(s: *State, bb: Billboard, basis: Basis, draws_begin: u32) void {
+    fn addBillboard(s: *State, bb: Billboard, basis: BillboardBasis, draws_begin: u32) void {
         const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
-        var right = basis.right;
-        var up = basis.up;
-        if (bb.mode == .axis_y) {
-            up = Vec3.unit_y;
-            const to = if (basis.ortho) basis.to_camera else basis.eye.sub(p);
-            right = Vec3.unit_y.cross(to).normalize(basis.right);
-        }
+        const axes = basis.axes(&bb);
+        const right = axes.right;
+        const up = axes.up;
         const x0 = -bb.pivot[0] * bb.size[0];
         const x1 = (1 - bb.pivot[0]) * bb.size[0];
         const y0 = -bb.pivot[1] * bb.size[1];
@@ -4159,6 +4294,7 @@ pub const State = struct {
         const vb = (bb.src.y + bb.src.h) / th;
         if (bb.flip_x) std.mem.swap(f32, &ua, &ub);
         const color = [4]u8{ bb.tint.r, bb.tint.g, bb.tint.b, bb.tint.a };
+        const flash = flashBytes(bb.flash);
         const corner = [4]struct { x: f32, y: f32, u: f32, v: f32 }{
             .{ .x = x0, .y = y1, .u = ua, .v = va },
             .{ .x = x1, .y = y1, .u = ub, .v = va },
@@ -4168,7 +4304,7 @@ pub const State = struct {
         const first: u32 = @intCast(s.vertices.items.len);
         for (corner) |c| {
             const w = p.add(right.scale(c.x)).add(up.scale(c.y));
-            s.vertices.appendAssumeCapacity(.{ .pos = .{ w.x, w.y, w.z }, .uv = .{ c.u, c.v }, .color = color });
+            s.vertices.appendAssumeCapacity(.{ .pos = .{ w.x, w.y, w.z }, .uv = .{ c.u, c.v }, .color = color, .flash = flash });
         }
         const variant: u8 = @intFromBool(bb.blend);
         const tex: ?*sdl.SDL_GPUTexture = bb.texture.handle;
@@ -4227,6 +4363,7 @@ pub const State = struct {
 
     fn recordFrom(inst: *const Instance, world: Mat4) Record {
         const m = world.m;
+        const flash = flashFloats(inst.flash);
         return .{ .v = .{
             m[0],             m[1],                    m[2],
             m[4],             m[5],                    m[6],
@@ -4235,7 +4372,7 @@ pub const State = struct {
             inst.tint[0],     inst.tint[1],            inst.tint[2],
             inst.tint[3],     inst.metallic orelse -1, inst.roughness orelse -1,
             inst.emissive[0], inst.emissive[1],        inst.emissive[2],
-            0,                0,                       0,
+            0,                flash[0],                flash[1],
         } };
     }
 

@@ -12,6 +12,13 @@
 //!   zig build scene3d-demo -- --video FILE.mp4 --seconds S               60 fps, perspective then isometric
 //!   zig build scene3d-demo -- --bench                                    CPU ms per frame to build and cull 5,000 instances
 //!   zig build scene3d-demo -- --check                                    asserts and pixel probes (part of `zig build test`)
+//!   zig build scene3d-demo -- --cards [--shot FILE.png | --check]        sprite cards (G3-1c), 360 x 800, see below
+//!
+//! `--cards` (docs/3d.md "Sprite cards"): the portrait game camera (45 degrees down, 28 degrees of vertical field of view) over a
+//! checker ground, six pixel-art cards in `BillboardMode.card` (one opaque magenta probe, two faded and blended, one flashing white, one
+//! with a pitch override), their yaw following the eye position and their lean the camera's pitch. `--check` probes the pixels: the
+//! card is where its quad puts it, its feet are on the ground, the flash brightens it and amount 0 changes nothing, and picking finds
+//! it (and not the ground behind a card).
 const std = @import("std");
 const host = @import("gk_host");
 const demo_common = @import("demo-common.zig");
@@ -23,7 +30,7 @@ const g3 = host.scene3d;
 const Vec3 = g3.Vec3;
 const Mat4 = g3.Mat4;
 
-const usage = "usage: zig build scene3d-demo -- [--shot FILE.png [--ortho] [--t S] | --video FILE.mp4 --seconds S | --bench | --check]\n";
+const usage = "usage: zig build scene3d-demo -- [--shot FILE.png [--ortho] [--t S] | --video FILE.mp4 --seconds S | --bench | --check | --cards [--shot FILE.png | --check]]\n";
 const width = 960;
 const height = 540;
 const canvas: [2]f32 = .{ 480, 270 };
@@ -500,6 +507,7 @@ const Mode = union(enum) { shot: [:0]const u8, video: []const u8, bench, check }
 fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var mode: ?Mode = null;
     var ortho = false;
+    var cards = false;
     var at: f32 = 1.5;
     var seconds: f32 = 6;
     var i: usize = 0;
@@ -519,6 +527,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             at = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, arg, "--ortho")) {
             ortho = true;
+        } else if (std.mem.eql(u8, arg, "--cards")) {
+            cards = true;
         } else if (std.mem.eql(u8, arg, "--bench")) {
             mode = .bench;
         } else if (std.mem.eql(u8, arg, "--check")) {
@@ -533,6 +543,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         return;
     };
     const a = init.gpa;
+    if (cards) return switch (chosen) {
+        .shot, .check => runCards(init, chosen),
+        else => error.InvalidArguments,
+    };
     if (chosen == .bench) return bench(a);
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
@@ -715,4 +729,196 @@ fn check(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
 
     // 3. Reversed-Z depth: the ground plane is behind the sphere's lower half.
     std.debug.print("scene3d-demo: all checks passed\n", .{});
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sprite cards (`--cards`)
+
+const cards_w = 360;
+const cards_h = 800;
+
+/// The portrait game's camera: perspective, 45 degrees down (eye 13.04 up and 10.30 back of the aim point), 28 degrees of vertical field
+/// of view.
+fn cardsCamera() g3.Camera {
+    var cam = g3.Camera.perspective(std.math.degreesToRadians(28), @as(f32, cards_w) / @as(f32, cards_h), 0.5, 80, .metal);
+    cam.lookAt(Vec3.init(0, 13.04, 10.30), Vec3.init(0, 0, -2.74), Vec3.unit_y);
+    return cam;
+}
+
+/// The index of the opaque magenta probe card and of the flashing one in `Cards.list`.
+const probe_card = 0;
+const flashing_card = 4;
+
+const Cards = struct {
+    ground: gpu.MeshId,
+    ground_texture: gpu.Texture,
+    cat: gpu.Texture,
+    magenta: gpu.Texture,
+    list: [6]gpu.Billboard3d,
+
+    fn resolve(ctx: ?*anyopaque, uri: []const u8) ?gpu.Texture {
+        const c: *const Cards = @ptrCast(@alignCast(ctx.?));
+        return if (std.mem.eql(u8, uri, "ground.png")) c.ground_texture else null;
+    }
+
+    fn init(a: std.mem.Allocator, drawer: *gpu.Drawer) !*Cards {
+        const c = try a.create(Cards);
+        errdefer a.destroy(c);
+        const ground_px = try checker(a, 128, 16, rgba(120, 132, 118, 255), rgba(84, 96, 86, 255));
+        defer a.free(ground_px);
+        const cat = sprite(false);
+        const magenta = sprite(true);
+        c.ground_texture = try drawer.loadRgbaWithOptions(ground_px, 128, 128, 128 * 4, .{ .mips = true });
+        c.cat = try drawer.loadRgba(&cat, 16, 16, 16 * 4);
+        c.magenta = try drawer.loadRgba(&magenta, 16, 16, 16 * 4);
+        const ground = try host.shapes.plane(a, 40, 10, .{ .metallic = 0, .roughness = 0.9, .textures = .{
+            .{ .image = 0, .srgb = true },
+            .{},
+            .{},
+            .{},
+            .{},
+        } }, &.{.{ .uri = "ground.png" }});
+        defer a.free(ground);
+        c.ground = try drawer.loadMesh(ground, .{ .ctx = c, .resolve = resolve });
+        const src: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 16, .h = 16 };
+        c.list = .{
+            .{ .texture = c.magenta, .src = src, .position = .{ 0, 0, 0 }, .size = .{ 1.6, 1.6 }, .mode = .card },
+            .{ .texture = c.cat, .src = src, .position = .{ -1.1, 0, 1.4 }, .size = .{ 1.6, 1.6 }, .mode = .card },
+            .{ .texture = c.cat, .src = src, .position = .{ 1.2, 0, -3 }, .size = .{ 1.6, 1.6 }, .mode = .card, .blend = true, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 140 } },
+            .{ .texture = c.cat, .src = src, .position = .{ -1.5, 0, -6.5 }, .size = .{ 1.6, 1.6 }, .mode = .card, .blend = true, .flip_x = true, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 90 } },
+            .{ .texture = c.cat, .src = src, .position = .{ 1.4, 0, -9 }, .size = .{ 1.6, 1.6 }, .mode = .card, .flash = .{ 1, 1, 1, 0.65 } },
+            .{ .texture = c.cat, .src = src, .position = .{ 1.2, 0, 1.0 }, .size = .{ 1.6, 1.6 }, .mode = .card, .pitch = 0 },
+        };
+        return c;
+    }
+
+    fn deinit(c: *Cards, a: std.mem.Allocator, drawer: *gpu.Drawer) void {
+        for ([_]gpu.Texture{ c.ground_texture, c.cat, c.magenta }) |t| drawer.releaseTexture(t);
+        a.destroy(c);
+    }
+
+    fn scene(list: []const gpu.Billboard3d, instances: []const gpu.Instance3d) gpu.Scene3d {
+        return .{
+            .camera = cardsCamera(),
+            .clear = .{ .color_depth = sky },
+            .lighting = .{
+                .sun = .{ .direction = .{ -0.4, -0.9, -0.5 }, .color = .{ 1, 0.96, 0.9 }, .intensity = 1.4 },
+                .ambient = .{ .hemisphere = .{ .sky = .{ 0.2, 0.24, 0.34 }, .ground = .{ 0.08, 0.07, 0.06 } } },
+            },
+            .instances = instances,
+            .billboards = list,
+        };
+    }
+};
+
+fn runCards(init: std.process.Init, mode: Mode) !void {
+    const a = init.gpa;
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+    var device = try gpu.Device.init();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, cards_w, cards_h);
+    defer target.deinit();
+    const cards = try Cards.init(a, &drawer);
+    defer cards.deinit(a, &drawer);
+    const instances = [_]gpu.Instance3d{.{ .mesh = cards.ground }};
+    switch (mode) {
+        .shot => |path| {
+            const layers = [_]gpu.Layer{.{ .scene3d = Cards.scene(&cards.list, &instances) }};
+            _ = try drawer.render(target, .{ .layers = &layers, .clear = sky });
+            try demo_common.ensureParent(init.io, path);
+            try target.writePng(a, path);
+        },
+        .check => try checkCards(a, &drawer, &target, cards, &instances),
+        else => unreachable,
+    }
+}
+
+fn cardPixels(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, scene: gpu.Scene3d) ![]u8 {
+    const layers = [_]gpu.Layer{.{ .scene3d = scene }};
+    _ = try drawer.render(target.*, .{ .layers = &layers, .clear = sky });
+    const data = try a.alloc(u8, cards_w * cards_h * 4);
+    errdefer a.free(data);
+    try target.readRgba(data);
+    return data;
+}
+
+fn cardPx(data: []const u8, p: [2]f32) [3]u8 {
+    const i = (@as(usize, @intFromFloat(p[1])) * cards_w + @as(usize, @intFromFloat(p[0]))) * 4;
+    return .{ data[i], data[i + 1], data[i + 2] };
+}
+
+fn checkCards(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, cards: *Cards, instances: []const gpu.Instance3d) !void {
+    const cam = cardsCamera();
+    const vp: g3.Viewport = .{ .width = cards_w, .height = cards_h };
+    const basis = gpu.BillboardBasis3d.of(&cam);
+    const screen = struct {
+        fn at(c: g3.Camera, v: g3.Viewport, p: Vec3) [2]f32 {
+            const r = c.project(p, v).?;
+            return .{ r.x, r.y };
+        }
+    }.at;
+    const middle = struct {
+        fn of(b: gpu.BillboardBasis3d, c: g3.Camera, v: g3.Viewport, bb: gpu.Billboard3d) [2]f32 {
+            const axes = b.axes(&bb);
+            const foot = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
+            return screen2(c, v, foot.add(axes.up.scale(bb.size[1] * 0.5)));
+        }
+        fn screen2(c: g3.Camera, v: g3.Viewport, p: Vec3) [2]f32 {
+            const r = c.project(p, v).?;
+            return .{ r.x, r.y };
+        }
+    }.of;
+
+    // 1. The frame: every card is drawn (none culled), the opaque probe shows magenta where its quad puts it and the ground below its feet
+    // does not.
+    const frame = try cardPixels(a, drawer, target, Cards.scene(&cards.list, instances));
+    defer a.free(frame);
+    try expect(drawer.scene3dStats().billboards == cards.list.len, "every card reached the draw list");
+    const probe = cards.list[probe_card];
+    const centre = middle(basis, cam, vp, probe);
+    try expect(isMagenta(cardPx(frame, centre)), "the card shows where its quad puts it");
+    const foot = Vec3.init(probe.position[0], probe.position[1], probe.position[2]);
+    const foot_px = screen(cam, vp, foot);
+    try expect(!isMagenta(cardPx(frame, .{ foot_px[0], foot_px[1] + 4 })), "the ground below the feet is not the card");
+    // The feet stand on the ground: the card's bottom row (its feet, at y = 0) is the sprite's last painted row, a few pixels above the feet.
+    const axes = basis.axes(&probe);
+    try expect(@abs(foot.add(axes.right.scale(0.8)).y) < 1e-5, "the bottom corners are on the ground");
+    // The card is inclined like the camera: the top of the card is farther from the eye than its feet, by the camera's pitch.
+    try expect(axes.up.z < -0.6 and axes.up.y > 0.6, "the card leans back by the camera's pitch");
+
+    // 2. Faded cards are blended: their centre is neither the bare ground nor the full colour.
+    const faded = cards.list[2];
+    const faded_px = cardPx(frame, middle(basis, cam, vp, faded));
+    const bare = cardPx(frame, .{ screen(cam, vp, Vec3.init(-0.9, 0, -3.0))[0], screen(cam, vp, Vec3.init(-0.9, 0, -3.0))[1] });
+    try expect(!std.mem.eql(u8, &faded_px, &bare), "a faded card shows over the ground");
+
+    // 3. The flash brightens the card and amount 0 changes nothing.
+    const flashing = cards.list[flashing_card];
+    const flash_at = middle(basis, cam, vp, flashing);
+    var list = cards.list;
+    list[flashing_card].flash = .{ 1, 1, 1, 0 };
+    const off = try cardPixels(a, drawer, target, Cards.scene(&list, instances));
+    defer a.free(off);
+    var plain = cards.list;
+    plain[flashing_card].flash = .{ 0, 0, 0, 0 };
+    const none = try cardPixels(a, drawer, target, Cards.scene(&plain, instances));
+    defer a.free(none);
+    try expect(std.mem.eql(u8, off, none), "a flash of amount zero changes no pixel");
+    try expect(!std.mem.eql(u8, off, frame), "a flash changes the frame");
+    try expect(Pixels.luma(cardPx(frame, flash_at)) > Pixels.luma(cardPx(none, flash_at)) + 20, "the flash brightens the card");
+
+    // 4. Picking: the card is found at its centre, the empty sky is not, and a hit beyond the ground along the ray is rejected.
+    for (cards.list, 0..) |bb, i| {
+        const at = middle(basis, cam, vp, bb);
+        const hit = gpu.pickBillboards3d(&cam, vp, at[0], at[1], &cards.list, .{});
+        try expect(hit != null and hit.?.index == i, "a card is picked at its centre");
+    }
+    try expect(gpu.pickBillboards3d(&cam, vp, 5, 5, &cards.list, .{}) == null, "the sky picks nothing");
+    const ray = cam.unproject(centre[0], centre[1], vp).?;
+    const ground_t = ray.intersectPlane(g3.Plane.fromNormalPoint(Vec3.unit_y, Vec3.zero)).?;
+    try expect(gpu.pickBillboards3d(&cam, vp, centre[0], centre[1], &cards.list, .{ .max_t = ground_t * 0.5 }) == null, "a card behind a nearer ground limit is rejected");
+    std.debug.print("scene3d-demo --cards: all checks passed\n", .{});
 }

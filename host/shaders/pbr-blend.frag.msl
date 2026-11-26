@@ -1,4 +1,4 @@
-// GabKit source SHA-256: ea8d300bb858887a24b89455b88b2671c86b9c749880a68bccf45cc4c81e7b20
+// GabKit source SHA-256: 2ccd2cba84c55be8f16f818f0db29e3eb28e2a7b77e7693bb1cb3fe56c8461b2
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -58,6 +58,7 @@ struct main0_in
     float2 v_override [[user(locn5), flat]];
     float3 v_emissive [[user(locn6), flat]];
     float v_cfog [[user(locn7)]];
+    float4 v_flash [[user(locn8), flat]];
 };
 
 static inline __attribute__((always_inline))
@@ -232,12 +233,16 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _175 [[buffer
     float param_6 = n_dot_v;
     color += (((ambientAt(param_3, _175) * diffuse_color) + (env * envBrdf(param_4, param_5, param_6))) * ao);
     color += glow;
+    if (in.v_flash.w > 0.0)
+    {
+        color = mix(color, in.v_flash.xyz, float3(in.v_flash.w));
+    }
     if (_175.cfog.color.w > 0.0)
     {
-        float _656;
+        float _669;
         if (_175.cfog.mode.y > 0.5)
         {
-            _656 = in.v_cfog;
+            _669 = in.v_cfog;
         }
         else
         {
@@ -248,9 +253,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _175 [[buffer
             param_7.view_z = _175.cfog.view_z;
             param_7.eye = _175.cfog.eye;
             float3 param_8 = in.v_world;
-            _656 = classicFogFactor(param_7, param_8);
+            _669 = classicFogFactor(param_7, param_8);
         }
-        float cf = _656;
+        float cf = _669;
         color = mix(color, _175.cfog.color.xyz, float3(cf));
     }
     if (_175.misc.x > 1.5)
@@ -262,8 +267,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _175 [[buffer
         if (_175.misc.x > 0.5)
         {
             float3 param_9 = color;
-            float3 _706 = linearToSrgb(param_9);
-            color = _706;
+            float3 _719 = linearToSrgb(param_9);
+            color = _719;
         }
     }
     out.out_color = float4(color, alpha);

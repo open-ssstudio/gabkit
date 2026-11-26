@@ -22,6 +22,7 @@ layout(location=4) in vec4 v_color;
 layout(location=5) flat in vec2 v_override;
 layout(location=6) flat in vec3 v_emissive;
 layout(location=7) in float v_cfog;
+layout(location=8) flat in vec4 v_flash;
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_base;
 layout(set=2,binding=1) uniform sampler2D t_mr;
@@ -494,6 +495,8 @@ void main() {
     color += (ambientAt(n) * diffuse_color + env * envBrdf(f0, roughness, n_dot_v)) * ao;
 #endif
     color += glow;
+    // The colour flash (Instance.flash, linear): after the lighting and the emissive, before the fogs. A zero amount skips it.
+    if (v_flash.a > 0.0) color = mix(color, v_flash.rgb, v_flash.a);
 #ifdef FOG
     {
         vec4 fg = fogAt();

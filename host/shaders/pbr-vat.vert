@@ -24,6 +24,7 @@ layout(location=4) out vec4 v_color;
 layout(location=5) flat out vec2 v_override;
 layout(location=6) flat out vec3 v_emissive;
 layout(location=7) out float v_cfog;
+layout(location=8) flat out vec4 v_flash;
 layout(set=0,binding=0,std430) readonly buffer Instances { float inst[]; };
 layout(set=0,binding=1,std430) readonly buffer Atlas { uvec2 texel[]; };
 layout(set=1,binding=0,std140) uniform Scene {
@@ -94,6 +95,7 @@ void main() {
     v_color = a_color * tint;
     v_override = vec2(-1.0);
     v_emissive = vec3(0.0);
+    v_flash = vec4(0.0); // a crowd member has no colour flash: float 22 is the clip weight
     v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);
 }

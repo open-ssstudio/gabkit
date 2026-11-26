@@ -23,6 +23,7 @@ layout(location=4) out vec4 v_color;
 layout(location=5) flat out vec2 v_override;
 layout(location=6) flat out vec3 v_emissive;
 layout(location=7) out float v_cfog;
+layout(location=8) flat out vec4 v_flash;
 layout(set=1,binding=0,std140) uniform Scene {
     mat4 view_proj;
     uvec4 draw;      // x: first instance (the Metal instance id does not include the draw's base instance)
@@ -54,6 +55,9 @@ void main() {
     v_color = a_color * tint;
     v_override = vec2(inst[at + 16u], inst[at + 17u]);
     v_emissive = vec3(inst[at + 18u], inst[at + 19u], inst[at + 20u]);
+    uint fa = uint(inst[at + 22u]);
+    uint fb = uint(inst[at + 23u]);
+    v_flash = vec4(float(fa >> 12u), float(fa & 4095u), float(fb >> 12u), float(fb & 4095u)) * (1.0 / 4095.0);
     v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);
 }

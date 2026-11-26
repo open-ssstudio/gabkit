@@ -165,6 +165,7 @@ test {
     _ = @import("tests/lighting.zig");
     _ = @import("tests/scene3d_cpu.zig");
     _ = @import("tests/scene3d.zig");
+    _ = @import("tests/cards3d.zig");
     _ = @import("tests/lights3d.zig");
     _ = @import("tests/fog3d.zig");
     _ = @import("tests/classic_fog3d.zig");

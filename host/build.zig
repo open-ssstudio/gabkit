@@ -453,12 +453,18 @@ pub fn build(b: *std.Build) void {
     scene3d_run.addPassthruArgs();
     scene3d_run.stdio = .inherit;
     scene3d_run.setCwd(b.path("."));
-    b.step("scene3d-demo", "Render the 3D demo: scene3d-demo -- [--shot out.png [--ortho] | --video out.mp4 --seconds S | --bench | --check]").dependOn(&scene3d_run.step);
+    b.step("scene3d-demo", "Render the 3D demo: scene3d-demo -- [--shot out.png [--ortho] | --video out.mp4 --seconds S | --bench | --check | --cards [--shot out.png | --check]]").dependOn(&scene3d_run.step);
     const scene3d_check = b.addRunArtifact(addScene3dDemo(b, debug));
     scene3d_check.addArg("--check");
     scene3d_check.stdio = .inherit;
     scene3d_check.setCwd(b.path("."));
     test_step.dependOn(&scene3d_check.step);
+    // The sprite cards (G3-1c): the same executable, `--cards --check` for the card, flash and picking probes.
+    const cards_check = b.addRunArtifact(addScene3dDemo(b, debug));
+    cards_check.addArgs(&.{ "--cards", "--check" });
+    cards_check.stdio = .inherit;
+    cards_check.setCwd(b.path("."));
+    test_step.dependOn(&cards_check.step);
     // The crowd demo and bench (G3-2 phase 2): the SDL host with the animation runtime and the baker's fixture. It takes its mesh,
     // asset and animation modules from the one GabKit instance that has the animation runtime on.
     const crowd_native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, true) orelse return;

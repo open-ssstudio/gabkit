@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 662f59ce6d37279fee54ff6d31d0dbf1ef2e78d097abdb5104118e9dfebd606e
+// GabKit source SHA-256: 464048e6553514d2de6fcb74e64d20e04c844d8614d026a9fea5c0f163bca8f7
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -46,6 +46,7 @@ struct main0_out
     float2 v_override [[user(locn5)]];
     float3 v_emissive [[user(locn6)]];
     float v_cfog [[user(locn7)]];
+    float4 v_flash [[user(locn8)]];
     float4 gl_Position [[position]];
 };
 
@@ -111,7 +112,10 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _122 [[buffer(0
     out.v_color = in.a_color * tint;
     out.v_override = float2(_137.inst[at + 16u], _137.inst[at + 17u]);
     out.v_emissive = float3(_137.inst[at + 18u], _137.inst[at + 19u], _137.inst[at + 20u]);
-    float _366;
+    uint fa = uint(_137.inst[at + 22u]);
+    uint fb = uint(_137.inst[at + 23u]);
+    out.v_flash = float4(float(fa >> 12u), float(fa & 4095u), float(fb >> 12u), float(fb & 4095u)) * 0.00024420025874860584735870361328125;
+    float _397;
     if (_122.cfog.mode.y > 0.5)
     {
         ClassicFog param;
@@ -121,13 +125,13 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _122 [[buffer(0
         param.view_z = _122.cfog.view_z;
         param.eye = _122.cfog.eye;
         float3 param_1 = world;
-        _366 = classicFogFactor(param, param_1);
+        _397 = classicFogFactor(param, param_1);
     }
     else
     {
-        _366 = 0.0;
+        _397 = 0.0;
     }
-    out.v_cfog = _366;
+    out.v_cfog = _397;
     out.gl_Position = _122.view_proj * float4(world, 1.0);
     return out;
 }

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: ea8d300bb858887a24b89455b88b2671c86b9c749880a68bccf45cc4c81e7b20
+// GabKit source SHA-256: 2ccd2cba84c55be8f16f818f0db29e3eb28e2a7b77e7693bb1cb3fe56c8461b2
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -109,6 +109,7 @@ struct main0_in
     float2 v_override [[user(locn5), flat]];
     float3 v_emissive [[user(locn6), flat]];
     float v_cfog [[user(locn7)]];
+    float4 v_flash [[user(locn8), flat]];
 };
 
 static inline __attribute__((always_inline))
@@ -855,14 +856,18 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _373 [[buffer
     float param_34 = n_dot_v;
     color += (((ambientAt(param_31, _373) * diffuse_color) + ((env * envBrdf(param_32, param_33, param_34)) * spec_boost)) * ao);
     color += glow;
+    if (in.v_flash.w > 0.0)
+    {
+        color = mix(color, in.v_flash.xyz, float3(in.v_flash.w));
+    }
     float4 fg = fogAt(gl_FragCoord, _233, t_fog, t_fogSmplr);
     color = (color * fg.w) + fg.xyz;
     if (_373.cfog.color.w > 0.0)
     {
-        float _2514;
+        float _2527;
         if (_373.cfog.mode.y > 0.5)
         {
-            _2514 = in.v_cfog;
+            _2527 = in.v_cfog;
         }
         else
         {
@@ -873,9 +878,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _373 [[buffer
             param_35.view_z = _373.cfog.view_z;
             param_35.eye = _373.cfog.eye;
             float3 param_36 = in.v_world;
-            _2514 = classicFogFactor(param_35, param_36);
+            _2527 = classicFogFactor(param_35, param_36);
         }
-        float cf = _2514;
+        float cf = _2527;
         color = mix(color, _373.cfog.color.xyz, float3(cf));
     }
     if (_373.misc.x > 1.5)
@@ -887,8 +892,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _373 [[buffer
         if (_373.misc.x > 0.5)
         {
             float3 param_37 = color;
-            float3 _2564 = linearToSrgb(param_37);
-            color = _2564;
+            float3 _2577 = linearToSrgb(param_37);
+            color = _2577;
         }
     }
     out.out_color = float4(color, alpha);

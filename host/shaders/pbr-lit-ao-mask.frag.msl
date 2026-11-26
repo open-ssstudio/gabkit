@@ -1,4 +1,4 @@
-// GabKit source SHA-256: ea8d300bb858887a24b89455b88b2671c86b9c749880a68bccf45cc4c81e7b20
+// GabKit source SHA-256: 2ccd2cba84c55be8f16f818f0db29e3eb28e2a7b77e7693bb1cb3fe56c8461b2
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -102,6 +102,7 @@ struct main0_in
     float2 v_override [[user(locn5), flat]];
     float3 v_emissive [[user(locn6), flat]];
     float v_cfog [[user(locn7)]];
+    float4 v_flash [[user(locn8), flat]];
 };
 
 static inline __attribute__((always_inline))
@@ -831,12 +832,16 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _270 [[buffer
     float param_34 = n_dot_v;
     color += (((ambientAt(param_31, _270) * diffuse_color) + ((env * envBrdf(param_32, param_33, param_34)) * spec_boost)) * ao);
     color += glow;
+    if (in.v_flash.w > 0.0)
+    {
+        color = mix(color, in.v_flash.xyz, float3(in.v_flash.w));
+    }
     if (_270.cfog.color.w > 0.0)
     {
-        float _2415;
+        float _2428;
         if (_270.cfog.mode.y > 0.5)
         {
-            _2415 = in.v_cfog;
+            _2428 = in.v_cfog;
         }
         else
         {
@@ -847,9 +852,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _270 [[buffer
             param_35.view_z = _270.cfog.view_z;
             param_35.eye = _270.cfog.eye;
             float3 param_36 = in.v_world;
-            _2415 = classicFogFactor(param_35, param_36);
+            _2428 = classicFogFactor(param_35, param_36);
         }
-        float cf = _2415;
+        float cf = _2428;
         color = mix(color, _270.cfog.color.xyz, float3(cf));
     }
     if (_270.misc.x > 1.5)
@@ -861,8 +866,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _270 [[buffer
         if (_270.misc.x > 0.5)
         {
             float3 param_37 = color;
-            float3 _2465 = linearToSrgb(param_37);
-            color = _2465;
+            float3 _2478 = linearToSrgb(param_37);
+            color = _2478;
         }
     }
     out.out_color = float4(color, alpha);

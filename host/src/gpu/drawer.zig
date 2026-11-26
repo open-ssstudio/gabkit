@@ -113,6 +113,13 @@ pub const WetPuddles3d = s3.WetPuddles3d;
 pub const WetStamp3d = s3.WetStamp3d;
 pub const WetPool3d = s3.WetPool3d;
 pub const BillboardMode = s3.BillboardMode;
+/// Sprite cards and picking (docs/3d.md "Sprite cards"): the axes a billboard's quad is built on, and the CPU hit test that shares them.
+pub const BillboardBasis3d = s3.BillboardBasis;
+pub const BillboardAxes3d = s3.BillboardAxes;
+pub const BillboardHit3d = s3.BillboardHit;
+pub const PickOptions3d = s3.PickOptions;
+pub const pickBillboards3d = s3.pickBillboards;
+pub const pickBillboardsRay3d = s3.pickBillboardsRay;
 pub const Lighting3d = s3.Lighting;
 pub const Sun3d = s3.Sun;
 pub const Ambient3d = s3.Ambient;
