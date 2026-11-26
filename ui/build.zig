@@ -376,6 +376,20 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
     rich_fixture.addFileArg(b.path("tools/testdata/rich/fonts.zon"));
     example.addAnonymousImport("rich.uib", .{ .root_source_file = rich_blob });
 
+    // Text effects through a real engine: the hook, the built-ins and the byte-identity of paint without them.
+    const text_fx_module = b.createModule(.{
+        .root_source_file = b.path("tools/text_fx_test.zig"),
+        .target = ui.resolved_target.?,
+        .optimize = ui.optimize.?,
+        .imports = &.{
+            .{ .name = "gk_ui", .module = ui },
+            .{ .name = "gk_ui_text", .module = shaped },
+            .{ .name = "gk_ui_fx", .module = b.modules.get("gk_ui_fx").? },
+        },
+    });
+    text_fx_module.addAnonymousImport("rich.uib", .{ .root_source_file = rich_blob });
+    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = text_fx_module })).step);
+
     // A loc key in a .ui.zon text node renders the translation: catalogs baked by gk-loc-bake from the GabKit fixture.
     {
         const gabkit = gabkitDep(b, ui.resolved_target.?, ui.optimize.?);

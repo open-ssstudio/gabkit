@@ -2270,6 +2270,7 @@ zig build test-reload        # UI hot reload: the reload example edits its own s
 zig build test-hot-reload    # asset hot reload: edits every kind of asset, breaks some, pushes a pack (see Asset hot reload)
 zig build ui-editor          # the GabKit UI editor: -- [PROJECT_DIR | FILE.ui.zon], --check, --shot FILE.png (see UI editor)
 zig build editkit-demo      # the editor skin demo: -- --check, -- --shot FILE.png [--bitmap]; zig build test-editkit-agent drives it through the agent path
+zig build text-fx-demo       # the text effects demo (X2): -- --check, -- --shot FILE.png [--time T], -- --frames DIR N
 zig build controls-demo      # the UI controls gallery: -- --check (headless, asserts) or -- --shot FILE.png (offscreen)
 zig build test-controls-agent  # the controls gallery under a script that injects hover and wheel (see Mouse hover, wheel and cursors)
 zig build gk-ctl             # the live-control client into zig-out/bin (see Agent control: live)

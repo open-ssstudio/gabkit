@@ -8,6 +8,7 @@ const draw = @import("draw.zig");
 const schema = @import("schema.zig");
 const fonts = @import("fonts.zig");
 const motion_bind = @import("motion_bind.zig");
+const text_fx = @import("text_fx.zig");
 const text = @import("gk_ui_text_api");
 const Allocator = std.mem.Allocator;
 /// Stable 64-bit node identifier for the lifetime of a live node.
@@ -40,12 +41,18 @@ pub const Project = struct {
     }
 
     pub fn create(p: Project, a: Allocator, name: []const u8, options: Options) tree.Error!Screen {
-        return .init(try tree.Tree.initWithLimit(a, p.model, name, options.engine, options.max_nodes), options.pixels, p.content_hash);
+        var runtime = try tree.Tree.initWithLimit(a, p.model, name, options.engine, options.max_nodes);
+        runtime.text_fx = options.text_fx;
+        runtime.fx_reduced_motion = options.reduced_motion;
+        return .init(runtime, options.pixels, p.content_hash);
     }
 
     pub fn createBound(p: Project, a: Allocator, hash: u64, doc: u32, options: Options) (tree.Error || error{StaleBindings})!Screen {
         if (hash != p.content_hash) return error.StaleBindings;
-        return .init(try tree.Tree.initDocument(a, p.model, doc, options.engine, options.max_nodes), options.pixels, p.content_hash);
+        var runtime = try tree.Tree.initDocument(a, p.model, doc, options.engine, options.max_nodes);
+        runtime.text_fx = options.text_fx;
+        runtime.fx_reduced_motion = options.reduced_motion;
+        return .init(runtime, options.pixels, p.content_hash);
     }
 };
 
@@ -53,6 +60,10 @@ pub const Options = struct {
     pixels: [2]f32,
     engine: ?text.Engine = null,
     max_nodes: ?u32 = null,
+    /// The game's text effects (`text_fx.zig`); borrowed, and it must outlive the screen. Null draws `<fx>` spans plain.
+    text_fx: ?*const text_fx.Registry = null,
+    /// Text effects that move or flash stand down (`Screen.setReducedMotion`).
+    reduced_motion: bool = false,
 };
 
 pub const Frame = struct {
@@ -192,6 +203,24 @@ pub const Screen = struct {
     }
 
     pub const TransitionStep = tree.Tree.TransitionStep;
+
+    /// The text-effect clock in seconds. `step` advances it; set it for a deterministic frame (shots, replays).
+    pub fn setFxClock(s: *Screen, seconds: f64) void {
+        s.runtime.setFxClock(seconds);
+    }
+
+    pub fn setReducedMotion(s: *Screen, on: bool) void {
+        s.runtime.setReducedMotion(on);
+    }
+
+    /// Begin the effects of one text again (a typewriter starts from its first glyph).
+    pub fn restartTextFx(s: *Screen, id: Id) tree.Error!void {
+        try s.runtime.restartTextFx(id);
+    }
+
+    pub fn textFxStats(s: *const Screen) text_fx.Stats {
+        return s.runtime.fx_stats;
+    }
 
     /// Advance state-change transitions by `dt` seconds, the unit of the host tick. Allocation-free.
     /// A zero, negative or NaN `dt` does nothing; infinity finishes every transition. A view's show or hide is

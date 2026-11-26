@@ -17,6 +17,8 @@ pub const emit = @import("emit.zig");
 pub const hit = @import("hit.zig");
 /// Bridge from a GabKit `loc` catalog to `Screen.setLocale`; see docs/loc.md.
 pub const LocBridge = @import("loc_bridge.zig").LocBridge;
+/// Text effect hook (`<fx=name>`): `GlyphXform`, `RunCtx`, `TextFx`, `Registry`; built-ins are in `gk_ui_fx`.
+pub const text_fx = @import("text_fx.zig");
 pub const twin = @import("twin.zig");
 /// Binding `gk_motion` motions to node properties; see docs/motion.md.
 pub const motion_bind = @import("motion_bind.zig");
@@ -35,6 +37,7 @@ test {
     _ = @import("mask_test.zig");
     _ = @import("hit_padding_test.zig");
     _ = @import("view3d_test.zig");
+    _ = @import("text_fx_test.zig");
 }
 
 pub const host = @import("host.zig");

@@ -25,6 +25,9 @@ const Paint = ui.emit.Paint;
 const Effect = particles.Effect;
 const deg_to_rad: f32 = std.math.pi / 180.0;
 
+/// Built-in text effects on the `gk_ui.text_fx` hook: wave, shake, typewriter, rainbow.
+pub const text = @import("text_defaults.zig");
+
 pub const Instance = particles.Instance;
 pub const Ease = motion.Ease;
 
@@ -880,4 +883,5 @@ fn toLocal(map: Paint, center: [2]f32, canvas: [2]f32) [2]f32 {
 
 test {
     _ = @import("tests.zig");
+    _ = @import("text_tests.zig");
 }

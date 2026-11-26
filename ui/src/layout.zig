@@ -94,7 +94,12 @@ pub fn full(t: *Tree, view: Tree.View) Error!void {
         n.arrange_dirty = true;
         n.ink_dirty = true;
         n.text_dirty = true;
-        if (changed_text_view) t.invalidateText(n);
+        if (changed_text_view) {
+            // A resize reshapes the text but is not a new text: a typewriter keeps its age.
+            const started = n.fx_started;
+            t.invalidateText(n);
+            n.fx_started = started;
+        }
     }
     t.paint_full = true;
     t.emit_epoch +%= 1;

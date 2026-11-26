@@ -488,6 +488,67 @@ One engine for all text, every script, English included. The U3 [text implementa
   copies the argument table and its strings for baked and localized rich templates. Pass null to
   clear the arguments. For builder output, append arguments with `Builder.argument` before calling
   `setRich`.
+- **Text effects** (X2): `<fx=name>` is rendered through a hook the game fills; GabKit ships four effects on the same
+  hook. The hook is `gk_ui.text_fx` (`ui/src/text_fx.zig`), the built-ins are `gk_ui_fx.text` (`ui/src/fx/text_defaults.zig`),
+  which imports only the public hook and `gk_rng`.
+  - *Registering.* `<fx=name>` bakes to the id the bake's `rich.Names.fx` gives it (the same table the game passes to
+    `ui-bake --rich-names`); a registry maps those ids to effects and goes in `host.Options.text_fx` (borrowed: keep it
+    alive as long as the screen). `text_fx.bind(names, &.{.{ .name = "wave", .fx = wave.textFx() }}, &entries)` resolves
+    names through that table and errors on an unknown name (`bindKnown` skips names the catalog lacks). The built-ins
+    come as one parameter set: `var set: gk_ui_fx.text.Set = .{ .wave = .{ .amplitude = 6 } }`, `set.bind(names, &entries)`
+    (entries for the built-ins the catalog declares under `wave`, `shake`, `typewriter`, `rainbow`). The parameters are
+    plain fields, so a registry entry is retuned in place and a game can replace a built-in by binding its own effect
+    under the same name. No registry, an empty one, or a text with no `<fx>`: the display list is byte-identical to a
+    build without this feature. Without a registry nothing runs; with one, a text with no `<fx>` costs one scan of its
+    quads' ids per emission. An id with no entry draws plain and counts in
+    `Screen.textFxStats().unknown_runs`.
+  - *Clock.* Effects read the UI runtime clock, the sum of the positive `dt` given to `Screen.step` (the tick that
+    advances transitions; `Screen.setFxClock(seconds)` sets it for shots and replays). A text node also carries its
+    start time, the clock at its first draw; new text, a locale change or `Screen.restartTextFx(id)` restart it, a resize
+    does not. `Screen.setReducedMotion(bool)` (or `Options.reduced_motion`) sets the reduced-motion switch effects see.
+  - *Built-ins* (canvas pixels, seconds; every parameter has the default shown):
+    `Wave{ amplitude 4, speed 0.8 cycles/s, period 10 glyphs }` lifts each glyph by a sine along the text.
+    `Shake{ amplitude 1.5, rate 30 steps/s, seed }` jitters each glyph by a `gk_rng` draw seeded from the seed, the
+    glyph index and the quantized time step, so it is the same for the same clock and independent of the frame rate.
+    `Typewriter{ chars_per_second 30, delay 0, fade 0 characters }` reveals glyphs in logical order from the text's
+    start time (right-to-left text reveals in reading order); a `fade` ramps the alpha of the arriving glyphs.
+    `Rainbow{ speed 0.5 cycles/s, spread 0.06 cycles/glyph, saturation 1, value 1 }` writes a hue to the colour
+    multiply, so on white text it is the hue and on tinted text it tints. Under reduced motion wave and shake stand
+    still, the typewriter shows everything at once and the rainbow freezes at its spread. Non-finite or non-positive
+    parameters fall back to the defaults.
+  - *Writing an effect.* A type with `pub fn apply(self: *M, ctx: RunCtx, glyphs: []GlyphXform) bool`, wrapped with
+    `TextFx.of(M, &instance, "tag")`:
+
+    ```zig
+    const Pulse = struct {
+        pub fn apply(_: *Pulse, ctx: ui.text_fx.RunCtx, glyphs: []ui.text_fx.GlyphXform) bool {
+            if (ctx.reduced_motion) return false;
+            const s = 1 + 0.1 * @as(f32, @floatCast(@sin(ctx.time * 6)));
+            for (glyphs) |*g| g.scale = .{ s, s };
+            return true; // changes with time: re-emitted on every step
+        }
+    };
+    ```
+    `apply` is called once per contiguous run of glyph quads that share an fx id (a text of three runs calls three
+    times, never once per glyph). `RunCtx` carries the id, `time`, the text's `start_time`, `first` (the run's first
+    quad index in the text), `glyph_count`, `order_end` (one past the largest logical order) and `reduced_motion`.
+    `GlyphXform` starts as the identity; `index` and `order` (the logical codepoint order, for reveals) are read-only;
+    `offset` (canvas px), `scale` and `rotation` (radians, clockwise, about the quad's centre), `color` (RGB multiply),
+    `alpha` and `visible` are written. Icons and underline or strike quads of the run are transformed too. The result
+    is sanitized (non-finite fields become the identity, ranges are clamped, a scale of zero hides) so a faulty effect
+    cannot corrupt a frame. `apply` returns whether it can still change with time: a text whose effects all return
+    false stays in the cached display list until its next change (a finished typewriter costs nothing). It must be a
+    pure function of its arguments and parameters (the same clock gives the same output), must not allocate, and must
+    not call back into the screen. A hidden quad keeps its command, drawn with zero alpha, so a patch keeps its length.
+  - *Cost.* A text with a registered effect re-emits its glyph commands on every `step` while one of its effects is
+    live: one pass over its quads, `apply` calls per run, a patch of that node's commands in the cached list, and a
+    changed frame for the renderer (no layout, no reshaping). The transform scratch is part of the screen and grows to
+    the largest effect text once, then allocates nothing. Hit testing and link cells use the unmoved layout, so a
+    link inside a wave is hit where it would be without the effect. Effects shift quads in canvas pixels before the
+    paint snap, so a slow wave of small amplitude moves in whole device pixels.
+  - *Example and check:* `cd host && zig build text-fx-demo -- --shot out.png [--time T]` (all four effects and a mixed line),
+    `-- --frames DIR N` for a sequence, `-- --check` for pixel asserts including determinism and reduced motion; the
+    tests are in `ui/src/text_fx_test.zig`, `ui/src/fx/text_tests.zig` and `ui/tools/text_fx_test.zig`.
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew
   (with mirrored layouts), then Thai and Devanagari. The API is the same from the first version; only test corpora
   and fonts are added.
@@ -1354,6 +1415,7 @@ edits.
 | U6 | Editor: structure (done, U6a), states (done, U6b), assets (done, U6c) | A new screen built only in the editor (`--check` builds one from File > New with pickers and compares the file) |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |
 | U8 | Soft masks (done): sprite and nine-slice masks over any subtree, nesting of 2, invert, moving masks, no off-screen pass | `zig build mask-demo -- --check` and the mask tests in `ui/` and `host/`; no-mask frames byte-identical |
+| X2 | Text effects (done): the `<fx=>` hook with a game-owned registry, `wave`, `shake`, `typewriter` and `rainbow` built in on the same hook, reduced motion, per-text start time | `cd host && zig build text-fx-demo -- --check`, the tests in `ui/`; frames without effect text byte-identical |
 | U12 | Global tooltip (done): one session with nested cards, a relation resolver, mouse, focus, touch and long-press triggers, placement with mirror-once | `zig build tooltip-demo -- --check`, the session tests in `ui_policy` and `tooltips_test.zig`; controls frames and `button-demo --check` unchanged |
 
 U3 and U5 can run alongside U2 once the format (U1) is fixed. U4a, U4b and U3b run in parallel after U2 and U3. U5 and

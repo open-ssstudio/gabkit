@@ -406,6 +406,19 @@ pub fn build(b: *std.Build) void {
     mask_check.stdio = .inherit;
     mask_check.setCwd(b.path("."));
     test_step.dependOn(&mask_check.step);
+    // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
+    const text_fx_demo = addTextFxDemo(b, native);
+    b.installArtifact(text_fx_demo);
+    const text_fx_run = b.addRunArtifact(text_fx_demo);
+    text_fx_run.addPassthruArgs();
+    text_fx_run.stdio = .inherit;
+    text_fx_run.setCwd(b.path("."));
+    b.step("text-fx-demo", "Render the text effects demo: text-fx-demo -- [--shot out.png [--time T] | --frames DIR N | --check]").dependOn(&text_fx_run.step);
+    const text_fx_check = b.addRunArtifact(addTextFxDemo(b, debug));
+    text_fx_check.addArg("--check");
+    text_fx_check.stdio = .inherit;
+    text_fx_check.setCwd(b.path("."));
+    test_step.dependOn(&text_fx_check.step);
     // The HDR post demo (G3-0): `--shot` (every variant plus the hero), `--video` for the pan, `--check` for asserts.
     const hdr_demo = executable(b, native, "hdr-demo", "tools/hdr-demo.zig");
     b.installArtifact(hdr_demo);
@@ -1610,6 +1623,13 @@ fn addTooltipDemo(b: *std.Build, m: Modules, bake: gabkit_ui_build.UiBake) *std.
     exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
     exe.root_module.addAnonymousImport("tooltip.uib", .{ .root_source_file = bake.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/tooltip/white.png") });
+    return exe;
+}
+
+/// The text effects demo; it builds its screen in code and draws with the built-in `gk_ui_fx` text effects.
+fn addTextFxDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    const exe = executable(b, m, "text-fx-demo", "tools/text-fx-demo.zig");
+    exe.root_module.addImport("gk_ui_fx", m.ui.module("gk_ui_fx"));
     return exe;
 }
 

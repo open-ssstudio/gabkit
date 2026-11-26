@@ -7,6 +7,7 @@ const text = @import("gk_ui_text_api");
 const draw = @import("draw.zig");
 const transition = @import("transition.zig");
 const motion_bind = @import("motion_bind.zig");
+const text_fx = @import("text_fx.zig");
 const Allocator = std.mem.Allocator;
 /// The high 32 bits store a generation. Authored nodes use generation zero.
 pub const Id = u64;
@@ -104,6 +105,10 @@ pub const Node = struct {
     style: ?text.StyleId = null,
     reserved_text: ?text.ReserveLayout = null,
     text_cache: [2]?TextEntry = .{ null, null },
+    /// Text FX (`text_fx.zig`): how the effects of this text stood at its last emission, and when it first drew.
+    fx_state: text_fx.State = .none,
+    fx_started: bool = false,
+    fx_start: f64 = 0,
     text_args: ?*TextArgs = null,
     owned_strings: [4]std.ArrayList(u8) = @splat(.empty),
 
@@ -246,6 +251,13 @@ pub const Tree = struct {
     /// Running state-change tweens, oldest first. Allocated once when the model declares a transition.
     tweens: []transition.Slot = &.{},
     tween_len: usize = 0,
+    /// Text effects: the game's registry (null draws every `<fx>` plain and costs nothing), the UI clock they read
+    /// (the sum of the positive steps), the reduced-motion switch and the per-text transform scratch.
+    text_fx: ?*const text_fx.Registry = null,
+    fx_clock: f64 = 0,
+    fx_reduced_motion: bool = false,
+    fx_scratch: std.ArrayList(text_fx.GlyphXform) = .empty,
+    fx_stats: text_fx.Stats = .{},
     /// Motions bound to node properties (`bindMotion`), oldest first. Empty until `reserveMotionBinds` sizes it.
     binds: []motion_bind.Bind = &.{},
     bind_len: usize = 0,
@@ -387,6 +399,7 @@ pub const Tree = struct {
         }
         for (t.runtime_textures.items) |entry| if (entry) |texture| t.a.free(texture.name);
         t.runtime_textures.deinit(t.a);
+        t.fx_scratch.deinit(t.a);
         t.rich_wire_scratch.deinit(t.a);
         t.rich_decode.deinit(t.a);
         t.rich_substitute.deinit(t.a);
@@ -1473,6 +1486,8 @@ pub const Tree = struct {
         // Infinity runs everything to its end; zero, negative and NaN steps do nothing.
         if (dt == std.math.inf(f32)) return .{ .running = 0, .finished = t.finishTransitions(null) };
         if (!(dt > 0) or !std.math.isFinite(dt)) return .{ .running = t.tween_len, .finished = 0 };
+        t.fx_clock += dt;
+        t.touchTextFx(false);
         var keep: usize = 0;
         var finished: usize = 0;
         for (0..t.tween_len) |i| {
@@ -1490,6 +1505,40 @@ pub const Tree = struct {
         }
         t.tween_len = keep;
         return .{ .running = keep, .finished = finished };
+    }
+
+    /// Mark the text nodes whose effects change with the clock (or, with `all`, every text with an effect) for
+    /// re-emission. Does nothing without a registry. Allocation-free.
+    fn touchTextFx(t: *Tree, all: bool) void {
+        if (t.text_fx == null) return;
+        var any = false;
+        for (t.nodes, 0..) |*n, i| {
+            if (n.fx_state == .none or (!all and n.fx_state != .live)) continue;
+            t.markPaint(@intCast(i));
+            any = true;
+        }
+        if (any) t.revision +%= 1;
+    }
+
+    /// Set the text-effect clock to `seconds` (finite, not negative). The next frame re-emits every text with an effect.
+    pub fn setFxClock(t: *Tree, seconds: f64) void {
+        if (!std.math.isFinite(seconds) or seconds < 0) return;
+        t.fx_clock = seconds;
+        t.touchTextFx(true);
+    }
+
+    pub fn setReducedMotion(t: *Tree, on: bool) void {
+        if (t.fx_reduced_motion == on) return;
+        t.fx_reduced_motion = on;
+        t.touchTextFx(true);
+    }
+
+    /// Restart the effects of one text, so a typewriter begins again at the next frame.
+    pub fn restartTextFx(t: *Tree, node_id: Id) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        t.nodes[id].fx_started = false;
+        t.markPaint(id);
+        t.revision +%= 1;
     }
 
     /// Puts every running tween at `seconds` since it started (clamped to its delay and duration) with the tween's own
@@ -1880,6 +1929,8 @@ pub const Tree = struct {
 
     pub fn invalidateText(t: *Tree, n: *Node) void {
         n.text_dirty = true;
+        n.fx_state = .none;
+        n.fx_started = false;
         n.text_block = null;
         for (&n.text_cache) |*cached| {
             if (cached.*) |entry| t.engine.?.release(entry.layout.id);
