@@ -1213,6 +1213,76 @@ fn benchField(drawer: *gpu.Drawer, demo: *Demo, frames: usize) !void {
     });
 }
 
+/// What one `labPasses` run measured, in debug-view bytes (R carved): the disc's middle, its rim and the ground outside it, and the
+/// off-axis disc's hole and its mirror after the window has scrolled along x, then z, then back.
+const PassProbe = struct { middle: u8, rim: u8, outside: u8, hole: u8, mirror: u8 };
+
+/// Runs a lab of `res` texels with every frame `dt` long and reads what it did through the debug view. It is the only GPU check
+/// of more than one sim pass in a frame: it asserts the number of passes, and `checkField` compares the results across counts.
+fn labPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, res: u32, dt: f32, passes: u32) !PassProbe {
+    var lab = try gpu.Field3d.init(drawer, .{ .size = 24, .resolution = res, .debug_view = true });
+    defer {
+        drawer.wait() catch {};
+        lab.deinit();
+    }
+    var view = try gpu.Offscreen.init(drawer.device, res, res);
+    defer view.deinit();
+    const px = try a.alloc(u8, res * res * 4);
+    defer a.free(px);
+    var sprite = [1]gpu.World{.{ .sprite = .{
+        .texture = lab.debugTexture().?,
+        .src = .{ .x = 0, .y = 0, .w = @floatFromInt(res), .h = @floatFromInt(res) },
+        .dst = .{ .x = 0, .y = 0, .w = @floatFromInt(res), .h = @floatFromInt(res) },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .blend = .straight_alpha,
+    } }};
+    const layers = [_]gpu.Layer{ lab.layer(), .{ .world = &sprite } };
+    const steps: usize = @intFromFloat(@round(1.5 / dt));
+    const at = struct {
+        fn r(out: []const u8, rect: [4]f32, n: u32, x: f32, z: f32) u8 {
+            const i: usize = @intFromFloat(@floor((x - rect[0]) / 24 * @as(f32, @floatFromInt(n))));
+            const j: usize = @intFromFloat(@floor((z - rect[1]) / 24 * @as(f32, @floatFromInt(n))));
+            return out[(j * n + i) * 4];
+        }
+    };
+    // 1.5 s of two discs, both off the axes and well apart, whatever the frame length.
+    for (0..steps) |_| {
+        lab.begin(.{ 0, 0 }, dt);
+        try expect(lab.stats().substeps == passes, "the lab ran the expected number of sim passes");
+        lab.disc(.{ .center = .{ -5, 5 }, .radius = 2.5 });
+        lab.disc(.{ .center = .{ 3, -2 }, .radius = 1.5 });
+        _ = try drawer.render(view, .{ .layers = &layers });
+    }
+    try drawer.wait();
+    try view.readRgba(px);
+    var out: PassProbe = undefined;
+    const r0 = lab.rect();
+    out.middle = at.r(px, r0, res, -5, 5);
+    out.rim = at.r(px, r0, res, -2.7, 5);
+    out.outside = at.r(px, r0, res, -8, -6);
+    // The window moves 1.5 m (whole texels at every resolution here) in x, then z, then back, with the stamps still going: the
+    // hole stays at its world point, not at its mirror.
+    const wins = [_][2]f32{ .{ 1.5, 0 }, .{ 1.5, 1.5 }, .{ 0, 0 } };
+    for (wins) |win| {
+        for (0..@max(1, @as(usize, @intFromFloat(@round(0.25 / dt))))) |_| {
+            lab.begin(win, dt);
+            try expect(lab.stats().substeps == passes, "the lab ran the expected number of sim passes after a scroll");
+            lab.disc(.{ .center = .{ 3, -2 }, .radius = 1.5 });
+            _ = try drawer.render(view, .{ .layers = &layers });
+        }
+        try drawer.wait();
+        try view.readRgba(px);
+        const r = lab.rect();
+        const hole = at.r(px, r, res, 3, -2);
+        const mirror = @max(at.r(px, r, res, -3, -2), at.r(px, r, res, 3, 2));
+        std.debug.print("    res {d} dt 1/{d:.0}: window ({d:.1}, {d:.1}) hole R {d}, mirror R {d}\n", .{ res, 1.0 / dt, win[0], win[1], hole, mirror });
+        try expect(hole >= 200 and mirror <= 10, "the hole stays at its world point while the window scrolls, in every pass count");
+        out.hole = hole;
+        out.mirror = mirror;
+    }
+    return out;
+}
+
 /// The field's own pixels, on a lab of its own (128 texels over 24 m) read back through the debug view (RGBA8, R carved, G piled
 /// times 4, B speed): the lantern's disc clears and a stopped one refills, a walker leaves a trail that fills back, a burst
 /// clears inside and piles at its rim, and the stamp budget counts what it cuts. Then the scene: the fog reads the field.
@@ -1398,6 +1468,16 @@ fn checkField(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     try target.readRgba(img2);
     demo.field_hold = false;
     try expect(pixelHash(img) == pixelHash(img2), "a held frame reads the state the last step wrote");
+    // 3c. More than one sim pass in a frame, on the GPU: the same disc over the same time gives the same hole, with an odd count of
+    // passes (3, an odd number of ping-pongs; measured: middle and rim within 1 and 4 bytes of the one-pass run) and an even one (2, at 512 texels over 24 m the stable step is 1/64 s).
+    const one = try labPasses(a, drawer, 128, 1.0 / 60.0, 1);
+    const three = try labPasses(a, drawer, 128, 1.0 / 12.0, 3);
+    const two = try labPasses(a, drawer, 512, 1.0 / 60.0, 2);
+    const rows = [_]struct { n: []const u8, p: PassProbe }{ .{ .n = "1 pass", .p = one }, .{ .n = "3 passes", .p = three }, .{ .n = "2 passes (512)", .p = two } };
+    for (rows) |row| std.debug.print("  {s}: middle R {d}, rim R {d}, outside R {d}, scrolled hole R {d}, mirror R {d}\n", .{ row.n, row.p.middle, row.p.rim, row.p.outside, row.p.hole, row.p.mirror });
+    for ([_]PassProbe{ three, two }) |p| {
+        try expect(@abs(@as(i32, p.middle) - one.middle) <= 4 and @abs(@as(i32, p.rim) - one.rim) <= 12 and @abs(@as(i32, p.hole) - one.hole) <= 10 and p.outside <= 10, "the disc's hole matches the one-pass run");
+    }
     // A field at rest changes nothing: after a reset, with no stamps, the modulated fog is the unmodulated fog (a flipped carved
     // mode would clear or double it).
     demo.field_quiet = true;

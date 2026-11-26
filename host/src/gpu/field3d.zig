@@ -1,5 +1,5 @@
 //! The interaction field (G3-5 phase a, docs/3d.md "Interaction field (G3-5a)"): a square window of the ground that follows a
-//! point, a one-pass fragment sim stepped once per frame, and the stamps a game pushes into it (a capsule for a walker, a
+//! point, a fragment sim of up to four passes a frame (one is the usual case), and the stamps a game pushes into it (a capsule for a walker, a
 //! disc for a lantern, a burst ring for a landing or an explosion). Its fog channel is R = carved (0 rest, 1 cleared, < 0
 //! piled) and GB = velocity in uv per second; `Fog3d.modulation` reads it as the density multiplier and a ground fog
 //! renderer reads the same texture.
@@ -622,7 +622,7 @@ pub const Field = struct {
     }
 
     /// The state the frame's step writes (and the one a consumer in the same frame reads): RGBA16F, R carved, GB velocity in
-    /// uv/s, A reserved (0). The handle changes every frame (ping-pong, once per sim pass): take it again each frame, after `begin`.
+    /// uv/s, A reserved (0). The handle may change every frame (ping-pong, once per sim pass: with an even number of passes it stays): take it again each frame, after `begin`.
     pub fn texture(f: *const Field) Texture {
         const n = f.core.config.resolution;
         // Between `begin` and the frame's submit the passes end in the state `substeps` flips away; after it that one is the newest.
@@ -670,8 +670,9 @@ pub const Field = struct {
             const uniform = simUniform(&f.core, @intCast(pass));
             const next = at +% 1;
             if (!stepPass(cmd, f.state[next], f.sim_pipe, f.state[at], f.sampler, &uniform, @sizeOf(SimUniform))) {
-                // The second pass onward overwrote the last committed state: the field starts from rest next time.
-                if (pass > 0) f.core.force_reset = true;
+                // Pass 0 writes the other texture; pass 1 writes `state[cur]`, the committed one. A failure at pass 2 or later has
+                // therefore damaged it (a failure at pass 1 means only pass 0 ran), so the field starts from rest next time.
+                if (pass >= 2) f.core.force_reset = true;
                 return error.FieldPass;
             }
             at = next;
