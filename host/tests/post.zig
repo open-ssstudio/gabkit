@@ -615,7 +615,7 @@ test "tiers: pass counts and target sizes are as documented" {
         const stats = try renderPost(&drawer, &target, &scene, params, &pixels);
         try std.testing.expectEqual(row.passes, stats.passes);
         try std.testing.expectEqual(row.post_passes, stats.post_passes);
-        try std.testing.expectEqual(row.mips, drawer.post.mip_count);
+        try std.testing.expectEqual(row.mips, drawer.builtin.bloom.mip_count);
         if (row.world != 0) {
             try std.testing.expectEqual(row.world, drawer.post.width);
             try std.testing.expectEqual(row.world, drawer.post.height);
@@ -695,7 +695,8 @@ test "targets are created and resized only at the frame boundary, including on t
     _ = try composed(&drawer, small, .{ .layers = layers });
     try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
     try std.testing.expectEqual(@as(u64, 3), counters.textures_created - before.textures_created);
-    try std.testing.expectEqual(@as(u32, 3), drawer.post.created);
+    try std.testing.expectEqual(@as(u32, 1), drawer.post.created);
+    try std.testing.expectEqual(@as(u32, 2), drawer.builtin.bloom.created);
     // Same size: nothing is created.
     before = counters.*;
     _ = try composed(&drawer, small, .{ .layers = layers });
@@ -716,7 +717,7 @@ test "targets are created and resized only at the frame boundary, including on t
     _ = try composed(&drawer, wide, .{ .layers = layers });
     try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
     try std.testing.expectEqual(@as(u32, 48), drawer.post.width);
-    try std.testing.expectEqual(@as(u8, 0), drawer.post.mip_count);
+    try std.testing.expectEqual(@as(u8, 0), drawer.builtin.bloom.mip_count);
     // Enabling inside the compose window is refused: pipelines are not built mid-frame.
     var late = try gpu.Drawer.init(a, device, .{ .max_quads = 16 });
     defer late.deinit();

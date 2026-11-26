@@ -1030,7 +1030,7 @@ fn runPostCheck(init: std.process.Init, count: usize) !void {
         }
         const allocated = counter.allocated_bytes - baseline;
         const world = demo.drawer.post.width;
-        const mips = demo.drawer.post.mip_count;
+        const mips = demo.drawer.builtin.bloom.mip_count;
         // Freeze the frame, then time the stages.
         demo.paused = true;
         demo.kill_flash = kill_flash_s;

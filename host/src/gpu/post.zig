@@ -8,11 +8,14 @@ const draw = host.ui.draw;
 const batch = @import("batch.zig");
 const dev = @import("device.zig");
 const hookpost = @import("hookpost.zig");
+const bloom_effect = @import("defaults/bloom.zig");
 
 pub const Texture = batch.Texture;
 
-/// Mip levels the bloom chain can have at most.
-pub const max_mips = 6;
+/// Levels the built-in bloom can have at most.
+pub const max_mips = bloom_effect.max_mips;
+/// Size of bloom level `i` for a world target of `w` x `h`: half per level, rounded up, at least 1.
+pub const mipSize = bloom_effect.mipSize;
 
 /// A quality tier: bloom depth and which effects run (the world target is the drawable's size at every tier; `Config.scale`
 /// changes that). The table is in docs/host.md and is provisional until it is measured on a low-end device.
@@ -250,29 +253,23 @@ pub const Pass = union(enum) {
     none,
     /// The world pass: draws the world layers into the world target.
     world,
-    /// Bloom level `i`, from the world target (the prefilter) or from level `i - 1`.
-    down: u8,
-    /// Bloom level `i`, from level `i + 1`, added into level `i`.
-    up: u8,
     /// Pixel-art mode: the chain (exposure to posterize) at the world target's size into the RGBA8 look target; the primary
     /// pass then only upscales it.
     resolve,
     /// The light pass (docs/host.md "2D lighting"): draws the frame's lights into the light target, cleared to the ambient
     /// colour. It runs before the world pass, which multiplies the target onto the world at its end.
     light,
-    /// Depth of field (docs/3d.md "Depth of field"): blurs the world target by the 3D scene's depth into a target of its own,
-    /// which the bloom and the composite then read in place of the world target. After the world pass, before the bloom.
-    dof,
-    /// A post effect (`PostParams.effects`): the index into the frame's accepted effects, which the drawer lists in run order.
+    /// A post effect (`PostParams.effects`, or the built-in bloom and depth of field): the index into the frame's accepted effects, which the
+    /// drawer lists in run order.
     fx: u32,
     /// After the `ldr` effects, before the `final` ones: the picture scaled to the drawable's size (the pixel-art upscale, or a copy of a
     /// scaled world target) into the first of the `final` targets. Only a frame with a `final` effect has it.
     final_in,
 
-    /// A pass the shader draws alone (a fullscreen triangle, no runs): the bloom levels, the resolve and the effects.
+    /// A pass the shader draws alone (a fullscreen triangle, no runs): the resolve and the effects.
     pub fn isChain(pass: Pass) bool {
         return switch (pass) {
-            .down, .up, .resolve, .dof, .fx, .final_in => true,
+            .resolve, .fx, .final_in => true,
             else => false,
         };
     }
@@ -292,12 +289,6 @@ pub const CompositeUniform = extern struct {
 pub const UpscaleUniform = extern struct {
     size: [4]f32,
     shift: [4]f32,
-};
-
-/// Layout of the `Params` blocks in post-down.frag (texel, threshold) and post-up.frag (texel, with the scatter in z).
-pub const BloomUniform = extern struct {
-    texel: [4]f32,
-    threshold: [4]f32,
 };
 
 fn unit(v: u8) f32 {
@@ -322,7 +313,8 @@ pub fn tonemapMode(tonemap: Tonemap, hdr: bool) f32 {
 
 /// The composite pass's uniform block for `params` under `effects`. `bloom` says the chain ran and its level 0 is
 /// bound; `lut_size` is the LUT's N, or 0 when there is none; `hdr` says the world target is RGBA16F (it picks the
-/// tonemap of `Tonemap.auto`). An effect that is off or at zero gets a neutral value, which the shader skips with a branch.
+/// tonemap of `Tonemap.auto`). An effect that is off or at zero gets a neutral value, which the shader skips with a branch. `bloom` says a bloom
+/// slot is filled (the built-in bloom ran, or an effect published one): the caller puts its intensity in `params.bloom.intensity`.
 pub fn compositeUniform(params: Params, effects: Effects, bloom: bool, lut_size: u32, hdr: bool) CompositeUniform {
     const v = params.vignette;
     const f = params.flash;
@@ -337,7 +329,7 @@ pub fn compositeUniform(params: Params, effects: Effects, bloom: bool, lut_size:
         .shape = .{
             v.radius,
             end,
-            if (bloom and effects.bloom) @max(params.bloom.intensity, 0) else 0,
+            if (bloom) @max(params.bloom.intensity, 0) else 0,
             if (grade_on) clamp01(params.grade.strength) else 0,
         },
         .grade = .{ @floatFromInt(lut_size), if (params.grade.nearest) 1 else 0, clamp01(params.grade.dither), if (hdr) 1 else 0 },
@@ -376,13 +368,6 @@ pub fn lutSize(texture: Texture) ?u32 {
     const n = texture.height;
     if (texture.layers != 0 or n < 2 or n > 64 or texture.width != n * n) return null;
     return n;
-}
-
-/// Size of bloom level `i` for a world target of `w` x `h`: half per level, rounded up, at least 1.
-pub fn mipSize(w: u32, h: u32, i: usize) [2]u32 {
-    const shift: u5 = @intCast(i + 1);
-    const round: u32 = (@as(u32, 1) << shift) - 1;
-    return .{ @max(1, (w + round) >> shift), @max(1, (h + round) >> shift) };
 }
 
 /// Whether pixel-art mode runs for a drawable `out_h` tall: a pixel height is set and the drawable is taller than it.
@@ -536,8 +521,6 @@ pub const State = struct {
     enabled: bool = false,
     config: Config = .{},
     world: ?*sdl.SDL_GPUTexture = null,
-    mips: [max_mips]?*sdl.SDL_GPUTexture = @splat(null),
-    mip_count: u8 = 0,
     /// Pixel-art mode's RGBA8 look target (the chain's result at the world target's size); null otherwise. A frame with a post effect after the
     /// composite makes it outside pixel-art mode too (`look_fx`): the composite then draws into it and the primary pass copies it.
     look: ?*sdl.SDL_GPUTexture = null,
@@ -582,10 +565,6 @@ pub const State = struct {
 
     pub fn release(state: *State, device: dev.Device) void {
         if (state.world) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
-        for (&state.mips) |*m| {
-            if (m.*) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
-            m.* = null;
-        }
         if (state.look) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
         state.look = null;
         state.look_fx = false;
@@ -595,7 +574,6 @@ pub const State = struct {
         state.fx_pixel = null;
         state.hdr = false;
         state.world = null;
-        state.mip_count = 0;
         state.width = 0;
         state.height = 0;
         state.out_w = 0;
@@ -608,7 +586,6 @@ pub const State = struct {
         state.calls += 1;
         const config = state.effective();
         const size = physicalSize(config, out_w, out_h);
-        const mips = mipCount(config, size[0], size[1]);
         const hdr = state.wantsHdr();
         const pixel = pixelArt(config, out_h);
         // A post effect after the composite needs the look target outside pixel-art mode too; once made it stays, so an effect that comes and goes does not rebuild the world.
@@ -616,7 +593,7 @@ pub const State = struct {
         const look_fx = !pixel and (stages.ldr or stages.final or state.look_fx);
         const look_size: [2]u32 = if (look_fx) .{ out_w, out_h } else size;
         const look_same = state.look == null or (state.look_w == look_size[0] and state.look_h == look_size[1]);
-        if (state.world != null and state.width == size[0] and state.height == size[1] and state.mip_count == mips and state.hdr == hdr and (state.look != null) == (pixel or look_fx) and state.look_fx == look_fx and look_same) {
+        if (state.world != null and state.width == size[0] and state.height == size[1] and state.hdr == hdr and (state.look != null) == (pixel or look_fx) and state.look_fx == look_fx and look_same) {
             state.out_w = out_w;
             state.out_h = out_h;
             return;
@@ -628,12 +605,6 @@ pub const State = struct {
         next.world = try device.image(size[0], size[1], 1, format, usage, false);
         next.created += 1;
         next.hdr = hdr;
-        for (0..mips) |i| {
-            const s = mipSize(size[0], size[1], i);
-            next.mips[i] = try device.image(s[0], s[1], 1, format, usage, false);
-            next.created += 1;
-            next.mip_count = @intCast(i + 1);
-        }
         if (pixel or look_fx) {
             next.look = try device.image(look_size[0], look_size[1], 1, dev.rgba, usage, false);
             next.look_fx = look_fx;
@@ -716,10 +687,6 @@ pub const State = struct {
         if (state.world == null) return 0;
         const format = formatOf(if (state.hdr) .rgba16f else .rgba8);
         var total = dev.textureBytes(state.width, state.height, 1, 1, format);
-        for (0..state.mip_count) |i| {
-            const s = mipSize(state.width, state.height, i);
-            total += dev.textureBytes(s[0], s[1], 1, 1, format);
-        }
         if (state.look != null) total += dev.textureBytes(state.look_w, state.look_h, 1, 1, dev.rgba);
         if (state.fx.hdr != null) total += dev.textureBytes(state.width, state.height, 1, 1, format);
         if (state.fx.ldr != null) total += dev.textureBytes(state.look_w, state.look_h, 1, 1, dev.rgba);

@@ -137,6 +137,10 @@ pub const SceneEffect3d = hooks3d.SceneEffect;
 /// `PostEffect`s, which run by `PostStage` around the composite; `Drawer.preparePostEffect` builds what an effect draws with.
 pub const hook = @import("hook.zig");
 pub const hookpost = @import("hookpost.zig");
+/// The renderer's own bloom and depth of field, as post effects on the same hook (docs/host.md "The built-in bloom and depth of field"): what
+/// `PostParams.bloom` and `Scene3d.dof` append, and what a game can build its own owner of to retune them or leave out to replace them.
+pub const bloom_effect = @import("defaults/bloom.zig");
+pub const dof_effect = @import("defaults/dof.zig");
 pub const PostEffect = hookpost.PostEffect;
 pub const PostStage = hookpost.Stage;
 /// Example post effects (a shockwave and a scanline tint) written against the public hook files only.
@@ -906,7 +910,7 @@ const PostDraw = struct {
     params: postfx.Params,
     /// The bloom chain runs for this composite: its level 0 is bound.
     bloom: bool,
-    /// The bracket has a 3D scene with depth of field: the bloom and the composite read its result, when it ran, in place of the world target.
+    /// The bracket has a 3D scene with depth of field (its built-in effect is among the bracket's).
     dof: bool = false,
     /// The composite runs into the look target (pixel-art mode, or a post effect follows it) and the primary pass draws that picture.
     look: bool = false,
@@ -915,11 +919,36 @@ const PostDraw = struct {
     /// first one ran. Reset by `encodeFrame`; `encodeFx` and `encodeFinalIn` advance them.
     hdr_cur: ?*sdl.SDL_GPUTexture = null,
     cur: ?*sdl.SDL_GPUTexture = null,
+    /// The bloom slot an effect of the bracket filled while encoding (the built-in bloom, or a game's): the composite adds it. Reset by `encodeFrame`.
+    bloom_slot: ?hookpost.BloomSlot = null,
 };
 
 /// An accepted post effect of the frame (`PostParams.effects`), listed in run order: the module's owner and vtable, and where its payload
 /// sits in `Drawer.fx_bytes`.
-const FxRef = struct { owner: *anyopaque, vtable: *const hookpost.VTable, stage: hookpost.Stage, order: i16, post_draw: u32, at: u32, len: u32 };
+const FxRef = struct {
+    owner: *anyopaque,
+    vtable: *const hookpost.VTable,
+    stage: hookpost.Stage,
+    order: i16,
+    post_draw: u32,
+    at: u32,
+    len: u32,
+    /// Which built-in effect this is (the renderer's, appended for `PostParams.bloom` and `Scene3d.dof`), or a game's. The built-ins are not
+    /// in the digest (their settings are), not counted in `Stats.post_effects`, and the depth of field counts in `Scene3dStats.dof_passes`.
+    builtin: Builtin = .user,
+    /// Render passes the effect records (`PayloadWriter.declarePasses`).
+    passes: u32 = 1,
+};
+
+const Builtin = enum(u8) { user, bloom, dof };
+
+/// The built-in effects' owners and the settings the renderer fills for them while composing a bracket (`accept` reads them at once).
+pub const Builtins = struct {
+    bloom: bloom_effect.Bloom = .{},
+    dof: dof_effect.Dof = .{},
+    bloom_settings: bloom_effect.Bloom.Settings = .{},
+    dof_settings: dof_effect.Dof.Settings = undefined,
+};
 
 /// What `acceptPostEffects` made of a bracket's effects: the accepted range of `Drawer.fx_list` per stage.
 const FxPlan = struct {
@@ -1209,6 +1238,9 @@ pub const Drawer = struct {
     fx_list: std.ArrayList(FxRef) = .empty,
     fx_bytes: std.ArrayListAligned(u8, .@"16") = .empty,
     fx_order: std.ArrayList(u32) = .empty,
+    /// The bracket's effects as `finishPost` hands them to `acceptPostEffects`: the built-in depth of field, the game's, the built-in bloom.
+    fx_input: std.ArrayList(hookpost.PostEffect) = .empty,
+    builtin: Builtins = .{},
     /// Effects drawn and skipped by the last encoded frame (`Stats.post_effects`, `post_effects_skipped`).
     fx_drawn: u32 = 0,
     fx_skipped: u32 = 0,
@@ -1419,6 +1451,8 @@ pub const Drawer = struct {
         if (drawer.warm_swapchain_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         if (drawer.warm_hdr_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         drawer.post.release(drawer.device);
+        drawer.builtin.bloom.deinit(drawer.device);
+        drawer.builtin.dof.deinit(drawer.device);
         drawer.light.release(drawer.device);
         drawer.pipelines.deinit(drawer.device);
         drawer.swapchain_pipelines.deinit(drawer.device);
@@ -1460,6 +1494,7 @@ pub const Drawer = struct {
         drawer.post_draws.deinit(drawer.allocator);
         drawer.fx_list.deinit(drawer.allocator);
         drawer.fx_bytes.deinit(drawer.allocator);
+        drawer.fx_input.deinit(drawer.allocator);
         drawer.fx_order.deinit(drawer.allocator);
         drawer.frame_materials.deinit(drawer.allocator);
         for (drawer.materials.owned) |bytes| drawer.allocator.free(bytes);
@@ -2733,17 +2768,12 @@ pub const Drawer = struct {
         const dof = drawer.frame_dof;
         drawer.frame_dof = false;
         const pixel_art = postfx.pixelArt(config, main.height);
-        // The effects are accepted (CPU) before the passes are listed: their stages say where each goes.
-        const plan: FxPlan = if (params.effects.len != 0 and drawer.post.on()) try drawer.acceptPostEffects(params.effects, index, size, main, pixel_art) else .{};
+        // The effects are accepted (CPU) before the passes are listed: their stages say where each goes. The bloom and the depth of field are
+        // among them (the built-ins), at the ends of `hdr_scene`.
+        const input = try drawer.builtinEffects(params, levels, dof, size);
+        const plan: FxPlan = if (input.len != 0) try drawer.acceptPostEffects(input, index, size, main, pixel_art) else .{};
         const through_look = pixel_art or plan.count(.ldr) + plan.count(.final) != 0;
-        if (dof) drawer.passes.appendAssumeCapacity(.{ .post = .dof, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
         drawer.appendFx(plan, .hdr_scene, at, index);
-        for (0..levels) |i| drawer.passes.appendAssumeCapacity(.{ .post = .{ .down = @intCast(i) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
-        var i: usize = levels;
-        while (i > 1) {
-            i -= 1;
-            drawer.passes.appendAssumeCapacity(.{ .post = .{ .up = @intCast(i - 1) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
-        }
         drawer.appendFx(plan, .hdr_pre_composite, at, index);
         // Pixel-art mode, or an effect after the composite: the chain runs at the world target's size into the look target, the primary pass only upscales or copies it.
         if (through_look)
@@ -2759,6 +2789,25 @@ pub const Drawer = struct {
         drawer.batch.postRun(drawer.solid.?, index);
     }
 
+    /// The bracket's effect list: the built-in depth of field when the bracket's scene has it, the game's effects (with post on), the built-in
+    /// bloom when its levels run. Their `order` puts the depth of field first and the bloom last among the `hdr_scene` effects.
+    fn builtinEffects(drawer: *Drawer, params: postfx.Params, levels: u8, dof: bool, size: [2]u32) ![]const hookpost.PostEffect {
+        const list = &drawer.fx_input;
+        list.clearRetainingCapacity();
+        const a = drawer.allocator;
+        if (dof) if (drawer.scene.dofUniform(size)) |uniform| {
+            drawer.builtin.dof_settings = .{ .uniform = uniform };
+            try list.append(a, drawer.builtin.dof.effect(&drawer.builtin.dof_settings));
+        };
+        if (drawer.post.on()) try list.appendSlice(a, params.effects);
+        if (levels != 0) {
+            const b = params.bloom;
+            drawer.builtin.bloom_settings = .{ .threshold = b.threshold, .knee = b.knee, .intensity = b.intensity, .scatter = b.scatter, .levels = levels };
+            try list.append(a, drawer.builtin.bloom.effect(&drawer.builtin.bloom_settings));
+        }
+        return list.items;
+    }
+
     /// Offers the bracket's effects, in stage, order and list order, to their owners (`accept`, CPU only) and lists those that draw in
     /// `fx_list` with their payloads. Records which post targets the frame needs. A failure leaves none of this bracket's.
     fn acceptPostEffects(drawer: *Drawer, list: []const hookpost.PostEffect, index: u32, size: [2]u32, main: Target, pixel_art: bool) !FxPlan {
@@ -2772,6 +2821,7 @@ pub const Drawer = struct {
         hook.sortedIndices(list, drawer.fx_order.items);
         const hdr = drawer.post.wantsHdr();
         var plan: FxPlan = .{};
+        var needs: postfx.FxStages = .{};
         const drawable: [2]u32 = .{ main.width, main.height };
         // Outside pixel-art mode everything after the composite is at the drawable's size (the look target is), so `final` runs on the look
         // pair and no scaling pass is needed; in pixel-art mode the picture is scaled up before the `final` effects.
@@ -2796,24 +2846,23 @@ pub const Drawer = struct {
                 .index = index,
             };
             const at = drawer.fx_bytes.items.len;
-            const draws = try e.vtable.accept(e.owner, e.settings, &params, .{ .list = &drawer.fx_bytes, .a = drawer.allocator });
+            var passes: u32 = 1;
+            const draws = try e.vtable.accept(e.owner, e.settings, &params, .{ .list = &drawer.fx_bytes, .a = drawer.allocator, .passes = &passes });
             if (!draws) {
                 drawer.fx_bytes.shrinkRetainingCapacity(at);
                 continue;
             }
+            const kind: Builtin = if (e.owner == @as(*anyopaque, &drawer.builtin.bloom)) .bloom else if (e.owner == @as(*anyopaque, &drawer.builtin.dof)) .dof else .user;
+            // A world-format effect that keeps the chain's picture needs no second target.
+            if (!(e.vtable.passthrough and on_world)) needs = needs.merge(postfx.FxStages.of(e.stage));
             const slot = drawer.fx_list.items.len;
-            try drawer.fx_list.append(drawer.allocator, .{ .owner = e.owner, .vtable = e.vtable, .stage = e.stage, .order = e.order, .post_draw = index, .at = @intCast(at), .len = @intCast(drawer.fx_bytes.items.len - at) });
+            try drawer.fx_list.append(drawer.allocator, .{ .owner = e.owner, .vtable = e.vtable, .stage = e.stage, .order = e.order, .post_draw = index, .at = @intCast(at), .len = @intCast(drawer.fx_bytes.items.len - at), .builtin = kind, .passes = passes });
             const st = @intFromEnum(e.stage);
             if (plan.end[st] == plan.begin[st]) plan.begin[st] = @intCast(slot);
             plan.end[st] = @intCast(slot + 1);
         }
-        const stages: postfx.FxStages = .{
-            .hdr = plan.count(.hdr_scene) + plan.count(.hdr_pre_composite) != 0,
-            .ldr = plan.count(.ldr) != 0,
-            .final = plan.count(.final) != 0,
-        };
-        plan.final_in = plan.final_in and stages.final;
-        drawer.post.fx_frame = drawer.post.fx_frame.merge(stages);
+        plan.final_in = plan.final_in and plan.count(.final) != 0;
+        drawer.post.fx_frame = drawer.post.fx_frame.merge(needs);
         return plan;
     }
 
@@ -2925,14 +2974,69 @@ pub const Drawer = struct {
     fn ensurePost(drawer: *Drawer, width: u32, height: u32) !void {
         if (drawer.headless) return;
         // A game that drops to the off tier gets its memory back at the next boundary.
-        if (!drawer.post.on() and !drawer.light.on() and drawer.post.world != null) drawer.post.release(drawer.device);
+        if (!drawer.post.on() and !drawer.light.on() and drawer.post.world != null) {
+            drawer.post.release(drawer.device);
+            drawer.builtin.bloom.releaseLevels(drawer.device);
+        }
         if (!drawer.light.on() and drawer.light.target != null) drawer.light.release(drawer.device);
         if (!drawer.frame_post) return;
         // The HDR pipelines come first: a setPostConfig made while composing could not build them.
         drawer.prepareHdr();
         try drawer.post.ensure(drawer.device, width, height);
         try drawer.post.ensureFx(drawer.device);
+        try drawer.resizeEffects();
         if (drawer.light_frame != null) try drawer.light.ensure(drawer.device, drawer.post.width, drawer.post.height, drawer.post.hdr);
+    }
+
+    /// The geometry of `stage`'s picture as the post targets are now (`hookpost.ResizeParams`).
+    fn resizeParams(drawer: *const Drawer, stage: hookpost.Stage) hookpost.ResizeParams {
+        const drawable: [2]u32 = .{ drawer.post.out_w, drawer.post.out_h };
+        const on_world = stage.onWorld();
+        const size: [2]u32 = switch (stage) {
+            .hdr_scene, .hdr_pre_composite => .{ drawer.post.width, drawer.post.height },
+            .ldr => if (drawer.post.look != null) .{ drawer.post.look_w, drawer.post.look_h } else drawable,
+            .final => drawable,
+        };
+        const hdr = on_world and drawer.post.hdr;
+        return .{
+            .device = drawer.device,
+            .stage = stage,
+            .size = size,
+            .format = if (on_world) drawer.post.worldTargetFormat() else dev.rgba,
+            .format_slot = if (hdr) hook.slot_hdr else hook.slot_rgba8,
+            .hdr = drawer.post.hdr,
+            .pixel_art = drawer.post.pixelMode(),
+            .drawable = drawable,
+        };
+    }
+
+    /// Tells the frame's accepted effects the post targets' sizes now (`hookpost.VTable.resize`), and builds the built-in depth of field's pipelines
+    /// the first frame that has it. Frame boundary, after the targets are made.
+    fn resizeEffects(drawer: *Drawer) !void {
+        // A tier with no bloom levels gives their memory back at the boundary, as the post targets are.
+        if (drawer.post.effective().resolve().mips == 0) drawer.builtin.bloom.releaseLevels(drawer.device);
+        for (drawer.fx_list.items) |ref| {
+            if (ref.builtin == .dof) try drawer.ensureDofEffect();
+            const resize = ref.vtable.resize orelse continue;
+            try resize(ref.owner, &drawer.resizeParams(ref.stage));
+        }
+    }
+
+    /// Builds the built-in bloom's pipelines for the formats the drawer has now.
+    fn ensureBloomEffect(drawer: *Drawer) !void {
+        try drawer.builtin.bloom.ensure(&.{ .device = drawer.device, .formats = drawer.postFormats() });
+    }
+
+    /// Builds the built-in depth of field's pipelines for the formats the drawer has now. A GPU that refuses them turns the depth of field off, once.
+    fn ensureDofEffect(drawer: *Drawer) !void {
+        drawer.builtin.dof.ensure(&.{ .device = drawer.device, .formats = drawer.postFormats() }) catch |err| switch (err) {
+            error.PipelineCreation, error.ShaderCreation => {
+                sdl.SDL_Log("GabKit depth of field off: creating its resources failed: %s", sdl.SDL_GetError());
+                drawer.scene.dof_state = .unsupported;
+                drawer.scene.stats.dof_scenes = 0;
+            },
+            else => return err,
+        };
     }
 
     /// Builds the HDR world pass's pipelines (every sprite, glyph, material, particle and mask pipeline in RGBA16F, the bloom
@@ -2955,7 +3059,8 @@ pub const Drawer = struct {
         if (drawer.fail_hdr_build) return error.HdrBuildFailed;
         var set = try pipeline.Set.init(drawer.device, postfx.hdr_format, &drawer.materials);
         errdefer set.deinit(drawer.device);
-        try set.initBloom(drawer.device, postfx.hdr_format);
+        // The built-in bloom's RGBA16F pipelines (the set's `hdr_ready` is not true yet, so the formats are named here).
+        try drawer.builtin.bloom.ensure(&.{ .device = drawer.device, .formats = .{ dev.rgba, drawer.swapchain_format, postfx.hdr_format } });
         if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
         if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format);
         if (drawer.mask_particles_ready) try set.initMaskedParticles(drawer.device, postfx.hdr_format);
@@ -2992,9 +3097,7 @@ pub const Drawer = struct {
             .none => null,
             .world => drawer.post.world,
             .light => drawer.light.target,
-            .down, .up => |level| drawer.post.mips[level],
             .resolve => drawer.post.look,
-            .dof => drawer.scene.dofTexture(),
             // The effects pick their own pair (`encodeFx`).
             .fx, .final_in => null,
         };
@@ -3027,13 +3130,21 @@ pub const Drawer = struct {
         return .{ .texture = drawer.post.world, .width = drawer.postLogical()[0], .height = drawer.postLogical()[1], .pw = drawer.post.width, .ph = drawer.post.height, .format = drawer.post.worldTargetFormat() };
     }
 
-    /// Bloom passes plus composites in the prepared frame.
+    /// The post chain's render passes plus composites in the prepared frame: an effect counts the passes it declared (the bloom's levels).
     fn countPostPasses(drawer: *const Drawer) usize {
         var n: usize = drawer.post_draws.items.len;
         for (drawer.passes.items) |pass| switch (pass.post) {
-            .down, .up, .resolve, .dof, .fx, .final_in => n += 1,
+            .resolve, .final_in => n += 1,
+            .fx => |k| n += drawer.fx_list.items[k].passes,
             else => {},
         };
+        return n;
+    }
+
+    /// Render passes of the prepared frame: the entries of `passes`, and the extra passes the effects declared.
+    fn countPasses(drawer: *const Drawer) usize {
+        var n: usize = drawer.passes.items.len;
+        for (drawer.fx_list.items) |ref| n += ref.passes - 1;
         return n;
     }
 
@@ -3636,9 +3747,12 @@ pub const Drawer = struct {
         try drawer.particle_scratch.ensureTotalCapacity(drawer.allocator, scratch_instances);
         try drawer.external_draws.ensureTotalCapacity(drawer.allocator, external_layers);
         try drawer.post_draws.ensureTotalCapacity(drawer.allocator, post_layers);
-        if (fx_total != 0) {
-            try drawer.fx_list.ensureTotalCapacity(drawer.allocator, fx_total);
-            try drawer.fx_order.ensureTotalCapacity(drawer.allocator, fx_most);
+        if (post_layers != 0) {
+            // The built-in depth of field and bloom are effects of every bracket that has them.
+            try drawer.fx_list.ensureTotalCapacity(drawer.allocator, fx_total + 2 * post_layers);
+            try drawer.fx_order.ensureTotalCapacity(drawer.allocator, fx_most + 2);
+            try drawer.fx_input.ensureTotalCapacity(drawer.allocator, fx_most + 2);
+            try drawer.fx_bytes.ensureTotalCapacity(drawer.allocator, fx_payload_reserve);
         }
         if (quads > drawer.batch.vertices.len / 4) {
             const capacity = @max(quads, drawer.batch.vertices.len / 2);
@@ -3862,10 +3976,11 @@ pub const Drawer = struct {
         if (!drawer.headless) {
             const boundary = dev.Boundary.enter();
             defer boundary.leave();
-            try drawer.pipelines.initPost(drawer.device, dev.rgba, true);
+            try drawer.pipelines.initPost(drawer.device, dev.rgba);
             if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
-                try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format, true);
+                try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format);
             drawer.post.support = postfx.queryHdrSupport(drawer.device.handle);
+            try drawer.ensureBloomEffect();
         }
         drawer.post.config = config;
         drawer.post.enabled = true;
@@ -3905,11 +4020,11 @@ pub const Drawer = struct {
         if (!drawer.headless) {
             const boundary = dev.Boundary.enter();
             defer boundary.leave();
-            try drawer.pipelines.initPost(drawer.device, dev.rgba, drawer.post.enabled);
+            try drawer.pipelines.initPost(drawer.device, dev.rgba);
             try drawer.pipelines.initLight(drawer.device, dev.rgba);
             if (drawer.hdr_ready) try drawer.hdr_pipelines.initLight(drawer.device, postfx.hdr_format);
             if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
-                try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format, drawer.post.enabled);
+                try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format);
         }
         drawer.light.config = config;
         drawer.light.enabled = true;
@@ -4184,18 +4299,22 @@ pub const Drawer = struct {
         try drawer.scene.prepareAo(drawer.device, h);
     }
 
-    /// Builds what a scene with `Scene3d.dof` needs, now: the blur pass and its target for a world target of `hint.viewport`
-    /// and format, and the depth texture the scene keeps for it (docs/3d.md "Depth of field"). Frame boundary only; idempotent;
-    /// a no-op on a headless drawer.
+    /// Builds what a scene with `Scene3d.dof` needs, now: the built-in blur effect's pipelines (the formats the drawer has: call it again after
+    /// the swapchain format or the HDR pipelines exist) and the depth texture the scene keeps for it for a world target of `hint.viewport`
+    /// (docs/3d.md "Depth of field"); the blur's second target is made with the post targets. Frame boundary only; idempotent; a no-op on a
+    /// headless drawer.
     pub fn prepareDof(drawer: *Drawer, hint: DofHint3d) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
         try drawer.prepare3d();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        var h = hint;
-        h.hdr = hint.hdr orelse (drawer.postWorldFormat() == postfx.hdr_format);
-        try drawer.scene.prepareDof(drawer.device, h);
+        drawer.prepareHdr();
+        try drawer.scene.prepareDof(drawer.device, hint);
+        try drawer.ensureDofEffect();
+        // The blur writes the chain's second world-format target: kept from now on, made now when the world target exists.
+        drawer.post.fx_sticky = drawer.post.fx_sticky.merge(.{ .hdr = true });
+        if (drawer.post.on()) try drawer.post.ensureFx(drawer.device);
     }
 
     /// Builds the occlusion map at `resolution` texels now (`Wet3d.occlusion`, an effect's `Needs.occlusion`), so the first frame with a map creates
@@ -4268,6 +4387,7 @@ pub const Drawer = struct {
         if (hint.drawable[0] != 0 and hint.drawable[1] != 0 and drawer.post.on()) {
             try drawer.post.ensure(drawer.device, hint.drawable[0], hint.drawable[1]);
             try drawer.post.ensureFx(drawer.device);
+            if (effect.vtable.resize) |resize| try resize(effect.owner, &drawer.resizeParams(effect.stage));
         }
     }
 
@@ -4355,7 +4475,7 @@ pub const Drawer = struct {
         if (format != drawer.swapchain_format) {
             var next = try pipeline.Set.init(drawer.device, format, &drawer.materials);
             errdefer next.deinit(drawer.device);
-            if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format, drawer.post.enabled);
+            if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format);
             if (drawer.masks_ready) try next.initMasked(drawer.device, format);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
             if (drawer.scene.ready) try drawer.scene.build(drawer.device, format);
@@ -4564,9 +4684,12 @@ pub const Drawer = struct {
     fn countDraws(drawer: *const Drawer, visible_prefix: usize) usize {
         var draws: usize = drawer.scene.stats.draws;
         for (drawer.passes.items) |pass| {
-            // A bloom or resolve pass is one draw and has no runs.
+            // A resolve pass is one draw and has no runs; an effect has one per pass it declared (the bloom's levels).
             if (pass.post.isChain()) {
-                draws += 1;
+                draws += switch (pass.post) {
+                    .fx => |k| drawer.fx_list.items[k].passes,
+                    else => 1,
+                };
                 continue;
             }
             const runs = drawer.batch.runs[pass.first_run..pass.end_run];
@@ -4681,11 +4804,15 @@ pub const Drawer = struct {
                     digest.value(.{ resolved.hdr, resolved.effects.grain, resolved.effects.posterize, resolved.effects.tonemap }, 1);
                 }
             }
-            // The effects add to the digest only when the frame has some: what runs, where, in which order, with which record.
-            if (drawer.fx_list.items.len != 0) {
+            // The effects add to the digest only when the frame has some: what runs, where, in which order, with which record. The built-in
+            // bloom and depth of field are not among them: their settings are in the digest already (`PostParams.bloom`, the scene).
+            var game_effects: usize = 0;
+            for (drawer.fx_list.items) |e| game_effects += @intFromBool(e.builtin == .user);
+            if (game_effects != 0) {
                 digest.add(0x706678);
-                digest.add(drawer.fx_list.items.len);
+                digest.add(game_effects);
                 for (drawer.fx_list.items) |e| {
+                    if (e.builtin != .user) continue;
                     digest.value(.{ e.vtable.tag, e.stage, e.order, e.post_draw, e.len }, 1);
                     const words = std.mem.bytesAsSlice(u64, @as([]align(8) const u8, @alignCast(drawer.fx_bytes.items[e.at..][0..e.len])));
                     for (words) |w| digest.add(w);
@@ -4861,7 +4988,7 @@ pub const Drawer = struct {
             .quads = drawer.quadCount(),
             .draws = draws,
             .vertices = drawer.batch.used,
-            .passes = drawer.passes.items.len,
+            .passes = drawer.countPasses(),
             .vertex_upload_bytes = vertex_bytes,
             .paint_upload_bytes = paints.len,
             .instance_upload_bytes = instance_bytes,
@@ -4963,15 +5090,15 @@ pub const Drawer = struct {
         for (drawer.post_draws.items) |*d| {
             d.hdr_cur = null;
             d.cur = null;
+            d.bloom_slot = null;
         }
         for (drawer.passes.items) |pass| {
             if (pass.post.isChain()) {
                 draws += switch (pass.post) {
                     .resolve => drawer.encodeResolve(cmd, pass),
-                    .dof => drawer.scene.encodeDof(cmd, drawer.post.world.?),
                     .fx => |k| drawer.encodeFx(cmd, drawer.slotIndex(slot), pass, k),
                     .final_in => drawer.encodeFinalIn(cmd, pass),
-                    else => drawer.encodeBloom(cmd, pass),
+                    else => unreachable,
                 };
                 continue;
             }
@@ -5027,77 +5154,21 @@ pub const Drawer = struct {
         return end;
     }
 
-    /// One bloom pass: a fullscreen triangle into level `i`, from the world target or a neighbouring level. The
-    /// downsamples overwrite their level (nothing is loaded); the upsamples add into theirs.
-    fn encodeBloom(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: RenderPass) usize {
-        const pipes = drawer.worldPipelines().post;
-        const params = drawer.post_draws.items[pass.post_draw].params.bloom;
-        const world_tex = drawer.postSource(drawer.post_draws.items[pass.post_draw]);
-        const w = drawer.post.width;
-        const h = drawer.post.height;
-        var uniform: postfx.BloomUniform = undefined;
-        var source: *sdl.SDL_GPUTexture = undefined;
-        var p: *sdl.SDL_GPUGraphicsPipeline = undefined;
-        var load: sdl.SDL_GPULoadOp = undefined;
-        const dst = drawer.postAttachment(pass).?;
-        switch (pass.post) {
-            .down => |i| {
-                source = if (i == 0) world_tex else drawer.post.mips[i - 1].?;
-                const s = if (i == 0) [2]u32{ w, h } else postfx.mipSize(w, h, i - 1);
-                p = (if (i == 0) pipes.down_first else pipes.down).?;
-                load = sdl.SDL_GPU_LOADOP_DONT_CARE;
-                uniform = .{
-                    .texel = .{ 1 / @as(f32, @floatFromInt(s[0])), 1 / @as(f32, @floatFromInt(s[1])), 0, 0 },
-                    .threshold = .{ params.threshold, @max(params.knee, 0.0001), 0, 0 },
-                };
-            },
-            .up => |i| {
-                source = drawer.post.mips[i + 1].?;
-                const s = postfx.mipSize(w, h, i + 1);
-                p = pipes.up.?;
-                load = sdl.SDL_GPU_LOADOP_LOAD;
-                uniform = .{
-                    .texel = .{ 0.5 / @as(f32, @floatFromInt(s[0])), 0.5 / @as(f32, @floatFromInt(s[1])), params.scatter, 0 },
-                    .threshold = .{ 0, 0, 0, 0 },
-                };
-            },
-            else => unreachable,
-        }
-        const bloom_pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
-            .texture = dst,
-            .load_op = load,
-            .store_op = sdl.SDL_GPU_STOREOP_STORE,
-        }, 1, null) orelse return 0;
-        defer sdl.SDL_EndGPURenderPass(bloom_pass);
-        sdl.SDL_BindGPUGraphicsPipeline(bloom_pass, p);
-        sdl.SDL_BindGPUFragmentSamplers(bloom_pass, 0, &.{ .texture = source, .sampler = drawer.samplers[1] }, 1);
-        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.BloomUniform));
-        sdl.SDL_DrawGPUPrimitives(bloom_pass, 3, 1, 0, 0);
-        return 1;
-    }
-
     /// The pipelines of the world and light targets: the HDR set when the world is RGBA16F, else the main RGBA8 set.
     fn worldPipelines(drawer: *const Drawer) pipeline.Set {
         return if (drawer.post.hdr and drawer.hdr_ready) drawer.hdr_pipelines else drawer.pipelines;
     }
 
-    /// The colour the bloom and the composite of `d` read: the last world-format effect's result, else the depth of field's when it ran
-    /// this frame, else the world target.
+    /// The colour the composite of `d` reads: the last world-format effect's result (the depth of field's, a shockwave's), else the world target.
     fn postSource(drawer: *const Drawer, d: PostDraw) *sdl.SDL_GPUTexture {
-        if (d.hdr_cur) |t| return t;
-        return drawer.postBase(d);
+        return d.hdr_cur orelse drawer.post.world.?;
     }
 
-    /// The colour before any world-format effect: the depth of field's result when it ran this frame, else the world target.
-    fn postBase(drawer: *const Drawer, d: PostDraw) *sdl.SDL_GPUTexture {
-        if (d.dof and drawer.scene.dof_ran) return drawer.scene.dofTexture().?;
-        return drawer.post.world.?;
-    }
-
-    /// One post effect's pass (`PostParams.effects`): reads the chain's current texture of its stage, writes the stage's other texture of the
-    /// pair, and makes that the current one when the effect drew. The pairs are the world target and its partner (the world-format stages,
-    /// which never write the depth of field's texture), the look target and its partner (`ldr`, and `final` when no scaling pass ran) and the
-    /// two drawable-sized targets (`final` after `encodeFinalIn`). An effect with no target or pipeline is skipped and counted, never created.
+    /// One post effect's passes (`PostParams.effects`, and the built-in bloom and depth of field): reads the chain's current texture of its stage,
+    /// writes the stage's other texture of the pair, and makes that the current one when the effect drew (a passthrough effect leaves the chain
+    /// and is given its input as the target). The pairs are the world target and its partner (the world-format stages), the look target and its
+    /// partner (`ldr`, and `final` when no scaling pass ran) and the two drawable-sized targets (`final` after `encodeFinalIn`). An effect with
+    /// no target or pipeline is skipped and counted, never created.
     fn encodeFx(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, frame_slot: usize, pass: RenderPass, k: u32) usize {
         const ref = drawer.fx_list.items[k];
         const d = &drawer.post_draws.items[pass.post_draw];
@@ -5108,10 +5179,14 @@ pub const Drawer = struct {
         var format_slot: usize = hook.slot_rgba8;
         const found = switch (ref.stage) {
             .hdr_scene, .hdr_pre_composite => blk: {
-                const partner = drawer.post.fx.hdr orelse break :blk false;
                 const base = drawer.post.world orelse break :blk false;
-                input = d.hdr_cur orelse drawer.postBase(d.*);
-                target = if (input == partner) base else partner;
+                input = d.hdr_cur orelse base;
+                if (ref.vtable.passthrough) {
+                    target = input;
+                } else {
+                    const partner = drawer.post.fx.hdr orelse break :blk false;
+                    target = if (input == partner) base else partner;
+                }
                 format = drawer.post.worldTargetFormat();
                 if (drawer.post.hdr) format_slot = hook.slot_hdr;
                 break :blk true;
@@ -5130,11 +5205,14 @@ pub const Drawer = struct {
                 break :blk true;
             },
         };
+        const user = ref.builtin == .user;
         if (!found) {
-            drawer.fx_skipped += 1;
+            if (user) drawer.fx_skipped += 1;
             return 0;
         }
         const payload: []align(16) const u8 = @alignCast(drawer.fx_bytes.items[ref.at..][0..ref.len]);
+        var ctx: hookpost.Context = .{ .bloom = d.bloom_slot };
+        const depth: ?*sdl.SDL_GPUTexture = if (ref.stage.onWorld()) drawer.scene.postDepth(.{ drawer.post.width, drawer.post.height }) else null;
         const drew = ref.vtable.draw(ref.owner, payload, &.{
             .cmd = cmd,
             .frame_slot = frame_slot,
@@ -5146,14 +5224,20 @@ pub const Drawer = struct {
             .size = size,
             .linear = drawer.samplers[1].?,
             .nearest = drawer.samplers[0].?,
+            .depth = depth,
+            .ctx = &ctx,
         });
         if (!drew) {
-            drawer.fx_skipped += 1;
+            if (user) drawer.fx_skipped += 1;
             return 0;
         }
-        drawer.fx_drawn += 1;
-        if (ref.stage.onWorld()) d.hdr_cur = target else d.cur = target;
-        return 1;
+        if (user) drawer.fx_drawn += 1;
+        if (ref.builtin == .dof) drawer.scene.stats.dof_passes += 1;
+        d.bloom_slot = ctx.bloom;
+        if (!ref.vtable.passthrough) {
+            if (ref.stage.onWorld()) d.hdr_cur = target else d.cur = target;
+        }
+        return @max(ctx.passes, 1);
     }
 
     /// The index of `texture` among the two drawable-sized `final` targets, or null.
@@ -5190,11 +5274,14 @@ pub const Drawer = struct {
     fn compositeInputs(drawer: *Drawer, d: PostDraw, bindings: *[3]sdl.SDL_GPUTextureSamplerBinding) postfx.CompositeUniform {
         const solid = drawer.solid.?.handle;
         const lut_size: u32 = if (d.params.grade.lut) |t| postfx.lutSize(drawer.textureInfo(t)) orelse 0 else 0;
-        const uniform = postfx.compositeUniform(d.params, drawer.post.effective().resolve().effects, d.bloom, lut_size, drawer.post.hdr);
+        // The bloom slot an effect filled this frame (the built-in bloom's level 0, or a game's texture) and its intensity.
+        var params = d.params;
+        if (d.bloom_slot) |slot| params.bloom.intensity = slot.intensity;
+        const uniform = postfx.compositeUniform(params, drawer.post.effective().resolve().effects, d.bloom_slot != null, lut_size, drawer.post.hdr);
         const sampler = drawer.samplers[1];
         bindings.* = .{
             .{ .texture = drawer.postSource(d), .sampler = sampler },
-            .{ .texture = if (d.bloom) drawer.post.mips[0].? else solid, .sampler = sampler },
+            .{ .texture = if (d.bloom_slot) |slot| slot.texture else solid, .sampler = sampler },
             .{ .texture = if (uniform.shape[3] > 0) drawer.resolve(d.params.grade.lut.?.handle) else solid, .sampler = sampler },
         };
         return uniform;
@@ -5611,7 +5698,7 @@ pub const HeadlessDrawer = struct {
             .quads = drawer.quadCount(),
             .draws = drawer.countDraws(cpu.visible_prefix),
             .vertices = drawer.batch.used,
-            .passes = drawer.passes.items.len,
+            .passes = drawer.countPasses(),
             .instances = @as(usize, drawer.instance_count) + drawer.particle_count,
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(cpu.visible_prefix),

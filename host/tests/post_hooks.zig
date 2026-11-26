@@ -505,3 +505,248 @@ test "the effect shaders' Metal source binds uniforms at buffer(0) and no storag
         try std.testing.expectEqual(@as(usize, row[1]), count);
     }
 }
+
+// ---- the built-in bloom and depth of field are effects on this hook ------------------------------------------------------------------
+
+const BloomEffect = gpu.bloom_effect.Bloom;
+
+/// The sugar's bloom as a game-owned effect: the same module, the settings `PostParams.bloom` has, the levels the tier resolved.
+fn ownedBloomSettings(params: gpu.PostParams, levels: u8) BloomEffect.Settings {
+    return .{ .threshold = params.bloom.threshold, .knee = params.bloom.knee, .intensity = params.bloom.intensity, .scatter = params.bloom.scatter, .levels = levels };
+}
+
+test "the bloom as a game-owned effect is the PostParams.bloom sugar, byte for byte and pass for pass, in every mode" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    const baseline = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(baseline);
+    const pixels = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(pixels);
+    for (modes) |mode| {
+        var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+        defer drawer.deinit();
+        try drawer.enablePost(mode.config);
+        var target = try gpu.Offscreen.init(device, picture, picture);
+        defer target.deinit();
+        var storage: [3]gpu.Layer = undefined;
+        const sugar = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, look_params, &storage) });
+        try target.readRgba(baseline);
+        const levels = drawer.builtin.bloom.mip_count;
+        try std.testing.expect(levels > 0);
+        // Without the sugar's intensity the renderer adds no bloom of its own: the picture is a different one.
+        var off = look_params;
+        off.bloom.intensity = 0;
+        _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, off, &storage) });
+        try target.readRgba(pixels);
+        try std.testing.expect(!std.mem.eql(u8, baseline, pixels));
+
+        var owner: BloomEffect = .{};
+        defer owner.deinit(device);
+        const settings = ownedBloomSettings(look_params, levels);
+        const list = [_]gpu.PostEffect{owner.effect(&settings)};
+        try drawer.preparePostEffect(list[0], .{ .drawable = .{ picture, picture } });
+        var params = off;
+        params.effects = &list;
+        const stats = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+        try target.readRgba(pixels);
+        std.testing.expectEqualSlices(u8, baseline, pixels) catch |err| {
+            std.debug.print("{s}: the game-owned bloom differs from the sugar\n", .{mode.name});
+            return err;
+        };
+        try std.testing.expectEqual(sugar.passes, stats.passes);
+        try std.testing.expectEqual(sugar.post_passes, stats.post_passes);
+        try std.testing.expectEqual(@as(usize, 1), stats.post_effects);
+        try std.testing.expectEqual(@as(usize, 0), stats.post_effects_skipped);
+    }
+}
+
+test "a game's own effect can claim the bloom slot: the built-in bloom is dropped, the composite adds the game's, and an unprepared one is skipped" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    const none = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(none);
+    const builtin = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(builtin);
+    const own = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(own);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var storage: [3]gpu.Layer = undefined;
+    var off = look_params;
+    off.bloom.intensity = 0;
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, off, &storage) });
+    try target.readRgba(none);
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, look_params, &storage) });
+    try target.readRgba(builtin);
+
+    var quick: examples.QuickBloom = .{};
+    defer quick.deinit(device);
+    const settings: examples.QuickBloom.Settings = .{ .threshold = 0.2, .intensity = 0.6 };
+    const list = [_]gpu.PostEffect{quick.effect(&settings, 0)};
+    var params = off;
+    params.effects = &list;
+    // Not prepared: nothing draws, the frame is the one without a bloom, and the skip is counted.
+    const cold = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try std.testing.expectEqual(@as(usize, 1), cold.post_effects_skipped);
+    try target.readRgba(own);
+    try std.testing.expectEqualSlices(u8, none, own);
+
+    try drawer.preparePostEffect(list[0], .{ .drawable = .{ picture, picture } });
+    const warm = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try std.testing.expectEqual(@as(usize, 1), warm.post_effects);
+    try std.testing.expectEqual(@as(usize, 0), warm.post_effects_skipped);
+    // One pass of its own where the built-in bloom had its levels, and the composite added it: a glow, and not the built-in one.
+    try target.readRgba(own);
+    try std.testing.expect(!std.mem.eql(u8, none, own));
+    try std.testing.expect(!std.mem.eql(u8, builtin, own));
+    var glow: u64 = 0;
+    var plain: u64 = 0;
+    for (own, none) |a, b| {
+        glow += a;
+        plain += b;
+    }
+    try std.testing.expect(glow > plain);
+    // The game's effect is retuned by its settings alone: a stronger intensity adds more.
+    const strong: examples.QuickBloom.Settings = .{ .threshold = 0.2, .intensity = 1.5 };
+    const list_strong = [_]gpu.PostEffect{quick.effect(&strong, 0)};
+    params.effects = &list_strong;
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try target.readRgba(builtin);
+    var more: u64 = 0;
+    for (builtin) |a| more += a;
+    try std.testing.expect(more > glow);
+}
+
+test "an unprepared game-owned default bloom is skipped and counted, and draws nothing" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    const none = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(none);
+    const pixels = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(pixels);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var storage: [3]gpu.Layer = undefined;
+    var off = look_params;
+    off.bloom.intensity = 0;
+    _ = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, off, &storage) });
+    try target.readRgba(none);
+    var owner: BloomEffect = .{};
+    defer owner.deinit(device);
+    const settings = ownedBloomSettings(look_params, 3);
+    const list = [_]gpu.PostEffect{owner.effect(&settings)};
+    var params = off;
+    params.effects = &list;
+    const stats = try modkit.composed(&drawer, target, .{ .clear = clear, .layers = bracket(scene, params, &storage) });
+    try std.testing.expectEqual(@as(usize, 0), stats.post_effects);
+    try std.testing.expectEqual(@as(usize, 1), stats.post_effects_skipped);
+    try target.readRgba(pixels);
+    try std.testing.expectEqualSlices(u8, none, pixels);
+}
+
+test "the built-in bloom follows the drawable size, Config.scale and HDR at the frame boundary, and warm frames allocate nothing" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const counters = gpu.gpu_counters;
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var small = try gpu.Offscreen.init(device, 96, 96);
+    defer small.deinit();
+    var wide = try gpu.Offscreen.init(device, picture, 80);
+    defer wide.deinit();
+    var storage: [3]gpu.Layer = undefined;
+    const layers = bracket(scene, look_params, &storage);
+    const bloom = &drawer.builtin.bloom;
+    // Every change is followed by a frame, and the bloom's levels are the world target's size and format (and no violation is counted).
+    const Step = struct { config: gpu.PostConfig, target: *gpu.Offscreen };
+    const steps = [_]Step{
+        .{ .config = .{ .quality = .medium, .hdr = true }, .target = &small },
+        .{ .config = .{ .quality = .medium, .hdr = true }, .target = &wide },
+        .{ .config = .{ .quality = .medium, .hdr = true, .scale = 0.5 }, .target = &wide },
+        .{ .config = .{ .quality = .medium, .hdr = false, .scale = 0.5 }, .target = &wide },
+        .{ .config = .{ .quality = .medium, .hdr = true }, .target = &small },
+        .{ .config = .{ .quality = .high, .bloom_mips = 5 }, .target = &small },
+    };
+    for (steps, 0..) |step, n| {
+        try drawer.setPostConfig(step.config);
+        const before = counters.*;
+        _ = try modkit.composed(&drawer, step.target.*, .{ .clear = clear, .layers = layers });
+        try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+        std.testing.expectEqual(@as(u32, drawer.post.width), bloom.size[0]) catch |err| {
+            std.debug.print("step {d}: bloom size {d} x {d}, world {d} x {d}\n", .{ n, bloom.size[0], bloom.size[1], drawer.post.width, drawer.post.height });
+            return err;
+        };
+        try std.testing.expectEqual(@as(u32, drawer.post.height), bloom.size[1]);
+        try std.testing.expectEqual(drawer.post.worldTargetFormat(), bloom.format);
+        try std.testing.expectEqual(drawer.post.effective().resolve().mips, bloom.mip_count);
+        try std.testing.expectEqual(drawer.post.bytes() > 0, true);
+        // The second frame of a step creates nothing.
+        const warm = counters.*;
+        _ = try modkit.composed(&drawer, step.target.*, .{ .clear = clear, .layers = layers });
+        try std.testing.expectEqual(warm.textures_created, counters.textures_created);
+    }
+    // The off tier gives the levels back.
+    try drawer.setPostConfig(.{ .quality = .off });
+    _ = try modkit.composed(&drawer, small, .{ .clear = clear, .layers = layers });
+    try std.testing.expectEqual(@as(u8, 0), bloom.mip_count);
+    // 64 warm frames of the built-in bloom with a game effect beside it: no allocation, no target made.
+    try drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    var shock: examples.Shockwave = .{};
+    defer shock.deinit(device);
+    const shock_settings: examples.Shockwave.Settings = .{ .radius = 0.25, .width = 0.1, .strength = 0.05 };
+    const list = [_]gpu.PostEffect{shock.effect(&shock_settings, 0)};
+    var params = look_params;
+    params.effects = &list;
+    const with_effect = bracket(scene, params, &storage);
+    try drawer.preparePostEffect(list[0], .{ .drawable = .{ 96, 96 } });
+    try drawer.warm(.{ .target = small, .frame = .{ .clear = clear, .layers = with_effect } });
+    _ = try modkit.composed(&drawer, small, .{ .clear = clear, .layers = with_effect });
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    const made = counters.textures_created;
+    for (0..64) |_| _ = try modkit.composed(&drawer, small, .{ .clear = clear, .layers = with_effect });
+    try drawer.wait();
+    try std.testing.expectEqual(allocations, counter.allocations);
+    try std.testing.expectEqual(resizes, counter.resize_index);
+    try std.testing.expectEqual(made, counters.textures_created);
+}
+
+test "the built-in effects import only the public hook files" {
+    const allowed = [_][]const u8{ "std", "../../../root.zig", "../hookpost.zig", "../hook.zig" };
+    inline for (.{ "bloom.zig", "dof.zig" }) |name| {
+        const source = @embedFile("../src/gpu/defaults/" ++ name);
+        var rest: []const u8 = source;
+        while (std.mem.indexOf(u8, rest, "@import(\"")) |at| {
+            const from = at + "@import(\"".len;
+            const end = std.mem.indexOfScalarPos(u8, rest, from, '"').?;
+            const path = rest[from..end];
+            var ok = false;
+            for (allowed) |a| ok = ok or std.mem.eql(u8, a, path);
+            std.testing.expect(ok) catch |err| {
+                std.debug.print("{s} imports \"{s}\": only the hook files (hookpost.zig, hook.zig), the host root and std are allowed\n", .{ name, path });
+                return err;
+            };
+            rest = rest[end..];
+        }
+    }
+}

@@ -406,7 +406,7 @@ test "occlusion and depth of field frames are allocation free once warm, and a p
     if (drawer.aoInfo().state == .unsupported) return error.SkipZigTest;
     try testing.expect(drawer.aoInfo().bytes > 0);
     const state = &drawer.scene;
-    try testing.expect(state.ao_gen != null and state.ao_blur != null and state.dof_pipes[1] != null);
+    try testing.expect(state.ao_gen != null and state.ao_blur != null and drawer.builtin.dof.pipes.pipeline(gpu.hookpost.slot_hdr) != null);
     try testing.expect(state.pipes[2].ao.mesh[0] != null and state.pipes[2].ao.mesh[3] != null);
     try drawer.wait();
     const kept = state.kept_depth.texture;
@@ -555,11 +555,10 @@ test "boot order: enablePost then the prepare calls, with no frame between, buil
     const state = &drawer.scene;
     // The world target is RGBA16F: that set's occlusion variants and the blur of that format, not RGBA8's.
     try testing.expect(state.pipes[2].ao.mesh[0] != null and state.pipes[0].ao.mesh[0] == null);
-    try testing.expect(state.dof_pipes[1] != null and state.dof_format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    try testing.expect(drawer.builtin.dof.pipes.pipeline(gpu.hookpost.slot_hdr) != null);
     try drawer.wait();
     const ao_pipelines = drawer.aoInfo().pipelines;
-    const dof_pipe = state.dof_pipes[1];
-    const dof_tex = state.dof_tex;
+    const dof_pipe = drawer.builtin.dof.pipes.pipeline(gpu.hookpost.slot_hdr);
     const kept = state.kept_depth.texture;
     const ao_final = state.ao_tex[2];
     const counters = gpu.gpu_counters;
@@ -579,6 +578,5 @@ test "boot order: enablePost then the prepare calls, with no frame between, buil
     try testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
     // The world target and the bloom chain are the first frame's own; what the prepare calls built must be the very objects it uses.
     try testing.expectEqual(ao_pipelines, drawer.aoInfo().pipelines);
-    try testing.expect(state.dof_pipes[1] == dof_pipe and state.dof_tex == dof_tex and state.kept_depth.texture == kept and state.ao_tex[2] == ao_final);
-    try testing.expect(state.dof_format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    try testing.expect(drawer.builtin.dof.pipes.pipeline(gpu.hookpost.slot_hdr) == dof_pipe and state.kept_depth.texture == kept and state.ao_tex[2] == ao_final);
 }

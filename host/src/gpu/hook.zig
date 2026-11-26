@@ -34,6 +34,13 @@ pub const EnsureFn = *const fn (owner: *anyopaque, p: *const EnsureParams) anyer
 pub const PayloadWriter = struct {
     list: *std.ArrayListAligned(u8, .@"16"),
     a: std.mem.Allocator,
+    /// Where `declarePasses` writes (the renderer sets it; null: ignored).
+    passes: ?*u32 = null,
+
+    /// An effect that records more than one render pass in `draw` says how many (the default is 1), so the frame's pass counts add up.
+    pub fn declarePasses(w: PayloadWriter, n: u32) void {
+        if (w.passes) |p| p.* = @max(n, 1);
+    }
 
     /// Appends `value` (any type of alignment up to 16).
     pub fn put(w: PayloadWriter, value: anytype) !void {
@@ -131,7 +138,8 @@ fn thunk(comptime M: type, comptime Fn: type, comptime f: anytype) *const Fn {
 /// The vtable of module type `M` for the hook vtable type `V` (`hookpost.VTable`, `hooks3d.VTable`), built from `M`'s declarations and
 /// checked at compile time: `M` declares `pub const Settings` (what `SceneEffect.settings` / `PostEffect.settings` points to) and one
 /// `pub fn` per function field of `V`, named like it, taking `*M` where `V` takes the owner (`*anyopaque`) and `*const Settings` where it
-/// takes the settings (`*const anyopaque`), every other parameter and the return type as `V` says. An optional field of `V` may be left out.
+/// takes the settings (`*const anyopaque`), every other parameter and the return type as `V` says. An optional field of `V` may be left out. A
+/// `bool` field of `V` is a flag: the module's `pub const <name>: bool`, false when it declares none.
 /// `V.tag` is `typeTag(M.Settings)`. The result is static data; share it by every effect of the module.
 pub fn vtableOf(comptime V: type, comptime M: type) *const V {
     if (!@hasDecl(M, "Settings")) @compileError(@typeName(M) ++ " declares no `pub const Settings`");
@@ -141,6 +149,10 @@ pub fn vtableOf(comptime V: type, comptime M: type) *const V {
         for (info.field_names, info.field_types) |name, T| {
             if (std.mem.eql(u8, name, "tag")) {
                 t.tag = typeTag(M.Settings);
+                continue;
+            }
+            if (T == bool) {
+                @field(t, name) = if (@hasDecl(M, name)) @field(M, name) else false;
                 continue;
             }
             const optional = @typeInfo(T) == .optional;

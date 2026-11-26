@@ -4,7 +4,9 @@
 //! current texture to read and a target of the renderer's to write. `ensure` (called from `Drawer.preparePostEffect`) builds the
 //! pipelines; nothing is created while a frame is composed or encoded. A frame with an empty list pays nothing.
 //!
-//! The composite stays one fused pass (tonemap, grade, vignette, dither, grain); effects run around it, not inside it.
+//! The composite stays one fused pass (tonemap, grade, vignette, dither, grain); effects run around it, not inside it. Two effects
+//! feed it: the chain's picture, and a "bloom slot" that an effect fills (`publishBloom`) and the composite adds with the slot's intensity.
+//! The renderer's own bloom and depth of field are such effects (`defaults/bloom.zig`, `defaults/dof.zig`), built on this file alone.
 const std = @import("std");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
@@ -17,6 +19,8 @@ pub const Device = dev.Device;
 pub const Guard = dev.Guard;
 pub const Boundary = dev.Boundary;
 pub const rgba = dev.rgba;
+/// Bytes of a texture, for an effect that reports its memory.
+pub const textureBytes = dev.textureBytes;
 /// The format of the HDR world target (RGBA16F).
 pub const hdr_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 /// A shader of the pair `{ spirv, msl }` the host embeds for each backend.
@@ -32,6 +36,16 @@ pub const slot_hdr = hook.slot_hdr;
 pub const slot_count = hook.slot_count;
 pub const vtableOf = hook.vtableOf;
 pub const clampFinite = hook.clampFinite;
+/// Source over target, one plus one on every channel: the blend of an additive pass (`FullscreenPipes.blend`).
+pub const additive_blend: sdl.SDL_GPUColorTargetBlendState = .{
+    .enable_blend = true,
+    .src_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+    .dst_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+    .color_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+    .src_alpha_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+    .dst_alpha_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+    .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+};
 
 /// Where in the chain an effect runs. The chain, in order: the world pass, depth of field, **`hdr_scene`**, the bloom levels,
 /// **`hdr_pre_composite`**, the composite (one pass into the RGBA8 look target when an effect follows it, else straight into the primary
@@ -75,9 +89,39 @@ pub const AcceptParams = struct {
     index: u32,
 };
 
-/// What `draw` is given. `draw` records its own render pass(es) on `cmd` (`begin` opens one on `target`), reading `input`, and creates no GPU
-/// object. It returns true when it drew into `target`; false (a missing pipeline, an unprepared effect) leaves the chain as it was and
-/// is counted in `Stats.post_effects_skipped`. A frame encoded more than once (`Drawer.warm`) calls it again with the same payload.
+/// The bloom slot: the texture the composite adds to the picture (in the world target's format, any size: it is sampled bilinearly) and the
+/// factor it adds it with. An effect fills it with `publishBloom`; the renderer's bloom (`defaults/bloom.zig`) is the usual filler.
+pub const BloomSlot = struct { texture: *sdl.SDL_GPUTexture, intensity: f32 };
+
+/// The per-call state `draw` shares with the renderer (`PassParams.ctx`): the render passes it began and the bloom slot. A later effect of the
+/// same bracket sees what an earlier one published in `slot`.
+pub const Context = struct {
+    /// Passes begun through `begin` and `beginOn` (what the frame's `Stats.draws` counts for the effect; at least 1 when `draw` returns true).
+    passes: u32 = 0,
+    /// The bloom slot: null until an effect of the bracket publishes one. Read it to sample a bloom made earlier in the chain.
+    bloom: ?BloomSlot = null,
+};
+
+/// What `resize` is told, at a frame boundary: the targets the effect's stage reads and writes, as they are now.
+pub const ResizeParams = struct {
+    device: Device,
+    stage: Stage,
+    /// The stage's picture: its size and format (`AcceptParams.size`, `format`, `format_slot`; the numbers the next `draw` gets).
+    size: [2]u32,
+    format: sdl.SDL_GPUTextureFormat,
+    format_slot: usize,
+    hdr: bool,
+    pixel_art: bool,
+    drawable: [2]u32,
+};
+
+pub const ResizeFn = *const fn (owner: *anyopaque, p: *const ResizeParams) anyerror!void;
+
+/// What `draw` is given. `draw` records its own render pass(es) on `cmd` (`begin` opens one on `target`, `beginOn` one on a target of the
+/// effect's own), reading `input`, and creates no GPU object. It returns true when it drew; false (a missing pipeline, an unprepared effect)
+/// leaves the chain as it was and is counted in `Stats.post_effects_skipped`. An effect that wrote `target` advances the chain to it; one
+/// with `VTable.passthrough` leaves the chain alone (and `target` is then `input`). A frame encoded more than once (`Drawer.warm`) calls it
+/// again with the same payload.
 pub const PassParams = struct {
     cmd: *sdl.SDL_GPUCommandBuffer,
     /// The frame in flight's slot (`Drawer`'s ring), not to be mixed up with `format_slot`.
@@ -93,6 +137,12 @@ pub const PassParams = struct {
     /// A linear and a nearest sampler, both clamped to the edge.
     linear: *sdl.SDL_GPUSampler,
     nearest: *sdl.SDL_GPUSampler,
+    /// The depth of the bracket's 3D scene that keeps it (a scene with `Scene3d.dof` or `soft_particles`), sampleable (the depth format,
+    /// reverse-mapped by the scene's `clip_map` like the renderer's own passes) at the world target's size; null when the bracket has none,
+    /// and for every stage but `hdr_scene` and `hdr_pre_composite`.
+    depth: ?*sdl.SDL_GPUTexture,
+    /// What the effect shares with the renderer: see `Context`.
+    ctx: *Context,
 };
 
 pub const VTable = struct {
@@ -107,6 +157,14 @@ pub const VTable = struct {
     ensure: EnsureFn,
     /// While encoding, outside any pass, with the record `accept` wrote.
     draw: *const fn (owner: *anyopaque, payload: []align(16) const u8, p: *const PassParams) bool,
+    /// Optional. At the frame boundary, after the post targets are made or resized and before the frame is encoded, for every effect the frame
+    /// accepted and (with a drawable size) for the effect `preparePostEffect` is given: the stage's picture size and format as they are now. An
+    /// effect that owns size-dependent targets (a bloom's levels) makes or remakes them here, inside `Boundary`, and does nothing when they
+    /// already fit; it is called on every such frame, so keep the check cheap and allocate nothing. Never called mid-frame.
+    resize: ?ResizeFn = null,
+    /// The effect never writes the chain's picture (it draws into targets of its own and publishes them): `draw` is given `input` as `target`,
+    /// and an `hdr_*` effect needs no second world-format target made for it.
+    passthrough: bool = false,
 };
 
 /// One effect of a frame (`PostParams.effects`): the module's owner object (pipelines, counters; one per module and effect type, shared
@@ -134,14 +192,47 @@ pub fn effect(comptime M: type, owner: *M, settings: *const M.Settings, stage: S
     };
 }
 
+/// What a pass does with the target's old contents.
+pub const Load = union(enum) {
+    /// Nothing is loaded: the pass writes every pixel.
+    dont_care,
+    /// The old contents stay (an additive pass, a second draw into the same target).
+    load,
+    /// Cleared to this colour.
+    clear: [4]f32,
+};
+
+/// Opens a render pass on `texture`, which the effect owns (or `p.target`), for a fullscreen draw; null when SDL refuses. The result is
+/// stored; the viewport is the whole target. End it with `SDL_EndGPURenderPass`. Counted in `Context.passes`.
+pub fn beginOn(p: *const PassParams, texture: *sdl.SDL_GPUTexture, load: Load) ?*sdl.SDL_GPURenderPass {
+    const info: sdl.SDL_GPUColorTargetInfo = .{
+        .texture = texture,
+        .load_op = switch (load) {
+            .dont_care => sdl.SDL_GPU_LOADOP_DONT_CARE,
+            .load => sdl.SDL_GPU_LOADOP_LOAD,
+            .clear => sdl.SDL_GPU_LOADOP_CLEAR,
+        },
+        .clear_color = switch (load) {
+            .clear => |c| .{ .r = c[0], .g = c[1], .b = c[2], .a = c[3] },
+            else => .{},
+        },
+        .store_op = sdl.SDL_GPU_STOREOP_STORE,
+    };
+    const pass = sdl.SDL_BeginGPURenderPass(p.cmd, &info, 1, null) orelse return null;
+    p.ctx.passes += 1;
+    return pass;
+}
+
 /// Opens a render pass on `p.target` (nothing loaded, the result stored) for a fullscreen draw; null when SDL refuses. End it with
 /// `SDL_EndGPURenderPass`. The viewport is the whole target.
 pub fn begin(p: *const PassParams) ?*sdl.SDL_GPURenderPass {
-    return sdl.SDL_BeginGPURenderPass(p.cmd, &.{
-        .texture = p.target,
-        .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
-        .store_op = sdl.SDL_GPU_STOREOP_STORE,
-    }, 1, null);
+    return beginOn(p, p.target, .dont_care);
+}
+
+/// Fills the bloom slot of the bracket: the composite adds `texture` (a target of the effect's, finished) scaled by `intensity` (0 and up). A
+/// later publish replaces an earlier one. The slot is empty again at the next bracket.
+pub fn publishBloom(p: *const PassParams, texture: *sdl.SDL_GPUTexture, intensity: f32) void {
+    p.ctx.bloom = .{ .texture = texture, .intensity = intensity };
 }
 
 /// The fullscreen vertex shader (post.vert: one triangle from the vertex index, `uv` 0 to 1 from the top left; no input, no uniform).
@@ -153,8 +244,13 @@ pub fn fullscreenVertex(device: Device) !*sdl.SDL_GPUShader {
 /// A pipeline drawing the fullscreen triangle with fragment shader `fs` into `format`, no blend and no depth: what `draw` binds after
 /// `begin`. Frame boundary only (`Guard.pipelineCreation`).
 pub fn fullscreenPipeline(device: Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
+    return fullscreenPipelineBlend(device, vs, fs, format, .{});
+}
+
+/// `fullscreenPipeline` with a blend state (`additive_blend`).
+pub fn fullscreenPipelineBlend(device: Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: sdl.SDL_GPUColorTargetBlendState) !*sdl.SDL_GPUGraphicsPipeline {
     Guard.pipelineCreation();
-    const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format }};
+    const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format, .blend_state = blend }};
     return sdl.SDL_CreateGPUGraphicsPipeline(device.handle, &.{
         .vertex_shader = vs,
         .fragment_shader = fs,
@@ -173,6 +269,8 @@ pub const FullscreenPipes = struct {
     built: [hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
     samplers: u32 = 0,
     uniforms: u32 = 0,
+    /// The blend state the pipelines are built with (set it before `ensure`): none by default.
+    blend: sdl.SDL_GPUColorTargetBlendState = .{},
 
     pub fn ensure(self: *FullscreenPipes, p: *const hook.EnsureParams, fragment: [2][]const u8, samplers: u32, uniforms: u32, wanted: []const usize) !void {
         self.samplers = samplers;
@@ -188,7 +286,7 @@ pub const FullscreenPipes = struct {
             if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or (self.pipes[slot] != null and self.built[slot] == format)) continue;
             if (vs == null) vs = try fullscreenVertex(p.device);
             if (fs == null) fs = try shader(p.device, fragment, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, uniforms, 0);
-            const made = try fullscreenPipeline(p.device, vs.?, fs.?, format);
+            const made = try fullscreenPipelineBlend(p.device, vs.?, fs.?, format, self.blend);
             if (self.pipes[slot]) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(p.device.handle, old);
             self.pipes[slot] = made;
             self.built[slot] = format;

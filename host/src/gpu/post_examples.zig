@@ -4,6 +4,7 @@
 const std = @import("std");
 const host = @import("../../root.zig");
 const hp = @import("hookpost.zig");
+const sdl = host.sdl;
 
 /// A ring that bends the world colour outward as it grows: `hdr_scene` (before the bloom, so the bloom follows the distortion).
 pub const Shockwave = struct {
@@ -93,6 +94,89 @@ pub const Scanline = struct {
     }
 
     pub fn deinit(self: *Scanline, device: hp.Device) void {
+        self.pipes.deinit(device);
+    }
+};
+
+/// A one-level bloom that replaces the built-in one: set `PostParams.bloom.intensity` to 0 (the renderer then adds no bloom of its own) and put
+/// this in `effects`. It keeps one half-size target of its own (`resize`, at the frame boundary), draws the prefilter into it and claims the
+/// bloom slot, which the composite adds: the pattern for a bloom of a different shape (a cheaper or a tinted one) and what the replacement test
+/// proves. It never writes the chain's picture (`passthrough`).
+pub const QuickBloom = struct {
+    pipes: hp.FullscreenPipes = .{},
+    glow: ?*sdl.SDL_GPUTexture = null,
+    size: [2]u32 = .{ 0, 0 },
+    format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
+
+    pub const Settings = struct {
+        /// Brightest-channel level above which a pixel feeds the glow, and the soft knee below it.
+        threshold: f32 = 0.8,
+        knee: f32 = 0.3,
+        /// How strongly the composite adds the glow: 0 (or a non-finite value) draws nothing.
+        intensity: f32 = 0.5,
+    };
+
+    pub const passthrough = true;
+
+    const Record = extern struct { threshold: [4]f32, shape: [4]f32 };
+    const Uniform = extern struct { texel: [4]f32, threshold: [4]f32 };
+
+    /// After the effects of `hdr_scene` that come before it in the list.
+    pub fn effect(owner: *QuickBloom, settings: *const Settings, order: i16) hp.PostEffect {
+        return hp.effect(QuickBloom, owner, settings, .hdr_scene, order);
+    }
+
+    pub fn accept(self: *QuickBloom, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+        _ = self;
+        const intensity = hp.clampFinite(s.intensity, 0, 1e6, 0);
+        if (intensity <= 0 or p.size[0] < 2 or p.size[1] < 2) return false;
+        try out.put(Record{
+            .threshold = .{ hp.clampFinite(s.threshold, -1e4, 1e4, 0.8), @max(hp.clampFinite(s.knee, 0, 1e4, 0.3), 0.0001), 0, 0 },
+            .shape = .{ intensity, 0, 0, 0 },
+        });
+        return true;
+    }
+
+    pub fn ensure(self: *QuickBloom, p: *const hp.EnsureParams) anyerror!void {
+        try self.pipes.ensure(p, host.shaders.post_down_first, 1, 1, &.{hp.slot_rgba8});
+        try self.pipes.ensure(p, host.shaders.post_down_first_hdr, 1, 1, &.{hp.slot_hdr});
+    }
+
+    /// The glow target follows the world target's size and format.
+    pub fn resize(self: *QuickBloom, p: *const hp.ResizeParams) anyerror!void {
+        const half: [2]u32 = .{ @max(1, (p.size[0] + 1) / 2), @max(1, (p.size[1] + 1) / 2) };
+        if (self.glow != null and std.mem.eql(u32, &self.size, &half) and self.format == p.format) return;
+        const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        const next = try p.device.image(half[0], half[1], 1, p.format, usage, false);
+        if (self.glow) |old| sdl.SDL_ReleaseGPUTexture(p.device.handle, old);
+        self.glow = next;
+        self.size = half;
+        self.format = p.format;
+    }
+
+    pub fn draw(self: *QuickBloom, payload: []align(16) const u8, p: *const hp.PassParams) bool {
+        const record = hp.payloadAs(Record, payload);
+        const glow = self.glow orelse return false;
+        const half: [2]u32 = .{ @max(1, (p.size[0] + 1) / 2), @max(1, (p.size[1] + 1) / 2) };
+        if (!std.mem.eql(u32, &self.size, &half) or self.format != p.format) return false;
+        const pipe = self.pipes.pipeline(p.format_slot) orelse return false;
+        const uniform: Uniform = .{
+            .texel = .{ 1 / @as(f32, @floatFromInt(p.size[0])), 1 / @as(f32, @floatFromInt(p.size[1])), 0, 0 },
+            .threshold = .{ record.threshold[0], record.threshold[1], 0, 0 },
+        };
+        const render = hp.beginOn(p, glow, .dont_care) orelse return false;
+        defer sdl.SDL_EndGPURenderPass(render);
+        sdl.SDL_BindGPUGraphicsPipeline(render, pipe);
+        sdl.SDL_BindGPUFragmentSamplers(render, 0, &.{ .texture = p.input, .sampler = p.linear }, 1);
+        sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &uniform, @sizeOf(Uniform));
+        sdl.SDL_DrawGPUPrimitives(render, 3, 1, 0, 0);
+        hp.publishBloom(p, glow, record.shape[0]);
+        return true;
+    }
+
+    pub fn deinit(self: *QuickBloom, device: hp.Device) void {
+        if (self.glow) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+        self.glow = null;
         self.pipes.deinit(device);
     }
 };

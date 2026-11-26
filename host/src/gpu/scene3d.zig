@@ -1020,7 +1020,7 @@ const AoUniform = extern struct { inv_proj: [16]f32, box: [4]f32, radius: [4]f32
 /// The denoise's (ao-blur.frag).
 const AoBlurUniform = extern struct { setup: [4]f32, clip_map: [4]f32 };
 /// The depth of field's (dof.frag).
-const DofUniform = extern struct { inv_view_proj: [16]f32, clip_map: [4]f32, box: [4]f32, mode: [4]f32, a: [4]f32, plane: [4]f32, b: [4]f32, view: [4]f32 };
+const DofUniform = @import("defaults/dof.zig").Uniform;
 
 /// A grow-only GPU buffer with its upload staging, one per slot (the slot's fence guards both).
 const Buf = struct {
@@ -1407,16 +1407,6 @@ pub const State = struct {
     dof_state: FogState = .unknown,
     /// The frame's one scene with depth of field; the world target's size and format it wants (0: none).
     dof_frame: ?u32 = null,
-    /// The frame's depth of field pass was recorded: the bloom and the composite read its target.
-    dof_ran: bool = false,
-    dof_need: [2]u32 = .{ 0, 0 },
-    dof_need_format: sdl.SDL_GPUTextureFormat = hdr_format,
-    /// The pass's result, in the world target's size and format, and the pass by pipeline index (`pipeIndex` 2 the HDR
-    /// world, 0 the RGBA8 one).
-    dof_tex: ?*sdl.SDL_GPUTexture = null,
-    dof_size: [2]u32 = .{ 0, 0 },
-    dof_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
-    dof_pipes: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     /// The depth texture of the scene that has depth of field or soft particles: kept for what reads it after the scene, never shared.
     kept_depth: DepthTarget = .{},
     /// The frame's one scene with soft particles.
@@ -1439,8 +1429,7 @@ pub const State = struct {
             s.fog_volumes.release(device);
             for (s.fog_compute) |h| if (h) |x| sdl.SDL_ReleaseGPUComputePipeline(device.handle, x);
             for (s.ao_tex) |t| if (t) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
-            for ([_]?*sdl.SDL_GPUGraphicsPipeline{ s.ao_gen, s.ao_blur, s.dof_pipes[0], s.dof_pipes[1] }) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
-            if (s.dof_tex) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            for ([_]?*sdl.SDL_GPUGraphicsPipeline{ s.ao_gen, s.ao_blur }) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             if (s.kept_depth.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             for (s.shadow_pipes) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             if (s.occ_tex) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
@@ -1538,8 +1527,6 @@ pub const State = struct {
         s.occ_frame = null;
         s.occ_need = 0;
         s.dof_frame = null;
-        s.dof_ran = false;
-        s.dof_need = .{ 0, 0 };
         s.soft_frame = null;
         s.soft_written = false;
         s.stats = .{ .frame = s.frame };
@@ -3538,92 +3525,44 @@ pub const State = struct {
 
     // Depth of field.
 
-    fn dofPipeIndex(format: sdl.SDL_GPUTextureFormat) usize {
-        return @intFromBool(format == hdr_format);
-    }
-
-    /// Builds what depth of field needs for a world target of the hint's size, now (`Drawer.prepareDof`): its target, its
-    /// pipeline and the depth texture the scene keeps. Frame boundary only.
+    /// Builds the depth texture the scene keeps for depth of field, for a world target of the hint's size, now (`Drawer.prepareDof`; the blur's
+    /// pipelines are the built-in effect's). Frame boundary only.
     pub fn prepareDof(s: *State, device: dev.Device, hint: DofHint) !void {
-        s.dof_need = .{ if (hint.viewport[0] != 0) hint.viewport[0] else 1280, if (hint.viewport[1] != 0) hint.viewport[1] else 720 };
-        s.dof_need_format = if (hint.hdr orelse true) hdr_format else dev.rgba;
-        defer s.dof_need = .{ 0, 0 };
-        _ = try s.keptDepth(device, s.dof_need[0], s.dof_need[1]);
-        try s.ensureDof(device);
-    }
-
-    fn ensureDof(s: *State, device: dev.Device) !void {
-        if (s.dof_need[0] == 0 or s.dof_state == .unsupported) {
-            s.stats.dof_bytes = s.dofBytes();
-            return;
-        }
-        s.makeDof(device) catch |err| switch (err) {
-            error.TextureCreation, error.PipelineCreation, error.ShaderCreation => {
-                sdl.SDL_Log("GabKit depth of field off: creating its resources failed: %s", sdl.SDL_GetError());
-                s.dof_state = .unsupported;
-                if (s.dof_tex) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
-                s.dof_tex = null;
-                s.dof_size = .{ 0, 0 };
-                s.stats.dof_scenes = 0;
-            },
-            else => return err,
-        };
+        _ = try s.keptDepth(device, if (hint.viewport[0] != 0) hint.viewport[0] else 1280, if (hint.viewport[1] != 0) hint.viewport[1] else 720);
         s.stats.dof_bytes = s.dofBytes();
     }
 
     fn dofBytes(s: *const State) u64 {
         var total: u64 = 0;
-        if (s.dof_tex != null) total += dev.textureBytes(s.dof_size[0], s.dof_size[1], 1, 1, s.dof_format);
         if (s.kept_depth.texture != null) total += dev.textureBytes(s.kept_depth.w, s.kept_depth.h, 1, 1, depth_format);
         return total;
     }
 
-    fn makeDof(s: *State, device: dev.Device) !void {
-        const need = s.dof_need;
-        const format = s.dof_need_format;
-        if (s.dof_tex == null or !std.mem.eql(u32, &s.dof_size, &need) or s.dof_format != format) {
-            const texture = try device.image(need[0], need[1], 1, format, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
-            if (s.dof_tex) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
-            s.dof_tex = texture;
-            s.dof_size = need;
-            s.dof_format = format;
-        }
-        const at = dofPipeIndex(format);
-        if (s.dof_pipes[at] == null) {
-            dev.Guard.pipelineCreation();
-            const vs = try pipeline.shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-            const fs = try pipeline.shader(device, host.shaders.dof, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-            s.dof_pipes[at] = try createFullscreen(device, vs, fs, format);
-        }
-    }
-
-    /// The frame's depth of field can run: its scene's depth, the target and the pipeline exist at one size and format.
-    pub fn dofReady(s: *const State) bool {
-        const index = s.dof_frame orelse return false;
+    /// The depth a post effect of the frame may sample: the depth of the scene with depth of field, else the scene with soft particles
+    /// (the kept ones), when it is a depth at `size`, the world target's. Null otherwise.
+    pub fn postDepth(s: *const State, size: [2]u32) ?*sdl.SDL_GPUTexture {
+        const index = s.dof_frame orelse blk: {
+            if (!s.soft_written) return null;
+            break :blk s.soft_frame orelse return null;
+        };
         const scene = &s.scenes.items[index];
-        return scene.dof != null and s.dof_state != .unsupported and scene.depth != null and s.dof_tex != null and s.dof_pipes[dofPipeIndex(s.dof_format)] != null and
-            s.dof_size[0] == scene.depth_size[0] and s.dof_size[1] == scene.depth_size[1];
+        if (scene.dof == null and !scene.soft) return null;
+        if (scene.depth_size[0] != size[0] or scene.depth_size[1] != size[1]) return null;
+        return scene.depth;
     }
 
-    /// The pass's result: the colour the rest of the chain reads when `dofReady`.
-    pub fn dofTexture(s: *const State) ?*sdl.SDL_GPUTexture {
-        return s.dof_tex;
-    }
-
-    /// Blurs `source` (the world target) by the scene's circle of confusion into the depth-of-field target. One fullscreen
-    /// pass, recorded after the world pass and before the bloom. Returns the passes recorded.
-    pub fn encodeDof(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, source: *sdl.SDL_GPUTexture) usize {
-        if (!s.dofReady()) return 0;
-        const scene = &s.scenes.items[s.dof_frame.?];
-        const d = scene.dof.?;
-        const pw = scene.depth_size[0];
-        const ph = scene.depth_size[1];
+    /// The numbers of the frame's depth of field for a world target of `size`, from its scene's camera; null when there is none or the scene's
+    /// viewport misses the target. The built-in effect (`defaults/dof.zig`) records them.
+    pub fn dofUniform(s: *const State, size: [2]u32) ?DofUniform {
+        if (s.dof_state == .unsupported) return null;
+        const scene = &s.scenes.items[s.dof_frame orelse return null];
+        const d = scene.dof orelse return null;
+        const pw = size[0];
+        const ph = size[1];
         const sx = @as(f32, @floatFromInt(pw)) / @as(f32, @floatFromInt(scene.target[0]));
         const sy = @as(f32, @floatFromInt(ph)) / @as(f32, @floatFromInt(scene.target[1]));
         const vp: [4]f32 = .{ scene.viewport[0] * sx, scene.viewport[1] * sy, scene.viewport[2] * sx, scene.viewport[3] * sy };
-        const box = scissorOf(vp, pw, ph) orelse return 0;
+        const box = scissorOf(vp, pw, ph) orelse return null;
         const taps: f32 = switch (d.quality) {
             .low => 12,
             .medium => 24,
@@ -3655,12 +3594,7 @@ pub const State = struct {
                 u.b = .{ p.half_width, p.falloff, 0, 0 };
             },
         }
-        const nearest = s.billboardSampler(sdl.SDL_GPU_FILTER_NEAREST);
-        const p = s.dof_pipes[dofPipeIndex(s.dof_format)].?;
-        s.fullscreenPass(cmd, s.dof_tex.?, p, &.{ .{ .texture = source, .sampler = nearest }, .{ .texture = scene.depth.?, .sampler = nearest } }, &u, @sizeOf(DofUniform));
-        s.stats.dof_passes += 1;
-        s.dof_ran = true;
-        return 1;
+        return u;
     }
 
     fn fogSupported(device: dev.Device) bool {
@@ -4426,10 +4360,6 @@ pub const State = struct {
         scene.depth = if (scene.dof != null or scene.soft) try s.keptDepth(device, pw, ph) else try s.depthFor(device, pw, ph, scene.depth_sampled);
         scene.depth_size = .{ pw, ph };
         if (scene.ao != null) s.ao_formats |= pipeBit(format);
-        if (scene.dof != null) {
-            s.dof_need = .{ pw, ph };
-            s.dof_need_format = format;
-        }
     }
 
     /// The colour target of UI view `id` for a view of `w` x `h` pixels, created on demand. The texture is the size
@@ -4656,7 +4586,7 @@ pub const State = struct {
         try s.ensureOcclusion(device);
         s.sizeAo();
         try s.ensureAo(device);
-        try s.ensureDof(device);
+        s.stats.dof_bytes = s.dofBytes();
         const lit = std.mem.sliceAsBytes(s.lit.items);
         const records = std.mem.sliceAsBytes(s.records.items);
         const vertices = std.mem.sliceAsBytes(s.vertices.items);
