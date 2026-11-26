@@ -1,11 +1,33 @@
 #version 450
 // Ground-truth ambient occlusion (docs/3d.md "Ambient occlusion"): a horizon search over a few screen-space slices through the
 // depth buffer, after J. Jimenez, X. Wu, A. Pesce, A. Jarabo, "Practical Real-Time Strategies for Accurate Indirect Occlusion"
-// (SIGGRAPH 2016) and the structure of Intel's XeGTAO (MIT licence; docs/3d.md "Libraries" records its notice): the cosine-weighted
+// (SIGGRAPH 2016) and the structure of Intel's XeGTAO (MIT licence; the notice follows): the cosine-weighted
 // visibility integral of the arc between the two horizons, clamped to the normal's hemisphere, with the samples' influence
 // fading out over the last part of the radius. Written from the paper and that public description. The normal comes from the depth
 // (the neighbour closer in depth on each axis); the slice and step offsets rotate per pixel with an interleaved gradient noise, which
 // ao-blur.frag removes. No mip chain: every tap reads the full-resolution depth. Output: the visibility, 1 = open.
+// XeGTAO (https://github.com/GameTechDev/XeGTAO), SPDX-License-Identifier: MIT. Its authors are Filip Strugar and Steve Mccalla.
+// MIT License
+//
+// Copyright (C) 2016-2021, Intel Corporation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 out_ao;
 layout(set=2,binding=0) uniform sampler2D t_depth;
