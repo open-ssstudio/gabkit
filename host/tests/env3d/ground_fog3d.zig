@@ -1262,3 +1262,108 @@ test "the FX pipelines warmed by the hint create nothing mid-frame, and allocate
     }
     try drawer.wait();
 }
+
+test "the shaft variant is prewarmed in announced slots and its first draw creates nothing" {
+    var counter = testing.FailingAllocator.init(testing.allocator, .{});
+    const a = counter.allocator();
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const mesh = try floorMesh(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = mesh }};
+    var lights = [_]gpu.Light3d{lamp(0, 0.6, 0, 8, 2)};
+    lights[0].shadow = true;
+    const shadows: gpu.Shadows3d = .{ .spots = 0, .points = 1, .light_resolution = 128 };
+    try rig.drawer.prepareLights(.{ .shadows = shadows });
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .shafts = true, .viewport = .{ size, size }, .resolutions = &.{32} });
+    try rig.fx.listenFormats();
+    const swap = gpu.hook.slot_swapchain;
+    const bgra: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    try testing.expectEqual(@as(u32, 3), rig.fx.pipelineCount());
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra });
+    try rig.drawer.wait();
+    try testing.expectEqual(bgra, rig.fx.sets[swap].format);
+    try testing.expectEqual(@as(u32, 6), rig.fx.pipelineCount());
+    const offscreen_pipes = rig.fx.sets[gpu.hook.slot_rgba8].pipes;
+    const swap_pipes = rig.fx.sets[swap].pipes;
+    var fog = solidFog();
+    fog.resolution = 32;
+    fog.shadows = false;
+    fog.light_glow = 1;
+    var scene = withLights(floorScene(grazing(), &list, fog), &lights);
+    scene.shadows = shadows;
+    // Warm the renderer's lit buffers and the fog payload arena before taking allocation snapshots.
+    for (0..4) |_| _ = try shoot(rig, scene);
+    const before = gpu.gpu_counters.*;
+    fogOf(&scene).light_shadows = 2;
+    for (0..8) |_| {
+        _ = try shoot(rig, scene);
+        const st = rig.fx.stats(&rig.drawer);
+        try testing.expectEqual(@as(u32, 1), st.shaft_scenes);
+        try testing.expectEqual(@as(u32, 1), st.shadow_lights_selected);
+        try testing.expectEqual(offscreen_pipes, rig.fx.sets[gpu.hook.slot_rgba8].pipes);
+        try testing.expectEqual(swap_pipes, rig.fx.sets[swap].pipes);
+        try testing.expectEqual(before.textures_created, gpu.gpu_counters.textures_created);
+        try testing.expectEqual(before.buffers_created, gpu.gpu_counters.buffers_created);
+        try testing.expectEqual(before.violations, gpu.gpu_counters.violations);
+    }
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    for (0..8) |_| _ = try shoot(rig, scene);
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(resizes, counter.resize_index);
+}
+
+test "a failed shafts pipeline falls back to the existing FX lighting" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const mesh = try floorMesh(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = mesh }};
+    var lights = [_]gpu.Light3d{lamp(0, 0.6, 0, 8, 2)};
+    lights[0].shadow = true;
+    var fog = solidFog();
+    fog.shadows = false;
+    fog.light_glow = 1;
+    var scene = withLights(floorScene(grazing(), &list, fog), &lights);
+    scene.shadows = .{ .spots = 0, .points = 1, .light_resolution = 128 };
+    var hint: env.GroundFogHint = .{ .shadows = false, .fx = true, .viewport = .{ size, size } };
+    try rig.fx.prepare(&rig.drawer, hint);
+    const legacy = try shoot(rig, scene);
+
+    rig.fx.inject_fx_failures = 1;
+    hint.shafts = true;
+    try rig.fx.prepare(&rig.drawer, hint);
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).fx_prepare_failures);
+    fogOf(&scene).light_shadows = 1;
+    const fallback = try shoot(rig, scene);
+    try testing.expect(sameShot(&legacy, &fallback));
+    const st = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 1), st.fx_fallbacks);
+    try testing.expectEqual(@as(u32, 1), st.fx_scenes);
+    try testing.expectEqual(@as(u32, 0), st.shaft_scenes);
+}
+
+test "shafts draw only with selected local shadows or sun cascades" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const mesh = try floorMesh(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = mesh }};
+    const lights = [_]gpu.Light3d{lamp(0, 0.6, 0, 8, 2)};
+    var scene = withLights(floorScene(grazing(), &list, solidFog()), &lights);
+    scene.lighting.sun = .{ .direction = .{ 0, -1, -1 } };
+    const legacy = try shoot(rig, scene);
+    fogOf(&scene).light_shadows = 2;
+    const no_shadows = try shoot(rig, scene);
+    try testing.expect(sameShot(&legacy, &no_shadows));
+    const no_shadow_stats = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 0), no_shadow_stats.shaft_scenes);
+    try testing.expectEqual(@as(u32, 0), no_shadow_stats.fx_scenes);
+    try testing.expectEqual(@as(u32, 0), no_shadow_stats.fx_fallbacks);
+
+    scene.shadows = .{ .cascades = 2, .spots = 0, .points = 0, .sun_resolution = 128 };
+    _ = try shoot(rig, scene);
+    const sun_stats = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 1), sun_stats.shaft_scenes);
+    try testing.expectEqual(@as(u32, 0), sun_stats.shadow_lights_selected);
+}

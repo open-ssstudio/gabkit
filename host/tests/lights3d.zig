@@ -601,3 +601,93 @@ test "the lit CPU build allocates nothing once warm" {
     try testing.expectEqual(allocations, counter.allocations);
     try testing.expectEqual(resizes, counter.resize_index);
 }
+
+test "scene effect sees exactly the assigned local shadows and their packed slice IDs" {
+    const hooks = gpu.hooks3d;
+    const Probe = struct {
+        transfer: *sdl.SDL_GPUTransferBuffer,
+        shadows: [4]hooks.LocalLightShadow = undefined,
+        count: usize = 0,
+        copied: bool = false,
+
+        fn accept(owner: *anyopaque, _: *const anyopaque, p: *const hooks.SceneParams, _: hooks.PayloadWriter) anyerror!?hooks.Needs {
+            const self: *@This() = @ptrCast(@alignCast(owner));
+            try testing.expect(p.local_light_shadows.len <= self.shadows.len);
+            self.count = p.local_light_shadows.len;
+            @memcpy(self.shadows[0..self.count], p.local_light_shadows);
+            return .{};
+        }
+
+        fn ensure(_: *anyopaque, _: *const hooks.EnsureParams) anyerror!void {}
+
+        fn draw(owner: *anyopaque, _: []align(16) const u8, p: *const hooks.PassParams) void {
+            const self: *@This() = @ptrCast(@alignCast(owner));
+            const lit = p.lit orelse return;
+            const copy = sdl.SDL_BeginGPUCopyPass(p.cmd) orelse return;
+            sdl.SDL_DownloadFromGPUBuffer(copy, &.{
+                .buffer = lit.lights,
+                .offset = lit.info[0] * 16,
+                .size = 4 * 64,
+            }, &.{ .transfer_buffer = self.transfer, .offset = 0 });
+            sdl.SDL_EndGPUCopyPass(copy);
+            self.copied = true;
+        }
+
+        const vtable: hooks.VTable = .{ .tag = hooks.typeTag(u32), .accept = accept, .ensure = ensure, .draw = draw };
+    };
+
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const transfer = sdl.SDL_CreateGPUTransferBuffer(rig.device.handle, &.{ .usage = sdl.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = 4 * 64 }) orelse return error.TransferCreate;
+    defer sdl.SDL_ReleaseGPUTransferBuffer(rig.device.handle, transfer);
+    var probe: Probe = .{ .transfer = transfer };
+    const settings: u32 = 0;
+    const effects = [_]hooks.SceneEffect{.{ .owner = &probe, .settings = &settings, .tag = hooks.typeTag(u32), .vtable = &Probe.vtable }};
+    const lights = [_]gpu.Light3d{
+        .{ .position = .{ 500, 2, 0 }, .range = 8, .shadow = true },
+        .{ .kind = .spot, .position = .{ 0, 4, 0 }, .range = 8, .shadow = true },
+        .{ .kind = .spot, .position = .{ 1, 4, 0 }, .range = 8, .shadow = true },
+        .{ .position = .{ 0, 2, 0 }, .range = 8, .shadow = true },
+        .{ .position = .{ 1, 2, 0 }, .range = 8, .shadow = true },
+    };
+    const list = [_]gpu.Instance3d{ground(rig)};
+    var scene: gpu.Scene3d = .{
+        .clear = .{ .color_depth = grey },
+        .camera = lookCamera(Vec3.init(0, 9, 8), Vec3.zero),
+        .lighting = dark,
+        .instances = &list,
+        .lights = &lights,
+        .shadows = .{ .spots = 1, .points = 1, .light_resolution = 128 },
+        .effects = &effects,
+    };
+    for ([_]u32{ 0, 2 }) |cascades| {
+        if (cascades > 0) {
+            scene.lighting.sun = .{ .direction = .{ 0, -1, -1 } };
+            scene.shadows.?.cascades = @intCast(cascades);
+            scene.shadows.?.sun_resolution = 128;
+        }
+        probe.copied = false;
+        try shoot(rig, scene);
+        try testing.expectEqual(@as(usize, 2), probe.count);
+        try testing.expectEqual(@as(u32, 1), probe.shadows[0].light_index);
+        try testing.expectEqual(@as(u32, 3), probe.shadows[1].light_index);
+        try testing.expect(probe.copied);
+        try testing.expectEqual(cascades, probe.shadows[0].first_slice);
+        try testing.expectEqual(cascades + 1, probe.shadows[1].first_slice);
+        {
+            const values: *align(1) const [64]f32 = @ptrCast(sdl.SDL_MapGPUTransferBuffer(rig.device.handle, transfer, false) orelse return error.TransferMap);
+            defer sdl.SDL_UnmapGPUTransferBuffer(rig.device.handle, transfer);
+            try testing.expectEqual(@as(f32, @floatFromInt(probe.shadows[0].first_slice)), values[13]);
+            try testing.expectEqual(@as(f32, @floatFromInt(probe.shadows[1].first_slice)), values[2 * 16 + 13]);
+            try testing.expectEqual(@as(f32, -1), values[16 + 13]);
+            try testing.expectEqual(@as(f32, -1), values[3 * 16 + 13]);
+        }
+    }
+    scene.shadows.?.spots = 0;
+    scene.shadows.?.points = 0;
+    try shoot(rig, scene);
+    try testing.expectEqual(@as(usize, 0), probe.count);
+    scene.shadows = null;
+    try shoot(rig, scene);
+    try testing.expectEqual(@as(usize, 0), probe.count);
+}

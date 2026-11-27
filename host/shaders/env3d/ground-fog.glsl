@@ -36,6 +36,12 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     vec4 fx_light;    // x: diffuse gain, y: glow gain, z: glow height (fraction of the layer), w: glow core (m^2)
     vec4 fx_lights[48]; // 16 lights of 3 vec4s: xyz position, w 1 / range; rgb colour * intensity, w spot offset; xyz spot axis, w spot scale (> 0: a spot)
 #endif
+#ifdef SHAFTS
+    ivec4 shaft_slices;
+    uvec4 shaft_params; // local count, atlas taps, FX replacement mask, two-bit shaft index per FX slot
+    vec4 shaft_jitter;  // xyz: Halton offsets for march and atlas taps
+    vec4 shaft_lights[12];
+#endif
 };
 
 // Level 0 in both stages, as the Godot project's `fog_depth` does (`textureLod(noise_tex, ..., 0.0)`): its fragment taps never use the

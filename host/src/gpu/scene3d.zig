@@ -2730,6 +2730,18 @@ pub const State = struct {
         // The environment effects: each module reads the scene's numbers and writes its record (CPU only).
         const proj_m = cam.projectionMatrix().m;
         const none: EffectRange = .{ .begin = @intCast(s.effects.items.len), .end = @intCast(s.effects.items.len), .depth = false };
+        var local_shadows: [lights3d.max_slices]hooks.LocalLightShadow = undefined;
+        var local_shadow_count: usize = 0;
+        if (scene.effects.len != 0 and scene.shadows != null) if (lit) |l| {
+            if (l.shadow_end - l.shadow_begin > @as(u32, @intFromFloat(l.extra.sun_shadow[0]))) {
+                for (s.l_vis.items, s.l_first.items) |light_index, first| {
+                    if (first < 0) continue;
+                    std.debug.assert(local_shadow_count < local_shadows.len);
+                    local_shadows[local_shadow_count] = .{ .light_index = light_index, .first_slice = @intFromFloat(first) };
+                    local_shadow_count += 1;
+                }
+            }
+        };
         const effects = if (scene.effects.len == 0) none else try s.acceptEffects(scene.effects, &.{
             .frame = s.frame,
             .index = @intCast(s.scenes.items.len),
@@ -2756,6 +2768,7 @@ pub const State = struct {
             .lit = lit_surface,
             .fog = fog_on,
             .lights = scene.lights,
+            .local_light_shadows = local_shadows[0..local_shadow_count],
         });
         const index: u32 = @intCast(s.scenes.items.len);
         const ao_set = s.acceptAo(scene.ao, draws_end != draws_begin, index);

@@ -579,12 +579,13 @@ pub fn build(b: *std.Build) void {
         classic_check.setCwd(b.path("."));
         test_step.dependOn(&classic_check.step);
     }
-    // Ground fog (G3-4d): the perspective orbit and the isometric orthographic camera.
+    // Ground fog: the perspective orbit, isometric camera, thick slab and shafts.
     for ([_][]const []const u8{
         &.{"--ground-fog"},
         &.{ "--ground-fog", "--iso" },
         &.{ "--ground-fog", "--thick" },
         &.{ "--ground-fog", "--thick", "--iso" },
+        &.{ "--ground-fog", "--thick", "--iso", "--shafts" },
     }, 0..) |flags, n| {
         const ground_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
         ground_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));

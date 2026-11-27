@@ -19,6 +19,7 @@ layout(set=2,binding=4,std430) readonly buffer Lit { uvec4 lit[]; };
 
 #ifdef SHADOW
 vec4 ld(uint i) { return uintBitsToFloat(lit[i]); }
+#ifndef SHAFTS
 
 float shadowSlice(uint slice, vec3 world) {
     uint at = lit_info.y + slice * 6u;
@@ -53,6 +54,7 @@ float sunShadowAt(vec3 world, vec3 n, float n_dot_l, float depth) {
     return mix(lit_amount, 1.0, fade);
 }
 #endif
+#endif
 
 #ifdef FX
 // pbr.frag's light falloff (the windowed inverse square, softened by `core`) and spot cone for the light at fx_lights[3 * i].
@@ -69,6 +71,101 @@ float fxAtten(int i, vec3 to_light, float core) {
         atten *= cone * cone;
     }
     return atten;
+}
+#endif
+
+#ifdef SHAFTS
+const int shaft_steps = 6;
+
+// Same reversed-Z comparison and slice record as the froxel inject. The inset keeps jitter and filtering inside a tile.
+float shaftShadow(uint slice, vec3 world, uint taps) {
+    uint at = lit_info.y + slice * 6u;
+    vec4 clip = ld(at) * world.x + ld(at + 1u) * world.y + ld(at + 2u) * world.z + ld(at + 3u);
+    if (clip.w <= 1e-6) return 1.0;
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || ndc.z < 0.0 || ndc.z > 1.0) return 1.0;
+    vec4 rect = ld(at + 4u);
+    vec2 inset = 2.0 / max(rect.zw, vec2(4.0));
+    vec2 base = (rect.xy + clamp(uv, inset, 1.0 - inset) * rect.zw) * shadow_bias.zw;
+    if (taps == 1u) return textureLod(t_shadow, vec3(base, ndc.z), 0.0);
+    // Opposite pairs keep the centroid fixed. Rotate the pattern with the frame's Halton offsets.
+    vec2 axis = (shaft_jitter.yz - 0.5) * 0.6 + vec2(0.7, 0.2);
+    vec2 cross_axis = vec2(-axis.y, axis.x);
+    float sum = textureLod(t_shadow, vec3(base + axis * shadow_bias.zw, ndc.z), 0.0)
+              + textureLod(t_shadow, vec3(base - axis * shadow_bias.zw, ndc.z), 0.0);
+    if (taps == 3u) sum += textureLod(t_shadow, vec3(base, ndc.z), 0.0);
+    if (taps == 4u) {
+        sum += textureLod(t_shadow, vec3(base + cross_axis * shadow_bias.zw, ndc.z), 0.0)
+             + textureLod(t_shadow, vec3(base - cross_axis * shadow_bias.zw, ndc.z), 0.0);
+    }
+    return sum / float(taps);
+}
+
+float sampleSunShadow(vec3 world, float depth, int count, uint taps) {
+    int c = 0;
+    while (c < count - 1 && depth > splits[c]) ++c;
+    float fade = clamp((depth - sun_shadow.y) / max(sun_shadow.z - sun_shadow.y, 1e-4), 0.0, 1.0);
+    return mix(shaftShadow(uint(c), world, taps), 1.0, fade);
+}
+
+uint localShaftSlice(int i, bool spot, vec3 to_light) {
+    uint slice = uint(shaft_slices[i]);
+    if (spot) return slice;
+    vec3 m = -to_light;
+    vec3 am = abs(m);
+    uint face = am.x >= am.y && am.x >= am.z ? (m.x >= 0.0 ? 0u : 1u)
+        : (am.y >= am.z ? (m.y >= 0.0 ? 2u : 3u) : (m.z >= 0.0 ? 4u : 5u));
+    return slice + face;
+}
+
+vec3 sampleLocalShaft(int i, vec3 world, float core, uint taps) {
+    vec4 a = shaft_lights[i * 3];
+    vec3 to_light = a.xyz - world;
+    float dist2 = dot(to_light, to_light);
+    float ratio = dist2 * a.w * a.w;
+    if (ratio >= 1.0) return vec3(0.0);
+    vec4 b = shaft_lights[i * 3 + 1];
+    vec4 c = shaft_lights[i * 3 + 2];
+    float cone = 1.0;
+    if (c.w > 0.0) {
+        cone = clamp(dot(-to_light, c.xyz) * inversesqrt(max(dist2, 1e-8)) * c.w + b.w, 0.0, 1.0);
+        if (cone <= 0.0) return vec3(0.0);
+    }
+    uint slice = localShaftSlice(i, c.w > 0.0, to_light);
+    float window = 1.0 - ratio * ratio;
+    float atten = window * cone;
+    return b.rgb * (atten * atten / (dist2 + core) * shaftShadow(slice, world, taps));
+}
+
+void marchShafts(vec3 ray, float ray_len, float depth, out float sun_visibility, out vec3 glow) {
+    sun_visibility = 1.0;
+    glow = vec3(0.0);
+    int cascades = screen.z > 0.5 ? int(sun_shadow.x) : 0;
+    int n = fx_light.y > 0.0 ? int(min(shaft_params.x, 4u)) : 0;
+    if ((n == 0 && cascades == 0) || ray_len <= 1e-5) return;
+    // Leave half a nominal step clear of opaque depth, even at the largest phase.
+    float steps = float(shaft_steps);
+    float len_step = ray_len * (steps - 0.5) / (steps * steps);
+    vec3 step_world = ray * len_step;
+    float step_depth = dot(step_world, fwd.xyz);
+    float pixel_phase = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float phase = fract(shaft_jitter.x + pixel_phase);
+    uint taps = clamp(shaft_params.y, 1u, 4u);
+    vec3 world = v_world + step_world * phase;
+    float sample_depth = depth + step_depth * phase;
+    float weight_sum = float(shaft_steps) * (float(shaft_steps - 1) * 0.5 + phase);
+    float core = max(fx_light.w, 1e-3);
+    float sun_sum = 0.0;
+    for (int step = 0; step < shaft_steps; ++step) {
+        float weight = float(step) + phase;
+        if (cascades > 0) sun_sum += weight * sampleSunShadow(world, sample_depth, cascades, taps);
+        for (int i = 0; i < n; ++i) glow += weight * sampleLocalShaft(i, world, core, taps);
+        world += step_world;
+        sample_depth += step_depth;
+    }
+    if (cascades > 0) sun_visibility = sun_sum / weight_sum;
+    glow /= weight_sum;
 }
 #endif
 
@@ -115,11 +212,19 @@ void main() {
     float alpha = (1.0 - exp(-thickness * tint.a)) * smoothstep(0.0, max(shading.y, 1e-3), layer) * smoothstep(0.0, max(shading.z, 1e-3), frag_dist);
     if (alpha < 0.002) discard;
 
+#ifdef SHAFTS
+    float sun_visibility;
+    vec3 marched_glow;
+    float slab_exit = max(v_world.y - look.y, 0.0) / max(-dir.y, 0.02);
+    marchShafts(dir, min(ray_len, slab_exit), frag_depth, sun_visibility, marched_glow);
+#endif
     vec3 sun_light = vec3(0.0);
     if (sun.w > 0.5) {
         float n_dot_l = dot(n, sun.xyz);
         float shadow = 1.0;
-#ifdef SHADOW
+#ifdef SHAFTS
+        shadow = sun_visibility;
+#elif defined(SHADOW)
         if (screen.z > 0.5) shadow = sunShadowAt(v_world, n, clamp(n_dot_l, 0.0, 1.0), frag_depth);
 #endif
         // Godot's diffuse_lambert_wrap at the fog's roughness of 1: (n.l + 1) / 4 (the light's pi cancels the BRDF's 1 / pi), so the
@@ -130,21 +235,49 @@ void main() {
     vec3 c = tint.rgb * shading.x * (sun_light + ambient) + tint.rgb * (1.0 - shading.x);
 #ifdef FX
     int n_lights = min(int(fx_phase.z), 16);
+#ifdef SHAFTS
+    if (n_lights > 0 || shaft_params.x > 0u) {
+#else
     if (n_lights > 0) {
+#endif
         // The lights near the fog (the top few of the scene's, chosen on the CPU): a wrapped Lambert on the surface like the sun's, and an
         // in-scatter glow evaluated inside the column with a softer core so a lantern does not hot-spot. Unshadowed.
         vec3 diffuse = vec3(0.0);
+#ifdef SHAFTS
+        vec3 glow = marched_glow;
+#else
         vec3 glow = vec3(0.0);
+#endif
         vec3 inside = vec3(v_world.x, look.y + 0.02 + fx_light.z * layer, v_world.z);
         for (int i = 0; i < n_lights; ++i) {
             vec3 colour = fx_lights[i * 3 + 1].rgb;
             vec3 lp = fx_lights[i * 3].xyz;
+#ifdef SHAFTS
+            bool masked = (shaft_params.z & (1u << uint(i))) != 0u;
+#endif
             if (fx_light.x > 0.0) {
                 vec3 to_light = lp - v_world;
                 float atten = fxAtten(i, to_light, 0.0625);
                 float l_dot = dot(n, to_light) * inversesqrt(max(dot(to_light, to_light), 1e-8));
+#ifdef SHAFTS
+                if (masked && atten > 0.0) {
+                    int slot = int((shaft_params.w >> (2u * uint(i))) & 3u);
+                    uint slice = localShaftSlice(slot, fx_lights[i * 3 + 2].w > 0.0, to_light);
+                    vec4 p = ld(lit_info.y + slice * 6u + 5u);
+                    float dist = length(to_light);
+                    float texel = p.x + p.y * dist;
+                    float cos_theta = clamp(l_dot, 0.0, 1.0);
+                    float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+                    vec3 receiver = v_world + n * (shadow_bias.x * texel * sin_theta)
+                        + to_light * (shadow_bias.y * texel / max(dist, 1e-4));
+                    atten *= shaftShadow(slice, receiver, 1u);
+                }
+#endif
                 diffuse += colour * atten * (clamp(l_dot, -1.0, 1.0) + 1.0) * 0.25;
             }
+#ifdef SHAFTS
+            if (masked) continue;
+#endif
             if (fx_light.y > 0.0) glow += colour * fxAtten(i, lp - inside, max(fx_light.w, 1e-3));
         }
         vec3 albedo = mix(vec3(1.0), tint.rgb / max(max(tint.r, max(tint.g, tint.b)), 1e-4), 0.5);

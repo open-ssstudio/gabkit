@@ -6,6 +6,7 @@ pub const ground_fog_lit = .{ @embedFile("../../shaders/env3d/ground-fog-lit.fra
 pub const ground_fog_fx_vertex = .{ @embedFile("../../shaders/env3d/ground-fog-fx.vert.spv"), @embedFile("../../shaders/env3d/ground-fog-fx.vert.msl") };
 pub const ground_fog_fx = .{ @embedFile("../../shaders/env3d/ground-fog-fx.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-fx.frag.msl") };
 pub const ground_fog_fx_lit = .{ @embedFile("../../shaders/env3d/ground-fog-fx-lit.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-fx-lit.frag.msl") };
+pub const ground_fog_shafts = .{ @embedFile("../../shaders/env3d/ground-fog-shafts.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-shafts.frag.msl") };
 /// The interaction field (docs/3d.md "Interaction field (G3-5a)"): the sim step and the debug view of its state.
 pub const field_sim = .{ @embedFile("../../shaders/env3d/field-sim.frag.spv"), @embedFile("../../shaders/env3d/field-sim.frag.msl") };
 pub const field_debug = .{ @embedFile("../../shaders/env3d/field-debug.frag.spv"), @embedFile("../../shaders/env3d/field-debug.frag.msl") };

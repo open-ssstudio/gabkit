@@ -94,6 +94,16 @@ pub const SceneParams = struct {
     fog: bool,
     /// The scene's own light list, for an effect that selects among them (valid for the `accept` call only).
     lights: []const Light,
+    /// Granted local shadows in submitted-light order. Culled and budget-denied lights are absent. Valid only during `accept`.
+    local_light_shadows: []const LocalLightShadow = &.{},
+};
+
+/// One local light the renderer granted shadow atlas space for.
+pub const LocalLightShadow = struct {
+    /// Index into the submitted `SceneParams.lights` list.
+    light_index: u32,
+    /// Relative to the slice table at `PassParams.lit.info[1]`. For a point light, the first of six faces (+X, -X, +Y, -Y, +Z, -Z).
+    first_slice: u32,
 };
 
 /// The lit scene's light buffer and sun shadow, for a scene drawn through the lit pipelines whose shadow atlas and light buffer exist.

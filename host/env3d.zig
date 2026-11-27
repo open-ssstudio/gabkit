@@ -79,6 +79,7 @@ test "committed env3d shaders match the recorded SHA-256 digests" {
         .{ "ground-fog-fx.vert", "ground-fog.vert", "ground-fog.glsl", "../classic-fog.glsl" },
         .{ "ground-fog-fx.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
         .{ "ground-fog-fx-lit.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
+        .{ "ground-fog-shafts.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
         .{ "field-sim.frag", "field-sim.frag" },
         .{ "field-debug.frag", "field-debug.frag" },
         .{ "rain.vert", "rain.vert", "rain.glsl" },

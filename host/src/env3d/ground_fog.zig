@@ -98,7 +98,7 @@ pub const GroundFog3d = struct {
     /// the disc (`GroundFogEffect` picks the top `fog_max_lights` by strength) light the fog's surface like the sun does (`light_diffuse`, a
     /// gain 0 to 64 on the wrapped Lambert, times `lighting`) and scatter inside it (`light_glow`, a gain 0 to 64): the glow is read at
     /// `glow_height` (0 to 1) of the layer's depth above the ground, with the light's falloff softened by `glow_core` (m^2, 0.01 to 100) so a
-    /// lantern does not hot-spot. Lights cast no shadow into the fog (a known gap).
+    /// lantern does not hot-spot.
     light_diffuse: f32 = 0,
     light_glow: f32 = 0,
     glow_height: f32 = 0.6,
@@ -107,6 +107,11 @@ pub const GroundFog3d = struct {
     glow_max: f32 = 0,
     /// Keeps the first submitted light in slot zero when it reaches the slab. Other lights compete by score.
     prioritize_first_light: bool = false,
+    /// March the sun shadow and in-scatter of up to this many atlas-granted local lights (0: legacy lighting, 1 to 4).
+    /// Local in-scatter uses `light_glow`. The sun march takes the cascades when `shadows` is on.
+    light_shadows: u8 = 0,
+    /// Atlas samples per march step (1 to 4). Halton offsets follow the nearest 30 Hz tick of `time`. The march adds a per-pixel phase.
+    shadow_taps: u8 = 1,
     /// Flow advection from the field's velocity (GB; only with a `field`): a gain 0 to 16 on the flow (0 is off) that carries both noise
     /// layers along it in two cross-faded phases of `flow_period` seconds (0.2 to 30), the displacement compressed smoothly towards
     /// `flow_max` metres (0.01 to 20). The clock is `time`.
@@ -143,6 +148,8 @@ pub const GroundFog3d = struct {
         f.glow_height = std.math.clamp(finiteOrDefault(f.glow_height, d.glow_height), 0, 1);
         f.glow_core = std.math.clamp(finiteOrDefault(f.glow_core, d.glow_core), 0.01, 100);
         f.glow_max = std.math.clamp(finiteOrDefault(f.glow_max, d.glow_max), 0, 64);
+        f.light_shadows = @min(f.light_shadows, max_shaft_lights);
+        f.shadow_taps = std.math.clamp(f.shadow_taps, 1, 4);
         f.flow = std.math.clamp(finiteOrDefault(f.flow, d.flow), 0, 16);
         f.flow_period = std.math.clamp(finiteOrDefault(f.flow_period, d.flow_period), 0.2, 30);
         f.flow_max = std.math.clamp(finiteOrDefault(f.flow_max, d.flow_max), 0.01, 20);
@@ -180,6 +187,8 @@ pub const GroundFogHint = struct {
     /// Whether scenes will use the flow or the lights in the fog (`GroundFog3d.flow`, `light_diffuse`, `light_glow`): their pipelines are
     /// built now too (with the sun-shadow one when `shadows`). Without it they are built by the first frame that needs them, at the frame boundary.
     fx: bool = false,
+    /// Pre-warm the variant for `GroundFog3d.light_shadows > 0` and its FX fallback (FX-lit also when `shadows` is true).
+    shafts: bool = false,
 };
 
 /// The uniform (the `Fog` block of ground-fog.glsl, std140), pushed to both stages. `view_proj` (cropped to the scene's
@@ -228,9 +237,19 @@ const FxBlock = extern struct {
 };
 /// What the FX pipelines are pushed: the old block, unchanged, then the FX block.
 const UniformFx = extern struct { base: Uniform, fx: FxBlock };
+const max_shaft_lights = 4;
+const ShaftBlock = extern struct {
+    slices: [max_shaft_lights]i32 = @splat(-1),
+    params: [4]u32 = @splat(0), // local count, taps, masked FX slots, two-bit shaft index per FX slot
+    jitter: [4]f32 = @splat(0),
+    lights: [max_shaft_lights]FogLight = @splat(.{}),
+};
+const UniformShafts = extern struct { base: Uniform, fx: FxBlock, shafts: ShaftBlock };
 comptime {
     std.debug.assert(@sizeOf(Uniform) % 16 == 0); // std140: the appended vec4s start on a 16-byte boundary
-    std.debug.assert(@sizeOf(UniformFx) <= 4096);
+    std.debug.assert(@sizeOf(FxBlock) % 16 == 0);
+    std.debug.assert(@sizeOf(ShaftBlock) == 240);
+    std.debug.assert(@sizeOf(UniformShafts) <= 4096);
 }
 /// The bytes pushed to the plain pipelines (the old uniform) and to the FX ones.
 pub const uniform_bytes = @sizeOf(Uniform);
@@ -239,6 +258,7 @@ pub const fx_uniform_bytes = @sizeOf(UniformFx);
 /// The top `fog_max_lights` lights for a fog, in descending strength.
 pub const LightPick = struct {
     lights: [fog_max_lights]FogLight = @splat(.{}),
+    indices: [fog_max_lights]usize = @splat(0),
     count: u32 = 0,
     /// The lights looked at (all of the list).
     considered: u32 = 0,
@@ -264,23 +284,8 @@ fn selectFogLights(list: []const hooks.Light, center: [2]f32, radius: f32, base_
     var out: LightPick = .{ .considered = @intCast(@min(list.len, std.math.maxInt(u32))) };
     var scores: [fog_max_lights]f32 = undefined;
     for (list, 0..) |*l, index| {
-        if (!validLight(l)) continue;
-        const tint = [3]f32{ l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity };
-        if (!std.math.isFinite(tint[0] + tint[1] + tint[2])) continue;
-        const dx = l.position[0] - center[0];
-        const dz = l.position[2] - center[1];
-        const dy = l.position[1] - base_y;
-        // The sphere reaches the disc's layer: the nearest point of the disc's flat slab (radius, height) to the light.
-        const out_h = @max(@sqrt(dx * dx + dz * dz) - radius, 0);
-        const out_v = @max(@max(-dy, dy - height), 0);
-        if (!(out_h * out_h + out_v * out_v <= l.range * l.range)) continue;
-        const packed_light = fogLight(l, tint);
-        if (l.kind == .spot and !spotReachesSlab(packed_light, l.range, .{ dx, dy, dz }, radius, height)) continue;
-        const d2 = dx * dx + dy * dy + dz * dz;
-        const strength = l.intensity * @max(l.color[0], @max(l.color[1], l.color[2]));
-        const attenuated = strength / (1 + d2 / (l.range * l.range));
-        if (!(attenuated > 0) or !std.math.isFinite(attenuated)) continue;
-        const score = if (prioritize_first and index == 0) std.math.floatMax(f32) else attenuated;
+        const candidate = fogCandidate(l, center, radius, base_y, height) orelse continue;
+        const score = if (prioritize_first and index == 0) std.math.floatMax(f32) else candidate.score;
         // Insert before the first lower score: an equal score stays behind the earlier light.
         var at: usize = out.count;
         for (scores[0..out.count], 0..) |s, i| if (s < score) {
@@ -293,12 +298,95 @@ fn selectFogLights(list: []const hooks.Light, center: [2]f32, radius: f32, base_
         while (i > at) : (i -= 1) {
             scores[i] = scores[i - 1];
             out.lights[i] = out.lights[i - 1];
+            out.indices[i] = out.indices[i - 1];
         }
         scores[at] = score;
-        out.lights[at] = packed_light;
+        out.lights[at] = candidate.light;
+        out.indices[at] = index;
         if (out.count < fog_max_lights) out.count += 1;
     }
     return out;
+}
+
+fn fogCandidate(l: *const hooks.Light, center: [2]f32, radius: f32, base_y: f32, height: f32) ?struct { light: FogLight, score: f32 } {
+    if (!validLight(l)) return null;
+    const tint = [3]f32{ l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity };
+    if (!std.math.isFinite(tint[0] + tint[1] + tint[2])) return null;
+    const dx = l.position[0] - center[0];
+    const dz = l.position[2] - center[1];
+    const dy = l.position[1] - base_y;
+    // The sphere reaches the disc's layer: the nearest point of the disc's flat slab (radius, height) to the light.
+    const out_h = @max(@sqrt(dx * dx + dz * dz) - radius, 0);
+    const out_v = @max(@max(-dy, dy - height), 0);
+    if (!(out_h * out_h + out_v * out_v <= l.range * l.range)) return null;
+    const packed_light = fogLight(l, tint);
+    if (l.kind == .spot and !spotReachesSlab(packed_light, l.range, .{ dx, dy, dz }, radius, height)) return null;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    const strength = l.intensity * @max(l.color[0], @max(l.color[1], l.color[2]));
+    const attenuated = strength / (1 + d2 / (l.range * l.range));
+    if (!(attenuated > 0) or !std.math.isFinite(attenuated)) return null;
+    return .{ .light = packed_light, .score = attenuated };
+}
+
+const ShaftPick = struct {
+    block: ShaftBlock = .{},
+    indices: [max_shaft_lights]u32 = undefined,
+    count: usize = 0,
+};
+
+fn selectShaftLights(lights: []const hooks.Light, assigned: []const hooks.LocalLightShadow, f: GroundFog3d) ShaftPick {
+    var out: ShaftPick = .{};
+    var scores: [max_shaft_lights]f32 = undefined;
+    const cap = @min(f.light_shadows, max_shaft_lights);
+    if (cap == 0) return out;
+    for (assigned) |shadow| {
+        const index = shadow.light_index;
+        const candidate = fogCandidate(&lights[index], f.center, f.radius, f.base_y, f.fog_height * 2.4) orelse continue;
+        const score = if (f.prioritize_first_light and index == 0) std.math.floatMax(f32) else candidate.score;
+        var at = out.count;
+        for (scores[0..out.count], 0..) |other, i| if (other < score) {
+            at = i;
+            break;
+        };
+        if (at >= cap) continue;
+        var i = @min(out.count, cap - 1);
+        while (i > at) : (i -= 1) {
+            scores[i] = scores[i - 1];
+            out.indices[i] = out.indices[i - 1];
+            out.block.slices[i] = out.block.slices[i - 1];
+            out.block.lights[i] = out.block.lights[i - 1];
+        }
+        scores[at] = score;
+        out.indices[at] = index;
+        out.block.slices[at] = @intCast(shadow.first_slice);
+        out.block.lights[at] = candidate.light;
+        out.count = @min(out.count + 1, cap);
+    }
+    return out;
+}
+
+fn halton(index: u32, base: u32) f32 {
+    var n = index;
+    var place: f32 = 1;
+    var value: f32 = 0;
+    while (n != 0) : (n /= base) {
+        place /= @floatFromInt(base);
+        value += place * @as(f32, @floatFromInt(n % base));
+    }
+    return value;
+}
+
+fn shaftJitter(t: f64) [4]f32 {
+    const frame: u32 = @intFromFloat(@mod(@round(t * 30), 64));
+    return .{ halton(frame + 1, 2), halton(frame + 1, 3), halton(frame + 1, 5), 0 };
+}
+
+test "shaft jitter visits both Halton parities on a 30 Hz clock and repeats within a tick" {
+    const times = [_]f32{ 0, 1.0 / 30.0, 2.0 / 30.0, 3.0 / 30.0 };
+    for (times, [_]f32{ 0.5, 0.25, 0.75, 0.125 }) |t, phase| {
+        try std.testing.expectEqual(phase, shaftJitter(t)[0]);
+    }
+    try std.testing.expectEqual(shaftJitter(times[1]), shaftJitter(@as(f64, times[1]) + 0.001));
 }
 
 test "a nominated first light keeps its slot ahead of a full set of brighter lights" {
@@ -446,8 +534,11 @@ pub fn groundFogIndices(a: std.mem.Allocator, res: u32) ![]u32 {
 }
 
 /// A scene's ground fog as `accept` built it (all that does not depend on the target): the record the renderer keeps for the frame.
-const Record = struct { frag: Uniform, resolution: u32, ordinal: u32, shadows: bool, field: ?Texture = null };
+const Record = struct { frag: Uniform, resolution: u32, ordinal: u32, shadows: bool, fx: bool = false, field: ?Texture = null };
 const fx_offset = std.mem.alignForward(usize, @sizeOf(Record), 16);
+const shafts_offset = fx_offset + @sizeOf(FxBlock);
+const shaft_pipeline = 4;
+const shaft_bit = 1 << shaft_pipeline;
 
 test "the FX uniform carries the glow limit only with lighting" {
     const a = std.testing.allocator;
@@ -497,10 +588,10 @@ test "flow phases reset only at zero weight and the blended ages are continuous"
     }
 }
 const Grid = struct { res: u32 = 0, buffer: ?*sdl.SDL_GPUBuffer = null };
-/// The pipelines for the target format of one renderer slot, by index `(sun shadow ? 1 : 0) + (FX ? 2 : 0)`.
+/// One slot’s pipelines: 0 plain, 1 sun shadow, 2 FX, 3 FX with sun shadow, 4 shafts.
 const PipeSet = struct {
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
-    pipes: [4]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    pipes: [5]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     failed_fx: u8 = 0,
 
     fn release(set: *PipeSet, device: hooks.Device) void {
@@ -511,7 +602,7 @@ const PipeSet = struct {
     }
 };
 
-/// Per-frame counts of fog scenes, non-indexed draws, FX draws, and `fx_fallbacks` for scenes that drew plain fog after an FX pipeline failed.
+/// Per-frame counts of fog scenes, non-indexed draws, FX draws, and `fx_fallbacks` for shafts falling back to FX or plain fog and FX falling back to plain fog.
 /// The light counts cover scenes with positive diffuse or glow gains and count submitted, selected (up to `fog_max_lights` per scene),
 /// and discarded lights. `fx_prepare_failures` counts individual FX pipeline creation failures during pre-warm over the effect's lifetime.
 pub const Stats = struct {
@@ -522,6 +613,8 @@ pub const Stats = struct {
     lights_selected: u32 = 0,
     lights_dropped: u32 = 0,
     fx_fallbacks: u32 = 0,
+    shaft_scenes: u32 = 0,
+    shadow_lights_selected: u32 = 0,
     fx_prepare_failures: u32 = 0,
 };
 
@@ -534,7 +627,7 @@ pub const GroundFogEffect = struct {
     device: ?hooks.Device = null,
     prepared_drawer: ?*gpu.Drawer = null,
     listened_owner: ?*anyopaque = null,
-    /// The pipelines some frame has needed (bit `k` of `PipeSet.pipes`: 0 plain, 1 with the sun shadow, 2 FX, 3 FX with the sun shadow), and what `ensure` built: the noise texture, the 1 x 1
+    /// The pipelines some frame has needed (bit `k` of `PipeSet.pipes`: 0 plain, 1 with the sun shadow, 2 FX, 3 FX with the sun shadow, 4 shafts), and what `ensure` built: the noise texture, the 1 x 1
     /// disturbance texture a simulation will replace and the samplers (all together or not at all), and the index buffers of the grid
     /// resolutions `prepare` was given (`res` 0: free).
     mask: u8 = 0,
@@ -599,7 +692,8 @@ pub const GroundFogEffect = struct {
             return;
         }
         g.mask |= if (hint.shadows) 3 else 1;
-        if (hint.fx) g.mask |= if (hint.shadows) 12 else 4;
+        if (hint.fx or hint.shafts) g.mask |= if (hint.shadows) 12 else 4;
+        if (hint.shafts) g.mask |= shaft_bit;
         var n: usize = 0;
         for (hint.resolutions) |r| {
             if (n == g.wanted.len) break;
@@ -739,11 +833,15 @@ pub const GroundFogEffect = struct {
             st.lights_selected += pick.count;
             st.lights_dropped += pick.considered - pick.count;
         }
-        const use_fx = fxActive(f, rec.field != null, pick.count);
+        var shaft_pick: ShaftPick = .{};
+        if (p.lit and f.light_shadows > 0 and lit_gain) shaft_pick = selectShaftLights(p.lights, p.local_light_shadows, f);
+        // accept can see the sun direction. The cascade count is available on the lit pass at draw.
+        const may_use_shafts = p.lit and f.light_shadows > 0 and (shaft_pick.count > 0 or rec.shadows);
+        rec.fx = fxActive(f, rec.field != null, pick.count);
         try out.put(rec);
         const plain: u3 = if (p.lit and rec.shadows) 1 else 0;
         g.mask |= @as(u8, 1) << plain;
-        if (use_fx) {
+        if (rec.fx or may_use_shafts) {
             var fx: FxBlock = .{};
             if (rec.field != null and f.flow > 0) {
                 const phase = flowPhases(t, f.flow_period);
@@ -751,14 +849,30 @@ pub const GroundFogEffect = struct {
                 fx.phase[0] = phase.a;
                 fx.phase[1] = phase.b;
             }
-            if (pick.count > 0) {
+            if (pick.count > 0 or shaft_pick.count > 0) {
                 fx.phase[2] = @floatFromInt(pick.count);
                 fx.phase[3] = f.glow_max;
                 fx.light = .{ f.light_diffuse, f.light_glow, f.glow_height, f.glow_core };
                 fx.lights = pick.lights;
             }
             try out.put(fx);
-            g.mask |= @as(u8, 1) << (plain + 2);
+            if (rec.fx) g.mask |= @as(u8, 1) << (plain + 2);
+        }
+        if (may_use_shafts) {
+            var block = shaft_pick.block;
+            block.params[0] = @intCast(shaft_pick.count);
+            block.params[1] = f.shadow_taps;
+            for (pick.indices[0..pick.count], 0..) |index, slot| {
+                for (shaft_pick.indices[0..shaft_pick.count], 0..) |shadow_index, shaft_slot| {
+                    if (index != shadow_index) continue;
+                    block.params[2] |= @as(u32, 1) << @as(u5, @intCast(slot));
+                    block.params[3] |= @as(u32, @intCast(shaft_slot)) << @as(u5, @intCast(slot * 2));
+                    break;
+                }
+            }
+            block.jitter = shaftJitter(t);
+            try out.put(block);
+            g.mask |= shaft_bit;
         }
         return .{ .depth = true };
     }
@@ -868,15 +982,18 @@ pub const GroundFogEffect = struct {
         // The vertex shader of the plain variants and of the FX ones (the same uniform block, the FX one with the appended block).
         var vertex: [2]?*sdl.SDL_GPUShader = .{ null, null };
         defer for (vertex) |v| if (v) |x| sdl.SDL_ReleaseGPUShader(device.handle, x);
-        const fragments = [4][2][]const u8{ shaders.ground_fog, shaders.ground_fog_lit, shaders.ground_fog_fx, shaders.ground_fog_fx_lit };
+        const fragments = [_][2][]const u8{
+            shaders.ground_fog, shaders.ground_fog_lit, shaders.ground_fog_fx, shaders.ground_fog_fx_lit, shaders.ground_fog_shafts,
+        };
         for (fragments, 0..) |files, k| {
             const bit = @as(u8, 1) << @intCast(k);
             if (set.pipes[k] != null or (g.mask & ~set.failed_fx & bit) == 0) continue;
-            const fx = k >> 1;
+            const fx: usize = @intFromBool(k >= 2);
+            const lit: u32 = @intFromBool(k == shaft_pipeline or k & 1 != 0);
             const pipeline = if (builtin.is_test and fx != 0 and g.inject_fx_failures > 0) failed: {
                 g.inject_fx_failures -= 1;
                 break :failed error.InjectedFxPipelineFailure;
-            } else buildPipeline(device, &vertex[fx], files, format, fx != 0, @intCast(k & 1));
+            } else buildPipeline(device, &vertex[fx], files, format, fx != 0, lit);
             set.pipes[k] = pipeline catch |err| {
                 if (fx == 0) return err;
                 set.failed_fx |= bit;
@@ -924,9 +1041,16 @@ pub const GroundFogEffect = struct {
         if (set.format != p.format) return;
         const lit_k: usize = if (shadowed) 1 else 0;
         // An FX pipeline that is not there (its creation failed) falls back to the plain fog: the picture stays, without the FX.
-        const use_fx = payload.len >= fx_offset + @sizeOf(FxBlock);
-        const fx_pipe = if (use_fx) set.pipes[lit_k + 2] else null;
-        const pipe = fx_pipe orelse set.pipes[lit_k] orelse return;
+        const fx_pipe = if (rec.fx) set.pipes[lit_k + 2] else null;
+        const shafts = if (payload.len >= shafts_offset + @sizeOf(ShaftBlock))
+            hooks.payloadAs(ShaftBlock, payload[shafts_offset..])
+        else
+            null;
+        const has_cascades = shadowed and p.lit.?.sun_shadow[0] > 0;
+        const want_shafts = if (shafts) |block| block.params[0] > 0 or has_cascades else false;
+        const shaft_pipe = if (want_shafts and p.lit != null) set.pipes[shaft_pipeline] else null;
+        const pipe = shaft_pipe orelse fx_pipe orelse set.pipes[lit_k] orelse return;
+        const bind_lit = shadowed or shaft_pipe != null;
         const depth = p.depth orelse return;
         const noise = g.noise orelse return;
         const zero = g.zero orelse return;
@@ -944,7 +1068,7 @@ pub const GroundFogEffect = struct {
             grid = entry.buffer;
         };
         u.fwd[3] = if (grid != null) 1 else 0; // the vertex shader reads unique vertices (indexed) or 6 a quad
-        if (p.lit) |l| if (shadowed) {
+        if (p.lit) |l| if (bind_lit) {
             u.lit_info = l.info;
             u.sun_shadow = l.sun_shadow;
             u.splits = l.splits;
@@ -957,10 +1081,13 @@ pub const GroundFogEffect = struct {
         if (word.* & bit == 0) {
             word.* |= bit;
             if (grid == null) st.unindexed += 1;
-            if (fx_pipe != null) {
+            if (shaft_pipe != null) {
+                st.shaft_scenes += 1;
+                st.shadow_lights_selected += shafts.?.params[0];
+            }
+            if (shaft_pipe == null and (want_shafts or (rec.fx and fx_pipe == null))) st.fx_fallbacks += 1;
+            if (fx_pipe != null or shaft_pipe != null) {
                 st.fx_scenes += 1;
-            } else if (use_fx) {
-                st.fx_fallbacks += 1;
             }
         }
         const box = p.box;
@@ -970,7 +1097,15 @@ pub const GroundFogEffect = struct {
         sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(box[0]), .y = @floatFromInt(box[1]), .w = @floatFromInt(box[2]), .h = @floatFromInt(box[3]), .min_depth = 0, .max_depth = 1 });
         sdl.SDL_SetGPUScissor(pass, &.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
         sdl.SDL_BindGPUGraphicsPipeline(pass, pipe);
-        if (fx_pipe != null) {
+        if (shaft_pipe != null) {
+            const ux: UniformShafts = .{
+                .base = u,
+                .fx = hooks.payloadAs(FxBlock, payload[fx_offset..]).*,
+                .shafts = shafts.?.*,
+            };
+            sdl.SDL_PushGPUVertexUniformData(p.cmd, 0, &ux, @sizeOf(UniformFx));
+            sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &ux, @sizeOf(UniformShafts));
+        } else if (fx_pipe != null) {
             const ux: UniformFx = .{ .base = u, .fx = hooks.payloadAs(FxBlock, payload[fx_offset..]).* };
             sdl.SDL_PushGPUVertexUniformData(p.cmd, 0, &ux, @sizeOf(UniformFx));
             sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &ux, @sizeOf(UniformFx));
@@ -986,9 +1121,9 @@ pub const GroundFogEffect = struct {
             .{ .texture = depth, .sampler = p.nearest },
             undefined,
         };
-        if (shadowed) bindings[3] = .{ .texture = p.lit.?.atlas, .sampler = p.lit.?.atlas_sampler };
-        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (shadowed) 4 else 3);
-        if (shadowed) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &p.lit.?.lights, 1);
+        if (bind_lit) bindings[3] = .{ .texture = p.lit.?.atlas, .sampler = p.lit.?.atlas_sampler };
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (bind_lit) 4 else 3);
+        if (bind_lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &p.lit.?.lights, 1);
         if (grid) |buffer| {
             sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = buffer }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
             sdl.SDL_DrawGPUIndexedPrimitives(pass, rec.resolution * rec.resolution * 6, 1, 0, 0, 0);
@@ -998,3 +1133,38 @@ pub const GroundFogEffect = struct {
         }
     }
 };
+
+test "ground fog local shadow settings clamp to the supported counts" {
+    const defaults: GroundFog3d = .{};
+    try std.testing.expectEqual(@as(u8, 0), defaults.light_shadows);
+    try std.testing.expectEqual(@as(u8, 1), defaults.shadow_taps);
+    const low = (GroundFog3d{ .light_shadows = 1, .shadow_taps = 0 }).sanitized();
+    try std.testing.expectEqual(@as(u8, 1), low.light_shadows);
+    try std.testing.expectEqual(@as(u8, 1), low.shadow_taps);
+    const high = (GroundFog3d{ .light_shadows = 255, .shadow_taps = 255 }).sanitized();
+    try std.testing.expectEqual(@as(u8, 4), high.light_shadows);
+    try std.testing.expectEqual(@as(u8, 4), high.shadow_taps);
+}
+
+test "shaft selection ranks granted lights in reach and preserves a nominated first light" {
+    var lights: [fog_max_lights + 3]hooks.Light = @splat(.{ .position = .{ 0, 0.8, 0 }, .range = 6, .intensity = 20 });
+    lights[0].intensity = 0.1;
+    lights[1].intensity = 2;
+    lights[2].intensity = 3;
+    lights[3].intensity = 200;
+    lights[3].position[0] = 40;
+    const granted = [_]hooks.LocalLightShadow{
+        .{ .light_index = 0, .first_slice = 3 },
+        .{ .light_index = 1, .first_slice = 9 },
+        .{ .light_index = 2, .first_slice = 15 },
+        .{ .light_index = 3, .first_slice = 21 },
+    };
+    var settings: GroundFog3d = .{ .light_shadows = 2 };
+    const normal = selectShaftLights(&lights, &granted, settings);
+    try std.testing.expectEqual(@as(usize, 2), normal.count);
+    try std.testing.expectEqualSlices(i32, &.{ 15, 9 }, normal.block.slices[0..normal.count]);
+    settings.prioritize_first_light = true;
+    const priority = selectShaftLights(&lights, &granted, settings);
+    try std.testing.expectEqual(@as(usize, 2), priority.count);
+    try std.testing.expectEqualSlices(i32, &.{ 3, 15 }, priority.block.slices[0..priority.count]);
+}
