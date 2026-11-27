@@ -30,6 +30,55 @@ pub const EnsureParams = struct {
 
 pub const EnsureFn = *const fn (owner: *anyopaque, p: *const EnsureParams) anyerror!void;
 
+/// What a `FormatListener` is told when the renderer's format slots change (`Drawer.addFormatListener`).
+///
+/// `formats[slot]` is the colour format the drawer renders that slot's passes in now, `previous[slot]` what the listener last heard for it
+/// (`SDL_GPUTextureFormat_INVALID` before: the first build is a change from INVALID), and bit `slot` of `changed` is set where they differ.
+/// The slots (`slot_rgba8`, `slot_swapchain`, `slot_hdr`, the same indices as `EnsureParams.formats` and a pass's `format_slot`):
+/// - `slot_rgba8`: RGBA8 from the start on a GPU drawer (offscreen targets); INVALID on a headless one, which never notifies. Never changes.
+/// - `slot_swapchain`: INVALID until a frame presents (or `warm` is given) a window whose swapchain format is not RGBA8 (an RGBA8 swapchain draws
+///   in the RGBA8 slot and leaves this one INVALID), then that format; it changes when the swapchain's format does and never returns to INVALID.
+/// - `slot_hdr`: RGBA16F while the world pass renders in it, so while post is on, its config asks for HDR and the GPU granted it; INVALID otherwise
+///   (before `enablePost`, post off or its `.off` tier, `hdr = false`, the RGBA8 fallback). It goes back to INVALID when HDR is switched off and
+///   to RGBA16F when it is switched on again (the pipelines the drawer built stay; a listener may keep or release its own). The format is
+///   always RGBA16F: a resize never changes it.
+/// Unlike `EnsureParams.formats`, whose HDR slot is set as soon as the drawer has built its RGBA16F pipelines and stays set.
+pub const FormatChange = struct {
+    device: dev.Device,
+    formats: [slot_count]sdl.SDL_GPUTextureFormat,
+    previous: [slot_count]sdl.SDL_GPUTextureFormat,
+    /// Bit `1 << slot` per slot whose format differs from `previous` (`slotChanged`).
+    changed: u8,
+
+    pub fn slotChanged(c: FormatChange, slot: usize) bool {
+        return c.changed & (@as(u8, 1) << @intCast(slot)) != 0;
+    }
+
+    /// The slot has a format now (the notification is a build, or a rebuild for another format, not a release).
+    pub fn slotBuilt(c: FormatChange, slot: usize) bool {
+        return c.slotChanged(slot) and c.formats[slot] != sdl.SDL_GPU_TEXTUREFORMAT_INVALID;
+    }
+};
+
+/// A notification target: `notify` is called at a frame boundary (creation allowed, the same rules as a hook's `ensure`) when a format slot
+/// changed since the listener last heard. It is optional and additive: a module's `ensure` polling of `EnsureParams.formats` stays the source of
+/// truth, and nothing depends on a listener to be correct; it only moves the pipeline creation out of the first frame that needs it.
+pub const FormatNotifyFn = *const fn (owner: *anyopaque, p: *const FormatChange) anyerror!void;
+
+pub const FormatListener = struct {
+    owner: *anyopaque,
+    notify: FormatNotifyFn,
+};
+
+/// Bit mask of the slots whose format differs between `a` and `b` (bit `slot`).
+pub fn changedMask(a: [slot_count]sdl.SDL_GPUTextureFormat, b: [slot_count]sdl.SDL_GPUTextureFormat) u8 {
+    var mask: u8 = 0;
+    for (a, b, 0..) |x, y, slot| {
+        if (x != y) mask |= @as(u8, 1) << @intCast(slot);
+    }
+    return mask;
+}
+
 /// An effect's per-frame record `accept` writes and `draw` reads back: the renderer keeps the bytes for the frame (16-byte aligned, a multiple of 16).
 pub const PayloadWriter = struct {
     list: *std.ArrayListAligned(u8, .@"16"),

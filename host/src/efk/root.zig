@@ -143,6 +143,7 @@ pub const Effect = struct {
     /// renderer state (which Effekseer's texture hooks use) until the last effect is released. The drawer itself must
     /// outlive that last release.
     pub fn release(self: Effect) void {
+        if (self.state) |s| s.forget(self.ptr);
         c.gk_efk_effect_release(self.ptr);
         if (self.state) |s| s.releaseEffect();
         dropAllocatorRef();
@@ -252,6 +253,7 @@ pub const Manager = struct {
     /// Effects loaded from this manager may be released before or after it. With `Options.drawer` the renderer state
     /// lives on until the last of them is released, so the drawer must outlive that release.
     pub fn deinit(self: Manager) void {
+        self.unlistenFormats();
         c.gk_efk_manager_destroy(self.ptr);
         if (self.state) |s| s.managerGone();
         dropAllocatorRef();
@@ -525,6 +527,15 @@ pub const Manager = struct {
     /// warming under another camera leaves the real draws to create theirs.
     pub fn warm(self: Manager, effects: []const Effect, options: WarmOptions) !void {
         const state = self.state orelse return error.NoRenderer;
+        // Remembered before the work, so a failed warm is still re-run by the format listener (`listenFormats`).
+        var ptrs: [render.warm_memory]*c.gk_efk_effect = undefined;
+        const kept = @min(effects.len, ptrs.len);
+        for (effects[0..kept], ptrs[0..kept]) |effect, *out| out.* = effect.ptr;
+        state.remember(ptrs[0..kept], options.frames);
+        return self.warmEffects(state, effects, options);
+    }
+
+    fn warmEffects(self: Manager, state: *render.State, effects: []const Effect, options: WarmOptions) !void {
         if (options.format) |format| state.format = format;
         state.fresh.clearRetainingCapacity();
         const device = state.drawer.device;
@@ -554,6 +565,56 @@ pub const Manager = struct {
             return error.GpuSubmit;
         }
         state.fresh.clearRetainingCapacity();
+    }
+
+    /// Registers this manager with `drawer.addFormatListener`, so the pipelines of the effects it was last warmed with (`warm`) are created at the
+    /// frame boundary for every colour format the drawer starts to render an effects layer in: the swapchain's format once a frame presents
+    /// (or `Drawer.warm` is given one) and the HDR world's RGBA16F when post turns HDR on, which today is the manual
+    /// `warm(effects, .{ .format = drawer.postWorldFormat() })`. The first frame in a new format then creates no pipeline mid-frame.
+    ///
+    /// Call `warm` first, then this: registering warms what the manager already remembers for every format the drawer has built (a late listener is
+    /// warmed), and a `warm` after it covers only its own format. The manual `warm` keeps working, listener or not, and the listener is optional: a game
+    /// that warms per format itself is correct without it. Like `warm`, it runs under the manager's current camera and `WarmOptions.frames`
+    /// of the remembered call, so set the camera first (the pipelines' winding follows it); the target format `setTargetFormat` set is restored after.
+    ///
+    /// The manager remembers the effects as pointers copied into a fixed array of `render.warm_memory` (64; more are not warmed on a format change:
+    /// warm them by hand) when `warm` is called, and forgets one on `Effect.release`: no slice has to outlive the call. A format change with
+    /// nothing remembered does nothing. A warm that fails (such as an out-of-memory) is logged once by the drawer and retried at the next format change.
+    /// `Manager.deinit` removes the listener (the drawer outlives the manager). Adding twice is harmless. Frame boundary only: it fails while composing, and
+    /// with `NoRenderer` without a drawer. A headless drawer never notifies.
+    pub fn listenFormats(self: Manager, drawer: *host.gpu.Drawer) !void {
+        const state = self.state orelse return error.NoRenderer;
+        std.debug.assert(state.drawer == drawer);
+        try drawer.addFormatListener(try self.formatListener());
+        state.listening = true;
+    }
+
+    /// Removes what `listenFormats` registered; a no-op when it was not. Safe after the effects are released.
+    pub fn unlistenFormats(self: Manager) void {
+        const state = self.state orelse return;
+        if (!state.listening) return;
+        state.drawer.removeFormatListener(state);
+        state.listening = false;
+    }
+
+    /// The listener `listenFormats` registers, for a game that adds it to the drawer itself (`Drawer.addFormatListener`; remove it with
+    /// `Drawer.removeFormatListener(state)` before `deinit`, which does not know of it). Fails with `NoRenderer` without a drawer.
+    pub fn formatListener(self: Manager) error{NoRenderer}!host.gpu.hook.FormatListener {
+        return .{ .owner = self.state orelse return error.NoRenderer, .notify = notifyFormats };
+    }
+
+    fn notifyFormats(owner: *anyopaque, p: *const host.gpu.hook.FormatChange) anyerror!void {
+        const state: *render.State = @ptrCast(@alignCast(owner));
+        if (state.warmed_len == 0) return;
+        const manager: Manager = .{ .ptr = state.manager.?, .state = state };
+        var effects: [render.warm_memory]Effect = undefined;
+        for (state.warmed[0..state.warmed_len], effects[0..state.warmed_len]) |ptr, *out| out.* = .{ .ptr = ptr, .state = state };
+        const saved = state.format;
+        defer state.format = saved;
+        for (0..host.gpu.hook.slot_count) |slot| {
+            if (!p.slotBuilt(slot)) continue;
+            try manager.warmEffects(state, effects[0..state.warmed_len], .{ .frames = state.warm_frames, .format = p.formats[slot] });
+        }
     }
 
     /// GPU particle render pipelines the effects will need (their blend types), made by `warm` too.

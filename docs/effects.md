@@ -124,7 +124,13 @@ and created on first use. A blend or cull type outside Effekseer's enums (a CPU 
 AlphaBlend of -1) is recorded as the plain blend, or double sided. `Manager.warm(effects)`
 (set the camera first: the winding follows it) plays each effect aside (one handle, stepped with `UpdateHandle`, other effects untouched) and creates what it needs,
 including the pipelines of its GPU particle nodes. Warm for the swapchain format with `.format` (the drawer's own
-boot-frame warm also covers an external layer in the frame). Allocation: the recorder's buffers are reserved up front
+boot-frame warm also covers an external layer in the frame). **Per colour format, automatically:** `try mgr.warm(effects, .{})` once, then
+`try mgr.listenFormats(&drawer)` (`Manager.unlistenFormats`; `deinit` removes it): the manager remembers the effects of its last `warm` (up to 64, as pointers,
+forgotten on `Effect.release`; no slice has to outlive the call) and the drawer's format listener (`Drawer.addFormatListener`, docs/host.md "Format listener") warms them
+again at the frame boundary for every format the drawer starts to render in: the swapchain's when a frame first presents (or changes it) and the HDR world's RGBA16F when
+post turns HDR on, so the first frame in the new format creates no pipeline mid-frame. Registering warms the formats already built, a format change with nothing remembered does
+nothing, and the camera and `frames` of the remembered call are used (the pipelines' winding follows the camera). The listener is optional: the manual per-format `warm(.., .{ .format = .. })`
+above keeps working and is what a game without the listener does. Allocation: the recorder's buffers are reserved up front
 and only grow if a frame exceeds them (`stats().growths` counts it); GPU buffers, the pipeline cache and the sampler cache
 allocate at warm-up. A warm frame allocates nothing in GabKit code. Effekseer allocates internally: only its
 custom-allocator containers use the hooks behind `Options.allocator`, the rest uses global `new`.

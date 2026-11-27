@@ -955,6 +955,19 @@ const PreparedComposite = struct {
     failed: [hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
 };
 
+/// The registry of `Drawer.addFormatListener` (`Drawer.format_listener_capacity`).
+const format_listener_slots = 16;
+
+/// A listener `addFormatListener` was given. Gone after `removeFormatListener`.
+const FormatListening = struct {
+    owner: *anyopaque,
+    notify: hook.FormatNotifyFn,
+    /// The formats the listener was last notified for (a failed `notify` counts: it is retried only when they change again).
+    seen: [hook.slot_count]sdl.SDL_GPUTextureFormat,
+    /// The formats a failed `notify` was logged for (invalid: none yet), so a failure is logged once per owner and format set.
+    failed: [hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
+};
+
 /// An accepted post effect of the frame (`PostParams.effects`), listed in run order: the module's owner and vtable, and where its payload
 /// sits in `Drawer.fx_bytes`.
 const FxRef = struct {
@@ -1309,6 +1322,13 @@ pub const Drawer = struct {
     /// True while `refreshComposites` calls owners' `ensure`: `prepareComposite` and `releaseComposite` are not allowed from there.
     composites_refreshing: bool = false,
     logged_composite_accept: bool = false,
+    /// The format listeners (`addFormatListener`; the first `format_listener_count` entries, fixed capacity, never allocated), the formats the drawer
+    /// last compared them against (one comparison per boundary when nothing changed), and whether `notify` is being called (add and remove
+    /// are not allowed from there).
+    format_listeners: [format_listener_slots]FormatListening = undefined,
+    format_listener_count: usize = 0,
+    format_seen: [hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
+    format_notifying: bool = false,
     post: postfx.State = .{},
     /// The prepared frame has a world pass: `ensurePost` makes its targets before the command buffer.
     frame_post: bool = false,
@@ -1599,6 +1619,7 @@ pub const Drawer = struct {
         if (options.frame) |boot| try drawer.ensureMasks(boot);
         _ = try drawer.pipelinesForFormat(format);
         drawer.refreshComposites();
+        drawer.notifyFormats();
         if (options.frame) |boot| try drawer.ensureScene3d(boot, format);
         drawer.atlas_slot = null;
         drawer.prefix = null;
@@ -3129,9 +3150,14 @@ pub const Drawer = struct {
             drawer.releaseListedEffects();
         }
         if (!drawer.light.on() and drawer.light.target != null) drawer.light.release(drawer.device);
-        if (!drawer.frame_post) return;
+        if (!drawer.frame_post) {
+            // Post went off (or on) since the last boundary: the HDR slot's listeners hear it here, before the frame records.
+            drawer.notifyFormats();
+            return;
+        }
         // The HDR pipelines come first: a setPostConfig made while composing could not build them.
         drawer.prepareHdr();
+        drawer.notifyFormats();
         try drawer.post.ensure(drawer.device, width, height);
         try drawer.post.ensureFx(drawer.device);
         try drawer.resizeEffects();
@@ -4137,6 +4163,7 @@ pub const Drawer = struct {
         try drawer.ensureMasks(frame);
         const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
         drawer.refreshComposites();
+        drawer.notifyFormats();
         try drawer.ensureScene3d(frame, drawer.swapchain_format);
         const pixels = try drawer.drawableSize(window);
         const ready = Profile.mark(prof, .setup, .prepare, start);
@@ -4169,6 +4196,7 @@ pub const Drawer = struct {
         drawer.post.config = config;
         drawer.post.enabled = true;
         drawer.prepareHdr();
+        drawer.notifyFormats();
     }
 
     /// Changes the tier or its overrides. Safe at any time: no GPU object is touched here, and the next frame creates
@@ -4179,7 +4207,10 @@ pub const Drawer = struct {
         drawer.post.config = config;
         // Asking for HDR for the first time builds the RGBA16F pipelines: do it now unless the frame is being composed, when
         // the next frame boundary does it (a pipeline built mid-frame is an R1 violation).
-        if (!dev.Guard.composing()) drawer.prepareHdr();
+        if (!dev.Guard.composing()) {
+            drawer.prepareHdr();
+            drawer.notifyFormats();
+        }
     }
 
     pub fn postConfig(drawer: *const Drawer) PostConfig {
@@ -4653,6 +4684,91 @@ pub const Drawer = struct {
                 }
             };
         }
+    }
+
+    /// The most format listeners `addFormatListener` keeps at once.
+    pub const format_listener_capacity = format_listener_slots;
+
+    /// The formats a format listener hears (`hook.FormatChange`, slot semantics there): RGBA8, the swapchain's, and RGBA16F while the world pass
+    /// renders in it. All invalid on a headless drawer.
+    fn listenFormats(drawer: *const Drawer) [hook.slot_count]sdl.SDL_GPUTextureFormat {
+        if (drawer.headless) return @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID);
+        return .{
+            dev.rgba,
+            drawer.swapchain_format,
+            if (drawer.hdr_ready and drawer.post.wantsHdr()) postfx.hdr_format else sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
+        };
+    }
+
+    /// Registers `listener` to hear when the format slots change (`hook.FormatChange`), so a module that builds pipelines per colour format (Effekseer:
+    /// `efk.Manager.listenFormats`) builds them at the frame boundary instead of on the first frame that needs them. At most `format_listener_capacity`
+    /// at once (`error.FormatListenerRegistryFull` beyond); adding the same owner (the same address) again replaces its entry.
+    ///
+    /// Optional and additive: nothing depends on a listener for correctness (a module's `ensure` polling `EnsureParams.formats` stays the source of
+    /// truth). With none registered a boundary costs one comparison of the three formats; with some and no change, the same and no call.
+    ///
+    /// `notify` is called inside the frame-boundary marker (creation allowed), never while a frame records: from `warm`, `present` and `render`'s
+    /// boundary (before encoding), and at once from `enablePost` and `setPostConfig` when they are called between frames. A post config set while
+    /// composing is heard at the next frame's boundary. `enableLighting` changes no slot. A `notify` error is logged once per owner and format set,
+    /// never fails a frame, and is retried only when the formats change again.
+    ///
+    /// Adding notifies once at once with the current formats (`previous` all invalid, `changed` every built slot), so a module that registers late is
+    /// warmed. A headless drawer has no formats: the listener is registered and never notified.
+    /// Frame boundary only (`error.FormatListenerWhileComposing`), and not from a `notify` (asserted: debug builds only).
+    /// **The owner must call `removeFormatListener` before it is freed.**
+    pub fn addFormatListener(drawer: *Drawer, listener: hook.FormatListener) !void {
+        if (dev.Guard.composing()) return error.FormatListenerWhileComposing;
+        std.debug.assert(!drawer.format_notifying); // not from a `notify` the drawer is calling at a boundary
+        const entry: *FormatListening = for (drawer.format_listeners[0..drawer.format_listener_count]) |*e| {
+            if (e.owner == listener.owner) break e;
+        } else blk: {
+            if (drawer.format_listener_count == format_listener_slots) return error.FormatListenerRegistryFull;
+            drawer.format_listener_count += 1;
+            break :blk &drawer.format_listeners[drawer.format_listener_count - 1];
+        };
+        const none: [hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID);
+        entry.* = .{ .owner = listener.owner, .notify = listener.notify, .seen = none };
+        drawer.notifyListener(entry, drawer.listenFormats());
+    }
+
+    /// Forgets a format listener: no more calls. Idempotent (a listener never added, or already removed, is fine). Call it before the owner is
+    /// freed. Frame boundary or not, but never from inside a `notify` (asserted: debug builds only).
+    pub fn removeFormatListener(drawer: *Drawer, owner: *anyopaque) void {
+        std.debug.assert(!drawer.format_notifying);
+        for (drawer.format_listeners[0..drawer.format_listener_count], 0..) |e, i| {
+            if (e.owner != owner) continue;
+            drawer.format_listener_count -= 1;
+            drawer.format_listeners[i] = drawer.format_listeners[drawer.format_listener_count];
+            return;
+        }
+    }
+
+    /// Tells every listener whose last-heard formats differ from `now` (inside `Boundary`).
+    fn notifyListener(drawer: *Drawer, e: *FormatListening, now: [hook.slot_count]sdl.SDL_GPUTextureFormat) void {
+        const mask = hook.changedMask(e.seen, now);
+        if (mask == 0) return;
+        const previous = e.seen;
+        e.seen = now;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        drawer.format_notifying = true;
+        defer drawer.format_notifying = false;
+        e.notify(e.owner, &.{ .device = drawer.device, .formats = now, .previous = previous, .changed = mask }) catch |err| {
+            if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &now)) {
+                e.failed = now;
+                sdl.SDL_Log("GabKit format listener failed for a new format: %s", @errorName(err).ptr);
+            }
+        };
+    }
+
+    /// At a frame boundary, after the formats could have changed: tells the listeners whose last-heard formats differ. One comparison when nothing changed.
+    fn notifyFormats(drawer: *Drawer) void {
+        const now = drawer.listenFormats();
+        if (std.mem.eql(sdl.SDL_GPUTextureFormat, &now, &drawer.format_seen)) return;
+        // A `notify` that sets the config (`setPostConfig`) does not notify again from there: the next boundary hears it.
+        if (drawer.format_notifying) return;
+        drawer.format_seen = now;
+        for (drawer.format_listeners[0..drawer.format_listener_count]) |*e| drawer.notifyListener(e, now);
     }
 
     /// The depth texture of the frame's scene with `Scene3d.soft_particles`, which the effects layers after its pass sample; null
@@ -6058,6 +6174,16 @@ pub const HeadlessDrawer = struct {
     /// See `Drawer.prepareComposite`: registers the owner (no GPU object exists to build).
     pub fn prepareComposite(h: *HeadlessDrawer, composite: Composite) !void {
         return h.inner.prepareComposite(composite, .{});
+    }
+
+    /// See `Drawer.addFormatListener`: registers the listener, which a headless drawer never notifies (it has no formats).
+    pub fn addFormatListener(h: *HeadlessDrawer, listener: hook.FormatListener) !void {
+        return h.inner.addFormatListener(listener);
+    }
+
+    /// See `Drawer.removeFormatListener`.
+    pub fn removeFormatListener(h: *HeadlessDrawer, owner: *anyopaque) void {
+        h.inner.removeFormatListener(owner);
     }
 
     /// See `Drawer.releaseComposite`.

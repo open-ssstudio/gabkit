@@ -122,6 +122,9 @@ const Stream = struct {
 /// compose window), so every use resolves it through the drawer (`State.textureFor`) and release goes back to the drawer.
 pub const EffectTexture = struct { texture: host.gpu.Texture };
 
+/// The most effects a manager remembers from `Manager.warm` for `Manager.listenFormats`.
+pub const warm_memory = 64;
+
 pub const State = struct {
     drawer: *host.gpu.Drawer,
     /// The Effekseer manager this state serves, set by `Manager.init`; it is what the drawer's external layers drive.
@@ -161,6 +164,13 @@ pub const State = struct {
     manager_gone: bool = false,
     stats: Stats = .{},
     gpu_growths: u32 = 0,
+    /// The effects the last `Manager.warm` was given (pointers, so a released one can be dropped: `forget`) and its frame count, for the format
+    /// listener (`Manager.listenFormats`), which warms them again for a newly built target format. Fixed capacity `warm_memory`.
+    warmed: [warm_memory]*c.gk_efk_effect = undefined,
+    warmed_len: usize = 0,
+    warm_frames: u32 = 90,
+    /// `Manager.listenFormats` registered this state with the drawer: `Manager.deinit` removes it.
+    listening: bool = false,
 
     pub fn create(drawer: *host.gpu.Drawer, want_gpu_particles: bool) !*State {
         const a = drawer.allocator;
@@ -216,6 +226,24 @@ pub const State = struct {
     pub fn managerGone(st: *State) void {
         st.manager_gone = true;
         if (st.effects == 0) st.destroy();
+    }
+
+    /// Remembers `effects` (the first `warm_memory`) for the format listener.
+    pub fn remember(st: *State, effects: []const *c.gk_efk_effect, frames: u32) void {
+        st.warmed_len = @min(effects.len, warm_memory);
+        @memcpy(st.warmed[0..st.warmed_len], effects[0..st.warmed_len]);
+        st.warm_frames = frames;
+    }
+
+    /// Drops a released effect from what the listener warms.
+    pub fn forget(st: *State, effect: *c.gk_efk_effect) void {
+        var i: usize = 0;
+        while (i < st.warmed_len) {
+            if (st.warmed[i] == effect) {
+                st.warmed_len -= 1;
+                std.mem.copyForwards(*c.gk_efk_effect, st.warmed[i..st.warmed_len], st.warmed[i + 1 .. st.warmed_len + 1]);
+            } else i += 1;
+        }
     }
 
     pub fn releaseEffect(st: *State) void {

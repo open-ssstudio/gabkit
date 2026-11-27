@@ -170,6 +170,7 @@ test {
     _ = @import("tests/post.zig");
     _ = @import("tests/post_hooks.zig");
     _ = @import("tests/composite_hook.zig");
+    _ = @import("tests/format_listener.zig");
     _ = @import("src/gpu/hook.zig");
     _ = @import("tests/lighting.zig");
     _ = @import("tests/scene3d_cpu.zig");
