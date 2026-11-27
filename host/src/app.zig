@@ -553,7 +553,13 @@ pub fn Callbacks(comptime Game: type) type {
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
             if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | config.init_flags)) return error.SdlInit;
             try host.assets.init(config.asset_root);
-            const window = sdl.SDL_CreateWindow(config.title, config.width, config.height, sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY) orelse return error.WindowInit;
+            // A headless run on macOS uses a real (Cocoa) window: hide it, and keep one pixel per point so scripted
+            // coordinates and layouts match the offscreen driver on other platforms (a Retina window would double them).
+            const flags: sdl.SDL_WindowFlags = if (builtin.os.tag == .macos and parsed.flags.headless)
+                sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIDDEN
+            else
+                sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+            const window = sdl.SDL_CreateWindow(config.title, config.width, config.height, flags) orelse return error.WindowInit;
             errdefer sdl.SDL_DestroyWindow(window);
             var device = host.gpu.Device.init() catch |failure| {
                 sdl.SDL_Log("GabKit GPU startup: %s", sdl.SDL_GetError());

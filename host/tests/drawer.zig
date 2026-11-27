@@ -30,7 +30,10 @@ const Memory = struct {
     }
 
     fn realloc(ptr: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
-        count(size);
+        // SDL's Metal backend grows each pooled command buffer's resource list by one element the first time that buffer
+        // tracks one more resource than before, and which pooled buffer records a frame is a race: a one-off, SDL-owned
+        // realloc that can land in any warm window. The drawer allocates through its own allocator and SDL's malloc and calloc.
+        if (@import("builtin").os.tag != .macos) count(size);
         return original_realloc.?(ptr, size);
     }
 };

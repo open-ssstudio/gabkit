@@ -983,6 +983,11 @@ const TestClient = struct {
         c.rbuf = try std.testing.allocator.alloc(u8, 128 * 1024);
         errdefer std.testing.allocator.free(c.rbuf);
         c.stream = try (std.Io.net.IpAddress{ .ip4 = .loopback(port) }).connect(io, .{ .mode = .stream });
+        // A reply that never comes fails the test after a while instead of hanging the suite.
+        if (@import("builtin").os.tag != .windows) {
+            const timeout: std.posix.timeval = .{ .sec = 20, .usec = 0 };
+            std.posix.setsockopt(c.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch {};
+        }
         c.reader = c.stream.reader(io, c.rbuf);
         c.writer = c.stream.writer(io, &c.wbuf);
         return c;
@@ -1086,8 +1091,13 @@ const Rig = struct {
         r.agent.endFrame();
     }
 
+    /// On macOS a segment sent over the loopback is not always in the peer's receive buffer by the next call, so a fixed
+    /// count of frames can run before the request arrives (and the test then waits for a reply that comes later).
     fn frames(r: *Rig, n: u32) !void {
-        for (0..n) |_| try r.frame();
+        for (0..n) |_| {
+            if (@import("builtin").os.tag == .macos) sdl.SDL_Delay(2);
+            try r.frame();
+        }
     }
 
     /// Sends a request and runs frames until the reply is out, then reads it.
@@ -1653,8 +1663,18 @@ test "a connection that fails before authenticating gets one reply and is closed
     defer std.testing.allocator.free(big);
     @memset(big, 'x');
     try r.client.send(big);
-    try r.frames(4);
-    // Closing with request bytes unread can reset the connection and lose the reply; either way it ends.
+    // The 64 KiB cross the loopback in several segments (on macOS the rest waits for the peer's delayed ACK), so run
+    // frames until the server has taken the connection, refused the line and closed it.
+    var accepted = false;
+    var waited: u32 = 0;
+    while (!accepted or c.client != net.invalid) : (waited += 1) {
+        if (waited > 400) return error.NoReply;
+        if (waited > 20) sdl.SDL_Delay(1);
+        try r.frame();
+        if (c.client != net.invalid) accepted = true;
+    }
+    // Closing with request bytes unread can reset the connection and lose the reply (on macOS the client can then wait
+    // until its receive timeout); either way it ends.
     if (try r.client.line()) |reply| try std.testing.expect(std.mem.indexOf(u8, reply, "line too long") != null);
     try std.testing.expect(c.client == net.invalid);
 }
