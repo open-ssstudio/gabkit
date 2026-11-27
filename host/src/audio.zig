@@ -63,11 +63,14 @@ pub const VoiceParams = struct {
     volume: f32 = 1,
     /// Playback rate ratio. 1 is original pitch and 2 is one octave higher.
     pitch: f32 = 1,
+    /// Stereo position, -1 (left) to 1 (right); see `PlayOptions.pan`. Like the other fields, `setVoice` applies it as given,
+    /// so leaving it out centres the voice.
+    pan: f32 = 0,
 
     fn validate(self: VoiceParams) error{InvalidVoice}!VoiceParams {
         if (!std.math.isFinite(self.pitch) or self.pitch <= 0 or !std.math.isFinite(self.volume))
             return error.InvalidVoice;
-        return .{ .volume = std.math.clamp(self.volume, 0, 1), .pitch = self.pitch };
+        return .{ .volume = std.math.clamp(self.volume, 0, 1), .pitch = self.pitch, .pan = sanitizePan(self.pan) };
     }
 };
 
@@ -75,7 +78,27 @@ pub const PlayOptions = struct {
     volume: f32 = 1,
     pitch: f32 = 1,
     loop: bool = false,
+    /// Stereo position, -1 (left) to 1 (right), 0 centre. Constant power with the centre at unity (see `panGains`); NaN
+    /// or infinity is 0 and anything else is clamped to the range. `setVoice` changes it while the voice plays.
+    pan: f32 = 0,
 };
+
+/// NaN and infinity become the centre; everything else is clamped to [-1, 1].
+fn sanitizePan(pan: f32) f32 {
+    return if (std.math.isFinite(pan)) std.math.clamp(pan, -1, 1) else 0;
+}
+
+/// Left and right gains for a pan in [-1, 1]: with theta = (pan + 1) pi / 4, L = sqrt(2) cos(theta) and R = sqrt(2)
+/// sin(theta). The centre is 1 and 1 (unity, so a centred voice is untouched), the hard sides are sqrt(2) and 0 (+3 dB
+/// on the near side), and L^2 + R^2 is constant. Clips are stereo, so these scale the two channels of the source (a
+/// balance); for an upmixed mono source that is the usual constant-power pan.
+fn panGains(pan: f32) [2]f32 {
+    if (pan == 0) return .{ 1, 1 };
+    if (pan <= -1) return .{ std.math.sqrt2, 0 };
+    if (pan >= 1) return .{ 0, std.math.sqrt2 };
+    const theta = (pan + 1) * (std.math.pi / 4.0);
+    return .{ std.math.sqrt2 * @cos(theta), std.math.sqrt2 * @sin(theta) };
+}
 
 pub const StreamOptions = struct {
     bus: usize = 0,
@@ -168,6 +191,13 @@ const Voice = struct {
     position: f64 = 0,
     started: bool = false,
     fade_in: usize = 0,
+    /// Pan position ramped like the gain. A voice whose pan is 0 and settled takes the unpanned mix path.
+    pan: Gain = .{ .current = 0, .target = 0 },
+
+    /// Whether the voice needs the panned mix path: a non-zero pan, or a ramp still running.
+    fn panned(self: Voice) bool {
+        return self.pan.target != 0 or self.pan.remaining != 0;
+    }
 
     fn fadeInGain(self: Voice) f32 {
         return @as(f32, @floatFromInt(fade_frames - 1 - self.fade_in)) / (fade_frames - 1);
@@ -211,6 +241,11 @@ const Command = union(enum) {
     stream_reload: struct { from: StreamRef, to: StreamRef, frames: u32 },
     replace_clip: *ClipSwap,
 };
+
+// A command is copied into a 256-entry ring (one cache-friendly array); pan rides in `play` and `set_voice`, never alone.
+comptime {
+    std.debug.assert(@sizeOf(Command) <= 128);
+}
 
 const Commands = struct {
     entries: [command_capacity]Command = undefined,
@@ -607,8 +642,10 @@ const Core = struct {
                     voice.pitch = update.params.pitch;
                     if (voice.started) {
                         voice.gain.retarget(update.params.volume);
+                        voice.pan.retarget(update.params.pan);
                     } else {
                         voice.gain = Gain.init(update.params.volume);
+                        voice.pan = Gain.init(update.params.pan);
                     }
                     break;
                 }
@@ -882,11 +919,18 @@ const Core = struct {
             voice.gain.current * self.buses[clip.options.bus].ramp.current * self.master.ramp.current * voice.fadeInGain();
         const tails = if (routed) self.busTails(clip.options.bus) else self.tails[0..];
         if (routed) self.routing[clip.options.bus].tail_left = fade_frames;
-        for (0..fade_frames) |i| {
-            const frame = &tails[(self.tail_cursor + i) % fade_frames];
-            const weight = gain * @as(f32, @floatFromInt(fade_frames - 1 - i)) / (fade_frames - 1);
-            const sample = voice.sample(clip.frames);
-            inline for (0..2) |ch| frame[ch] += sample[ch] * weight;
+        // The tail keeps the voice's pan, a ramp in flight included.
+        switch (voice.panned()) {
+            inline else => |panned| for (0..fade_frames) |i| {
+                const frame = &tails[(self.tail_cursor + i) % fade_frames];
+                const weight = gain * @as(f32, @floatFromInt(fade_frames - 1 - i)) / (fade_frames - 1);
+                const sample = voice.sample(clip.frames);
+                const pan = if (panned) panGains(voice.pan.at(i)) else undefined;
+                inline for (0..2) |ch| {
+                    const out = sample[ch] * weight;
+                    frame[ch] += if (panned) out * pan[ch] else out;
+                }
+            },
         }
     }
 
@@ -1023,26 +1067,38 @@ const Core = struct {
             const clip = self.clips[@backingInt(voice.clip)];
             const end: f64 = @floatFromInt(clip.frames.len);
             const bus = self.buses[clip.options.bus].ramp;
-            if (self.submixOf(clip.options.bus, output.len)) |submix| {
-                // The bus's gain and the master's apply after its inserts, in `finishRouted`.
-                for (submix, 0..) |*frame, i| {
+            // One branch per voice per chunk: only a voice with a pan (or a pan ramp in flight) pays for the pan.
+            switch (voice.panned()) {
+                inline else => |panned| if (self.submixOf(clip.options.bus, output.len)) |submix| {
+                    // The bus's gain and the master's apply after its inserts, in `finishRouted`.
+                    for (submix, 0..) |*frame, i| {
+                        if (voice.position >= end) break;
+                        const sample = voice.sample(clip.frames);
+                        const gain = voice.gain.at(i);
+                        const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
+                        voice.fade_in -|= 1;
+                        const pan = if (panned) panGains(voice.pan.at(i)) else undefined;
+                        inline for (0..2) |ch| {
+                            const out = sample[ch] * effective_gain;
+                            frame[ch] += if (panned) out * pan[ch] else out;
+                        }
+                    }
+                } else for (output, 0..) |*frame, i| {
                     if (voice.position >= end) break;
                     const sample = voice.sample(clip.frames);
-                    const gain = voice.gain.at(i);
+                    const gain = voice.gain.at(i) * bus.at(i) * self.master.ramp.at(i);
                     const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
                     voice.fade_in -|= 1;
-                    inline for (0..2) |ch| frame[ch] += sample[ch] * effective_gain;
-                }
-            } else for (output, 0..) |*frame, i| {
-                if (voice.position >= end) break;
-                const sample = voice.sample(clip.frames);
-                const gain = voice.gain.at(i) * bus.at(i) * self.master.ramp.at(i);
-                const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
-                voice.fade_in -|= 1;
-                inline for (0..2) |ch| frame[ch] += sample[ch] * effective_gain;
+                    const pan = if (panned) panGains(voice.pan.at(i)) else undefined;
+                    inline for (0..2) |ch| {
+                        const out = sample[ch] * effective_gain;
+                        frame[ch] += if (panned) out * pan[ch] else out;
+                    }
+                },
             }
             if (voice.position < end) {
                 voice.gain.advance(output.len);
+                voice.pan.advance(output.len);
                 voice.started = voice.started or output.len != 0;
                 self.voices.items[live] = voice;
                 live += 1;
@@ -1441,7 +1497,7 @@ pub const Mixer = struct {
     /// The callback can also drop an enqueued play if no voice is eligible for replacement.
     pub fn play(self: *Mixer, clip: ClipId, options: PlayOptions) error{ UnknownClip, InvalidVoice }!?VoiceHandle {
         if (@backingInt(clip) >= self.clipCount()) return error.UnknownClip;
-        const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch }).validate();
+        const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch, .pan = options.pan }).validate();
         const handle: VoiceHandle = @fromBackingInt(self.next_handle);
         if (!self.commands.push(.{ .play = .{
             .handle = handle,
@@ -1449,6 +1505,7 @@ pub const Mixer = struct {
             .pitch = params.pitch,
             .gain = Gain.init(params.volume),
             .loop = options.loop,
+            .pan = Gain.init(params.pan),
         } }))
             return null;
         self.next_handle +%= 1;
@@ -1631,6 +1688,10 @@ fn testClip(core: *Core, allocator: Allocator, frames: []const Frame, options: C
     return core.publishClip(.{ .frames = try allocator.dupe(Frame, frames), .options = options });
 }
 
+fn constFrames(comptime n: usize, frame: Frame) [n]Frame {
+    return @splat(frame);
+}
+
 fn testPlay(core: *Core, handle: u64, clip: ClipId, options: PlayOptions) void {
     std.debug.assert(core.play(.{
         .handle = @fromBackingInt(handle),
@@ -1638,6 +1699,7 @@ fn testPlay(core: *Core, handle: u64, clip: ClipId, options: PlayOptions) void {
         .pitch = options.pitch,
         .gain = Gain.init(options.volume),
         .loop = options.loop,
+        .pan = Gain.init(sanitizePan(options.pan)),
     }));
 }
 
@@ -1839,6 +1901,154 @@ test "stolen and stopped voices fade over 3 ms and stale handles leave replaceme
     try std.testing.expectEqual(Frame{ 0, 0 }, output[fade_frames]);
 }
 
+test "pan: hard left and hard right put sqrt(2) times the centre level on the near side and silence on the far side" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 1, .clips = 1 });
+    defer core.deinit(allocator);
+    const clip = try testClip(&core, allocator, &constFrames(4, .{ 0.25, 0.25 }), .{});
+    var out: [8]Frame = undefined;
+    const level: f32 = 0.25 * std.math.sqrt2;
+
+    testPlay(&core, 0, clip, .{ .pan = -1 });
+    core.mix(&out);
+    for (out[0..4]) |f| {
+        try std.testing.expectEqual(@as(f32, 0), f[1]);
+        try std.testing.expectApproxEqAbs(level, f[0], 1e-6);
+    }
+    testPlay(&core, 1, clip, .{ .pan = 1 });
+    core.mix(&out);
+    for (out[0..4]) |f| {
+        try std.testing.expectEqual(@as(f32, 0), f[0]);
+        try std.testing.expectApproxEqAbs(level, f[1], 1e-6);
+    }
+    testPlay(&core, 2, clip, .{ .pan = 0 });
+    core.mix(&out);
+    for (out[0..4]) |f| try std.testing.expectEqual(Frame{ 0.25, 0.25 }, f);
+}
+
+test "pan: constant power across a sweep for a mono-source clip, and a stereo clip pans as a balance" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 1, .clips = 2 });
+    defer core.deinit(allocator);
+    const mono = try testClip(&core, allocator, &constFrames(4, .{ 0.3, 0.3 }), .{});
+    const stereo = try testClip(&core, allocator, &constFrames(4, .{ 0.5, -0.25 }), .{});
+    var out: [8]Frame = undefined;
+    var k: i32 = -40;
+    while (k <= 40) : (k += 1) {
+        const pan = @as(f32, @floatFromInt(k)) / 40;
+        testPlay(&core, 0, mono, .{ .pan = pan });
+        core.mix(&out);
+        for (out[0..4]) |f| try std.testing.expectApproxEqAbs(@as(f32, 2 * 0.3 * 0.3), f[0] * f[0] + f[1] * f[1], 1e-5);
+        const g = panGains(pan);
+        testPlay(&core, 1, stereo, .{ .pan = pan });
+        core.mix(&out);
+        for (out[0..4]) |f| {
+            try std.testing.expectApproxEqAbs(0.5 * g[0], f[0], 1e-6);
+            try std.testing.expectApproxEqAbs(-0.25 * g[1], f[1], 1e-6);
+        }
+    }
+}
+
+test "pan: NaN, infinity and out-of-range pans are sanitised" {
+    try std.testing.expectEqual(@as(f32, 0), sanitizePan(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(f32, 0), sanitizePan(std.math.inf(f32)));
+    try std.testing.expectEqual(@as(f32, 0), sanitizePan(-std.math.inf(f32)));
+    try std.testing.expectEqual(@as(f32, 1), sanitizePan(7));
+    try std.testing.expectEqual(@as(f32, -1), sanitizePan(-7));
+
+    const allocator = std.testing.allocator;
+    var mixer = try Mixer.initHeadless(allocator, .{ .voices = 2, .clips = 1 });
+    defer mixer.deinitHeadless();
+    const clip = try testClip(&mixer.core, allocator, &constFrames(16, .{ 0.25, 0.25 }), .{});
+    const handle = (try mixer.play(clip, .{ .pan = std.math.nan(f32) })).?;
+    var out: [4]Frame = undefined;
+    mixer.renderOffline(&out);
+    for (out) |f| try std.testing.expectEqual(Frame{ 0.25, 0.25 }, f);
+    try std.testing.expect(!mixer.core.voices.items[0].panned());
+    // A NaN from setVoice centres the voice too.
+    try std.testing.expect(try mixer.setVoice(handle, .{ .pan = std.math.nan(f32) }));
+    mixer.renderOffline(&out);
+    for (out) |f| try std.testing.expectEqual(Frame{ 0.25, 0.25 }, f);
+}
+
+test "pan: a setVoice pan change ramps over 3 ms with a bounded step, and a settled centre leaves the panned path" {
+    const allocator = std.testing.allocator;
+    var mixer = try Mixer.initHeadless(allocator, .{ .voices = 1, .clips = 1 });
+    defer mixer.deinitHeadless();
+    const clip = try testClip(&mixer.core, allocator, &constFrames(4096, .{ 0.25, 0.25 }), .{});
+    const handle = (try mixer.play(clip, .{ .pan = -1, .loop = true })).?;
+    var out: [600]Frame = undefined;
+    mixer.renderOffline(out[0..100]);
+    try std.testing.expectEqual(@as(f32, 0), out[99][1]);
+    _ = try mixer.setVoice(handle, .{ .pan = 1 });
+    mixer.renderOffline(&out);
+    var worst: f32 = 0;
+    var steps: usize = 0;
+    var prev: Frame = .{ 0.25 * std.math.sqrt2, 0 };
+    for (out) |f| {
+        const step = @max(@abs(f[0] - prev[0]), @abs(f[1] - prev[1]));
+        worst = @max(worst, step);
+        if (step > 1e-6) steps += 1;
+        prev = f;
+    }
+    // A jump would be 0.35; the ramp moves at most about 0.25 * sqrt(2) * (pi / 2) / 144 per sample.
+    try std.testing.expect(worst < 0.005);
+    try std.testing.expect(steps >= fade_frames - 2 and steps <= fade_frames + 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), out[599][0], 1e-6);
+    try std.testing.expectApproxEqAbs(0.25 * std.math.sqrt2, out[599][1], 1e-6);
+
+    _ = try mixer.setVoice(handle, .{ .pan = 0 });
+    mixer.renderOffline(&out);
+    try std.testing.expectEqual(Frame{ 0.25, 0.25 }, out[599]);
+    try std.testing.expect(!mixer.core.voices.items[0].panned());
+}
+
+test "pan: a stolen or stopped panned voice's tail keeps its pan" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 2, .clips = 1 });
+    defer core.deinit(allocator);
+    const clip = try testClip(&core, allocator, &constFrames(4096, .{ 0.25, 0.25 }), .{ .max_voices = 1 });
+    var out: [fade_frames + 8]Frame = undefined;
+
+    testPlay(&core, 0, clip, .{ .pan = -1, .loop = true });
+    core.mix(out[0..16]);
+    // The hard-right replacement has no left channel, so the left is the stolen voice's tail alone, and it is all left.
+    testPlay(&core, 1, clip, .{ .pan = 1, .loop = true });
+    core.mix(&out);
+    try std.testing.expectApproxEqAbs(0.25 * std.math.sqrt2, out[0][0], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0), out[0][1]);
+    for (out[1 .. fade_frames - 1]) |f| try std.testing.expect(f[0] > 0 and f[1] > 0);
+    for (out[1 .. fade_frames - 1], out[2..fade_frames]) |a, b| try std.testing.expect(b[0] < a[0] and b[1] > a[1]);
+    try std.testing.expectEqual(@as(f32, 0), out[fade_frames][0]);
+
+    // `stop` fades a panned voice into the tail too.
+    var stopper = try Core.init(allocator, .{ .voices = 1, .clips = 1 });
+    defer stopper.deinit(allocator);
+    const loud = try testClip(&stopper, allocator, &constFrames(4096, .{ 0.25, 0.25 }), .{});
+    testPlay(&stopper, 0, loud, .{ .pan = 1, .loop = true });
+    stopper.mix(out[0..16]);
+    _ = stopper.apply(.{ .stop = @fromBackingInt(0) }, 1);
+    stopper.mix(&out);
+    for (out[0 .. fade_frames - 1]) |f| try std.testing.expectEqual(@as(f32, 0), f[0]);
+    try std.testing.expect(out[1][1] > 0);
+}
+
+test "pan: a panned voice on a routed bus keeps its pan through the submix" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 1, .clips = 1, .insert_buses = 1 });
+    defer core.deinit(allocator);
+    const clip = try testClip(&core, allocator, &constFrames(64, .{ 0.25, 0.25 }), .{});
+    core.routing[0].routed = true;
+    var out: [8]Frame = undefined;
+    testPlay(&core, 0, clip, .{ .pan = -1 });
+    core.mix(&out);
+    core.finishRouted(&out);
+    for (out[0..4]) |f| {
+        try std.testing.expectEqual(@as(f32, 0), f[1]);
+        try std.testing.expect(f[0] > 0.35);
+    }
+}
+
 test "command ring wraps in FIFO order and counts drops" {
     var commands: Commands = .{
         .read = .init(std.math.maxInt(usize) - 2),
@@ -1918,6 +2128,61 @@ test "threaded callback drains commands while the producer publishes clips" {
     // The producer allocates one buffer per published clip after the four pool allocations (clips, their reload
     // generations, streams, buses).
     try std.testing.expectEqual(@as(usize, clip_capacity + 4), counting.allocations);
+}
+
+test "threaded callback pans voices while the producer changes pan through setVoice" {
+    const Stress = struct {
+        mixer: *Mixer,
+        done: std.atomic.Value(bool) = .init(false),
+        saw_final: std.atomic.Value(bool) = .init(false),
+
+        fn write(self: *@This(), frames: []const Frame) bool {
+            for (frames) |frame| {
+                std.debug.assert(std.math.isFinite(frame[0]) and std.math.isFinite(frame[1]));
+                std.debug.assert(@abs(frame[0]) <= 1 and @abs(frame[1]) <= 1);
+                if (frame[0] == 0 and @abs(frame[1] - 0.25 * std.math.sqrt2) < 1e-4) self.saw_final.store(true, .release);
+            }
+            return true;
+        }
+
+        fn consume(self: *@This()) void {
+            while (!self.done.load(.acquire)) self.mixer.render(32, self, write);
+            self.mixer.render(fade_frames + chunk_frames + 1, self, write);
+        }
+    };
+
+    var mixer: Mixer = .{
+        .allocator = std.testing.allocator,
+        .core = try Core.init(std.testing.allocator, .{ .voices = 8, .clips = 2 }),
+        .stream = undefined,
+    };
+    defer mixer.core.deinit(std.testing.allocator);
+    var stress: Stress = .{ .mixer = &mixer };
+    const clip = try testClip(&mixer.core, std.testing.allocator, &.{.{ 0.0625, 0.0625 }}, .{});
+    const consumer = try std.Thread.spawn(.{}, Stress.consume, .{&stress});
+    {
+        defer consumer.join();
+        defer stress.done.store(true, .release);
+        for (0..20_000) |i| {
+            const handle = (try mixer.play(clip, .{ .loop = true, .pan = -1 })) orelse continue;
+            for (0..8) |k| {
+                const pan = @as(f32, @floatFromInt((i + k * 5) % 21)) / 10 - 1;
+                _ = try mixer.setVoice(handle, .{ .pan = if (k == 7) std.math.nan(f32) else pan });
+            }
+            _ = mixer.stop(handle);
+        }
+        const final = try testClip(&mixer.core, std.testing.allocator, &.{.{ 0.25, 0.25 }}, .{});
+        while (!mixer.stopAll()) std.atomic.spinLoopHint();
+        const handle = while (true) {
+            if (try mixer.play(final, .{ .loop = true, .pan = -1 })) |h| break h;
+            std.atomic.spinLoopHint();
+        };
+        while (!(try mixer.setVoice(handle, .{ .pan = 1 }))) std.atomic.spinLoopHint();
+        // The panned final voice is audible once the callback has applied its commands.
+        var spins: usize = 0;
+        while (!stress.saw_final.load(.acquire) and spins < 200_000_000) : (spins += 1) std.atomic.spinLoopHint();
+    }
+    try std.testing.expect(stress.saw_final.load(.acquire));
 }
 
 test "threaded callback swaps clips while the producer reloads and reclaims them" {
@@ -2397,9 +2662,9 @@ test "seeks in damaged multi-page files fail instead of aborting, as loop probes
     for (pinned) |case| _ = try exerciseDamaged(allocator, case.file, case.seed);
 
     var counts = [_]usize{ 0, 0, 0 };
-    for (0..300) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.multipage44, seed))] += 1;
-    for (0..60) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.stereo44, seed))] += 1;
-    for (0..60) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.mono48, seed))] += 1;
+    for (0..300) |seed| counts[@backingInt(try exerciseDamaged(allocator, fixtures.multipage44, seed))] += 1;
+    for (0..60) |seed| counts[@backingInt(try exerciseDamaged(allocator, fixtures.stereo44, seed))] += 1;
+    for (0..60) |seed| counts[@backingInt(try exerciseDamaged(allocator, fixtures.mono48, seed))] += 1;
     for (counts) |count| try std.testing.expect(count > 0);
 }
 

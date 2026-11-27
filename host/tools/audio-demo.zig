@@ -4,7 +4,8 @@
 //!   zig build audio-demo -- --check                    headless: SDL's dummy driver, asserts the streams advanced
 //!   zig build audio-demo -- --bench [FILE.ogg] [--loop-start FRAME]   mixer cost per 1,024-frame chunk with a stream playing
 //!   zig build audio-demo -- --inserts [--seconds N]    play bus inserts: music under a low-pass sweep, then ducked by a voice
-//!   (--check also runs the inserts check headless: it measures the low-pass cut and the duck depth and asserts both)
+//!   (--check also runs the inserts check headless: it measures the low-pass cut and the duck depth and asserts both,
+//!   and the pan check: a tone panned hard left, hard right and centre, with the L and R peaks asserted)
 const std = @import("std");
 const host = @import("gk_host");
 const fixtures = @import("audio_fixtures");
@@ -61,6 +62,7 @@ fn run(gpa: std.mem.Allocator, mode: Mode, bytes: ?[]const u8, seconds: f32, loo
         .check => {
             try check(mixer);
             try insertsCheck(gpa);
+            try panCheck(gpa);
         },
         .bench => try bench(mixer, bytes, loop_start),
         .play => try play(mixer, bytes, seconds, loop_start),
@@ -151,6 +153,35 @@ fn insertsCheck(gpa: std.mem.Allocator) !void {
     if (@abs(recovered) > 0.5) return error.DuckDidNotRecover;
     if (mixer.insertFaults() != 0 or mixer.droppedCommands() != 0) return error.AudioFailed;
     std.debug.print("audio-demo inserts check: ok, low-pass at 1 kHz cut 8 kHz by {d:.1} dB and kept 1 kHz within {d:.1} dB; duck depth {d:.2} dB, recovered to {d:.2} dB\n", .{ cut, -kept, ducked, recovered });
+}
+
+/// Headless: a 0.5-peak tone (mono source, upmixed) panned hard left, then hard right through `setVoice`, then centred.
+fn panCheck(gpa: std.mem.Allocator) !void {
+    const mixer = try audio.Mixer.init(gpa, .{ .clips = 1, .voices = 2 });
+    defer mixer.deinit();
+    var tone: [4800]f32 = undefined;
+    for (&tone, 0..) |*v, i| v.* = 0.5 * @sin(2 * std.math.pi * 100 * @as(f32, @floatFromInt(i)) / 4800);
+    const clip = try mixer.loadPcm(.{ .format = sdl.SDL_AUDIO_F32, .channels = 1, .freq = audio.sample_rate }, std.mem.sliceAsBytes(&tone), .{});
+    const voice = (try mixer.play(clip, .{ .loop = true, .pan = -1 })).?;
+    var window: [4800]audio.Frame = undefined;
+    var settle: [4800]audio.Frame = undefined;
+    var peaks: [3][2]f32 = undefined;
+    for (&peaks, [_]f32{ -1, 1, 0 }) |*peak, pan| {
+        _ = try mixer.setVoice(voice, .{ .pan = pan });
+        mixer.renderOffline(&settle); // past the 3 ms ramp
+        mixer.renderOffline(&window);
+        peak.* = .{ 0, 0 };
+        for (window) |f| {
+            peak[0] = @max(peak[0], @abs(f[0]));
+            peak[1] = @max(peak[1], @abs(f[1]));
+        }
+    }
+    const near = 0.5 * std.math.sqrt2;
+    if (peaks[0][1] != 0 or @abs(peaks[0][0] - near) > 0.005) return error.PanHardLeftWrong;
+    if (peaks[1][0] != 0 or @abs(peaks[1][1] - near) > 0.005) return error.PanHardRightWrong;
+    if (@abs(peaks[2][0] - 0.5) > 0.005 or @abs(peaks[2][1] - 0.5) > 0.005) return error.PanCentreNotUnity;
+    if (mixer.droppedCommands() != 0) return error.AudioFailed;
+    std.debug.print("audio-demo pan check: ok, hard left L {d:.3} R {d:.3}, hard right L {d:.3} R {d:.3}, centre L {d:.3} R {d:.3} (tone peak 0.5)\n", .{ peaks[0][0], peaks[0][1], peaks[1][0], peaks[1][1], peaks[2][0], peaks[2][1] });
 }
 
 /// Audible: the music under a low-pass sweep (20 kHz down to 300 Hz and back), then ducked by a voice tone.
