@@ -191,6 +191,9 @@ pub const ParticleInstance = extern struct {
     /// Vertical scale. 0 means the same as `scale`, so a zeroed record stays uniform; a negative value flips
     /// vertically.
     scale_y: f32 = 0,
+    /// Bits 0..7: the per-instance amount 0..255 of a layer with a non-default `ParticleLayer.material`, the role
+    /// `SpriteInstance.flash` plays for sprites (a material mixes it into its own amount). Ignored by the default
+    /// shader. The other 24 bits are reserved and must be 0.
     reserved: u32 = 0,
 
     pub const flip_x: u8 = 1;
@@ -256,6 +259,12 @@ pub const ParticleLayer = struct {
     tint: draw.Color = white,
     /// Unrotated quads round their edges to target pixels like `SpriteLayer.snap`; rotated ones round the anchor.
     snap: bool = false,
+    /// The layer's material (docs/host.md, "Sprite materials"): the built-ins and registered custom shaders draw
+    /// particles as they draw sprites. `ParticleInstance.tint` is the source tint (the layer tint times it), the low
+    /// byte of `ParticleInstance.reserved` is the per-instance amount that `SpriteInstance.flash` is for sprites, and
+    /// the quads grow by `material.pad` texels. Alpha-family blends only, like `SpriteLayer.material`; the same
+    /// errors (`UnknownMaterial`, `UnsupportedMaterialBlend`). UI effect nodes (`UiParticles`) always draw the default.
+    material: Material = .default,
 };
 
 const black: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
@@ -3680,6 +3689,11 @@ pub const Drawer = struct {
 
     fn particleLayer(drawer: *Drawer, layer: ParticleLayer, sample: batch.Sample) !void {
         const base = try drawer.reserveInstances(layer, &drawer.particle_count) orelse return;
+        if (layer.material.id != .default) {
+            try drawer.useMaterial(&layer.material, layer.blend, true);
+            drawer.last_material = null;
+        }
+        defer drawer.batch.material = 0;
         const index: u32 = @intCast(drawer.particle_draws.items.len);
         drawer.particle_draws.appendAssumeCapacity(.{ .layer = layer, .base = base });
         drawer.batch.particleRun(layer.sheet.texture, spriteSampleFor(layer.sheet.texture, layer.filter, sample), layer.blend == .straight_alpha, index);
@@ -5189,6 +5203,7 @@ pub const Drawer = struct {
         for (drawer.particle_draws.items) |d| {
             digest.add(textures.of(d.layer.sheet.texture.handle));
             digest.value(.{ d.base, d.layer.origin, d.layer.scale, d.layer.blend, d.layer.tint, d.layer.snap }, 64);
+            if (d.layer.material.id != .default) digest.material(&textures, d.layer.material);
             digest.add(d.layer.instances.len);
             for (d.layer.instances) |instance| digest.value(instance, 64);
         }

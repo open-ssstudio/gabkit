@@ -110,6 +110,10 @@ const Sim = struct {
     sprites: Sprites,
     watcher: particles.Watcher,
     sys: particles.System,
+    /// Owners of the sample hooks registered below, so effects can say `.custom = "spiral"`, `"swirl"` or `"shake"`.
+    spiral: particles.examples.Spiral = .{},
+    swirl: particles.examples.Swirl = .{},
+    shake: particles.examples.Turbulence = .{},
     watch: bool,
     centre_handle: particles.Handle = particles.Handle.none,
     idle: f32 = 0,
@@ -126,6 +130,13 @@ const Sim = struct {
         errdefer s.watcher.deinit();
         s.sys = try particles.System.init(a, .{ .max_particles = max_particles, .max_emitters = max_emitters, .sprites = s.sprites.set });
         return s;
+    }
+
+    /// Registers the sample hooks. Called once the Sim sits at its final address (the hooks point at its fields).
+    fn registerHooks(s: *Sim) !void {
+        try s.sys.registerShape("spiral", s.spiral.hook());
+        try s.sys.registerModifier("swirl", s.swirl.hook());
+        try s.sys.registerModifier("shake", s.shake.hook());
     }
 
     fn deinit(s: *Sim) void {
@@ -260,6 +271,7 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
     defer target.deinit();
     var sim = try Sim.init(init.gpa, init.io, o);
     defer sim.deinit();
+    try sim.registerHooks();
     var gfx = try Gfx.init(init.gpa, device, sim.sprites, o.world);
     defer gfx.deinit();
     sim.centre_handle = sim.playAt(centre);
@@ -293,6 +305,7 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     defer if (target) |*t| t.deinit();
     var sim = try Sim.init(a, init.io, o);
     defer sim.deinit();
+    try sim.registerHooks();
     var gfx: ?Gfx = if (device) |dev| try Gfx.init(a, dev, sim.sprites, o.world) else null;
     defer if (gfx) |*g| g.deinit();
     var scratch: [max_particles]particles.Instance = undefined;
@@ -372,6 +385,7 @@ const Window = struct {
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
         w.sim = try Sim.init(window_init.gpa, window_init.io, window_opts);
         errdefer w.sim.deinit();
+        try w.sim.registerHooks();
         w.gfx = try Gfx.init(window_init.gpa, ctx.device, w.sim.sprites, window_opts.world);
     }
 

@@ -1220,7 +1220,8 @@ Fence waits run outside the measured interval.
 ### Sprite materials
 
 A **material** is a fragment shader plus a 64-byte parameter block. It applies to a `Sprite` (`Sprite.material`, a
-pointer) or to a whole `SpriteLayer` (`SpriteLayer.material`, by value); null or `.default` is today's sprite shader,
+pointer), to a whole `SpriteLayer` (`SpriteLayer.material`, by value) or to a whole instanced `ParticleLayer`
+(`ParticleLayer.material`, by value, [below](#particle-layer-materials)); null or `.default` is today's sprite shader,
 bit for bit. Materials are opt-in and a game that never asks pays nothing: no pipelines, no table, no extra
 uniform. They are for what a colour tint cannot do (flash, outline, dissolve, palette swap), not for per-pixel
 lighting.
@@ -1405,7 +1406,7 @@ pub const ParticleInstance = extern struct {
 ```
 
 `ParticleLayer` has `sheet`, `instances`, `origin`, `scale`, `blend`, `filter`, `tint` and `snap` with the meaning they
-have in `SpriteLayer`, and neither `flash` nor `revision`. `spriteLayer`'s validation applies: the blend must be
+have in `SpriteLayer`, plus a `material` ([below](#particle-layer-materials)); it has neither `flash` nor `revision`. `spriteLayer`'s validation applies: the blend must be
 `straight_alpha`, `premultiplied_alpha`, `additive` or `additive_premultiplied`, the sheet texture an array, `origin`
 and `scale` finite; an empty slice draws nothing. Blend is per layer, so a frame that mixes blends draws one particle
 layer per blend, in paint order.
@@ -1421,6 +1422,32 @@ so keep the two in step. With rotation 0 the quad matches `sprite-instanced.vert
 with a rotation, `snap` rounds the pivot anchor to a whole pixel and the quad then turns about it unsnapped (within half
 a pixel of the unsnapped position; this is not `Batch.quad`'s rounding of a rotated sprite's top-left corner). It adds
 two pipelines, premultiplied-over and straight-over, beside the instanced pair, created in `Set.init` so warm covers them.
+
+#### Particle layer materials
+
+`ParticleLayer.material` (default `.default`) draws the layer through a built-in or registered custom material, the
+same ones sprites use ([Sprite materials](#sprite-materials)); `host.particles.View.material` passes it through
+`particleLayers`. The default is byte-identical to a layer without the field: it keeps `sprite-particle.vert`, whose
+artifacts did not change.
+
+- **Shader contract.** A material layer uses `sprite-particle-material.vert`, a copy of the particle vertex shader that also
+  writes the material ABI's `region` varying (location 4) and grows the quad by `Material.pad` texels like
+  `sprite-instanced.vert` built with `GABKIT_MATERIAL`. It feeds the *same* material fragment shaders as sprites,
+  so the ABI (`material_abi`, 1) did not change, no consumer shader needs recompiling, and `shaders.sh --material` output
+  stays valid. The blend code in `mode.x` and the page in `mode.w` are the sprite ones.
+- **Per-instance values.** `ParticleInstance.tint` is the material's *source tint* (straight RGBA, premultiplied by the
+  shader for the premultiplied blends, times `ParticleLayer.tint`), like a sprite's tint. The low byte of
+  `ParticleInstance.reserved` (0..255) is the per-instance amount that `SpriteInstance.flash` is for sprites: a material
+  mixes it into its own `amount` / `threshold`; the remaining 24 bits stay 0. The default shader ignores `reserved`.
+  `host.particles` writes 0 there, so a layer-wide material amount works as is, and a game that fills its own records
+  can drive a per-particle flash or dissolve. The flash colour of a built-in comes from the material, as for a sprite layer.
+- **Pipelines.** Registering a material (`enableMaterials`, `registerMaterial`) builds the particle variant beside the
+  sprite ones, for the rgba, HDR and swapchain formats, so it honours the no-pipeline-mid-frame rule (R1) and
+  `gpu_counters.violations` stays 0.
+- **Errors and limits.** Alpha-family blends only, the same `error.UnsupportedMaterialBlend` and `error.UnknownMaterial`
+  as sprites (a custom material needs a straight variant for a `straight_alpha` layer). A non-default material layer breaks
+  a run like a sprite layer and counts a switch in `Stats.material_switches`; the frame digest includes the material of
+  such a layer only, so frames without one digest as before. UI effect nodes (`UiParticles`) always draw the default.
 
 Particles change every frame, so there is no residency: each slot owns a second storage buffer (`particles`) with its
 staging buffer, grown to a power of two at frame boundaries, and every frame stages all particle layers back to back,

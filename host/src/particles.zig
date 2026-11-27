@@ -36,6 +36,9 @@ pub const View = struct {
     origin: [2]f32 = .{ 0, 0 },
     scale: f32 = 1,
     diag: ?*Diag = null,
+    /// The material `particleLayers` gives every layer it returns (`gpu.ParticleLayer.material`); `world` and
+    /// `spriteInstances` ignore it. The per-instance amount stays 0 (`gk_particles` instances carry none).
+    material: gpu.Material = .default,
 };
 
 /// The host blend for an effect blend on a page of the given alpha mode. `alpha` and `additive` follow the page;
@@ -204,6 +207,7 @@ pub fn particleLayers(layers: *[layer_blends.len]gpu.Layer, out: []gpu.ParticleI
             .origin = view.origin,
             .scale = view.scale,
             .blend = blend,
+            .material = view.material,
         } };
         n += w;
         used += 1;

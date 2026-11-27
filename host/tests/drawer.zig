@@ -2138,6 +2138,8 @@ fn particleWorldSprite(sheet: gpu.SpriteSheet, layer: gpu.ParticleLayer, inst: g
             .src = .{ .x = if (flip) sx + w else sx, .y = @floatFromInt(r.y), .w = if (flip) -w else w, .h = h },
             .dst = .{ .x = cx - w * kx / 2, .y = cy - h * ky / 2, .w = w * kx, .h = h * ky },
             .tint = tint,
+            // The material amount a particle carries (`ParticleInstance.reserved` bits 0..7) is the sprite's flash weight.
+            .flash = .{ .r = 255, .g = 255, .b = 255, .a = @truncate(inst.reserved) },
             .blend = layer.blend,
             .filter = layer.filter,
             .rotation = inst.rotation,
@@ -2180,6 +2182,7 @@ fn expectParticlesMatchWorld(
         frame[i] = .{ .particles = layer };
         for (layer.instances) |inst| {
             world[count] = particleWorldSprite(sheet, layer, inst);
+            if (layer.material.id != .default) world[count].sprite.material = &layers[i].material;
             count += 1;
         }
     }
@@ -3466,6 +3469,130 @@ test "instanced sprite layers draw materials like world sprites" {
     layer.material = materials[0];
     layer.blend = .additive;
     _ = try drawer.render(target, .{ .layers = &.{.{ .sprites = layer }} });
+}
+
+const material_particles = [_]gpu.ParticleInstance{
+    .{ .x = 20, .y = 40, .scale = 1, .region = 0, .tint = tintOf(255, 128, 64, 255) },
+    .{ .x = 36, .y = 44, .scale = 1.5, .region = 1, .tint = tintOf(200, 255, 255, 128), .reserved = 128 },
+    .{ .x = 60, .y = 30, .scale = 2, .region = 2, .tint = tintOf(255, 255, 255, 64), .flags = gpu.ParticleInstance.flip_x },
+    .{ .x = 50, .y = 70, .scale = 1, .region = 4, .tint = tintOf(40, 220, 90, 200), .reserved = 255 },
+    .{ .x = 24, .y = 80, .scale = 1, .region = 3, .reserved = 40 },
+};
+
+fn materialTargets(device: gpu.Device) ![2]gpu.Offscreen {
+    var a = try gpu.Offscreen.init(device, 96, 96);
+    errdefer a.deinit();
+    return .{ a, try gpu.Offscreen.init(device, 96, 96) };
+}
+
+test "particle layers draw materials like world sprites, flash differs from default, and nothing builds mid-frame" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 8 });
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    const lut_pixels = lutPixels();
+    const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
+    defer drawer.releaseTexture(lut);
+    const checker = try drawer.registerMaterial(.{
+        .name = "checker",
+        .fragment = host.shaders.checker,
+        .fragment_array = host.shaders.checker_array,
+        .fragment_straight = host.shaders.checker_straight,
+        .fragment_straight_array = host.shaders.checker_straight_array,
+        .abi = gpu.material_abi,
+        .samplers = 1,
+    });
+    var targets = try materialTargets(device);
+    defer for (&targets) |*t| t.deinit();
+    const violations = gpu.gpu_counters.violations;
+
+    const base: gpu.ParticleLayer = .{ .sheet = sheet, .instances = &material_particles, .filter = .point };
+    const materials = [_]gpu.Material{
+        .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 0),
+        .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 0.5),
+        .tint(.{ .r = 120, .g = 255, .b = 200, .a = 255 }, .multiply),
+        .outline(.{ .r = 0, .g = 255, .b = 255, .a = 255 }, 2),
+        .dissolve(0.3, .{ .r = 255, .g = 255, .b = 0, .a = 255 }, 0.2, 2),
+        .palette(lut, 1),
+        .grayscale(0.7),
+        .custom(checker, CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null),
+    };
+    for (materials, 0..) |m, i| {
+        // Every blend a particle layer allows (the custom checker has all four variants), against the same instances as world sprites.
+        for ([_]gpu.Blend{ .premultiplied_alpha, .straight_alpha, .additive, .additive_premultiplied }) |blend| {
+            var label: [64]u8 = undefined;
+            var layer = base;
+            layer.material = m;
+            layer.blend = blend;
+            try expectParticlesMatchWorld(&drawer, &targets[0], &targets[1], sheet, &.{layer}, try std.fmt.bufPrint(&label, "material {d} {s}", .{ i, @tagName(blend) }), 3, 0);
+        }
+        var layer = base;
+        layer.material = m;
+        layer.origin = .{ 3.5, 9.25 };
+        layer.scale = 1.5;
+        layer.snap = true;
+        try expectParticlesMatchWorld(&drawer, &targets[0], &targets[1], sheet, &.{layer}, "origin, scale and snap", 3, 0);
+    }
+
+    // A built-in material changes the pixels: a full red flash turns every covered pixel red, the default keeps the art.
+    var plain: [target_pixels]u8 = undefined;
+    var red: [target_pixels]u8 = undefined;
+    var layer = base;
+    _ = try renderPixels(&drawer, &targets[0], &.{.{ .particles = layer }}, &plain);
+    layer.material = .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 1);
+    _ = try renderPixels(&drawer, &targets[0], &.{.{ .particles = layer }}, &red);
+    try std.testing.expect(!std.mem.eql(u8, &plain, &red));
+    var reds: usize = 0;
+    for (0..red.len / 4) |i| {
+        const px = red[i * 4 ..][0..4];
+        if (px[0] > 200 and px[1] < 40 and px[2] < 40) reds += 1;
+    }
+    try std.testing.expect(reds > 100);
+    // `.default` is the plain path: an explicit default and an omitted material render the same.
+    layer.material = .default;
+    var again: [target_pixels]u8 = undefined;
+    _ = try renderPixels(&drawer, &targets[0], &.{.{ .particles = layer }}, &again);
+    try std.testing.expectEqualSlices(u8, &plain, &again);
+
+    // Errors: an unregistered id, a custom material without the straight variant, an unsupported blend.
+    layer.material = gpu.Material.custom(@enumFromInt(gpu.materials_first_custom + 5), extern struct { a: [4]f32 }{ .a = .{ 0, 0, 0, 0 } }, 0, null);
+    try std.testing.expectError(error.UnknownMaterial, drawer.render(targets[0], .{ .layers = &.{.{ .particles = layer }} }));
+    const no_straight = try drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .abi = gpu.material_abi, .samplers = 1 });
+    layer.material = gpu.Material.custom(no_straight, CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null);
+    layer.blend = .straight_alpha;
+    try std.testing.expectError(error.UnknownMaterial, drawer.render(targets[0], .{ .layers = &.{.{ .particles = layer }} }));
+    layer.blend = .premultiplied_alpha;
+    _ = try drawer.render(targets[0], .{ .layers = &.{.{ .particles = layer }} });
+    layer.material = materials[0];
+    layer.blend = .replace;
+    try std.testing.expectError(error.UnsupportedSpriteBlend, drawer.render(targets[0], .{ .layers = &.{.{ .particles = layer }} }));
+    try drawer.wait();
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+}
+
+test "headless drawer batches particle materials and digests them only when present" {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 8 });
+    defer headless.deinit();
+    try headless.enableMaterials();
+    const sheet: gpu.SpriteSheet = .{ .texture = .{ .handle = @ptrFromInt(16), .width = 64, .height = 64, .layers = 1 }, .regions = @ptrFromInt(32), .region_count = 1 };
+    const plain: gpu.ParticleLayer = .{ .sheet = sheet, .instances = &material_particles };
+    var layer = plain;
+    _ = try headless.prepare(64, 64, .{ .layers = &.{.{ .particles = plain }} });
+    const base_digest = headless.digest();
+    layer.material = .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 0.5);
+    const stats = try headless.prepare(64, 64, .{ .layers = &.{ .{ .particles = plain }, .{ .particles = layer } } });
+    try std.testing.expectEqual(@as(usize, 2), stats.draws);
+    try std.testing.expectEqual(@as(usize, 1), stats.material_switches);
+    try std.testing.expect(headless.digest() != base_digest);
+    _ = try headless.prepare(64, 64, .{ .layers = &.{.{ .particles = plain }} });
+    try std.testing.expectEqual(base_digest, headless.digest());
+    layer.material = .custom(@enumFromInt(gpu.materials_first_custom), extern struct { a: [4]f32 }{ .a = .{ 0, 0, 0, 0 } }, 0, null);
+    try std.testing.expectError(error.UnknownMaterial, headless.prepare(64, 64, .{ .layers = &.{.{ .particles = layer }} }));
 }
 
 const CheckerParams = extern struct { a: [4]f32, b: [4]f32, cell: [4]f32 };

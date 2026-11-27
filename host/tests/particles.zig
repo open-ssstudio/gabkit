@@ -258,6 +258,12 @@ test "particle layers split by blend in a fixed order and borrow one buffer" {
     // The three layers hold every valid instance, back to back in the one buffer.
     try std.testing.expectEqual(@intFromPtr(&out[1]), @intFromPtr(used[1].particles.instances.ptr));
     try std.testing.expectEqual(@as(u32, 1), diag.unknown_regions);
+    // No material by default; a view's material reaches every layer.
+    for (used) |layer| try std.testing.expect(layer.particles.material.id == .default);
+    const flash: gpu.Material = .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 0.5);
+    const with = adapter.particleLayers(&layers, &out, &list, fakeSet(straight), sheet, .{ .material = flash });
+    try std.testing.expectEqual(@as(usize, 3), with.len);
+    for (with) |layer| try std.testing.expect(layer.particles.material.eql(&flash));
 }
 
 test "particle instance is 32 bytes with the shader's field offsets" {

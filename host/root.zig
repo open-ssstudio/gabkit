@@ -52,6 +52,8 @@ pub const shaders = struct {
     pub const vertex_material = .{ @embedFile("shaders/quad-material.vert.spv"), @embedFile("shaders/quad-material.vert.msl") };
     pub const sprite_instanced_material = .{ @embedFile("shaders/sprite-instanced-material.vert.spv"), @embedFile("shaders/sprite-instanced-material.vert.msl") };
     pub const sprite_instanced = .{ @embedFile("shaders/sprite-instanced.vert.spv"), @embedFile("shaders/sprite-instanced.vert.msl") };
+    /// `sprite_particle` with the sprite-material varyings, the padding and the per-instance weight (`ParticleLayer.material`).
+    pub const sprite_particle_material = .{ @embedFile("shaders/sprite-particle-material.vert.spv"), @embedFile("shaders/sprite-particle-material.vert.msl") };
     pub const sprite_particle = .{ @embedFile("shaders/sprite-particle.vert.spv"), @embedFile("shaders/sprite-particle.vert.msl") };
     pub const glyph = .{ @embedFile("shaders/glyph.frag.spv"), @embedFile("shaders/glyph.frag.msl") };
     /// Soft-mask variants of `sprite_straight`, `sprite_straight_array` and `glyph` (shaders/mask.glsl).
@@ -204,6 +206,7 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "quad-material.vert", "quad.vert" },
         .{ "sprite-instanced-material.vert", "sprite-instanced.vert" },
         .{ "sprite-particle.vert", "sprite-particle.vert" },
+        .{ "sprite-particle-material.vert", "sprite-particle-material.vert" },
         .{ "sprite.frag", "sprite.frag" },
         .{ "sprite-straight.frag", "sprite-straight.frag" },
         .{ "sprite-array.frag", "sprite.frag" },
