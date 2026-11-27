@@ -4732,6 +4732,12 @@ pub const Drawer = struct {
         return if (format == dev.rgba) hook.slot_rgba8 else hook.slot_swapchain;
     }
 
+    /// The format slots a frame effect and the frame stage's copy are built for: RGBA8 (an `Offscreen`, or an RGBA8 swapchain) and the swapchain's.
+    /// The frame stage is never drawn in the HDR slot, so toggling HDR changes nothing for it (it must not re-run any `ensure`).
+    fn frameFormats(drawer: *const Drawer) [hook.slot_count]sdl.SDL_GPUTextureFormat {
+        return .{ dev.rgba, drawer.swapchain_format, sdl.SDL_GPU_TEXTUREFORMAT_INVALID };
+    }
+
     /// Builds what a frame effect draws with, now: `ensure` of the effect's owner inside the frame-boundary marker (its pipelines for the formats
     /// the drawer has built), the renderer's copy pipelines, the reserve for the frame's effect lists, and, with a drawable size in `hint`, the
     /// frame target (and its partner when `hint.chain` is 2 or more) and the effect's `resize` (R1: nothing is created while a frame records).
@@ -4748,7 +4754,7 @@ pub const Drawer = struct {
         std.debug.assert(!drawer.ffx_refreshing); // not from an `ensure` the drawer is calling at a boundary
         if (effect.vtable.passthrough) return error.PassthroughOffWorld;
         if (drawer.headless) return;
-        const formats = drawer.postFormats();
+        const formats = drawer.frameFormats();
         const entry: *PreparedFrameEffect = for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
             if (e.owner == effect.owner) break e;
         } else blk: {
@@ -4785,12 +4791,12 @@ pub const Drawer = struct {
     }
 
     /// At a frame boundary, after the swapchain's format is known: calls `ensure` again for the prepared frame effects (and the renderer's copy
-    /// pipelines) built for other formats. A failure is logged once per owner and format set and never fails the frame: the effect is then
+    /// pipelines) built for another swapchain format (`frameFormats`: turning HDR on or off changes nothing here). A failure is logged once per owner and format set and never fails the frame: the effect is then
     /// skipped and counted (its `draw` finds no pipeline for the format).
     fn refreshFrameEffects(drawer: *Drawer) void {
         if (drawer.headless) return;
         if (drawer.ffx_prepared_count == 0 and !drawer.ffx.copy_ready) return;
-        const formats = drawer.postFormats();
+        const formats = drawer.frameFormats();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         drawer.ffx_refreshing = true;
@@ -4840,7 +4846,7 @@ pub const Drawer = struct {
         }
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        try drawer.ffx.ensureCopy(drawer.device, drawer.postFormats());
+        try drawer.ffx.ensureCopy(drawer.device, drawer.frameFormats());
         try drawer.ffx.makeSnapshot(drawer.device, slot, size[0], size[1]);
     }
 
@@ -4922,10 +4928,10 @@ pub const Drawer = struct {
     /// A drawable with no pixels has no stage: its effects are skipped and counted, its captures dropped and counted (a texture of no size
     /// cannot be made, and the frame would fail every time).
     ///
-    /// Targets are tracked **per output kind** (a window's `present`, an `Offscreen`'s `render`): a frame that does not use the stage releases
-    /// them only when no kind that used them is still using them, so `present` with a wipe interleaved with `render(Offscreen)` without effects
-    /// keeps them (a kind that stops rendering altogether keeps them until one of its frames runs without effects, or the drawer's GPU
-    /// objects are released).
+    /// Targets are tracked **per output kind** (a window's `present`, an `Offscreen`'s `render`) by the frame serial each last used the stage at:
+    /// a frame that does not use the stage releases them unless the other kind used them on the frame before, so `present` with a wipe
+    /// interleaved with `render(Offscreen)` without effects keeps them. A kind that stops rendering is no longer waited for after one frame of
+    /// the drawer (any output): the first frame that does not use the stage, whichever kind, then releases the targets.
     fn ensureFrameStage(drawer: *Drawer, target: Target) !void {
         drawer.ffx_use = false;
         const kind: usize = @intFromBool(target.window != null);
@@ -4945,17 +4951,22 @@ pub const Drawer = struct {
         }
         const effects = drawer.ffx_list.items.len;
         if (effects == 0 and !capturing) {
-            drawer.ffx.used_by[kind] = false;
-            if (drawer.ffx.was_used and !drawer.ffx.used_by[0] and !drawer.ffx.used_by[1]) {
-                drawer.ffx.release(drawer.device);
-                drawer.ffx.was_used = false;
+            // This kind does not use the stage now; the targets go when the other kind has not used it on the frame before either (a stage never
+            // used, only prepared, keeps its targets for the first frame that does).
+            const st = &drawer.ffx;
+            const was_used = st.last_used[0] != 0 or st.last_used[1] != 0;
+            st.last_used[kind] = 0;
+            const other = st.last_used[1 - kind];
+            const other_idle = other == 0 or drawer.frame_serial -% other > 1;
+            if (was_used and other_idle) {
+                st.release(drawer.device);
+                st.last_used = .{ 0, 0 };
             }
             return;
         }
-        try drawer.ffx.ensureCopy(drawer.device, drawer.postFormats());
+        try drawer.ffx.ensureCopy(drawer.device, drawer.frameFormats());
         try drawer.ffx.ensure(drawer.device, target.width, target.height, target.format, effects >= 2);
-        drawer.ffx.was_used = true;
-        drawer.ffx.used_by[kind] = true;
+        drawer.ffx.last_used[kind] = drawer.frame_serial;
         drawer.ffx_use = true;
         // The effects size what they own for this frame, at the boundary (never while recording); one whose `resize` fails is skipped and counted.
         for (drawer.ffx_list.items) |*ref| {
@@ -4978,6 +4989,14 @@ pub const Drawer = struct {
         const a = st.a.?;
         const out = output.texture.?;
         const format_slot = frameSlot(output.format);
+        // The slot must name the pipelines of the output's own format: the renderer's copy and every prepared effect were built for it (an
+        // RGBA8 swapchain has no swapchain slot, so a slot chosen by output kind instead of format would find nothing here).
+        std.debug.assert(st.copy.built[format_slot] == output.format);
+        if (std.debug.runtime_safety) for (drawer.ffx_list.items) |ref| {
+            for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |e| {
+                if (e.owner == ref.owner) std.debug.assert(e.formats[format_slot] == output.format);
+            }
+        };
         // A window frame whose acquired size is not the size it was composed at (a resize the events had not reported) cannot chain: the effects
         // are skipped and counted, and the picture is copied as it is.
         const fits = output.width == st.width and output.height == st.height;
@@ -6717,12 +6736,17 @@ pub const HeadlessDrawer = struct {
         return h.inner.prepareFrameEffect(effect, hint);
     }
 
+    /// See `Drawer.releaseFrameEffect`: nothing was built or remembered on a headless drawer (a no-op, safe to call for symmetry).
+    pub fn releaseFrameEffect(h: *HeadlessDrawer, owner: *anyopaque) void {
+        h.inner.releaseFrameEffect(owner);
+    }
+
     /// See `Drawer.prepareSnapshot`: validates the slot and size; there is no texture to make.
     pub fn prepareSnapshot(h: *HeadlessDrawer, slot: usize, size: [2]u32) !void {
         return h.inner.prepareSnapshot(slot, size);
     }
 
-    /// See `Drawer.captureFrame`: ignored (nothing is captured).
+    /// See `Drawer.captureFrame`: answers the same errors (a slot never prepared is `error.SnapshotNotPrepared`); nothing is captured.
     pub fn captureFrame(h: *HeadlessDrawer, slot: usize) !void {
         return h.inner.captureFrame(slot);
     }

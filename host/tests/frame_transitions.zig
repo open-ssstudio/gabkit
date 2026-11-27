@@ -633,6 +633,87 @@ test "interleaved render and present: a frame of the other output kind does not 
     try std.testing.expect(rig.drawer.ffx.a == null);
 }
 
+test "a frame of an Offscreen after the window's format is known still runs in the RGBA8 slot" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    const win = try Window.open(rig.device);
+    defer win.close();
+    var offscreen = try gpu.Offscreen.init(rig.device, win.w, win.h);
+    defer offscreen.deinit();
+    var wipe: EdgeWipe = .{};
+    defer wipe.deinit(rig.device);
+    defer rig.drawer.releaseFrameEffect(&wipe);
+    const s: EdgeWipe.Settings = .{ .progress = 0.5 };
+    const list = [_]gpu.FrameEffect{wipe.effect(&s)};
+    try rig.drawer.prepareFrameEffect(list[0], .{});
+    try rig.drawer.prepareSnapshot(0, .{ win.w, win.h });
+    try rig.drawer.captureFrame(0);
+    _ = try win.present(&rig.drawer, &old_scene, &.{});
+    // The swapchain's format is known now (BGRA here): an offscreen frame must still pick the RGBA8 slot and draw the wipe with it. The drawer
+    // asserts that the slot's pipelines were built for the output's format, so choosing the slot by "a swapchain format exists" aborts here.
+    const layers = [_]gpu.Layer{.{ .world = &new_scene }};
+    const stats = try modkit.composed(&rig.drawer, offscreen, .{ .clear = clear, .layers = &layers, .frame_effects = &list });
+    try std.testing.expectEqual(@as(usize, 1), stats.frame_effects);
+    try std.testing.expectEqual(@as(usize, 0), stats.frame_effects_skipped);
+    try std.testing.expect(stats.frame_passes >= 1);
+}
+
+test "turning HDR on does not run any prepared frame effect's ensure again; a swapchain format change does" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    const bgra8: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    const srgb: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+    var sized: Sized = .{};
+    defer sized.pipes.deinit(rig.device);
+    defer rig.drawer.releaseFrameEffect(&sized);
+    const settings: Sized.Settings = .{};
+    try rig.drawer.prepareFrameEffect(gpu.hookpost.frameEffect(Sized, &sized, &settings, 0), .{});
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra8 });
+    const ensured = sized.ensured;
+    try std.testing.expect(ensured >= 2); // the prepare call, then the boundary that learned the format
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra8 });
+    if (!rig.drawer.hdr_ready) return error.SkipZigTest; // no RGBA16F render target on this device
+    try std.testing.expectEqual(ensured, sized.ensured);
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = srgb });
+    try std.testing.expectEqual(ensured + 1, sized.ensured);
+}
+
+test "a kind that stops rendering is not waited for: the targets go after one frame of the drawer without the stage" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    const win = try Window.open(rig.device);
+    defer win.close();
+    var wipe: EdgeWipe = .{};
+    defer wipe.deinit(rig.device);
+    defer rig.drawer.releaseFrameEffect(&wipe);
+    var offscreen = try gpu.Offscreen.init(rig.device, win.w, win.h);
+    defer offscreen.deinit();
+    const s: EdgeWipe.Settings = .{ .progress = 0.5 };
+    const list = [_]gpu.FrameEffect{wipe.effect(&s)};
+    const layers = [_]gpu.Layer{.{ .world = &new_scene }};
+    try rig.drawer.prepareFrameEffect(list[0], .{});
+    try rig.drawer.prepareSnapshot(0, .{ win.w, win.h });
+    try rig.drawer.captureFrame(0);
+    _ = try win.present(&rig.drawer, &old_scene, &.{});
+    // The offscreen kind uses the stage once, then only window frames without effects follow.
+    _ = try modkit.composed(&rig.drawer, offscreen, .{ .clear = clear, .layers = &layers, .frame_effects = &list });
+    try std.testing.expect(rig.drawer.ffx.a != null);
+    _ = try win.present(&rig.drawer, &new_scene, &.{}); // the offscreen kind used it on the frame before: kept
+    try std.testing.expect(rig.drawer.ffx.a != null);
+    _ = try win.present(&rig.drawer, &new_scene, &.{});
+    try std.testing.expect(rig.drawer.ffx.a == null and rig.drawer.ffx.b == null);
+    // Created again for a later use, at its boundary.
+    _ = try modkit.composed(&rig.drawer, offscreen, .{ .clear = clear, .layers = &layers, .frame_effects = &list });
+    try std.testing.expect(rig.drawer.ffx.a != null);
+    // And an offscreen frame without effects, with no window use on record, releases at once.
+    _ = try modkit.composed(&rig.drawer, offscreen, .{ .clear = clear, .layers = &layers });
+    try std.testing.expect(rig.drawer.ffx.a == null);
+}
+
 test "the partner target is made for a chain of two, not before" {
     const a = std.testing.allocator;
     const rig = try Rig.init(a, size, size);
@@ -717,6 +798,7 @@ test "the wipe skips a pipeline built for another format than the target's" {
 const Sized = struct {
     pipes: gpu.hookpost.FullscreenPipes = .{},
     resized: u32 = 0,
+    ensured: u32 = 0,
     last: [2]u32 = .{ 0, 0 },
     last_stage: gpu.hookpost.Stage = .final,
     fail: bool = false,
@@ -735,6 +817,7 @@ const Sized = struct {
     }
 
     pub fn ensure(self: *Sized, p: *const gpu.hookpost.EnsureParams) !void {
+        self.ensured += 1;
         try self.pipes.ensure(p, host.shaders.post_copy, 1, 0, &.{ gpu.hookpost.slot_rgba8, gpu.hookpost.slot_swapchain });
     }
 
@@ -852,6 +935,8 @@ test "headless and GPU drawers answer the snapshot calls alike, and a digest aft
     try headless.captureFrame(1);
     headless.releaseSnapshot(1);
     try std.testing.expectError(error.SnapshotNotPrepared, headless.captureFrame(1));
+    var never_prepared: u8 = 0;
+    headless.releaseFrameEffect(&never_prepared); // a no-op, like the GPU drawer's for an owner it never saw
 
     const rig = try Rig.init(a, size, size);
     defer rig.deinit(a);

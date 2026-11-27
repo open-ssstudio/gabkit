@@ -1923,9 +1923,10 @@ the one before wrote; the last writes the primary or swapchain target, every pix
 (returns false, or is skipped as below) leaves the chain's picture unchanged, and if nothing wrote the target a pixel-exact copy does, so **the output is always written**. The
 targets are created only for a frame that uses the stage, at the frame boundary (`Drawer.prepareFrameEffect` or the start of the frame; `warm` does not make them), kept while the stage is used, and
 released when no output kind uses the stage any more. A target a prepare call made waits for its first use. The partner is made for a chain of two or more effects (the frame's own count,
-or `FrameHint.chain` at prepare), not for one. **Release is per output kind:** a window's `present` and an `Offscreen`'s `render` each remember whether their last frame used the stage, and an unused frame
-releases the targets only when neither kind does, so `present` with a wipe interleaved with `render(Offscreen)` without effects keeps them (a kind that stops rendering altogether keeps them until one
-of its frames runs without effects, or the GPU objects are released). Two kinds using the stage at different sizes still remake them for each other. A drawable with no pixels (a minimised window) has
+or `FrameHint.chain` at prepare), not for one. **Release is per output kind:** a window's `present` and an `Offscreen`'s `render` each remember the frame their last use of the stage was on, and an unused frame
+releases the targets unless the other kind used them on the frame before, so `present` with a wipe interleaved with `render(Offscreen)` without effects keeps them. A kind that stops rendering is not
+waited for beyond that one frame: the first frame that does not use the stage (of either kind) after it releases the targets. A pattern of presents with several offscreen renders between them therefore
+remakes the targets at each present (at the boundary, never mid-frame): give the wipe a frame of its own in such a loop, or keep the effect on every frame of one kind. Two kinds using the stage at different sizes or formats (an `Offscreen` is RGBA8, a window has the swapchain's) still remake them for each other. A drawable with no pixels (a minimised window) has
 no stage: its effects are skipped and counted, its captures dropped and counted. With an empty list and no capture there is no target, no pass, no digest value, and the frame
 is byte for byte what it was (the identity test and the 31-shot comparison). `present` and `render(Offscreen)` share the path; a `HeadlessDrawer` takes the same list, hashes the records and
 counts `Stats.frame_effects` for the effects that accept (it predicts no passes).
@@ -1933,9 +1934,10 @@ counts `Stats.frame_effects` for the effects that accept (it predicts no passes)
 **The frame snapshot.** `drawer.prepareSnapshot(slot, .{ w, h })` (slots `0` to `gpu.snapshot_slots - 1`, `error.BadSnapshotSlot` past that) makes an RGBA8 texture at a frame boundary (R1: nothing is created while a
 frame records), `drawer.captureFrame(slot)` asks for the frame **at the end of the next frame**: the layers' picture, before the frame effects, so a transition's "old screen" is exactly what the
 player saw (`error.SnapshotNotPrepared` for a slot with no texture). It is written by a render pass with the renderer's pixel-exact copy shader, not a texture-to-texture copy, so a BGRA swapchain
-format is not reinterpreted. `drawer.releaseSnapshot(slot)` is the game's to call (and `Drawer.deinit` releases what is left); the drawer never frees a snapshot on its own. Effects get the
+format is not reinterpreted. A snapshot is RGBA8 UNORM, so it is exact for the default RGBA8 and BGRA8 UNORM drawables; a game that sets an sRGB or 10-bit swapchain itself gets a copy through that
+format (an sRGB frame target is sampled decoded to linear, a 10-bit one quantized to 8 bits), not the pixels the screen showed. `drawer.releaseSnapshot(slot)` is the game's to call (and `Drawer.deinit` releases what is left); the drawer never frees a snapshot on its own. Effects get the
 snapshots in `PassParams.snapshots` (`null` for a slot that is empty, never captured or not the frame's size), so a custom effect reads the old picture the same way the built-in does.
-The headless drawer has the same calls and answers the same errors; it only tracks which slots are prepared.
+The headless drawer has the same calls (`prepareFrameEffect`, `releaseFrameEffect` as a no-op, `prepareSnapshot`, `captureFrame`, `releaseSnapshot`) and answers the same errors; it only tracks which slots are prepared.
 
 **Resize.** The frame target follows the drawable's size and format at every frame boundary (it is remade there, never mid-frame). A snapshot keeps the size it was made at. When the drawable's size
 differs from a snapshot's, the snapshot is **not offered**: an effect that needs it is skipped and counted (`Stats.frame_effects_skipped`), the live frame shows, and a capture still pending for it
@@ -1944,7 +1946,7 @@ is dropped and counted (`Stats.frame_captures_skipped`). The game decides what a
 or whose snapshot was released, is likewise skipped and counted, never created while recording.
 
 **Prepared effects and the swapchain's format.** `prepareFrameEffect` registers the owner (`Drawer.frame_effect_capacity`, 16, at once; `error.FrameEffectRegistryFull` beyond; the same address again
-replaces the entry), and at every later boundary (`present`, `warm`) the drawer calls the owner's `ensure` again when the swapchain's format changed, as it does for composite overrides: a wipe prepared before
+replaces the entry), and at every later boundary (`present`, `warm`) the drawer calls the owner's `ensure` again when the **swapchain's format** changed (and only then: turning HDR on or off does not, since the frame stage is never drawn in the HDR slot), as it does for composite overrides: a wipe prepared before
 the first present (the format is not known yet) or after a format change is built at that boundary, never while recording. A failing `ensure` is logged once per owner and format set and the effect is skipped
 and counted. `EdgeWipe.draw` also gives up (skipped and counted) when its pipeline was built for another format than the target's. **The owner calls `drawer.releaseFrameEffect(owner)` before it is freed**
 (its `deinit` cannot reach the drawer; a no-op for an owner never prepared).

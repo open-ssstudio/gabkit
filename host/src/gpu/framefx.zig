@@ -8,7 +8,10 @@ const dev = @import("device.zig");
 const hook = @import("hook.zig");
 const hookpost = @import("hookpost.zig");
 
-/// A snapshot slot: an RGBA8 texture the game made (`prepareSnapshot`) at a size, whether a capture is queued, and whether it holds a frame.
+/// A snapshot slot: an RGBA8 UNORM texture the game made (`prepareSnapshot`) at a size, whether a capture is queued, and whether it holds a frame.
+/// The capture is exact for an RGBA8 or BGRA8 UNORM drawable (the default). A game that sets an sRGB or 10-bit swapchain itself gets a copy
+/// through that format (an sRGB frame target is sampled decoded to linear, a 10-bit one is quantized to 8 bits) into the UNORM texture: not the
+/// pixels the screen showed, and the loss is visible in dark gradients. Snapshots in other formats are not built.
 pub const Snapshot = struct {
     texture: ?*sdl.SDL_GPUTexture = null,
     width: u32 = 0,
@@ -27,10 +30,9 @@ pub const State = struct {
     width: u32 = 0,
     height: u32 = 0,
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
-    /// A frame used the stage and no kind has stopped yet: the targets are released once, by the frame that leaves no kind using them.
-    was_used: bool = false,
-    /// Which output kinds (0: an `Offscreen`'s `render`, 1: a window's `present`) used the stage on their last frame: the targets go when neither does.
-    used_by: [2]bool = .{ false, false },
+    /// The `Drawer.frame_serial` of the last frame that used the stage, per output kind (0: an `Offscreen`'s `render`, 1: a window's `present`; 0
+    /// is never). The targets go when a frame that does not use the stage finds no other kind that used it on the frame before.
+    last_used: [2]u64 = .{ 0, 0 },
     /// `ensureCopy` has run (the drawer rebuilds the copy pipelines for a new swapchain format from then on).
     copy_ready: bool = false,
     /// Targets made, for tests (the stage allocates nothing in a steady state).
@@ -83,7 +85,7 @@ pub const State = struct {
         return total;
     }
 
-    /// Makes the slot's snapshot texture (RGBA8, `width` x `height`), replacing a texture it held (its capture is gone: `ready` false).
+    /// Makes the slot's snapshot texture (RGBA8 UNORM, `width` x `height`), replacing a texture it held (its capture is gone: `ready` false).
     pub fn makeSnapshot(state: *State, device: dev.Device, slot: usize, width: u32, height: u32) !void {
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
         const texture = try device.image(width, height, 1, dev.rgba, usage, false);
