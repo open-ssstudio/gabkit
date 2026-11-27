@@ -122,6 +122,8 @@ pub const EdgeWipe = struct {
         const record = hp.payloadAs(Record, payload);
         const snapshot = p.snapshots[record.slot] orelse return false;
         const pipe = self.pipes.pipeline(p.format_slot) orelse return false;
+        // Built for another format than the target's (a swapchain format that changed and has not been rebuilt): skipped and counted.
+        if (self.pipes.built[p.format_slot] != p.format) return false;
         const render = hp.begin(p) orelse return false;
         defer sdl.SDL_EndGPURenderPass(render);
         sdl.SDL_BindGPUGraphicsPipeline(render, pipe);
@@ -135,11 +137,6 @@ pub const EdgeWipe = struct {
         sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &record.uniform, @sizeOf(Uniform));
         sdl.SDL_DrawGPUPrimitives(render, 3, 1, 0, 0);
         return true;
-    }
-
-    /// Binds the pipelines of `slot` so SDL tracks them (`Drawer.warm`).
-    pub fn bindAll(self: *const EdgeWipe, pass: *sdl.SDL_GPURenderPass, slot: usize) void {
-        self.pipes.bindAll(pass, slot);
     }
 
     pub fn deinit(self: *EdgeWipe, device: hp.Device) void {

@@ -66,7 +66,8 @@ pub const Stage = enum(u8) {
     /// in pixel-art mode a scaling pass runs first.
     final,
     /// The whole frame after its last layer, UI included (`Frame.frame_effects`): RGBA8 or the swapchain's format (the primary target's) at the
-    /// drawable's size. The last effect writes the drawable. `PostEffect` lists refuse this stage (counted as skipped); `FrameEffect` has it.
+    /// drawable's size. The last effect writes the drawable. `PostEffect` lists refuse this stage (`Drawer.acceptPostEffects` skips it and counts `Stats.post_effects_skipped`;
+    /// `Drawer.preparePostEffect` returns `error.FrameStageEffect`); `FrameEffect` has it. Adding this member breaks a consumer's exhaustive `switch` on `Stage`.
     frame,
 
     /// The effect reads and writes the world target's format (RGBA16F or RGBA8), not RGBA8.
@@ -119,7 +120,8 @@ pub const ResizeParams = struct {
     /// The stage's picture: its size and format (`AcceptParams.size`, `format`, `format_slot`; the numbers the next `draw` gets). A size of
     /// `.{ 0, 0 }` means **release**: the post targets are gone (post went off or the off tier), sent once on that transition to the effects the
     /// frame lists; the effect frees the textures it made for a size (idempotently). An effect whose `accept` merely declines keeps them. It is
-    /// called again with a size when it draws.
+    /// called again with a size when it draws. **The `frame` stage never sends the release**: its `resize` gets the frame's size for each effect the
+    /// frame accepted (and for the effect `prepareFrameEffect` is given a drawable for), and a frame effect frees what it made in its own `deinit`.
     size: [2]u32,
     format: sdl.SDL_GPUTextureFormat,
     format_slot: usize,
@@ -135,7 +137,7 @@ pub const snapshot_slots = 4;
 
 /// What `draw` is given. `draw` records its own render pass(es) on `cmd` (`begin` opens one on `target`, `beginOn` one on a target of the
 /// effect's own), reading `input`, and creates no GPU object. It returns true when it drew; false (a missing pipeline, an unprepared effect)
-/// leaves the chain as it was and is counted in `Stats.post_effects_skipped`. An effect that wrote `target` advances the chain to it; one
+/// leaves the chain as it was and is counted in `Stats.post_effects_skipped` (on the frame stage, `Stats.frame_effects_skipped`). An effect that wrote `target` advances the chain to it; one
 /// with `VTable.passthrough` leaves the chain alone (and `target` is then `input`). A frame encoded more than once (`Drawer.warm`) calls it
 /// again with the same payload.
 pub const PassParams = struct {
@@ -185,7 +187,8 @@ pub const VTable = struct {
     resize: ?ResizeFn = null,
     /// The effect never writes the chain's picture (it draws into targets of its own and publishes them): `draw` is given `input` as `target`,
     /// and it needs no second world-format target made for it. Only for the `hdr_*` stages (`Stage.onWorld`): `preparePostEffect` refuses it
-    /// (`error.PassthroughOffWorld`) and a frame skips it, for `ldr` and `final`.
+    /// (`error.PassthroughOffWorld`) and a frame skips it, for `ldr` and `final`. The `frame` stage refuses it the same way (`prepareFrameEffect`
+    /// returns `error.PassthroughOffWorld`; a frame skips it and counts `Stats.frame_effects_skipped`).
     passthrough: bool = false,
 };
 

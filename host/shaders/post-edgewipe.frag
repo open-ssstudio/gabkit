@@ -37,7 +37,8 @@ void main() {
         if (opts.x > 0.5) {
             vec2 size = vec2(textureSize(strip, 0));
             float t = clamp((dist + misc.x) / misc.x, 0.0, 1.0);
-            bc = texture(strip, vec2(fract(along / (misc.x * size.x / size.y)), t));
+            // An explicit level: this lookup sits in non-uniform control flow, where implicit derivatives are undefined.
+            bc = textureLod(strip, vec2(fract(along / (misc.x * size.x / size.y)), t), 0.0);
             bc.a *= band.a;
         }
         over = mix(top.rgb, bc.rgb, bc.a);

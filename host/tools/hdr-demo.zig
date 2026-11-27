@@ -260,7 +260,8 @@ const Rig = struct {
         try rig.drawer.prepareSnapshot(0, .{ rig.target.width, rig.target.height });
     }
 
-    /// Captures the frame at `t` into snapshot 0 (the wipe's other picture), then lists the wipe on every frame from here on.
+    /// Captures the frame at `t` into snapshot 0 (the wipe's other picture): this frame draws the OLD screen and its end is captured. The wipe is
+    /// listed from the next frame on, which draws the new screen.
     fn captureOld(rig: *Rig, t: f32) !void {
         try rig.drawer.captureFrame(0);
         _ = try rig.render(t);
@@ -269,6 +270,7 @@ const Rig = struct {
 
     fn deinit(rig: *Rig, a: std.mem.Allocator) void {
         rig.target.deinit();
+        rig.drawer.releaseFrameEffect(&rig.wipe);
         rig.wipe.deinit(rig.device);
         rig.drawer.releaseComposite(&rig.rein);
         rig.rein.deinit(rig.device);
@@ -331,7 +333,7 @@ fn runWipeShot(init: std.process.Init, path: []const u8) !void {
     rig.snap = true;
     rig.frame = 7;
     try rig.captureOld(0.5);
-    rig.wipe_settings = .{ .progress = 0.5, .angle_deg = 12, .amplitude_px = 28, .wavelength_px = 220, .phase = 1.0, .band_px = 14, .band_color = .{ 0.35, 0.9, 0.5, 1 }, .shadow_px = 36, .shadow_alpha = 0.6 };
+    rig.wipe_settings = .{ .progress = 0.5, .angle_deg = 12, .amplitude_px = 28, .wavelength_px = 220, .phase = 1.0, .band_px = 14, .band_color = .{ 0.35, 0.9, 0.5, 1 }, .shadow_px = 110, .shadow_alpha = 1 };
     rig.frame = 7;
     const stats = try rig.render(3.0);
     try writePng(init, rig, path);
@@ -533,8 +535,6 @@ fn runFxCheck(init: std.process.Init) !void {
     std.debug.print("hdr-demo shockwave check: {d} checks passed on {s}; the ring changed {d} pixels, the tint {d}\n", .{ checks, rig.device.name(), changed, tinted });
 }
 
-/// The extended Reinhard override's shader in f64 (docs/host.md "Replace the composite"): the encoded value `c` (0 to 1) through gamma 2.2, the curve
-/// with white point `white`, and back.
 /// `--frame-wipe --check`: the edge wipe over the hero frame. Headless: the digest follows the progress and an empty list changes nothing. On the GPU:
 /// a capture alone changes no pixel, progress 0 is the snapshot byte for byte and 1 the live frame, 0.5 with a straight edge is the live frame left of
 /// the middle and the snapshot right of it, the band and the shadow are where the settings say, a skipped wipe shows the live frame, and a warm frame
@@ -686,6 +686,8 @@ fn runWipeCheck(init: std.process.Init) !void {
     std.debug.print("hdr-demo frame-wipe check: {d} checks passed on {s}; {d} shadow pixels darkened, {d} KiB of frame targets\n", .{ checks, rig.device.name(), darker, rig.drawer.ffx.bytes() / 1024 });
 }
 
+/// The extended Reinhard override's shader in f64 (docs/host.md "Replace the composite"): the encoded value `c` (0 to 1) through gamma 2.2, the curve
+/// with white point `white`, and back.
 fn reinhardRef(c: f64, white: f64) u8 {
     const lin = std.math.pow(f64, c, 2.2);
     const mapped = lin * (1 + lin / (white * white)) / (1 + lin);

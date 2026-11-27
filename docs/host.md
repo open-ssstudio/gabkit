@@ -1917,11 +1917,16 @@ an effect module exactly as above (`Settings`, `accept`, `ensure`, `draw`; `Pass
 rgba8 or swapchain). Written against the public hook files only, like the bloom.
 
 **Placement and targets.** With a non-empty list (or a queued capture) the layers draw into a **frame target** at the drawable's size in the primary target's format (the
-swapchain's format for `present`, RGBA8 for `render(Offscreen)`, so the pipelines of the swapchain and rgba8 slots serve it). The effects run by `order` (lower first), then list position, each reading what
+swapchain's format for `present`, RGBA8 for `render(Offscreen)`). The format slot follows the **format**, not the output kind: an RGBA8 swapchain (SDL's Vulkan fallback, common on Android) has no
+swapchain slot of its own and takes the RGBA8 slot, as the composite override does. The effects run by `order` (lower first), then list position, each reading what
 the one before wrote; the last writes the primary or swapchain target, every pixel, and effects in between ping-pong between the frame target and a partner. Any effect that gives up
 (returns false, or is skipped as below) leaves the chain's picture unchanged, and if nothing wrote the target a pixel-exact copy does, so **the output is always written**. The
-targets are created only for a frame that uses the stage, at the frame boundary (`Drawer.prepareFrameEffect`, `warm`, or the start of the frame), kept while the stage is used, and released once
-on the first frame that does not use it. A target a prepare call made waits for its first use. With an empty list and no capture there is no target, no pass, no digest value, and the frame
+targets are created only for a frame that uses the stage, at the frame boundary (`Drawer.prepareFrameEffect` or the start of the frame; `warm` does not make them), kept while the stage is used, and
+released when no output kind uses the stage any more. A target a prepare call made waits for its first use. The partner is made for a chain of two or more effects (the frame's own count,
+or `FrameHint.chain` at prepare), not for one. **Release is per output kind:** a window's `present` and an `Offscreen`'s `render` each remember whether their last frame used the stage, and an unused frame
+releases the targets only when neither kind does, so `present` with a wipe interleaved with `render(Offscreen)` without effects keeps them (a kind that stops rendering altogether keeps them until one
+of its frames runs without effects, or the GPU objects are released). Two kinds using the stage at different sizes still remake them for each other. A drawable with no pixels (a minimised window) has
+no stage: its effects are skipped and counted, its captures dropped and counted. With an empty list and no capture there is no target, no pass, no digest value, and the frame
 is byte for byte what it was (the identity test and the 31-shot comparison). `present` and `render(Offscreen)` share the path; a `HeadlessDrawer` takes the same list, hashes the records and
 counts `Stats.frame_effects` for the effects that accept (it predicts no passes).
 
@@ -1930,13 +1935,25 @@ frame records), `drawer.captureFrame(slot)` asks for the frame **at the end of t
 player saw (`error.SnapshotNotPrepared` for a slot with no texture). It is written by a render pass with the renderer's pixel-exact copy shader, not a texture-to-texture copy, so a BGRA swapchain
 format is not reinterpreted. `drawer.releaseSnapshot(slot)` is the game's to call (and `Drawer.deinit` releases what is left); the drawer never frees a snapshot on its own. Effects get the
 snapshots in `PassParams.snapshots` (`null` for a slot that is empty, never captured or not the frame's size), so a custom effect reads the old picture the same way the built-in does.
-The headless drawer has the same four calls and only tracks them.
+The headless drawer has the same calls and answers the same errors; it only tracks which slots are prepared.
 
 **Resize.** The frame target follows the drawable's size and format at every frame boundary (it is remade there, never mid-frame). A snapshot keeps the size it was made at. When the drawable's size
 differs from a snapshot's, the snapshot is **not offered**: an effect that needs it is skipped and counted (`Stats.frame_effects_skipped`), the live frame shows, and a capture still pending for it
 is dropped and counted (`Stats.frame_captures_skipped`). The game decides what a resize means for a running transition (usually: end it); to continue, call `prepareSnapshot(slot, new_size)` again
 (it replaces the texture, its capture gone) and `captureFrame` again. An effect that was not prepared (`prepareFrameEffect`, `error.PostPreparedWhileComposing` while composing),
 or whose snapshot was released, is likewise skipped and counted, never created while recording.
+
+**Prepared effects and the swapchain's format.** `prepareFrameEffect` registers the owner (`Drawer.frame_effect_capacity`, 16, at once; `error.FrameEffectRegistryFull` beyond; the same address again
+replaces the entry), and at every later boundary (`present`, `warm`) the drawer calls the owner's `ensure` again when the swapchain's format changed, as it does for composite overrides: a wipe prepared before
+the first present (the format is not known yet) or after a format change is built at that boundary, never while recording. A failing `ensure` is logged once per owner and format set and the effect is skipped
+and counted. `EdgeWipe.draw` also gives up (skipped and counted) when its pipeline was built for another format than the target's. **The owner calls `drawer.releaseFrameEffect(owner)` before it is freed**
+(its `deinit` cannot reach the drawer; a no-op for an owner never prepared).
+
+**Hook rules on this stage.** `VTable.resize` is called at the boundary with the frame's size (`ResizeParams.stage == .frame`) for each effect the frame accepts, and by `prepareFrameEffect` when given a drawable;
+it is never sent the release (a size of 0): a frame effect frees what it made in its own `deinit`. A `resize` that fails skips the effect for the frame and counts it. `VTable.passthrough` is refused
+(`prepareFrameEffect` returns `error.PassthroughOffWorld`; a frame skips the effect and counts it): the stage has no picture to keep. A `draw` that returns false counts in `Stats.frame_effects_skipped`.
+`Stage.frame` is not valid on `PostParams.effects`: `preparePostEffect` returns `error.FrameStageEffect` and a post frame skips such an effect and counts `Stats.post_effects_skipped`.
+**Breaking:** `hookpost.Stage` has a new member, `frame`, so a consumer's exhaustive `switch` on it needs a prong.
 
 **Stats and digest.** `Stats.frame_effects`, `frame_effects_skipped`, `frame_captures`, `frame_captures_skipped` and `frame_passes` (the stage's render passes: the captures', the effects' and the last copy;
 not in `Stats.passes`). `Stats.texture_bytes_resident` includes the frame targets, not the snapshots (the game's, `4 * w * h` bytes each). The digest adds the effects' tag, order and records only when the list is non-empty.
@@ -1957,25 +1974,27 @@ Every setting is sanitized in `accept` (NaN and infinities fall back to the defa
 and the live frame **exactly** (byte for byte), and at 0.5 with a straight edge at angle 0 the left half is the live frame and the right half the snapshot.
 
 **Easing is the game's job.** Drive `progress` from a GabKit motion (`motion.ease` names) and pass the eased value each frame: the result-screen sequence of
-[ui-motion-standard.md](ui-motion-standard.md) is "Wipe out 0.15 in_out_quad" (progress 0 to a sliver) then "Band open 0.30 out_cubic" (from the sliver to 1). Capture the old screen the frame the
-transition starts, switch the game to the new screen on the same frame, and drive `progress` until it reaches 1; then drop the effect and `releaseSnapshot`.
+[ui-motion-standard.md](ui-motion-standard.md) is "Wipe out 0.15 in_out_quad" (progress 0 to a sliver) then "Band open 0.30 out_cubic" (from the sliver to 1). The frame that calls `captureFrame` must still draw the **old** screen
+(the capture is taken at the end of that frame); the new screen, with the wipe listed, starts on the **next** frame. Drive `progress` until it reaches 1, then drop the effect and `releaseSnapshot`.
 
 ```zig
 var wipe: gpu.edgewipe_effect.EdgeWipe = .{};
 var wipe_settings: gpu.edgewipe_effect.EdgeWipe.Settings = .{ .band_px = 12, .band_color = .{ 1, 0.9, 0.5, 1 }, .shadow_px = 36 };
 const wipe_fx = wipe.effect(&wipe_settings);
-// at a frame boundary, once:
+// at a frame boundary, once (before or after the first present: the drawer builds it for the swapchain's format at its boundary):
 try drawer.prepareFrameEffect(wipe_fx, .{ .drawable = .{ w, h } });
 try drawer.prepareSnapshot(0, .{ w, h });
-// the frame the transition starts, on the old screen:
 try drawer.captureFrame(0);
-// then, on the new screen each frame:
+// this frame still draws the OLD screen: its end is captured into snapshot 0
+// from the next frame on, draw the NEW screen with the wipe listed:
 wipe_settings.progress = eased;           // the game's motion
 const frame: gpu.Frame = .{ .layers = layers, .frame_effects = &.{wipe_fx} };
+// when done: drawer.releaseSnapshot(0); drawer.releaseFrameEffect(&wipe); wipe.deinit(device);
 ```
 
 `zig build hdr-demo -- --frame-wipe [--shot FILE.png | --video FILE.mp4 --seconds S | --check]` runs it over the HDR demo (`--check` asserts progress 0, 0.5 and 1, the band and the shadow, the capture frame's
-identity, the skip when the snapshot is released, and zero allocation); `host/tests/frame_transitions.zig` covers the identity, the pixels, the chain order, the failure paths, the resize, the lifecycle, zero allocation over 64 warm frames and the sanitized settings.
+identity, the skip when the snapshot is released, and zero allocation); `host/tests/frame_transitions.zig` covers the identity, the pixels, the chain order, the failure paths, the resize, the lifecycle, the present path (a window's swapchain format, an RGBA8 swapchain in the RGBA8 slot), the registry
+and the format change, the per-kind release, the partner target, `resize` and `passthrough` on the stage, zero allocation over 64 warm frames and the sanitized settings.
 
 #### Replace the composite
 

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 075234da4143e23500d08b8580cb88d33f22cfcf359d34def87334fa66faea8a
+// GabKit source SHA-256: 0ae075c7667c8e296e70dfd6c81c232ed7d8e70e4a70172b21cd1fbde11177ad
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -47,7 +47,7 @@ fragment main0_out main0(constant Params& _54 [[buffer(0)]], texture2d<float> li
         {
             float2 size = float2(int2(strip.get_width(), strip.get_height()));
             float t = fast::clamp((dist + _54.misc.x) / _54.misc.x, 0.0, 1.0);
-            bc = strip.sample(stripSmplr, float2(fract(along / ((_54.misc.x * size.x) / size.y)), t));
+            bc = strip.sample(stripSmplr, float2(fract(along / ((_54.misc.x * size.x) / size.y)), t), level(0.0));
             bc.w *= _54.band.w;
         }
         over = mix(top.xyz, bc.xyz, float3(bc.w));

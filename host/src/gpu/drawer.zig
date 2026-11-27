@@ -158,8 +158,9 @@ pub const post_examples = @import("post_examples.zig");
 pub const PostHint = struct { drawable: [2]u32 = .{ 0, 0 } };
 
 /// What `Drawer.prepareFrameEffect` is told about the frames to come: the drawable's size in pixels the frame target is made for (0: none now),
-/// and whether they go to a `render` target (`offscreen`: RGBA8) or to a window (`present`: the swapchain's format).
-pub const FrameHint = struct { drawable: [2]u32 = .{ 0, 0 }, offscreen: bool = false };
+/// and whether they go to a `render` target (`offscreen`: RGBA8) or to a window (`present`: the swapchain's format). `chain` is the most frame
+/// effects a frame will list: the chain's partner target (about as big as the frame target) is made only for 2 or more.
+pub const FrameHint = struct { drawable: [2]u32 = .{ 0, 0 }, offscreen: bool = false, chain: u8 = 1 };
 
 /// One instanced sprite. Position is the sprite's pivot anchor in layer units.
 pub const SpriteInstance = extern struct {
@@ -1041,9 +1042,25 @@ const FfxRef = struct {
     owner: *anyopaque,
     vtable: *const hookpost.VTable,
     order: i16,
+    /// The effect's settings of this frame (valid while composing and for `resize` at the boundary, not at encode).
+    settings: *const anyopaque,
     at: u32,
     len: u32,
     passes: u32 = 1,
+    /// Its `resize` failed: skipped and counted this frame.
+    skip: bool = false,
+};
+
+/// The frame effects `Drawer.prepareFrameEffect` was given (`Drawer.frame_effect_capacity` at once): what the drawer calls `ensure` of again when
+/// the swapchain's format changes.
+const frame_effect_slots = 16;
+const PreparedFrameEffect = struct {
+    owner: *anyopaque,
+    ensure: hook.EnsureFn,
+    /// The formats `ensure` last ran for.
+    formats: [hook.slot_count]sdl.SDL_GPUTextureFormat,
+    /// The formats a failed `ensure` was logged for, so a failure is logged once per owner and format set.
+    failed: [hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
 };
 
 /// What `acceptPostEffects` made of a bracket's effects: the accepted range of `Drawer.fx_list` per stage.
@@ -1376,6 +1393,12 @@ pub const Drawer = struct {
     ffx_captures: u32 = 0,
     ffx_captures_skipped: u32 = 0,
     ffx_passes: u32 = 0,
+    /// The frame effects `prepareFrameEffect` was given (the first `ffx_prepared_count` entries; fixed capacity, never allocated), and whether
+    /// `refreshFrameEffects` is calling their `ensure` (`prepareFrameEffect` and `releaseFrameEffect` are not allowed from there).
+    ffx_prepared: [frame_effect_slots]PreparedFrameEffect = undefined,
+    ffx_prepared_count: usize = 0,
+    ffx_refreshing: bool = false,
+    logged_ffx_resize: bool = false,
     /// Effects drawn and skipped by the last encoded frame (`Stats.post_effects`, `post_effects_skipped`).
     fx_drawn: u32 = 0,
     fx_skipped: u32 = 0,
@@ -1697,6 +1720,10 @@ pub const Drawer = struct {
         if (options.frame) |boot| try drawer.ensureParticleMaterials(boot);
         _ = try drawer.pipelinesForFormat(format);
         drawer.refreshComposites();
+        drawer.refreshFrameEffects();
+        // A digest read after `warm` is of no frame effects: the last frame's list is not this one's.
+        drawer.ffx_list.clearRetainingCapacity();
+        drawer.ffx_bytes.clearRetainingCapacity();
         if (options.frame) |boot| try drawer.ensureScene3d(boot, format);
         drawer.notifyFormats();
         drawer.atlas_slot = null;
@@ -4249,6 +4276,7 @@ pub const Drawer = struct {
         try drawer.ensureParticleMaterials(frame);
         const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
         drawer.refreshComposites();
+        drawer.refreshFrameEffects();
         try drawer.ensureScene3d(frame, drawer.swapchain_format);
         drawer.notifyFormats();
         const pixels = try drawer.drawableSize(window);
@@ -4695,27 +4723,107 @@ pub const Drawer = struct {
 
     // ---- the frame stage (docs/host.md "Frame transitions") ----------------------------------------------------------------------------
 
+    /// The most frame effects `prepareFrameEffect` keeps at once.
+    pub const frame_effect_capacity = frame_effect_slots;
+
+    /// The format slot the frame stage draws in for a target of `format`: an RGBA8 target (an `Offscreen`, or an RGBA8 swapchain, which has no
+    /// slot of its own) takes the RGBA8 slot, any other swapchain format the swapchain's.
+    pub fn frameSlot(format: sdl.SDL_GPUTextureFormat) usize {
+        return if (format == dev.rgba) hook.slot_rgba8 else hook.slot_swapchain;
+    }
+
     /// Builds what a frame effect draws with, now: `ensure` of the effect's owner inside the frame-boundary marker (its pipelines for the formats
-    /// the drawer has built; call it again after the swapchain's format is known if the first call ran before the window's first frame), the
-    /// renderer's copy pipelines, the reserve for the frame's effect lists, and, with a drawable size in `hint`, the frame target and its partner
-    /// (R1: nothing is created while a frame records). A frame target made here waits for its first use; a frame that has used it and then has no
-    /// frame effects releases it. An effect that was not prepared is skipped and counted (`Stats.frame_effects_skipped`), never created while a
-    /// frame records. Frame boundary only (`error.PostPreparedWhileComposing`); a no-op on a headless drawer. Does not need `enablePost`.
+    /// the drawer has built), the renderer's copy pipelines, the reserve for the frame's effect lists, and, with a drawable size in `hint`, the
+    /// frame target (and its partner when `hint.chain` is 2 or more) and the effect's `resize` (R1: nothing is created while a frame records).
+    /// The drawer remembers the owner (at most `frame_effect_capacity` at once, `error.FrameEffectRegistryFull` beyond) and calls `ensure` again
+    /// at the next boundary (`present`, `warm`) when the swapchain's format changed, so a format change, or a first present after this call
+    /// (the format is not known yet), is never met by a creation while a frame records. **The owner must call `releaseFrameEffect` before it is
+    /// freed.** A frame target made here waits for its first use. An effect that was not prepared is skipped and counted
+    /// (`Stats.frame_effects_skipped`), never created while a frame records. A passthrough effect is refused (`error.PassthroughOffWorld`): the
+    /// frame stage has no picture to keep. Frame boundary only (`error.PostPreparedWhileComposing`); a no-op on a headless drawer. Does not
+    /// need `enablePost`.
     pub fn prepareFrameEffect(drawer: *Drawer, effect: FrameEffect, hint: FrameHint) !void {
         if (dev.Guard.composing()) return error.PostPreparedWhileComposing;
         if (std.debug.runtime_safety) std.debug.assert(effect.vtable.tag == effect.tag);
+        std.debug.assert(!drawer.ffx_refreshing); // not from an `ensure` the drawer is calling at a boundary
+        if (effect.vtable.passthrough) return error.PassthroughOffWorld;
         if (drawer.headless) return;
+        const formats = drawer.postFormats();
+        const entry: *PreparedFrameEffect = for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
+            if (e.owner == effect.owner) break e;
+        } else blk: {
+            if (drawer.ffx_prepared_count == frame_effect_capacity) return error.FrameEffectRegistryFull;
+            drawer.ffx_prepared_count += 1;
+            break :blk &drawer.ffx_prepared[drawer.ffx_prepared_count - 1];
+        };
+        // Remembered even when `ensure` fails: the next boundary retries only when a format changed.
+        entry.* = .{ .owner = effect.owner, .ensure = effect.vtable.ensure, .formats = formats };
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        try effect.vtable.ensure(effect.owner, &.{ .device = drawer.device, .formats = drawer.postFormats() });
-        try drawer.ffx.ensureCopy(drawer.device, drawer.postFormats());
+        try effect.vtable.ensure(effect.owner, &.{ .device = drawer.device, .formats = formats });
+        try drawer.ffx.ensureCopy(drawer.device, formats);
         try drawer.ffx_list.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.ffx_order.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.ffx_bytes.ensureTotalCapacity(drawer.allocator, fx_payload_reserve);
         if (hint.drawable[0] != 0 and hint.drawable[1] != 0) {
             const format: sdl.SDL_GPUTextureFormat = if (hint.offscreen or drawer.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) dev.rgba else drawer.swapchain_format;
-            try drawer.ffx.ensure(drawer.device, hint.drawable[0], hint.drawable[1], format, true);
+            try drawer.ffx.ensure(drawer.device, hint.drawable[0], hint.drawable[1], format, hint.chain >= 2);
+            if (effect.vtable.resize) |resize| try resize(effect.owner, &frameResizeParams(drawer.device, effect.settings, hint.drawable, format));
         }
+    }
+
+    /// Forgets a frame effect's owner (`prepareFrameEffect`): the drawer stops calling its `ensure` at frame boundaries. Call it before the owner
+    /// is freed (and before its `deinit`). Safe for an owner that was never prepared; not from inside an `ensure` the drawer calls at a boundary.
+    pub fn releaseFrameEffect(drawer: *Drawer, owner: *anyopaque) void {
+        std.debug.assert(!drawer.ffx_refreshing);
+        for (drawer.ffx_prepared[0..drawer.ffx_prepared_count], 0..) |e, i| {
+            if (e.owner != owner) continue;
+            drawer.ffx_prepared_count -= 1;
+            drawer.ffx_prepared[i] = drawer.ffx_prepared[drawer.ffx_prepared_count];
+            return;
+        }
+    }
+
+    /// At a frame boundary, after the swapchain's format is known: calls `ensure` again for the prepared frame effects (and the renderer's copy
+    /// pipelines) built for other formats. A failure is logged once per owner and format set and never fails the frame: the effect is then
+    /// skipped and counted (its `draw` finds no pipeline for the format).
+    fn refreshFrameEffects(drawer: *Drawer) void {
+        if (drawer.headless) return;
+        if (drawer.ffx_prepared_count == 0 and !drawer.ffx.copy_ready) return;
+        const formats = drawer.postFormats();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        drawer.ffx_refreshing = true;
+        defer drawer.ffx_refreshing = false;
+        if (drawer.ffx.copy_ready) drawer.ffx.ensureCopy(drawer.device, formats) catch |err| {
+            sdl.SDL_Log("GabKit frame stage copy not rebuilt for a new format: %s", @errorName(err).ptr);
+        };
+        for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
+            if (std.mem.eql(sdl.SDL_GPUTextureFormat, &e.formats, &formats)) continue;
+            e.formats = formats;
+            e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
+                if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
+                    e.failed = formats;
+                    sdl.SDL_Log("GabKit frame effect not rebuilt for a new format: %s", @errorName(err).ptr);
+                }
+            };
+        }
+    }
+
+    /// The `ResizeParams` of the frame stage: the picture is the whole frame at the drawable's size in the target's format. There is no release
+    /// call (a size of 0): a frame effect frees what it made in its own `deinit`.
+    fn frameResizeParams(device: Device, settings: *const anyopaque, size: [2]u32, format: sdl.SDL_GPUTextureFormat) hookpost.ResizeParams {
+        return .{
+            .device = device,
+            .stage = .frame,
+            .settings = settings,
+            .size = size,
+            .format = format,
+            .format_slot = frameSlot(format),
+            .hdr = false,
+            .pixel_art = false,
+            .drawable = size,
+        };
     }
 
     /// Makes the RGBA8 texture of snapshot `slot` (`0 ..< snapshot_slots`) at `size`, replacing the slot's old texture (its capture is lost). The
@@ -4725,7 +4833,11 @@ pub const Drawer = struct {
         if (dev.Guard.composing()) return error.PostPreparedWhileComposing;
         if (slot >= hookpost.snapshot_slots) return error.BadSnapshotSlot;
         _ = try rgbaBytes(size[0], size[1]);
-        if (drawer.headless) return;
+        if (drawer.headless) {
+            // Nothing to make: only whether the slot is prepared (so `captureFrame` answers as a GPU drawer does).
+            drawer.ffx.snaps[slot] = .{ .width = size[0], .height = size[1] };
+            return;
+        }
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         try drawer.ffx.ensureCopy(drawer.device, drawer.postFormats());
@@ -4736,10 +4848,10 @@ pub const Drawer = struct {
     /// snapshot (RGBA8, the drawable's size; effects of that frame and later ones see it). Allowed while composing (it only sets a flag). A slot
     /// that was never prepared is `error.SnapshotNotPrepared`; one released or made at another size by then drops the capture, counted in
     /// `Stats.frame_captures_skipped`. A frame that captures routes its layers through the frame target, and its output is byte for byte what it
-    /// would have been. A headless drawer has nothing to capture and ignores it.
+    /// would have been. A headless drawer answers the same errors and captures nothing.
     pub fn captureFrame(drawer: *Drawer, slot: usize) !void {
         if (slot >= hookpost.snapshot_slots) return error.BadSnapshotSlot;
-        if (drawer.headless) return;
+        if (drawer.headless) return if (drawer.ffx.snaps[slot].width == 0) error.SnapshotNotPrepared else {};
         if (drawer.ffx.snaps[slot].texture == null) return error.SnapshotNotPrepared;
         drawer.ffx.snaps[slot].pending = true;
     }
@@ -4747,7 +4859,11 @@ pub const Drawer = struct {
     /// Releases snapshot `slot`'s texture (idempotent). An effect that needs it is skipped from the next frame on. Allowed any time the GPU is
     /// not recording this frame's texture creation (a release, not a creation); a no-op on a headless drawer.
     pub fn releaseSnapshot(drawer: *Drawer, slot: usize) void {
-        if (slot >= hookpost.snapshot_slots or drawer.headless) return;
+        if (slot >= hookpost.snapshot_slots) return;
+        if (drawer.headless) {
+            drawer.ffx.snaps[slot] = .{};
+            return;
+        }
         drawer.ffx.releaseSnapshot(drawer.device, slot);
     }
 
@@ -4773,7 +4889,7 @@ pub const Drawer = struct {
             .stage = .frame,
             .size = drawable,
             .format = target.format,
-            .format_slot = if (target.window != null) hook.slot_swapchain else hook.slot_rgba8,
+            .format_slot = frameSlot(target.format),
             .hdr = false,
             .pixel_art = false,
             .drawable = drawable,
@@ -4783,6 +4899,11 @@ pub const Drawer = struct {
         for (drawer.ffx_order.items) |k| {
             const e = list[k];
             if (std.debug.runtime_safety) std.debug.assert(e.vtable.tag == e.tag);
+            // The frame stage has no picture to keep: a passthrough effect is refused, skipped and counted.
+            if (e.vtable.passthrough) {
+                drawer.ffx_skipped += 1;
+                continue;
+            }
             const at = drawer.ffx_bytes.items.len;
             var passes: u32 = 1;
             const draws = try e.vtable.accept(e.owner, e.settings, &params, .{ .list = &drawer.ffx_bytes, .a = drawer.allocator, .passes = &passes });
@@ -4790,26 +4911,42 @@ pub const Drawer = struct {
                 drawer.ffx_bytes.shrinkRetainingCapacity(at);
                 continue;
             }
-            try drawer.ffx_list.append(drawer.allocator, .{ .owner = e.owner, .vtable = e.vtable, .order = e.order, .at = @intCast(at), .len = @intCast(drawer.ffx_bytes.items.len - at), .passes = passes });
+            try drawer.ffx_list.append(drawer.allocator, .{ .owner = e.owner, .vtable = e.vtable, .order = e.order, .settings = e.settings, .at = @intCast(at), .len = @intCast(drawer.ffx_bytes.items.len - at), .passes = passes });
         }
     }
 
     /// At the frame boundary, after `acceptFrameEffects`: decides whether this frame's layers go through the frame target (a frame effect was
-    /// accepted, or a capture is queued and valid), makes its targets and the copy pipelines, drops captures that cannot be taken, and releases
-    /// the targets on the transition to unused. Sets `ffx_use`.
+    /// accepted, or a capture is queued and valid), makes its targets and the copy pipelines, calls the effects' `resize`, drops captures that
+    /// cannot be taken, and releases the targets when no output kind uses the stage any more. Sets `ffx_use`.
+    ///
+    /// A drawable with no pixels has no stage: its effects are skipped and counted, its captures dropped and counted (a texture of no size
+    /// cannot be made, and the frame would fail every time).
+    ///
+    /// Targets are tracked **per output kind** (a window's `present`, an `Offscreen`'s `render`): a frame that does not use the stage releases
+    /// them only when no kind that used them is still using them, so `present` with a wipe interleaved with `render(Offscreen)` without effects
+    /// keeps them (a kind that stops rendering altogether keeps them until one of its frames runs without effects, or the drawer's GPU
+    /// objects are released).
     fn ensureFrameStage(drawer: *Drawer, target: Target) !void {
         drawer.ffx_use = false;
+        const kind: usize = @intFromBool(target.window != null);
+        const sized = target.width != 0 and target.height != 0;
         var capturing = false;
         for (&drawer.ffx.snaps) |*snap| {
             if (!snap.pending) continue;
-            if (snap.texture == null or snap.width != target.width or snap.height != target.height) {
+            if (!sized or snap.texture == null or snap.width != target.width or snap.height != target.height) {
                 snap.pending = false;
                 drawer.ffx_captures_skipped += 1;
             } else capturing = true;
         }
+        if (!sized and drawer.ffx_list.items.len != 0) {
+            drawer.ffx_skipped += @intCast(drawer.ffx_list.items.len);
+            drawer.ffx_list.clearRetainingCapacity();
+            drawer.ffx_bytes.clearRetainingCapacity();
+        }
         const effects = drawer.ffx_list.items.len;
         if (effects == 0 and !capturing) {
-            if (drawer.ffx.was_used) {
+            drawer.ffx.used_by[kind] = false;
+            if (drawer.ffx.was_used and !drawer.ffx.used_by[0] and !drawer.ffx.used_by[1]) {
                 drawer.ffx.release(drawer.device);
                 drawer.ffx.was_used = false;
             }
@@ -4818,7 +4955,19 @@ pub const Drawer = struct {
         try drawer.ffx.ensureCopy(drawer.device, drawer.postFormats());
         try drawer.ffx.ensure(drawer.device, target.width, target.height, target.format, effects >= 2);
         drawer.ffx.was_used = true;
+        drawer.ffx.used_by[kind] = true;
         drawer.ffx_use = true;
+        // The effects size what they own for this frame, at the boundary (never while recording); one whose `resize` fails is skipped and counted.
+        for (drawer.ffx_list.items) |*ref| {
+            const resize = ref.vtable.resize orelse continue;
+            resize(ref.owner, &frameResizeParams(drawer.device, ref.settings, .{ target.width, target.height }, target.format)) catch |err| {
+                ref.skip = true;
+                if (!drawer.logged_ffx_resize) {
+                    drawer.logged_ffx_resize = true;
+                    sdl.SDL_Log("GabKit frame effect skipped: its resize failed (%s)", @errorName(err).ptr);
+                }
+            };
+        }
     }
 
     /// The frame stage's passes, after the last layer: the queued snapshot captures (a copy of the layers' picture), then the effects chained from
@@ -4828,7 +4977,7 @@ pub const Drawer = struct {
         const st = &drawer.ffx;
         const a = st.a.?;
         const out = output.texture.?;
-        const format_slot: usize = if (output.window != null) hook.slot_swapchain else hook.slot_rgba8;
+        const format_slot = frameSlot(output.format);
         // A window frame whose acquired size is not the size it was composed at (a resize the events had not reported) cannot chain: the effects
         // are skipped and counted, and the picture is copied as it is.
         const fits = output.width == st.width and output.height == st.height;
@@ -4850,7 +4999,7 @@ pub const Drawer = struct {
         var cur = a;
         const n = drawer.ffx_list.items.len;
         for (drawer.ffx_list.items, 0..) |ref, i| {
-            if (!fits) {
+            if (!fits or ref.skip) {
                 drawer.ffx_skipped += 1;
                 continue;
             }

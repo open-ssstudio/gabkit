@@ -27,8 +27,12 @@ pub const State = struct {
     width: u32 = 0,
     height: u32 = 0,
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
-    /// The last frame used the stage: a frame that does not releases the targets once.
+    /// A frame used the stage and no kind has stopped yet: the targets are released once, by the frame that leaves no kind using them.
     was_used: bool = false,
+    /// Which output kinds (0: an `Offscreen`'s `render`, 1: a window's `present`) used the stage on their last frame: the targets go when neither does.
+    used_by: [2]bool = .{ false, false },
+    /// `ensureCopy` has run (the drawer rebuilds the copy pipelines for a new swapchain format from then on).
+    copy_ready: bool = false,
     /// Targets made, for tests (the stage allocates nothing in a steady state).
     created: u32 = 0,
     /// The renderer's own copy (`post-copy.frag`: a pixel-exact `texelFetch`) in the RGBA8 and swapchain slots: the snapshot capture, and the
@@ -38,6 +42,7 @@ pub const State = struct {
 
     /// Builds the copy pipelines for the slots whose format changed. Frame boundary only.
     pub fn ensureCopy(state: *State, device: dev.Device, formats: [hook.slot_count]sdl.SDL_GPUTextureFormat) !void {
+        state.copy_ready = true;
         try state.copy.ensure(&.{ .device = device, .formats = formats }, host.shaders.post_copy, 1, 0, &.{ hook.slot_rgba8, hook.slot_swapchain });
     }
 

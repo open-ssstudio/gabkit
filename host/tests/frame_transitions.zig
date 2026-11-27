@@ -439,7 +439,9 @@ test "a frame target made by a prepare call waits for its first frame; the stage
     const s: EdgeWipe.Settings = .{};
     const list = [_]gpu.FrameEffect{wipe.effect(&s)};
     try rig.drawer.prepareFrameEffect(list[0], .{ .drawable = .{ size, size }, .offscreen = true });
-    try std.testing.expect(rig.drawer.ffx.a != null and rig.drawer.ffx.b != null);
+    try std.testing.expect(rig.drawer.ffx.a != null);
+    // The partner is for chains: a one-effect frame does not make it.
+    try std.testing.expect(rig.drawer.ffx.b == null);
     const created = rig.drawer.ffx.created;
     // Frames that do not use the stage do not release a pre-warmed target (it was never used) ...
     _ = try rig.shoot(&new_scene, &.{});
@@ -518,4 +520,350 @@ test "the edge wipe sanitizes what it is given" {
     const hi = EdgeWipe.uniform(&.{ .progress = 1, .band_px = 10, .shadow_px = 10, .amplitude_px = 10 }, 100, 50, false);
     try std.testing.expect(lo.geo0[2] <= -30);
     try std.testing.expect(hi.geo0[2] >= 100 + 30);
+}
+
+// ---- the present path, the registry and the stage's lifetime -------------------------------------------------------------------------------
+
+/// A window on `rig`'s device and its size in pixels; a skipped test where none can be claimed.
+const Window = struct {
+    handle: *sdl.SDL_Window,
+    device: gpu.Device,
+    w: u32,
+    h: u32,
+
+    fn open(device: gpu.Device) !Window {
+        const handle = sdl.SDL_CreateWindow("frame transitions", size, size, if (@import("builtin").os.tag == .macos) sdl.SDL_WINDOW_HIDDEN else 0) orelse return error.SkipZigTest;
+        errdefer sdl.SDL_DestroyWindow(handle);
+        if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, handle)) return error.SkipZigTest;
+        var w: c_int = 0;
+        var h: c_int = 0;
+        if (!sdl.SDL_GetWindowSizeInPixels(handle, &w, &h) or w <= 0 or h <= 0) return error.SkipZigTest;
+        return .{ .handle = handle, .device = device, .w = @intCast(w), .h = @intCast(h) };
+    }
+
+    fn close(win: Window) void {
+        sdl.SDL_ReleaseWindowFromGPUDevice(win.device.handle, win.handle);
+        sdl.SDL_DestroyWindow(win.handle);
+    }
+
+    fn present(win: Window, drawer: *gpu.Drawer, scene: []const gpu.World, effects: []const gpu.FrameEffect) !gpu.Stats {
+        const layers = [_]gpu.Layer{.{ .world = scene }};
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        return drawer.present(win.handle, .{ .clear = clear, .layers = &layers, .frame_effects = effects }) catch |err| switch (err) {
+            error.SwapchainUnavailable, error.SwapchainAcquire => return error.SkipZigTest,
+            else => return err,
+        };
+    }
+};
+
+test "a presented frame runs the frame stage in the swapchain's slot, an RGBA8 swapchain in the RGBA8 slot, prepared before the first present" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    const win = try Window.open(rig.device);
+    defer win.close();
+    var wipe: EdgeWipe = .{};
+    defer wipe.deinit(rig.device);
+    defer rig.drawer.releaseFrameEffect(&wipe);
+    const s: EdgeWipe.Settings = .{ .progress = 0.5, .band_px = 4 };
+    var sized: Sized = .{};
+    defer sized.pipes.deinit(rig.device);
+    defer rig.drawer.releaseFrameEffect(&sized);
+    const sized_settings: Sized.Settings = .{};
+    const list = [_]gpu.FrameEffect{ wipe.effect(&s), gpu.hookpost.frameEffect(Sized, &sized, &sized_settings, 1) };
+    // Before any present the swapchain's format is not known: the drawer must build the wipe for it at the boundary of the first present.
+    try rig.drawer.prepareFrameEffect(list[0], .{});
+    try rig.drawer.prepareFrameEffect(list[1], .{});
+    try rig.drawer.prepareSnapshot(0, .{ win.w, win.h });
+    try rig.drawer.captureFrame(0);
+    const capture = try win.present(&rig.drawer, &old_scene, &.{});
+    try std.testing.expectEqual(@as(usize, 1), capture.frame_captures);
+    try std.testing.expectEqual(@as(usize, 2), capture.frame_passes); // the capture and the copy into the swapchain
+    const format = sdl.SDL_GetGPUSwapchainTextureFormat(rig.device.handle, win.handle);
+    const slot: usize = if (format == gpu.hookpost.rgba) gpu.hookpost.slot_rgba8 else gpu.hookpost.slot_swapchain;
+    std.debug.print("frame stage present test: swapchain format {d} ({s} slot)\n", .{ format, if (slot == gpu.hookpost.slot_rgba8) "RGBA8" else "swapchain" });
+    try std.testing.expect(wipe.pipes.pipeline(slot) != null);
+    try std.testing.expectEqual(format, wipe.pipes.built[slot]);
+    const stats = try win.present(&rig.drawer, &new_scene, &list);
+    try std.testing.expectEqual(@as(usize, 2), stats.frame_effects);
+    try std.testing.expectEqual(@as(usize, 0), stats.frame_effects_skipped);
+    try std.testing.expectEqual(@as(usize, 2), stats.frame_passes);
+    // The slot the module was told is the format's, not the output kind's.
+    try std.testing.expectEqual(slot, sized.seen_slot);
+    try std.testing.expectEqual(@as(sdl.SDL_GPUTextureFormat, @intCast(format)), sized.seen_format);
+}
+
+test "the frame stage's slot follows the target's format: an RGBA8 swapchain has no swapchain slot of its own" {
+    const hk = gpu.hookpost;
+    try std.testing.expectEqual(hk.slot_rgba8, gpu.Drawer.frameSlot(hk.rgba));
+    try std.testing.expectEqual(hk.slot_swapchain, gpu.Drawer.frameSlot(sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM));
+    try std.testing.expectEqual(hk.slot_swapchain, gpu.Drawer.frameSlot(sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB));
+}
+
+test "interleaved render and present: a frame of the other output kind does not release the frame targets" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    const win = try Window.open(rig.device);
+    defer win.close();
+    var offscreen = try gpu.Offscreen.init(rig.device, win.w, win.h);
+    defer offscreen.deinit();
+    var wipe: EdgeWipe = .{};
+    defer wipe.deinit(rig.device);
+    defer rig.drawer.releaseFrameEffect(&wipe);
+    const s: EdgeWipe.Settings = .{ .progress = 0.5 };
+    const list = [_]gpu.FrameEffect{wipe.effect(&s)};
+    try rig.drawer.prepareFrameEffect(list[0], .{ .drawable = .{ win.w, win.h } });
+    try rig.drawer.prepareSnapshot(0, .{ win.w, win.h });
+    try rig.drawer.captureFrame(0);
+    _ = try win.present(&rig.drawer, &old_scene, &.{});
+    const layers = [_]gpu.Layer{.{ .world = &new_scene }};
+    var created: u32 = 0;
+    for (0..10) |i| {
+        const shown = try win.present(&rig.drawer, &new_scene, &list);
+        try std.testing.expectEqual(@as(usize, 1), shown.frame_effects);
+        // An offscreen render with no effects between the presented frames.
+        _ = try modkit.composed(&rig.drawer, offscreen, .{ .clear = clear, .layers = &layers });
+        try std.testing.expect(rig.drawer.ffx.a != null);
+        if (i == 0) created = rig.drawer.ffx.created else try std.testing.expectEqual(created, rig.drawer.ffx.created);
+    }
+    // The window stops using the stage: its next unused frame releases the targets (no kind uses them any more).
+    _ = try win.present(&rig.drawer, &new_scene, &.{});
+    try std.testing.expect(rig.drawer.ffx.a == null);
+}
+
+test "the partner target is made for a chain of two, not before" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    var rotate: modkit.Rotate = .{};
+    defer rotate.deinit(rig.device);
+    try rig.drawer.prepareFrameEffect(rotate.frameEffect(0), .{ .drawable = .{ size, size }, .offscreen = true });
+    try std.testing.expect(rig.drawer.ffx.a != null and rig.drawer.ffx.b == null);
+    const one = [_]gpu.FrameEffect{rotate.frameEffect(0)};
+    _ = try rig.shoot(&new_scene, &one);
+    try std.testing.expect(rig.drawer.ffx.b == null);
+    const before = rig.drawer.ffx.bytes();
+    const two = [_]gpu.FrameEffect{ rotate.frameEffect(0), rotate.frameEffect(1) };
+    _ = try rig.shoot(&new_scene, &two);
+    try std.testing.expect(rig.drawer.ffx.b != null);
+    try std.testing.expectEqual(before * 2, rig.drawer.ffx.bytes());
+    // A hint that says the chain is long makes it at prepare.
+    _ = try rig.shoot(&new_scene, &.{});
+    _ = try rig.shoot(&new_scene, &.{});
+    try std.testing.expect(rig.drawer.ffx.a == null);
+    try rig.drawer.prepareFrameEffect(two[0], .{ .drawable = .{ size, size }, .offscreen = true, .chain = 2 });
+    try std.testing.expect(rig.drawer.ffx.b != null);
+}
+
+test "a prepared frame effect is built again for a swapchain format that arrives later, and not once released" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    const bgra8: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    const srgb: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+    var wipe: EdgeWipe = .{};
+    defer wipe.deinit(rig.device);
+    var other: EdgeWipe = .{};
+    defer other.deinit(rig.device);
+    const s: EdgeWipe.Settings = .{};
+    // Prepared before the swapchain's format is known: only the RGBA8 slot exists.
+    try rig.drawer.prepareFrameEffect(wipe.effect(&s), .{});
+    try rig.drawer.prepareFrameEffect(other.effect(&s), .{});
+    try std.testing.expect(wipe.pipes.pipeline(gpu.hookpost.slot_swapchain) == null);
+    try std.testing.expect(rig.drawer.ffx.copy.pipeline(gpu.hookpost.slot_swapchain) == null);
+    rig.drawer.releaseFrameEffect(&other);
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra8 });
+    try std.testing.expectEqual(bgra8, wipe.pipes.built[gpu.hookpost.slot_swapchain]);
+    try std.testing.expectEqual(bgra8, rig.drawer.ffx.copy.built[gpu.hookpost.slot_swapchain]);
+    try std.testing.expect(other.pipes.pipeline(gpu.hookpost.slot_swapchain) == null);
+    // A format change rebuilds it again.
+    try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = srgb });
+    try std.testing.expectEqual(srgb, wipe.pipes.built[gpu.hookpost.slot_swapchain]);
+    try std.testing.expectEqual(@as(usize, 1), rig.drawer.ffx_prepared_count);
+    rig.drawer.releaseFrameEffect(&wipe);
+    rig.drawer.releaseFrameEffect(&wipe);
+    try std.testing.expectEqual(@as(usize, 0), rig.drawer.ffx_prepared_count);
+}
+
+test "the wipe skips a pipeline built for another format than the target's" {
+    var wipe: EdgeWipe = .{};
+    // A pipeline that exists for slot 0 but was built for BGRA8: asked to draw in RGBA8 it gives up before touching SDL.
+    wipe.pipes.pipes[0] = @ptrFromInt(16);
+    wipe.pipes.built[0] = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    var payload: [128]u8 align(16) = @splat(0);
+    var snapshots: [gpu.snapshot_slots]?*sdl.SDL_GPUTexture = @splat(null);
+    snapshots[0] = @ptrFromInt(32);
+    const params: gpu.hookpost.PassParams = .{
+        .cmd = @ptrFromInt(48),
+        .frame_slot = 0,
+        .stage = .frame,
+        .input = @ptrFromInt(64),
+        .target = @ptrFromInt(80),
+        .format = gpu.hookpost.rgba,
+        .format_slot = gpu.hookpost.slot_rgba8,
+        .size = .{ size, size },
+        .linear = @ptrFromInt(96),
+        .nearest = @ptrFromInt(112),
+        .depth = null,
+        .ctx = undefined,
+        .snapshots = snapshots,
+    };
+    try std.testing.expect(!EdgeWipe.draw(&wipe, &payload, &params));
+}
+
+/// A copy that also records its `resize` calls, and fails them on request.
+const Sized = struct {
+    pipes: gpu.hookpost.FullscreenPipes = .{},
+    resized: u32 = 0,
+    last: [2]u32 = .{ 0, 0 },
+    last_stage: gpu.hookpost.Stage = .final,
+    fail: bool = false,
+    /// What the last `accept` was told: the format slot and format of the frame's target.
+    seen_slot: usize = 99,
+    seen_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
+
+    pub const Settings = struct {};
+
+    pub fn accept(self: *Sized, s: *const Settings, p: *const gpu.hookpost.AcceptParams, out: gpu.hookpost.PayloadWriter) !bool {
+        _ = s;
+        self.seen_slot = p.format_slot;
+        self.seen_format = p.format;
+        try out.put(@as(u32, 0));
+        return true;
+    }
+
+    pub fn ensure(self: *Sized, p: *const gpu.hookpost.EnsureParams) !void {
+        try self.pipes.ensure(p, host.shaders.post_copy, 1, 0, &.{ gpu.hookpost.slot_rgba8, gpu.hookpost.slot_swapchain });
+    }
+
+    pub fn draw(self: *Sized, payload: []align(16) const u8, p: *const gpu.hookpost.PassParams) bool {
+        _ = payload;
+        return gpu.hookpost.drawFullscreen(p, &self.pipes, &.{});
+    }
+
+    pub fn resize(self: *Sized, p: *const gpu.hookpost.ResizeParams) !void {
+        self.resized += 1;
+        self.last = p.size;
+        self.last_stage = p.stage;
+        if (self.fail) return error.Boom;
+    }
+};
+
+/// The same effect declaring `passthrough`, which the frame stage has no use for.
+const Kept = struct {
+    inner: Sized = .{},
+
+    pub const Settings = Sized.Settings;
+    pub const passthrough = true;
+
+    pub fn accept(self: *Kept, s: *const Settings, p: *const gpu.hookpost.AcceptParams, out: gpu.hookpost.PayloadWriter) !bool {
+        return self.inner.accept(s, p, out);
+    }
+
+    pub fn ensure(self: *Kept, p: *const gpu.hookpost.EnsureParams) !void {
+        return self.inner.ensure(p);
+    }
+
+    pub fn draw(self: *Kept, payload: []align(16) const u8, p: *const gpu.hookpost.PassParams) bool {
+        return self.inner.draw(payload, p);
+    }
+};
+
+test "a frame effect's resize is called at the boundary with the frame's size, and one that fails is skipped and counted" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    const new = try a.alloc(u8, size * size * 4);
+    defer a.free(new);
+    try baseline(rig, &new_scene, new);
+    var sized: Sized = .{};
+    defer sized.pipes.deinit(rig.device);
+    const s: Sized.Settings = .{};
+    const fx = gpu.hookpost.frameEffect(Sized, &sized, &s, 0);
+    try rig.drawer.prepareFrameEffect(fx, .{ .drawable = .{ size, size }, .offscreen = true });
+    try std.testing.expectEqual(@as(u32, 1), sized.resized);
+    try std.testing.expect(sized.last[0] == size and sized.last[1] == size and sized.last_stage == .frame);
+    const list = [_]gpu.FrameEffect{fx};
+    var stats = try rig.shoot(&new_scene, &list);
+    try std.testing.expectEqual(@as(u32, 2), sized.resized);
+    try std.testing.expectEqual(@as(usize, 1), stats.frame_effects);
+    try std.testing.expectEqualSlices(u8, new, rig.pixels);
+    // A resize that fails is a skipped effect, never a failed frame.
+    sized.fail = true;
+    stats = try rig.shoot(&new_scene, &list);
+    try std.testing.expectEqual(@as(usize, 0), stats.frame_effects);
+    try std.testing.expectEqual(@as(usize, 1), stats.frame_effects_skipped);
+    try std.testing.expectEqualSlices(u8, new, rig.pixels);
+    // Nothing listed, nothing resized.
+    const calls = sized.resized;
+    _ = try rig.shoot(&new_scene, &.{});
+    try std.testing.expectEqual(calls, sized.resized);
+}
+
+test "a passthrough frame effect is refused at prepare and skipped and counted in a frame, headless too" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    const new = try a.alloc(u8, size * size * 4);
+    defer a.free(new);
+    try baseline(rig, &new_scene, new);
+    var kept: Kept = .{};
+    defer kept.inner.pipes.deinit(rig.device);
+    const s: Kept.Settings = .{};
+    const fx = gpu.hookpost.frameEffect(Kept, &kept, &s, 0);
+    try std.testing.expectError(error.PassthroughOffWorld, rig.drawer.prepareFrameEffect(fx, .{}));
+    const list = [_]gpu.FrameEffect{fx};
+    const stats = try rig.shoot(&new_scene, &list);
+    try std.testing.expectEqual(@as(usize, 0), stats.frame_effects);
+    try std.testing.expectEqual(@as(usize, 1), stats.frame_effects_skipped);
+    try std.testing.expectEqualSlices(u8, new, rig.pixels);
+    var headless = try gpu.HeadlessDrawer.init(a, .{ .max_quads = 32 });
+    defer headless.deinit();
+    const layers = [_]gpu.Layer{.{ .world = &new_scene }};
+    const counted = try headless.prepare(size, size, .{ .clear = clear, .layers = &layers, .frame_effects = &list });
+    try std.testing.expectEqual(@as(usize, 0), counted.frame_effects);
+}
+
+test "a post effect listed on the frame stage is refused: prepare errors, a frame skips it and counts it" {
+    const a = std.testing.allocator;
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    try rig.drawer.enablePost(.{ .quality = .medium });
+    var probe: modkit.Probe = .{};
+    const s: modkit.Probe.Settings = .{ .id = 3 };
+    const fx = probe.effect(&s, .frame, 0);
+    try std.testing.expectError(error.FrameStageEffect, rig.drawer.preparePostEffect(fx, .{ .drawable = .{ size, size } }));
+    const effects = [_]gpu.PostEffect{fx};
+    const layers = [_]gpu.Layer{ .post_world, .{ .world = &new_scene }, .{ .post = .{ .effects = &effects } } };
+    const stats = try modkit.composed(&rig.drawer, rig.target, .{ .clear = clear, .layers = &layers });
+    try std.testing.expectEqual(@as(usize, 1), stats.post_effects_skipped);
+    try std.testing.expectEqual(@as(usize, 0), probe.accepted_n);
+}
+
+test "headless and GPU drawers answer the snapshot calls alike, and a digest after warm is not of the last frame's effects" {
+    const a = std.testing.allocator;
+    var headless = try gpu.HeadlessDrawer.init(a, .{ .max_quads = 32 });
+    defer headless.deinit();
+    try std.testing.expectError(error.SnapshotNotPrepared, headless.captureFrame(0));
+    try std.testing.expectError(error.BadSnapshotSlot, headless.captureFrame(gpu.snapshot_slots));
+    try headless.prepareSnapshot(1, .{ size, size });
+    try headless.captureFrame(1);
+    headless.releaseSnapshot(1);
+    try std.testing.expectError(error.SnapshotNotPrepared, headless.captureFrame(1));
+
+    const rig = try Rig.init(a, size, size);
+    defer rig.deinit(a);
+    var wipe: EdgeWipe = .{};
+    defer wipe.deinit(rig.device);
+    try rig.capture(&wipe);
+    const s: EdgeWipe.Settings = .{ .progress = 0.5 };
+    const list = [_]gpu.FrameEffect{wipe.effect(&s)};
+    _ = try rig.shoot(&new_scene, &list);
+    try std.testing.expect(rig.drawer.ffx_list.items.len == 1);
+    const with_effects = rig.drawer.frameDigest();
+    try rig.drawer.warm(.{ .target = rig.target });
+    try std.testing.expect(rig.drawer.ffx_list.items.len == 0);
+    try std.testing.expect(rig.drawer.frameDigest() != with_effects);
 }
