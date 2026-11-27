@@ -2306,8 +2306,8 @@ and waits for its callback before releasing memory.
 
 `play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch), an optional `loop` flag and a
 `pan` (see [Voice pan](#voice-pan)). It returns a voice handle on enqueue, including while paused or before the
-first resume. `setVoice` changes volume, pitch and pan (volume and pitch as given; a null pan leaves the voice's pan
-alone), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip. At the clip cap the mixer replaces the oldest voice
+first resume. `setVoice` changes volume, pitch and pan (every `VoiceParams` field is optional: a null one keeps the voice's current
+value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip. At the clip cap the mixer replaces the oldest voice
 of that clip. At the global cap only non-looping voices are eligible, and the mixer steals the oldest
 eligible voice that respects the clip cap. If no voice is eligible, the callback drops the play and
 increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
@@ -2473,12 +2473,13 @@ thread renders. The `--check` also pans a tone hard left, hard right and to the 
 ### Voice pan
 
 `PlayOptions.pan` and `VoiceParams.pan` place a voice between the speakers: -1 is hard left, 0 the centre and 1 hard
-right. NaN or infinity is the centre and other values are clamped to the range. Pan travels in the `play` and
+right. A finite value outside the range is clamped; NaN or infinity is `error.InvalidVoice` from `play` and `setVoice`,
+as for volume and pitch, and queues nothing. Pan travels in the `play` and
 `setVoice` commands, never as a separate atomic, so it stays ordered with the voice's volume and pitch. A `setVoice`
 pan change ramps linearly over the same 3 ms as volume (no zipper noise), and a voice that has not yet been mixed takes
-its pan at once. `VoiceParams.pan` is optional and defaults to null: a `setVoice` that leaves it out keeps the voice's pan,
-its target and any ramp in flight, so a later volume or pitch change does not recentre a panned voice (`PlayOptions.pan`
-is a plain float, 0 by default).
+its pan at once. `VoiceParams` volume, pitch and pan are all optional and default to null: a `setVoice` that leaves one
+out keeps it (for volume and pan, its target and any ramp in flight), so changing the volume does not recentre a panned
+voice nor reset its pitch. `PlayOptions.pan` is a plain float, 0 by default.
 
 The law is constant power with the centre at unity: with theta = (pan + 1) * pi / 4, the left gain is sqrt(2) cos(theta)
 and the right gain sqrt(2) sin(theta). The centre is 1 and 1, so pan 0 changes nothing; a hard side is sqrt(2) on the near
@@ -2490,8 +2491,10 @@ constant-power pan. Pan applies to voices only; streams have none.
 Cost: a voice whose pan is 0 and whose pan ramp has settled takes the exact unpanned mix path (the same float operations
 as before pan existed, so a mixer that never pans is bit-identical, which the golden hash in
 `audio/insert_tests.zig` proves). The mixer picks the path once per voice per chunk; only a voice with a non-zero pan,
-or one whose ramp is still running, evaluates the gains per sample (a sine and a cosine, except at a hard side). A fade tail (a stop, a steal or a clip reload) keeps the voice's pan, and a voice on a routed bus
-is panned before the bus's inserts and its sum into the submix, so inserts see the panned signal. A queued command is
+or one whose ramp is still running, takes the panned path. That path computes the settled gains once per chunk and runs
+the sine and cosine per sample only for the frames of a ramp still in flight (a 3 ms ramp, 144 frames), so a steadily
+panned voice costs two multiplies per frame. A fade tail (a stop, a steal or a clip reload) keeps the voice's pan, and a
+voice on a routed bus is panned before the bus's inserts and its sum into the submix, so inserts see the panned signal. A queued command is
 96 bytes (the pan adds one ramp to the `play` voice); the ring stays 256 entries.
 
 ### Bus inserts

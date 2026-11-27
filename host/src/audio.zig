@@ -59,18 +59,26 @@ pub const ClipOptions = struct {
     bus: usize = 0,
     max_voices: usize = 4,
 };
+/// What `setVoice` changes. A null field keeps the voice's current value (for volume and pan, its target and any ramp
+/// in flight), so changing one setting leaves the others alone.
 pub const VoiceParams = struct {
-    volume: f32 = 1,
+    /// Linear gain, clamped to [0, 1].
+    volume: ?f32 = null,
     /// Playback rate ratio. 1 is original pitch and 2 is one octave higher.
-    pitch: f32 = 1,
-    /// Stereo position, -1 (left) to 1 (right); see `PlayOptions.pan`. Null leaves the voice's pan alone (its target and
-    /// any ramp in flight), so a volume or pitch change does not recentre a panned voice.
+    pitch: ?f32 = null,
+    /// Stereo position, -1 (left) to 1 (right); see `PlayOptions.pan`.
     pan: ?f32 = null,
 
+    /// A present field must be finite (and the pitch above 0), else `error.InvalidVoice`; volume and pan are then clamped.
     fn validate(self: VoiceParams) error{InvalidVoice}!VoiceParams {
-        if (!std.math.isFinite(self.pitch) or self.pitch <= 0 or !std.math.isFinite(self.volume))
-            return error.InvalidVoice;
-        return .{ .volume = std.math.clamp(self.volume, 0, 1), .pitch = self.pitch, .pan = if (self.pan) |pan| sanitizePan(pan) else null };
+        if (self.pitch) |pitch| if (!std.math.isFinite(pitch) or pitch <= 0) return error.InvalidVoice;
+        if (self.volume) |volume| if (!std.math.isFinite(volume)) return error.InvalidVoice;
+        if (self.pan) |pan| if (!std.math.isFinite(pan)) return error.InvalidVoice;
+        return .{
+            .volume = if (self.volume) |volume| std.math.clamp(volume, 0, 1) else null,
+            .pitch = self.pitch,
+            .pan = if (self.pan) |pan| std.math.clamp(pan, -1, 1) else null,
+        };
     }
 };
 
@@ -78,15 +86,11 @@ pub const PlayOptions = struct {
     volume: f32 = 1,
     pitch: f32 = 1,
     loop: bool = false,
-    /// Stereo position, -1 (left) to 1 (right), 0 centre. Constant power with the centre at unity (see `panGains`); NaN
-    /// or infinity is 0 and anything else is clamped to the range. `setVoice` changes it while the voice plays.
+    /// Stereo position, -1 (left) to 1 (right), 0 centre. Constant power with the centre at unity (see `panGains`); a
+    /// finite value outside the range is clamped, NaN or infinity is `error.InvalidVoice`, as for volume and pitch.
+    /// `setVoice` changes it while the voice plays.
     pan: f32 = 0,
 };
-
-/// NaN and infinity become the centre; everything else is clamped to [-1, 1].
-fn sanitizePan(pan: f32) f32 {
-    return if (std.math.isFinite(pan)) std.math.clamp(pan, -1, 1) else 0;
-}
 
 /// Left and right gains for a pan in [-1, 1]: with theta = (pan + 1) pi / 4, L = sqrt(2) cos(theta) and R = sqrt(2)
 /// sin(theta). The centre is 1 and 1 (unity, so a centred voice is untouched), the hard sides are sqrt(2) and 0 (+3 dB
@@ -199,6 +203,12 @@ const Voice = struct {
         return self.pan.target != 0 or self.pan.remaining != 0;
     }
 
+    /// The pan gains `offset` frames into the chunk. `settled` is `panGains(self.pan.target)`, which a ramp past its end
+    /// yields (`Gain.at` returns the target there), so the trig runs only while the ramp does.
+    fn panAt(self: Voice, settled: [2]f32, offset: usize) [2]f32 {
+        return if (offset >= self.pan.remaining) settled else panGains(self.pan.at(offset));
+    }
+
     fn fadeInGain(self: Voice) f32 {
         return @as(f32, @floatFromInt(fade_frames - 1 - self.fade_in)) / (fade_frames - 1);
     }
@@ -244,7 +254,7 @@ const Command = union(enum) {
 
 // A command is copied into a 256-entry ring (one cache-friendly array); pan rides in `play` and `set_voice`, never alone.
 comptime {
-    std.debug.assert(@sizeOf(Command) <= 128);
+    if (@sizeOf(Command) > 128) @compileError("audio.Command grew past 128 bytes: the 256-entry command ring would no longer be small");
 }
 
 const Commands = struct {
@@ -639,13 +649,12 @@ const Core = struct {
             .set_voice => |update| {
                 for (self.voices.items) |*voice| {
                     if (voice.handle != update.handle) continue;
-                    voice.pitch = update.params.pitch;
-                    if (voice.started) {
-                        voice.gain.retarget(update.params.volume);
-                        if (update.params.pan) |pan| voice.pan.retarget(pan);
-                    } else {
-                        voice.gain = Gain.init(update.params.volume);
-                        if (update.params.pan) |pan| voice.pan = Gain.init(pan);
+                    if (update.params.pitch) |pitch| voice.pitch = pitch;
+                    if (update.params.volume) |volume| {
+                        if (voice.started) voice.gain.retarget(volume) else voice.gain = Gain.init(volume);
+                    }
+                    if (update.params.pan) |pan| {
+                        if (voice.started) voice.pan.retarget(pan) else voice.pan = Gain.init(pan);
                     }
                     break;
                 }
@@ -921,14 +930,17 @@ const Core = struct {
         if (routed) self.routing[clip.options.bus].tail_left = fade_frames;
         // The tail keeps the voice's pan, a ramp in flight included.
         switch (voice.panned()) {
-            inline else => |panned| for (0..fade_frames) |i| {
-                const frame = &tails[(self.tail_cursor + i) % fade_frames];
-                const weight = gain * @as(f32, @floatFromInt(fade_frames - 1 - i)) / (fade_frames - 1);
-                const sample = voice.sample(clip.frames);
-                const pan = if (panned) panGains(voice.pan.at(i)) else undefined;
-                inline for (0..2) |ch| {
-                    const out = sample[ch] * weight;
-                    frame[ch] += if (panned) out * pan[ch] else out;
+            inline else => |panned| {
+                const settled = if (panned) panGains(voice.pan.target) else undefined;
+                for (0..fade_frames) |i| {
+                    const frame = &tails[(self.tail_cursor + i) % fade_frames];
+                    const weight = gain * @as(f32, @floatFromInt(fade_frames - 1 - i)) / (fade_frames - 1);
+                    const sample = voice.sample(clip.frames);
+                    const pan = if (panned) voice.panAt(settled, i) else undefined;
+                    inline for (0..2) |ch| {
+                        const out = sample[ch] * weight;
+                        frame[ch] += if (panned) out * pan[ch] else out;
+                    }
                 }
             },
         }
@@ -1070,6 +1082,7 @@ const Core = struct {
             // One branch per voice per chunk: only a voice with a pan (or a pan ramp in flight) pays for the pan.
             switch (voice.panned()) {
                 inline else => |panned| if (self.submixOf(clip.options.bus, output.len)) |submix| {
+                    const settled = if (panned) panGains(voice.pan.target) else undefined;
                     // The bus's gain and the master's apply after its inserts, in `finishRouted`.
                     for (submix, 0..) |*frame, i| {
                         if (voice.position >= end) break;
@@ -1077,22 +1090,25 @@ const Core = struct {
                         const gain = voice.gain.at(i);
                         const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
                         voice.fade_in -|= 1;
-                        const pan = if (panned) panGains(voice.pan.at(i)) else undefined;
+                        const pan = if (panned) voice.panAt(settled, i) else undefined;
                         inline for (0..2) |ch| {
                             const out = sample[ch] * effective_gain;
                             frame[ch] += if (panned) out * pan[ch] else out;
                         }
                     }
-                } else for (output, 0..) |*frame, i| {
-                    if (voice.position >= end) break;
-                    const sample = voice.sample(clip.frames);
-                    const gain = voice.gain.at(i) * bus.at(i) * self.master.ramp.at(i);
-                    const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
-                    voice.fade_in -|= 1;
-                    const pan = if (panned) panGains(voice.pan.at(i)) else undefined;
-                    inline for (0..2) |ch| {
-                        const out = sample[ch] * effective_gain;
-                        frame[ch] += if (panned) out * pan[ch] else out;
+                } else {
+                    const settled = if (panned) panGains(voice.pan.target) else undefined;
+                    for (output, 0..) |*frame, i| {
+                        if (voice.position >= end) break;
+                        const sample = voice.sample(clip.frames);
+                        const gain = voice.gain.at(i) * bus.at(i) * self.master.ramp.at(i);
+                        const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
+                        voice.fade_in -|= 1;
+                        const pan = if (panned) voice.panAt(settled, i) else undefined;
+                        inline for (0..2) |ch| {
+                            const out = sample[ch] * effective_gain;
+                            frame[ch] += if (panned) out * pan[ch] else out;
+                        }
                     }
                 },
             }
@@ -1497,15 +1513,15 @@ pub const Mixer = struct {
     /// The callback can also drop an enqueued play if no voice is eligible for replacement.
     pub fn play(self: *Mixer, clip: ClipId, options: PlayOptions) error{ UnknownClip, InvalidVoice }!?VoiceHandle {
         if (@backingInt(clip) >= self.clipCount()) return error.UnknownClip;
-        const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch }).validate();
+        const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch, .pan = options.pan }).validate();
         const handle: VoiceHandle = @fromBackingInt(self.next_handle);
         if (!self.commands.push(.{ .play = .{
             .handle = handle,
             .clip = clip,
-            .pitch = params.pitch,
-            .gain = Gain.init(params.volume),
+            .pitch = params.pitch.?,
+            .gain = Gain.init(params.volume.?),
             .loop = options.loop,
-            .pan = Gain.init(sanitizePan(options.pan)),
+            .pan = Gain.init(params.pan.?),
         } }))
             return null;
         self.next_handle +%= 1;
@@ -1699,7 +1715,7 @@ fn testPlay(core: *Core, handle: u64, clip: ClipId, options: PlayOptions) void {
         .pitch = options.pitch,
         .gain = Gain.init(options.volume),
         .loop = options.loop,
-        .pan = Gain.init(sanitizePan(options.pan)),
+        .pan = Gain.init(std.math.clamp(options.pan, -1, 1)),
     }));
 }
 
@@ -1949,26 +1965,98 @@ test "pan: constant power across a sweep for a mono-source clip, and a stereo cl
     }
 }
 
-test "pan: NaN, infinity and out-of-range pans are sanitised" {
-    try std.testing.expectEqual(@as(f32, 0), sanitizePan(std.math.nan(f32)));
-    try std.testing.expectEqual(@as(f32, 0), sanitizePan(std.math.inf(f32)));
-    try std.testing.expectEqual(@as(f32, 0), sanitizePan(-std.math.inf(f32)));
-    try std.testing.expectEqual(@as(f32, 1), sanitizePan(7));
-    try std.testing.expectEqual(@as(f32, -1), sanitizePan(-7));
-
+test "pan: a non-finite pan is InvalidVoice in play and setVoice, a finite out-of-range one is clamped" {
     const allocator = std.testing.allocator;
     var mixer = try Mixer.initHeadless(allocator, .{ .voices = 2, .clips = 1 });
     defer mixer.deinitHeadless();
-    const clip = try testClip(&mixer.core, allocator, &constFrames(16, .{ 0.25, 0.25 }), .{});
-    const handle = (try mixer.play(clip, .{ .pan = std.math.nan(f32) })).?;
-    var out: [4]Frame = undefined;
+    const clip = try testClip(&mixer.core, allocator, &constFrames(4096, .{ 0.25, 0.25 }), .{});
+    const bad = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+    for (bad) |pan| try std.testing.expectError(error.InvalidVoice, mixer.play(clip, .{ .pan = pan }));
+    try std.testing.expectEqual(@as(usize, 0), mixer.commands.write.load(.monotonic));
+
+    const handle = (try mixer.play(clip, .{ .pan = -7, .loop = true })).?;
+    var out: [600]Frame = undefined;
+    mixer.renderOffline(out[0..4]);
+    for (out[0..4]) |f| {
+        try std.testing.expectEqual(@as(f32, 0), f[1]);
+        try std.testing.expectApproxEqAbs(0.25 * std.math.sqrt2, f[0], 1e-6);
+    }
+    const queued = mixer.commands.write.load(.monotonic);
+    for (bad) |pan| try std.testing.expectError(error.InvalidVoice, mixer.setVoice(handle, .{ .pan = pan }));
+    try std.testing.expectEqual(queued, mixer.commands.write.load(.monotonic));
+    // The refused calls changed nothing: still hard left. And +7 clamps to hard right.
+    mixer.renderOffline(out[0..4]);
+    try std.testing.expectEqual(@as(f32, 0), out[3][1]);
+    _ = try mixer.setVoice(handle, .{ .pan = 7 });
     mixer.renderOffline(&out);
-    for (out) |f| try std.testing.expectEqual(Frame{ 0.25, 0.25 }, f);
-    try std.testing.expect(!mixer.core.voices.items[0].panned());
-    // A NaN from setVoice centres the voice too.
-    try std.testing.expect(try mixer.setVoice(handle, .{ .pan = std.math.nan(f32) }));
+    try std.testing.expectEqual(@as(f32, 0), out[599][0]);
+    try std.testing.expectApproxEqAbs(0.25 * std.math.sqrt2, out[599][1], 1e-6);
+}
+
+test "pan: a setVoice that leaves a field out keeps it (volume, pitch and pan are independent)" {
+    const allocator = std.testing.allocator;
+    var mixer = try Mixer.initHeadless(allocator, .{ .voices = 1, .clips = 1 });
+    defer mixer.deinitHeadless();
+    const clip = try testClip(&mixer.core, allocator, &constFrames(4096, .{ 0.5, 0.5 }), .{});
+    const handle = (try mixer.play(clip, .{ .volume = 0.3, .pitch = 1.2, .loop = true })).?;
+    var out: [600]Frame = undefined;
+    mixer.renderOffline(out[0..8]);
+    _ = try mixer.setVoice(handle, .{ .pan = -1 });
     mixer.renderOffline(&out);
-    for (out) |f| try std.testing.expectEqual(Frame{ 0.25, 0.25 }, f);
+    const voice = mixer.core.voices.items[0];
+    try std.testing.expectEqual(@as(f32, 1.2), voice.pitch);
+    try std.testing.expectEqual(@as(f32, 0.3), voice.gain.target);
+    try std.testing.expectEqual(@as(f32, 0), out[599][1]);
+    try std.testing.expectApproxEqAbs(0.5 * 0.3 * std.math.sqrt2, out[599][0], 1e-6);
+
+    _ = try mixer.setVoice(handle, .{ .volume = 0.6 });
+    mixer.renderOffline(&out);
+    const next = mixer.core.voices.items[0];
+    try std.testing.expectEqual(@as(f32, 1.2), next.pitch);
+    try std.testing.expectEqual(@as(f32, -1), next.pan.target);
+    try std.testing.expectApproxEqAbs(0.5 * 0.6 * std.math.sqrt2, out[599][0], 1e-6);
+
+    _ = try mixer.setVoice(handle, .{ .pitch = 0.9 });
+    mixer.renderOffline(&out);
+    try std.testing.expectEqual(@as(f32, 0.9), mixer.core.voices.items[0].pitch);
+    try std.testing.expectEqual(@as(f32, 0.6), mixer.core.voices.items[0].gain.target);
+    try std.testing.expectEqual(@as(f32, -1), mixer.core.voices.items[0].pan.target);
+    // Present values are still validated; a refused call leaves the voice alone.
+    try std.testing.expectError(error.InvalidVoice, mixer.setVoice(handle, .{ .pitch = 0 }));
+    try std.testing.expectError(error.InvalidVoice, mixer.setVoice(handle, .{ .volume = std.math.nan(f32) }));
+}
+
+test "pan: a voice panned to 0.5 and recentred is bit-identical to an unpanned twin after the ramp, across a clip reload" {
+    const allocator = std.testing.allocator;
+    var frames: [3000]Frame = undefined;
+    for (&frames, 0..) |*f, i| {
+        const t: f32 = @floatFromInt(i);
+        f.* = .{ 0.3 * @sin(t * 0.05), 0.2 * @sin(t * 0.031) };
+    }
+    var replacement: [2500]Frame = undefined;
+    for (&replacement, 0..) |*f, i| {
+        const t: f32 = @floatFromInt(i);
+        f.* = .{ 0.25 * @sin(t * 0.07), 0.25 * @cos(t * 0.02) };
+    }
+    var twins: [2]Mixer = undefined;
+    var handles: [2]VoiceHandle = undefined;
+    for (&twins, &handles) |*mixer, *handle| {
+        mixer.* = try Mixer.initHeadless(allocator, .{ .voices = 2, .clips = 1 });
+        const clip = try testClip(&mixer.core, allocator, &frames, .{});
+        handle.* = (try mixer.play(clip, .{ .volume = 0.8, .pitch = 1.1, .loop = true })).?;
+    }
+    defer for (&twins) |*mixer| mixer.deinitHeadless();
+    var out: [2][700]Frame = undefined;
+    for (&twins, &out) |*mixer, *o| mixer.renderOffline(o[0..100]);
+    _ = try twins[0].setVoice(handles[0], .{ .pan = 0.5 });
+    for (&twins, &out) |*mixer, *o| mixer.renderOffline(o[0..60]);
+    try std.testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(out[0][0..60]), std.mem.sliceAsBytes(out[1][0..60])));
+    _ = try twins[0].setVoice(handles[0], .{ .pan = 0 });
+    for (&twins, &out) |*mixer, *o| mixer.renderOffline(o[0..400]);
+    try std.testing.expect(!twins[0].core.voices.items[0].panned());
+    for (&twins) |*mixer| try std.testing.expect(try mixer.reloadPcm(@fromBackingInt(0), spec, std.mem.sliceAsBytes(&replacement)));
+    for (&twins, &out) |*mixer, *o| mixer.renderOffline(o[0..700]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&out[1]), std.mem.sliceAsBytes(&out[0]));
 }
 
 test "pan: a setVoice pan change ramps over 3 ms with a bounded step, and a settled centre leaves the panned path" {
@@ -2208,7 +2296,9 @@ test "threaded callback pans voices while the producer changes pan through setVo
             const handle = (try mixer.play(clip, .{ .loop = true, .pan = -1 })) orelse continue;
             for (0..8) |k| {
                 const pan = @as(f32, @floatFromInt((i + k * 5) % 21)) / 10 - 1;
-                _ = try mixer.setVoice(handle, .{ .pan = if (k == 7) std.math.nan(f32) else pan });
+                _ = try mixer.setVoice(handle, .{ .pan = pan });
+                // A non-finite pan is refused before it is queued.
+                if (k == 7) try std.testing.expectError(error.InvalidVoice, mixer.setVoice(handle, .{ .pan = std.math.nan(f32) }));
             }
             _ = mixer.stop(handle);
         }
@@ -2703,9 +2793,9 @@ test "seeks in damaged multi-page files fail instead of aborting, as loop probes
     for (pinned) |case| _ = try exerciseDamaged(allocator, case.file, case.seed);
 
     var counts = [_]usize{ 0, 0, 0 };
-    for (0..300) |seed| counts[@backingInt(try exerciseDamaged(allocator, fixtures.multipage44, seed))] += 1;
-    for (0..60) |seed| counts[@backingInt(try exerciseDamaged(allocator, fixtures.stereo44, seed))] += 1;
-    for (0..60) |seed| counts[@backingInt(try exerciseDamaged(allocator, fixtures.mono48, seed))] += 1;
+    for (0..300) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.multipage44, seed))] += 1;
+    for (0..60) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.stereo44, seed))] += 1;
+    for (0..60) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.mono48, seed))] += 1;
     for (counts) |count| try std.testing.expect(count > 0);
 }
 
