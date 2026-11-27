@@ -4,8 +4,8 @@
 //! scene's numbers in `SceneParams`), its `ensure` at the frame boundary (create GPU objects for the target formats the renderer
 //! has built) and its `draw` after the scene's main pass has ended, with the scene's depth stored and sampleable.
 //! A scene with no effect pays nothing.
-//! An effect may also draw inside the scene's main pass (`VTable.draw_in_pass`, after the blended draws, with the depth attached and not
-//! sampled) and ask the renderer for the top-down occlusion map (`Needs.occlusion`: roofs and walls marked `Instance3d.occluder` seen from
+//! An effect may also draw inside the scene's main pass before the blended draws (`VTable.draw_in_pass_opaque`) or after them
+//! (`VTable.draw_in_pass`), with the depth attached. It can ask the renderer for the top-down occlusion map (`Needs.occlusion`: roofs and walls marked `Instance3d.occluder` seen from
 //! above), which the renderer draws before the pass and hands back in `PassParams.occlusion`.
 const std = @import("std");
 const host = @import("../../root.zig");
@@ -148,7 +148,7 @@ pub const OcclusionPass = struct {
 };
 
 /// What `draw` is given. The scene's main pass has ended: its colour is in `target` and its depth, stored, is `depth`. `draw` records its own
-/// render passes on `cmd` (loading `target`, so what the scene drew stays) and creates no GPU object. For `draw_in_pass` the pass is still open:
+/// render passes on `cmd` (loading `target`, so what the scene drew stays) and creates no GPU object. For either in-pass hook the pass is still open:
 /// `depth` is null there (it is attached to the pass, not sampleable) and `pass` of the call is the open pass.
 pub const PassParams = struct {
     cmd: *sdl.SDL_GPUCommandBuffer,
@@ -210,10 +210,18 @@ pub const VTable = struct {
     /// After the scene's main pass, outside any pass, with the record `accept` wrote (it may run again for the same record when a frame is
     /// encoded more than once, as in `Drawer.warm`). Skip (draw nothing) when anything it needs is missing; never create.
     draw: *const fn (owner: *anyopaque, payload: []align(16) const u8, p: *const PassParams) void,
+    /// Optional. Runs after opaque and masked draws, before blended draws, in the same open pass. Depth is attached
+    /// and `p.depth` is null. Depth writes affect later draws and the stored depth used by soft particles and DOF.
+    /// These draws are absent from the AO prepass, shadow maps and occlusion map. The scene's clipped viewport and
+    /// scissor are set on entry. Bind your own pipeline and resources. Preserve the viewport and scissor or restore
+    /// them to `p.box` with depth range 0..1. The renderer rebinds its pipeline and resources for subsequent scene draws.
+    /// Use the supplied payload and pass as in `draw_in_pass`. Keep the pass open and create no GPU objects.
+    draw_in_pass_opaque: ?*const fn (owner: *anyopaque, payload: []align(16) const u8, p: *const PassParams, pass: *sdl.SDL_GPURenderPass) void = null,
     /// Optional (null for an effect that samples the scene's depth): called inside the scene's main pass after the blended draws, with the same
     /// payload and `PassParams` (`depth` null: the depth is attached to the pass, loaded and tested against, not sampled), so a thin effect (rain
     /// streaks) costs no extra colour load and store on a tile GPU. Draw with the open `pass`; do not end it, do not begin another, create nothing.
-    /// The viewport and scissor are the scene's (`PassParams.box`) already. It runs again with the frame when a frame is encoded twice.
+    /// The viewport and scissor are the scene's (`PassParams.box`) already. As for the opaque hook, set your own pipeline and bindings
+    /// and leave the viewport and scissor at their scene values. Both hooks can run again when a frame is encoded twice.
     draw_in_pass: ?*const fn (owner: *anyopaque, payload: []align(16) const u8, p: *const PassParams, pass: *sdl.SDL_GPURenderPass) void = null,
 };
 

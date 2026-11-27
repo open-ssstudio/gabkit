@@ -18,3 +18,12 @@ pub const rain_fog = .{ @embedFile("../../shaders/env3d/rain-fog.frag.spv"), @em
 /// The field's crowd splat (instanced discs blended into the state after each sim pass): vertex (instance-rate input, one uniform block) and fragment (one uniform block).
 pub const field_crowd_vertex = .{ @embedFile("../../shaders/env3d/field-crowd.vert.spv"), @embedFile("../../shaders/env3d/field-crowd.vert.msl") };
 pub const field_crowd = .{ @embedFile("../../shaders/env3d/field-crowd.frag.spv"), @embedFile("../../shaders/env3d/field-crowd.frag.msl") };
+
+/// Water: fixed plane, HDR reflection and the R16F wave passes.
+pub const water_surface_vertex = .{ @embedFile("../../shaders/env3d/water-surface.vert.spv"), @embedFile("../../shaders/env3d/water-surface.vert.msl") };
+pub const water_surface = .{ @embedFile("../../shaders/env3d/water-surface.frag.spv"), @embedFile("../../shaders/env3d/water-surface.frag.msl") };
+pub const water_surface_fog = .{ @embedFile("../../shaders/env3d/water-surface-fog.frag.spv"), @embedFile("../../shaders/env3d/water-surface-fog.frag.msl") };
+pub const water_reflect = .{ @embedFile("../../shaders/env3d/water-reflect.frag.spv"), @embedFile("../../shaders/env3d/water-reflect.frag.msl") };
+pub const water_wave = .{ @embedFile("../../shaders/env3d/water-wave.frag.spv"), @embedFile("../../shaders/env3d/water-wave.frag.msl") };
+pub const water_source_vertex = .{ @embedFile("../../shaders/env3d/water-source.vert.spv"), @embedFile("../../shaders/env3d/water-source.vert.msl") };
+pub const water_source = .{ @embedFile("../../shaders/env3d/water-source.frag.spv"), @embedFile("../../shaders/env3d/water-source.frag.msl") };

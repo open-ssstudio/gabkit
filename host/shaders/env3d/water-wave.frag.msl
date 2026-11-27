@@ -1,0 +1,104 @@
+// GabKit source SHA-256: ab03aeae9eac841c650f5695a9d34e1aaf7d368254908373ccbbacbdf4875090
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 rect;
+    float4 params;
+    float4 control;
+};
+
+struct main0_out
+{
+    float out_height [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float currentAt(thread const int2& p, thread const int2& size, texture2d<float> t_current, sampler t_currentSmplr)
+{
+    bool _21 = any(p < int2(0));
+    bool _29;
+    if (!_21)
+    {
+        _29 = any(p >= size);
+    }
+    else
+    {
+        _29 = _21;
+    }
+    if (_29)
+    {
+        return 0.0;
+    }
+    return t_current.read(uint2(p), 0).x;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _89 [[buffer(0)]], texture2d<float> t_current [[texture(0)]], texture2d<float> t_previous [[texture(1)]], texture2d<float> t_water [[texture(2)]], texture2d<float> t_impulse [[texture(3)]], sampler t_currentSmplr [[sampler(0)]], sampler t_previousSmplr [[sampler(1)]], sampler t_waterSmplr [[sampler(2)]], sampler t_impulseSmplr [[sampler(3)]])
+{
+    main0_out out = {};
+    if (t_water.sample(t_waterSmplr, in.uv, level(0.0)).x < 0.5)
+    {
+        out.out_height = 0.0;
+        return out;
+    }
+    int2 size = int2(t_current.get_width(), t_current.get_height());
+    int2 p = clamp(int2(floor(in.uv * float2(size))), int2(0), size - int2(1));
+    float here = t_current.read(uint2(p), 0).x;
+    float _96;
+    if (_89.control.y > 0.5)
+    {
+        _96 = t_previous.read(uint2(p), 0).x;
+    }
+    else
+    {
+        _96 = 0.0;
+    }
+    float before = _96;
+    int2 param = p + int2(-1, 0);
+    int2 param_1 = size;
+    float left = currentAt(param, param_1, t_current, t_currentSmplr);
+    int2 param_2 = p + int2(1, 0);
+    int2 param_3 = size;
+    float right = currentAt(param_2, param_3, t_current, t_currentSmplr);
+    int2 param_4 = p + int2(0, -1);
+    int2 param_5 = size;
+    float down = currentAt(param_4, param_5, t_current, t_currentSmplr);
+    int2 param_6 = p + int2(0, 1);
+    int2 param_7 = size;
+    float up = currentAt(param_6, param_7, t_current, t_currentSmplr);
+    float2 world_size = fast::max(_89.rect.zw - _89.rect.xy, float2(9.9999997473787516355514526367188e-05));
+    float2 cell = world_size / float2(size);
+    float dt = _89.params.x;
+    float speed = _89.params.z;
+    float2 weight = powr(float2(speed * dt) / cell, float2(2.0));
+    float total = weight.x + weight.y;
+    if (total > 0.449999988079071044921875)
+    {
+        weight *= (0.449999988079071044921875 / total);
+    }
+    float lap = (weight.x * ((left + right) - (2.0 * here))) + (weight.y * ((down + up) - (2.0 * here)));
+    float _214;
+    if (_89.control.x > 0.5)
+    {
+        _214 = t_impulse.read(uint2(p), 0).x;
+    }
+    else
+    {
+        _214 = 0.0;
+    }
+    float impulse = _214;
+    float attenuation = exp((-fast::max(_89.params.y, 0.0)) * dt);
+    float next_height = ((((2.0 * here) - before) + lap) + impulse) * attenuation;
+    out.out_height = fast::clamp(next_height, -_89.params.w, _89.params.w);
+    return out;
+}

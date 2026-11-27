@@ -1,0 +1,75 @@
+// GabKit source SHA-256: a6cacb24d97d9ad52712a9aca2d56320655d679ce5e78e3b09049cafeb91f9a7
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct WaterSurface
+{
+    float4x4 view_proj;
+    float4 rect;
+    float4 tint;
+    float4 surface;
+};
+
+constant spvUnsafeArray<float2, 6> _19 = spvUnsafeArray<float2, 6>({ float2(0.0), float2(1.0, 0.0), float2(1.0), float2(0.0), float2(1.0), float2(0.0, 1.0) });
+
+struct main0_out
+{
+    float2 v_uv [[user(locn0)]];
+    float3 v_world [[user(locn1)]];
+    float4 gl_Position [[position]];
+};
+
+vertex main0_out main0(constant WaterSurface& water [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    float2 uv = _19[int(gl_VertexIndex)];
+    float3 world = float3(mix(water.rect.x, water.rect.z, uv.x), water.surface.x, mix(water.rect.y, water.rect.w, uv.y));
+    out.v_uv = uv;
+    out.v_world = world;
+    out.gl_Position = water.view_proj * float4(world, 1.0);
+    out.gl_Position.z += (water.surface.y * out.gl_Position.w);
+    return out;
+}

@@ -1119,6 +1119,7 @@ pub const SceneDraw = struct {
     depth: ?*sdl.SDL_GPUTexture = null,
     depth_size: [2]u32 = .{ 0, 0 },
     draws_begin: u32,
+    draws_blended: u32,
     draws_end: u32,
     /// The scene is lit: the lit pipelines draw it and `lit_extra` feeds them. Its shadow maps are the views
     /// `shadow_begin..shadow_end` of the state's `shadow_views`.
@@ -2663,6 +2664,7 @@ pub const State = struct {
         }
         std.sort.pdq(SortItem, s.items.items, {}, lessItem);
         for (s.items.items) |item| s.addBillboard(scene.billboards[item.a], toward, draws_begin);
+        const draws_blended: u32 = @intCast(s.draws.items.len);
         std.sort.pdq(SortItem, s.blend_items.items, {}, lessItem);
         for (s.blend_items.items) |item| {
             if (item.b == 0xFFFF_FFFF) {
@@ -2861,6 +2863,7 @@ pub const State = struct {
             .viewport = .{ vp.x, vp.y, vp.width, vp.height },
             .clear = scene.clear,
             .draws_begin = draws_begin,
+            .draws_blended = draws_blended,
             .draws_end = draws_end,
             .lit = lit_surface,
             .lit_extra = if (lit) |l| l.extra else std.mem.zeroes(LitExtra),
@@ -4815,7 +4818,31 @@ pub const State = struct {
         const pipe_set = pipes.?;
         var draws: usize = 0;
         var active: ?*sdl.SDL_GPUGraphicsPipeline = null;
-        for (s.draws.items[scene.draws_begin..scene.draws_end]) |*d| switch (d.kind) {
+        const effects = s.effects.items[scene.effects_begin..scene.effects_end];
+        var effect_params: ?hooks.PassParams = null;
+        if (effects.len != 0) {
+            const fog_pass: ?hooks.FogPass = if (fog_texture) |volume| .{ .volume = volume, .sampler = s.fog_sampler.?, .apply = fog_apply } else null;
+            effect_params = s.passParams(cmd, slot, &scene, occ, target, format, pw, ph, box, vp, view_proj, lit, cfog, fog_pass, solid, resolver);
+        }
+        const has_opaque = for (effects) |e| {
+            if (e.vtable.draw_in_pass_opaque != null) break true;
+        } else false;
+        const split = if (has_opaque) scene.draws_blended else scene.draws_end;
+        const phases = [_][]const Draw{ s.draws.items[scene.draws_begin..split], s.draws.items[split..scene.draws_end] };
+        // Only a scene with an opaque hook splits its draw queue. The empty blended phase still runs the hook.
+        for (phases[0..if (has_opaque) @as(usize, 2) else 1], 0..) |phase, phase_index| for (queue: {
+            if (phase_index != 0) {
+                if (pass) |rp| for (effects) |e| if (e.vtable.draw_in_pass_opaque) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), &effect_params.?, rp);
+                if (phase.len != 0) {
+                    // Effects own their bindings. Reestablish the scene uniforms and force the next draw to bind its pipeline.
+                    active = null;
+                    slot0_billboard = false;
+                    pushScene(cmd, lit, &lit_full, &scene_full);
+                    if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
+                }
+            }
+            break :queue phase;
+        }) |*d| switch (d.kind) {
             .mesh => {
                 const rec = s.meshes.items[d.mesh].rec.?;
                 const prim = rec.prims[d.prim];
@@ -4923,18 +4950,14 @@ pub const State = struct {
                 draws += 1;
             },
         };
-        // The environment effects. Those with a `draw_in_pass` draw first, inside this pass over what it drew (depth attached, not sampled); the
-        // others follow in passes of their own, which sample the depth this one stored.
-        if (scene.effects_begin != scene.effects_end) {
-            const fog_pass: ?hooks.FogPass = if (fog_texture) |volume| .{ .volume = volume, .sampler = s.fog_sampler.?, .apply = fog_apply } else null;
-            var params = s.passParams(cmd, slot, &scene, occ, target, format, pw, ph, box, vp, view_proj, lit, cfog, fog_pass, solid, resolver);
-            const list = s.effects.items[scene.effects_begin..scene.effects_end];
-            if (pass) |rp| for (list) |e| if (e.vtable.draw_in_pass) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), &params, rp);
+        // The late in-pass hooks draw over the blended draws. The post-scene hooks can read the stored depth.
+        if (effect_params) |*params| {
+            if (pass) |rp| for (effects) |e| if (e.vtable.draw_in_pass) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), params, rp);
             sdl.SDL_EndGPURenderPass(pass);
             pass_open = false;
             // The depth is stored and sampleable only when an effect asked for it (`Needs.depth`); one that did cannot draw without it.
             if (scene.effects_depth) params.depth = scene.depth orelse return draws;
-            for (list) |e| e.vtable.draw(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), &params);
+            for (effects) |e| e.vtable.draw(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), params);
         }
         return draws;
     }

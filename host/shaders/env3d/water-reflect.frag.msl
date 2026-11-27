@@ -1,0 +1,689 @@
+// GabKit source SHA-256: 941a2b6fd05007f579592a0f7ba2f3a763b0861ab8af3b44de22c20ff727171e
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct WaterReflect
+{
+    float4x4 inv_view_proj;
+    float4 rect;
+    float4 up;
+    float4 tint;
+    float4 surface;
+    float4 wave;
+    float4 foam;
+    float4 ambient;
+    float4 fog_rect;
+    float4 fog;
+    float4 light_pos[8];
+    float4 light_color[8];
+};
+
+constant spvUnsafeArray<int, 16> _231 = spvUnsafeArray<int, 16>({ 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 });
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+bool worldYAtDepth(thread const float2& sample_uv, thread const float& depth, thread float& world_y, constant WaterReflect& water)
+{
+    float2 ndc = float2((sample_uv.x * 2.0) - 1.0, 1.0 - (sample_uv.y * 2.0));
+    float4 clip = float4(ndc, depth, 1.0);
+    world_y = dot(float4(water.inv_view_proj[0].y, water.inv_view_proj[1].y, water.inv_view_proj[2].y, water.inv_view_proj[3].y), clip);
+    bool _674 = !isnan(world_y);
+    bool _680;
+    if (_674)
+    {
+        _680 = !isinf(world_y);
+    }
+    else
+    {
+        _680 = _674;
+    }
+    return _680;
+}
+
+static inline __attribute__((always_inline))
+bool unproject(thread const float2& sample_uv, thread const float& depth, thread float3& world, constant WaterReflect& water)
+{
+    float2 ndc = float2((sample_uv.x * 2.0) - 1.0, 1.0 - (sample_uv.y * 2.0));
+    float4 h = water.inv_view_proj * float4(ndc, depth, 1.0);
+    if (abs(h.w) < 9.9999999392252902907785028219223e-09)
+    {
+        return false;
+    }
+    world = h.xyz / float3(h.w);
+    bool _440 = !any(isnan(world));
+    bool _447;
+    if (_440)
+    {
+        _447 = !any(isinf(world));
+    }
+    else
+    {
+        _447 = _440;
+    }
+    return _447;
+}
+
+static inline __attribute__((always_inline))
+bool insideUv(thread const float2& p)
+{
+    bool _290 = all(p >= float2(0.0));
+    bool _296;
+    if (_290)
+    {
+        _296 = all(p < float2(1.0));
+    }
+    else
+    {
+        _296 = _290;
+    }
+    return _296;
+}
+
+static inline __attribute__((always_inline))
+bool mapCoords(thread const float2& xz, thread float2& map_uv, constant WaterReflect& water)
+{
+    float2 extent = water.rect.zw - water.rect.xy;
+    if (any(extent <= float2(9.9999999747524270787835121154785e-07)))
+    {
+        return false;
+    }
+    map_uv = (xz - water.rect.xy) / extent;
+    float2 param = map_uv;
+    return insideUv(param);
+}
+
+static inline __attribute__((always_inline))
+float waterShoreDistance(thread const float2& map_uv, texture2d<float> t_map, sampler t_mapSmplr)
+{
+    bool _100 = any(map_uv < float2(0.0));
+    bool _109;
+    if (!_100)
+    {
+        _109 = any(map_uv > float2(1.0));
+    }
+    else
+    {
+        _109 = _100;
+    }
+    if (_109)
+    {
+        return -16.0;
+    }
+    int2 size = int2(t_map.get_width(), t_map.get_height());
+    float2 texel = (map_uv * float2(size)) - float2(0.5);
+    int2 p0 = int2(floor(texel));
+    int2 hi = size - int2(1);
+    int2 p00 = clamp(p0, int2(0), hi);
+    int2 p10 = clamp(p0 + int2(1, 0), int2(0), hi);
+    int2 p01 = clamp(p0 + int2(0, 1), int2(0), hi);
+    int2 p11 = clamp(p0 + int2(1), int2(0), hi);
+    float2 f = fract(texel);
+    float a = mix(t_map.read(uint2(p00), 0).y, t_map.read(uint2(p10), 0).y, f.x);
+    float b = mix(t_map.read(uint2(p01), 0).y, t_map.read(uint2(p11), 0).y, f.x);
+    return ((mix(a, b, f.y) * 255.0) - 128.0) / 8.0;
+}
+
+static inline __attribute__((always_inline))
+float fogCover(thread const float2& xz, constant WaterReflect& water, texture2d<float> t_field, sampler t_fieldSmplr)
+{
+    float rest_cover = fast::clamp(water.fog.x, 0.0, 1.0);
+    bool _600 = water.fog.y < 0.5;
+    bool _609;
+    if (!_600)
+    {
+        _609 = any(water.fog_rect.zw <= float2(0.0));
+    }
+    else
+    {
+        _609 = _600;
+    }
+    if (_609)
+    {
+        return rest_cover;
+    }
+    float2 field_uv = (xz - water.fog_rect.xy) * water.fog_rect.zw;
+    float2 param = field_uv;
+    if (!insideUv(param))
+    {
+        return rest_cover;
+    }
+    float carve = t_field.sample(t_fieldSmplr, field_uv, level(0.0)).x;
+    return fast::clamp(rest_cover * (1.0 - carve), 0.0, 1.0);
+}
+
+static inline __attribute__((always_inline))
+void waveSample(thread const float2& map_uv, thread float& height, thread float2& gradient, constant WaterReflect& water, texture2d<float> t_wave, sampler t_waveSmplr)
+{
+    height = 0.0;
+    gradient = float2(0.0);
+    float2 param = map_uv;
+    if (!insideUv(param))
+    {
+        return;
+    }
+    int2 size = int2(t_wave.get_width(), t_wave.get_height());
+    int2 p = clamp(int2(floor(map_uv * float2(size))), int2(0), size - int2(1));
+    float c = t_wave.read(uint2(p), 0).x;
+    float l = t_wave.read(uint2(clamp(p + int2(-1, 0), int2(0), size - int2(1))), 0).x;
+    float r = t_wave.read(uint2(clamp(p + int2(1, 0), int2(0), size - int2(1))), 0).x;
+    float u = t_wave.read(uint2(clamp(p + int2(0, -1), int2(0), size - int2(1))), 0).x;
+    float d = t_wave.read(uint2(clamp(p + int2(0, 1), int2(0), size - int2(1))), 0).x;
+    float2 extent = water.rect.zw - water.rect.xy;
+    float2 metres_per_texel = extent / float2(size);
+    float strength = fast::max(water.wave.x, 0.0);
+    height = c * strength;
+    gradient = float2((r - l) / (2.0 * fast::max(metres_per_texel.x, 9.9999999747524270787835121154785e-07)), (d - u) / (2.0 * fast::max(metres_per_texel.y, 9.9999999747524270787835121154785e-07))) * strength;
+}
+
+static inline __attribute__((always_inline))
+float3 decodeInput(thread float3& c, constant WaterReflect& water)
+{
+    if (water.wave.w > 1.5)
+    {
+        return powr(fast::max(c, float3(0.0)), float3(2.2000000476837158203125));
+    }
+    if (water.wave.w > 0.5)
+    {
+        c = fast::clamp(c, float3(0.0), float3(1.0));
+        float3 lo = c / float3(12.9200000762939453125);
+        float3 hi = powr((c + float3(0.054999999701976776123046875)) / float3(1.05499994754791259765625), float3(2.400000095367431640625));
+        return mix(lo, hi, step(float3(0.040449999272823333740234375), c));
+    }
+    return c;
+}
+
+static inline __attribute__((always_inline))
+bool heightAt(thread const float2& sample_uv, thread const float& requested_height, thread const int2& screen_size, thread float& error, thread int2& pixel, constant WaterReflect& water, texture2d<float> t_depth, sampler t_depthSmplr)
+{
+    float2 param = sample_uv;
+    if (!insideUv(param))
+    {
+        return false;
+    }
+    pixel = int2(floor(sample_uv * float2(screen_size)));
+    bool _698 = any(pixel < int2(0));
+    bool _706;
+    if (!_698)
+    {
+        _706 = any(pixel >= screen_size);
+    }
+    else
+    {
+        _706 = _698;
+    }
+    if (_706)
+    {
+        return false;
+    }
+    float depth = t_depth.read(uint2(pixel), 0).x;
+    if (depth <= 1.0000000116860974230803549289703e-07)
+    {
+        return false;
+    }
+    float2 centre_uv = (float2(pixel) + float2(0.5)) / float2(screen_size);
+    float2 param_1 = centre_uv;
+    float param_2 = depth;
+    float param_3;
+    bool _737 = worldYAtDepth(param_1, param_2, param_3, water);
+    float world_y = param_3;
+    if (!_737)
+    {
+        return false;
+    }
+    float actual_height = world_y - water.surface.x;
+    float epsilon = fast::max(water.surface.y, 0.0);
+    float max_height = fast::max(water.surface.z, 0.0) + fast::max(water.surface.w, 0.0);
+    if ((actual_height <= epsilon) || (actual_height > max_height))
+    {
+        return false;
+    }
+    error = actual_height - requested_height;
+    return true;
+}
+
+static inline __attribute__((always_inline))
+bool findHit(thread const float2& start_uv, thread const int2& screen_size, thread const float& max_height, thread const float& tolerance, thread float2& hit_uv, thread int2& hit_pixel, constant WaterReflect& water, texture2d<float> t_depth, sampler t_depthSmplr)
+{
+    bool have_previous = false;
+    float previous_height = 0.0;
+    float previous_error = 0.0;
+    float step_height = max_height / 16.0;
+    float param_4;
+    int2 param_5;
+    float param_9;
+    int2 param_10;
+    float param_14;
+    int2 param_15;
+    for (int i = 1; i <= 16; i++)
+    {
+        float h = step_height * float(i);
+        float2 candidate_uv = start_uv + (water.up.xy * (2.0 * h));
+        float2 param = candidate_uv;
+        if (!insideUv(param))
+        {
+            break;
+        }
+        float2 param_1 = candidate_uv;
+        float param_2 = h;
+        int2 param_3 = screen_size;
+        bool _824 = heightAt(param_1, param_2, param_3, param_4, param_5, water, t_depth, t_depthSmplr);
+        float error = param_4;
+        int2 candidate_pixel = param_5;
+        if (!_824)
+        {
+            have_previous = false;
+            continue;
+        }
+        if (abs(error) <= tolerance)
+        {
+            hit_pixel = candidate_pixel;
+            hit_uv = (float2(candidate_pixel) + float2(0.5)) / float2(screen_size);
+            return true;
+        }
+        bool _863;
+        if (have_previous)
+        {
+            bool _853 = (previous_error < 0.0) && (error > 0.0);
+            bool _862;
+            if (!_853)
+            {
+                _862 = (previous_error > 0.0) && (error < 0.0);
+            }
+            else
+            {
+                _862 = _853;
+            }
+            _863 = _862;
+        }
+        else
+        {
+            _863 = have_previous;
+        }
+        if (_863)
+        {
+            float lo = previous_height;
+            float hi = h;
+            float lo_error = previous_error;
+            bool continuous = true;
+            for (int refine = 0; refine < 3; refine++)
+            {
+                float mid = 0.5 * (lo + hi);
+                float2 mid_uv = start_uv + (water.up.xy * (2.0 * mid));
+                float2 param_6 = mid_uv;
+                float param_7 = mid;
+                int2 param_8 = screen_size;
+                bool _905 = heightAt(param_6, param_7, param_8, param_9, param_10, water, t_depth, t_depthSmplr);
+                float mid_error = param_9;
+                int2 mid_pixel = param_10;
+                if (!_905)
+                {
+                    continuous = false;
+                    break;
+                }
+                bool _916 = (lo_error < 0.0) && (mid_error > 0.0);
+                bool _925;
+                if (!_916)
+                {
+                    _925 = (lo_error > 0.0) && (mid_error < 0.0);
+                }
+                else
+                {
+                    _925 = _916;
+                }
+                if (_925)
+                {
+                    hi = mid;
+                }
+                else
+                {
+                    lo = mid;
+                    lo_error = mid_error;
+                }
+            }
+            if (continuous)
+            {
+                float refined_height = 0.5 * (lo + hi);
+                float2 refined_uv = start_uv + (water.up.xy * (2.0 * refined_height));
+                float2 param_11 = refined_uv;
+                float param_12 = refined_height;
+                int2 param_13 = screen_size;
+                bool _961 = heightAt(param_11, param_12, param_13, param_14, param_15, water, t_depth, t_depthSmplr);
+                float refined_error = param_14;
+                int2 refined_pixel = param_15;
+                bool _970;
+                if (_961)
+                {
+                    _970 = abs(refined_error) <= tolerance;
+                }
+                else
+                {
+                    _970 = _961;
+                }
+                if (_970)
+                {
+                    hit_pixel = refined_pixel;
+                    hit_uv = (float2(refined_pixel) + float2(0.5)) / float2(screen_size);
+                    return true;
+                }
+            }
+        }
+        previous_height = h;
+        previous_error = error;
+        have_previous = true;
+    }
+    return false;
+}
+
+static inline __attribute__((always_inline))
+float3 reflectionAt(thread const float2& hit_uv, thread const int2& hit_pixel, thread const float& stretch_metres, constant WaterReflect& water, texture2d<float> t_scene, sampler t_sceneSmplr)
+{
+    float3 param = t_scene.read(uint2(hit_pixel), 0).xyz;
+    float3 _1115 = decodeInput(param, water);
+    float3 centre = _1115;
+    float2 axis = water.up.xy * (2.0 * fast::max(stretch_metres, 0.0));
+    float weight_sum = 0.5;
+    float3 sum = centre * 0.5;
+    float2 left_uv = hit_uv - axis;
+    float2 right_uv = hit_uv + axis;
+    float2 param_1 = left_uv;
+    if (insideUv(param_1))
+    {
+        float3 param_2 = t_scene.sample(t_sceneSmplr, left_uv, level(0.0)).xyz;
+        float3 _1146 = decodeInput(param_2, water);
+        sum += (_1146 * 0.25);
+        weight_sum += 0.25;
+    }
+    float2 param_3 = right_uv;
+    if (insideUv(param_3))
+    {
+        float3 param_4 = t_scene.sample(t_sceneSmplr, right_uv, level(0.0)).xyz;
+        float3 _1163 = decodeInput(param_4, water);
+        sum += (_1163 * 0.25);
+        weight_sum += 0.25;
+    }
+    return sum / float3(fast::max(weight_sum, 9.9999997473787516355514526367188e-06));
+}
+
+static inline __attribute__((always_inline))
+float3 lightGlints(thread const float3& world, thread const float3& normal, thread const float3& view, constant WaterReflect& water)
+{
+    float3 result = float3(0.0);
+    int count = clamp(int(water.ambient.w), 0, 8);
+    for (int i = 0; i < 8; i++)
+    {
+        if (i >= count)
+        {
+            break;
+        }
+        float3 to_light = water.light_pos[i].xyz - world;
+        float distance_squared = dot(to_light, to_light);
+        bool _1020 = isinf(distance_squared);
+        bool _1026;
+        if (!_1020)
+        {
+            _1026 = isnan(distance_squared);
+        }
+        else
+        {
+            _1026 = _1020;
+        }
+        if (_1026)
+        {
+            continue;
+        }
+        float inv_distance = rsqrt(fast::max(distance_squared, 9.9999999392252902907785028219223e-09));
+        float3 l = to_light * inv_distance;
+        float ratio = (distance_squared * water.light_pos[i].w) * water.light_pos[i].w;
+        float window = fast::clamp(1.0 - (ratio * ratio), 0.0, 1.0);
+        float n_dot_l = fast::max(dot(normal, l), 0.0);
+        if (n_dot_l <= 0.0)
+        {
+            continue;
+        }
+        float3 half_vector = l + view;
+        half_vector *= rsqrt(fast::max(dot(half_vector, half_vector), 9.9999999392252902907785028219223e-09));
+        float specular = powr(fast::max(dot(normal, half_vector), 0.0), 48.0);
+        float attenuation = (window * window) / (distance_squared + 0.02999999932944774627685546875);
+        result += (water.light_color[i].xyz * ((specular * n_dot_l) * attenuation));
+    }
+    return result;
+}
+
+static inline __attribute__((always_inline))
+float waterBayer4(thread const float2& screen_position)
+{
+    int2 p = int2(screen_position) & int2(3);
+    return (float(_231[(p.y * 4) + p.x]) + 0.5) / 16.0;
+}
+
+static inline __attribute__((always_inline))
+float waterFoam(thread const float& signed_distance_cells, thread const float& shore_width_metres, thread const float& cell_metres, thread float4& gl_FragCoord)
+{
+    bool _251 = !(shore_width_metres > 0.0);
+    bool _258;
+    if (!_251)
+    {
+        _258 = !(cell_metres > 0.0);
+    }
+    else
+    {
+        _258 = _251;
+    }
+    if (_258)
+    {
+        return 0.0;
+    }
+    float distance_metres = signed_distance_cells * cell_metres;
+    float width = fast::min(shore_width_metres, cell_metres * 15.875);
+    float coverage = 1.0 - smoothstep(0.0, width, distance_metres);
+    float2 param = gl_FragCoord.xy;
+    return float(coverage > waterBayer4(param));
+}
+
+static inline __attribute__((always_inline))
+float3 encodeOutput(thread float3& c, constant WaterReflect& water)
+{
+    if (water.wave.w > 1.5)
+    {
+        return powr(fast::max(c, float3(0.0)), float3(0.4545454680919647216796875));
+    }
+    if (water.wave.w > 0.5)
+    {
+        c = fast::clamp(c, float3(0.0), float3(1.0));
+        float3 lo = c * 12.9200000762939453125;
+        float3 hi = (powr(c, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875);
+        return mix(lo, hi, step(float3(0.003130800090730190277099609375), c));
+    }
+    return c;
+}
+
+fragment main0_out main0(constant WaterReflect& water [[buffer(0)]], texture2d<float> t_scene [[texture(0)]], texture2d<float> t_depth [[texture(1)]], texture2d<float> t_map [[texture(2)]], texture2d<float> t_wave [[texture(3)]], texture2d<float> t_field [[texture(4)]], sampler t_sceneSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], sampler t_mapSmplr [[sampler(2)]], sampler t_waveSmplr [[sampler(3)]], sampler t_fieldSmplr [[sampler(4)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int2 screen_size = int2(t_scene.get_width(), t_scene.get_height());
+    int2 pixel = clamp(int2(gl_FragCoord.xy), int2(0), screen_size - int2(1));
+    float4 original = t_scene.read(uint2(pixel), 0);
+    float depth = t_depth.read(uint2(pixel), 0).x;
+    if (depth <= 1.0000000116860974230803549289703e-07)
+    {
+        out.out_color = original;
+        return out;
+    }
+    float2 pixel_uv = (float2(pixel) + float2(0.5)) / float2(screen_size);
+    float2 param = pixel_uv;
+    float param_1 = depth;
+    float param_2;
+    bool _1222 = worldYAtDepth(param, param_1, param_2, water);
+    float world_y = param_2;
+    bool _1224 = !_1222;
+    bool _1236;
+    if (!_1224)
+    {
+        _1236 = abs(world_y - water.surface.x) > water.surface.y;
+    }
+    else
+    {
+        _1236 = _1224;
+    }
+    if (_1236)
+    {
+        out.out_color = original;
+        return out;
+    }
+    float2 param_3 = pixel_uv;
+    float param_4 = depth - water.up.z;
+    float3 param_5;
+    bool _1250 = unproject(param_3, param_4, param_5, water);
+    float3 world = param_5;
+    bool _1252 = !_1250;
+    float2 map_uv;
+    bool _1264;
+    if (!_1252)
+    {
+        float2 param_6 = world.xz;
+        float2 param_7;
+        bool _1261 = mapCoords(param_6, param_7, water);
+        map_uv = param_7;
+        _1264 = !_1261;
+    }
+    else
+    {
+        _1264 = _1252;
+    }
+    if (_1264)
+    {
+        out.out_color = original;
+        return out;
+    }
+    float2 param_8 = map_uv;
+    float shore_distance = waterShoreDistance(param_8, t_map, t_mapSmplr);
+    if (shore_distance <= 0.0)
+    {
+        out.out_color = original;
+        return out;
+    }
+    float2 param_9 = world.xz;
+    float cover = fogCover(param_9, water, t_field, t_fieldSmplr);
+    if (cover >= 1.0)
+    {
+        out.out_color = original;
+        return out;
+    }
+    float2 param_10 = map_uv;
+    float param_11;
+    float2 param_12;
+    waveSample(param_10, param_11, param_12, water, t_wave, t_waveSmplr);
+    float wave_height = param_11;
+    float2 wave_gradient = param_12;
+    float slope = fast::clamp(length(wave_gradient), 0.0, 1.0);
+    float start_warp = wave_height + (fast::max(water.wave.y, 0.0) * slope);
+    float2 start_uv = pixel_uv + (water.up.xy * (2.0 * start_warp));
+    float3 param_13 = original.xyz;
+    float3 _1324 = decodeInput(param_13, water);
+    float3 base = _1324;
+    float3 lift = float3(0.0);
+    if (water.tint.w > 0.0)
+    {
+        bool _1339 = dot(water.up.xy, water.up.xy) > 1.0000000133514319600180897396058e-10;
+        float2 hit_uv;
+        int2 hit_pixel;
+        bool _1359;
+        if (_1339)
+        {
+            float2 param_14 = start_uv;
+            int2 param_15 = screen_size;
+            float param_16 = water.surface.z;
+            float param_17 = water.surface.w;
+            float2 param_18;
+            int2 param_19;
+            bool _1356 = findHit(param_14, param_15, param_16, param_17, param_18, param_19, water, t_depth, t_depthSmplr);
+            hit_uv = param_18;
+            hit_pixel = param_19;
+            _1359 = _1356;
+        }
+        else
+        {
+            _1359 = _1339;
+        }
+        float3 reflection;
+        if (_1359)
+        {
+            float2 param_20 = hit_uv;
+            int2 param_21 = hit_pixel;
+            float param_22 = water.wave.y * (0.699999988079071044921875 + (0.64999997615814208984375 * slope));
+            reflection = reflectionAt(param_20, param_21, param_22, water, t_scene, t_sceneSmplr);
+        }
+        else
+        {
+            float3 back = water.inv_view_proj[2].xyz;
+            float3 view = back * rsqrt(fast::max(dot(back, back), 9.9999999392252902907785028219223e-09));
+            float3 normal = fast::normalize(float3(-wave_gradient.x, 1.0, -wave_gradient.y));
+            float3 param_23 = world;
+            float3 param_24 = normal;
+            float3 param_25 = view;
+            reflection = water.ambient.xyz + lightGlints(param_23, param_24, param_25, water);
+        }
+        lift = (reflection * water.tint.xyz) * water.tint.w;
+    }
+    float2 map_extent = water.rect.zw - water.rect.xy;
+    float2 world_texel = map_extent / float2(int2(t_map.get_width(), t_map.get_height()));
+    float foam_phase = (water.wave.z * 2.099999904632568359375) + (wave_height * 11.0);
+    float foam_width = water.foam.w * (0.939999997615814208984375 + (0.0599999986588954925537109375 * sin(foam_phase)));
+    float param_26 = shore_distance;
+    float param_27 = foam_width;
+    float param_28 = fast::min(world_texel.x, world_texel.y);
+    float foam_amount = waterFoam(param_26, param_27, param_28, gl_FragCoord) * fast::clamp(water.fog.z, 0.0, 1.0);
+    lift += (water.foam.xyz * foam_amount);
+    lift = fast::min(lift, float3(4096.0));
+    float3 param_29 = base + (lift * (1.0 - cover));
+    float3 _1486 = encodeOutput(param_29, water);
+    out.out_color = float4(_1486, original.w);
+    return out;
+}

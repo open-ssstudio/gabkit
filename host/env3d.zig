@@ -1,5 +1,5 @@
 //! gk_env3d: the optional environment-effects module of the 3D renderer (docs/3d.md "Environment module hooks"): the interaction field (G3-5a)
-//! and the ground fog (G3-4d), and rain (G3-5b), and the home of the weather to come (snow, water). It depends on the host's gpu module (`gk_host`) and is
+//! and the ground fog (G3-4d), and rain (G3-5b), and flat water (G3-4g). It depends on the host's gpu module (`gk_host`) and is
 //! reached only through the renderer's public hooks (`gpu.hooks3d`); the renderer never imports it, so a game that does not import `gk_env3d`
 //! compiles none of this code or its shaders. A game adds it in its build: `exe.root_module.addImport("gk_env3d", host_dep.module("gk_env3d"))`.
 const std = @import("std");
@@ -7,6 +7,7 @@ const std = @import("std");
 const field3d = @import("src/env3d/field3d.zig");
 const ground_fog = @import("src/env3d/ground_fog.zig");
 const rain = @import("src/env3d/rain.zig");
+const water = @import("src/env3d/water.zig");
 
 pub const shaders = @import("src/env3d/shaders.zig");
 
@@ -59,6 +60,12 @@ pub const flashLighting3d = rain.flashLighting;
 pub const rain_streak_count = rain.streakCount;
 pub const rain_splash_count = rain.splashCount;
 
+pub const Water3d = water.Water3d;
+pub const WaterEffect = water.WaterEffect;
+pub const WaterHint = water.WaterHint;
+pub const WaterStats = water.Stats;
+pub const water_map_side = water.map_side;
+
 test {
     _ = field3d;
     _ = ground_fog;
@@ -67,6 +74,7 @@ test {
     _ = @import("tests/env3d/format_prewarm.zig");
     _ = @import("tests/env3d/rain3d.zig");
     _ = @import("tests/env3d/field3d.zig");
+    _ = @import("tests/env3d/water3d.zig");
 }
 
 test "committed env3d shaders match the recorded SHA-256 digests" {
@@ -88,6 +96,13 @@ test "committed env3d shaders match the recorded SHA-256 digests" {
         .{ "rain-fog.frag", "rain.frag", "../classic-fog.glsl" },
         .{ "field-crowd.vert", "field-crowd.vert" },
         .{ "field-crowd.frag", "field-crowd.frag" },
+        .{ "water-surface.vert", "water-surface.vert" },
+        .{ "water-surface.frag", "water-surface.frag", "../classic-fog.glsl", "water-shore.glsl" },
+        .{ "water-surface-fog.frag", "water-surface.frag", "../classic-fog.glsl", "water-shore.glsl" },
+        .{ "water-reflect.frag", "water-reflect.frag", "water-shore.glsl" },
+        .{ "water-wave.frag", "water-wave.frag" },
+        .{ "water-source.vert", "water-source.vert" },
+        .{ "water-source.frag", "water-source.frag" },
     }) |pair| {
         const name = pair[0];
         const source_name = pair[1];

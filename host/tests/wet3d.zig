@@ -447,3 +447,219 @@ test "an effect's occlusion request is served to the first scene; later scenes a
     try testing.expect(unlit.occlusion != null and !unlit.occlusion.?.valid);
     try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().occlusion_refused);
 }
+
+/// A fullscreen solid-colour quad for checking which in-pass phase runs around scene blending.
+/// It deliberately reuses the post copy shaders; the attached depth is left untouched.
+const PhasePaint = struct {
+    texture: gpu.Texture,
+    pipes: [gpu.hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    formats: [gpu.hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
+    draws: u32 = 0,
+    depth_is_unavailable: bool = false,
+
+    const Settings = struct {};
+    const settings_tag = hooks.typeTag(Settings);
+
+    fn accept(_: *anyopaque, _: *const anyopaque, _: *const hooks.SceneParams, out: hooks.PayloadWriter) anyerror!?hooks.Needs {
+        try out.put(@as(u32, 1));
+        return .{};
+    }
+
+    fn ensure(owner: *anyopaque, p: *const hooks.EnsureParams) anyerror!void {
+        const paint: *PhasePaint = @ptrCast(@alignCast(owner));
+        var vs: ?*sdl.SDL_GPUShader = null;
+        var fs: ?*sdl.SDL_GPUShader = null;
+        defer {
+            if (vs) |shader| sdl.SDL_ReleaseGPUShader(p.device.handle, shader);
+            if (fs) |shader| sdl.SDL_ReleaseGPUShader(p.device.handle, shader);
+        }
+        for (p.formats, 0..) |format, slot| {
+            if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or (paint.pipes[slot] != null and paint.formats[slot] == format)) continue;
+            if (vs == null) vs = try gpu.hookpost.fullscreenVertex(p.device);
+            if (fs == null) fs = try hooks.shader(p.device, host.shaders.post_copy, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+            const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format }};
+            const made = sdl.SDL_CreateGPUGraphicsPipeline(p.device.handle, &.{
+                .vertex_shader = vs.?,
+                .fragment_shader = fs.?,
+                .primitive_type = sdl.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                .rasterizer_state = .{ .cull_mode = sdl.SDL_GPU_CULLMODE_NONE, .enable_depth_clip = true },
+                .depth_stencil_state = .{
+                    .compare_op = sdl.SDL_GPU_COMPAREOP_ALWAYS,
+                    .enable_depth_test = true,
+                    .enable_depth_write = false,
+                },
+                .target_info = .{
+                    .color_target_descriptions = &color,
+                    .num_color_targets = color.len,
+                    .depth_stencil_format = hooks.depth_format,
+                    .has_depth_stencil_target = true,
+                },
+            }) orelse return error.PipelineCreation;
+            if (paint.pipes[slot]) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(p.device.handle, old);
+            paint.pipes[slot] = made;
+            paint.formats[slot] = format;
+        }
+    }
+
+    fn draw(_: *anyopaque, _: []align(16) const u8, _: *const hooks.PassParams) void {}
+
+    fn drawInPass(owner: *anyopaque, payload: []align(16) const u8, p: *const hooks.PassParams, pass: *sdl.SDL_GPURenderPass) void {
+        const paint: *PhasePaint = @ptrCast(@alignCast(owner));
+        if (hooks.payloadAs(u32, payload).* != 1) return;
+        const pipe = paint.pipes[p.format_slot] orelse return;
+        sdl.SDL_BindGPUGraphicsPipeline(pass, pipe);
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{
+            .texture = p.resolver.resolve(p.resolver.ctx, paint.texture.handle),
+            .sampler = p.nearest,
+        }, 1);
+        sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        paint.draws += 1;
+        paint.depth_is_unavailable = p.depth == null;
+    }
+
+    const opaque_vtable: hooks.VTable = .{
+        .tag = settings_tag,
+        .accept = accept,
+        .ensure = ensure,
+        .draw = draw,
+        .draw_in_pass_opaque = drawInPass,
+    };
+    const legacy_vtable: hooks.VTable = .{
+        .tag = settings_tag,
+        .accept = accept,
+        .ensure = ensure,
+        .draw = draw,
+        .draw_in_pass = drawInPass,
+    };
+
+    fn effect(paint: *PhasePaint, settings: *const Settings, vtable: *const hooks.VTable) hooks.SceneEffect {
+        return .{ .owner = paint, .settings = settings, .tag = settings_tag, .vtable = vtable };
+    }
+
+    fn deinit(paint: *PhasePaint, device: hooks.Device) void {
+        for (&paint.pipes) |*pipe| {
+            if (pipe.*) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, old);
+            pipe.* = null;
+        }
+    }
+};
+
+fn isMostlyRed(rgb: [3]u8) bool {
+    return @as(u16, rgb[0]) > @as(u16, rgb[1]) + 24 and @as(u16, rgb[0]) > @as(u16, rgb[2]) + 24;
+}
+
+fn isMostlyBlue(rgb: [3]u8) bool {
+    return @as(u16, rgb[2]) > @as(u16, rgb[0]) + 24 and @as(u16, rgb[2]) > @as(u16, rgb[1]) + 24;
+}
+
+fn isGreen(rgb: [3]u8) bool {
+    return rgb[1] > 230 and rgb[0] < 24 and rgb[2] < 24;
+}
+
+test "opaque in-pass effects run before blended meshes and billboards; legacy effects run after them" {
+    const a = testing.allocator;
+    const rig = try base.Rig.init(a);
+    defer rig.deinit(a);
+
+    const bytes = try host.shapes.cube(a, 1, .{
+        .metallic = 0,
+        .roughness = 1,
+        .alpha_mode = .blend,
+        .base_color = .{ 1, 0, 0, 0.6 },
+    }, &.{});
+    defer a.free(bytes);
+    const glass = try rig.drawer.loadMesh(bytes, null);
+    defer rig.drawer.unloadMesh(glass);
+
+    const white_pixels = [_]u8{ 255, 255, 255, 255 };
+    const green_pixels = [_]u8{ 0, 255, 0, 255 };
+    const blue_pixels = [_]u8{ 0, 0, 255, 160 };
+    const white = try rig.drawer.loadRgba(&white_pixels, 1, 1, 4);
+    defer rig.drawer.releaseTexture(white);
+    const green = try rig.drawer.loadRgba(&green_pixels, 1, 1, 4);
+    defer rig.drawer.releaseTexture(green);
+    const blue = try rig.drawer.loadRgba(&blue_pixels, 1, 1, 4);
+    defer rig.drawer.releaseTexture(blue);
+
+    var early_paint = PhasePaint{ .texture = white };
+    var legacy_white = PhasePaint{ .texture = white };
+    var legacy_green = PhasePaint{ .texture = green };
+    defer {
+        rig.drawer.wait() catch {};
+        early_paint.deinit(rig.drawer.device);
+        legacy_white.deinit(rig.drawer.device);
+        legacy_green.deinit(rig.drawer.device);
+    }
+
+    var cam = g3.Camera.perspective(0.9, 1, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 0, 6), Vec3.zero, Vec3.unit_y);
+    const scene_instances = [_]gpu.Instance3d{
+        .{
+            .mesh = rig.cube,
+            .world = Mat4.fromTrs(.{ .scale = Vec3.splat(1.5) }),
+            .tint = .{ 0.08, 0.08, 0.08, 1 },
+        },
+        .{
+            .mesh = glass,
+            .world = Mat4.fromTrs(.{ .translation = Vec3.init(-2, 0, 0), .scale = Vec3.splat(1.5) }),
+        },
+    };
+    const sprite = [_]gpu.Billboard3d{.{
+        .texture = blue,
+        .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+        .position = .{ 2, 0, 0.2 },
+        .size = .{ 1.5, 1.5 },
+        .pivot = .{ 0.5, 0.5 },
+        .blend = true,
+    }};
+    var scene: gpu.Scene3d = .{
+        .camera = cam,
+        .clear = .{ .color_depth = .{ .r = 0, .g = 0, .b = 0, .a = 255 } },
+        .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } },
+        .instances = &scene_instances,
+        .billboards = &sprite,
+    };
+
+    const settings: PhasePaint.Settings = .{};
+    var effects = [_]hooks.SceneEffect{early_paint.effect(&settings, &PhasePaint.opaque_vtable)};
+    scene.effects = &effects;
+    try shoot(rig, scene);
+    try testing.expectEqual(@as(u32, 1), early_paint.draws);
+    const red_pixel = rig.px(22, 64);
+    const blue_pixel = rig.px(106, 64);
+    const sentinel_pixel = rig.px(64, 64);
+    std.debug.print("opaque hook pixels: mesh={any}, billboard={any}, opaque sentinel={any}\n", .{ red_pixel, blue_pixel, sentinel_pixel });
+    try testing.expect(early_paint.depth_is_unavailable);
+    try testing.expect(isMostlyRed(red_pixel));
+    try testing.expect(isMostlyBlue(blue_pixel));
+    // The opaque centre cube is white only if the opaque hook ran after scene geometry.
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, &rig.px(64, 64));
+
+    // The same scene through the old callback paints after blending, so neither translucent object remains visible.
+    var old_effects = [_]hooks.SceneEffect{legacy_white.effect(&settings, &PhasePaint.legacy_vtable)};
+    scene.effects = &old_effects;
+    try shoot(rig, scene);
+    try testing.expectEqual(@as(u32, 1), legacy_white.draws);
+    try testing.expect(legacy_white.depth_is_unavailable);
+    const legacy_mesh_pixel = rig.px(22, 64);
+    const legacy_billboard_pixel = rig.px(106, 64);
+    std.debug.print("legacy hook pixels: mesh={any}, billboard={any}\n", .{ legacy_mesh_pixel, legacy_billboard_pixel });
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, &legacy_mesh_pixel);
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, &legacy_billboard_pixel);
+
+    // This second legacy effect is listed before the opaque one; phase order still paints it over both blended objects.
+    early_paint.draws = 0;
+    var ordered_effects = [_]hooks.SceneEffect{
+        legacy_green.effect(&settings, &PhasePaint.legacy_vtable),
+        early_paint.effect(&settings, &PhasePaint.opaque_vtable),
+    };
+    scene.effects = &ordered_effects;
+    try shoot(rig, scene);
+    try testing.expectEqual(@as(u32, 1), early_paint.draws);
+    try testing.expectEqual(@as(u32, 1), legacy_green.draws);
+    const ordered_mesh_pixel = rig.px(22, 64);
+    const ordered_billboard_pixel = rig.px(106, 64);
+    std.debug.print("listed-first legacy hook pixels: mesh={any}, billboard={any}\n", .{ ordered_mesh_pixel, ordered_billboard_pixel });
+    try testing.expect(isGreen(ordered_mesh_pixel));
+    try testing.expect(isGreen(ordered_billboard_pixel));
+}

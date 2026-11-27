@@ -26,6 +26,7 @@ const gk_rng = @import("gk_rng");
 const env3d = @import("gk_env3d");
 const demo_common = @import("demo-common.zig");
 const crowd_rain = @import("crowd-rain.zig");
+const crowd_water = @import("crowd-water.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const g3 = host.scene3d;
@@ -45,10 +46,13 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
+const water_braziers = [2][3]f32{ .{ -5.65, 1.68, -1.50 }, .{ 1.65, 1.56, -3.76 } };
+const water_brazier_parts = water_braziers.len * 2;
+const water_brazier_range = 4.4;
 const max_units = 4096;
 const hero_count = 6;
 const field = [2]f32{ 64, 38 };
@@ -233,7 +237,7 @@ const Thick = struct {
     shafts: bool = false,
     shaft_bench: bool = false,
     pool: [1]gpu.WetPool3d = undefined,
-    effects: [2]gpu.SceneEffect3d = undefined,
+    effects: [3]gpu.SceneEffect3d = undefined,
     options: Options,
 
     const Options = struct {
@@ -431,7 +435,7 @@ const Demo = struct {
     /// `--field-showcase`: `walker_count` walkers and the lantern in a closer camera; no crowd.
     showcase: bool = false,
     canvas_h: f32 = full_h,
-    field_layers: [5]gpu.Layer = undefined,
+    field_layers: [6]gpu.Layer = undefined,
     field_debug_sprite: [1]gpu.World = undefined,
     /// Burst offsets come from here, seeded by the burst's number, so any step order gives the same bursts.
     field_seed: u64 = 0x5eed_f1e1d,
@@ -447,6 +451,13 @@ const Demo = struct {
     alternate: bool = false,
     /// `--rain` (G3-5b): the wet street scene (`crowd-rain.zig`); heap-held with the demo, its layers keep the address.
     rain: ?crowd_rain.Rain = null,
+
+    water: ?env3d.WaterEffect = null,
+    water_enabled: bool = false,
+    water_fog: bool = false,
+    water_rain_start: f32 = 0,
+    water_settings: env3d.Water3d = .{},
+    water_post: [1]gpu.PostEffect = undefined,
 
     fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize, night: bool, fog: bool) !*Demo {
         const d = try a.create(Demo);
@@ -532,6 +543,7 @@ const Demo = struct {
             f.deinit();
         }
         d.drawer.wait() catch {};
+        if (d.water) |*w| w.deinit();
         d.gfx.deinit();
         if (d.rain) |*r| r.fx.deinit();
         d.a.free(d.gf_list);
@@ -634,7 +646,9 @@ const Demo = struct {
     }
 
     /// Where unit `n` stands at `t` seconds and how fast it marches (0: an attacker, which stands).
-    fn unitAt(n: u32, t: f32, thick: bool) struct { x: f32, z: f32, speed: f32, phase: f32 = 0, heading: f32 = 0 } {
+    const UnitPose = struct { x: f32, z: f32, speed: f32, phase: f32 = 0, heading: f32 = 0 };
+
+    fn unitAt(n: u32, t: f32, thick: bool) UnitPose {
         if (thick) {
             var rng = gk_rng.Rng.init(0x64726f776e6564 + @as(u64, n));
             const phase = rng.float01();
@@ -799,7 +813,7 @@ const Demo = struct {
         const gf_tile_size: f32 = if (ref) gf_ref_tile else gf_tile;
         const tiles: usize = if (ref) gf_ref_tiles else gf_tiles;
         const box_list: []const [4]f32 = if (ref) &gf_ref_boxes else &gf_boxes;
-        const markers: usize = if (d.thick != null) thick_lights else 0;
+        const markers: usize = if (d.thick != null) thick_lights + if (d.water != null) water_brazier_parts else 0 else 0;
         d.gf_list = try d.a.alloc(gpu.Instance3d, gf_heroes + box_list.len + tiles * tiles + markers);
         if (d.thick) |*thick| {
             const ember = try host.shapes.sphere(d.a, 0.13, 8, 6, .{ .base_color = .{ 0.14, 0.09, 0.05, 1 }, .metallic = 0, .roughness = 0.5 }, &.{});
@@ -827,6 +841,30 @@ const Demo = struct {
             n += 1;
         };
         d.gf_count = n;
+        if (d.water != null) {
+            for (water_braziers, 0..) |fire, i| {
+                const at = n + thick_lights + 2 * i;
+                const stem_height = fire[1] - 0.30;
+                d.gf_list[at] = .{
+                    .mesh = box,
+                    .occluder = true,
+                    .world = Mat4.fromTrs(.{
+                        .translation = Vec3.init(fire[0], stem_height * 0.5, fire[2]),
+                        .scale = Vec3.init(0.22, stem_height, 0.22),
+                    }),
+                    .tint = .{ 0.46, 0.29, 0.19, 1 },
+                };
+                d.gf_list[at + 1] = .{
+                    .mesh = box,
+                    .world = Mat4.fromTrs(.{
+                        .translation = Vec3.init(fire[0], stem_height, fire[2]),
+                        .scale = Vec3.init(0.57, 0.19, 0.57),
+                    }),
+                    .tint = .{ 0.52, 0.29, 0.19, 1 },
+                    .emissive = .{ 0.12, 0.04, 0.01 },
+                };
+            }
+        }
     }
 
     /// The heroes the scene draws: all of `gf_heroes`, or the one of `--ref`.
@@ -1041,8 +1079,14 @@ const Demo = struct {
         for (0..last) |n| {
             d.time = @as(f32, @floatFromInt(n)) / 60.0;
             d.fieldBegin(d.time);
-            const layers = [_]gpu.Layer{f.layer()};
-            _ = try drawer.render(small, .{ .layers = &layers });
+            var layers: [2]gpu.Layer = .{ f.layer(), undefined };
+            var layer_count: usize = 1;
+            if (d.water_enabled) if (d.water) |*w| {
+                d.stepWater(w, d.time);
+                layers[1] = w.layer();
+                layer_count = 2;
+            };
+            _ = try drawer.render(small, .{ .layers = layers[0..layer_count] });
         }
         try drawer.wait();
     }
@@ -1054,6 +1098,41 @@ const Demo = struct {
         return if (d.field) |*f| f else null;
     }
 
+    fn thickUnitAt(d: *const Demo, n: u32, t: f32) UnitPose {
+        var at = unitAt(n, t, true);
+        if (d.water != null and n < 150) {
+            // Keep a diagonal patrol in the pool, with open sightlines on both sides for the braziers.
+            const across = (at.x - at.z) * 0.072;
+            const along = (at.x + at.z) * 0.135 - 0.75;
+            at.x = (along + across) * 0.5;
+            at.z = (along - across) * 0.5;
+        }
+        return at;
+    }
+
+    fn thickHeroAt(d: *const Demo, t: f32) [2]f32 {
+        const pose = Thick.position(t);
+        if (d.water == null) return pose;
+        return .{ 1.18 * pose[0], 0.65 * pose[1] + 1.02 };
+    }
+
+    fn waterRainActive(d: *const Demo, t: f32) bool {
+        return d.rain != null and (d.water == null or t >= d.water_rain_start);
+    }
+
+    fn stepWater(d: *Demo, w: *env3d.WaterEffect, t: f32) void {
+        const rain_intensity = if (d.waterRainActive(t)) d.rain.?.look.intensity else 0;
+        w.begin(t, rain_intensity);
+        const hero = d.thickHeroAt(t);
+        const trail = d.thickHeroAt(t - field_dt);
+        const thick = &d.thick.?;
+        const count = @min(thick.options.crowd, d.units);
+        w.wake(trail, hero, 0.32, 0.019);
+        w.crowd(thick.current[0..count], thick.previous[0..count], 0.14, 0.002);
+        const step = Thick.step(t);
+        if (step % dash_period == dash_end) w.impact(hero, 0.47, 0.046);
+    }
+
     fn thickField(d: *Demo, thick: *Thick, t: f32) void {
         const f = d.sceneField().?;
         f.begin(.{ 0, 0 }, field_dt);
@@ -1061,8 +1140,8 @@ const Demo = struct {
         if (thick.options.regular_stamps) d.thickStamps(f, t, thick.options.piles);
         const count = @min(thick.options.crowd, d.units);
         for (0..count) |i| {
-            const at = unitAt(@intCast(i), t, true);
-            const previous = unitAt(@intCast(i), t - field_dt, true);
+            const at = d.thickUnitAt(@intCast(i), t);
+            const previous = d.thickUnitAt(@intCast(i), t - field_dt);
             thick.current[i] = .{ at.x, at.z };
             thick.previous[i] = .{ previous.x, previous.z };
         }
@@ -1070,16 +1149,20 @@ const Demo = struct {
     }
 
     fn thickStamps(d: *Demo, f: *env3d.Field3d, t: f32, piles: bool) void {
-        const p2 = Thick.position(t);
-        const q = Thick.position(t - field_dt);
+        const p2 = d.thickHeroAt(t);
+        const q = d.thickHeroAt(t - field_dt);
         const step = Thick.step(t);
-        const lamp = Thick.lantern(t);
+        const lamp = [2]f32{ p2[0] + 0.40, p2[1] + 0.3 };
         f.disc(.{ .center = lamp, .radius = lantern_range, .strength = 0.15, .softness = 0.98 });
         f.disc(.{ .center = lamp, .radius = 1.5, .strength = 0.92, .softness = 0.38 });
-        for (braziers) |p| f.disc(.{ .center = p, .radius = brazier_range, .strength = 0.48, .softness = 0.83 });
+        if (d.water != null) {
+            for (water_braziers) |p| f.disc(.{ .center = .{ p[0], p[2] }, .radius = water_brazier_range, .strength = 0.48, .softness = 0.83 });
+        } else {
+            for (braziers) |p| f.disc(.{ .center = p, .radius = brazier_range, .strength = 0.48, .softness = 0.83 });
+        }
         f.capsule(.{ .from = q, .to = p2, .radius = 0.55, .strength = 0.3 });
         if (step % dash_period == dash_end) {
-            const start = Thick.position(t - (dash_end - dash_start) * field_dt);
+            const start = d.thickHeroAt(t - (dash_end - dash_start) * field_dt);
             f.capsule(.{ .from = start, .to = p2, .radius = 1.0, .velocity = .{ 4 * (p2[0] - start[0]), 4 * (p2[1] - start[1]) } });
             if (piles) f.poof(p2, 0.75, 9);
         }
@@ -1090,7 +1173,7 @@ const Demo = struct {
         }
         if (piles and step > 0 and step % death_period == 0) {
             if (Thick.enemy(d.field_seed, step / death_period, d.units)) |i| {
-                const u = unitAt(@intCast(i), t, true);
+                const u = d.thickUnitAt(@intCast(i), t);
                 f.poof(.{ u.x, u.z }, 0.35, 7);
             }
         }
@@ -1098,22 +1181,22 @@ const Demo = struct {
 
     fn thickFrame(d: *Demo, t: f32) !gpu.Frame {
         const thick = &d.thick.?;
-        const hero = Thick.position(t);
-        const lamp = Thick.lantern(t);
-        const trail = Thick.position(t - field_dt);
+        const hero = d.thickHeroAt(t);
+        const lamp = [2]f32{ hero[0] + 0.40, hero[1] + 0.3 };
+        const trail = d.thickHeroAt(t - field_dt);
         const h = &d.heroes[0];
         try h.inst.evaluate(&.{.{ .clip = d.assets.walk, .time = t * 1.3, .weight = 1 }});
         d.gf_list[0] = .{
             .mesh = d.mesh,
-            .world = trs(Vec3.init(hero[0], 0, hero[1]), std.math.atan2(hero[0] - trail[0], hero[1] - trail[1]), 1.12),
-            .tint = .{ 0.4, 0.65, 1, 1 },
+            .world = trs(Vec3.init(hero[0], 0, hero[1]), std.math.atan2(hero[0] - trail[0], hero[1] - trail[1]), if (d.water != null) 1.29 else 1.12),
+            .tint = if (d.water != null) .{ 0.32, 0.85, 0.61, 1 } else .{ 0.4, 0.65, 1, 1 },
             .skin = h.inst.skinMatrices(),
         };
         const step = Thick.step(t);
         const dying = if (step >= death_period and step % death_period < 36) Thick.enemy(d.field_seed, step / death_period, d.units) else null;
         for (d.crowd, 0..) |*u, i| {
             const n: u32 = @intCast(i);
-            const at = unitAt(n, t, true);
+            const at = d.thickUnitAt(n, t);
             const phase = at.phase;
             const scale: f32 = if (dying == i) 0.18 else 0.92 + 0.12 * phase;
             u.* = .{
@@ -1153,6 +1236,12 @@ const Demo = struct {
                 d.lights[3].shadow = true;
             }
         }
+        if (d.water != null) {
+            for (water_braziers, 1..) |position, i| {
+                d.lights[i] = .{ .position = position, .range = water_brazier_range, .color = .{ 1, 0.47, 0.16 }, .intensity = if (d.lights[i].shadow) 2.2 else 1.2, .shadow = d.lights[i].shadow };
+            }
+            d.lights[3] = .{ .position = .{ -5.5, 0.7, 4.7 }, .range = 2.2, .color = .{ 0.25, 0.62, 1 }, .intensity = 0.24, .shadow = d.lights[3].shadow };
+        }
         for (d.lights[1 + braziers.len .. @max(thick.options.scene_lights, thick_lights)], 0..) |*light, i| {
             const phase: f32 = @floatFromInt(i);
             var rng = gk_rng.Rng.init(0x7370656c6c + i);
@@ -1168,7 +1257,7 @@ const Demo = struct {
             }
         }
         for (d.gf_list[d.gf_count..][0..thick_lights], d.lights[0..thick_lights], 0..) |*inst, light, i| {
-            const emission: f32 = if (i == 0) 2.0 else if (i <= braziers.len) 1.05 else 0.18;
+            const emission: f32 = if (d.water != null and (i == 1 or i == 2)) 4.2 else if (i == 0) (if (d.water != null) 2.8 else 2.0) else if (i <= braziers.len) 1.05 else 0.18;
             var marker_pos = Vec3.init(light.position[0], light.position[1], light.position[2]);
             if (thick.shafts and light.shadow) {
                 // Leave the source outside its solid ember, which also casts into the atlas.
@@ -1179,7 +1268,7 @@ const Demo = struct {
             }
             inst.* = .{
                 .mesh = thick.marker,
-                .world = trs(marker_pos, 0, if (i <= braziers.len) 1.1 else 0.55),
+                .world = trs(marker_pos, 0, if (d.water != null and (i == 1 or i == 2)) 2.15 else if (i <= braziers.len) 1.1 else 0.55),
                 .emissive = .{ light.color[0] * emission, light.color[1] * emission, light.color[2] * emission },
             };
         }
@@ -1191,7 +1280,17 @@ const Demo = struct {
         var wet: ?gpu.Wet3d = null;
         var flash: f32 = 0;
         var effects: usize = 0;
-        if (d.rain) |*r| {
+        if (d.water_enabled) if (d.water) |*w| {
+            d.water_settings = .{
+                .time = t,
+                .lights = d.lights[0..thick.options.scene_lights],
+            };
+            thick.effects[effects] = w.surface(&d.water_settings);
+            d.water_post[0] = w.reflect(&d.water_settings);
+            effects += 1;
+        };
+        if (d.waterRainActive(t)) {
+            const r = &d.rain.?;
             const lk = r.look;
             const requested_flash = lk.flash orelse crowd_rain.Rain.flashAt(t);
             flash = if (std.math.isFinite(requested_flash)) std.math.clamp(requested_flash, 0, 1) else 0;
@@ -1216,9 +1315,10 @@ const Demo = struct {
                 .pools = if (lk.puddles > 0) &thick.pool else &.{},
             });
         }
-        if (d.effectsOn()) {
+        if (d.effectsOn() and (d.water == null or d.water_fog)) {
             d.gf_settings = d.groundFogSettings(t);
             d.gf_settings.lighting /= 1 + 1.2 * flash;
+            if (d.water_enabled) d.water_settings.ground_fog = d.gf_settings;
             thick.effects[effects] = d.gfx.effect(&d.gf_settings);
             effects += 1;
         }
@@ -1229,6 +1329,11 @@ const Demo = struct {
                 .clear = .{ .color_depth = night_sky },
                 .lighting = lighting,
                 .shadows = thick.shadows(),
+                .dof = if (d.water != null and d.dof == .tilt) .{
+                    .focus = .{ .band = .{ .center = 0.57, .half_width = 0.24, .falloff = 0.30 } },
+                    .max_radius = 4,
+                    .quality = .low,
+                } else null,
                 .lights = d.lights[0..thick.options.scene_lights],
                 .fog = if (d.fogSettings(t)) |fog| blk: {
                     var lowered = fog;
@@ -1237,11 +1342,14 @@ const Demo = struct {
                     break :blk lowered;
                 } else null,
                 .wet = wet,
-                .instances = d.gf_list[0 .. d.gf_count + thick_lights],
+                .instances = d.gf_list[0 .. d.gf_count + thick_lights + if (d.water != null) water_brazier_parts else 0],
                 .vat_instances = if (d.hide_crowd) &.{} else if (thick.probe != null) d.crowd[0..1] else d.crowd,
                 .effects = thick.effects[0..effects],
             } },
-            .{ .post = .{ .bloom = .{ .threshold = 0.9, .intensity = 0.45 } } },
+            .{ .post = .{
+                .bloom = .{ .threshold = 0.9, .intensity = 0.45 },
+                .effects = if (d.water_enabled) &d.water_post else &.{},
+            } },
         };
         return .{ .layers = &d.layers, .clear = night_sky };
     }
@@ -1252,6 +1360,11 @@ const Demo = struct {
         var n: usize = 0;
         d.field_layers[n] = f.layer();
         n += 1;
+        if (d.water_enabled) if (d.water) |*w| {
+            if (!d.field_hold) d.stepWater(w, d.time);
+            d.field_layers[n] = w.layer();
+            n += 1;
+        };
         for (inner.layers) |l| {
             d.field_layers[n] = l;
             n += 1;
@@ -1377,6 +1490,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var iso = false;
     var ground = false;
     var thick = false;
+    var water = false;
+    var no_water = false;
     var thick_plain = false;
     var shafts = false;
     var shaft_lights: ?u8 = null;
@@ -1473,6 +1588,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--thick")) {
             thick = true;
             ground = true;
+        } else if (std.mem.eql(u8, arg, "--water")) {
+            water = true;
+        } else if (std.mem.eql(u8, arg, "--no-water")) {
+            no_water = true;
         } else if (std.mem.eql(u8, arg, "--shafts")) {
             shafts = true;
         } else if (std.mem.eql(u8, arg, "--shaft-lights") and has_value) {
@@ -1506,9 +1625,21 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             return error.InvalidArguments;
         }
     }
+    const water_fog = water and (ground or shafts);
+    if (no_water and !water) return error.InvalidArguments;
+    if (water) {
+        if (dof == .lens) return error.InvalidArguments;
+        if (mode) |m| {
+            if (no_water and m == .bench) return error.InvalidArguments;
+            if (m == .video) rain = true;
+        }
+        thick = true;
+        ground = true;
+        iso = true;
+    }
     const look: Classic = if (!classic) .none else if (retro) .retro else if (forest) .forest else .field;
     if ((!classic and !ground and !rain and (forest or retro or iso)) or (!classic and ground and !rain and (forest or retro)) or (rain and !thick and (classic or fog or field_on or ao or dof != .none or showcase)) or (classic and (night or ao or dof != .none)) or (forest and retro) or (ground and !rain and !thick and (classic or night or ao or dof != .none)) or
-        (thick and (ground_ref or classic or ao or dof != .none or showcase or !std.math.isFinite(at) or at < 0 or at > 3600 or !std.math.isFinite(seconds) or seconds <= 0 or seconds > 3600 or frames == 0)) or
+        (thick and (ground_ref or classic or ao or (!water and dof != .none) or showcase or !std.math.isFinite(at) or at < 0 or at > 3600 or !std.math.isFinite(seconds) or seconds <= 0 or seconds > 3600 or frames == 0)) or
         (thick_plain and !thick) or (shafts and (!thick or thick_plain)) or
         (shaft_lights != null and (!shafts or shaft_lights.? > 4)))
     {
@@ -1526,7 +1657,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (bench_mix != null and (!thick or chosen != .bench)) return error.InvalidArguments;
     if (thick) {
         night = true;
-        fog = true;
+        fog = !water or water_fog;
         field_on = true;
         field_res = thick_res;
         units = if (units_set) @min(units, thick_capacity) else thick_units;
@@ -1562,6 +1693,19 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         demo.fog_reset = true;
     }
     defer demo.deinit();
+    if (water) {
+        demo.water = try env3d.WaterEffect.init(a);
+        demo.water_enabled = !no_water;
+        demo.water_fog = water_fog;
+        demo.water_rain_start = if (chosen == .video) 5 else 0;
+        const mask = try a.alloc(u8, env3d.water_map_side * env3d.water_map_side);
+        defer a.free(mask);
+        crowd_water.mask(mask);
+        try demo.water.?.setMap(crowd_water.rect, crowd_water.level, mask);
+        try demo.water.?.prepare(&drawer, .{ .drawable = .{ w, h } });
+        try demo.water.?.listenFormats();
+    }
+
     demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
     demo.canvas_h = @floatFromInt(h);
     if (ground and ground_ref) field_on = true; // the reference hero's trail is a real interaction field
@@ -1613,7 +1757,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             if (rain) try benchRain(a, &drawer, &target, demo, frames);
             try bench(a, &drawer, &target, demo, frames, w, h);
         },
-        .check => if (shafts) try checkShafts(a, &drawer, &target, demo) else if (thick) try checkThick(a, &drawer, &target, demo) else if (rain) try checkRain(a, &drawer, &target, demo) else if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else if (wade) try checkWade(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+        .check => if (water) try crowd_water.check(a, &drawer, &target, demo.soldier_vat, loaded.soldier_idle) else if (shafts) try checkShafts(a, &drawer, &target, demo) else if (thick) try checkThick(a, &drawer, &target, demo) else if (rain) try checkRain(a, &drawer, &target, demo) else if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else if (wade) try checkWade(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
 }
 
@@ -1730,6 +1874,11 @@ fn benchThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
         .{ .key = "shafts2", .label = "light_shadows 2", .options = .{ .crowd = thick_units, .light_shadows = 2 } },
         .{ .key = "shafts4", .label = "light_shadows 4", .options = .{ .crowd = thick_units, .light_shadows = 4 } },
     };
+    const water_mix = [_]Mix{.{
+        .key = "water",
+        .label = "water on",
+        .options = .{ .crowd = thick_units, .light_shadows = demo.thick.?.options.light_shadows },
+    }};
     const baseline = &demo.field.?;
     if (demo.units < thick_units or !baseline.stats().crowd_enabled) return error.ThickBenchNeedsCrowd;
     var candidate = try env3d.Field3d.init(a, drawer, baseline.core.config);
@@ -1739,7 +1888,7 @@ fn benchThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     if (!candidate.stats().crowd_enabled) return error.ThickBenchNeedsCrowd;
     const rainy = demo.rain != null;
     const shafts = demo.thick.?.shafts;
-    var candidates: []const Mix = if (shafts) &shaft_mixes else if (rainy) mixes[mixes.len - 1 ..] else &mixes;
+    var candidates: []const Mix = if (demo.water != null) &water_mix else if (shafts) &shaft_mixes else if (rainy) mixes[mixes.len - 1 ..] else &mixes;
     if (mix_name) |name| {
         for (candidates, 0..) |mix, index| {
             if (std.mem.eql(u8, name, mix.key)) {
@@ -1761,8 +1910,8 @@ fn benchThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     });
     for (candidates) |mix| {
         const fields = [_]*env3d.Field3d{ baseline, &candidate };
-        var baseline_options = if (shafts) mix.options else Thick.Options.plain;
-        baseline_options.light_shadows = 0;
+        var baseline_options = if (shafts or demo.water != null) mix.options else Thick.Options.plain;
+        if (demo.water == null) baseline_options.light_shadows = 0;
         baseline_options.scene_lights = mix.options.scene_lights;
         const options = [_]Thick.Options{ baseline_options, mix.options };
         const timings = [_][]u64{ baseline_samples, samples };
@@ -1770,12 +1919,14 @@ fn benchThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
         var redraws: [2]usize = @splat(0);
         for (0..rounds) |round| {
             for (fields) |field3d| field3d.reset();
+            if (demo.water) |*w| w.reset();
             for (0..frames + warm_frames) |n| {
                 const t = @as(f32, @floatFromInt(n)) / 60;
                 for (0..2) |order| {
                     const side = order ^ ((round * frames + n) & 1);
                     demo.thick.?.bench_field = fields[side];
                     demo.thick.?.options = options[side];
+                    if (demo.water != null) demo.water_enabled = side == 1;
                     const frame = try demo.frame(t);
                     const start = wallTime();
                     _ = try drawer.render(target.*, frame);
@@ -1789,7 +1940,17 @@ fn benchThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
                         // A two-frame shift in ABBA hands every occlusion cadence phase to the other side.
                         // Render between pairs without stepping the field or recording a timing.
                         var phase_shift = frame;
-                        phase_shift.layers = frame.layers[1..];
+                        const steps: usize = if (demo.water_enabled) 2 else 1;
+                        phase_shift.layers = frame.layers[steps..];
+                        var phase_layers: @TypeOf(demo.field_layers) = undefined;
+                        if (demo.water_enabled) {
+                            // Omit the water draws along with their layer on these untimed cadence frames.
+                            const replay = phase_layers[0..phase_shift.layers.len];
+                            @memcpy(replay, phase_shift.layers);
+                            replay[1].scene3d.effects = replay[1].scene3d.effects[1..];
+                            replay[2].post.effects = &.{};
+                            phase_shift.layers = replay;
+                        }
                         for (0..2) |_| {
                             _ = try drawer.render(target.*, phase_shift);
                             try drawer.wait();
@@ -1820,6 +1981,12 @@ fn benchThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
             median, ci[0], ci[1], if (ci[0] <= 0 and ci[1] >= 0) " below noise" else "",
         });
         if (shafts) std.debug.print("  shaft scenes {d}, assigned fog shadows {d}\n", .{ fog.shaft_scenes, fog.shadow_lights_selected });
+        if (demo.water) |*w| {
+            const counts = w.stats();
+            std.debug.print("  water reflections {d}, ripple steps {d}, missed draws {d}, dropped sources {d}, resident {d} bytes\n", .{
+                counts.reflection_draws, counts.ripple_steps, counts.misses, counts.dropped_sources, counts.bytes,
+            });
+        }
         if (rainy) std.debug.print("  measured occlusion redraws: baseline {d}, candidate {d}\n", .{ redraws[0], redraws[1] });
     }
 }

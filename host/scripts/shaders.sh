@@ -287,10 +287,14 @@ done
 # includes the host's shared classic-fog.glsl through -I.
 (
   cd env3d
-  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag ground-fog-fx.vert ground-fog-fx.frag ground-fog-fx-lit.frag ground-fog-shafts.frag field-sim.frag field-debug.frag field-crowd.vert field-crowd.frag rain.vert splash.vert rain.frag rain-fog.frag; do
+  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag ground-fog-fx.vert ground-fog-fx.frag ground-fog-fx-lit.frag ground-fog-shafts.frag field-sim.frag field-debug.frag field-crowd.vert field-crowd.frag rain.vert splash.vert rain.frag rain-fog.frag water-surface.vert water-surface.frag water-surface-fog.frag water-reflect.frag water-wave.frag water-source.vert water-source.frag; do
     source=$artifact
     set -- "-I$PWD" "-I$shaders"
     case "$artifact" in
+      water-surface-fog.frag)
+        source=water-surface.frag
+        set -- "$@" -DFOG
+        ;;
       rain-fog.frag)
         source=rain.frag
         set -- "$@" -DFOG
@@ -329,7 +333,7 @@ done
     sed -i '${/^$/d;}' "$artifact.msl"
     python3 ../../scripts/shader-source-hash.py "-I$shaders" "$source" "$artifact"
   done
-  sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* ground-fog-fx.vert* ground-fog-fx.frag* ground-fog-fx-lit.frag* ground-fog-shafts.frag* field-sim.frag* field-debug.frag* field-crowd.vert* field-crowd.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* > SHA256SUMS
+  sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* ground-fog-fx.vert* ground-fog-fx.frag* ground-fog-fx-lit.frag* ground-fog-shafts.frag* field-sim.frag* field-debug.frag* field-crowd.vert* field-crowd.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* water-shore.glsl water-surface.vert* water-surface.frag* water-surface-fog.frag* water-reflect.frag* water-wave.frag* water-source.vert* water-source.frag* > SHA256SUMS
 )
 mkdir -p "$work/efk-metal"
 for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do

@@ -1,0 +1,61 @@
+// GabKit source SHA-256: dc8ba08eae313a4a7f3ab7bb81dc5b55730e15b436ccadef093bc4aefe868764
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float out_height [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 rel [[user(locn0)]];
+    float3 shape [[user(locn1), flat]];
+    float2 map_uv [[user(locn2)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> t_water [[texture(0)]], sampler t_waterSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    bool _16 = any(in.map_uv < float2(0.0));
+    bool _25;
+    if (!_16)
+    {
+        _25 = any(in.map_uv > float2(1.0));
+    }
+    else
+    {
+        _25 = _16;
+    }
+    bool _42;
+    if (!_25)
+    {
+        _42 = t_water.sample(t_waterSmplr, in.map_uv, level(0.0)).x < 0.5;
+    }
+    else
+    {
+        _42 = _25;
+    }
+    if (_42)
+    {
+        discard_fragment();
+    }
+    float radius = fast::max(abs(in.shape.x), 0.0199999995529651641845703125);
+    float _distance = length(in.rel);
+    float profile;
+    if (in.shape.x < 0.0)
+    {
+        float sigma = fast::max(in.shape.z, 0.001000000047497451305389404296875);
+        float delta = abs(_distance - radius);
+        profile = exp((((-0.5) * delta) * delta) / (sigma * sigma));
+    }
+    else
+    {
+        float q = _distance / radius;
+        profile = exp(((-4.5) * q) * q);
+    }
+    out.out_height = in.shape.y * profile;
+    return out;
+}

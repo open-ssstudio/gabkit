@@ -1,0 +1,50 @@
+// GabKit source SHA-256: 9b3755665fe79067ddf6c40e5c92167325fb807e3c9dec810e1091a25ae3318b
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Quad
+{
+    float4 rect;
+    float4 texel;
+};
+
+struct main0_out
+{
+    float2 rel [[user(locn0)]];
+    float3 shape [[user(locn1)]];
+    float2 map_uv [[user(locn2)]];
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float4 inst [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Quad& _48 [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    float2 corner = (float2(float(int(gl_VertexIndex) & 1), float((int(gl_VertexIndex) >> 1) & 1)) * 2.0) - float2(1.0);
+    float radius = abs(in.inst.z);
+    bool ring = in.inst.z < 0.0;
+    float sigma = fast::max(fast::min(_48.texel.x, _48.texel.y) * 1.5, radius * 0.07999999821186065673828125);
+    float _65;
+    if (ring)
+    {
+        _65 = radius + (3.0 * sigma);
+    }
+    else
+    {
+        _65 = radius * 2.5;
+    }
+    float extent = _65;
+    out.rel = corner * extent;
+    out.shape = float3(in.inst.z, in.inst.w, sigma);
+    float2 world = in.inst.xy + out.rel;
+    float2 size = fast::max(_48.rect.zw - _48.rect.xy, float2(9.9999997473787516355514526367188e-06));
+    out.map_uv = (world - _48.rect.xy) / size;
+    out.gl_Position = float4((out.map_uv.x * 2.0) - 1.0, 1.0 - (out.map_uv.y * 2.0), 0.0, 1.0);
+    return out;
+}
