@@ -1137,11 +1137,11 @@ fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
     defer target.deinit();
     var demo = try Demo.init(init.gpa, init.io, device, opts.count, opts.mode, true, false);
     defer demo.deinit();
+    // No frame times are recorded: the HUD's median would print this machine's load into the picture, and shots must
+    // match byte for byte across runs (the HUD reads 0.0 ms here).
     for (0..150) |_| {
-        const t = cpuTime();
         try demo.update(dt);
         demo.stats = try demo.renderOffscreen(target, demo.build(offscreen_view), true);
-        demo.recordTime(cpuTime() - t);
     }
     demo.refreshHud();
     // A kill's flash would wash the frame out; the shot shows the standing look (grade, vignette, bloom).
