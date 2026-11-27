@@ -540,6 +540,9 @@ pub const Manager = struct {
         };
         // With the format listener registered, the other formats the drawer has built are warmed too (it announced them before this call, so it
         // will not announce them again): `listenFormats` then `warm` ends with every built format warmed once, as `warm` then `listenFormats` does.
+        // These extra warms leave the random stream where the plain warm left it, so both call orders draw the same stream.
+        const rand = c.gk_efk_rand_state(self.ptr);
+        defer c.gk_efk_set_rand_state(self.ptr, rand);
         for (state.known) |known| {
             if (known == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or state.isWarmed(known)) continue;
             self.warmEffects(state, effects, .{ .frames = options.frames, .format = known }) catch |err| {

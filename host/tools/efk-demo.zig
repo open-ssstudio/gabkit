@@ -389,22 +389,6 @@ fn runCheck(init: std.process.Init) !void {
         demo.update(dt);
         _ = try demo.render(target);
     }
-    // The format listener: post with HDR turns on while the demo runs, and the listener warms the HDR world's pipelines at that boundary, so the
-    // frames drawn in it create none (the baseline below is taken after the toggle, and `PipelineAfterWarmup` covers the rest of the run).
-    try demo.manager.listenFormats();
-    const before_hdr = demo.manager.stats().pipelines;
-    try demo.drawer.enablePost(.{ .quality = .medium, .hdr = true });
-    demo.post = true;
-    const hdr_warmed = demo.drawer.post.wantsHdr();
-    if (hdr_warmed and demo.manager.stats().pipelines <= before_hdr) return error.ListenerDidNotWarm;
-    const violations_before = gpu.gpu_counters.violations;
-    for (0..8) |_| {
-        demo.update(dt);
-        _ = try demo.render(target);
-    }
-    const hdr_pipelines = demo.manager.stats().pipelines;
-    std.debug.print("efk-demo format listener: HDR {s}, {d} pipelines before the toggle, {d} after it, {d} guard violations over the first 8 HDR frames\n", .{ if (hdr_warmed) "on" else "unavailable", before_hdr, hdr_pipelines, gpu.gpu_counters.violations - violations_before });
-    if (gpu.gpu_counters.violations != violations_before) return error.PipelineMidFrame;
     const warm_pipelines = demo.manager.stats().pipelines;
     const warm_growths = demo.manager.stats().growths;
     const gabkit_before = gabkit.allocated_bytes;
@@ -452,6 +436,30 @@ fn runCheck(init: std.process.Init) !void {
     if (stats.growths != warm_growths) return error.BufferGrowth;
     if (draws_max == 0) return error.NothingDrawn;
     if (demo.manager.gpuParticlesSupported() and (dispatch_total == 0 or emitters_max == 0)) return error.GpuParticlesIdle;
+    // The format listener: post with HDR turns on while the demo runs, and the listener warms the HDR world's pipelines at that boundary, so the
+    // frames drawn in it create none (after the plain run above, so its figures cover the plain path; the HDR frames below are checked on their own).
+    try demo.manager.listenFormats();
+    const before_hdr = demo.manager.stats().pipelines;
+    try demo.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    demo.post = true;
+    const hdr_warmed = demo.drawer.post.wantsHdr();
+    if (hdr_warmed and demo.manager.stats().pipelines <= before_hdr) return error.ListenerDidNotWarm;
+    const violations_before = gpu.gpu_counters.violations;
+    for (0..8) |_| {
+        demo.update(dt);
+        _ = try demo.render(target);
+    }
+    const hdr_pipelines = demo.manager.stats().pipelines;
+    std.debug.print("efk-demo format listener: HDR {s}, {d} pipelines before the toggle, {d} after it, {d} guard violations over the first 8 HDR frames\n", .{ if (hdr_warmed) "on" else "unavailable", before_hdr, hdr_pipelines, gpu.gpu_counters.violations - violations_before });
+    if (gpu.gpu_counters.violations != violations_before) return error.PipelineMidFrame;
+    // The rest of a second in the HDR world: still nothing created, and nothing allocated in GabKit code.
+    const hdr_gabkit_before = gabkit.allocated_bytes;
+    for (0..60) |_| {
+        demo.update(dt);
+        _ = try demo.render(target);
+    }
+    if (demo.manager.stats().pipelines != hdr_pipelines) return error.PipelineAfterWarmup;
+    if (gabkit.allocated_bytes != hdr_gabkit_before) return error.FrameAllocated;
 }
 
 fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
