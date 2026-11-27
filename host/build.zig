@@ -531,6 +531,12 @@ pub fn build(b: *std.Build) void {
     fog_check.stdio = .inherit;
     fog_check.setCwd(b.path("."));
     test_step.dependOn(&fog_check.step);
+    const wade_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
+    wade_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    wade_check.addArgs(&.{ "--wade", "--check", "--work", "artifacts/wade-demo-check" });
+    wade_check.stdio = .inherit;
+    wade_check.setCwd(b.path("."));
+    test_step.dependOn(&wade_check.step);
     // Rain (G3-5b): the wet street under rain, a roof, two lanterns and lightning; the check reads its pixels.
     const rain_run = b.addRunArtifact(crowd_demo);
     rain_run.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));

@@ -293,7 +293,7 @@ fn spotShadow(rig: *Rig, wade: bool, shadowed: bool, clip: ?f32, x: f32) !f32 {
     return lum(rig.pixels[(@as(usize, @intFromFloat(p.y)) * size + @as(usize, @intFromFloat(p.x))) * 4 ..][0..3].*);
 }
 
-test "the point and spot atlas clips at the water level: the part under it casts no shadow, with the level at 1 m" {
+test "the spot atlas clips at the water level: the part under it casts no shadow, with the level at 1 m" {
     const a = testing.allocator;
     const rig = try Rig.initWith(a, .{ .wading_clip = true });
     defer rig.deinit(a);
@@ -350,6 +350,31 @@ test "the AO prepass clips at the water level: a pillar wading at 1 m leaves no 
     _ = try shoot(rig, scene);
     try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().wade);
     try testing.expect(probe.lumAt(rig, at.x, at.y) > flat * 0.97);
+}
+
+test "a changed water level redraws the on-demand occlusion map, and the same level does not" {
+    const a = testing.allocator;
+    const rig = try Rig.initWith(a, .{ .wading_clip = true });
+    defer rig.deinit(a);
+    var list = [_]gpu.Instance3d{
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, -0.1, 0), .scale = Vec3.init(40, 0.2, 40) }) },
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 3, 0), .scale = Vec3.init(4, 0.2, 4) }), .occluder = true, .wade = true },
+    };
+    var scene: gpu.Scene3d = .{
+        .camera = lookCamera(Vec3.init(0, 4, 9), Vec3.zero),
+        .clear = .{ .color_depth = grey },
+        .lighting = .{ .sun = .{ .direction = .{ 0.2, -1, -0.3 }, .intensity = 2 }, .ambient = .{ .flat = .{ 0.2, 0.2, 0.2 } } },
+        .instances = &list,
+        .wet = .{ .occlusion = .{ .refresh = .on_demand } },
+    };
+    _ = try shoot(rig, scene);
+    // A device without what the lit variants need draws no wet scene.
+    if (rig.drawer.scene3dStats().wet_scenes == 0) return error.SkipZigTest;
+    scene.clip_height = 1;
+    _ = try shoot(rig, scene);
+    try testing.expect(rig.drawer.scene3dStats().occlusion_draws > 0);
+    _ = try shoot(rig, scene);
+    try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().occlusion_draws);
 }
 
 fn countPipes(p: anytype) usize {

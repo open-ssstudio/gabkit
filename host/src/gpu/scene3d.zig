@@ -1607,12 +1607,10 @@ pub const State = struct {
     }
 
     /// The drawer's device runs the wading clip's vertex stages (`Device.Options.wading_clip` was asked and the backend can). The CPU-only path (no device)
-    /// says yes, so its draw lists carry the flags.
+    /// says yes, so its draw lists carry the flags; only the device-less CPU unit tests reach that, every drawer has a device.
     fn clipSupported(s: *const State) bool {
         return if (s.device) |d| d.clip_distance else true;
     }
-
-    /// The model of a live id; null for an id that was unloaded, even when a later model reuses its slot.
 
     /// The three vertex stages (static, skinned, VAT) as shader files: the ones that write the clip distance on a device that has it, else the
     /// plain ones (docs/3d.md "Wading clip"). One choice per device, so no pipeline count depends on it.
@@ -1626,6 +1624,7 @@ pub const State = struct {
         return if (device.clip_distance) .{ host.shaders.pbr_vat_vertex_clip[0], host.shaders.pbr_vat_vertex_clip[1] } else .{ host.shaders.pbr_vat_vertex[0], host.shaders.pbr_vat_vertex[1] };
     }
 
+    /// The model of a live id; null for an id that was unloaded, even when a later model reuses its slot.
     pub fn meshRec(s: *const State, id: MeshId) ?*const MeshRec {
         const at = s.slotOf(id) orelse return null;
         const slot = &s.meshes.items[at];
