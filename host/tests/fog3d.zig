@@ -529,7 +529,34 @@ test "a fog-only frame draws skinned and VAT crowds that an earlier unfogged fra
     try testing.expect(painted(rig, true) * 10 >= vat_plain * 9);
 }
 
-test "extreme fog settings store nothing that is not finite" {
+/// Read the half-floats themselves. An RGBA8 screenshot can map both infinity and the finite cap to white.
+fn expectVolumeCapped(rig: *Rig, texture: *sdl.SDL_GPUTexture, dims: [3]u32) !void {
+    const count = dims[0] * dims[1] * dims[2] * 4;
+    const device = rig.device;
+    const transfer = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, count * @sizeOf(f16));
+    defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, transfer);
+    const cmd = try device.command();
+    const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+    sdl.SDL_DownloadFromGPUTexture(copy, &.{ .texture = texture, .w = dims[0], .h = dims[1], .d = dims[2] }, &.{ .transfer_buffer = transfer });
+    sdl.SDL_EndGPUCopyPass(copy);
+    const fence = device.submitFenced(cmd) orelse return error.GpuSubmit;
+    defer sdl.SDL_ReleaseGPUFence(device.handle, fence);
+    if (!device.waitFence(fence)) return error.GpuWait;
+    const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, transfer, false) orelse return error.TransferMap;
+    defer sdl.SDL_UnmapGPUTransferBuffer(device.handle, transfer);
+    const samples: [*]const f16 = @ptrCast(@alignCast(raw));
+    var peak: f16 = 0;
+    for (samples[0..count]) |value| {
+        if (!std.math.isFinite(value) or value > 60000) {
+            std.debug.print("fog volume exceeded the finite cap: {d}\n", .{value});
+            return error.FogVolumeExceededCap;
+        }
+        peak = @max(peak, value);
+    }
+    try testing.expectEqual(@as(f16, 60000), peak);
+}
+
+test "fog injection caps overflowing RGBA16F scatter" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
     defer rig.deinit(a);
@@ -548,11 +575,39 @@ test "extreme fog settings store nothing that is not finite" {
     for (0..4) |_| {
         try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = .{ .sun = .{ .direction = .{ 1, -1, 0 }, .intensity = 1e6 }, .ambient = .{ .flat = .{ 1e6, 1e6, 1e6 } } }, .instances = &list, .lights = &lamp, .fog = fog });
         try skipIfUnsupported(rig);
+        const state = &rig.drawer.scene;
+        try expectVolumeCapped(rig, state.fog_volumes.scatter[~state.fog_cur].?, state.fog_volumes.dims);
     }
-    // A NaN would read back as black and an infinity would smear: every pixel in the lit column is white, none is black.
-    for (0..size) |y| for (0..size) |x| {
-        if (lum(rig.px(x, y)) < 200) return error.TestExpectedWhite;
-    };
+}
+
+test "fog integration caps overflowing accumulated RGBA16F light" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cube = try blackCube(rig);
+    const list = [_]gpu.Instance3d{box(cube, Vec3.init(0, 0, -6), Vec3.init(60, 60, 0.2))};
+    const cam = lookCamera(Vec3.init(0, 2, 12), Vec3.init(0, 2, 0));
+    // Scatter peaks at 0.05 * 16 * 60,000 = 48,000, below the inject cap.
+    // Long columns integrate toward scatter / extinction = 960,000.
+    var fog = plain(0.05);
+    fog.ambient = 1000;
+    fog.albedo = @splat(16);
+    try shoot(rig, .{
+        .camera = cam,
+        .lighting = .{ .sun = null, .ambient = .{ .flat = @splat(1000) } },
+        .instances = &list,
+        .fog = fog,
+    });
+    try skipIfUnsupported(rig);
+    const volumes = rig.drawer.scene.fog_volumes;
+    try expectVolumeCapped(rig, volumes.integrated.?, volumes.dims);
+}
+
+test "non-finite fog settings fall back to the defaults" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cam = lookCamera(Vec3.init(0, 2, 12), Vec3.init(0, 2, 0));
     // Settings the sanitiser clamps (NaN, infinities) behave like the defaults, not like corruption: a white wall under flat
     // ambient reads the same with a NaN density as with no fog (density 0), and is not black.
     const wall_bytes = try host.shapes.cube(testing.allocator, 1, .{ .base_color = .{ 1, 1, 1, 1 }, .metallic = 0, .roughness = 1 }, &.{});
@@ -563,7 +618,7 @@ test "extreme fog settings store nothing that is not finite" {
     try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = bright, .instances = &wall_list });
     const open = lumAt(rig, cam, Vec3.init(0, 2, -6));
     try testing.expect(open > 100);
-    fog = plain(std.math.nan(f32));
+    var fog = plain(std.math.nan(f32));
     fog.anisotropy = std.math.inf(f32);
     fog.sun_scale = std.math.nan(f32);
     fog.ambient = std.math.nan(f32);
