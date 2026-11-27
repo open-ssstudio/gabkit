@@ -2488,7 +2488,7 @@ muffle.set(.cutoff_hz, 700);          // under the pause menu: glides there; 20_
 
 | Call | Effect |
 |---|---|
-| `Options.insert_buses`, `max_inserts` | Buses `0 .. insert_buses-1` may carry inserts or be a key; `max_inserts` slots each (default 4). Both are fixed at init, which allocates the submix memory (see Costs) |
+| `Options.insert_buses`, `max_inserts` | Buses `0 .. insert_buses-1` may carry inserts or be a key; `max_inserts` slots each (default 4, at most `audio.max_inserts_limit` = 32, else `error.InvalidCapacity`: the audio thread scans and sorts the slots of every insert bus at the start of each render, so the cap bounds that cost). Both are fixed at init, which allocates the submix memory (see Costs) |
 | `addInsert(bus, insert, .{ .order, .key_bus })` | append to the bus's chain; returns an `InsertId`. Errors: `UnknownBus`, `InsertUnavailable` (the bus or the key bus is not an insert bus), `InsertCapacity` |
 | `removeInsert(id)` | ask the audio thread to stop calling it |
 | `insertRemoved(id)` | the audio thread has let go: the insert's memory is yours again |
@@ -2529,8 +2529,9 @@ listener hears: `Info.key.gain` is the key bus's fader, so a voice bus turned do
   is reusable only after that too, so `addInsert` returns `InsertCapacity` while removals are unacknowledged. While the
   device is paused no render runs, so nothing is acknowledged until `resume`; `deinit` closes the device and waits for the
   callback, after which every insert is yours. An `InsertId` goes stale after reclaim (`UnknownInsert`).
-- *The insert must not move* while the mixer holds it: keep a `Bound` in a stable place (a heap allocation, a pinned
-  struct), not a stack local that is returned.
+- *The insert must not move or die* while the mixer holds it, until `insertRemoved`: keep a `Bound` in a stable place (a
+  heap allocation, a pinned struct), not a stack local that is returned, and give a hand-written `Insert` a `vtable` in
+  static storage (a `const` at file scope, or `vtableOf`'s), not one built on a stack frame.
 - *Reset* is a request, not a call: `resetInsert` bumps an atomic and the audio thread runs `vtable.reset` at the start
   of its next render, in order with `process`, so the game thread never touches audio state.
 - `process` allocates nothing, takes no lock and makes no syscall; the mixer allocates only at `init`.
@@ -2566,6 +2567,10 @@ microseconds per chunk; the submix pass is the larger share of the difference. M
   jump has no zipper noise; `smooth_ms = 0` jumps. Cutoffs are clamped to 20 Hz .. 0.45 times the sample rate. A pause
   menu or underwater is `set(.cutoff_hz, 600)` and back to `20_000`. With the cutoff at 1 kHz one stage cuts an
   8 kHz tone by more than 30 dB, two stages by more than 60 dB, and 200 Hz passes within 0.5 dB.
+  With two stages each stage uses `sqrt(q)`, so the resonance peak at the cutoff is `q` for the pair (at the default
+  0.7071 the -3 dB point stays at the cutoff). Changing `stages` is a step, not a glide: the second stage is held cleared
+  while `stages` is 1 and starts from silence when it is switched on, so there is no click from stale state, but the
+  response itself changes at once.
 - `duck` (`Settings`: `threshold_db` −30, `depth_db` 12, `attack_ms` 10, `release_ms` 300, `hold_ms` 10): a sidechain
   ducker. It needs a key bus (`.key_bus` at `addInsert`); without one it never ducks. The key counts as loud while a
   16-frame block of the last `hold_ms` had a peak above the threshold (the key frames times the key fader). The reduction moves linearly in dB and covers the full `depth_db` in exactly

@@ -16,9 +16,11 @@ pub const Frame = insert.Frame;
 pub const Settings = struct {
     /// Cutoff in Hz (-3 dB point for `q` = 0.7071); clamped to 20 Hz .. 0.45 times the sample rate.
     cutoff_hz: f32 = 20_000,
-    /// Resonance of each stage; 0.7071 is flat (Butterworth). Clamped to 0.3 .. 12.
+    /// Resonance of the filter; 0.7071 is flat (Butterworth) and puts the -3 dB point at the cutoff. Clamped to 0.3 .. 12.
+    /// With two stages each uses the square root, so the peak at the cutoff is `q` for the pair, not `q` squared.
     q: f32 = 0.7071,
-    /// 1 for 12 dB per octave, 2 for 24 dB per octave.
+    /// 1 for 12 dB per octave, 2 for 24 dB per octave. Changing it is a step, not a glide (the second stage starts from
+    /// silence, and it is held cleared while `stages` is 1); set it while the bus is quiet or accept a small click.
     stages: u32 = 1,
     /// Time constant of the cutoff glide in ms; 0 jumps at once (a step in the filter, not in the signal).
     smooth_ms: f32 = 30,
@@ -52,6 +54,7 @@ pub fn process(state: *State, settings: Settings, frames: []Frame, info: *const 
     const cutoff = clampFinite(settings.cutoff_hz, 20, 0.45 * rate, 20_000);
     const q = clampFinite(settings.q, 0.3, 12, 0.7071);
     const stages: usize = std.math.clamp(settings.stages, 1, 2);
+    const q_stage = if (stages == 2) @sqrt(q) else q;
     const smooth = clampFinite(settings.smooth_ms, 0, 60_000, 30);
     const target = @log(cutoff);
     if (!state.primed) {
@@ -66,14 +69,14 @@ pub fn process(state: *State, settings: Settings, frames: []Frame, info: *const 
         const part = frames[start..@min(start + block, frames.len)];
         const gap = target - state.ln_cutoff;
         state.ln_cutoff = if (@abs(gap) < 1e-5) target else state.ln_cutoff + gap * alpha;
-        if (state.ln_cutoff != state.coef_ln or q != state.coef_q) {
+        if (state.ln_cutoff != state.coef_ln or q_stage != state.coef_q) {
             const g = @tan(std.math.pi * @exp(state.ln_cutoff) / rate);
-            const k = 1 / q;
+            const k = 1 / q_stage;
             state.a1 = 1 / (1 + g * (g + k));
             state.a2 = g * state.a1;
             state.a3 = g * state.a2;
             state.coef_ln = state.ln_cutoff;
-            state.coef_q = q;
+            state.coef_q = q_stage;
         }
         const a1 = state.a1;
         const a2 = state.a2;
@@ -91,6 +94,11 @@ pub fn process(state: *State, settings: Settings, frames: []Frame, info: *const 
                 }
                 frame[ch] = x;
             }
+        }
+        // The second stage holds no state while it is off, so switching it on starts from silence.
+        if (stages == 1) {
+            state.ic1[1] = .{ 0, 0 };
+            state.ic2[1] = .{ 0, 0 };
         }
         // A NaN in the input must not stay in the filter, and a decayed state must not go denormal.
         inline for (0..2) |s| inline for (0..2) |ch| {

@@ -66,8 +66,8 @@ fn renderAll(mixer: *audio.Mixer, out: []Frame) void {
 
 test "no inserts: the render is bit-identical to the mixer before inserts existed" {
     // The hash was taken from the same scenario on c1ec31d (main), whose mixer had no inserts.
-    const golden: u64 = 0xfdfe903acd756fa7;
-    const base: audio.Options = .{ .clips = 3, .voices = 6, .buses = 3, .streams = 1 };
+    const golden: u64 = 0xfbc278a52367351c;
+    const base: audio.Options = .{ .clips = 3, .voices = 6, .buses = 3, .streams = 2 };
     try std.testing.expectEqual(golden, try scenario.render(std.testing.allocator, base));
     // Insert buses with nothing on them take the same direct path.
     var enabled = base;
@@ -86,7 +86,7 @@ test "a unity insert on every bus leaves the scenario unchanged (fixed gains): v
             }
         }
     };
-    const base: audio.Options = .{ .clips = 3, .voices = 6, .buses = 3, .streams = 1 };
+    const base: audio.Options = .{ .clips = 3, .voices = 6, .buses = 3, .streams = 2 };
     var enabled = base;
     enabled.insert_buses = 3;
     const allocator = std.testing.allocator;
@@ -135,6 +135,37 @@ test "low-pass: a high tone is cut by more than 30 dB, a low tone passes within 
     renderAll(&mixer, &settle);
     renderAll(&mixer, &window);
     try std.testing.expect(@abs(db(amplitudeAt(&window, 200) / 0.5)) < 0.5);
+}
+
+test "max_inserts above the cap is an invalid capacity" {
+    const ok = try audio.Mixer.initHeadless(std.testing.allocator, .{ .clips = 1, .voices = 1, .buses = 1, .insert_buses = 1, .max_inserts = audio.max_inserts_limit });
+    var mixer = ok;
+    mixer.deinitHeadless();
+    try std.testing.expectError(error.InvalidCapacity, audio.Mixer.initHeadless(std.testing.allocator, .{ .clips = 1, .voices = 1, .buses = 1, .insert_buses = 1, .max_inserts = audio.max_inserts_limit + 1 }));
+}
+
+test "low-pass: the second stage holds no stale state while stages is 1" {
+    var mixer = try audio.Mixer.initHeadless(std.testing.allocator, .{ .clips = 1, .voices = 2, .buses = 1, .insert_buses = 1 });
+    defer mixer.deinitHeadless();
+    const tone = try loadTone(&mixer, 0, 20, 0.5); // 200 Hz, well inside the passband: the filter state is large
+    var filter = lowpass.Instance.init(.{ .cutoff_hz = 1000, .stages = 2 });
+    _ = try mixer.addInsert(0, filter.insert(), .{});
+    var settle: [4800]Frame = undefined;
+    var window: [4800]Frame = undefined;
+
+    _ = try mixer.play(tone, .{ .volume = 1, .loop = true });
+    renderAll(&mixer, &settle);
+    // One stage and silence: the stopped voice's fade tail drains and the first stage decays to nothing.
+    filter.set(.stages, 1);
+    _ = mixer.stopAll();
+    renderAll(&mixer, &settle);
+    renderAll(&mixer, &settle);
+    // Back to two stages on silence: nothing may come out of the second stage's old memory.
+    filter.set(.stages, 2);
+    renderAll(&mixer, &window);
+    var worst: f32 = 0;
+    for (window) |f| worst = @max(worst, @max(@abs(f[0]), @abs(f[1])));
+    try std.testing.expect(worst < 1e-6);
 }
 
 test "low-pass: the cutoff glides over smooth_ms instead of stepping" {

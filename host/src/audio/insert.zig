@@ -45,6 +45,8 @@ pub const VTable = struct {
     tag: usize = 0,
 };
 
+/// Both `ctx` and `vtable` are borrowed by the mixer until `Mixer.insertRemoved` says the audio thread has let go: `ctx` must
+/// not move or be freed, and `vtable` must outlive the insert (a `const` in static storage, as `vtableOf` returns).
 pub const Insert = struct {
     ctx: *anyopaque,
     vtable: *const VTable,

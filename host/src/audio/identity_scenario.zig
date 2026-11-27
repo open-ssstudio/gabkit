@@ -40,6 +40,7 @@ pub fn renderWith(allocator: std.mem.Allocator, options: audio.Options, setup: ?
         id.* = try mixer.loadPcm(.{ .format = sdl.SDL_AUDIO_F32, .channels = 2, .freq = audio.sample_rate }, std.mem.sliceAsBytes(frames), .{ .bus = k, .max_voices = 3 });
     }
     const stream = try mixer.openStream(fixtures.stereo44, .{ .bus = 2, .loop = true, .loop_start = 4000, .volume = 0.7 });
+    const second = try mixer.openStream(fixtures.mono48, .{ .bus = 1, .loop = true, .volume = 0.6 });
     var hash: std.hash.Wyhash = .init(0);
     const sizes = [_]usize{ 1000, 3000, 77, 2048, 1024, 513, 4096, 1, 2999, 1500 };
     var handles: [8]?audio.VoiceHandle = @splat(null);
@@ -65,6 +66,7 @@ pub fn renderWith(allocator: std.mem.Allocator, options: audio.Options, setup: ?
                 if (!fixed_gains) _ = try mixer.setBusDb(2, -12);
                 if (!fixed_gains) _ = try mixer.setBusDb(0, -2.5);
                 _ = mixer.stop(handles[2].?);
+                _ = try mixer.pauseStream(stream);
             },
             4 => {
                 if (!fixed_gains) _ = try mixer.setBusDb(1, 0);
@@ -72,11 +74,17 @@ pub fn renderWith(allocator: std.mem.Allocator, options: audio.Options, setup: ?
                 handles[7] = try mixer.play(ids[2], .{ .volume = 0.3 });
                 _ = try mixer.setStreamVolume(stream, 0.4);
             },
+            5 => {
+                _ = try mixer.resumeStream(stream);
+                // The global pool (6 voices) is full by now: these steal the oldest one-shot voices.
+                for (0..6) |k| _ = try mixer.play(ids[(k * 2) % 3], .{ .volume = 0.4, .pitch = 0.8 + 0.1 * @as(f32, @floatFromInt(k)) });
+            },
             6 => _ = mixer.stopAll(),
             7 => {
                 _ = try mixer.play(ids[0], .{ .volume = 1, .loop = true });
-                _ = try mixer.stopStream(stream, 0.02);
+                _ = try mixer.crossfade(stream, second, 0.02);
             },
+            9 => _ = try mixer.stopStream(second, 0.02),
             else => {},
         }
         const out = try allocator.alloc(Frame, size);

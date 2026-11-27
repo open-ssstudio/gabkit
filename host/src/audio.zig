@@ -13,6 +13,8 @@ const dbToGain = @import("gk_ui_policy").audio.dbToVolume01;
 const Allocator = std.mem.Allocator;
 
 pub const sample_rate = 48_000;
+/// The most `Options.max_inserts` accepts.
+pub const max_inserts_limit = 32;
 pub const Frame = [2]f32;
 const spec: sdl.SDL_AudioSpec = .{ .format = sdl.SDL_AUDIO_F32, .channels = 2, .freq = sample_rate };
 const chunk_frames = 1024;
@@ -41,7 +43,8 @@ pub const Options = struct {
     /// Buses 0 to `insert_buses - 1` may carry inserts (`Mixer.addInsert`) and be a sidechain key. Each costs two chunk-sized
     /// submix buffers and a tail buffer (about 17 KiB), allocated here; the other buses are mixed straight into the output.
     insert_buses: usize = 0,
-    /// Insert slots per insert bus (the longest chain).
+    /// Insert slots per insert bus (the longest chain). At most `max_inserts_limit` (the audio thread scans and sorts the
+    /// slots of every insert bus at the start of each render); more is `error.InvalidCapacity`.
     max_inserts: usize = 4,
 };
 /// Names an insert slot and the add that filled it; stale once the insert has been removed and its slot reclaimed.
@@ -526,7 +529,7 @@ const Core = struct {
         var core: Core = .{ .voices = voices, .clips = clips, .clip_generations = generations, .streams = streams, .buses = buses };
         if (options.insert_buses != 0) {
             const max_index = std.math.maxInt(u16) - 1;
-            if (options.insert_buses > options.buses or options.max_inserts == 0 or options.max_inserts > max_index or options.insert_buses > max_index)
+            if (options.insert_buses > options.buses or options.max_inserts == 0 or options.max_inserts > max_inserts_limit or options.insert_buses > max_index)
                 return error.InvalidCapacity;
             const slots = try allocator.alloc(InsertSlot, options.insert_buses * options.max_inserts);
             errdefer allocator.free(slots);
@@ -1477,7 +1480,8 @@ pub const Mixer = struct {
     }
 
     /// Adds an insert to the end of a bus's chain (`options.order` moves it) and returns its id. The insert's `ctx` and
-    /// everything it points to must stay valid, and in place, until `insertRemoved` says the audio thread has let go of it.
+    /// everything it points to, `vtable` included (use static storage, as `insert.vtableOf` does), must stay valid, and in
+    /// place, until `insertRemoved` says the audio thread has let go of it.
     /// The audio thread picks the insert up at the start of its next render; while the device is paused that is after
     /// `resume`. Errors: `UnknownBus`, `InsertUnavailable` (the bus is not below `Options.insert_buses`, or the key bus
     /// is not), `InsertCapacity` (all `Options.max_inserts` slots of the bus are in use, removed ones included until the
