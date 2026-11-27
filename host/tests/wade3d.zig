@@ -43,7 +43,11 @@ const Wader = struct {
         const skinned = try drawer.loadMesh(bytes, null);
         const identity = Mat4.identity.m;
         const poses = [_]fixture.Pose{ fixture.pose(&.{ identity, fixture.bend(0, 0) }), fixture.pose(&.{ identity, fixture.bend(0, 0) }) };
-        const vat_bytes = try fixture.vatBlob(a, bytes, &.{.{ .name = "still", .fps = 2, .loop = true, .poses = &poses }});
+        const bent = [_]fixture.Pose{fixture.pose(&.{ identity, fixture.bend(0, 0.35) })};
+        const vat_bytes = try fixture.vatBlob(a, bytes, &.{
+            .{ .name = "still", .fps = 2, .loop = true, .poses = &poses },
+            .{ .name = "bent", .fps = 2, .loop = false, .poses = &bent },
+        });
         errdefer a.free(vat_bytes);
         const vat = try drawer.loadVat(skinned, vat_bytes);
         const pal = try fixture.palette(a, false, 0, 0);
@@ -172,6 +176,49 @@ test "the unit opts in and the scene names a level: without either, the unit dra
         try testing.expectEqualSlices(u8, &plain, &nan);
         try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().wade);
     }
+}
+
+test "VAT flash mixes in linear colour, leaves its neighbour alone and preserves wading" {
+    const a = testing.allocator;
+    const rig = try Rig.initWith(a, .{ .wading_clip = true });
+    defer rig.deinit(a);
+    const w = try Wader.init(a, &rig.drawer);
+    defer w.deinit(a);
+
+    var l: Lists = .{};
+    var crowd = [_]gpu.VatInstance3d{
+        .{ .vat = w.vat, .world = Mat4.translation(Vec3.init(-0.7, -1, 0)), .blend_clip = 1, .wade = true },
+        .{ .vat = w.vat, .world = Mat4.translation(Vec3.init(0.7, -1, 0)) },
+    };
+    var scene = stripScene(&l, 0);
+    scene.vat_instances = &crowd;
+    scene.lighting.output = .linear;
+    const unblended = try shoot(rig, scene);
+    crowd[0].blend = 0.4;
+    const plain = try shoot(rig, scene);
+    try testing.expect(!std.mem.eql(u8, &unblended, &plain));
+
+    const flash = [4]f32{ 0.1, 0.9, 0.6, 0.5 };
+    crowd[0].flash = flash;
+    crowd[1].flash = .{ 0, 1, 1, std.math.nan(f32) };
+    const flashed = try shoot(rig, scene);
+    var mixed: usize = 0;
+    var unchanged: usize = 0;
+    for (0..size) |y| for (0..size) |x| {
+        const at = (y * size + x) * 4;
+        if (x >= size / 2 or isBackground(&plain, x, y)) {
+            try testing.expectEqual(plain[at..][0..4].*, flashed[at..][0..4].*);
+            if (x >= size / 2 and !isBackground(&plain, x, y)) unchanged += 1;
+        } else {
+            try testing.expect(y < size / 2);
+            for (flash[0..3], 0..) |channel, k| {
+                const expected = (@as(f32, @floatFromInt(plain[at + k])) + 255 * channel) * 0.5;
+                try testing.expectApproxEqAbs(expected, @as(f32, @floatFromInt(flashed[at + k])), 1.5);
+            }
+            mixed += 1;
+        }
+    };
+    try testing.expect(mixed > 500 and unchanged > 1000);
 }
 
 test "wading units and plain ones share a draw: only the flagged instance is cut" {

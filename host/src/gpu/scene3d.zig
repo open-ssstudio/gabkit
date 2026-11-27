@@ -116,8 +116,7 @@ pub const Instance = struct {
     /// A colour flash (docs/3d.md "Colour flash"): rgb and an amount, all 0 to 1 (clamped; a non-finite component is 0). After the
     /// lighting and the emissive, the shaded colour is mixed toward `rgb` by the amount, in linear radiance, before the fog and the
     /// output encoding, so a white or red hit flash needs no second texture. Amount 0 (the default) leaves the shading, the draw
-    /// list and the output as they were. Static and skinned instances only (a `VatInstance` has no flash). rgb and amount each
-    /// reach the shader in 12 bits.
+    /// list and the output as they were. rgb and amount each reach the shader in 12 bits.
     flash: [4]f32 = .{ 0, 0, 0, 0 },
     /// Wading (docs/3d.md "Wading clip"): in a scene with `clip_height`, everything of this instance below that world height is clipped, in the
     /// colour pass, the shadow maps, the occlusion prepass and the occlusion map. Heroes, enemies and bosses standing in water opt in; props and
@@ -142,6 +141,8 @@ pub const VatInstance = struct {
     blend_clip: ?u32 = null,
     blend_time: f32 = 0,
     blend: f32 = 0,
+    /// A colour flash, as `Instance.flash`.
+    flash: [4]f32 = .{ 0, 0, 0, 0 },
     /// Wading, as `Instance.wade` (not to be confused with `clip`, the animation clip).
     wade: bool = false,
 };
@@ -888,7 +889,22 @@ pub const fog_max_scale: f32 = 1000;
 const ShadowView = struct { matrix: [16]f32, rect: [4]u32, draws_begin: u32, draws_end: u32 };
 
 /// Per-instance record: world columns and translation, tint, metallic and roughness override, emissive, padding.
-const Record = extern struct { v: [record_floats]f32 };
+pub const Record = extern struct {
+    v: [record_floats]f32,
+
+    pub fn vatForDigest(r: Record) struct { v: [record_floats]f32, flash: [2]u32 } {
+        var v = r.v;
+        const frame0: u32 = @bitCast(v[16]);
+        const frame1: u32 = @bitCast(v[17]);
+        const flash_rg = ((frame0 >> 20) << 12) | (frame1 >> 20);
+        const flash_ba: u32 = @intFromFloat(@abs(v[23]));
+        // Retain the unpacked frame numbers and the original numeric wade flag in existing digests.
+        v[16] = @floatFromInt(frame0 & 0xfffff);
+        v[17] = @floatFromInt(frame1 & 0xfffff);
+        v[23] = if (@as(u32, @bitCast(v[23])) >> 31 != 0) 1 else 0;
+        return .{ .v = v, .flash = .{ flash_rg, flash_ba } };
+    }
+};
 comptime {
     std.debug.assert(@sizeOf(Record) == record_floats * 4);
 }
@@ -1127,6 +1143,9 @@ pub const SceneDraw = struct {
     lit_extra: LitExtra = std.mem.zeroes(LitExtra),
     shadow_begin: u32 = 0,
     shadow_end: u32 = 0,
+    /// Includes the occlusion map's casters after the shadow views.
+    caster_draws_begin: u32 = 0,
+    caster_draws_end: u32 = 0,
     /// The scene has the frame's fog: its passes draw through the fog pipelines.
     fog: bool = false,
     /// The scene's classic distance fog (all zero: none), whether the vertex stage computes its factor, and whether `Clear.fog`
@@ -2755,6 +2774,7 @@ pub const State = struct {
             }
         }
         const draws_end: u32 = @intCast(s.draws.items.len);
+        const caster_draws_begin: u32 = @intCast(s.shadow_draws.items.len);
         // Lights and shadows: the cluster grid, the shadow maps and their casters; null leaves the scene as it always was.
         const travel: ?Vec3 = if (sun) |l| Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0)) else null;
         const lit = try s.buildLighting(&scene, cam, view, frustum, vp, travel, prim_bound, fog_on);
@@ -2869,6 +2889,8 @@ pub const State = struct {
             .lit_extra = if (lit) |l| l.extra else std.mem.zeroes(LitExtra),
             .shadow_begin = if (lit) |l| l.shadow_begin else 0,
             .shadow_end = if (lit) |l| l.shadow_end else 0,
+            .caster_draws_begin = caster_draws_begin,
+            .caster_draws_end = @intCast(s.shadow_draws.items.len),
             .fog = fog_on,
             .cfog = cfog,
             .cfog_per_vertex = scene.distance_fog != null and cfog.color[3] > 0 and cfog.mode[1] > 0.5,
@@ -4347,10 +4369,15 @@ pub const State = struct {
         return r;
     }
 
-    /// The VAT record: world, tint, then the two clips' frames and fractions and the weight of the second (pbr-vat.vert).
+    /// The VAT record: world, tint, clip frames/fractions and blend weight (pbr-vat.vert).
+    /// The first clip's 20-bit frame indices leave 12 bits each for red and green. Float 23 holds blue/amount
+    /// with the wading flag in its sign bit, including -0.0 for a wader without a flash.
     fn vatRecord(inst: *const VatInstance, vat: *const VatRec, wade: bool) Record {
+        comptime std.debug.assert(gk_mesh.vat.max_frames <= 1 << 20);
         const m = inst.world.m;
         const a = vat.clips[inst.clip].locate(inst.time);
+        const flash = flashFloats(inst.flash);
+        const rg: u32 = @intFromFloat(flash[0]);
         var b: gk_mesh.vat.FrameBlend = .{ .frame0 = 0, .frame1 = 0, .t = 0 };
         var weight: f32 = 0;
         if (inst.blend_clip) |c| {
@@ -4358,14 +4385,14 @@ pub const State = struct {
             weight = if (inst.blend > 0) @min(inst.blend, 1) else 0;
         }
         return .{ .v = .{
-            m[0],         m[1],                    m[2],
-            m[4],         m[5],                    m[6],
-            m[8],         m[9],                    m[10],
-            m[12],        m[13],                   m[14],
-            inst.tint[0], inst.tint[1],            inst.tint[2],
-            inst.tint[3], @floatFromInt(a.frame0), @floatFromInt(a.frame1),
-            a.t,          @floatFromInt(b.frame0), @floatFromInt(b.frame1),
-            b.t,          weight,                  if (wade) 1 else 0,
+            m[0],         m[1],                                    m[2],
+            m[4],         m[5],                                    m[6],
+            m[8],         m[9],                                    m[10],
+            m[12],        m[13],                                   m[14],
+            inst.tint[0], inst.tint[1],                            inst.tint[2],
+            inst.tint[3], @bitCast(a.frame0 | ((rg >> 12) << 20)), @bitCast(a.frame1 | ((rg & 4095) << 20)),
+            a.t,          @floatFromInt(b.frame0),                 @floatFromInt(b.frame1),
+            b.t,          weight,                                  if (wade) -flash[1] else flash[1],
         } };
     }
 

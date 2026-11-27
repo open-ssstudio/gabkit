@@ -5761,7 +5761,16 @@ pub const Drawer = struct {
                 if (d.kind == .vat) digest.add(d.aux);
             }
             digest.add(drawer.scene.records.items.len);
-            for (drawer.scene.records.items) |r| digest.value(r.v, 1024);
+            const records = drawer.scene.records.items;
+            for (drawer.scene.scenes.items) |scene| {
+                for (drawer.scene.draws.items[scene.draws_begin..scene.draws_end]) |d| {
+                    if (d.kind == .billboard) continue;
+                    for (records[d.first..][0..d.count]) |r| digest.instance(r, d.kind == .vat);
+                }
+                for (drawer.scene.shadow_draws.items[scene.caster_draws_begin..scene.caster_draws_end]) |d| {
+                    for (records[d.first..][0..d.count]) |r| digest.instance(r, d.kind == .vat);
+                }
+            }
             // Skinned frames add their palettes; every other frame keeps its digest.
             if (drawer.scene.palette.items.len != 0) {
                 digest.add(drawer.scene.palette.items.len);
@@ -6561,6 +6570,14 @@ const Digest = struct {
 
     fn add(d: *Digest, v: u64) void {
         d.state = (std.math.rotl(u64, d.state, 5) ^ v) *% 0x9e3779b97f4a7c15;
+    }
+
+    fn instance(d: *Digest, r: s3.Record, vat: bool) void {
+        if (vat) {
+            const unpacked = r.vatForDigest();
+            d.value(unpacked.v, 1024);
+            if (unpacked.flash[1] != 0) d.value(unpacked.flash, 1);
+        } else d.value(r.v, 1024);
     }
 
     fn value(d: *Digest, v: anytype, comptime scale: f32) void {

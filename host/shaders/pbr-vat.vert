@@ -11,6 +11,8 @@
 // atlas rows are only how the file stores it). The per-instance record is pbr.vert's 24 floats with the animation in
 // floats 16 to 22, computed on the CPU (the clip's frame arithmetic stays out of the shader): the two frames and the
 // fraction of the first clip (16, 17, 18), of the optional second clip (19, 20, 21) and the weight of the second (22).
+// The first clip's two frame words use the low 20 bits for the index and the high 12 for red/green flash.
+// Float 23 holds packed blue/amount, with wading in its sign bit.
 // A vertex's frame index is the index value (the draw's base vertex is 0), plus the primitive's base.
 layout(location=0) in vec3 a_position;
 layout(location=1) in vec4 a_normal;
@@ -77,7 +79,9 @@ void main() {
     vec4 tint = vec4(inst[at + 12u], inst[at + 13u], inst[at + 14u], inst[at + 15u]);
     uint vertex = draw.w + uint(gl_VertexIndex);
     vec3 pos, nrm;
-    sample_clip(uint(inst[at + 16u]), uint(inst[at + 17u]), inst[at + 18u], vertex, pos, nrm);
+    uint frame0 = floatBitsToUint(inst[at + 16u]);
+    uint frame1 = floatBitsToUint(inst[at + 17u]);
+    sample_clip(frame0 & 0xfffffu, frame1 & 0xfffffu, inst[at + 18u], vertex, pos, nrm);
     float blend = inst[at + 22u];
     if (blend > 0.0) {
         vec3 pos2, nrm2;
@@ -104,9 +108,10 @@ void main() {
     v_color = a_color * tint;
     v_override = vec2(-1.0);
     v_emissive = vec3(0.0);
-    v_flash = instanceFlash(0.0, 0.0); // a crowd member has no colour flash: float 22 is the clip weight
+    float flash_ba = inst[at + 23u];
+    v_flash = instanceFlash(float((frame0 >> 20u) << 12u | (frame1 >> 20u)), abs(flash_ba));
 #ifdef CLIP
-    bool wade = inst[at + 23u] > 0.5; // VatInstance.wade: float 23, otherwise padding
+    bool wade = (floatBitsToUint(flash_ba) & 0x80000000u) != 0u;
 #endif
     v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);

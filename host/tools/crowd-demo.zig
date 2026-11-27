@@ -2098,7 +2098,7 @@ fn check(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, 
     defer live.deinit(a);
     try live.evaluate(&.{.{ .clip = loaded.walk, .time = t_frame }});
     const skinned = [_]gpu.Instance3d{.{ .mesh = demo.mesh, .world = Mat4.identity, .skin = live.skinMatrices() }};
-    const baked = [_]gpu.VatInstance3d{.{ .vat = demo.vat, .clip = loaded.vat_walk, .time = t_frame }};
+    var baked = [_]gpu.VatInstance3d{.{ .vat = demo.vat, .clip = loaded.vat_walk, .time = t_frame }};
     const lighting: gpu.Lighting3d = .{ .sun = .{ .intensity = 1.5 }, .ambient = .{ .flat = .{ 0.3, 0.3, 0.3 } } };
     const bg: host.ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     const small_px = try a.alloc(u8, 320 * 320 * 4);
@@ -2124,7 +2124,16 @@ fn check(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, 
     }
     try expect(covered > 2000, "the unit is drawn");
     try expect(off * 100 < covered * 3, "the baked VAT unit matches the live skinned one (under 3% of its pixels differ)");
-    std.debug.print("crowd-demo check: passed ({d} VAT units, {d} skinned heroes, {d} draws, {d} palette bytes, bake vs live {d}/{d} pixels differ)\n", .{ stats.vat, stats.skinned, stats.draws, stats.palette_bytes, off, covered });
+    baked[0].flash = .{ 1, 0, 0, 0.75 };
+    _ = try drawer.render(big, .{ .layers = &layers });
+    try big.readRgba(small_px);
+    var reddened: usize = 0;
+    i = 0;
+    while (i < small_px.len) : (i += 4) {
+        if (small_px[i] >= 224 and small_px2[i] < 210) reddened += 1;
+    }
+    try expect(reddened > 1000, "the VAT hit flash reddens the unit");
+    std.debug.print("crowd-demo check: passed ({d} VAT units, {d} skinned heroes, {d} draws, {d} palette bytes, bake vs live {d}/{d} pixels differ, {d} pixels reddened)\n", .{ stats.vat, stats.skinned, stats.draws, stats.palette_bytes, off, covered, reddened });
 }
 
 /// `--wade --check`: the day crowd with the water at `wade_level`: every unit is counted as clipped, the frame differs from the dry one,

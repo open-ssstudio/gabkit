@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 1229f7d3e76948b1696c73baaab30e3d3801b6de6051f394f2d84321bfda9145
+// GabKit source SHA-256: da5168cf29ea85c11aea45c7de6ed50af9f7d7d1d562e9e606e6f6652b8d0ae7
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -167,8 +167,10 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _233 [[buffer(0
     float3 t = float3(_330.inst[at + 9u], _330.inst[at + 10u], _330.inst[at + 11u]);
     float4 tint = float4(_330.inst[at + 12u], _330.inst[at + 13u], _330.inst[at + 14u], _330.inst[at + 15u]);
     uint vertex0 = _233.draw.w + uint(int(gl_VertexIndex));
-    uint param = uint(_330.inst[at + 16u]);
-    uint param_1 = uint(_330.inst[at + 17u]);
+    uint frame0 = as_type<uint>(_330.inst[at + 16u]);
+    uint frame1 = as_type<uint>(_330.inst[at + 17u]);
+    uint param = frame0 & 1048575u;
+    uint param_1 = frame1 & 1048575u;
     float param_2 = _330.inst[at + 18u];
     uint param_3 = vertex0;
     float3 param_4;
@@ -211,12 +213,13 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _233 [[buffer(0
     out.v_color = in.a_color * tint;
     out.v_override = float2(-1.0);
     out.v_emissive = float3(0.0);
-    float param_12 = 0.0;
-    float param_13 = 0.0;
-    float4 _649 = instanceFlash(param_12, param_13);
-    out.v_flash = _649;
-    bool wade = _330.inst[at + 23u] > 0.5;
-    float _663;
+    float flash_ba = _330.inst[at + 23u];
+    float param_12 = float(((frame0 >> 20u) << 12u) | (frame1 >> 20u));
+    float param_13 = abs(flash_ba);
+    float4 _671 = instanceFlash(param_12, param_13);
+    out.v_flash = _671;
+    bool wade = (as_type<uint>(flash_ba) & 2147483648u) != 0u;
+    float _684;
     if (_233.cfog.mode.y > 0.5)
     {
         ClassicFog param_14;
@@ -226,23 +229,23 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _233 [[buffer(0
         param_14.view_z = _233.cfog.view_z;
         param_14.eye = _233.cfog.eye;
         float3 param_15 = world;
-        _663 = classicFogFactor(param_14, param_15);
+        _684 = classicFogFactor(param_14, param_15);
     }
     else
     {
-        _663 = 0.0;
+        _684 = 0.0;
     }
-    out.v_cfog = _663;
+    out.v_cfog = _684;
     out.gl_Position = _233.view_proj * float4(world, 1.0);
-    float _700;
+    float _721;
     if (wade)
     {
-        _700 = world.y - as_type<float>(_233.draw.y);
+        _721 = world.y - as_type<float>(_233.draw.y);
     }
     else
     {
-        _700 = 1.0;
+        _721 = 1.0;
     }
-    out.gl_ClipDistance[0] = _700;
+    out.gl_ClipDistance[0] = _721;
     return out;
 }
