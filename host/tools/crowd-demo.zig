@@ -397,8 +397,6 @@ const Demo = struct {
     hide_crowd: bool = false,
     /// `--wade`: every unit opts into the wading clip and the day scene names a water level (docs/3d.md "Wading clip").
     wade: bool = false,
-    /// `--wade --check`: the flags stay on and the level is null.
-    wade_dry: bool = false,
     /// The pixel-art height the post chain runs at (0: full resolution), for the bench's report.
     post_height: u32 = pixel_height,
     layers: [3]gpu.Layer = undefined,
@@ -798,7 +796,7 @@ const Demo = struct {
                 .vat_instances = d.crowd,
                 .ao = d.aoSettings(),
                 .dof = d.dofSettings(),
-                .clip_height = if (d.wade and !d.wade_dry) wade_level else null,
+                .clip_height = if (d.wade) wade_level else null,
             } },
             .{ .post = .{} },
         };
@@ -2136,35 +2134,37 @@ fn check(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, 
     std.debug.print("crowd-demo check: passed ({d} VAT units, {d} skinned heroes, {d} draws, {d} palette bytes, bake vs live {d}/{d} pixels differ, {d} pixels reddened)\n", .{ stats.vat, stats.skinned, stats.draws, stats.palette_bytes, off, covered, reddened });
 }
 
-/// `--wade --check`: the day crowd with the water at `wade_level`: every unit is counted as clipped, the frame differs from the dry one,
-/// and is the dry one again with the level off.
+/// `--wade --check`: the VAT crowd draws dry, clipped at `wade_level`, and dry again with the level off.
 fn checkWade(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
     const px = try a.alloc(u8, @as(usize, target.width) * target.height * 4);
     defer a.free(px);
     const dry = try a.alloc(u8, px.len);
     defer a.free(dry);
     demo.wade = false;
-    _ = try drawer.render(target.*, try demo.frame(1.5));
+    const frame = try demo.frame(1.5);
+    // Keep the ground and remove the skinned heroes so any pixel difference comes from VAT clipping.
+    const scene = &demo.layers[1].scene3d;
+    scene.instances = demo.list[hero_count .. hero_count + 1];
+    _ = try drawer.render(target.*, frame);
     try drawer.wait();
     try target.readRgba(dry);
     try expect(drawer.scene3dStats().wade == 0, "no unit wades without the flag");
-    demo.wade = true;
-    defer demo.wade = false;
-    _ = try drawer.render(target.*, try demo.frame(1.5));
+    for (demo.crowd) |*unit| unit.wade = true;
+    scene.clip_height = wade_level;
+    _ = try drawer.render(target.*, frame);
     try drawer.wait();
     try target.readRgba(px);
     const stats = drawer.scene3dStats();
     try expect(stats.wade_ignored == 0, "the device clips (the demo opted in)");
-    try expect(stats.wade >= 1000 and stats.wade <= stats.vat + stats.skinned, "the crowd and the heroes wade");
-    try expect(pixelHash(px) != pixelHash(dry), "the water cuts the units' legs");
+    try expect(stats.vat >= 1000 and stats.wade == stats.vat, "the VAT crowd wades");
+    try expect(!std.mem.eql(u8, px, dry), "the water cuts the VAT units' legs");
     // Every unit flagged and the level null: the flag alone changes nothing, and the frame is the dry one.
-    demo.wade_dry = true;
-    defer demo.wade_dry = false;
-    _ = try drawer.render(target.*, try demo.frame(1.5));
+    scene.clip_height = null;
+    _ = try drawer.render(target.*, frame);
     try drawer.wait();
     try target.readRgba(px);
     try expect(drawer.scene3dStats().wade == 0, "with no level no unit is clipped");
-    try expect(pixelHash(px) == pixelHash(dry), "flagged units with no level draw the dry frame");
+    try expect(std.mem.eql(u8, px, dry), "flagged units with no level draw the dry frame");
     std.debug.print("crowd-demo --wade check: passed ({d} units clipped at {d} m)\n", .{ stats.wade, wade_level });
 }
 
