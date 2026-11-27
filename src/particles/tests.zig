@@ -1762,7 +1762,7 @@ const Nasty = struct {
                     b.size[i] = inf;
                     b.color[i] = .{ nan, inf, 0.5, nan };
                 },
-                else => {},
+                else => b.x[i] = inf, // a bad position alone, with a fine size
             }
         }
     }
@@ -1792,12 +1792,17 @@ test "a modifier that writes NaN, infinity and negative sizes cannot put them in
     const n = s.emit(&out);
     try testing.expectEqual(@as(usize, 20), n);
     var nine: usize = 0;
+    var hidden: usize = 0;
     for (out[0..n]) |i| {
         for ([_]f32{ i.x, i.y, i.size, i.rotation, i.color[0], i.color[1], i.color[2], i.color[3] }) |v| try testing.expect(std.math.isFinite(v));
         try testing.expect(i.size >= 0);
         if (i.size == 9) nine += 1;
+        if (i.size == 0) hidden += 1;
     }
     try testing.expectEqual(@as(usize, 4), nine);
+    // Every particle of the nasty emitter lost its size: a bad position (x or y NaN, infinite) hides it rather than drawing it at the origin,
+    // and the quarter whose only fault was a position still had a fine size before.
+    try testing.expectEqual(@as(usize, 16), hidden);
 }
 
 /// Calls into the system from a modifier, to show the release behaviour and that the flag is set while a hook runs.

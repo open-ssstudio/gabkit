@@ -667,15 +667,18 @@ pub const System = struct {
     }
 
     /// Cleans what a modifier wrote, for this emitter's particles only: non-finite position, velocity, rotation and colour become 0
-    /// and the size is at least 0 (NaN counts as 0), like the shape hook's output.
+    /// and the size is at least 0 (NaN counts as 0), like the shape hook's output. A particle whose x or y was not finite also gets size 0,
+    /// so it is hidden instead of drawn at the origin.
     fn sanitize(b: *const hooks.Batch) void {
         for (b.index) |i| {
+            // A particle whose position went bad is hidden (size 0), not drawn at the origin.
+            const bad_position = !std.math.isFinite(b.x[i]) or !std.math.isFinite(b.y[i]);
             if (!std.math.isFinite(b.x[i])) b.x[i] = 0;
             if (!std.math.isFinite(b.y[i])) b.y[i] = 0;
             if (!std.math.isFinite(b.vx[i])) b.vx[i] = 0;
             if (!std.math.isFinite(b.vy[i])) b.vy[i] = 0;
             if (!std.math.isFinite(b.rot[i])) b.rot[i] = 0;
-            b.size[i] = if (b.size[i] > 0 and std.math.isFinite(b.size[i])) b.size[i] else 0;
+            b.size[i] = if (!bad_position and b.size[i] > 0 and std.math.isFinite(b.size[i])) b.size[i] else 0;
             const c = &b.color[i];
             inline for (0..4) |k| {
                 if (!std.math.isFinite(c[k])) c[k] = 0;

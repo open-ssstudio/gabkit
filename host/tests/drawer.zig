@@ -3691,6 +3691,50 @@ test "particle-material pipelines are opt-in: a game that never draws one builds
     try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
 }
 
+test "particle-material pipelines follow the HDR and swapchain sets built after they were prepared" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const violations = gpu.gpu_counters.violations;
+    var drawer = try particleMaterialRig(device);
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    try drawer.prepareParticleMaterials();
+    try std.testing.expect(drawer.material_particles_ready);
+
+    // The HDR set is built after the prepare (at `enablePost`, a boundary): it must get its own particle-material pipelines.
+    const before_hdr = gpu.gpu_counters.pipelines_created;
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    try std.testing.expect(drawer.hdr_ready);
+    try std.testing.expect(gpu.gpu_counters.pipelines_created > before_hdr);
+    try std.testing.expect(drawer.hdr_pipelines.materials[0].particles[0] != null and drawer.hdr_pipelines.materials[0].particles[1] != null);
+
+    // So does a swapchain-format set created after it (the path `present` and `warm` take for a window's format).
+    if (!device.metal) {
+        const before_swap = gpu.gpu_counters.pipelines_created;
+        try drawer.warm(.{ .target = target, .swapchain_format = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM });
+        try std.testing.expect(gpu.gpu_counters.pipelines_created > before_swap);
+        try std.testing.expect(drawer.swapchain_pipelines.materials[0].particles[0] != null and drawer.swapchain_pipelines.materials[0].particles[1] != null);
+    }
+
+    // A material particle layer inside the post_world bracket draws in the HDR world pass, with nothing built mid-frame.
+    const layer: gpu.ParticleLayer = .{ .sheet = sheet, .instances = &material_particles, .filter = .point, .material = .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 1) };
+    const frame = [_]gpu.Layer{ .post_world, .{ .particles = layer }, .{ .post = .{ .tonemap = .none } } };
+    const before_frame = gpu.gpu_counters.pipelines_created;
+    var pixels: [target_pixels]u8 = undefined;
+    const stats = try renderPixels(&drawer, &target, &frame, &pixels);
+    try drawer.wait();
+    try std.testing.expect(drawer.hdrActive());
+    try std.testing.expect(stats.draws >= 1);
+    try std.testing.expect(coveredPixels(&pixels) > 60);
+    try std.testing.expectEqual(before_frame, gpu.gpu_counters.pipelines_created);
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+}
+
 test "prepareParticleMaterials builds them at a frame boundary, refuses inside the compose window, and the first frame then builds nothing" {
     var device = try materialDevice();
     defer sdl.SDL_Quit();

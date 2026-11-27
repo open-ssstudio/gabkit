@@ -118,7 +118,7 @@ pub const Batch = struct {
 
 /// A modifier hook must not call into the `System` either (same rule and consequences as `ShapeVTable`). It may read and write the
 /// `Batch`'s columns of its own particles and draw from `Batch.rng`; the system cleans what it wrote afterwards (non-finite
-/// position, velocity, rotation and colour become 0, the size is at least 0).
+/// position, velocity, rotation and colour become 0, the size is at least 0, and a particle whose position was not finite also gets size 0, so it is hidden instead of drawn at the origin).
 pub const ModifierVTable = struct {
     /// Called once per step for each emitter that has live particles, after the built-in motion of the step (docs/particles.md
     /// "Step order"), before dead particles are removed.

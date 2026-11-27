@@ -276,7 +276,7 @@ A hook is `{ owner: *anyopaque, vtable: *const VTable }`, called with the owner 
   nothing). Reading the hook's own `Batch` and drawing from its `rng` is the whole interface.
 - **Modifier output is cleaned.** After each `apply` the system cleans that batch's particles only: a non-finite position,
   velocity, rotation or colour channel becomes 0 and the size is `max(size, 0)` (non-finite counts as 0), like the shape hook's
-  offset and direction. Emitters without a hook pay nothing for this, and `emit` never sees NaN or infinity from a modifier. A
+  offset and direction; a particle whose x or y was not finite also gets size 0, so it is hidden instead of drawn at the origin. Emitters without a hook pay nothing for this, and `emit` never sees NaN or infinity from a modifier. A
   size of 0 is not drawn (the host adapter skips it).
 - **Determinism and cost.** Hooks take their randomness only from the `rng` they are handed, so one seed and one step
   sequence still give one result (the modifier's draws shift the emitter's later spawns, so keep a modifier's draw count
