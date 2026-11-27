@@ -1120,21 +1120,28 @@ pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: Android
     return addAndroidApp(b, dep, options).apk;
 }
 
+/// An app that cannot be built: its APK, and its AAB when Maven options ask for a bundle, fail with `message` only when a
+/// step that uses them runs, so configuring the build (any step) still works on a machine without the Android SDK.
+fn failedApp(b: *std.Build, message: []const u8, maven: anytype) AndroidApp {
+    const failure = android_apk.failed(b, message);
+    return .{ .apk = failure, .aab = if (maven.isEmpty()) null else failure };
+}
+
 /// Like `addAndroidApk`, and also returns the AAB and the dependency lock update step when `options.maven` is set.
 pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: AndroidApkOptions) AndroidApp {
     if (android_apk.validate(b, requested.identity) orelse android_gradle.validate(b, requested.maven)) |message| {
-        const failure = android_apk.failed(b, message);
-        if (requested.native_step) |step| failure.addStepDependencies(step);
-        return .{ .apk = failure };
+        const app = failedApp(b, message, requested.maven);
+        if (requested.native_step) |step| app.apk.addStepDependencies(step);
+        return app;
     }
     // GabKit's own glue (store, ads, identity) joins the game's Maven options before anything reads them.
     var options = requested;
     if (options.maven.glue.any()) options.maven = android_gradle.withGlue(b, dep, options.maven);
     const sdk = android_apk.Sdk.init(b, options);
-    if (sdk == .missing and options.native_step == null) return .{ .apk = android_apk.failed(b, sdk.missing) };
+    if (sdk == .missing and options.native_step == null) return failedApp(b, sdk.missing, options.maven);
     const host_build = dep.builder;
     const release = host_build.lazyDependency("sdl_release", .{}) orelse
-        return .{ .apk = android_apk.failed(b, "missing pinned SDL release") };
+        return failedApp(b, "missing pinned SDL release", options.maven);
     var libs: [2]std.Build.LazyPath = undefined;
     for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
         const target = androidTarget(b, arch);
@@ -1149,7 +1156,7 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
         if (options.native_step) |step| step.dependOn(&compile.step);
         lib.* = compile.getEmittedBin();
     }
-    if (sdk == .missing) return .{ .apk = android_apk.failed(b, sdk.missing) };
+    if (sdk == .missing) return failedApp(b, sdk.missing, options.maven);
     const ndk = Android.init(b, androidTarget(b, .aarch64));
     if (!options.maven.isEmpty()) return android_gradle.package(b, dep, release, sdk.found, options, libs, ndk);
     return .{ .apk = android_apk.package(b, dep, release, sdk.found, options, libs, ndk) };
