@@ -127,7 +127,7 @@ One flat struct with a `kind` and the fields that kind uses; the rest are ignore
 
 | Field | Default | Used by | Meaning |
 |---|---|---|---|
-| `kind` | `.point` | all | `.point`, `.circle`, `.rectangle`, `.line` |
+| `kind` | `.point` | all | `.point`, `.circle`, `.rectangle`, `.line`, `.custom` |
 | `radius` | `0` | circle | Radius, pixels |
 | `arc` | `360` | circle | Sector in degrees, centred on `angle`, in (0, 360] |
 | `edge` | `false` | circle, rectangle | Spawn on the rim only: a circle's arc, a rectangle's outline (uniform along its perimeter) |
@@ -136,6 +136,7 @@ One flat struct with a `kind` and the fields that kind uses; the rest are ignore
 | `angle` | `-90` | all | Direction of travel (point, rectangle, line) or centre of the arc (circle: particles fly outward) |
 | `spread` | `0` | all | Cone width in degrees: each particle deviates by up to half of it either way, 0..360 |
 | `random_direction` | `false` | all | Ignore `angle` and `spread`: any direction |
+| `custom` | none | custom | Name of a registered shape hook (up to 32 bytes); required for `.custom`. A hook reads the other fields as it likes ([Hooks](#hooks)) |
 
 Shapes are centred on the emitter. A cone is a `.point` (or a `.line`) with a `spread`.
 
@@ -151,6 +152,7 @@ Every field is optional (`null` skips it). Scalars are read at the particle's li
 | `color` | Colour multiplied into the start colour |
 | `alpha` | Multiplies the colour's alpha |
 | `angular_velocity` | Degrees per second added to the rotation |
+| `custom`, `custom_params` | Name of a registered modifier hook (up to 32 bytes) and four floats it receives; the hook edits the effect's particles once per step ([Hooks](#hooks)). Null `custom` runs none |
 
 ### `texture`
 
@@ -204,7 +206,8 @@ const n = system.emit(&buf);            // draw instances, sorted
 | `alive(h)` | The handle's emitter still runs (emitting or with live particles) |
 | `step(dt)` | One simulation step, seconds |
 | `emit(out: []Instance) usize` | Fills `out`, sorted by `renderer.layer`, then by emitter (older plays first), then the effect's `sort`. Returns the count; what does not fit (all of it for an empty `out`) is counted in `stats.truncated`. Cost is linear: emitters are sorted, particles are grouped by a counting pass, and only a group whose effect sorts is ordered (radix sort on the age rank) |
-| `count()`, `emitterCount()`, `stats` | Live particles and emitters; `spawned`, `died`, `dropped`, `emitters_dropped`, `peak_alive`, `truncated` |
+| `count()`, `emitterCount()`, `stats` | Live particles and emitters; `spawned`, `died`, `dropped`, `emitters_dropped`, `peak_alive`, `truncated`, `unknown_hooks` |
+| `registerShape(name, ShapeHook)`, `registerModifier(name, ModifierHook)` | Add a named hook ([Hooks](#hooks)); errors when full, duplicate or the name is invalid |
 | `clear()` | Remove everything |
 | `ownerAlive(tag)` | Whether any emitter carries `tag` |
 
@@ -219,10 +222,58 @@ set's region id (`Instance.no_region` for a solid square), and the renderer's bl
 - **A step** advances every emitter that existed before it (clock, emission), integrates every particle by the full `dt`
   (a particle spawned in a step has already moved once), removes the dead (running `on_death` sub-emitters) and releases
   finished emitters. Integration per particle: `v += gravity * dt; v *= exp(-drag * dt); position += (v + over-lifetime
-  velocity) * dt`. Rate emission does not spread spawns inside a step; at 60 Hz that is invisible.
+  velocity) * dt`. Custom modifiers run after the integration and before the removal ([Hooks](#hooks)). Rate emission does not spread spawns inside a step; at 60 Hz that is invisible.
 - **Determinism:** every draw is GabKit's `Rng`, one stream per emitter seeded from the play seed. The same seed, play
   sequence and `dt` sequence give identical instances. Presentation float math is otherwise ordinary.
 - **Lifetime of definitions:** an effect, and the effects nested in its sub-emitters, must outlive its emitters.
+
+### Hooks
+
+Two extension points keep the module small and let a game add behaviour on the same data path: a **custom spawn shape**
+and a **custom over-lifetime modifier**. Both are registered on the `System` by name, and effect data refers to them
+by name, so a `.zon` file (hot-reloaded like any other) can use them. `src/particles/hooks.zig` has the types and
+`src/particles/examples.zig` the samples: `Spiral` (shape), `Swirl` and `Turbulence` (modifiers). `fx-preview` registers
+them as `"spiral"`, `"swirl"` and `"shake"`.
+
+```zig
+var spiral: particles.examples.Spiral = .{};
+var swirl: particles.examples.Swirl = .{};
+try system.registerShape("spiral", spiral.hook());        // owners must outlive the system
+try system.registerModifier("swirl", swirl.hook());
+// effect.zon: .shape = .{ .kind = .custom, .custom = "spiral", .radius = 40, .arc = 270 },
+//             .over_lifetime = .{ .custom = "swirl", .custom_params = .{ 120, 0, 0, 0 } },
+```
+
+A hook is `{ owner: *anyopaque, vtable: *const VTable }`, called with the owner first (the style of the host's
+`gpu.Hook`).
+
+| Hook | Called | Receives | Returns |
+|---|---|---|---|
+| `ShapeVTable.sample(owner, *const ShapeContext)` | once per particle spawned from the shape | the emitter's `rng`, the play `scale`, the effect's `shape` fields, the cycle `time` (0..1), the two uniform draws `u` and the cone deviation `jitter` the system takes for every shape | `ShapeSample{ x, y, dir }`: the offset in the effect's units (the system applies the play scale), the direction in degrees (null: `shape.angle + jitter`; `random_direction` overrides) |
+| `ModifierVTable.apply(owner, *Batch)` | once per emitter per step, for an emitter that has live particles, as one batch | views of the emitter's particle columns (`x`, `y`, `vx`, `vy`, `size`, `rot`, `color` writable; `age`, `lifetime`, `seed` read-only) through `index`, plus `dt`, `scale`, `local`, `origin`, `time`, `params` (`custom_params`) and the emitter's `rng` | nothing: it edits the columns |
+
+- **Registry.** Fixed capacity, 16 shapes and 16 modifiers, in two separate tables (the same name is free in each).
+  `registerShape` / `registerModifier` return `error.RegistryFull`, `error.DuplicateName` or `error.InvalidName` (empty
+  or over 32 bytes); names are copied, nothing allocates. Register before the first `play` that needs the hook.
+- **Resolution** happens in `play` and is cached in the emitter, so a step never looks up a name. Sub-emitter effects
+  resolve through the same system when their parent's event plays them. A hook registered after a `play` serves only
+  later plays.
+- **Unknown name (decision).** The effect plays without the hook and `stats.unknown_hooks` counts it per play: an unknown
+  shape behaves as `.point` (the particle spawns at the emitter, direction from `angle` and `spread`), an unknown modifier
+  is not run. `validate` accepts any name of 1 to 32 bytes (the registry is a run-time fact, and a shared effect file
+  must not fail to load in a tool that registered fewer hooks), but rejects `.custom` without a name and non-finite
+  `custom_params`. Check `stats.unknown_hooks` in a debug build.
+- **Modifier step order.** Inside one `step`: emitters advance (clock, emission, spawns), every particle integrates
+  (gravity, drag, over-lifetime velocity and radial, rotation), **then the modifiers run**, then dead particles are
+  removed. A modifier therefore sees this step's age and the positions already integrated; a velocity it changes moves the
+  particle from the next step on, and a particle that dies this step is still offered once. The column values are the
+  *base* values; the built-in `over_lifetime` size, colour and alpha curves are applied when the instance is
+  emitted, on top of what the modifier wrote.
+- **Determinism and cost.** Hooks take their randomness only from the `rng` they are handed, so one seed and one step
+  sequence still give one result (the modifier's draws shift the emitter's later spawns, so keep a modifier's draw count
+  independent of timing if you rely on that). The modifier pass is skipped entirely while no live emitter names a hook,
+  and gathers each hooked emitter's particles with a counting pass into the buffers `emit` uses, so it allocates nothing.
+  Effects without hooks give byte-identical instances to before the hooks existed.
 
 ## Drawing (host adapter)
 
@@ -240,6 +291,10 @@ const used = host.particles.particleLayers(&layers, &records, instances[0..n], s
 // submit `used` in paint order (`gpu.Frame.layers`, with `.ui` and other layers around it)
 ```
 
+- `View.material` (default `.default`) is the material of every layer `particleLayers` returns: the built-ins and a
+  registered custom shader draw particles as they draw sprites ([host.md, "Sprite materials"](host.md#sprite-materials)).
+  Tint is the material's source tint and the low byte of the record's `reserved` is its per-instance amount (the adapter
+  writes 0).
 - `particleLayers` fills `records` (a `[]gpu.ParticleInstance` with room for every instance) through `particleInstances`
   once per host blend (`straight_alpha`, `premultiplied_alpha`, `additive`, `additive_premultiplied`) and returns one
   `gpu.ParticleLayer` per blend that has particles, borrowing `records`. **One particle layer per blend mode:** the host
@@ -498,4 +553,6 @@ check this); a `range` needs its ends in order; curve key times must ascend with
 
 - 2D only. Particles do not face their velocity, collide, or emit trails; spawns are not spread inside a step; a
   step longer than many emission cycles walks each cycle. Per-segment easing is one easing per curve.
-- Sub-emitter effects are inline; there is no by-name reference between effect files.
+- Sub-emitter effects are inline; there is no by-name reference between effect files. Hooks are by name: at most 16 shapes
+  and 16 modifiers per system, names up to 32 bytes, one custom shape and one modifier per effect, and a modifier runs
+  once per emitter per step, not per particle.

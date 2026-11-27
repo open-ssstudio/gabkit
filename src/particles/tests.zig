@@ -1284,3 +1284,376 @@ test "the watcher reads the file only when its stamp changed" {
     try testing.expect(counting.allocations > allocations);
     try testing.expectEqual(@as(f32, 2.5), w.effect().duration);
 }
+
+// Hooks -------------------------------------------------------------------------------------------------------
+
+const hooks = p.hooks;
+
+/// Hashes every field of every instance (never the padding), for a golden.
+fn digest(list: []const Instance) u64 {
+    var h = std.hash.Wyhash.init(0);
+    for (list) |i| {
+        h.update(std.mem.asBytes(&i.x));
+        h.update(std.mem.asBytes(&i.y));
+        h.update(std.mem.asBytes(&i.size));
+        h.update(std.mem.asBytes(&i.rotation));
+        h.update(std.mem.sliceAsBytes(&i.color));
+        h.update(std.mem.asBytes(&i.region));
+        h.update(&.{ @intFromEnum(i.blend), @bitCast(i.layer) });
+    }
+    return h.final();
+}
+
+test "an effect without hooks keeps its output: the golden recorded before the hooks existed" {
+    var out: [512]Instance = undefined;
+    const n = try snapshot(7, &out);
+    try testing.expectEqual(@as(usize, 154), n);
+    try testing.expectEqual(@as(u64, 15263493285006451169), digest(out[0..n]));
+}
+
+const custom_effect: Effect = .{
+    .duration = 0.5,
+    .looping = true,
+    .lifetime = .{ .range = .{ 0.4, 0.8 } },
+    .speed = .{ .range = .{ 20, 60 } },
+    .size = .{ .constant = 8 },
+    .emission = .{ .rate = 100, .bursts = &.{.{ .time = 0.05, .count = 6, .count_max = 9 }} },
+    .shape = .{ .kind = .custom, .custom = "spiral", .radius = 30, .arc = 270, .angle = -40, .size = .{ 6, 0 } },
+    .over_lifetime = .{ .custom = "swirl", .custom_params = .{ 90, 10, 0, 0 }, .size = .{ .curve = &.{ .{ 0, 1 }, .{ 1, 0.5 } } } },
+};
+
+const turbulent_effect: Effect = .{
+    .duration = 0.5,
+    .looping = true,
+    .lifetime = .{ .constant = 0.6 },
+    .speed = .{ .constant = 30 },
+    .emission = .{ .rate = 80 },
+    .shape = .{ .kind = .circle, .radius = 12 },
+    .over_lifetime = .{ .custom = "shake", .custom_params = .{ 400, 0, 0, 0 } },
+};
+
+const Rigs = struct {
+    spiral: p.examples.Spiral = .{},
+    swirl: p.examples.Swirl = .{},
+    turbulence: p.examples.Turbulence = .{},
+
+    fn register(r: *Rigs, s: *System) !void {
+        try s.registerShape("spiral", r.spiral.hook());
+        try s.registerModifier("swirl", r.swirl.hook());
+        try s.registerModifier("shake", r.turbulence.hook());
+    }
+};
+
+fn hookSnapshot(seed: u64, out: []Instance, rigs: *Rigs) !usize {
+    var s = try System.init(testing.allocator, .{ .max_particles = 512, .max_emitters = 32, .seed = seed });
+    defer s.deinit();
+    try rigs.register(&s);
+    _ = s.play(&custom_effect, .{ 10, 20 }, .{});
+    _ = s.play(&turbulent_effect, .{ 50, 60 }, .{ .seed = 5, .scale = 1.5 });
+    run(&s, 90, 1.0 / 60.0);
+    try testing.expectEqual(@as(u64, 0), s.stats.unknown_hooks);
+    return s.emit(out);
+}
+
+test "a custom shape and modifier are deterministic across systems with one seed, and the seed matters" {
+    var r1: Rigs = .{};
+    var r2: Rigs = .{};
+    var r3: Rigs = .{};
+    var a: [512]Instance = undefined;
+    var b: [512]Instance = undefined;
+    var c: [512]Instance = undefined;
+    const na = try hookSnapshot(7, &a, &r1);
+    const nb = try hookSnapshot(7, &b, &r2);
+    const nc = try hookSnapshot(8, &c, &r3);
+    try testing.expect(na > 20);
+    try testing.expectEqual(na, nb);
+    try testing.expectEqualSlices(Instance, a[0..na], b[0..nb]);
+    try testing.expect(r1.spiral.calls > 20 and r1.spiral.calls == r2.spiral.calls);
+    try testing.expect(digest(a[0..na]) != digest(c[0..nc]));
+}
+
+test "the spiral shape places particles on its arm and the swirl modifier bends their path" {
+    var s = try newSystem(256, 8);
+    defer s.deinit();
+    var rigs: Rigs = .{};
+    try rigs.register(&s);
+    // Spawn only: speed 0, the shape alone decides where particles are.
+    const shape_only: Effect = .{
+        .lifetime = .{ .constant = 5 },
+        .speed = .{ .constant = 0 },
+        .emission = .{ .bursts = &.{.{ .count = 60 }} },
+        .shape = .{ .kind = .custom, .custom = "spiral", .radius = 50, .arc = 360, .angle = 0, .size = .{ 0, 0 } },
+    };
+    _ = s.play(&shape_only, .{ 100, 100 }, .{});
+    s.step(1.0 / 64.0);
+    var out: [256]Instance = undefined;
+    const n = s.emit(&out);
+    try testing.expectEqual(@as(usize, 60), n);
+    for (out[0..n]) |i| {
+        // On the arm: radius r = 50 * t at angle 360 * t, so angle (deg) = 360 * r / 50, with no scatter.
+        const dx = i.x - 100;
+        const dy = i.y - 100;
+        const r = @sqrt(dx * dx + dy * dy);
+        try testing.expect(r <= 50.01);
+        if (r < 1) continue;
+        const want = std.math.atan2(dy, dx);
+        const t = r / 50;
+        const arm = @mod(t * 2 * std.math.pi, 2 * std.math.pi);
+        try near(@cos(arm), @cos(want), 1e-3);
+        try near(@sin(arm), @sin(want), 1e-3);
+    }
+
+    // The modifier turns a straight flight: without it the particle moves in a line, with it the path curves.
+    var plain = custom_effect;
+    plain.over_lifetime = .{};
+    plain.shape = .{ .kind = .point, .angle = 0 };
+    plain.speed = .{ .constant = 100 };
+    plain.looping = false;
+    plain.duration = 1;
+    plain.emission = .{ .bursts = &.{.{ .count = 1 }} };
+    plain.lifetime = .{ .constant = 2 };
+    var curved = plain;
+    curved.over_lifetime = .{ .custom = "swirl", .custom_params = .{ 200, 0, 0, 0 } };
+    s.clear();
+    _ = s.play(&plain, .{ 0, 0 }, .{ .seed = 1 });
+    _ = s.play(&curved, .{ 0, 0 }, .{ .seed = 1 });
+    run(&s, 60, 1.0 / 64.0);
+    const m = s.emit(&out);
+    try testing.expectEqual(@as(usize, 2), m);
+    // Same start, same seed: the plain one flies along +x at y == 0; the swirled one has been pushed off the axis.
+    var straight_y: f32 = 1;
+    var curved_y: f32 = 0;
+    for (out[0..m]) |i| {
+        if (@abs(i.y) < 1e-3) straight_y = i.y else curved_y = i.y;
+    }
+    try near(0, straight_y, 1e-3);
+    try testing.expect(@abs(curved_y) > 5);
+}
+
+test "the registry refuses a duplicate, a full table and bad names" {
+    var s = try newSystem(8, 2);
+    defer s.deinit();
+    var rig: p.examples.Spiral = .{};
+    var swirl: p.examples.Swirl = .{};
+    try s.registerShape("a", rig.hook());
+    try testing.expectError(error.DuplicateName, s.registerShape("a", rig.hook()));
+    try testing.expectError(error.InvalidName, s.registerShape("", rig.hook()));
+    try testing.expectError(error.InvalidName, s.registerShape(repeat("x", p.max_hook_name + 1), rig.hook()));
+    // Shapes and modifiers are separate tables: the same name is free in the other.
+    try s.registerModifier("a", swirl.hook());
+    var name: [8]u8 = undefined;
+    for (1..p.hooks.max_shapes) |i| {
+        const n = try std.fmt.bufPrint(&name, "s{d}", .{i});
+        try s.registerShape(n, rig.hook());
+    }
+    try testing.expectError(error.RegistryFull, s.registerShape("one-too-many", rig.hook()));
+    for (1..p.hooks.max_modifiers) |i| {
+        const n = try std.fmt.bufPrint(&name, "m{d}", .{i});
+        try s.registerModifier(n, swirl.hook());
+    }
+    try testing.expectError(error.RegistryFull, s.registerModifier("one-too-many", swirl.hook()));
+    // The system kept its own copy of a name: a registered long name resolves from another buffer.
+    try testing.expectEqual(@as(u8, 2), s.shapes.find("s1"));
+}
+
+test "an unknown hook name plays without the hook, counts, and validate still accepts the effect" {
+    var s = try newSystem(64, 8);
+    defer s.deinit();
+    var fx_missing: Effect = .{
+        .lifetime = .{ .constant = 2 },
+        .speed = .{ .constant = 0 },
+        .emission = .{ .bursts = &.{.{ .count = 5 }} },
+        .shape = .{ .kind = .custom, .custom = "nope", .radius = 40, .angle = 0 },
+        .over_lifetime = .{ .custom = "also-nope" },
+    };
+    try p.validate(&fx_missing, .{});
+    const h = s.play(&fx_missing, .{ 10, 10 }, .{});
+    try testing.expect(h.index != p.Handle.none.index or h.generation != p.Handle.none.generation);
+    try testing.expectEqual(@as(u64, 2), s.stats.unknown_hooks);
+    s.step(1.0 / 64.0);
+    var out: [64]Instance = undefined;
+    const n = s.emit(&out);
+    // The custom shape fell back to a point: everything spawned at the emitter.
+    try testing.expectEqual(@as(usize, 5), n);
+    for (out[0..n]) |i| {
+        try near(10, i.x, 1e-4);
+        try near(10, i.y, 1e-4);
+    }
+    // validate does insist that a custom hook names something.
+    fx_missing.shape.custom = null;
+    try testing.expectError(error.InvalidEffect, p.validate(&fx_missing, .{}));
+    fx_missing.shape.custom = "";
+    try testing.expectError(error.InvalidEffect, p.validate(&fx_missing, .{}));
+    fx_missing.shape.custom = repeat("x", p.max_hook_name + 1);
+    try testing.expectError(error.InvalidEffect, p.validate(&fx_missing, .{}));
+    fx_missing.shape.custom = "ok";
+    fx_missing.over_lifetime.custom = repeat("y", p.max_hook_name + 1);
+    try testing.expectError(error.InvalidEffect, p.validate(&fx_missing, .{}));
+    // A registered name that is not used does not count; a late registration only helps later plays.
+    var rig: p.examples.Spiral = .{};
+    fx_missing.over_lifetime.custom = null;
+    fx_missing.shape.custom = "late";
+    const before = s.stats.unknown_hooks;
+    _ = s.play(&fx_missing, .{ 0, 0 }, .{});
+    try testing.expectEqual(before + 1, s.stats.unknown_hooks);
+    try s.registerShape("late", rig.hook());
+    _ = s.play(&fx_missing, .{ 0, 0 }, .{});
+    try testing.expectEqual(before + 1, s.stats.unknown_hooks);
+}
+
+test "a sub-emitter child resolves its hooks through the same system" {
+    var s = try newSystem(512, 64);
+    defer s.deinit();
+    var rigs: Rigs = .{};
+    try rigs.register(&s);
+    const child: Effect = .{
+        .lifetime = .{ .constant = 1 },
+        .speed = .{ .constant = 0 },
+        .emission = .{ .bursts = &.{.{ .count = 3 }} },
+        .shape = .{ .kind = .custom, .custom = "spiral", .radius = 10, .arc = 90 },
+        .over_lifetime = .{ .custom = "shake", .custom_params = .{ 10, 0, 0, 0 } },
+    };
+    const parent: Effect = .{
+        .lifetime = .{ .constant = 1 },
+        .speed = .{ .constant = 0 },
+        .emission = .{ .bursts = &.{.{ .count = 4 }} },
+        .sub_emitters = .{ .on_birth = &.{.{ .effect = child }} },
+    };
+    _ = s.play(&parent, .{ 0, 0 }, .{ .seed = 2 });
+    run(&s, 3, 1.0 / 64.0);
+    // Four parents were born, each played the child once: 12 child particles went through the spiral hook.
+    try testing.expectEqual(@as(u64, 12), rigs.spiral.calls);
+    try testing.expectEqual(@as(u64, 0), s.stats.unknown_hooks);
+    // The children (3 each) use the modifier too, which runs once per emitter per step.
+    try testing.expectEqual(@as(usize, 16), s.count());
+    // A child that names a hook the system lacks counts it and plays on.
+    var other = try newSystem(512, 64);
+    defer other.deinit();
+    _ = other.play(&parent, .{ 0, 0 }, .{ .seed = 2 });
+    run(&other, 3, 1.0 / 64.0);
+    try testing.expectEqual(@as(u64, 8), other.stats.unknown_hooks);
+    try testing.expectEqual(@as(usize, 16), other.count());
+}
+
+/// Counts what a modifier is given, to pin down the batch contract.
+const Probe = struct {
+    calls: u32 = 0,
+    seen: u64 = 0,
+    emitters_seen: u32 = 0,
+    max_batch: usize = 0,
+    bad_life: bool = false,
+
+    const vtable: hooks.ModifierVTable = .{ .apply = apply };
+
+    fn apply(owner: *anyopaque, b: *hooks.Batch) void {
+        const self: *Probe = @ptrCast(@alignCast(owner));
+        self.calls += 1;
+        self.seen += b.len();
+        self.max_batch = @max(self.max_batch, b.len());
+        for (0..b.len()) |k| {
+            const t = b.life(k);
+            if (!(t >= 0 and t <= 1)) self.bad_life = true;
+            // Writable: halve every base size.
+            b.size[b.index[k]] *= 0.5;
+        }
+    }
+};
+
+test "a modifier runs once per emitter per step over that emitter's particles as one batch" {
+    var s = try newSystem(256, 8);
+    defer s.deinit();
+    var probe: Probe = .{};
+    try s.registerModifier("probe", .{ .owner = &probe, .vtable = &Probe.vtable });
+    const watched: Effect = .{
+        .lifetime = .{ .constant = 10 },
+        .speed = .{ .constant = 0 },
+        .size = .{ .constant = 16 },
+        .emission = .{ .bursts = &.{.{ .count = 10 }} },
+        .over_lifetime = .{ .custom = "probe" },
+    };
+    const plain: Effect = .{ .lifetime = .{ .constant = 10 }, .speed = .{ .constant = 0 }, .emission = .{ .bursts = &.{.{ .count = 7 }} } };
+    // Interleaved: the hooked emitter's particles are not contiguous in the system's array.
+    _ = s.play(&watched, .{ 0, 0 }, .{});
+    _ = s.play(&plain, .{ 0, 0 }, .{});
+    _ = s.play(&watched, .{ 5, 5 }, .{});
+    s.step(1.0 / 64.0);
+    // Two hooked emitters, one call each, 10 particles each; the plain one's 7 are never offered.
+    try testing.expectEqual(@as(u32, 2), probe.calls);
+    try testing.expectEqual(@as(u64, 20), probe.seen);
+    try testing.expectEqual(@as(usize, 10), probe.max_batch);
+    try testing.expect(!probe.bad_life);
+    s.step(1.0 / 64.0);
+    try testing.expectEqual(@as(u32, 4), probe.calls);
+    // Edits land in the particles: the drawn size is the base size (halved twice per hooked particle after two steps).
+    var out: [64]Instance = undefined;
+    const n = s.emit(&out);
+    var halved: usize = 0;
+    for (out[0..n]) |i| {
+        if (@abs(i.size - 4) < 1e-4) halved += 1;
+    }
+    try testing.expectEqual(@as(usize, 20), halved);
+}
+
+test "an emitter whose effect stops using modifiers lets the pass switch off" {
+    var s = try newSystem(64, 4);
+    defer s.deinit();
+    var probe: Probe = .{};
+    try s.registerModifier("probe", .{ .owner = &probe, .vtable = &Probe.vtable });
+    const short: Effect = .{
+        .lifetime = .{ .constant = 0.05 },
+        .speed = .{ .constant = 0 },
+        .emission = .{ .bursts = &.{.{ .count = 3 }} },
+        .over_lifetime = .{ .custom = "probe" },
+    };
+    _ = s.play(&short, .{ 0, 0 }, .{});
+    // The emitter emits for its 1 s duration (64 steps), its particles live 0.05 s, then it is released.
+    run(&s, 80, 1.0 / 64.0);
+    try testing.expectEqual(@as(usize, 0), s.count());
+    try testing.expectEqual(@as(u32, 0), s.emitterCount());
+    const calls = probe.calls;
+    try testing.expect(calls > 0);
+    try testing.expect(!s.modifiers_active);
+    run(&s, 5, 1.0 / 64.0);
+    try testing.expectEqual(calls, probe.calls);
+}
+
+test "a warm system with hooks never touches the allocator" {
+    var counting = testing.FailingAllocator.init(testing.allocator, .{});
+    var s = try System.init(counting.allocator(), .{ .max_particles = 512, .max_emitters = 16, .seed = 3 });
+    defer s.deinit();
+    var rigs: Rigs = .{};
+    try rigs.register(&s);
+    var out: [512]Instance = undefined;
+    const before = .{ counting.allocations, counting.deallocations, counting.alloc_index, counting.resize_index };
+    var handles: [4]p.Handle = @splat(p.Handle.none);
+    for (0..100) |i| {
+        if (i % 7 == 0) handles[i / 7 % 4] = s.play(if (i % 2 == 0) &custom_effect else &turbulent_effect, .{ @floatFromInt(i), 0 }, .{ .scale = 1.5 });
+        if (i % 11 == 0) s.stop(handles[i / 11 % 4], .{ .clear = i % 2 == 0 });
+        s.step(1.0 / 60.0);
+        _ = s.emit(&out);
+    }
+    for (0..40) |_| _ = s.play(&custom_effect, .{ 0, 0 }, .{});
+    run(&s, 100, 1.0 / 60.0);
+    _ = s.emit(&out);
+    try testing.expect(s.stats.emitters_dropped > 0 and s.stats.spawned > 100);
+    try testing.expect(rigs.spiral.calls > 100);
+    try testing.expectEqual(before, .{ counting.allocations, counting.deallocations, counting.alloc_index, counting.resize_index });
+}
+
+test "ZON effects name their hooks, and the example effect loads and validates" {
+    const source: [:0]const u8 =
+        \\.{
+        \\    .duration = 1,
+        \\    .shape = .{ .kind = .custom, .custom = "spiral", .radius = 30, .size = .{ 4, 0 } },
+        \\    .over_lifetime = .{ .custom = "swirl", .custom_params = .{ 50, 0, 0, 0 } },
+        \\}
+    ;
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const loaded = try p.load(testing.allocator, "hooks.zon", source, &w, .{});
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(p.ShapeKind.custom, loaded.effect.shape.kind);
+    try testing.expectEqualStrings("spiral", loaded.effect.shape.custom.?);
+    try testing.expectEqualStrings("swirl", loaded.effect.over_lifetime.custom.?);
+    try testing.expectEqual(@as(f32, 50), loaded.effect.over_lifetime.custom_params[0]);
+}

@@ -95,6 +95,12 @@ const Ctx = struct {
         }
     }
 
+    /// A hook name must be present and short; whether it is registered is only known to the system that plays the effect.
+    fn hookName(c: Ctx, field: []const u8, name: ?[]const u8) Error!void {
+        const n = name orelse return c.fail(field, "a custom hook needs a name");
+        if (n.len == 0 or n.len > fx.max_hook_name) return c.fail(field, "name must be 1 to max_hook_name bytes");
+    }
+
     fn optScalar(c: Ctx, field: []const u8, s: ?value.Scalar, lo: f32) Error!void {
         if (s) |v| try c.scalar(field, v, lo);
     }
@@ -147,6 +153,7 @@ fn validateAt(effect: *const Effect, c: Ctx, depth: usize) Error!void {
     try c.min("shape.length", sh.length, 0);
     try c.finite("shape.angle", sh.angle);
     if (!(sh.spread >= 0 and sh.spread <= 360)) return c.fail("shape.spread", "must be in 0..360");
+    if (sh.kind == .custom) try c.hookName("shape.custom", sh.custom);
 
     const ol = f.over_lifetime;
     try c.optScalar("over_lifetime.velocity_x", ol.velocity_x, -std.math.floatMax(f32));
@@ -156,6 +163,8 @@ fn validateAt(effect: *const Effect, c: Ctx, depth: usize) Error!void {
     if (ol.color) |v| try c.colorValue("over_lifetime.color", v);
     try c.optScalar("over_lifetime.alpha", ol.alpha, 0);
     try c.optScalar("over_lifetime.angular_velocity", ol.angular_velocity, -std.math.floatMax(f32));
+    if (ol.custom != null) try c.hookName("over_lifetime.custom", ol.custom);
+    for (ol.custom_params) |v| try c.finite("over_lifetime.custom_params", v);
 
     const tx = f.texture;
     if (tx.clip != null and tx.frames.len != 0) return c.fail("texture", "set either frames or clip, not both");

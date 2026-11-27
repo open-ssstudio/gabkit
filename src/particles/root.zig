@@ -32,6 +32,11 @@ pub const Color = value.Color;
 pub const Key = value.Key;
 pub const GradientKey = value.GradientKey;
 
+/// Custom spawn shapes and over-lifetime modifiers (docs/particles.md "Hooks"), and the sample hooks that use them.
+pub const hooks = @import("hooks.zig");
+pub const examples = @import("examples.zig");
+pub const max_hook_name = effect.max_hook_name;
+
 pub const System = sys.System;
 pub const Handle = sys.Handle;
 pub const Instance = sys.Instance;

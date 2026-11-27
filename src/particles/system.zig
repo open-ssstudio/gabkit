@@ -18,6 +18,7 @@ const collections = @import("gk_collections");
 const Rng = @import("gk_rng").Rng;
 const fx = @import("effect.zig");
 const value = @import("value.zig");
+const hooks = @import("hooks.zig");
 
 const Effect = fx.Effect;
 const Allocator = std.mem.Allocator;
@@ -78,6 +79,9 @@ pub const Stats = struct {
     peak_alive: u32 = 0,
     /// Instances `emit` could not write because the caller's buffer was short.
     truncated: u64 = 0,
+    /// Custom hook names (`Shape.custom`, `OverLifetime.custom`) that `play` could not find registered: the effect plays without that
+    /// hook (a custom shape spawns like a point, a missing modifier does nothing). Counted once per name per emitter, sub-emitters included.
+    unknown_hooks: u64 = 0,
 };
 
 const Emitter = struct {
@@ -98,6 +102,9 @@ const Emitter = struct {
     owner: u32,
     depth: u8,
     clip: ?u16,
+    /// The registry slots (1-based, 0 = none) of the effect's custom shape and modifier, resolved by `play`.
+    shape_hook: u8 = 0,
+    modifier_hook: u8 = 0,
 };
 
 const Particle = struct {
@@ -146,6 +153,10 @@ pub const System = struct {
     next_emitter_seq: u32 = 0,
     next_particle_seq: u32 = 0,
     stats: Stats = .{},
+    shapes: hooks.Registry(hooks.ShapeHook, hooks.max_shapes) = .{},
+    modifiers: hooks.Registry(hooks.ModifierHook, hooks.max_modifiers) = .{},
+    /// Some emitter played with a modifier since the last step that found none alive: a step without hooks skips the pass entirely.
+    modifiers_active: bool = false,
 
     pub fn init(gpa: Allocator, o: Options) Allocator.Error!System {
         var s: System = .{ .gpa = gpa, .rng = Rng.init(o.seed), .sprites = o.sprites, .max_emitters = o.max_emitters };
@@ -167,6 +178,17 @@ pub const System = struct {
         s.* = undefined;
     }
 
+    /// Registers a custom spawn shape under `name` (at most `effect.max_hook_name` bytes; the system keeps a copy), for effects with
+    /// `shape = .{ .kind = .custom, .custom = name }`. Register before playing such effects: `play` resolves the name once.
+    pub fn registerShape(s: *System, name: []const u8, hook: hooks.ShapeHook) hooks.RegisterError!void {
+        return s.shapes.add(name, hook);
+    }
+
+    /// Registers a custom over-lifetime modifier under `name`, for effects with `over_lifetime = .{ .custom = name }`.
+    pub fn registerModifier(s: *System, name: []const u8, hook: hooks.ModifierHook) hooks.RegisterError!void {
+        return s.modifiers.add(name, hook);
+    }
+
     /// Starts `effect` at `at`. The effect must outlive its emitters (and its sub-emitters' emitters). Returns
     /// `Handle.none` when the emitter pool is full.
     pub fn play(s: *System, effect: *const Effect, at: [2]f32, o: PlayOptions) Handle {
@@ -179,6 +201,16 @@ pub const System = struct {
             return Handle.none;
         }
         const seed = o.seed orelse s.rng.next();
+        var shape_hook: u8 = 0;
+        if (effect.shape.kind == .custom) {
+            shape_hook = s.shapes.find(effect.shape.custom);
+            if (shape_hook == 0) s.stats.unknown_hooks += 1;
+        }
+        var modifier_hook: u8 = 0;
+        if (effect.over_lifetime.custom != null) {
+            modifier_hook = s.modifiers.find(effect.over_lifetime.custom);
+            if (modifier_hook == 0) s.stats.unknown_hooks += 1 else s.modifiers_active = true;
+        }
         const handle = s.emitters.acquire(s.gpa, .{
             .effect = effect,
             .rng = Rng.init(seed),
@@ -191,6 +223,8 @@ pub const System = struct {
             .owner = o.owner,
             .depth = depth,
             .clip = s.resolveClip(effect),
+            .shape_hook = shape_hook,
+            .modifier_hook = modifier_hook,
         }) catch {
             s.stats.emitters_dropped += 1;
             return Handle.none;
@@ -419,6 +453,13 @@ pub const System = struct {
                 py = (ub - 0.5) * sh.size[1];
             },
             .line => px = (ua - 0.5) * sh.length,
+            .custom => if (em.shape_hook != 0) {
+                const hook = s.shapes.hooks[em.shape_hook - 1];
+                const out = hook.vtable.sample(hook.owner, &.{ .rng = r, .scale = sc, .shape = &sh, .time = tn, .u = .{ ua, ub }, .jitter = jitter });
+                px = if (std.math.isFinite(out.x)) out.x else 0;
+                py = if (std.math.isFinite(out.y)) out.y else 0;
+                if (out.dir) |d| dir = if (std.math.isFinite(d)) d else dir;
+            },
         }
         if (sh.random_direction) dir = r.float01() * 360;
         const dx = @cos(dir * deg_to_rad);
@@ -515,6 +556,8 @@ pub const System = struct {
             if (ol.angular_velocity) |v| rots[i] += v.sample(t, value.hash01(rnd, salt.spin)) * dt;
         }
 
+        if (s.modifiers_active) s.runModifiers(dt);
+
         // Newest index first: a swap-removed slot takes the last particle, which has already been checked.
         var i = s.particles.len;
         while (i > 0) {
@@ -536,6 +579,70 @@ pub const System = struct {
             em.live -= 1;
             s.stats.died += 1;
             s.particles.swapRemove(i);
+        }
+    }
+
+    /// Runs each live emitter's custom modifier once over its particles. The particles of an emitter are gathered by a counting pass into
+    /// index lists that live in the (idle during a step) `emit` scratch, so the pass allocates nothing; emitters without a modifier cost
+    /// only a scan of the emitter slots.
+    fn runModifiers(s: *System, dt: f32) void {
+        const slots = s.emitters.slots.items;
+        const me: usize = s.max_emitters;
+        const counts = s.scratch[0..me];
+        const starts = s.scratch[me .. 2 * me];
+        const fill = s.scratch[2 * me .. 3 * me];
+        var any = false;
+        for (slots, counts[0..slots.len]) |slot, *c| {
+            c.* = 0;
+            if (slot.alive and slot.value.modifier_hook != 0) any = true;
+        }
+        if (!any) {
+            s.modifiers_active = false;
+            return;
+        }
+        const emitter = s.particles.items(.emitter);
+        for (emitter) |ei| {
+            if (slots[ei].value.modifier_hook != 0) counts[ei] += 1;
+        }
+        var run: u32 = 0;
+        for (counts[0..slots.len], starts[0..slots.len], fill[0..slots.len]) |c, *st, *f| {
+            st.* = run;
+            f.* = run;
+            run += c;
+        }
+        // `keys` holds 2 * capacity words of 32 bits; `emit` rewrites it before it reads it.
+        const index = @as([*]u32, @ptrCast(s.keys.ptr))[0 .. 2 * s.keys.len];
+        for (emitter, 0..) |ei, i| {
+            if (slots[ei].value.modifier_hook == 0) continue;
+            index[fill[ei]] = @intCast(i);
+            fill[ei] += 1;
+        }
+        const sl = s.particles.slice();
+        for (slots, 0..) |*slot, i| {
+            if (!slot.alive or slot.value.modifier_hook == 0 or counts[i] == 0) continue;
+            const em = &slot.value;
+            const hook = s.modifiers.hooks[em.modifier_hook - 1];
+            var batch: hooks.Batch = .{
+                .index = index[starts[i]..][0..counts[i]],
+                .x = sl.items(.x),
+                .y = sl.items(.y),
+                .vx = sl.items(.vx),
+                .vy = sl.items(.vy),
+                .size = sl.items(.size),
+                .rot = sl.items(.rot),
+                .color = sl.items(.color),
+                .age = sl.items(.age),
+                .lifetime = sl.items(.life),
+                .seed = sl.items(.rnd),
+                .dt = dt,
+                .scale = em.scale,
+                .local = em.effect.space == .local,
+                .origin = .{ em.x, em.y },
+                .time = @floatCast(em.time),
+                .params = em.effect.over_lifetime.custom_params,
+                .rng = &em.rng,
+            };
+            hook.vtable.apply(hook.owner, &batch);
         }
     }
 

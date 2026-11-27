@@ -38,7 +38,11 @@ pub const Emission = struct {
     bursts: []const Burst = &.{},
 };
 
-pub const ShapeKind = enum { point, circle, rectangle, line };
+/// `custom` names a spawn shape registered on the system (`Shape.custom`, `System.registerShape`).
+pub const ShapeKind = enum { point, circle, rectangle, line, custom };
+
+/// Longest name of a custom shape or modifier in bytes (`Shape.custom`, `OverLifetime.custom`).
+pub const max_hook_name = 32;
 
 /// Where particles spawn and which way they initially fly. Fields a kind does not use are ignored.
 pub const Shape = struct {
@@ -59,6 +63,9 @@ pub const Shape = struct {
     spread: f32 = 0,
     /// Ignore `angle` and `spread`: any direction.
     random_direction: bool = false,
+    /// custom: the name the hook was registered under (`System.registerShape`), at most `max_hook_name` bytes. The hook
+    /// reads this shape's numeric fields (radius, arc, size, length, angle, spread).
+    custom: ?[]const u8 = null,
 };
 
 /// Added on top of the particle's own motion. Scalars are read at the particle's life, 0..1.
@@ -76,6 +83,11 @@ pub const OverLifetime = struct {
     alpha: ?Scalar = null,
     /// Degrees per second.
     angular_velocity: ?Scalar = null,
+    /// The name of a modifier registered on the system (`System.registerModifier`), at most `max_hook_name` bytes: it runs
+    /// once per step over this effect's live particles, after the terms above.
+    custom: ?[]const u8 = null,
+    /// Numbers the modifier reads (strength, frequency, ...); the meaning is the modifier's.
+    custom_params: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
 pub const Play = enum {
