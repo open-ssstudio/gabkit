@@ -142,6 +142,110 @@ test "property grid: values of every kind" {
     try t.expectError(error.InvalidValue, rig.c.setPropValue(rig.id("Grid"), 99, .{ .int = 1 }));
 }
 
+test "property grid: vec3 and rotation show three number fields and commit typed values" {
+    const list = try t.allocator.alloc(Prop, 3);
+    defer t.allocator.free(list);
+    const euler: [3]f32 = .{ 10, 20, 30 };
+    list[0] = .{ .name = "Position", .kind = .vec3, .value = .{ .vec3 = .{ 1, 2, 3 } }, .default = .{ .vec3 = .{ 0, 0, 0 } }, .step = 1, .decimals = 1 };
+    list[1] = .{ .name = "Rotation", .kind = .rotation, .value = .{ .rotation = kit.props.rotationFromDegrees(euler) }, .default = .{ .rotation = kit.props.rotationFromDegrees(.{ 0, 0, 0 }) }, .step = 1, .decimals = 1 };
+    list[2] = .{ .name = "World position", .kind = .vec3, .value = .{ .vec3 = .{ 4, 5, 6 } }, .read_only = true };
+    var rig: Rig = undefined;
+    const grid = try gridRig(&rig, t.allocator, .{}, list);
+    defer rig.deinit();
+    const c = &rig.c;
+
+    try t.expect(shown(&rig, 0, "Num1") and shown(&rig, 0, "Num2") and shown(&rig, 0, "Num3") and !shown(&rig, 0, "Num4"));
+    try t.expectEqualStrings("3.0", numText(&rig, 0, "Num3"));
+    try t.expect(shown(&rig, 1, "Num1") and shown(&rig, 1, "Num2") and shown(&rig, 1, "Num3") and !shown(&rig, 1, "Num4"));
+    try t.expectEqualStrings("10.0", numText(&rig, 1, "Num1"));
+    try t.expectEqualStrings("20.0", numText(&rig, 1, "Num2"));
+    try t.expectEqualStrings("30.0", numText(&rig, 1, "Num3"));
+    try t.expect(shown(&rig, 2, "Text") and !shown(&rig, 2, "Num1") and !shown(&rig, 2, "Reset"));
+
+    // A vec3 field edit is live and its component is identified for mixed selections.
+    var p = try centre(&rig, part(&rig, 0, "Num3"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 16, p[1]);
+    var e = try find(c, .prop_changed);
+    try t.expectEqual(@as(u32, 0), e.index);
+    try t.expectEqual(@as(u32, 2), e.aux);
+    try t.expectEqual(@as(f32, 5), e.prop.vec3[2]);
+    try c.pointerUp(1, p[0] + 16, p[1]);
+    e = try find(c, .prop_committed);
+    try t.expectEqual(@as(u32, 2), e.aux);
+    try c.setPropValue(grid, 0, e.prop);
+    try t.expectEqualStrings("5.0", numText(&rig, 0, "Num3"));
+
+    // A rotation field edit converts Euler degrees to quaternion storage and ends in one commit.
+    p = try centre(&rig, part(&rig, 1, "Num2"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 16, p[1]);
+    e = try find(c, .prop_changed);
+    try t.expectEqual(@as(u32, 1), e.index);
+    try t.expectEqual(@as(u32, 1), e.aux);
+    const changed_euler = kit.props.rotationToDegrees(e.prop.rotation);
+    try t.expectApproxEqAbs(@as(f32, 22), changed_euler[1], 0.02);
+    try c.pointerUp(1, p[0] + 16, p[1]);
+    e = try find(c, .prop_committed);
+    try t.expect(e.prop == .rotation);
+    try c.setPropValue(grid, 1, e.prop);
+    try t.expectEqualStrings("22.0", numText(&rig, 1, "Num2"));
+
+    // Clicking a vec3 field keeps the editor path and the field index used by the caller.
+    p = try centre(&rig, part(&rig, 0, "Num2"));
+    try rig.click(p[0], p[1]);
+    e = try find(c, .edit_request);
+    try t.expectEqual(@as(u32, 0), e.index);
+    try t.expectEqual(@as(u32, 1), e.aux);
+
+    // Reset stores the original quaternion value and hides once it is applied.
+    try clickPart(&rig, 1, "Reset");
+    e = try find(c, .reset);
+    try t.expectEqual(@as(u32, 1), e.index);
+    try c.setPropValue(grid, 1, list[1].default.?);
+    try t.expect(!shown(&rig, 1, "Reset"));
+
+    try c.setPropMixed(grid, 0);
+    try t.expectEqualStrings("\u{2014}", numText(&rig, 0, "Num1"));
+    p = try centre(&rig, part(&rig, 0, "Num1"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 16, p[1]);
+    e = try find(c, .prop_changed);
+    try t.expectEqual(@as(u32, 0), e.aux);
+}
+
+test "property grid: Euler quaternion conversion is normalized and handles gimbal lock" {
+    const ordinary = kit.props.rotationFromDegrees(.{ 37, -28, 119 });
+    const round_trip = kit.props.rotationFromDegrees(kit.props.rotationToDegrees(ordinary));
+    var dot: f32 = 0;
+    for (ordinary, round_trip) |a, b| dot += a * b;
+    try t.expect(@abs(@abs(dot) - 1) < 1e-5);
+
+    for ([_]f32{ -90, 90 }) |pitch| {
+        const at_lock = kit.props.rotationFromDegrees(.{ 25, pitch, 47 });
+        const from_lock = kit.props.rotationFromDegrees(kit.props.rotationToDegrees(at_lock));
+        dot = 0;
+        for (at_lock, from_lock) |a, b| dot += a * b;
+        try t.expect(@abs(@abs(dot) - 1) < 1e-5);
+
+        const identity_axis = kit.props.rotationFromDegrees(.{ 0, pitch, 0 });
+        const negated: [4]f32 = .{ -identity_axis[0], -identity_axis[1], -identity_axis[2], -identity_axis[3] };
+        const positive_euler = kit.props.rotationToDegrees(identity_axis);
+        const negative_euler = kit.props.rotationToDegrees(negated);
+        try t.expectEqual(@as(f32, 0), positive_euler[2]);
+        try t.expectEqual(@as(f32, 0), negative_euler[2]);
+        try t.expectEqual(pitch, positive_euler[1]);
+        try t.expectEqual(pitch, negative_euler[1]);
+        const from_negated = kit.props.rotationFromDegrees(negative_euler);
+        dot = 0;
+        for (identity_axis, from_negated) |a, b| dot += a * b;
+        try t.expect(@abs(@abs(dot) - 1) < 1e-5);
+    }
+
+    const invalid = kit.props.rotationToDegrees(.{ std.math.nan(f32), 0, 0, 0 });
+    try t.expectEqual([3]f32{ 0, 0, 0 }, invalid);
+}
+
 test "property grid: a bool, a reset and setPropValue; edits are events, the caller applies them" {
     const list = try makeProps(t.allocator, 0);
     defer t.allocator.free(list);

@@ -37,6 +37,7 @@ pub const Context = struct {
     diags: *Diags,
     ui_bake: ?[]const u8,
     tables: []const tables.TableDef,
+    embed_mesh_images: bool = false,
     /// Baked blobs of the tables this asset depends on, by asset name.
     dep_blobs: []const DepBlob = &.{},
 

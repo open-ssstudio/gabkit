@@ -40,6 +40,35 @@ pub const Ray = struct {
         return if (t >= 0 and std.math.isFinite(t)) t else null;
     }
 
+    /// Double-sided ray/triangle hit, including the edges. Uses f64 intermediates so the
+    /// determinant scales with the triangle and ray without a world-unit epsilon.
+    pub fn intersectTriangle(r: Ray, a: Vec3, b: Vec3, c: Vec3) ?f32 {
+        if (!r.valid() or !a.isFinite() or !b.isFinite() or !c.isFinite()) return null;
+        const V = @Vector(3, f64);
+        const from = struct {
+            fn vec(v: Vec3) V {
+                return .{ v.x, v.y, v.z };
+            }
+            fn cross(x: V, y: V) V {
+                return .{ x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0] };
+            }
+        };
+        const ab = from.vec(b) - from.vec(a);
+        const ac = from.vec(c) - from.vec(a);
+        const direction = from.vec(r.dir);
+        const p = from.cross(direction, ac);
+        const det = @reduce(.Add, ab * p);
+        if (det == 0) return null;
+        const offset = from.vec(r.origin) - from.vec(a);
+        const u = @reduce(.Add, offset * p) / det;
+        if (u < 0 or u > 1) return null;
+        const q = from.cross(offset, ab);
+        const v = @reduce(.Add, direction * q) / det;
+        if (v < 0 or u + v > 1) return null;
+        const t: f32 = @floatCast(@reduce(.Add, ac * q) / det);
+        return if (t >= 0 and std.math.isFinite(t)) t else null;
+    }
+
     /// Slab test. An origin inside the box hits at t = 0.
     pub fn intersectAabb(r: Ray, box: Aabb) ?f32 {
         if (!r.valid() or !box.isValid()) return null;
@@ -126,3 +155,14 @@ pub const Sphere = struct {
         return .{ .center = mat.transformPoint(s.center), .radius = s.radius * @max(sx, @max(sy, sz)) };
     }
 };
+
+test "ray triangle is double sided and returns the unnormalized ray parameter" {
+    const r: Ray = .{ .origin = Vec3.init(0.25, 0.25, 4), .dir = Vec3.init(0, 0, -2) };
+    try std.testing.expectEqual(@as(?f32, 2), r.intersectTriangle(.zero, .unit_x, .unit_y));
+    try std.testing.expectEqual(@as(?f32, 2), r.intersectTriangle(.zero, .unit_y, .unit_x));
+    try std.testing.expect(r.intersectTriangle(.zero, .unit_x, .unit_x) == null);
+    try std.testing.expect((Ray{ .origin = Vec3.init(0.75, 0.75, 4), .dir = r.dir }).intersectTriangle(.zero, .unit_x, .unit_y) == null);
+    try std.testing.expect((Ray{ .origin = r.origin, .dir = r.dir.neg() }).intersectTriangle(.zero, .unit_x, .unit_y) == null);
+    try std.testing.expect((Ray{ .origin = r.origin, .dir = .unit_x }).intersectTriangle(.zero, .unit_x, .unit_y) == null);
+    try std.testing.expect((Ray{ .origin = r.origin, .dir = .zero }).intersectTriangle(.zero, .unit_x, .unit_y) == null);
+}

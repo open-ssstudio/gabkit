@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "SceneInspector",
+    .root = .{
+        .name = "SceneInspector",
+        .size = .{ .w = 324, .h = .{ .percent = 100 } },
+        .layout = .{ .column = .{ .gap = 2 } },
+        .sprite = .{ .tex = "white.png", .tint = "#16171B" },
+        .children = .{
+            .{ .name = "Header", .instance = "EkPanelHeader", .overrides = .{ .@"Title.text" = "Inspector" } },
+            .{ .name = "Hint", .size = .{ .w = .{ .parent = -16 }, .h = 24 }, .padding = .{ 8, 0 }, .text = .{ .style = "ui", .str = "Select an object or asset", .valign = .center, .tint = "#8C92A1" } },
+            .{ .name = "Grid", .instance = "EdPropBox", .overrides = .{ .w = .{ .percent = 100 }, .h = 186 } },
+            .{ .name = "Playback", .size = .{ .w = .{ .percent = 100 }, .h = 30 }, .layout = .{ .row = .{ .gap = 5, .align_cross = .center } }, .padding = .{ 8, 0 }, .children = .{
+                .{ .name = "Play", .instance = "EkButton", .overrides = .{ .w = 72, .@"Label.text" = "Play" } },
+                .{ .name = "Time", .size = .{ .w = .fill, .h = 22 }, .text = .{ .style = "ui", .str = "", .valign = .center, .tint = "#8C92A1" } },
+            } },
+        },
+    },
+}

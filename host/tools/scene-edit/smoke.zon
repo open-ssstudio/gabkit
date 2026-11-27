@@ -1,0 +1,31 @@
+// Fixture root is passed to the tool by the build step.
+.{
+    .steps = .{
+        .{ .call = .{ .name = "open_root", .args = "0" } },
+        .{ .call = .{ .name = "preview_asset", .args = "characters/tube.gltf" } },
+        .{ .call = .{ .name = "play_clip", .args = "wave" } },
+        .{ .wait_frames = 8 },
+        .{ .call = .{ .name = "expect_playing", .args = "wave" } },
+        .{ .shot = "scene-edit-fixture-preview.png" },
+        .{ .call = .{ .name = "place_asset", .args = ".{ .path = \"props/triangle.glb\" }" } },
+        .{ .call = .{ .name = "place_asset", .args = ".{ .path = \"props/triangle.glb\", .position = .{ -1.3, 0.0, 0.0 } }" } },
+        .{ .call = .{ .name = "place_asset", .args = ".{ .path = \"props/triangle.glb\", .position = .{ 1.3, 0.0, 0.0 } }" } },
+        .{ .call = .{ .name = "expect_count", .args = "3" } },
+        .{ .call = .{ .name = "select_path", .args = "triangle" } },
+        .{ .call = .{ .name = "frame" } },
+        .{ .call = .{ .name = "drag_handle", .args = ".{ .handle = .x, .amount = 0.5 }" } },
+        .{ .call = .{ .name = "expect_transform", .args = ".{ .position = .{ 0.5, 0.0, 0.0 } }" } },
+        .{ .key_raw = .{ .code = 101 } }, // E changes to rotate.
+        .{ .call = .{ .name = "drag_handle", .args = ".{ .handle = .y, .amount = 30.0 }" } },
+        .{ .call = .{ .name = "expect_transform", .args = ".{ .position = .{ 0.5, 0.0, 0.0 }, .rotation = .{ 0.0, 30.0, 0.0 } }" } },
+        .{ .shot = "scene-edit-fixture-edited.png" },
+        .{ .key_raw = .{ .code = 122, .mod = 64 } }, // Ctrl+Z
+        .{ .call = .{ .name = "expect_transform", .args = ".{ .position = .{ 0.5, 0.0, 0.0 }, .rotation = .{ 0.0, 0.0, 0.0 } }" } },
+        .{ .key_raw = .{ .code = 122, .mod = 64 } },
+        .{ .call = .{ .name = "expect_transform", .args = ".{ .position = .{ 0.0, 0.0, 0.0 }, .rotation = .{ 0.0, 0.0, 0.0 } }" } },
+        .{ .call = .{ .name = "select_path" } },
+        .{ .call = .{ .name = "frame" } },
+        .{ .shot = "scene-edit-fixture.png" },
+        .quit,
+    },
+}

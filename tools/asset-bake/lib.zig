@@ -29,6 +29,11 @@ pub const Options = struct {
     /// Bake nothing to disk: report whether the outputs are current and the sources are valid.
     check: bool = false,
     verbose: bool = false,
+    /// Bake PNG and JPEG images stored in glTF buffer views as texture entries beside their mesh. The default keeps
+    /// rejecting embedded images, so regular game asset roots keep the external-file contract.
+    embed_mesh_images: bool = false,
+    /// Scene-editor importer mode: scan mesh and texture assets while ignoring unrelated project files.
+    scene_edit_filter: bool = false,
     /// The `ui-bake` executable (the gabkit_ui package); needed only when the root holds `*.ui` folders.
     ui_bake: ?[]const u8 = null,
     /// Packs that must exist (have at least one asset); a missing one is an error.
@@ -185,7 +190,10 @@ const Runner = struct {
             r.diags.err(r.opts.source, "cannot open the asset root: {s}", .{@errorName(e)});
             return .{ .status = .errors };
         };
-        const proj = try project.scan(r.a, r.io, r.root, &r.diags);
+        const proj = if (r.opts.scene_edit_filter)
+            try project.scanSceneEdit(r.a, r.io, r.root, &r.diags)
+        else
+            try project.scan(r.a, r.io, r.root, &r.diags);
         r.list = proj.assets;
         var out: Outcome = .{ .status = .ok, .assets = @intCast(r.list.len) };
         if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets };
@@ -371,6 +379,7 @@ const Runner = struct {
         h.framed(try asset.settings.canonical(r.a));
         h.framed(asset.path);
         h.framed(asset.name);
+        if (asset.kind == .mesh) h.int(u8, @intFromBool(r.opts.embed_mesh_images));
         // Each input is read once: its digest feeds both the content key and the files key, so an edit between two reads
         // cannot leave the object stored under a key that names other bytes than the files key recorded.
         var fh: cache.Hasher = .{};
@@ -504,6 +513,7 @@ const Runner = struct {
             .ui_bake = r.opts.ui_bake,
             .tables = r.opts.tables,
             .dep_blobs = dep_blobs.items,
+            .embed_mesh_images = r.opts.embed_mesh_images,
         };
         // What a UI bundle read last time, hashed now: compared after the bake (an edit inside the bake changes it).
         const recorded = if (usesDeps(asset.kind) and !r.opts.check) try r.recordedDeps(r.base_keys[i]) else null;
@@ -580,6 +590,20 @@ const Runner = struct {
             var k: u32 = 0;
             while (k < m.image_count) : (k += 1) {
                 const uri = m.image(k).uri;
+                if (r.opts.embed_mesh_images) {
+                    const embedded_id = assets.idOfPath(uri);
+                    var embedded = false;
+                    for (o.entries) |entry| {
+                        if (entry.id != embedded_id) continue;
+                        if (entry.kind == .texture) {
+                            embedded = true;
+                        } else {
+                            r.diags.err(asset.path, "embedded image '{s}' is a {s} entry, not a texture", .{ uri, @tagName(entry.kind) });
+                        }
+                        break;
+                    }
+                    if (embedded) continue;
+                }
                 const target = for (r.list) |other| {
                     if (std.mem.eql(u8, other.path, uri)) break other;
                 } else {
@@ -655,6 +679,9 @@ const Runner = struct {
         const text = cd.readFileAlloc(r.io, "state.txt", r.a, .limited(16 << 20)) catch return false;
         const state = (try cache.State.decode(r.a, text)) orelse return false;
         if (!std.meta.eql(state.aggregate, aggregate)) return false;
+        const manifest = try outputs.readPrevious(r.a, r.io, d);
+        if (manifest.len != state.files.len) return false;
+        for (manifest, state.files) |name, file| if (!std.mem.eql(u8, name, file.name)) return false;
         for (state.files) |f| {
             const bytes = d.readFileAlloc(r.io, f.name, r.a, .limited(1 << 31)) catch return false;
             if (bytes.len != f.size) return false;

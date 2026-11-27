@@ -111,6 +111,21 @@ test "check on a fresh clone without a cache is current and writes nothing" {
     try std.testing.expectEqual(@as(u32, 1), after.outcome.baked);
 }
 
+test "a missing or truncated outputs manifest invalidates the fast path and is restored" {
+    const p = try Project.init();
+    defer p.deinit();
+    const first = try p.bake(.{});
+    try std.testing.expectEqual(lib.Status.ok, first.outcome.status);
+    try p.write("out/asset-bake.outputs", "main.gk");
+
+    const repaired = try p.bake(.{});
+    try std.testing.expectEqual(lib.Status.ok, repaired.outcome.status);
+    try std.testing.expect(!repaired.outcome.up_to_date);
+    const manifest = try p.read("out/asset-bake.outputs");
+    try std.testing.expect(has(manifest, "main.gkpack\n"));
+    try std.testing.expect(has(manifest, "boot.gkpack\n"));
+}
+
 test "outputs are replaced atomically, never rewritten in place" {
     const p = try Project.init();
     defer p.deinit();

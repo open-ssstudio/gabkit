@@ -117,15 +117,15 @@
 //!   array of `props.Prop` the caller owns (the grid writes `value`, `mixed` and `collapsed` back) and the hidden overlay
 //!   node holding a `list_view` (with rows) that every enum row shares for its dropdown. `setRows` binds the controls of
 //!   each pool row (`bindTree`), so the row component names its nodes: `Name`, `Expander` (sections), `Check`
-//!   (`check_box`), `Num1` to `Num4` (`number_field`; one for int and float, two for vec2, four for rect), `Drop`
+//!   (`check_box`), `Num1` to `Num4` (`number_field`; one for int and float, two for vec2, three for vec3 and rotation, four for rect), `Drop`
 //!   (`dropdown` with a `Label`), `Swatch` (`button` with a `Color` node whose tint shows the color), `Text`, `Pick` and
 //!   `Reset` (`button`s); a row shows the nodes its kind needs and takes the states `list_row` (`normal`,
 //!   `highlighted`) and `row_kind` (`section`, `prop`). The grid raises `prop_changed` (live) and `prop_committed` with
-//!   `Event.index` = the property, `Event.prop` = the new `props.Value` and `Event.aux` = the edited field of a vec2 or
-//!   rect (on a mixed property the other components are stale: apply only that one); every edit ends with
+//!   `Event.index` = the property, `Event.prop` = the new `props.Value` and `Event.aux` = the edited field of a vector,
+//!   rotation or rect (on a mixed property the other components are stale: apply only that one); every edit ends with
 //!   `prop_committed`, also a scrub that came back to its start. The controls inside rows raise no events of their own. The caller applies the value and calls `setPropValue(index, value)` (which writes it into the array,
 //!   shows it and raises nothing); `setPropMixed` shows `—`. A click on a string or number raises `edit_request`
-//!   (`aux` = the field of a vec2 or rect; the caller swaps in a `TextInput` over `propRowNode`), a swatch
+//!   (`aux` = the field of a vector, rotation or rect; the caller swaps in a `TextInput` over `propRowNode`), a swatch
 //!   `color_request`, a pick button `pick_request`, the reset button `reset` (shown while the value differs from
 //!   `Prop.default`, or while `Prop.overridden`), a section header toggles (`toggled`). The tooltip of a property is its description. A node
 //!   `Divider` bound as a `draggable` resizes the shared name column (`setNameWidth`, `nameWidth`).
@@ -761,9 +761,9 @@ pub const Controls = struct {
             .splitter => try c.bindPart(mark, c.list.items[mark].split.divider, .divider, 0),
             .color_picker => {
                 const p = c.list.items[mark].picker;
-                try c.bindPart(mark, p.sv, .color_area, @intFromEnum(color.Part.sv));
-                try c.bindPart(mark, p.hue, .color_area, @intFromEnum(color.Part.hue));
-                if (p.alpha) |a| try c.bindPart(mark, a, .color_area, @intFromEnum(color.Part.alpha));
+                try c.bindPart(mark, p.sv, .color_area, @backingInt(color.Part.sv));
+                try c.bindPart(mark, p.hue, .color_area, @backingInt(color.Part.hue));
+                if (p.alpha) |a| try c.bindPart(mark, a, .color_area, @backingInt(color.Part.alpha));
             },
             else => {},
         }

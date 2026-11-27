@@ -7,6 +7,7 @@
 const std = @import("std");
 const gabkit = @import("gabkit");
 const assets = @import("gk_assets");
+const sprite_bake = @import("sprite_bake");
 const gltf = @import("cgltf");
 const mo = @import("meshopt");
 const settings = @import("settings.zig");
@@ -28,6 +29,15 @@ const gkan = gabkit.gkan;
 const supported_required = [_][]const u8{ "KHR_mesh_quantization", "KHR_materials_emissive_strength" };
 
 const no_index: u32 = 0xFFFF_FFFF;
+const png_magic = "\x89PNG\r\n\x1a\n";
+
+fn embeddedTexture(a: Allocator, format: assets.texture.Format, width: u16, height: u16, image: []const u8) Allocator.Error![]const u8 {
+    const header = (assets.texture.Header{ .format = format, .mips = true, .width = width, .height = height }).bytes();
+    const payload = try a.alloc(u8, header.len + image.len);
+    @memcpy(payload[0..header.len], &header);
+    @memcpy(payload[header.len..], image);
+    return payload;
+}
 
 fn isSupportedRequired(name: []const u8) bool {
     for (supported_required) |ok| if (std.mem.eql(u8, ok, name)) return true;
@@ -67,6 +77,7 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
     const valid = gltf.cgltf_validate(b.data);
     if (valid != gltf.cgltf_result_success) return c.fail("invalid glTF: {s}", .{resultText(valid)});
     try b.warnFile();
+    try b.initImages(c);
 
     try b.flattenNodes();
     try b.bakeSkins();
@@ -92,7 +103,8 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
     // Parse what was written: the reader is the format's contract, so a bake that it rejects is a baker bug.
     const parsed_mesh = mesh.Mesh.parse(blob) catch |e| return c.fail("internal error: the baked mesh does not validate: {s}", .{@errorName(e)});
 
-    const entries = try c.a.alloc(cache.ObjEntry, if (b.skins.items.len == 0) 1 else if (s.vat) 3 else 2);
+    const base_entries: usize = if (b.skins.items.len == 0) 1 else if (s.vat) 3 else 2;
+    const entries = try c.a.alloc(cache.ObjEntry, base_entries + b.embedded_entries.items.len);
     entries[0] = .{ .id = c.asset.id, .kind = .mesh, .flags = 0, .payload = blob };
     if (b.skins.items.len > 0) {
         const container = try b.bakeAnimations(s, parsed_mesh);
@@ -103,6 +115,7 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
             entries[2] = .{ .id = assets.vatId(c.asset.id), .kind = .vat, .flags = 0, .payload = vat_blob };
         }
     }
+    @memcpy(entries[base_entries..], b.embedded_entries.items);
     return .{ .entries = entries, .notes = b.notes.written(), .deps = try cache.normalizeDeps(c.a, b.deps.items) };
 }
 
@@ -143,6 +156,9 @@ const Baker = struct {
     prims: std.ArrayList(write.PrimitiveIn) = .empty,
     materials: std.ArrayList(write.MaterialIn) = .empty,
     images: std.ArrayList(write.ImageIn) = .empty,
+    image_uris: [][]const u8 = &.{},
+    image_ready: []bool = &.{},
+    embedded_entries: std.ArrayList(cache.ObjEntry) = .empty,
 
     /// glTF mesh index to output mesh index (no_index: not used), and the glTF indices in output order.
     mesh_map: []u32 = &.{},
@@ -150,6 +166,7 @@ const Baker = struct {
     material_map: []u32 = &.{},
     material_order: std.ArrayList(usize) = .empty,
     image_map: std.StringHashMapUnmanaged(u32) = .empty,
+
     /// glTF node index to output node index (no_index: not in the baked scene).
     node_map: []u32 = &.{},
     /// glTF skin indices in output order, the output skin index of each glTF skin, and the skin descriptions.
@@ -164,6 +181,80 @@ const Baker = struct {
     warned_targets: bool = false,
     warned_uv1: bool = false,
     warned_color1: bool = false,
+
+    fn initImages(b: *Baker, c: *Context) kinds.Error!void {
+        b.image_uris = try c.a.alloc([]const u8, b.data.images_count);
+        b.image_ready = try c.a.alloc(bool, b.data.images_count);
+        @memset(b.image_ready, false);
+    }
+
+    /// Resolves and packages one referenced image. Unused glTF images remain outside the bake contract.
+    fn prepareImage(b: *Baker, c: *Context, i: usize) kinds.Error!u32 {
+        if (i >= b.data.images_count) return b.fail("material refers to an image outside the file", .{});
+        if (b.image_ready[i]) return b.image_map.get(b.image_uris[i]) orelse return b.fail("prepared image is not indexed", .{});
+        const image = &b.data.images[i];
+        if (image.uri != null and !std.mem.startsWith(u8, cstr(image.uri), "data:")) {
+            _ = gltf.cgltf_decode_uri(image.uri);
+            const base = std.fs.path.dirnamePosix(c.asset.path) orelse "";
+            const path = try b.resolve(base, cstr(image.uri));
+            const classified = project.classifyFile(std.fs.path.basename(path));
+            if (classified == null or classified.?.kind != .texture)
+                return b.fail("image '{s}' is not a PNG or JPEG file", .{path});
+            c.root.access(c.io, path, .{}) catch return b.fail("image '{s}' is not in the asset root", .{path});
+            try b.checkInRoot(path);
+            try b.deps.append(c.a, path);
+            b.image_uris[i] = path;
+        } else {
+            if (!c.embed_mesh_images)
+                return b.fail("embedded image {d} needs the opt-in embed_mesh_images setting", .{i});
+            if (image.buffer_view == null)
+                return b.fail("embedded image {d} has no buffer view", .{i});
+            const mime = cstr(image.mime_type);
+            const format: assets.texture.Format = if (std.mem.eql(u8, mime, "image/png"))
+                .png
+            else if (std.mem.eql(u8, mime, "image/jpeg") or std.mem.eql(u8, mime, "image/jpg"))
+                .jpeg
+            else
+                return b.fail("embedded image {d} has unsupported MIME type '{s}'", .{ i, mime });
+            const view = image.buffer_view.?;
+            const source_ptr = gltf.cgltf_buffer_view_data(view);
+            if (source_ptr == null or view.*.size == 0 or view.*.size > 1 << 30)
+                return b.fail("embedded image {d} has an invalid buffer view", .{i});
+            const source = source_ptr[0..view.*.size];
+            var width: u16 = 0;
+            var height: u16 = 0;
+            if (format == .png) {
+                if (source.len < 24 or !std.mem.startsWith(u8, source, png_magic))
+                    return b.fail("embedded image {d} is not a PNG", .{i});
+                const png_width = std.mem.readInt(u32, source[16..20], .big);
+                const png_height = std.mem.readInt(u32, source[20..24], .big);
+                if (png_width > std.math.maxInt(u16) or png_height > std.math.maxInt(u16))
+                    return b.fail("embedded PNG image {d} exceeds the texture header's 65535 pixel dimension limit", .{i});
+                const decoded = sprite_bake.png.decode(c.a, source) catch |err|
+                    return b.fail("embedded PNG image {d} cannot be decoded: {s}", .{ i, @errorName(err) });
+                width = decoded.width;
+                height = decoded.height;
+            } else if (!std.mem.startsWith(u8, source, "\xff\xd8\xff")) {
+                return b.fail("embedded image {d} is not a JPEG", .{i});
+            }
+            const uri = try std.fmt.allocPrint(c.a, "{s}#embedded-image-{d}", .{ c.asset.path, i });
+            b.image_uris[i] = uri;
+            try b.embedded_entries.append(c.a, .{
+                .id = assets.idOfPath(uri),
+                .kind = .texture,
+                .flags = 0,
+                .payload = try embeddedTexture(c.a, format, width, height, source),
+            });
+        }
+        const uri = b.image_uris[i];
+        const mapped = try b.image_map.getOrPut(c.a, uri);
+        if (!mapped.found_existing) {
+            mapped.value_ptr.* = @intCast(b.images.items.len);
+            try b.images.append(c.a, .{ .uri = uri });
+        }
+        b.image_ready[i] = true;
+        return mapped.value_ptr.*;
+    }
 
     fn fail(b: *Baker, comptime f: []const u8, args: anytype) kinds.Error {
         return b.c.fail(f, args);
@@ -854,32 +945,16 @@ const Baker = struct {
         const mname = mat.name;
         if (view.texcoord != 0) return b.fail("material '{s}': a texture uses TEXCOORD_{d}; only TEXCOORD_0 is supported", .{ mname, view.texcoord });
         const img = tex.*.image orelse return b.fail("material '{s}': a texture has no PNG or JPEG image (basis and WebP textures are not supported)", .{mname});
-        if (img.*.uri == null or std.mem.startsWith(u8, cstr(img.*.uri), "data:")) {
-            return b.fail("material '{s}': embedded texture images are not supported; export the textures as separate PNG or JPEG files", .{mname});
-        }
-        _ = gltf.cgltf_decode_uri(img.*.uri);
-        const base = std.fs.path.dirnamePosix(b.c.asset.path) orelse "";
-        const path = try b.resolve(base, cstr(img.*.uri));
-        const classified = project.classifyFile(std.fs.path.basename(path));
-        if (classified == null or classified.?.kind != .texture) return b.fail("material '{s}': image '{s}' is not a PNG or JPEG file", .{ mname, path });
-        b.c.root.access(b.c.io, path, .{}) catch return b.fail("material '{s}': image '{s}' is not in the asset root", .{ mname, path });
-        try b.checkInRoot(path);
-        // The driver checks after the bake (and on cached bakes) that this path is a standalone texture asset; the
-        // dependency makes deleting or replacing the file rebake the mesh.
-        try b.deps.append(b.c.a, path);
-        const gop = try b.image_map.getOrPut(b.c.a, path);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = @intCast(b.images.items.len);
-            try b.images.append(b.c.a, .{ .uri = path });
-        }
-        var ref: write.TextureIn = .{ .image = gop.value_ptr.*, .srgb = srgb };
+        const image_index = gltf.cgltf_image_index(b.data, img);
+        const image_index_in_mesh = try b.prepareImage(b.c, image_index);
+        var ref: write.TextureIn = .{ .image = image_index_in_mesh, .srgb = srgb };
         if (tex.*.sampler != null) {
             const sm = tex.*.sampler;
             ref.wrap_s = wrapOf(sm.*.wrap_s);
             ref.wrap_t = wrapOf(sm.*.wrap_t);
             if (sm.*.mag_filter == gltf.cgltf_filter_type_nearest) ref.filter = .nearest;
         }
-        mat.textures[@intFromEnum(slot)] = ref;
+        mat.textures[@backingInt(slot)] = ref;
     }
 };
 

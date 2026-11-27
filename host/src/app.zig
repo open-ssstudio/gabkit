@@ -28,6 +28,8 @@ pub const Config = struct {
     /// Deliver `Event.secondary_down` for the right mouse button (a context menu). Off by default: the right button is
     /// dropped, as before.
     secondary_button: bool = false,
+    /// Also deliver right and middle button presses and releases as raw SDL events.
+    raw_mouse_buttons: bool = false,
     /// Deliver `Event.alt_tap` when Alt is pressed and released with nothing in between (the menu bar's key). Off by
     /// default.
     alt_tap: bool = false,
@@ -290,6 +292,7 @@ pub const Context = struct {
     hover_and_wheel: bool = false,
     /// `Config.secondary_button`.
     secondary_button: bool = false,
+    raw_mouse_buttons: bool = false,
     /// `Config.profiler_key`.
     profiler_key: sdl.SDL_Keycode = 0,
     /// `Config.alt_tap`, and whether Alt is down with nothing since.
@@ -590,6 +593,7 @@ pub fn Callbacks(comptime Game: type) type {
                     .agent_active = control.on,
                     .hover_and_wheel = config.hover_and_wheel,
                     .secondary_button = config.secondary_button,
+                    .raw_mouse_buttons = config.raw_mouse_buttons,
                     .alt_tap = config.alt_tap,
                     .profiler_key = config.profiler_key,
                 },
@@ -895,6 +899,8 @@ pub fn Callbacks(comptime Game: type) type {
                 } }),
                 sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, sdl.SDL_EVENT_MOUSE_BUTTON_UP => {
                     if (e.button.which == sdl.SDL_TOUCH_MOUSEID) return;
+                    if (ctx.raw_mouse_buttons and (e.button.button == sdl.SDL_BUTTON_RIGHT or e.button.button == sdl.SDL_BUTTON_MIDDLE))
+                        try state.game.event(ctx, .{ .sdl = e });
                     if (e.button.button == sdl.SDL_BUTTON_RIGHT) {
                         if (e.type == sdl.SDL_EVENT_MOUSE_BUTTON_DOWN) ctx.alt_alone = false;
                         if (ctx.secondary_button and e.type == sdl.SDL_EVENT_MOUSE_BUTTON_DOWN)
@@ -1533,6 +1539,17 @@ test "the right button is delivered only when asked for, and never as a pointer"
     _ = C.event(&rig.state, &touch);
     _ = C.event(&rig.state, &middle);
     try std.testing.expectEqual(0, Fake.len);
+
+    rig.state.ctx.secondary_button = false;
+    rig.state.ctx.raw_mouse_buttons = true;
+    var middle_up = middle;
+    middle_up.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+    _ = C.event(&rig.state, &down);
+    _ = C.event(&rig.state, &up);
+    _ = C.event(&rig.state, &middle);
+    _ = C.event(&rig.state, &middle_up);
+    _ = C.event(&rig.state, &touch);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .sdl, .sdl, .sdl, .sdl }, Fake.log[0..Fake.len]);
 }
 
 test "a lone Alt tap is delivered only when asked for, and any other input cancels it" {

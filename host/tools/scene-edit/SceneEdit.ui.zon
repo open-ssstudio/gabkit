@@ -1,0 +1,27 @@
+.{
+    .kind = .screen,
+    .name = "SceneEdit",
+    .canvas = .{ 1280, 760 },
+    .scaler = .{ .scale_with_screen_size = .{ .screen_match_mode = .expand } },
+    .root = .{
+        .name = "Root",
+        .layout = .{ .column = .{ .gap = 2 } },
+        .sprite = .{ .tex = "white.png", .tint = "#111216" },
+        .children = .{
+            .{ .name = "Toolbar", .instance = "SceneToolbar" },
+            .{ .name = "Workspace", .size = .{ .w = .{ .percent = 100 }, .h = .fill }, .layout = .{ .row = .{ .gap = 2 } }, .children = .{
+                .{ .name = "Left", .size = .{ .w = 246, .h = .{ .percent = 100 } }, .layout = .{ .column = .{ .gap = 2 } }, .children = .{
+                    .{ .name = "Hierarchy", .instance = "SceneHierarchy", .overrides = .{ .h = .{ .percent = 42 } } },
+                    .{ .name = "Assets", .instance = "SceneAssets", .overrides = .{ .h = .fill } },
+                } },
+                .{ .name = "Center", .size = .{ .w = .fill, .h = .{ .percent = 100 } }, .layout = .{ .column = .{ .gap = 2 } }, .children = .{
+                    .{ .name = "Viewport", .size = .{ .w = .{ .percent = 100 }, .h = .fill }, .view3d = 1 },
+                    .{ .name = "Console", .instance = "SceneConsole" },
+                } },
+                .{ .name = "Inspector", .instance = "SceneInspector" },
+            } },
+            .{ .name = "Editor", .instance = "EkField", .overrides = .{ .ignore_layout = true, .visible = false } },
+            .{ .name = "DropPop", .instance = "EdDropPop", .overrides = .{ .ignore_layout = true, .visible = false } },
+        },
+    },
+}

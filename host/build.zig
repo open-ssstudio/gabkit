@@ -779,6 +779,78 @@ pub fn build(b: *std.Build) void {
     ui_editor_agent.stdio = .inherit;
     b.step("test-ui-editor-agent", "Drive the UI editor headless with a script that opens a menu, clicks the canvas and zooms").dependOn(&ui_editor_agent.step);
     test_step.dependOn(&ui_editor_agent.step);
+
+    const scene_project = b.addWriteFiles();
+    for ([_][]const u8{
+        "EdTreeBox", "EdTreeRow", "EdExp",     "EdPropBox",     "EdNum", "EdChk", "EdDd", "EdSw", "EdBtn", "EdDropPop",
+        "EkField",   "EkListBox", "EkListRow", "EkPanelHeader",
+    }) |name| {
+        const file = b.fmt("{s}.ui.zon", .{name});
+        _ = scene_project.addCopyFile(b.path(b.fmt("tools/ui-editor/{s}", .{file})), file);
+    }
+    _ = scene_project.addCopyFile(b.path("tools/editkit/EkButton.ui.zon"), "EkButton.ui.zon");
+    _ = scene_project.addCopyFile(b.path("tools/editkit/white.png"), "white.png");
+    _ = scene_project.addCopyFile(editkit_icons.path(b, "icons.png"), "icons.png");
+    _ = scene_project.addCopyDirectory(b.path("tools/scene-edit"), ".", .{ .include_extensions = &.{".ui.zon"} });
+    const scene_ui = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = scene_project.getDirectory(), .out_name = "scene-edit.uib" });
+
+    const scene_host = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, true) orelse return;
+    const scene_edit = addSceneEdit(b, scene_host, scene_ui, editkit_icons);
+    const install_scene = b.addInstallArtifact(scene_edit, .{});
+    b.getInstallStep().dependOn(&install_scene.step);
+    b.step("scene-edit-bin", "Install the scene editor executable").dependOn(&install_scene.step);
+    const scene_run = b.addRunArtifact(scene_edit);
+    scene_run.addPassthruArgs();
+    scene_run.stdio = .inherit;
+    b.step("scene-edit", "Run the scene editor (--root, --cache, --check, --shot, --mode)").dependOn(&scene_run.step);
+
+    const scene_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/scene-edit/tests.zig"),
+        .target = debug.host.resolved_target.?,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "gk_host", .module = debug.host },
+            .{ .name = "gk_scene3d", .module = debug.gabkit.module("gk_scene3d") },
+            .{ .name = "gk_mesh", .module = debug.gabkit.module("gk_mesh") },
+        },
+    }) });
+    const run_scene_tests = b.addRunArtifact(scene_tests);
+    b.step("test-scene-edit", "Run the headless scene model, picking and gizmo tests").dependOn(&run_scene_tests.step);
+    test_step.dependOn(&run_scene_tests.step);
+
+    const generate_scene_fixture = b.addExecutable(.{
+        .name = "scene-edit-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/scene-edit/fixture.zig"),
+            .target = b.graph.host,
+            .imports = &.{.{ .name = "fixture_gltf", .module = b.createModule(.{
+                .root_source_file = debug.gabkit.path("tools/asset-bake/fixture_gltf.zig"),
+            }) }},
+        }),
+    });
+    generate_scene_fixture.root_module.addAnonymousImport("bare.glb", .{
+        .root_source_file = debug.gabkit.path("tests/fixtures/assets-project/models/bare.glb"),
+    });
+    const scene_fixture_run = b.addRunArtifact(generate_scene_fixture);
+    const scene_fixtures = scene_fixture_run.addOutputDirectoryArg("scene-edit-fixtures");
+    b.step("scene-edit-fixtures", "Install procedural scene editor test models").dependOn(&b.addInstallDirectory(.{
+        .source_dir = scene_fixtures,
+        .install_dir = .prefix,
+        .install_subdir = "scene-edit-fixtures",
+    }).step);
+
+    const scene_agent = b.addRunArtifact(scene_edit);
+    scene_agent.addArg("--root");
+    scene_agent.addDirectoryArg(scene_fixtures);
+    scene_agent.addArgs(&.{ "--cache", "artifacts/se1/test-cache", "--check" });
+    scene_agent.addFileArg(b.path("tools/scene-edit/smoke.zon"));
+    scene_agent.addArgs(&.{ "--gk-out", "artifacts/se1" });
+    scene_agent.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/se1/agent-prefs");
+    scene_agent.setCwd(b.path("."));
+    scene_agent.has_side_effects = true;
+    scene_agent.stdio = .inherit;
+    b.step("test-scene-edit-agent", "Drive the scene editor and capture an offscreen shot").dependOn(&scene_agent.step);
+    test_step.dependOn(&scene_agent.step);
     const icons_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/editkit-icons.zig"),
         .target = b.graph.host,
@@ -1755,6 +1827,21 @@ fn addUiEditor(b: *std.Build, m: Modules, skin: gabkit_ui_build.UiBake, icons: s
     }));
     exe.root_module.addAnonymousImport("ui-editor.uib", .{ .root_source_file = skin.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/ui-editor/white.png") });
+    exe.root_module.addAnonymousImport("icons.png", .{ .root_source_file = icons.path(b, "icons.png") });
+    return exe;
+}
+
+fn addSceneEdit(b: *std.Build, m: Modules, skin: gabkit_ui_build.UiBake, icons: std.Build.LazyPath) *std.Build.Step.Compile {
+    const exe = executable(b, m, "scene-edit", "tools/scene-edit.zig");
+    for ([_][]const u8{ "gk_scene3d", "gk_mesh", "gk_assets", "gk_asset_bake" }) |name|
+        exe.root_module.addImport(name, m.gabkit.module(name));
+    const baker = m.gabkit.module("gk_asset_bake");
+    // Reuse the baker's single ozz runtime and the UI package's text validation core.
+    exe.root_module.addImport("gk_anim3d", baker.import_table.get("gk_anim3d").?);
+    baker.import_table.get("loc_bake").?.addImport("gk_ui_text_api", m.ui.module("gk_ui_text_api"));
+    exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
+    exe.root_module.addAnonymousImport("scene-edit.uib", .{ .root_source_file = skin.uib });
+    exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/editkit/white.png") });
     exe.root_module.addAnonymousImport("icons.png", .{ .root_source_file = icons.path(b, "icons.png") });
     return exe;
 }

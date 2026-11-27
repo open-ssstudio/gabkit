@@ -1,0 +1,18 @@
+.{
+    .kind = .component,
+    .name = "SceneHierarchy",
+    .root = .{
+        .name = "SceneHierarchy",
+        .size = .{ .w = .{ .percent = 100 }, .h = 260 },
+        .layout = .{ .column = .{} },
+        .children = .{
+            .{ .name = "Header", .instance = "EkPanelHeader", .overrides = .{ .@"Title.text" = "Hierarchy" } },
+            .{ .name = "Tree", .instance = "EdTreeBox", .overrides = .{ .w = .{ .percent = 100 }, .h = .fill } },
+            .{ .name = "Actions", .size = .{ .w = .{ .percent = 100 }, .h = 28 }, .layout = .{ .row = .{ .gap = 4, .align_cross = .center } }, .padding = .{ 4, 0 }, .children = .{
+                .{ .name = "Rename", .instance = "EkButton", .overrides = .{ .w = .fill, .@"Label.text" = "Rename" } },
+                .{ .name = "Duplicate", .instance = "EkButton", .overrides = .{ .w = .fill, .@"Label.text" = "Duplicate" } },
+                .{ .name = "Delete", .instance = "EkButton", .overrides = .{ .w = .fill, .@"Label.text" = "Delete" } },
+            } },
+        },
+    },
+}

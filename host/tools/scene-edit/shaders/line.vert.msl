@@ -1,0 +1,95 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct LineParams
+{
+    float4x4 view_proj;
+    float4 a;
+    float4 b;
+    float4 viewport;
+    float4 color;
+    float4 line;
+};
+
+constant spvUnsafeArray<float2, 6> _127 = spvUnsafeArray<float2, 6>({ float2(0.0, -1.0), float2(0.0, 1.0), float2(1.0, -1.0), float2(1.0, -1.0), float2(0.0, 1.0), float2(1.0) });
+
+struct main0_out
+{
+    float4 v_color [[user(locn0)]];
+    float4 gl_Position [[position]];
+};
+
+vertex main0_out main0(constant LineParams& _13 [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    float4 ca = _13.view_proj * float4(_13.a.xyz, 1.0);
+    float4 cb = _13.view_proj * float4(_13.b.xyz, 1.0);
+    float2 na = ca.xy / float2(ca.w);
+    float2 nb = cb.xy / float2(cb.w);
+    float2 pixel_direction = (nb - na) * float2(_13.viewport.z, -_13.viewport.w);
+    float direction_length = length(pixel_direction);
+    float2 _84;
+    if (direction_length > 9.9999997473787516355514526367188e-05)
+    {
+        _84 = float2(-pixel_direction.y, pixel_direction.x) / float2(direction_length);
+    }
+    else
+    {
+        _84 = float2(0.0, 1.0);
+    }
+    float2 pixel_normal = _84;
+    float2 ndc_offset = ((pixel_normal * float2(2.0 / _13.viewport.z, (-2.0) / _13.viewport.w)) * _13.line.x) * 0.5;
+    float2 corner = _127[int(gl_VertexIndex)];
+    float4 clip = mix(ca, cb, float4(corner.x));
+    float _147 = clip.w;
+    float4 _149 = clip;
+    float2 _151 = _149.xy + ((ndc_offset * corner.y) * _147);
+    clip.x = _151.x;
+    clip.y = _151.y;
+    out.gl_Position = clip;
+    out.v_color = _13.color;
+    return out;
+}

@@ -1,0 +1,274 @@
+//! In-memory editor objects and reversible edits. IDs never get reused, including after an undo.
+const std = @import("std");
+const g3 = @import("gk_scene3d");
+const Allocator = std.mem.Allocator;
+
+pub const Id = u32;
+pub const Mode = enum { @"2d", @"3d" };
+pub const Components = struct {
+    mesh: ?Mesh = null,
+    // SE3 can add sprite data here; the render and pick lists dispatch by component.
+};
+pub const Mesh = struct { asset_path: []const u8, metallic: ?f32 = null, roughness: ?f32 = null };
+pub const Object = struct {
+    id: Id,
+    name: []const u8,
+    parent: ?Id = null,
+    transform: g3.Trs = .{},
+    components: Components = .{},
+};
+
+const Change = struct { id: Id, before: ?Object, after: ?Object };
+const Command = struct {
+    changes: []Change,
+    before_selection: ?Id,
+    after_selection: ?Id,
+};
+
+pub const Model = struct {
+    a: Allocator,
+    mode: Mode,
+    objects: std.ArrayList(?Object) = .empty,
+    history: std.ArrayList(Command) = .empty,
+    cursor: usize = 0,
+    selection: ?Id = null,
+    names: std.heap.ArenaAllocator,
+
+    pub fn init(a: Allocator, mode: Mode) Model {
+        return .{ .a = a, .mode = mode, .names = .init(a) };
+    }
+
+    pub fn deinit(m: *Model) void {
+        for (m.history.items) |cmd| m.a.free(cmd.changes);
+        m.history.deinit(m.a);
+        m.objects.deinit(m.a);
+        m.names.deinit();
+    }
+
+    pub fn get(m: *const Model, id: Id) ?Object {
+        if (id == 0 or id > m.objects.items.len) return null;
+        return m.objects.items[id - 1];
+    }
+
+    fn apply(m: *Model, cmd: Command, forward: bool) void {
+        for (cmd.changes) |c| m.objects.items[c.id - 1] = if (forward) c.after else c.before;
+        m.selection = if (forward) cmd.after_selection else cmd.before_selection;
+    }
+
+    fn record(m: *Model, changes: []const Change, selected: ?Id) !void {
+        try m.history.ensureTotalCapacity(m.a, m.cursor + 1);
+        const owned = try m.a.dupe(Change, changes);
+        for (m.history.items[m.cursor..]) |cmd| m.a.free(cmd.changes);
+        m.history.shrinkRetainingCapacity(m.cursor);
+        const cmd: Command = .{ .changes = owned, .before_selection = m.selection, .after_selection = selected };
+        m.history.appendAssumeCapacity(cmd);
+        m.cursor += 1;
+        m.apply(cmd, true);
+    }
+
+    pub fn undo(m: *Model) bool {
+        if (m.cursor == 0) return false;
+        m.cursor -= 1;
+        m.apply(m.history.items[m.cursor], false);
+        return true;
+    }
+
+    pub fn redo(m: *Model) bool {
+        if (m.cursor == m.history.items.len) return false;
+        m.apply(m.history.items[m.cursor], true);
+        m.cursor += 1;
+        return true;
+    }
+
+    pub fn add(m: *Model, name: []const u8, parent: ?Id, asset_path: []const u8, transform: g3.Trs) !Id {
+        if (parent) |id| _ = m.get(id) orelse return error.NoSuchObject;
+        if (!validName(name) or !validTransform(transform)) return error.InvalidObject;
+        const id = std.math.cast(Id, m.objects.items.len + 1) orelse return error.TooManyObjects;
+        try m.objects.append(m.a, null);
+        errdefer _ = m.objects.pop();
+        const a = m.names.allocator();
+        const obj: Object = .{
+            .id = id,
+            .name = try a.dupe(u8, name),
+            .parent = parent,
+            .transform = transform,
+            .components = .{ .mesh = .{ .asset_path = try a.dupe(u8, asset_path) } },
+        };
+        try m.record(&.{.{ .id = id, .before = null, .after = obj }}, id);
+        return id;
+    }
+
+    fn validName(name: []const u8) bool {
+        return name.len != 0 and std.mem.indexOfScalar(u8, name, '/') == null and std.unicode.utf8ValidateSlice(name);
+    }
+
+    pub fn rename(m: *Model, id: Id, name: []const u8) !void {
+        const before = m.get(id) orelse return error.NoSuchObject;
+        if (!validName(name)) return error.InvalidName;
+        if (std.mem.eql(u8, before.name, name)) return;
+        var after = before;
+        after.name = try m.names.allocator().dupe(u8, name);
+        try m.record(&.{.{ .id = id, .before = before, .after = after }}, m.selection);
+    }
+
+    pub fn belongsTo(m: *const Model, id: Id, ancestor: Id) bool {
+        var next: ?Id = id;
+        while (next) |i| {
+            if (i == ancestor) return true;
+            next = (m.get(i) orelse return false).parent;
+        }
+        return false;
+    }
+
+    pub fn reparent(m: *Model, id: Id, parent: ?Id) !void {
+        const before = m.get(id) orelse return error.NoSuchObject;
+        if (before.parent == parent) return;
+        if (parent) |p| {
+            _ = m.get(p) orelse return error.NoSuchObject;
+            if (m.belongsTo(p, id)) return error.ParentCycle;
+        }
+        var after = before;
+        after.parent = parent;
+        try m.record(&.{.{ .id = id, .before = before, .after = after }}, m.selection);
+    }
+
+    pub fn remove(m: *Model, id: Id) !void {
+        _ = m.get(id) orelse return error.NoSuchObject;
+        var changes: std.ArrayList(Change) = .empty;
+        defer changes.deinit(m.a);
+        for (m.objects.items) |slot| if (slot) |obj| {
+            if (m.belongsTo(obj.id, id)) try changes.append(m.a, .{ .id = obj.id, .before = obj, .after = null });
+        };
+        const selected = if (m.selection) |s| if (m.belongsTo(s, id)) null else s else null;
+        try m.record(changes.items, selected);
+    }
+
+    pub fn duplicate(m: *Model, id: Id) !Id {
+        _ = m.get(id) orelse return error.NoSuchObject;
+        const old_len = m.objects.items.len;
+        var remap = std.AutoHashMap(Id, Id).init(m.a);
+        defer remap.deinit();
+        for (m.objects.items) |slot| if (slot) |obj| {
+            if (!m.belongsTo(obj.id, id)) continue;
+            const new_id = std.math.cast(Id, old_len + remap.count() + 1) orelse return error.TooManyObjects;
+            try remap.put(obj.id, new_id);
+        };
+        const changes = try m.a.alloc(Change, remap.count());
+        defer m.a.free(changes);
+        const copy_id = remap.get(id).?;
+        var it = remap.iterator();
+        while (it.next()) |entry| {
+            var obj = m.get(entry.key_ptr.*).?;
+            obj.id = entry.value_ptr.*;
+            if (entry.key_ptr.* == id) {
+                obj.name = try std.fmt.allocPrint(m.names.allocator(), "{s} Copy", .{obj.name});
+            } else {
+                obj.parent = remap.get(obj.parent.?).?;
+            }
+            changes[obj.id - old_len - 1] = .{ .id = obj.id, .before = null, .after = obj };
+        }
+        try m.objects.appendNTimes(m.a, null, changes.len);
+        errdefer m.objects.shrinkRetainingCapacity(old_len);
+        try m.record(changes, copy_id);
+        return copy_id;
+    }
+
+    pub fn validTransform(value: g3.Trs) bool {
+        return value.isFinite() and value.rotation.dot(value.rotation) > 1e-12 and
+            std.math.isFinite(value.rotation.dot(value.rotation));
+    }
+
+    pub fn setTransform(m: *Model, id: Id, value: g3.Trs) !void {
+        const before = m.get(id) orelse return error.NoSuchObject;
+        if (!validTransform(value)) return error.InvalidTransform;
+        var after = before;
+        after.transform = value;
+        after.transform.rotation = value.rotation.normalize();
+        if (std.meta.eql(before.transform, after.transform)) return;
+        try m.record(&.{.{ .id = id, .before = before, .after = after }}, m.selection);
+    }
+
+    /// A live edit owns its starting transform until release, then records exactly one command.
+    pub fn previewTransform(m: *Model, id: Id, value: g3.Trs) void {
+        std.debug.assert(validTransform(value));
+        m.objects.items[id - 1].?.transform = value;
+    }
+
+    pub fn commitTransform(m: *Model, id: Id, start: g3.Trs) !void {
+        const end = (m.get(id) orelse return error.NoSuchObject).transform;
+        m.previewTransform(id, start);
+        try m.setTransform(id, end);
+    }
+
+    pub fn world(m: *const Model, obj: Object) g3.Mat4 {
+        var matrix = obj.transform.toMat4();
+        var next = obj.parent;
+        while (next) |id| {
+            const parent = m.get(id).?;
+            matrix = parent.transform.toMat4().mul(matrix);
+            next = parent.parent;
+        }
+        return matrix;
+    }
+
+    pub fn worldRotation(m: *const Model, obj: Object) g3.Quat {
+        var rotation = obj.transform.rotation;
+        var next = obj.parent;
+        while (next) |id| {
+            const parent = m.get(id).?;
+            rotation = parent.transform.rotation.mul(rotation);
+            next = parent.parent;
+        }
+        return rotation.normalize();
+    }
+
+    /// Accept a stable numeric ID or a slash-separated hierarchy path.
+    pub fn find(m: *const Model, path: []const u8) ?Id {
+        if (std.fmt.parseInt(Id, path, 10)) |id| {
+            if (m.get(id) != null) return id;
+        } else |_| {}
+        var parts = std.mem.splitScalar(u8, path, '/');
+        var parent: ?Id = null;
+        while (parts.next()) |name| {
+            for (m.objects.items) |slot| {
+                const obj = slot orelse continue;
+                if (obj.parent == parent and std.mem.eql(u8, obj.name, name)) {
+                    parent = obj.id;
+                    break;
+                }
+            } else return null;
+        }
+        return parent;
+    }
+};
+
+test "undo restores tree edits and a whole drag atomically, and redo keeps IDs" {
+    var m: Model = .init(std.testing.allocator, .@"3d");
+    defer m.deinit();
+    const a = try m.add("A", null, "a.glb", .{});
+    const b = try m.add("B", a, "b.glb", .{});
+    try std.testing.expectError(error.ParentCycle, m.reparent(a, b));
+    try m.rename(b, "Child");
+    const copy = try m.duplicate(a);
+    const child_copy = m.find("A Copy/Child").?;
+    try m.reparent(child_copy, a);
+    try m.remove(a);
+    try std.testing.expect(m.get(child_copy) == null);
+    try std.testing.expect(m.undo());
+    try std.testing.expectEqual(@as(?Id, a), if (m.get(child_copy)) |obj| obj.parent else null);
+    try std.testing.expect(m.undo());
+    try std.testing.expectEqual(copy, m.get(child_copy).?.parent.?);
+    try std.testing.expect(m.undo());
+    try std.testing.expect(m.get(copy) == null);
+    try std.testing.expect(m.redo());
+    try std.testing.expectEqual(child_copy, m.find("A Copy/Child").?);
+    m.previewTransform(b, .{ .translation = .unit_x });
+    m.previewTransform(b, .{ .translation = .unit_y });
+    try m.commitTransform(b, .{});
+    try std.testing.expect(!m.redo());
+    try std.testing.expectEqual(g3.Vec3.unit_y, m.get(b).?.transform.translation);
+    try std.testing.expect(m.undo());
+    try std.testing.expectEqual(g3.Vec3.zero, m.get(b).?.transform.translation);
+    try std.testing.expect(m.redo());
+    try std.testing.expectEqual(g3.Vec3.unit_y, m.get(b).?.transform.translation);
+}

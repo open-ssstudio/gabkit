@@ -183,6 +183,12 @@ These estimates follow platform UI scaling and can differ from panel DPI, for ex
 desktops with a custom scaling preference. A missing SDL scale leaves DPI unset so that the document's
 `fallback_screen_dpi` applies.
 
+## Scene editor
+
+`zig build scene-edit -- --root DIR` opens the in-memory scene editor for static and animated glTF models. See [Scene editor](scene-edit.md) for the controls, art roots, and headless checks.
+
+Apps that handle right and middle mouse drags can set `Config.raw_mouse_buttons` to receive those buttons' press and release events through `Event.sdl`.
+
 ## Text input and the soft keyboard
 
 `ctx.startTextWith(.{ .type, .capitalization, .autocorrect, .multiline, .area, .cursor })` starts text input

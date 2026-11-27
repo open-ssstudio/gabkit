@@ -1,0 +1,36 @@
+.{
+    .kind = .component,
+    .name = "SceneToolbar",
+    .root = .{
+        .name = "SceneToolbar",
+        .size = .{ .w = .{ .percent = 100 }, .h = 36 },
+        .padding = .{ 8, 0 },
+        .layout = .{ .row = .{ .gap = 5, .align_cross = .center } },
+        .sprite = .{ .tex = "white.png", .tint = "#2A2D35" },
+        .children = .{
+            .{ .name = "Title", .size = .{ .w = 104, .h = 30 }, .text = .{ .style = "ui", .str = "Scene Edit", .valign = .center, .tint = "#E5EAF5" } },
+            .{ .name = "Move", .instance = "EkButton", .overrides = .{ .w = 66, .@"Label.text" = "Move [W]" }, .children = .{
+                .{ .name = "Active", .size = .{ .w = .{ .parent = -4 }, .h = 2 }, .offset = .{ 2, 18 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#6AA5F2" } },
+            } },
+            .{ .name = "Rotate", .instance = "EkButton", .overrides = .{ .w = 78, .@"Label.text" = "Rotate [E]" }, .children = .{
+                .{ .name = "Active", .size = .{ .w = .{ .parent = -4 }, .h = 2 }, .offset = .{ 2, 18 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#6AA5F2" } },
+            } },
+            .{ .name = "Scale", .instance = "EkButton", .overrides = .{ .w = 70, .@"Label.text" = "Scale [R]" }, .children = .{
+                .{ .name = "Active", .size = .{ .w = .{ .parent = -4 }, .h = 2 }, .offset = .{ 2, 18 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#6AA5F2" } },
+            } },
+            .{ .name = "Space", .instance = "EkButton", .overrides = .{ .w = 62, .@"Label.text" = "World" } },
+            .{ .name = "Snap", .instance = "EkButton", .overrides = .{ .w = 94, .@"Label.text" = "Snap off" } },
+            .{ .name = "MoveStep", .instance = "EdNum", .overrides = .{ .w = 52 } },
+            .{ .name = "RotateStep", .instance = "EdNum", .overrides = .{ .w = 48 } },
+            .{ .name = "ScaleStep", .instance = "EdNum", .overrides = .{ .w = 48 } },
+            .{ .name = "Mode", .instance = "EkButton", .overrides = .{ .w = 44, .@"Label.text" = "3D" } },
+            .{ .name = "Perspective", .instance = "EkButton", .overrides = .{ .w = 85, .@"Label.text" = "Perspective" } },
+            .{ .name = "Front", .instance = "EkButton", .overrides = .{ .w = 55, .@"Label.text" = "Front" } },
+            .{ .name = "Side", .instance = "EkButton", .overrides = .{ .w = 48, .@"Label.text" = "Side" } },
+            .{ .name = "Top", .instance = "EkButton", .overrides = .{ .w = 47, .@"Label.text" = "Top" } },
+            .{ .name = "Frame", .instance = "EkButton", .overrides = .{ .w = 78, .@"Label.text" = "Frame [F]" } },
+            .{ .name = "Undo", .instance = "EkButton", .overrides = .{ .w = 52, .@"Label.text" = "Undo" } },
+            .{ .name = "Redo", .instance = "EkButton", .overrides = .{ .w = 52, .@"Label.text" = "Redo" } },
+        },
+    },
+}

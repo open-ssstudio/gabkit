@@ -15,6 +15,10 @@ pub const Options = struct {
     spline_seconds: f32 = 1,
     /// Adds `pose`: a one-key clip, a still pose.
     pose_clip: bool = false,
+    /// Adds a material using a generated PNG stored in a glTF buffer view.
+    embedded_image: bool = false,
+    /// Declares a generated embedded PNG that no material references.
+    unused_embedded_image: bool = false,
 };
 
 const View = struct { off: usize, len: usize, target: u32 = 0 };
@@ -32,6 +36,13 @@ const Builder = struct {
         try b.bin.appendSlice(b.a, bytes);
         try b.accs.append(b.a, .{ .view = b.views.items.len - 1, .comp = comp, .count = count, .kind = kind });
         return b.accs.items.len - 1;
+    }
+
+    fn blobView(b: *Builder, bytes: []const u8) !usize {
+        while (b.bin.items.len % 4 != 0) try b.bin.append(b.a, 0);
+        try b.views.append(b.a, .{ .off = b.bin.items.len, .len = bytes.len });
+        try b.bin.appendSlice(b.a, bytes);
+        return b.views.items.len - 1;
     }
 
     fn floats(b: *Builder, vals: []const f32, kind: []const u8, target: u32) !usize {
@@ -95,6 +106,13 @@ pub fn tubeGltf(a: Allocator, o: Options) ![]u8 {
         ibm[j * 16 ..][0..16].* = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -@as(f32, @floatFromInt(j)), 0, 1 };
     }
     const a_ibm = try b.floats(&ibm, "MAT4", 0);
+    const embedded_image_view = if (o.embedded_image or o.unused_embedded_image) try b.blobView(&.{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+        0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+        0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+        0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    }) else 0;
 
     // Animations.
     const Chan = struct { node: u8, path: []const u8, interp: []const u8, input: usize, output: usize };
@@ -161,7 +179,13 @@ pub fn tubeGltf(a: Allocator, o: Options) ![]u8 {
     try w.writeAll("{\"name\":\"base\",\"children\":[2]},");
     try w.writeAll("{\"name\":\"mid\",\"translation\":[0,1,0],\"children\":[3]},");
     try w.writeAll("{\"name\":\"tip\",\"translation\":[0,1,0]}],");
-    try w.print("\"meshes\":[{{\"name\":\"tube\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d}}}]}}],", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
+    if (o.embedded_image) {
+        try w.print("\"meshes\":[{{\"name\":\"tube\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d},\"material\":0}}]}}],", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
+        try w.print("\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],\"textures\":[{{\"source\":0}}],\"images\":[{{\"bufferView\":{d},\"mimeType\":\"image/png\"}}],", .{embedded_image_view});
+    } else {
+        try w.print("\"meshes\":[{{\"name\":\"tube\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d}}}]}}],", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
+        if (o.unused_embedded_image) try w.print("\"images\":[{{\"bufferView\":{d},\"mimeType\":\"image/png\"}}],", .{embedded_image_view});
+    }
     try w.print("\"skins\":[{{\"name\":\"tube\",\"joints\":[1,2,3],\"inverseBindMatrices\":{d}}}],", .{a_ibm});
     try w.writeAll("\"animations\":[");
     for (chans.items, anim_names.items, 0..) |cs, name, ai| {

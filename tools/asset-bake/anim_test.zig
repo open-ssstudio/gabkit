@@ -52,9 +52,15 @@ pub const Env = struct {
 
     /// Bakes `src/` (cleaning `out/` and `cache/` first so every run bakes).
     pub fn bake(e: *Env) !Baked {
+        return e.bakeWith(false, true);
+    }
+
+    pub fn bakeWith(e: *Env, embed_mesh_images: bool, clear: bool) !Baked {
         const a = e.arena.allocator();
-        e.tmp.dir.deleteTree(std.testing.io, "out") catch {};
-        e.tmp.dir.deleteTree(std.testing.io, "cache") catch {};
+        if (clear) {
+            e.tmp.dir.deleteTree(std.testing.io, "out") catch {};
+            e.tmp.dir.deleteTree(std.testing.io, "cache") catch {};
+        }
         var out: Io.Writer.Allocating = .init(a);
         var err: Io.Writer.Allocating = .init(a);
         const outcome = try lib.run(std.testing.allocator, std.testing.io, .{
@@ -62,6 +68,7 @@ pub const Env = struct {
             .out = e.path("out"),
             .cache = e.path("cache"),
             .identity = .{ 1, 2 },
+            .embed_mesh_images = embed_mesh_images,
         }, &out.writer, &err.writer);
         var pack: []align(assets.alignment) u8 = &.{};
         if (outcome.status == .ok) {
@@ -147,7 +154,7 @@ test "a skinned glTF bakes to a skinned mesh and a skeleton container" {
     try std.testing.expectEqual(@as(u32, 5), s.animation_count);
     for (0..3) |j| try std.testing.expectEqual(@as(u16, @intCast(j)), p.g.skinJoint(0, @intCast(j)));
     const durations = [_]struct { name: []const u8, d: f32 }{
-        .{ .name = "idle", .d = 2 }, .{ .name = "wave", .d = 1.5 }, .{ .name = "stepper", .d = 2 },
+        .{ .name = "idle", .d = 2 },   .{ .name = "wave", .d = 1.5 },        .{ .name = "stepper", .d = 2 },
         .{ .name = "spline", .d = 1 }, .{ .name = "pose", .d = 1.0 / 30.0 },
     };
     for (durations) |d| {
@@ -158,6 +165,52 @@ test "a skinned glTF bakes to a skinned mesh and a skeleton container" {
     // Warnings for the resampled channels are reported.
     try std.testing.expect(has(r.err, "STEP channels are baked with an extra key"));
     try std.testing.expect(has(r.err, "CUBICSPLINE channels are resampled at 30 Hz"));
+}
+
+test "embedded glTF images require opt-in and become texture pack entries" {
+    const e = try Env.init();
+    defer e.deinit();
+    const text = try fx.tubeGltf(std.testing.allocator, .{ .embedded_image = true });
+    defer std.testing.allocator.free(text);
+    try e.write("src/models/tube.gltf", text);
+
+    const rejected = try e.bake();
+    try std.testing.expectEqual(lib.Status.errors, rejected.status);
+    try std.testing.expect(has(rejected.err, "needs the opt-in embed_mesh_images setting"));
+
+    const accepted = try e.bakeWith(true, true);
+    try std.testing.expectEqual(lib.Status.ok, accepted.status);
+    const pack = try assets.Pack.parse(accepted.pack_bytes);
+    try pack.verify();
+    const id = assets.idOfPath("models/tube.gltf");
+    const baked_mesh = try mesh.Mesh.parse(pack.findKind(id, .mesh).?.payload);
+    try std.testing.expectEqual(@as(u32, 1), baked_mesh.image_count);
+    const image_uri = baked_mesh.image(0).uri;
+    try std.testing.expectEqualStrings("models/tube.gltf#embedded-image-0", image_uri);
+    const texture_entry = pack.findKind(assets.idOfPath(image_uri), .texture) orelse return error.MissingEmbeddedTexture;
+    const texture = try assets.texture.parse(texture_entry.payload);
+    try std.testing.expectEqual(assets.texture.Format.png, texture.header.format);
+    try std.testing.expectEqual(@as(u16, 1), texture.header.width);
+    try std.testing.expectEqual(@as(u16, 1), texture.header.height);
+    try std.testing.expect(texture.image.len > 32);
+
+    // The flag is part of the mesh cache key; disabling it against this warm cache must not reuse the opted-in object.
+    const rejected_warm = try e.bakeWith(false, false);
+    try std.testing.expectEqual(lib.Status.errors, rejected_warm.status);
+    try std.testing.expect(has(rejected_warm.err, "needs the opt-in embed_mesh_images setting"));
+}
+
+test "unused embedded glTF images do not change the default mesh bake" {
+    const e = try Env.init();
+    defer e.deinit();
+    const text = try fx.tubeGltf(std.testing.allocator, .{ .unused_embedded_image = true });
+    defer std.testing.allocator.free(text);
+    try e.write("src/models/tube.gltf", text);
+    const baked = try e.bake();
+    try std.testing.expectEqual(lib.Status.ok, baked.status);
+    const pack = try assets.Pack.parse(baked.pack_bytes);
+    try pack.verify();
+    try std.testing.expect(pack.findKind(assets.idOfPath("models/tube.gltf"), .mesh) != null);
 }
 
 test "baked clips sample to the poses the glTF channels define" {

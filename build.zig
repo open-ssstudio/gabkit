@@ -48,6 +48,21 @@ pub fn build(b: *std.Build) void {
     const test_all = b.step("test", "Run every module's tests");
 
     if (b.isRoot()) {
+        if (b.root.access(b.graph.io, "host/build.zig", .{})) |_| {
+            const build_editor = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "scene-edit-bin" });
+            build_editor.setCwd(b.path("host"));
+            build_editor.stdio = .inherit;
+            build_editor.has_side_effects = true;
+            const scene_edit = b.addSystemCommand(&.{"./host/zig-out/bin/scene-edit"});
+            scene_edit.step.dependOn(&build_editor.step);
+            scene_edit.setCwd(b.path("."));
+            scene_edit.addPassthruArgs();
+            scene_edit.stdio = .inherit;
+            scene_edit.has_side_effects = true;
+            b.step("scene-edit", "Run the GabKit scene editor").dependOn(&scene_edit.step);
+        } else |err| {
+            if (err != error.FileNotFound) std.debug.panic("could not check host/build.zig: {s}", .{@errorName(err)});
+        }
         // The published core package omits the separate UI package.
         b.dependOnDirectoryMetadata(b.path("."));
         if (b.root.access(b.graph.io, "ui/build.zig", .{})) |_| {
@@ -144,8 +159,12 @@ pub fn build(b: *std.Build) void {
     {
         var host_made: [mods.len]*std.Build.Module = undefined;
         for (mods, 0..) |m, i| {
-            const mod = b.createModule(.{ .root_source_file = b.path(m.path), .target = host, .optimize = .Debug });
-            for (m.deps) |d| mod.addImport(d, host_made[indexOf(d)]);
+            // A native debug tool can link the baker and the runtime in one executable.
+            const mod = if (optimize == .debug and target.query.eql(host.query)) made[i] else blk: {
+                const mod = b.createModule(.{ .root_source_file = b.path(m.path), .target = host, .optimize = .Debug });
+                for (m.deps) |d| mod.addImport(d, host_made[indexOf(d)]);
+                break :blk mod;
+            };
             host_made[i] = mod;
             host_gabkit.addImport(m.name, mod);
         }

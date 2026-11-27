@@ -3,7 +3,7 @@
 //!
 //! The caller owns the data and the undo. The grid shows `Prop.value`; an edit raises `prop_changed` (live) and
 //! `prop_committed` (the end of the edit; a scrub that comes back to where it began still commits) with the property's
-//! index, the new value as a `Value` (a float is rounded to the digits the field shows) and, for a vec2 or rect, the field
+//! index, the new value as a `Value` (a float is rounded to the digits the field shows) and, for a vector, rotation or rect,
 //! that was edited in `Event.aux`: on a MIXED property the other components in the value are stale, so the caller applies
 //! only that component to each selected object. The caller
 //! applies it and calls `setPropValue(index, value)`, which writes it into the array and shows it.
@@ -18,7 +18,7 @@
 //! `button`). Each row shows only the nodes its kind needs. The grid node may hold a `Divider` (a `draggable`) that
 //! drags the name column. The row takes the `list_row` states and the `row_kind` states `section` and `prop`.
 //!
-//! ponytail: rows have one fixed height (a vec2 or rect is one row of two or four number fields), so a section collapse
+//! ponytail: rows have one fixed height (vectors, rotation and rect fit in one row of number fields), so a section collapse
 //! reshapes the list in place without allocating; per-kind row heights would need the dynamic list and its allocating
 //! reshape. Int values travel as `f32` through the number field, exact up to 2^24. A string is edited by the caller
 //! (`edit_request`), not by an inline `TextInput` pool: it is one `TextInput` the caller already owns. A read-only row
@@ -35,7 +35,7 @@ const Id = controls.Id;
 const Error = controls.Error;
 const Index = ui.tree.Index;
 
-pub const Kind = enum { section, bool, int, float, choice, string, color, vec2, rect, asset };
+pub const Kind = enum { section, bool, int, float, choice, string, color, vec2, vec3, rotation, rect, asset };
 
 pub const Value = union(enum) {
     none,
@@ -49,8 +49,59 @@ pub const Value = union(enum) {
     /// RGBA.
     color: [4]u8,
     vec2: [2]f32,
+    vec3: [3]f32,
+    /// Quaternion in xyzw order. The grid displays Euler XYZ degrees.
+    rotation: [4]f32,
     rect: [4]f32,
 };
+
+/// Converts Euler XYZ angles in degrees to a normalized xyzw quaternion. The rotations are applied X, then Y, then Z.
+pub fn rotationFromDegrees(degrees: [3]f32) [4]f32 {
+    const to_radians = @as(f32, std.math.pi) / 180.0;
+    const x = (if (std.math.isFinite(degrees[0])) degrees[0] else 0) * to_radians * 0.5;
+    const y = (if (std.math.isFinite(degrees[1])) degrees[1] else 0) * to_radians * 0.5;
+    const z = (if (std.math.isFinite(degrees[2])) degrees[2] else 0) * to_radians * 0.5;
+    const sx = @sin(x);
+    const cx = @cos(x);
+    const sy = @sin(y);
+    const cy = @cos(y);
+    const sz = @sin(z);
+    const cz = @cos(z);
+    return normalizeRotation(.{
+        sx * cy * cz - cx * sy * sz,
+        cx * sy * cz + sx * cy * sz,
+        cx * cy * sz - sx * sy * cz,
+        cx * cy * cz + sx * sy * sz,
+    });
+}
+
+/// Converts an xyzw quaternion to its canonical Euler XYZ representation in degrees.
+pub fn rotationToDegrees(rotation: [4]f32) [3]f32 {
+    const q = normalizeRotation(rotation);
+    const sin_x_cos_y = 2 * (q[3] * q[0] + q[1] * q[2]);
+    const cos_x_cos_y = 1 - 2 * (q[0] * q[0] + q[1] * q[1]);
+    const sin_y = std.math.clamp(2 * (q[3] * q[1] - q[2] * q[0]), -1, 1);
+    const sin_z_cos_y = 2 * (q[3] * q[2] + q[0] * q[1]);
+    const cos_z_cos_y = 1 - 2 * (q[1] * q[1] + q[2] * q[2]);
+    const to_degrees = 180.0 / @as(f32, std.math.pi);
+    if (@abs(sin_y) >= 0.9999999) {
+        const sin_z = 2 * (q[3] * q[2] - q[0] * q[1]);
+        const cos_z = 1 - 2 * (q[0] * q[0] + q[2] * q[2]);
+        return .{ 0, if (sin_y > 0) 90 else -90, std.math.atan2(sin_z, cos_z) * to_degrees };
+    }
+    return .{ std.math.atan2(sin_x_cos_y, cos_x_cos_y) * to_degrees, std.math.asin(sin_y) * to_degrees, std.math.atan2(sin_z_cos_y, cos_z_cos_y) * to_degrees };
+}
+
+fn normalizeRotation(rotation: [4]f32) [4]f32 {
+    var length_sq: f32 = 0;
+    for (rotation) |component| {
+        if (!std.math.isFinite(component)) return .{ 0, 0, 0, 1 };
+        length_sq += component * component;
+    }
+    if (!(length_sq > 1e-20) or !std.math.isFinite(length_sq)) return .{ 0, 0, 0, 1 };
+    const inverse_length = 1 / @sqrt(length_sq);
+    return .{ rotation[0] * inverse_length, rotation[1] * inverse_length, rotation[2] * inverse_length, rotation[3] * inverse_length };
+}
 
 pub fn eql(a: Value, b: Value) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -63,6 +114,19 @@ pub fn eql(a: Value, b: Value) bool {
         .string => |x| std.mem.eql(u8, x, b.string),
         .color => |x| std.mem.eql(u8, &x, &b.color),
         .vec2 => |x| std.mem.eql(f32, &x, &b.vec2),
+        .vec3 => |x| std.mem.eql(f32, &x, &b.vec3),
+        .rotation => |x| {
+            const qa = normalizeRotation(x);
+            const qb = normalizeRotation(b.rotation);
+            var dot: f32 = 0;
+            for (qa, qb) |u, w| dot += u * w;
+            if (dot < 0) {
+                for (0..4) |i| if (@abs(qa[i] + qb[i]) > 1e-6) return false;
+            } else {
+                for (0..4) |i| if (@abs(qa[i] - qb[i]) > 1e-6) return false;
+            }
+            return true;
+        },
         .rect => |x| std.mem.eql(f32, &x, &b.rect),
     };
 }
@@ -84,6 +148,25 @@ fn same(p: *const Prop, a: Value, b: Value) bool {
     switch (a) {
         .float => |x| return @abs(x - b.float) <= tol,
         .vec2 => |x| return @abs(@as(f64, x[0]) - b.vec2[0]) <= tol and @abs(@as(f64, x[1]) - b.vec2[1]) <= tol,
+        .vec3 => |x| {
+            for (x, b.vec3) |u, w| if (@abs(@as(f64, u) - w) > tol) return false;
+            return true;
+        },
+        .rotation => |x| {
+            const qa = normalizeRotation(x);
+            const qb = normalizeRotation(b.rotation);
+            var sign: f32 = 1;
+            var dot: f32 = 0;
+            for (qa, qb) |u, w| dot += u * w;
+            if (dot < 0) sign = -1;
+            var distance_sq: f64 = 0;
+            for (qa, qb) |u, w| {
+                const delta: f64 = @as(f64, u) - @as(f64, w * sign);
+                distance_sq += delta * delta;
+            }
+            const angle_tolerance = tol * std.math.pi / 180;
+            return distance_sq <= angle_tolerance * angle_tolerance * 0.25;
+        },
         .rect => |x| {
             for (x, b.rect) |u, w| if (@abs(@as(f64, u) - w) > tol) return false;
             return true;
@@ -103,12 +186,12 @@ pub const Prop = struct {
     /// The caller overrides the value (an instance's override of its component): the reset affordance shows whatever
     /// the value, and says it removes the override.
     overridden: bool = false,
-    /// Number fields (int, float, vec2, rect).
+    /// Number fields (int, float, vec2, vec3, rotation and rect).
     min: f32 = -100_000,
     max: f32 = 100_000,
     /// The scrub and key step; 0 is 1 for an int and 0.1 for a float.
     step: f32 = 0,
-    /// Digits after the point of a float, vec2 or rect.
+    /// Digits after the point of a float, vector, rotation or rect.
     decimals: u8 = 2,
     /// The names of a choice.
     items: []const []const u8 = &.{},
@@ -303,6 +386,8 @@ fn compatible(kind: Kind, v: Value) bool {
         .string, .asset => v == .string,
         .color => v == .color,
         .vec2 => v == .vec2,
+        .vec3 => v == .vec3,
+        .rotation => v == .rotation,
         .rect => v == .rect,
     };
 }
@@ -319,6 +404,11 @@ fn formatValue(buf: []u8, p: *const Prop) []const u8 {
         .string => |s| s,
         .color => |k| if (p.label.len != 0) p.label else std.fmt.bufPrint(buf, "#{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{ k[0], k[1], k[2], k[3] }) catch null,
         .vec2 => |v| std.fmt.bufPrint(buf, "{d:.[2]}, {d:.[2]}", .{ v[0], v[1], d }) catch null,
+        .vec3 => |v| std.fmt.bufPrint(buf, "{d:.[3]}, {d:.[3]}, {d:.[3]}", .{ v[0], v[1], v[2], d }) catch null,
+        .rotation => |v| blk: {
+            const euler = rotationToDegrees(v);
+            break :blk std.fmt.bufPrint(buf, "{d:.[3]}, {d:.[3]}, {d:.[3]}", .{ euler[0], euler[1], euler[2], d }) catch null;
+        },
         .rect => |v| std.fmt.bufPrint(buf, "{d:.[4]}, {d:.[4]}, {d:.[4]}, {d:.[4]}", .{ v[0], v[1], v[2], v[3], d }) catch null,
     };
     return out orelse "\u{2026}";
@@ -329,6 +419,11 @@ fn numbers(p: *const Prop) [4]f32 {
         .int => |i| .{ @floatFromInt(i), 0, 0, 0 },
         .float => |f| .{ @floatCast(f), 0, 0, 0 },
         .vec2 => |v| .{ v[0], v[1], 0, 0 },
+        .vec3 => |v| .{ v[0], v[1], v[2], 0 },
+        .rotation => |v| blk: {
+            const euler = rotationToDegrees(v);
+            break :blk .{ euler[0], euler[1], euler[2], 0 };
+        },
         .rect => |v| v,
         else => @splat(0),
     };
@@ -351,6 +446,7 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
     const nums: usize = if (!editable) 0 else switch (p.kind) {
         .int, .float => 1,
         .vec2 => 2,
+        .vec3, .rotation => 3,
         .rect => 4,
         else => 0,
     };
@@ -585,13 +681,15 @@ fn composed(c: *Controls, w: Where) Value {
         .int => .{ .int = toInt(v[0]) },
         .float => .{ .float = roundTo(v[0], digits) },
         .vec2 => .{ .vec2 = .{ v[0], v[1] } },
+        .vec3 => .{ .vec3 = .{ v[0], v[1], v[2] } },
+        .rotation => .{ .rotation = rotationFromDegrees(.{ v[0], v[1], v[2] }) },
         else => .{ .rect = v },
     };
 }
 
 /// The field of a vec2 or rect a number part edits.
 fn fieldOf(f: Field) u32 {
-    return @intFromEnum(f) - @intFromEnum(Field.num0);
+    return @backingInt(f) - @backingInt(Field.num0);
 }
 
 /// A scrub began on number field `ci`: it belongs to the property its row shows now.

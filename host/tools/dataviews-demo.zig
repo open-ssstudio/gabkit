@@ -233,6 +233,8 @@ fn zeroValue(kind: kit.props.Kind) Value {
         .string, .asset => .{ .string = "" },
         .color => .{ .color = .{ 0, 0, 0, 0 } },
         .vec2 => .{ .vec2 = .{ 0, 0 } },
+        .vec3 => .{ .vec3 = .{ 0, 0, 0 } },
+        .rotation => .{ .rotation = kit.props.rotationFromDegrees(.{ 0, 0, 0 }) },
         .rect => .{ .rect = .{ 0, 0, 0, 0 } },
     };
 }
@@ -585,7 +587,7 @@ const Demo = struct {
                     } else if (e.node == d.grid) try d.say("section {s}", .{d.props[e.index].name}),
                     .activated => try d.say("activated {s}", .{d.scene.nodes[e.index].label}),
                     .rename_request => try d.beginEdit(.{ .rename = e.index }),
-                    .drop => try d.applyDrop(e.index, @enumFromInt(e.aux)),
+                    .drop => try d.applyDrop(e.index, @fromBackingInt(@intCast(e.aux))),
                     .prop_changed => try d.applyProp(e.index, e.prop, e.aux),
                     .prop_committed => {
                         try d.applyProp(e.index, e.prop, e.aux);

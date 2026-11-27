@@ -1,0 +1,17 @@
+.{
+    .kind = .component,
+    .name = "SceneAssets",
+    .root = .{
+        .name = "SceneAssets",
+        .size = .{ .w = .{ .percent = 100 }, .h = 320 },
+        .layout = .{ .column = .{} },
+        .children = .{
+            .{ .name = "Header", .instance = "EkPanelHeader", .overrides = .{ .@"Title.text" = "Assets" } },
+            .{ .name = "Tree", .instance = "EdTreeBox", .overrides = .{ .w = .{ .percent = 100 }, .h = .fill } },
+            .{ .name = "Actions", .size = .{ .w = .{ .percent = 100 }, .h = 28 }, .padding = .{ 4, 0 }, .layout = .{ .row = .{ .align_cross = .center, .gap = 4 } }, .children = .{
+                .{ .name = "Place", .instance = "EkButton", .overrides = .{ .w = .fill, .@"Label.text" = "Place" } },
+                .{ .name = "Scene", .instance = "EkButton", .overrides = .{ .w = .fill, .@"Label.text" = "Return to scene" } },
+            } },
+        },
+    },
+}

@@ -727,13 +727,14 @@ One engine for all text, every script, English included. The U3 [text implementa
   bool (check box), int and float (number fields with range, step and decimals, so scrubbing and typing),
   enum (one dropdown popup shared by all rows), string and asset (text; a click raises `edit_request` and the caller
   swaps in a `TextInput`; an asset also has a pick button, `pick_request`), color (a swatch, `color_request` for the
-  picker), vec2 and rect (two or four number fields in one row), read-only text and a mixed display (`—`, an
+  picker), vec2, vec3 and rect (two, three or four number fields in one row), rotation (three Euler XYZ degree fields
+  backed by an xyzw quaternion), read-only text and a mixed display (`—`, an
   indeterminate check box) for a multi selection. Edits raise `prop_changed` (live) and `prop_committed` (the end of the
   edit, also a scrub that returned to its start) with the property index, the new value as a `props.Value` and the edited
-  field of a vec2 or rect in `Event.aux` (on a mixed property apply only that component); a row shows a reset button while its value differs
+  field of a vector, rotation or rect in `Event.aux` (on a mixed property apply only that component); a row shows a reset button while its value differs
   from its default (`reset`); the description is the tooltip; a section header collapses its rows (`toggled`); the
-  name column is shared by all rows and a `Divider` draggable resizes it. Rows have one fixed height (a vec2 or rect is one
-  row), so a section collapse reshapes the list without allocating. Both widgets allocate only in `setRows`,
+  name column is shared by all rows and a `Divider` draggable resizes it. Every property fits in one fixed-height row, so a section
+  collapse reshapes the list without allocating. Both widgets allocate only in `setRows`,
   `setNodes` and `setProps` (and then only when the data outgrew the earlier capacity); input, scrolling, folding,
   selection, dragging and editing never allocate once the text engine has cached the visible text (counting-allocator
   tests, `host/tools/dataviews-demo.zig --check`). `zig build editor-widgets-demo` shows a 4,800-node scene beside a
