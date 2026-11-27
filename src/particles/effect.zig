@@ -64,7 +64,8 @@ pub const Shape = struct {
     /// Ignore `angle` and `spread`: any direction.
     random_direction: bool = false,
     /// custom: the name the hook was registered under (`System.registerShape`), at most `max_hook_name` bytes. The hook
-    /// reads this shape's numeric fields (radius, arc, size, length, angle, spread).
+    /// reads this shape's numeric fields (radius, arc, size, length, angle, spread). For `.custom`, `validate` only requires
+    /// `radius`, `arc` and `size` to be finite (an arc of 540 or a negative size is the hook's business); `spread` keeps its range.
     custom: ?[]const u8 = null,
 };
 

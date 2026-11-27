@@ -3,7 +3,7 @@
 const std = @import("std");
 const particles = @import("gk_particles");
 
-const names = [_][]const u8{ "hit_spark", "coin_burst", "dust_puff", "heal_glow", "level_up", "stress" };
+const names = [_][]const u8{ "hit_spark", "coin_burst", "dust_puff", "heal_glow", "level_up", "stress", "hooked" };
 
 test "examples import with the result type, validate, and parse identically at run time" {
     const compiled = [names.len]particles.Effect{
@@ -13,6 +13,7 @@ test "examples import with the result type, validate, and parse identically at r
         @import("heal_glow.zon"),
         @import("level_up.zon"),
         @import("stress.zon"),
+        @import("hooked.zon"),
     };
     comptime for (compiled, names) |fx, name| particles.validate(&fx, .{}) catch |e| @compileError(name ++ ": " ++ @errorName(e));
 
@@ -27,6 +28,13 @@ test "examples import with the result type, validate, and parse identically at r
         defer loaded.deinit(std.testing.allocator);
         try std.testing.expectEqualDeep(fx, loaded.effect);
     }
+}
+
+test "the hooked example names the sample hooks" {
+    const fx: particles.Effect = @import("hooked.zon");
+    try std.testing.expectEqual(particles.ShapeKind.custom, fx.shape.kind);
+    try std.testing.expectEqualStrings("spiral", fx.shape.custom.?);
+    try std.testing.expectEqualStrings("shake", fx.over_lifetime.custom.?);
 }
 
 test "the level-up example nests its sub-emitters" {

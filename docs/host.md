@@ -1317,7 +1317,7 @@ own can register one as a custom material.
 **Pipelines.** Material pipelines have their own vertex shader variants (`quad-material.vert`,
 `sprite-instanced-material.vert`, the same sources built with `GABKIT_MATERIAL`: region bounds and padding), so the
 default sprite pipelines and their shaders are unchanged by materials. `enableMaterials` and `registerMaterial` build
-every material pipeline (world and instanced, array and plain, premultiplied and straight) for the drawer's format and the swapchain format if one is set;
+every material pipeline (world and instanced, array and plain, premultiplied and straight) for the drawer's format and the swapchain format if one is set (the particle-layer variants are separate and opt-in, [below](#particle-layer-materials));
 `pipelinesForFormat` and `warm` rebuild them for a new format inside the frame boundary. A pipeline created while the
 compose window is open counts as a violation (`Guard.pipelineCreation`), so a frame that uses a material for the first
 time creates nothing. The built-ins share one uber shader (`sprite-material.frag`, kind in the block's `p0.w`), so the
@@ -1441,11 +1441,19 @@ artifacts did not change.
   mixes it into its own `amount` / `threshold`; the remaining 24 bits stay 0. The default shader ignores `reserved`.
   `host.particles` writes 0 there, so a layer-wide material amount works as is, and a game that fills its own records
   can drive a per-particle flash or dissolve. The flash colour of a built-in comes from the material, as for a sprite layer.
-- **Pipelines.** Registering a material (`enableMaterials`, `registerMaterial`) builds the particle variant beside the
-  sprite ones, for the rgba, HDR and swapchain formats, so it honours the no-pipeline-mid-frame rule (R1) and
-  `gpu_counters.violations` stays 0.
-- **Errors and limits.** Alpha-family blends only, the same `error.UnsupportedMaterialBlend` and `error.UnknownMaterial`
-  as sprites (a custom material needs a straight variant for a `straight_alpha` layer). A non-default material layer breaks
+- **Pipelines (opt-in).** The particle variants (two per material shader: premultiplied-over and straight-over) are not built
+  by `enableMaterials` or `registerMaterial`: a game that never draws a material on a particle layer creates none of them. They
+  are built, like the soft-mask pipelines, at the first frame boundary (the top of `render`, `present` or `warm`) whose frame
+  has a particle layer with a non-default material, in every pipeline set the drawer has (rgba, HDR, swapchain), never
+  mid-frame, so that frame has no violation either. A game that does this calls `Drawer.prepareParticleMaterials()` at a
+  loading screen (a frame boundary, outside `Game.frame`; it fails with `error.ParticleMaterialsPreparedWhileComposing`
+  inside the compose window; idempotent; a no-op on a headless drawer) so the first such frame compiles nothing. Once
+  they are built, every later `registerMaterial`, `pipelinesForFormat` and `warm` keeps building them for the new
+  material or format. `gpu_counters.pipelines_created` counts the pipelines the drawer's sets create, which is what the tests
+  use to show that an unused feature builds nothing.
+- **Errors and limits.** Alpha-family blends only: another blend fails with `error.UnsupportedSpriteBlend`, as for any
+  particle layer; an unregistered id, or a straight blend on a custom material without a straight variant, fails with
+  `error.UnknownMaterial` as for sprites. A non-default material layer breaks
   a run like a sprite layer and counts a switch in `Stats.material_switches`; the frame digest includes the material of
   such a layer only, so frames without one digest as before. UI effect nodes (`UiParticles`) always draw the default.
 

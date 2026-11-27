@@ -233,7 +233,8 @@ Two extension points keep the module small and let a game add behaviour on the s
 and a **custom over-lifetime modifier**. Both are registered on the `System` by name, and effect data refers to them
 by name, so a `.zon` file (hot-reloaded like any other) can use them. `src/particles/hooks.zig` has the types and
 `src/particles/examples.zig` the samples: `Spiral` (shape), `Swirl` and `Turbulence` (modifiers). `fx-preview` registers
-them as `"spiral"`, `"swirl"` and `"shake"`.
+them as `"spiral"`, `"swirl"` and `"shake"`, and `host/tools/fx/hooked.zon` is an effect that uses a spiral shape and the shake
+modifier (about 2,000 live particles; it runs in the examples test and `fx-preview --check`).
 
 ```zig
 var spiral: particles.examples.Spiral = .{};
@@ -244,8 +245,8 @@ try system.registerModifier("swirl", swirl.hook());
 //             .over_lifetime = .{ .custom = "swirl", .custom_params = .{ 120, 0, 0, 0 } },
 ```
 
-A hook is `{ owner: *anyopaque, vtable: *const VTable }`, called with the owner first (the style of the host's
-`gpu.Hook`).
+A hook is `{ owner: *anyopaque, vtable: *const VTable }`, called with the owner first (the style of the host's hook kit,
+`host/src/gpu/hook.zig`).
 
 | Hook | Called | Receives | Returns |
 |---|---|---|---|
@@ -262,13 +263,21 @@ A hook is `{ owner: *anyopaque, vtable: *const VTable }`, called with the owner 
   shape behaves as `.point` (the particle spawns at the emitter, direction from `angle` and `spread`), an unknown modifier
   is not run. `validate` accepts any name of 1 to 32 bytes (the registry is a run-time fact, and a shared effect file
   must not fail to load in a tool that registered fewer hooks), but rejects `.custom` without a name and non-finite
-  `custom_params`. Check `stats.unknown_hooks` in a debug build.
+  `custom_params`. For a `.custom` shape, `radius`, `arc` and `size` only have to be finite (the hook reads them as it likes: an
+  arc of 540, a negative size), where the built-in shapes keep their ranges. Check `stats.unknown_hooks` in a debug build.
 - **Modifier step order.** Inside one `step`: emitters advance (clock, emission, spawns), every particle integrates
   (gravity, drag, over-lifetime velocity and radial, rotation), **then the modifiers run**, then dead particles are
   removed. A modifier therefore sees this step's age and the positions already integrated; a velocity it changes moves the
   particle from the next step on, and a particle that dies this step is still offered once. The column values are the
   *base* values; the built-in `over_lifetime` size, colour and alpha curves are applied when the instance is
   emitted, on top of what the modifier wrote.
+- **Hooks must not call into the `System`** (`play`, `stop`, `clear`, `step`, `emit`): it is mid-update while a hook runs. A debug
+  build panics; a release build ignores the call (`play` returns `Handle.none`, `emit` returns 0, `stop`, `clear` and `step` do
+  nothing). Reading the hook's own `Batch` and drawing from its `rng` is the whole interface.
+- **Modifier output is cleaned.** After each `apply` the system cleans that batch's particles only: a non-finite position,
+  velocity, rotation or colour channel becomes 0 and the size is `max(size, 0)` (non-finite counts as 0), like the shape hook's
+  offset and direction. Emitters without a hook pay nothing for this, and `emit` never sees NaN or infinity from a modifier. A
+  size of 0 is not drawn (the host adapter skips it).
 - **Determinism and cost.** Hooks take their randomness only from the `rng` they are handed, so one seed and one step
   sequence still give one result (the modifier's draws shift the emitter's later spawns, so keep a modifier's draw count
   independent of timing if you rely on that). The modifier pass is skipped entirely while no live emitter names a hook,

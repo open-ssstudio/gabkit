@@ -54,6 +54,8 @@ pub const ShapeSample = struct {
     dir: ?f32 = null,
 };
 
+/// A shape hook must not call into the `System` (`play`, `stop`, `clear`, `step`, `emit`): the system is mid-update. A debug build
+/// panics when it does; a release build ignores the call (`play` returns `Handle.none`, `emit` returns 0).
 pub const ShapeVTable = struct {
     sample: *const fn (owner: *anyopaque, c: *const ShapeContext) ShapeSample,
 };
@@ -114,6 +116,9 @@ pub const Batch = struct {
     }
 };
 
+/// A modifier hook must not call into the `System` either (same rule and consequences as `ShapeVTable`). It may read and write the
+/// `Batch`'s columns of its own particles and draw from `Batch.rng`; the system cleans what it wrote afterwards (non-finite
+/// position, velocity, rotation and colour become 0, the size is at least 0).
 pub const ModifierVTable = struct {
     /// Called once per step for each emitter that has live particles, after the built-in motion of the step (docs/particles.md
     /// "Step order"), before dead particles are removed.

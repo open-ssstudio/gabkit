@@ -15,13 +15,12 @@ layout(set=1,binding=0,std140) uniform Layer {
 };
 // ParticleInstance, 8 words: x, y, scale, rotation, region | flags << 16, tint rgba8, scale_y, reserved. Material
 // variant of sprite-particle.vert (this file; `reserved` bits 0..7 are the per-instance material weight, the role
-// SpriteInstance.flash plays for sprites). The region lookup, clamp, snap and order are textually identical to
-// sprite-particle.vert; keep the two in step.
+// SpriteInstance.flash plays for sprites).
 layout(set=0,binding=0,std430) readonly buffer Regions { uint regions[]; };
 layout(set=0,binding=1,std430) readonly buffer Instances { uint instances[]; };
 
-// The region lookup, clamp, snap and order below are textually identical to sprite-instanced.vert (an include would
-// change that shader's committed artifacts); keep the two in step.
+// Keep in step with both siblings: the region lookup, clamp, snap and order below are textually identical to
+// sprite-particle.vert and sprite-instanced.vert (an include would change their committed artifacts).
 const uint order[6] = uint[6](0u, 2u, 1u, 2u, 3u, 1u);
 
 // Mirrors snapScaledEdges in batch.zig.

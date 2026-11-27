@@ -171,9 +171,6 @@ pub const Set = struct {
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
         const instanced_vs = try shader(device, host.shaders.sprite_instanced_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, instanced_vs);
-        // Particle layers feed the same varyings from their own vertex shader, so the one fragment shader serves both.
-        const particle_vs = try shader(device, host.shaders.sprite_particle_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
-        defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);
         const pipes = &set.materials[slot];
         for (0..2) |array| for (0..2) |straight| {
             const code = switch (array * 2 + straight) {
@@ -188,9 +185,50 @@ pub const Set = struct {
             pipes.world[array][straight] = try create(device, vs, fs, format, blend, true);
             if (array == 1) {
                 pipes.instanced[straight] = try create(device, instanced_vs, fs, format, blend, false);
-                pipes.particles[straight] = try create(device, particle_vs, fs, format, blend, false);
             }
         };
+    }
+
+    /// Builds the particle-layer pipelines of material shader `slot` (`MaterialPipes.particles`): the array fragment shaders of
+    /// `desc` behind `sprite-particle-material.vert`, so one compiled material draws sprite layers and particle layers alike. Separate
+    /// from `addMaterial`: a game that never draws a material on a particle layer never pays for them. The drawer builds them at the
+    /// first frame boundary with such a layer (or `Drawer.prepareParticleMaterials`) and, once built, for every later material and
+    /// format. Needs the slot's `addMaterial` first. Once per slot; atomic.
+    pub fn addMaterialParticles(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, slot: usize, desc: materials.Desc) !void {
+        device_api.Guard.pipelineCreation();
+        std.debug.assert(set.materials[slot].world[0][0] != null);
+        const pipes = &set.materials[slot];
+        if (pipes.particles[0] != null) return;
+        errdefer set.removeMaterialParticles(device, slot);
+        const particle_vs = try shader(device, host.shaders.sprite_particle_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);
+        for (0..2) |straight| {
+            const code = if (straight == 1) (desc.fragment_straight_array orelse continue) else desc.fragment_array;
+            const fs = try shader(device, code, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, desc.samplers, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            const blend = if (straight == 1) over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA) else blendState(.alpha);
+            pipes.particles[straight] = try create(device, particle_vs, fs, format, blend, false);
+        }
+    }
+
+    /// `addMaterialParticles` for every material shader the registry holds (the built-ins and the custom ones). Slots that have it are kept.
+    pub fn initMaterialParticles(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, registry: *const materials.Registry) !void {
+        errdefer set.releaseMaterialParticles(device);
+        if (registry.builtin) try set.addMaterialParticles(device, format, 0, builtinMaterial());
+        for (registry.custom, 1..) |desc, slot| {
+            if (desc) |d| try set.addMaterialParticles(device, format, slot, d);
+        }
+    }
+
+    pub fn removeMaterialParticles(set: *Set, device: device_api.Device, slot: usize) void {
+        for (&set.materials[slot].particles) |*p| {
+            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            p.* = null;
+        }
+    }
+
+    pub fn releaseMaterialParticles(set: *Set, device: device_api.Device) void {
+        for (0..materials.shader_slots) |slot| set.removeMaterialParticles(device, slot);
     }
 
     /// Releases a slot built by `addMaterial` (also after it failed halfway).
@@ -204,10 +242,7 @@ pub const Set = struct {
             if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
             p.* = null;
         }
-        for (&pipes.particles) |*p| {
-            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
-            p.* = null;
-        }
+        set.removeMaterialParticles(device, slot);
     }
 
     /// Builds the post-processing pipelines of this set's format: the composite and the pixel-art upscale. (The bloom's are the built-in effect's,
@@ -394,6 +429,7 @@ fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUSha
         .{ .location = 6, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = @offsetOf(Vertex, "glyph") + 48 },
     };
     const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format, .blend_state = blend }};
+    device_api.bump(&device_api.counters.pipelines_created, 1);
     return sdl.SDL_CreateGPUGraphicsPipeline(device.handle, &.{
         .vertex_shader = vs,
         .fragment_shader = fs,

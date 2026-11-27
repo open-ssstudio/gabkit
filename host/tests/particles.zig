@@ -313,3 +313,33 @@ test "uiParticles splits each batch by blend in layer_blends order, in one scrat
     const cut = adapter.uiParticles(out[0..1], &small, &batches, fakeSet(straight), sheet, null);
     try std.testing.expectEqual(@as(usize, 1), cut.len);
 }
+
+test "what the particle system's modifier cleaning leaves (size 0, zero position and colour) draws nothing on both paths and stays finite" {
+    // `particles.System` zeroes non-finite modifier output and clamps sizes to 0 or more; the adapter must take such instances.
+    const set = fakeSet(premultiplied);
+    const zero_size = instance(0, 0, 0, 0, 0);
+    var cleaned = instance(1, 0, 0, 12, 0);
+    cleaned.color = .{ 0, 0, 0.5, 0 };
+    const list = [_]Instance{ zero_size, cleaned, instance(0, 5, 6, 8, 0.5) };
+
+    var records: [3]gpu.ParticleInstance = undefined;
+    const n = adapter.particleInstances(&records, &list, set, null, gpu.Blend.premultiplied_alpha);
+    // The zero-size instance is skipped, the others are kept.
+    try std.testing.expectEqual(@as(usize, 2), n);
+    for (records[0..n]) |r| {
+        for ([_]f32{ r.x, r.y, r.scale, r.rotation }) |v| try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(r.scale > 0);
+    }
+
+    var world: [3]gpu.World = undefined;
+    const w = adapter.world(&world, &list, set, texture, .{});
+    try std.testing.expectEqual(@as(usize, 3), w);
+    var drawn: usize = 0;
+    for (world[0..w]) |cmd| {
+        const dst = cmd.sprite.dst;
+        for ([_]f32{ dst.x, dst.y, dst.w, dst.h }) |v| try std.testing.expect(std.math.isFinite(v));
+        if (dst.w > 0 and dst.h > 0) drawn += 1;
+    }
+    // The world path draws the zero-size one as an empty quad: the same two visible particles as the particle layer.
+    try std.testing.expectEqual(n, drawn);
+}

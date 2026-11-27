@@ -1288,6 +1288,7 @@ test "the watcher reads the file only when its stamp changed" {
 // Hooks -------------------------------------------------------------------------------------------------------
 
 const hooks = p.hooks;
+const builtin = @import("builtin");
 
 /// Hashes every field of every instance (never the padding), for a golden.
 fn digest(list: []const Instance) u64 {
@@ -1479,6 +1480,33 @@ test "an unknown hook name plays without the hook, counts, and validate still ac
         try near(10, i.x, 1e-4);
         try near(10, i.y, 1e-4);
     }
+    // The rng stream is pinned too: an unknown shape draws exactly what a point draws, so the instances are identical to the same
+    // effect with `.kind = .point`, over a whole run (the modifier name is dropped so only the shape differs).
+    var as_custom = fx_missing;
+    as_custom.over_lifetime.custom = null;
+    as_custom.speed = .{ .range = .{ 10, 50 } };
+    as_custom.emission = .{ .rate = 40 };
+    as_custom.lifetime = .{ .range = .{ 0.4, 0.9 } };
+    as_custom.shape = .{ .kind = .custom, .custom = "nope", .radius = 40, .angle = -30, .spread = 50 };
+    var as_point = as_custom;
+    as_point.shape = .{ .kind = .point, .custom = "nope", .radius = 40, .angle = -30, .spread = 50 };
+    var a: [256]Instance = undefined;
+    var b: [256]Instance = undefined;
+    var sa = try newSystem(256, 4);
+    defer sa.deinit();
+    var sb = try newSystem(256, 4);
+    defer sb.deinit();
+    _ = sa.play(&as_custom, .{ 3, 4 }, .{ .seed = 11 });
+    _ = sb.play(&as_point, .{ 3, 4 }, .{ .seed = 11 });
+    run(&sa, 40, 1.0 / 64.0);
+    run(&sb, 40, 1.0 / 64.0);
+    const na = sa.emit(&a);
+    const nb = sb.emit(&b);
+    try testing.expect(na > 10);
+    try testing.expectEqualSlices(Instance, a[0..na], b[0..nb]);
+    try testing.expectEqual(@as(u64, 1), sa.stats.unknown_hooks);
+    try testing.expectEqual(@as(u64, 0), sb.stats.unknown_hooks);
+
     // validate does insist that a custom hook names something.
     fx_missing.shape.custom = null;
     try testing.expectError(error.InvalidEffect, p.validate(&fx_missing, .{}));
@@ -1506,12 +1534,15 @@ test "a sub-emitter child resolves its hooks through the same system" {
     defer s.deinit();
     var rigs: Rigs = .{};
     try rigs.register(&s);
+    var probe: Probe = .{};
+    try s.registerModifier("probe", .{ .owner = &probe, .vtable = &Probe.vtable });
     const child: Effect = .{
         .lifetime = .{ .constant = 1 },
         .speed = .{ .constant = 0 },
+        .size = .{ .constant = 16 },
         .emission = .{ .bursts = &.{.{ .count = 3 }} },
         .shape = .{ .kind = .custom, .custom = "spiral", .radius = 10, .arc = 90 },
-        .over_lifetime = .{ .custom = "shake", .custom_params = .{ 10, 0, 0, 0 } },
+        .over_lifetime = .{ .custom = "probe" },
     };
     const parent: Effect = .{
         .lifetime = .{ .constant = 1 },
@@ -1524,8 +1555,18 @@ test "a sub-emitter child resolves its hooks through the same system" {
     // Four parents were born, each played the child once: 12 child particles went through the spiral hook.
     try testing.expectEqual(@as(u64, 12), rigs.spiral.calls);
     try testing.expectEqual(@as(u64, 0), s.stats.unknown_hooks);
-    // The children (3 each) use the modifier too, which runs once per emitter per step.
+    // The children's modifier ran: the 4 child emitters (3 particles each) spawn at step 2 and are offered at steps 2 and 3, one batch
+    // per emitter per step, and each offer halved the base size 16.
+    try testing.expectEqual(@as(u32, 8), probe.calls);
+    try testing.expectEqual(@as(u64, 24), probe.seen);
     try testing.expectEqual(@as(usize, 16), s.count());
+    var out_c: [64]Instance = undefined;
+    const nc = s.emit(&out_c);
+    var quartered: usize = 0;
+    for (out_c[0..nc]) |i| {
+        if (@abs(i.size - 4) < 1e-4) quartered += 1;
+    }
+    try testing.expectEqual(@as(usize, 12), quartered);
     // A child that names a hook the system lacks counts it and plays on.
     var other = try newSystem(512, 64);
     defer other.deinit();
@@ -1656,4 +1697,190 @@ test "ZON effects name their hooks, and the example effect loads and validates" 
     try testing.expectEqualStrings("spiral", loaded.effect.shape.custom.?);
     try testing.expectEqualStrings("swirl", loaded.effect.over_lifetime.custom.?);
     try testing.expectEqual(@as(f32, 50), loaded.effect.over_lifetime.custom_params[0]);
+}
+
+/// Records the age of the first particle it is offered at each call, to pin the step order.
+const AgeProbe = struct {
+    ages: [16]f32 = undefined,
+    lifetime: f32 = 0,
+    n: usize = 0,
+
+    const vtable: hooks.ModifierVTable = .{ .apply = apply };
+
+    fn apply(owner: *anyopaque, b: *hooks.Batch) void {
+        const self: *AgeProbe = @ptrCast(@alignCast(owner));
+        if (self.n < self.ages.len) self.ages[self.n] = b.age[b.index[0]];
+        self.lifetime = b.lifetime[b.index[0]];
+        self.n += 1;
+    }
+};
+
+test "modifiers run after integration: the age includes this step, and a particle dying in a step is offered exactly once" {
+    var s = try newSystem(8, 2);
+    defer s.deinit();
+    var probe: AgeProbe = .{};
+    try s.registerModifier("age", .{ .owner = &probe, .vtable = &AgeProbe.vtable });
+    const one: Effect = .{
+        .duration = 1,
+        .lifetime = .{ .constant = 0.1 },
+        .speed = .{ .constant = 0 },
+        .emission = .{ .bursts = &.{.{ .count = 1 }} },
+        .over_lifetime = .{ .custom = "age" },
+    };
+    _ = s.play(&one, .{ 0, 0 }, .{});
+    const dt: f32 = 1.0 / 32.0;
+    run(&s, 12, dt);
+    // Spawned in step 1 and aged by that step's dt before the modifier saw it; offered at ages dt, 2dt, 3dt and 4dt = 0.125 >= 0.1,
+    // the step it dies in. It is removed right after: no fifth offer.
+    try testing.expectEqual(@as(usize, 4), probe.n);
+    for (0..4) |k| try near(dt * @as(f32, @floatFromInt(k + 1)), probe.ages[k], 1e-6);
+    try testing.expect(probe.ages[3] >= probe.lifetime and probe.ages[2] < probe.lifetime);
+    try testing.expectEqual(@as(usize, 0), s.count());
+}
+
+/// Writes garbage into everything it may.
+const Nasty = struct {
+    const vtable: hooks.ModifierVTable = .{ .apply = apply };
+
+    fn apply(_: *anyopaque, b: *hooks.Batch) void {
+        const nan = std.math.nan(f32);
+        const inf = std.math.inf(f32);
+        for (b.index, 0..) |i, k| {
+            switch (k % 4) {
+                0 => {
+                    b.x[i] = nan;
+                    b.vy[i] = inf;
+                    b.size[i] = nan;
+                },
+                1 => {
+                    b.y[i] = -inf;
+                    b.vx[i] = nan;
+                    b.size[i] = -5;
+                    b.rot[i] = inf;
+                },
+                2 => {
+                    b.size[i] = inf;
+                    b.color[i] = .{ nan, inf, 0.5, nan };
+                },
+                else => {},
+            }
+        }
+    }
+};
+
+const nasty_effect: Effect = .{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .constant = 5 },
+    .speed = .{ .constant = 10 },
+    .size = .{ .constant = 12 },
+    .emission = .{ .bursts = &.{.{ .count = 16 }} },
+    .over_lifetime = .{ .custom = "nasty" },
+};
+
+test "a modifier that writes NaN, infinity and negative sizes cannot put them in the output" {
+    var s = try newSystem(64, 4);
+    defer s.deinit();
+    var owner: u8 = 0;
+    try s.registerModifier("nasty", .{ .owner = &owner, .vtable = &Nasty.vtable });
+    // A second, unhooked emitter is untouched by the cleaning.
+    const clean: Effect = .{ .lifetime = .{ .constant = 5 }, .speed = .{ .constant = 0 }, .size = .{ .constant = 9 }, .emission = .{ .bursts = &.{.{ .count = 4 }} } };
+    _ = s.play(&nasty_effect, .{ 1, 2 }, .{});
+    _ = s.play(&clean, .{ 7, 7 }, .{});
+    run(&s, 5, 1.0 / 64.0);
+    var out: [64]Instance = undefined;
+    const n = s.emit(&out);
+    try testing.expectEqual(@as(usize, 20), n);
+    var nine: usize = 0;
+    for (out[0..n]) |i| {
+        for ([_]f32{ i.x, i.y, i.size, i.rotation, i.color[0], i.color[1], i.color[2], i.color[3] }) |v| try testing.expect(std.math.isFinite(v));
+        try testing.expect(i.size >= 0);
+        if (i.size == 9) nine += 1;
+    }
+    try testing.expectEqual(@as(usize, 4), nine);
+}
+
+/// Calls into the system from a modifier, to show the release behaviour and that the flag is set while a hook runs.
+const Reenter = struct {
+    sys: *System,
+    saw_flag: bool = false,
+    play_result: ?Handle = null,
+    emit_result: ?usize = null,
+    const Handle = p.Handle;
+
+    const vtable: hooks.ModifierVTable = .{ .apply = apply };
+
+    fn apply(owner: *anyopaque, b: *hooks.Batch) void {
+        _ = b;
+        const self: *Reenter = @ptrCast(@alignCast(owner));
+        self.saw_flag = self.sys.in_hook;
+        // A debug build panics on these calls, so only a release build exercises them.
+        if (builtin.mode == .debug) return;
+        var buf: [4]Instance = undefined;
+        self.play_result = self.sys.play(&nasty_effect, .{ 0, 0 }, .{});
+        self.emit_result = self.sys.emit(&buf);
+        self.sys.stop(.none, .{ .clear = true });
+        self.sys.clear();
+        self.sys.step(0.1);
+    }
+};
+
+test "the system is marked while a hook runs, and a hook that calls back is ignored in release builds" {
+    var s = try newSystem(64, 4);
+    defer s.deinit();
+    var re: Reenter = .{ .sys = &s };
+    try s.registerModifier("re", .{ .owner = &re, .vtable = &Reenter.vtable });
+    const fx_re: Effect = .{ .lifetime = .{ .constant = 5 }, .speed = .{ .constant = 0 }, .emission = .{ .bursts = &.{.{ .count = 3 }} }, .over_lifetime = .{ .custom = "re" } };
+    _ = s.play(&fx_re, .{ 0, 0 }, .{});
+    s.step(1.0 / 64.0);
+    try testing.expect(re.saw_flag);
+    try testing.expect(!s.in_hook);
+    try testing.expectEqual(@as(usize, 3), s.count());
+    if (builtin.mode != .debug) {
+        try testing.expect(re.play_result.?.isNone());
+        try testing.expectEqual(@as(usize, 0), re.emit_result.?);
+        try testing.expectEqual(@as(u32, 1), s.emitterCount());
+    }
+}
+
+test "a custom shape may use an arc beyond 360 degrees, and validate only asks for finite fields" {
+    var s = try newSystem(256, 4);
+    defer s.deinit();
+    var spiral: p.examples.Spiral = .{};
+    try s.registerShape("spiral", spiral.hook());
+    const wide: Effect = .{
+        .lifetime = .{ .constant = 5 },
+        .speed = .{ .constant = 0 },
+        .emission = .{ .bursts = &.{.{ .count = 80 }} },
+        .shape = .{ .kind = .custom, .custom = "spiral", .radius = 50, .arc = 540, .angle = 0, .size = .{ 0, -3 } },
+    };
+    try p.validate(&wide, .{});
+    _ = s.play(&wide, .{ 0, 0 }, .{});
+    s.step(1.0 / 64.0);
+    var out: [256]Instance = undefined;
+    const n = s.emit(&out);
+    try testing.expectEqual(@as(usize, 80), n);
+    var past_half_turn: usize = 0;
+    for (out[0..n]) |i| {
+        const r = @sqrt(i.x * i.x + i.y * i.y);
+        try testing.expect(r <= 50.01);
+        if (r < 1) continue;
+        // Angle (degrees) = 540 * r / 50 along the arm: compare directions, so wrapping is harmless.
+        const arm = (540.0 * r / 50.0) * std.math.pi / 180.0;
+        try near(@cos(arm), i.x / r, 2e-3);
+        try near(@sin(arm), i.y / r, 2e-3);
+        if (r > 50.0 * 360.0 / 540.0) past_half_turn += 1;
+    }
+    // A third of the arm lies beyond one full turn: a clamped 360 arc would not reach there.
+    try testing.expect(past_half_turn > 10);
+    // Built-in shapes keep their ranges; a custom one still refuses non-finite fields.
+    var bad = wide;
+    bad.shape.kind = .circle;
+    try testing.expectError(error.InvalidEffect, p.validate(&bad, .{}));
+    bad = wide;
+    bad.shape.arc = std.math.nan(f32);
+    try testing.expectError(error.InvalidEffect, p.validate(&bad, .{}));
+    bad = wide;
+    bad.shape.radius = std.math.inf(f32);
+    try testing.expectError(error.InvalidEffect, p.validate(&bad, .{}));
 }

@@ -146,10 +146,18 @@ fn validateAt(effect: *const Effect, c: Ctx, depth: usize) Error!void {
     }
 
     const sh = f.shape;
-    try c.min("shape.radius", sh.radius, 0);
-    if (!(sh.arc > 0 and sh.arc <= 360)) return c.fail("shape.arc", "must be in (0, 360]");
-    try c.min("shape.size", sh.size[0], 0);
-    try c.min("shape.size", sh.size[1], 0);
+    if (sh.kind == .custom) {
+        // The hook reads these as it likes (an arc of 540 degrees, a negative size), so only finiteness is required.
+        try c.finite("shape.radius", sh.radius);
+        try c.finite("shape.arc", sh.arc);
+        try c.finite("shape.size", sh.size[0]);
+        try c.finite("shape.size", sh.size[1]);
+    } else {
+        try c.min("shape.radius", sh.radius, 0);
+        if (!(sh.arc > 0 and sh.arc <= 360)) return c.fail("shape.arc", "must be in (0, 360]");
+        try c.min("shape.size", sh.size[0], 0);
+        try c.min("shape.size", sh.size[1], 0);
+    }
     try c.min("shape.length", sh.length, 0);
     try c.finite("shape.angle", sh.angle);
     if (!(sh.spread >= 0 and sh.spread <= 360)) return c.fail("shape.spread", "must be in 0..360");

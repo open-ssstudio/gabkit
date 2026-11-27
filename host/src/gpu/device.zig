@@ -45,6 +45,9 @@ pub const Counters = struct {
     texture_bytes_created: u64 = 0,
     /// Counts only buffers created through `Device.buffer` and `Device.transfer`. Direct `SDL_CreateGPUBuffer` calls are excluded.
     buffers_created: u64 = 0,
+    /// Graphics pipelines created by the drawer's sprite, glyph, material, mask and particle sets (`pipeline.create`): a game that never
+    /// asks for an opt-in feature (masks, particle materials) creates none of that feature's.
+    pipelines_created: u64 = 0,
     /// GPU creates or submits attempted inside the compose window outside a frame boundary, or a texture created while
     /// one of our command buffers was being recorded: a bug in the caller.
     violations: u64 = 0,

@@ -13,6 +13,7 @@
 //! same seed, play sequence and `dt` sequence give identical instances.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const anim = @import("gk_anim");
 const collections = @import("gk_collections");
 const Rng = @import("gk_rng").Rng;
@@ -157,6 +158,16 @@ pub const System = struct {
     modifiers: hooks.Registry(hooks.ModifierHook, hooks.max_modifiers) = .{},
     /// Some emitter played with a modifier since the last step that found none alive: a step without hooks skips the pass entirely.
     modifiers_active: bool = false,
+    /// True while a hook runs. Hooks must not call into the system: `play`, `stop`, `clear`, `step` and `emit` panic in a debug
+    /// build and do nothing in a release build (`play` returns `Handle.none`, `emit` returns 0).
+    in_hook: bool = false,
+
+    /// Re-entrancy guard of the public calls that mutate or read the pools.
+    fn reentered(s: *const System, comptime what: []const u8) bool {
+        if (!s.in_hook) return false;
+        if (builtin.mode == .debug) @panic("particles: a hook called System." ++ what ++ "; hooks must not call into the System");
+        return true;
+    }
 
     pub fn init(gpa: Allocator, o: Options) Allocator.Error!System {
         var s: System = .{ .gpa = gpa, .rng = Rng.init(o.seed), .sprites = o.sprites, .max_emitters = o.max_emitters };
@@ -192,6 +203,7 @@ pub const System = struct {
     /// Starts `effect` at `at`. The effect must outlive its emitters (and its sub-emitters' emitters). Returns
     /// `Handle.none` when the emitter pool is full.
     pub fn play(s: *System, effect: *const Effect, at: [2]f32, o: PlayOptions) Handle {
+        if (s.reentered("play")) return Handle.none;
         return s.playAt(effect, at, o, 0);
     }
 
@@ -244,6 +256,7 @@ pub const System = struct {
 
     /// Stops emitting. The effect's particles finish, or vanish with `.clear`. A stale handle is ignored.
     pub fn stop(s: *System, h: Handle, o: StopOptions) void {
+        if (s.reentered("stop")) return;
         const em = s.emitters.getPtr(h) catch return;
         em.emitting = false;
         if (!o.clear) return;
@@ -285,11 +298,13 @@ pub const System = struct {
 
     /// Removes every emitter and particle.
     pub fn clear(s: *System) void {
+        if (s.reentered("clear")) return;
         s.particles.len = 0;
         s.emitters.clear();
     }
 
     pub fn step(s: *System, dt: f32) void {
+        if (s.reentered("step")) return;
         if (!(dt > 0)) return;
         s.step_id +%= 1;
         var i: u32 = 0;
@@ -455,7 +470,9 @@ pub const System = struct {
             .line => px = (ua - 0.5) * sh.length,
             .custom => if (em.shape_hook != 0) {
                 const hook = s.shapes.hooks[em.shape_hook - 1];
+                s.in_hook = true;
                 const out = hook.vtable.sample(hook.owner, &.{ .rng = r, .scale = sc, .shape = &sh, .time = tn, .u = .{ ua, ub }, .jitter = jitter });
+                s.in_hook = false;
                 px = if (std.math.isFinite(out.x)) out.x else 0;
                 py = if (std.math.isFinite(out.y)) out.y else 0;
                 if (out.dir) |d| dir = if (std.math.isFinite(d)) d else dir;
@@ -642,7 +659,27 @@ pub const System = struct {
                 .params = em.effect.over_lifetime.custom_params,
                 .rng = &em.rng,
             };
+            s.in_hook = true;
             hook.vtable.apply(hook.owner, &batch);
+            s.in_hook = false;
+            sanitize(&batch);
+        }
+    }
+
+    /// Cleans what a modifier wrote, for this emitter's particles only: non-finite position, velocity, rotation and colour become 0
+    /// and the size is at least 0 (NaN counts as 0), like the shape hook's output.
+    fn sanitize(b: *const hooks.Batch) void {
+        for (b.index) |i| {
+            if (!std.math.isFinite(b.x[i])) b.x[i] = 0;
+            if (!std.math.isFinite(b.y[i])) b.y[i] = 0;
+            if (!std.math.isFinite(b.vx[i])) b.vx[i] = 0;
+            if (!std.math.isFinite(b.vy[i])) b.vy[i] = 0;
+            if (!std.math.isFinite(b.rot[i])) b.rot[i] = 0;
+            b.size[i] = if (b.size[i] > 0 and std.math.isFinite(b.size[i])) b.size[i] else 0;
+            const c = &b.color[i];
+            inline for (0..4) |k| {
+                if (!std.math.isFinite(c[k])) c[k] = 0;
+            }
         }
     }
 
@@ -662,6 +699,7 @@ pub const System = struct {
     /// Cost: the live emitters are sorted (few), the particles are grouped by emitter with a counting pass, and only
     /// a group whose effect sorts is ordered, as plain integers (age rank in the high half, particle index low).
     pub fn emit(s: *System, out: []Instance) usize {
+        if (s.reentered("emit")) return 0;
         const n = s.particles.len;
         if (n == 0) return 0;
         if (out.len == 0) {

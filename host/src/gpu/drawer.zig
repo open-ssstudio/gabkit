@@ -433,6 +433,15 @@ pub const Frame = struct {
     /// Optional caller clock and per-submit CPU timing output, in nanoseconds.
     profile: ?*Profile = null,
 
+    /// True when a particle layer draws a non-default material: the only frames that need the particle-material pipelines.
+    fn hasMaterialParticles(frame: Frame) bool {
+        for (frame.layers) |layer| switch (layer) {
+            .particles => |particles| if (particles.material.id != .default) return true,
+            else => {},
+        };
+        return false;
+    }
+
     /// True when a UI layer carries a mask table.
     fn hasMasks(frame: Frame) bool {
         if (frame.ui_mask_table.len != 0) return true;
@@ -1392,6 +1401,10 @@ pub const Drawer = struct {
     /// The masked particle pipelines exist too (`pipeline.Set.initMaskedParticles`); built on the first frame that needs
     /// them, or by `prepareMasks`.
     mask_particles_ready: bool = false,
+    /// The particle-layer material pipelines exist (`pipeline.Set.addMaterialParticles`): built at the first frame boundary with a
+    /// particle layer that has a non-default material, or by `prepareParticleMaterials`; from then on every later material and
+    /// format gets them at creation.
+    material_particles_ready: bool = false,
     /// The 3D state: meshes, pipelines (built when a `scene3d` layer first appears), depth targets, the frame's scenes.
     scene: s3.State = undefined,
     /// UI 3D views already given a pass this frame.
@@ -1628,6 +1641,7 @@ pub const Drawer = struct {
         if (options.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
         // A boot frame with a masked UI layer builds the mask pipelines here, off the first real frame.
         if (options.frame) |boot| try drawer.ensureMasks(boot);
+        if (options.frame) |boot| try drawer.ensureParticleMaterials(boot);
         _ = try drawer.pipelinesForFormat(format);
         drawer.refreshComposites();
         if (options.frame) |boot| try drawer.ensureScene3d(boot, format);
@@ -3281,6 +3295,7 @@ pub const Drawer = struct {
         if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
         if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format);
         if (drawer.mask_particles_ready) try set.initMaskedParticles(drawer.device, postfx.hdr_format);
+        if (drawer.material_particles_ready) try set.initMaterialParticles(drawer.device, postfx.hdr_format, &drawer.materials);
         // A scene3d layer inside the post_world bracket renders into the RGBA16F world target.
         if (drawer.scene.ready) try drawer.scene.build(drawer.device, postfx.hdr_format);
         drawer.hdr_pipelines = set;
@@ -4160,6 +4175,7 @@ pub const Drawer = struct {
         try drawer.queueFrameText(frame.text);
         if (drawer.device.handle != target.device.handle) return error.WrongDevice;
         try drawer.ensureMasks(frame);
+        try drawer.ensureParticleMaterials(frame);
         try drawer.ensureScene3d(frame, null);
         const ready = Profile.mark(prof, .setup, .prepare, start);
         return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, prof, drawer.pipelines, ready);
@@ -4177,6 +4193,7 @@ pub const Drawer = struct {
         }
         try drawer.queueFrameText(frame.text);
         try drawer.ensureMasks(frame);
+        try drawer.ensureParticleMaterials(frame);
         const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
         drawer.refreshComposites();
         try drawer.ensureScene3d(frame, drawer.swapchain_format);
@@ -4380,16 +4397,54 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         const desc = custom orelse pipeline.builtinMaterial();
+        const particles = drawer.material_particles_ready;
         try drawer.pipelines.addMaterial(drawer.device, dev.rgba, slot, desc);
         errdefer drawer.pipelines.removeMaterial(drawer.device, slot);
+        if (particles) try drawer.pipelines.addMaterialParticles(drawer.device, dev.rgba, slot, desc);
         if (drawer.hdr_ready) try drawer.hdr_pipelines.addMaterial(drawer.device, postfx.hdr_format, slot, desc);
         errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.removeMaterial(drawer.device, slot);
+        if (drawer.hdr_ready and particles) try drawer.hdr_pipelines.addMaterialParticles(drawer.device, postfx.hdr_format, slot, desc);
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) {
             drawer.swapchain_pipelines.addMaterial(drawer.device, drawer.swapchain_format, slot, desc) catch |err| {
                 drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
                 return err;
             };
+            if (particles) drawer.swapchain_pipelines.addMaterialParticles(drawer.device, drawer.swapchain_format, slot, desc) catch |err| {
+                drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
+                return err;
+            };
         }
+    }
+
+    /// Builds the particle-layer material pipelines (`ParticleLayer.material`) at the first frame boundary whose frame has a
+    /// particle layer with a non-default material, in every pipeline set the drawer has; later sets and materials get them at
+    /// creation. Never mid-frame: this runs at the top of `render`, `present` and `warm`, under `Boundary`. A game that draws
+    /// materials on particle layers calls `prepareParticleMaterials` at a loading screen instead.
+    fn ensureParticleMaterials(drawer: *Drawer, frame: Frame) !void {
+        if (drawer.headless or drawer.material_particles_ready or !frame.hasMaterialParticles()) return;
+        try drawer.buildParticleMaterials();
+    }
+
+    /// Builds the particle-layer material pipelines now, for every material registered so far and, from then on, every later one,
+    /// so a loading screen pays for them instead of the first frame that draws a material on a particle layer. Frame boundary only:
+    /// inside the compose window it fails with `error.ParticleMaterialsPreparedWhileComposing`. Idempotent; a no-op on a headless
+    /// drawer. A game that never draws a material on a particle layer never builds them (no pipelines, no cost).
+    pub fn prepareParticleMaterials(drawer: *Drawer) !void {
+        if (dev.Guard.composing()) return error.ParticleMaterialsPreparedWhileComposing;
+        if (drawer.headless or drawer.material_particles_ready) return;
+        try drawer.buildParticleMaterials();
+    }
+
+    fn buildParticleMaterials(drawer: *Drawer) !void {
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.pipelines.initMaterialParticles(drawer.device, dev.rgba, &drawer.materials);
+        errdefer drawer.pipelines.releaseMaterialParticles(drawer.device);
+        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMaterialParticles(drawer.device, postfx.hdr_format, &drawer.materials);
+        errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseMaterialParticles(drawer.device);
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+            try drawer.swapchain_pipelines.initMaterialParticles(drawer.device, drawer.swapchain_format, &drawer.materials);
+        drawer.material_particles_ready = true;
     }
 
     /// Builds the soft-mask pipelines and the dummy array texture at the first frame boundary with a masked UI layer, in
@@ -4905,6 +4960,7 @@ pub const Drawer = struct {
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format);
             if (drawer.masks_ready) try next.initMasked(drawer.device, format);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
+            if (drawer.material_particles_ready) try next.initMaterialParticles(drawer.device, format, &drawer.materials);
             if (drawer.scene.ready) try drawer.scene.build(drawer.device, format);
             drawer.swapchain_pipelines.deinit(drawer.device);
             drawer.swapchain_pipelines = next;

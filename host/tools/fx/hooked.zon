@@ -1,0 +1,33 @@
+// A hooked effect: the sample spiral spawn shape and the shake modifier (src/particles/examples.zig; fx-preview registers them as
+// "spiral" and "shake"), with most built-in modules on as well. About 2,000 live particles; a check, not a look.
+.{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .range = .{ 0.9, 1.1 } },
+    .speed = .{ .range = .{ 40, 160 } },
+    .size = .{ .range = .{ 10, 24 } },
+    .rotation = .{ .range = .{ 0, 360 } },
+    .color = .{ .gradient = .{
+        .{ 0, 1, 0.9, 0.5, 1 },
+        .{ 1, 0.5, 0.8, 1, 1 },
+    } },
+    .gravity = .{ 0, 60 },
+    .drag = 0.5,
+    .emission = .{ .rate = 2000 },
+    .shape = .{ .kind = .custom, .custom = "spiral", .radius = 60, .arc = 360, .size = .{ 8, 0 } },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 0.5 }, .{ 0.3, 1 }, .{ 1, 0.2 } } },
+        .alpha = .{ .curve = .{ .{ 0, 0 }, .{ 0.15, 1 }, .{ 1, 0 } } },
+        .color = .{ .gradient = .{
+            .{ 0, 1, 1, 1, 1 },
+            .{ 1, 1, 0.6, 0.6, 1 },
+        } },
+        .radial = .{ .constant = 30 },
+        .custom = "shake",
+        .custom_params = .{ 300, 0, 0, 0 },
+        .angular_velocity = .{ .range = .{ -120, 120 } },
+    },
+    .texture = .{ .clip = "twinkle", .play = .fps, .fps = 8, .random_start = true },
+    .renderer = .{ .blend = .additive, .sort = .oldest_first },
+    .max_particles = 4096,
+}

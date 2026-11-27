@@ -3595,6 +3595,132 @@ test "headless drawer batches particle materials and digests them only when pres
     try std.testing.expectError(error.UnknownMaterial, headless.prepare(64, 64, .{ .layers = &.{.{ .particles = layer }} }));
 }
 
+const rotated_particles = [_]gpu.ParticleInstance{
+    .{ .x = 30, .y = 34, .scale = 1.5, .region = 0, .rotation = 0.6, .tint = tintOf(255, 200, 150, 255) },
+    .{ .x = 64, .y = 60, .scale = 1, .region = 1, .rotation = std.math.pi / 2.0, .flags = gpu.ParticleInstance.flip_x },
+    .{ .x = 36, .y = 74, .scale = 2, .scale_y = 1.2, .region = 3, .rotation = -1.1, .tint = tintOf(120, 255, 200, 200) },
+};
+
+test "a rotated particle under an outline material, which grows the quad by its pad, covers what the world quad covers" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 8 });
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    var targets = try materialTargets(device);
+    defer for (&targets) |*t| t.deinit();
+    const outline: gpu.Material = .outline(.{ .r = 0, .g = 255, .b = 255, .a = 255 }, 2);
+    try std.testing.expect(outline.pad > 0);
+    const plain: gpu.ParticleLayer = .{ .sheet = sheet, .instances = &rotated_particles, .filter = .linear };
+    var layer = plain;
+    layer.material = outline;
+    try expectParticlesMatchWorld(&drawer, &targets[0], &targets[1], sheet, &.{layer}, "rotated outline", 8, 0);
+    // The pad shows: the outlined layer covers clearly more pixels than the same instances without it, and the ring is the material's colour.
+    var with: [target_pixels]u8 = undefined;
+    var without: [target_pixels]u8 = undefined;
+    _ = try renderPixels(&drawer, &targets[0], &.{.{ .particles = layer }}, &with);
+    _ = try renderPixels(&drawer, &targets[0], &.{.{ .particles = plain }}, &without);
+    try std.testing.expect(coveredPixels(&with) > coveredPixels(&without) + 40);
+    var ring: usize = 0;
+    for (0..with.len / 4) |i| {
+        const px = with[i * 4 ..][0..4];
+        if (px[0] < 60 and px[1] > 200 and px[2] > 200) ring += 1;
+    }
+    try std.testing.expect(ring > 30);
+}
+
+fn particleMaterialRig(device: gpu.Device) !gpu.Drawer {
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 8 });
+    errdefer drawer.deinit();
+    try drawer.enableMaterials();
+    return drawer;
+}
+
+fn drawMaterialParticles(drawer: *gpu.Drawer, target: gpu.Offscreen, sheet: gpu.SpriteSheet, material: gpu.Material) !void {
+    const layer: gpu.ParticleLayer = .{ .sheet = sheet, .instances = &material_particles, .filter = .point, .material = material };
+    _ = try drawer.render(target, .{ .clear = particle_clear, .layers = &.{.{ .particles = layer }} });
+    try drawer.wait();
+}
+
+test "particle-material pipelines are opt-in: a game that never draws one builds none, and the first frame builds them at the boundary" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const violations = gpu.gpu_counters.violations;
+    const before = gpu.gpu_counters.pipelines_created;
+    var drawer = try particleMaterialRig(device);
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    const checker = try drawer.registerMaterial(.{ .name = "checker", .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .fragment_straight = host.shaders.checker_straight, .fragment_straight_array = host.shaders.checker_straight_array, .abi = gpu.material_abi, .samplers = 1 });
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    const sprite_only = gpu.gpu_counters.pipelines_created;
+    // Per format a material shader with all four variants builds 4 world pipelines and 2 instanced ones, the built-ins and the checker
+    // alike: 12 for the RGBA8 set. Nothing here is a particle pipeline.
+    try std.testing.expect(sprite_only - before >= 12);
+    try std.testing.expect(!drawer.material_particles_ready);
+    for (drawer.pipelines.materials) |m| for (m.particles) |p| try std.testing.expect(p == null);
+
+    // Frames without a particle material, and sprite materials, build nothing.
+    const layer: gpu.ParticleLayer = .{ .sheet = sheet, .instances = &material_particles, .filter = .point };
+    _ = try drawer.render(target, .{ .layers = &.{.{ .particles = layer }} });
+    try std.testing.expectEqual(sprite_only, gpu.gpu_counters.pipelines_created);
+    try std.testing.expect(!drawer.material_particles_ready);
+
+    // The first frame with a particle material builds them (built-ins and the checker: 2 each) at the frame boundary, not mid-frame.
+    try drawMaterialParticles(&drawer, target, sheet, .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 1));
+    try std.testing.expect(drawer.material_particles_ready);
+    try std.testing.expectEqual(sprite_only + 4, gpu.gpu_counters.pipelines_created);
+    try std.testing.expect(drawer.pipelines.materials[0].particles[0] != null and drawer.pipelines.materials[0].particles[1] != null);
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+    // Later frames build nothing, and a material registered later gets its own on registration.
+    const built = gpu.gpu_counters.pipelines_created;
+    try drawMaterialParticles(&drawer, target, sheet, .custom(checker, CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null));
+    try std.testing.expectEqual(built, gpu.gpu_counters.pipelines_created);
+    const late = try drawer.registerMaterial(.{ .name = "late", .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .abi = gpu.material_abi, .samplers = 1 });
+    // No straight variants: 3 sprite pipelines and 1 particle pipeline.
+    try std.testing.expectEqual(built + 4, gpu.gpu_counters.pipelines_created);
+    try drawMaterialParticles(&drawer, target, sheet, .custom(late, CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null));
+    try std.testing.expectEqual(built + 4, gpu.gpu_counters.pipelines_created);
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+}
+
+test "prepareParticleMaterials builds them at a frame boundary, refuses inside the compose window, and the first frame then builds nothing" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const violations = gpu.gpu_counters.violations;
+    var drawer = try particleMaterialRig(device);
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+
+    gpu.Guard.compose_open = true;
+    try std.testing.expectError(error.ParticleMaterialsPreparedWhileComposing, drawer.prepareParticleMaterials());
+    gpu.Guard.compose_open = false;
+    try std.testing.expect(!drawer.material_particles_ready);
+
+    const before = gpu.gpu_counters.pipelines_created;
+    try drawer.prepareParticleMaterials();
+    try std.testing.expect(drawer.material_particles_ready);
+    try std.testing.expectEqual(before + 2, gpu.gpu_counters.pipelines_created); // the built-ins' premultiplied and straight pair
+    try drawer.prepareParticleMaterials(); // idempotent
+    try std.testing.expectEqual(before + 2, gpu.gpu_counters.pipelines_created);
+
+    try drawMaterialParticles(&drawer, target, sheet, .grayscale(0.5));
+    try std.testing.expectEqual(before + 2, gpu.gpu_counters.pipelines_created);
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+}
+
 const CheckerParams = extern struct { a: [4]f32, b: [4]f32, cell: [4]f32 };
 
 test "a custom material shader built through shaders.sh draws on both paths" {
