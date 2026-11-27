@@ -103,7 +103,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
     defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch {
@@ -675,7 +675,7 @@ test "Fight-shaped warm covers world and UI textures and offscreen passes with d
     try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
     defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch {
@@ -1491,7 +1491,7 @@ fn expectCachedFrame(cached: *gpu.Drawer, reference: *gpu.Drawer, ct: *gpu.Offsc
 
 test "cached UI prefix matches uncached frames through atlas growth and recovery" {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -1911,7 +1911,7 @@ test "sprite layer matches world sprites, skips resident instances and survives 
     try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
     defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -2255,7 +2255,7 @@ fn tintOf(r: u8, g: u8, b: u8, a: u8) u32 {
 
 test "particle layer: rotation, tint, flip, scale_y, blends, order and bad input" {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -2461,7 +2461,7 @@ test "particle layer allocates nothing per warm frame and leaves sprite residenc
     try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
     defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -2572,7 +2572,7 @@ test "headless drawer batches a cached UI layer and world sprites without a GPU"
 
 test "a reloadable texture swaps pixels and size at a frame boundary, keeps its handle and creates nothing mid-frame" {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -2665,7 +2665,7 @@ test "a reloadable texture swaps pixels and size at a frame boundary, keeps its 
 
 test "textures requested while composing wait for the frame boundary, draw like eager ones and cost one submit" {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -2794,7 +2794,7 @@ test "textures requested while composing wait for the frame boundary, draw like 
 test "the profiler reports a frame's draws, uploads, command buffers and textures, and times the fence" {
     if (!host.profiler.enabled) return error.SkipZigTest;
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -2909,7 +2909,7 @@ const RoundTrip = struct {
 
 fn patchDevice() !gpu.Device {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     errdefer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -3031,7 +3031,7 @@ test "SDL Vulkan patch: textures destroyed while pending leave the list empty an
 
 test "deferred uploads start 16-byte aligned, and a texture that cannot be created draws as a solid without failing the frame" {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -3078,7 +3078,7 @@ test "deferred uploads start 16-byte aligned, and a texture that cannot be creat
 
 test "a deferred burst that cannot be staged marks its textures failed instead of failing every frame" {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
@@ -3316,7 +3316,7 @@ fn expectMaterialPixels(label: []const u8, case: MaterialCase, weight: u8, pixel
 
 fn materialDevice() !gpu.Device {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     return gpu.Device.init() catch {
         sdl.SDL_Quit();

@@ -1064,7 +1064,7 @@ test "SDL callbacks deliver lifecycle events before returning and route only the
     };
     const C = Callbacks(Fake);
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     const window = sdl.SDL_CreateWindow("Lifecycle test", 128, 64, sdl.SDL_WINDOW_HIDDEN) orelse return error.WindowInit;
@@ -1248,7 +1248,7 @@ test "keyboard events, editing keys, the keyboard inset and the clipboard reach 
     };
     const C = Callbacks(Fake);
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     const window = sdl.SDL_CreateWindow("Keyboard test", 128, 64, sdl.SDL_WINDOW_HIDDEN) orelse return error.WindowInit;
@@ -1342,7 +1342,7 @@ fn AgentRig(comptime Game: type) type {
 
         fn init(rig: *@This(), policy: input.Config) !void {
             sdl.SDL_SetMainReady();
-            try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+            try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
             try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
             errdefer sdl.SDL_Quit();
             rig.window = sdl.SDL_CreateWindow("Agent rig", 128, 64, sdl.SDL_WINDOW_HIDDEN) orelse return error.WindowInit;

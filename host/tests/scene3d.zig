@@ -16,7 +16,7 @@ pub const size = 128;
 
 pub fn gpuDevice() !gpu.Device {
     sdl.SDL_SetMainReady();
-    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     return gpu.Device.init() catch {
         sdl.SDL_Quit();

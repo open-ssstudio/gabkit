@@ -7,7 +7,7 @@ pub fn run(allocator: std.mem.Allocator) !void {
     const width = 100;
     const height = 50;
     const count = width * height;
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
     defer device.deinit();

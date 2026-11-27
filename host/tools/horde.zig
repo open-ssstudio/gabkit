@@ -888,7 +888,7 @@ const Demo = struct {
 };
 
 fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch {
@@ -994,7 +994,7 @@ fn timeFrames(demo: *Demo, target: gpu.Offscreen, n: usize) !f64 {
 /// `--check --post`: the scene at every tier. Zero allocation per frame once warm, the documented pass counts, and the
 /// price of each stage by differential timing (draw the same frozen frame with a stage on and off).
 fn runPostCheck(init: std.process.Init, count: usize) !void {
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch {
@@ -1068,7 +1068,7 @@ fn runPostCheck(init: std.process.Init, count: usize) !void {
 /// `--check --lights`: the night at every tier. Zero allocation per frame once warm, the documented pass counts, the
 /// light target's size, and the price of the lights by differential timing (the same frozen frame with lighting off).
 fn runLightCheck(init: std.process.Init, count: usize, with_post: bool, post_tier: ?gpu.PostQuality) !void {
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch {
@@ -1127,7 +1127,7 @@ fn runLightCheck(init: std.process.Init, count: usize, with_post: bool, post_tie
 }
 
 fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = try gpu.Device.init();
@@ -1155,7 +1155,7 @@ fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
 }
 
 fn runVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = try gpu.Device.init();

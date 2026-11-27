@@ -550,7 +550,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         else => error.InvalidArguments,
     };
     if (chosen == .bench) return bench(a);
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
     defer device.deinit();
@@ -828,7 +828,7 @@ const Cards = struct {
 
 fn runCards(init: std.process.Init, mode: Mode, t: ?f32, seconds: f32) !void {
     const a = init.gpa;
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
     defer device.deinit();

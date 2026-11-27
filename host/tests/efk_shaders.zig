@@ -233,7 +233,7 @@ fn expectPipeline(device: host.gpu.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_
 
 test "Effekseer shaders create on the host GPU device" {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
     var device = host.gpu.Device.init() catch {

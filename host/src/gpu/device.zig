@@ -23,8 +23,10 @@ fn headless() bool {
     if (std.mem.eql(u8, std.mem.span(driver), "offscreen") or std.mem.eql(u8, std.mem.span(driver), "dummy")) return true;
     var count: c_int = 0;
     const windows = sdl.SDL_GetWindows(&count);
-    sdl.SDL_free(@ptrCast(windows));
-    return count == 0;
+    defer sdl.SDL_free(@ptrCast(windows));
+    // A hidden window cannot show the default assertion box (macOS tools run hidden Cocoa windows, see `GK_HEADLESS_VIDEO_DRIVER`).
+    for (0..@intCast(count)) |i| if (sdl.SDL_GetWindowFlags(windows[i]) & sdl.SDL_WINDOW_HIDDEN == 0) return false;
+    return true;
 }
 
 fn assertionHandler(data: [*c]const sdl.SDL_AssertData, userdata: ?*anyopaque) callconv(.c) sdl.SDL_AssertState {

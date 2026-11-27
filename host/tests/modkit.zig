@@ -9,7 +9,7 @@ const hp = gpu.hookpost;
 /// An offscreen GPU device (a skipped test when the machine has none); pair with `sdl.SDL_Quit()` and `device.deinit()`.
 pub fn gpuDevice() !gpu.Device {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     return gpu.Device.init() catch {
         sdl.SDL_Quit();

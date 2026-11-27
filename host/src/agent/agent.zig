@@ -843,7 +843,7 @@ fn writeShot(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.F
 /// Headless runs prefer Mesa's lavapipe: a software rasteriser claims the offscreen window's swapchain on any machine
 /// and renders the same pixels everywhere. Only when the user has not chosen a Vulkan driver. Call before SDL starts.
 pub fn applyHeadless() void {
-    _ = sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE);
+    _ = sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE);
     _ = sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE);
     if (@import("builtin").os.tag != .linux) return;
     if (sdl.SDL_getenv("VK_DRIVER_FILES") != null or sdl.SDL_getenv("VK_ICD_FILENAMES") != null) return;

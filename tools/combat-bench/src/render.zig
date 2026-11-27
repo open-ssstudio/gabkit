@@ -37,7 +37,7 @@ pub const Renderer = struct {
 
     /// Opens the default adapter with no window. The renderer owns the device.
     pub fn offscreen(a: Allocator, io: std.Io) !*Renderer {
-        _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+        _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
         if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
         var device = try gpu.Device.init();
         errdefer device.deinit();

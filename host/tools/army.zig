@@ -732,7 +732,7 @@ fn offscreenView(d: *const Demo, frame: usize, frames: usize) View {
 }
 
 fn runCheck(init: std.process.Init, opts: Options) !void {
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch {
@@ -851,7 +851,7 @@ fn runCheck(init: std.process.Init, opts: Options) !void {
 }
 
 fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = try gpu.Device.init();
@@ -878,7 +878,7 @@ fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
 }
 
 fn runVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = try gpu.Device.init();

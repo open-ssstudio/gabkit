@@ -209,7 +209,7 @@ fn windowLoop(device: gpu.Device, window: *sdl.SDL_Window, ed: *Editor) !void {
 /// Headless: the whole UI rendered into an RGBA offscreen target on SDL's offscreen video driver, N frames, one PNG.
 /// A window (and so a swapchain) is not needed, because ImGui draws into a texture like any other pass.
 fn runShot(init: std.process.Init, args: Args, path: [:0]const u8) !void {
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch |err| {
@@ -282,7 +282,7 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     const manifest = args.manifest orelse project.default_manifest;
     cwd.deleteTree(io, check_dir) catch {};
     try copyFolder(init, args.folder, check_dir, null);
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch |err| {

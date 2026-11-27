@@ -63,7 +63,7 @@ pub fn main() !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     sdl.SDL_SetMainReady();
-    if (!sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE) or !sdl.SDL_Init(sdl.SDL_INIT_VIDEO))
+    if (!sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE) or !sdl.SDL_Init(sdl.SDL_INIT_VIDEO))
         return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = gpu.Device.init() catch |err| {

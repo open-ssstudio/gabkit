@@ -12,7 +12,7 @@ const Color = ui.draw.Color;
 
 fn gpuDevice() !gpu.Device {
     sdl.SDL_SetMainReady();
-    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     return gpu.Device.init() catch {
         sdl.SDL_Quit();

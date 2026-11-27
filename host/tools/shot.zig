@@ -80,7 +80,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
 
     if (uncached and benchmark == 0) return error.InvalidArguments;
 
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
     defer device.deinit();

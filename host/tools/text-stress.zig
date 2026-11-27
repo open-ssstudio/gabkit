@@ -234,7 +234,7 @@ const Window = struct {
 
 fn runOffscreen(init: std.process.Init, opts: Options, fonts: *const workload.Fonts) !void {
     const high_load = opts.action == .bench and printLoad(init.io);
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
     var device = try gpu.Device.init();
