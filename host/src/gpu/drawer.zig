@@ -6160,7 +6160,7 @@ pub const HeadlessDrawer = struct {
     inner: Drawer,
 
     pub fn init(a: std.mem.Allocator, options: Options) !HeadlessDrawer {
-        const fake: Device = .{ .handle = @ptrFromInt(0x1000), .metal = false, .max_array_layers = 2048, .max_compute_threads = 0 };
+        const fake: Device = .{ .handle = @ptrFromInt(0x1000), .metal = false, .max_array_layers = 2048, .max_compute_threads = 0, .clip_distance = true };
         var drawer = try Drawer.initCpu(a, fake, options);
         drawer.headless = true;
         drawer.scene.headless = true;

@@ -5,6 +5,7 @@ const sdl = @import("../../root.zig").sdl;
 const VulkanDevices = opaque {};
 extern fn gk_probe_vulkan() ?*VulkanDevices;
 extern fn gk_vulkan_atlas_limit(probe: *const VulkanDevices, selected: [*:0]const u8, max_layers: *u32) bool;
+extern fn gk_vulkan_clip_distance(probe: *const VulkanDevices) bool;
 extern fn gk_vulkan_compute_limit(probe: *const VulkanDevices, selected: [*:0]const u8) u32;
 /// SDL's default assertion handler asks on stdin or in a message box, which hangs a test or a tool run that has no one to
 /// answer (SDL GPU debug mode asserts on bad viewports, scissors and the like). In debug builds this installs a handler
@@ -190,6 +191,10 @@ pub const Device = struct {
     max_array_layers: u32,
     /// Most threads in one compute workgroup (Vulkan guarantees only 128), 0 when unknown. Metal allows 1024.
     max_compute_threads: u32,
+    /// Vertex stages may write `gl_ClipDistance` (the wading clip, docs/3d.md "Wading clip"): always on Metal; on Vulkan when every
+    /// device SDL could pick has `shaderClipDistance`, which `init` then enables. Off, the wade flag is ignored and the pipelines use the
+    /// vertex shaders GabKit shipped before (no SPIR-V capability the device may lack).
+    clip_distance: bool = false,
 
     /// SDL_GetError carries a diagnostic usable by the game's startup UI.
     pub fn init() !Device {
@@ -199,6 +204,7 @@ pub const Device = struct {
         defer if (probe) |devices| sdl.SDL_free(devices);
         const props = sdl.SDL_CreateProperties();
         if (props == 0) return error.GpuProperties;
+        var clip_distance = metal;
         defer sdl.SDL_DestroyProperties(props);
         var vulkan: sdl.SDL_GPUVulkanOptions = .{ .vulkan_api_version = (1 << 22) | (1 << 12) };
         if (!sdl.SDL_SetBooleanProperty(props, sdl.SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, builtin.mode == .debug)) return error.GpuProperties;
@@ -209,13 +215,16 @@ pub const Device = struct {
             if (!sdl.SDL_SetPointerProperty(props, sdl.SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &vulkan))
                 return error.GpuProperties;
             for ([_][*:0]const u8{
-                sdl.SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN,
                 sdl.SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN,
                 sdl.SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN,
                 sdl.SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN,
             }) |feature| {
                 if (!sdl.SDL_SetBooleanProperty(props, feature, false)) return error.GpuProperties;
             }
+            // Clip distance is requested only where no candidate lacks it, so the choice of device does not change (and a
+            // device without it keeps running, with the wading clip off).
+            clip_distance = gk_vulkan_clip_distance(probe.?);
+            if (!sdl.SDL_SetBooleanProperty(props, sdl.SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, clip_distance)) return error.GpuProperties;
         }
 
         const handle = sdl.SDL_CreateGPUDeviceWithProperties(props) orelse {
@@ -231,7 +240,7 @@ pub const Device = struct {
             _ = sdl.SDL_SetError("GPU requires sampled R8 array textures and RGBA8 color targets");
             return error.GpuUnavailable;
         }
-        var device: Device = .{ .handle = handle, .metal = metal, .max_array_layers = 2048, .max_compute_threads = if (metal) 1024 else 0 }; // Metal array texture limit.
+        var device: Device = .{ .handle = handle, .metal = metal, .max_array_layers = 2048, .max_compute_threads = if (metal) 1024 else 0, .clip_distance = clip_distance }; // Metal array texture limit.
         if (probe) |devices| {
             if (!gk_vulkan_atlas_limit(devices, device.name(), &device.max_array_layers)) return error.GpuUnavailable;
             device.max_compute_threads = gk_vulkan_compute_limit(devices, device.name());
@@ -384,6 +393,7 @@ const VulkanCandidate = extern struct {
     feature_capable: bool = true,
     conformant: bool = true,
     modern: bool = false,
+    clip_distance: bool = true,
     max_layers: u32 = 0,
     max_compute_threads: u32 = 0,
     name: [256]u8 = @splat(0),

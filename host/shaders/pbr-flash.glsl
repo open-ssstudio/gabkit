@@ -4,6 +4,9 @@
 // rgb and the amount, 0 to 1, linear. A record that cannot carry a flash (a VAT crowd member, whose float 22 is the clip weight)
 // passes 0.0 twice.
 vec4 instanceFlash(float packed_rg, float packed_ba) {
+#ifdef CLIP
+    packed_rg = abs(packed_rg); // the sign bit is the wade flag (docs/3d.md "Wading clip")
+#endif
     uint fa = uint(packed_rg);
     uint fb = uint(packed_ba);
     return vec4(float(fa >> 12u), float(fa & 4095u), float(fb >> 12u), float(fb & 4095u)) * (1.0 / 4095.0);

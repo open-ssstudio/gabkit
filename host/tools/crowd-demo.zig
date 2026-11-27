@@ -45,7 +45,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--off | --ab] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -314,6 +314,9 @@ const gf_ref_ambient: f32 = 0.106;
 const gf_ref_fog_color: f32 = 0.0196;
 /// The sun's direction of travel in the Godot scene: its transform's -Z axis.
 const gf_ref_sun = [3]f32{ 0.640856, -0.707107, -0.298836 };
+/// `--wade`: the water level, metres: above the units' knees, under the heroes' waist.
+const wade_level: f32 = 0.45;
+
 /// The noise place and the time the `--check` runs at: one fixed picture.
 const gf_seed: u32 = 2;
 const gf_check_time: f32 = 3.0;
@@ -388,6 +391,8 @@ const Demo = struct {
     iso: bool = false,
     /// The classic check draws the ground and the heroes alone, so the horizon can be read without a unit standing on it.
     hide_crowd: bool = false,
+    /// `--wade`: every unit opts into the wading clip and the day scene names a water level (docs/3d.md "Wading clip").
+    wade: bool = false,
     /// The pixel-art height the post chain runs at (0: full resolution), for the bench's report.
     post_height: u32 = pixel_height,
     layers: [3]gpu.Layer = undefined,
@@ -717,6 +722,7 @@ const Demo = struct {
                 .tint = .{ 0.55 + 0.35 * unit01(n * 4 + 1), 0.4 + 0.3 * unit01(n * 4 + 2), 0.28, 1 },
                 .clip = clip,
                 .time = clip_time,
+                .wade = d.wade,
             };
             // A tenth of the marchers swing as they walk: the walk blended with the attack.
             if (!attacker and kind / 4 % 10 == 0) {
@@ -745,6 +751,7 @@ const Demo = struct {
                 .world = trs(Vec3.init(h.home[0], 0, h.home[1]), std.math.pi / 2.0, 1.5),
                 .tint = .{ 0.35, 0.55, 0.95, 1 },
                 .skin = h.inst.skinMatrices(),
+                .wade = d.wade,
             };
         }
         if (d.classic != .retro or d.iso) d.list[hero_count] = .{ .mesh = d.ground };
@@ -775,6 +782,7 @@ const Demo = struct {
                 .vat_instances = d.crowd,
                 .ao = d.aoSettings(),
                 .dof = d.dofSettings(),
+                .clip_height = if (d.wade) wade_level else null,
             } },
             .{ .post = .{} },
         };
@@ -1377,6 +1385,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var rain = false;
     var rain_look: crowd_rain.Look = .{};
     var effects_off = false;
+    var wade = false;
     var alternate = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -1480,6 +1489,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             i += 1;
             ground_seed = try std.fmt.parseInt(u32, args[i], 10);
             seed_given = true;
+        } else if (std.mem.eql(u8, arg, "--wade")) {
+            wade = true;
         } else if (std.mem.eql(u8, arg, "--off")) {
             effects_off = true;
         } else if (std.mem.eql(u8, arg, "--ab")) {
@@ -1499,6 +1510,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         (thick_plain and !thick) or (shafts and (!thick or thick_plain)) or
         (shaft_lights != null and (!shafts or shaft_lights.? > 4)))
     {
+        std.debug.print("{s}", .{usage});
+        return error.InvalidArguments;
+    }
+    if (wade and (classic or ground or rain or thick or night or fog or field_on or ao or dof != .none or showcase)) {
         std.debug.print("{s}", .{usage});
         return error.InvalidArguments;
     }
@@ -1562,6 +1577,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.ao = ao;
     demo.dof = dof;
     demo.effects_off = effects_off;
+    demo.wade = wade;
     demo.alternate = alternate;
     if (rain) {
         demo.rain = try crowd_rain.Rain.init(a, &drawer, night, iso);
@@ -1595,7 +1611,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             if (rain) try benchRain(a, &drawer, &target, demo, frames);
             try bench(a, &drawer, &target, demo, frames, w, h);
         },
-        .check => if (shafts) try checkShafts(a, &drawer, &target, demo) else if (thick) try checkThick(a, &drawer, &target, demo) else if (rain) try checkRain(a, &drawer, &target, demo) else if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+        .check => if (shafts) try checkShafts(a, &drawer, &target, demo) else if (thick) try checkThick(a, &drawer, &target, demo) else if (rain) try checkRain(a, &drawer, &target, demo) else if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else if (wade) try checkWade(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
 }
 
@@ -1930,6 +1946,36 @@ fn check(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, 
     try expect(covered > 2000, "the unit is drawn");
     try expect(off * 100 < covered * 3, "the baked VAT unit matches the live skinned one (under 3% of its pixels differ)");
     std.debug.print("crowd-demo check: passed ({d} VAT units, {d} skinned heroes, {d} draws, {d} palette bytes, bake vs live {d}/{d} pixels differ)\n", .{ stats.vat, stats.skinned, stats.draws, stats.palette_bytes, off, covered });
+}
+
+/// `--wade --check`: the day crowd with the water at `wade_level`: every unit is counted as clipped, the frame differs from the dry one
+/// and is the dry one again with the level off.
+fn checkWade(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
+    const px = try a.alloc(u8, @as(usize, target.width) * target.height * 4);
+    defer a.free(px);
+    const dry = try a.alloc(u8, px.len);
+    defer a.free(dry);
+    demo.wade = false;
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(dry);
+    try expect(drawer.scene3dStats().wade == 0, "no unit wades without the flag");
+    demo.wade = true;
+    defer demo.wade = false;
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px);
+    const stats = drawer.scene3dStats();
+    try expect(stats.wade_unsupported == 0, "the device clips");
+    try expect(stats.wade >= 1000 and stats.wade <= stats.vat + stats.skinned, "the crowd and the heroes wade");
+    try expect(pixelHash(px) != pixelHash(dry), "the water cuts the units' legs");
+    // The shots are the same frame with the level null: the flag alone changes nothing.
+    demo.wade = false;
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px);
+    try expect(pixelHash(px) == pixelHash(dry), "with the flag off the frame is the dry frame again");
+    std.debug.print("crowd-demo --wade check: passed ({d} units clipped at {d} m)\n", .{ stats.wade, wade_level });
 }
 
 /// The night scene: the light list, the shadow budgets and the pixels, deterministic and cheap enough for a software rasteriser.

@@ -82,7 +82,7 @@ fi
 cd "$shaders"
 build_material "$PWD/sprite-material.frag" "$PWD"
 for f in custom/*.frag; do build_material "$PWD/$f" "$PWD/custom"; done
-for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite-particle-material.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag sprite-mask-shared.frag sprite-mask-premul.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-down-first-hdr.frag post-up.frag post-composite.frag post-composite-reinhard.frag post-upscale.frag post-shockwave.frag post-scanline.frag post-copy.frag post-rotate.frag light-point.frag light-apply.frag pbr.vert pbr-skin.vert pbr-vat.vert pbr.frag pbr-mask.frag pbr-blend.frag pbr-lit.frag pbr-lit-mask.frag pbr-lit-blend.frag shadow.frag shadow-mask.frag billboard.vert billboard.frag billboard-blend.frag pbr-fog.frag pbr-fog-mask.frag pbr-fog-blend.frag pbr-lit-fog.frag pbr-lit-fog-mask.frag pbr-lit-fog-blend.frag billboard-fog.frag billboard-fog-blend.frag fog-inject.comp fog-integrate.comp pbr-ao.frag pbr-ao-mask.frag pbr-lit-ao.frag pbr-lit-ao-mask.frag pbr-fog-ao.frag pbr-fog-ao-mask.frag pbr-lit-fog-ao.frag pbr-lit-fog-ao-mask.frag ao.frag ao-blur.frag dof.frag; do
+for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite-particle-material.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag sprite-mask-shared.frag sprite-mask-premul.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-down-first-hdr.frag post-up.frag post-composite.frag post-composite-reinhard.frag post-upscale.frag post-shockwave.frag post-scanline.frag post-copy.frag post-rotate.frag light-point.frag light-apply.frag pbr.vert pbr-skin.vert pbr-vat.vert pbr-clip.vert pbr-skin-clip.vert pbr-vat-clip.vert pbr.frag pbr-mask.frag pbr-blend.frag pbr-lit.frag pbr-lit-mask.frag pbr-lit-blend.frag shadow.frag shadow-mask.frag billboard.vert billboard.frag billboard-blend.frag pbr-fog.frag pbr-fog-mask.frag pbr-fog-blend.frag pbr-lit-fog.frag pbr-lit-fog-mask.frag pbr-lit-fog-blend.frag billboard-fog.frag billboard-fog-blend.frag fog-inject.comp fog-integrate.comp pbr-ao.frag pbr-ao-mask.frag pbr-lit-ao.frag pbr-lit-ao-mask.frag pbr-fog-ao.frag pbr-fog-ao-mask.frag pbr-lit-fog-ao.frag pbr-lit-fog-ao-mask.frag ao.frag ao-blur.frag dof.frag; do
   source=$artifact
   set -- "-I$PWD"
   case "$artifact" in
@@ -108,6 +108,19 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
     post-down-first-hdr.frag)
       source=post-down.frag
       set -- "$@" -DPREFILTER -DHDR
+      ;;
+    # The wading clip's vertex stages (docs/3d.md "Wading clip"): the same sources with the clip distance written.
+    pbr-clip.vert)
+      source=pbr.vert
+      set -- "$@" -DCLIP
+      ;;
+    pbr-skin-clip.vert)
+      source=pbr-skin.vert
+      set -- "$@" -DCLIP
+      ;;
+    pbr-vat-clip.vert)
+      source=pbr-vat.vert
+      set -- "$@" -DCLIP
       ;;
     pbr-mask.frag)
       source=pbr.frag
@@ -245,17 +258,17 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       sed -i -E 's/(access::write> o_fog) \[\[texture\(0\)\]\]/\1 [[texture(1)]]/' "$artifact.msl"
       grep -q 'o_fog \[\[texture(1)\]\]' "$artifact.msl"
       ;;
-    pbr.vert)
+    pbr.vert | pbr-clip.vert)
       # The instance storage buffer sits behind the one uniform block.
       sed -i -E 's/(const device Instances\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
       grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
       ;;
-    pbr-skin.vert)
+    pbr-skin.vert | pbr-skin-clip.vert)
       # Two storage buffers (instances, palette) behind the one uniform block.
       sed -i -E 's/(const device Palette\& [[:alnum:]_]+) \[\[buffer\(1\)\]\]/\1 [[buffer(2)]]/; s/(const device Instances\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
       grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\].*Palette& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
       ;;
-    pbr-vat.vert)
+    pbr-vat.vert | pbr-vat-clip.vert)
       # Two storage buffers (instances, atlas) behind the one uniform block, as for pbr-skin.vert.
       sed -i -E 's/(const device Atlas\& [[:alnum:]_]+) \[\[buffer\(1\)\]\]/\1 [[buffer(2)]]/; s/(const device Instances\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
       grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\].*Atlas& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
@@ -324,4 +337,4 @@ for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
   sed -i '${/^$/d;}' "$source.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$source"
 done
-sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite-particle-material.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* sprite-mask*.frag* glyph-mask.frag* mask.glsl classic-fog.glsl pbr-flash.glsl post.vert* post-down.frag* post-down-first.frag.* post-down-first-hdr.frag.* post-up.frag* post-composite.frag* post-composite-reinhard.frag* post-upscale.frag* post-shockwave.frag* post-scanline.frag* post-copy.frag* post-rotate.frag* light-point.frag* light-apply.frag* pbr.vert* pbr-skin.vert* pbr-vat.vert* pbr.frag* pbr-mask.frag* pbr-blend.frag* pbr-lit.frag* pbr-lit-mask.frag* pbr-lit-blend.frag* shadow.frag* shadow-mask.frag* billboard.vert* billboard.frag* billboard-blend.frag* pbr-fog.frag* pbr-fog-mask.frag* pbr-fog-blend.frag* pbr-lit-fog.frag* pbr-lit-fog-mask.frag* pbr-lit-fog-blend.frag* billboard-fog.frag* billboard-fog-blend.frag* fog-inject.comp* fog-integrate.comp* pbr-ao.frag* pbr-ao-mask.frag* pbr-lit-ao.frag* pbr-lit-ao-mask.frag* pbr-fog-ao.frag* pbr-fog-ao-mask.frag* pbr-lit-fog-ao.frag* pbr-lit-fog-ao-mask.frag* ao.frag* ao-blur.frag* dof.frag* material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS
+sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite-particle-material.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* sprite-mask*.frag* glyph-mask.frag* mask.glsl classic-fog.glsl pbr-flash.glsl post.vert* post-down.frag* post-down-first.frag.* post-down-first-hdr.frag.* post-up.frag* post-composite.frag* post-composite-reinhard.frag* post-upscale.frag* post-shockwave.frag* post-scanline.frag* post-copy.frag* post-rotate.frag* light-point.frag* light-apply.frag* pbr.vert* pbr-skin.vert* pbr-vat.vert* pbr-clip.vert* pbr-skin-clip.vert* pbr-vat-clip.vert* pbr.frag* pbr-mask.frag* pbr-blend.frag* pbr-lit.frag* pbr-lit-mask.frag* pbr-lit-blend.frag* shadow.frag* shadow-mask.frag* billboard.vert* billboard.frag* billboard-blend.frag* pbr-fog.frag* pbr-fog-mask.frag* pbr-fog-blend.frag* pbr-lit-fog.frag* pbr-lit-fog-mask.frag* pbr-lit-fog-blend.frag* billboard-fog.frag* billboard-fog-blend.frag* fog-inject.comp* fog-integrate.comp* pbr-ao.frag* pbr-ao-mask.frag* pbr-lit-ao.frag* pbr-lit-ao-mask.frag* pbr-fog-ao.frag* pbr-fog-ao-mask.frag* pbr-lit-fog-ao.frag* pbr-lit-fog-ao-mask.frag* ao.frag* ao-blur.frag* dof.frag* material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS

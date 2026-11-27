@@ -119,6 +119,10 @@ pub const Instance = struct {
     /// list and the output as they were. Static and skinned instances only (a `VatInstance` has no flash). rgb and amount each
     /// reach the shader in 12 bits.
     flash: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Wading (docs/3d.md "Wading clip"): in a scene with `clip_height`, everything of this instance below that world height is clipped, in the
+    /// colour pass, the shadow maps, the occlusion prepass and the occlusion map. Heroes, enemies and bosses standing in water opt in; props and
+    /// terrain do not. Ignored (the instance draws whole) while the scene's `clip_height` is null or the device cannot clip (`Stats.wade_unsupported`).
+    wade: bool = false,
 };
 
 /// A loaded vertex-animation texture (`Drawer.loadVat`): the baked clips of one skinned model. Like `MeshId`, the low 16 bits
@@ -138,6 +142,8 @@ pub const VatInstance = struct {
     blend_clip: ?u32 = null,
     blend_time: f32 = 0,
     blend: f32 = 0,
+    /// Wading, as `Instance.wade` (not to be confused with `clip`, the animation clip).
+    wade: bool = false,
 };
 
 pub const BillboardMode = enum {
@@ -298,6 +304,12 @@ fn quadHit(basis: BillboardBasis, bb: *const Billboard, ray: g3.Ray) ?f32 {
     const y1 = (1 - bb.pivot[1]) * bb.size[1];
     if (lx >= @min(x0, x1) and lx <= @max(x0, x1) and ly >= @min(y0, y1) and ly <= @max(y0, y1)) return t;
     return null;
+}
+
+/// The scene's water level, or null when there is none or it is not finite.
+fn sanitizedClip(h: ?f32) ?f32 {
+    const v = h orelse return null;
+    return if (std.math.isFinite(v)) v else null;
 }
 
 /// 0 to 1 for a component of a flash; a non-finite one is 0.
@@ -670,6 +682,9 @@ pub const Scene3d = struct {
     /// scene renders exactly as before lights existed.
     lights: []const Light = &.{},
     shadows: ?Shadows = null,
+    /// The water level (docs/3d.md "Wading clip"): world height, in metres, under which an instance with `wade` set is clipped away. Null: off,
+    /// and every output, pipeline and digest is as before the wading clip existed. A non-finite value is null.
+    clip_height: ?f32 = null,
     /// Volumetric fog lit by the sun, the lights and the ambient and drawn into every pass of the scene. Null: none. One fogged
     /// scene per frame shares the volume; a second one draws unfogged (`Stats.fog_refused`).
     fog: ?Fog3d = null,
@@ -1135,6 +1150,8 @@ pub const SceneDraw = struct {
     /// The scene's wet settings, and its occlusion map (asked for by them or by an effect).
     wet: ?WetDraw = null,
     occ: ?OccDraw = null,
+    /// The water level's bits for `VertexUniform.draw[1]` (0 when the scene has no wading clip: no record is flagged then).
+    clip_bits: u32 = 0,
 };
 
 /// Bytes `stage` left in the slot's staging buffers, for the copy pass.
@@ -1200,6 +1217,10 @@ pub const Stats = struct {
     frame: u64 = 0,
     fog_refused: u32 = 0,
     fog_unsupported: u32 = 0,
+    /// Instances flagged `wade` that were drawn (not culled) in a scene with `clip_height`, and those whose flag was ignored because the device
+    /// cannot clip (`Device.clip_distance`).
+    wade: u32 = 0,
+    wade_unsupported: u32 = 0,
     /// Fog scenes whose `FogModulation` was ignored: an array texture cannot be bound as the 2D modulation.
     fog_modulation_ignored: u32 = 0,
     fog_grid: [3]u32 = .{ 0, 0, 0 },
@@ -1582,6 +1603,23 @@ pub const State = struct {
     }
 
     /// The model of a live id; null for an id that was unloaded, even when a later model reuses its slot.
+    /// The device can run the wading clip's vertex stages. The CPU-only path (no device) says yes, so its draw lists carry the flags.
+    fn clipSupported(s: *const State) bool {
+        return if (s.device) |d| d.clip_distance else true;
+    }
+
+    /// The three vertex stages (static, skinned, VAT) as shader files: the ones that write the clip distance on a device that has it, else the
+    /// plain ones (docs/3d.md "Wading clip"). One choice per device, so no pipeline count depends on it.
+    fn meshVertex(device: dev.Device) [2][]const u8 {
+        return if (device.clip_distance) .{ host.shaders.pbr_vertex_clip[0], host.shaders.pbr_vertex_clip[1] } else .{ host.shaders.pbr_vertex[0], host.shaders.pbr_vertex[1] };
+    }
+    fn skinVertex(device: dev.Device) [2][]const u8 {
+        return if (device.clip_distance) .{ host.shaders.pbr_skin_vertex_clip[0], host.shaders.pbr_skin_vertex_clip[1] } else .{ host.shaders.pbr_skin_vertex[0], host.shaders.pbr_skin_vertex[1] };
+    }
+    fn vatVertex(device: dev.Device) [2][]const u8 {
+        return if (device.clip_distance) .{ host.shaders.pbr_vat_vertex_clip[0], host.shaders.pbr_vat_vertex_clip[1] } else .{ host.shaders.pbr_vat_vertex[0], host.shaders.pbr_vat_vertex[1] };
+    }
+
     pub fn meshRec(s: *const State, id: MeshId) ?*const MeshRec {
         const at = s.slotOf(id) orelse return null;
         const slot = &s.meshes.items[at];
@@ -2031,7 +2069,7 @@ pub const State = struct {
             return error.DepthFormatUnsupported;
         var made: Pipes = .{};
         errdefer made.deinit(device);
-        const vs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const vs = try pipeline.shader(device, State.meshVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
         const bvs = try pipeline.shader(device, host.shaders.billboard_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, bvs);
@@ -2081,9 +2119,9 @@ pub const State = struct {
             if (!missing) continue;
             dev.Guard.pipelineCreation();
             const fragments = [3][2][]const u8{ host.shaders.pbr, host.shaders.pbr_mask, host.shaders.pbr_blend };
-            const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+            const svs = try pipeline.shader(device, State.skinVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
             defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
-            const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+            const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
             defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
             for (fragments, 0..) |files, mode| {
                 const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 2, 0);
@@ -2154,11 +2192,11 @@ pub const State = struct {
             if (!missing) continue;
             dev.Guard.pipelineCreation();
             const fragments = [3][2][]const u8{ host.shaders.pbr_lit, host.shaders.pbr_lit_mask, host.shaders.pbr_lit_blend };
-            const mvs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+            const mvs = try pipeline.shader(device, State.meshVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
             defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
-            const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+            const svs = try pipeline.shader(device, State.skinVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
             defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
-            const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+            const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
             defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
             for (fragments, 0..) |files, mode| {
                 // Seven samplers (the material's five, the shadow atlas and the occlusion map) and the light buffer.
@@ -2194,11 +2232,11 @@ pub const State = struct {
         for (s.shadow_pipes, 0..) |p, k| missing = missing or (p == null and s.shadow_mask & (@as(u32, 1) << @intCast(k)) != 0);
         if (!missing) return;
         dev.Guard.pipelineCreation();
-        const mvs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const mvs = try pipeline.shader(device, State.meshVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
-        const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const svs = try pipeline.shader(device, State.skinVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
-        const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
         const opaque_fs = try pipeline.shader(device, host.shaders.shadow, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, opaque_fs);
@@ -2223,11 +2261,11 @@ pub const State = struct {
         for (s.ao_depth_pipes, 0..) |p, k| missing = missing or (p == null and s.ao_depth_mask & (@as(u32, 1) << @intCast(k)) != 0);
         if (!missing) return;
         dev.Guard.pipelineCreation();
-        const mvs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const mvs = try pipeline.shader(device, State.meshVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
-        const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const svs = try pipeline.shader(device, State.skinVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
-        const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
         const opaque_fs = try pipeline.shader(device, host.shaders.shadow, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, opaque_fs);
@@ -2444,6 +2482,10 @@ pub const State = struct {
         const view = cam.viewMatrix();
         const vproj = cam.viewProjection();
         const frustum = g3.Frustum.fromViewProjection(vproj);
+        // The wading clip: the water level when the scene has one and the device can clip. Instances that opt in are flagged in their records.
+        const clip_asked = sanitizedClip(scene.clip_height);
+        const clip_height = if (s.clipSupported()) clip_asked else null;
+        const clip_on = clip_height != null;
 
         s.items.clearRetainingCapacity();
         s.skin_items.clearRetainingCapacity();
@@ -2477,6 +2519,9 @@ pub const State = struct {
                 continue;
             }
             const distance = -view.transformPoint(sphere.center).z;
+            if (inst.wade and clip_asked != null) {
+                if (clip_on) s.stats.wade += 1 else s.stats.wade_unsupported += 1;
+            }
             var palette_done = false;
             for (rec.prims, 0..) |*prim, pi| {
                 const skinned = skin_mode and prim.joints != 0;
@@ -2522,6 +2567,9 @@ pub const State = struct {
                 continue;
             }
             s.stats.vat += 1;
+            if (inst.wade and clip_asked != null) {
+                if (clip_on) s.stats.wade += 1 else s.stats.wade_unsupported += 1;
+            }
             const distance = -view.transformPoint(inst.world.transformPoint(box.center())).z;
             const vat_slot: u64 = @intCast(s.vatSlotOf(inst.vat).?);
             for (rec.prims, 0..) |*prim, pi| {
@@ -2543,7 +2591,7 @@ pub const State = struct {
             const prim = &rec.prims[item.b];
             const group = item.key >> 32;
             const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(recordOf(inst, prim));
+            s.records.appendAssumeCapacity(recordOf(inst, prim, clip_on and inst.wade));
             if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .mesh) {
                 s.draws.items[s.draws.items.len - 1].count += 1;
             } else {
@@ -2560,7 +2608,7 @@ pub const State = struct {
             const prim = &rec.prims[item.b];
             const group = item.key >> 32;
             const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(skinRecord(inst, s.skin_base.items[item.a]));
+            s.records.appendAssumeCapacity(skinRecord(inst, s.skin_base.items[item.a], clip_on and inst.wade));
             s.anim_mask |= skinBit(prim.variant, prim.skin_wide);
             if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .skin) {
                 s.draws.items[s.draws.items.len - 1].count += 1;
@@ -2578,7 +2626,7 @@ pub const State = struct {
             const prim = &rec.prims[item.b];
             const group = item.key >> 32;
             const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(vatRecord(inst, vat));
+            s.records.appendAssumeCapacity(vatRecord(inst, vat, clip_on and inst.wade));
             s.anim_mask |= vatBit(prim.variant);
             if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .vat) {
                 s.draws.items[s.draws.items.len - 1].count += 1;
@@ -2621,7 +2669,7 @@ pub const State = struct {
                 const pi = item.b & ~vat_marker;
                 const prim = &rec.prims[pi];
                 const record_index: u32 = @intCast(s.records.items.len);
-                s.records.appendAssumeCapacity(vatRecord(inst, vat));
+                s.records.appendAssumeCapacity(vatRecord(inst, vat, clip_on and inst.wade));
                 s.anim_mask |= vatBit(prim.variant);
                 const mesh_index: u32 = @intCast(s.slotOf(vat.mesh).?);
                 const vat_index: u32 = @intCast(s.vatSlotOf(inst.vat).?);
@@ -2639,7 +2687,7 @@ pub const State = struct {
                 const skinned = item.b & skin_marker != 0;
                 const kind: DrawKind = if (skinned) .skin else .mesh;
                 const record_index: u32 = @intCast(s.records.items.len);
-                s.records.appendAssumeCapacity(if (skinned) skinRecord(inst, s.skin_base.items[item.a]) else recordOf(inst, prim));
+                s.records.appendAssumeCapacity(if (skinned) skinRecord(inst, s.skin_base.items[item.a], clip_on and inst.wade) else recordOf(inst, prim, clip_on and inst.wade));
                 if (skinned) s.anim_mask |= skinBit(prim.variant, prim.skin_wide);
                 const mesh_index: u32 = @intCast(s.slotOf(inst.mesh).?);
                 const tail = if (s.draws.items.len > draws_begin) &s.draws.items[s.draws.items.len - 1] else null;
@@ -2829,6 +2877,7 @@ pub const State = struct {
             .depth_sampled = ao_set != null or dof_set != null or soft_set or effects.depth,
             .wet = wet_set,
             .occ = occ_set,
+            .clip_bits = if (clip_height) |level| @bitCast(level) else 0,
         });
         return index;
     }
@@ -3409,11 +3458,11 @@ pub const State = struct {
         for (out.vat, 0..) |p, k| missing = missing or (p == null and anim & (@as(u32, 1) << @intCast(variant_count * 2 + k)) != 0);
         if (!missing) return;
         dev.Guard.pipelineCreation();
-        const mvs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const mvs = try pipeline.shader(device, State.meshVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
-        const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const svs = try pipeline.shader(device, State.skinVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
-        const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
         const unlit = if (fog) [2][2][]const u8{ host.shaders.pbr_fog_ao, host.shaders.pbr_fog_ao_mask } else [2][2][]const u8{ host.shaders.pbr_ao, host.shaders.pbr_ao_mask };
         const lit = if (fog) [2][2][]const u8{ host.shaders.pbr_lit_fog_ao, host.shaders.pbr_lit_fog_ao_mask } else [2][2][]const u8{ host.shaders.pbr_lit_ao, host.shaders.pbr_lit_ao_mask };
@@ -3489,7 +3538,7 @@ pub const State = struct {
             var active: ?*sdl.SDL_GPUGraphicsPipeline = null;
             for (s.draws.items[scene.draws_begin..scene.draws_end]) |*d| {
                 if (d.kind == .billboard or d.variant >= 4) continue;
-                s.depthOnly(cmd, pass, &bufs, d, &view_proj, solid, resolver, &active, true);
+                s.depthOnly(cmd, pass, &bufs, d, &view_proj, scene.clip_bits, solid, resolver, &active, true);
                 s.stats.ao_prepass_draws += 1;
             }
         }
@@ -3883,11 +3932,11 @@ pub const State = struct {
         for (f.vat, 0..) |p, k| missing = missing or (p == null and s.fog_anim_mask & (@as(u32, 1) << @intCast(variant_count * 2 + k)) != 0);
         if (!missing) return;
         dev.Guard.pipelineCreation();
-        const mvs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const mvs = try pipeline.shader(device, State.meshVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
-        const svs = try pipeline.shader(device, host.shaders.pbr_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const svs = try pipeline.shader(device, State.skinVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
-        const vvs = try pipeline.shader(device, host.shaders.pbr_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
         const bvs = try pipeline.shader(device, host.shaders.billboard_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, bvs);
@@ -4138,9 +4187,13 @@ pub const State = struct {
         var min_t: f32 = std.math.inf(f32);
         var last: usize = std.math.maxInt(usize);
         var casters: u32 = 0;
+        // The wading clip: a wading caster entirely under the water level casts nothing, so it is left out of the view.
+        const clip_height = if (s.clipSupported()) sanitizedClip(scene.clip_height) else null;
+        const clip_on = clip_height != null;
         for (scene.instances, s.sh_mesh.items, 0..) |*inst, *b, n| {
             if (!b.ok) continue;
             if (occluders_only and !inst.occluder) continue;
+            if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
             const t = casterTest(cull, b) orelse continue;
             const rec = s.meshRec(inst.mesh).?;
             const slot: u32 = @intCast(s.slotOf(inst.mesh).?);
@@ -4168,6 +4221,7 @@ pub const State = struct {
         }
         for (scene.vat_instances, s.sh_vat.items, 0..) |*inst, *b, n| {
             if (!b.ok or occluders_only) continue;
+            if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
             const t = casterTest(cull, b) orelse continue;
             const vat = s.vatRec(inst.vat).?;
             const rec = s.meshRec(vat.mesh).?;
@@ -4205,9 +4259,9 @@ pub const State = struct {
             const at = g.base + g.fill;
             g.fill += 1;
             out[at] = switch (g.kind) {
-                .mesh => recordOf(&scene.instances[it.a], &s.meshRec(scene.instances[it.a].mesh).?.prims[it.b]),
-                .skin => skinRecord(&scene.instances[it.a], s.skin_base.items[it.a]),
-                .vat => vatRecord(&scene.vat_instances[it.a], s.vatRec(scene.vat_instances[it.a].vat).?),
+                .mesh => recordOf(&scene.instances[it.a], &s.meshRec(scene.instances[it.a].mesh).?.prims[it.b], clip_on and scene.instances[it.a].wade),
+                .skin => skinRecord(&scene.instances[it.a], s.skin_base.items[it.a], clip_on and scene.instances[it.a].wade),
+                .vat => vatRecord(&scene.vat_instances[it.a], s.vatRec(scene.vat_instances[it.a].vat).?, clip_on and scene.vat_instances[it.a].wade),
                 .billboard => unreachable,
             };
         }
@@ -4279,14 +4333,14 @@ pub const State = struct {
 
     /// `recordOf` for a skinned primitive: the instance's own world matrix (the palette carries the skeleton's pose, the node
     /// transform is ignored) and the palette's first matrix in float 21.
-    fn skinRecord(inst: *const Instance, base: u32) Record {
-        var r = recordFrom(inst, inst.world);
+    fn skinRecord(inst: *const Instance, base: u32, wade: bool) Record {
+        var r = recordFrom(inst, inst.world, wade);
         r.v[21] = @floatFromInt(base);
         return r;
     }
 
     /// The VAT record: world, tint, then the two clips' frames and fractions and the weight of the second (pbr-vat.vert).
-    fn vatRecord(inst: *const VatInstance, vat: *const VatRec) Record {
+    fn vatRecord(inst: *const VatInstance, vat: *const VatRec, wade: bool) Record {
         const m = inst.world.m;
         const a = vat.clips[inst.clip].locate(inst.time);
         var b: gk_mesh.vat.FrameBlend = .{ .frame0 = 0, .frame1 = 0, .t = 0 };
@@ -4303,7 +4357,7 @@ pub const State = struct {
             inst.tint[0], inst.tint[1],            inst.tint[2],
             inst.tint[3], @floatFromInt(a.frame0), @floatFromInt(a.frame1),
             a.t,          @floatFromInt(b.frame0), @floatFromInt(b.frame1),
-            b.t,          weight,                  0,
+            b.t,          weight,                  if (wade) 1 else 0,
         } };
     }
 
@@ -4316,13 +4370,15 @@ pub const State = struct {
         return .{ .min = Vec3.init(c.aabb_min[0], c.aabb_min[1], c.aabb_min[2]), .max = Vec3.init(c.aabb_max[0], c.aabb_max[1], c.aabb_max[2]) };
     }
 
-    fn recordOf(inst: *const Instance, prim: *const PrimRec) Record {
-        return recordFrom(inst, if (prim.identity) inst.world else inst.world.mul(prim.local));
+    fn recordOf(inst: *const Instance, prim: *const PrimRec, wade: bool) Record {
+        return recordFrom(inst, if (prim.identity) inst.world else inst.world.mul(prim.local), wade);
     }
 
-    fn recordFrom(inst: *const Instance, world: Mat4) Record {
+    /// `wade` rides in the sign of float 22, the first flash float (non-negative otherwise): -0.0 when there is no flash.
+    fn recordFrom(inst: *const Instance, world: Mat4, wade: bool) Record {
         const m = world.m;
-        const flash = flashFloats(inst.flash);
+        var flash = flashFloats(inst.flash);
+        if (wade) flash[0] = -flash[0];
         return .{ .v = .{
             m[0],             m[1],                    m[2],
             m[4],             m[5],                    m[6],
@@ -4568,7 +4624,7 @@ pub const State = struct {
     }
 
     /// One depth-only pass over the occlusion map: clears it and draws the occluders from above.
-    fn encodeOcclusion(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, od: *const OccDraw, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
+    fn encodeOcclusion(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, od: *const OccDraw, clip_bits: u32, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
         const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
             .texture = s.occ_tex,
             .clear_depth = 0,
@@ -4581,7 +4637,7 @@ pub const State = struct {
         defer sdl.SDL_EndGPURenderPass(pass);
         const bufs = s.bufs[slot];
         var active: ?*sdl.SDL_GPUGraphicsPipeline = null;
-        for (s.shadow_draws.items[od.map_begin..od.map_end]) |*d| s.depthOnly(cmd, pass, &bufs, d, &od.matrix, solid, resolver, &active, false);
+        for (s.shadow_draws.items[od.map_begin..od.map_end]) |*d| s.depthOnly(cmd, pass, &bufs, d, &od.matrix, clip_bits, solid, resolver, &active, false);
         s.stats.occlusion_draws += od.map_end - od.map_begin;
         s.occ_valid = true;
         s.occ_last = s.frame;
@@ -4680,7 +4736,7 @@ pub const State = struct {
         // The occlusion map, drawn again when it is due, before the colour pass that samples it.
         var occ = scene.occ;
         if (occ) |*od| {
-            if (!(lit and drawable and od.granted and s.occ_tex != null and s.occ_size == od.request.resolution)) od.granted = false else if (od.refresh) s.encodeOcclusion(cmd, slot, od, solid, resolver);
+            if (!(lit and drawable and od.granted and s.occ_tex != null and s.occ_size == od.request.resolution)) od.granted = false else if (od.refresh) s.encodeOcclusion(cmd, slot, od, scene.clip_bits, solid, resolver);
         }
         const occ_texture: ?*sdl.SDL_GPUTexture = if (s.occActive(occ)) s.occ_tex else null;
         if (fog_on) s.encodeFog(cmd, slot, &scene, solid, resolver);
@@ -4767,7 +4823,7 @@ pub const State = struct {
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1);
                     if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                 }
-                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 }, .cfog = vertex_cfog };
+                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, scene.clip_bits, 0, 0 }, .cfog = vertex_cfog };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
                 s.bindMaterial(pass, &prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, occ_texture);
@@ -4792,7 +4848,7 @@ pub const State = struct {
                     const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
                 }
-                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, 0, 0, 0 }, .cfog = vertex_cfog };
+                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, scene.clip_bits, 0, 0 }, .cfog = vertex_cfog };
                 sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
                 sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
                 s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, occ_texture);
@@ -4822,7 +4878,7 @@ pub const State = struct {
                 sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
                 const uniform: VatUniform = .{
                     .view_proj = view_proj,
-                    .draw = .{ d.first, 0, vat.vertex_count, vat.bases[prim.gk_index] },
+                    .draw = .{ d.first, scene.clip_bits, vat.vertex_count, vat.bases[prim.gk_index] },
                     .bound_min = vat.bound_min,
                     .bound_size = vat.bound_size,
                     .cfog = vertex_cfog,
@@ -4960,13 +5016,13 @@ pub const State = struct {
             const r = v.rect;
             sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(r[0]), .y = @floatFromInt(r[1]), .w = @floatFromInt(r[2]), .h = @floatFromInt(r[3]), .min_depth = 0, .max_depth = 1 });
             sdl.SDL_SetGPUScissor(pass, &.{ .x = @intCast(r[0]), .y = @intCast(r[1]), .w = @intCast(r[2]), .h = @intCast(r[3]) });
-            for (s.shadow_draws.items[v.draws_begin..v.draws_end]) |*d| s.depthOnly(cmd, pass, &bufs, d, &v.matrix, solid, resolver, &active, false);
+            for (s.shadow_draws.items[v.draws_begin..v.draws_end]) |*d| s.depthOnly(cmd, pass, &bufs, d, &v.matrix, scene.clip_bits, solid, resolver, &active, false);
         }
     }
 
     /// One depth-only draw with `matrix` as the view-projection, the alpha-tested ones sampling the base colour's alpha: a shadow
     /// caster's (never culled) or, with `ao`, the occlusion prepass's (culled like the colour pass's variant).
-    fn depthOnly(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, pass: ?*sdl.SDL_GPURenderPass, bufs: *const SlotBuffers, d: *const Draw, matrix: *const [16]f32, solid: *sdl.SDL_GPUTexture, resolver: Resolver, active: *?*sdl.SDL_GPUGraphicsPipeline, ao: bool) void {
+    fn depthOnly(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, pass: ?*sdl.SDL_GPURenderPass, bufs: *const SlotBuffers, d: *const Draw, matrix: *const [16]f32, clip_bits: u32, solid: *sdl.SDL_GPUTexture, resolver: Resolver, active: *?*sdl.SDL_GPUGraphicsPipeline, ao: bool) void {
         const rec = &s.meshes.items[d.mesh].rec.?;
         const prim = &rec.prims[d.prim];
         const mask = d.variant >> 1 == 1;
@@ -4995,10 +5051,10 @@ pub const State = struct {
         }
         if (d.kind == .vat) {
             const vat = &s.vats.items[d.aux].rec.?;
-            const uniform: VatUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, 0, vat.vertex_count, vat.bases[prim.gk_index] }, .bound_min = vat.bound_min, .bound_size = vat.bound_size };
+            const uniform: VatUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, clip_bits, vat.vertex_count, vat.bases[prim.gk_index] }, .bound_min = vat.bound_min, .bound_size = vat.bound_size };
             sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
         } else {
-            const uniform: VertexUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, 0, 0, 0 } };
+            const uniform: VertexUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, clip_bits, 0, 0 } };
             sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
         }
         if (mask) {

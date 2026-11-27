@@ -26,6 +26,14 @@ layout(location=5) flat out vec2 v_override;
 layout(location=6) flat out vec3 v_emissive;
 layout(location=7) out float v_cfog;
 layout(location=8) flat out vec4 v_flash;
+#ifdef CLIP
+// Wading clip (docs/3d.md "Wading clip"), built as pbr-vat-clip.vert: an instance with the wade flag is clipped by the hardware below the
+// world height `uintBitsToFloat(draw.y)`; every other instance writes a positive distance, which clips nothing.
+out gl_PerVertex {
+    vec4 gl_Position;
+    float gl_ClipDistance[1];
+};
+#endif
 layout(set=0,binding=0,std430) readonly buffer Instances { float inst[]; };
 layout(set=0,binding=1,std430) readonly buffer Atlas { uvec2 texel[]; };
 layout(set=1,binding=0,std140) uniform Scene {
@@ -97,6 +105,12 @@ void main() {
     v_override = vec2(-1.0);
     v_emissive = vec3(0.0);
     v_flash = instanceFlash(0.0, 0.0); // a crowd member has no colour flash: float 22 is the clip weight
+#ifdef CLIP
+    bool wade = inst[at + 23u] > 0.5; // VatInstance.wade: float 23, otherwise padding
+#endif
     v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);
+#ifdef CLIP
+    gl_ClipDistance[0] = wade ? world.y - uintBitsToFloat(draw.y) : 1.0;
+#endif
 }

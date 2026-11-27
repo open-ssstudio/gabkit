@@ -25,6 +25,14 @@ layout(location=5) flat out vec2 v_override;
 layout(location=6) flat out vec3 v_emissive;
 layout(location=7) out float v_cfog;
 layout(location=8) flat out vec4 v_flash;
+#ifdef CLIP
+// Wading clip (docs/3d.md "Wading clip"), built as pbr-skin-clip.vert: an instance with the wade flag is clipped by the hardware below the
+// world height `uintBitsToFloat(draw.y)`; every other instance writes a positive distance, which clips nothing.
+out gl_PerVertex {
+    vec4 gl_Position;
+    float gl_ClipDistance[1];
+};
+#endif
 layout(set=1,binding=0,std140) uniform Scene {
     mat4 view_proj;
     uvec4 draw;      // x: first instance (the Metal instance id does not include the draw's base instance)
@@ -57,6 +65,12 @@ void main() {
     v_override = vec2(inst[at + 16u], inst[at + 17u]);
     v_emissive = vec3(inst[at + 18u], inst[at + 19u], inst[at + 20u]);
     v_flash = instanceFlash(inst[at + 22u], inst[at + 23u]); // Instance.flash; zero is no flash
+#ifdef CLIP
+    bool wade = (floatBitsToUint(inst[at + 22u]) >> 31u) != 0u; // Instance.wade: the sign of float 22
+#endif
     v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);
+#ifdef CLIP
+    gl_ClipDistance[0] = wade ? world.y - uintBitsToFloat(draw.y) : 1.0;
+#endif
 }

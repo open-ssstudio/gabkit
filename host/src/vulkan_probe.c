@@ -7,6 +7,8 @@ typedef struct GkVulkanCandidate {
     bool feature_capable;
     bool conformant;
     bool modern;
+    // shaderClipDistance: the wading clip's vertex stages need it (docs/3d.md "Wading clip").
+    bool clip_distance;
     uint32_t max_layers;
     uint32_t max_compute_threads;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
@@ -183,6 +185,7 @@ static GkVulkanDevices *probe(PFN_vkGetInstanceProcAddr get_proc)
                     .feature_capable = f.independentBlend && f.imageCubeArray && f.sampleRateShading,
                     .conformant = true, // SDL assumes conformance when driver properties are unavailable.
                     .modern = p.apiVersion >= VK_API_VERSION_1_1,
+                    .clip_distance = f.shaderClipDistance,
                     .max_layers = p.limits.maxImageArrayLayers,
                     .max_compute_threads = SDL_min(p.limits.maxComputeWorkGroupInvocations, p.limits.maxComputeWorkGroupSize[0]),
                 };
@@ -273,4 +276,23 @@ bool gk_vulkan_atlas_limit(const GkVulkanDevices *probe, const char *selected, u
     }
     *max_layers = layers;
     return true;
+}
+
+// Whether the device can be asked for shaderClipDistance without changing which device SDL picks: every device SDL could pick
+// (feature capable and conformant) has it. SDL treats an enabled feature as required, so one device without it would turn the
+// feature off for all.
+bool gk_vulkan_clip_distance(const GkVulkanDevices *probe)
+{
+    bool any = false;
+    for (size_t i = 0; i < probe->count; ++i) {
+        const GkVulkanCandidate *candidate = &probe->devices[i];
+        if (!candidate->feature_capable || !candidate->conformant) {
+            continue;
+        }
+        if (!candidate->clip_distance) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
 }
