@@ -186,7 +186,7 @@ fn stripCaster(rig: *Rig, comptime variant: @TypeOf(.static)) !f32 {
     const crowd = [_]gpu.VatInstance3d{.{ .vat = vat }};
     const lighting: gpu.Lighting3d = .{ .sun = .{ .direction = .{ 0, -1, -1 }, .intensity = 1 }, .ambient = .{ .flat = .{ 0.05, 0.05, 0.05 } } };
     const cam = lookCamera(Vec3.init(8, 8, 3), Vec3.init(0, 0, -1));
-    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = lighting, .instances = instances[0 .. if (variant == .vat) 1 else 2], .vat_instances = if (variant == .vat) &crowd else &.{} };
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = lighting, .instances = instances[0..if (variant == .vat) 1 else 2], .vat_instances = if (variant == .vat) &crowd else &.{} };
     try shoot(rig, scene);
     const open = lumAt(rig, cam, Vec3.init(0, 0, -1));
     scene.shadows = .{ .cascades = 1, .sun_resolution = 1024, .light_resolution = 256, .max_distance = 30 };
@@ -262,6 +262,9 @@ test "lit and shadowed frames are allocation free once warm and create no GPU ob
     try drawer.wait();
     const stats = drawer.scene3dStats();
     try testing.expect(stats.lights_visible == 48 and stats.shadow_views > 3 and stats.shadow_draws > 3);
+    try testing.expectEqual(@as(u64, (instances.len + crowd.len) * 96), stats.shadow_record_bytes);
+    try testing.expectEqual(stats.shadow_index_bytes, drawer.scene.staged.caster_indices);
+    try testing.expect(stats.shadow_index_bytes > (instances.len + crowd.len) * @sizeOf(u32));
     const allocations = counter.allocations;
     const resizes = counter.resize_index;
     const counters = gpu.gpu_counters;
@@ -479,7 +482,7 @@ test "the largest shadow settings are fitted under the atlas cap" {
     try testing.expectEqual(@as(u32, 0), fits.shadow_resolution_clamped);
 }
 
-test "the group index keeps shadow draws one per mesh and primitive however many instances there are" {
+test "shadow views batch by mesh and reuse caster records" {
     var rig = try Cpu.init(testing.allocator);
     defer rig.h.deinit();
     const a = testing.allocator;
@@ -493,6 +496,21 @@ test "the group index keeps shadow draws one per mesh and primitive however many
     // Two meshes, one primitive each: two draws per cascade, at most.
     try testing.expectEqual(@as(u32, 2 * 2), stats.shadow_draws);
     try testing.expect(stats.shadow_casters_cascade[0] > 1000);
+    const state = &rig.h.inner.scene;
+    const references: usize = stats.shadow_casters_cascade[0] + stats.shadow_casters_cascade[1];
+    try testing.expect(references > list.len);
+    try testing.expectEqual(references * @sizeOf(u32), stats.shadow_index_bytes);
+    try testing.expect(stats.shadow_record_bytes <= list.len * 96);
+    const first, const second = state.shadow_views.items[0..2].*;
+    const first_indices = state.caster_indices.items[0..stats.shadow_casters_cascade[0]];
+    const second_indices = state.caster_indices.items[stats.shadow_casters_cascade[0]..];
+    try testing.expectEqual(@as(u32, 0), state.shadow_draws.items[first.draws_begin].first);
+    try testing.expectEqual(stats.shadow_casters_cascade[0], state.shadow_draws.items[second.draws_begin].first);
+    var matched: usize = 0;
+    for (second_indices) |index| {
+        if (std.mem.indexOfScalar(u32, first_indices, index) != null) matched += 1;
+    }
+    try testing.expect(matched >= references - list.len);
 }
 
 // -- the CPU half: budgets, caps and counters ------------------------------------------------------------------------

@@ -104,6 +104,13 @@ pub const shaders = struct {
     pub const pbr_vertex_clip = .{ @embedFile("shaders/pbr-clip.vert.spv"), @embedFile("shaders/pbr-clip.vert.msl") };
     pub const pbr_skin_vertex_clip = .{ @embedFile("shaders/pbr-skin-clip.vert.spv"), @embedFile("shaders/pbr-skin-clip.vert.msl") };
     pub const pbr_vat_vertex_clip = .{ @embedFile("shaders/pbr-vat-clip.vert.spv"), @embedFile("shaders/pbr-vat-clip.vert.msl") };
+    /// Depth-only variants read the caster pool index from the instanced vertex stream.
+    pub const shadow_vertex = .{ @embedFile("shaders/pbr-shadow.vert.spv"), @embedFile("shaders/pbr-shadow.vert.msl") };
+    pub const shadow_vertex_clip = .{ @embedFile("shaders/pbr-shadow-clip.vert.spv"), @embedFile("shaders/pbr-shadow-clip.vert.msl") };
+    pub const shadow_skin_vertex = .{ @embedFile("shaders/pbr-skin-shadow.vert.spv"), @embedFile("shaders/pbr-skin-shadow.vert.msl") };
+    pub const shadow_skin_vertex_clip = .{ @embedFile("shaders/pbr-skin-shadow-clip.vert.spv"), @embedFile("shaders/pbr-skin-shadow-clip.vert.msl") };
+    pub const shadow_vat_vertex = .{ @embedFile("shaders/pbr-vat-shadow.vert.spv"), @embedFile("shaders/pbr-vat-shadow.vert.msl") };
+    pub const shadow_vat_vertex_clip = .{ @embedFile("shaders/pbr-vat-shadow-clip.vert.spv"), @embedFile("shaders/pbr-vat-shadow-clip.vert.msl") };
     pub const billboard_vertex = .{ @embedFile("shaders/billboard.vert.spv"), @embedFile("shaders/billboard.vert.msl") };
     pub const billboard = .{ @embedFile("shaders/billboard.frag.spv"), @embedFile("shaders/billboard.frag.msl") };
     pub const billboard_blend = .{ @embedFile("shaders/billboard-blend.frag.spv"), @embedFile("shaders/billboard-blend.frag.msl") };
@@ -230,6 +237,12 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "pbr-clip.vert", "pbr.vert", "classic-fog.glsl", "pbr-flash.glsl" },
         .{ "pbr-skin-clip.vert", "pbr-skin.vert", "classic-fog.glsl", "pbr-flash.glsl" },
         .{ "pbr-vat-clip.vert", "pbr-vat.vert", "classic-fog.glsl", "pbr-flash.glsl" },
+        .{ "pbr-shadow.vert", "pbr.vert", "classic-fog.glsl", "pbr-flash.glsl" },
+        .{ "pbr-shadow-clip.vert", "pbr.vert", "classic-fog.glsl", "pbr-flash.glsl" },
+        .{ "pbr-skin-shadow.vert", "pbr-skin.vert", "classic-fog.glsl", "pbr-flash.glsl" },
+        .{ "pbr-skin-shadow-clip.vert", "pbr-skin.vert", "classic-fog.glsl", "pbr-flash.glsl" },
+        .{ "pbr-vat-shadow.vert", "pbr-vat.vert", "classic-fog.glsl", "pbr-flash.glsl" },
+        .{ "pbr-vat-shadow-clip.vert", "pbr-vat.vert", "classic-fog.glsl", "pbr-flash.glsl" },
         .{ "pbr-lit.frag", "pbr.frag", "classic-fog.glsl" },
         .{ "pbr-lit-mask.frag", "pbr.frag", "classic-fog.glsl" },
         .{ "pbr-lit-blend.frag", "pbr.frag", "classic-fog.glsl" },

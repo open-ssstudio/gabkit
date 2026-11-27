@@ -1833,8 +1833,8 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     const scene = drawer.scene3dStats();
     const staged = drawer.scene.staged;
     if (demo.night) std.debug.print(
-        "  lights: {d} submitted, {d} visible, {d} cluster overflows; shadows: {d} views, {d} draws, casters per cascade {d}/{d}/{d}, {d} over budget; light buffer {d} bytes\n",
-        .{ scene.lights_submitted, scene.lights_visible, scene.cluster_overflows, scene.shadow_views, scene.shadow_draws, scene.shadow_casters_cascade[0], scene.shadow_casters_cascade[1], scene.shadow_casters_cascade[2], scene.shadow_lights_over_budget, staged.lit },
+        "  lights: {d} submitted, {d} visible, {d} cluster overflows; shadows: {d} views, {d} draws, casters per cascade {d}/{d}/{d}, {d} over budget; light buffer {d} bytes, caster pool {d} bytes, caster indices {d} bytes\n",
+        .{ scene.lights_submitted, scene.lights_visible, scene.cluster_overflows, scene.shadow_views, scene.shadow_draws, scene.shadow_casters_cascade[0], scene.shadow_casters_cascade[1], scene.shadow_casters_cascade[2], scene.shadow_lights_over_budget, staged.lit, scene.shadow_record_bytes, staged.caster_indices },
     );
     if (demo.fog) {
         const info = drawer.fogInfo();
@@ -1855,14 +1855,14 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
             "  game side (6 hero rig evaluations, {d} unit records): median {d:.3} ms, p95 {d:.3} ms\n" ++
             "  CPU time of render: median {d:.3} ms, p95 {d:.3} ms\n" ++
             "  frame time through GPU completion: median {d:.3} ms, p95 {d:.3} ms\n" ++
-            "  uploaded per frame: {d} bytes of 3D data ({d} bytes of records, {d} bytes of skin palettes)\n",
+            "  uploaded per frame: {d} bytes of 3D geometry data ({d} bytes of records, {d} bytes of skin palettes, {d} bytes of caster indices)\n",
         .{
-            w,                                                              h,                                  demo.post_height,         if (drawer.hdrActive()) "on" else "off",
-            std.mem.span(sdl.SDL_GetGPUDeviceDriver(drawer.device.handle)), std.mem.span(drawer.device.name()), frames,                   scene.instances,
-            scene.vat,                                                      scene.skinned,                      scene.culled,             scene.draws,
-            last.draws,                                                     demo.units,                         ms(percentile(game, 50)), ms(percentile(game, 95)),
-            ms(percentile(cpu, 50)),                                        ms(percentile(cpu, 95)),            ms(percentile(wall, 50)), ms(percentile(wall, 95)),
-            staged.records + staged.palette + staged.vertices,              staged.records,                     staged.palette,
+            w,                                                                         h,                                  demo.post_height,         if (drawer.hdrActive()) "on" else "off",
+            std.mem.span(sdl.SDL_GetGPUDeviceDriver(drawer.device.handle)),            std.mem.span(drawer.device.name()), frames,                   scene.instances,
+            scene.vat,                                                                 scene.skinned,                      scene.culled,             scene.draws,
+            last.draws,                                                                demo.units,                         ms(percentile(game, 50)), ms(percentile(game, 95)),
+            ms(percentile(cpu, 50)),                                                   ms(percentile(cpu, 95)),            ms(percentile(wall, 50)), ms(percentile(wall, 95)),
+            staged.records + staged.palette + staged.vertices + staged.caster_indices, staged.records,                     staged.palette,           staged.caster_indices,
         },
     );
 }

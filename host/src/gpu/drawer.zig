@@ -5756,11 +5756,19 @@ pub const Drawer = struct {
                 digest.value(scene.viewport, 64);
                 digest.add(scene.draws_end - scene.draws_begin);
             }
-            for (drawer.scene.draws.items) |d| {
-                digest.value(.{ @backingInt(d.kind), d.mesh, d.prim, d.variant, d.first, d.count }, 1);
-                if (d.kind == .vat) digest.add(d.aux);
+            // Hash the draws and records as if every caster reference still had an inline record.
+            // This keeps the digest independent of record sharing and GPU buffer offsets.
+            var record_count: u32 = 0;
+            for (drawer.scene.scenes.items) |scene| {
+                for (drawer.scene.draws.items[scene.draws_begin..scene.draws_end]) |d| {
+                    const first = if (d.kind == .billboard) d.first else record_count;
+                    digest.value(.{ @backingInt(d.kind), d.mesh, d.prim, d.variant, first, d.count }, 1);
+                    if (d.kind == .vat) digest.add(d.aux);
+                    if (d.kind != .billboard) record_count += d.count;
+                }
+                for (drawer.scene.shadow_draws.items[scene.caster_draws_begin..scene.caster_draws_end]) |d| record_count += d.count;
             }
-            digest.add(drawer.scene.records.items.len);
+            digest.add(record_count);
             const records = drawer.scene.records.items;
             for (drawer.scene.scenes.items) |scene| {
                 for (drawer.scene.draws.items[scene.draws_begin..scene.draws_end]) |d| {
@@ -5768,7 +5776,8 @@ pub const Drawer = struct {
                     for (records[d.first..][0..d.count]) |r| digest.instance(r, d.kind == .vat);
                 }
                 for (drawer.scene.shadow_draws.items[scene.caster_draws_begin..scene.caster_draws_end]) |d| {
-                    for (records[d.first..][0..d.count]) |r| digest.instance(r, d.kind == .vat);
+                    const indices = drawer.scene.caster_indices.items[d.first..][0..d.count];
+                    for (indices) |index| digest.instance(records[index], d.kind == .vat);
                 }
             }
             // Skinned frames add their palettes; every other frame keeps its digest.
@@ -5798,7 +5807,16 @@ pub const Drawer = struct {
                 }
                 digest.add(drawer.scene.shadow_views.items.len);
                 for (drawer.scene.shadow_views.items) |v| digest.value(.{ v.matrix, v.rect, v.draws_end - v.draws_begin }, 1024);
-                for (drawer.scene.shadow_draws.items) |sd| digest.value(.{ @backingInt(sd.kind), sd.mesh, sd.prim, sd.variant, sd.first, sd.count, sd.aux }, 1);
+                var first: u32 = 0;
+                for (drawer.scene.scenes.items) |scene| {
+                    for (drawer.scene.draws.items[scene.draws_begin..scene.draws_end]) |d| {
+                        if (d.kind != .billboard) first += d.count;
+                    }
+                    for (drawer.scene.shadow_draws.items[scene.caster_draws_begin..scene.caster_draws_end]) |sd| {
+                        digest.value(.{ @backingInt(sd.kind), sd.mesh, sd.prim, sd.variant, first, sd.count, sd.aux }, 1);
+                        first += sd.count;
+                    }
+                }
             }
         }
         return digest.final();

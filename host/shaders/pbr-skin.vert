@@ -16,6 +16,9 @@ layout(location=3) in vec2 a_uv;
 layout(location=4) in vec4 a_color;
 layout(location=5) in uvec4 a_joints;
 layout(location=6) in vec4 a_weights;
+#ifdef POOLED_CASTER
+layout(location=7) in uint a_caster_record;
+#endif
 layout(location=0) out vec3 v_world;
 layout(location=1) out vec3 v_normal;
 layout(location=2) out vec4 v_tangent;
@@ -42,7 +45,11 @@ layout(set=0,binding=0,std430) readonly buffer Instances { float inst[]; };
 layout(set=0,binding=1,std430) readonly buffer Palette { mat4 palette[]; };
 
 void main() {
+#ifdef POOLED_CASTER
+    uint at = a_caster_record * 24u;
+#else
     uint at = (draw.x + uint(gl_InstanceIndex)) * 24u;
+#endif
     vec3 c0 = vec3(inst[at], inst[at + 1u], inst[at + 2u]);
     vec3 c1 = vec3(inst[at + 3u], inst[at + 4u], inst[at + 5u]);
     vec3 c2 = vec3(inst[at + 6u], inst[at + 7u], inst[at + 8u]);
