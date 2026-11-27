@@ -1116,6 +1116,11 @@ const Demo = struct {
         return .{ 1.18 * pose[0], 0.65 * pose[1] + 1.02 };
     }
 
+    /// `--water`: a unit standing inside the water mask wades (its legs are cut at the water level).
+    fn wadesAt(d: *const Demo, xz: [2]f32) bool {
+        return d.water_enabled and if (d.water) |*w| w.contains(xz) else false;
+    }
+
     fn waterRainActive(d: *const Demo, t: f32) bool {
         return d.rain != null and (d.water == null or t >= d.water_rain_start);
     }
@@ -1191,6 +1196,7 @@ const Demo = struct {
             .world = trs(Vec3.init(hero[0], 0, hero[1]), std.math.atan2(hero[0] - trail[0], hero[1] - trail[1]), if (d.water != null) 1.29 else 1.12),
             .tint = if (d.water != null) .{ 0.32, 0.85, 0.61, 1 } else .{ 0.4, 0.65, 1, 1 },
             .skin = h.inst.skinMatrices(),
+            .wade = d.wadesAt(hero),
         };
         const step = Thick.step(t);
         const dying = if (step >= death_period and step % death_period < 36) Thick.enemy(d.field_seed, step / death_period, d.units) else null;
@@ -1205,12 +1211,14 @@ const Demo = struct {
                 .tint = .{ 0.17 + 0.12 * phase, 0.23 + 0.16 * phase, 0.26 + 0.19 * phase, 1 },
                 .clip = if (at.speed > 0) d.assets.soldier_walk else d.assets.soldier_idle,
                 .time = t * 0.83 + phase * 4,
+                .wade = d.wadesAt(.{ at.x, at.z }),
             };
         }
         if (thick.probe) |at| {
             d.crowd[0].world = trs(Vec3.init(at[0], 0, at[1]), std.math.pi / 4.0, 1);
             d.crowd[0].clip = d.assets.soldier_walk;
             d.crowd[0].time = 0.25;
+            d.crowd[0].wade = d.wadesAt(at);
         }
         d.lights[0] = .{ .position = .{ lamp[0], 0.82, lamp[1] }, .color = .{ 1, 0.57, 0.23 }, .range = lantern_range, .intensity = 7.4, .shadow = true };
         for (braziers, 1..) |p2, i| {
@@ -1343,6 +1351,7 @@ const Demo = struct {
                 } else null,
                 .wet = wet,
                 .instances = d.gf_list[0 .. d.gf_count + thick_lights + if (d.water != null) water_brazier_parts else 0],
+                .clip_height = if (d.water_enabled) crowd_water.level else null,
                 .vat_instances = if (d.hide_crowd) &.{} else if (thick.probe != null) d.crowd[0..1] else d.crowd,
                 .effects = thick.effects[0..effects],
             } },
@@ -1668,7 +1677,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer loaded.deinit(a);
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
-    var device = try gpu.Device.initWith(.{ .wading_clip = wade });
+    // `--water` opts in too: units standing in the pool are cut at its level (the demo sets `wade` per unit by the water map).
+    var device = try gpu.Device.initWith(.{ .wading_clip = wade or water });
     defer device.deinit();
     var drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
     defer drawer.deinit();

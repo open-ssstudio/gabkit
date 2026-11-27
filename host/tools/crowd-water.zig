@@ -63,6 +63,10 @@ const CheckFixture = struct {
     core_fog_probe: bool = false,
     billboards: [1]gpu.Billboard3d = undefined,
     show_billboard: bool = false,
+    /// The wading probe: the scene names the water level as its clip height, and the unit can be hidden for a reference frame.
+    wade_clip: bool = false,
+    show_unit: bool = true,
+    bright: bool = false,
     fog: *env3d.GroundFogEffect,
     fog_settings: env3d.GroundFog3d = .{
         .radius = 40,
@@ -107,9 +111,10 @@ const CheckFixture = struct {
         f.scene = .{
             .camera = f.camera,
             .clear = .{ .color_depth = .{ .r = 12, .g = 17, .b = 28, .a = 255 } },
-            .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 0.018, 0.02, 0.026 } } },
+            .lighting = .{ .sun = null, .ambient = .{ .flat = if (f.bright) .{ 1, 1, 1 } else .{ 0.018, 0.02, 0.026 } } },
             .instances = &f.instances,
-            .vat_instances = &f.units,
+            .vat_instances = if (f.show_unit) &f.units else &.{},
+            .clip_height = if (f.wade_clip) level else null,
             .billboards = if (f.show_billboard) &f.billboards else &.{},
             .effects = if (surface_on) f.scene_effects[0..if (fog_cover > 0 or f.ground_fog_water) @as(usize, 2) else 1] else &.{},
             .fog = f.core_fog,
@@ -423,6 +428,69 @@ pub fn check(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, 
     try expect(maxRgbDelta(billboard_water_rgb, billboard_empty_rgb) > 80, "the blended billboard adds a visible color over the water surface");
     try expect(water_surface_delta > 8, "the mapped water surface changes its pixel against the water-off control");
 
+    // Wading clip (G3-1d): the unit stands in the pool with `wade` set and the scene names the water level. A close, low orthographic
+    // camera (bright ambient, bright unit) frames its feet. With the surface off, the flagged unit has nothing below the level and the
+    // unflagged control shows its legs there; with the surface on, the flagged unit's band is the plain water of the no-unit frame.
+    {
+        const saved_camera = fixture.camera;
+        const saved_tint = fixture.units[0].tint;
+        const unit_xz = [2]f32{ 0, -0.45 };
+        var probe_camera = g3.Camera.ortho(1.6, width / height, 0.1, 80, .metal);
+        const probe_focus = Vec3.init(unit_xz[0], 0.25, unit_xz[1]);
+        probe_camera.lookAt(Vec3.init(probe_focus.x, probe_focus.y + 7, probe_focus.z + 20), probe_focus, Vec3.unit_y);
+        fixture.camera = probe_camera;
+        fixture.bright = true;
+        fixture.wade_clip = true;
+        fixture.units[0].tint = .{ 0.9, 0.25, 0.1, 1 };
+        const ref_dry = try a.alloc(u8, pixels_len);
+        defer a.free(ref_dry);
+        const ref_wet = try a.alloc(u8, pixels_len);
+        defer a.free(ref_wet);
+        const wade_dry = try a.alloc(u8, pixels_len);
+        defer a.free(wade_dry);
+        const control_dry = try a.alloc(u8, pixels_len);
+        defer a.free(control_dry);
+        const wade_wet = try a.alloc(u8, pixels_len);
+        defer a.free(wade_wet);
+        const control_wet = try a.alloc(u8, pixels_len);
+        defer a.free(control_wet);
+
+        fixture.show_unit = false;
+        try shoot(drawer, target, &fixture, &water, ref_dry, 0, 0, false, false, false);
+        try shoot(drawer, target, &fixture, &water, ref_wet, 0, 0, true, false, false);
+        fixture.show_unit = true;
+        fixture.units[0].wade = true;
+        try shoot(drawer, target, &fixture, &water, wade_dry, 0, 0, false, false, false);
+        try shoot(drawer, target, &fixture, &water, wade_wet, 0, 0, true, false, false);
+        const wade_stats = drawer.scene3dStats();
+        fixture.units[0].wade = false;
+        try shoot(drawer, target, &fixture, &water, control_dry, 0, 0, false, false, false);
+        try shoot(drawer, target, &fixture, &water, control_wet, 0, 0, true, false, false);
+        const control_stats = drawer.scene3dStats();
+        fixture.units[0].tint = saved_tint;
+        fixture.camera = saved_camera;
+        fixture.bright = false;
+        fixture.wade_clip = false;
+
+        try expect(wade_stats.wade > 0 and wade_stats.wade_ignored == 0, "the wading unit is clipped, not ignored (Stats.wade > 0, wade_ignored == 0)");
+        try expect(control_stats.wade == 0 and control_stats.wade_ignored == 0, "the unflagged control is not counted as wading");
+        // Below the level (0.01 to 0.04 m: far enough under it that no ray through them reaches a leg surface above the water) and above it (0.15 to 0.45 m), across the unit's legs.
+        const below = bandChanged(wade_dry, ref_dry, target.width, target.height, probe_camera, unit_xz, .{ 0.01, 0.04 });
+        const control_below = bandChanged(control_dry, ref_dry, target.width, target.height, probe_camera, unit_xz, .{ 0.01, 0.04 });
+        const above = bandChanged(wade_dry, ref_dry, target.width, target.height, probe_camera, unit_xz, .{ 0.15, 0.45 });
+        const wet_below = bandChanged(wade_wet, ref_wet, target.width, target.height, probe_camera, unit_xz, .{ 0.01, 0.04 });
+        const wet_control_below = bandChanged(control_wet, ref_wet, target.width, target.height, probe_camera, unit_xz, .{ 0.01, 0.04 });
+        const wet_above = bandChanged(wade_wet, ref_wet, target.width, target.height, probe_camera, unit_xz, .{ 0.15, 0.45 });
+        std.debug.print("water wade probe: changed band samples vs no-unit frame (of {d}) surface off: below level wade {d} control {d}, above {d}; surface on: below wade {d} control {d}, above {d}; Stats.wade {d}, wade_ignored {d}\n", .{
+            band_samples, below, control_below, above, wet_below, wet_control_below, wet_above, wade_stats.wade, wade_stats.wade_ignored,
+        });
+        try expect(control_below >= band_samples / 4, "the unflagged control shows the unit's legs below the waterline (probe is sensitive)");
+        try expect(below == 0, "the wading unit's lower body is cut below the water level");
+        try expect(above >= band_samples / 4, "the wading unit's upper body is still drawn above the level");
+        try expect(wet_below == 0, "a pixel below the waterline on the wading unit shows water, not the unit's leg");
+        try expect(wet_above >= band_samples / 4, "the wading unit still stands above the water surface");
+    }
+
     // Foam is off in this pair. The walking hero's wake changes the mirror, then the frozen field repeats it byte-for-byte.
     water.begin(1.0 / 60.0, 0);
     water.wake(.{ -0.8, -0.45 }, .{ 0.8, -0.45 }, 0.7, 1);
@@ -553,6 +621,22 @@ fn windowMean(pixels: []const u8, w: u32, h: u32, x: f32, y: f32, radius: usize)
         count += 1;
     };
     return .{ @intCast(sum[0] / count), @intCast(sum[1] / count), @intCast(sum[2] / count) };
+}
+
+const band_samples: usize = 9 * 6;
+
+/// Counts the samples of a band of world points (nine across the unit's legs, six heights between `heights`) at which two renders differ.
+fn bandChanged(a_px: []const u8, b_px: []const u8, w: u32, h: u32, camera: g3.Camera, xz: [2]f32, heights: [2]f32) usize {
+    var changed: usize = 0;
+    for (0..9) |ix| {
+        for (0..6) |iy| {
+            const x = xz[0] + (@as(f32, @floatFromInt(ix)) - 4) * 0.05;
+            const y = heights[0] + (heights[1] - heights[0]) * @as(f32, @floatFromInt(iy)) / 5;
+            const p = camera.project(Vec3.init(x, y, xz[1]), .{ .width = @floatFromInt(w), .height = @floatFromInt(h) }) orelse continue;
+            if (maxRgbDelta(windowMean(a_px, w, h, p.x, p.y, 1), windowMean(b_px, w, h, p.x, p.y, 1)) > 24) changed += 1;
+        }
+    }
+    return changed;
 }
 
 fn luma(rgb: [3]u8) i32 {
