@@ -8,8 +8,8 @@
 // read-only storage buffer, read as integers and divided by 65535 here, so every texel is exact (SDL's GPU API takes no
 // integer-format sampler): rgb the object-space position quantised over the mesh's box, a the octahedral normal (low
 // byte x, high byte y). Texel i of frame f, vertex v is f * frame_vertices + v: a plain index into the buffer (the
-// atlas rows are only how the file stores it). The per-instance record is pbr.vert's 24 floats with the animation in
-// floats 16 to 22, computed on the CPU (the clip's frame arithmetic stays out of the shader): the two frames and the
+// atlas rows are only how the file stores it). The per-instance record shares pbr.vert's 24-word layout, with the animation in
+// words 16 to 22, computed on the CPU (the clip's frame arithmetic stays out of the shader): the two frames and the
 // fraction of the first clip (16, 17, 18), of the optional second clip (19, 20, 21) and the weight of the second (22).
 // The first clip's two frame words use the low 20 bits for the index and the high 12 for red/green flash.
 // Float 23 holds packed blue/amount, with wading in its sign bit.
@@ -39,7 +39,8 @@ out gl_PerVertex {
     float gl_ClipDistance[1];
 };
 #endif
-layout(set=0,binding=0,std430) readonly buffer Instances { float inst[]; };
+// Packed frame words can have subnormal or NaN float encodings. Load them as integers to preserve their bits on Metal.
+layout(set=0,binding=0,std430) readonly buffer Instances { uint inst[]; };
 layout(set=0,binding=1,std430) readonly buffer Atlas { uvec2 texel[]; };
 layout(set=1,binding=0,std140) uniform Scene {
     mat4 view_proj;
@@ -79,20 +80,21 @@ void main() {
 #else
     uint at = (draw.x + uint(gl_InstanceIndex)) * 24u;
 #endif
-    vec3 c0 = vec3(inst[at], inst[at + 1u], inst[at + 2u]);
-    vec3 c1 = vec3(inst[at + 3u], inst[at + 4u], inst[at + 5u]);
-    vec3 c2 = vec3(inst[at + 6u], inst[at + 7u], inst[at + 8u]);
-    vec3 t = vec3(inst[at + 9u], inst[at + 10u], inst[at + 11u]);
-    vec4 tint = vec4(inst[at + 12u], inst[at + 13u], inst[at + 14u], inst[at + 15u]);
+    vec3 c0 = uintBitsToFloat(uvec3(inst[at], inst[at + 1u], inst[at + 2u]));
+    vec3 c1 = uintBitsToFloat(uvec3(inst[at + 3u], inst[at + 4u], inst[at + 5u]));
+    vec3 c2 = uintBitsToFloat(uvec3(inst[at + 6u], inst[at + 7u], inst[at + 8u]));
+    vec3 t = uintBitsToFloat(uvec3(inst[at + 9u], inst[at + 10u], inst[at + 11u]));
+    vec4 tint = uintBitsToFloat(uvec4(inst[at + 12u], inst[at + 13u], inst[at + 14u], inst[at + 15u]));
     uint vertex = draw.w + uint(gl_VertexIndex);
     vec3 pos, nrm;
-    uint frame0 = floatBitsToUint(inst[at + 16u]);
-    uint frame1 = floatBitsToUint(inst[at + 17u]);
-    sample_clip(frame0 & 0xfffffu, frame1 & 0xfffffu, inst[at + 18u], vertex, pos, nrm);
-    float blend = inst[at + 22u];
+    uint frame0 = inst[at + 16u];
+    uint frame1 = inst[at + 17u];
+    sample_clip(frame0 & 0xfffffu, frame1 & 0xfffffu, uintBitsToFloat(inst[at + 18u]), vertex, pos, nrm);
+    float blend = uintBitsToFloat(inst[at + 22u]);
     if (blend > 0.0) {
         vec3 pos2, nrm2;
-        sample_clip(uint(inst[at + 19u]), uint(inst[at + 20u]), inst[at + 21u], vertex, pos2, nrm2);
+        sample_clip(uint(uintBitsToFloat(inst[at + 19u])), uint(uintBitsToFloat(inst[at + 20u])),
+                    uintBitsToFloat(inst[at + 21u]), vertex, pos2, nrm2);
         pos = mix(pos, pos2, blend);
         nrm = mix(nrm, nrm2, blend);
     }
@@ -115,10 +117,10 @@ void main() {
     v_color = a_color * tint;
     v_override = vec2(-1.0);
     v_emissive = vec3(0.0);
-    float flash_ba = inst[at + 23u];
-    v_flash = instanceFlash(float((frame0 >> 20u) << 12u | (frame1 >> 20u)), abs(flash_ba));
+    uint flash_ba = inst[at + 23u];
+    v_flash = instanceFlash(float((frame0 >> 20u) << 12u | (frame1 >> 20u)), uintBitsToFloat(flash_ba & 0x7fffffffu));
 #ifdef CLIP
-    bool wade = (floatBitsToUint(flash_ba) & 0x80000000u) != 0u;
+    bool wade = (flash_ba & 0x80000000u) != 0u;
 #endif
     v_cfog = cfog.mode.y > 0.5 ? classicFogFactor(cfog, world) : 0.0;
     gl_Position = view_proj * vec4(world, 1.0);
