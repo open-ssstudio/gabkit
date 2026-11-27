@@ -176,7 +176,9 @@ test "embedded glTF images require opt-in and become texture pack entries" {
 
     const rejected = try e.bake();
     try std.testing.expectEqual(lib.Status.errors, rejected.status);
-    try std.testing.expect(has(rejected.err, "needs the opt-in embed_mesh_images setting"));
+    const diagnostic = "embedded texture images are not supported; export the textures as separate PNG or JPEG files";
+    try std.testing.expect(has(rejected.err, diagnostic));
+    try std.testing.expect(has(rejected.err, "material 'checker'"));
 
     const accepted = try e.bakeWith(true, true);
     try std.testing.expectEqual(lib.Status.ok, accepted.status);
@@ -197,7 +199,7 @@ test "embedded glTF images require opt-in and become texture pack entries" {
     // The flag is part of the mesh cache key; disabling it against this warm cache must not reuse the opted-in object.
     const rejected_warm = try e.bakeWith(false, false);
     try std.testing.expectEqual(lib.Status.errors, rejected_warm.status);
-    try std.testing.expect(has(rejected_warm.err, "needs the opt-in embed_mesh_images setting"));
+    try std.testing.expect(has(rejected_warm.err, diagnostic));
 }
 
 test "unused embedded glTF images do not change the default mesh bake" {

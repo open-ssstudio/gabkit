@@ -104,7 +104,7 @@ const Window = struct {
     pub fn inspector(w: *Window) !void {
         const obj = if (w.stage.previewVisible()) null else w.selected();
         const preview_path = if (w.stage.previewVisible()) w.catalog.files.items[w.stage.preview_index.?].relative else null;
-        const relative_path = if (obj) |o| if (w.stage.visuals.getPtr(o.id)) |v| v.loaded.asset.relative() else null else null;
+        const relative_path = if (obj) |o| if (o.components.mesh) |mesh| mesh.asset_path.relative else null else null;
         try w.panels.inspector(obj, relative_path, preview_path, w.stage.pose(w.model.selection));
         try w.panels.playback(w.stage.pose(w.model.selection));
     }
@@ -143,13 +143,14 @@ const Window = struct {
         try w.finishInteraction();
         w.asset_choice = index;
         defer w.showDiagnostics();
+        defer w.stage.discardUnusedVersions(&w.catalog, &w.drawer);
         const loaded = try w.stage.load(&w.catalog, &w.drawer, index);
         try w.stage.openPreview(loaded, index);
         try w.inspector();
         try w.panels.say("Previewing {s}", .{w.catalog.files.items[index].relative});
     }
 
-    fn showDiagnostics(w: *Window) void {
+    pub fn showDiagnostics(w: *Window) void {
         const entries = w.catalog.diagnostics.items;
         for (entries[w.diagnostics_shown..]) |line| w.panels.say("{s}", .{line}) catch {};
         w.diagnostics_shown = entries.len;
@@ -158,6 +159,7 @@ const Window = struct {
     pub fn place(w: *Window, index: usize, position: V) !void {
         try w.finishInteraction();
         defer w.showDiagnostics();
+        defer w.stage.discardUnusedVersions(&w.catalog, &w.drawer);
         const loaded = try w.stage.load(&w.catalog, &w.drawer, index);
         var visual = try w.stage.makeVisual(loaded, index);
         errdefer visual.deinit(a);
@@ -168,7 +170,8 @@ const Window = struct {
         var buf: [512]u8 = undefined;
         var suffix: u32 = 2;
         while (w.model.find(name) != null) : (suffix += 1) name = try std.fmt.bufPrint(&buf, "{s} {d}", .{ base, suffix });
-        const id = try w.model.add(name, null, file.path, .{ .translation = position });
+        const id = try w.model.add(name, null, .{ .root = @intCast(file.root), .relative = file.relative }, .{ .translation = position });
+        loaded.asset.placed = true;
         w.stage.visuals.putAssumeCapacity(id, visual);
         // Ownership of this visual has moved into the stage, even if a UI refresh fails.
         visual.pose = null;
@@ -283,6 +286,7 @@ const Window = struct {
         }
         if (!model.Model.validTransform(trs)) return error.InvalidTransform;
         if (w.prop_edit == null) w.prop_edit = .{ .id = obj.id, .start = obj.transform };
+        if (index == Panels.rotation) try w.panels.rotationEdited(obj.id, trs.rotation);
         w.model.previewTransform(obj.id, trs);
         try w.panels.controls.setPropValue(w.panels.grid, index, value);
         if (committed) try w.finishProp();
@@ -316,6 +320,9 @@ const Window = struct {
         const p = &w.panels;
         if (id == p.find("Workspace/Left/Assets/Actions/Place")) {
             if (w.asset_choice) |i| try w.place(i, .zero);
+        } else if (id == p.find("Workspace/Left/Assets/Actions/Reload")) {
+            w.catalog.reload();
+            if (w.asset_choice) |i| try w.preview(i);
         } else if (id == p.find("Workspace/Left/Assets/Actions/Scene")) {
             try w.select(w.model.selection);
         } else if (id == p.find("Workspace/Left/Hierarchy/Actions/Rename")) {
@@ -341,13 +348,13 @@ const Window = struct {
             w.stage.mode = w.model.mode;
             w.stage.frameSelected(&w.model);
         } else if (id == p.find("Toolbar/Perspective")) {
-            w.stage.navigation.snap(.perspective);
+            w.stage.navigation.snap(w.model.mode, .perspective);
         } else if (id == p.find("Toolbar/Front")) {
-            w.stage.navigation.snap(.front);
+            w.stage.navigation.snap(w.model.mode, .front);
         } else if (id == p.find("Toolbar/Side")) {
-            w.stage.navigation.snap(.side);
+            w.stage.navigation.snap(w.model.mode, .side);
         } else if (id == p.find("Toolbar/Top")) {
-            w.stage.navigation.snap(.top);
+            w.stage.navigation.snap(w.model.mode, .top);
         } else if (id == p.find("Toolbar/Frame")) {
             w.stage.frameSelected(&w.model);
         } else if (id == p.find("Toolbar/Undo")) {
@@ -415,7 +422,7 @@ const Window = struct {
             .prop => |item| {
                 const n = try std.fmt.parseFloat(f32, text);
                 if (!std.math.isFinite(n)) return error.InvalidNumber;
-                try w.updateProp(item.index, w.panels.numeric(item.index, item.field, n), true);
+                try w.updateProp(item.index, try w.panels.numeric((w.selected() orelse return).id, item.index, item.field, n), true);
             },
             .snap => |i| {
                 const n = try std.fmt.parseFloat(f32, text);
@@ -435,16 +442,18 @@ const Window = struct {
         const obj = w.selected() orelse return false;
         var g = (try w.stage.gizmo(a, &w.model)) orelse return false;
         defer g.segments.deinit(a);
-        const c = w.stage.camera();
-        const handle = g.hit(c, w.stage.viewport, point) orelse return false;
-        const ray = w.stage.ray(point) orelse return false;
         const parent = if (obj.parent) |id| w.model.get(id) else null;
-        const inv = if (parent) |p| w.model.world(p).inverse() orelse return false else g3.Mat4.identity;
+        const inv = if (parent) |p| w.model.world(p).inverse() else g3.Mat4.identity;
         const rotation = if (parent) |p| w.model.worldRotation(p) else g3.Quat.identity;
-        const drag = giz.Drag.begin(g, w.stage.tool, handle, c, ray, obj.transform, w.model.worldRotation(obj), inv, rotation) orelse return false;
-        w.viewport_drag = .{ .id = obj.id, .data = drag };
-        w.stage.hovered = handle;
-        return true;
+        switch (giz.press(g, w.stage.tool, w.stage.camera(), w.stage.viewport, point, obj.transform, w.model.worldRotation(obj), inv, rotation)) {
+            .miss => return false,
+            .blocked => return true,
+            .drag => |drag| {
+                w.viewport_drag = .{ .id = obj.id, .data = drag };
+                w.stage.hovered = drag.handle;
+                return true;
+            },
+        }
     }
 
     pub fn down(w: *Window, p: [2]f32, alt: bool) !void {
@@ -477,7 +486,7 @@ const Window = struct {
             const ray = w.stage.ray(p) orelse return;
             const trs = d.data.sample(ray, w.stage.snap) orelse return;
             w.model.previewTransform(d.id, trs);
-            try w.panels.transformValues(trs);
+            try w.panels.transformValues(d.id, trs);
         } else {
             if (w.asset_press != null and w.stage.previewVisible() and w.viewportHit(p)) {
                 w.stage.suspendPreview();
@@ -527,7 +536,7 @@ const Window = struct {
             w.model.previewTransform(d.id, d.data.start);
             w.viewport_drag = null;
             w.stage.hovered = null;
-            try w.panels.transformValues(d.data.start);
+            try w.panels.transformValues(d.id, d.data.start);
         }
     }
 
@@ -599,9 +608,9 @@ const Window = struct {
                         sdl.SDLK_E => w.tool(.rotate),
                         sdl.SDLK_R => w.tool(.scale),
                         sdl.SDLK_F => w.stage.frameSelected(&w.model),
-                        sdl.SDLK_KP_1 => w.stage.navigation.snap(.front),
-                        sdl.SDLK_KP_3 => w.stage.navigation.snap(.side),
-                        sdl.SDLK_KP_7 => w.stage.navigation.snap(.top),
+                        sdl.SDLK_KP_1 => w.stage.navigation.snap(w.model.mode, .front),
+                        sdl.SDLK_KP_3 => w.stage.navigation.snap(w.model.mode, .side),
+                        sdl.SDLK_KP_7 => w.stage.navigation.snap(w.model.mode, .top),
                         else => {},
                     }
                     try w.toolbar();
@@ -629,6 +638,7 @@ const Window = struct {
 
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
         w.input(ctx, e) catch |err| {
+            if (err == error.AssetBakeFailed) return; // The importer already reported the file diagnostic.
             std.debug.print("scene-edit input: {s}\n", .{@errorName(err)});
             try w.panels.say("{s}", .{@errorName(err)});
         };
@@ -637,7 +647,7 @@ const Window = struct {
     fn input(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
         try w.updateView(ctx);
         const mods = sdl.SDL_GetModState();
-        w.panels.controls.setPointerMods(.{ .shift = mods & sdl.SDL_KMOD_SHIFT != 0, .ctrl = false });
+        w.panels.controls.setPointerMods(.{ .shift = mods & sdl.SDL_KMOD_SHIFT != 0, .ctrl = mods & sdl.SDL_KMOD_CTRL != 0 });
         switch (e) {
             .pointer_down => |p| try w.down(.{ p.x, p.y }, mods & sdl.SDL_KMOD_ALT != 0),
             .pointer_move => |m| try w.move(.{ m.position.x, m.position.y }),
@@ -654,7 +664,7 @@ const Window = struct {
                 const p = [2]f32{ m.position.x, m.position.y };
                 if (w.viewportHit(p)) {
                     w.stage.navigation.zoom(w.model.mode, w.stage.viewport, w.stage.clip, p[0], p[1], if (m.flipped) -m.dy else m.dy);
-                } else {
+                } else if (!try w.panels.scrollConsole(p, (if (m.flipped) m.dy else -m.dy) * 44)) {
                     try w.panels.controls.wheel(p[0], p[1], -m.dx * 44, -m.dy * 44);
                     try w.drain();
                 }

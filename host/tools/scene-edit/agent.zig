@@ -31,7 +31,6 @@ const Transform = struct {
     }
 };
 const Place = struct { path: []const u8, position: [3]f32 = .{ 0, 0, 0 } };
-const Drag = struct { handle: giz.Handle, amount: f32, second: f32 = 0 };
 
 pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void {
     const C = struct {
@@ -49,7 +48,20 @@ pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void
         fn openRoot(ud: ?*anyopaque, args: []const u8) !void {
             const editor = window(ud);
             const index = try std.fmt.parseInt(usize, args, 10);
-            try editor.catalog.ensureRoot(index);
+            if (index >= editor.catalog.roots.len) return error.NoSuchRoot;
+            const started = std.Io.Clock.awake.now(editor.catalog.io);
+            var count: usize = 0;
+            defer editor.showDiagnostics();
+            for (editor.catalog.files.items, 0..) |file, i| {
+                if (file.root != index) continue;
+                _ = editor.catalog.ensureFile(i) catch |err| switch (err) {
+                    error.AssetBakeFailed => continue,
+                    else => return err,
+                };
+                count += 1;
+            }
+            const elapsed = started.durationTo(std.Io.Clock.awake.now(editor.catalog.io));
+            std.debug.print("scene-edit: checked {d} models in {d} ms\n", .{ count, elapsed.toMilliseconds() });
         }
         fn place(ud: ?*anyopaque, args: []const u8) !void {
             const editor = window(ud);
@@ -84,39 +96,47 @@ pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void
         fn pause(ud: ?*anyopaque, _: []const u8) !void {
             try window(ud).play(null, false);
         }
-        fn drag(ud: ?*anyopaque, args: []const u8) !void {
+        /// Both the live handles query and scripted pointer targets use these projected positions.
+        fn handlePoint(editor: *Window, g: giz.Gizmo, handle: giz.Handle) ?g3.camera.Projected {
+            const p = g.target(editor.stage.camera(), editor.stage.viewport, handle) orelse return null;
+            return if (editor.viewportHit(.{ p.x, p.y })) p else null;
+        }
+
+        fn pointerTarget(ud: ?*anyopaque, path: []const u8, press: bool) ?host.input.Vec2 {
+            const rest = std.mem.cutPrefix(u8, path, "handles/") orelse return null;
+            var parts = std.mem.splitScalar(u8, rest, '/');
+            const handle = std.meta.stringToEnum(giz.Handle, parts.next().?) orelse return null;
             const editor = window(ud);
             var arena: std.heap.ArenaAllocator = .init(a);
             defer arena.deinit();
-            const spec = try parse(Drag, arena.allocator(), args);
-            if (!std.math.isFinite(spec.amount + spec.second)) return error.InvalidDrag;
-            const g = (try editor.stage.gizmo(arena.allocator(), &editor.model)) orelse return error.NoGizmo;
+            const g = (editor.stage.gizmo(arena.allocator(), &editor.model) catch return null) orelse return null;
+            const p = handlePoint(editor, g, handle) orelse return null;
+            const delta = parts.next() orelse return .{ .x = p.x, .y = p.y };
+            if (press or parts.next() != null) return null;
+            const amount = std.fmt.parseFloat(f32, delta) catch return null;
+            if (!std.math.isFinite(amount)) return null;
             const camera = editor.stage.camera();
-            const vp = editor.stage.viewport;
-            const p = g.target(camera, vp, spec.handle) orelse return error.HandleHidden;
-            if (!editor.viewportHit(.{ p.x, p.y })) return error.HandleOutsideViewport;
-            try editor.down(.{ p.x, p.y }, false);
-            errdefer editor.cancel() catch {};
-            const d = (editor.viewport_drag orelse return error.HandleNotCaptured).data;
-            if (d.handle != spec.handle) return error.WrongHandle;
+            const ray = editor.stage.ray(.{ p.x, p.y }) orelse return null;
+            const d = giz.Drag.begin(g, editor.stage.tool, handle, camera, ray, .{}, .identity, .identity, .identity) orelse return null;
+            const radians = amount * std.math.pi / 180;
             const end = switch (d.tool) {
-                .rotate => d.center.add(g3.Quat.fromAxisAngle(d.axis, spec.amount * std.math.pi / 180.0).rotate(d.anchor.sub(d.center))),
-                .move, .scale => blk: {
-                    const delta = d.axis.scale(if (d.tool == .scale) spec.amount * d.size else spec.amount);
-                    break :blk d.anchor.add(delta).add((d.second orelse g3.Vec3.zero).scale(spec.second));
-                },
-            };
-            for (1..9) |i| {
-                const intermediate = if (d.tool == .rotate)
-                    d.center.add(g3.Quat.fromAxisAngle(d.axis, spec.amount * std.math.pi / 180.0 * @as(f32, @floatFromInt(i)) / 8).rotate(d.anchor.sub(d.center)))
+                .rotate => if (d.screen_tangent)
+                    d.anchor.add(d.tangent.scale(d.size * radians))
                 else
-                    d.anchor.lerp(end, @as(f32, @floatFromInt(i)) / 8);
-                const q = camera.project(intermediate, vp) orelse return error.DragBehindCamera;
-                try editor.move(.{ q.x, q.y });
-            }
-            const q = camera.project(end, vp) orelse return error.DragBehindCamera;
-            try editor.up(.{ q.x, q.y });
+                    d.center.add(g3.Quat.fromAxisAngle(d.axis, radians).rotate(d.anchor.sub(d.center))),
+                .move => d.anchor.add(d.axis.scale(amount)),
+                .scale => d.anchor.add(d.axis.scale(amount * d.size)),
+            };
+            const projected = camera.project(end, editor.stage.viewport) orelse return null;
+            return .{ .x = projected.x, .y = projected.y };
         }
+
+        fn expectSelection(ud: ?*anyopaque, args: []const u8) !void {
+            const editor = window(ud);
+            const expected = editor.model.find(args) orelse return error.NoSuchObject;
+            if (expected != editor.model.selection) return error.SelectionMismatch;
+        }
+
         fn expectTransform(ud: ?*anyopaque, args: []const u8) !void {
             const editor = window(ud);
             const obj = editor.selected() orelse return error.NoSelection;
@@ -168,9 +188,8 @@ pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void
             var json: std.json.Stringify = .{ .writer = writer };
             try json.beginObject();
             if (try editor.stage.gizmo(arena.allocator(), &editor.model)) |g| {
-                const camera = editor.stage.camera();
                 for (std.enums.values(giz.Handle)) |h| {
-                    if (g.target(camera, editor.stage.viewport, h)) |p| {
+                    if (handlePoint(editor, g, h)) |p| {
                         try json.objectField(@tagName(h));
                         try json.write(p);
                     }
@@ -180,14 +199,15 @@ pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void
         }
     };
     const commands = .{
-        .{ "select_path", C.select },       .{ "preview_asset", C.preview },        .{ "open_root", C.openRoot },
-        .{ "place_asset", C.place },        .{ "set_transform", C.transform },      .{ "undo", C.undo },
-        .{ "redo", C.redo },                .{ "frame", C.frame },                  .{ "play_clip", C.play },
-        .{ "pause_clip", C.pause },         .{ "drag_handle", C.drag },             .{ "expect_transform", C.expectTransform },
+        .{ "select_path", C.select },       .{ "preview_asset", C.preview },            .{ "open_root", C.openRoot },
+        .{ "place_asset", C.place },        .{ "set_transform", C.transform },          .{ "undo", C.undo },
+        .{ "redo", C.redo },                .{ "frame", C.frame },                      .{ "play_clip", C.play },
+        .{ "pause_clip", C.pause },         .{ "expect_selection", C.expectSelection }, .{ "expect_transform", C.expectTransform },
         .{ "expect_count", C.expectCount }, .{ "expect_playing", C.expectPlaying },
     };
     inline for (commands) |binding| try ctx.agent.register(binding[0], w, binding[1]);
     try ctx.agent.registerQuery("scene", w, C.scene);
     try ctx.agent.registerQuery("selection", w, C.selection);
     try ctx.agent.registerQuery("handles", w, C.handles);
+    ctx.agent.pointer_targets = .{ .userdata = w, .resolve = C.pointerTarget };
 }

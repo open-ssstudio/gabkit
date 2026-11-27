@@ -71,6 +71,11 @@ pub const Agent = struct {
     };
     pub const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn };
     pub const Query = struct { name: []const u8, userdata: ?*anyopaque, run: QueryFn };
+    /// Resolves a tool's projected targets (for example, a viewport handle) to drawable pixels.
+    pub const PointerTargets = struct {
+        userdata: ?*anyopaque,
+        resolve: *const fn (userdata: ?*anyopaque, path: []const u8, press: bool) ?Vec2,
+    };
     const Press = struct { from: Vec2, to: Vec2, frames: u32, moves: bool };
     pub const Found = struct { screen: *ui.Screen, id: ui.tree.Id };
     const Cond = enum { visible, hidden, exists, text };
@@ -121,6 +126,7 @@ pub const Agent = struct {
     command_count: u8 = 0,
     queries: [max_queries]Query = undefined,
     query_count: u8 = 0,
+    pointer_targets: ?PointerTargets = null,
 
     next: u32 = 0,
     current: ?Step = null,
@@ -597,6 +603,9 @@ pub const Agent = struct {
     pub fn resolve(a: *Agent, t: Target, press: bool) ?Vec2 {
         const path = t.path orelse return .{ .x = t.x.?, .y = t.y.? };
         const found = a.find(path) orelse {
+            if (a.pointer_targets) |targets| {
+                if (targets.resolve(targets.userdata, path, press)) |point| return point;
+            }
             a.fail("node \"{s}\" does not exist", .{path});
             return null;
         };

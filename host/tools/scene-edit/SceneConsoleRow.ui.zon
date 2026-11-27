@@ -1,0 +1,11 @@
+.{
+    .kind = .component,
+    .name = "SceneConsoleRow",
+    .root = .{
+        .name = "SceneConsoleRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = .fit },
+        .children = .{
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -12 }, .h = .fit }, .offset = .{ 6, 1 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .word, .tint = "#B6BFD1" } },
+        },
+    },
+}

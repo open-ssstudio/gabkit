@@ -34,7 +34,8 @@ pub const Navigation = struct {
         return c;
     }
 
-    pub fn snap(n: *Navigation, pose: Pose) void {
+    pub fn snap(n: *Navigation, mode: Mode, pose: Pose) void {
+        if (mode == .@"2d") return;
         const factor = 2 * @tan(fov * 0.5);
         if (n.pose == .perspective and pose != .perspective) n.height = n.distance * factor;
         if (n.pose != .perspective and pose == .perspective) n.distance = n.height / factor;
@@ -42,7 +43,7 @@ pub const Navigation = struct {
     }
 
     pub fn orbit(n: *Navigation, dx: f32, dy: f32) void {
-        n.snap(.perspective);
+        n.snap(.@"3d", .perspective);
         n.yaw -= dx * 0.008;
         n.pitch = std.math.clamp(n.pitch + dy * 0.008, -1.54, 1.54);
     }
@@ -100,5 +101,15 @@ test "zoom keeps the world point at the cursor in both projections" {
         const result = nav.camera(mode, vp, .vulkan).project(point, vp).?;
         try std.testing.expectApproxEqAbs(@as(f32, 200), result.x, 0.01);
         try std.testing.expectApproxEqAbs(@as(f32, 150), result.y, 0.01);
+    }
+}
+
+test "pose snaps do not change a 2D camera zoom" {
+    var navigation: Navigation = .{ .distance = 13, .height = 9 };
+    for ([_]Pose{ .front, .side, .top }) |pose| {
+        navigation.snap(.@"2d", pose);
+        try std.testing.expectEqual(Pose.perspective, navigation.pose);
+        try std.testing.expectEqual(@as(f32, 13), navigation.distance);
+        try std.testing.expectEqual(@as(f32, 9), navigation.height);
     }
 }

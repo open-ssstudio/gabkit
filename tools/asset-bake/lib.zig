@@ -32,8 +32,8 @@ pub const Options = struct {
     /// Bake PNG and JPEG images stored in glTF buffer views as texture entries beside their mesh. The default keeps
     /// rejecting embedded images, so regular game asset roots keep the external-file contract.
     embed_mesh_images: bool = false,
-    /// Scene-editor importer mode: scan mesh and texture assets while ignoring unrelated project files.
-    scene_edit_filter: bool = false,
+    /// Scene-editor importer mode: bake this root-relative mesh and its external textures.
+    scene_mesh: ?[]const u8 = null,
     /// The `ui-bake` executable (the gabkit_ui package); needed only when the root holds `*.ui` folders.
     ui_bake: ?[]const u8 = null,
     /// Packs that must exist (have at least one asset); a missing one is an error.
@@ -190,8 +190,8 @@ const Runner = struct {
             r.diags.err(r.opts.source, "cannot open the asset root: {s}", .{@errorName(e)});
             return .{ .status = .errors };
         };
-        const proj = if (r.opts.scene_edit_filter)
-            try project.scanSceneEdit(r.a, r.io, r.root, &r.diags)
+        const proj = if (r.opts.scene_mesh) |path|
+            try project.scanSceneMesh(r.a, r.io, r.root, &r.diags, path)
         else
             try project.scan(r.a, r.io, r.root, &r.diags);
         r.list = proj.assets;

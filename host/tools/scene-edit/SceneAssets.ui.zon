@@ -9,7 +9,8 @@
             .{ .name = "Header", .instance = "EkPanelHeader", .overrides = .{ .@"Title.text" = "Assets" } },
             .{ .name = "Tree", .instance = "EdTreeBox", .overrides = .{ .w = .{ .percent = 100 }, .h = .fill } },
             .{ .name = "Actions", .size = .{ .w = .{ .percent = 100 }, .h = 28 }, .padding = .{ 4, 0 }, .layout = .{ .row = .{ .align_cross = .center, .gap = 4 } }, .children = .{
-                .{ .name = "Place", .instance = "EkButton", .overrides = .{ .w = .fill, .@"Label.text" = "Place" } },
+                .{ .name = "Place", .instance = "EkButton", .overrides = .{ .w = 54, .@"Label.text" = "Place" } },
+                .{ .name = "Reload", .instance = "EkButton", .overrides = .{ .w = 64, .@"Label.text" = "Reload" } },
                 .{ .name = "Scene", .instance = "EkButton", .overrides = .{ .w = .fill, .@"Label.text" = "Return to scene" } },
             } },
         },

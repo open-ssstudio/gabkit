@@ -9,7 +9,8 @@ pub const Components = struct {
     mesh: ?Mesh = null,
     // SE3 can add sprite data here; the render and pick lists dispatch by component.
 };
-pub const Mesh = struct { asset_path: []const u8, metallic: ?f32 = null, roughness: ?f32 = null };
+pub const AssetPath = struct { root: u32, relative: []const u8 };
+pub const Mesh = struct { asset_path: AssetPath, metallic: ?f32 = null, roughness: ?f32 = null };
 pub const Object = struct {
     id: Id,
     name: []const u8,
@@ -80,7 +81,7 @@ pub const Model = struct {
         return true;
     }
 
-    pub fn add(m: *Model, name: []const u8, parent: ?Id, asset_path: []const u8, transform: g3.Trs) !Id {
+    pub fn add(m: *Model, name: []const u8, parent: ?Id, asset_path: AssetPath, transform: g3.Trs) !Id {
         if (parent) |id| _ = m.get(id) orelse return error.NoSuchObject;
         if (!validName(name) or !validTransform(transform)) return error.InvalidObject;
         const id = std.math.cast(Id, m.objects.items.len + 1) orelse return error.TooManyObjects;
@@ -92,7 +93,7 @@ pub const Model = struct {
             .name = try a.dupe(u8, name),
             .parent = parent,
             .transform = transform,
-            .components = .{ .mesh = .{ .asset_path = try a.dupe(u8, asset_path) } },
+            .components = .{ .mesh = .{ .asset_path = .{ .root = asset_path.root, .relative = try a.dupe(u8, asset_path.relative) } } },
         };
         try m.record(&.{.{ .id = id, .before = null, .after = obj }}, id);
         return id;
@@ -222,11 +223,8 @@ pub const Model = struct {
         return rotation.normalize();
     }
 
-    /// Accept a stable numeric ID or a slash-separated hierarchy path.
+    /// Accept `#id` or a slash-separated hierarchy path.
     pub fn find(m: *const Model, path: []const u8) ?Id {
-        if (std.fmt.parseInt(Id, path, 10)) |id| {
-            if (m.get(id) != null) return id;
-        } else |_| {}
         var parts = std.mem.splitScalar(u8, path, '/');
         var parent: ?Id = null;
         while (parts.next()) |name| {
@@ -236,7 +234,13 @@ pub const Model = struct {
                     parent = obj.id;
                     break;
                 }
-            } else return null;
+            } else {
+                if (std.mem.startsWith(u8, path, "#")) {
+                    const id = std.fmt.parseInt(Id, path[1..], 10) catch return null;
+                    return if (m.get(id) != null) id else null;
+                }
+                return null;
+            }
         }
         return parent;
     }
@@ -245,8 +249,10 @@ pub const Model = struct {
 test "undo restores tree edits and a whole drag atomically, and redo keeps IDs" {
     var m: Model = .init(std.testing.allocator, .@"3d");
     defer m.deinit();
-    const a = try m.add("A", null, "a.glb", .{});
-    const b = try m.add("B", a, "b.glb", .{});
+    const path_a: AssetPath = .{ .root = 2, .relative = "a.glb" };
+    const path_b: AssetPath = .{ .root = 4, .relative = "b.glb" };
+    const a = try m.add("A", null, path_a, .{});
+    const b = try m.add("B", a, path_b, .{});
     try std.testing.expectError(error.ParentCycle, m.reparent(a, b));
     try m.rename(b, "Child");
     const copy = try m.duplicate(a);
@@ -271,4 +277,15 @@ test "undo restores tree edits and a whole drag atomically, and redo keeps IDs" 
     try std.testing.expectEqual(g3.Vec3.zero, m.get(b).?.transform.translation);
     try std.testing.expect(m.redo());
     try std.testing.expectEqual(g3.Vec3.unit_y, m.get(b).?.transform.translation);
+}
+
+test "numeric object names remain names and numeric IDs use explicit syntax" {
+    var m: Model = .init(std.testing.allocator, .@"3d");
+    defer m.deinit();
+    const id = try m.add("3", null, .{ .root = 0, .relative = "three.glb" }, .{});
+    try std.testing.expectEqual(id, m.find("3"));
+    try std.testing.expectEqual(id, m.find("#1"));
+    const tagged = try m.add("#3 Copy", null, .{ .root = 0, .relative = "copy.glb" }, .{});
+    try std.testing.expectEqual(tagged, m.find("#3 Copy"));
+    try std.testing.expectEqual(@as(?Id, null), m.find("#not-an-id"));
 }

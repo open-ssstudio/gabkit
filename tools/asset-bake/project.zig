@@ -97,7 +97,7 @@ const Scanner = struct {
     io: Io,
     root: Io.Dir,
     diags: *Diags,
-    scene_edit_filter: bool = false,
+    scene_edit: bool = false,
     found: std.ArrayList(Asset) = .empty,
 
     const Entry = struct { name: []const u8, kind: Io.File.Kind };
@@ -154,7 +154,7 @@ const Scanner = struct {
             if (std.mem.endsWith(u8, e.name, sidecar_suffix)) {
                 const target = e.name[0 .. e.name.len - sidecar_suffix.len];
                 if (std.mem.eql(u8, e.name, defaults_file)) continue;
-                if (!names.contains(target) and (!s.scene_edit_filter or isMeshOrTexture(target)))
+                if (!names.contains(target))
                     s.diags.err(try s.join(rel, e.name), "settings for '{s}', which does not exist here", .{target});
                 continue;
             }
@@ -163,23 +163,47 @@ const Scanner = struct {
             switch (e.kind) {
                 .directory => {
                     const classified_dir = classifyDir(e.name);
-                    if (s.scene_edit_filter and classified_dir != null and classified_dir.?.kind != .ui) continue;
                     var sub = try dir.openDir(s.io, e.name, .{ .iterate = true });
                     defer sub.close(s.io);
                     if (classified_dir) |c| {
-                        if (!s.scene_edit_filter) try s.addAsset(dir, sub, path, e.name, true, c, layers);
+                        try s.addAsset(dir, sub, path, e.name, true, c, layers);
                         // A UI folder's images and fonts are assets too; everything else in it belongs to the UI bundle.
                         if (c.kind == .ui) try s.scanDir(sub, path, layers, true);
                     } else try s.scanDir(sub, path, layers, quiet);
                 },
                 .file, .sym_link => {
                     const classified = classifyFile(e.name);
-                    if (s.scene_edit_filter and (classified == null or (classified.?.kind != .mesh and classified.?.kind != .texture))) continue;
                     if (classified == null and quiet and !names.contains(try std.fmt.allocPrint(s.a, "{s}{s}", .{ e.name, sidecar_suffix }))) continue;
                     try s.addAsset(dir, null, path, e.name, false, classified, layers);
                 },
                 else => {},
             }
+        }
+    }
+
+    /// Read only the selected file and the settings on its path from the root.
+    fn scanFile(s: *Scanner, dir: Io.Dir, rel: []const u8, remaining: []const u8, layers_in: settings.Layers, kind: AssetKind) !void {
+        var layers = layers_in;
+        if (try s.readOptional(dir, defaults_file)) |source| {
+            const path = try s.join(rel, defaults_file);
+            if (s.parseZon(settings.Defaults, path, source, false)) |d| layers = try layers.apply(s.a, d);
+        }
+        const slash = std.mem.indexOfScalar(u8, remaining, '/');
+        const name = if (slash) |i| remaining[0..i] else remaining;
+        if (name.len == 0 or name[0] == '.' or matchesAny(name, layers.ignore)) return;
+        const path = try s.join(rel, name);
+        if (slash) |i| {
+            if (classifyDir(name)) |c| if (c.kind != .ui) return;
+            var sub = try dir.openDir(s.io, name, .{});
+            defer sub.close(s.io);
+            return s.scanFile(sub, path, remaining[i + 1 ..], layers, kind);
+        }
+        const classified = classifyFile(name) orelse return;
+        if (classified.kind != kind) return;
+        try s.addAsset(dir, null, path, name, false, classified, layers);
+        if (s.found.items.len != 0 and s.found.items[s.found.items.len - 1].kind != kind) {
+            const asset = s.found.pop().?;
+            s.diags.err(path, "expected a {s} asset, found {s}", .{ @tagName(kind), @tagName(asset.kind) });
         }
     }
 
@@ -243,7 +267,7 @@ const Scanner = struct {
         if (sub) |d| if (effective == .sprite_set and !s.validDescriptorImage(d, path, effective.sprite_set)) return;
         const chosen_name = if (common.name) |n| (if (n.len != 0) n else stem) else stem;
         const safe_name = try identifier(s.a, chosen_name);
-        const generated_name = if (s.scene_edit_filter)
+        const generated_name = if (s.scene_edit)
             try std.fmt.allocPrint(s.a, "{s}_{x:0>16}", .{ safe_name, assets.idOfPath(path) })
         else
             safe_name;
@@ -373,19 +397,40 @@ fn matchesAny(name: []const u8, patterns: []const []const u8) bool {
 /// Scans `root` (opened with `.iterate = true`). Problems go to `diags`; the returned assets are sorted by path and free
 /// of id and name collisions (a collision is reported and the later asset dropped).
 pub fn scan(a: Allocator, io: Io, root: Io.Dir, diags: *Diags) !Project {
-    return scanMode(a, io, root, diags, false);
-}
-
-/// Editor-only asset discovery: keeps mesh and standalone texture assets (including their layered sidecars) and ignores
-/// unrelated project files. The regular baker remains strict through `scan`.
-pub fn scanSceneEdit(a: Allocator, io: Io, root: Io.Dir, diags: *Diags) !Project {
-    return scanMode(a, io, root, diags, true);
-}
-
-fn scanMode(a: Allocator, io: Io, root: Io.Dir, diags: *Diags, scene_edit_filter: bool) !Project {
-    var s: Scanner = .{ .a = a, .io = io, .root = root, .diags = diags, .scene_edit_filter = scene_edit_filter };
+    var s: Scanner = .{ .a = a, .io = io, .root = root, .diags = diags };
     try s.scanDir(root, "", .{}, false);
-    std.mem.sort(Asset, s.found.items, {}, struct {
+    const result = try finishScan(a, diags, s.found.items);
+    meshTextureMips(a, io, root, result, diags);
+    return .{ .assets = result };
+}
+
+/// Select one editor mesh and the external textures its materials reference, using project-relative IDs and settings.
+pub fn scanSceneMesh(a: Allocator, io: Io, root: Io.Dir, diags: *Diags, path: []const u8) !Project {
+    var s: Scanner = .{ .a = a, .io = io, .root = root, .diags = diags, .scene_edit = true };
+    try s.scanFile(root, "", path, .{}, .mesh);
+    if (s.found.items.len == 0 and diags.errors == 0) diags.err(path, "mesh is excluded by the asset import rules", .{});
+    if (diags.errors != 0) return .{ .assets = s.found.items };
+
+    // Parse only the chosen mesh. An invalid document is diagnosed by its bake.
+    const bytes = root.readFileAlloc(io, path, a, .limited(1 << 30)) catch return .{ .assets = s.found.items };
+    const json = gltfJson(bytes) orelse return .{ .assets = s.found.items };
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch return .{ .assets = s.found.items };
+    const base = std.fs.path.dirnamePosix(path) orelse "";
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    const used_materials = try sceneMaterials(a, doc);
+    for (try materialTextureUris(a, doc, used_materials)) |uri| {
+        const texture_path = resolveUri(a, base, uri) orelse continue;
+        if ((try seen.getOrPut(a, texture_path)).found_existing) continue;
+        const before = s.found.items.len;
+        try s.scanFile(root, "", texture_path, .{}, .texture);
+        if (s.found.items.len == before) continue;
+        applyMeshMips(&s.found.items[before], path, diags);
+    }
+    return .{ .assets = try finishScan(a, diags, s.found.items) };
+}
+
+fn finishScan(a: Allocator, diags: *Diags, found: []Asset) ![]Asset {
+    std.mem.sort(Asset, found, {}, struct {
         fn less(_: void, x: Asset, y: Asset) bool {
             return std.mem.lessThan(u8, x.path, y.path);
         }
@@ -394,7 +439,7 @@ fn scanMode(a: Allocator, io: Io, root: Io.Dir, diags: *Diags, scene_edit_filter
     var by_id: std.AutoHashMapUnmanaged(assets.Id, []const u8) = .empty;
     var by_name: std.StringHashMapUnmanaged([]const u8) = .empty;
     var by_pack: std.StringHashMapUnmanaged([]const u8) = .empty;
-    for (s.found.items) |asset| {
+    for (found) |asset| {
         // Pack file names must differ on case-insensitive file systems too.
         const lower_pack = try std.ascii.allocLowerString(a, asset.pack);
         const seen = try by_pack.getOrPut(a, lower_pack);
@@ -416,13 +461,7 @@ fn scanMode(a: Allocator, io: Io, root: Io.Dir, diags: *Diags, scene_edit_filter
         try by_name.put(a, key, asset.path);
         try kept.append(a, asset);
     }
-    meshTextureMips(a, io, root, kept.items, diags);
-    return .{ .assets = kept.items };
-}
-
-fn isMeshOrTexture(name: []const u8) bool {
-    const classified = classifyFile(name) orelse return false;
-    return classified.kind == .mesh or classified.kind == .texture;
+    return kept.items;
 }
 
 /// A texture a mesh's material names is seen at many sizes, so it gets a mip chain unless a settings layer named `mips`.
@@ -439,16 +478,19 @@ fn meshTextureMips(a: Allocator, io: Io, root: Io.Dir, list: []Asset, diags: *Di
         const bytes = root.readFileAlloc(io, mesh_asset.path, a, .limited(1 << 30)) catch continue;
         const json = gltfJson(bytes) orelse continue;
         const doc = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch continue;
-        for (materialTextureUris(a, doc) catch continue) |uri| {
+        for (materialTextureUris(a, doc, null) catch continue) |uri| {
             const path = resolveUri(a, std.fs.path.dirnamePosix(mesh_asset.path) orelse "", uri) orelse continue;
             const at = by_path.get(path) orelse continue;
-            const texture = &list[at].settings.texture;
-            if (texture.astc != .none) {
-                if (!warned[at]) diags.warn(path, "'{s}' uses this ASTC texture, which has no mip chain yet, so it shimmers at a distance; bake meshes' textures as PNG until ASTC mips exist", .{mesh_asset.path});
-                warned[at] = true;
-            } else if (!list[at].mips_named) texture.mips = true;
+            if (!warned[at]) applyMeshMips(&list[at], mesh_asset.path, diags);
+            warned[at] = true;
         }
     }
+}
+
+fn applyMeshMips(asset: *Asset, mesh_path: []const u8, diags: *Diags) void {
+    if (asset.settings.texture.astc != .none) {
+        diags.warn(asset.path, "'{s}' uses this ASTC texture, which has no mip chain yet, so it shimmers at a distance; bake meshes' textures as PNG until ASTC mips exist", .{mesh_path});
+    } else if (!asset.mips_named) asset.settings.texture.mips = true;
 }
 
 /// The JSON of a `.gltf`, or of a `.glb`'s first chunk.
@@ -460,14 +502,60 @@ fn gltfJson(bytes: []const u8) ?[]const u8 {
     return bytes[20..][0..len];
 }
 
+/// Keep the dependencies of the nodes reachable from the same scene the mesh baker picks.
+fn sceneMaterials(a: Allocator, doc: std.json.Value) ![]const bool {
+    if (doc != .object) return &.{};
+    const nodes = arrayOf(doc.object.get("nodes")) orelse return &.{};
+    const meshes = arrayOf(doc.object.get("meshes")) orelse return &.{};
+    const materials = arrayOf(doc.object.get("materials")) orelse return &.{};
+
+    const used = try a.alloc(bool, materials.len);
+    @memset(used, false);
+    const seen = try a.alloc(bool, nodes.len);
+    @memset(seen, false);
+    const used_meshes = try a.alloc(bool, meshes.len);
+    @memset(used_meshes, false);
+    var pending: std.ArrayList(usize) = .empty;
+    const scenes = arrayOf(doc.object.get("scenes")) orelse &.{};
+    if (scenes.len != 0) {
+        const scene = scenes[indexOf(doc.object.get("scene"), scenes.len) orelse 0];
+        if (scene != .object) return used;
+        for (arrayOf(scene.object.get("nodes")) orelse &.{}) |root| {
+            if (indexOf(root, nodes.len)) |i| try pending.append(a, i);
+        }
+    } else {
+        // With no scene, every node in the file's forest is reachable from one of its roots.
+        for (nodes, 0..) |_, i| try pending.append(a, i);
+    }
+    while (pending.pop()) |id| {
+        if (seen[id]) continue;
+        seen[id] = true;
+        const node = nodes[id];
+        if (node != .object) continue;
+        if (indexOf(node.object.get("mesh"), meshes.len)) |mesh| used_meshes[mesh] = true;
+        for (arrayOf(node.object.get("children")) orelse &.{}) |child| {
+            if (indexOf(child, nodes.len)) |i| try pending.append(a, i);
+        }
+    }
+    for (meshes, used_meshes) |mesh, active| {
+        if (!active or mesh != .object) continue;
+        for (arrayOf(mesh.object.get("primitives")) orelse &.{}) |primitive| {
+            if (primitive != .object) continue;
+            if (indexOf(primitive.object.get("material"), used.len)) |i| used[i] = true;
+        }
+    }
+    return used;
+}
+
 /// The image URIs of the textures the materials use (base colour, metallic-roughness, normal, occlusion, emissive).
-fn materialTextureUris(a: Allocator, doc: std.json.Value) ![]const []const u8 {
+fn materialTextureUris(a: Allocator, doc: std.json.Value, selected: ?[]const bool) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     if (doc != .object) return out.items;
     const textures = arrayOf(doc.object.get("textures")) orelse return out.items;
     const images = arrayOf(doc.object.get("images")) orelse return out.items;
     const materials = arrayOf(doc.object.get("materials")) orelse return out.items;
-    for (materials) |m| {
+    for (materials, 0..) |m, i| {
+        if (selected) |set| if (i >= set.len or !set[i]) continue;
         if (m != .object) continue;
         var views: [5]?std.json.Value = .{ null, null, m.object.get("normalTexture"), m.object.get("occlusionTexture"), m.object.get("emissiveTexture") };
         if (m.object.get("pbrMetallicRoughness")) |pbr| if (pbr == .object) {
@@ -479,9 +567,9 @@ fn materialTextureUris(a: Allocator, doc: std.json.Value) ![]const []const u8 {
             if (v != .object) continue;
             const t = indexOf(v.object.get("index"), textures.len) orelse continue;
             if (textures[t] != .object) continue;
-            const i = indexOf(textures[t].object.get("source"), images.len) orelse continue;
-            if (images[i] != .object) continue;
-            const uri = images[i].object.get("uri") orelse continue;
+            const img = indexOf(textures[t].object.get("source"), images.len) orelse continue;
+            if (images[img] != .object) continue;
+            const uri = images[img].object.get("uri") orelse continue;
             if (uri == .string) try out.append(a, uri.string);
         }
     }
@@ -631,7 +719,7 @@ test "scan layers defaults, sidecars, ignores and collisions" {
     try std.testing.expect(std.mem.find(u8, out.written(), "audio/a.ogg.import.zon") != null);
 }
 
-test "scene-edit scan keeps mesh and texture assets with sidecars and ignores unrelated project files" {
+test "scene-edit scans only the selected mesh and its textures with sidecars" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -647,12 +735,19 @@ test "scene-edit scan keeps mesh and texture assets with sidecars and ignores un
     try d.createDirPath(io, "audio");
     try d.writeFile(io, .{ .sub_path = "folder.import.zon", .data = ".{ .mesh = .{ .optimize = false }, .texture = .{ .mips = true } }" });
     try d.writeFile(io, .{ .sub_path = "models/hero.gltf", .data =
-        \\{"asset":{"version":"2.0"},"images":[{"uri":"../textures/brick.png"}],"textures":[{"source":0}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]}
+        \\{"asset":{"version":"2.0"},"scene":1,"scenes":[{"nodes":[2]},{"nodes":[0]}],
+        \\"nodes":[{"children":[1]},{"mesh":0},{"mesh":1}],
+        \\"meshes":[{"primitives":[{"material":0}]},{"primitives":[{"material":1}]}],
+        \\"images":[{"uri":"../textures/brick.png"},{"uri":"../textures/other-scene.png"},{"uri":"missing.png"}],
+        \\"textures":[{"source":0},{"source":1},{"source":2}],
+        \\"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},{"normalTexture":{"index":1}},{"emissiveTexture":{"index":2}}]}
     });
     try d.writeFile(io, .{ .sub_path = "characters/hero.gltf", .data = "{\"asset\":{\"version\":\"2.0\"}}" });
     try d.writeFile(io, .{ .sub_path = "models/hero.gltf.import.zon", .data = ".{ .optimize = true }" });
     try d.writeFile(io, .{ .sub_path = "textures/brick.png", .data = "not-baked-by-scan" });
     try d.writeFile(io, .{ .sub_path = "textures/brick.png.import.zon", .data = ".{ .mips = false, .pack = \"assets\" }" });
+    try d.writeFile(io, .{ .sub_path = "textures/other-scene.png", .data = "unreferenced image" });
+    try d.writeFile(io, .{ .sub_path = "textures/other-scene.png.import.zon", .data = "invalid settings" });
     try d.writeFile(io, .{ .sub_path = "audio/click.ogg", .data = "audio" });
     try d.writeFile(io, .{ .sub_path = "audio/ghost.ogg.import.zon", .data = ".{}" });
     try d.writeFile(io, .{ .sub_path = "readme.txt", .data = "unrelated" });
@@ -660,20 +755,19 @@ test "scene-edit scan keeps mesh and texture assets with sidecars and ignores un
     try d.writeFile(io, .{ .sub_path = "art/preview.ui/wood.png", .data = "ui texture" });
 
     var diags = Diags.init(a);
-    const selected = try scanSceneEdit(a, io, d, &diags);
+    const selected = try scanSceneMesh(a, io, d, &diags, "models/hero.gltf");
     try std.testing.expectEqual(@as(u32, 0), diags.errors);
-    try std.testing.expectEqual(@as(usize, 4), selected.assets.len);
-    try std.testing.expectEqualStrings("art/preview.ui/wood.png", selected.assets[0].path);
-    try std.testing.expectEqual(AssetKind.texture, selected.assets[0].kind);
-    try std.testing.expect(selected.assets[0].settings.texture.mips);
-    try std.testing.expectEqual(AssetKind.mesh, selected.assets[1].kind);
-    try std.testing.expect(!selected.assets[1].settings.mesh.optimize);
-    try std.testing.expectEqual(AssetKind.mesh, selected.assets[2].kind);
-    try std.testing.expect(selected.assets[2].settings.mesh.optimize); // file sidecar overrides the folder default.
-    try std.testing.expect(!std.mem.eql(u8, selected.assets[1].name, selected.assets[2].name));
-    try std.testing.expectEqual(AssetKind.texture, selected.assets[3].kind);
-    try std.testing.expectEqualStrings("assets", selected.assets[3].pack);
-    try std.testing.expect(!selected.assets[3].settings.texture.mips);
+    try std.testing.expectEqual(@as(usize, 2), selected.assets.len);
+    try std.testing.expectEqualStrings("models/hero.gltf", selected.assets[0].path);
+    try std.testing.expect(selected.assets[0].settings.mesh.optimize); // file sidecar overrides the folder default.
+    try std.testing.expectEqualStrings("textures/brick.png", selected.assets[1].path);
+    try std.testing.expectEqualStrings("assets", selected.assets[1].pack);
+    try std.testing.expect(!selected.assets[1].settings.texture.mips);
+
+    const other = try scanSceneMesh(a, io, d, &diags, "characters/hero.gltf");
+    try std.testing.expectEqual(@as(usize, 1), other.assets.len);
+    try std.testing.expect(!other.assets[0].settings.mesh.optimize);
+    try std.testing.expect(!std.mem.eql(u8, selected.assets[0].name, other.assets[0].name));
 
     var strict_diags = Diags.init(a);
     _ = try scan(a, io, d, &strict_diags);

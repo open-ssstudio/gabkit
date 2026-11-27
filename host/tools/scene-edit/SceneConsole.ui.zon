@@ -3,12 +3,12 @@
     .name = "SceneConsole",
     .root = .{
         .name = "SceneConsole",
-        .size = .{ .w = .{ .percent = 100 }, .h = 104 },
+        .size = .{ .w = .{ .percent = 100 }, .h = 168 },
         .layout = .{ .column = .{} },
         .sprite = .{ .tex = "white.png", .tint = "#16171B" },
         .children = .{
             .{ .name = "Header", .instance = "EkPanelHeader", .overrides = .{ .@"Title.text" = "Console" } },
-            .{ .name = "Lines", .size = .{ .w = .{ .parent = -16 }, .h = .fill }, .offset = .{ 8, 3 }, .text = .{ .style = "ui", .str = "", .wrap = .word, .valign = .start, .tint = "#B6BFD1" } },
+            .{ .name = "Lines", .instance = "EkListBox", .overrides = .{ .w = .{ .percent = 100 }, .h = .fill } },
         },
     },
 }

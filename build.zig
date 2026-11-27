@@ -232,7 +232,7 @@ pub fn build(b: *std.Build) void {
     // Localization baker: Lokate GabKit-mode output -> a blob per locale, a Zig key module and a missing-cell report.
     // Its rich-text checks come from the UI package's std-only validation core, so it exists only in a full checkout.
     if (b.root.access(b.graph.io, "ui/src/text_api.zig", .{})) |_| {
-        const text_api = b.createModule(.{
+        const text_api = b.addModule("gk_host_ui_text_api", .{
             .root_source_file = b.path("ui/src/text_api.zig"),
             .target = host,
             .optimize = .Debug,
@@ -1006,6 +1006,61 @@ fn builderIdentity(h: *std.hash.Wyhash, owner: *std.Build, sub_path: []const u8)
     h.update(sub_path);
 }
 
+/// Hash the baker implementation at build time so in-process consumers can keep
+/// their bake caches when unrelated editor code changes.
+fn sceneEditBakeIdentity(b: *std.Build) [2]u64 {
+    var root = b.root.openDir(b.graph.io, ".", .{}) catch |err| {
+        std.debug.panic("cannot open the GabKit root to compute scene editor cache identity: {s}", .{@errorName(err)});
+    };
+    defer root.close(b.graph.io);
+    var paths: std.ArrayList([]const u8) = .empty;
+    paths.append(b.allocator, "build.zig.zon") catch @panic("out of memory");
+    for ([_][]const u8{ "tools/asset-bake", "tools/sprite-bake", "src/assets", "src/mesh", "src/anim3d" }) |source| {
+        b.dependOnDirectoryContents(b.path(source));
+        var dir = b.root.openDir(b.graph.io, source, .{ .iterate = true }) catch |err| {
+            std.debug.panic("cannot open {s} to compute scene editor cache identity: {s}", .{ source, @errorName(err) });
+        };
+        defer dir.close(b.graph.io);
+
+        var walker = dir.walk(b.allocator) catch @panic("out of memory");
+        defer walker.deinit();
+        while (walker.next(b.graph.io) catch |err| {
+            std.debug.panic("cannot scan {s} for scene editor cache identity: {s}", .{ source, @errorName(err) });
+        }) |entry| {
+            if (entry.kind == .directory) {
+                b.dependOnDirectoryContents(b.path(b.fmt("{s}/{s}", .{ source, entry.path })));
+                continue;
+            }
+            if (entry.kind != .file) continue;
+            const ext = std.fs.path.extension(entry.basename);
+            if (!std.mem.eql(u8, ext, ".zig") and !std.mem.eql(u8, ext, ".h") and
+                !std.mem.eql(u8, ext, ".c") and !std.mem.eql(u8, ext, ".cc")) continue;
+            paths.append(b.allocator, b.fmt("{s}/{s}", .{ source, entry.path })) catch @panic("out of memory");
+        }
+    }
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+
+    var first = std.hash.XxHash3.init(0);
+    var second = std.hash.XxHash3.init(0x9E3779B97F4A7C15);
+    for (paths.items) |path| {
+        b.dependOnFileContents(b.path(path));
+        const bytes = root.readFileAlloc(b.graph.io, path, b.allocator, .limited(64 << 20)) catch |err| {
+            std.debug.panic("cannot read {s} for scene editor cache identity: {s}", .{ path, @errorName(err) });
+        };
+        defer b.allocator.free(bytes);
+        first.update(path);
+        first.update(bytes);
+        second.update(path);
+        second.update(bytes);
+    }
+    paths.deinit(b.allocator);
+    return .{ first.final(), second.final() };
+}
+
 /// Cache names handed out in this build; the build script runs once per `zig build`, so this is the whole build.
 var cache_names_used: std.StringHashMapUnmanaged(void) = .empty;
 
@@ -1124,6 +1179,20 @@ fn addAssetBake(
         .imports = imports,
     });
     b.modules.put(b.allocator, "gk_asset_bake", lib_module) catch @panic("OOM");
+
+    // The scene editor passes this stable source identity to the in-process baker. Its cache
+    // should follow bake implementation changes, not changes to the editor executable.
+    const scene_bake_options = b.addOptions();
+    scene_bake_options.addOption([2]u64, "identity", sceneEditBakeIdentity(b));
+    b.modules.put(b.allocator, "scene_bake_options", scene_bake_options.createModule()) catch @panic("OOM");
+
+    const scene_bake_module = b.createModule(.{
+        .root_source_file = b.path("tools/asset-bake/root.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = imports,
+    });
+    b.modules.put(b.allocator, "gk_scene_edit_asset_bake", scene_bake_module) catch @panic("OOM");
     const baker = b.addExecutable(.{
         .name = "gk-asset-bake",
         .root_module = b.createModule(.{

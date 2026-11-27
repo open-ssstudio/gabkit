@@ -13,6 +13,22 @@ layout(set=1,binding=0,std140) uniform LineParams {
 void main() {
     vec4 ca = view_proj * vec4(a.xyz, 1.0);
     vec4 cb = view_proj * vec4(b.xyz, 1.0);
+    const float minimum_w = 0.0001;
+    if (ca.w <= minimum_w && cb.w <= minimum_w) {
+        gl_Position = vec4(2.0, 0.0, 0.0, 1.0);
+        v_color = vec4(0.0);
+        return;
+    }
+    if (ca.w <= minimum_w) {
+        float t = (minimum_w - ca.w) / (cb.w - ca.w);
+        ca = mix(ca, cb, t);
+        ca.w = minimum_w;
+    }
+    if (cb.w <= minimum_w) {
+        float t = (minimum_w - cb.w) / (ca.w - cb.w);
+        cb = mix(cb, ca, t);
+        cb.w = minimum_w;
+    }
     vec2 na = ca.xy / ca.w;
     vec2 nb = cb.xy / cb.w;
     vec2 pixel_direction = (nb - na) * vec2(viewport.z, -viewport.w);

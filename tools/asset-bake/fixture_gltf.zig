@@ -181,7 +181,7 @@ pub fn tubeGltf(a: Allocator, o: Options) ![]u8 {
     try w.writeAll("{\"name\":\"tip\",\"translation\":[0,1,0]}],");
     if (o.embedded_image) {
         try w.print("\"meshes\":[{{\"name\":\"tube\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d},\"material\":0}}]}}],", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
-        try w.print("\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],\"textures\":[{{\"source\":0}}],\"images\":[{{\"bufferView\":{d},\"mimeType\":\"image/png\"}}],", .{embedded_image_view});
+        try w.print("\"materials\":[{{\"name\":\"checker\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],\"textures\":[{{\"source\":0}}],\"images\":[{{\"bufferView\":{d},\"mimeType\":\"image/png\"}}],", .{embedded_image_view});
     } else {
         try w.print("\"meshes\":[{{\"name\":\"tube\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d}}}]}}],", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
         if (o.unused_embedded_image) try w.print("\"images\":[{{\"bufferView\":{d},\"mimeType\":\"image/png\"}}],", .{embedded_image_view});

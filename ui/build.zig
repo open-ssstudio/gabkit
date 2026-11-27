@@ -654,10 +654,18 @@ fn textOptions(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
 
 fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, ui: *std.Build.Module, renderer: bool) ?*std.Build.Step {
     const gabkit = gabkitDep(b, target, optimize);
-    const contract = b.addModule("gk_ui_text_api", .{
+    // The native debug scene editor links both the asset baker and this UI. They must share
+    // the text contract's module instance. Other build targets keep their own UI contract.
+    const native_debug = optimize == .debug and target.query.eql(b.graph.host.query);
+    const shared = if (native_debug and meshOn(b) and anim3dOn(b))
+        gabkit.builder.modules.get("gk_host_ui_text_api")
+    else
+        null;
+    const contract = shared orelse b.createModule(.{
         .root_source_file = b.path("src/text_api.zig"),
         .imports = &.{.{ .name = "gk_numfmt", .module = gabkit.module("gk_numfmt") }},
     });
+    b.modules.put(b.allocator, "gk_ui_text_api", contract) catch @panic("out of memory");
     ui.addImport("gk_ui_text_api", contract);
     if (!(b.option(bool, "text", "Expose the shaped text engine") orelse b.isRoot())) return null;
     const sources = TextSources.get(b) orelse return null;

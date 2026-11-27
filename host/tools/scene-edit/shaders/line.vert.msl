@@ -54,7 +54,7 @@ struct LineParams
     float4 line;
 };
 
-constant spvUnsafeArray<float2, 6> _127 = spvUnsafeArray<float2, 6>({ float2(0.0, -1.0), float2(0.0, 1.0), float2(1.0, -1.0), float2(1.0, -1.0), float2(0.0, 1.0), float2(1.0) });
+constant spvUnsafeArray<float2, 6> _190 = spvUnsafeArray<float2, 6>({ float2(0.0, -1.0), float2(0.0, 1.0), float2(1.0, -1.0), float2(1.0, -1.0), float2(0.0, 1.0), float2(1.0) });
 
 struct main0_out
 {
@@ -67,28 +67,56 @@ vertex main0_out main0(constant LineParams& _13 [[buffer(0)]], uint gl_VertexInd
     main0_out out = {};
     float4 ca = _13.view_proj * float4(_13.a.xyz, 1.0);
     float4 cb = _13.view_proj * float4(_13.b.xyz, 1.0);
+    bool _50 = ca.w <= 9.9999997473787516355514526367188e-05;
+    bool _56;
+    if (_50)
+    {
+        _56 = cb.w <= 9.9999997473787516355514526367188e-05;
+    }
+    else
+    {
+        _56 = _50;
+    }
+    if (_56)
+    {
+        out.gl_Position = float4(2.0, 0.0, 0.0, 1.0);
+        out.v_color = float4(0.0);
+        return out;
+    }
+    if (ca.w <= 9.9999997473787516355514526367188e-05)
+    {
+        float t = (9.9999997473787516355514526367188e-05 - ca.w) / (cb.w - ca.w);
+        ca = mix(ca, cb, float4(t));
+        ca.w = 9.9999997473787516355514526367188e-05;
+    }
+    if (cb.w <= 9.9999997473787516355514526367188e-05)
+    {
+        float t_1 = (9.9999997473787516355514526367188e-05 - cb.w) / (ca.w - cb.w);
+        cb = mix(cb, ca, float4(t_1));
+        cb.w = 9.9999997473787516355514526367188e-05;
+    }
     float2 na = ca.xy / float2(ca.w);
     float2 nb = cb.xy / float2(cb.w);
     float2 pixel_direction = (nb - na) * float2(_13.viewport.z, -_13.viewport.w);
     float direction_length = length(pixel_direction);
-    float2 _84;
+    float2 _150;
     if (direction_length > 9.9999997473787516355514526367188e-05)
     {
-        _84 = float2(-pixel_direction.y, pixel_direction.x) / float2(direction_length);
+        _150 = float2(-pixel_direction.y, pixel_direction.x) / float2(direction_length);
     }
     else
     {
-        _84 = float2(0.0, 1.0);
+        _150 = float2(0.0, 1.0);
     }
-    float2 pixel_normal = _84;
+    float2 pixel_normal = _150;
     float2 ndc_offset = ((pixel_normal * float2(2.0 / _13.viewport.z, (-2.0) / _13.viewport.w)) * _13.line.x) * 0.5;
-    float2 corner = _127[int(gl_VertexIndex)];
+    float2 corner = _190[int(gl_VertexIndex)];
     float4 clip = mix(ca, cb, float4(corner.x));
-    float _147 = clip.w;
-    float4 _149 = clip;
-    float2 _151 = _149.xy + ((ndc_offset * corner.y) * _147);
-    clip.x = _151.x;
-    clip.y = _151.y;
+    float _210 = clip.w;
+    float4 _212 = clip;
+    float2 _214 = _212.xy + ((ndc_offset * corner.y) * _210);
+    clip.x = _214.x;
+    clip.y = _214.y;
     out.gl_Position = clip;
     out.v_color = _13.color;
     return out;

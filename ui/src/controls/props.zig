@@ -92,6 +92,13 @@ pub fn rotationToDegrees(rotation: [4]f32) [3]f32 {
     return .{ std.math.atan2(sin_x_cos_y, cos_x_cos_y) * to_degrees, std.math.asin(sin_y) * to_degrees, std.math.atan2(sin_z_cos_y, cos_z_cos_y) * to_degrees };
 }
 
+/// Updates one displayed Euler component without decomposing the quaternion or changing the other components.
+pub fn editRotationDegrees(current: [3]f32, field: u32, value: f32) [3]f32 {
+    var result = current;
+    if (field < result.len) result[field] = value;
+    return result;
+}
+
 fn normalizeRotation(rotation: [4]f32) [4]f32 {
     var length_sq: f32 = 0;
     for (rotation) |component| {
@@ -181,6 +188,8 @@ pub const Prop = struct {
     name: []const u8,
     kind: Kind,
     value: Value = .none,
+    /// The editor's continuous Euler representation for a rotation value. The quaternion remains the stored value.
+    rotation_hint: ?[3]f32 = null,
     /// The reset affordance shows while the value differs from it.
     default: ?Value = null,
     /// The caller overrides the value (an instance's override of its component): the reset affordance shows whatever
@@ -406,7 +415,7 @@ fn formatValue(buf: []u8, p: *const Prop) []const u8 {
         .vec2 => |v| std.fmt.bufPrint(buf, "{d:.[2]}, {d:.[2]}", .{ v[0], v[1], d }) catch null,
         .vec3 => |v| std.fmt.bufPrint(buf, "{d:.[3]}, {d:.[3]}, {d:.[3]}", .{ v[0], v[1], v[2], d }) catch null,
         .rotation => |v| blk: {
-            const euler = rotationToDegrees(v);
+            const euler = p.rotation_hint orelse rotationToDegrees(v);
             break :blk std.fmt.bufPrint(buf, "{d:.[3]}, {d:.[3]}, {d:.[3]}", .{ euler[0], euler[1], euler[2], d }) catch null;
         },
         .rect => |v| std.fmt.bufPrint(buf, "{d:.[4]}, {d:.[4]}, {d:.[4]}, {d:.[4]}", .{ v[0], v[1], v[2], v[3], d }) catch null,
@@ -421,7 +430,7 @@ fn numbers(p: *const Prop) [4]f32 {
         .vec2 => |v| .{ v[0], v[1], 0, 0 },
         .vec3 => |v| .{ v[0], v[1], v[2], 0 },
         .rotation => |v| blk: {
-            const euler = rotationToDegrees(v);
+            const euler = p.rotation_hint orelse rotationToDegrees(v);
             break :blk .{ euler[0], euler[1], euler[2], 0 };
         },
         .rect => |v| v,
@@ -676,13 +685,19 @@ fn composed(c: *Controls, w: Where) Value {
     }
     // The number fields work in f32: round to what they show, so a scrubbed 0.6 is 0.6 and not 0.6000000238.
     const digits = precision(p);
-    for (&v) |*x| x.* = @floatCast(roundTo(x.*, digits));
+    if (p.kind != .rotation) {
+        for (&v) |*x| x.* = @floatCast(roundTo(x.*, digits));
+    }
     return switch (p.kind) {
         .int => .{ .int = toInt(v[0]) },
         .float => .{ .float = roundTo(v[0], digits) },
         .vec2 => .{ .vec2 = .{ v[0], v[1] } },
         .vec3 => .{ .vec3 = .{ v[0], v[1], v[2] } },
-        .rotation => .{ .rotation = rotationFromDegrees(.{ v[0], v[1], v[2] }) },
+        .rotation => blk: {
+            const euler = [3]f32{ v[0], v[1], v[2] };
+            if (p.rotation_hint != null) p.rotation_hint = euler;
+            break :blk .{ .rotation = rotationFromDegrees(euler) };
+        },
         else => .{ .rect = v },
     };
 }
@@ -803,4 +818,45 @@ pub fn hoverSync(c: *Controls, ci: ?u32) Error!void {
         try widgets.hideTip(c);
         c.tip.ctl = null;
     }
+}
+
+test "rotation Euler edits preserve the entered branch through 90 degrees" {
+    var euler: [3]f32 = .{ 0, 0, 0 };
+    euler = editRotationDegrees(euler, 1, 120);
+    euler = editRotationDegrees(euler, 0, 0);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 120, 0 }, &euler);
+    const actual = rotationFromDegrees(euler);
+    const expected = rotationFromDegrees(.{ 0, 120, 0 });
+    for (actual, expected) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+
+    const start: [3]f32 = .{ 27, 89, -34 };
+    for ([_]f32{ 89, 90, 91, 120 }) |pitch| {
+        const scrubbed = editRotationDegrees(start, 1, pitch);
+        try std.testing.expectEqual(@as(f32, 27), scrubbed[0]);
+        try std.testing.expectEqual(pitch, scrubbed[1]);
+        try std.testing.expectEqual(@as(f32, -34), scrubbed[2]);
+    }
+}
+
+test "rotation composition keeps full precision in the untouched number fields" {
+    const entered: [3]f32 = .{ 0.12345, 120.12345, -0.23456 };
+    const direct = rotationFromDegrees(entered);
+    const rounded = rotationFromDegrees(.{ 0.1, 120.1, -0.2 });
+    var difference: f32 = 0;
+    for (direct, rounded) |x, y| difference += @abs(x - y);
+    try std.testing.expect(difference > 1e-5);
+}
+
+test "rotation property displays its per-editor Euler hint" {
+    const degrees: [3]f32 = .{ 0, 120, 0 };
+    const p: Prop = .{
+        .name = "Rotation",
+        .kind = .rotation,
+        .value = .{ .rotation = rotationFromDegrees(degrees) },
+        .rotation_hint = degrees,
+        .decimals = 1,
+    };
+    try std.testing.expectEqual([4]f32{ 0, 120, 0, 0 }, numbers(&p));
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("0.0, 120.0, 0.0", formatValue(&buf, &p));
 }

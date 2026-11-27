@@ -794,26 +794,33 @@ pub fn build(b: *std.Build) void {
     _ = scene_project.addCopyDirectory(b.path("tools/scene-edit"), ".", .{ .include_extensions = &.{".ui.zon"} });
     const scene_ui = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = scene_project.getDirectory(), .out_name = "scene-edit.uib" });
 
-    const scene_host = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, true) orelse return;
+    const scene_host = addHost(b, b.graph.host, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, true) orelse return;
     const scene_edit = addSceneEdit(b, scene_host, scene_ui, editkit_icons);
     const install_scene = b.addInstallArtifact(scene_edit, .{});
-    b.getInstallStep().dependOn(&install_scene.step);
     b.step("scene-edit-bin", "Install the scene editor executable").dependOn(&install_scene.step);
     const scene_run = b.addRunArtifact(scene_edit);
     scene_run.addPassthruArgs();
     scene_run.stdio = .inherit;
     b.step("scene-edit", "Run the scene editor (--root, --cache, --check, --shot, --mode)").dependOn(&scene_run.step);
 
+    const scene_test_baker = sceneEditAssetBaker(scene_host);
     const scene_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/scene-edit/tests.zig"),
-        .target = debug.host.resolved_target.?,
+        .target = scene_host.host.resolved_target.?,
         .optimize = .debug,
         .imports = &.{
-            .{ .name = "gk_host", .module = debug.host },
-            .{ .name = "gk_scene3d", .module = debug.gabkit.module("gk_scene3d") },
-            .{ .name = "gk_mesh", .module = debug.gabkit.module("gk_mesh") },
+            .{ .name = "gk_host", .module = scene_host.host },
+            .{ .name = "gk_scene3d", .module = scene_host.gabkit.module("gk_scene3d") },
+            .{ .name = "gk_mesh", .module = scene_host.gabkit.module("gk_mesh") },
+            .{ .name = "gk_assets", .module = scene_host.gabkit.module("gk_assets") },
+            .{ .name = "gk_asset_bake", .module = scene_test_baker },
+            .{ .name = "scene_bake_options", .module = scene_host.gabkit.module("scene_bake_options") },
+            .{ .name = "gk_anim3d", .module = scene_test_baker.import_table.get("gk_anim3d").? },
         },
     }) });
+    scene_tests.root_module.addAnonymousImport("bare.glb", .{
+        .root_source_file = scene_host.gabkit.path("tests/fixtures/assets-project/models/bare.glb"),
+    });
     const run_scene_tests = b.addRunArtifact(scene_tests);
     b.step("test-scene-edit", "Run the headless scene model, picking and gizmo tests").dependOn(&run_scene_tests.step);
     test_step.dependOn(&run_scene_tests.step);
@@ -842,10 +849,13 @@ pub fn build(b: *std.Build) void {
     const scene_agent = b.addRunArtifact(scene_edit);
     scene_agent.addArg("--root");
     scene_agent.addDirectoryArg(scene_fixtures);
-    scene_agent.addArgs(&.{ "--cache", "artifacts/se1/test-cache", "--check" });
+    scene_agent.addArg("--cache");
+    _ = scene_agent.addOutputDirectoryArg("scene-edit-cache");
+    scene_agent.addArg("--check");
     scene_agent.addFileArg(b.path("tools/scene-edit/smoke.zon"));
-    scene_agent.addArgs(&.{ "--gk-out", "artifacts/se1" });
-    scene_agent.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/se1/agent-prefs");
+    scene_agent.addArg("--gk-out");
+    _ = scene_agent.addOutputDirectoryArg("scene-edit-output");
+    scene_agent.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/scene-edit-agent-prefs");
     scene_agent.setCwd(b.path("."));
     scene_agent.has_side_effects = true;
     scene_agent.stdio = .inherit;
@@ -1833,17 +1843,37 @@ fn addUiEditor(b: *std.Build, m: Modules, skin: gabkit_ui_build.UiBake, icons: s
 
 fn addSceneEdit(b: *std.Build, m: Modules, skin: gabkit_ui_build.UiBake, icons: std.Build.LazyPath) *std.Build.Step.Compile {
     const exe = executable(b, m, "scene-edit", "tools/scene-edit.zig");
-    for ([_][]const u8{ "gk_scene3d", "gk_mesh", "gk_assets", "gk_asset_bake" }) |name|
+    for ([_][]const u8{ "gk_scene3d", "gk_mesh", "gk_assets" }) |name|
         exe.root_module.addImport(name, m.gabkit.module(name));
-    const baker = m.gabkit.module("gk_asset_bake");
-    // Reuse the baker's single ozz runtime and the UI package's text validation core.
+    const baker = sceneEditAssetBaker(m);
+    exe.root_module.addImport("gk_asset_bake", baker);
+    exe.root_module.addImport("scene_bake_options", m.gabkit.module("scene_bake_options"));
+    // Reuse the baker's single ozz runtime.
     exe.root_module.addImport("gk_anim3d", baker.import_table.get("gk_anim3d").?);
-    baker.import_table.get("loc_bake").?.addImport("gk_ui_text_api", m.ui.module("gk_ui_text_api"));
     exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
     exe.root_module.addAnonymousImport("scene-edit.uib", .{ .root_source_file = skin.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/editkit/white.png") });
     exe.root_module.addAnonymousImport("icons.png", .{ .root_source_file = icons.path(b, "icons.png") });
     return exe;
+}
+
+/// The native editor and its baker share GabKit types and the UI text contract.
+fn sceneEditAssetBaker(m: Modules) *std.Build.Module {
+    const baker = m.gabkit.module("gk_scene_edit_asset_bake");
+    const host_target = m.host.resolved_target orelse @panic("scene-edit requires a resolved host target");
+    const baker_target = baker.resolved_target orelse @panic("GabKit scene-edit baker requires a resolved target");
+    if (!baker_target.query.eql(host_target.query) or baker.optimize != m.host.optimize)
+        @panic("GabKit scene-edit baker must be built for the same native Debug target as gk_host");
+
+    const baker_gabkit = baker.import_table.get("gabkit").?;
+    for ([_][]const u8{ "gk_mesh", "gk_assets" }) |name| {
+        if (baker_gabkit.import_table.get(name) != m.host.import_table.get(name))
+            std.debug.panic("GabKit scene-edit baker and gk_host must share the {s} module", .{name});
+    }
+    const loc_bake = baker.import_table.get("loc_bake").?;
+    if (loc_bake.import_table.get("gk_ui_text_api") != m.ui.module("gk_ui_text_api"))
+        @panic("GabKit scene-edit baker and gk_ui must share the text API module");
+    return baker;
 }
 
 /// The UI particles demo; it draws with the baked `fx` set, like `fx-preview`.

@@ -189,7 +189,7 @@ const Baker = struct {
     }
 
     /// Resolves and packages one referenced image. Unused glTF images remain outside the bake contract.
-    fn prepareImage(b: *Baker, c: *Context, i: usize) kinds.Error!u32 {
+    fn prepareImage(b: *Baker, c: *Context, i: usize, material_name: []const u8) kinds.Error!u32 {
         if (i >= b.data.images_count) return b.fail("material refers to an image outside the file", .{});
         if (b.image_ready[i]) return b.image_map.get(b.image_uris[i]) orelse return b.fail("prepared image is not indexed", .{});
         const image = &b.data.images[i];
@@ -206,7 +206,7 @@ const Baker = struct {
             b.image_uris[i] = path;
         } else {
             if (!c.embed_mesh_images)
-                return b.fail("embedded image {d} needs the opt-in embed_mesh_images setting", .{i});
+                return b.fail("material '{s}': embedded texture images are not supported; export the textures as separate PNG or JPEG files", .{material_name});
             if (image.buffer_view == null)
                 return b.fail("embedded image {d} has no buffer view", .{i});
             const mime = cstr(image.mime_type);
@@ -946,7 +946,7 @@ const Baker = struct {
         if (view.texcoord != 0) return b.fail("material '{s}': a texture uses TEXCOORD_{d}; only TEXCOORD_0 is supported", .{ mname, view.texcoord });
         const img = tex.*.image orelse return b.fail("material '{s}': a texture has no PNG or JPEG image (basis and WebP textures are not supported)", .{mname});
         const image_index = gltf.cgltf_image_index(b.data, img);
-        const image_index_in_mesh = try b.prepareImage(b.c, image_index);
+        const image_index_in_mesh = try b.prepareImage(b.c, image_index, mname);
         var ref: write.TextureIn = .{ .image = image_index_in_mesh, .srgb = srgb };
         if (tex.*.sampler != null) {
             const sm = tex.*.sampler;

@@ -145,9 +145,9 @@ test "property grid: values of every kind" {
 test "property grid: vec3 and rotation show three number fields and commit typed values" {
     const list = try t.allocator.alloc(Prop, 3);
     defer t.allocator.free(list);
-    const euler: [3]f32 = .{ 10, 20, 30 };
+    const euler: [3]f32 = .{ 10.12345, 20.12345, 30.23456 };
     list[0] = .{ .name = "Position", .kind = .vec3, .value = .{ .vec3 = .{ 1, 2, 3 } }, .default = .{ .vec3 = .{ 0, 0, 0 } }, .step = 1, .decimals = 1 };
-    list[1] = .{ .name = "Rotation", .kind = .rotation, .value = .{ .rotation = kit.props.rotationFromDegrees(euler) }, .default = .{ .rotation = kit.props.rotationFromDegrees(.{ 0, 0, 0 }) }, .step = 1, .decimals = 1 };
+    list[1] = .{ .name = "Rotation", .kind = .rotation, .value = .{ .rotation = kit.props.rotationFromDegrees(euler) }, .rotation_hint = euler, .default = .{ .rotation = kit.props.rotationFromDegrees(.{ 0, 0, 0 }) }, .step = 1, .decimals = 1 };
     list[2] = .{ .name = "World position", .kind = .vec3, .value = .{ .vec3 = .{ 4, 5, 6 } }, .read_only = true };
     var rig: Rig = undefined;
     const grid = try gridRig(&rig, t.allocator, .{}, list);
@@ -157,9 +157,9 @@ test "property grid: vec3 and rotation show three number fields and commit typed
     try t.expect(shown(&rig, 0, "Num1") and shown(&rig, 0, "Num2") and shown(&rig, 0, "Num3") and !shown(&rig, 0, "Num4"));
     try t.expectEqualStrings("3.0", numText(&rig, 0, "Num3"));
     try t.expect(shown(&rig, 1, "Num1") and shown(&rig, 1, "Num2") and shown(&rig, 1, "Num3") and !shown(&rig, 1, "Num4"));
-    try t.expectEqualStrings("10.0", numText(&rig, 1, "Num1"));
-    try t.expectEqualStrings("20.0", numText(&rig, 1, "Num2"));
-    try t.expectEqualStrings("30.0", numText(&rig, 1, "Num3"));
+    try t.expectEqualStrings("10.1", numText(&rig, 1, "Num1"));
+    try t.expectEqualStrings("20.1", numText(&rig, 1, "Num2"));
+    try t.expectEqualStrings("30.2", numText(&rig, 1, "Num3"));
     try t.expect(shown(&rig, 2, "Text") and !shown(&rig, 2, "Num1") and !shown(&rig, 2, "Reset"));
 
     // A vec3 field edit is live and its component is identified for mixed selections.
@@ -183,13 +183,30 @@ test "property grid: vec3 and rotation show three number fields and commit typed
     e = try find(c, .prop_changed);
     try t.expectEqual(@as(u32, 1), e.index);
     try t.expectEqual(@as(u32, 1), e.aux);
-    const changed_euler = kit.props.rotationToDegrees(e.prop.rotation);
-    try t.expectApproxEqAbs(@as(f32, 22), changed_euler[1], 0.02);
+    const changed_euler = list[1].rotation_hint.?;
+    try t.expectApproxEqAbs(@as(f32, 10.12345), changed_euler[0], 1e-5);
+    try t.expectApproxEqAbs(@as(f32, 22), changed_euler[1], 1e-5);
+    try t.expectApproxEqAbs(@as(f32, 30.23456), changed_euler[2], 1e-5);
+    const full_precision = kit.props.rotationFromDegrees(.{ 10.12345, 22, 30.23456 });
+    for (e.prop.rotation, full_precision) |actual, expected| try t.expectApproxEqAbs(expected, actual, 1e-6);
     try c.pointerUp(1, p[0] + 16, p[1]);
     e = try find(c, .prop_committed);
     try t.expect(e.prop == .rotation);
     try c.setPropValue(grid, 1, e.prop);
     try t.expectEqualStrings("22.0", numText(&rig, 1, "Num2"));
+
+    // Editing Y beyond 90 degrees preserves the branch when X changes afterward.
+    list[1].rotation_hint = .{ 10, 0, 0 };
+    try c.setPropValue(grid, 1, .{ .rotation = kit.props.rotationFromDegrees(.{ 10, 0, 0 }) });
+    try c.setValue(part(&rig, 1, "Num2"), 120);
+    e = try find(c, .prop_changed);
+    try t.expectEqualSlices(f32, &.{ 10, 120, 0 }, &list[1].rotation_hint.?);
+    try c.setPropValue(grid, 1, e.prop);
+    try c.setValue(part(&rig, 1, "Num1"), 0);
+    e = try find(c, .prop_changed);
+    try t.expectEqualSlices(f32, &.{ 0, 120, 0 }, &list[1].rotation_hint.?);
+    const expected_branch = kit.props.rotationFromDegrees(.{ 0, 120, 0 });
+    for (e.prop.rotation, expected_branch) |actual, expected| try t.expectApproxEqAbs(expected, actual, 1e-6);
 
     // Clicking a vec3 field keeps the editor path and the field index used by the caller.
     p = try centre(&rig, part(&rig, 0, "Num2"));
@@ -212,6 +229,25 @@ test "property grid: vec3 and rotation show three number fields and commit typed
     try c.pointerMove(1, p[0] + 16, p[1]);
     e = try find(c, .prop_changed);
     try t.expectEqual(@as(u32, 0), e.aux);
+}
+
+test "rotation props without an Euler hint follow an externally replaced quaternion" {
+    const list = try t.allocator.alloc(Prop, 1);
+    defer t.allocator.free(list);
+    list[0] = .{ .name = "Rotation", .kind = .rotation, .value = .{ .rotation = kit.props.rotationFromDegrees(.{ 0, 0, 0 }) }, .decimals = 1 };
+    var rig: Rig = undefined;
+    const grid = try gridRig(&rig, t.allocator, .{}, list);
+    defer rig.deinit();
+
+    try rig.c.setValue(part(&rig, 0, "Num2"), 120);
+    const edited = try find(&rig.c, .prop_changed);
+    try t.expect(list[0].rotation_hint == null);
+
+    try rig.c.setPropValue(grid, 0, .{ .rotation = kit.props.rotationFromDegrees(.{ 20, 30, 10 }) });
+    try t.expectEqualStrings("20.0", numText(&rig, 0, "Num1"));
+    try t.expectEqualStrings("30.0", numText(&rig, 0, "Num2"));
+    try t.expectEqualStrings("10.0", numText(&rig, 0, "Num3"));
+    try t.expect(edited.prop == .rotation);
 }
 
 test "property grid: Euler quaternion conversion is normalized and handles gimbal lock" {

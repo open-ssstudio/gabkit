@@ -93,7 +93,7 @@ pub const Visual = struct {
 pub const Stage = struct {
     a: A,
     scratch: std.heap.ArenaAllocator,
-    loaded: std.AutoHashMapUnmanaged(usize, Loaded) = .empty,
+    loaded: std.AutoHashMapUnmanaged(*importer.Asset, Loaded) = .empty,
     visuals: std.AutoHashMapUnmanaged(model.Id, Visual) = .empty,
     preview: ?Visual = null,
     preview_index: ?usize = null,
@@ -133,17 +133,31 @@ pub const Stage = struct {
     }
 
     pub fn load(s: *Stage, catalog: *importer.Catalog, drawer: *gpu.Drawer, index: usize) !Loaded {
-        if (s.loaded.get(index)) |loaded| return loaded;
-        try s.loaded.ensureUnusedCapacity(s.a, 1);
         const asset = try catalog.open(index, drawer);
+        if (s.loaded.get(asset)) |loaded| return loaded;
+        try s.loaded.ensureUnusedCapacity(s.a, 1);
         const part_list = try picking.parts(s.a, asset.mesh);
         const loaded: Loaded = .{ .asset = asset, .parts = part_list };
-        s.loaded.putAssumeCapacity(index, loaded);
+        s.loaded.putAssumeCapacity(asset, loaded);
         return loaded;
     }
 
+    pub fn discardUnusedVersions(s: *Stage, catalog: *importer.Catalog, drawer: *gpu.Drawer) void {
+        const preview_asset = if (s.preview) |v| v.loaded.asset else null;
+        var i: usize = 0;
+        while (i < catalog.retired.items.len) {
+            const asset = &catalog.retired.items[i].asset.?;
+            if (asset == preview_asset or asset.placed) {
+                i += 1;
+                continue;
+            }
+            if (s.loaded.fetchRemove(asset)) |old| s.a.free(old.value.parts);
+            catalog.discardRetired(i, drawer);
+        }
+    }
+
     pub fn openPreview(s: *Stage, loaded: Loaded, index: usize) !void {
-        if (s.preview_index == index) {
+        if (s.preview_index == index and s.preview.?.loaded.asset == loaded.asset) {
             s.resumePreview();
             return;
         }
@@ -185,7 +199,7 @@ pub const Stage = struct {
     pub fn makeVisual(s: *Stage, loaded: Loaded, index: usize) !Visual {
         var v = try Visual.init(s.a, loaded);
         errdefer v.deinit(s.a);
-        if (s.preview_index == index) if (s.preview.?.pose) |p| {
+        if (s.preview_index == index and s.preview.?.loaded.asset == loaded.asset) if (s.preview.?.pose) |p| {
             if (v.pose) |*next| {
                 next.clip = p.clip;
                 next.playing = p.playing;
@@ -257,13 +271,13 @@ pub const Stage = struct {
         return try giz.Gizmo.build(a, s.tool, s.mode, m.world(obj).transformPoint(.zero), if (s.local) m.worldRotation(obj) else .identity, s.camera(), s.viewport);
     }
 
-    fn addVisual(a: A, list: *std.ArrayList(gpu.Instance3d), v: *const Visual, world: g3.Mat4, selected: bool, component: model.Mesh) !void {
+    fn addVisual(a: A, list: *std.ArrayList(gpu.Instance3d), v: *const Visual, world: g3.Mat4, selected: bool, component: ?model.Mesh) !void {
         const instance: gpu.Instance3d = .{
             .mesh = v.loaded.asset.handle,
             .world = world,
             .flash = if (selected) .{ 0.20, 0.62, 1, 0.24 } else .{ 0, 0, 0, 0 },
-            .metallic = component.metallic,
-            .roughness = component.roughness,
+            .metallic = if (component) |mesh| mesh.metallic else null,
+            .roughness = if (component) |mesh| mesh.roughness else null,
         };
         const palettes = v.palettes();
         if (palettes.len == 0) return list.append(a, instance);
@@ -281,7 +295,7 @@ pub const Stage = struct {
         var list: std.ArrayList(gpu.Instance3d) = .empty;
         if (s.mode == .@"3d") try list.append(a, .{ .mesh = s.ground });
         if (s.previewVisible()) {
-            try addVisual(a, &list, &s.preview.?, .identity, false, .{ .asset_path = "" });
+            try addVisual(a, &list, &s.preview.?, .identity, false, null);
         } else {
             for (m.objects.items) |slot| {
                 const obj = slot orelse continue;
@@ -292,7 +306,7 @@ pub const Stage = struct {
         }
         var handles: std.ArrayList(overlay.Line) = .empty;
         if (try s.gizmo(a, m)) |g| for (g.segments.items) |line| {
-            const color: [4]f32 = if (line.handle == s.hovered) .{ 1, 0.84, 0.34, 1 } else switch (line.handle) {
+            var color: [4]f32 = if (line.handle == s.hovered) .{ 1, 0.84, 0.34, 1 } else switch (line.handle) {
                 .x => .{ 1, 0.29, 0.27, 1 },
                 .y => .{ 0.42, 0.93, 0.39, 1 },
                 .z => .{ 0.31, 0.62, 1, 1 },
@@ -301,6 +315,7 @@ pub const Stage = struct {
                 .yz => .{ 0.34, 0.84, 0.83, 0.85 },
                 .uniform => .{ 0.86, 0.88, 0.93, 1 },
             };
+            if (line.faded and line.handle != s.hovered) color[3] *= 0.5;
             try handles.append(a, .{ .a = line.a, .b = line.b, .color = color });
         };
         s.instances = list.items;

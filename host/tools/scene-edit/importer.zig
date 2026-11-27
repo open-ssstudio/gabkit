@@ -1,5 +1,4 @@
-//! Asset roots indexed for the browser and baked through gk_asset_bake on first use. Each root owns its
-//! isolated output and cache under --cache, while source files remain in place.
+//! Asset roots are indexed for browsing. The selected mesh and its textures bake in place through gk_asset_bake.
 const std = @import("std");
 const host = @import("gk_host");
 const bake = @import("gk_asset_bake");
@@ -7,10 +6,13 @@ const gk_assets = @import("gk_assets");
 const gk_mesh = @import("gk_mesh");
 const gk_anim3d = @import("gk_anim3d");
 
+const baker_identity = @import("scene_bake_options").identity;
+
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const gpu = host.gpu;
 const Packed = struct {
+    name: []const u8,
     bytes: []align(gk_assets.alignment) u8,
     view: gk_assets.Pack,
 };
@@ -23,61 +25,68 @@ pub const File = struct {
     root: usize,
 };
 
-const Root = struct {
-    path: []const u8,
-    output: []const u8,
-    cache: []const u8,
+const OwnedTexture = struct { id: gk_assets.Id, texture: gpu.Texture };
+
+const Baked = struct {
     packs: std.ArrayList(Packed) = .empty,
-    baked: bool = false,
+    textures: std.ArrayList(OwnedTexture) = .empty,
+    asset: ?Asset = null,
+
+    fn deinit(b: *Baked, a: Allocator, drawer: ?*gpu.Drawer) void {
+        if (b.asset) |*asset| {
+            drawer.?.unloadMesh(asset.handle);
+            if (asset.rig) |*rig| rig.deinit(a);
+        }
+        for (b.textures.items) |item| drawer.?.releaseTexture(item.texture);
+        b.textures.deinit(a);
+        for (b.packs.items) |pack| {
+            a.free(pack.name);
+            a.free(pack.bytes);
+        }
+        b.packs.deinit(a);
+    }
+
+    fn same(b: *const Baked, other: *const Baked) bool {
+        if (b.packs.items.len != other.packs.items.len) return false;
+        for (b.packs.items, other.packs.items) |x, y| {
+            if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.bytes, y.bytes)) return false;
+        }
+        return true;
+    }
+
+    fn packWith(b: *const Baked, id: gk_assets.Id, kind: gk_assets.Kind) ?gk_assets.Pack {
+        for (b.packs.items) |pack| {
+            if (pack.view.findKind(id, kind) != null) return pack.view;
+        }
+        return null;
+    }
 };
 
-fn initRoot(a: Allocator, cache_dir: []const u8, canonical: []const u8) !Root {
-    errdefer a.free(canonical);
-    const hash = std.hash.Wyhash.hash(0, canonical);
-    const sub = try std.fmt.allocPrint(a, "{s}/root-{x:0>16}", .{ cache_dir, hash });
-    defer a.free(sub);
-    const output = try std.fmt.allocPrint(a, "{s}/out", .{sub});
-    errdefer a.free(output);
-    const cache = try std.fmt.allocPrint(a, "{s}/bake-cache", .{sub});
-    errdefer a.free(cache);
-    return .{ .path = canonical, .output = output, .cache = cache };
-}
-
-const SharedTexture = struct { root: usize, id: gk_assets.Id, texture: gpu.Texture };
+const State = struct { baked: ?*Baked = null, failed: ?u64 = null };
 
 pub const Asset = struct {
-    catalog: *Catalog,
-    file_index: usize,
     mesh: gk_mesh.Mesh,
     handle: gpu.MeshId,
     rig: ?gk_anim3d.Rig = null,
-
-    pub fn path(asset: *const Asset) []const u8 {
-        return asset.catalog.files.items[asset.file_index].path;
-    }
-
-    pub fn relative(asset: *const Asset) []const u8 {
-        return asset.catalog.files.items[asset.file_index].relative;
-    }
+    placed: bool = false,
 };
 
 pub const Catalog = struct {
     a: Allocator,
     io: Io,
     cache_dir: []const u8,
-    roots: []Root,
+    roots: [][:0]const u8,
     files: std.ArrayList(File) = .empty,
-    /// Allocated to the final browser size up front, so opened Asset pointers never move.
-    assets: []?Asset,
-    textures: std.ArrayList(SharedTexture) = .empty,
+    states: []State = &.{},
+    // Placed objects and undo history still reference old mesh versions after an asset is edited.
+    retired: std.ArrayList(*Baked) = .empty,
     diagnostics: std.ArrayList([]const u8) = .empty,
-    drawer: *gpu.Drawer = undefined,
 
     pub fn init(a: Allocator, io: Io, root_paths: []const []const u8, cache_dir: []const u8) !Catalog {
-        const roots = try a.alloc(Root, root_paths.len);
+        const roots = try a.alloc([:0]const u8, root_paths.len);
         var owns_inputs = true;
         errdefer if (owns_inputs) if (roots.len != 0) a.free(roots);
-        @memset(roots, .{ .path = "", .output = "", .cache = "" });
+        @memset(roots, "");
         const owned_cache_dir = try a.dupe(u8, cache_dir);
         errdefer if (owns_inputs) a.free(owned_cache_dir);
         var catalog: Catalog = .{
@@ -85,25 +94,22 @@ pub const Catalog = struct {
             .io = io,
             .cache_dir = owned_cache_dir,
             .roots = roots,
-            .assets = &.{},
         };
         owns_inputs = false;
         errdefer catalog.deinit(null);
         for (root_paths, 0..) |raw, i| {
             if (raw.len == 0) return error.InvalidRoot;
-            const real = try std.Io.Dir.cwd().realPathFileAlloc(io, raw, a);
-            defer a.free(real);
-            roots[i] = try initRoot(a, cache_dir, try a.dupe(u8, real));
+            roots[i] = try Io.Dir.cwd().realPathFileAlloc(io, raw, a);
         }
-        for (roots, 0..) |root, i| try catalog.indexRoot(root.path, i);
+        for (roots, 0..) |root, i| try catalog.indexRoot(root, i);
         std.mem.sort(File, catalog.files.items, {}, struct {
             fn less(_: void, x: File, y: File) bool {
                 if (x.root != y.root) return x.root < y.root;
                 return std.mem.lessThan(u8, x.relative, y.relative);
             }
         }.less);
-        catalog.assets = try a.alloc(?Asset, catalog.files.items.len);
-        @memset(catalog.assets, null);
+        catalog.states = try a.alloc(State, catalog.files.items.len);
+        @memset(catalog.states, .{});
         std.debug.print("scene-edit: indexed {d} glTF models across {d} roots\n", .{ catalog.files.items.len, roots.len });
         return catalog;
     }
@@ -129,66 +135,116 @@ pub const Catalog = struct {
         try c.files.append(c.a, .{ .path = path, .relative = rel, .root = root_index });
     }
 
-    pub fn ensureRoot(c: *Catalog, root_index: usize) !void {
-        if (root_index >= c.roots.len) return error.NoSuchRoot;
-        const root = &c.roots[root_index];
-        if (root.baked) return;
-        errdefer {
-            for (root.packs.items) |pack| c.a.free(pack.bytes);
-            root.packs.clearRetainingCapacity();
-        }
-        var stdout = std.Io.Writer.Allocating.init(c.a);
-        defer stdout.deinit();
-        var stderr = std.Io.Writer.Allocating.init(c.a);
+    pub fn reload(c: *Catalog) void {
+        for (c.states) |*state| state.failed = null;
+    }
+
+    /// Check one source and its import settings. Successful bakes let the baker validate all content/dependency keys.
+    /// Failed files are retried when the source or applicable settings change, or on an explicit Reload.
+    pub fn ensureFile(c: *Catalog, index: usize) !*Baked {
+        if (index >= c.files.items.len) return error.NoSuchFile;
+        const file = c.files.items[index];
+        const state = &c.states[index];
+        const stamp = try c.sourceStamp(file);
+        if (state.failed == stamp) return error.AssetBakeFailed;
+        var stderr = Io.Writer.Allocating.init(c.a);
         defer stderr.deinit();
-        const started = Io.Timestamp.now(c.io, .real).nanoseconds;
-        const result = bake.run(c.a, c.io, .{
-            .source = root.path,
-            .out = root.output,
-            .cache = root.cache,
-            .embed_mesh_images = true,
-            .scene_edit_filter = true,
-        }, &stdout.writer, &stderr.writer) catch |err| {
-            try c.reportBake(root.path, stderr.written(), err);
+        var stdout = Io.Writer.Discarding.init(&.{});
+        var fresh: Baked = .{};
+        defer fresh.deinit(c.a, null);
+        c.bakeFile(file, &fresh, &stdout.writer, &stderr.writer) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try c.reportBake(file.relative, stderr.written(), err);
+            state.failed = stamp;
             return error.AssetBakeFailed;
         };
-        if (result.status != .ok) {
-            try c.reportBake(root.path, stderr.written(), error.AssetBakeFailed);
-            return error.AssetBakeFailed;
+        state.failed = null;
+        if (state.baked) |old| if (old.same(&fresh)) return old;
+        const stored = try c.a.create(Baked);
+        errdefer c.a.destroy(stored);
+        if (state.baked) |old| {
+            if (old.asset != null) {
+                try c.retired.append(c.a, old);
+            } else {
+                old.deinit(c.a, null);
+                c.a.destroy(old);
+            }
         }
-        var cache_dir = try Io.Dir.cwd().openDir(c.io, root.cache, .{});
+        stored.* = fresh;
+        fresh = .{};
+        state.baked = stored;
+        return stored;
+    }
+
+    fn sourceStamp(c: *const Catalog, file: File) !u64 {
+        var arena: std.heap.ArenaAllocator = .init(c.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const root = c.roots[file.root];
+        var stamp = std.hash.Wyhash.init(0);
+        c.statInput(&stamp, file.path);
+        c.statInput(&stamp, try std.fmt.allocPrint(a, "{s}.import.zon", .{file.path}));
+        var dir = std.fs.path.dirname(file.path) orelse unreachable;
+        while (true) {
+            c.statInput(&stamp, try std.fs.path.join(a, &.{ dir, "folder.import.zon" }));
+            if (std.mem.eql(u8, dir, root)) break;
+            dir = std.fs.path.dirname(dir) orelse unreachable;
+        }
+        return stamp.final();
+    }
+
+    fn statInput(c: *const Catalog, hash: *std.hash.Wyhash, path: []const u8) void {
+        const stat = Io.Dir.cwd().statFile(c.io, path, .{}) catch |err| {
+            hash.update(@errorName(err));
+            return;
+        };
+        hash.update(std.mem.asBytes(&stat.inode));
+        hash.update(std.mem.asBytes(&stat.size));
+        hash.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+        hash.update(std.mem.asBytes(&stat.ctime.nanoseconds));
+    }
+
+    fn bakeFile(c: *Catalog, file: File, fresh: *Baked, stdout: *Io.Writer, stderr: *Io.Writer) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const sub = try std.fmt.allocPrint(a, "{s}/root-{x:0>16}/mesh-{x:0>16}", .{
+            c.cache_dir, std.hash.Wyhash.hash(0, c.roots[file.root]), std.hash.Wyhash.hash(0, file.relative),
+        });
+        const output = try std.fs.path.join(a, &.{ sub, "out" });
+        const cache = try std.fs.path.join(a, &.{ sub, "bake-cache" });
+        const result = try bake.run(c.a, c.io, .{
+            .source = c.roots[file.root],
+            .out = output,
+            .cache = cache,
+            .embed_mesh_images = true,
+            .scene_mesh = file.relative,
+            .identity = baker_identity,
+        }, stdout, stderr);
+        if (result.status != .ok) return error.AssetBakeFailed;
+
+        var cache_dir = try Io.Dir.cwd().openDir(c.io, cache, .{});
         defer cache_dir.close(c.io);
         const publication_lock: ?Io.File = cache_dir.createFile(c.io, "lock", .{ .truncate = false, .lock = .exclusive }) catch |err| switch (err) {
-            error.FileLocksUnsupported => blk: {
-                std.debug.print("scene-edit: filesystem does not support bake-cache locks; pack reads may race another baker\n", .{});
-                break :blk null;
-            },
+            error.FileLocksUnsupported => null,
             else => return err,
         };
-        defer if (publication_lock) |file| file.close(c.io);
-        const dir = try Io.Dir.cwd().openDir(c.io, root.output, .{ .iterate = true });
+        defer if (publication_lock) |lock| lock.close(c.io);
+        const dir = try Io.Dir.cwd().openDir(c.io, output, .{});
         defer dir.close(c.io);
-        const manifest = try dir.readFileAlloc(c.io, "asset-bake.outputs", c.a, .limited(16 << 20));
-        defer c.a.free(manifest);
+        const manifest = try dir.readFileAlloc(c.io, "asset-bake.outputs", a, .limited(16 << 20));
         var lines = std.mem.splitScalar(u8, manifest, '\n');
         while (lines.next()) |line| {
             const name = std.mem.trim(u8, line, "\r ");
             if (!std.mem.endsWith(u8, name, ".gkpack") or std.fs.path.dirname(name) != null) continue;
-            const raw = try dir.readFileAlloc(c.io, name, c.a, .limited(1 << 31));
-            defer c.a.free(raw);
-            try appendPack(c.a, root, raw);
+            const bytes = try dir.readFileAllocOptions(c.io, name, c.a, .limited(1 << 31), .fromByteUnits(gk_assets.alignment), null);
+            errdefer c.a.free(bytes);
+            const view = try gk_assets.Pack.parse(bytes);
+            const owned_name = try c.a.dupe(u8, name);
+            errdefer c.a.free(owned_name);
+            try fresh.packs.append(c.a, .{ .name = owned_name, .bytes = bytes, .view = view });
         }
-        if (root.packs.items.len == 0) return error.NoPacks;
-        root.baked = true;
-        const elapsed = Io.Timestamp.now(c.io, .real).nanoseconds - started;
-        std.debug.print("scene-edit: baked root {s} ({d} assets, {d} baked, {d} cached, up_to_date={}) in {d} ms\n", .{
-            root.path,
-            result.assets,
-            result.baked,
-            result.cached,
-            result.up_to_date,
-            @as(u64, @intCast(@max(0, @divTrunc(elapsed, std.time.ns_per_ms)))),
-        });
+        if (fresh.packWith(gk_assets.idOfPath(file.relative), .mesh) == null) return error.NoMesh;
     }
 
     fn reportBake(c: *Catalog, path: []const u8, message: []const u8, err: anyerror) !void {
@@ -199,60 +255,51 @@ pub const Catalog = struct {
         std.debug.print("scene-edit: {s}\n", .{text});
     }
 
-    fn packWith(c: *Catalog, root_index: usize, id: gk_assets.Id, kind: gk_assets.Kind) ?gk_assets.Pack {
-        for (c.roots[root_index].packs.items) |pack| {
-            if (pack.view.findKind(id, kind) != null) return pack.view;
-        }
-        return null;
-    }
-
     pub fn open(c: *Catalog, index: usize, drawer: *gpu.Drawer) !*Asset {
-        if (index >= c.files.items.len) return error.NoSuchFile;
-        if (c.assets[index]) |*asset| return asset;
-        const file = c.files.items[index];
-        try c.ensureRoot(file.root);
-        const id = gk_assets.idOfPath(file.relative);
-        const mesh_pack = c.packWith(file.root, id, .mesh) orelse return error.NoMesh;
+        const baked = try c.ensureFile(index);
+        if (baked.asset) |*asset| return asset;
+        const id = gk_assets.idOfPath(c.files.items[index].relative);
+        const mesh_pack = baked.packWith(id, .mesh).?;
         const payload = mesh_pack.findKind(id, .mesh).?.payload;
         const mesh = try gk_mesh.Mesh.parse(payload);
-        c.drawer = drawer;
-        var asset: Asset = .{ .catalog = c, .file_index = index, .mesh = mesh, .handle = undefined };
+        var asset: Asset = .{ .mesh = mesh, .handle = undefined };
         errdefer if (asset.rig) |*rig| rig.deinit(c.a);
         if (mesh_pack.findKind(gk_assets.anim3dId(id), .anim3d)) |anim| {
             asset.rig = try gk_anim3d.Rig.load(c.a, anim.payload);
         }
-        var resolve: ResolveContext = .{ .catalog = c, .root = file.root };
+        try baked.textures.ensureUnusedCapacity(c.a, mesh.image_count);
+        errdefer {
+            for (baked.textures.items) |item| drawer.releaseTexture(item.texture);
+            baked.textures.clearRetainingCapacity();
+        }
+        var resolve: ResolveContext = .{ .catalog = c, .baked = baked, .drawer = drawer };
         const resolver: gpu.MeshTextureResolver = .{ .ctx = &resolve, .resolve = resolveTexture };
         asset.handle = try drawer.loadMesh(payload, resolver);
-        c.assets[index] = asset;
-        return &c.assets[index].?;
+        baked.asset = asset;
+        return &baked.asset.?;
     }
+
+    const ResolveContext = struct { catalog: *Catalog, baked: *Baked, drawer: *gpu.Drawer };
 
     fn resolveTexture(ctx: ?*anyopaque, uri: []const u8) ?gpu.Texture {
         const resolve: *ResolveContext = @ptrCast(@alignCast(ctx.?));
         const c = resolve.catalog;
         const id = gk_assets.idOfPath(uri);
-        for (c.textures.items) |item| if (item.root == resolve.root and item.id == id) return item.texture;
-        for (c.roots, 0..) |root, root_index| {
-            if (root_index != resolve.root) continue;
-            for (root.packs.items) |pack| {
-                if (pack.view.findKind(id, .texture) == null) continue;
-                const loaded = host.asset_pack.loadTextureFrom(pack.view, c.drawer, id, false) catch |err| {
-                    c.recordDiagnostic(std.fmt.allocPrint(c.a, "texture {s}: {s}", .{ uri, @errorName(err) }) catch return null);
-                    return null;
-                };
-                c.textures.append(c.a, .{ .root = resolve.root, .id = id, .texture = loaded.texture }) catch {
-                    c.drawer.releaseTexture(loaded.texture);
-                    return null;
-                };
-                return loaded.texture;
-            }
+        for (resolve.baked.textures.items) |item| if (item.id == id) return item.texture;
+        if (resolve.baked.packWith(id, .texture)) |pack| {
+            const loaded = host.asset_pack.loadTextureFrom(pack, resolve.drawer, id, false) catch |err| {
+                c.recordDiagnostic(std.fmt.allocPrint(c.a, "texture {s}: {s}", .{ uri, @errorName(err) }) catch return null);
+                return null;
+            };
+            resolve.baked.textures.append(c.a, .{ .id = id, .texture = loaded.texture }) catch {
+                resolve.drawer.releaseTexture(loaded.texture);
+                return null;
+            };
+            return loaded.texture;
         }
         c.recordDiagnostic(std.fmt.allocPrint(c.a, "texture {s} is missing from the baked packs", .{uri}) catch return null);
         return null;
     }
-
-    const ResolveContext = struct { catalog: *Catalog, root: usize };
 
     fn recordDiagnostic(c: *Catalog, message: []const u8) void {
         c.diagnostics.append(c.a, message) catch {
@@ -262,42 +309,33 @@ pub const Catalog = struct {
         std.debug.print("scene-edit: {s}\n", .{message});
     }
 
+    pub fn discardRetired(c: *Catalog, index: usize, drawer: *gpu.Drawer) void {
+        const baked = c.retired.swapRemove(index);
+        std.debug.assert(!baked.asset.?.placed);
+        baked.deinit(c.a, drawer);
+        c.a.destroy(baked);
+    }
+
     pub fn deinit(c: *Catalog, drawer: ?*gpu.Drawer) void {
-        if (drawer) |d| {
-            for (c.assets) |slot| if (slot) |asset| {
-                d.unloadMesh(asset.handle);
-                if (asset.rig) |rig| {
-                    var owned = rig;
-                    owned.deinit(c.a);
-                }
-            };
-            for (c.textures.items) |texture| d.releaseTexture(texture.texture);
+        for (c.states) |state| if (state.baked) |baked| {
+            baked.deinit(c.a, drawer);
+            c.a.destroy(baked);
+        };
+        for (c.retired.items) |baked| {
+            baked.deinit(c.a, drawer);
+            c.a.destroy(baked);
         }
-        for (c.roots) |*root| {
-            for (root.packs.items) |pack| c.a.free(pack.bytes);
-            root.packs.deinit(c.a);
-            if (root.path.len != 0) c.a.free(root.path);
-            if (root.output.len != 0) c.a.free(root.output);
-            if (root.cache.len != 0) c.a.free(root.cache);
-        }
-        if (c.assets.len != 0) c.a.free(c.assets);
+        c.retired.deinit(c.a);
+        c.a.free(c.states);
+        for (c.roots) |root| if (root.len != 0) c.a.free(root);
         for (c.files.items) |file| {
             c.a.free(file.path);
             c.a.free(file.relative);
         }
         c.files.deinit(c.a);
-        c.textures.deinit(c.a);
         for (c.diagnostics.items) |message| c.a.free(message);
         c.diagnostics.deinit(c.a);
         c.a.free(c.cache_dir);
         if (c.roots.len != 0) c.a.free(c.roots);
     }
 };
-
-fn appendPack(a: Allocator, root: *Root, raw: []const u8) !void {
-    const bytes = try a.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), raw.len);
-    errdefer a.free(bytes);
-    @memcpy(bytes, raw);
-    const view = try gk_assets.Pack.parse(bytes);
-    try root.packs.append(a, .{ .bytes = bytes, .view = view });
-}

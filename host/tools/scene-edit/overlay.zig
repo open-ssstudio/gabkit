@@ -109,7 +109,8 @@ pub const Overlay = struct {
     pub fn draw_in_pass(self: *Overlay, payload: []align(16) const u8, params: *const hooks.PassParams, pass: *sdl.SDL_GPURenderPass) void {
         const header = gpu.hook.payloadAs(Header, payload);
         if (header.grid_count == 0 and header.handle_count == 0) return;
-        const slot = formatSlot(params.format);
+        const slot = params.format_slot;
+        if (slot >= self.built.len) return;
         if (self.built[slot] != params.format) return;
 
         if (header.grid_count > 0) {
@@ -132,10 +133,6 @@ pub const Overlay = struct {
         self.device = null;
     }
 };
-
-fn formatSlot(format: sdl.SDL_GPUTextureFormat) usize {
-    return if (format == gpu.hooks3d.rgba) 0 else if (format == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT) 2 else 1;
-}
 
 fn createPipeline(device: hooks.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, depth_test: bool) !*sdl.SDL_GPUGraphicsPipeline {
     gpu.hooks3d.Guard.pipelineCreation();
@@ -196,6 +193,41 @@ fn readLine(payload: []align(16) const u8, index: usize) Line {
     const offset = @sizeOf(Header) + index * line_stride;
     const ptr: *align(16) const Line = @ptrCast(@alignCast(payload.ptr + offset));
     return ptr.*;
+}
+
+const ClipPoint = [4]f32;
+const ClippedSegment = struct { a: ClipPoint, b: ClipPoint };
+
+fn clipPositiveW(a_in: ClipPoint, b_in: ClipPoint, epsilon: f32) ?ClippedSegment {
+    if (a_in[3] <= epsilon and b_in[3] <= epsilon) return null;
+    var a = a_in;
+    var b = b_in;
+    if (a[3] <= epsilon) {
+        const t = (epsilon - a[3]) / (b[3] - a[3]);
+        for (&a, b) |*component, other| component.* += (other - component.*) * t;
+        a[3] = epsilon;
+    }
+    if (b[3] <= epsilon) {
+        const t = (epsilon - b[3]) / (a[3] - b[3]);
+        for (&b, a) |*component, other| component.* += (other - component.*) * t;
+        b[3] = epsilon;
+    }
+    return .{ .a = a, .b = b };
+}
+
+test "line clip math trims one endpoint before perspective division" {
+    const epsilon: f32 = 0.001;
+    const behind = clipPositiveW(.{ -1, 0, 0, -1 }, .{ 3, 2, 4, 3 }, epsilon).?;
+    try std.testing.expectApproxEqAbs(epsilon, behind.a[3], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), behind.a[0], 0.002);
+    try std.testing.expectEqual(@as(f32, 3), behind.b[3]);
+
+    const reversed = clipPositiveW(.{ 3, 2, 4, 3 }, .{ -1, 0, 0, -1 }, epsilon).?;
+    try std.testing.expectApproxEqAbs(epsilon, reversed.b[3], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), reversed.b[0], 0.002);
+    const distant = clipPositiveW(.{ 0, 0, 0, -100000 }, .{ 0, 0, 0, 1 }, epsilon).?;
+    try std.testing.expectEqual(epsilon, distant.a[3]);
+    try std.testing.expect(clipPositiveW(.{ 0, 0, 0, -1 }, .{ 0, 0, 0, epsilon }, epsilon) == null);
 }
 
 test "overlay line payload preserves grouped grid and handle lines" {
