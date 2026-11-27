@@ -478,6 +478,8 @@ pub const FxStages = packed struct {
             .hdr_scene, .hdr_pre_composite => .{ .hdr = true },
             .ldr => .{ .ldr = true },
             .final => .{ .final = true },
+            // The frame stage has targets of its own (`framefx.State`), not the post chain's.
+            .frame => .{},
         };
     }
 };

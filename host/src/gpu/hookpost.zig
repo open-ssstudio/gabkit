@@ -4,6 +4,10 @@
 //! current texture to read and a target of the renderer's to write. `ensure` (called from `Drawer.preparePostEffect`) builds the
 //! pipelines; nothing is created while a frame is composed or encoded. A frame with an empty list pays nothing.
 //!
+//! A second list, `Frame.frame_effects` (`FrameEffect`), runs after the last layer on the whole frame (`Stage.frame`): screen transitions
+//! (docs/host.md "Frame transitions"). It uses the same vtable and `PassParams`; the layers draw into a frame target and the effects chain
+//! from it to the drawable.
+//!
 //! The composite stays one fused pass (tonemap, grade, vignette, dither, grain); effects run around it, not inside it. Two effects
 //! feed it: the chain's picture, and a "bloom slot" that an effect fills (`publishBloom`) and the composite adds with the slot's intensity.
 //! The renderer's own bloom and depth of field are such effects (`defaults/bloom.zig`, `defaults/dof.zig`), built on this file alone.
@@ -46,7 +50,8 @@ pub const additive_blend: sdl.SDL_GPUColorTargetBlendState = pipeline.additive;
 
 /// Where in the chain an effect runs. The chain, in order: the world pass, depth of field, **`hdr_scene`**, the bloom levels,
 /// **`hdr_pre_composite`**, the composite (one pass into the RGBA8 look target when an effect follows it, else straight into the primary
-/// target), **`ldr`**, the pixel-art upscale (or, with a `final` effect, the upscale or copy to the drawable's size), **`final`**.
+/// target), **`ldr`**, the pixel-art upscale (or, with a `final` effect, the upscale or copy to the drawable's size), **`final`**, and, after
+/// the frame's last layer, **`frame`** (`Frame.frame_effects`, not `PostParams.effects`).
 pub const Stage = enum(u8) {
     /// On the world colour after the world pass and depth of field, before the bloom, so the bloom sees its output. In the world target's
     /// format (RGBA16F with HDR, else RGBA8) and size. Not seen by the 2D lights' multiply (that is inside the world pass).
@@ -58,8 +63,11 @@ pub const Stage = enum(u8) {
     ldr,
     /// The post bracket's final world image: RGBA8 at the drawable's size, after the pixel-art upscale, below any UI layer drawn after the
     /// bracket (that UI is not seen by it). Outside pixel-art mode it shares the `ldr` targets (they are at the drawable's size already);
-    /// in pixel-art mode a scaling pass runs first. A frame-level stage after the last layer is planned (X7), not built.
+    /// in pixel-art mode a scaling pass runs first.
     final,
+    /// The whole frame after its last layer, UI included (`Frame.frame_effects`): RGBA8 or the swapchain's format (the primary target's) at the
+    /// drawable's size. The last effect writes the drawable. `PostEffect` lists refuse this stage (counted as skipped); `FrameEffect` has it.
+    frame,
 
     /// The effect reads and writes the world target's format (RGBA16F or RGBA8), not RGBA8.
     pub fn onWorld(stage: Stage) bool {
@@ -122,6 +130,9 @@ pub const ResizeParams = struct {
 
 pub const ResizeFn = *const fn (owner: *anyopaque, p: *const ResizeParams) anyerror!void;
 
+/// Snapshot slots a drawer keeps (`Drawer.prepareSnapshot`): the numbers `PassParams.snapshots` is indexed by.
+pub const snapshot_slots = 4;
+
 /// What `draw` is given. `draw` records its own render pass(es) on `cmd` (`begin` opens one on `target`, `beginOn` one on a target of the
 /// effect's own), reading `input`, and creates no GPU object. It returns true when it drew; false (a missing pipeline, an unprepared effect)
 /// leaves the chain as it was and is counted in `Stats.post_effects_skipped`. An effect that wrote `target` advances the chain to it; one
@@ -149,6 +160,10 @@ pub const PassParams = struct {
     depth: ?*sdl.SDL_GPUTexture,
     /// What the effect shares with the renderer: see `Context`.
     ctx: *Context,
+    /// The frame snapshots (`Drawer.captureFrame`), RGBA8, sampleable, at the drawable's size, by slot: null for a slot that was never
+    /// prepared or captured, was released, or whose size is not the drawable's now (the game re-prepares and re-captures after a resize).
+    /// Only the `frame` stage is offered them; every other stage gets all null. An effect that needs one and finds null returns false.
+    snapshots: [snapshot_slots]?*sdl.SDL_GPUTexture = @splat(null),
 };
 
 pub const VTable = struct {
@@ -197,6 +212,23 @@ pub fn effect(comptime M: type, owner: *M, settings: *const M.Settings, stage: S
         .stage = stage,
         .order = order,
     };
+}
+
+/// One effect of the frame stage (`Frame.frame_effects`): like `PostEffect` without a stage. Effects run by `order` (lower first), then list
+/// position. The module's `accept` is told `Stage.frame` and the drawable's size; `draw` reads `PassParams.input` (the picture so far) and
+/// writes `target` (the drawable for the last effect that draws), and may sample `PassParams.snapshots`.
+pub const FrameEffect = struct {
+    owner: *anyopaque,
+    settings: *const anyopaque,
+    /// `typeTag(T)` of the type `settings` points to; the renderer asserts it equals the vtable's (safe builds only).
+    tag: usize,
+    vtable: *const VTable,
+    order: i16 = 0,
+};
+
+/// A `FrameEffect` of module type `M` (see `vtableOf`: `M.Settings`, `accept`, `ensure`, `draw`).
+pub fn frameEffect(comptime M: type, owner: *M, settings: *const M.Settings, order: i16) FrameEffect {
+    return .{ .owner = owner, .settings = settings, .tag = typeTag(M.Settings), .vtable = vtableOf(VTable, M), .order = order };
 }
 
 /// What a pass does with the target's old contents.

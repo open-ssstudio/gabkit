@@ -79,6 +79,8 @@ pub const shaders = struct {
     pub const post_shockwave = .{ @embedFile("shaders/post-shockwave.frag.spv"), @embedFile("shaders/post-shockwave.frag.msl") };
     pub const post_rotate = .{ @embedFile("shaders/post-rotate.frag.spv"), @embedFile("shaders/post-rotate.frag.msl") };
     pub const post_copy = .{ @embedFile("shaders/post-copy.frag.spv"), @embedFile("shaders/post-copy.frag.msl") };
+    /// The frame transition's edge wipe (`gpu.edgewipe_effect`): the live frame and a snapshot behind a moving edge, with a band and a shadow.
+    pub const post_edgewipe = .{ @embedFile("shaders/post-edgewipe.frag.spv"), @embedFile("shaders/post-edgewipe.frag.msl") };
     pub const post_scanline = .{ @embedFile("shaders/post-scanline.frag.spv"), @embedFile("shaders/post-scanline.frag.msl") };
     /// 2D lighting (docs/host.md "2D lighting"): the point light's falloff quad and the multiply of the light target onto the world.
     pub const light_point = .{ @embedFile("shaders/light-point.frag.spv"), @embedFile("shaders/light-point.frag.msl") };
@@ -175,6 +177,7 @@ test {
     _ = @import("tests/drawer.zig");
     _ = @import("tests/post.zig");
     _ = @import("tests/post_hooks.zig");
+    _ = @import("tests/frame_transitions.zig");
     _ = @import("tests/composite_hook.zig");
     _ = @import("tests/format_listener.zig");
     _ = @import("src/gpu/hook.zig");
@@ -254,6 +257,7 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "post-scanline.frag", "post-scanline.frag" },
         .{ "post-copy.frag", "post-copy.frag" },
         .{ "post-rotate.frag", "post-rotate.frag" },
+        .{ "post-edgewipe.frag", "post-edgewipe.frag" },
         .{ "light-point.frag", "light-point.frag" },
         .{ "light-apply.frag", "light-apply.frag" },
         // Material shaders hash their source and material.glsl.

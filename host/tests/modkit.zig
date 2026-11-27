@@ -103,6 +103,12 @@ fn Fullscreen(comptime shader: anytype) type {
             return hp.effect(Self, self, settings, stage, order);
         }
 
+        /// The same effect on the frame stage (`Frame.frame_effects`).
+        pub fn frameEffect(self: *Self, order: i16) hp.FrameEffect {
+            const settings: *const Settings = &.{};
+            return hp.frameEffect(Self, self, settings, order);
+        }
+
         pub fn deinit(self: *Self, device: hp.Device) void {
             self.pipes.deinit(device);
         }

@@ -491,6 +491,7 @@ test "the effect shaders' Metal source binds uniforms at buffer(0) and no storag
         .{ host.shaders.post_shockwave, 1 },
         .{ host.shaders.post_scanline, 1 },
         .{ host.shaders.post_copy, 0 },
+        .{ host.shaders.post_edgewipe, 1 },
     }) |row| {
         const msl: []const u8 = row[0][1];
         var count: usize = 0;
@@ -733,7 +734,7 @@ test "the built-in bloom follows the drawable size, Config.scale and HDR at the 
 
 test "the built-in effects import only the public hook files" {
     const allowed = [_][]const u8{ "std", "../../../root.zig", "../hookpost.zig", "../hook.zig" };
-    inline for (.{ "bloom.zig", "dof.zig" }) |name| {
+    inline for (.{ "bloom.zig", "dof.zig", "edgewipe.zig" }) |name| {
         const source = @embedFile("../src/gpu/defaults/" ++ name);
         var rest: []const u8 = source;
         while (std.mem.indexOf(u8, rest, "@import(\"")) |at| {

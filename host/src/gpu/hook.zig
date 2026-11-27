@@ -124,7 +124,7 @@ pub fn clampFinite(v: f32, lo: f32, hi: f32, fallback: f32) f32 {
 }
 
 /// Fills `out` (as long as `items`) with the indices of `items` sorted by stage, then `order`, then position: a stable insertion sort (a
-/// frame has a handful of effects). An item has a `stage` (an enum) and an `order` (`i16`).
+/// frame has a handful of effects). An item has a `stage` (an enum; optional) and an `order` (`i16`).
 pub fn sortedIndices(items: anytype, out: []u32) void {
     std.debug.assert(out.len == items.len);
     for (out, 0..) |*slot, i| slot.* = @intCast(i);
@@ -139,8 +139,9 @@ pub fn sortedIndices(items: anytype, out: []u32) void {
 
 /// `a` runs strictly before `b`: an earlier stage, or the same stage and a lower `order`. Equal ones keep their list position.
 pub fn before(a: anytype, b: anytype) bool {
-    const sa = @intFromEnum(a.stage);
-    const sb = @intFromEnum(b.stage);
+    // An item without a `stage` (a frame effect) is ordered by `order` alone.
+    const sa = if (@hasField(@TypeOf(a), "stage")) @intFromEnum(a.stage) else 0;
+    const sb = if (@hasField(@TypeOf(b), "stage")) @intFromEnum(b.stage) else 0;
     return sa < sb or (sa == sb and a.order < b.order);
 }
 

@@ -1,0 +1,64 @@
+// GabKit source SHA-256: 075234da4143e23500d08b8580cb88d33f22cfcf359d34def87334fa66faea8a
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 geo0;
+    float4 geo1;
+    float4 band;
+    float4 misc;
+    float4 opts;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+fragment main0_out main0(constant Params& _54 [[buffer(0)]], texture2d<float> live [[texture(0)]], texture2d<float> snap [[texture(1)]], texture2d<float> strip [[texture(2)]], sampler liveSmplr [[sampler(0)]], sampler snapSmplr [[sampler(1)]], sampler stripSmplr [[sampler(2)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float2 frag = gl_FragCoord.xy;
+    float4 a = live.read(uint2(min(int2(frag), (int2(live.get_width(), live.get_height()) - int2(1)))), 0);
+    float4 b = snap.read(uint2(min(int2(frag), (int2(snap.get_width(), snap.get_height()) - int2(1)))), 0);
+    bool snap_reveals = _54.misc.w > 0.5;
+    float4 top = select(a, b, bool4(snap_reveals));
+    float4 under = select(b, a, bool4(snap_reveals));
+    float along = dot(frag, _54.geo1.xy);
+    float dist = dot(frag, _54.geo0.xy) - (_54.geo0.z + (_54.geo0.w * sin((along * _54.geo1.z) + _54.geo1.w)));
+    float3 over = top.xyz;
+    bool _115 = _54.misc.x > 0.0;
+    bool _123;
+    if (_115)
+    {
+        _123 = dist > (-_54.misc.x);
+    }
+    else
+    {
+        _123 = _115;
+    }
+    if (_123)
+    {
+        float4 bc = _54.band;
+        if (_54.opts.x > 0.5)
+        {
+            float2 size = float2(int2(strip.get_width(), strip.get_height()));
+            float t = fast::clamp((dist + _54.misc.x) / _54.misc.x, 0.0, 1.0);
+            bc = strip.sample(stripSmplr, float2(fract(along / ((_54.misc.x * size.x) / size.y)), t));
+            bc.w *= _54.band.w;
+        }
+        over = mix(top.xyz, bc.xyz, float3(bc.w));
+    }
+    float3 below = under.xyz;
+    if (_54.misc.y > 0.0)
+    {
+        float x = fast::clamp(fast::max(dist, 0.0) / _54.misc.y, 0.0, 1.0);
+        below *= (1.0 - ((_54.misc.z * (1.0 - x)) * (1.0 - x)));
+    }
+    float cover = fast::clamp(0.5 - dist, 0.0, 1.0);
+    out.pixel = mix(float4(below, under.w), float4(over, top.w), float4(cover));
+    return out;
+}
