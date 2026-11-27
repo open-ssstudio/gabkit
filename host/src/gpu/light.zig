@@ -9,6 +9,7 @@ const batch = @import("batch.zig");
 const dev = @import("device.zig");
 const materials = @import("materials.zig");
 const post = @import("post.zig");
+const hooklight = @import("hooklight.zig");
 
 pub const Texture = batch.Texture;
 
@@ -109,6 +110,7 @@ pub const Layer = struct {
     ambient: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 },
     point: []const PointLight = &.{},
     sprites: []const SpriteLight = &.{},
+    contributors: []const hooklight.LightContributor = &.{},
     /// Layer units to target pixels: pixel = origin + p * scale, the camera of `SpriteLayer` and `ParticleLayer`.
     origin: [2]f32 = .{ 0, 0 },
     scale: f32 = 1,

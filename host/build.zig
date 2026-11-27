@@ -38,6 +38,8 @@ pub fn build(b: *std.Build) void {
     const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
+    b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
     // The environment module's own tests (its shader digests, the field's core and the ground fog's CPU and GPU checks) run on the debug host.
     const env3d_tests = b.addTest(.{ .root_module = addEnv3d(b, debug) });
     test_step.dependOn(&b.addRunArtifact(env3d_tests).step);
@@ -419,6 +421,13 @@ pub fn build(b: *std.Build) void {
     text_fx_check.stdio = .inherit;
     text_fx_check.setCwd(b.path("."));
     test_step.dependOn(&text_fx_check.step);
+    const lighting_demo = executable(b, native, "lighting-demo", "tools/lighting-demo.zig");
+    const lighting_run = b.addRunArtifact(lighting_demo);
+    b.installArtifact(lighting_demo);
+    lighting_run.addPassthruArgs();
+    lighting_run.stdio = .inherit;
+    b.step("lighting-demo", "Show 2D lighting: [--shadows] [--check | --shot file.png]").dependOn(&lighting_run.step);
+
     // The HDR post demo (G3-0): `--shot` (every variant plus the hero), `--video` for the pan, `--check` for asserts.
     const hdr_demo = executable(b, native, "hdr-demo", "tools/hdr-demo.zig");
     b.installArtifact(hdr_demo);

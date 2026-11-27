@@ -400,6 +400,16 @@ pub const LightPipes = struct {
     }
 };
 
+/// A point-light batch that samples the pre-light stage's optional polar atlas.
+pub fn pointOcclusion(device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
+    device_api.Guard.pipelineCreation();
+    const vs = try shader(device, host.shaders.vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+    defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+    const fs = try shader(device, host.shaders.light_point_occluded, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+    defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+    return create(device, vs, fs, format, additive, true);
+}
+
 /// One plus one on every channel: the bloom upsample and the point lights.
 pub const additive: sdl.SDL_GPUColorTargetBlendState = .{
     .enable_blend = true,

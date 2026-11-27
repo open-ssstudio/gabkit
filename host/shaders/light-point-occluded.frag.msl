@@ -1,0 +1,129 @@
+// GabKit source SHA-256: 2d9923adbd1dac2e238e0e39c17345c964b71f04ba1632759dc06ea10071dee5
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Implementation of signed integer mod accurate to SPIR-V specification
+template<typename Tx, typename Ty>
+inline Tx spvSMod(Tx x, Ty y)
+{
+    Tx remainder = x - y * (x / y);
+    return select(Tx(remainder + y), remainder, remainder == 0 || (x >= 0) == (y >= 0));
+}
+
+struct Occlusion
+{
+    int4 shape;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+};
+
+static inline __attribute__((always_inline))
+float4 entryAt(thread const int& bin, thread const int& row, constant Occlusion& _27, texture2d<float> atlas, sampler atlasSmplr)
+{
+    int x = spvSMod(bin + _27.shape.x, _27.shape.x);
+    return atlas.read(uint2(int2(x, row)), 0);
+}
+
+static inline __attribute__((always_inline))
+float visibility(thread const float4& entry, thread const float& d)
+{
+    float _packed = dot(entry.xy, float2(65280.0, 255.0));
+    float opaque_depth = (_packed - (32768.0 * step(0.5, entry.x))) / 32767.0;
+    if (d > opaque_depth)
+    {
+        return 0.0;
+    }
+    float _83;
+    if (d > entry.z)
+    {
+        _83 = 1.0 - entry.w;
+    }
+    else
+    {
+        _83 = 1.0;
+    }
+    return _83;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Occlusion& _27 [[buffer(0)]], texture2d<float> atlas [[texture(0)]], sampler atlasSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float2 offset = (in.texcoord * 2.0) - float2(1.0);
+    float d = length(offset);
+    float t = 1.0 - d;
+    float _113;
+    if (t > 0.0)
+    {
+        _113 = exp2(in.mode.z * log2(t));
+    }
+    else
+    {
+        _113 = 0.0;
+    }
+    float a = _113;
+    int row = int(in.mode.w);
+    if (((row < _27.shape.y) && (d > 0.0)) && (d < 1.0))
+    {
+        float _149;
+        if (abs(offset.x) > 0.0)
+        {
+            _149 = precise::atan2(offset.y, offset.x);
+        }
+        else
+        {
+            _149 = sign(offset.y) * 1.57079637050628662109375;
+        }
+        float angle = _149;
+        int bin = int(floor(fract(angle * 0.15915493667125701904296875) * float(_27.shape.x)));
+        int param = bin;
+        int param_1 = row;
+        float4 center = entryAt(param, param_1, _27, atlas, atlasSmplr);
+        float4 param_2 = center;
+        float param_3 = d;
+        float transmitted = visibility(param_2, param_3);
+        bool _189 = center.x < 0.5;
+        bool _195;
+        if (_189)
+        {
+            _195 = _27.shape.z > 0;
+        }
+        else
+        {
+            _195 = _189;
+        }
+        if (_195)
+        {
+            for (int i = 1; i <= _27.shape.z; i++)
+            {
+                int param_4 = bin - i;
+                int param_5 = row;
+                float4 param_6 = entryAt(param_4, param_5, _27, atlas, atlasSmplr);
+                float param_7 = d;
+                transmitted += visibility(param_6, param_7);
+                int param_8 = bin + i;
+                int param_9 = row;
+                float4 param_10 = entryAt(param_8, param_9, _27, atlas, atlasSmplr);
+                float param_11 = d;
+                transmitted += visibility(param_10, param_11);
+            }
+            transmitted /= float((2 * _27.shape.z) + 1);
+        }
+        a *= transmitted;
+    }
+    out.pixel = float4(in.color.xyz * (in.mode.y * a), 0.0);
+    return out;
+}

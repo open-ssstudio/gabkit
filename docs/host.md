@@ -2125,10 +2125,9 @@ const layers = [_]gpu.Layer{
   shaft, a lantern shape, a beam) with position, size, rotation, colour and intensity (0 to 1: a sprite light is a
   tint, so it cannot overdrive), drawn additively like a sprite. As for a point light only `color.rgb` and `intensity`
   scale it and `color.a` is ignored; the cookie's own alpha is its mask (set `premultiplied` for premultiplied texels).
-- **A lit pixel is never brighter than the unlit one**: the multiply uses a light in 0 to 1, so a white ambient makes the
-  lights invisible and a light can only recover what the ambient took away. The normal-mapped material may brighten a
-  pixel up to 2x relative to its flat lighting. Overbright lighting (light stored as half and applied as `2 * src * dst`,
-  so lights can brighten up to 2x) is a follow-up, not built.
+- **Light range.** The RGBA8 target clamps the light sum to 1 per channel. With HDR, RGBA16F preserves values above 1, so
+  the multiply can brighten the scene past its original albedo. The normal-mapped material can also brighten a pixel
+  relative to its flat lighting.
 - **Emissive layers.** The `lights` layer's place in the bracket is where the multiply happens: sparks, projectiles,
   Effekseer fire and in-world damage numbers go after it, so the ambient does not darken them and they still go through
   bloom and the grade. Everything before it, effects included, is lit.
@@ -2196,9 +2195,81 @@ is not handled (the default world scale is 1 at every tier). `nearestLights` ret
 material: one draw per distinct block and an error past `materials.max_frame_materials` (256) per frame, so share one
 block per cluster of sprites (the lights nearest the cluster) rather than computing one per sprite.
 
-**Occluder shadows are a follow-up, not built.** The usual design is a 1D shadow map or a signed-distance field of the
-occluders, sampled by the light pass; it needs an occluder layer type, a second small target and a per-light shader
-with a loop, which is the cost to price on Mali before it is added.
+### Light contributors and point shadows
+
+`LightLayer.contributors: []const gpu.LightContributor` defaults to empty. An empty list keeps the original
+point-light pipeline, pass list, pixels and digest. At tier `off` lighting runs no contributors. A module declares
+`Settings` and builds its entry with `gpu.hooklight.contributor(Module, owner, settings, order)`.
+
+- `Drawer.prepareLightContributor(item, hint)` registers the owner and calls `ensure` at a boundary. Prepare up
+  to 16 owners per drawer, with at most one entry per owner per frame. Release each owner with
+  `releaseLightContributor(owner)` before freeing it. The game owns the textures and pipelines it creates and
+  releases them on the same device.
+- `ensure(owner, *const EnsureParams) !void` gets the RGBA8 and, when HDR is active, RGBA16F format slots. The
+  drawer calls it again at the first boundary using the contributor after a format change. Build or cache
+  pipelines there. `resize(owner, *const ResizeParams) !void` is optional and runs at a boundary for each accepted
+  entry with the target's physical extent and format. Cache size-dependent resources there.
+- `accept(owner, settings, *const AcceptParams, PayloadWriter) !bool` is CPU only. A module may write up to 256
+  bytes including alignment padding. The drawer passes that record to both encoding callbacks and hashes it
+  alongside the tag and order. `AcceptParams` provides the target size, format, logical extent, quality, layer
+  points and camera. World positions map to physical light texels as `(origin + pos * scale) * target_scale`.
+- Optional `preLight(owner, settings, Payload, *const PreLightParams) ?PreLightResult` runs before the target
+  opens. It can record work on auxiliary targets and use its bounded scratch transfer to upload to a prepared
+  texture or buffer. Reserve `PrepareHint.scratch_bytes` at prepare. Each of the three fenced frame slots has a
+  reusable transfer that retains its high-water capacity until drawer teardown. The first successful publisher of `PointOcclusion` supplies the polar atlas for the built-in
+  point batch. `AcceptParams.points()` iterates the points in atlas row order after culling and the lighting tier cap.
+- `draw(owner, Payload, *const PassParams) ?u32` receives the open light pass after the built-in points and
+  sprites. Bind the module's pipeline and return its draw count. Use `hooklight.additive_blend` for additive light,
+  or declare another blend when preparing the pipeline. Return zero for a pre-light-only contribution. Both
+  encoding stages run by increasing `order` and preserve list order on ties.
+- An unprepared entry, a declined entry, or a failed callback increments `Stats.light_contributors_skipped`. A
+  failed pre-light stage suppresses that entry's draw. Callbacks should validate before recording GPU commands.
+  The drawer can continue past a callback failure, and a callback cannot undo commands it already recorded.
+
+To enable the built-in module, submit closed world-space polygons (either winding) or axis-aligned boxes.
+
+```zig
+var shadows: gpu.shadow2d.Shadow2d = .{};
+const walls = [_]gpu.Occluder2d{
+    .{ .shape = .{ .box = .{ .min = .{ 20, 8 }, .max = .{ 24, 40 } } } },
+};
+const settings: gpu.shadow2d.Shadow2d.Settings = .{ .occluders = &walls };
+const shadow = shadows.contributor(&settings);
+defer shadows.deinit(device);
+try drawer.prepareLightContributor(shadow, gpu.shadow2d.Shadow2d.hint);
+defer drawer.releaseLightContributor(&shadows);
+// Each frame, set LightLayer.contributors = &.{shadow} on the lit bracket.
+```
+
+One row of a **512 × 32 RGBA8 polar atlas** holds the nearest opaque depth, the nearest translucent depth and its
+opacity in each angular bin. Both blockers fit in the same texel, so translucent geometry can sit in front of an
+opaque enclosure without letting light escape through it.
+The module rasterizes each segment's angular span on the CPU and uploads the rows for the first 32 visible,
+tier-eligible point lights in layer order. Further points stay lit and increment `Stats.shadow_lights_dropped`.
+The point shader compares each tap with the pixel's distance from that light, so ambient, other point lights
+and sprite cookies keep their own contributions. Low uses one hard sample, medium three and high five.
+A light inside an opaque polygon gets conservative distances and hard edges along that enclosure to keep
+the light inside. At reduced light-target resolution the final bilinear multiply can blend across the
+boundary within the footprint of one light texel. Overlapping translucent walls use the nearest translucent hit. Set `casts_onto_itself = false` to record exit edges and light the occluder's interior up to its first exit.
+A non-finite vertex drops its polygon, and non-finite opacity is treated as transparent. At most 128 submitted shapes
+and 512 whole segments are considered. Use simple polygons. Sprite lights could opt in through a future shader
+and row mapping for their batch. Normal-map selection still uses its existing three-light approximation.
+
+The shadow module adds **one texture upload and zero draws or render passes**. The atlas is 65,536 bytes on the
+GPU with up to 65,536 bytes of transfer per frame (2,048 per row) and 196,608 bytes reserved across the three transfer
+slots. The GPU cost scales with the covered point-light pixels and tier tap count. The CPU cost depends on the
+visible points, segment count and subtended angles.
+
+Lavapipe (llvmpipe, LLVM 22.1.8), `lighting-demo` at 640 × 384 with five boxes and a 320 × 192 medium light
+target. The timings are medians of 31 alternating A/B samples, each timed through its frame fence.
+
+| Point lights | Draws, bare/shadowed | Render passes, bare/shadowed | Extra upload per frame | Bare (ms) | Shadowed (ms) |
+|---|---:|---:|---:|---:|---:|
+| 5 | 5 / 5 | 3 / 3 | 10,240 B | 1.106 | 1.543 |
+| 32 | 5 / 5 | 3 / 3 | 65,536 B | 1.791 | 4.125 |
+
+Both cases showed 0 bytes allocated by the drawer after warm-up. These are end-to-end software Vulkan timings;
+the Mali, Adreno and Metal costs still need device runs.
 
 **Determinism and profiling.** The frame digest covers the lights and the ambient (only when lights are present, so
 existing digests are unchanged). `Stats` and the profiler carry `light_passes`, `lights` and `lights_dropped`, through `gk-ctl profile` and
@@ -2211,7 +2282,10 @@ and draws (and the differential GPU time of the lights, which on lavapipe is onl
 compares the point-light falloff, sprite lights, ambient, multiply and bloom order against a CPU model of the GPU pixels
 and tests identity with lighting off, the boundary rule (including the first lit frame), tiers, validation, the digest,
 the normal map (and its lights under a layer camera), emissive layers after the lights and zero allocation. The combat-bench `siege_lit` golden is the siege replay at `medium` (`Rig.useLights`);
-its baseline field is optional like `siege_post`.
+its baseline field is optional like `siege_post`. The dedicated demo runs as
+`zig build lighting-demo -- --shadows` for five moving lights, `--shadows --shot FILE.png` for a fixed capture,
+and `--check` with or without `--shadows` for numeric pixel checks and, with shadows enabled, fenced A/B timings.
+Use `zig build test-lighting` for the focused host suite.
 
 ## 3D scenes
 

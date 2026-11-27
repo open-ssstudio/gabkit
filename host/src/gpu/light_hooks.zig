@@ -1,0 +1,182 @@
+//! Drawer-side lifecycle for the public light contributor hook.
+const std = @import("std");
+const sdl = @import("../../root.zig").sdl;
+const dev = @import("device.zig");
+const hook = @import("hooklight.zig");
+const pipeline = @import("pipeline.zig");
+
+pub const capacity = 16;
+const payload_capacity = 256;
+const Formats = [hook.slot_count]sdl.SDL_GPUTextureFormat;
+
+const Prepared = struct {
+    owner: *anyopaque,
+    vtable: *const hook.VTable,
+    scratch_bytes: u32,
+    formats: Formats = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
+    ready: bool = false,
+};
+
+pub const Ref = struct {
+    item: hook.LightContributor,
+    payload: hook.Payload,
+    scratch_bytes: u32,
+    ready: bool = true,
+};
+
+pub const Frame = struct {
+    refs: [capacity]Ref = undefined,
+    len: usize = 0,
+    light: hook.AcceptParams = undefined,
+    skipped: usize = 0,
+    passes: usize = 0,
+    pre_draws: usize = 0,
+    shadow_lights_dropped: usize = 0,
+
+    pub fn entries(frame: *const Frame) []const Ref {
+        return frame.refs[0..frame.len];
+    }
+
+    fn resize(frame: *Frame, device: dev.Device) void {
+        if (frame.len == 0) return;
+        const params: hook.ResizeParams = .{ .device = device, .size = frame.light.geometry.size, .format = frame.light.format };
+        for (frame.refs[0..frame.len]) |*ref| {
+            const f = ref.item.vtable.resize orelse continue;
+            f(ref.item.owner, &params) catch {
+                ref.ready = false;
+                frame.skipped += 1;
+            };
+        }
+    }
+};
+
+registry: [capacity]Prepared = undefined,
+count: usize = 0,
+invoking: bool = false,
+payloads: std.ArrayListAligned(u8, .@"16") = .empty,
+scratch_capacity: u32 = 0,
+occluded: [hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+frame: Frame = .{},
+
+const State = @This();
+
+pub fn deinit(state: *State, a: std.mem.Allocator, device: dev.Device, scratch: []const ?*sdl.SDL_GPUTransferBuffer) void {
+    state.payloads.deinit(a);
+    for (state.occluded) |pipe| if (pipe) |p| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, p);
+    for (scratch) |transfer| if (transfer) |t| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, t);
+}
+
+pub fn prepare(state: *State, a: std.mem.Allocator, device: dev.Device, formats: Formats, comptime slots: usize, scratch: *[slots]?*sdl.SDL_GPUTransferBuffer, item: hook.LightContributor, hint: hook.PrepareHint, headless: bool) !void {
+    if (state.invoking) return error.LightContributorReentrant;
+    if (item.tag != item.vtable.tag) return error.LightContributorTag;
+    const index = state.indexOf(item.owner) orelse state.count;
+    if (index == capacity) return error.LightContributorRegistryFull;
+    const requested = (try std.math.add(u32, hint.scratch_bytes, 3)) & ~@as(u32, 3);
+    var needed: u32 = requested;
+    for (state.registry[0..state.count], 0..) |entry, i| {
+        if (i != index) needed = try std.math.add(u32, needed, entry.scratch_bytes);
+    }
+    try state.payloads.ensureTotalCapacityPrecise(a, capacity * payload_capacity);
+    if (!headless and needed > state.scratch_capacity) {
+        // Allocate the whole replacement before releasing any old slot.
+        var next: [slots]?*sdl.SDL_GPUTransferBuffer = @splat(null);
+        errdefer for (next) |transfer| if (transfer) |t| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, t);
+        for (&next) |*transfer|
+            transfer.* = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, needed);
+        for (scratch, &next) |*old, replace| {
+            if (old.*) |t| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, t);
+            old.* = replace;
+        }
+        state.scratch_capacity = needed;
+    }
+    const entry = &state.registry[index];
+    entry.* = .{ .owner = item.owner, .vtable = item.vtable, .scratch_bytes = requested, .ready = headless };
+    if (!headless) try state.ensure(device, formats, entry);
+    if (index == state.count) state.count += 1;
+}
+
+pub fn release(state: *State, owner: *anyopaque) void {
+    std.debug.assert(!state.invoking);
+    const at = state.indexOf(owner) orelse return;
+    state.count -= 1;
+    state.registry[at] = state.registry[state.count];
+}
+
+fn indexOf(state: *const State, owner: *anyopaque) ?usize {
+    for (state.registry[0..state.count], 0..) |entry, i| if (entry.owner == owner) return i;
+    return null;
+}
+
+fn ensure(state: *State, device: dev.Device, formats: Formats, entry: *Prepared) !void {
+    state.invoking = true;
+    defer state.invoking = false;
+    entry.formats = formats;
+    entry.ready = false;
+    if (entry.vtable.preLight != null) {
+        for (formats, &state.occluded) |format, *pipe| {
+            if (format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and pipe.* == null)
+                pipe.* = try pipeline.pointOcclusion(device, format);
+        }
+    }
+    try entry.vtable.ensure(entry.owner, &.{ .device = device, .formats = formats });
+    entry.ready = true;
+}
+
+pub fn resize(state: *State, device: dev.Device) void {
+    state.invoking = true;
+    defer state.invoking = false;
+    state.frame.resize(device);
+}
+
+pub fn reset(state: *State) void {
+    state.frame.len = 0;
+    state.frame.skipped = 0;
+    state.frame.passes = 0;
+    state.frame.pre_draws = 0;
+    state.frame.shadow_lights_dropped = 0;
+    state.payloads.clearRetainingCapacity();
+}
+
+/// Returns whether the point vertices need row ordinals for a possible pre-light publisher.
+pub fn accept(state: *State, device: dev.Device, headless: bool, formats: Formats, params: hook.AcceptParams, items: []const hook.LightContributor) bool {
+    state.frame.light = params;
+    var pre_light = false;
+    for (items) |item| {
+        if (state.acceptOne(device, headless, formats, item)) {
+            pre_light = pre_light or item.vtable.preLight != null;
+        } else state.frame.skipped += 1;
+    }
+    return pre_light;
+}
+
+fn acceptOne(state: *State, device: dev.Device, headless: bool, formats: Formats, item: hook.LightContributor) bool {
+    if (item.tag != item.vtable.tag or state.frame.len == capacity) return false;
+    const at = state.indexOf(item.owner) orelse return false;
+    const entry = &state.registry[at];
+    if (item.vtable != entry.vtable) return false;
+    for (state.frame.entries()) |ref| if (ref.item.owner == item.owner) return false;
+    if (!headless and !std.mem.eql(sdl.SDL_GPUTextureFormat, &entry.formats, &formats)) {
+        state.ensure(device, formats, entry) catch |err| {
+            sdl.SDL_Log("GabKit light contributor not rebuilt for a new format: %s", @errorName(err).ptr);
+        };
+    }
+    if (!entry.ready) return false;
+
+    const start = state.payloads.items.len;
+    // Fixed capacity per record with the shared payload writer. A callback cannot
+    // grow the arena or use up the room reserved for its neighbours.
+    var record = state.payloads;
+    record.capacity = start + payload_capacity;
+    state.invoking = true;
+    defer state.invoking = false;
+    const accepted = item.vtable.accept(item.owner, item.settings, &state.frame.light, .{ .list = &record, .a = .failing }) catch return false;
+    if (!accepted) return false;
+    state.payloads.items.len = record.items.len;
+
+    var i = state.frame.len;
+    while (i > 0 and item.order < state.frame.refs[i - 1].item.order) : (i -= 1)
+        state.frame.refs[i] = state.frame.refs[i - 1];
+    state.frame.refs[i] = .{ .item = item, .payload = @alignCast(record.items[start..]), .scratch_bytes = entry.scratch_bytes };
+    state.frame.len += 1;
+    return true;
+}

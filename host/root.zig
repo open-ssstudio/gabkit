@@ -84,6 +84,7 @@ pub const shaders = struct {
     pub const post_scanline = .{ @embedFile("shaders/post-scanline.frag.spv"), @embedFile("shaders/post-scanline.frag.msl") };
     /// 2D lighting (docs/host.md "2D lighting"): the point light's falloff quad and the multiply of the light target onto the world.
     pub const light_point = .{ @embedFile("shaders/light-point.frag.spv"), @embedFile("shaders/light-point.frag.msl") };
+    pub const light_point_occluded = .{ @embedFile("shaders/light-point-occluded.frag.spv"), @embedFile("shaders/light-point-occluded.frag.msl") };
     pub const light_apply = .{ @embedFile("shaders/light-apply.frag.spv"), @embedFile("shaders/light-apply.frag.msl") };
     /// The 3D renderer (docs/3d.md "Renderer"): the metal-rough PBR mesh pass in its three alpha modes and the billboard pass.
     pub const pbr_vertex = .{ @embedFile("shaders/pbr.vert.spv"), @embedFile("shaders/pbr.vert.msl") };

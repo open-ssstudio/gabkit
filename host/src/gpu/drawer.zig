@@ -138,6 +138,11 @@ pub const SceneEffect3d = hooks3d.SceneEffect;
 /// `PostEffect`s, which run by `PostStage` around the composite; `Drawer.preparePostEffect` builds what an effect draws with.
 pub const hook = @import("hook.zig");
 pub const hookpost = @import("hookpost.zig");
+pub const hooklight = @import("hooklight.zig");
+const LightHooks = @import("light_hooks.zig");
+pub const LightContributor = hooklight.LightContributor;
+pub const shadow2d = @import("defaults/shadow2d.zig");
+pub const Occluder2d = shadow2d.Occluder2d;
 /// The renderer's own bloom and depth of field, as post effects on the same hook (docs/host.md "The built-in bloom and depth of field"): what
 /// `PostParams.bloom` and `Scene3d.dof` append, and what a game can build its own owner of to retune them or leave out to replace them.
 pub const bloom_effect = @import("defaults/bloom.zig");
@@ -1035,7 +1040,7 @@ pub const Builtins = struct {
     dof_settings: dof_effect.Dof.Settings = undefined,
 };
 
-const stage_count = @intFromEnum(hookpost.Stage.frame) + 1;
+const stage_count = @backingInt(hookpost.Stage.frame) + 1;
 
 /// An accepted frame effect (`Frame.frame_effects`), in run order: the module's owner and vtable and where its payload sits in `Drawer.ffx_bytes`.
 const FfxRef = struct {
@@ -1071,7 +1076,7 @@ const FxPlan = struct {
     final_in: bool = false,
 
     fn count(plan: FxPlan, stage: hookpost.Stage) u32 {
-        return plan.end[@intFromEnum(stage)] - plan.begin[@intFromEnum(stage)];
+        return plan.end[@backingInt(stage)] - plan.begin[@backingInt(stage)];
     }
 };
 
@@ -1189,10 +1194,13 @@ pub const Stats = struct {
     material_switches: usize = 0,
     /// Passes of the post chain: the bloom levels and the composite (0 with post off). The world pass is not counted.
     post_passes: usize = 0,
-    /// Light passes (0 or 1) and the lights drawn and dropped over the tier's cap this frame (docs/host.md "2D lighting").
+    /// Light render passes, including any pre-light passes, and lights drawn and dropped over the tier's cap.
     light_passes: usize = 0,
     lights: usize = 0,
     lights_dropped: usize = 0,
+    light_contributors_skipped: usize = 0,
+    /// Points over a published shadow atlas's row budget. They still draw unshadowed.
+    shadow_lights_dropped: usize = 0,
     /// Post effects (`PostParams.effects`) drawn this frame, and the ones skipped because a target or pipeline was missing (not prepared:
     /// `Drawer.preparePostEffect`) or the effect declined while drawing. Both 0 without effects.
     post_effects: usize = 0,
@@ -1429,6 +1437,8 @@ pub const Drawer = struct {
     /// Lighting: tier and target, and what the prepared frame's light layer drew (null without one).
     light: lighting.State = .{},
     light_frame: ?lighting.Frame = null,
+    light_hooks: LightHooks = .{},
+    light_scratch: [slot_count]?*sdl.SDL_GPUTransferBuffer = @splat(null),
     /// Whether the frame being recorded stacks cookie-light quads for intensities above 1 (HDR), as `grow` sized it.
     cookie_hdr: bool = false,
     logged_external: bool = false,
@@ -1676,6 +1686,7 @@ pub const Drawer = struct {
         drawer.post_draws.deinit(drawer.allocator);
         drawer.fx_list.deinit(drawer.allocator);
         drawer.fx_bytes.deinit(drawer.allocator);
+        drawer.light_hooks.deinit(drawer.allocator, drawer.device, &drawer.light_scratch);
         drawer.fx_input.deinit(drawer.allocator);
         drawer.fx_idle.deinit(drawer.allocator);
         drawer.fx_order.deinit(drawer.allocator);
@@ -2688,6 +2699,7 @@ pub const Drawer = struct {
         var lights_seen = false;
         var lights_applied = false;
         drawer.light_frame = null;
+        drawer.light_hooks.reset();
         const post_on = drawer.post.on();
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
         if (drawer.prefix) |prefix| {
@@ -3080,7 +3092,7 @@ pub const Drawer = struct {
             if (!e.vtable.passthrough) needs = needs.merge(postfx.FxStages.of(e.stage));
             const slot = drawer.fx_list.items.len;
             try drawer.fx_list.append(drawer.allocator, .{ .owner = e.owner, .vtable = e.vtable, .stage = e.stage, .order = e.order, .post_draw = index, .at = @intCast(at), .len = @intCast(drawer.fx_bytes.items.len - at), .builtin = kind, .passes = passes, .settings = e.settings });
-            const st = @intFromEnum(e.stage);
+            const st = @backingInt(e.stage);
             if (plan.end[st] == plan.begin[st]) plan.begin[st] = @intCast(slot);
             plan.end[st] = @intCast(slot + 1);
         }
@@ -3141,7 +3153,7 @@ pub const Drawer = struct {
 
     /// Lists the passes of one stage's accepted effects.
     fn appendFx(drawer: *Drawer, plan: FxPlan, stage: hookpost.Stage, at: usize, index: u32) void {
-        const st = @intFromEnum(stage);
+        const st = @backingInt(stage);
         for (plan.begin[st]..plan.end[st]) |k|
             drawer.passes.appendAssumeCapacity(.{ .post = .{ .fx = @intCast(k) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
     }
@@ -3162,23 +3174,19 @@ pub const Drawer = struct {
         const resolved = drawer.light.config.resolve();
         const light_pass: RenderPass = .{ .post = .light, .clear = layer.ambient, .first_run = drawer.batch.run_count };
         drawer.batch.beginPass(logical[0], logical[1]);
+        const point_start = drawer.batch.used;
         var frame: lighting.Frame = .{ .ambient = layer.ambient, .point = 0, .sprites = 0, .dropped = 0 };
         const width: f32 = @floatFromInt(logical[0]);
         const height: f32 = @floatFromInt(logical[1]);
         for (layer.point) |l| {
-            const cx = layer.origin[0] + l.pos[0] * layer.scale;
-            const cy = layer.origin[1] + l.pos[1] * layer.scale;
-            const half = l.radius * layer.scale;
-            // Inputs are finite, but the products can overflow: such a light is off screen or cannot be drawn.
-            if (!std.math.isFinite(cx + cy + half)) continue;
-            if (cx + half <= 0 or cy + half <= 0 or cx - half >= width or cy - half >= height) continue;
+            const quad = hooklight.pointQuad(l, layer.origin, layer.scale, logical) orelse continue;
             if (frame.point + frame.sprites >= resolved.max_lights) {
                 frame.dropped += 1;
                 continue;
             }
             frame.point += 1;
             // The target saturates at 1 and the shader holds these in mediump: clamp so they cannot reach inf.
-            drawer.batch.pointLight(drawer.solid.?, .{ cx, cy }, half, l.color, @min(l.intensity, 1024), @min(l.falloff, 64));
+            drawer.batch.pointLight(drawer.solid.?, quad.center, quad.half, l.color, @min(l.intensity, 1024), @min(l.falloff, 64));
         }
         for (layer.sprites) |l| {
             const cx = layer.origin[0] + l.pos[0] * layer.scale;
@@ -3216,6 +3224,37 @@ pub const Drawer = struct {
         }
         _ = try drawer.finishPass(light_pass, main, false);
         drawer.light_frame = frame;
+        if (layer.contributors.len != 0) {
+            drawer.prepareHdr();
+            const world_size = postfx.physicalSize(drawer.post.effective(), main.width, main.height);
+            const size = lighting.targetSize(drawer.light.config, world_size[0], world_size[1]);
+            const format = drawer.postWorldFormat();
+            const params: hooklight.AcceptParams = .{
+                .geometry = .{
+                    .size = size,
+                    .logical_size = logical,
+                    .target_scale = .{
+                        @as(f32, @floatFromInt(size[0])) / @as(f32, @floatFromInt(logical[0])),
+                        @as(f32, @floatFromInt(size[1])) / @as(f32, @floatFromInt(logical[1])),
+                    },
+                    .origin = layer.origin,
+                    .scale = layer.scale,
+                    .quality = drawer.light.config.quality,
+                },
+                .format = format,
+                .format_slot = if (format == dev.rgba) hook.slot_rgba8 else hook.slot_hdr,
+                .point = layer.point,
+                .point_count = frame.point,
+            };
+            const pre_light = drawer.light_hooks.accept(drawer.device, drawer.headless, drawer.lightFormats(), params, layer.contributors);
+            if (pre_light) {
+                // Point vertices are consecutive before the sprite-light runs.
+                for (0..frame.point) |i| {
+                    for (drawer.batch.vertices[point_start + 4 * i ..][0..4]) |*v|
+                        v.glyph.mode[2] = @floatFromInt(i);
+                }
+            }
+        }
     }
 
     fn validateLights(layer: lighting.Layer) !void {
@@ -3266,7 +3305,10 @@ pub const Drawer = struct {
         try drawer.post.ensure(drawer.device, width, height);
         try drawer.post.ensureFx(drawer.device);
         try drawer.resizeEffects();
-        if (drawer.light_frame != null) try drawer.light.ensure(drawer.device, drawer.post.width, drawer.post.height, drawer.post.hdr);
+        if (drawer.light_frame != null) {
+            try drawer.light.ensure(drawer.device, drawer.post.width, drawer.post.height, drawer.post.hdr);
+            drawer.light_hooks.resize(drawer.device);
+        }
     }
 
     /// The geometry of `stage`'s picture as the post targets are now (`hookpost.ResizeParams`).
@@ -4357,6 +4399,29 @@ pub const Drawer = struct {
         }
         drawer.light.config = config;
         drawer.light.enabled = true;
+    }
+
+    pub const light_contributor_capacity = LightHooks.capacity;
+
+    fn lightFormats(drawer: *const Drawer) [hook.slot_count]sdl.SDL_GPUTextureFormat {
+        const invalid = sdl.SDL_GPU_TEXTUREFORMAT_INVALID;
+        return .{ dev.rgba, invalid, if (drawer.post.wantsHdr()) postfx.hdr_format else invalid };
+    }
+
+    /// Registers a contributor and reserves its pipelines and upload capacity at a frame boundary.
+    /// Release its registration before destroying the owner. A format change re-runs ensure
+    /// at the next boundary that uses this contributor.
+    pub fn prepareLightContributor(drawer: *Drawer, item: LightContributor, hint: hooklight.PrepareHint) !void {
+        if (dev.Guard.composing() or dev.Guard.frame_recording) return error.LightContributorWhileComposing;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        drawer.prepareHdr();
+        try drawer.light_hooks.prepare(drawer.allocator, drawer.device, drawer.lightFormats(), slot_count, &drawer.light_scratch, item, hint, drawer.headless);
+    }
+
+    pub fn releaseLightContributor(drawer: *Drawer, owner: *anyopaque) void {
+        std.debug.assert(!dev.Guard.frame_recording);
+        drawer.light_hooks.release(owner);
     }
 
     /// Changes the lighting tier or its overrides. Safe at any time: the next frame creates or resizes the light target at
@@ -5741,6 +5806,15 @@ pub const Drawer = struct {
                 for (words) |w| digest.add(w);
             }
         }
+        const contributors = drawer.light_hooks.frame.entries();
+        if (contributors.len != 0) {
+            digest.add(0x6c636f6e);
+            digest.add(contributors.len);
+            for (contributors) |ref| {
+                digest.value(.{ ref.item.tag, ref.item.order, ref.payload.len }, 1);
+                for (std.mem.bytesAsSlice(u64, ref.payload)) |word| digest.add(word);
+            }
+        }
         // The lights are in the vertices and runs above; the ambient colour and the light target's tier are not.
         if (drawer.light_frame) |lit| {
             const resolved = drawer.light.config.resolve();
@@ -5939,7 +6013,7 @@ pub const Drawer = struct {
             .quads = drawer.quadCount(),
             .draws = draws,
             .vertices = drawer.batch.used,
-            .passes = drawer.countPasses() - drawer.fx_surplus,
+            .passes = drawer.countPasses() - drawer.fx_surplus + drawer.light_hooks.frame.passes,
             .vertex_upload_bytes = vertex_bytes,
             .paint_upload_bytes = paints.len,
             .instance_upload_bytes = instance_bytes,
@@ -5953,9 +6027,11 @@ pub const Drawer = struct {
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(visible_prefix),
             .post_passes = drawer.countPostPasses() - drawer.fx_surplus,
-            .light_passes = drawer.countLightPasses(),
+            .light_passes = drawer.countLightPasses() + drawer.light_hooks.frame.passes,
             .lights = drawer.lightsDrawn(),
             .lights_dropped = if (drawer.light_frame) |lit| lit.dropped else 0,
+            .light_contributors_skipped = drawer.light_hooks.frame.skipped,
+            .shadow_lights_dropped = drawer.light_hooks.frame.shadow_lights_dropped,
             .post_effects = drawer.fx_drawn,
             .post_effects_skipped = drawer.fx_skipped + drawer.fx_refused,
             .composite_overrides = drawer.comp_drawn,
@@ -6009,6 +6085,75 @@ pub const Drawer = struct {
         var total: usize = 0;
         for (drawer.arrays) |array| total += array.count;
         return total;
+    }
+
+    fn prepareLightPass(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target) ?hooklight.PointOcclusion {
+        const frame = &drawer.light_hooks.frame;
+        var scratch: hooklight.ScratchUpload = .{
+            .device = drawer.device,
+            .cmd = cmd,
+            .transfer = drawer.light_scratch[drawer.slotIndex(slot)],
+        };
+        var occlusion: ?hooklight.PointOcclusion = null;
+        for (frame.refs[0..frame.len]) |*ref| {
+            if (!ref.ready) continue;
+            const pre = ref.item.vtable.preLight orelse continue;
+            scratch.limit = scratch.cursor + ref.scratch_bytes;
+            const result = pre(ref.item.owner, ref.item.settings, ref.payload, &.{
+                .light = &frame.light,
+                .target = target.texture.?,
+                .cmd = cmd,
+                .nearest = drawer.samplers[0].?,
+                .linear = drawer.samplers[1].?,
+                .scratch = &scratch,
+                .point_occlusion = occlusion,
+            }) orelse {
+                ref.ready = false;
+                frame.skipped += 1;
+                continue;
+            };
+            frame.passes += result.passes;
+            frame.pre_draws += result.draws;
+            if (result.point_occlusion) |map| {
+                if (occlusion != null or map.texture == target.texture or map.columns < 4 or map.rows == 0 or
+                    map.rows > frame.light.point_count or map.filter_radius > 2)
+                {
+                    ref.ready = false;
+                    frame.skipped += 1;
+                    continue;
+                }
+                occlusion = map;
+                frame.shadow_lights_dropped = frame.light.point_count - map.rows;
+            }
+        }
+        drawer.frame_uploads += scratch.uploads;
+        drawer.frame_upload_bytes += scratch.bytes;
+        return occlusion;
+    }
+
+    fn drawLightContributors(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, target: Target, occlusion: ?hooklight.PointOcclusion) usize {
+        const frame = &drawer.light_hooks.frame;
+        const w = target.physW();
+        const h = target.physH();
+        var draws: usize = 0;
+        for (frame.entries()) |ref| {
+            if (!ref.ready) continue;
+            sdl.SDL_SetGPUScissor(pass, &.{ .x = 0, .y = 0, .w = @intCast(w), .h = @intCast(h) });
+            sdl.SDL_SetGPUViewport(pass, &.{ .x = 0, .y = 0, .w = @floatFromInt(w), .h = @floatFromInt(h), .min_depth = 0, .max_depth = 1 });
+            draws += ref.item.vtable.draw(ref.item.owner, ref.payload, &.{
+                .light = &frame.light,
+                .target = target.texture.?,
+                .cmd = cmd,
+                .render = pass,
+                .nearest = drawer.samplers[0].?,
+                .linear = drawer.samplers[1].?,
+                .point_occlusion = occlusion,
+            }) orelse skipped: {
+                frame.skipped += 1;
+                break :skipped 0;
+            };
+        }
+        return draws;
     }
 
     fn encodeFrame(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, output: Target, pipelines: pipeline.Set, visible_prefix: usize, ranges: []const VertexRange, paint_bytes: usize, instance_bytes: usize, particle_bytes: usize, uploads: ?StagedAtlas) usize {
@@ -6080,7 +6225,17 @@ pub const Drawer = struct {
             }
             // The offscreen targets are RGBA8; the world and light targets are RGBA8 or, for an HDR world, RGBA16F.
             const pass_pipelines = if (offscreen != null) drawer.pipelines else if (pass.post == .world or pass.post == .light) drawer.worldPipelines() else pipelines;
-            draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], pass_pipelines, if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0);
+            const runs = drawer.batch.runs[pass.first_run..pass.end_run];
+            const prefix = if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0;
+            // warm records several command buffers at once. Contributors with scratch
+            // transfers run only in submitted frames whose slot has already been fenced.
+            if (pass.post == .light and drawer.light_hooks.frame.len != 0 and dev.Guard.frame_recording) {
+                const occlusion = drawer.prepareLightPass(cmd, slot, pass_target);
+                draws += drawer.light_hooks.frame.pre_draws;
+                draws += drawer.encode(cmd, slot, pass_target, pass.clear, runs, pass_pipelines, prefix, true, occlusion);
+            } else {
+                draws += drawer.encode(cmd, slot, pass_target, pass.clear, runs, pass_pipelines, prefix, false, null);
+            }
         }
         if (drawer.ffx_use) _ = drawer.encodeFrameStage(cmd, drawer.slotIndex(slot), output);
         return draws;
@@ -6429,7 +6584,7 @@ pub const Drawer = struct {
         sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(softmask.Uniform));
     }
 
-    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set, visible_prefix: usize) usize {
+    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set, visible_prefix: usize, comptime with_lights: bool, occlusion: ?hooklight.PointOcclusion) usize {
         const c = color(clear orelse black);
         const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = target.texture,
@@ -6437,8 +6592,9 @@ pub const Drawer = struct {
             .store_op = sdl.SDL_GPU_STOREOP_STORE,
             .clear_color = .{ .r = c[0], .g = c[1], .b = c[2], .a = c[3] },
         }, 1, null);
+        if (pass == null) return 0;
         defer sdl.SDL_EndGPURenderPass(pass);
-        if (runs.len == 0) return 0;
+        if (runs.len == 0) return if (with_lights) drawer.drawLightContributors(cmd, pass.?, target, occlusion) else 0;
         const transform: [4]f32 = .{ 2 / @as(f32, @floatFromInt(target.width)), -2 / @as(f32, @floatFromInt(target.height)), 0, 0 };
         sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
         sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &slot.paint.buffer, 1);
@@ -6505,9 +6661,19 @@ pub const Drawer = struct {
                 // A material run draws unmasked: no shader combines the two.
                 const masked = if (material.id == .default) pipelines.maskedFor(run) else null;
                 const p = if (material.id != .default) pipelines.forMaterial(run, material.id) else masked orelse pipelines.forRun(run);
-                if (active_pipeline != p) {
-                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
-                    active_pipeline = p;
+                const map = if (with_lights and run.light) occlusion else null;
+                const selected_pipe = if (map != null)
+                    drawer.light_hooks.occluded[drawer.light_hooks.frame.light.format_slot].?
+                else
+                    p;
+                if (active_pipeline != selected_pipe) {
+                    sdl.SDL_BindGPUGraphicsPipeline(pass, selected_pipe);
+                    if (map) |o| {
+                        const shape: [4]i32 = .{ o.columns, o.rows, o.filter_radius, 0 };
+                        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &shape, @sizeOf(@TypeOf(shape)));
+                        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = o.texture, .sampler = drawer.samplers[0] }, 1);
+                    }
+                    active_pipeline = selected_pipe;
                     active_texture = null;
                 }
                 if (!std.meta.eql(active_clip, @as(?batch.Clip, clip))) {
@@ -6564,6 +6730,7 @@ pub const Drawer = struct {
                 draws += 1;
             }
         }
+        if (with_lights) draws += drawer.drawLightContributors(cmd, pass.?, target, occlusion);
         return draws;
     }
 };
@@ -6684,6 +6851,14 @@ pub const HeadlessDrawer = struct {
         try h.inner.setLightConfig(config);
     }
 
+    pub fn prepareLightContributor(h: *HeadlessDrawer, item: LightContributor, hint: hooklight.PrepareHint) !void {
+        return h.inner.prepareLightContributor(item, hint);
+    }
+
+    pub fn releaseLightContributor(h: *HeadlessDrawer, owner: *anyopaque) void {
+        h.inner.releaseLightContributor(owner);
+    }
+
     /// `Drawer.loadMesh` without the buffers: the CPU draw-list code runs on the mesh's bounds and materials.
     pub fn loadMesh(h: *HeadlessDrawer, bytes: []const u8, resolver: ?s3.TextureResolver) !MeshId {
         return h.inner.loadMesh(bytes, resolver);
@@ -6752,6 +6927,7 @@ pub const HeadlessDrawer = struct {
             .light_passes = drawer.countLightPasses(),
             .lights = drawer.lightsDrawn(),
             .lights_dropped = if (drawer.light_frame) |lit| lit.dropped else 0,
+            .light_contributors_skipped = drawer.light_hooks.frame.skipped,
             // What a GPU frame would count as skipped before encoding (an unregistered, declining or failing override); a draw that gives up is GPU-only.
             .composite_overrides_skipped = drawer.comp_refused,
             // The frame effects that accepted: what a GPU frame would try to draw.
