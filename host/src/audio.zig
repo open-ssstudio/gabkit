@@ -63,14 +63,14 @@ pub const VoiceParams = struct {
     volume: f32 = 1,
     /// Playback rate ratio. 1 is original pitch and 2 is one octave higher.
     pitch: f32 = 1,
-    /// Stereo position, -1 (left) to 1 (right); see `PlayOptions.pan`. Like the other fields, `setVoice` applies it as given,
-    /// so leaving it out centres the voice.
-    pan: f32 = 0,
+    /// Stereo position, -1 (left) to 1 (right); see `PlayOptions.pan`. Null leaves the voice's pan alone (its target and
+    /// any ramp in flight), so a volume or pitch change does not recentre a panned voice.
+    pan: ?f32 = null,
 
     fn validate(self: VoiceParams) error{InvalidVoice}!VoiceParams {
         if (!std.math.isFinite(self.pitch) or self.pitch <= 0 or !std.math.isFinite(self.volume))
             return error.InvalidVoice;
-        return .{ .volume = std.math.clamp(self.volume, 0, 1), .pitch = self.pitch, .pan = sanitizePan(self.pan) };
+        return .{ .volume = std.math.clamp(self.volume, 0, 1), .pitch = self.pitch, .pan = if (self.pan) |pan| sanitizePan(pan) else null };
     }
 };
 
@@ -642,10 +642,10 @@ const Core = struct {
                     voice.pitch = update.params.pitch;
                     if (voice.started) {
                         voice.gain.retarget(update.params.volume);
-                        voice.pan.retarget(update.params.pan);
+                        if (update.params.pan) |pan| voice.pan.retarget(pan);
                     } else {
                         voice.gain = Gain.init(update.params.volume);
-                        voice.pan = Gain.init(update.params.pan);
+                        if (update.params.pan) |pan| voice.pan = Gain.init(pan);
                     }
                     break;
                 }
@@ -1497,7 +1497,7 @@ pub const Mixer = struct {
     /// The callback can also drop an enqueued play if no voice is eligible for replacement.
     pub fn play(self: *Mixer, clip: ClipId, options: PlayOptions) error{ UnknownClip, InvalidVoice }!?VoiceHandle {
         if (@backingInt(clip) >= self.clipCount()) return error.UnknownClip;
-        const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch, .pan = options.pan }).validate();
+        const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch }).validate();
         const handle: VoiceHandle = @fromBackingInt(self.next_handle);
         if (!self.commands.push(.{ .play = .{
             .handle = handle,
@@ -1505,7 +1505,7 @@ pub const Mixer = struct {
             .pitch = params.pitch,
             .gain = Gain.init(params.volume),
             .loop = options.loop,
-            .pan = Gain.init(params.pan),
+            .pan = Gain.init(sanitizePan(options.pan)),
         } }))
             return null;
         self.next_handle +%= 1;
@@ -2001,6 +2001,47 @@ test "pan: a setVoice pan change ramps over 3 ms with a bounded step, and a sett
     mixer.renderOffline(&out);
     try std.testing.expectEqual(Frame{ 0.25, 0.25 }, out[599]);
     try std.testing.expect(!mixer.core.voices.items[0].panned());
+}
+
+test "pan: setVoice without a pan keeps the voice's pan, and a pan ramp in flight carries on" {
+    const allocator = std.testing.allocator;
+    var mixer = try Mixer.initHeadless(allocator, .{ .voices = 2, .clips = 1 });
+    defer mixer.deinitHeadless();
+    const clip = try testClip(&mixer.core, allocator, &constFrames(4096, .{ 0.25, 0.25 }), .{});
+    const near = 0.25 * std.math.sqrt2;
+    var out: [600]Frame = undefined;
+
+    const left = (try mixer.play(clip, .{ .pan = -1, .loop = true })).?;
+    mixer.renderOffline(out[0..100]);
+    _ = try mixer.setVoice(left, .{ .volume = 0.5 });
+    mixer.renderOffline(&out);
+    try std.testing.expectEqual(@as(f32, 0), out[599][1]);
+    try std.testing.expectApproxEqAbs(near * 0.5, out[599][0], 1e-6);
+    _ = try mixer.setVoice(left, .{ .volume = 0.5, .pitch = 1.5 });
+    mixer.renderOffline(&out);
+    try std.testing.expectEqual(@as(f32, 0), out[599][1]);
+
+    // A volume change in the middle of a pan ramp does not stop or restart it.
+    _ = try mixer.setVoice(left, .{ .pan = 1 });
+    mixer.renderOffline(out[0..40]);
+    try std.testing.expect(out[39][1] > 0 and out[39][0] > 0);
+    _ = try mixer.setVoice(left, .{ .volume = 1 });
+    mixer.renderOffline(&out);
+    try std.testing.expectEqual(@as(f32, 0), out[599][0]);
+    try std.testing.expectApproxEqAbs(near, out[599][1], 1e-6);
+
+    // Before its first mix a voice takes the pan at once; a later null leaves it.
+    var fresh = try Mixer.initHeadless(allocator, .{ .voices = 1, .clips = 1 });
+    defer fresh.deinitHeadless();
+    const other = try testClip(&fresh.core, allocator, &constFrames(64, .{ 0.25, 0.25 }), .{});
+    const handle = (try fresh.play(other, .{ .pan = 0 })).?;
+    _ = try fresh.setVoice(handle, .{ .pan = -1 });
+    _ = try fresh.setVoice(handle, .{ .volume = 0.5 });
+    fresh.renderOffline(out[0..8]);
+    for (out[0..8]) |f| {
+        try std.testing.expectEqual(@as(f32, 0), f[1]);
+        try std.testing.expectApproxEqAbs(near * 0.5, f[0], 1e-6);
+    }
 }
 
 test "pan: a stolen or stopped panned voice's tail keeps its pan" {
