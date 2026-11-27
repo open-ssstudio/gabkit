@@ -2315,7 +2315,7 @@ the voice's gain at the time of the command. A replacement voice fades in over t
 `setMasterDb` and `setBusDb` take gains in dB (0 dB is unity, −80 dB is mute). Changes to voice volume,
 bus gain and master gain ramp linearly from their current value to the new target over 3 ms. The initial
 mix and each newly started voice begin at their requested gains. The mixer sums voices and fades, then
-hard-clamps the result to [−1, 1].
+hard-clamps the result to [−1, 1]. A bus can also carry inserts (low-pass, ducking, your own; see [Bus inserts](#bus-inserts)).
 
 The game thread submits play, stop and voice commands through a 256-entry single-producer, single-consumer
 ring. Plays leave 16 slots reserved for `stop`, `stopAll` and `setVoice`. Rejected plays return null,
@@ -2466,8 +2466,111 @@ state and the played-frame count through atomics. `Mixer.renderOffline` mixes on
 benchmarks, only while the device is paused. `zig build audio-demo -- --check` runs headless on SDL's dummy driver,
 loops a stream past its length, crossfades to a second one and asserts the played-frame counts; it is part of
 `zig build test`, along with the tests in `src/audio.zig` (`zig build test-audio`) and the TSan run
-(`zig build test-audio-tsan`), which now includes a producer that opens, crossfades, stops and reclaims streams while a
-consumer thread renders.
+(`zig build test-audio-tsan`), which now includes a producer that opens, crossfades, stops and reclaims streams and one that
+adds, retunes, resets and removes [bus inserts](#bus-inserts), each while a consumer thread renders.
+
+### Bus inserts
+
+A bus can carry an ordered chain of inserts: DSP that processes the bus's submix before it is summed into the master.
+The mixer provides the hook (`host/src/audio/insert.zig`); two inserts ship on it, built in and written against that
+file only (`host/src/audio/defaults/`, checked by a test): a low-pass and a ducker. A game or module writes its own
+(a reverb, a distortion, a limiter) the same way. A mixer that never adds an insert mixes exactly as before.
+
+```zig
+const mixer = try audio.Mixer.init(gpa, .{ .clips = 64, .voices = 32, .buses = 4,
+    .insert_buses = 2, .max_inserts = 4 });          // buses 0 and 1 can carry inserts and be a sidechain key
+var muffle = audio.defaults.lowpass.Instance.init(.{});        // 20 kHz: wide open
+var duck = audio.defaults.duck.Instance.init(.{ .threshold_db = -35, .depth_db = 10, .attack_ms = 30, .release_ms = 500 });
+const m = try mixer.addInsert(0, muffle.insert(), .{});                       // bus 0: music
+const d = try mixer.addInsert(0, duck.insert(), .{ .key_bus = 1, .order = 1 }); // ducked by bus 1: voice
+muffle.set(.cutoff_hz, 700);          // under the pause menu: glides there; 20_000 opens it again
+```
+
+| Call | Effect |
+|---|---|
+| `Options.insert_buses`, `max_inserts` | Buses `0 .. insert_buses-1` may carry inserts or be a key; `max_inserts` slots each (default 4). Both are fixed at init, which allocates the submix memory (see Costs) |
+| `addInsert(bus, insert, .{ .order, .key_bus })` | append to the bus's chain; returns an `InsertId`. Errors: `UnknownBus`, `InsertUnavailable` (the bus or the key bus is not an insert bus), `InsertCapacity` |
+| `removeInsert(id)` | ask the audio thread to stop calling it |
+| `insertRemoved(id)` | the audio thread has let go: the insert's memory is yours again |
+| `reclaimInserts()` | free the slots of acknowledged removals (`addInsert` does too) |
+| `resetInsert(id)` | clear the insert's audio state (its `reset`) at the start of the next render |
+| `insertFaults()` | how many times an insert's output held a NaN or infinity (zeroed), per insert and chunk |
+
+**The hook.** An `Insert` is `{ ctx, vtable }` and `VTable` is `process(ctx, frames: []Frame, info: *const Info)` plus an
+optional `reset(ctx)`. `process` runs on the SDL audio thread, once per chunk of at most 1,024 stereo f32 frames (never per
+sample), in place over the bus's submix. `Info` has the sample rate (48,000), the bus and, for an insert added with a
+`key_bus`, `info.key`: the key bus's pre-insert frames for this chunk (`frames`), its fader at the end of the chunk
+(`gain`) and `peak` (`max |sample| * gain`). A module normally does not write the table by hand: it declares
+`pub const Settings = struct { ... }`, `pub const State = struct { ... }` (every field with a default),
+`pub fn process(state: *State, settings: Settings, frames: []Frame, info: *const Info) void` and optionally
+`pub fn reset(state: *State) void`, and `insert.Bound(M)` owns its state and settings and builds the `Insert`.
+`insert.vtableOf(M)` (called by `Bound.insert`) checks those declarations at compile time and names the missing or
+mistyped one. Hand-written tables work too (`ctx` is any pointer).
+
+**Order.** The chain runs by `order` (lower first, `i16`, default 0), and equal orders run in the order they were added.
+The built-ins use order 0.
+
+**Where the gain applies.** Bus and master gain apply after the chain: the bus's inserts see its voices and streams at
+their own gains, so a bus fade does not change a ducker's or a compressor's input, and a muted bus still runs its
+inserts (its reverb tail keeps ringing). The key level is the exception that matches what a
+listener hears: `Info.key.gain` is the key bus's fader, so a voice bus turned down to silence stops ducking.
+
+**Threading.** The game thread owns the instance, the audio thread calls it. Nothing locks.
+- *Parameters* are atomics, one per field of the module's `Settings` (`insert.Shared`; `Bound.set(.field, value)`,
+  `setAll`). The audio thread loads the whole `Settings` once per chunk with relaxed loads, so each field is
+  consistent and two fields set together may arrive one chunk apart. Fields are `f32`, `bool`, integers or enums of at
+  most 32 bits. Modules sanitise (clamp, replace NaN) what they load; both built-ins do. A setting costs no command-ring slot.
+- *Add and remove* use a fixed slot table per insert bus, as stream slots do. `addInsert` fills a `free` slot while the
+  audio thread cannot see it and publishes it with a release store; the audio thread takes the chain with acquire loads
+  at the start of each render (a render is one callback, however many chunks it mixes), and uses that chain for the whole
+  render. `removeInsert` stores `removing`; at the start of its next render the audio thread skips the insert and stores
+  `retired`, and from then on never touches the slot or the `ctx` again. A removed insert may still run in the render
+  that was in progress: free or reuse its memory (`@memset`, `destroy`) only after `insertRemoved(id)` is true. The slot
+  is reusable only after that too, so `addInsert` returns `InsertCapacity` while removals are unacknowledged. While the
+  device is paused no render runs, so nothing is acknowledged until `resume`; `deinit` closes the device and waits for the
+  callback, after which every insert is yours. An `InsertId` goes stale after reclaim (`UnknownInsert`).
+- *The insert must not move* while the mixer holds it: keep a `Bound` in a stable place (a heap allocation, a pinned
+  struct), not a stack local that is returned.
+- *Reset* is a request, not a call: `resetInsert` bumps an atomic and the audio thread runs `vtable.reset` at the start
+  of its next render, in order with `process`, so the game thread never touches audio state.
+- `process` allocates nothing, takes no lock and makes no syscall; the mixer allocates only at `init`.
+
+**Pause, resume and device changes.** Inserts live in the mixer, not on the device: `pause` stops the callbacks and
+leaves every filter state, envelope and delay line as it was, `resume` continues, and a device change (SDL moves the
+same stream to the new device) neither calls nor resets an insert. Call `resetInsert` when the game wants a clean state
+(for example after loading a save, so a reverb tail does not carry over).
+
+**Robustness.** After each insert the mixer zeroes any NaN or infinite sample in the bus (a branch-light scan of the
+chunk) and counts the chunk in `insertFaults()`, so one broken insert cannot poison the mix or the next insert in the
+chain; finite but huge values are caught by the final hard clamp to [−1, 1] that stays on the master.
+
+**Costs.** A bus with no inserts and no sidechain listener takes today's direct path and its output is bit-identical to
+the mixer before inserts existed (the test renders a scenario with voices, steals, stops, ramps and a stream against a
+hash taken on the pre-insert mixer). An insert bus that is currently empty costs one scan of its slots per render. A bus
+with inserts (or one that another insert keys on, or that has a stolen voice's fade tail in flight) mixes its voices and
+streams into a submix first, then applies bus and master gain while summing it into the output: one extra pass over
+the chunk, plus the inserts. Memory is fixed at init: per insert bus two 1,024-frame submix buffers (8 KiB each) and a
+144-frame tail ring (about 1 KiB), plus `max_inserts` slots; nothing is allocated for buses beyond `insert_buses`.
+A key bus is submixed too, even with no inserts of its own, so its output differs from the direct path by float
+rounding only. A voice stolen or stopped on a routed bus fades into the bus's own tail ring, so its 3 ms tail runs
+through the inserts as well and follows the bus's gain ramps.
+Measured (`zig build audio-demo -- --bench`, ReleaseFast, Linux x86_64, four looping voices on bus 0 and one on bus 1, per
+1,024-frame chunk, budget 21.3 ms): bus direct 19 us on average (86 us worst); bus 0 submixed because another bus keys on
+it 26 us; one low-pass stage 25 us; two low-pass stages plus the ducker 33 us (66 us worst). An insert costs a few
+microseconds per chunk; the submix pass is the larger share of the difference. Mobile cores run several times slower.
+
+**The built-ins.** Both are in `audio.defaults`.
+- `lowpass` (`Settings`: `cutoff_hz` 20,000, `q` 0.7071, `stages` 1 or 2 for 12 or 24 dB per octave, `smooth_ms` 30):
+  a trapezoidal state-variable filter, which stays stable and click-free while the cutoff moves. The cutoff glides
+  exponentially in log-frequency with time constant `smooth_ms` (coefficients refreshed every 16 frames), so a sweep or a
+  jump has no zipper noise; `smooth_ms = 0` jumps. Cutoffs are clamped to 20 Hz .. 0.45 times the sample rate. A pause
+  menu or underwater is `set(.cutoff_hz, 600)` and back to `20_000`. With the cutoff at 1 kHz one stage cuts an
+  8 kHz tone by more than 30 dB, two stages by more than 60 dB, and 200 Hz passes within 0.5 dB.
+- `duck` (`Settings`: `threshold_db` −30, `depth_db` 12, `attack_ms` 10, `release_ms` 300, `hold_ms` 10): a sidechain
+  ducker. It needs a key bus (`.key_bus` at `addInsert`); without one it never ducks. The key counts as loud while a
+  16-frame block of the last `hold_ms` had a peak above the threshold (the key frames times the key fader). The reduction moves linearly in dB and covers the full `depth_db` in exactly
+  `attack_ms` going down and `release_ms` coming back; the release starts `hold_ms` after the key ends. The gain is
+  interpolated across each 16-frame block, so there is no zipper.
 
 ## Effects (Effekseer)
 
@@ -2496,7 +2599,7 @@ zig build
 zig build shaders -Dregenerate-shaders=true
 zig build cross
 zig build test-audio         # the mixer, Ogg decoding and stream tests; test-audio-tsan runs the threaded ones under ThreadSanitizer
-zig build audio-demo         # stream an Ogg file or the test tones: -- [FILE.ogg] | --check | --bench [FILE.ogg] (see Audio)
+zig build audio-demo         # stream an Ogg file or the test tones: -- [FILE.ogg] | --check (also the bus-inserts check) | --bench [FILE.ogg] | --inserts (see Audio)
 zig build agent-smoke        # drive the example headless with a script (see Agent control)
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 zig build test-reload        # UI hot reload: the reload example edits its own sources while a script runs (see UI hot reload)

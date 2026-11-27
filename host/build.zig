@@ -272,7 +272,7 @@ pub fn build(b: *std.Build) void {
     const audio_demo_run = b.addRunArtifact(audio_demo);
     audio_demo_run.addPassthruArgs();
     audio_demo_run.stdio = .inherit;
-    b.step("audio-demo", "Play or check a streamed Ogg track: audio-demo -- [FILE.ogg] [--seconds N] [--loop-start FRAME] | --check | --bench [FILE.ogg]").dependOn(&audio_demo_run.step);
+    b.step("audio-demo", "Play or check a streamed Ogg track: audio-demo -- [FILE.ogg] [--seconds N] [--loop-start FRAME] | --check | --bench [FILE.ogg] | --inserts [--seconds N]").dependOn(&audio_demo_run.step);
     const audio_demo_debug = executable(b, debug, "audio-demo", "tools/audio-demo.zig");
     audio_demo_debug.root_module.addImport("audio_fixtures", fixtures);
     const audio_check = b.addRunArtifact(audio_demo_debug);

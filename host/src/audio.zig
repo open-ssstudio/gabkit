@@ -2,6 +2,13 @@
 const std = @import("std");
 const sdl = @import("sdl");
 const ogg = @import("audio/ogg.zig");
+/// The bus-insert hook: `Insert`, `VTable`, `Info`, `Key`, `Shared`, `Bound`, `vtableOf` (docs/host.md "Bus inserts").
+pub const insert = @import("audio/insert.zig");
+/// The built-in inserts, written against `insert` only.
+pub const defaults = struct {
+    pub const lowpass = @import("audio/defaults/lowpass.zig");
+    pub const duck = @import("audio/defaults/duck.zig");
+};
 const dbToGain = @import("gk_ui_policy").audio.dbToVolume01;
 const Allocator = std.mem.Allocator;
 
@@ -31,6 +38,19 @@ pub const Options = struct {
     buses: usize = 1,
     /// Stream slots; each holds one open Ogg stream (playing, paused or waiting to play).
     streams: usize = 0,
+    /// Buses 0 to `insert_buses - 1` may carry inserts (`Mixer.addInsert`) and be a sidechain key. Each costs two chunk-sized
+    /// submix buffers and a tail buffer (about 17 KiB), allocated here; the other buses are mixed straight into the output.
+    insert_buses: usize = 0,
+    /// Insert slots per insert bus (the longest chain).
+    max_inserts: usize = 4,
+};
+/// Names an insert slot and the add that filled it; stale once the insert has been removed and its slot reclaimed.
+pub const InsertId = enum(u64) { _ };
+pub const InsertOptions = struct {
+    /// Chain order on the bus: lower runs first; equal orders run in the order they were added.
+    order: i16 = 0,
+    /// A bus (below `Options.insert_buses`) whose pre-insert signal the insert receives as `Info.key`.
+    key_bus: ?usize = null,
 };
 pub const ClipOptions = struct {
     bus: usize = 0,
@@ -410,6 +430,50 @@ const Stream = struct {
     }
 };
 
+const InsertPhase = enum(u8) {
+    free,
+    /// Filled by the game thread and published; the audio thread runs it.
+    live,
+    /// The game thread asked for removal. The audio thread has not acknowledged yet, so it may still be inside `process`.
+    removing,
+    /// The audio thread has acknowledged the removal and never touches the slot or the insert's `ctx` again.
+    retired,
+};
+
+const no_key = std.math.maxInt(u16);
+
+/// One insert of a bus. The game thread fills it while `free` and publishes it with a release store of `live`; the audio
+/// thread acknowledges a removal with a release store of `retired` (only at the start of a render, never inside
+/// `process`) and never touches the slot afterwards; the game thread frees the slot (`reclaimInserts`) from there.
+const InsertSlot = struct {
+    phase: std.atomic.Value(InsertPhase) = .init(.free),
+    generation: std.atomic.Value(u32) = .init(0),
+    /// Bumped by the game thread (`resetInsert`); the audio thread resets the insert when it differs from `reset_applied`.
+    reset_request: std.atomic.Value(u32) = .init(0),
+
+    // Written by the game thread while `free`, then read only.
+    insert: insert.Insert = undefined,
+    order: i16 = 0,
+    key: u16 = no_key,
+    seq: u32 = 0,
+
+    // Audio thread (the game thread initialises it while `free`).
+    reset_applied: u32 = 0,
+};
+
+/// Audio-thread state of one insert-capable bus.
+const RoutedBus = struct {
+    /// Mixed through its submix this render: it has inserts, a sidechain listener or a fade tail in flight.
+    routed: bool = false,
+    /// Another insert listens to this bus's pre-insert signal.
+    keyed: bool = false,
+    chain_len: usize = 0,
+    /// Frames of fade tails not yet consumed (`bus_tails`).
+    tail_left: usize = 0,
+    key_gain: f32 = 1,
+    key_peak: f32 = 0,
+};
+
 const Core = struct {
     voices: std.ArrayList(Voice),
     clips: []Clip,
@@ -426,6 +490,24 @@ const Core = struct {
     tails: [fade_frames]Frame = @splat(.{ 0, 0 }),
     tail_cursor: usize = 0,
 
+    // Bus inserts. All empty slices when `Options.insert_buses` is 0, so a mixer without them has no extra allocation and
+    // `mix` takes the direct path for every bus.
+    insert_buses: usize = 0,
+    max_inserts: usize = 0,
+    /// `insert_buses * max_inserts` slots, bus by bus.
+    slots: []InsertSlot = &.{},
+    /// The audio thread's chain per bus (slot indices within the bus, sorted), `max_inserts` entries each.
+    chains: []u16 = &.{},
+    routing: []RoutedBus = &.{},
+    /// Per insert bus: the submix, a copy of it before the chain for sidechain listeners, and fade tails.
+    submix: []Frame = &.{},
+    key_copy: []Frame = &.{},
+    bus_tails: []Frame = &.{},
+    /// Insert outputs that held a NaN or infinity, zeroed (chunk by chunk, per insert).
+    insert_faults: std.atomic.Value(usize) = .init(0),
+    /// Game thread: orders inserts added to a bus.
+    next_insert_seq: u32 = 0,
+
     fn init(allocator: Allocator, options: Options) !Core {
         if (options.voices == 0 or options.clips == 0 or options.buses == 0) return error.InvalidCapacity;
         var voices = try std.ArrayList(Voice).initCapacity(allocator, options.voices);
@@ -439,8 +521,37 @@ const Core = struct {
         errdefer allocator.free(streams);
         @memset(streams, .{});
         const buses = try allocator.alloc(SharedGain, options.buses);
+        errdefer allocator.free(buses);
         @memset(buses, .{});
-        return .{ .voices = voices, .clips = clips, .clip_generations = generations, .streams = streams, .buses = buses };
+        var core: Core = .{ .voices = voices, .clips = clips, .clip_generations = generations, .streams = streams, .buses = buses };
+        if (options.insert_buses != 0) {
+            const max_index = std.math.maxInt(u16) - 1;
+            if (options.insert_buses > options.buses or options.max_inserts == 0 or options.max_inserts > max_index or options.insert_buses > max_index)
+                return error.InvalidCapacity;
+            const slots = try allocator.alloc(InsertSlot, options.insert_buses * options.max_inserts);
+            errdefer allocator.free(slots);
+            @memset(slots, .{});
+            const chains = try allocator.alloc(u16, slots.len);
+            errdefer allocator.free(chains);
+            const routing = try allocator.alloc(RoutedBus, options.insert_buses);
+            errdefer allocator.free(routing);
+            @memset(routing, .{});
+            const submix = try allocator.alloc(Frame, options.insert_buses * chunk_frames);
+            errdefer allocator.free(submix);
+            const key_copy = try allocator.alloc(Frame, options.insert_buses * chunk_frames);
+            errdefer allocator.free(key_copy);
+            const bus_tails = try allocator.alloc(Frame, options.insert_buses * fade_frames);
+            @memset(bus_tails, .{ 0, 0 });
+            core.insert_buses = options.insert_buses;
+            core.max_inserts = options.max_inserts;
+            core.slots = slots;
+            core.chains = chains;
+            core.routing = routing;
+            core.submix = submix;
+            core.key_copy = key_copy;
+            core.bus_tails = bus_tails;
+        }
+        return core;
     }
 
     fn deinit(self: *Core, allocator: Allocator) void {
@@ -452,6 +563,12 @@ const Core = struct {
         allocator.free(self.clips);
         allocator.free(self.clip_generations);
         allocator.free(self.buses);
+        allocator.free(self.slots);
+        allocator.free(self.chains);
+        allocator.free(self.routing);
+        allocator.free(self.submix);
+        allocator.free(self.key_copy);
+        allocator.free(self.bus_tails);
         self.voices.deinit(allocator);
     }
 
@@ -585,6 +702,27 @@ const Core = struct {
         swap.applied.store(true, .release);
     }
 
+    fn insertSlot(self: *const Core, id: InsertId) ?*InsertSlot {
+        const raw = @backingInt(id);
+        const bus: usize = @intCast((raw >> 16) & 0xffff);
+        const index: usize = @intCast(raw & 0xffff);
+        if (bus >= self.insert_buses or index >= self.max_inserts) return null;
+        const slot = &self.slots[bus * self.max_inserts + index];
+        if (slot.generation.load(.monotonic) != @as(u32, @intCast(raw >> 32))) return null;
+        return slot;
+    }
+
+    /// Frees acknowledged removals. Game thread only.
+    fn reclaimInserts(self: *Core) usize {
+        var count: usize = 0;
+        for (self.slots) |*slot| {
+            if (slot.phase.load(.acquire) != .retired) continue;
+            slot.phase.store(.free, .monotonic);
+            count += 1;
+        }
+        return count;
+    }
+
     fn streamAt(self: *Core, ref: StreamRef) ?*Stream {
         if (ref.slot >= self.streams.len) return null;
         const s = &self.streams[ref.slot];
@@ -673,9 +811,17 @@ const Core = struct {
         const scratch = self.stream_scratch[0..n];
         const produced = s.pull(scratch);
         const bus = self.buses[s.bus].ramp;
-        for (scratch[0..produced], 0..) |sample, i| {
-            const gain = s.volume.at(i) * s.fade.at(i) * bus.at(i) * self.master.ramp.at(i);
-            inline for (0..2) |ch| output[i][ch] += sample[ch] * gain;
+        if (self.submixOf(s.bus, n)) |submix| {
+            // The bus's gain and the master's apply after its inserts, in `finishRouted`.
+            for (scratch[0..produced], 0..) |sample, i| {
+                const gain = s.volume.at(i) * s.fade.at(i);
+                inline for (0..2) |ch| submix[i][ch] += sample[ch] * gain;
+            }
+        } else {
+            for (scratch[0..produced], 0..) |sample, i| {
+                const gain = s.volume.at(i) * s.fade.at(i) * bus.at(i) * self.master.ramp.at(i);
+                inline for (0..2) |ch| output[i][ch] += sample[ch] * gain;
+            }
         }
         s.volume.advance(n);
         s.fade.advance(n);
@@ -725,21 +871,147 @@ const Core = struct {
         if (!original.started) return;
         var voice = original;
         const clip = self.clips[@backingInt(voice.clip)];
-        const gain = voice.gain.current * self.buses[clip.options.bus].ramp.current * self.master.ramp.current * voice.fadeInGain();
+        const routed = self.isRouted(clip.options.bus);
+        // A voice on a routed bus fades into the bus's own tail ring, so its tail runs through the inserts too.
+        const gain = if (routed)
+            voice.gain.current * voice.fadeInGain()
+        else
+            voice.gain.current * self.buses[clip.options.bus].ramp.current * self.master.ramp.current * voice.fadeInGain();
+        const tails = if (routed) self.busTails(clip.options.bus) else self.tails[0..];
+        if (routed) self.routing[clip.options.bus].tail_left = fade_frames;
         for (0..fade_frames) |i| {
-            const frame = &self.tails[(self.tail_cursor + i) % fade_frames];
+            const frame = &tails[(self.tail_cursor + i) % fade_frames];
             const weight = gain * @as(f32, @floatFromInt(fade_frames - 1 - i)) / (fade_frames - 1);
             const sample = voice.sample(clip.frames);
             inline for (0..2) |ch| frame[ch] += sample[ch] * weight;
         }
     }
 
+    fn isRouted(self: *const Core, bus: usize) bool {
+        return bus < self.insert_buses and self.routing[bus].routed;
+    }
+
+    /// The first `n` frames of a routed bus's submix, null for a bus mixed straight into the output.
+    fn submixOf(self: *Core, bus: usize, n: usize) ?[]Frame {
+        if (!self.isRouted(bus)) return null;
+        return self.submix[bus * chunk_frames ..][0..n];
+    }
+
+    fn busTails(self: *Core, bus: usize) []Frame {
+        return self.bus_tails[bus * fade_frames ..][0..fade_frames];
+    }
+
+    fn chainOf(self: *Core, bus: usize) []u16 {
+        return self.chains[bus * self.max_inserts ..][0..self.routing[bus].chain_len];
+    }
+
+    fn slotOf(self: *Core, bus: usize, index: u16) *InsertSlot {
+        return &self.slots[bus * self.max_inserts + index];
+    }
+
+    /// Audio thread, once at the start of a render before its commands: takes the live inserts of every insert bus (in
+    /// chain order), runs the resets the game asked for, acknowledges removals and decides which buses go through their
+    /// submix. Nothing about a chain changes until the next call, so a removed insert is not called after its
+    /// acknowledgement and an added one is not called before its publication.
+    fn syncInserts(self: *Core) void {
+        if (self.insert_buses == 0) return;
+        for (self.routing) |*r| r.keyed = false;
+        for (0..self.insert_buses) |b| {
+            const chain = self.chains[b * self.max_inserts ..][0..self.max_inserts];
+            var len: usize = 0;
+            for (0..self.max_inserts) |i| {
+                const slot = self.slotOf(b, @intCast(i));
+                switch (slot.phase.load(.acquire)) {
+                    .live => {
+                        const requested = slot.reset_request.load(.monotonic);
+                        if (requested != slot.reset_applied) {
+                            slot.reset_applied = requested;
+                            if (slot.insert.vtable.reset) |reset| reset(slot.insert.ctx);
+                        }
+                        chain[len] = @intCast(i);
+                        len += 1;
+                        if (slot.key != no_key) self.routing[slot.key].keyed = true;
+                    },
+                    .removing => slot.phase.store(.retired, .release),
+                    .free, .retired => {},
+                }
+            }
+            // Insertion sort by order, then by add sequence.
+            for (@min(1, len)..len) |i| {
+                const moving = chain[i];
+                var j = i;
+                while (j > 0 and self.insertBefore(b, moving, chain[j - 1])) : (j -= 1) chain[j] = chain[j - 1];
+                chain[j] = moving;
+            }
+            self.routing[b].chain_len = len;
+        }
+        for (self.routing) |*r| r.routed = r.chain_len != 0 or r.keyed or r.tail_left != 0;
+    }
+
+    fn insertBefore(self: *Core, bus: usize, a: u16, b: u16) bool {
+        const x = self.slotOf(bus, a);
+        const y = self.slotOf(bus, b);
+        return if (x.order != y.order) x.order < y.order else x.seq -% y.seq > std.math.maxInt(u32) / 2;
+    }
+
+    /// Runs the inserts of every routed bus over its submix and sums the result into `output` with the bus and master gains.
+    fn finishRouted(self: *Core, output: []Frame) void {
+        const n = output.len;
+        // Sidechain sources: the pre-insert signal (copied when the bus's own chain is about to change the submix).
+        for (0..self.insert_buses) |b| {
+            const r = &self.routing[b];
+            if (!r.routed or !r.keyed) continue;
+            const submix = self.submix[b * chunk_frames ..][0..n];
+            var peak: f32 = 0;
+            for (submix) |f| peak = @max(peak, @max(@abs(f[0]), @abs(f[1])));
+            r.key_gain = self.buses[b].ramp.at(n);
+            r.key_peak = peak * r.key_gain;
+            if (r.chain_len != 0) @memcpy(self.key_copy[b * chunk_frames ..][0..n], submix);
+        }
+        for (0..self.insert_buses) |b| {
+            if (!self.routing[b].routed) continue;
+            const submix = self.submix[b * chunk_frames ..][0..n];
+            for (self.chainOf(b)) |index| {
+                const slot = self.slotOf(b, index);
+                var info: insert.Info = .{ .sample_rate = sample_rate, .bus = b };
+                if (slot.key != no_key) {
+                    const k = &self.routing[slot.key];
+                    info.key = .{
+                        .frames = (if (k.chain_len != 0) self.key_copy else self.submix)[@as(usize, slot.key) * chunk_frames ..][0..n],
+                        .gain = k.key_gain,
+                        .peak = k.key_peak,
+                    };
+                }
+                slot.insert.vtable.process(slot.insert.ctx, submix, &info);
+                if (insert.sanitize(submix)) _ = self.insert_faults.fetchAdd(1, .monotonic);
+            }
+            const bus = self.buses[b].ramp;
+            for (submix, output, 0..) |frame, *out, i| {
+                const gain = bus.at(i) * self.master.ramp.at(i);
+                inline for (0..2) |ch| out[ch] += frame[ch] * gain;
+            }
+            self.routing[b].tail_left -|= n;
+        }
+    }
+
     fn mix(self: *Core, output: []Frame) void {
         self.started = self.started or output.len != 0;
+        const first_tail = self.tail_cursor;
         for (output) |*frame| {
             frame.* = self.tails[self.tail_cursor];
             self.tails[self.tail_cursor] = .{ 0, 0 };
             self.tail_cursor = (self.tail_cursor + 1) % fade_frames;
+        }
+        // A routed bus starts its submix from its own fade tails.
+        for (0..self.insert_buses) |b| {
+            if (!self.routing[b].routed) continue;
+            const tails = self.busTails(b);
+            var cursor = first_tail;
+            for (self.submixOf(b, output.len).?) |*frame| {
+                frame.* = tails[cursor];
+                tails[cursor] = .{ 0, 0 };
+                cursor = (cursor + 1) % fade_frames;
+            }
         }
 
         var live: usize = 0;
@@ -748,7 +1020,17 @@ const Core = struct {
             const clip = self.clips[@backingInt(voice.clip)];
             const end: f64 = @floatFromInt(clip.frames.len);
             const bus = self.buses[clip.options.bus].ramp;
-            for (output, 0..) |*frame, i| {
+            if (self.submixOf(clip.options.bus, output.len)) |submix| {
+                // The bus's gain and the master's apply after its inserts, in `finishRouted`.
+                for (submix, 0..) |*frame, i| {
+                    if (voice.position >= end) break;
+                    const sample = voice.sample(clip.frames);
+                    const gain = voice.gain.at(i);
+                    const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
+                    voice.fade_in -|= 1;
+                    inline for (0..2) |ch| frame[ch] += sample[ch] * effective_gain;
+                }
+            } else for (output, 0..) |*frame, i| {
                 if (voice.position >= end) break;
                 const sample = voice.sample(clip.frames);
                 const gain = voice.gain.at(i) * bus.at(i) * self.master.ramp.at(i);
@@ -771,6 +1053,7 @@ const Core = struct {
                 if (s.mode == .playing) self.mixStream(s, output);
             }
         }
+        if (self.insert_buses != 0) self.finishRouted(output);
         self.master.ramp.advance(output.len);
         for (self.buses) |*bus| bus.ramp.advance(output.len);
         for (output) |*frame| {
@@ -1193,6 +1476,77 @@ pub const Mixer = struct {
         return true;
     }
 
+    /// Adds an insert to the end of a bus's chain (`options.order` moves it) and returns its id. The insert's `ctx` and
+    /// everything it points to must stay valid, and in place, until `insertRemoved` says the audio thread has let go of it.
+    /// The audio thread picks the insert up at the start of its next render; while the device is paused that is after
+    /// `resume`. Errors: `UnknownBus`, `InsertUnavailable` (the bus is not below `Options.insert_buses`, or the key bus
+    /// is not), `InsertCapacity` (all `Options.max_inserts` slots of the bus are in use, removed ones included until the
+    /// audio thread acknowledges them).
+    pub fn addInsert(self: *Mixer, bus: usize, ins: insert.Insert, options: InsertOptions) error{ UnknownBus, InsertUnavailable, InsertCapacity }!InsertId {
+        const core = &self.core;
+        if (bus >= core.buses.len) return error.UnknownBus;
+        if (bus >= core.insert_buses) return error.InsertUnavailable;
+        const key: u16 = if (options.key_bus) |k| blk: {
+            if (k >= core.insert_buses) return error.InsertUnavailable;
+            break :blk @intCast(k);
+        } else no_key;
+        _ = core.reclaimInserts();
+        const index: u16 = for (0..core.max_inserts) |i| {
+            if (core.slotOf(bus, @intCast(i)).phase.load(.monotonic) == .free) break @intCast(i);
+        } else return error.InsertCapacity;
+        const slot = core.slotOf(bus, index);
+        slot.insert = ins;
+        slot.order = options.order;
+        slot.key = key;
+        slot.seq = core.next_insert_seq;
+        core.next_insert_seq +%= 1;
+        slot.reset_applied = slot.reset_request.load(.monotonic);
+        const generation = slot.generation.load(.monotonic) +% 1;
+        slot.generation.store(generation, .monotonic);
+        slot.phase.store(.live, .release);
+        return @fromBackingInt(@as(u64, generation) << 32 | @as(u64, @intCast(bus)) << 16 | index);
+    }
+
+    /// Asks the audio thread to stop calling an insert. It may still be inside `process` until it acknowledges at the start
+    /// of its next render: free or reuse the insert's memory only after `insertRemoved` returns true. A stale id is
+    /// `error.UnknownInsert`.
+    pub fn removeInsert(self: *Mixer, id: InsertId) error{UnknownInsert}!void {
+        const slot = self.core.insertSlot(id) orelse return error.UnknownInsert;
+        switch (slot.phase.load(.monotonic)) {
+            .live => slot.phase.store(.removing, .release),
+            .removing, .retired => {},
+            .free => return error.UnknownInsert,
+        }
+    }
+
+    /// Whether the audio thread has let go of the insert, so its memory is the game's again. True for a stale id (that
+    /// insert was acknowledged and its slot reclaimed), false for a live or not yet acknowledged one.
+    pub fn insertRemoved(self: *const Mixer, id: InsertId) bool {
+        const slot = self.core.insertSlot(id) orelse return true;
+        return switch (slot.phase.load(.acquire)) {
+            .free, .retired => true,
+            .live, .removing => false,
+        };
+    }
+
+    /// Frees the slots of acknowledged removals (`addInsert` does it too) and returns how many. Game thread only.
+    pub fn reclaimInserts(self: *Mixer) usize {
+        return self.core.reclaimInserts();
+    }
+
+    /// Asks the insert to clear its audio state (its `vtable.reset`), run on the audio thread at the start of the next
+    /// render. Several requests before that render make one reset.
+    pub fn resetInsert(self: *Mixer, id: InsertId) error{UnknownInsert}!void {
+        const slot = self.core.insertSlot(id) orelse return error.UnknownInsert;
+        if (slot.phase.load(.monotonic) != .live) return error.UnknownInsert;
+        _ = slot.reset_request.fetchAdd(1, .monotonic);
+    }
+
+    /// How many times an insert left a NaN or infinity in its bus (the mixer zeroed it), counted once per insert and chunk.
+    pub fn insertFaults(self: *const Mixer) usize {
+        return self.core.insert_faults.load(.monotonic);
+    }
+
     /// Counts rejected commands and plays dropped by the callback at voice capacity.
     pub fn droppedCommands(self: *const Mixer) usize {
         return self.commands.dropped.load(.monotonic);
@@ -1243,6 +1597,7 @@ pub const Mixer = struct {
     }
 
     fn render(self: *Mixer, frames: usize, sink: anytype, comptime put: fn (@TypeOf(sink), []const Frame) bool) void {
+        self.core.syncInserts();
         const limit = self.commands.write.load(.acquire);
         const clip_count = self.clipCount();
         while (self.commands.pop(limit)) |command| {
@@ -2837,4 +3192,11 @@ test "threaded callback runs streams while the producer opens, crossfades, stops
     try std.testing.expect(!consumer.bad);
     try std.testing.expect(opened > 20);
     try std.testing.expect(consumer.peak > 0);
+}
+
+test {
+    _ = insert;
+    _ = defaults.lowpass;
+    _ = defaults.duck;
+    _ = @import("audio/insert_tests.zig");
 }
