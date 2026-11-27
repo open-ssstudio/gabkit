@@ -37,7 +37,7 @@ vec3 worldAt(vec2 uv, float d) {
 void march(vec4 sc, float ds, inout vec3 acc, inout float trans) {
     float e = sc.a * ds;
     float k = e < 1e-4 ? ds : (1.0 - exp(-e)) / sc.a;
-    acc = min(acc + trans * sc.rgb * k, vec3(6e4));
+    acc += trans * sc.rgb * k;
     trans *= exp(-e);
 }
 
@@ -61,6 +61,8 @@ void main() {
         march(sc, (d1 - d0) * per_depth, a_mid, t_mid);
         imageStore(o_fog, ivec3(id, k), vec4(min(a_mid, vec3(6e4)), t_mid));
         march(sc, (d2 - d0) * per_depth, acc, trans);
+        // Preserve saturation of the carried radiance. Signed scatter in a later slice can lower it again.
+        acc = min(acc, vec3(6e4));
         d0 = d2;
     }
 }
