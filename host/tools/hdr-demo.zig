@@ -6,6 +6,10 @@
 //!   zig build hdr-demo -- --check                                     asserts (brightening, tonemaps, smooth pan, zero allocation)
 //!   zig build hdr-demo -- --shockwave [--shot ... | --check]          adds the post hook's example effects (a shockwave before the bloom, a
 //!                                                                     scanline tint after the composite); --check then asserts them instead
+//!   zig build hdr-demo -- --frame-wipe [--shot ... | --video ... | --check]  the frame stage's edge wipe (X7): the hero frame at t = 0.5 is the
+//!                                                                     snapshot, the live frame at t = 3 is wiped in (--shot: mid-wipe with a band, a
+//!                                                                     shadow and a wavy edge; --video: one eased wipe over the clip; --check: pixels
+//!                                                                     at progress 0, 0.5 and 1)
 //!   zig build hdr-demo -- --composite [--shot ... | --check]          replaces the fused composite with the example extended-Reinhard override
 //!                                                                     (the hook's composite override); --check then asserts it instead
 //!
@@ -25,8 +29,9 @@ const canvas_w = 1280;
 const canvas_h = 720;
 const pixel_height = 360;
 const fps = 60;
-const usage = "usage: zig build hdr-demo -- [--shot FILE.png] [--video FILE.mp4 --seconds S] [--variant NAME] [--check] [--shockwave] [--composite]\n";
+const usage = "usage: zig build hdr-demo -- [--shot FILE.png] [--video FILE.mp4 --seconds S] [--variant NAME] [--check] [--shockwave] [--composite] [--frame-wipe]\n";
 const examples = gpu.post_examples;
+const examples_wipe = gpu.edgewipe_effect;
 
 /// The post hook's example effects at time `t` (the ring grows and fades every two seconds); a frame lists them in `effects`.
 const Fx = struct {
@@ -220,6 +225,11 @@ const Rig = struct {
     rein: examples.ReinhardComposite = .{},
     rein_settings: examples.ReinhardComposite.Settings = .{ .white_point = 2.5 },
     comp_on: bool = false,
+    /// The frame stage's edge wipe (`--frame-wipe`): owner, settings and the list a frame carries while `wipe_on`.
+    wipe: examples_wipe.EdgeWipe = .{},
+    wipe_settings: examples_wipe.EdgeWipe.Settings = .{},
+    wipe_list: [1]gpu.FrameEffect = undefined,
+    wipe_on: bool = false,
 
     fn init(a: std.mem.Allocator, w: u32, h: u32, fx_on: bool) !*Rig {
         const rig = try a.create(Rig);
@@ -243,8 +253,23 @@ const Rig = struct {
         rig.comp_on = true;
     }
 
+    /// Prepares the edge wipe and one snapshot at the drawable's size, at a frame boundary (nothing is created while recording).
+    fn prepareWipe(rig: *Rig) !void {
+        rig.wipe_list[0] = rig.wipe.effect(&rig.wipe_settings);
+        try rig.drawer.prepareFrameEffect(rig.wipe_list[0], .{ .drawable = .{ rig.target.width, rig.target.height }, .offscreen = true });
+        try rig.drawer.prepareSnapshot(0, .{ rig.target.width, rig.target.height });
+    }
+
+    /// Captures the frame at `t` into snapshot 0 (the wipe's other picture), then lists the wipe on every frame from here on.
+    fn captureOld(rig: *Rig, t: f32) !void {
+        try rig.drawer.captureFrame(0);
+        _ = try rig.render(t);
+        rig.wipe_on = true;
+    }
+
     fn deinit(rig: *Rig, a: std.mem.Allocator) void {
         rig.target.deinit();
+        rig.wipe.deinit(rig.device);
         rig.drawer.releaseComposite(&rig.rein);
         rig.rein.deinit(rig.device);
         rig.fx.deinit(rig.device);
@@ -271,7 +296,7 @@ const Rig = struct {
         rig.frame += 1;
         gpu.Guard.compose_open = true;
         defer gpu.Guard.compose_open = false;
-        const stats = try rig.drawer.render(rig.target, .{ .clear = rgb(0, 0, 0), .layers = layers });
+        const stats = try rig.drawer.render(rig.target, .{ .clear = rgb(0, 0, 0), .layers = layers, .frame_effects = if (rig.wipe_on) &rig.wipe_list else &.{} });
         try rig.drawer.wait();
         return stats;
     }
@@ -293,6 +318,24 @@ fn writePng(init: std.process.Init, rig: *Rig, path: []const u8) !void {
     const path_z = try init.arena.allocator().allocSentinel(u8, path.len, 0);
     @memcpy(path_z, path);
     try rig.target.writePng(init.gpa, path_z);
+}
+
+/// The mid-wipe frame of `--frame-wipe --shot`: a wavy, angled edge with a green band and a shadow, halfway.
+fn runWipeShot(init: std.process.Init, path: []const u8) !void {
+    try initOffscreen();
+    defer sdl.SDL_Quit();
+    const rig = try Rig.init(init.gpa, canvas_w, canvas_h, false);
+    defer rig.deinit(init.gpa);
+    try rig.prepareWipe();
+    try rig.drawer.warm(.{ .target = rig.target });
+    rig.snap = true;
+    rig.frame = 7;
+    try rig.captureOld(0.5);
+    rig.wipe_settings = .{ .progress = 0.5, .angle_deg = 12, .amplitude_px = 28, .wavelength_px = 220, .phase = 1.0, .band_px = 14, .band_color = .{ 0.35, 0.9, 0.5, 1 }, .shadow_px = 36, .shadow_alpha = 0.6 };
+    rig.frame = 7;
+    const stats = try rig.render(3.0);
+    try writePng(init, rig, path);
+    std.debug.print("hdr-demo: wrote {s} (mid-wipe), {d} frame effect drawn, {d} skipped, {d} frame passes on {s}\n", .{ path, stats.frame_effects, stats.frame_effects_skipped, stats.frame_passes, rig.device.name() });
 }
 
 fn runShot(init: std.process.Init, path: []const u8, variant: usize, fx_on: bool, comp_on: bool) !void {
@@ -318,14 +361,21 @@ fn runShot(init: std.process.Init, path: []const u8, variant: usize, fx_on: bool
     std.debug.print("hdr-demo: wrote {s} ({s})\n", .{ path, variants[variant].name });
 }
 
-fn runVideo(init: std.process.Init, path: []const u8, seconds: f32, variant: usize, fx_on: bool, comp_on: bool) !void {
+fn runVideo(init: std.process.Init, path: []const u8, seconds: f32, variant: usize, fx_on: bool, comp_on: bool, wipe_on: bool) !void {
     try initOffscreen();
     defer sdl.SDL_Quit();
     const rig = try Rig.init(init.gpa, canvas_w, canvas_h, fx_on);
     defer rig.deinit(init.gpa);
     if (comp_on) try rig.enableComposite();
     try rig.select(variant);
+    if (wipe_on) try rig.prepareWipe();
     try rig.drawer.warm(.{ .target = rig.target });
+    // The old picture is the frame at t = 0; the wipe runs over the clip, eased in_out_quad by the game (the renderer draws the value it is given).
+    if (wipe_on) {
+        rig.snap = true;
+        try rig.captureOld(0);
+        rig.wipe_settings = .{ .band_px = 12, .band_color = .{ 1, 0.9, 0.5, 1 }, .shadow_px = 40, .shadow_alpha = 0.55, .amplitude_px = 20, .wavelength_px = 260 };
+    }
     const arena = init.arena.allocator();
     try ensureParent(init.io, path);
     const argv = [_][]const u8{
@@ -341,7 +391,12 @@ fn runVideo(init: std.process.Init, path: []const u8, seconds: f32, variant: usi
     defer init.gpa.free(rgba);
     const frames: usize = @intFromFloat(seconds * fps);
     for (0..frames) |i| {
-        _ = try rig.render(@as(f32, @floatFromInt(i)) / fps);
+        if (wipe_on) {
+            const u = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(@max(frames, 2) - 1));
+            rig.wipe_settings.progress = if (u < 0.5) 2 * u * u else 1 - (-2 * u + 2) * (-2 * u + 2) / 2;
+            rig.wipe_settings.phase = 6 * u;
+        }
+        _ = try rig.render(@as(f32, @floatFromInt(i)) / fps + @as(f32, if (wipe_on) 1.0 else 0.0));
         try rig.target.readRgba(rgba);
         try encoder.stdin.?.writeStreamingAll(init.io, rgba);
     }
@@ -480,6 +535,157 @@ fn runFxCheck(init: std.process.Init) !void {
 
 /// The extended Reinhard override's shader in f64 (docs/host.md "Replace the composite"): the encoded value `c` (0 to 1) through gamma 2.2, the curve
 /// with white point `white`, and back.
+/// `--frame-wipe --check`: the edge wipe over the hero frame. Headless: the digest follows the progress and an empty list changes nothing. On the GPU:
+/// a capture alone changes no pixel, progress 0 is the snapshot byte for byte and 1 the live frame, 0.5 with a straight edge is the live frame left of
+/// the middle and the snapshot right of it, the band and the shadow are where the settings say, a skipped wipe shows the live frame, and a warm frame
+/// allocates nothing and creates nothing.
+fn runWipeCheck(init: std.process.Init) !void {
+    var checks: usize = 0;
+    {
+        var headless = try gpu.HeadlessDrawer.init(init.gpa, .{ .max_quads = 4096 });
+        defer headless.deinit();
+        try headless.enableLighting(.{ .quality = .medium, .scale = 1 });
+        try headless.enablePost(variants[hero].config);
+        var scene: Scene = .{};
+        var storage: [5]gpu.Layer = undefined;
+        scene.build(3.0, 2);
+        const layers = scene.layers(variants[hero], 3.0, 0, &storage, &.{});
+        var wipe: examples_wipe.EdgeWipe = .{};
+        var s: examples_wipe.EdgeWipe.Settings = .{ .progress = 0.25 };
+        const list = [1]gpu.FrameEffect{wipe.effect(&s)};
+        const none = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers });
+        const digest_none = headless.digest();
+        const empty = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers, .frame_effects = &.{} });
+        try expect(headless.digest() == digest_none and empty.passes == none.passes, "an empty frame effect list changed the frame", .{});
+        _ = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers, .frame_effects = &list });
+        const digest_a = headless.digest();
+        s.progress = 0.75;
+        _ = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers, .frame_effects = &list });
+        try expect(digest_a != digest_none and headless.digest() != digest_a, "the digest ignores the wipe or its progress", .{});
+        checks += 2;
+    }
+    try initOffscreen();
+    defer sdl.SDL_Quit();
+    var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+    const rig = Rig.init(counter.allocator(), canvas_w, canvas_h, false) catch |err| {
+        std.debug.print("hdr-demo frame-wipe check: no GPU device ({s}); headless checks passed ({d})\n", .{ @errorName(err), checks });
+        return;
+    };
+    defer rig.deinit(counter.allocator());
+    try rig.prepareWipe();
+    try rig.drawer.warm(.{ .target = rig.target });
+    const px_len = @as(usize, canvas_w) * canvas_h * 4;
+    const old = try init.gpa.alloc(u8, px_len);
+    defer init.gpa.free(old);
+    const live = try init.gpa.alloc(u8, px_len);
+    defer init.gpa.free(live);
+    const pixels = try init.gpa.alloc(u8, px_len);
+    defer init.gpa.free(pixels);
+    rig.snap = true;
+    // The two pictures, without the wipe.
+    rig.frame = 7;
+    _ = try rig.render(0.5);
+    try rig.target.readRgba(old);
+    rig.frame = 7;
+    const plain = try rig.render(3.0);
+    try rig.target.readRgba(live);
+    try expect(!std.mem.eql(u8, old, live), "the two pictures are the same", .{});
+    try expect(plain.frame_passes == 0 and plain.frame_effects == 0, "no frame effect and no capture, yet {d} frame passes", .{plain.frame_passes});
+    // A capture alone leaves the picture it captures exactly as it was.
+    try rig.drawer.captureFrame(0);
+    rig.frame = 7;
+    const cap = try rig.render(0.5);
+    try rig.target.readRgba(pixels);
+    try expect(std.mem.eql(u8, pixels, old) and cap.frame_captures == 1, "the capture frame changed ({d} captures)", .{cap.frame_captures});
+    rig.wipe_on = true;
+    checks += 3;
+    // Progress 0 is the snapshot, 1 the live frame.
+    rig.frame = 7;
+    rig.wipe_settings = .{ .progress = 0 };
+    var stats = try rig.render(3.0);
+    try rig.target.readRgba(pixels);
+    try expect(stats.frame_effects == 1 and stats.frame_effects_skipped == 0, "progress 0: {d} drawn, {d} skipped", .{ stats.frame_effects, stats.frame_effects_skipped });
+    try expect(std.mem.eql(u8, pixels, old), "progress 0 is not the snapshot", .{});
+    rig.frame = 7;
+    rig.wipe_settings.progress = 1;
+    stats = try rig.render(3.0);
+    try rig.target.readRgba(pixels);
+    try expect(std.mem.eql(u8, pixels, live), "progress 1 is not the live frame", .{});
+    checks += 3;
+    // Halfway, straight: the live frame left of the middle, the snapshot right of it.
+    rig.frame = 7;
+    rig.wipe_settings.progress = 0.5;
+    stats = try rig.render(3.0);
+    try rig.target.readRgba(pixels);
+    for (0..canvas_h) |y| {
+        const row = y * canvas_w * 4;
+        const half = canvas_w / 2 * 4;
+        try expect(std.mem.eql(u8, pixels[row..][0..half], live[row..][0..half]), "row {d}: the left half is not the live frame", .{y});
+        try expect(std.mem.eql(u8, pixels[row + half ..][0 .. canvas_w * 4 - half], old[row + half ..][0 .. canvas_w * 4 - half]), "row {d}: the right half is not the snapshot", .{y});
+    }
+    checks += 1;
+    // A band (solid green) and a shadow: the band's columns are the colour, the shadow darkens the snapshot and is gone past its reach.
+    rig.frame = 7;
+    rig.wipe_settings = .{ .progress = 0.5, .band_px = 16, .band_color = .{ 0, 1, 0, 1 }, .shadow_px = 24, .shadow_alpha = 1 };
+    stats = try rig.render(3.0);
+    try rig.target.readRgba(pixels);
+    var darker: usize = 0;
+    for ([_]usize{ 5, 200, 360, 700 }) |y| {
+        const row = y * canvas_w * 4;
+        for (canvas_w / 2 - 16..canvas_w / 2) |x| try expect(std.mem.eql(u8, pixels[row + x * 4 ..][0..4], &.{ 0, 255, 0, 255 }), "row {d}, column {d}: not the band colour", .{ y, x });
+        for (canvas_w / 2..canvas_w / 2 + 24) |x| {
+            const o = old[row + x * 4 ..][0..3];
+            const g = pixels[row + x * 4 ..][0..3];
+            for (0..3) |c| try expect(g[c] <= o[c], "row {d}, column {d}: the shadow brightened a channel", .{ y, x });
+            darker += @intFromBool(!std.mem.eql(u8, o, g));
+        }
+        const past = canvas_w / 2 + 24;
+        try expect(std.mem.eql(u8, pixels[row + past * 4 ..][0 .. (canvas_w - past) * 4], old[row + past * 4 ..][0 .. (canvas_w - past) * 4]), "row {d}: the shadow reaches past its px", .{y});
+        try expect(std.mem.eql(u8, pixels[row..][0 .. (canvas_w / 2 - 16) * 4], live[row..][0 .. (canvas_w / 2 - 16) * 4]), "row {d}: the live frame left of the band changed", .{y});
+    }
+    try expect(darker > 20, "the shadow darkened only {d} pixels", .{darker});
+    checks += 1;
+    // A wavy, angled edge is neither of the pictures at 0.5 and still exactly the snapshot at 0 and the live frame at 1.
+    rig.wipe_settings = .{ .progress = 0.5, .angle_deg = 30, .amplitude_px = 40, .wavelength_px = 200, .band_px = 10, .shadow_px = 20 };
+    rig.frame = 7;
+    _ = try rig.render(3.0);
+    try rig.target.readRgba(pixels);
+    try expect(!std.mem.eql(u8, pixels, old) and !std.mem.eql(u8, pixels, live), "the wavy wipe at 0.5 is one of the pictures", .{});
+    for ([_]f32{ 0, 1 }) |p| {
+        rig.wipe_settings.progress = p;
+        rig.frame = 7;
+        _ = try rig.render(3.0);
+        try rig.target.readRgba(pixels);
+        try expect(std.mem.eql(u8, pixels, if (p == 0) old else live), "the wavy wipe at {d} is not exact", .{p});
+    }
+    checks += 2;
+    // A released snapshot: the wipe is skipped and counted, the live frame shows.
+    rig.wipe_settings = .{ .progress = 0.5 };
+    rig.drawer.releaseSnapshot(0);
+    rig.frame = 7;
+    stats = try rig.render(3.0);
+    try rig.target.readRgba(pixels);
+    try expect(stats.frame_effects == 0 and stats.frame_effects_skipped == 1 and std.mem.eql(u8, pixels, live), "released snapshot: {d} drawn, {d} skipped", .{ stats.frame_effects, stats.frame_effects_skipped });
+    checks += 1;
+    // Prepared and captured again, warm: no allocation and no new target for 30 frames.
+    try rig.drawer.prepareSnapshot(0, .{ canvas_w, canvas_h });
+    try rig.captureOld(0.5);
+    _ = try rig.render(3.0);
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    const created = rig.drawer.ffx.created;
+    const post_created = rig.drawer.post.created;
+    for (0..30) |i| {
+        rig.wipe_settings.progress = @as(f32, @floatFromInt(i)) / 29;
+        const warm = try rig.render(3.0 + @as(f32, @floatFromInt(i)) / fps);
+        try expect(warm.frame_effects == 1, "warm frame {d}: the wipe was not drawn", .{i});
+    }
+    try expect(counter.allocations == allocations and counter.resize_index == resizes, "allocation while rendering with the wipe", .{});
+    try expect(rig.drawer.ffx.created == created and rig.drawer.post.created == post_created, "targets recreated", .{});
+    checks += 2;
+    std.debug.print("hdr-demo frame-wipe check: {d} checks passed on {s}; {d} shadow pixels darkened, {d} KiB of frame targets\n", .{ checks, rig.device.name(), darker, rig.drawer.ffx.bytes() / 1024 });
+}
+
 fn reinhardRef(c: f64, white: f64) u8 {
     const lin = std.math.pow(f64, c, 2.2);
     const mapped = lin * (1 + lin / (white * white)) / (1 + lin);
@@ -743,6 +949,7 @@ pub fn main(init: std.process.Init) !void {
     var check = false;
     var shockwave = false;
     var composite = false;
+    var frame_wipe = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -752,6 +959,8 @@ pub fn main(init: std.process.Init) !void {
             shockwave = true;
         } else if (std.mem.eql(u8, arg, "--composite")) {
             composite = true;
+        } else if (std.mem.eql(u8, arg, "--frame-wipe")) {
+            frame_wipe = true;
         } else if (std.mem.eql(u8, arg, "--shot") or std.mem.eql(u8, arg, "--video") or std.mem.eql(u8, arg, "--seconds") or std.mem.eql(u8, arg, "--variant")) {
             i += 1;
             if (i >= args.len) {
@@ -772,8 +981,10 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArguments;
         }
     }
+    if (check and frame_wipe) return runWipeCheck(init);
     if (check) return if (composite) runCompositeCheck(init) else if (shockwave) runFxCheck(init) else runCheck(init);
+    if (shot) |path| if (frame_wipe) return runWipeShot(init, path);
     if (shot) |path| return runShot(init, path, variant, shockwave, composite);
-    if (video) |path| return runVideo(init, path, seconds, variant, shockwave, composite);
+    if (video) |path| return runVideo(init, path, seconds, variant, shockwave, composite, frame_wipe);
     std.debug.print("{s}", .{usage});
 }

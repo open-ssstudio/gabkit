@@ -426,12 +426,19 @@ pub fn build(b: *std.Build) void {
     hdr_run.addPassthruArgs();
     hdr_run.stdio = .inherit;
     hdr_run.setCwd(b.path(".."));
-    b.step("hdr-demo", "Render the HDR post demo: hdr-demo -- [--shot out.png] [--video out.mp4 --seconds S] [--variant NAME] [--check]").dependOn(&hdr_run.step);
-    const hdr_check = b.addRunArtifact(executable(b, debug, "hdr-demo-check", "tools/hdr-demo.zig"));
+    b.step("hdr-demo", "Render the HDR post demo: hdr-demo -- [--shot out.png] [--video out.mp4 --seconds S] [--variant NAME] [--check] [--frame-wipe]").dependOn(&hdr_run.step);
+    const hdr_check_exe = executable(b, debug, "hdr-demo-check", "tools/hdr-demo.zig");
+    const hdr_check = b.addRunArtifact(hdr_check_exe);
     hdr_check.addArg("--check");
     hdr_check.stdio = .inherit;
     hdr_check.setCwd(b.path(".."));
     test_step.dependOn(&hdr_check.step);
+    // The frame stage's edge wipe over the same scene (X7).
+    const wipe_check = b.addRunArtifact(hdr_check_exe);
+    wipe_check.addArgs(&.{ "--frame-wipe", "--check" });
+    wipe_check.stdio = .inherit;
+    wipe_check.setCwd(b.path(".."));
+    test_step.dependOn(&wipe_check.step);
     // The skeletal animation demo (G3-2): headless, bakes a generated glTF with the baker and evaluates the clips. It builds
     // its own GabKit instance (the mesh baker and the animation runtime are off by default for a dependency) and needs no SDL.
     const anim_gabkit = b.dependency("gabkit", .{ .target = native.host.resolved_target.?, .optimize = .ReleaseSafe, .mesh = true, .anim3d = true });

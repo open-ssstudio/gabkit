@@ -59,6 +59,8 @@ The values scale with the screen: shorter sequences keep the ratios and the easi
   content itself: a mask's pose moves its whole subtree.
   - The cover's Y scale gives the flex.
   - Scrolling a wider wave texture inside the cover gives the drift.
+- **Whole-screen wipes are frame transitions.** A full-screen wipe from the old screen to the new one (straight, angled or wavy edge, band, shadow) is the renderer's `EdgeWipe`
+  frame effect, which sees the finished frame including the UI (host.md, "Frame transitions"); drive its `progress` with the beats above ("Wipe out", "Band open" with their `ease` names).
 - **Two-tone text split by an edge:** draw two copies, one under a mask and one under the same mask inverted. Text
   cannot be a mask. Soft masks nest at most 2 deep.
 - **Fade with paint tint, not `alpha`.** An `alpha` write re-emits geometry.
@@ -71,6 +73,7 @@ The values scale with the screen: shorter sequences keep the ratios and the easi
 
 ## Known gaps
 
-- A texture mask flexes only by scaling, so the wave reads as a scaled S rather than a travelling one. A procedural
-  wave band (amplitude, phase, stripes) in GabKit UI would remove this; it is not built.
+- Inside a UI tree, a texture mask flexes only by scaling, so the wave reads as a scaled S rather than a travelling one. A procedural
+  wave band (amplitude, phase, stripes) in GabKit UI would remove this; it is not built. For a whole-screen transition the renderer's
+  `EdgeWipe` frame effect has the procedural wave (amplitude, wavelength, phase), a band and a shadow.
 - Text cannot be a mask.

@@ -1809,14 +1809,15 @@ target, no digest value, and the frame is byte for byte what it was. The rendere
 can replace the composite ("Replace the composite", at the end of this section).
 
 **Stages.** The chain is the world pass, **`hdr_scene`** (the built-in depth of field first, then the game's effects, the built-in bloom last), **`hdr_pre_composite`**, the composite,
-**`ldr`**, the pixel-art upscale (or, with a `final` effect, the upscale or copy to the drawable's size), **`final`**.
+**`ldr`**, the pixel-art upscale (or, with a `final` effect, the upscale or copy to the drawable's size), **`final`**, then every layer after the bracket (the UI), then the **frame** stage ([Frame transitions](#frame-transitions)).
 
 | Stage | Reads and writes | Why there |
 |---|---|---|
 | `hdr_scene` | the world colour, world target size, RGBA16F (HDR) or RGBA8 | before the built-in bloom (it has the last `order` of the stage), so the bloom follows a distortion or a tint; after the built-in depth of field (the first); not seen by the 2D lights' multiply (inside the world pass) |
 | `hdr_pre_composite` | the same | after the bloom's passes, before the composite: the composite (exposure, tonemap, grade, vignette, flash, grain, posterize) still applies |
 | `ldr` | the tonemapped RGBA8 picture at the drawable's size (the low-res world's size in pixel-art mode) | after the composite; the composite then draws into the RGBA8 look target in place of the primary target, at the same size and with the same grain and dither as without effects, and the primary pass copies it 1:1 |
-| `final` | RGBA8 at the drawable's size | the post bracket's final world image: after the pixel-art upscale, below any UI layer drawn after the bracket (the UI is not in it). Outside pixel-art mode it shares the `ldr` targets; in pixel-art mode a scaling pass runs first. A frame-level stage after the last layer is planned (X7), not built |
+| `final` | RGBA8 at the drawable's size | the post bracket's final world image: after the pixel-art upscale, below any UI layer drawn after the bracket (the UI is not in it). Outside pixel-art mode it shares the `ldr` targets; in pixel-art mode a scaling pass runs first. The frame stage below is the one that sees the UI |
+| `frame` (`Stage.frame`) | RGBA8 (or the swapchain's format) at the drawable's size: the whole frame, UI included | after the last layer; listed on `Frame.frame_effects`, not on `PostParams.effects` (see [Frame transitions](#frame-transitions)) |
 
 Within a stage effects run by `order` (lower first), then list position. The composite stays one fused pass; effects run around it, never inside it.
 
@@ -1906,6 +1907,75 @@ the HDR format slot, targets by mode), the skip stat, zero allocation over 64 wa
 copy-only effect that must read back byte for byte as the frame without it in every stage, for a plain, an RGBA8, a pixel-art and a `scale = 0.5` post, and with depth of field.
 It also holds the built-in effects: a game-owned `Bloom` against the sugar in every mode, the `QuickBloom` replacement and its skip when unprepared, the levels following the
 drawable, `Config.scale` and HDR with zero allocation over 64 warm frames, the up passes' accumulation on a flat field, and the import check of `defaults/`.
+
+#### Frame transitions
+
+`Frame.frame_effects` (`[]const gpu.FrameEffect`, default empty) is a stage **after the last layer**: it sees the finished frame, UI included, which no `PostParams` effect can
+(`final` stops at the end of the post bracket). It is made for screen transitions (a wipe from the old screen to the new one) and any whole-frame effect (a flash, a
+vignette, a screen-space distortion). A `FrameEffect` is `{ owner, settings, tag, vtable, order: i16 }`, built with `hookpost.frameEffect(M, owner, settings, order)`; `M` is
+an effect module exactly as above (`Settings`, `accept`, `ensure`, `draw`; `PassParams.input` is the frame so far, `target` what to write, `size` the drawable's, `format_slot`
+rgba8 or swapchain). Written against the public hook files only, like the bloom.
+
+**Placement and targets.** With a non-empty list (or a queued capture) the layers draw into a **frame target** at the drawable's size in the primary target's format (the
+swapchain's format for `present`, RGBA8 for `render(Offscreen)`, so the pipelines of the swapchain and rgba8 slots serve it). The effects run by `order` (lower first), then list position, each reading what
+the one before wrote; the last writes the primary or swapchain target, every pixel, and effects in between ping-pong between the frame target and a partner. Any effect that gives up
+(returns false, or is skipped as below) leaves the chain's picture unchanged, and if nothing wrote the target a pixel-exact copy does, so **the output is always written**. The
+targets are created only for a frame that uses the stage, at the frame boundary (`Drawer.prepareFrameEffect`, `warm`, or the start of the frame), kept while the stage is used, and released once
+on the first frame that does not use it. A target a prepare call made waits for its first use. With an empty list and no capture there is no target, no pass, no digest value, and the frame
+is byte for byte what it was (the identity test and the 31-shot comparison). `present` and `render(Offscreen)` share the path; a `HeadlessDrawer` takes the same list, hashes the records and
+counts `Stats.frame_effects` for the effects that accept (it predicts no passes).
+
+**The frame snapshot.** `drawer.prepareSnapshot(slot, .{ w, h })` (slots `0` to `gpu.snapshot_slots - 1`, `error.BadSnapshotSlot` past that) makes an RGBA8 texture at a frame boundary (R1: nothing is created while a
+frame records), `drawer.captureFrame(slot)` asks for the frame **at the end of the next frame**: the layers' picture, before the frame effects, so a transition's "old screen" is exactly what the
+player saw (`error.SnapshotNotPrepared` for a slot with no texture). It is written by a render pass with the renderer's pixel-exact copy shader, not a texture-to-texture copy, so a BGRA swapchain
+format is not reinterpreted. `drawer.releaseSnapshot(slot)` is the game's to call (and `Drawer.deinit` releases what is left); the drawer never frees a snapshot on its own. Effects get the
+snapshots in `PassParams.snapshots` (`null` for a slot that is empty, never captured or not the frame's size), so a custom effect reads the old picture the same way the built-in does.
+The headless drawer has the same four calls and only tracks them.
+
+**Resize.** The frame target follows the drawable's size and format at every frame boundary (it is remade there, never mid-frame). A snapshot keeps the size it was made at. When the drawable's size
+differs from a snapshot's, the snapshot is **not offered**: an effect that needs it is skipped and counted (`Stats.frame_effects_skipped`), the live frame shows, and a capture still pending for it
+is dropped and counted (`Stats.frame_captures_skipped`). The game decides what a resize means for a running transition (usually: end it); to continue, call `prepareSnapshot(slot, new_size)` again
+(it replaces the texture, its capture gone) and `captureFrame` again. An effect that was not prepared (`prepareFrameEffect`, `error.PostPreparedWhileComposing` while composing),
+or whose snapshot was released, is likewise skipped and counted, never created while recording.
+
+**Stats and digest.** `Stats.frame_effects`, `frame_effects_skipped`, `frame_captures`, `frame_captures_skipped` and `frame_passes` (the stage's render passes: the captures', the effects' and the last copy;
+not in `Stats.passes`). `Stats.texture_bytes_resident` includes the frame targets, not the snapshots (the game's, `4 * w * h` bytes each). The digest adds the effects' tag, order and records only when the list is non-empty.
+
+**`EdgeWipe`** (`gpu.edgewipe_effect.EdgeWipe`, `host/src/gpu/defaults/edgewipe.zig`, `host/shaders/post-edgewipe.frag`; `EdgeWipe.order` is **0**: lower orders run before it, so a vignette at
+order 10 is drawn over the transition, a flash at -10 is part of the picture the wipe reveals). It imports the public hook files only (a test enforces it). `Settings`:
+
+| Field | Meaning |
+|---|---|
+| `progress` | 0 to 1, live frame over the snapshot (`reverse` false: 0 is the snapshot, 1 the live frame) or the snapshot over the live frame (`reverse` true: 0 is the live frame). The game's value, not eased here |
+| `snapshot` | the slot of the other picture |
+| `angle_deg` | the edge's direction of travel, clockwise from "left to right" (0 left to right, 90 top to bottom); the edge is perpendicular |
+| `amplitude_px`, `wavelength_px`, `phase` | a procedural sine wave on the edge (amplitude 0 is a straight edge); animate `phase` for a travelling wave |
+| `band_px`, `band_color`, `band_strip` | a band on the revealing layer's edge, solid colour or the owner's `strip` texture (the game's, the strip repeats along the edge, its height spans the band; `band_color`'s alpha is its opacity) |
+| `shadow_px`, `shadow_alpha` | a soft drop shadow of the revealing layer onto the one below, quadratic falloff |
+
+Every setting is sanitized in `accept` (NaN and infinities fall back to the default, ranges are clamped). The edge's travel includes the wave's, the band's and the shadow's room, so progress 0 and 1 show the snapshot
+and the live frame **exactly** (byte for byte), and at 0.5 with a straight edge at angle 0 the left half is the live frame and the right half the snapshot.
+
+**Easing is the game's job.** Drive `progress` from a GabKit motion (`motion.ease` names) and pass the eased value each frame: the result-screen sequence of
+[ui-motion-standard.md](ui-motion-standard.md) is "Wipe out 0.15 in_out_quad" (progress 0 to a sliver) then "Band open 0.30 out_cubic" (from the sliver to 1). Capture the old screen the frame the
+transition starts, switch the game to the new screen on the same frame, and drive `progress` until it reaches 1; then drop the effect and `releaseSnapshot`.
+
+```zig
+var wipe: gpu.edgewipe_effect.EdgeWipe = .{};
+var wipe_settings: gpu.edgewipe_effect.EdgeWipe.Settings = .{ .band_px = 12, .band_color = .{ 1, 0.9, 0.5, 1 }, .shadow_px = 36 };
+const wipe_fx = wipe.effect(&wipe_settings);
+// at a frame boundary, once:
+try drawer.prepareFrameEffect(wipe_fx, .{ .drawable = .{ w, h } });
+try drawer.prepareSnapshot(0, .{ w, h });
+// the frame the transition starts, on the old screen:
+try drawer.captureFrame(0);
+// then, on the new screen each frame:
+wipe_settings.progress = eased;           // the game's motion
+const frame: gpu.Frame = .{ .layers = layers, .frame_effects = &.{wipe_fx} };
+```
+
+`zig build hdr-demo -- --frame-wipe [--shot FILE.png | --video FILE.mp4 --seconds S | --check]` runs it over the HDR demo (`--check` asserts progress 0, 0.5 and 1, the band and the shadow, the capture frame's
+identity, the skip when the snapshot is released, and zero allocation); `host/tests/frame_transitions.zig` covers the identity, the pixels, the chain order, the failure paths, the resize, the lifecycle, zero allocation over 64 warm frames and the sanitized settings.
 
 #### Replace the composite
 
