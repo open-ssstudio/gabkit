@@ -5226,3 +5226,60 @@ pub const State = struct {
         return scene.draws_end - scene.draws_begin;
     }
 };
+
+test "pooled static caster records retain each node transform across shadow views" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var drawer = try host.gpu.HeadlessDrawer.initWith(a, .{ .max_quads = 16 }, .{ .wading_clip = true });
+    defer drawer.deinit();
+    const positions = [3][3]f32{ .{ -0.5, -0.5, 0 }, .{ 0.5, -0.5, 0 }, .{ 0, 0.5, 0 } };
+    const stride = gk_mesh.format.vertex_stride;
+    var vertices: [positions.len * stride]u8 = @splat(0);
+    for (positions, 0..) |position, i| {
+        for (position, 0..) |coord, axis| std.mem.writeInt(u32, vertices[i * stride + axis * 4 ..][0..4], @bitCast(coord), .little);
+    }
+    const nodes = [_]gk_mesh.write.NodeIn{
+        .{ .mesh = 0, .translation = .{ -1, 0, 0 } },
+        .{ .mesh = 0, .translation = .{ 0, 0.5, 0 } },
+        .{ .mesh = 0, .translation = .{ 1, 0, 0.5 } },
+    };
+    const bytes = try gk_mesh.write.build(a, .{
+        .nodes = &nodes,
+        .meshes = &.{.{ .first_primitive = 0, .primitive_count = 1 }},
+        .primitives = &.{.{ .vertices = &vertices, .indices = .{ .u16 = &.{ 0, 1, 2 } } }},
+    });
+    defer a.free(bytes);
+    const mesh = try drawer.loadMesh(bytes, null);
+    const inst: Instance = .{ .mesh = mesh, .world = Mat4.translation(Vec3.unit_y), .wade = true };
+    var camera = Camera.perspective(0.9, 1, 0.1, 30, .metal);
+    camera.lookAt(Vec3.init(0, 8, 10), Vec3.zero, Vec3.unit_y);
+    const lights = [_]Light{
+        .{ .kind = .spot, .position = .{ -0.5, 5, 0 }, .range = 10, .shadow = true },
+        .{ .kind = .spot, .position = .{ 0.5, 5, 0 }, .range = 10, .shadow = true },
+    };
+    _ = try drawer.prepare(256, 256, .{ .layers = &.{.{ .scene3d = .{
+        .camera = camera,
+        .instances = &.{inst},
+        .lighting = .{ .sun = null },
+        .lights = &lights,
+        .shadows = .{ .spots = lights.len, .points = 0, .light_resolution = 64 },
+        .clip_height = 0.75,
+    } }} });
+
+    const state = &drawer.inner.scene;
+    const prims = state.meshRec(mesh).?.prims;
+    try testing.expectEqual(nodes.len, prims.len);
+    try testing.expectEqual(lights.len, state.shadow_views.items.len);
+    for (state.shadow_views.items) |view| {
+        const draws = state.shadow_draws.items[view.draws_begin..view.draws_end];
+        try testing.expectEqual(prims.len, draws.len);
+        for (draws, prims, 0..) |d, *prim, i| {
+            try testing.expectEqual(i, d.prim);
+            try testing.expectEqual(@as(u32, 1), d.count);
+            const record = &state.records.items[state.caster_indices.items[d.first]];
+            const expected = State.recordOf(&inst, prim, true);
+            try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(record));
+        }
+    }
+    try testing.expectEqual(prims.len * @sizeOf(Record), state.stats.shadow_record_bytes);
+}

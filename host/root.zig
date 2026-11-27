@@ -198,6 +198,7 @@ test {
     _ = @import("tests/ao3d.zig");
     _ = @import("tests/wet3d.zig");
     _ = @import("tests/wade3d.zig");
+    _ = @import("src/gpu/scene3d.zig");
     _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/wet3d.zig");
     _ = @import("src/gpu/post.zig");
