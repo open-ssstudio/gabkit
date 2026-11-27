@@ -513,7 +513,7 @@ const PipeSet = struct {
 
 /// Per-frame counts of fog scenes, non-indexed draws, FX draws, and `fx_fallbacks` for scenes that drew plain fog after an FX pipeline failed.
 /// The light counts cover scenes with positive diffuse or glow gains and count submitted, selected (up to `fog_max_lights` per scene),
-/// and discarded lights. `fx_prepare_failures` counts individual FX pipeline creation failures in `prepare` over the effect's lifetime.
+/// and discarded lights. `fx_prepare_failures` counts individual FX pipeline creation failures during pre-warm over the effect's lifetime.
 pub const Stats = struct {
     scenes: u32 = 0,
     unindexed: u32 = 0,
@@ -527,11 +527,13 @@ pub const Stats = struct {
 
 /// The ground fog effect: owns the noise texture, the samplers, the index buffers and the pipelines. **One per drawer** (its objects belong to one GPU
 /// device: `ensure` asserts the device does not change, and `stats` answers for that drawer only); it must not
-/// move once a frame holds `effect()`. `prepare` builds everything ahead of the first frame; without it the first fogged frame builds it at the
+/// move once a frame holds `effect()` or after `listenFormats`. `prepare` builds everything ahead of the first frame; without it the first fogged frame builds it at the
 /// frame boundary.
 pub const GroundFogEffect = struct {
     a: std.mem.Allocator,
     device: ?hooks.Device = null,
+    prepared_drawer: ?*gpu.Drawer = null,
+    listened_owner: ?*anyopaque = null,
     /// The pipelines some frame has needed (bit `k` of `PipeSet.pipes`: 0 plain, 1 with the sun shadow, 2 FX, 3 FX with the sun shadow), and what `ensure` built: the noise texture, the 1 x 1
     /// disturbance texture a simulation will replace and the samplers (all together or not at all), and the index buffers of the grid
     /// resolutions `prepare` was given (`res` 0: free).
@@ -560,6 +562,8 @@ pub const GroundFogEffect = struct {
 
     /// Frees the GPU objects. Wait for the drawer first (`Drawer.wait`): frames in flight may still use them.
     pub fn deinit(g: *GroundFogEffect) void {
+        std.debug.assert(g.listened_owner == null or g.listened_owner == @as(*anyopaque, g));
+        g.unlistenFormats();
         if (g.device) |device| {
             for (&g.sets) |*set| set.release(device);
             for (g.samplers) |s| if (s) |x| sdl.SDL_ReleaseGPUSampler(device.handle, x);
@@ -576,7 +580,7 @@ pub const GroundFogEffect = struct {
         return .{ .owner = g, .settings = settings, .tag = hooks.typeTag(GroundFog3d), .vtable = &vtable };
     }
 
-    /// This frame's counters and the lifetime count of FX pipeline creation failures in `prepare`.
+    /// This frame's counters and the lifetime count of FX pipeline creation failures in `prepare` or a format notification.
     pub fn stats(g: *const GroundFogEffect, drawer: *const gpu.Drawer) Stats {
         if (g.device) |d| if (d.handle != drawer.device.handle) return .{};
         return if (g.counted == drawer.scene3dStats().frame) g.counts else .{ .fx_prepare_failures = g.counts.fx_prepare_failures };
@@ -584,11 +588,16 @@ pub const GroundFogEffect = struct {
 
     /// Builds what scenes with this effect need, now: the noise texture, an index buffer for each of `hint.resolutions` (a scene with another
     /// resolution draws non-indexed) and the pipelines (with the sun shadow when `hint.shadows`; call `prepareLights` for its atlas), so the first
-    /// fogged frame creates nothing (docs/3d.md "Ground fog (G3-4d)"). It calls `prepare3d` first; call it again after the swapchain format is
-    /// known if the first call ran before the window's first frame. Frame boundary only (`error.Scene3dPreparedWhileComposing`); idempotent;
+    /// fogged frame creates nothing (docs/3d.md "Ground fog (G3-4d)"). It calls `prepare3d` first. Opt in with `listenFormats` to pre-warm formats built later.
+    /// Without a listener, call `prepare` again after the swapchain format is known if the first call ran before the window's first frame.
+    /// Frame boundary only (`error.Scene3dPreparedWhileComposing`); idempotent;
     /// a no-op on a headless drawer. Failed optional FX pipelines are counted in `stats` and retried when their target format changes.
     pub fn prepare(g: *GroundFogEffect, drawer: *gpu.Drawer, hint: GroundFogHint) !void {
-        if (drawer.headless) return;
+        std.debug.assert(g.prepared_drawer == null or g.prepared_drawer == drawer);
+        if (drawer.headless) {
+            g.prepared_drawer = drawer;
+            return;
+        }
         g.mask |= if (hint.shadows) 3 else 1;
         if (hint.fx) g.mask |= if (hint.shadows) 12 else 4;
         var n: usize = 0;
@@ -603,6 +612,49 @@ pub const GroundFogEffect = struct {
             g.wanted = @splat(0);
         }
         try drawer.prepareSceneEffect(g, ensure, hint.viewport);
+        g.prepared_drawer = drawer;
+    }
+
+    /// After `prepare`, opt in to pre-warming this effect's known variants when the drawer announces a format.
+    /// `ensure` stays authoritative. After `Drawer.warm` with `swapchain_format` and no frame, an offscreen render may still poll an older
+    /// scene3d swapchain format. Rebuilding that slot can waste the pre-warm. The offscreen target still draws with its own format.
+    /// Keep this object at a stable address and the drawer alive until `deinit` or `unlistenFormats`.
+    /// Frame boundary only. Returns the drawer's registration errors. Registering twice is a no-op.
+    pub fn listenFormats(g: *GroundFogEffect) !void {
+        std.debug.assert(g.prepared_drawer != null);
+        if (g.listened_owner != null) return;
+        const owner: *anyopaque = g;
+        try g.prepared_drawer.?.addFormatListener(.{ .owner = owner, .notify = notifyFormats });
+        g.listened_owner = owner;
+    }
+
+    /// Unregisters the listener and keeps the cached pipelines. Safe to call more than once.
+    pub fn unlistenFormats(g: *GroundFogEffect) void {
+        const owner = g.listened_owner orelse return;
+        std.debug.assert(owner == @as(*anyopaque, g));
+        g.prepared_drawer.?.removeFormatListener(owner);
+        g.listened_owner = null;
+    }
+
+    fn notifyFormats(owner: *anyopaque, p: *const gpu.hook.FormatChange) anyerror!void {
+        const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
+        var first_error: ?anyerror = null;
+        for (p.formats, 0..) |format, i| {
+            if (!p.slotBuilt(i)) continue;
+            g.ensureSlot(p.device, &g.sets[i], format, true) catch |err| {
+                if (first_error == null) first_error = err;
+            };
+        }
+        if (first_error) |err| return err;
+    }
+
+    /// The number of cached pipelines across all target slots.
+    pub fn pipelineCount(g: *const GroundFogEffect) u32 {
+        var n: u32 = 0;
+        for (g.sets) |set| {
+            for (set.pipes) |pipe| n += @intFromBool(pipe != null);
+        }
+        return n;
     }
 
     fn count(g: *GroundFogEffect, frame: u64) *Stats {
@@ -792,43 +844,46 @@ pub const GroundFogEffect = struct {
             g.zero = zero;
             g.samplers = .{ repeat, clamped };
         }
-        for (&g.sets, p.formats) |*set, format| {
-            // The swapchain's format can change: the slot's pipelines are for the old one.
-            if (set.format != format) {
-                set.release(device);
-                set.* = .{ .format = format };
-            }
-            if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
-            var missing = false;
-            for (set.pipes, 0..) |pipe, k| missing = missing or (pipe == null and (g.mask & ~set.failed_fx) & (@as(u8, 1) << @intCast(k)) != 0);
-            if (!missing) continue;
-            hooks.Guard.pipelineCreation();
-            // The vertex shader of the plain variants and of the FX ones (the same uniform block, the FX one with the appended block).
-            var vertex: [2]?*sdl.SDL_GPUShader = .{ null, null };
-            defer for (vertex) |v| if (v) |x| sdl.SDL_ReleaseGPUShader(device.handle, x);
-            const fragments = [4][2][]const u8{ shaders.ground_fog, shaders.ground_fog_lit, shaders.ground_fog_fx, shaders.ground_fog_fx_lit };
-            for (fragments, 0..) |files, k| {
-                const bit = @as(u8, 1) << @intCast(k);
-                if (set.pipes[k] != null or (g.mask & ~set.failed_fx & bit) == 0) continue;
-                const fx = k >> 1;
-                const pipeline = if (builtin.is_test and fx != 0 and g.inject_fx_failures > 0) failed: {
-                    g.inject_fx_failures -= 1;
-                    break :failed error.InjectedFxPipelineFailure;
-                } else buildPipeline(device, &vertex[fx], files, format, fx != 0, @intCast(k & 1));
-                set.pipes[k] = pipeline catch |err| {
-                    if (fx == 0) return err;
-                    set.failed_fx |= bit;
-                    if (g.preparing) g.counts.fx_prepare_failures += 1;
-                    continue;
-                };
-            }
-        }
+        for (&g.sets, p.formats) |*set, format| try g.ensureSlot(device, set, format, g.preparing);
         if (g.preparing) for (&g.wanted) |*res| {
             if (res.* == 0) continue;
             const wanted = res.*;
             res.* = 0;
             try g.ensureGrid(device, wanted);
         };
+    }
+
+    fn ensureSlot(g: *GroundFogEffect, device: hooks.Device, set: *PipeSet, format: sdl.SDL_GPUTextureFormat, preparing: bool) !void {
+        // An inactive HDR slot retains its pipelines. Replace them only when a valid format differs.
+        if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return;
+        // The swapchain's format can change: the slot's pipelines are for the old one.
+        if (set.format != format) {
+            set.release(device);
+            set.* = .{ .format = format };
+        }
+        var missing = false;
+        for (set.pipes, 0..) |pipe, k| missing = missing or (pipe == null and (g.mask & ~set.failed_fx) & (@as(u8, 1) << @intCast(k)) != 0);
+        if (!missing) return;
+        hooks.Guard.pipelineCreation();
+        // The vertex shader of the plain variants and of the FX ones (the same uniform block, the FX one with the appended block).
+        var vertex: [2]?*sdl.SDL_GPUShader = .{ null, null };
+        defer for (vertex) |v| if (v) |x| sdl.SDL_ReleaseGPUShader(device.handle, x);
+        const fragments = [4][2][]const u8{ shaders.ground_fog, shaders.ground_fog_lit, shaders.ground_fog_fx, shaders.ground_fog_fx_lit };
+        for (fragments, 0..) |files, k| {
+            const bit = @as(u8, 1) << @intCast(k);
+            if (set.pipes[k] != null or (g.mask & ~set.failed_fx & bit) == 0) continue;
+            const fx = k >> 1;
+            const pipeline = if (builtin.is_test and fx != 0 and g.inject_fx_failures > 0) failed: {
+                g.inject_fx_failures -= 1;
+                break :failed error.InjectedFxPipelineFailure;
+            } else buildPipeline(device, &vertex[fx], files, format, fx != 0, @intCast(k & 1));
+            set.pipes[k] = pipeline catch |err| {
+                if (fx == 0) return err;
+                set.failed_fx |= bit;
+                if (preparing) g.counts.fx_prepare_failures += 1;
+                continue;
+            };
+        }
     }
 
     fn buildPipeline(device: hooks.Device, vertex: *?*sdl.SDL_GPUShader, files: [2][]const u8, format: sdl.SDL_GPUTextureFormat, fx: bool, lit: u32) !*sdl.SDL_GPUGraphicsPipeline {

@@ -64,6 +64,7 @@ test {
     _ = ground_fog;
     _ = rain;
     _ = @import("tests/env3d/ground_fog3d.zig");
+    _ = @import("tests/env3d/format_prewarm.zig");
     _ = @import("tests/env3d/rain3d.zig");
     _ = @import("tests/env3d/field3d.zig");
 }

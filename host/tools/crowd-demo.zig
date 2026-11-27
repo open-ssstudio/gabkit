@@ -1517,14 +1517,18 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         demo.rain.?.look = rain_look;
         // The lit pipelines the rain's scene draws through, and the occlusion map and the streak pipelines, before the first frame.
         try drawer.prepareLights(.{ .sun = true, .skinned = true, .vat = true });
-        try demo.rain.?.fx.prepare(&drawer, .{ .resolution = 1024 }); // the occlusion map and the streak pipelines
+        try demo.rain.?.fx.prepare(&drawer, .{ .resolution = 1024, .fog = fog });
+        try demo.rain.?.fx.listenFormats();
     }
     const world_px = drawer.worldPixels(w, h);
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
     if (thick) try drawer.prepareLights(.{ .shadows = thick_shadows, .skinned = true, .vat = true });
     if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
-    if (ground) try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} }); // the noise, samplers, both pipelines and the sampled depth before the first frame
+    if (ground) {
+        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} });
+        try demo.gfx.listenFormats();
+    }
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
     switch (chosen) {
         .shot => |path| {

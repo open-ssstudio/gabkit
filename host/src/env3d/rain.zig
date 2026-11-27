@@ -373,10 +373,12 @@ pub const Hint = struct {
 };
 
 /// The rain effect: owns the streak and splash pipelines. **One per drawer** (its objects belong to one GPU device: `ensure` asserts the device does
-/// not change, and `stats` answers for that drawer only); it must not move once a frame holds `effect()`. `prepare` builds everything ahead
+/// not change, and `stats` answers for that drawer only); it must not move once a frame holds `effect()` or after `listenFormats`. `prepare` builds everything ahead
 /// of the first frame; without it the first rainy frame builds the pipelines at the frame boundary.
 pub const RainEffect = struct {
     device: ?hooks.Device = null,
+    prepared_drawer: ?*gpu.Drawer = null,
+    listened_owner: ?*anyopaque = null,
     /// The pipelines some frame (or `prepare`) has asked for: bit 0 plain, bit 1 fogged.
     mask: u8 = 0,
     /// By the renderer's slot (`EnsureParams.formats`).
@@ -390,6 +392,8 @@ pub const RainEffect = struct {
 
     /// Frees the GPU objects. Wait for the drawer first (`Drawer.wait`): frames in flight may still use them.
     pub fn deinit(r: *RainEffect) void {
+        std.debug.assert(r.listened_owner == null or r.listened_owner == @as(*anyopaque, r));
+        r.unlistenFormats();
         if (r.device) |device| for (&r.sets) |*set| set.release(device);
         r.* = undefined;
     }
@@ -407,13 +411,52 @@ pub const RainEffect = struct {
 
     /// Builds the pipelines for every built target format (the fogged ones with `hint.fog`) and the occlusion map at `hint.resolution`, now, so
     /// the first rainy frame creates nothing. A rainy scene draws through the lit pipelines: call `prepareLights` for them. It calls `prepare3d`
-    /// first; call it again after the swapchain format is known if the first call ran before the window's first frame. Frame boundary only
-    /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer.
+    /// first. Opt in with `listenFormats` to pre-warm formats built later. Without a listener, call `prepare` again after the swapchain
+    /// format is known if the first call ran before the window's first frame. Frame boundary only (`error.Scene3dPreparedWhileComposing`);
+    /// idempotent and a no-op on a headless drawer.
     pub fn prepare(r: *RainEffect, drawer: *gpu.Drawer, hint: Hint) !void {
-        if (drawer.headless) return;
+        std.debug.assert(r.prepared_drawer == null or r.prepared_drawer == drawer);
+        if (drawer.headless) {
+            r.prepared_drawer = drawer;
+            return;
+        }
         r.mask |= if (hint.fog) 3 else 1;
         try drawer.prepareSceneEffect(r, ensure, .{ 0, 0 });
         if (hint.resolution != 0) try drawer.prepareOcclusion(hint.resolution);
+        r.prepared_drawer = drawer;
+    }
+
+    /// After `prepare`, opt in to pre-warming this effect's known variants when the drawer announces a format.
+    /// `ensure` stays authoritative. After `Drawer.warm` with `swapchain_format` and no frame, an offscreen render may still poll an older
+    /// scene3d swapchain format. Rebuilding that slot can waste the pre-warm. The offscreen target still draws with its own format.
+    /// Keep this object at a stable address and the drawer alive until `deinit` or `unlistenFormats`.
+    /// Frame boundary only. Returns the drawer's registration errors. Registering twice is a no-op.
+    pub fn listenFormats(r: *RainEffect) !void {
+        std.debug.assert(r.prepared_drawer != null);
+        if (r.listened_owner != null) return;
+        const owner: *anyopaque = r;
+        try r.prepared_drawer.?.addFormatListener(.{ .owner = owner, .notify = notifyFormats });
+        r.listened_owner = owner;
+    }
+
+    /// Unregisters the listener and keeps the cached pipelines. Safe to call more than once.
+    pub fn unlistenFormats(r: *RainEffect) void {
+        const owner = r.listened_owner orelse return;
+        std.debug.assert(owner == @as(*anyopaque, r));
+        r.prepared_drawer.?.removeFormatListener(owner);
+        r.listened_owner = null;
+    }
+
+    fn notifyFormats(owner: *anyopaque, p: *const gpu.hook.FormatChange) anyerror!void {
+        const r: *RainEffect = @ptrCast(@alignCast(owner));
+        var first_error: ?anyerror = null;
+        for (p.formats, 0..) |format, i| {
+            if (!p.slotBuilt(i)) continue;
+            r.ensureSlot(p.device, &r.sets[i], format) catch |err| {
+                if (first_error == null) first_error = err;
+            };
+        }
+        if (first_error) |err| return err;
     }
 
     /// The pipelines built so far (streaks and splashes, plain and fogged, over every format slot): constant once `prepare` has run for the
@@ -534,28 +577,31 @@ pub const RainEffect = struct {
         if (r.mask == 0) return;
         if (r.device) |d| std.debug.assert(d.handle == device.handle); // one effect object per drawer
         r.device = device;
-        for (&r.sets, p.formats) |*set, format| {
-            // The swapchain's format can change: the slot's pipelines are for the old one.
-            if (set.format != format) {
-                set.release(device);
-                set.* = .{ .format = format };
-            }
-            if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
-            for (0..2) |fog| {
-                if (r.mask & (@as(u8, 1) << @intCast(fog)) == 0) continue;
-                if (set.streak[fog] != null and set.splash[fog] != null) continue;
-                hooks.Guard.pipelineCreation();
-                // The occlusion map is a vertex-stage sampler.
-                const vs_streak = try hooks.shader(device, shaders.rain_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 1, 1, 0);
-                defer sdl.SDL_ReleaseGPUShader(device.handle, vs_streak);
-                const vs_splash = try hooks.shader(device, shaders.splash_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 1, 1, 0);
-                defer sdl.SDL_ReleaseGPUShader(device.handle, vs_splash);
-                // The fogged fragment shader samples the fog volume and takes FogApply behind the classic fog block.
-                const fs = try hooks.shader(device, if (fog == 1) shaders.rain_fog else shaders.rain, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, @intCast(fog), 1 + @as(u32, @intCast(fog)), 0);
-                defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-                if (set.streak[fog] == null) set.streak[fog] = try createPipeline(device, vs_streak, fs, format);
-                if (set.splash[fog] == null) set.splash[fog] = try createPipeline(device, vs_splash, fs, format);
-            }
+        for (&r.sets, p.formats) |*set, format| try r.ensureSlot(device, set, format);
+    }
+
+    fn ensureSlot(r: *RainEffect, device: hooks.Device, set: *PipeSet, format: sdl.SDL_GPUTextureFormat) !void {
+        // An inactive HDR slot retains its pipelines. Replace them only when a valid format differs.
+        if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return;
+        // The swapchain's format can change: the slot's pipelines are for the old one.
+        if (set.format != format) {
+            set.release(device);
+            set.* = .{ .format = format };
+        }
+        for (0..2) |fog| {
+            if (r.mask & (@as(u8, 1) << @intCast(fog)) == 0) continue;
+            if (set.streak[fog] != null and set.splash[fog] != null) continue;
+            hooks.Guard.pipelineCreation();
+            // The occlusion map is a vertex-stage sampler.
+            const vs_streak = try hooks.shader(device, shaders.rain_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 1, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, vs_streak);
+            const vs_splash = try hooks.shader(device, shaders.splash_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 1, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, vs_splash);
+            // The fogged fragment shader samples the fog volume and takes FogApply behind the classic fog block.
+            const fs = try hooks.shader(device, if (fog == 1) shaders.rain_fog else shaders.rain, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, @intCast(fog), 1 + @as(u32, @intCast(fog)), 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            if (set.streak[fog] == null) set.streak[fog] = try createPipeline(device, vs_streak, fs, format);
+            if (set.splash[fog] == null) set.splash[fog] = try createPipeline(device, vs_splash, fs, format);
         }
     }
 
