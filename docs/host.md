@@ -316,7 +316,7 @@ An unknown `--gk-*` flag exits with code 2.
 | Flag | Effect |
 |---|---|
 | `--gk-script <file.zon>` | Run the script (format below). Implies a fixed step at `Config.hz`. |
-| `--gk-headless` | Offscreen video and dummy audio: no window is shown. On Linux it also selects Mesa lavapipe (a software Vulkan driver) when `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` are unset and its ICD is installed, because the offscreen window's swapchain needs a headless-capable device and pixels then match on every machine. Needs the offscreen video backend, which the Linux desktop build includes. |
+| `--gk-headless` | Offscreen video and dummy audio: no window is shown. On Linux it also selects Mesa lavapipe (a software Vulkan driver) when `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` are unset and its ICD is installed, because the offscreen window's swapchain needs a headless-capable device and pixels then match on every machine. Needs the offscreen video backend, which the Linux desktop build includes. On macOS, Metal needs a Cocoa window, so headless runs use the Cocoa driver with a hidden window at one pixel per point (no Retina doubling, so scripted coordinates match other platforms); `sdl.GK_HEADLESS_VIDEO_DRIVER` names the driver per platform. |
 | `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. |
 | `--gk-seed <u64>` | Exposed as `ctx.agent_seed`; overrides the script's `.seed`. Decimal or `0x` hex. |
 | `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). |
@@ -1045,8 +1045,9 @@ cannot leave the frame half accounted.
 SDL's default assertion handler prompts on stdin or in a message box, which hangs a test or a `--check` / `--shot` /
 `--video` run that nobody answers (SDL GPU debug mode asserts on a viewport or scissor outside the target, for one). In
 debug builds `Device.init` calls `gpu.device.failFastAssertions()`, which installs one handler for the process: when
-there is no window or the video driver is `offscreen` or `dummy` it logs the failed condition, file and line to stderr
-and aborts; with a window open it defers to SDL's default, so an interactive debug run still shows the box. Release
+the video driver is `offscreen` or `dummy`, or no window is visible (macOS headless runs use hidden Cocoa windows), it
+logs the failed condition, file and line to stderr and aborts; with a window visible it defers to SDL's default, so an
+interactive debug run still shows the box (a debug run whose windows are all hidden aborts instead). Release
 builds leave SDL's handler alone.
 
 ### SDL Vulkan patch

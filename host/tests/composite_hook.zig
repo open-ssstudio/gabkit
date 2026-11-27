@@ -1136,7 +1136,7 @@ test "a presented frame draws the override in the swapchain's slot and format (s
     var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var rig = try Rig.init(&counter, .{ .quality = .medium, .hdr = true });
     defer rig.deinit();
-    const window = sdl.SDL_CreateWindow("composite", picture, picture, 0) orelse return error.SkipZigTest;
+    const window = sdl.SDL_CreateWindow("composite", picture, picture, if (@import("builtin").os.tag == .macos) sdl.SDL_WINDOW_HIDDEN else 0) orelse return error.SkipZigTest;
     defer sdl.SDL_DestroyWindow(window);
     if (!sdl.SDL_ClaimWindowForGPUDevice(rig.device.handle, window)) return error.SkipZigTest;
     defer sdl.SDL_ReleaseWindowFromGPUDevice(rig.device.handle, window);

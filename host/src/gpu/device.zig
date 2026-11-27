@@ -8,8 +8,9 @@ extern fn gk_vulkan_atlas_limit(probe: *const VulkanDevices, selected: [*:0]cons
 extern fn gk_vulkan_compute_limit(probe: *const VulkanDevices, selected: [*:0]const u8) u32;
 /// SDL's default assertion handler asks on stdin or in a message box, which hangs a test or a tool run that has no one to
 /// answer (SDL GPU debug mode asserts on bad viewports, scissors and the like). In debug builds this installs a handler
-/// that logs the assertion and aborts when the process is headless (no window, or the offscreen or dummy video driver),
-/// and defers to SDL's default (the box) when a window is open. Idempotent; `Device.init` calls it before any GPU work.
+/// that logs the assertion and aborts when the process is headless (the offscreen or dummy video driver, or no visible
+/// window: macOS headless runs use hidden Cocoa windows), and defers to SDL's default (the box) when a window is visible.
+/// A debug desktop game whose windows are all hidden therefore aborts on an assertion instead of showing the box. Idempotent; `Device.init` calls it before any GPU work.
 pub fn failFastAssertions() void {
     if (builtin.mode != .debug) return;
     if (default_handler != null) return;

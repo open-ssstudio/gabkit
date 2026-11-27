@@ -32,7 +32,9 @@ const Memory = struct {
     fn realloc(ptr: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
         // SDL's Metal backend grows each pooled command buffer's resource list by one element the first time that buffer
         // tracks one more resource than before, and which pooled buffer records a frame is a race: a one-off, SDL-owned
-        // realloc that can land in any warm window. The drawer allocates through its own allocator and SDL's malloc and calloc.
+        // realloc that can land in any warm window. The drawer's own allocations go through Zig allocators and never reach
+        // this hook; GabKit's stb image decoding does (SDL_realloc), so on macOS a warm-frame decode's growth goes uncounted
+        // here (its first SDL_malloc still counts, and Linux counts everything).
         if (@import("builtin").os.tag != .macos) count(size);
         return original_realloc.?(ptr, size);
     }

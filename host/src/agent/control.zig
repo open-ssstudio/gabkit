@@ -983,11 +983,6 @@ const TestClient = struct {
         c.rbuf = try std.testing.allocator.alloc(u8, 128 * 1024);
         errdefer std.testing.allocator.free(c.rbuf);
         c.stream = try (std.Io.net.IpAddress{ .ip4 = .loopback(port) }).connect(io, .{ .mode = .stream });
-        // A reply that never comes fails the test after a while instead of hanging the suite.
-        if (@import("builtin").os.tag != .windows) {
-            const timeout: std.posix.timeval = .{ .sec = 20, .usec = 0 };
-            std.posix.setsockopt(c.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch {};
-        }
         c.reader = c.stream.reader(io, c.rbuf);
         c.writer = c.stream.writer(io, &c.wbuf);
         return c;
@@ -1012,6 +1007,16 @@ const TestClient = struct {
     }
 
     fn line(c: *TestClient) !?[]u8 {
+        return c.lineWithin(20_000);
+    }
+
+    /// The next line, or `error.Timeout` when nothing arrives within `ms`, so a missing reply fails the test instead of
+    /// hanging the suite. A socket receive timeout would not do: Zig's reader treats its EAGAIN as a programmer bug.
+    fn lineWithin(c: *TestClient, ms: i32) !?[]u8 {
+        if (@import("builtin").os.tag != .windows and c.reader.interface.bufferedLen() == 0) {
+            var fds = [_]std.posix.pollfd{.{ .fd = c.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&fds, ms) == 0) return error.Timeout;
+        }
         return c.reader.interface.takeDelimiter('\n') catch |failure| switch (failure) {
             error.ReadFailed => null,
             else => failure,
@@ -1673,9 +1678,13 @@ test "a connection that fails before authenticating gets one reply and is closed
         try r.frame();
         if (c.client != net.invalid) accepted = true;
     }
-    // Closing with request bytes unread can reset the connection and lose the reply (on macOS the client can then wait
-    // until its receive timeout); either way it ends.
-    if (try r.client.line()) |reply| try std.testing.expect(std.mem.indexOf(u8, reply, "line too long") != null);
+    // Closing with request bytes unread can reset the connection and lose the reply (on macOS nothing may arrive at
+    // all); either way the connection ends.
+    const reply = r.client.lineWithin(2_000) catch |failure| switch (failure) {
+        error.Timeout => null,
+        else => return failure,
+    };
+    if (reply) |text| try std.testing.expect(std.mem.indexOf(u8, text, "line too long") != null);
     try std.testing.expect(c.client == net.invalid);
 }
 
