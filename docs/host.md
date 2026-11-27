@@ -1901,7 +1901,7 @@ or whose `draw` returns false draws the built-in composite instead, and the fram
 An override on a bracket the renderer does not composite (post off, or the off tier with 2D lights only) is dropped, not offered, and counted the same way.
 
 **Prepare and release.** `try drawer.prepareComposite(composite, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing,
-`error.PostNotEnabled` without post) runs `ensure` for the RGBA8 and swapchain slots and registers the owner. The registry has a fixed capacity,
+`error.PostNotEnabled` without post) runs `ensure` for the RGBA8 and swapchain slots and registers the owner. A `HeadlessDrawer` has the same `prepareComposite` and `releaseComposite` and only registers (there is nothing to build), so its digest, and the skip it counts, are a GPU drawer's: an unprepared or released override is the absent frame on both. The registry has a fixed capacity,
 `Drawer.composite_capacity` (16) owners, allocated with the drawer and never grown: a 17th owner is `error.CompositeRegistryFull`; preparing a known owner again always
 works. At every later boundary (`warm`, `present`) the drawer calls the owner's `ensure` again when the swapchain's format changed; a failing `ensure` there is logged once
 per owner and format set, never a failed `present`, and the frames fall back. `prepareComposite` returns an `ensure` error to its caller, like `preparePostEffect`.

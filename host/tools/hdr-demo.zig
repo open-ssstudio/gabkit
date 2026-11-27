@@ -505,6 +505,8 @@ fn runCompositeCheck(init: std.process.Init) !void {
         const digest_none = headless.digest();
         const layers = scene.layers(variants[hero], 3.0, 0, &storage, &.{});
         storage[4].post.composite = reinhard.composite(&settings);
+        try headless.prepareComposite(storage[4].post.composite.?);
+        defer headless.releaseComposite(&reinhard);
         const with = try headless.prepare(canvas_w, canvas_h, .{ .clear = rgb(0, 0, 0), .layers = layers });
         const digest_with = headless.digest();
         try expect(with.passes == none.passes and with.draws == none.draws, "{d} passes and {d} draws with the override, {d} and {d} without", .{ with.passes, with.draws, none.passes, none.draws });

@@ -213,6 +213,11 @@ fn reinhard(c: f64, white: f64, exposure: f64) u8 {
     return @intFromFloat(@round(std.math.clamp(std.math.pow(f64, mapped, 1.0 / 2.2), 0, 1) * 255));
 }
 
+fn smoothstep(a: f32, b: f32, x: f32) f32 {
+    const t = std.math.clamp((x - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+}
+
 fn near(a: u8, b: u8, tolerance: u8) bool {
     return @abs(@as(i16, a) - @as(i16, b)) <= tolerance;
 }
@@ -280,6 +285,8 @@ test "a headless frame: no composite and a declined one share a digest and passe
 
     var spy: Spy = .{ .accept_ok = false };
     const s: Spy.Settings = .{ .id = 1 };
+    try headless.prepareComposite(spy.composite(&s));
+    defer headless.releaseComposite(&spy);
     const declined = try headless.prepare(64, 64, .{ .clear = clear, .layers = bracket(&block, .{ .vignette = .{ .intensity = 0.3 }, .composite = spy.composite(&s) }, &storage) });
     try std.testing.expectEqual(absent.passes, declined.passes);
     try std.testing.expectEqual(digest_absent, headless.digest());
@@ -302,6 +309,8 @@ test "a headless frame: no composite and a declined one share a digest and passe
     // Another override type with the same record differs by its tag.
     var reinhard_owner: Reinhard = .{};
     const white: Reinhard.Settings = .{ .white_point = 2 };
+    try headless.prepareComposite(reinhard_owner.composite(&white));
+    defer headless.releaseComposite(&reinhard_owner);
     var third = params;
     third.composite = reinhard_owner.composite(&white);
     _ = try headless.prepare(64, 64, .{ .clear = clear, .layers = bracket(&block, third, &storage) });
@@ -325,6 +334,8 @@ test "the digest names the bracket: the same override in another bracket is anot
     const block = [_]gpu.World{solid(0, 0, 32, 32, .{ .r = 200, .g = 90, .b = 40, .a = 255 })};
     var spy: Spy = .{};
     const s: Spy.Settings = .{ .id = 5 };
+    try headless.prepareComposite(spy.composite(&s));
+    defer headless.releaseComposite(&spy);
     var storage: [6]gpu.Layer = .{ .post_world, .{ .world = &block }, .{ .post = .{} }, .post_world, .{ .world = &block }, .{ .post = .{} } };
     _ = try headless.prepare(64, 64, .{ .clear = clear, .layers = &storage });
     const none = headless.digest();
@@ -339,6 +350,71 @@ test "the digest names the bracket: the same override in another bracket is anot
     storage[5] = .{ .post = .{} };
     _ = try headless.prepare(64, 64, .{ .clear = clear, .layers = &storage });
     try std.testing.expectEqual(none, headless.digest());
+}
+
+test "a headless drawer keeps the registry too: unprepared and released overrides are the absent frame, a prepared one is the GPU drawer's digest, and the skip is counted on both" {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer headless.deinit();
+    try headless.enablePost(.{ .quality = .medium });
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rig = try Rig.init(&counter, .{ .quality = .medium });
+    defer rig.deinit();
+    const block = [_]gpu.World{solid(0, 0, 32, 32, .{ .r = 200, .g = 90, .b = 40, .a = 255 })};
+    var storage: [3]gpu.Layer = undefined;
+    var owner: Reinhard = .{};
+    defer owner.deinit(rig.device);
+    var ghost: Reinhard = .{};
+    const settings: Reinhard.Settings = .{ .white_point = 2 };
+    var with = plain_params;
+    with.composite = owner.composite(&settings);
+
+    // The absent frame, on both.
+    _ = try headless.prepare(picture, picture, .{ .clear = clear, .layers = bracket(&block, plain_params, &storage) });
+    const absent = headless.digest();
+    _ = try rig.frame(&block, plain_params, null);
+    try std.testing.expectEqual(absent, rig.drawer.frameDigest());
+
+    // Unprepared: skipped and counted on both, and the digest is the absent one on both.
+    const cold_headless = try headless.prepare(picture, picture, .{ .clear = clear, .layers = bracket(&block, with, &storage) });
+    try std.testing.expectEqual(absent, headless.digest());
+    try std.testing.expectEqual(@as(usize, 1), cold_headless.composite_overrides_skipped);
+    const cold_gpu = try rig.frame(&block, with, null);
+    try std.testing.expectEqual(absent, rig.drawer.frameDigest());
+    try std.testing.expectEqual(@as(usize, 1), cold_gpu.composite_overrides_skipped);
+
+    // Prepared: the same digest on both, different from the absent one.
+    try headless.prepareComposite(with.composite.?);
+    defer headless.releaseComposite(&owner);
+    try rig.prepare(with.composite.?);
+    defer rig.drawer.releaseComposite(&owner);
+    const warm_headless = try headless.prepare(picture, picture, .{ .clear = clear, .layers = bracket(&block, with, &storage) });
+    const shown = headless.digest();
+    const warm_gpu = try rig.frame(&block, with, null);
+    try std.testing.expect(shown != absent);
+    try std.testing.expectEqual(shown, rig.drawer.frameDigest());
+    try std.testing.expectEqual(@as(usize, 0), warm_headless.composite_overrides_skipped);
+    try std.testing.expectEqual(@as(usize, 1), warm_gpu.composite_overrides);
+
+    // Released: the absent digest again, counted on both. (`ghost` was never prepared: the same.)
+    headless.releaseComposite(&owner);
+    rig.drawer.releaseComposite(&owner);
+    const gone_headless = try headless.prepare(picture, picture, .{ .clear = clear, .layers = bracket(&block, with, &storage) });
+    try std.testing.expectEqual(absent, headless.digest());
+    try std.testing.expectEqual(@as(usize, 1), gone_headless.composite_overrides_skipped);
+    const gone_gpu = try rig.frame(&block, with, null);
+    try std.testing.expectEqual(absent, rig.drawer.frameDigest());
+    try std.testing.expectEqual(@as(usize, 1), gone_gpu.composite_overrides_skipped);
+    var never = plain_params;
+    never.composite = ghost.composite(&settings);
+    _ = try headless.prepare(picture, picture, .{ .clear = clear, .layers = bracket(&block, never, &storage) });
+    try std.testing.expectEqual(absent, headless.digest());
+
+    // The same capacity on both.
+    var spies: [gpu.Drawer.composite_capacity + 1]Spy = @splat(.{});
+    const spy_settings: Spy.Settings = .{};
+    defer for (&spies) |*spy| headless.releaseComposite(spy);
+    for (spies[0..gpu.Drawer.composite_capacity]) |*spy| try headless.prepareComposite(spy.composite(&spy_settings));
+    try std.testing.expectError(error.CompositeRegistryFull, headless.prepareComposite(spies[gpu.Drawer.composite_capacity].composite(&spy_settings)));
 }
 
 // ---- the Reinhard example against its CPU reference ------------------------------------------------------------------------------------
@@ -1127,13 +1203,27 @@ test "the renderer's values reach draw as a named, finite record: exposure, tone
     for ([_]f32{ b.vignette.radius, b.vignette.end, b.vignette.intensity, b.exposure, b.grain.strength, b.flash.amount, b.posterize.dither }) |v|
         try std.testing.expect(std.math.isFinite(v));
     try std.testing.expect(b.vignette.end > b.vignette.radius);
+    // A radius beyond the pixel's distance and a softness that matter: the record's smoothstep is the built-in's (radius -20, softness 30).
+    {
+        params.vignette.radius = -20;
+        params.vignette.softness = 30;
+        _ = try rig.frame(&flat, params, null);
+        const v = spy.seen_builtin.?.vignette;
+        // The built-in's edges: end = max(radius + softness, radius + 1e-4).
+        const want_end: f32 = @max(-20 + 30, -20 + 0.0001);
+        for ([_]f32{ 0, 0.3, 0.7, 1, 1.42 }) |d| {
+            const mine = smoothstep(v.radius, v.end, d);
+            const builtin_curve = smoothstep(-20, want_end, d);
+            try std.testing.expectApproxEqAbs(builtin_curve, mine, 1e-6);
+        }
+    }
     // A huge radius (softness 0) keeps a gap between its edges: the record's radius is bounded and `end` stays above it.
     for ([_]f32{ 5000, 2e4, -2e4, 16, 15.9999 }) |radius| {
         params.vignette.radius = radius;
         params.vignette.softness = 0;
         _ = try rig.frame(&flat, params, null);
         const v = spy.seen_builtin.?.vignette;
-        std.testing.expect(v.end > v.radius and std.math.isFinite(v.radius) and std.math.isFinite(v.end) and @abs(v.radius) <= 16) catch |err| {
+        std.testing.expect(v.end > v.radius and std.math.isFinite(v.radius) and std.math.isFinite(v.end) and @abs(v.radius) <= 1e4) catch |err| {
             std.debug.print("radius {d}: record radius {d}, end {d}\n", .{ radius, v.radius, v.end });
             return err;
         };

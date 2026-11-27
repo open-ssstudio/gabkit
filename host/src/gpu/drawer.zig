@@ -2968,8 +2968,8 @@ pub const Drawer = struct {
     fn acceptComposite(drawer: *Drawer, c: hookpost.Composite, index: u32, size: [2]u32, main: Target, pixel_art: bool, through_look: bool) ?CompositeRef {
         if (std.debug.runtime_safety) std.debug.assert(c.vtable.tag == c.tag);
         // An owner that is not registered (never prepared, or released) is not asked: it may be about to be freed. A headless drawer registers
-        // nobody (`prepareComposite` is a no-op there), so it offers every override and its digest is the GPU drawer's for a prepared one.
-        if (!drawer.headless and !drawer.compositeRegistered(c.owner)) return drawer.refuseComposite();
+        // too (`prepareComposite`), so its digest and skips are a GPU drawer's.
+        if (!drawer.compositeRegistered(c.owner)) return drawer.refuseComposite();
         const drawable: [2]u32 = .{ main.width, main.height };
         const format: sdl.SDL_GPUTextureFormat = if (through_look) dev.rgba else main.format;
         const params: hookpost.CompositeAccept = .{
@@ -4595,15 +4595,12 @@ pub const Drawer = struct {
     /// composite and counted (`Stats.composite_overrides_skipped`), never created while a frame records.
     /// **The owner must call `releaseComposite` before it is freed**: the drawer holds its pointer for those boundary calls. Preparing the same
     /// owner again (the same address, even of another module type) replaces what was remembered.
-    /// Frame boundary only (`error.PostPreparedWhileComposing`); needs `enablePost` (`error.PostNotEnabled`); a no-op on a headless drawer.
+    /// Frame boundary only (`error.PostPreparedWhileComposing`); needs `enablePost` (`error.PostNotEnabled`); a headless drawer only registers the owner.
     pub fn prepareComposite(drawer: *Drawer, composite: Composite, hint: PostHint) !void {
         if (dev.Guard.composing()) return error.PostPreparedWhileComposing;
         if (std.debug.runtime_safety) std.debug.assert(composite.vtable.tag == composite.tag);
-        if (drawer.headless) return;
         std.debug.assert(!drawer.composites_refreshing); // not from an `ensure` the drawer is calling at a boundary
-        if (!drawer.post.enabled) return error.PostNotEnabled;
-        const boundary = dev.Boundary.enter();
-        defer boundary.leave();
+        if (!drawer.headless and !drawer.post.enabled) return error.PostNotEnabled;
         const formats = drawer.compositeFormats();
         const entry: *PreparedComposite = for (drawer.composite_prepared[0..drawer.composite_count]) |*e| {
             if (e.owner == composite.owner) break e;
@@ -4614,6 +4611,10 @@ pub const Drawer = struct {
         };
         // Remembered even when `ensure` fails: the next boundary retries only when a format changed.
         entry.* = .{ .owner = composite.owner, .ensure = composite.vtable.ensure, .formats = formats };
+        // A headless drawer only registers the owner (so it offers the same overrides a GPU drawer would): there is nothing to build.
+        if (drawer.headless) return;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
         try composite.vtable.ensure(composite.owner, &.{ .device = drawer.device, .formats = formats });
         if (hint.drawable[0] != 0 and hint.drawable[1] != 0 and drawer.post.on()) try drawer.post.ensure(drawer.device, hint.drawable[0], hint.drawable[1]);
     }
@@ -5579,9 +5580,9 @@ pub const Drawer = struct {
             4 => .neutral_2d,
             else => .none,
         };
-        // The pixel's distance from the centre is 0 to 1.42: a radius beyond 16 means the same, and `end` stays distinguishable above it in fp32.
-        const radius = f(u.shape[0], -16, 16, 0);
-        const end = @max(f(u.shape[1], -1e4, 1e4, 1), radius + 1e-3);
+        // `end` stays above `radius` by more than fp32 can absorb (the gap grows with a huge radius), without changing a curve that has one.
+        const radius = f(u.shape[0], -1e4, 1e4, 0);
+        const end = @max(f(u.shape[1], -1e4, 1e4, 1), radius + @max(1e-3, @abs(radius) * 1e-5));
         return .{
             .exposure = f(u.look[0], 0, 65000, 1),
             .tonemap = tonemap,
@@ -6047,9 +6048,21 @@ pub const HeadlessDrawer = struct {
             .light_passes = drawer.countLightPasses(),
             .lights = drawer.lightsDrawn(),
             .lights_dropped = if (drawer.light_frame) |lit| lit.dropped else 0,
+            // What a GPU frame would count as skipped before encoding (an unregistered, declining or failing override); a draw that gives up is GPU-only.
+            .composite_overrides_skipped = drawer.comp_refused,
         };
         drawer.commitCpu();
         return stats;
+    }
+
+    /// See `Drawer.prepareComposite`: registers the owner (no GPU object exists to build).
+    pub fn prepareComposite(h: *HeadlessDrawer, composite: Composite) !void {
+        return h.inner.prepareComposite(composite, .{});
+    }
+
+    /// See `Drawer.releaseComposite`.
+    pub fn releaseComposite(h: *HeadlessDrawer, owner: *anyopaque) void {
+        h.inner.releaseComposite(owner);
     }
 
     /// See `Drawer.frameDigest`.
