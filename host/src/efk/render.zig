@@ -124,6 +124,8 @@ pub const EffectTexture = struct { texture: host.gpu.Texture };
 
 /// The most effects a manager remembers from `Manager.warm` for `Manager.listenFormats`.
 pub const warm_memory = 64;
+/// The most target formats a manager remembers having warmed the remembered set for.
+pub const warm_format_memory = 8;
 
 pub const State = struct {
     drawer: *host.gpu.Drawer,
@@ -169,8 +171,17 @@ pub const State = struct {
     warmed: [warm_memory]*c.gk_efk_effect = undefined,
     warmed_len: usize = 0,
     warm_frames: u32 = 90,
-    /// `Manager.listenFormats` registered this state with the drawer: `Manager.deinit` removes it.
-    listening: bool = false,
+    /// The target formats that remembered set was warmed for (`remember` resets it; the first `warm_format_memory`), so no format is warmed twice.
+    warmed_formats: [warm_format_memory]sdl.SDL_GPUTextureFormat = undefined,
+    warmed_format_len: usize = 0,
+    /// Times a warm ran (a format of the remembered set, manual or from the listener): for the tests.
+    warm_runs: u32 = 0,
+    /// The drawer's formats as the format listener last heard them (invalid: none, which also means "not listening": the RGBA8 slot is always set
+    /// on a GPU drawer, so any notification sets it). `Manager.warm` covers the built ones its own format missed.
+    known: [host.gpu.hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
+    logged_overflow: bool = false,
+    /// Test hook: a warm for this target format fails with `error.InjectedWarmFailure` (the default, invalid, never matches a real format).
+    fail_warm_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
 
     pub fn create(drawer: *host.gpu.Drawer, want_gpu_particles: bool) !*State {
         const a = drawer.allocator;
@@ -228,11 +239,26 @@ pub const State = struct {
         if (st.effects == 0) st.destroy();
     }
 
-    /// Remembers `effects` (the first `warm_memory`) for the format listener.
-    pub fn remember(st: *State, effects: []const *c.gk_efk_effect, frames: u32) void {
+    /// Remembers `effects` (the first `warm_memory` of the `given` count, logged once when there are more) for the format listener, and forgets the formats it was warmed for.
+    pub fn remember(st: *State, effects: []const *c.gk_efk_effect, given: usize, frames: u32) void {
+        if (given > warm_memory and !st.logged_overflow) {
+            st.logged_overflow = true;
+            sdl.SDL_Log("Effekseer: warm was given %d effects; the format listener re-warms the first %d only", @as(c_int, @intCast(given)), @as(c_int, warm_memory));
+        }
         st.warmed_len = @min(effects.len, warm_memory);
         @memcpy(st.warmed[0..st.warmed_len], effects[0..st.warmed_len]);
         st.warm_frames = frames;
+        st.warmed_format_len = 0;
+    }
+
+    pub fn isWarmed(st: *const State, format: sdl.SDL_GPUTextureFormat) bool {
+        return std.mem.indexOfScalar(sdl.SDL_GPUTextureFormat, st.warmed_formats[0..st.warmed_format_len], format) != null;
+    }
+
+    pub fn markWarmed(st: *State, format: sdl.SDL_GPUTextureFormat) void {
+        if (st.isWarmed(format) or st.warmed_format_len == warm_format_memory) return;
+        st.warmed_formats[st.warmed_format_len] = format;
+        st.warmed_format_len += 1;
     }
 
     /// Drops a released effect from what the listener warms.

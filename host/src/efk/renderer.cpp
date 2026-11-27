@@ -258,6 +258,15 @@ public:
         return SetShaders(shaders);
     }
 
+    // A new emitter is cleared by the next compute step. One that was freed before that step (an effect played aside by a warm-up and stopped, whose
+    // set the next update removed, when no live effect reused its slot) has nothing to clear: Effekseer would dereference its resource. Dropping the
+    // stale id is exactly what the step would have done had the emitter never existed.
+    void ComputeFrame(const Context& context) override {
+        newEmitterIds_.erase(std::remove_if(newEmitterIds_.begin(), newEmitterIds_.end(), [this](EmitterID id) { return !emitters_[id].IsAlive(); }),
+                             newEmitterIds_.end());
+        EffekseerRenderer::GpuParticleSystem::ComputeFrame(context);
+    }
+
     void RenderFrame(const Context& context) override {
         hidden_.clear();
         for (auto& emitter : emitters_) {

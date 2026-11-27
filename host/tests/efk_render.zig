@@ -303,15 +303,20 @@ test "an unwarmed effect is counted while the command buffer records, with the c
 
 /// The scenario of the format listener: a manager warmed for RGBA8 (the first warm of a game), then post turns HDR on, then a frame draws the effect in the
 /// HDR world. Returns the pipelines created mid-frame (what the guard counted) and the manager's pipelines before and after that frame.
-fn hdrAfterWarm(rig: *Rig, listen: bool) !struct { violations: u64, before: u32, after: u32, hdr: bool } {
+fn hdrAfterWarm(rig: *Rig, listen: bool, set_while_composing: bool) !struct { violations: u64, before: u32, after: u32, hdr: bool } {
     try rig.drawer.enablePost(.{ .quality = .medium });
     const effect = try rig.load(square_r, 4);
     defer effect.release();
     _ = rig.manager.play(effect, 64, 64, 0);
     try rig.manager.warm(&.{effect}, .{});
-    if (listen) try rig.manager.listenFormats(&rig.drawer);
+    if (listen) try rig.manager.listenFormats();
     // The manual warm for the HDR format is what the listener replaces: it is not called here.
-    try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    {
+        // A config set from a game's frame callback is deferred to the next boundary, which is where the listener hears it.
+        gpu.Guard.compose_open = set_while_composing;
+        defer gpu.Guard.compose_open = false;
+        try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    }
     const before = rig.manager.stats().pipelines;
     const ground = [_]gpu.World{solid(0, size, .{ .r = 100, .g = 100, .b = 100, .a = 255 })};
     const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
@@ -329,7 +334,7 @@ test "the format listener warms the HDR world's pipelines when HDR turns on, so 
     var rig: Rig = .{};
     try rig.start();
     defer rig.stop();
-    const r = try hdrAfterWarm(&rig, true);
+    const r = try hdrAfterWarm(&rig, true, false);
     if (!r.hdr) return error.SkipZigTest; // a GPU without RGBA16F targets: nothing to warm
     try std.testing.expectEqual(@as(u64, 0), r.violations);
     try std.testing.expectEqual(r.before, r.after);
@@ -337,11 +342,22 @@ test "the format listener warms the HDR world's pipelines when HDR turns on, so 
     try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
 }
 
+test "the format listener also warms a config set while composing: told at the next boundary, so the first HDR frame creates none mid-frame" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    const r = try hdrAfterWarm(&rig, true, true);
+    if (!r.hdr) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u64, 0), r.violations);
+    try std.testing.expect(r.after >= 2);
+    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
+}
+
 test "without the format listener the same scenario creates its HDR pipeline mid-frame, and the guard counts it" {
     var rig: Rig = .{};
     try rig.start();
     defer rig.stop();
-    const r = try hdrAfterWarm(&rig, false);
+    const r = try hdrAfterWarm(&rig, false, false);
     if (!r.hdr) return error.SkipZigTest;
     try std.testing.expect(r.after > r.before);
     try std.testing.expectEqual(@as(u64, r.after - r.before), r.violations);
@@ -354,11 +370,12 @@ test "the format listener is optional: unlisten stops it, effects released are f
     try rig.drawer.enablePost(.{ .quality = .medium });
     const effect = try rig.load(square_r, 4);
     try rig.manager.warm(&.{effect}, .{});
-    try rig.manager.listenFormats(&rig.drawer);
-    try std.testing.expectEqual(@as(usize, 1), rig.drawer.format_listener_count);
     const base = rig.manager.stats().pipelines;
-    // Registering warmed the RGBA8 slot again: the cache already had it.
+    try rig.manager.listenFormats();
+    try std.testing.expectEqual(@as(usize, 1), rig.drawer.format_listener_count);
+    // Registering announces the RGBA8 slot, which `warm` already did: nothing is warmed again.
     try std.testing.expectEqual(base, rig.manager.stats().pipelines);
+    try std.testing.expectEqual(@as(u32, 1), rig.manager.state.?.warm_runs);
     rig.manager.unlistenFormats();
     rig.manager.unlistenFormats();
     try std.testing.expectEqual(@as(usize, 0), rig.drawer.format_listener_count);
@@ -369,15 +386,165 @@ test "the format listener is optional: unlisten stops it, effects released are f
     }
     try std.testing.expectEqual(base, rig.manager.stats().pipelines);
     // A late listener warms the HDR slot it missed.
-    try rig.manager.listenFormats(&rig.drawer);
+    try rig.manager.listenFormats();
     try std.testing.expect(rig.manager.stats().pipelines > base);
     // A released effect is forgotten: a format change then warms nothing and cannot touch it.
     effect.release();
     try std.testing.expectEqual(@as(usize, 0), rig.manager.state.?.warmed_len);
+    const pipelines = rig.manager.stats().pipelines;
+    const violations = gpu.gpu_counters.violations;
+    const runs = rig.manager.state.?.warm_runs;
     try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = false });
     try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    // The toggle announced the HDR slot going away and coming back: its format was warmed already, so nothing is warmed or created again.
+    try std.testing.expectEqual(pipelines, rig.manager.stats().pipelines);
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+    try std.testing.expectEqual(runs, rig.manager.state.?.warm_runs);
     // `Manager.deinit` (in `stop`) removes the listener from the drawer.
     try std.testing.expectEqual(@as(usize, 1), rig.drawer.format_listener_count);
+}
+
+test "a failed listener warm does not stop the other slots, is not marked warmed, and the next change retries it" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    try rig.drawer.enablePost(.{ .quality = .medium });
+    const effect = try rig.load(square_r, 4);
+    defer effect.release();
+    const state = rig.manager.state.?;
+    const rgba8: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    const hdr: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    // The remembered warm fails for RGBA8 (the call returns the error, and the effects stay remembered).
+    state.fail_warm_format = rgba8;
+    try std.testing.expectError(error.InjectedWarmFailure, rig.manager.warm(&.{effect}, .{}));
+    try std.testing.expect(!state.isWarmed(rgba8));
+    try rig.manager.listenFormats(); // the drawer logs the failed announcement and goes on
+    try std.testing.expect(!state.isWarmed(rgba8));
+    const before = rig.manager.stats().pipelines;
+    try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    if (!rig.drawer.post.wantsHdr()) return error.SkipZigTest;
+    // The failed RGBA8 slot was reported again with the HDR one, HDR was warmed anyway, RGBA8 failed again.
+    try std.testing.expect(state.isWarmed(hdr));
+    try std.testing.expect(!state.isWarmed(rgba8));
+    try std.testing.expect(rig.manager.stats().pipelines > before);
+    // The failure goes away; the next change reports RGBA8 once more and it is warmed.
+    state.fail_warm_format = sdl.SDL_GPU_TEXTUREFORMAT_INVALID;
+    try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = false });
+    try std.testing.expect(state.isWarmed(rgba8));
+    try std.testing.expect(state.isWarmed(hdr));
+}
+
+test "every built format is warmed exactly once, whichever of warm and listenFormats comes first" {
+    const rgba8: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    const bgra8: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    const hdr: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    for ([_]bool{ true, false }) |warm_first| {
+        var rig: Rig = .{};
+        try rig.start();
+        defer rig.stop();
+        const effect = try rig.load(square_r, 4);
+        defer effect.release();
+        const state = rig.manager.state.?;
+        // Order 1: warm, then listen. Order 2: listen, then the formats arrive (swapchain, HDR), then warm.
+        if (warm_first) {
+            try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+            if (!rig.drawer.post.wantsHdr()) return error.SkipZigTest;
+            try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra8 });
+            try rig.manager.warm(&.{effect}, .{});
+            try std.testing.expectEqual(@as(u32, 1), state.warm_runs); // the warm itself: no listener yet
+            try rig.manager.listenFormats();
+        } else {
+            try rig.manager.listenFormats();
+            try rig.drawer.warm(.{ .target = rig.target, .swapchain_format = bgra8 });
+            try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+            if (!rig.drawer.post.wantsHdr()) return error.SkipZigTest;
+            try std.testing.expectEqual(@as(u32, 0), state.warm_runs); // nothing remembered: nothing to warm
+            try rig.manager.warm(&.{effect}, .{});
+        }
+        try std.testing.expect(state.isWarmed(rgba8) and state.isWarmed(bgra8) and state.isWarmed(hdr));
+        try std.testing.expectEqual(@as(usize, 3), state.warmed_format_len);
+        try std.testing.expectEqual(@as(u32, 3), state.warm_runs);
+        // Nothing more happens on a frame, and a toggle of HDR warms nothing again.
+        try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = false });
+        try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+        try std.testing.expectEqual(@as(u32, 3), state.warm_runs);
+        // A new `warm` starts the set over: the manual call plus the other built formats.
+        try rig.manager.warm(&.{effect}, .{});
+        try std.testing.expectEqual(@as(u32, 6), state.warm_runs);
+    }
+}
+
+fn digest(manager: efk.Manager) u64 {
+    var frame: c.gk_efk_frame = undefined;
+    std.debug.assert(c.gk_efk_record(manager.ptr, 1, c.GK_EFK_INVALID_HANDLE, &frame) == c.GK_EFK_OK);
+    var h = std.hash.Wyhash.init(0);
+    h.update(frame.vertices[0..frame.vertex_bytes]);
+    h.update(std.mem.asBytes(&frame.draw_count));
+    return h.final();
+}
+
+test "a listener-driven re-warm leaves the manager's random stream alone: the effects played afterwards match a manager that never re-warmed" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    // Two managers of their own with a roomy instance pool: the stopped warm instances count against `max_instances` until the next update,
+    // which is a side effect documented on `listenFormats` and not what this test measures.
+    const options: efk.Options = .{ .max_instances = 8000, .allocator = std.testing.allocator, .drawer = &rig.drawer, .gpu_particles = false };
+    var warmed = try efk.Manager.init(options);
+    defer warmed.deinit();
+    var plain = try efk.Manager.init(options);
+    defer plain.deinit();
+    warmed.setPixelCamera(size, size, 0, 0);
+    plain.setPixelCamera(size, size, 0, 0);
+    try rig.drawer.enablePost(.{ .quality = .medium });
+    const a = try warmed.loadEffect(laser, .{ .magnification = 10, .loader = Files.loader });
+    defer a.release();
+    const b = try plain.loadEffect(laser, .{ .magnification = 10, .loader = Files.loader });
+    defer b.release();
+    try warmed.warm(&.{a}, .{});
+    try plain.warm(&.{b}, .{});
+    try warmed.listenFormats();
+    // The HDR toggle makes the listener play the warm instances on the first manager only.
+    const runs = warmed.state.?.warm_runs;
+    try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    if (!rig.drawer.post.wantsHdr()) return error.SkipZigTest;
+    try std.testing.expect(warmed.state.?.warm_runs > runs);
+    try std.testing.expectEqual(c.gk_efk_rand_state(plain.ptr), c.gk_efk_rand_state(warmed.ptr));
+    // The same live sequence on both: the draws and the vertex bytes are the same.
+    for ([_]efk.Manager{ warmed, plain }, [_]efk.Effect{ a, b }) |m, e| {
+        _ = m.play(e, 30, 40, 0);
+        for (0..5) |_| m.update(1.0 / 60.0);
+        _ = m.play(e, 90, 80, 0);
+        for (0..7) |_| m.update(1.0 / 60.0);
+    }
+    try std.testing.expectEqual(digest(plain), digest(warmed));
+}
+
+test "a listener warm of a GPU particle effect while others are live: the stopped warm emitter leaves no stale compute entry" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    if (!rig.manager.gpuParticlesSupported()) return error.SkipZigTest;
+    try rig.drawer.enablePost(.{ .quality = .medium });
+    const effect = try rig.load(gpu_sprites, 1);
+    defer effect.release();
+    const ground = [_]gpu.World{solid(0, size, .{ .r = 100, .g = 100, .b = 100, .a = 255 })};
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
+    const layers = [_]gpu.Layer{ .post_world, .{ .world = &ground }, fx, .{ .post = .{ .tonemap = .none } } };
+    try rig.manager.warm(&.{effect}, .{});
+    try rig.manager.listenFormats();
+    _ = rig.manager.play(effect, 64, 64, 0);
+    for (0..3) |_| {
+        rig.manager.update(1.0 / 60.0);
+        try rig.renderComposing(&layers, background);
+    }
+    // The toggle plays the effect aside and stops it; the next compute step must not touch the freed emitter (it used to dereference it).
+    try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    for (0..3) |_| {
+        rig.manager.update(1.0 / 60.0);
+        try rig.renderComposing(&layers, background);
+    }
+    try std.testing.expect(rig.manager.gpuParticles().emitters >= 1);
 }
 
 test "an effects layer in a lit bracket is lit before the lights layer and emissive after it" {

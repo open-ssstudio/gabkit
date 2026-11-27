@@ -97,6 +97,8 @@ const Demo = struct {
     emitters: [specs.len]Emitter = undefined,
     loaded: usize = 0,
     frame: usize = 0,
+    /// `--check` only: draw inside a post bracket (the HDR world after `enablePost` with HDR).
+    post: bool = false,
 
     /// In place: the manager keeps a pointer to the drawer.
     fn init(d: *Demo, gabkit: std.mem.Allocator, hooks: std.mem.Allocator, io: std.Io, device: gpu.Device) !void {
@@ -180,7 +182,7 @@ const Demo = struct {
         .{ .solid = .{ .dst = .{ .x = 296, .y = 40, .w = 4, .h = 280 }, .tint = .{ .r = 220, .g = 230, .b = 255, .a = 255 } } },
     };
 
-    fn layers(d: *Demo, out: *[4]gpu.Layer) error{NoRenderer}![]const gpu.Layer {
+    fn layers(d: *Demo, out: *[6]gpu.Layer) error{NoRenderer}![]const gpu.Layer {
         if (!ground_ready) {
             ground_ready = true;
             for (&ground_world, ground, 0..) |*w, cell, i| {
@@ -189,17 +191,21 @@ const Demo = struct {
             }
         }
         d.manager.setPixelCamera(arena_w, arena_h, 0, 0);
-        out.* = .{
+        const first: usize = if (d.post) 1 else 0;
+        out[0] = .post_world;
+        out[first..][0..4].* = .{
             .{ .world = &ground_world },
             .{ .external = try d.manager.externalLayer(0) },
             .{ .world = &pillar },
             .{ .external = try d.manager.externalLayer(1) },
         };
-        return out;
+        if (!d.post) return out[0..4];
+        out[5] = .{ .post = .{ .tonemap = .none } };
+        return out[0..6];
     }
 
     fn render(d: *Demo, target: gpu.Offscreen) !gpu.Stats {
-        var buffer: [4]gpu.Layer = undefined;
+        var buffer: [6]gpu.Layer = undefined;
         const stats = try d.drawer.render(target, .{ .layers = try d.layers(&buffer), .clear = bg });
         try d.drawer.wait();
         return stats;
@@ -383,6 +389,22 @@ fn runCheck(init: std.process.Init) !void {
         demo.update(dt);
         _ = try demo.render(target);
     }
+    // The format listener: post with HDR turns on while the demo runs, and the listener warms the HDR world's pipelines at that boundary, so the
+    // frames drawn in it create none (the baseline below is taken after the toggle, and `PipelineAfterWarmup` covers the rest of the run).
+    try demo.manager.listenFormats();
+    const before_hdr = demo.manager.stats().pipelines;
+    try demo.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    demo.post = true;
+    const hdr_warmed = demo.drawer.post.wantsHdr();
+    if (hdr_warmed and demo.manager.stats().pipelines <= before_hdr) return error.ListenerDidNotWarm;
+    const violations_before = gpu.gpu_counters.violations;
+    for (0..8) |_| {
+        demo.update(dt);
+        _ = try demo.render(target);
+    }
+    const hdr_pipelines = demo.manager.stats().pipelines;
+    std.debug.print("efk-demo format listener: HDR {s}, {d} pipelines before the toggle, {d} after it, {d} guard violations over the first 8 HDR frames\n", .{ if (hdr_warmed) "on" else "unavailable", before_hdr, hdr_pipelines, gpu.gpu_counters.violations - violations_before });
+    if (gpu.gpu_counters.violations != violations_before) return error.PipelineMidFrame;
     const warm_pipelines = demo.manager.stats().pipelines;
     const warm_growths = demo.manager.stats().growths;
     const gabkit_before = gabkit.allocated_bytes;
@@ -620,7 +642,7 @@ const Window = struct {
 
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {
         const pixels = ctx.metrics.pixels;
-        var buffer: [4]gpu.Layer = undefined;
+        var buffer: [6]gpu.Layer = undefined;
         const layer_list = try w.demo.layers(&buffer);
         // The scene sits at the window's top left in device pixels.
         w.demo.manager.setPixelCamera(pixels[0], pixels[1], 0, 0);

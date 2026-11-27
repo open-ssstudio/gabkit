@@ -42,7 +42,13 @@ pub const EnsureFn = *const fn (owner: *anyopaque, p: *const EnsureParams) anyer
 ///   (before `enablePost`, post off or its `.off` tier, `hdr = false`, the RGBA8 fallback). It goes back to INVALID when HDR is switched off and
 ///   to RGBA16F when it is switched on again (the pipelines the drawer built stay; a listener may keep or release its own). The format is
 ///   always RGBA16F: a resize never changes it.
-/// Unlike `EnsureParams.formats`, whose HDR slot is set as soon as the drawer has built its RGBA16F pipelines and stays set.
+/// Unlike `EnsureParams.formats`, whose HDR slot is set as soon as the drawer has built its RGBA16F pipelines and stays set: `ensure` is told what
+/// the drawer has built (pipelines are never torn down, so the slot is sticky and a module's cache keyed by it stays valid), while a listener is told what
+/// the world pass renders in now.
+///
+/// **Two mechanisms, one rule.** A module that uses both `ensure` and a listener treats the listener as a pre-warm hint only: `ensure` stays the source of
+/// truth. When a slot goes INVALID the module keeps its pipelines for it (the slot may come back, and `ensure` still names the sticky format), or, if it
+/// releases them, updates the record its `ensure` compares against so the next `ensure` rebuilds them.
 pub const FormatChange = struct {
     device: dev.Device,
     formats: [slot_count]sdl.SDL_GPUTextureFormat,
@@ -63,6 +69,8 @@ pub const FormatChange = struct {
 /// A notification target: `notify` is called at a frame boundary (creation allowed, the same rules as a hook's `ensure`) when a format slot
 /// changed since the listener last heard. It is optional and additive: a module's `ensure` polling of `EnsureParams.formats` stays the source of
 /// truth, and nothing depends on a listener to be correct; it only moves the pipeline creation out of the first frame that needs it.
+/// A `notify` that returns an error is logged once per owner and format set; the listener's `previous` stays what it was, so the next change reports
+/// the slots of the failed one again (`changed` includes them). A `notify` may remove itself or another listener (not called again); adding is refused.
 pub const FormatNotifyFn = *const fn (owner: *anyopaque, p: *const FormatChange) anyerror!void;
 
 pub const FormatListener = struct {

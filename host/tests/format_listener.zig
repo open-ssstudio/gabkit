@@ -1,8 +1,9 @@
 //! The format listener (`Drawer.addFormatListener`, `hook.FormatListener`): what a module hears when the renderer's format slots change, and when.
 //! Adding notifies once with the current formats; the swapchain's slot (a `warm` given another swapchain format, or a windowed present) and the HDR
 //! slot (`enablePost`, `setPostConfig`, a config set while composing) notify at a frame boundary, never in a frame that records; no change is
-//! no call; a failing `notify` is logged once and retried on the next change; removal is idempotent; a warm frame allocates and creates nothing.
-//! The asserts against `addFormatListener` / `removeFormatListener` from inside a `notify` are debug-build asserts: not tested (they panic).
+//! no call; a failing `notify` is logged once and its slots reported again on the next change; removal is idempotent; a warm frame allocates and creates nothing.
+//! Re-entrancy: a `notify` may remove itself or another listener (marked, dropped after the round) and its add is refused; a post config set from a
+//! draw callback (the frame records) is heard at the next boundary, never inside the frame.
 const std = @import("std");
 const host = @import("../root.zig");
 const gpu = host.gpu;
@@ -30,7 +31,16 @@ const Spy = struct {
     last: hook.FormatChange = undefined,
     fail: bool = false,
     saw_composing: bool = false,
+    /// `Guard.frame_recording` was set during a call: never allowed.
+    saw_recording: bool = false,
     log: [32]hook.FormatChange = undefined,
+    /// Re-entrancy: when `armed`, the next call removes `remove_other` and itself (if `remove_self`), and tries to add `add_other`.
+    drawer: ?*gpu.Drawer = null,
+    armed: bool = false,
+    remove_other: ?*Spy = null,
+    remove_self: bool = false,
+    add_other: ?*Spy = null,
+    add_error: ?anyerror = null,
 
     fn notify(owner: *anyopaque, p: *const hook.FormatChange) anyerror!void {
         const self: *Spy = @ptrCast(@alignCast(owner));
@@ -38,6 +48,16 @@ const Spy = struct {
         self.calls += 1;
         self.last = p.*;
         if (gpu.Guard.composing()) self.saw_composing = true;
+        if (gpu.Guard.frame_recording) self.saw_recording = true;
+        if (self.armed) {
+            self.armed = false;
+            const drawer = self.drawer.?;
+            if (self.remove_other) |other| drawer.removeFormatListener(other);
+            if (self.add_other) |other| drawer.addFormatListener(other.listener()) catch |err| {
+                self.add_error = err;
+            };
+            if (self.remove_self) drawer.removeFormatListener(self);
+        }
         if (self.fail) return error.Injected;
     }
 
@@ -239,7 +259,7 @@ test "a post config set while composing is told at the next frame's boundary, be
     if (!rig.drawer.post.wantsHdr()) return error.SkipZigTest;
     try std.testing.expectEqual(@as(u32, 2), spy.calls);
     try std.testing.expectEqual(bit_hdr, spy.last.changed);
-    try std.testing.expect(!spy.saw_composing);
+    try std.testing.expect(!spy.saw_composing and !spy.saw_recording);
 }
 
 test "enablePost with HDR notifies at once, between frames" {
@@ -296,7 +316,7 @@ test "removal ends the calls and is idempotent, the registry is bounded, and add
     try std.testing.expectEqual(@as(usize, 0), rig.drawer.format_listener_count);
 }
 
-test "adding is refused while composing" {
+test "adding is refused while composing or recording" {
     var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var rig = try Rig.init(&counter, null);
     defer rig.deinit();
@@ -306,9 +326,13 @@ test "adding is refused while composing" {
     try std.testing.expectError(error.FormatListenerWhileComposing, rig.drawer.addFormatListener(spy.listener()));
     try std.testing.expectEqual(@as(u32, 0), spy.calls);
     try std.testing.expectEqual(@as(usize, 0), rig.drawer.format_listener_count);
+    gpu.Guard.compose_open = false;
+    gpu.Guard.frame_recording = true;
+    defer gpu.Guard.frame_recording = false;
+    try std.testing.expectError(error.FormatListenerWhileComposing, rig.drawer.addFormatListener(spy.listener()));
 }
 
-test "a failing notify never fails the frame, is logged once per format set, and is retried only when the formats change" {
+test "a failing notify never fails the frame, is logged once per format set, and the next change reports the failed slots again" {
     var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var rig = try Rig.init(&counter, null);
     defer rig.deinit();
@@ -317,21 +341,138 @@ test "a failing notify never fails the frame, is logged once per format set, and
     try rig.drawer.addFormatListener(spy.listener());
     defer rig.drawer.removeFormatListener(&spy);
     try std.testing.expectEqual(@as(u32, 1), spy.calls);
+    // Nothing retries without a change.
     for (0..8) |_| _ = try rig.frame(false);
     try rig.warmOn(null);
     try std.testing.expectEqual(@as(u32, 1), spy.calls);
-    // A change is retried, still failing: the frame goes on.
+    // A change is notified, still failing: the frame goes on, and RGBA8 (which the failed call never delivered) is in `changed` again.
     try rig.warmOn(bgra);
     try std.testing.expectEqual(@as(u32, 2), spy.calls);
+    try std.testing.expectEqual(bit_rgba | bit_swap, spy.last.changed);
+    try std.testing.expectEqualSlices(sdl.SDL_GPUTextureFormat, &.{ invalid, invalid, invalid }, &spy.last.previous);
     const entry = rig.drawer.format_listeners[0];
     try std.testing.expectEqualSlices(sdl.SDL_GPUTextureFormat, &.{ rgba, bgra, invalid }, &entry.failed);
+    try std.testing.expectEqualSlices(sdl.SDL_GPUTextureFormat, &.{ invalid, invalid, invalid }, &entry.seen);
     for (0..8) |_| _ = try rig.frame(false);
     try std.testing.expectEqual(@as(u32, 2), spy.calls);
-    // A new format set after the failures is told, and succeeds.
+    // A new format set after the failures is told, with every slot not yet delivered, and succeeds.
     spy.fail = false;
     try rig.warmOn(srgb);
     try std.testing.expectEqual(@as(u32, 3), spy.calls);
+    try std.testing.expectEqual(bit_rgba | bit_swap, spy.last.changed);
     try std.testing.expectEqual(srgb, rig.drawer.format_listeners[0].seen[hook.slot_swapchain]);
+    try std.testing.expectEqual(rgba, rig.drawer.format_listeners[0].seen[hook.slot_rgba8]);
+}
+
+test "a notify that removes another listener, removes itself and tries to add: the removed is not called, the add is refused, the rest are told" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rig = try Rig.init(&counter, null);
+    defer rig.deinit();
+    var a: Spy = .{ .drawer = rig.drawer };
+    var b: Spy = .{};
+    var c: Spy = .{};
+    var d: Spy = .{};
+    try rig.drawer.addFormatListener(a.listener());
+    try rig.drawer.addFormatListener(b.listener());
+    try rig.drawer.addFormatListener(c.listener());
+    defer rig.drawer.removeFormatListener(&a);
+    defer rig.drawer.removeFormatListener(&b);
+    defer rig.drawer.removeFormatListener(&c);
+    a.armed = true;
+    a.remove_other = &b;
+    a.remove_self = true;
+    a.add_other = &d;
+    try rig.warmOn(bgra);
+    try std.testing.expectEqual(@as(u32, 2), a.calls);
+    try std.testing.expectEqual(@as(u32, 1), b.calls); // removed by `a` before its turn
+    try std.testing.expectEqual(@as(u32, 2), c.calls);
+    try std.testing.expectEqual(@as(u32, 0), d.calls);
+    try std.testing.expectEqual(error.FormatListenerWhileNotifying, a.add_error.?);
+    try std.testing.expectEqual(@as(usize, 1), rig.drawer.format_listener_count);
+    try std.testing.expect(!rig.drawer.format_listeners[0].dead);
+    // Neither is called again; the survivor is.
+    try rig.warmOn(srgb);
+    try std.testing.expectEqual(@as(u32, 2), a.calls);
+    try std.testing.expectEqual(@as(u32, 1), b.calls);
+    try std.testing.expectEqual(@as(u32, 3), c.calls);
+    // Removing from inside a notify that runs from `addFormatListener` itself.
+    var e: Spy = .{ .drawer = rig.drawer, .armed = true, .remove_self = true };
+    try rig.drawer.addFormatListener(e.listener());
+    try std.testing.expectEqual(@as(u32, 1), e.calls);
+    try std.testing.expectEqual(@as(usize, 1), rig.drawer.format_listener_count);
+}
+
+test "a post config set from a draw callback (the frame records) is not told inside that frame, only at the next boundary" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rig = try Rig.init(&counter, .{ .quality = .medium });
+    defer rig.deinit();
+    var spy: Spy = .{};
+    try rig.drawer.addFormatListener(spy.listener());
+    defer rig.drawer.removeFormatListener(&spy);
+    const Setter = struct {
+        drawer: *gpu.Drawer,
+        spy: *Spy,
+        fire: bool = true,
+        calls_at_set: u32 = 0,
+        recording: bool = false,
+
+        fn reserve(owner: *anyopaque) anyerror!void {
+            _ = owner;
+        }
+        fn prepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, mask: u32) anyerror!void {
+            _ = owner;
+            _ = cmd;
+            _ = mask;
+        }
+        fn finish(owner: *anyopaque, submitted: bool) void {
+            _ = owner;
+            _ = submitted;
+        }
+        fn draw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+            _ = cmd;
+            _ = pass;
+            _ = layer;
+            _ = target_format;
+            const self: *@This() = @ptrCast(@alignCast(owner));
+            if (!self.fire) return 0;
+            self.fire = false;
+            self.recording = gpu.Guard.frame_recording;
+            try self.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+            self.calls_at_set = self.spy.calls;
+            return 0;
+        }
+        const vtable: gpu.ExternalLayer.VTable = .{ .reserve = reserve, .prepare = prepare, .finish = finish, .draw = draw };
+    };
+    var setter: Setter = .{ .drawer = rig.drawer, .spy = &spy };
+    const world = [_]gpu.World{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = picture, .h = picture }, .tint = .{ .r = 90, .g = 90, .b = 90, .a = 255 } } }};
+    const layers = [_]gpu.Layer{ .{ .world = &world }, .{ .external = .{ .owner = &setter, .vtable = &Setter.vtable } } };
+    // Not inside the compose window either: only `frame_recording` tells the drawer the frame is being recorded.
+    _ = try rig.drawer.render(rig.target, .{ .clear = clear, .layers = &layers });
+    try std.testing.expect(setter.recording);
+    if (!rig.drawer.post.wantsHdr()) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u32, 1), setter.calls_at_set);
+    try std.testing.expectEqual(@as(u32, 1), spy.calls); // nothing during or right after that frame
+    try std.testing.expect(!spy.saw_recording);
+    _ = try rig.frame(true);
+    try std.testing.expectEqual(@as(u32, 2), spy.calls);
+    try std.testing.expectEqual(bit_hdr, spy.last.changed);
+    try std.testing.expect(!spy.saw_recording and !spy.saw_composing);
+}
+
+test "a listener with the HDR fallback: when the RGBA16F build fails the slot stays invalid and nothing is notified" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rig = try Rig.init(&counter, null);
+    defer rig.deinit();
+    var spy: Spy = .{};
+    try rig.drawer.addFormatListener(spy.listener());
+    defer rig.drawer.removeFormatListener(&spy);
+    rig.drawer.fail_hdr_build = true;
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    try std.testing.expect(!rig.drawer.hdr_ready);
+    try rig.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+    for (0..4) |_| _ = try rig.frame(true);
+    try std.testing.expectEqual(@as(u32, 1), spy.calls);
+    try std.testing.expect(!rig.drawer.post.wantsHdr());
 }
 
 test "a headless drawer registers listeners and never notifies" {
@@ -374,5 +515,6 @@ test "modkit: warm frames with listeners allocate and create nothing over 64 fra
         try std.testing.expectEqual(counters.textures_created, gpu.gpu_counters.textures_created);
         try std.testing.expectEqual(counters.buffers_created, gpu.gpu_counters.buffers_created);
         try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+        try std.testing.expect(!spy.saw_recording and !other.saw_recording and !spy.saw_composing);
     }
 }

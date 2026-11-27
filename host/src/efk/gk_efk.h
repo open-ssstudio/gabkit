@@ -295,6 +295,12 @@ uint32_t gk_efk_effect_gpu_blends(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
 
 // Advances one effect by `frames` Effekseer frames (1/60 s) without touching the others.
 void gk_efk_update_handle(gk_efk_manager* manager, gk_efk_handle handle, float frames) GK_EFK_NOEXCEPT;
+// The manager's random stream: every gk_efk_play of an effect without a default seed takes one value from it, so an effect played aside
+// (a warm-up) shifts the seeds of every effect played after it. Save it before, restore it after, and the later plays see the stream
+// they would have seen without the warm-up. (Handle ids are not restored: Effekseer's counter is private, and reusing an id of a
+// stopped effect that is not collected yet would clash.)
+uint32_t gk_efk_rand_state(gk_efk_manager* manager) GK_EFK_NOEXCEPT;
+void gk_efk_set_rand_state(gk_efk_manager* manager, uint32_t state) GK_EFK_NOEXCEPT;
 // Ids of model buffers (gk_efk_draw.vertex_id/index_id) freed since the last call; the host releases its copies.
 uint32_t gk_efk_take_released(gk_efk_manager* manager, uint64_t* out, uint32_t capacity) GK_EFK_NOEXCEPT;
 

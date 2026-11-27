@@ -276,6 +276,9 @@ struct gk_efk_manager {
     Matrix44 view;
     Matrix44 projection;
     bool soft_particles = false;
+    // The manager's random stream (each Play without a default seed draws one value from it): kept here, not in the generator's closure, so a
+    // host can save and restore it around work that plays effects aside (gk_efk_rand_state).
+    uint32_t rand_state = 0x9E3779B9u;
 };
 
 struct gk_efk_effect {
@@ -312,7 +315,8 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) GK_EFK_NOEX
             m->gpu_particles = gk_efk::renderer_has_gpu_particles(m->renderer);
         }
         // A per-manager generator keeps effect playback reproducible and independent of the C library's rand().
-        m->manager->SetRandFunc([state = uint32_t{0x9E3779B9u}]() mutable {
+        m->manager->SetRandFunc([m]() {
+            uint32_t& state = m->rand_state;
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
@@ -524,6 +528,9 @@ uint32_t gk_efk_effect_gpu_blends(const gk_efk_effect* e) GK_EFK_NOEXCEPT {
     }
     return blends;
 }
+
+uint32_t gk_efk_rand_state(gk_efk_manager* m) GK_EFK_NOEXCEPT { return m->rand_state; }
+void gk_efk_set_rand_state(gk_efk_manager* m, uint32_t state) GK_EFK_NOEXCEPT { m->rand_state = state; }
 
 void gk_efk_update_handle(gk_efk_manager* m, gk_efk_handle h, float frames) GK_EFK_NOEXCEPT {
     m->manager->UpdateHandle(h, frames);

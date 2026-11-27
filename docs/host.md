@@ -1628,7 +1628,7 @@ layer, so the game does, once, after `enablePost` and before the first frame:
 `manager.warm(effects, .{ .format = drawer.postWorldFormat() })` (RGBA16F when HDR is granted, RGBA8 after a fallback).
 Effects layers after the `post` layer draw on the screen and want the screen's format as before, so a game with both warms
 both formats.
-With `manager.listenFormats(&drawer)` (docs/effects.md) the drawer's format listener does this warm at the frame boundary after HDR turns on, and for the swapchain's format once it is known. The Effekseer renderer reports a pipeline it creates mid-frame to the guard (`Guard.pipelineCreationLazy`: it
+With `manager.listenFormats()` (docs/effects.md) the drawer's format listener does this warm at the frame boundary after HDR turns on, and for the swapchain's format once it is known. The Effekseer renderer reports a pipeline it creates mid-frame to the guard (`Guard.pipelineCreationLazy`: it
 counts in `gpu_counters.violations` but never panics, inside the compose window and while the frame's command buffer
 records, which is where `Drawer.present` draws external layers after it has closed the window). `host/tests/efk_render.zig`
 (built with `-Deffekseer=true`) draws an effect in an HDR world and checks that no pipeline is created and nothing counted
@@ -1936,24 +1936,30 @@ format now), `previous[slot]` (what this listener last heard; invalid before the
 | `slot_swapchain` | the swapchain's, invalid until a frame presents (or `warm` is given) a window whose format is not RGBA8 (an RGBA8 swapchain draws in the RGBA8 slot) | invalid to the format; to another format when the swapchain's changes; never back to invalid |
 | `slot_hdr` | RGBA16F while the world pass renders in it (post on, HDR asked for and granted), else invalid | invalid to RGBA16F when HDR turns on, back to invalid when HDR or post turns off (the fallback to RGBA8 too), again on the next turn on; the format never changes with a resize |
 
-Unlike `EnsureParams.formats`, whose HDR slot stays set once the drawer built its RGBA16F pipelines. A listener is **optional and additive**: a module's `ensure` polling
-`EnsureParams.formats` stays the source of truth and nothing may need a listener to be correct; the listener only moves creation off the first frame.
+**Two mechanisms, one rule.** `EnsureParams.formats` (polled by `ensure`) says which formats the drawer has *built*: its HDR slot is set once the RGBA16F pipelines exist and stays set,
+because pipelines are never torn down and a module's cache keyed by it stays valid. The listener says which format the world pass renders in *now*, so its HDR slot can go back to
+invalid. The listener is optional and additive: `ensure` stays the source of truth and nothing may need a listener to be correct; the listener is a pre-warm hint that only moves creation
+off the first frame. A module using both keeps its pipelines when a slot goes invalid (the slot may return, and `ensure` still names the sticky format), or, if it releases them, updates the record
+its `ensure` compares against so the next `ensure` rebuilds.
 
-- **When.** Inside `Boundary` (creation allowed, the rules of `ensure`), never while a frame records: at `warm`, `present` and `render`'s boundary before encoding, and at once from
-  `enablePost` and `setPostConfig` called between frames. A post config set while composing is heard at the next frame's boundary. `enableLighting` changes no slot.
-  Adding notifies once at once with the current formats (`previous` invalid, `changed` every built slot), so a late listener is warmed.
-- **Cost.** No listeners, or none with a change: one comparison of the three formats per boundary, no allocation, no call, and the same output as before. A headless drawer has no formats:
-  the listener is registered and never notified.
+- **When.** Inside `Boundary` (creation allowed, the rules of `ensure`), never while a frame records and never from inside another `notify`: at `warm` and `present` (after the scene3d pipelines
+  are ready for the format, so a `notify` sees the drawer as `ensure` does), at `render`'s post-target step before encoding, and at once from `enablePost` and `setPostConfig` called
+  between frames. A config set while composing, or from a draw callback while the command buffer records, is heard at the next boundary (the notify is skipped while `frame_recording`, and
+  adding is refused then). `enableLighting` changes no slot. Adding notifies once at once with the current formats (`previous` invalid, `changed` every built slot), so a late listener is warmed.
+- **Cost.** One comparison of the three formats per boundary with or without listeners (a presented frame has two: `present` and the post targets), no allocation, no call and the same
+  output as before when nothing changed. A headless drawer has no formats: the listener is registered and never notified.
 - **Registry.** `Drawer.format_listener_capacity` (16) listeners in a fixed array; a 17th is `error.FormatListenerRegistryFull`; adding the same owner address again replaces the entry (and
-  is told the current formats again). Adding is refused while composing (`error.FormatListenerWhileComposing`). **The owner calls `removeFormatListener(owner)` before it is freed**
-  (idempotent). Adding or removing from inside a `notify` is asserted against (debug builds only).
-- **Failures.** A `notify` error is logged once per owner and format set, never fails a frame, and is retried only when the formats change again.
+  is told the current formats again). Adding is refused while composing or recording (`error.FormatListenerWhileComposing`) and from inside a `notify` (`error.FormatListenerWhileNotifying`:
+  refused, not queued). **The owner calls `removeFormatListener(owner)` before it is freed** (idempotent). Removing from inside a `notify`, its own or another's, is allowed and release-safe:
+  the entry is marked, not called again, and dropped when the round ends.
+- **Failures.** A `notify` error is logged once per owner and format set and never fails a frame. The listener's last-heard formats stay as they were, so the next change reports every slot
+  it did not receive (`changed` includes them); nothing retries without a change.
 - The composite override registry (`prepareComposite`) keeps its own refresh at `warm` and `present`: it is built for the RGBA8 and swapchain slots only, with its own `ensure`
   contract and a per-owner failure record, and a headless registry, so it is not a listener.
 
 `host/tests/format_listener.zig` covers the add notification, the swapchain slot (an offscreen `warm` with another format, and a windowed present), HDR on, off and on again, a config set while
-composing, removal, capacity and replacement, a failing `notify`, the headless drawer and zero allocation and creation over 64 warm frames; `host/tests/efk_render.zig` the Effekseer listener
-(none created mid-frame after HDR turns on, against the same scenario without it creating one).
+composing, removal, capacity and replacement, a failing `notify` (the failed slots reported again), re-entrancy (remove another listener, remove itself, a refused add), a config set from a draw callback, the HDR fallback, the headless drawer and zero allocation and creation over 64 warm frames; `host/tests/efk_render.zig` the Effekseer listener
+(none created mid-frame after HDR turns on, also for a config set while composing, against the same scenario without it creating one; a failed warm retried; either order of `warm` and `listenFormats`; the live random stream untouched).
 
 ## 2D lighting
 
