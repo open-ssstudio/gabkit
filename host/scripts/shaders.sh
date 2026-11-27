@@ -212,7 +212,13 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       ;;
   esac
   "$glslang_bin" --target-env vulkan1.0 -V "$@" "$source" -o "$artifact.spv"
-  "$cross_bin" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$artifact.msl"
+  # The wading-clip stages write a hardware clip distance; the Metal copy for the fragment stage ([[user(clip0)]]) is dropped, no fragment reads it.
+  case "$artifact" in
+    pbr-clip.vert | pbr-skin-clip.vert | pbr-vat-clip.vert) cross_extra=--msl-no-clip-distance-user-varying ;;
+    *) cross_extra= ;;
+  esac
+  # shellcheck disable=SC2086
+  "$cross_bin" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding $cross_extra --output "$artifact.msl"
   case "$artifact" in
     quad.vert | quad-material.vert)
       # SPIR-V has separate descriptor sets. SDL Metal puts storage after uniforms.

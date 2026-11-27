@@ -15,10 +15,14 @@ const testing = std.testing;
 pub const size = 128;
 
 pub fn gpuDevice() !gpu.Device {
+    return gpuDeviceWith(.{});
+}
+
+pub fn gpuDeviceWith(options: gpu.Device.Options) !gpu.Device {
     sdl.SDL_SetMainReady();
     try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
-    return gpu.Device.init() catch {
+    return gpu.Device.initWith(options) catch {
         sdl.SDL_Quit();
         return error.SkipZigTest;
     };
@@ -35,7 +39,11 @@ pub const Rig = struct {
     pixels: [size * size * 4]u8 = undefined,
 
     pub fn init(a: std.mem.Allocator) !*Rig {
-        var device = try gpuDevice();
+        return initWith(a, .{});
+    }
+
+    pub fn initWith(a: std.mem.Allocator, options: gpu.Device.Options) !*Rig {
+        var device = try gpuDeviceWith(options);
         errdefer sdl.SDL_Quit();
         errdefer device.deinit();
         const r = try a.create(Rig);

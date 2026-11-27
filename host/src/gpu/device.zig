@@ -191,20 +191,31 @@ pub const Device = struct {
     max_array_layers: u32,
     /// Most threads in one compute workgroup (Vulkan guarantees only 128), 0 when unknown. Metal allows 1024.
     max_compute_threads: u32,
-    /// Vertex stages may write `gl_ClipDistance` (the wading clip, docs/3d.md "Wading clip"): always on Metal; on Vulkan when every
-    /// device SDL could pick has `shaderClipDistance`, which `init` then enables. Off, the wade flag is ignored and the pipelines use the
-    /// vertex shaders GabKit shipped before (no SPIR-V capability the device may lack).
+    /// Vertex stages write `gl_ClipDistance` (the wading clip, docs/3d.md "Wading clip"): only when `Options.wading_clip` asked for it and the
+    /// backend can (always on Metal; on Vulkan when every feature-capable, conformant device SDL could pick has `shaderClipDistance`, which
+    /// `initWith` then enables). Off, the wade flag is ignored and the pipelines use the vertex shaders GabKit shipped before: no extra
+    /// vertex output, no SPIR-V capability the device may lack, and the Vulkan feature is not requested.
     clip_distance: bool = false,
+
+    pub const Options = struct {
+        /// Opt in to the wading clip (docs/3d.md "Wading clip"). Costs one clip float per vertex on every 3D draw, and a varying on Metal.
+        wading_clip: bool = false,
+    };
 
     /// SDL_GetError carries a diagnostic usable by the game's startup UI.
     pub fn init() !Device {
+        return initWith(.{});
+    }
+
+    /// `init` with options chosen once, before the device exists.
+    pub fn initWith(options: Options) !Device {
         failFastAssertions();
         const metal = builtin.os.tag == .ios or builtin.os.tag == .macos;
         const probe: ?*VulkanDevices = if (metal) null else gk_probe_vulkan() orelse return error.GpuUnavailable;
         defer if (probe) |devices| sdl.SDL_free(devices);
         const props = sdl.SDL_CreateProperties();
         if (props == 0) return error.GpuProperties;
-        var clip_distance = metal;
+        var clip_distance = metal and options.wading_clip;
         defer sdl.SDL_DestroyProperties(props);
         var vulkan: sdl.SDL_GPUVulkanOptions = .{ .vulkan_api_version = (1 << 22) | (1 << 12) };
         if (!sdl.SDL_SetBooleanProperty(props, sdl.SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, builtin.mode == .debug)) return error.GpuProperties;
@@ -221,9 +232,9 @@ pub const Device = struct {
             }) |feature| {
                 if (!sdl.SDL_SetBooleanProperty(props, feature, false)) return error.GpuProperties;
             }
-            // Clip distance is requested only where no candidate lacks it, so the choice of device does not change (and a
-            // device without it keeps running, with the wading clip off).
-            clip_distance = gk_vulkan_clip_distance(probe.?);
+            // Clip distance is requested only on an opt-in and only where no candidate lacks it, so the choice of device does not change
+            // (and a device without it keeps running, with the wading clip ignored).
+            clip_distance = options.wading_clip and gk_vulkan_clip_distance(probe.?);
             if (!sdl.SDL_SetBooleanProperty(props, sdl.SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, clip_distance)) return error.GpuProperties;
         }
 
@@ -420,6 +431,33 @@ test "Vulkan preflight rejects only eligible legacy devices that tie or outrank 
     }
     const legacy = [_]VulkanCandidate{.{ .type = 2 }};
     try std.testing.expectEqual(0, gk_vulkan_rank_devices(&legacy, legacy.len));
+}
+
+/// `GkVulkanDevices`: a count and that many candidates.
+fn ProbeOf(comptime n: usize) type {
+    return extern struct { count: usize = n, devices: [n]VulkanCandidate };
+}
+
+test "the wading clip is requested only when every feature-capable, conformant Vulkan device has clip distance" {
+    if (builtin.os.tag == .ios) return error.SkipZigTest;
+    const ok: VulkanCandidate = .{ .type = 2 };
+    const lacking: VulkanCandidate = .{ .type = 2, .clip_distance = false };
+    const all = ProbeOf(2){ .devices = .{ ok, .{ .type = 1 } } };
+    try std.testing.expect(gk_vulkan_clip_distance(@ptrCast(&all)));
+    const one_lacks = ProbeOf(2){ .devices = .{ ok, lacking } };
+    try std.testing.expect(!gk_vulkan_clip_distance(@ptrCast(&one_lacks)));
+    // A device SDL would not pick (not feature capable, or not conformant) does not count.
+    var incapable = lacking;
+    incapable.feature_capable = false;
+    var nonconformant = lacking;
+    nonconformant.conformant = false;
+    const ignored = ProbeOf(3){ .devices = .{ ok, incapable, nonconformant } };
+    try std.testing.expect(gk_vulkan_clip_distance(@ptrCast(&ignored)));
+    // With nothing eligible there is nothing to ask the feature of.
+    const none = ProbeOf(0){ .devices = .{} };
+    try std.testing.expect(!gk_vulkan_clip_distance(@ptrCast(&none)));
+    const only_ineligible = ProbeOf(1){ .devices = .{incapable} };
+    try std.testing.expect(!gk_vulkan_clip_distance(@ptrCast(&only_ineligible)));
 }
 
 extern fn gk_vulkan_apply_layered(candidate: *VulkanCandidate, underlying_api: u32) void;

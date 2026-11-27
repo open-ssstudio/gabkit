@@ -122,7 +122,7 @@ fn halves(shot: *const Shot) struct { above: usize, under: usize } {
 
 test "an opted-in unit is clipped at the water level, hard: nothing under the line, the upper half as it was" {
     const a = testing.allocator;
-    const rig = try Rig.init(a);
+    const rig = try Rig.initWith(a, .{ .wading_clip = true });
     defer rig.deinit(a);
     const w = try Wader.init(a, &rig.drawer);
     defer w.deinit(a);
@@ -152,7 +152,7 @@ test "an opted-in unit is clipped at the water level, hard: nothing under the li
 
 test "the unit opts in and the scene names a level: without either, the unit draws whole and the frame is the unflagged frame" {
     const a = testing.allocator;
-    const rig = try Rig.init(a);
+    const rig = try Rig.initWith(a, .{ .wading_clip = true });
     defer rig.deinit(a);
     const w = try Wader.init(a, &rig.drawer);
     defer w.deinit(a);
@@ -176,7 +176,7 @@ test "the unit opts in and the scene names a level: without either, the unit dra
 
 test "wading units and plain ones share a draw: only the flagged instance is cut" {
     const a = testing.allocator;
-    const rig = try Rig.init(a);
+    const rig = try Rig.initWith(a, .{ .wading_clip = true });
     defer rig.deinit(a);
     const w = try Wader.init(a, &rig.drawer);
     defer w.deinit(a);
@@ -220,9 +220,30 @@ fn shadowRatio(rig: *Rig, l: *const Lists, ground: gpu.Instance3d, clip: ?f32, a
     return lum(shadowed[(py * size + px) * 4 ..][0..3].*) / lit;
 }
 
+/// The sun cascade's caster count for the lists with the level at `clip`.
+fn casterCount(rig: *Rig, l: *const Lists, ground: gpu.Instance3d, clip: ?f32) !u32 {
+    var list: [2]gpu.Instance3d = .{ ground, undefined };
+    var n: usize = 1;
+    for (l.inst[0..l.n_inst]) |inst| {
+        list[n] = inst;
+        n += 1;
+    }
+    const lighting: gpu.Lighting3d = .{ .sun = .{ .direction = .{ 0, -1, -1 }, .intensity = 1 }, .ambient = .{ .flat = .{ 0.05, 0.05, 0.05 } } };
+    _ = try shoot(rig, .{
+        .camera = lookCamera(Vec3.init(8, 8, 3), Vec3.init(0, 0, -1)),
+        .clear = .{ .color_depth = grey },
+        .lighting = lighting,
+        .instances = list[0..n],
+        .vat_instances = l.crowd[0..l.n_crowd],
+        .shadows = .{ .cascades = 1, .sun_resolution = 256, .light_resolution = 256, .max_distance = 30 },
+        .clip_height = clip,
+    });
+    return rig.drawer.scene3dStats().shadow_casters_cascade[0];
+}
+
 test "a wading caster's part under the water casts no shadow, the part above still does" {
     const a = testing.allocator;
-    const rig = try Rig.init(a);
+    const rig = try Rig.initWith(a, .{ .wading_clip = true });
     defer rig.deinit(a);
     const w = try Wader.init(a, &rig.drawer);
     defer w.deinit(a);
@@ -238,11 +259,97 @@ test "a wading caster's part under the water casts no shadow, the part above sti
         const upper = try shadowRatio(rig, &l, ground, 1, -1.5);
         try testing.expect(legs > 0.8);
         try testing.expect(upper < 0.4);
-        // A unit entirely under the water casts nothing at all (and is not even a caster).
+        // A unit entirely under the water casts nothing at all (and is not even a caster: the CPU skip, apart from the GPU clip).
         try testing.expect(try shadowRatio(rig, &l, ground, 3, -1.5) > 0.8);
+        const dry_casters = try casterCount(rig, &l, ground, null);
+        try testing.expect(dry_casters >= 2);
+        try testing.expectEqual(dry_casters - 1, try casterCount(rig, &l, ground, 3));
+        try testing.expectEqual(dry_casters, try casterCount(rig, &l, ground, 1));
         // The level off: the shadow is back, the flag is not enough.
         try testing.expect(try shadowRatio(rig, &l, ground, null, -0.5) < 0.4);
     }
+}
+
+/// A shadowed spot light's picture of a 2 m cube standing on the ground, the water at 1 m: the ground at `x` of the box's right side.
+fn spotShadow(rig: *Rig, wade: bool, shadowed: bool, clip: ?f32, x: f32) !f32 {
+    var list = [_]gpu.Instance3d{
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, -0.05, 0), .scale = Vec3.init(30, 0.1, 30) }) },
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 1, 0), .scale = Vec3.init(1, 2, 1) }), .wade = wade },
+    };
+    // The low light at (-6, 2.5, 0): the box under 1 m shades the ground from x = 0.5 to 4.8 and the box above 1 m from x = 3.2 on, so x = 1.5 is in the lower
+    // part's shadow alone (lit once it is clipped) and x = 6 in the upper part's.
+    var lights = [_]gpu.Light3d{.{ .kind = .spot, .position = .{ -6, 2.5, 0 }, .direction = .{ 6, -2.5, 0 }, .range = 16, .intensity = 60, .inner_angle = 0.5, .outer_angle = 0.8, .shadow = shadowed }};
+    const cam = lookCamera(Vec3.init(3, 8, 7), Vec3.init(3, 0, 0));
+    _ = try shoot(rig, .{
+        .camera = cam,
+        .clear = .{ .color_depth = grey },
+        .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 0.02, 0.02, 0.02 } } },
+        .instances = &list,
+        .lights = &lights,
+        .shadows = .{ .sun_resolution = 256, .light_resolution = 512, .spots = 1, .points = 1 },
+        .clip_height = clip,
+    });
+    const p = cam.project(Vec3.init(x, 0, 0), .{ .width = size, .height = size }).?;
+    return lum(rig.pixels[(@as(usize, @intFromFloat(p.y)) * size + @as(usize, @intFromFloat(p.x))) * 4 ..][0..3].*);
+}
+
+test "the point and spot atlas clips at the water level: the part under it casts no shadow, with the level at 1 m" {
+    const a = testing.allocator;
+    const rig = try Rig.initWith(a, .{ .wading_clip = true });
+    defer rig.deinit(a);
+    const lit = try spotShadow(rig, true, false, 1, 1.5);
+    try testing.expect(lit > 15);
+    // x = 1.5 is the shadow of the box under 1 m; x = 6 the shadow of what is above it.
+    try testing.expect(try spotShadow(rig, false, true, 1, 1.5) < lit * 0.3);
+    try testing.expect(try spotShadow(rig, true, true, 1, 1.5) > lit * 0.8);
+    const far = try spotShadow(rig, true, false, 1, 6.0);
+    try testing.expect(far > 15);
+    // The upper part still casts: x = 6 is as dark as under the whole box (the floor is the ambient term), well under the open ground.
+    const upper = try spotShadow(rig, true, true, 1, 6.0);
+    try testing.expect(upper < far * 0.7);
+    try testing.expectApproxEqAbs(try spotShadow(rig, false, true, null, 6.0), upper, 2);
+    try testing.expect(try spotShadow(rig, true, true, null, 1.5) < lit * 0.3);
+}
+
+test "the AO prepass clips at the water level: a pillar wading at 1 m leaves no contact darkening at its foot" {
+    const a = testing.allocator;
+    const rig = try Rig.initWith(a, .{ .wading_clip = true });
+    defer rig.deinit(a);
+    var list = [_]gpu.Instance3d{
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, -0.1, 0), .scale = Vec3.init(40, 0.2, 40) }) },
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 1, 0), .scale = Vec3.init(1, 2, 1) }), .tint = .{ 0.5, 0.5, 0.5, 1 } },
+    };
+    const cam = lookCamera(Vec3.init(0, 3, 6), Vec3.init(0, 0.3, 0));
+    const contact = Vec3.init(0, 0, 0.58);
+    const at = cam.project(contact, .{ .width = size, .height = size }).?;
+    var scene: gpu.Scene3d = .{
+        .camera = cam,
+        .clear = .{ .color_depth = grey },
+        .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 0.8, 0.8, 0.8 } } },
+        .instances = &list,
+        .ao = .{ .radius = 0.6, .intensity = 2, .half_resolution = false },
+    };
+    const probe = struct {
+        fn lumAt(r: *const Rig, x: f32, y: f32) f32 {
+            return lum(r.pixels[(@as(usize, @intFromFloat(y)) * size + @as(usize, @intFromFloat(x))) * 4 ..][0..3].*);
+        }
+    };
+    _ = try shoot(rig, scene);
+    if (rig.drawer.aoInfo().state == .unsupported) return error.SkipZigTest;
+    try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().ao_scenes);
+    // The whole pillar stands on the ground: the foot darkens (the other AO tests' contact).
+    const whole = probe.lumAt(rig, at.x, at.y);
+    scene.ao = null;
+    _ = try shoot(rig, scene);
+    const flat = probe.lumAt(rig, at.x, at.y);
+    try testing.expect(whole < flat * 0.95);
+    // Flagged, with the level at 1 m: the lower metre is gone, from the picture and from the AO depth, so the ground at its foot is as bright as without AO.
+    list[1].wade = true;
+    scene.clip_height = 1;
+    scene.ao = .{ .radius = 0.6, .intensity = 2, .half_resolution = false };
+    _ = try shoot(rig, scene);
+    try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().wade);
+    try testing.expect(probe.lumAt(rig, at.x, at.y) > flat * 0.97);
 }
 
 fn countPipes(p: anytype) usize {
@@ -265,7 +372,7 @@ fn pipelineCount(rig: *const Rig) usize {
 
 test "the wading clip adds no pipeline: the count and the creations match the frame without it, mid-frame and warm" {
     const a = testing.allocator;
-    const rig = try Rig.init(a);
+    const rig = try Rig.initWith(a, .{ .wading_clip = true });
     defer rig.deinit(a);
     const w = try Wader.init(a, &rig.drawer);
     defer w.deinit(a);
@@ -298,13 +405,11 @@ test "the wading clip adds no pipeline: the count and the creations match the fr
     }
 }
 
-/// The VAT strip drawn flagged under a level at 0 and unflagged with no level, on a rig whose device does or does not have the clip distance. The two rigs
-/// never live together (a rig quits SDL).
-fn onDevice(a: std.mem.Allocator, clip_distance: bool) !struct { flagged: Shot, plain: Shot, wade: u32, unsupported: u32 } {
-    const rig = try Rig.init(a);
+/// The VAT strip drawn flagged under a level at 0 and unflagged with no level, on a rig opted in to the wading clip or not. The two rigs never live
+/// together (a rig quits SDL).
+fn onDevice(a: std.mem.Allocator, opted_in: bool) !struct { flagged: Shot, plain: Shot, wade: u32, ignored: u32 } {
+    const rig = try Rig.initWith(a, .{ .wading_clip = opted_in });
     defer rig.deinit(a);
-    rig.drawer.device.clip_distance = clip_distance;
-    rig.drawer.scene.device.?.clip_distance = clip_distance;
     const w = try Wader.init(a, &rig.drawer);
     defer w.deinit(a);
     var l: Lists = .{};
@@ -312,20 +417,20 @@ fn onDevice(a: std.mem.Allocator, clip_distance: bool) !struct { flagged: Shot, 
     const flagged = try shoot(rig, stripScene(&l, 0));
     const stats = rig.drawer.scene3dStats();
     l.set(rig, w, .vat, strip_world, false);
-    return .{ .flagged = flagged, .plain = try shoot(rig, stripScene(&l, null)), .wade = stats.wade, .unsupported = stats.wade_unsupported };
+    return .{ .flagged = flagged, .plain = try shoot(rig, stripScene(&l, null)), .wade = stats.wade, .ignored = stats.wade_ignored };
 }
 
-test "a device that cannot clip draws the flagged units whole with the vertex stages of before, and says so" {
+test "a drawer not opted in to the wading clip draws the flagged units whole with the vertex stages of before, and says so" {
     const a = testing.allocator;
     const with = try onDevice(a, true);
     try testing.expectEqual(@as(u32, 1), with.wade);
-    try testing.expectEqual(@as(u32, 0), with.unsupported);
+    try testing.expectEqual(@as(u32, 0), with.ignored);
     try testing.expectEqual(@as(usize, 0), halves(&with.flagged).under);
     const without = try onDevice(a, false);
     try testing.expectEqual(@as(u32, 0), without.wade);
-    try testing.expectEqual(@as(u32, 1), without.unsupported);
+    try testing.expectEqual(@as(u32, 1), without.ignored);
     try testing.expect(halves(&without.flagged).under > 800);
-    // The plain stages and the clip stages draw an unflagged frame identically, and the unsupported frame is that frame: the clip distance costs no pixel.
+    // The plain stages and the clip stages draw an unflagged frame identically, and the not-opted-in frame is that frame: the clip distance costs no pixel.
     try testing.expectEqualSlices(u8, &with.plain, &without.plain);
     try testing.expectEqualSlices(u8, &without.plain, &without.flagged);
 }

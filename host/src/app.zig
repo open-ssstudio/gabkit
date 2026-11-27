@@ -23,6 +23,8 @@ pub const Config = struct {
     /// Deliver `Event.hover`, `Event.hover_leave` and `Event.wheel`. Off by default: a game that does not ask sees
     /// no mouse motion without a button, and mouse wheel and window-leave stay raw `Event.sdl`.
     hover_and_wheel: bool = false,
+    /// Opt in to the wading clip (`Scene3d.clip_height`, docs/3d.md "Wading clip"): one clip float per vertex on every 3D draw, off by default.
+    wading_clip: bool = false,
     /// Deliver `Event.secondary_down` for the right mouse button (a context menu). Off by default: the right button is
     /// dropped, as before.
     secondary_button: bool = false,
@@ -561,7 +563,7 @@ pub fn Callbacks(comptime Game: type) type {
                 sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY;
             const window = sdl.SDL_CreateWindow(config.title, config.width, config.height, flags) orelse return error.WindowInit;
             errdefer sdl.SDL_DestroyWindow(window);
-            var device = host.gpu.Device.init() catch |failure| {
+            var device = host.gpu.Device.initWith(.{ .wading_clip = config.wading_clip }) catch |failure| {
                 sdl.SDL_Log("GabKit GPU startup: %s", sdl.SDL_GetError());
                 _ = sdl.SDL_ShowSimpleMessageBox(sdl.SDL_MESSAGEBOX_ERROR, "Graphics unavailable", sdl.SDL_GetError(), window);
                 return failure;

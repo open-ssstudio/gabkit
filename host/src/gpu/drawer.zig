@@ -6160,7 +6160,12 @@ pub const HeadlessDrawer = struct {
     inner: Drawer,
 
     pub fn init(a: std.mem.Allocator, options: Options) !HeadlessDrawer {
-        const fake: Device = .{ .handle = @ptrFromInt(0x1000), .metal = false, .max_array_layers = 2048, .max_compute_threads = 0, .clip_distance = true };
+        return initWith(a, options, .{});
+    }
+
+    /// `init` with the device options a game would pass to `Device.initWith`: the fake device supports clip distance when `wading_clip` asks.
+    pub fn initWith(a: std.mem.Allocator, options: Options, device_options: Device.Options) !HeadlessDrawer {
+        const fake: Device = .{ .handle = @ptrFromInt(0x1000), .metal = false, .max_array_layers = 2048, .max_compute_threads = 0, .clip_distance = device_options.wading_clip };
         var drawer = try Drawer.initCpu(a, fake, options);
         drawer.headless = true;
         drawer.scene.headless = true;

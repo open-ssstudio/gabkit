@@ -121,7 +121,7 @@ pub const Instance = struct {
     flash: [4]f32 = .{ 0, 0, 0, 0 },
     /// Wading (docs/3d.md "Wading clip"): in a scene with `clip_height`, everything of this instance below that world height is clipped, in the
     /// colour pass, the shadow maps, the occlusion prepass and the occlusion map. Heroes, enemies and bosses standing in water opt in; props and
-    /// terrain do not. Ignored (the instance draws whole) while the scene's `clip_height` is null or the device cannot clip (`Stats.wade_unsupported`).
+    /// terrain do not. Ignored (the instance draws whole) while the scene's `clip_height` is null or the drawer was not opted in to the wading clip or its device cannot clip (`Stats.wade_ignored`).
     wade: bool = false,
 };
 
@@ -789,6 +789,8 @@ const OccDraw = struct {
     matrix: [16]f32 = Mat4.identity.m,
     map_begin: u32 = 0,
     map_end: u32 = 0,
+    /// The wading level (float bits) the map is drawn with, null: none.
+    clip: ?u32 = null,
 };
 /// The VAT vertex shader's uniform (pbr-vat.vert): draw is first instance, 0, vertices per frame and the primitive's first
 /// vertex in a frame; then the quantisation box.
@@ -1218,9 +1220,9 @@ pub const Stats = struct {
     fog_refused: u32 = 0,
     fog_unsupported: u32 = 0,
     /// Instances flagged `wade` that were drawn (not culled) in a scene with `clip_height`, and those whose flag was ignored because the device
-    /// cannot clip (`Device.clip_distance`).
+    /// was not opted in or the device cannot clip (`Device.clip_distance`, which needs `Device.Options.wading_clip`).
     wade: u32 = 0,
-    wade_unsupported: u32 = 0,
+    wade_ignored: u32 = 0,
     /// Fog scenes whose `FogModulation` was ignored: an array texture cannot be bound as the 2D modulation.
     fog_modulation_ignored: u32 = 0,
     fog_grid: [3]u32 = .{ 0, 0, 0 },
@@ -1422,6 +1424,8 @@ pub const State = struct {
     occ_owner: ?u32 = null,
     occ_win: wet3d.Window = .{ .x = 0, .z = 0, .half = 1, .texel = 1 },
     occ_top: f32 = 0,
+    /// The wading level the map was last drawn with (null: none), so a changed level redraws it.
+    occ_clip: ?u32 = null,
     occ_range: f32 = 1,
 
     // Depth of field (docs/3d.md "Depth of field").
@@ -1602,11 +1606,13 @@ pub const State = struct {
         return low - 1;
     }
 
-    /// The model of a live id; null for an id that was unloaded, even when a later model reuses its slot.
-    /// The device can run the wading clip's vertex stages. The CPU-only path (no device) says yes, so its draw lists carry the flags.
+    /// The drawer's device runs the wading clip's vertex stages (`Device.Options.wading_clip` was asked and the backend can). The CPU-only path (no device)
+    /// says yes, so its draw lists carry the flags.
     fn clipSupported(s: *const State) bool {
         return if (s.device) |d| d.clip_distance else true;
     }
+
+    /// The model of a live id; null for an id that was unloaded, even when a later model reuses its slot.
 
     /// The three vertex stages (static, skinned, VAT) as shader files: the ones that write the clip distance on a device that has it, else the
     /// plain ones (docs/3d.md "Wading clip"). One choice per device, so no pipeline count depends on it.
@@ -2520,7 +2526,7 @@ pub const State = struct {
             }
             const distance = -view.transformPoint(sphere.center).z;
             if (inst.wade and clip_asked != null) {
-                if (clip_on) s.stats.wade += 1 else s.stats.wade_unsupported += 1;
+                if (clip_on) s.stats.wade += 1 else s.stats.wade_ignored += 1;
             }
             var palette_done = false;
             for (rec.prims, 0..) |*prim, pi| {
@@ -2568,7 +2574,7 @@ pub const State = struct {
             }
             s.stats.vat += 1;
             if (inst.wade and clip_asked != null) {
-                if (clip_on) s.stats.wade += 1 else s.stats.wade_unsupported += 1;
+                if (clip_on) s.stats.wade += 1 else s.stats.wade_ignored += 1;
             }
             const distance = -view.transformPoint(inst.world.transformPoint(box.center())).z;
             const vat_slot: u64 = @intCast(s.vatSlotOf(inst.vat).?);
@@ -4532,7 +4538,8 @@ pub const State = struct {
         const half = wet3d.mapHalf(r.reach);
         const have = s.occ_valid and s.occ_size == res and s.occ_seen != null and s.occ_seen.? +% 1 == s.frame and s.occ_owner == index;
         // A changed height range invalidates what the map holds.
-        const moved = have and (s.occ_top != r.floor + r.range or s.occ_range != r.range);
+        const level: ?u32 = if (s.clipSupported()) if (sanitizedClip(scene.clip_height)) |l| @as(u32, @bitCast(l)) else null else null;
+        const moved = have and (s.occ_top != r.floor + r.range or s.occ_range != r.range or s.occ_clip != level);
         const stale = have and wet3d.mapStale(s.occ_win, r.centre, r.reach);
         const due = wet3d.refreshDue(r.refresh, s.frame, s.occ_last, have, r.refresh_now or stale or moved);
         const window = if (due) wet3d.mapWindow(r.centre, half, res) else s.occ_win;
@@ -4542,6 +4549,7 @@ pub const State = struct {
             .window = window,
             .refresh = due,
             .matrix = wet3d.mapMatrix(window, r.floor, r.range),
+            .clip = level,
         };
         if (due) {
             try s.buildCasterBounds(scene, index);
@@ -4644,6 +4652,7 @@ pub const State = struct {
         s.occ_win = od.window;
         s.occ_top = od.request.floor + od.request.range;
         s.occ_range = od.request.range;
+        s.occ_clip = od.clip;
     }
 
     /// Stages the frame's records and billboard vertices into `slot`'s buffers (the slot's fence has been waited on).

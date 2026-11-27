@@ -49,7 +49,6 @@ struct main0_out
     float4 v_flash [[user(locn8)]];
     float4 gl_Position [[position]];
     float gl_ClipDistance [[clip_distance]] [1];
-    float gl_ClipDistance_0 [[user(clip0)]];
 };
 
 struct main0_in
@@ -156,6 +155,5 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _154 [[buffer(0
         _458 = 1.0;
     }
     out.gl_ClipDistance[0] = _458;
-    out.gl_ClipDistance_0 = out.gl_ClipDistance[0];
     return out;
 }
