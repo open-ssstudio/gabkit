@@ -119,6 +119,11 @@ pub const GroundFog3d = struct {
     flow: f32 = 0,
     flow_period: f32 = 1.6,
     flow_max: f32 = 1.2,
+    /// Bounded, zero-mean deformation of the second hill layer (metres, 0 to 3). In this mode both hills
+    /// and the detail also follow a shared wind translation. Set wind and coverage_drift to zero for still air.
+    idle_morph: f32 = 0,
+    /// When flow is enabled, carry billows, erosion and wisps with the field's two-phase flow map.
+    detail_flow: bool = false,
     /// Relative height and density variation of the billows (0 to 1). Their churn follows `morph_speed`.
     billow_strength: f32 = 0,
     /// Directional lighting of the billows and occlusion in their creases (0 to 1).
@@ -149,6 +154,14 @@ pub const GroundFog3d = struct {
             .ground_softness = 0.075,
             .hill_scale = 0.07,
             .coverage_softness = 0.64,
+            .wind = .{ 0, 0 },
+            .coverage_drift = .{ 0, 0 },
+            .morph_speed = 0.31,
+            .idle_morph = 0.46,
+            .flow = 2.2,
+            .flow_period = 1.9,
+            .flow_max = 1.4,
+            .detail_flow = true,
             .billow_strength = 0.7,
             .self_shading = 0.85,
             .edge_erosion = 0.7,
@@ -190,6 +203,7 @@ pub const GroundFog3d = struct {
         f.flow = std.math.clamp(finiteOrDefault(f.flow, d.flow), 0, 16);
         f.flow_period = std.math.clamp(finiteOrDefault(f.flow_period, d.flow_period), 0.2, 30);
         f.flow_max = std.math.clamp(finiteOrDefault(f.flow_max, d.flow_max), 0.01, 20);
+        f.idle_morph = std.math.clamp(finiteOrDefault(f.idle_morph, d.idle_morph), 0, 3);
         inline for (.{ "billow_strength", "self_shading", "edge_erosion", "wisps", "light_bowls", "alpha_dither" }) |name| {
             @field(f, name) = std.math.clamp(finiteOrDefault(@field(f, name), 0), 0, 1);
         }
@@ -229,6 +243,8 @@ pub const GroundFogHint = struct {
     /// Whether scenes will use flow or fog lighting (`GroundFog3d.flow`, `light_diffuse`, `light_glow`, `light_bowls`): their pipelines are
     /// built now too (with the sun-shadow one when `shadows`). Without it they are built by the first frame that needs them, at the frame boundary.
     fx: bool = false,
+    /// Also prewarm the variants for `idle_morph` and `detail_flow`, including the motion shafts variant when `shafts` is set.
+    motion: bool = false,
     /// Pre-warm the variant for `GroundFog3d.light_shadows > 0` and its FX fallback (FX-lit also when `shadows` is true).
     shafts: bool = false,
     /// Prepare the texture used for billows, self-shading, erosion, wisps and alpha dither. Those features stay off until it is ready.
@@ -286,6 +302,11 @@ const FxBlock = extern struct {
 };
 /// What the FX pipelines are pushed: the base block, then the FX block.
 const UniformFx = extern struct { base: Uniform, fx: FxBlock };
+const MotionBlock = extern struct {
+    idle_flow: [4]f32 = @splat(0),
+    detail_wind: [4]f32 = @splat(0),
+};
+const UniformMotion = extern struct { fx: UniformFx, motion: MotionBlock };
 const max_shaft_lights = 4;
 const ShaftBlock = extern struct {
     slices: [max_shaft_lights]i32 = @splat(-1),
@@ -294,11 +315,13 @@ const ShaftBlock = extern struct {
     lights: [max_shaft_lights]FogLight = @splat(.{}),
 };
 const UniformShafts = extern struct { base: Uniform, fx: FxBlock, shafts: ShaftBlock };
+const UniformMotionShafts = extern struct { motion: UniformMotion, shafts: ShaftBlock };
 comptime {
     std.debug.assert(@sizeOf(Uniform) % 16 == 0); // std140: the appended vec4s start on a 16-byte boundary
     std.debug.assert(@sizeOf(FxBlock) % 16 == 0);
     std.debug.assert(@sizeOf(ShaftBlock) == 240);
-    std.debug.assert(@sizeOf(UniformShafts) <= 4096);
+    std.debug.assert(@sizeOf(MotionBlock) == 32);
+    std.debug.assert(@sizeOf(UniformMotionShafts) <= 4096);
 }
 /// The bytes pushed to the plain pipelines and to the FX ones.
 pub const uniform_bytes = @sizeOf(Uniform);
@@ -506,10 +529,9 @@ fn fogLight(l: *const hooks.Light, tint: [3]f32) FogLight {
     return out;
 }
 
-/// Whether a scene with these (sanitised) settings draws through the FX pipelines: flow with a field to read, or lights in the fog with at
-/// least one picked. Otherwise the plain pipelines and the base uniform are used.
+/// Whether a scene with these (sanitised) settings draws through the FX pipelines.
 pub fn fxActive(f: GroundFog3d, has_field: bool, picked: u32) bool {
-    return (f.flow > 0 and has_field) or ((f.light_diffuse > 0 or f.light_glow > 0 or f.light_bowls > 0) and picked > 0);
+    return f.idle_morph > 0 or (f.flow > 0 and has_field) or ((f.light_diffuse > 0 or f.light_glow > 0 or f.light_bowls > 0) and picked > 0);
 }
 
 pub const gfog_noise_size = 256;
@@ -595,13 +617,18 @@ const Record = struct {
     ordinal: u32,
     shadows: bool,
     fx: bool = false,
+    motion: bool = false,
     field: ?Texture = null,
     pixel_origin: ?[2]i32 = null,
 };
 const fx_offset = std.mem.alignForward(usize, @sizeOf(Record), 16);
-const shafts_offset = fx_offset + @sizeOf(FxBlock);
+const motion_offset = fx_offset + @sizeOf(FxBlock);
+const fx_pipeline = 2;
 const shaft_pipeline = 4;
+const motion_pipeline = 5;
+const motion_shaft_pipeline = 7;
 const shaft_bit = 1 << shaft_pipeline;
+const motion_shaft_bit = 1 << motion_shaft_pipeline;
 
 test "the FX uniform carries the glow limit only with lighting" {
     const a = std.testing.allocator;
@@ -651,10 +678,10 @@ test "flow phases reset only at zero weight and the blended ages are continuous"
     }
 }
 const Grid = struct { res: u32 = 0, buffer: ?*sdl.SDL_GPUBuffer = null };
-/// One slot’s pipelines: 0 plain, 1 sun shadow, 2 FX, 3 FX with sun shadow, 4 shafts.
+/// One slot’s pipelines: plain, shadowed, FX, shadowed FX, shafts, and the three motion FX equivalents.
 const PipeSet = struct {
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
-    pipes: [5]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    pipes: [8]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     failed_fx: u8 = 0,
 
     fn release(set: *PipeSet, device: hooks.Device) void {
@@ -694,7 +721,7 @@ pub const GroundFogEffect = struct {
     device: ?hooks.Device = null,
     prepared_drawer: ?*gpu.Drawer = null,
     listened_owner: ?*anyopaque = null,
-    /// The pipelines some frame has needed (bit `k` of `PipeSet.pipes`: 0 plain, 1 with the sun shadow, 2 FX, 3 FX with the sun shadow, 4 shafts), and what `ensure` built: the noise texture, the 1 x 1
+    /// The pipelines some frame has needed (bit `k` of `PipeSet.pipes`), and what `ensure` built: the noise texture, the 1 x 1
     /// disturbance texture a simulation will replace and the samplers (all together or not at all), and the index buffers of the grid
     /// resolutions `prepare` was given (`res` 0: free).
     mask: u8 = 0,
@@ -765,8 +792,12 @@ pub const GroundFogEffect = struct {
             return;
         }
         g.mask |= if (hint.shadows) 3 else 1;
-        if (hint.fx or hint.shafts) g.mask |= if (hint.shadows) 12 else 4;
+        if (hint.fx or hint.shafts or hint.motion) g.mask |= if (hint.shadows) 12 else 4;
         if (hint.shafts) g.mask |= shaft_bit;
+        if (hint.motion) {
+            g.mask |= if (hint.shadows) 3 << motion_pipeline else 1 << motion_pipeline;
+            if (hint.shafts) g.mask |= motion_shaft_bit;
+        }
         g.preparing_detail = hint.detail;
         var n: usize = 0;
         for (hint.resolutions) |r| {
@@ -867,15 +898,20 @@ pub const GroundFogEffect = struct {
         // The mesh follows the player snapped to a texel, so the grid vertices sit still in the world.
         const origin: [2]f32 = .{ @floor(f.center[0] / texel) * texel, @floor(f.center[1] / texel) * texel };
         // The noise offsets stay in 0..1 (the texture repeats): a day of play must not cost the low bits.
+        const wind_x = f.wind[0] * t;
+        const wind_z = f.wind[1] * t;
+        const coherent_wind = f.idle_morph > 0;
+        const detail_wind_x = if (coherent_wind) wind_x / f.hill_scale else 0;
+        const detail_wind_z = if (coherent_wind) wind_z / f.hill_scale else 0;
         const hills: [4]f32 = .{
-            @floatCast(@mod(f.wind[0] * t + seed * 0.1237, 1.0)),
-            @floatCast(@mod(f.wind[1] * t + seed * 0.3891, 1.0)),
-            @floatCast(@mod(-f.wind[1] * t * f.morph_speed * 10 + seed * 0.5113, 1.0)),
-            @floatCast(@mod(f.wind[0] * t * f.morph_speed * 10 + seed * 0.7757, 1.0)),
+            @floatCast(@mod(wind_x + seed * 0.1237, 1.0)),
+            @floatCast(@mod(wind_z + seed * 0.3891, 1.0)),
+            @floatCast(@mod((if (coherent_wind) 1.7 * wind_x else -wind_z * f.morph_speed * 10) + seed * 0.5113, 1.0)),
+            @floatCast(@mod((if (coherent_wind) 1.7 * wind_z else wind_x * f.morph_speed * 10) + seed * 0.7757, 1.0)),
         };
         const cover_drift: [2]f32 = .{
-            @floatCast(@mod(f.coverage_drift[0] * t + seed * 0.2371, 1.0)),
-            @floatCast(@mod(f.coverage_drift[1] * t + seed * 0.6113, 1.0)),
+            @floatCast(@mod(f.coverage_drift[0] * t + seed * 0.2371 + detail_wind_x * f.coverage_scale, 1.0)),
+            @floatCast(@mod(f.coverage_drift[1] * t + seed * 0.6113 + detail_wind_z * f.coverage_scale, 1.0)),
         };
         var rec: Record = .{
             .frag = .{
@@ -906,12 +942,15 @@ pub const GroundFogEffect = struct {
         if (spatial_detail) {
             // Tilt both sampling planes through the atlas slices. Reduce the world term on the CPU so grid snaps
             // preserve the field and the fragment needs only disc-relative coordinates.
-            const tilt: [2]f32 = .{ 0.03137, 0.04791 };
-            const world_phase = @as(f64, origin[0]) * tilt[0] + @as(f64, origin[1]) * tilt[1];
+            // A moving slice through a tilted atlas can resemble a scroll in still air.
+            const tilt: [2]f32 = if (coherent_wind) .{ 0, 0 } else .{ 0.03137, 0.04791 };
+            const anchor_x = @as(f64, origin[0]) + detail_wind_x;
+            const anchor_z = @as(f64, origin[1]) + detail_wind_z;
+            const world_phase = anchor_x * tilt[0] + anchor_z * tilt[1];
             rec.frag.pixel[2..4].* = tilt;
             rec.frag.detail_phase = .{
-                @floatCast(@mod(@as(f64, origin[0]) / 8 + seed * 0.1439, 1)),
-                @floatCast(@mod(@as(f64, origin[1]) / 8 + seed * 0.3967, 1)),
+                @floatCast(@mod(anchor_x / 8 + seed * 0.1439, 1)),
+                @floatCast(@mod(anchor_z / 8 + seed * 0.3967, 1)),
                 @floatCast(@mod(world_phase + t * f.morph_speed * 0.25 + seed * 0.5179, 1)),
                 0,
             };
@@ -919,12 +958,13 @@ pub const GroundFogEffect = struct {
                 const speed = @sqrt(f.wind[0] * f.wind[0] + f.wind[1] * f.wind[1]);
                 const ax: f32 = if (speed > 0) f.wind[0] / speed else 1;
                 const az: f32 = if (speed > 0) f.wind[1] / speed else 0;
-                const along = @as(f64, ax) * origin[0] + @as(f64, az) * origin[1];
-                const across = -@as(f64, az) * origin[0] + @as(f64, ax) * origin[1];
+                const along = @as(f64, ax) * anchor_x + @as(f64, az) * anchor_z;
+                const across = -@as(f64, az) * anchor_x + @as(f64, ax) * anchor_z;
+                const ribbon_drift = if (coherent_wind) 0 else @as(f64, speed) * t * 0.35;
                 rec.frag.ribbon = .{
                     ax,
                     az,
-                    @floatCast(@mod(along / 18 - @as(f64, speed) * t * 0.35, 1)),
+                    @floatCast(@mod(along / 18 - ribbon_drift, 1)),
                     @floatCast(@mod(across / 4 + seed * 0.3197, 1)),
                 };
                 rec.frag.detail_phase[3] = @floatCast(@mod(along * tilt[0] + across * tilt[1] + t * f.morph_speed * 0.16 + seed * 0.6299, 1));
@@ -956,6 +996,7 @@ pub const GroundFogEffect = struct {
         // accept can see the sun direction. The cascade count is available on the lit pass at draw.
         const may_use_shafts = p.lit and f.light_shadows > 0 and (shaft_pick.count > 0 or rec.shadows);
         rec.fx = fxActive(f, rec.field != null, pick.count);
+        rec.motion = f.idle_morph > 0 or (f.detail_flow and f.flow > 0 and rec.field != null and spatial_detail);
         try out.put(rec);
         const plain: u3 = if (p.lit and rec.shadows) 1 else 0;
         g.mask |= @as(u8, 1) << plain;
@@ -974,7 +1015,22 @@ pub const GroundFogEffect = struct {
                 fx.lights = pick.lights;
             }
             try out.put(fx);
-            if (rec.fx) g.mask |= @as(u8, 1) << (plain + 2);
+            if (rec.fx) g.mask |= @as(u8, 1) << (plain + fx_pipeline);
+        }
+        if (rec.motion) {
+            var motion: MotionBlock = .{};
+            motion.idle_flow[1] = if (f.detail_flow) 1 else 0;
+            if (f.idle_morph > 0) {
+                motion.idle_flow[0] = f.idle_morph;
+                motion.idle_flow[2] = @floatCast(@mod(t * 0.31 + seed * 0.2981 + detail_wind_z * 1.13 / std.math.tau, 1) * std.math.tau);
+                motion.idle_flow[3] = @floatCast(@mod(t * 0.23 + seed * 0.6527 + detail_wind_x * 1.13 / std.math.tau, 1) * std.math.tau);
+                // Same world-space period as sliceWarp() in the fragment shader.
+                const warp_period = 8.0 * 1.618034;
+                motion.detail_wind[0] = @floatCast(@mod(detail_wind_x / warp_period, 1));
+                motion.detail_wind[1] = @floatCast(@mod(detail_wind_z / warp_period, 1));
+            }
+            try out.put(motion);
+            g.mask |= @as(u8, 1) << (plain + motion_pipeline);
         }
         if (may_use_shafts) {
             var block = shaft_pick.block;
@@ -991,6 +1047,7 @@ pub const GroundFogEffect = struct {
             block.jitter = shaftJitter(t);
             try out.put(block);
             g.mask |= shaft_bit;
+            if (rec.motion) g.mask |= motion_shaft_bit;
         }
         return .{ .depth = true };
     }
@@ -1108,23 +1165,24 @@ pub const GroundFogEffect = struct {
         for (set.pipes, 0..) |pipe, k| missing = missing or (pipe == null and (g.mask & ~set.failed_fx) & (@as(u8, 1) << @intCast(k)) != 0);
         if (!missing) return;
         hooks.Guard.pipelineCreation();
-        // The vertex shader of the plain variants and of the FX ones (the same uniform block, the FX one with the appended block).
-        var vertex: [2]?*sdl.SDL_GPUShader = .{ null, null };
+        var vertex: [3]?*sdl.SDL_GPUShader = @splat(null);
         defer for (vertex) |v| if (v) |x| sdl.SDL_ReleaseGPUShader(device.handle, x);
+        const vertices = [_][2][]const u8{ shaders.ground_fog_vertex, shaders.ground_fog_fx_vertex, shaders.ground_fog_motion_vertex };
         const fragments = [_][2][]const u8{
-            shaders.ground_fog, shaders.ground_fog_lit, shaders.ground_fog_fx, shaders.ground_fog_fx_lit, shaders.ground_fog_shafts,
+            shaders.ground_fog,        shaders.ground_fog_lit,        shaders.ground_fog_fx,            shaders.ground_fog_fx_lit, shaders.ground_fog_shafts,
+            shaders.ground_fog_motion, shaders.ground_fog_motion_lit, shaders.ground_fog_motion_shafts,
         };
         for (fragments, 0..) |files, k| {
             const bit = @as(u8, 1) << @intCast(k);
             if (set.pipes[k] != null or (g.mask & ~set.failed_fx & bit) == 0) continue;
-            const fx: usize = @intFromBool(k >= 2);
-            const lit: u32 = @intFromBool(k == shaft_pipeline or k & 1 != 0);
-            const pipeline = if (builtin.is_test and fx != 0 and g.inject_fx_failures > 0) failed: {
+            const vertex_kind: usize = if (k >= motion_pipeline) 2 else if (k >= fx_pipeline) 1 else 0;
+            const lit: u32 = @intFromBool(k == 1 or k == 3 or k == shaft_pipeline or k >= motion_pipeline + 1);
+            const pipeline = if (builtin.is_test and vertex_kind != 0 and g.inject_fx_failures > 0) failed: {
                 g.inject_fx_failures -= 1;
                 break :failed error.InjectedFxPipelineFailure;
-            } else buildPipeline(device, &vertex[fx], files, format, fx != 0, lit);
+            } else buildPipeline(device, &vertex[vertex_kind], vertices[vertex_kind], files, format, lit);
             set.pipes[k] = pipeline catch |err| {
-                if (fx == 0) return err;
+                if (vertex_kind == 0) return err;
                 set.failed_fx |= bit;
                 if (preparing) g.counts.fx_prepare_failures += 1;
                 continue;
@@ -1132,8 +1190,8 @@ pub const GroundFogEffect = struct {
         }
     }
 
-    fn buildPipeline(device: hooks.Device, vertex: *?*sdl.SDL_GPUShader, files: [2][]const u8, format: sdl.SDL_GPUTextureFormat, fx: bool, lit: u32) !*sdl.SDL_GPUGraphicsPipeline {
-        if (vertex.* == null) vertex.* = try hooks.shader(device, if (fx) shaders.ground_fog_fx_vertex else shaders.ground_fog_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 2, 1, 0);
+    fn buildPipeline(device: hooks.Device, vertex: *?*sdl.SDL_GPUShader, vertex_files: [2][]const u8, files: [2][]const u8, format: sdl.SDL_GPUTextureFormat, lit: u32) !*sdl.SDL_GPUGraphicsPipeline {
+        if (vertex.* == null) vertex.* = try hooks.shader(device, vertex_files, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 2, 1, 0);
         const fs = try hooks.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 4 + lit, 1, lit);
         defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
         return createPipeline(device, vertex.*.?, fs, format);
@@ -1170,14 +1228,19 @@ pub const GroundFogEffect = struct {
         if (set.format != p.format) return;
         const lit_k: usize = if (shadowed) 1 else 0;
         // An FX pipeline that is not there (its creation failed) falls back to the plain fog: the picture stays, without the FX.
-        const fx_pipe = if (rec.fx) set.pipes[lit_k + 2] else null;
-        const shafts = if (payload.len >= shafts_offset + @sizeOf(ShaftBlock))
-            hooks.payloadAs(ShaftBlock, payload[shafts_offset..])
+        const motion_fx = if (rec.motion) set.pipes[lit_k + motion_pipeline] else null;
+        const fx_pipe = motion_fx orelse if (rec.fx) set.pipes[lit_k + fx_pipeline] else null;
+        const motion_bytes: usize = if (rec.motion) @sizeOf(MotionBlock) else 0;
+        const shaft_offset = motion_offset + motion_bytes;
+        const shafts = if (payload.len >= shaft_offset + @sizeOf(ShaftBlock))
+            hooks.payloadAs(ShaftBlock, @alignCast(payload[shaft_offset..]))
         else
             null;
         const has_cascades = shadowed and p.lit.?.sun_shadow[0] > 0;
         const want_shafts = if (shafts) |block| block.params[0] > 0 or has_cascades else false;
-        const shaft_pipe = if (want_shafts and p.lit != null) set.pipes[shaft_pipeline] else null;
+        const motion_shafts = if (want_shafts and p.lit != null and rec.motion) set.pipes[motion_shaft_pipeline] else null;
+        const shaft_pipe = motion_shafts orelse if (want_shafts and p.lit != null) set.pipes[shaft_pipeline] else null;
+        const use_motion = if (shaft_pipe != null) motion_shafts != null else motion_fx != null;
         const pipe = shaft_pipe orelse fx_pipe orelse set.pipes[lit_k] orelse return;
         const bind_lit = shadowed or shaft_pipe != null;
         const depth = p.depth orelse return;
@@ -1228,7 +1291,7 @@ pub const GroundFogEffect = struct {
                 st.shaft_scenes += 1;
                 st.shadow_lights_selected += shafts.?.params[0];
             }
-            if (shaft_pipe == null and (want_shafts or (rec.fx and fx_pipe == null))) st.fx_fallbacks += 1;
+            if ((rec.motion and !use_motion) or (shaft_pipe == null and (want_shafts or (rec.fx and fx_pipe == null)))) st.fx_fallbacks += 1;
             if (fx_pipe != null or shaft_pipe != null) {
                 st.fx_scenes += 1;
             }
@@ -1240,7 +1303,19 @@ pub const GroundFogEffect = struct {
         sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(box[0]), .y = @floatFromInt(box[1]), .w = @floatFromInt(box[2]), .h = @floatFromInt(box[3]), .min_depth = 0, .max_depth = 1 });
         sdl.SDL_SetGPUScissor(pass, &.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
         sdl.SDL_BindGPUGraphicsPipeline(pass, pipe);
-        if (shaft_pipe != null) {
+        if (use_motion) {
+            const ux: UniformMotion = .{
+                .fx = .{ .base = u, .fx = hooks.payloadAs(FxBlock, payload[fx_offset..]).* },
+                .motion = hooks.payloadAs(MotionBlock, payload[motion_offset..]).*,
+            };
+            sdl.SDL_PushGPUVertexUniformData(p.cmd, 0, &ux, @sizeOf(UniformMotion));
+            if (shaft_pipe != null) {
+                const full: UniformMotionShafts = .{ .motion = ux, .shafts = shafts.?.* };
+                sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &full, @sizeOf(UniformMotionShafts));
+            } else {
+                sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &ux, @sizeOf(UniformMotion));
+            }
+        } else if (shaft_pipe != null) {
             const ux: UniformShafts = .{
                 .base = u,
                 .fx = hooks.payloadAs(FxBlock, payload[fx_offset..]).*,

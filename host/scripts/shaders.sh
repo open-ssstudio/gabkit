@@ -295,7 +295,7 @@ done
 # includes the host's shared classic-fog.glsl through -I.
 (
   cd env3d
-  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag ground-fog-fx.vert ground-fog-fx.frag ground-fog-fx-lit.frag ground-fog-shafts.frag field-sim.frag field-debug.frag field-crowd.vert field-crowd.frag rain.vert splash.vert rain.frag rain-fog.frag water-surface.vert water-surface.frag water-surface-fog.frag water-reflect.frag water-wave.frag water-source.vert water-source.frag; do
+  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag ground-fog-fx.vert ground-fog-fx.frag ground-fog-fx-lit.frag ground-fog-shafts.frag ground-fog-motion.vert ground-fog-motion.frag ground-fog-motion-lit.frag ground-fog-motion-shafts.frag field-sim.frag field-debug.frag field-crowd.vert field-crowd.frag rain.vert splash.vert rain.frag rain-fog.frag water-surface.vert water-surface.frag water-surface-fog.frag water-reflect.frag water-wave.frag water-source.vert water-source.frag; do
     source=$artifact
     set -- "-I$PWD" "-I$shaders"
     case "$artifact" in
@@ -328,11 +328,27 @@ done
         source=ground-fog.frag
         set -- "$@" -DFX -DSHADOW
         ;;
+      ground-fog-motion.vert)
+        source=ground-fog.vert
+        set -- "$@" -DFX -DMOTION
+        ;;
+      ground-fog-motion.frag)
+        source=ground-fog.frag
+        set -- "$@" -DFX -DMOTION
+        ;;
+      ground-fog-motion-lit.frag)
+        source=ground-fog.frag
+        set -- "$@" -DFX -DMOTION -DSHADOW
+        ;;
+      ground-fog-motion-shafts.frag)
+        source=ground-fog.frag
+        set -- "$@" -DFX -DMOTION -DSHADOW -DSHAFTS
+        ;;
     esac
     "$glslang_bin" --target-env vulkan1.0 -V "$@" "$source" -o "$artifact.spv"
     "$cross_bin" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$artifact.msl"
     case "$artifact" in
-      ground-fog-lit.frag | ground-fog-fx-lit.frag | ground-fog-shafts.frag)
+      ground-fog-lit.frag | ground-fog-fx-lit.frag | ground-fog-shafts.frag | ground-fog-motion-lit.frag | ground-fog-motion-shafts.frag)
         # One uniform block (buffer 0), so the light buffer is the first storage buffer behind it: SDL Metal puts storage after uniforms.
         sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(5\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
         grep -q 'Lit& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
@@ -341,7 +357,7 @@ done
     sed -i '${/^$/d;}' "$artifact.msl"
     python3 ../../scripts/shader-source-hash.py "-I$shaders" "$source" "$artifact"
   done
-  sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* ground-fog-fx.vert* ground-fog-fx.frag* ground-fog-fx-lit.frag* ground-fog-shafts.frag* field-sim.frag* field-debug.frag* field-crowd.vert* field-crowd.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* water-shore.glsl water-surface.vert* water-surface.frag* water-surface-fog.frag* water-reflect.frag* water-wave.frag* water-source.vert* water-source.frag* > SHA256SUMS
+  sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* ground-fog-fx.vert* ground-fog-fx.frag* ground-fog-fx-lit.frag* ground-fog-shafts.frag* ground-fog-motion.vert* ground-fog-motion.frag* ground-fog-motion-lit.frag* ground-fog-motion-shafts.frag* field-sim.frag* field-debug.frag* field-crowd.vert* field-crowd.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* water-shore.glsl water-surface.vert* water-surface.frag* water-surface-fog.frag* water-reflect.frag* water-wave.frag* water-source.vert* water-source.frag* > SHA256SUMS
 )
 # The scene editor's private line pipeline has its own SHA256SUMS.
 (

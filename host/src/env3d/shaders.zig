@@ -7,6 +7,10 @@ pub const ground_fog_fx_vertex = .{ @embedFile("../../shaders/env3d/ground-fog-f
 pub const ground_fog_fx = .{ @embedFile("../../shaders/env3d/ground-fog-fx.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-fx.frag.msl") };
 pub const ground_fog_fx_lit = .{ @embedFile("../../shaders/env3d/ground-fog-fx-lit.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-fx-lit.frag.msl") };
 pub const ground_fog_shafts = .{ @embedFile("../../shaders/env3d/ground-fog-shafts.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-shafts.frag.msl") };
+pub const ground_fog_motion_vertex = .{ @embedFile("../../shaders/env3d/ground-fog-motion.vert.spv"), @embedFile("../../shaders/env3d/ground-fog-motion.vert.msl") };
+pub const ground_fog_motion = .{ @embedFile("../../shaders/env3d/ground-fog-motion.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-motion.frag.msl") };
+pub const ground_fog_motion_lit = .{ @embedFile("../../shaders/env3d/ground-fog-motion-lit.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-motion-lit.frag.msl") };
+pub const ground_fog_motion_shafts = .{ @embedFile("../../shaders/env3d/ground-fog-motion-shafts.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-motion-shafts.frag.msl") };
 /// The interaction field (docs/3d.md "Interaction field (G3-5a)"): the sim step and the debug view of its state.
 pub const field_sim = .{ @embedFile("../../shaders/env3d/field-sim.frag.spv"), @embedFile("../../shaders/env3d/field-sim.frag.msl") };
 pub const field_debug = .{ @embedFile("../../shaders/env3d/field-debug.frag.spv"), @embedFile("../../shaders/env3d/field-debug.frag.msl") };

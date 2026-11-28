@@ -77,6 +77,93 @@ const rows = 12;
 const count = cols * rows;
 const spacing = 1.6;
 
+test "rim refill substeps keep the front within one texel per pass" {
+    var core = field.Core.init(.{ .size = 24, .resolution = 1024, .params = .denseBank() });
+    core.begin(.{ 0, 0 }, dt);
+    try testing.expectEqual(@as(u32, 4), core.step.substeps);
+    try testing.expectApproxEqAbs(@as(f32, dt), core.step.dt * 4, 1e-6);
+    try testing.expect(core.step.dt * core.config.params.rim_refill * 1.4 <= core.texel);
+}
+
+test "a dense bank burst opens quickly and refills from an uneven rim before the centre" {
+    const a = testing.allocator;
+    const l = try Lab.init(a);
+    defer l.deinit(a);
+    const world_size = 24;
+    const config: field.Config = .{ .size = world_size, .resolution = res, .params = .denseBank() };
+    var f = try field.Field.init(a, &l.drawer, config);
+    defer {
+        l.drawer.wait() catch {};
+        f.deinit();
+    }
+    var fixed = try field.Field.init(a, &l.drawer, config);
+    defer {
+        l.drawer.wait() catch {};
+        fixed.deinit();
+    }
+    const out = try a.alloc(f32, res * res * 4);
+    defer a.free(out);
+    const control = try a.alloc(f32, res * res * 4);
+    defer a.free(control);
+    var rim_closed: ?f32 = null;
+    var centre_closed: ?f32 = null;
+    var uneven: f32 = 0;
+    for (0..110) |i| {
+        // Scroll the window twice while probing the same world-space hole.
+        f.begin(if (i < 26) .{ 0, 0 } else if (i < 42) .{ 0.6, -0.4 } else .{ 0, 0 }, dt);
+        fixed.begin(.{ 0, 0 }, dt);
+        if (i == 0) {
+            const burst: field.Burst = .{
+                .center = .{ 0, 0 },
+                .radius = 0.52,
+                .reach = 1.45,
+                .life = 0.27,
+                .speed = 4.8,
+                .width = 0.28,
+                .pile = 0.55,
+                .spin = 0.45,
+            };
+            f.burst(burst);
+            fixed.burst(burst);
+        }
+        try l.step(&f);
+        if (i <= 42) try l.step(&fixed);
+        if (i < 14 or i % 2 != 0) continue;
+        try l.state(&f, out);
+        const check_scrolled = i == 32 or i == 42;
+        if (check_scrolled) try l.state(&fixed, control);
+        const centre = texel(out, f.rect(), world_size, 0, 0)[0];
+        var ring: f32 = 0;
+        var least: f32 = 1;
+        var most: f32 = 0;
+        const probes = 16;
+        for (0..probes) |k| {
+            const angle = std.math.tau * @as(f32, @floatFromInt(k)) / probes;
+            const x = 1.25 * @cos(angle);
+            const z = 1.25 * @sin(angle);
+            const v = texel(out, f.rect(), world_size, x, z)[0];
+            if (check_scrolled) try testing.expectApproxEqAbs(texel(control, fixed.rect(), world_size, x, z)[0], v, 0.015);
+            ring += v / probes;
+            least = @min(least, v);
+            most = @max(most, v);
+        }
+        const t = @as(f32, @floatFromInt(i + 1)) * dt;
+        if (i == 14) {
+            std.debug.print("dense burst at {d:.2}s: centre {d:.2}, rim {d:.2}\n", .{ t, centre, ring });
+            try testing.expect(centre > 0.9 and ring > 0.55);
+        } else if (i > 20) {
+            uneven = @max(uneven, most - least);
+            if (rim_closed == null and ring < 0.2) rim_closed = t;
+            if (centre_closed == null and centre < 0.2) centre_closed = t;
+        }
+    }
+    std.debug.print("dense burst closed: rim {?d:.2}s, centre {?d:.2}s, rim variation {d:.2}\n", .{ rim_closed, centre_closed, uneven });
+    const rim_time = rim_closed orelse return error.RimDidNotRefill;
+    const centre_time = centre_closed orelse return error.CentreDidNotRefill;
+    try testing.expect(centre_time - rim_time >= 0.25 and uneven > 0.12);
+    try testing.expect(centre_time - 0.27 >= 1 and centre_time - 0.27 <= 1.5);
+}
+
 /// A 14 x 12 grid of points 1.6 m apart (168: well past the 64 stamps) around the origin.
 fn grid(out: *[count][2]f32) void {
     for (out, 0..) |*p, i| p.* = .{ (@as(f32, @floatFromInt(i % cols)) - 6.5) * spacing, (@as(f32, @floatFromInt(i / cols)) - 5.5) * spacing };

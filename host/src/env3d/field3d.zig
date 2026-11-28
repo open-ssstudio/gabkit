@@ -50,8 +50,11 @@ const max_resolution = 1024;
 /// What the sim does, in world units (metres and seconds). Non-finite values fall back to the defaults and the ranges below
 /// apply (`sanitize`).
 pub const Params = struct {
-    /// How fast what is carved or piled relaxes to rest, per second (0 to 100; 0 keeps a hole for ever).
+    /// Exponential relaxation to rest per second (0 to 100), used for piles and for holes when rim refill is off.
     refill: f32 = 0.6,
+    /// Speed of refill from adjacent fog (m/s, 0 to 50). At 0, `refill` relaxes holes and piles in place.
+    /// Above 0, `refill` settles piles and `carve_rate` applies to the clearing part of bursts as well.
+    rim_refill: f32 = 0,
     /// How fast the flow dies out, per second (0 to 100).
     damping: f32 = 0.8,
     /// How fast a disturbance travels at rest height, metres per second (0 to 50).
@@ -74,10 +77,26 @@ pub const Params = struct {
     /// How far past its radius a capsule still moves the flow, metres (0 to 50).
     push_reach: f32 = 0.8,
 
+    /// Field settings for a dense ground bank, with quick stamps and a slower return from the rim.
+    pub fn denseBank() Params {
+        return .{
+            .refill = 2.8,
+            .rim_refill = 3.3,
+            .damping = 1.25,
+            .wave_speed = 0.32,
+            .diffusion = 0.12,
+            .vorticity = 0.32,
+            .carve_rate = 65,
+            .inject_rate = 13,
+            .push_speed = 1.4,
+        };
+    }
+
     pub fn sanitize(p: Params) Params {
         const def: Params = .{};
         return .{
             .refill = clampOr(p.refill, def.refill, 0, 100),
+            .rim_refill = clampOr(p.rim_refill, def.rim_refill, 0, 50),
             .damping = clampOr(p.damping, def.damping, 0, 100),
             .wave_speed = clampOr(p.wave_speed, def.wave_speed, 0, 50),
             .diffusion = clampOr(p.diffusion, def.diffusion, 0.05, 1),
@@ -149,6 +168,8 @@ pub const Burst = struct {
     /// A landing poof's puff of piled fog at the rim, 0 to 1 (0 = none; the rim heaps up toward this much above rest, scaled by the
     /// ring's fading strength). Non-finite is 0.
     pile: f32 = 0,
+    /// Tangential push as a signed fraction of the outward speed (-1 to 1).
+    spin: f32 = 0,
 };
 
 /// One stamp as the shader reads it: three vec4. Positions are in the window's uv, speeds in uv per second.
@@ -157,6 +178,7 @@ pub const Stamp = extern struct {
     to: [2]f32,
     radius: f32,
     strength: f32,
+    /// Capsule velocity, or the burst's spin in x.
     velocity: [2]f32,
     /// 0 capsule, 1 disc, 2 ring.
     kind: f32,
@@ -300,7 +322,10 @@ pub const Core = struct {
     pub fn begin(c: *Core, center: [2]f32, dt: f32) void {
         const origin = c.originFor(center);
         const frame_dt = clampOr(dt, 0, 0, 1);
-        const stable = maxStep(c.texel, c.config.params.wave_speed);
+        const p = c.config.params;
+        var stable = maxStep(c.texel, p.wave_speed);
+        // Refill uses one neighbouring texel per pass. The noise can speed the front up by 40%.
+        if (p.rim_refill > 0) stable = @min(stable, c.texel / (1.4 * p.rim_refill));
         const total = @min(frame_dt, stable * max_substeps);
         const passes: u32 = if (total <= 0) 1 else @min(max_substeps, @as(u32, @intFromFloat(@ceil(total / stable))));
         var step: Step = .{ .origin = origin, .frame_dt = frame_dt, .dt = total / @as(f32, @floatFromInt(passes)), .substeps = passes };
@@ -425,7 +450,7 @@ pub const Core = struct {
             .radius = clampOr(k.radius, 0.5, min_radius, c.config.size) * inv,
             .strength = clampOr(k.strength, 1, 0, 1),
             .velocity = .{ vel[0] * inv, vel[1] * inv },
-            .kind = @floatFromInt(@intFromEnum(Kind.capsule)),
+            .kind = @floatFromInt(@backingInt(Kind.capsule)),
             .aux = 0,
         });
     }
@@ -438,7 +463,7 @@ pub const Core = struct {
             .radius = clampOr(k.radius, 2, min_radius, c.config.size) / c.config.size,
             .strength = clampOr(k.strength, 1, 0, 1),
             .velocity = .{ 0, 0 },
-            .kind = @floatFromInt(@intFromEnum(Kind.disc)),
+            .kind = @floatFromInt(@backingInt(Kind.disc)),
             .aux = clampOr(k.softness, 0.5, 0, 1),
         });
     }
@@ -454,6 +479,7 @@ pub const Core = struct {
         b.speed = clampOr(k.speed, 3, 0, 50);
         b.width = clampOr(k.width, 0.5, 0.05, c.config.size);
         b.pile = clampOr(k.pile, 0, 0, 1);
+        b.spin = clampOr(k.spin, 0, -1, 1);
         if (c.burst_count == max_bursts) {
             // The oldest is the one with the most age.
             var oldest: u32 = 0;
@@ -481,8 +507,8 @@ pub const Core = struct {
             .to = p,
             .radius = (b.radius + b.reach * grow) * inv,
             .strength = b.strength * (1 - t),
-            .velocity = .{ 0, 0 },
-            .kind = @floatFromInt(@intFromEnum(Kind.ring)),
+            .velocity = .{ b.spin, 0 },
+            .kind = @floatFromInt(@backingInt(Kind.ring)),
             .aux = b.width * inv,
             .pile = b.pile,
             .push = b.speed * inv,
@@ -644,11 +670,12 @@ const SimUniform = extern struct {
     b: [4]f32,
     c: [4]f32,
     d: [4]f32,
+    rim: [4]f32,
     stamps: [max_stamps]Stamp,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(SimUniform) == 64 + 48 * max_stamps);
+    std.debug.assert(@sizeOf(SimUniform) == 80 + 48 * max_stamps);
     // SDL GPU's uniform block section is 4096 bytes.
     std.debug.assert(@sizeOf(SimUniform) <= 4096);
     // The shader's array is three vec4 per stamp: it must be the stamp capacity times three.
@@ -665,6 +692,7 @@ pub fn simUniform(core: *const Core, pass: u32) SimUniform {
     const p = core.config.params;
     const n: f32 = @floatFromInt(core.config.resolution);
     const inv = 1 / core.config.size;
+    const rect = core.rect();
     var u: SimUniform = .{
         .a = .{ core.step.dt, p.refill, p.damping, p.diffusion },
         .b = .{ p.wave_speed * inv, p.vorticity * inv, p.carve_rate, p.inject_rate },
@@ -675,6 +703,9 @@ pub fn simUniform(core: *const Core, pass: u32) SimUniform {
             p.push_reach * inv,
         },
         .d = .{ 1 / n, @floatFromInt(core.count), p.drag, if (core.step.reset and pass == 0) 1 else 0 },
+        .rim = if (p.rim_refill > 0) .{
+            rect[0], rect[1], core.config.size, 1 - @exp(-p.rim_refill * core.step.dt / core.texel),
+        } else @splat(0),
         .stamps = undefined,
     };
     @memcpy(u.stamps[0..core.count], core.stamps[0..core.count]);

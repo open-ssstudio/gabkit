@@ -209,6 +209,26 @@ vec3 fieldAt(vec2 xy, float z) {
     return mix(fieldSlice(uv, i), fieldSlice(uv, mod(i + 1.0, 32.0)), slice - i);
 }
 
+#ifdef MOTION
+vec3 billowAt(vec2 local, float warp) {
+    return fieldAt(local * 0.125 + detail_phase.xy, detail_phase.z + dot(local, pixel.zw) + warp);
+}
+
+float strandAt(vec2 local, float warp) {
+    vec2 axes = vec2(dot(local, ribbon.xy), dot(local, vec2(-ribbon.y, ribbon.x)));
+    return fieldAt(axes / vec2(18.0, 4.0) + ribbon.zw, detail_phase.w + dot(axes, pixel.zw) + warp).r;
+}
+
+float sliceWarp(vec2 xz) {
+    vec2 uv = xz / (8.0 * 1.618034) + vec2(0.1237, 0.3891);
+#ifdef FX
+    uv += fx_detail_wind.xy;
+#endif
+    return 0.3 * noiseAt(uv);
+}
+
+#endif
+
 float ditherAlpha(float alpha) {
     ivec2 cell = (ivec2(gl_FragCoord.xy) + ivec2(pixel.xy)) & 31;
     float threshold = (texelFetch(t_detail, cell, 0).a * 255.0 + 0.5) / 256.0;
@@ -219,6 +239,18 @@ float ditherAlpha(float alpha) {
 }
 
 void main() {
+#ifdef MOTION
+    float e = grid.z / grid.w;
+    vec2 xz = v_world.xz;
+    vec3 b0, b1, b2, b3;
+    vec2 v0, v1, v2, v3;
+    float d0 = fogDepth(xz + vec2(e, 0.0), b0, v0);
+    float d1 = fogDepth(xz - vec2(e, 0.0), b1, v1);
+    float d2 = fogDepth(xz + vec2(0.0, e), b2, v2);
+    float d3 = fogDepth(xz - vec2(0.0, e), b3, v3);
+    vec3 bank = (b0 + b1 + b2 + b3) * 0.25;
+    float layer = (d0 + d1 + d2 + d3) * 0.25;
+#else
     float e = grid.z / grid.w;
     vec2 xz = v_world.xz;
     vec2 b0, b1, b2, b3;
@@ -228,6 +260,7 @@ void main() {
     float d3 = fogDepth(xz - vec2(0.0, e), b3);
     vec2 bank = (b0 + b1 + b2 + b3) * 0.25;
     float layer = (d0 + d1 + d2 + d3) * 0.25;
+#endif
     if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
     float hx = clamp(d0 - d1, -4.0 * e, 4.0 * e);
     float hz = clamp(d2 - d3, -4.0 * e, 4.0 * e);
@@ -258,6 +291,55 @@ void main() {
         float edge = 1.0 - smoothstep(0.28, 0.78, cover);
         bool sample_billows = (cover > 0.0 || (detail.w > 0.0 && bank.x > 0.0)) && (detail.x > 0.0 || detail.y > 0.0);
         bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
+#ifdef MOTION
+        vec2 local_a = local;
+        vec2 warp_xz = xz;
+#ifdef FX
+        vec2 local_b = local;
+        float warp_b = 0.0;
+        // Reuse the field reads already made for the height normal. The offset moves the entire sampled
+        // pattern, including the tilted slice and its warp, and samples each phase before blending.
+        vec2 vel = (v0 + v1 + v2 + v3) * 0.25;
+        bool advect = fx_motion.y > 0.5 && (sample_billows || sample_ribbons) && hasFlow(vel);
+        if (advect) {
+            vec2 offset_a = flowOffset(vel, fx_phase.x);
+            vec2 offset_b = flowOffset(vel, fx_phase.y);
+            local_a -= offset_a;
+            warp_xz -= offset_a;
+            local_b -= offset_b;
+            warp_b = sliceWarp(xz - offset_b);
+        }
+#endif
+        // Both planes share a world-space tap with a period of 8 times the golden ratio.
+        float warp_a = (sample_billows || sample_ribbons) ? sliceWarp(warp_xz) : 0.0;
+        if (sample_billows) {
+            vec3 billow = billowAt(local_a, warp_a);
+#ifdef FX
+            if (advect) billow = mix(billow, billowAt(local_b, warp_b), fx_flow.w);
+#endif
+            float lobe = billow.r;
+#ifdef FX
+            // Anchor the broad body to the primary hill while the atlas changes the fine surface.
+            if (fx_motion.x > 0.0) lobe = mix(lobe, bank.z, 0.65);
+#endif
+            float swell = smoothstep(0.17, 0.83, lobe);
+            layer *= 1.0 + detail.x * (swell - 0.5) * 1.1;
+            density *= 1.0 + detail.x * (swell - 0.5) * 1.35;
+            if (detail.y > 0.0) {
+                n = normalize(n - vec3(billow.g - 0.5, 0.0, billow.b - 0.5) * (9.0 * detail.y * smoothstep(0.0, 0.3, cover)));
+                crease = 1.0 - detail.y * 0.62 * (1.0 - smoothstep(0.14, 0.64, lobe));
+            }
+        }
+        if (sample_ribbons) {
+            float strand = strandAt(local_a, warp_a);
+#ifdef FX
+            if (advect) strand = mix(strand, strandAt(local_b, warp_b), fx_flow.w);
+#endif
+            layer *= 1.0 - detail.z * edge * smoothstep(0.36, 0.59, strand);
+            streamer = detail.w * clamp(bank.x, 0.0, 1.0) * edge * smoothstep(0.48, 0.78, strand);
+            layer += look.x * 0.36 * streamer;
+        }
+#else
         // Both planes share a stationary world-space tap with a period of 8 times the golden ratio.
         float slice_warp = (sample_billows || sample_ribbons) ? 0.3 * noiseAt(xz / (8.0 * 1.618034) + vec2(0.1237, 0.3891)) : 0.0;
         if (sample_billows) {
@@ -277,6 +359,7 @@ void main() {
             streamer = detail.w * clamp(bank.x, 0.0, 1.0) * edge * smoothstep(0.48, 0.78, strand);
             layer += look.x * 0.36 * streamer;
         }
+#endif
         // Move the effective top along the same pixel's ray. The original mesh remains the raster proxy.
         float shift = (macro_layer - layer) / descent * smoothstep(0.02, 0.22, -dir.y);
         surface += dir * shift;

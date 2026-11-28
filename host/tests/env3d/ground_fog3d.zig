@@ -1543,6 +1543,169 @@ fn flowTexture(rig: *Rig, g: u8, b: u8) !gpu.Texture {
     return rig.drawer.loadRgba(&px, 4, 4, 16);
 }
 
+const phase_side = 32;
+const Complex = std.math.Complex(f64);
+const Spectrum = [phase_side][phase_side]Complex;
+
+fn transformPhase(input: *const Spectrum, roots: *const [phase_side]Complex) Spectrum {
+    var result: Spectrum = undefined;
+    var rows: Spectrum = undefined;
+    for (input, &rows) |line, *out| for (out, 0..) |*v, k| {
+        v.* = .init(0, 0);
+        for (line, 0..) |s, n| v.* = v.add(s.mul(roots[(k * n) % phase_side]));
+    };
+    for (&result, 0..) |*line, k| for (line, 0..) |*v, x| {
+        v.* = .init(0, 0);
+        for (rows, 0..) |row, n| v.* = v.add(row[x].mul(roots[(k * n) % phase_side]));
+    };
+    return result;
+}
+
+fn shotSpectrum(shot: *const Shot, roots: *const [phase_side]Complex) Spectrum {
+    var signal: Spectrum = undefined;
+    const stride = size / phase_side;
+    var mean: f64 = 0;
+    for (&signal, 0..) |*row, y| for (row, 0..) |*v, x| {
+        var sum: u32 = 0;
+        for (0..stride) |dy| for (0..stride) |dx| {
+            sum += at(shot, x * stride + dx, y * stride + dy)[1];
+        };
+        v.* = .init(@as(f64, @floatFromInt(sum)) / (stride * stride), 0);
+        mean += v.re;
+    };
+    mean /= phase_side * phase_side;
+    // The Hann window stops the crop's border from voting for an artificial zero shift.
+    for (&signal, 0..) |*row, y| for (row, 0..) |*v, x| {
+        v.re = (v.re - mean) * (1 - roots[x].re) * (1 - roots[y].re);
+    };
+    return transformPhase(&signal, roots);
+}
+
+fn phaseShift(a: *const Shot, b: *const Shot) [2]i32 {
+    var roots: [phase_side]Complex = undefined;
+    for (&roots, 0..) |*v, i| {
+        const theta = -std.math.tau * @as(f64, @floatFromInt(i)) / phase_side;
+        v.* = .init(@cos(theta), @sin(theta));
+    }
+    const sa = shotSpectrum(a, &roots);
+    const sb = shotSpectrum(b, &roots);
+    var cross: Spectrum = undefined;
+    for (&cross, sa, sb) |*row, ar, br| for (row, ar, br) |*v, av, bv| {
+        const power = bv.mul(av.conjugate());
+        const norm = @max(power.magnitude(), 1e-8);
+        v.* = .init(power.re / norm, power.im / norm);
+    };
+    for (&roots) |*v| v.* = v.conjugate();
+    const correlation = transformPhase(&cross, &roots);
+    var peak: f64 = -std.math.inf(f64);
+    var shift: [2]i32 = @splat(0);
+    for (correlation, 0..) |row, y| for (row, 0..) |v, x| {
+        if (v.re > peak) {
+            peak = v.re;
+            for ([_]usize{ x, y }, &shift) |i, *out| {
+                const wrapped: i32 = @intCast((i + phase_side / 2) % phase_side);
+                out.* = (wrapped - phase_side / 2) * (size / phase_side);
+            }
+        }
+    };
+    return shift;
+}
+
+test "dense bank changes shape in place over one second and travels with wind" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .detail = true, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    // Include several lobes so the peak measures motion of the bank as a whole.
+    var cam = g3.Camera.ortho(11, 1, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 9, 0), Vec3.zero, Vec3.init(0, 0, -1));
+    var fog: Fog = .denseBank();
+    fog.shadows = false;
+    fog.time = 0.25;
+    const before = try shoot(rig, floorScene(cam, &list, fog));
+    fog.time += 1;
+    const after = try shoot(rig, floorScene(cam, &list, fog));
+    const calm = phaseShift(&before, &after);
+    try testing.expect(!sameShot(&before, &after));
+    try testing.expect(sameShot(&after, &try shoot(rig, floorScene(cam, &list, fog))));
+
+    fog.wind = .{ 0.08, 0 };
+    fog.time = 0.25;
+    const windy_before = try shoot(rig, floorScene(cam, &list, fog));
+    fog.time += 1;
+    const windy_after = try shoot(rig, floorScene(cam, &list, fog));
+    const windy = phaseShift(&windy_before, &windy_after);
+    std.debug.print("dense bank phase shifts in pixels: idle {any}, windy {any}\n", .{ calm, windy });
+    try testing.expect(@abs(calm[0]) <= 4 and @abs(calm[1]) <= 4);
+    try testing.expect(windy[0] <= -8);
+
+    fog.wind = .{ 0, 0 };
+    fog.billow_strength = 0;
+    fog.self_shading = 0;
+    fog.edge_erosion = 0;
+    fog.wisps = 0;
+    fog.density = 2;
+    fog.time = 0.25;
+    const hills = try shoot(rig, floorScene(cam, &list, fog));
+    fog.time += 1;
+    try testing.expect(!sameShot(&hills, &try shoot(rig, floorScene(cam, &list, fog))));
+}
+
+test "detail flow carries the atlas in the velocity of a spinning field burst" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .detail = true, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var field = try sim_field.Field.init(a, &rig.drawer, .{ .size = 12, .resolution = 96, .params = .denseBank() });
+    defer {
+        rig.drawer.wait() catch {};
+        field.deinit();
+    }
+    var clockwise: Shot = undefined;
+    for ([_]f32{ 0.95, -0.95 }) |spin| {
+        field.reset();
+        // The burst lasts 0.23 s. Compare at 1.20 s, with no further impulse.
+        for (0..72) |i| {
+            field.begin(.{ 0, 0 }, 1.0 / 60.0);
+            if (i == 0) field.burst(.{ .radius = 0.3, .reach = 0.55, .life = 0.23, .width = 0.27, .spin = spin, .pile = 0.45, .center = .{ 0, 0 } });
+            _ = try rig.drawer.render(rig.target, .{ .layers = &.{field.layer()} });
+        }
+        var fog: Fog = .denseBank();
+        fog.time = 0.6;
+        fog.field = .{ .texture = field.texture(), .rect = field.rect() };
+        const both = try shoot(rig, floorScene(topDown(), &list, fog));
+        if (spin > 0) clockwise = both else try testing.expect(!sameShot(&clockwise, &both));
+        for ([_]bool{ true, false }) |billows| {
+            var detail_only = fog;
+            if (billows) {
+                detail_only.edge_erosion = 0;
+                detail_only.wisps = 0;
+            } else {
+                detail_only.billow_strength = 0;
+                detail_only.self_shading = 0;
+                // Keep the edge in the visible opacity range when the billows are absent.
+                detail_only.coverage_softness = 1;
+                detail_only.density = 1.2;
+                detail_only.lighting = 0;
+            }
+            const advected = try shoot(rig, floorScene(topDown(), &list, detail_only));
+            detail_only.detail_flow = false;
+            const held = try shoot(rig, floorScene(topDown(), &list, detail_only));
+            var changed: usize = 0;
+            for (0..size * size) |i| {
+                if (@abs(@as(i32, advected[i * 4 + 1]) - held[i * 4 + 1]) >= 2) changed += 1;
+            }
+            std.debug.print("dense burst {s} after 0.97s (spin {d:.2}): {d} pixels differ by at least two levels\n", .{ if (billows) "billows" else "ribbons", spin, changed });
+            try testing.expect(changed > 40);
+        }
+        fog.flow = 0;
+        const off = try shoot(rig, floorScene(topDown(), &list, fog));
+        fog.detail_flow = false;
+        try testing.expect(sameShot(&off, &try shoot(rig, floorScene(topDown(), &list, fog))));
+    }
+}
+
 test "flow advects the fog along the field's velocity: pixels change with the gain, not at 0, not without a field or velocity" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
@@ -1722,7 +1885,7 @@ test "the FX pipelines warmed by the hint create nothing mid-frame, and allocate
     defer fx.deinit();
     base.active = &fx;
     try drawer.prepare3d();
-    try fx.prepare(&drawer, .{ .shadows = false, .viewport = .{ size, size }, .fx = true, .detail = true });
+    try fx.prepare(&drawer, .{ .shadows = false, .viewport = .{ size, size }, .motion = true, .detail = true });
     const list = [_]gpu.Instance3d{.{ .mesh = floor }};
     const lamps = [_]gpu.Light3d{ lamp(0, 0.5, 0, 3, 2), lamp(1, 0.5, 1, 3, 2) };
     const counters = gpu.gpu_counters;
@@ -1744,6 +1907,8 @@ test "the FX pipelines warmed by the hint create nothing mid-frame, and allocate
         fog.billow_strength = 0.5;
         fog.wisps = 0.4;
         fog.alpha_dither = 1;
+        fog.idle_morph = if (t >= 8) 0.46 else 0;
+        fog.detail_flow = t >= 8;
         const scene = withLights(floorScene(grazing(), &list, fog), &lamps);
         const layers = [_]gpu.Layer{.{ .scene3d = scene }};
         if (t == 8) try drawer.wait();
@@ -1811,6 +1976,16 @@ test "the shaft variant is prewarmed in announced slots and its first draw creat
     for (0..8) |_| _ = try shoot(rig, scene);
     try testing.expectEqual(allocations, counter.allocations);
     try testing.expectEqual(resizes, counter.resize_index);
+
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .shafts = true, .motion = true, .viewport = .{ size, size }, .resolutions = &.{32} });
+    fogOf(&scene).idle_morph = 0.46;
+    fogOf(&scene).density = 3;
+    const motion_first = try shoot(rig, scene);
+    fogOf(&scene).time += 1;
+    const motion_later = try shoot(rig, scene);
+    try testing.expect(!sameShot(&motion_first, &motion_later));
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).shaft_scenes);
+    try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).fx_fallbacks);
 }
 
 test "a failed shafts pipeline falls back to the existing FX lighting" {

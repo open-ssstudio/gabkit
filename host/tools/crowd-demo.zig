@@ -46,7 +46,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -373,6 +373,14 @@ fn gfRefPitch(t: f32) f32 {
     return (28.0 + 44.0 * s * s) * std.math.pi / 180.0;
 }
 
+const FogMotion = enum { none, idle, push, wake, curls };
+
+fn wakeHero(t: f32) HeroPath {
+    const travel = std.math.clamp(t - 0.5, 0, 3.75);
+    const x = -2.8 + 1.5 * travel;
+    return .{ .x = x, .z = 0.4 * @sin(x), .yaw = std.math.atan2(1, 0.4 * @cos(x)) };
+}
+
 const Demo = struct {
     a: std.mem.Allocator,
     drawer: *gpu.Drawer,
@@ -408,6 +416,8 @@ const Demo = struct {
     /// `--ground-fog --ref`: the reference-like scene and camera.
     gf_ref: bool = false,
     gf_dense: bool = false,
+    gf_motion: FogMotion = .none,
+    gf_motion_before: bool = false,
     gf_seed: u32 = gf_seed,
     gf_list: []gpu.Instance3d = &.{},
     gf_count: usize = 0,
@@ -576,9 +586,10 @@ const Demo = struct {
             if (d.gf_ref) {
                 // The Godot orbit view: a spring arm 8 m long on a pivot 1 m above the player, fov 50.
                 const hero = gfRefHero(d.time);
-                const t0 = Vec3.init(hero.x, 1.0, hero.z);
-                const pitch = d.gf_over.pitch orelse gfRefPitch(d.time);
-                const yaw = d.gf_over.yaw orelse 0.8 + d.time * 0.22;
+                const fixed = d.gf_motion != .none;
+                const t0 = if (fixed) Vec3.init(0, 0.45, 0) else Vec3.init(hero.x, 1.0, hero.z);
+                const pitch = d.gf_over.pitch orelse if (fixed) 0.68 else gfRefPitch(d.time);
+                const yaw = d.gf_over.yaw orelse if (fixed) 0.25 else 0.8 + d.time * 0.22;
                 var cam = g3.Camera.perspective(50.0 * std.math.pi / 180.0, d.aspect, 0.1, 100, .metal);
                 const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(8).add(t0);
                 cam.lookAt(eye, t0, Vec3.unit_y);
@@ -878,6 +889,15 @@ const Demo = struct {
         f.time = t;
         f.shadows = d.gf_over.sun_lit;
         f.seed = d.gf_seed;
+        if (d.gf_motion_before) {
+            const defaults: env3d.GroundFog3d = .{};
+            f.wind = defaults.wind;
+            f.coverage_drift = defaults.coverage_drift;
+            f.morph_speed = defaults.morph_speed;
+            f.flow = 0;
+            f.idle_morph = 0;
+            f.detail_flow = false;
+        }
         if (d.thick) |*thick| {
             const field3d = d.sceneField().?;
             return .{
@@ -904,10 +924,10 @@ const Demo = struct {
         }
         if (d.gf_ref) {
             const p = gfRefHero(t);
-            f.center = .{ p.x, p.z };
+            if (d.gf_motion == .none) f.center = .{ p.x, p.z };
             if (d.field) |*fl| {
                 f.field = .{ .texture = fl.texture(), .rect = fl.rect() };
-            } else {
+            } else if (d.gf_motion == .none) {
                 f.carvers[0] = .{ .x = p.x, .z = p.z, .radius = gf_ref_carver, .strength = 1 };
                 f.carver_count = 1;
             }
@@ -938,8 +958,20 @@ const Demo = struct {
         const as = d.assets;
         const nh = d.gfHeroCount();
         for (d.heroes[0..nh], d.gf_list[0..nh], 0..) |*h, *inst, i| {
-            const p = if (d.gf_ref) gfRefHero(t) else gfHeroPath(i, t);
-            try h.inst.evaluate(&.{.{ .clip = as.walk, .time = t * 1.0 + h.phase, .weight = 1 }});
+            const p: HeroPath = switch (d.gf_motion) {
+                .none => if (d.gf_ref) gfRefHero(t) else gfHeroPath(i, t),
+                .wake => wakeHero(t),
+                .idle, .push, .curls => .{ .x = 0, .z = 0, .yaw = 0.25 },
+            };
+            const pose: anim.Layer = switch (d.gf_motion) {
+                .none => .{ .clip = as.walk, .time = t * 1.0 + h.phase, .weight = 1 },
+                .wake => if (t > 0.5 and t < 4.25)
+                    .{ .clip = as.walk, .time = t - 0.5, .weight = 1 }
+                else
+                    .{ .clip = as.idle, .time = 0, .weight = 1 },
+                .idle, .push, .curls => .{ .clip = as.idle, .time = 0, .weight = 1 },
+            };
+            try h.inst.evaluate(&.{pose});
             inst.* = .{
                 .mesh = d.mesh,
                 .world = trs(Vec3.init(p.x, 0, p.z), p.yaw, if (d.gf_ref) gf_ref_hero_scale else 0.75),
@@ -1034,11 +1066,39 @@ const Demo = struct {
         const f = &d.field.?;
         if (d.thick) |*thick| return d.thickField(thick, t);
         if (d.gfog) {
+            if (d.gf_motion == .push or d.gf_motion == .curls) {
+                f.begin(.{ 0, 0 }, field_dt);
+                if (@round(t * 60) == 60) f.burst(if (d.gf_motion == .push) .{
+                    .center = .{ 0, 0 },
+                    .radius = 0.52,
+                    .reach = 1.45,
+                    .life = 0.27,
+                    .speed = 4.8,
+                    .width = 0.28,
+                    .pile = 0.55,
+                    .spin = if (d.gf_motion_before) 0 else 0.45,
+                } else .{
+                    .center = .{ 0.9, 0.35 },
+                    .radius = 0.3,
+                    .reach = 0.55,
+                    .life = 0.23,
+                    .speed = 3.8,
+                    .width = 0.27,
+                    .pile = 0.45,
+                    .spin = if (d.gf_motion_before) 0 else 0.95,
+                });
+                return;
+            }
             // `--ground-fog --ref`: the window follows the hero, who stamps a capsule from where it was a step ago.
-            const p = gfRefHero(t);
-            const q = gfRefHero(t - field_dt);
+            const is_wake = d.gf_motion == .wake;
+            const p = if (is_wake) wakeHero(t) else gfRefHero(t);
+            const q = if (is_wake) wakeHero(t - field_dt) else gfRefHero(t - field_dt);
             f.begin(.{ p.x, p.z }, field_dt);
-            f.capsule(.{ .from = .{ q.x, q.z }, .to = .{ p.x, p.z }, .radius = gf_ref_trail });
+            if (!is_wake or p.x != q.x) f.capsule(.{
+                .from = .{ q.x, q.z },
+                .to = .{ p.x, p.z },
+                .radius = if (is_wake) 0.8 else gf_ref_trail,
+            });
             return;
         }
         const lamp = d.lanternXz(t);
@@ -1508,6 +1568,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var shaft_lights: ?u8 = null;
     var ground_ref = false;
     var ground_dense = false;
+    var fog_motion: FogMotion = .none;
+    var fog_motion_before = false;
     var ground_unindexed = false;
     var ground_seed: u32 = gf_seed;
     var seed_given = false;
@@ -1622,6 +1684,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             i += 1;
             if (!std.mem.eql(u8, args[i], "dense")) return error.InvalidArguments;
             ground_dense = true;
+        } else if (std.mem.eql(u8, arg, "--fog-motion") and has_value) {
+            i += 1;
+            fog_motion = std.meta.stringToEnum(FogMotion, args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--fog-motion-before")) {
+            fog_motion_before = true;
         } else if (std.mem.eql(u8, arg, "--seed") and has_value) {
             i += 1;
             ground_seed = try std.fmt.parseInt(u32, args[i], 10);
@@ -1644,6 +1711,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const water_fog = water and (ground or shafts);
     if (no_water and !water) return error.InvalidArguments;
     if (ground_dense and (!ground_ref or rain or water)) return error.InvalidArguments;
+    if ((fog_motion != .none or fog_motion_before) and !ground_dense) return error.InvalidArguments;
+    if (field_on and fog_motion == .idle) return error.InvalidArguments;
     if (water) {
         if (dof == .lens) return error.InvalidArguments;
         if (mode) |m| {
@@ -1671,6 +1740,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("{s}", .{usage});
         return;
     };
+    if (ground_dense and chosen == .check) {
+        std.debug.print("The dense-bank checks run with zig build test-env3d.\n", .{});
+        return error.InvalidArguments;
+    }
     if (bench_mix != null and (!thick or chosen != .bench)) return error.InvalidArguments;
     if (thick) {
         night = true;
@@ -1692,8 +1765,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer drawer.deinit();
     // The check renders small (CI runs it on a software rasteriser); the others at the real size.
     const small = chosen == .check;
-    const w: u32 = if (small) 640 else full_w;
-    const h: u32 = if (small) 360 else full_h;
+    const review_video = fog_motion != .none and chosen == .video;
+    const w: u32 = if (small) 640 else if (review_video) 960 else full_w;
+    const h: u32 = if (small) 360 else if (review_video) 540 else full_h;
     var target = try gpu.Offscreen.init(device, w, h);
     defer target.deinit();
     const post_height: u32 = if (thick) pixel_height else if (look == .retro) retro_pixel_height else if (look != .none) 0 else if ((ground or rain) and !iso) 0 else pixel_height;
@@ -1726,15 +1800,23 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
 
     demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
     demo.canvas_h = @floatFromInt(h);
-    if (ground and ground_ref) field_on = true; // the reference hero's trail is a real interaction field
+    if (ground_ref and fog_motion != .idle) field_on = true;
     if (field_on) {
-        demo.field = try env3d.Field3d.init(a, &drawer, .{ .size = if (thick) thick_size else if (showcase) 40 else if (ground_ref) gf_ref_field_size else field_size, .crowd_capacity = if (thick and !thick_plain) thick_capacity else 0, .params = if (thick) thick_field_params else if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_ref) gf_ref_field_params else .{}, .resolution = field_res, .debug_view = field_debug or chosen == .check });
+        demo.field = try env3d.Field3d.init(a, &drawer, .{
+            .size = if (thick) thick_size else if (showcase) 40 else if (ground_ref) gf_ref_field_size else field_size,
+            .crowd_capacity = if (thick and !thick_plain) thick_capacity else 0,
+            .params = if (thick) thick_field_params else if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_dense and !fog_motion_before) .denseBank() else if (ground_ref) gf_ref_field_params else .{},
+            .resolution = field_res,
+            .debug_view = field_debug or chosen == .check,
+        });
         demo.field_overlay = field_debug;
     }
     demo.post_height = post_height;
     try demo.setClassic(look, iso);
     demo.gf_ref = ground_ref;
     demo.gf_dense = ground_dense;
+    demo.gf_motion = fog_motion;
+    demo.gf_motion_before = fog_motion_before;
     demo.gf_seed = if (ground_ref and !seed_given) 0 else ground_seed;
     if (ground and (!rain or thick)) try demo.setGroundFog(iso);
     demo.gf_rain = ground and rain;
@@ -1758,7 +1840,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (thick) try drawer.prepareLights(.{ .shadows = demo.thick.?.shadows(), .skinned = true, .vat = true });
     if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
     if (ground) {
-        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .shafts = shafts, .detail = ground_dense, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} });
+        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .motion = ground_dense and !fog_motion_before, .shafts = shafts, .detail = ground_dense, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} });
         try demo.gfx.listenFormats();
     }
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
@@ -1785,7 +1867,7 @@ fn video(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, de
     try demo_common.ensureParent(init.io, path);
     const argv = [_][]const u8{
         "ffmpeg",                                           "-hide_banner", "-loglevel",     "warning", "-nostdin",    "-y",
-        "-f",                                               "rawvideo",     "-pixel_format", "rgba",    "-video_size", "1920x1080",
+        "-f",                                               "rawvideo",     "-pixel_format", "rgba",    "-video_size", try std.fmt.allocPrint(arena, "{d}x{d}", .{ target.width, target.height }),
         "-framerate",                                       "60",           "-i",            "pipe:0",  "-c:v",        "libx264",
         "-preset",                                          "veryfast",     "-crf",          "22",      "-maxrate",    "9M",
         "-bufsize",                                         "18M",          "-pix_fmt",      "yuv420p", "-movflags",   "+faststart",
@@ -1793,7 +1875,7 @@ fn video(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, de
     };
     var encoder = try std.process.spawn(init.io, .{ .argv = &argv, .stdin = .pipe, .stdout = .ignore, .stderr = .inherit });
     defer encoder.kill(init.io);
-    const pixels = try init.gpa.alloc(u8, @as(usize, full_w) * full_h * 4);
+    const pixels = try init.gpa.alloc(u8, @as(usize, target.width) * target.height * 4);
     defer init.gpa.free(pixels);
     const count: usize = @intFromFloat(seconds * 60);
     for (0..count) |n| {

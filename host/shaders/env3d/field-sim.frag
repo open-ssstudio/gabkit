@@ -15,7 +15,9 @@ layout(set=3,binding=0,std140) uniform Params {
     vec4 b;          // x: wave speed (uv/s), y: vorticity confinement (uv), z: carve rate (1/s), w: inject rate (1/s)
     vec4 c;          // xy: the window's scroll since the last step (uv), z: push speed (uv/s), w: push reach (uv)
     vec4 d;          // x: 1 / resolution, y: stamp count, z: drag 0..1, w: 1 to ignore the previous state (a reset)
+    vec4 rim;        // xy: world origin, z: size (0: legacy), w: refill per texel this pass
     // Three vec4 per stamp: [0] xy from, zw to (uv); [1] x radius (uv), y strength, zw velocity (uv/s);
+    // For a burst, [1].z is the signed tangential push as a fraction of the outward speed.
     // [2] x kind (0 capsule, 1 disc, 2 ring), y disc softness or ring width (uv), z ring pile 0..1 (0 = none), w ring push speed (uv/s).
     vec4 stamps[192];
 };
@@ -29,6 +31,20 @@ float sstep(float a, float b, float x) {
 vec4 prevAt(vec2 p) {
     if (d.w > 0.5 || any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) return vec4(0.0);
     return textureLod(t_prev, p, 0.0);
+}
+
+float rimHash(vec2 cell) {
+    vec3 p = fract(vec3(cell.xyx) * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float rimNoise(vec2 world) {
+    vec2 p = world * 1.35;
+    vec2 i = floor(p), f = fract(p);
+    vec2 w = f * f * (3.0 - 2.0 * f);
+    return mix(mix(rimHash(i), rimHash(i + vec2(1.0, 0.0)), w.x),
+               mix(rimHash(i + vec2(0.0, 1.0)), rimHash(i + 1.0), w.x), w.y);
 }
 
 void main() {
@@ -67,14 +83,30 @@ void main() {
     // Semi-Lagrangian advection plus a little blur: look back where the fog came from.
     vec2 src = base - vel * dt;
     vec4 here = prevAt(src);
-    vec4 around = (prevAt(src + vec2(px.x, 0.0)) + prevAt(src - vec2(px.x, 0.0)) + prevAt(src + vec2(0.0, px.y)) + prevAt(src - vec2(0.0, px.y))) * 0.25;
+    vec4 sr = prevAt(src + vec2(px.x, 0.0));
+    vec4 sl = prevAt(src - vec2(px.x, 0.0));
+    vec4 su = prevAt(src + vec2(0.0, px.y));
+    vec4 sd = prevAt(src - vec2(0.0, px.y));
+    vec4 around = (sr + sl + su + sd) * 0.25;
     vec4 s = mix(here, around, a.w);
 
     // Continuity: spreading flow thins the fog and converging flow piles it up.
     float h = 1.0 - s.r;
     float carved = 1.0 - max(h - h * div * dt, 0.0);
-    // The slow relax back to rest height: it fills what the stamps took and flattens a leftover pile.
-    carved *= exp(-a.y * dt);
+    if (rim.z > 0.0 && carved > 0.0) {
+        // An upwind step toward adjacent fog. A flat clear interior has no gradient and stays clear until the front reaches it.
+        // Use the taps already read for diffusion. World-space variation stays put even when the field window scrolls.
+        float donor = max(0.0, min(min(sr.r, sl.r), min(su.r, sd.r)));
+        float gradient = max(0.0, here.r - donor);
+        if (gradient > 0.0) {
+            vec2 world = rim.xy + uv * rim.z;
+            float variation = mix(0.5, 1.4, rimNoise(world));
+            carved = max(0.0, carved - min(rim.w * variation, 1.0) * gradient);
+        }
+    } else {
+        // Piles still settle in place. With rim refill off this also relaxes every texel of a hole.
+        carved *= exp(-a.y * dt);
+    }
     vec2 v = (s.gb + (b.x * b.x * grad_carved + confinement) * dt) * exp(-a.z * dt);
 
     float carve_k = 1.0 - exp(-b.z * dt);
@@ -115,8 +147,12 @@ void main() {
             // exp(-x * x), not pow(x, 2): pow of a negative base is undefined (NaN on real drivers), and a NaN stays in the field.
             float ring_x = (rd0 - s1.x) / max(s2.y, 1e-5);
             float ring = exp(-ring_x * ring_x);
-            v = mix(v, out_dir * s2.w, ring * s1.y * burst_k);
-            carved = mix(carved, 1.0, (1.0 - sstep(s1.x * 0.4, s1.x, rd0)) * s1.y * burst_k);
+            vec2 push_dir = out_dir;
+            if (s1.z != 0.0) push_dir += vec2(-out_dir.y, out_dir.x) * s1.z;
+            v = mix(v, push_dir * s2.w, ring * s1.y * burst_k);
+            float inner = rim.z > 0.0 ? 0.78 : 0.4;
+            float clear_k = rim.z > 0.0 ? carve_k : burst_k;
+            carved = mix(carved, 1.0, (1.0 - sstep(s1.x * inner, s1.x, rd0)) * s1.y * clear_k);
             // A landing poof: the rim also heaps up to -pile (carved < 0 is fog above rest). Off at 0.
             if (s2.z > 0.0) carved = mix(carved, -s2.z, ring * s1.y * burst_k);
         }
