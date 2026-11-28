@@ -1,0 +1,88 @@
+const std = @import("std");
+const tune = @import("tune.zig");
+const expect = std.testing.expect;
+const eq = std.testing.expectEqual;
+const eqs = std.testing.expectEqualStrings;
+
+test "reflect scalar, vector, colour and nested fields" {
+    const Settings = struct {
+        density: f32 = 0.5,
+        rate: f64 = 3,
+        count: u64 = 10,
+        bias: i16 = -4,
+        enabled: bool = true,
+        mode: enum { low, high } = .low,
+        rgb: [3]f32 = .{ 1, 0.5, 0 },
+        rgba: [4]f32 = .{ 0, 0.25, 0.5, 1 },
+        bytes: extern struct { r: u8, g: u8, b: u8, a: u8 } = .{ .r = 255, .g = 0, .b = 0, .a = 255 },
+        offset: @Vector(2, f32) = .{ 1, -3 },
+        direction: [3]f64 = .{ 4, 5, 6 },
+        transform: struct {
+            position: extern struct { x: f32, y: f32, z: f32, w: f32 } = .{ .x = 1, .y = 2, .z = 3, .w = 4 },
+            strength: f32 = 7,
+        } = .{ .strength = 8 },
+
+        pub const tune = .{
+            .density = .{ .min = 0, .max = 2, .step = 0.01, .unit = "/m", .doc = "Fog density" },
+            .rgb = .color,
+            .rgba = .color,
+            .bytes = .color,
+        };
+    };
+    var settings: Settings = .{ .density = 1 };
+    var registry: tune.Registry = .{};
+    try tune.register(&registry, "fog", &settings);
+    try eq(@as(usize, 13), registry.rows().len);
+    try eqs("fog.transform.position", registry.rows()[11].meta.path);
+    try eqs("fog.transform", registry.rows()[11].meta.group);
+    try eq(@as(f64, 8), registry.rows()[12].default.float);
+    const density = registry.find("fog.density").?;
+    try eq(@as(f64, 0.5), density.default.float);
+    try eq(@as(f64, 0), density.min);
+    try eq(@as(f64, 2), density.max);
+    try eq(@as(f64, 0.01), density.step);
+    try eqs("/m", density.meta.unit);
+    try eqs("Fog density", density.meta.doc);
+    const rate = registry.find("fog.rate").?;
+    try expect(rate.min < 3 and rate.max > 3 and rate.step > 0);
+    try eq(@as(f64, 0), registry.find("fog.count").?.min);
+    try expect(registry.find("fog.bias").?.min < -4);
+    try eqs("high", registry.find("fog.mode").?.meta.choices[1]);
+    try eq(tune.Kind.color, registry.find("fog.bytes").?.meta.kind);
+    try eq(@as(u8, 3), registry.find("fog.rgb").?.meta.channels);
+    try eq(@as(u8, 4), registry.find("fog.rgba").?.meta.channels);
+    try eq(@as(u8, 2), registry.find("fog.offset").?.meta.channels);
+    try eq(@as(u8, 3), registry.find("fog.direction").?.meta.channels);
+
+    try registry.set("fog.density", .{ .float = 0.75 });
+    try registry.set("fog.rate", .{ .float = 2.25 });
+    try registry.set("fog.count", .{ .int = 11 });
+    try registry.set("fog.bias", .{ .int = -3 });
+    try registry.set("fog.enabled", .{ .bool = false });
+    try registry.set("fog.mode", .{ .choice = 1 });
+    try registry.set("fog.rgb", .{ .vec = .{ 0, 1, 0, 0 } });
+    try registry.set("fog.rgba", .{ .vec = .{ 0, 0, 1, 0.5 } });
+    try registry.set("fog.bytes", .{ .vec = .{ 0, 1, 0, 1 } });
+    try registry.set("fog.offset", .{ .vec = .{ 2, 3, 0, 0 } });
+    try registry.set("fog.direction", .{ .vec = .{ 3, 2, 1, 0 } });
+    try registry.set("fog.transform.position", .{ .vec = .{ 2, 3, 4, 5 } });
+    try eq(@as(f32, 1), settings.density);
+    try expect(registry.apply());
+    try eq(@as(f32, 0.75), settings.density);
+    try eq(@as(f64, 2.25), settings.rate);
+    try eq(@as(u64, 11), settings.count);
+    try eq(@as(i16, -3), settings.bias);
+    try expect(!settings.enabled);
+    try eq(.high, settings.mode);
+    try eq([3]f32{ 0, 1, 0 }, settings.rgb);
+    try eq([4]f32{ 0, 0, 1, 0.5 }, settings.rgba);
+    try eq(@as(u8, 255), settings.bytes.g);
+    try eq(@Vector(2, f32){ 2, 3 }, settings.offset);
+    try eq([3]f64{ 3, 2, 1 }, settings.direction);
+    try eq(@as(f32, 5), settings.transform.position.w);
+    try expect(!registry.apply());
+    try eq(@as(usize, 12), registry.reset("fog"));
+    try expect(registry.apply());
+    try eq(@as(f32, 0.5), settings.density);
+    try eq(@as(f32, 8), settings.transform.strength);
+}

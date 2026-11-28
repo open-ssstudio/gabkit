@@ -1,0 +1,362 @@
+//! Reflected edit descriptors are static. A registry binds them to live settings and stages writes for the host.
+const std = @import("std");
+
+pub const Kind = enum { bool, int, float, choice, color, vec2, vec3, vec4 };
+pub const Int = i129;
+pub const Value = union(enum) {
+    bool: bool,
+    int: Int,
+    float: f64,
+    choice: u32,
+    vec: [4]f64,
+};
+
+const IntegerRange = struct { min: Int, max: Int };
+
+pub const Meta = struct {
+    path: []const u8,
+    group: []const u8,
+    name: []const u8,
+    kind: Kind,
+    unit: []const u8,
+    doc: []const u8,
+    choices: []const []const u8 = &.{},
+    channels: u8 = 0,
+    default: ?Value,
+    min: ?f64,
+    max: ?f64,
+    step: ?f64,
+    scalar_limit: f64 = std.math.floatMax(f64),
+    integer_range: IntegerRange = .{ .min = 0, .max = 0 },
+    offset: usize,
+    read: *const fn (*const anyopaque) Value,
+    write: *const fn (*anyopaque, Value) void,
+};
+
+pub const Row = struct {
+    meta: *const Meta,
+    default: Value,
+    min: f64,
+    max: f64,
+    step: f64,
+    ptr: *anyopaque,
+    pending: ?Value = null,
+    integer_range: IntegerRange,
+
+    pub fn value(row: *const Row) Value {
+        return row.meta.read(row.ptr);
+    }
+
+    pub fn changed(row: *const Row) bool {
+        return !std.meta.eql(row.default, row.value());
+    }
+
+    pub fn stage(row: *Row, edit: Value) error{InvalidValue}!void {
+        if (std.meta.activeTag(edit) != std.meta.activeTag(row.default)) return error.InvalidValue;
+        row.pending = switch (edit) {
+            .bool => edit,
+            .choice => |v| if (v < row.meta.choices.len) edit else return error.InvalidValue,
+            .int => |v| .{ .int = std.math.clamp(v, row.integer_range.min, row.integer_range.max) },
+            .float => |v| .{ .float = try row.clamp(v) },
+            .vec => |v| blk: {
+                var result: [4]f64 = @splat(0);
+                for (result[0..row.meta.channels], v[0..row.meta.channels]) |*out, component|
+                    out.* = try row.clamp(component);
+                break :blk .{ .vec = result };
+            },
+        };
+    }
+
+    fn clamp(row: *const Row, n: f64) error{InvalidValue}!f64 {
+        if (!std.math.isFinite(n)) return error.InvalidValue;
+        return std.math.clamp(n, row.min, row.max);
+    }
+};
+
+pub const Registry = struct {
+    pub const capacity = 256;
+    storage: [capacity]Row = undefined,
+    count: usize = 0,
+
+    pub fn addTunables(registry: *Registry, comptime group: []const u8, settings: anytype) !void {
+        const ptr = @typeInfo(@TypeOf(settings)).pointer;
+        if (ptr.attrs.@"const" or ptr.size != .one) @compileError("tune requires a mutable struct pointer");
+        if (group.len == 0) @compileError("tune group cannot be empty");
+        const table = comptime descriptors(ptr.child, group, 0, null);
+        if (table.len > capacity - registry.count) return error.TooManyTunables;
+        for (table) |*meta| {
+            if (registry.find(meta.path) != null) return error.DuplicateTunable;
+        }
+        const base: [*]u8 = @ptrCast(settings);
+        for (table) |*meta| {
+            const field: *anyopaque = @ptrCast(base + meta.offset);
+            const default = meta.default orelse meta.read(field);
+            const magnitude: f64 = switch (default) {
+                .float => |v| @abs(v),
+                .int => |v| @floatFromInt(@abs(v)),
+                .vec => |v| @max(@abs(v[0]), @abs(v[1]), @abs(v[2]), @abs(v[3])),
+                else => 0,
+            };
+            const radius = @min(meta.scalar_limit, 2 * @max(1, magnitude));
+            var min = meta.min orelse @min(meta.max orelse 0, if (meta.kind == .color) 0 else -radius);
+            var max = meta.max orelse @max(meta.min orelse 0, if (meta.kind == .color) 1 else radius);
+            var int_range = meta.integer_range;
+            if (meta.kind == .int) {
+                int_range.min = @max(int_range.min, saturatedInt(@ceil(min)));
+                int_range.max = @min(int_range.max, saturatedInt(@floor(max)));
+                // A large default may be rounded in the display range. Inference must still include it.
+                if (meta.min == null) int_range.min = @min(int_range.min, default.int);
+                if (meta.max == null) int_range.max = @max(int_range.max, default.int);
+                min = @floatFromInt(int_range.min);
+                max = @floatFromInt(int_range.max);
+            }
+            min = @max(min, -meta.scalar_limit);
+            max = @min(max, meta.scalar_limit);
+            registry.storage[registry.count] = .{
+                .meta = meta,
+                .default = default,
+                .ptr = field,
+                .min = min,
+                .max = max,
+                .step = meta.step orelse if (meta.kind == .int) 1 else @max(0.001, radius / 200),
+                .integer_range = int_range,
+            };
+            registry.count += 1;
+        }
+    }
+
+    pub fn rows(registry: *const Registry) []const Row {
+        return registry.storage[0..registry.count];
+    }
+
+    pub fn find(registry: *Registry, path: []const u8) ?*Row {
+        for (registry.storage[0..registry.count]) |*row| {
+            if (std.mem.eql(u8, path, row.meta.path)) return row;
+        }
+        return null;
+    }
+
+    pub fn set(registry: *Registry, path: []const u8, edit: Value) !void {
+        const row = registry.find(path) orelse return error.UnknownPath;
+        try row.stage(edit);
+    }
+
+    /// Empty path resets all rows. A group matches on a dot boundary.
+    pub fn reset(registry: *Registry, path: []const u8) usize {
+        var count: usize = 0;
+        for (registry.storage[0..registry.count]) |*row| {
+            const name = row.meta.path;
+            if (path.len != 0 and !std.mem.eql(u8, name, path) and
+                !(name.len > path.len and name[path.len] == '.' and std.mem.startsWith(u8, name, path))) continue;
+            if (!std.meta.eql(row.pending orelse row.value(), row.default)) count += 1;
+            row.pending = row.default;
+        }
+        return count;
+    }
+
+    pub fn apply(registry: *Registry) bool {
+        var touched = false;
+        for (registry.storage[0..registry.count]) |*row| {
+            const value = row.pending orelse continue;
+            row.pending = null;
+            const old = row.value();
+            row.meta.write(row.ptr, value);
+            touched = touched or !std.meta.eql(old, row.value());
+        }
+        return touched;
+    }
+};
+
+fn saturatedInt(n: f64) Int {
+    if (n >= @as(f64, @floatFromInt(std.math.maxInt(Int)))) return std.math.maxInt(Int);
+    if (n <= @as(f64, @floatFromInt(std.math.minInt(Int)))) return std.math.minInt(Int);
+    return @intFromFloat(n);
+}
+
+/// A settings struct and its enclosing dev object must stay at stable addresses until shutdown.
+pub fn register(dev: anytype, comptime group: []const u8, settings: anytype) !void {
+    try dev.addTunables(group, settings);
+}
+
+const Hints = struct { min: ?f64 = null, max: ?f64 = null, step: ?f64 = null, unit: []const u8 = "", doc: []const u8 = "", color: bool = false };
+
+fn fieldHints(comptime T: type, comptime name: []const u8) Hints {
+    if (!@hasDecl(T, "tune") or !@hasField(@TypeOf(T.tune), name)) return .{};
+    const hint = @field(T.tune, name);
+    if (@TypeOf(hint) == @TypeOf(.color)) {
+        if (hint != .color) @compileError("unknown tune hint for " ++ name);
+        return .{ .color = true };
+    }
+    var hints: Hints = .{};
+    for (@typeInfo(@TypeOf(hint)).@"struct".field_names) |field| @field(hints, field) = @field(hint, field);
+    if ((hints.min != null and !std.math.isFinite(hints.min.?)) or
+        (hints.max != null and !std.math.isFinite(hints.max.?)) or
+        (hints.min != null and hints.max != null and hints.min.? > hints.max.?) or
+        (hints.step != null and (!std.math.isFinite(hints.step.?) or hints.step.? <= 0)))
+        @compileError("invalid tune range for " ++ name);
+    return hints;
+}
+
+fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: usize, comptime defaults: ?T) []const Meta {
+    const info = @typeInfo(T);
+    if (info != .@"struct" or info.@"struct".layout == .@"packed") @compileError("tune requires a non-packed struct");
+    var table: []const Meta = &.{};
+    for (info.@"struct".field_names, info.@"struct".field_types, info.@"struct".field_attrs) |name, F, attrs| {
+        if (attrs.@"comptime") continue;
+        const initial: ?F = if (defaults) |value| @field(value, name) else attrs.defaultValue(F);
+        const hints = fieldHints(T, name);
+        const path = group ++ "." ++ name;
+        const at = offset + @offsetOf(T, name);
+        const dimensions = channels(F, hints.color);
+        if (@typeInfo(F) == .@"struct" and dimensions == 0) {
+            table = table ++ descriptors(F, path, at, initial);
+        } else {
+            const codec = Codec(F, dimensions, hints.color);
+            const kind: Kind = switch (dimensions) {
+                2 => .vec2,
+                3 => if (hints.color) .color else .vec3,
+                4 => if (hints.color) .color else .vec4,
+                else => switch (@typeInfo(F)) {
+                    .int => .int,
+                    .float => .float,
+                    .bool => .bool,
+                    .@"enum" => .choice,
+                    else => @compileError("unsupported tunable: " ++ path),
+                },
+            };
+            const scalar = if (dimensions == 0) F else componentType(F, hints.color);
+            const limit = if (@typeInfo(scalar) == .float) @as(f64, std.math.floatMax(scalar)) else std.math.floatMax(f64);
+            if (kind == .int) {
+                if (@typeInfo(F).int.bits > 128) @compileError("tunables support integers up to 128 bits: " ++ path);
+                const lo = @max(std.math.minInt(F), saturatedInt(@ceil(hints.min orelse -std.math.floatMax(f64))));
+                const hi = @min(std.math.maxInt(F), saturatedInt(@floor(hints.max orelse std.math.floatMax(f64))));
+                if (lo > hi) @compileError("tune range has no representable integer: " ++ path);
+            } else if ((hints.min orelse 0) > limit or (hints.max orelse 0) < -limit) {
+                @compileError("tune range is outside the field's type: " ++ path);
+            }
+            table = table ++ &[_]Meta{.{
+                .path = path,
+                .group = group,
+                .name = name,
+                .kind = kind,
+                .unit = hints.unit,
+                .doc = hints.doc,
+                .choices = enumChoices(F),
+                .channels = dimensions,
+                .default = if (initial) |v| codec.encode(v) else null,
+                .min = hints.min,
+                .max = hints.max,
+                .step = hints.step,
+                .scalar_limit = limit,
+                .integer_range = if (kind == .int) .{ .min = std.math.minInt(F), .max = std.math.maxInt(F) } else .{ .min = 0, .max = 0 },
+                .offset = at,
+                .read = codec.read,
+                .write = codec.write,
+            }};
+        }
+    }
+    return table;
+}
+
+fn enumChoices(comptime T: type) []const []const u8 {
+    if (@typeInfo(T) != .@"enum") return &.{};
+    var result: []const []const u8 = &.{};
+    for (@typeInfo(T).@"enum".field_names) |name| result = result ++ &[_][]const u8{name};
+    return result;
+}
+
+const vector_names = [_][]const u8{ "x", "y", "z", "w" };
+const color_names = [_][]const u8{ "r", "g", "b", "a" };
+
+fn channels(comptime T: type, comptime color: bool) u8 {
+    const min = if (color) 3 else 2;
+    const n = switch (@typeInfo(T)) {
+        .array => |a| a.len,
+        .vector => |v| v.len,
+        .@"struct" => |s| blk: {
+            if (s.field_names.len < min or s.field_names.len > 4) break :blk 0;
+            const names = if (color) color_names else vector_names;
+            for (names[0..s.field_names.len]) |name| {
+                if (!@hasField(T, name) or @FieldType(T, name) != @FieldType(T, names[0])) break :blk 0;
+            }
+            break :blk s.field_names.len;
+        },
+        else => 0,
+    };
+    if (color and (n < min or n > 4)) @compileError("colour hint requires RGB or RGBA components");
+    if (n < min or n > 4) return 0;
+    const scalar = componentType(T, color);
+    if (@typeInfo(scalar) == .float or (color and scalar == u8)) return n;
+    if (color) @compileError("colour components must be floats or u8");
+    return 0;
+}
+
+fn componentType(comptime T: type, comptime color: bool) type {
+    return switch (@typeInfo(T)) {
+        .array => |a| a.child,
+        .vector => |v| v.child,
+        .@"struct" => @FieldType(T, if (color) "r" else "x"),
+        else => unreachable,
+    };
+}
+
+fn Codec(comptime T: type, comptime n: u8, comptime color: bool) type {
+    return struct {
+        const names = if (color) color_names else vector_names;
+
+        fn encode(v: T) Value {
+            if (n != 0) {
+                const C = componentType(T, color);
+                var values: [4]f64 = @splat(0);
+                inline for (0..n) |i| {
+                    const x = if (@typeInfo(T) == .@"struct") @field(v, names[i]) else v[i];
+                    values[i] = if (C == u8) @as(f64, @floatFromInt(x)) / 255 else @floatCast(x);
+                }
+                return .{ .vec = values };
+            }
+            return switch (@typeInfo(T)) {
+                .int => .{ .int = v },
+                .float => .{ .float = @floatCast(v) },
+                .bool => .{ .bool = v },
+                .@"enum" => blk: {
+                    inline for (@typeInfo(T).@"enum".field_values, 0..) |tag, i| {
+                        if (@backingInt(v) == tag) break :blk .{ .choice = i };
+                    }
+                    break :blk .{ .choice = std.math.maxInt(u32) };
+                },
+                else => unreachable,
+            };
+        }
+
+        fn read(ptr: *const anyopaque) Value {
+            const field: *align(1) const T = @ptrCast(ptr);
+            return encode(field.*);
+        }
+
+        fn write(ptr: *anyopaque, value: Value) void {
+            const field: *align(1) T = @ptrCast(ptr);
+            if (n != 0) {
+                const C = componentType(T, color);
+                var next: T = undefined;
+                inline for (0..n) |i| {
+                    const x: C = if (C == u8) @intFromFloat(@round(std.math.clamp(value.vec[i], 0, 1) * 255)) else @floatCast(value.vec[i]);
+                    if (@typeInfo(T) == .@"struct") @field(next, names[i]) = x else next[i] = x;
+                }
+                field.* = next;
+                return;
+            }
+            field.* = switch (@typeInfo(T)) {
+                .int => @intCast(value.int),
+                .float => @floatCast(value.float),
+                .bool => value.bool,
+                .@"enum" => blk: {
+                    inline for (@typeInfo(T).@"enum".field_values, 0..) |tag, i| {
+                        if (value.choice == i) break :blk @fromBackingInt(@intCast(tag));
+                    }
+                    return;
+                },
+                else => unreachable,
+            };
+        }
+    };
+}
