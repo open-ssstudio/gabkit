@@ -2,6 +2,7 @@
 const std = @import("std");
 const host = @import("../../root.zig");
 const agent_bridge = @import("agent_bridge.zig");
+pub const builtins = @import("builtins.zig");
 const Panel = @import("panel.zig").Panel;
 const Time = @import("../dev_time.zig").Time;
 const sdl = host.sdl;
@@ -16,6 +17,9 @@ const dir = std.Io.Dir.cwd();
 
 pub const Dev = if (enabled) struct {
     registry: tune.Registry = .{},
+    builtin_settings: builtins.Settings = .{},
+    audio_dirty: bool = true,
+    audio_generation: u64 = 0,
     watch: ?Watch = null,
     path: []const u8 = overrides.default_path,
     explicit_path: bool = false,
@@ -36,6 +40,9 @@ pub const Dev = if (enabled) struct {
 
     pub fn attach(dev: *Dev, ctx: *host.app.Context) !void {
         std.debug.assert(ctx.dev == null and dev.agent == null);
+        const previous = dev.registry.count;
+        errdefer dev.registry.count = previous;
+        try dev.builtin_settings.register(&dev.registry);
         try agent_bridge.attach(dev, &ctx.agent);
         dev.agent = &ctx.agent;
         ctx.dev = dev;
@@ -45,11 +52,13 @@ pub const Dev = if (enabled) struct {
         dev.explicit_path = ctx.tune_file != null;
     }
 
-    pub fn firstBoundary(dev: *Dev) void {
+    pub fn firstBoundary(dev: *Dev, ctx: *host.app.Context) void {
+        dev.discoverAudio(ctx);
         // Take the signature before reading, so a concurrent replacement is noticed on the next poll.
         dev.watch = .initIn(io, dir, dev.path);
         dev.reload();
         dev.apply();
+        dev.publishAudio(ctx);
     }
 
     fn reload(dev: *Dev) void {
@@ -66,7 +75,27 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn apply(dev: *Dev) void {
-        if (dev.registry.apply()) dev.touch();
+        if (dev.registry.apply()) {
+            dev.audio_dirty = true;
+            dev.builtin_settings.updateRenderState();
+            dev.touch();
+        }
+    }
+
+    fn discoverAudio(dev: *Dev, ctx: *host.app.Context) void {
+        if (dev.audio_generation == ctx.dev_mixer_generation) return;
+        dev.audio_generation = ctx.dev_mixer_generation;
+        var count: usize = 0;
+        var current = ctx.dev_mixers;
+        while (current) |mixer| : (current = mixer.dev_next) count = @max(count, mixer.busCount());
+        dev.builtin_settings.registerAudio(&dev.registry, count);
+        dev.audio_dirty = true;
+    }
+
+    fn publishAudio(dev: *Dev, ctx: *host.app.Context) void {
+        if (!dev.audio_dirty) return;
+        dev.builtin_settings.syncAudio(ctx.dev_mixers);
+        dev.audio_dirty = false;
     }
 
     pub fn command(dev: *Dev, comptime name: []const u8, comptime callback: anytype, comptime options: console.Options) !void {
@@ -137,8 +166,10 @@ pub const Dev = if (enabled) struct {
 
     pub fn boundary(dev: *Dev, ctx: *host.app.Context, dt: f32) !void {
         dev.skip_grave_text = false;
+        dev.discoverAudio(ctx);
         dev.commands.drain(&dev.registry, dev.touch_callback);
         dev.apply();
+        dev.publishAudio(ctx);
         if (dev.visible()) {
             if (dev.panel == null) dev.panel = try Panel.create(ctx);
             try dev.panel.?.update(dev, ctx, dt);

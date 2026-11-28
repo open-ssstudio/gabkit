@@ -418,6 +418,12 @@ pub const FogQuality = enum {
 /// The animated variation of the fog density: two octaves of integer-hash value noise sampled at `world * scale`, drifting
 /// along a fixed direction by `speed` metres per second of `Fog3d.time`. The same time gives the same fog.
 pub const FogNoise = struct {
+    pub const tune = .{
+        .scale = .{ .min = 0, .max = 100, .step = 0.01, .unit = "/m" },
+        .speed = .{ .min = -1000, .max = 1000, .step = 0.01, .unit = "m/s" },
+        .strength = .{ .min = 0, .max = 1, .step = 0.01 },
+    };
+
     /// Cycles per metre of the first octave.
     scale: f32 = 0.15,
     /// Drift in metres per second.
@@ -441,6 +447,22 @@ pub const FogModulation = struct {
 /// Volumetric fog of a scene (docs/3d.md "Volumetric fog"). Null on `Scene3d.fog` means no fog at all and a byte-identical
 /// image. Densities are extinction per metre; colours are linear.
 pub const Fog3d = struct {
+    pub const tune = .{
+        .density = .{ .min = 0, .max = 10, .step = 0.01, .unit = "/m", .doc = "Light extinction at the ground height." },
+        .height_falloff = .{ .min = 0, .max = 100, .step = 0.01, .unit = "/m" },
+        .anisotropy = .{ .min = -0.95, .max = 0.95, .step = 0.01, .doc = "Positive values scatter forward." },
+        .max_distance = .{ .min = 0, .max = 100, .step = 0.1, .unit = "m" },
+        .ambient = .{ .min = 0, .max = 1000, .step = 0.01 },
+        .sun_scale = .{ .min = 0, .max = 1000, .step = 0.01 },
+        .lights_scale = .{ .min = 0, .max = 1000, .step = 0.01 },
+        .albedo = .{ .min = 0, .max = 16, .step = 0.01 },
+        .history_weight = .{ .min = 0, .max = 0.98, .step = 0.01 },
+        .modulation = .skip,
+        .quality = .skip,
+        .time = .skip,
+        .history_reset = .skip,
+    };
+
     /// Extinction per metre at `height` and below (0.03 sees through about 30 m). Limits `sanitizeFog` applies: density 0 to 10,
     /// albedo 0 to 16, `height_falloff` 0 to 100, `ambient`, `sun_scale` and `lights_scale` 0 to 1000, `noise.scale` 0 to 100,
     /// `noise.speed` -1000 to 1000, `noise.strength` 0 to 1, `history_weight` 0 to 0.98; non-finite values fall back to the default.
@@ -646,6 +668,11 @@ pub const DofFocus = union(enum) { lens: DofLens, band: DofBand, plane: DofPlane
 /// Depth of field on the HDR world colour (docs/3d.md "Depth of field"): after the scene and the fog, before bloom and the
 /// tonemap, at the world target's resolution. Only a scene inside a `post_world` bracket has it, and one scene per frame.
 pub const Dof3d = struct {
+    pub const tune = .{
+        .focus = .skip,
+        .max_radius = .{ .min = 0.5, .max = 32, .step = 0.1, .unit = "px", .doc = "Largest blur radius at world target resolution." },
+    };
+
     focus: DofFocus,
     /// The largest blur radius in pixels of the world target (0.5 to 32).
     max_radius: f32 = 6,

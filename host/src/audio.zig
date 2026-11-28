@@ -3,6 +3,9 @@ const std = @import("std");
 const sdl = @import("sdl");
 const ogg = @import("audio/ogg.zig");
 const profiler = @import("profile_timeline.zig");
+const dev_builtins = @import("devtools/builtins.zig");
+const dev_enabled = @import("host_options").agent_control;
+const no_dev_gain: u32 = 0xffffffff;
 /// The bus-insert hook: `Insert`, `VTable`, `Info`, `Key`, `Shared`, `Bound`, `vtableOf` (docs/host.md "Bus inserts").
 pub const insert = @import("audio/insert.zig");
 /// The built-in inserts, written against `insert` only.
@@ -172,13 +175,15 @@ const Gain = struct {
 const SharedGain = struct {
     requested: std.atomic.Value(u32) = .init(@bitCast(@as(f32, 1))),
     ramp: Gain = .{},
+    dev_gain: if (dev_enabled) std.atomic.Value(u32) else void = if (dev_enabled) .init(no_dev_gain) else {},
 
     fn request(self: *SharedGain, db: f32) void {
         self.requested.store(@bitCast(dbToGain(if (db > 0) 0 else db)), .monotonic);
     }
 
     fn sync(self: *SharedGain, started: bool) void {
-        const target: f32 = @bitCast(self.requested.load(.monotonic));
+        const override = if (dev_enabled) self.dev_gain.load(.monotonic) else no_dev_gain;
+        const target: f32 = @bitCast(if (override != no_dev_gain) override else self.requested.load(.monotonic));
         if (started) {
             self.ramp.retarget(target);
         } else {
@@ -1157,6 +1162,9 @@ pub const Mixer = struct {
     next_handle: u64 = 0,
     scratch: [chunk_frames]Frame = undefined,
     failed_writes: std.atomic.Value(usize) = .init(0),
+    dev_next: if (dev_enabled) ?*Mixer else void = if (dev_enabled) null else {},
+    dev_previous: if (dev_enabled) ?*?*Mixer else void = if (dev_enabled) null else {},
+    dev_ctx: if (dev_enabled) ?*@import("app.zig").Context else void = if (dev_enabled) null else {},
 
     pub fn init(allocator: Allocator, options: Options) !*Mixer {
         const self = try allocator.create(Mixer);
@@ -1177,10 +1185,23 @@ pub const Mixer = struct {
         }
         if (!sdl.SDL_ClearAudioStream(stream)) return error.AudioQueue;
         self.stream = stream;
+        if (dev_enabled) if (dev_builtins.current()) |ctx| {
+            self.dev_next = ctx.dev_mixers;
+            self.dev_previous = &ctx.dev_mixers;
+            self.dev_ctx = ctx;
+            if (self.dev_next) |next| next.dev_previous = &self.dev_next;
+            ctx.dev_mixers = self;
+            ctx.dev_mixer_generation +%= 1;
+        };
         return self;
     }
 
     pub fn deinit(self: *Mixer) void {
+        if (dev_enabled) if (self.dev_previous) |previous| {
+            previous.* = self.dev_next;
+            if (self.dev_next) |next| next.dev_previous = previous;
+            self.dev_ctx.?.dev_mixer_generation +%= 1;
+        };
         sdl.SDL_DestroyAudioStream(self.stream);
         sdl.SDL_QuitSubSystem(sdl.SDL_INIT_AUDIO);
         // The callback has returned: an applied swap's old frames are ours to free, an unapplied one's new frames too
@@ -1560,6 +1581,21 @@ pub const Mixer = struct {
         if (bus >= self.core.buses.len) return error.UnknownBus;
         self.core.buses[bus].request(db);
         return true;
+    }
+
+    pub fn busCount(self: *const Mixer) usize {
+        return self.core.buses.len;
+    }
+
+    /// Only the main thread publishes this value. The audio callback reads it via SharedGain.
+    pub fn devOverrideGains(self: *Mixer, master: dev_builtins.AudioGain, buses: []const dev_builtins.AudioGain) void {
+        if (!dev_enabled) return;
+        self.core.master.dev_gain.store(gainBits(master), .monotonic);
+        for (self.core.buses[0..buses.len], buses) |*bus, gain| bus.dev_gain.store(gainBits(gain), .monotonic);
+    }
+
+    fn gainBits(gain: dev_builtins.AudioGain) u32 {
+        return if (gain.override()) |db| @bitCast(dbToGain(db)) else no_dev_gain;
     }
 
     /// Adds an insert to the end of a bus's chain (`options.order` moves it) and returns its id. The insert's `ctx` and
@@ -3639,4 +3675,17 @@ test {
     _ = defaults.lowpass;
     _ = defaults.duck;
     _ = @import("audio/insert_tests.zig");
+}
+
+test "devtools builtins audio override preserves the mixer's requested gain" {
+    if (!dev_enabled) return error.SkipZigTest;
+    var gain: SharedGain = .{};
+    gain.request(-12);
+    gain.dev_gain.store(@bitCast(dbToGain(-6)), .monotonic);
+    gain.sync(false);
+    try std.testing.expectEqual(dbToGain(-6), gain.ramp.current);
+    gain.request(-3);
+    gain.dev_gain.store(no_dev_gain, .monotonic);
+    gain.sync(false);
+    try std.testing.expectEqual(dbToGain(-3), gain.ramp.current);
 }

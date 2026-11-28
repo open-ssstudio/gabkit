@@ -198,15 +198,17 @@ const Hints = struct {
     unit: []const u8 = "",
     doc: []const u8 = "",
     color: bool = false,
+    skip: bool = false,
 };
 
 fn fieldHints(comptime T: type, comptime name: []const u8) Hints {
     if (!@hasDecl(T, "tune") or !@hasField(@TypeOf(T.tune), name)) return .{};
     const hint = @field(T.tune, name);
-    if (@TypeOf(hint) == @TypeOf(.color)) {
-        if (hint != .color) @compileError("unknown tune hint for " ++ name);
-        return .{ .color = true };
-    }
+    if (@TypeOf(hint) == @TypeOf(.color)) return switch (hint) {
+        .color => .{ .color = true },
+        .skip => .{ .skip = true },
+        else => @compileError("unknown tune hint for " ++ name),
+    };
     var hints: Hints = .{};
     for (@typeInfo(@TypeOf(hint)).@"struct".field_names) |field| {
         const value = @field(hint, field);
@@ -229,6 +231,21 @@ fn fieldHints(comptime T: type, comptime name: []const u8) Hints {
     return hints;
 }
 
+/// Apply only edited leaves onto a renderer's frame-local copy of its authored settings.
+pub fn overlay(live: anytype, initial: @TypeOf(live.*), edited: @TypeOf(live.*)) void {
+    const T = @TypeOf(live.*);
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+        const hints = comptime fieldHints(T, name);
+        if (attrs.@"comptime" or hints.skip) continue;
+        if (@typeInfo(F) == .@"struct" and !hints.color and comptime channels(F, false) == 0) {
+            overlay(&@field(live.*, name), @field(initial, name), @field(edited, name));
+        } else if (!std.meta.eql(@field(initial, name), @field(edited, name))) {
+            @field(live.*, name) = @field(edited, name);
+        }
+    }
+}
+
 fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: usize, comptime defaults: ?T) []const Meta {
     const info = @typeInfo(T);
     if (info != .@"struct" or info.@"struct".layout == .@"packed") @compileError("tune requires a non-packed struct");
@@ -237,6 +254,7 @@ fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: us
         if (attrs.@"comptime") continue;
         const initial: ?F = if (defaults) |value| @field(value, name) else attrs.defaultValue(F);
         const hints = fieldHints(T, name);
+        if (hints.skip) continue;
         const path = group ++ "." ++ name;
         const at = offset + @offsetOf(T, name);
         const dimensions = channels(F, hints.color);

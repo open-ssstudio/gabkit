@@ -5,6 +5,8 @@ const hash = @import("gk_hash");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const ui = host.ui;
+const dev_builtins = @import("../devtools/builtins.zig");
+const dev_enabled = @import("host_options").agent_control;
 const draw = ui.draw;
 const atlas = @import("atlas.zig");
 const batch = @import("batch.zig");
@@ -2664,6 +2666,7 @@ pub const Drawer = struct {
     }
 
     fn prepare(drawer: *Drawer, layers: []const Layer, main: Target, clear: draw.Color, head: ?UiLayer, head_quads: usize) !void {
+        const tuning = if (dev_enabled) dev_builtins.active() else null;
         drawer.passes.clearRetainingCapacity();
         drawer.scene.reset();
         drawer.frame_view_count = 0;
@@ -2755,7 +2758,7 @@ pub const Drawer = struct {
                 try drawer.prepareUi(display, sample, false);
             },
             .scene3d => |scene| {
-                try drawer.scenePass(&active, main, &main_started, scene);
+                try drawer.scenePass(&active, main, &main_started, if (tuning) |settings| settings.sceneParams(scene) else scene);
             },
             .offscreen => |next| {
                 if (post_open) return error.PostLayerOrder;
@@ -2784,7 +2787,7 @@ pub const Drawer = struct {
                 drawer.frame_post = true;
                 if (try drawer.finishPass(active, main, false)) main_started = true;
                 const logical = postfx.logicalSize(drawer.post.effective(), main.width, main.height);
-                if (lit) try drawer.lightPass(main, logical, lights.?.*, sample);
+                if (lit) try drawer.lightPass(main, logical, lights.?.*, sample, tuning);
                 active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
                 drawer.batch.beginPass(logical[0], logical[1]);
             },
@@ -2796,7 +2799,7 @@ pub const Drawer = struct {
                     if (params.composite != null) _ = drawer.refuseComposite();
                     continue;
                 }
-                try drawer.finishPost(&active, &main_started, params, main, clear);
+                try drawer.finishPost(&active, &main_started, if (tuning) |settings| settings.postParams(params) else params, main, clear);
             },
             .lights => {
                 if (!post_open) return error.LightsNotInPost;
@@ -3172,7 +3175,8 @@ pub const Drawer = struct {
 
     /// Records the light pass of a lit bracket (cleared to the ambient colour, the lights as quads) ahead of the world
     /// pass, so the light target is complete when the world pass reads it; the `lights` layer later adds only the multiply.
-    fn lightPass(drawer: *Drawer, main: Target, logical: [2]u32, layer: lighting.Layer, sample: batch.Sample) !void {
+    fn lightPass(drawer: *Drawer, main: Target, logical: [2]u32, authored: lighting.Layer, sample: batch.Sample, tuning: ?*const dev_builtins.Settings) !void {
+        const layer = if (dev_enabled) if (tuning) |settings| settings.lightParams(authored) else authored else authored;
         const zone = profiler.zone("host.drawer.light");
         defer zone.end();
         const resolved = drawer.light.config.resolve();
@@ -3182,7 +3186,8 @@ pub const Drawer = struct {
         var frame: lighting.Frame = .{ .ambient = layer.ambient, .point = 0, .sprites = 0, .dropped = 0 };
         const width: f32 = @floatFromInt(logical[0]);
         const height: f32 = @floatFromInt(logical[1]);
-        for (layer.point) |l| {
+        for (layer.point) |source| {
+            const l = if (dev_enabled) if (tuning) |settings| settings.pointParams(source) else source else source;
             const quad = hooklight.pointQuad(l, layer.origin, layer.scale, logical) orelse continue;
             if (frame.point + frame.sprites >= resolved.max_lights) {
                 frame.dropped += 1;

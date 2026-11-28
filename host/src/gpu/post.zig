@@ -144,6 +144,13 @@ pub fn pickQuality(gpu_name: []const u8) Quality {
 }
 
 pub const Bloom = struct {
+    pub const tune = .{
+        .threshold = .{ .min = 0, .max = 4, .step = 0.01, .doc = "Highlights exceeding this value feed bloom." },
+        .knee = .{ .min = 0, .max = 1, .step = 0.01, .doc = "Soft transition below the threshold." },
+        .intensity = .{ .min = 0, .max = 4, .step = 0.01, .doc = "Zero skips bloom. One adds highlights at full strength." },
+        .scatter = .{ .min = 0, .max = 1, .step = 0.01, .doc = "Weight of smaller bloom levels." },
+    };
+
     /// Brightest-channel level (0 to 1) above which a pixel feeds the bloom.
     threshold: f32 = 0.8,
     /// Width of the soft knee below the threshold (0 to 1).
@@ -155,6 +162,12 @@ pub const Bloom = struct {
 };
 
 pub const Grade = struct {
+    pub const tune = .{
+        .lut = .skip,
+        .strength = .{ .min = 0, .max = 1, .step = 0.01, .doc = "Blend the game's colour-grading LUT into the image." },
+        .dither = .{ .min = 0, .max = 1, .step = 0.01, .doc = "Dither amplitude when nearest-cell grading is on." },
+    };
+
     /// A strip LUT (N * N wide, N high: 256 x 16 or 1024 x 32): N slices of N x N, slice index = blue, then green
     /// downwards, red across. Null or strength 0 skips the grade.
     lut: ?Texture = null,

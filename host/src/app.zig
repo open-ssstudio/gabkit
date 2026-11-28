@@ -290,6 +290,8 @@ pub const Context = struct {
     /// Agent control (docs/host.md "Agent control"): `--gk-*` flags, scripted input and the UI screens it may address.
     agent: agent.Agent = .{},
     dev: if (devtools.enabled) ?*devtools.Dev else void = if (devtools.enabled) null else {},
+    dev_mixers: if (devtools.enabled) ?*host.audio.Mixer else void = if (devtools.enabled) null else {},
+    dev_mixer_generation: if (devtools.enabled) u64 else void = if (devtools.enabled) 0 else {},
     tune_file: if (devtools.enabled) ?[]const u8 else void = if (devtools.enabled) null else {},
     /// `--gk-seed`, or the script's `.seed`: games that opt in seed their RNG with it.
     agent_seed: ?u64 = null,
@@ -629,8 +631,10 @@ pub fn Callbacks(comptime Game: type) type {
                 state.ctx.agent_active = true;
             }
             errdefer if (devtools.enabled) if (state.ctx.dev) |dev| dev.deinit();
+            const dev_scope = devtools.builtins.enter(&state.ctx);
+            defer dev_scope.leave();
             try state.game.init(&state.ctx, args);
-            if (devtools.enabled) if (state.ctx.dev) |dev| dev.firstBoundary();
+            if (devtools.enabled) if (state.ctx.dev) |dev| dev.firstBoundary(&state.ctx);
             return state;
         }
 
@@ -668,8 +672,10 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         fn advance(state: *State) !void {
-            try drainDeferred(state);
             const ctx = &state.ctx;
+            const dev_scope = devtools.builtins.enter(ctx);
+            defer dev_scope.leave();
+            try drainDeferred(state);
             if (ctx.stop) return;
             if (!try synchronizeLifecycle(state) or state.minimized or state.occluded) {
                 if (host.profiler.enabled) {
@@ -755,6 +761,8 @@ pub fn Callbacks(comptime Game: type) type {
             if (devtools.enabled) if (ctx.dev) |dev| {
                 if (try dev.consume(ctx, payload)) return;
             };
+            const dev_scope = devtools.builtins.enter(ctx);
+            defer dev_scope.leave();
             try state.game.event(ctx, payload);
         }
 
@@ -1069,7 +1077,11 @@ pub fn Callbacks(comptime Game: type) type {
                     break :logged false;
                 };
                 if (devtools.enabled) if (ctx.dev) |dev| dev.deinit();
-                state.game.quit(ctx);
+                {
+                    const dev_scope = devtools.builtins.enter(ctx);
+                    defer dev_scope.leave();
+                    state.game.quit(ctx);
+                }
                 ctx.agent.finishRecording();
                 script_exit = ctx.agent.exitCode();
                 const scripted = ctx.agent.has_script and !ctx.agent.script_live;

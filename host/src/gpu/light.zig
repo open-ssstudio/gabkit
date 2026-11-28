@@ -71,6 +71,14 @@ pub fn pickQuality(gpu_name: []const u8) Quality {
 
 /// A radial light: additive colour that falls from `colour * intensity` at the centre to nothing at `radius`.
 pub const PointLight = struct {
+    pub const tune = .{
+        .pos = .skip,
+        .radius = .skip,
+        .color = .color,
+        .intensity = .{ .min = 0, .max = 32, .step = 0.05 },
+        .falloff = .{ .min = 0, .max = 16, .step = 0.1 },
+    };
+
     /// Centre and radius in layer units (`LightLayer.origin` and `scale` map them to target pixels).
     pos: [2]f32,
     radius: f32,
@@ -105,6 +113,15 @@ pub const SpriteLight = struct {
 /// The lights of one post bracket. Plain data: the game fills the arrays each frame (the drawer copies what it needs
 /// while the frame is prepared and keeps no reference).
 pub const Layer = struct {
+    pub const tune = .{
+        .ambient = .color,
+        .point = .skip,
+        .sprites = .skip,
+        .contributors = .skip,
+        .origin = .skip,
+        .scale = .skip,
+    };
+
     /// The light target is cleared to this each frame: the light that reaches everything. Black is full darkness, white
     /// leaves the world as it is.
     ambient: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 },
