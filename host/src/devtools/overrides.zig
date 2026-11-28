@@ -57,7 +57,7 @@ pub fn stageText(row: *tune.Row, source: []const u8) !void {
     try stageJson(row, value);
 }
 
-fn stageJson(row: *tune.Row, value: std.json.Value) !void {
+pub fn stageJson(row: *tune.Row, value: std.json.Value) !void {
     const edit: tune.Value = switch (row.meta.kind) {
         .bool => .{ .bool = if (value == .bool) value.bool else return error.InvalidValue },
         .int => .{ .int = if (value == .number_string) parseInt(value.number_string) catch return error.InvalidValue else return error.InvalidValue },

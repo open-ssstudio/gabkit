@@ -21,7 +21,7 @@ const usage =
     \\  profile capture N [--out FILE] | profile capture-spike --ms T [--before K] [--out FILE]
     \\  profile show|hide|toggle|gpu-sync-on|gpu-sync-off|gpu-split-on|gpu-split-off
     \\  zones | spikes | capture N [--out FILE] | capture spike --ms T [--before K] [--out FILE]
-    \\  query PATH | tree [PATH] [--depth N] | get NAME | call NAME [ARGS...] | call NAME --json '{...}' | log WORDS... | logs [N]
+    \\  query PATH | tree [PATH] [--depth N] | get NAME | set PATH VALUE | call NAME [ARGS...] | call NAME --json '{...}' | log WORDS... | logs [N]
     \\  step N | speed X | record start PATH | record stop | run FLOW.zon
     \\  shot [FILE]         saves the PNG to FILE (here); --remote PATH has the game write it instead
     \\  raw '{JSON}'        wait-ready [--timeout SECONDS]
@@ -218,6 +218,12 @@ fn joinWords(arena: std.mem.Allocator, words: []const []const u8) ![]const u8 {
 const Wait = struct { frames: u64 = 0, seconds: f64 = 0, unbounded: bool = false };
 
 fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []const []const u8, w: *Io.Writer, save_to: *?[]const u8, wait: *Wait) !void {
+    if (std.mem.eql(u8, name, "set")) {
+        if (argv.len < 2 or argv[0].len == 0 or std.mem.indexOfAny(u8, argv[0], " \t\r\n") != null)
+            return error.Usage;
+        var args: [3][]const u8 = .{ "tune.set", argv[0], try joinWords(arena, argv[1..]) };
+        return buildRequest(arena, io, "call", &args, w, save_to, wait);
+    }
     var a = try Args.init(arena, argv);
     const eql = std.mem.eql;
     if (eql(u8, name, "raw")) {
@@ -846,4 +852,15 @@ test "error reply metadata is additive to the v1 message" {
         \\{"ok":false,"error":{"reason":"game-specific"}}
     , .{});
     try std.testing.expectEqualStrings("game-specific", object.@"error".object.get("reason").?.string);
+}
+
+test "set translates to the registered tune command" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buffer: [256]u8 = undefined;
+    var request: Io.Writer = .fixed(&buffer);
+    var destination: ?[]const u8 = null;
+    var wait: Wait = .{};
+    try buildRequest(arena.allocator(), std.testing.io, "set", &.{ "fog.density", "0.6" }, &request, &destination, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"call\",\"name\":\"tune.set\",\"args\":\"fog.density 0.6\"}", request.buffered());
 }

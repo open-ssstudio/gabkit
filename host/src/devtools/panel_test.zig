@@ -24,7 +24,7 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     defer dev.deinit();
     var settings: struct { density: f32 = 0.5, enabled: bool = false } = .{};
     try host.tune.register(&dev, "fog", &settings);
-    dev.attach(&ctx);
+    try dev.attach(&ctx);
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.panel == null);
     try std.testing.expectEqual(@as(usize, 0), counter.alloc_index);

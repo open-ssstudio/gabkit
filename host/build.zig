@@ -63,7 +63,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
-        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{"devtools panel"} });
+        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers" } });
         devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
     }
     for ([_][]const u8{ "tune_test", "overrides_test", "console" }) |name| {

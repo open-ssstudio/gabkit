@@ -1,6 +1,7 @@
 //! Optional development services. Attach after registering the game's settings.
 const std = @import("std");
 const host = @import("../../root.zig");
+const agent_bridge = @import("agent_bridge.zig");
 const Panel = @import("panel.zig").Panel;
 const Time = @import("../dev_time.zig").Time;
 const sdl = host.sdl;
@@ -23,6 +24,8 @@ pub const Dev = if (enabled) struct {
     console_open: bool = false,
     skip_grave_text: bool = false,
     commands: console.State = .{},
+    agent_bindings: [console.State.max_commands]agent_bridge.Binding = undefined,
+    agent: ?*host.agent.Agent = null,
     touch_callback: ?*const fn () void = null,
     panel_was_open: bool = false,
     time: Time = .init(0),
@@ -31,8 +34,10 @@ pub const Dev = if (enabled) struct {
         try dev.registry.addTunables(group, settings);
     }
 
-    pub fn attach(dev: *Dev, ctx: *host.app.Context) void {
-        std.debug.assert(ctx.dev == null);
+    pub fn attach(dev: *Dev, ctx: *host.app.Context) !void {
+        std.debug.assert(ctx.dev == null and dev.agent == null);
+        try agent_bridge.attach(dev, &ctx.agent);
+        dev.agent = &ctx.agent;
         ctx.dev = dev;
         ctx.hover_and_wheel = true;
         dev.time = .init(ctx.origin);
@@ -65,7 +70,14 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn command(dev: *Dev, comptime name: []const u8, comptime callback: anytype, comptime options: console.Options) !void {
-        try dev.commands.add(comptime console.reflect(name, callback, options));
+        if (comptime std.mem.eql(u8, name, "tune.set") or std.mem.eql(u8, name, "tune.reset"))
+            @compileError("the tune command names are reserved");
+        const reflected = comptime console.reflect(name, callback, options);
+        const at = dev.commands.command_count;
+        try dev.commands.add(reflected);
+        errdefer dev.commands.command_count = at;
+        dev.agent_bindings[at] = agent_bridge.binding(dev, reflected);
+        if (dev.agent) |agent| try agent_bridge.addCommand(&dev.agent_bindings[at], agent);
     }
 
     pub fn onTouch(dev: *Dev, callback: *const fn () void) void {
@@ -158,7 +170,7 @@ pub const Dev = if (enabled) struct {
     }
 } else struct {
     pub fn addTunables(_: *Dev, comptime _: []const u8, _: anytype) !void {}
-    pub fn attach(_: *Dev, _: *host.app.Context) void {}
+    pub inline fn attach(_: *Dev, _: *host.app.Context) !void {}
     pub inline fn command(_: *Dev, comptime _: []const u8, comptime _: anytype, comptime _: console.Options) !void {}
     pub inline fn onTouch(_: *Dev, _: *const fn () void) void {}
     pub inline fn log(_: *Dev, _: []const u8) void {}
