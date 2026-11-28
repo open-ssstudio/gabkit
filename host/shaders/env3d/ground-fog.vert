@@ -33,9 +33,9 @@ void main() {
 #ifdef MOTION
     v_curl = fx_motion.x > 0.0 ? idleCurl(xz) : vec2(0.0);
     vec3 bank;
-    vec2 offset_a, offset_b;
-    float weight;
-    vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz, v_curl, bank, offset_a, offset_b, weight), xz.y);
+    vec2 offset_a, offset_b, coverage_xz;
+    float weight, amount;
+    vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz, amount), xz.y);
 #else
     vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz), xz.y);
 #endif

@@ -83,6 +83,20 @@ vec2 hillSamples(vec2 p) {
     return vec2(noiseAt(p + drift.xy), noiseAt(p * 1.7 + drift.zw));
 }
 
+vec2 motionHills(vec2 xz, vec2 offset_a, vec2 offset_b, float weight) {
+    vec2 layers = hillSamples((xz - (weight >= 1.0 ? offset_b : offset_a)) * look.z);
+    if (weight > 0.0 && weight < 1.0 && any(notEqual(offset_a, offset_b))) {
+        layers = mix(layers, hillSamples((xz - offset_b) * look.z), weight);
+    }
+    return layers;
+}
+
+float motionHeight(vec2 layers, vec2 coverage_xz, float amount) {
+    float hills = smoothstep(0.2, 0.8, layers.x * 0.6 + layers.y * 0.4);
+    float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(coverage_xz * look.w + cover.xy));
+    return amount * coverage * mix(0.4, 1.2, hills);
+}
+
 void motionOffsets(vec2 vel, vec2 curl, out vec2 offset_a, out vec2 offset_b, out float weight) {
     // A phase resets at zero weight. Use the uniform clock to skip its tap and ease back into the blend.
     weight = fx_flow.x > 0.0 ? fx_flow.w : fx_detail_wind_and_carve.w;
@@ -100,7 +114,8 @@ void motionOffsets(vec2 vel, vec2 curl, out vec2 offset_a, out vec2 offset_b, ou
 
 // How thick the fog is above the ground at a world point (metres).
 #ifdef MOTION
-float fogDepth(vec2 world_xz, vec2 curl, out vec3 bank, out vec2 offset_a, out vec2 offset_b, out float weight) {
+float fogDepth(vec2 world_xz, vec2 curl, out vec3 bank, out vec2 offset_a, out vec2 offset_b, out float weight,
+               out vec2 coverage_xz, out float amount) {
 #else
 float fogDepth(vec2 world_xz, out vec2 bank) {
 #endif
@@ -137,13 +152,8 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
     }
 #ifdef MOTION
     motionOffsets(vel, curl, offset_a, offset_b, weight);
-    vec2 p = (world_xz - (weight >= 1.0 ? offset_b : offset_a)) * look.z;
-    vec2 layers = hillSamples(p);
-    if (weight > 0.0 && weight < 1.0 && any(notEqual(offset_a, offset_b))) {
-        layers = mix(layers, hillSamples((world_xz - offset_b) * look.z), weight);
-    }
-    float n1 = layers.x;
-    float hills = smoothstep(0.2, 0.8, layers.x * 0.6 + layers.y * 0.4);
+    vec2 layers = motionHills(world_xz, offset_a, offset_b, weight);
+    coverage_xz = world_xz - curl * mix(fx_motion.z, fx_motion.w, weight);
 #else
     vec2 p = world_xz * look.z;
 #ifdef FX
@@ -162,29 +172,23 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
     float n = noiseAt(p + drift.xy) * 0.6 + noiseAt(p * 1.7 + drift.zw) * 0.4;
 #endif
     float hills = smoothstep(0.2, 0.8, n);
-#endif
-#ifdef MOTION
-    // Coverage changes more slowly than the hills because its world scale is lower.
-    vec2 coverage_xz = world_xz - curl * mix(fx_motion.z, fx_motion.w, weight);
-    float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(coverage_xz * look.w + cover.xy));
-#else
     float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(world_xz * look.w + cover.xy));
 #endif
     float edge = 1.0 - smoothstep(disc.z - max(disc.w, 1e-3), disc.z, distance(world_xz, disc.xy));
     float uncut = clamp(1.0 - carved, 0.0, 2.0) * edge;
 #ifdef MOTION
-    bank = vec3(uncut, carved, n1);
-#else
-    bank = vec2(uncut, carved);
-#endif
-    float amount = uncut * coverage;
-#ifdef MOTION
+    bank = vec3(uncut, carved, layers.x);
+    amount = uncut;
     // The dense lip can be bright and full without a steep enough crest to fold the raster proxy.
     if (fx_detail_wind_and_carve.z > 0.0 && carved < 0.0) {
-        amount = (1.0 - 0.45 * max(carved, -1.0)) * edge * coverage;
+        amount = (1.0 - 0.45 * max(carved, -1.0)) * edge;
     }
-#endif
+    return look.x * motionHeight(layers, coverage_xz, amount);
+#else
+    bank = vec2(uncut, carved);
+    float amount = uncut * coverage;
     return look.x * amount * mix(0.4, 1.2, hills);
+#endif
 }
 
 #ifndef MOTION

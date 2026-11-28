@@ -245,20 +245,18 @@ void main() {
 #ifdef MOTION
     vec2 xz = v_world.xz;
     vec3 bank;
-    vec2 offset_a, offset_b;
-    float weight;
-    float layer = fogDepth(xz, v_curl, bank, offset_a, offset_b, weight);
-    // Recover the world-space slope from the pixel quad before any discard. This avoids evaluating the
-    // complete flow map another three times, and preserves the small ridges that the vertex grid misses.
-    vec2 dx = dFdx(xz);
-    vec2 dy = dFdy(xz);
-    float dhx = dFdx(layer);
-    float dhy = dFdy(layer);
-    float det = dx.x * dy.y - dx.y * dy.x;
-    vec2 slope = (vec2(dy.y, -dy.x) * dhx + vec2(-dx.y, dx.x) * dhy)
-               * sign(det) / max(abs(det), 1e-8);
-    vec3 n = normalize(vec3(-clamp(slope.x, -2.0, 2.0), 1.0, -clamp(slope.y, -2.0, 2.0)));
+    vec2 offset_a, offset_b, coverage_xz;
+    float weight, amount;
+    float layer = fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz, amount);
     if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
+    // A fixed world-space interval spans the bilinear noise texels even on close views. Reuse the
+    // centre's field, disc fade and phase offsets so these taps only read hills and coverage.
+    float e = max(grid.z / grid.w, 0.19);
+    vec2 dx = vec2(e, 0.0);
+    vec2 dz = dx.yx;
+    float hx = look.x * motionHeight(motionHills(xz + dx, offset_a, offset_b, weight), coverage_xz + dx, amount) - layer;
+    float hz = look.x * motionHeight(motionHills(xz + dz, offset_a, offset_b, weight), coverage_xz + dz, amount) - layer;
+    vec3 n = normalize(vec3(-clamp(hx, -2.0 * e, 2.0 * e), e, -clamp(hz, -2.0 * e, 2.0 * e)));
 #else
     float e = grid.z / grid.w;
     vec2 xz = v_world.xz;

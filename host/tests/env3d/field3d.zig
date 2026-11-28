@@ -45,15 +45,16 @@ const Lab = struct {
         _ = try l.drawer.render(l.target, .{ .layers = &layers });
     }
 
-    /// The newest state, `res * res * 4` floats (R carved, G and B velocity, A reserved).
+    /// The newest state (R carved, G and B velocity, A reserved).
     fn state(l: *Lab, f: *field.Field, out: []f32) !void {
         try l.drawer.wait();
-        const bytes = res * res * 8;
+        const texture = f.texture();
+        const bytes = texture.width * texture.height * 8;
         const transfer = try l.device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, bytes);
         defer sdl.SDL_ReleaseGPUTransferBuffer(l.device.handle, transfer);
         const cmd = try l.device.command();
         const pass = sdl.SDL_BeginGPUCopyPass(cmd);
-        sdl.SDL_DownloadFromGPUTexture(pass, &.{ .texture = f.texture().handle, .w = res, .h = res, .d = 1 }, &.{ .transfer_buffer = transfer });
+        sdl.SDL_DownloadFromGPUTexture(pass, &.{ .texture = texture.handle, .w = texture.width, .h = texture.height, .d = 1 }, &.{ .transfer_buffer = transfer });
         sdl.SDL_EndGPUCopyPass(pass);
         const fence = l.device.submitFenced(cmd) orelse return error.GpuSubmit;
         defer sdl.SDL_ReleaseGPUFence(l.device.handle, fence);
@@ -67,9 +68,11 @@ const Lab = struct {
 
 /// The state's texel under world (x, z) in the window `r`, as four floats.
 fn texel(out: []const f32, r: [4]f32, size: f32, x: f32, z: f32) [4]f32 {
-    const i: usize = @intFromFloat(@floor((x - r[0]) / size * res));
-    const j: usize = @intFromFloat(@floor((z - r[1]) / size * res));
-    return out[(j * res + i) * 4 ..][0..4].*;
+    const side = std.math.sqrt(out.len / 4);
+    const scale = @as(f32, @floatFromInt(side)) / size;
+    const i: usize = @intFromFloat(@floor((x - r[0]) * scale));
+    const j: usize = @intFromFloat(@floor((z - r[1]) * scale));
+    return out[(j * side + i) * 4 ..][0..4].*;
 }
 
 const cols = 14;
@@ -78,19 +81,34 @@ const count = cols * rows;
 const spacing = 1.6;
 
 test "rim refill keeps real time at dense and maximum refill rates" {
-    var core = field.Core.init(.{ .size = 24, .resolution = 1024, .params = .denseBank() });
+    var core = field.Core.init(.{ .size = 24, .resolution = 256, .params = .denseBank() });
+    core.begin(.{ 0, 0 }, dt);
+    try testing.expectEqual(@as(u32, 1), core.step.substeps);
+
+    core = field.Core.init(.{ .size = 24, .resolution = 1024, .params = .denseBank() });
     const frame_dt: f32 = 1.0 / 30.0;
     core.begin(.{ 0, 0 }, frame_dt);
-    try testing.expectEqual(@as(u32, 1), core.step.substeps);
-    try testing.expectApproxEqAbs(frame_dt, core.step.dt, 1e-6);
+    try testing.expectEqual(field.max_substeps, core.step.substeps);
+    try testing.expectApproxEqAbs(frame_dt, core.step.dt * @as(f32, @floatFromInt(core.step.substeps)), 1e-6);
 
     var fast: field.Params = .denseBank();
     fast.rim_refill = 50;
     core = field.Core.init(.{ .size = 24, .resolution = 256, .params = fast });
     core.begin(.{ 0, 0 }, frame_dt);
-    try testing.expectEqual(@as(u32, 1), core.step.substeps);
-    try testing.expectApproxEqAbs(frame_dt, core.step.dt, 1e-6);
+    try testing.expectEqual(field.max_substeps, core.step.substeps);
+    try testing.expectApproxEqAbs(frame_dt, core.step.dt * @as(f32, @floatFromInt(core.step.substeps)), 1e-6);
 }
+
+const refill_burst: field.Burst = .{
+    .center = .{ 0, 0 },
+    .radius = 0.52,
+    .reach = 1.45,
+    .life = 0.27,
+    .speed = 4.8,
+    .width = 0.28,
+    // Without a pile, only the refill adds noise to the otherwise symmetric forcing.
+    .spin = 0.45,
+};
 
 test "a dense bank burst opens quickly and refills from an uneven rim before the centre" {
     const a = testing.allocator;
@@ -120,18 +138,8 @@ test "a dense bank burst opens quickly and refills from an uneven rim before the
         f.begin(if (i < 26) .{ 0, 0 } else if (i < 42) .{ 0.6, -0.4 } else .{ 0, 0 }, dt);
         fixed.begin(.{ 0, 0 }, dt);
         if (i == 0) {
-            const burst: field.Burst = .{
-                .center = .{ 0, 0 },
-                .radius = 0.52,
-                .reach = 1.45,
-                .life = 0.27,
-                .speed = 4.8,
-                .width = 0.28,
-                // A ring without a pile has a symmetric forcing profile. Only the refill adds noise.
-                .spin = 0.45,
-            };
-            f.burst(burst);
-            fixed.burst(burst);
+            f.burst(refill_burst);
+            fixed.burst(refill_burst);
         }
         try l.step(&f);
         if (i <= 42) try l.step(&fixed);
@@ -179,6 +187,61 @@ test "a dense bank burst opens quickly and refills from an uneven rim before the
     const centre_time = centre_closed orelse return error.CentreDidNotRefill;
     try testing.expect(centre_time - rim_time >= 0.25 and uneven > 0.12);
     try testing.expect(centre_time - 0.27 >= 1 and centre_time - 0.27 <= 1.5);
+}
+
+const CloseTimes = struct { rim: f32, centre: f32 };
+
+fn refillCloseTimes(l: *Lab, resolution: u32, fps: u32) !CloseTimes {
+    const world_size = 24;
+    const a = testing.allocator;
+    var f = try field.Field.init(a, &l.drawer, .{ .size = world_size, .resolution = resolution, .params = .denseBank() });
+    defer {
+        l.drawer.wait() catch {};
+        f.deinit();
+    }
+    const out = try a.alloc(f32, resolution * resolution * 4);
+    defer a.free(out);
+    const frame_dt = 1.0 / @as(f32, @floatFromInt(fps));
+    var rim_closed: ?f32 = null;
+    for (0..4 * fps) |i| {
+        const t = @as(f32, @floatFromInt(i + 1)) * frame_dt;
+        f.begin(.{ 0, 0 }, frame_dt);
+        // A stationary stamp gives both grids the same world-space opening without a moving burst front.
+        if (t < 0.25) f.disc(.{ .center = .{ 0, 0 }, .radius = 1.95, .softness = 0.18 });
+        try l.step(&f);
+        // Sample the same 30 Hz instants at either frame rate after the stamp is removed.
+        if (t < 0.4 or (i + 1) % (fps / 30) != 0) continue;
+        try l.state(&f, out);
+        const r = f.rect();
+        var ring: f32 = 0;
+        for (0..16) |k| {
+            const angle = std.math.tau * @as(f32, @floatFromInt(k)) / 16.0;
+            ring += texel(out, r, world_size, 1.25 * @cos(angle), 1.25 * @sin(angle))[0] / 16.0;
+        }
+        const centre = texel(out, r, world_size, 0, 0)[0];
+        if (t < 0.41) try testing.expect(ring > 0.2 and centre > 0.8);
+        if (rim_closed == null and ring < 0.2) rim_closed = t;
+        if (centre < 0.2) return .{ .rim = rim_closed orelse return error.RimDidNotRefill, .centre = t };
+    }
+    return error.CentreDidNotRefill;
+}
+
+test "dense rim and centre refill at the same pace across resolutions and frame rates" {
+    const l = try Lab.init(testing.allocator);
+    defer l.deinit(testing.allocator);
+    var earliest: CloseTimes = .{ .rim = 4, .centre = 4 };
+    var latest: CloseTimes = .{ .rim = 0, .centre = 0 };
+    for ([_]u32{ 128, 512 }) |resolution| {
+        for ([_]u32{ 30, 60 }) |fps| {
+            const result = try refillCloseTimes(l, resolution, fps);
+            std.debug.print("refill {d} at {d} fps: rim {d:.3}s, centre {d:.3}s\n", .{ resolution, fps, result.rim, result.centre });
+            earliest = .{ .rim = @min(earliest.rim, result.rim), .centre = @min(earliest.centre, result.centre) };
+            latest = .{ .rim = @max(latest.rim, result.rim), .centre = @max(latest.centre, result.centre) };
+        }
+    }
+    // Differences of up to two readback ticks are tolerated, across the entire matrix.
+    try testing.expectApproxEqAbs(earliest.rim, latest.rim, 0.085);
+    try testing.expectApproxEqAbs(earliest.centre, latest.centre, 0.085);
 }
 
 /// A 14 x 12 grid of points 1.6 m apart (168: well past the 64 stamps) around the origin.

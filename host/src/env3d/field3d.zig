@@ -81,7 +81,7 @@ pub const Params = struct {
     pub fn denseBank() Params {
         return .{
             .refill = 1.55,
-            .rim_refill = 3.3,
+            .rim_refill = 2.8,
             .damping = 1.25,
             .wave_speed = 0.32,
             .diffusion = 0.12,
@@ -241,7 +241,7 @@ fn clampOr(v: f32, fallback: f32, lo: f32, hi: f32) f32 {
 }
 
 /// Sim passes a frame may take. The pressure limit caps simulated time at `max_substeps * maxStep`.
-/// Rim refill saturates its per-pass rate independently.
+/// Rim refill can add passes up to this limit without reducing simulated time.
 pub const max_substeps = 4;
 
 /// The largest dt one sim pass takes: the explicit pressure wave crosses at most half a texel (`wave_speed * dt <= texel / 2`), and
@@ -326,7 +326,10 @@ pub const Core = struct {
         const p = c.config.params;
         const stable = maxStep(c.texel, p.wave_speed);
         const total = @min(frame_dt, stable * max_substeps);
-        const passes: u32 = if (total <= 0) 1 else @min(max_substeps, @as(u32, @intFromFloat(@ceil(total / stable))));
+        const pressure_passes = @ceil(total / stable);
+        // Match the maximum variation in field-sim.frag so the fastest tongue can advance one texel per pass.
+        const rim_passes = @ceil(p.rim_refill * 1.95 * frame_dt / c.texel);
+        const passes: u32 = @intFromFloat(@min(max_substeps, @max(1, pressure_passes, rim_passes)));
         var step: Step = .{ .origin = origin, .frame_dt = frame_dt, .dt = total / @as(f32, @floatFromInt(passes)), .substeps = passes };
         if (c.committed == null or c.force_reset) {
             step.reset = true;
@@ -412,7 +415,7 @@ pub const Core = struct {
                 pad = 2 * s.radius + c.config.params.push_reach * inv + px;
             },
             1 => pad = s.radius,
-            else => pad = s.radius + 3 * s.aux,
+            else => pad = s.radius + (if (c.config.params.rim_refill > 0) @as(f32, 4) else 3) * s.aux,
         }
         return hi[0] + pad >= 0 and lo[0] - pad <= 1 and hi[1] + pad >= 0 and lo[1] - pad <= 1;
     }
@@ -703,7 +706,7 @@ pub fn simUniform(core: *const Core, pass: u32) SimUniform {
         },
         .d = .{ 1 / n, @floatFromInt(core.count), p.drag, if (core.step.reset and pass == 0) 1 else 0 },
         .rim = if (p.rim_refill > 0) .{
-            rect[0], rect[1], core.config.size, 1 - @exp(-p.rim_refill * core.step.dt / core.texel),
+            rect[0], rect[1], core.config.size, p.rim_refill * core.step.dt / core.texel,
         } else @splat(0),
         .stamps = undefined,
     };

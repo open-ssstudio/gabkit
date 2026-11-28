@@ -900,9 +900,18 @@ const Demo = struct {
         f.seed = d.gf_seed;
         if (d.gf_motion_close) f.radius = 14;
         if (d.gf_motion_cost != .full) {
+            const defaults: env3d.GroundFog3d = .{};
             f.idle_morph = 0;
             f.detail_flow = false;
-            if (d.gf_motion_cost == .before) f.flow = 0;
+            f.carve_density_power = 0;
+            f.wind = defaults.wind;
+            f.coverage_drift = defaults.coverage_drift;
+            f.morph_speed = defaults.morph_speed;
+            if (d.gf_motion_cost == .before) {
+                f.flow = defaults.flow;
+                f.flow_period = defaults.flow_period;
+                f.flow_max = defaults.flow_max;
+            }
         }
         if (d.thick) |*thick| {
             const field3d = d.sceneField().?;
@@ -931,6 +940,7 @@ const Demo = struct {
         if (d.gf_ref) {
             const p = gfRefHero(t);
             if (d.gf_motion == .none) f.center = .{ p.x, p.z };
+            if (!d.gf_over.carve_lantern) return f;
             if (d.field) |*fl| {
                 f.field = .{ .texture = fl.texture(), .rect = fl.rect() };
             } else if (d.gf_motion == .none) {
@@ -1140,11 +1150,14 @@ const Demo = struct {
     /// The steps before `t` that a single shot needs: the field is a history, so frames 0 to `t` run with only its layer in
     /// them (the scene is not drawn) and the shot is the next one.
     fn warmField(d: *Demo, drawer: *gpu.Drawer, t: f32) !void {
+        try d.stepFieldHistory(drawer, 0, @intFromFloat(@round(t * 60)));
+    }
+
+    fn stepFieldHistory(d: *Demo, drawer: *gpu.Drawer, first: u32, last: u32) !void {
         const f = &d.field.?;
         const small = try gpu.Offscreen.init(drawer.device, 16, 16);
         defer small.deinit();
-        const last: u32 = @intFromFloat(@round(t * 60));
-        for (0..last) |n| {
+        for (first..last) |n| {
             d.time = @as(f32, @floatFromInt(n)) / 60.0;
             d.fieldBegin(d.time);
             var layers: [2]gpu.Layer = .{ f.layer(), undefined };
@@ -1816,12 +1829,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.canvas_h = @floatFromInt(h);
     if (ground_ref and fog_motion != .idle) field_on = true;
     if (field_on) {
-        var dense_params: env3d.FieldParams3d = .denseBank();
-        if (fog_motion_cost != .full) dense_params.rim_refill = 0;
+        const dense_field = ground_dense and fog_motion_cost == .full;
         demo.field = try env3d.Field3d.init(a, &drawer, .{
-            .size = if (thick) thick_size else if (showcase) 40 else if (ground_dense) 24 else if (ground_ref) gf_ref_field_size else field_size,
+            .size = if (thick) thick_size else if (showcase) 40 else if (dense_field) 24 else if (ground_ref) gf_ref_field_size else field_size,
             .crowd_capacity = if (thick and !thick_plain) thick_capacity else 0,
-            .params = if (thick) thick_field_params else if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_dense) dense_params else if (ground_ref) gf_ref_field_params else .{},
+            .params = if (thick) thick_field_params else if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (dense_field) .denseBank() else if (ground_ref) gf_ref_field_params else .{},
             .resolution = field_res,
             .debug_view = field_debug or chosen == .check,
         });
@@ -2888,11 +2900,27 @@ fn meanLuma(px: []const u8) f64 {
     return sum / @as(f64, @floatFromInt(px.len / 4));
 }
 
-const GroundShot = struct { t: f32, off: bool = false, sun_lit: bool = true, carve: bool = true, carver: ?[2]f32 = null, field: ?gpu.Texture = null, pitch: ?f32 = null, yaw: ?f32 = null };
+const GroundShot = struct {
+    t: f32,
+    off: bool = false,
+    sun_lit: bool = true,
+    carve: bool = true,
+    carver: ?[2]f32 = null,
+    field: ?gpu.Texture = null,
+    pitch: ?f32 = null,
+    yaw: ?f32 = null,
+    field_steps: u32 = 0,
+};
 
 fn groundShot(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, shot: GroundShot) !void {
     // Compare independent shots; repeated renders would otherwise accumulate the reference hero's carve.
-    if (demo.gf_ref) if (demo.field) |*sim| sim.reset();
+    if (demo.gf_ref) if (demo.field) |*sim| {
+        sim.reset();
+        if (shot.field_steps > 0) {
+            const last: u32 = @intFromFloat(@round(shot.t * 60));
+            try demo.stepFieldHistory(drawer, last -| shot.field_steps, last);
+        }
+    };
     demo.effects_off = shot.off;
     demo.gf_over = .{ .pitch = shot.pitch, .yaw = shot.yaw, .sun_lit = shot.sun_lit, .carve_lantern = shot.carve, .carver = shot.carver, .field = shot.field };
     _ = try drawer.render(target.*, try demo.frame(shot.t));
@@ -2922,7 +2950,7 @@ fn rainShot(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, look: crow
     try target.readRgba(px);
 }
 
-fn thickDebugFrame(f: *env3d.Field3d, drawer: *gpu.Drawer, target: gpu.Offscreen) !void {
+fn fieldDebugFrame(f: *env3d.Field3d, drawer: *gpu.Drawer, target: gpu.Offscreen) !void {
     const side: f32 = @floatFromInt(target.width);
     const sprite = [_]gpu.World{.{ .sprite = .{
         .texture = f.debugTexture().?,
@@ -3100,7 +3128,7 @@ fn checkThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     try checkThickCoverage(drawer, demo, &debug_target, debug);
     try demo.warmField(drawer, t);
     demo.fieldBegin(t);
-    try thickDebugFrame(field3d, drawer, debug_target);
+    try fieldDebugFrame(field3d, drawer, debug_target);
     try drawer.wait();
     try debug_target.readRgba(debug);
     const r = field3d.rect();
@@ -3192,7 +3220,7 @@ fn checkThickCoverage(drawer: *gpu.Drawer, demo: *Demo, debug_target: *gpu.Offsc
     const time = 10.0;
     try demo.warmField(drawer, time);
     demo.fieldBegin(time);
-    try thickDebugFrame(f, drawer, debug_target.*);
+    try fieldDebugFrame(f, drawer, debug_target.*);
     try drawer.wait();
     try debug_target.readRgba(pixels);
     const texels = thick_res * thick_res;
@@ -3243,7 +3271,7 @@ fn checkThickRim(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, debug
     f.reset();
     try demo.warmField(drawer, t);
     demo.fieldBegin(t);
-    try thickDebugFrame(f, drawer, debug_target.*);
+    try fieldDebugFrame(f, drawer, debug_target.*);
     try drawer.wait();
     try debug_target.readRgba(field_pixels);
     try thickShot(drawer, target, demo, scene_pixels, t);
@@ -3330,7 +3358,7 @@ fn checkThickPoof(a: std.mem.Allocator, drawer: *gpu.Drawer) ![2]u8 {
     for (0..240) |i| {
         f.begin(.{ 0, 0 }, field_dt);
         if (i == 0) f.poof(.{ 0, 0 }, 0.75, 9);
-        try thickDebugFrame(&f, drawer, view);
+        try fieldDebugFrame(&f, drawer, view);
         if (i == 7 or i == 15 or i == 23 or i == 239) {
             try drawer.wait();
             try view.readRgba(px);
@@ -3385,15 +3413,19 @@ fn heroesInFog(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u
     const w: usize = target.width;
     const h: usize = target.height;
     const vp: g3.Viewport = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
-    const yaw: ?f32 = if (demo.iso) null else 0.9;
-    try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = pitch, .yaw = yaw });
-    try groundShot(drawer, target, demo, off, .{ .t = t, .off = true, .pitch = pitch, .yaw = yaw });
+    const yaw: ?f32 = if (demo.iso) null else if (demo.gf_ref) 1.8 else 0.9;
+    // Check the reference hero against the intact bank. Its live field carves a deliberate clearing around its feet.
+    const shot: GroundShot = .{ .t = t, .pitch = pitch, .yaw = yaw, .carve = !demo.gf_ref, .field_steps = if (demo.gf_ref) 4 else 0 };
+    try groundShot(drawer, target, demo, px, shot);
+    var bare = shot;
+    bare.off = true;
+    try groundShot(drawer, target, demo, off, bare);
     const cam = demo.camera();
     var out: HeroFog = .{ .feet = 0, .heads = 0 };
-    for (0..gf_heroes) |i| {
-        const hero = gfHeroPath(i, t);
+    for (0..demo.gfHeroCount()) |i| {
+        const hero = if (demo.gf_ref) gfRefHero(t) else gfHeroPath(i, t);
         const foot = cam.project(Vec3.init(hero.x, 0.12, hero.z), vp) orelse return error.CheckFailed;
-        const head = cam.project(Vec3.init(hero.x, 1.1, hero.z), vp) orelse return error.CheckFailed;
+        const head = cam.project(Vec3.init(hero.x, if (demo.gf_ref) 1.02 else 1.1, hero.z), vp) orelse return error.CheckFailed;
         const foot_gap = colorDist(windowMean(px, w, h, foot.x, foot.y, 1), windowMean(off, w, h, foot.x, foot.y, 1));
         const head_gap = colorDist(windowMean(px, w, h, head.x, head.y, 1), windowMean(off, w, h, head.x, head.y, 1));
         if (foot_gap > 20) out.feet += 1;
@@ -3439,9 +3471,27 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     try expect(meanLuma(px) > meanLuma(off) + 1.0, "the fog brightens the dark floor");
 
     if (ref) {
-        // The reference scene has its own hero, boxes, fog colours and live field.
-        if (demo.field) |*sim| try expect(sim.stats().steps > 0, "the reference scene steps its interaction field");
-        std.debug.print("crowd-demo reference ground fog check: passed\n", .{});
+        const submerged = try heroesInFog(drawer, target, demo, px, off, t, 12.0 * std.math.pi / 180.0);
+        const sim = &demo.field.?;
+        const side = sim.texture().width;
+        var view = try gpu.Offscreen.init(drawer.device, side, side);
+        defer view.deinit();
+        const field_px = try a.alloc(u8, @as(usize, side) * side * 4);
+        defer a.free(field_px);
+        demo.fieldBegin(t + field_dt);
+        try fieldDebugFrame(sim, drawer, view);
+        try drawer.wait();
+        try view.readRgba(field_px);
+        const hero = gfRefHero(t + field_dt);
+        const rect = sim.rect();
+        const scale = @as(f32, @floatFromInt(side)) / (rect[2] - rect[0]);
+        const x: usize = @intFromFloat((hero.x - rect[0]) * scale);
+        const z: usize = @intFromFloat((hero.z - rect[1]) * scale);
+        const carved = pixelAt(field_px, side, x, z)[0];
+        const beside = pixelAt(field_px, side, x + @as(usize, @intFromFloat(2.5 * scale)), z)[0];
+        try expect(carved > 100 and beside < 10, "the field carves around the reference hero and leaves nearby fog intact");
+        try expect(submerged.feet == 1 and submerged.heads == 0, "the reference hero's feet are submerged and its head is above the fog");
+        std.debug.print("crowd-demo reference ground fog check: passed (hero submerged, carve R {d} vs {d} nearby)\n", .{ carved, beside });
         return;
     }
 

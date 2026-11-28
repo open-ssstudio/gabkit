@@ -1619,6 +1619,45 @@ fn changedFogPixels(a: *const Shot, b: *const Shot) usize {
     return changed;
 }
 
+fn fogHighFrequencyEnergy(shot: *const Shot) f64 {
+    var sum: u64 = 0;
+    for (1..size - 1) |y| for (1..size - 1) |x| {
+        const c: i32 = at(shot, x, y)[1];
+        const dx = @as(i32, at(shot, x - 1, y)[1]) + at(shot, x + 1, y)[1] - 2 * c;
+        const dy = @as(i32, at(shot, x, y - 1)[1]) + at(shot, x, y + 1)[1] - 2 * c;
+        sum += @intCast(dx * dx + dy * dy);
+    };
+    return @as(f64, @floatFromInt(sum)) / ((size - 2) * (size - 2));
+}
+
+test "dense fog motion keeps the lit surface smooth at pixel scale" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .detail = true, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var cam = g3.Camera.ortho(2.5, 1, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 5, 7), Vec3.zero, Vec3.unit_y);
+    var fog: Fog = .denseBank();
+    fog.time = 2;
+    fog.shadows = false;
+    fog.coverage_cutoff = 0;
+    fog.coverage_softness = 0.01;
+    const sunlight: gpu.Lighting3d = .{
+        .sun = .{ .direction = .{ -0.65, -0.55, -0.52 }, .color = .{ 1, 1, 1 }, .intensity = 0.7 },
+        .ambient = .{ .flat = .{ 0.2, 0.2, 0.2 } },
+    };
+    var scene = floorScene(cam, &list, fog);
+    scene.lighting = sunlight;
+    const motion = fogHighFrequencyEnergy(&try shoot(rig, scene));
+    // Keep detail, lighting, and coverage fixed to isolate the hill normal.
+    fog.idle_morph = 0;
+    fog.detail_flow = false;
+    fog.carve_density_power = 0;
+    const before = fogHighFrequencyEnergy(&try shoot(rig, withFog(scene, fog)));
+    std.debug.print("dense fog pixel-scale energy: before {d:.3}, motion {d:.3}\n", .{ before, motion });
+    try testing.expect(motion <= before * 1.15 + 0.1);
+}
+
 test "dense bank changes shape in place over one second and travels with wind" {
     const rig = try Rig.init(testing.allocator);
     defer rig.deinit(testing.allocator);

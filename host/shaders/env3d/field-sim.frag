@@ -50,27 +50,30 @@ float rimNoise(vec2 world) {
 void main() {
     float dt = a.x;
     vec2 px = vec2(d.x);
+    // Keep the rim stencil wide enough to resolve the same front on fine grids. The refill blend
+    // uses the spacing between those samples, so its rate still measures metres per second.
+    vec2 span = rim.z > 0.0 ? max(px, vec2(0.24 / rim.z)) : px;
     vec2 base = uv + c.xy;
     vec4 previous = prevAt(base);
     vec2 vel = previous.gb;
-    vec4 nl = prevAt(base - vec2(px.x, 0.0));
-    vec4 nr = prevAt(base + vec2(px.x, 0.0));
-    vec4 nd = prevAt(base - vec2(0.0, px.y));
-    vec4 nu = prevAt(base + vec2(0.0, px.y));
-    float div = (nr.g - nl.g) / (2.0 * px.x) + (nu.b - nd.b) / (2.0 * px.y);
+    vec4 nl = prevAt(base - vec2(span.x, 0.0));
+    vec4 nr = prevAt(base + vec2(span.x, 0.0));
+    vec4 nd = prevAt(base - vec2(0.0, span.y));
+    vec4 nu = prevAt(base + vec2(0.0, span.y));
+    float div = (nr.g - nl.g) / (2.0 * span.x) + (nu.b - nd.b) / (2.0 * span.y);
     // The gradient of carved is minus the gradient of the height.
-    vec2 grad_carved = vec2(nr.r - nl.r, nu.r - nd.r) / (2.0 * px);
+    vec2 grad_carved = vec2(nr.r - nl.r, nu.r - nd.r) / (2.0 * span);
     // Curl at the four neighbours with a wider stencil.
     vec2 c0 = vel;
-    vec2 r2 = prevAt(base + vec2(2.0 * px.x, 0.0)).gb;
-    vec2 l2 = prevAt(base - vec2(2.0 * px.x, 0.0)).gb;
-    vec2 u2 = prevAt(base + vec2(0.0, 2.0 * px.y)).gb;
-    vec2 d2 = prevAt(base - vec2(0.0, 2.0 * px.y)).gb;
-    vec3 ru = prevAt(base + px).rgb;
-    vec3 rd = prevAt(base + vec2(px.x, -px.y)).rgb;
-    vec3 lu = prevAt(base + vec2(-px.x, px.y)).rgb;
-    vec3 ld = prevAt(base - px).rgb;
-    vec2 inv2 = 1.0 / (2.0 * px);
+    vec2 r2 = prevAt(base + vec2(2.0 * span.x, 0.0)).gb;
+    vec2 l2 = prevAt(base - vec2(2.0 * span.x, 0.0)).gb;
+    vec2 u2 = prevAt(base + vec2(0.0, 2.0 * span.y)).gb;
+    vec2 d2 = prevAt(base - vec2(0.0, 2.0 * span.y)).gb;
+    vec3 ru = prevAt(base + span).rgb;
+    vec3 rd = prevAt(base + vec2(span.x, -span.y)).rgb;
+    vec3 lu = prevAt(base + vec2(-span.x, span.y)).rgb;
+    vec3 ld = prevAt(base - span).rgb;
+    vec2 inv2 = 1.0 / (2.0 * span);
     float curl = (nr.b - nl.b) * inv2.x - (nu.g - nd.g) * inv2.y;
     float curl_r = (r2.y - c0.y) * inv2.x - (ru.g - rd.g) * inv2.y;
     float curl_l = (c0.y - l2.y) * inv2.x - (lu.g - ld.g) * inv2.y;
@@ -84,26 +87,32 @@ void main() {
     // Semi-Lagrangian advection plus a little blur: look back where the fog came from.
     vec2 src = base - vel * dt;
     vec4 here = prevAt(src);
-    vec4 sr = prevAt(src + vec2(px.x, 0.0));
-    vec4 sl = prevAt(src - vec2(px.x, 0.0));
-    vec4 su = prevAt(src + vec2(0.0, px.y));
-    vec4 sd = prevAt(src - vec2(0.0, px.y));
+    vec4 sr = prevAt(src + vec2(span.x, 0.0));
+    vec4 sl = prevAt(src - vec2(span.x, 0.0));
+    vec4 su = prevAt(src + vec2(0.0, span.y));
+    vec4 sd = prevAt(src - vec2(0.0, span.y));
     vec4 around = (sr + sl + su + sd) * 0.25;
-    vec4 s = mix(here, around, a.w);
+    float blur = rim.z > 0.0 ? min(a.w * 60.0 * dt, 1.0) : a.w;
+    vec4 s = mix(here, around, blur);
 
     // Continuity: spreading flow thins the fog and converging flow piles it up.
     float h = 1.0 - s.r;
     float carved = 1.0 - max(h - h * div * dt, 0.0);
     if (rim.z > 0.0 && carved > 0.0) {
         // An upwind step toward adjacent fog. A flat clear interior has no gradient and stays clear until the front reaches it.
-        // Reuse the pressure and confinement stencil for the refill flux at this cell.
-        float axis_donor = min(min(nr.r, nl.r), min(nu.r, nd.r));
+        // Follow the advected carve and reuse its axial taps. The pressure stencil already covers the diagonals at rest.
+        float axis_donor = min(min(sr.r, sl.r), min(su.r, sd.r));
         float diagonal_donor = min(min(ru.r, rd.r), min(lu.r, ld.r));
-        float gradient = max(previous.r - axis_donor, (previous.r - diagonal_donor) * 0.70710678);
+        if (any(notEqual(src, base))) {
+            diagonal_donor = min(min(prevAt(src + span).r, prevAt(src + vec2(span.x, -span.y)).r),
+                                 min(prevAt(src + vec2(-span.x, span.y)).r, prevAt(src - span).r));
+        }
+        float gradient = max(here.r - axis_donor, (here.r - diagonal_donor) * 0.70710678);
         if (gradient > 0.0) {
             vec2 world = rim.xy + uv * rim.z;
-            float variation = mix(0.12, 1.95, rimNoise(world));
-            carved = max(0.0, carved - min(rim.w * variation, 1.0) * gradient);
+            float variation = mix(0.30, 1.95, rimNoise(world));
+            float k = min(rim.w * variation * (px.x / span.x), 1.0);
+            carved = max(0.0, carved - k * gradient);
         }
     } else {
         // Piles still settle in place. With rim refill off this also relaxes every texel of a hole.
@@ -123,7 +132,7 @@ void main() {
         float t = clamp(dot(uv - s0.xy, ab) / max(dot(ab, ab), 1e-12), 0.0, 1.0);
         vec2 offset = uv - (s0.xy + ab * t);
         float dist = length(offset);
-        // Past a stamp's reach (the capsule's shove, the disc's rim, three widths beyond a ring's front) it does nothing:
+        // Past a stamp's reach (the capsule's shove, the disc's rim or the ring's outer tail) it does nothing:
         // skip its smoothsteps and exponentials, which is most of the stamps for most texels.
         if (s2.x < 0.5) {
             if (dist > s1.x * 2.0 + c.w + px.x) continue;
@@ -144,14 +153,16 @@ void main() {
         } else {
             // Ring: a burst's front pushes outward and clears inside, so the fog piles at the rim.
             float rd0 = length(uv - s0.xy);
-            if (rd0 > s1.x + 3.0 * s2.y) continue;
+            if (rd0 > s1.x + (rim.z > 0.0 ? 4.0 : 3.0) * s2.y) continue;
             vec2 out_dir = (uv - s0.xy) / max(rd0, 1e-5);
             // exp(-x * x), not pow(x, 2): pow of a negative base is undefined (NaN on real drivers), and a NaN stays in the field.
             float ring_x = (rd0 - s1.x) / max(s2.y, 1e-5);
             float front = ring_x;
             float crest = 0.5;
-            if (rim.z > 0.0 && s2.z > 0.0 && ring_x > -2.0) {
-                crest = rimNoise(rim.xy + uv * rim.z);
+            float crest_blend = 0.0;
+            if (rim.z > 0.0 && s2.z > 0.0 && ring_x > -2.5) {
+                crest_blend = smoothstep(-2.5, -1.5, ring_x);
+                crest = mix(0.5, rimNoise(rim.xy + uv * rim.z), crest_blend);
                 front -= 1.8 * (crest - 0.5);
             }
             float ring = exp(-front * front);
@@ -164,15 +175,14 @@ void main() {
             carved = mix(carved, 1.0, (1.0 - sstep(s1.x * inner, s1.x, rd0)) * s1.y * clear_k);
             // A landing poof: the rim also heaps up to -pile (carved < 0 is fog above rest). Off at 0.
             if (s2.z > 0.0) {
-                float pile_k = burst_k;
-                float pile_ring = ring;
-                if (rim.z > 0.0 && ring_x > -2.0) {
+                float pile_weight = ring * burst_k;
+                if (crest_blend > 0.0) {
                     // Deposit displaced fog just outside the clearing front, with a corrugated crest.
                     float lip = front - 0.52;
-                    pile_ring = exp(-lip * lip * 1.4);
-                    pile_k = 1.0 - exp(-38.0 * dt);
+                    pile_weight = mix(pile_weight, exp(-lip * lip * 1.4) * (1.0 - exp(-38.0 * dt)), crest_blend);
                 }
-                carved = mix(carved, -s2.z, pile_ring * s1.y * pile_k);
+                // Keep the original product order for the default path.
+                carved = mix(carved, -s2.z, rim.z > 0.0 ? pile_weight * s1.y : ring * s1.y * burst_k);
             }
         }
     }
