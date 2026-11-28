@@ -1,4 +1,4 @@
-// GabKit source SHA-256: afbcc7e50279e6dcdd56b43044e244ec46fc2dd5225ca7e56f9e13adf045a105
+// GabKit source SHA-256: 07182e9314731549d817d88b8a36094a5a54eb66493ed950616e92a42718a66b
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -387,7 +387,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _166 [[buffer(0
         float _795;
         if (sample_billows || sample_ribbons)
         {
-            float2 param_11 = (xz * (_166.look.z * 1.61803400516510009765625)) + _166.drift.xy;
+            float2 param_11 = (xz / float2(12.94427204132080078125)) + float2(0.123700000345706939697265625, 0.3890999853610992431640625);
             _795 = 0.300000011920928955078125 * noiseAt(param_11, t_noise, t_noiseSmplr);
         }
         else
@@ -422,30 +422,30 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _166 [[buffer(0
         float shift = ((macro_layer - layer) / descent) * smoothstep(0.0199999995529651641845703125, 0.2199999988079071044921875, -dir.y);
         surface += (dir * shift);
         frag_depth += (shift * forward_cos);
-        float _996;
+        float _994;
         if (ortho)
         {
-            _996 = frag_depth;
+            _994 = frag_depth;
         }
         else
         {
-            _996 = fast::max(frag_dist + shift, 0.0);
+            _994 = fast::max(frag_dist + shift, 0.0);
         }
-        frag_dist = _996;
+        frag_dist = _994;
         ray_len = fast::max(scene_depth - frag_depth, 0.0) / forward_cos;
     }
     float slab = fast::max(layer, 0.001000000047497451305389404296875);
     float t_base = slab / descent;
-    float _1023;
+    float _1021;
     if (ray_len <= t_base)
     {
-        _1023 = ((ray_len * ray_len) * descent) / slab;
+        _1021 = ((ray_len * ray_len) * descent) / slab;
     }
     else
     {
-        _1023 = ray_len;
+        _1021 = ray_len;
     }
-    float thickness = _1023;
+    float thickness = _1021;
     float floor_fade = smoothstep(0.0, fast::max(_166.shading.y, 0.001000000047497451305389404296875), layer);
     if (streamer > 0.0)
     {
@@ -455,16 +455,16 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _166 [[buffer(0
     float height_above_floor = (surface.y - _166.finish.w) + (dir.y * ray_len);
     if ((_166.finish.x > 0.0) && (height_above_floor > 0.00200000009499490261077880859375))
     {
-        float _1088;
+        float _1086;
         if (ortho)
         {
-            _1088 = 0.0199999995529651641845703125;
+            _1086 = 0.0199999995529651641845703125;
         }
         else
         {
-            _1088 = fast::max(0.0199999995529651641845703125, 0.001000000047497451305389404296875 * frag_depth);
+            _1086 = fast::max(0.0199999995529651641845703125, 0.001000000047497451305389404296875 * frag_depth);
         }
-        float blend_height = _1088;
+        float blend_height = _1086;
         float contact = smoothstep(0.00200000009499490261077880859375, 0.00200000009499490261077880859375 + blend_height, height_above_floor);
         alpha *= mix(1.0, smoothstep(0.0, _166.finish.x, ray_len), contact);
     }
@@ -502,7 +502,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _166 [[buffer(0
         c = mix(c, _166.dfog.color.xyz, float3(classicFogFactor(param_17, param_18)));
     }
     float3 param_19 = c;
-    float3 _1226 = encodeOut(param_19, _166);
-    out.out_color = float4(_1226, alpha);
+    float3 _1224 = encodeOut(param_19, _166);
+    out.out_color = float4(_1224, alpha);
     return out;
 }

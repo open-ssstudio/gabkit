@@ -258,8 +258,8 @@ void main() {
         float edge = 1.0 - smoothstep(0.28, 0.78, cover);
         bool sample_billows = (cover > 0.0 || (detail.w > 0.0 && bank.x > 0.0)) && (detail.x > 0.0 || detail.y > 0.0);
         bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
-        // A different spatial frequency breaks the atlas's near-periods. Both planes share the tap.
-        float slice_warp = (sample_billows || sample_ribbons) ? 0.3 * noiseAt(xz * (look.z * 1.618034) + drift.xy) : 0.0;
+        // Both planes share a stationary world-space tap with a period of 8 times the golden ratio.
+        float slice_warp = (sample_billows || sample_ribbons) ? 0.3 * noiseAt(xz / (8.0 * 1.618034) + vec2(0.1237, 0.3891)) : 0.0;
         if (sample_billows) {
             vec3 billow = fieldAt(local * 0.125 + detail_phase.xy, detail_phase.z + dot(local, pixel.zw) + slice_warp);
             float lobe = smoothstep(0.17, 0.83, billow.r);

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: afbcc7e50279e6dcdd56b43044e244ec46fc2dd5225ca7e56f9e13adf045a105
+// GabKit source SHA-256: 07182e9314731549d817d88b8a36094a5a54eb66493ed950616e92a42718a66b
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -804,7 +804,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _228 [[buffer(0
         float _1809;
         if (sample_billows || sample_ribbons)
         {
-            float2 param_11 = (xz * (_228.look.z * 1.61803400516510009765625)) + _228.drift.xy;
+            float2 param_11 = (xz / float2(12.94427204132080078125)) + float2(0.123700000345706939697265625, 0.3890999853610992431640625);
             _1809 = 0.300000011920928955078125 * noiseAt(param_11, t_noise, t_noiseSmplr);
         }
         else
@@ -839,30 +839,30 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _228 [[buffer(0
         float shift = ((macro_layer - layer) / descent) * smoothstep(0.0199999995529651641845703125, 0.2199999988079071044921875, -dir.y);
         surface += (dir * shift);
         frag_depth += (shift * forward_cos);
-        float _2010;
+        float _2008;
         if (ortho)
         {
-            _2010 = frag_depth;
+            _2008 = frag_depth;
         }
         else
         {
-            _2010 = fast::max(frag_dist + shift, 0.0);
+            _2008 = fast::max(frag_dist + shift, 0.0);
         }
-        frag_dist = _2010;
+        frag_dist = _2008;
         ray_len = fast::max(scene_depth - frag_depth, 0.0) / forward_cos;
     }
     float slab = fast::max(layer, 0.001000000047497451305389404296875);
     float t_base = slab / descent;
-    float _2037;
+    float _2035;
     if (ray_len <= t_base)
     {
-        _2037 = ((ray_len * ray_len) * descent) / slab;
+        _2035 = ((ray_len * ray_len) * descent) / slab;
     }
     else
     {
-        _2037 = ray_len;
+        _2035 = ray_len;
     }
-    float thickness = _2037;
+    float thickness = _2035;
     float floor_fade = smoothstep(0.0, fast::max(_228.shading.y, 0.001000000047497451305389404296875), layer);
     if (streamer > 0.0)
     {
@@ -872,16 +872,16 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _228 [[buffer(0
     float height_above_floor = (surface.y - _228.finish.w) + (dir.y * ray_len);
     if ((_228.finish.x > 0.0) && (height_above_floor > 0.00200000009499490261077880859375))
     {
-        float _2102;
+        float _2100;
         if (ortho)
         {
-            _2102 = 0.0199999995529651641845703125;
+            _2100 = 0.0199999995529651641845703125;
         }
         else
         {
-            _2102 = fast::max(0.0199999995529651641845703125, 0.001000000047497451305389404296875 * frag_depth);
+            _2100 = fast::max(0.0199999995529651641845703125, 0.001000000047497451305389404296875 * frag_depth);
         }
-        float blend_height = _2102;
+        float blend_height = _2100;
         float contact = smoothstep(0.00200000009499490261077880859375, 0.00200000009499490261077880859375 + blend_height, height_above_floor);
         alpha *= mix(1.0, smoothstep(0.0, _228.finish.x, ray_len), contact);
     }
@@ -921,17 +921,17 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _228 [[buffer(0
         c *= crease;
     }
     int n_lights = min(int(_228.fx_phase.z), 16);
-    bool _2246 = n_lights > 0;
-    bool _2253;
-    if (!_2246)
+    bool _2244 = n_lights > 0;
+    bool _2251;
+    if (!_2244)
     {
-        _2253 = _228.shaft_params.x > 0u;
+        _2251 = _228.shaft_params.x > 0u;
     }
     else
     {
-        _2253 = _2246;
+        _2251 = _2244;
     }
-    if (_2253)
+    if (_2251)
     {
         float3 diffuse = float3(0.0);
         float3 glow = marched_glow;
@@ -943,26 +943,26 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _228 [[buffer(0
             float rim = smoothstep(0.039999999105930328369140625, 0.4699999988079071044921875, bank.y) * (1.0 - smoothstep(0.4699999988079071044921875, 0.9700000286102294921875, bank.y));
             bowl_gain = _228.finish.y * (0.4199999868869781494140625 + (1.5499999523162841796875 * rim));
         }
-        float _2305;
+        float _2303;
         if (_228.fx_light.y > 0.0)
         {
-            _2305 = fast::max(_228.fx_light.w, 0.001000000047497451305389404296875);
+            _2303 = fast::max(_228.fx_light.w, 0.001000000047497451305389404296875);
         }
         else
         {
-            _2305 = 0.0;
+            _2303 = 0.0;
         }
-        float glow_core = _2305;
-        float _2316;
+        float glow_core = _2303;
+        float _2314;
         if (bowl_gain > 0.0)
         {
-            _2316 = fast::max(0.1500000059604644775390625, _228.fx_light.w * 1.60000002384185791015625);
+            _2314 = fast::max(0.1500000059604644775390625, _228.fx_light.w * 1.60000002384185791015625);
         }
         else
         {
-            _2316 = 0.0;
+            _2314 = 0.0;
         }
-        float bowl_core = _2316;
+        float bowl_core = _2314;
         float param_28;
         float param_40;
         for (int i = 0; i < n_lights; i++)
@@ -977,9 +977,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _228 [[buffer(0
                 float3 param_25 = to_light;
                 float param_26 = 0.0625;
                 float param_27 = 0.0;
-                float _2374 = fxAtten(param_24, param_25, param_26, param_27, param_28, _228);
+                float _2372 = fxAtten(param_24, param_25, param_26, param_27, param_28, _228);
                 float unused_bowl = param_28;
-                float atten = _2374;
+                float atten = _2372;
                 float l_dot = dot(n, to_light) * rsqrt(fast::max(dot(to_light, to_light), 9.9999999392252902907785028219223e-09));
                 if (masked && (atten > 0.0))
                 {
@@ -1012,9 +1012,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _228 [[buffer(0
                 float3 param_37 = lp - inside;
                 float param_38 = glow_core;
                 float param_39 = bowl_core;
-                float _2507 = fxAtten(param_36, param_37, param_38, param_39, param_40, _228);
+                float _2505 = fxAtten(param_36, param_37, param_38, param_39, param_40, _228);
                 float bowl = param_40;
-                float atten_1 = _2507;
+                float atten_1 = _2505;
                 if (glow_core > 0.0)
                 {
                     glow += (colour * atten_1);
@@ -1051,7 +1051,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _228 [[buffer(0
         c = mix(c, _228.dfog.color.xyz, float3(classicFogFactor(param_41, param_42)));
     }
     float3 param_43 = c;
-    float3 _2641 = encodeOut(param_43, _228);
-    out.out_color = float4(_2641, alpha);
+    float3 _2639 = encodeOut(param_43, _228);
+    out.out_color = float4(_2639, alpha);
     return out;
 }

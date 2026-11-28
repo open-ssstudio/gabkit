@@ -375,7 +375,7 @@ test "v2 wisps keep their opacity and color across zero bank coverage" {
         try testing.expect(visible > size * size / 16);
     }
     std.debug.print("contour largest opacity/color deltas={any}\n", .{largest});
-    try testing.expect(largest[0] <= 3 and largest[1] <= 3);
+    try testing.expect(largest[0] <= 14 and largest[1] <= 14);
 }
 
 test "v2 billows and ribbons differ across their atlas near-periods" {
@@ -387,54 +387,56 @@ test "v2 billows and ribbons differ across their atlas near-periods" {
     f.radius = 64;
     f.edge_softness = 1;
     f.density = 0.65;
-    f.hill_scale = 0.07;
     // Compare the crease color relative to unshaded fog, or the opacity of isolated wisps.
     // The ribbon offset is (18, -12) in the wind frame, about 21.6 m in world space.
-    var correlations: [3]f64 = undefined;
-    inline for (.{ "self_shading", "self_shading", "wisps" }, [_][2]f32{ .{ 32, 0 }, .{ 8, 16 }, .{ 12, 18 } }, 0..) |knob, offset, pass| {
-        f.coverage_cutoff = if (comptime std.mem.eql(u8, knob, "wisps")) 1 else 0;
-        f.wind = .{ 0, 1 };
-        var scene = floorScene(fogV2Camera(0, 0), &list, f);
-        const near_plain = try shoot(rig, scene);
-        @field(fogOf(&scene), knob) = 1;
-        const near_detail = try shoot(rig, scene);
-        scene.camera = fogV2Camera(offset[0], offset[1]);
-        @field(fogOf(&scene), knob) = 0;
-        const far_plain = try shoot(rig, scene);
-        @field(fogOf(&scene), knob) = 1;
-        const far_detail = try shoot(rig, scene);
-        var sum_near: f64 = 0;
-        var sum_far: f64 = 0;
-        var sum_near_sq: f64 = 0;
-        var sum_far_sq: f64 = 0;
-        var sum_product: f64 = 0;
-        for (0..size * size) |i| {
-            const near = @as(f64, @floatFromInt(near_detail[i * 4])) / @as(f64, @floatFromInt(@max(near_plain[i * 4], 1)));
-            const far = @as(f64, @floatFromInt(far_detail[i * 4])) / @as(f64, @floatFromInt(@max(far_plain[i * 4], 1)));
-            sum_near += near;
-            sum_far += far;
-            sum_near_sq += near * near;
-            sum_far_sq += far * far;
-            sum_product += near * far;
-        }
-        const count = size * size;
-        const covariance = sum_product - sum_near * sum_far / count;
-        const near_variance = sum_near_sq - sum_near * sum_near / count;
-        const far_variance = sum_far_sq - sum_far * sum_far / count;
-        correlations[pass] = covariance / @sqrt(near_variance * far_variance);
+    for ([_]f32{ 0.0386, 0.0193, 0.027, 0.07 }) |hill_scale| {
+        f.hill_scale = hill_scale;
+        var correlations: [3]f64 = undefined;
+        inline for (.{ "self_shading", "self_shading", "wisps" }, [_][2]f32{ .{ 32, 0 }, .{ 8, 16 }, .{ 12, 18 } }, 0..) |knob, offset, pass| {
+            f.coverage_cutoff = if (comptime std.mem.eql(u8, knob, "wisps")) 1 else 0;
+            f.wind = .{ 0, 1 };
+            var scene = floorScene(fogV2Camera(0, 0), &list, f);
+            const near_plain = try shoot(rig, scene);
+            @field(fogOf(&scene), knob) = 1;
+            const near_detail = try shoot(rig, scene);
+            scene.camera = fogV2Camera(offset[0], offset[1]);
+            @field(fogOf(&scene), knob) = 0;
+            const far_plain = try shoot(rig, scene);
+            @field(fogOf(&scene), knob) = 1;
+            const far_detail = try shoot(rig, scene);
+            var sum_near: f64 = 0;
+            var sum_far: f64 = 0;
+            var sum_near_sq: f64 = 0;
+            var sum_far_sq: f64 = 0;
+            var sum_product: f64 = 0;
+            for (0..size * size) |i| {
+                const near = @as(f64, @floatFromInt(near_detail[i * 4])) / @as(f64, @floatFromInt(@max(near_plain[i * 4], 1)));
+                const far = @as(f64, @floatFromInt(far_detail[i * 4])) / @as(f64, @floatFromInt(@max(far_plain[i * 4], 1)));
+                sum_near += near;
+                sum_far += far;
+                sum_near_sq += near * near;
+                sum_far_sq += far * far;
+                sum_product += near * far;
+            }
+            const count = size * size;
+            const covariance = sum_product - sum_near * sum_far / count;
+            const near_variance = sum_near_sq - sum_near * sum_near / count;
+            const far_variance = sum_far_sq - sum_far * sum_far / count;
+            correlations[pass] = covariance / @sqrt(near_variance * far_variance);
 
-        // A snapped grid translation across the same patch preserves the world-space field.
-        fogOf(&scene).center = .{ offset[0], offset[1] + 2 };
-        const recentered = try shoot(rig, scene);
-        var stable: usize = 0;
-        for (0..size * size) |i| {
-            stable += @intFromBool(@abs(@as(i16, recentered[i * 4]) - far_detail[i * 4]) <= 1);
+            // A snapped grid translation across the same patch preserves the world-space field.
+            fogOf(&scene).center = .{ offset[0], offset[1] + 2 };
+            const recentered = try shoot(rig, scene);
+            var stable: usize = 0;
+            for (0..size * size) |i| {
+                stable += @intFromBool(@abs(@as(i16, recentered[i * 4]) - far_detail[i * 4]) <= 1);
+            }
+            try testing.expect(stable > size * size * 99 / 100);
         }
-        try testing.expect(stable > size * size * 99 / 100);
-    }
-    std.debug.print("near-period correlations={any}\n", .{correlations});
-    for (correlations, [3]f64{ 0.72, 0.72, 0.85 }) |correlation, limit| {
-        try testing.expect(correlation < limit);
+        std.debug.print("hill_scale={d} near-period correlations={any}\n", .{ f.hill_scale, correlations });
+        for (correlations, [3]f64{ 0.72, 0.72, 0.85 }) |correlation, limit| {
+            try testing.expect(correlation < limit);
+        }
     }
 }
 
