@@ -61,6 +61,17 @@ pub fn build(b: *std.Build) void {
     const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
+    if (agent_control orelse true) {
+        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{"devtools panel"} });
+        devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
+    }
+    for ([_][]const u8{ "tune_test", "overrides_test" }) |name| {
+        const module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/devtools/{s}.zig", .{name})), .target = b.graph.host, .optimize = .debug });
+        const unit = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+        devtools_tests.dependOn(&unit.step);
+        test_step.dependOn(&unit.step);
+    }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
     const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "allocations in an event handler", "profiler budget fails" } });
@@ -1574,6 +1585,10 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "agent_control", live_control);
     host.addOptions("host_options", options);
     if (live_control) {
+        host.addImport("gk_ui_controls", ui.module("gk_ui_controls"));
+        const skin = addDevPanelSkin(b, ui);
+        host.addAnonymousImport("devtools.uib", .{ .root_source_file = skin.uib });
+        host.addAnonymousImport("devtools-white.png", .{ .root_source_file = b.path("tools/editkit/white.png") });
         host.addCSourceFile(.{ .file = b.path("src/agent/net.c") });
         if (target.result.os.tag == .windows) host.linkSystemLibrary("ws2_32", .{});
     }
@@ -1902,6 +1917,22 @@ fn addDataviewsDemo(b: *std.Build, m: Modules, skin: gabkit_ui_build.UiBake) *st
     exe.root_module.addAnonymousImport("dataviews.uib", .{ .root_source_file = skin.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/dataviews/white.png") });
     return exe;
+}
+
+/// The overlay uses editkit controls and the editor's recycled property rows.
+fn addDevPanelSkin(b: *std.Build, ui: *std.Build.Dependency) gabkit_ui_build.UiBake {
+    const project = b.addWriteFiles();
+    _ = project.addCopyDirectory(b.path("src/devtools/ui"), ".", .{});
+    for ([_][]const u8{ "EkButton", "EkField", "EkDropPop", "EkListBox", "EkListRowPlain", "EkTip" }) |name| {
+        const file = b.fmt("{s}.ui.zon", .{name});
+        _ = project.addCopyFile(b.path(b.fmt("tools/editkit/{s}", .{file})), file);
+    }
+    for ([_][]const u8{ "PropBox", "PropRow", "Div", "Exp", "DChk", "DNum", "DDd", "DSw", "DBtn" }) |name| {
+        const file = b.fmt("{s}.ui.zon", .{name});
+        _ = project.addCopyFile(b.path(b.fmt("tools/dataviews/{s}", .{file})), file);
+    }
+    _ = project.addCopyFile(b.path("tools/editkit/white.png"), "white.png");
+    return gabkit_ui_build.addUiBake(b, ui, .{ .project = project.getDirectory(), .out_name = "devtools.uib" });
 }
 
 /// The editor skin's icon atlas (`icons.png`), drawn by `tools/editkit-icons.zig` at build time.

@@ -1,0 +1,27 @@
+.{
+    .kind = .screen,
+    .name = "DevPanel",
+    .canvas = .{ 520, 630 },
+    .root = .{
+        .name = "DevPanel",
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = 520, .h = 630 }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+            .{ .name = "Accent", .size = .{ .w = 2, .h = 630 }, .sprite = .{ .tex = "white.png", .tint = "#3F88EA" } },
+            .{ .name = "Title", .size = .{ .w = 400, .h = 30 }, .offset = .{ 14, 5 }, .text = .{ .style = "ui", .str = "Development tools", .valign = .center, .tint = "#D6D9E0" } },
+            .{ .name = "Close", .instance = "EkButton", .overrides = .{ .x = 455, .y = 9, .w = 52, .@"Label.text" = "F1" } },
+            .{ .name = "TimeBar", .size = .{ .w = 520, .h = 37 }, .offset = .{ 0, 38 }, .sprite = .{ .tex = "white.png", .tint = "#23252C" }, .children = .{
+                .{ .name = "Pause", .instance = "EkButton", .overrides = .{ .x = 12, .y = 7, .@"Label.text" = "Pause" } },
+                .{ .name = "Step", .instance = "EkButton", .overrides = .{ .x = 100, .y = 7, .w = 94, .@"Label.text" = "Step tick" } },
+                .{ .name = "Speed", .instance = "EkButton", .overrides = .{ .x = 202, .y = 7, .w = 100, .@"Label.text" = "Speed 1x" } },
+                .{ .name = "Save", .instance = "EkButton", .overrides = .{ .x = 339, .y = 7, .@"Label.text" = "Save" } },
+                .{ .name = "ResetAll", .instance = "EkButton", .overrides = .{ .x = 427, .y = 7, .@"Label.text" = "Reset all" } },
+            } },
+            .{ .name = "Search", .instance = "EkField", .overrides = .{ .x = 12, .y = 84, .w = 495, .h = 27, .@"Placeholder.text" = "Search tunables" } },
+            .{ .name = "Grid", .instance = "PropBox", .overrides = .{ .x = 12, .y = 119, .w = 495, .h = 463 } },
+            .{ .name = "Status", .size = .{ .w = 495, .h = 27 }, .offset = .{ 12, 589 }, .clip = true, .text = .{ .style = "ui", .str = "R resets a row or group   ·   Ctrl+S saves overrides", .valign = .center, .wrap = .none, .tint = "#A9B4C8" } },
+            .{ .name = "Edit", .instance = "EkField", .overrides = .{ .x = 14, .y = 569, .w = 490, .h = 26, .visible = false } },
+            .{ .name = "Drop", .instance = "EkDropPop", .overrides = .{ .visible = false, .w = 200, .h = 132, .@"List.w" = 200, .@"List.h" = 132 } },
+            .{ .name = "Tip", .instance = "EkTip", .overrides = .{ .visible = false } },
+        },
+    },
+}

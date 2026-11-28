@@ -378,6 +378,11 @@ pub const Agent = struct {
         return a.control != null;
     }
 
+    pub fn liveTime(a: *Agent) ?*@import("../dev_time.zig").Time {
+        if (live_on) if (a.control) |c| return &c.time;
+        return null;
+    }
+
     /// The clock the shell's `Clock` sees: real time, or live control's scaled time.
     pub fn clockNs(a: *const Agent, now: u64) u64 {
         if (live_on) if (a.control) |c| return c.scaledNow(now);

@@ -1,0 +1,52 @@
+const std = @import("std");
+const host = @import("../../root.zig");
+const sdl = host.sdl;
+const Dev = host.devtools.Dev;
+
+test "devtools panel stages edits, allocates lazily and reuses the warm surface" {
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev panel", 960, 640, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 960, 640 }, .window = .{ 960, 640 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev panel" }).input_policy),
+        .origin = 0,
+        .gpa = counter.allocator(),
+    };
+    var dev: Dev = .{};
+    defer dev.deinit();
+    var settings: struct { density: f32 = 0.5, enabled: bool = false } = .{};
+    try host.tune.register(&dev, "fog", &settings);
+    dev.attach(&ctx);
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.panel == null);
+    try std.testing.expectEqual(@as(usize, 0), counter.alloc_index);
+    try std.testing.expect(dev.frame(&ctx) == null);
+
+    dev.panel_open = true;
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.frame(&ctx) != null);
+    const warm = counter.alloc_index;
+    const resized = counter.resize_index;
+    counter.fail_index = warm;
+    // The bool is the second leaf under the fog section (row three).
+    const y = 119 + 28 * 2 + 14;
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 440 + 192, .y = y } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 440 + 192, .y = y } } }));
+    try std.testing.expect(!settings.enabled);
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(settings.enabled);
+    dev.panel_open = false;
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.frame(&ctx) == null);
+    try std.testing.expect(!counter.has_induced_failure);
+    try std.testing.expectEqual(warm, counter.alloc_index);
+    try std.testing.expectEqual(resized, counter.resize_index);
+}

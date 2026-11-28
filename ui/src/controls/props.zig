@@ -193,7 +193,7 @@ pub const Prop = struct {
     /// The reset affordance shows while the value differs from it.
     default: ?Value = null,
     /// The caller overrides the value (an instance's override of its component): the reset affordance shows whatever
-    /// the value, and says it removes the override.
+    /// the value, and says it removes the override. On a section it offers a group reset.
     overridden: bool = false,
     /// Number fields (int, float, vec2, vec3, rotation and rect).
     min: f32 = -100_000,
@@ -471,7 +471,8 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
     try setVisible(c, parts.swatch, !section and p.kind == .color and !mixed);
     try setVisible(c, parts.pick, editable and (p.kind == .asset or p.pick));
     try setVisible(c, parts.text, text_shown);
-    const reset = editable and !mixed and (p.overridden or (if (p.default) |d| !same(p, p.value, d) else false));
+    const reset = p.overridden and section or
+        editable and !mixed and (p.overridden or (if (p.default) |d| !same(p, p.value, d) else false));
     try setVisible(c, parts.reset, reset);
     for (parts.num, 0..) |n, k| try setVisible(c, n, k < nums);
 

@@ -34,8 +34,7 @@ const max_tree_depth = 32;
 /// Frames one `profile` reply carries (about 600 bytes each).
 const max_profile_frames = 64;
 const tree_limit = reply_max - 2048;
-const speed_min = 0.1;
-const speed_max = 8.0;
+const Time = @import("../dev_time.zig").Time;
 const max_logs = 256;
 
 const busy_reply = "{\"ok\":false,\"error\":\"busy: another client is connected\"}\n";
@@ -101,13 +100,8 @@ pub const Control = struct {
     tmp_path: [96]u8 = undefined,
     capture: ?profiler.CaptureHandle = null,
 
-    paused: bool = false,
-    step_left: u32 = 0,
+    time: Time,
     step_total: u32 = 0,
-    speed: f32 = 1,
-    budget: f32 = 0,
-    last_real: u64 = 0,
-    virt: u64 = 0,
 
     /// Starts listening and publishes the discovery file. `name` is the game's name. With `hook_log`, SDL's log output
     /// also fills the ring `logs` reads. Allocates its buffers here; nothing afterwards except documented exceptions.
@@ -134,8 +128,7 @@ pub const Control = struct {
             .cmd = block[wire.max_line + 1 ..][0..wire.max_line],
             .scratch = block[2 * wire.max_line + 1 ..][0..scratch_cap],
             .out = block[2 * wire.max_line + 1 + scratch_cap ..][0..out_cap],
-            .last_real = now,
-            .virt = now,
+            .time = .init(now),
         };
         try wire.newToken(std.Io.Threaded.global_single_threaded.io(), &c.token);
         try c.publish(a.captureDir(), name);
@@ -218,7 +211,7 @@ pub const Control = struct {
         switch (c.state) {
             .idle => return,
             .step, .settle => a.cancelStep(),
-            .step_n => c.step_left = 0,
+            .step_n => c.time.step_left = 0,
             .capture => {
                 if (c.capture) |handle| handle.cancel();
                 c.capture = null;
@@ -488,7 +481,7 @@ pub const Control = struct {
         c.frame = a.frame;
         switch (c.state) {
             .settle => c.settle(a),
-            .step_n => if (c.step_left == 0) {
+            .step_n => if (c.time.step_left == 0) {
                 var r = c.reply(true);
                 r.print(",\"ticks\":{d}", .{c.step_total});
                 r.end();
@@ -573,27 +566,25 @@ pub const Control = struct {
             .query => c.query(a, r),
             .tree => c.tree(a, r),
             .pause => {
-                c.paused = true;
+                c.time.setPaused(true);
                 c.pauseState();
             },
             .@"resume" => {
-                c.paused = false;
-                c.step_left = 0;
+                c.time.setPaused(false);
                 c.pauseState();
             },
             .step => {
                 const n = r.n orelse return c.fail("step needs n", .{});
-                if (!c.paused) return c.fail("step needs the game paused; send pause first", .{});
+                if (!c.time.paused) return c.fail("step needs the game paused; send pause first", .{});
                 if (n == 0 or n > 1_000_000) return c.fail("n must be between 1 and 1000000", .{});
-                c.step_left = n;
+                c.time.step_left = n;
                 c.step_total = n;
                 c.state = .step_n;
             },
             .speed => {
                 const s = r.speed orelse return c.fail("speed needs speed", .{});
-                if (!(s >= speed_min and s <= speed_max)) return c.fail("speed must be between {d} and {d}", .{ speed_min, speed_max });
-                c.speed = s;
-                c.budget = 0;
+                if (!(s >= Time.min_speed and s <= Time.max_speed)) return c.fail("speed must be between {d} and {d}", .{ Time.min_speed, Time.max_speed });
+                c.time.setSpeed(s);
                 var rep = c.reply(true);
                 rep.print(",\"speed\":{d}", .{s});
                 rep.end();
@@ -621,13 +612,13 @@ pub const Control = struct {
 
     fn pauseState(c: *Control) void {
         var r = c.reply(true);
-        r.print(",\"paused\":{}", .{c.paused});
+        r.print(",\"paused\":{}", .{c.time.paused});
         r.end();
     }
 
     fn hello(c: *Control, a: *Agent) void {
         var r = c.reply(true);
-        r.print(",\"version\":{d},\"name\":{f},\"pid\":{d},\"paused\":{},\"speed\":{d},\"hz\":{d},\"headless\":{}", .{ wire.version, Json{ .s = a.name }, net.pid(), c.paused, c.speed, a.hz, a.headless });
+        r.print(",\"version\":{d},\"name\":{f},\"pid\":{d},\"paused\":{},\"speed\":{d},\"hz\":{d},\"headless\":{}", .{ wire.version, Json{ .s = a.name }, net.pid(), c.time.paused, c.time.speed, a.hz, a.headless });
         if (a.fixed_hz) |hz| r.print(",\"fixed_hz\":{d}", .{hz}) else r.raw(",\"fixed_hz\":null");
         r.end();
     }
@@ -1125,32 +1116,12 @@ pub const Control = struct {
         c.replied +%= 1;
     }
 
-    // Time
-
-    /// The clock `Clock.advance` sees: real time scaled by `speed`, continuous when the speed changes.
     pub fn scaledNow(c: *Control, now: u64) u64 {
-        const elapsed = now -| c.last_real;
-        c.last_real = now;
-        c.virt +%= @intFromFloat(@as(f64, @floatFromInt(elapsed)) * c.speed);
-        return c.virt;
+        return c.time.scaledNow(now);
     }
 
-    /// Ticks to run this frame given the clock's `planned`: none while paused except the ones of `step N`; under a
-    /// fixed step `speed` is ticks per frame.
     pub fn tickPlan(c: *Control, fixed: bool, planned: u8, max: u8) u8 {
-        if (c.paused) {
-            if (c.step_left == 0) return 0;
-            c.step_left -= 1;
-            return 1;
-        }
-        if (!fixed or c.speed == 1) {
-            c.budget = 0;
-            return planned;
-        }
-        c.budget += c.speed;
-        const whole = @floor(c.budget);
-        c.budget -= whole;
-        return @intFromFloat(@min(whole, @as(f32, @floatFromInt(max))));
+        return c.time.tickPlan(fixed, planned, max);
     }
 };
 
@@ -1597,10 +1568,10 @@ test "pause, step and speed decide how many ticks run" {
         try r.expectReply(request, &.{"\"ok\":false"});
     // Without a fixed step the clock is scaled instead.
     const c = r.ctl();
-    c.speed = 1;
+    c.time.speed = 1;
     const t0 = c.scaledNow(1_000_000);
     try std.testing.expectEqual(t0 + 1_000_000, c.scaledNow(2_000_000));
-    c.speed = 2;
+    c.time.speed = 2;
     try std.testing.expectEqual(t0 + 1_000_000 + 2_000_000, c.scaledNow(3_000_000));
 }
 
@@ -2035,7 +2006,7 @@ test "a command whose client left is cancelled, a held press is released, and th
     r.client.close();
     r.client = try TestClient.connect(c.port);
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
-    try std.testing.expectEqual(@as(u32, 0), c.step_left);
+    try std.testing.expectEqual(@as(u32, 0), c.time.step_left);
 
     // A script.
     try r.client.sendLine("{\"cmd\":\"run\",\"source\":\".{ .steps = .{ .{ .wait_frames = 100000 } } }\"}");
