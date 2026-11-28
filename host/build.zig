@@ -42,7 +42,9 @@ pub fn build(b: *std.Build) void {
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
     // The environment module's own tests (its shader digests, the field's core and the ground fog's CPU and GPU checks) run on the debug host.
     const env3d_tests = b.addTest(.{ .root_module = addEnv3d(b, debug) });
-    test_step.dependOn(&b.addRunArtifact(env3d_tests).step);
+    const run_env3d_tests = b.addRunArtifact(env3d_tests);
+    test_step.dependOn(&run_env3d_tests.step);
+    b.step("test-env3d", "Run the optional environment module checks").dependOn(&run_env3d_tests.step);
 
     // Pure checks of the build-time glue helpers (android_gradle.zig).
     const gradle_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_gradle.zig"), .target = b.graph.host }) });

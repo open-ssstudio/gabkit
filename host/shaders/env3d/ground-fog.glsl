@@ -29,6 +29,11 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     vec4 splits;     // the far view depth of each cascade
     vec4 shadow_bias; // x: normal offset in texels, y: offset toward the light in texels, zw: 1 / atlas size
     ClassicFog dfog;  // the scene's classic distance fog (color.w == 0: off), which the fog surface takes like any other surface
+    vec4 detail;     // billows, self-shading, erosion, wisps
+    vec4 detail_phase; // xy: tiled anchor, z: billow churn, w: ribbon churn
+    vec4 ribbon;     // xy: wind axis, zw: tiled ribbon anchor
+    vec4 finish;     // contact fade (m), light bowls, alpha dither gain
+    vec4 pixel;      // xy: world-pixel offset, modulo the dither tile
 #ifdef FX
     // G3-4e, the FX variants only (the block above is unchanged): flow-map advection and the lights in the fog.
     vec4 fx_flow;     // x: flow gain (0: off), y: period (s), z: largest displacement (m), w: weight of phase b
@@ -58,7 +63,7 @@ vec2 flowOffset(vec2 vel_ms, float phase) {
 #endif
 
 // How thick the fog is above the ground at a world point (metres).
-float fogDepth(vec2 world_xz) {
+float fogDepth(vec2 world_xz, out vec2 bank) {
     // The disturbance texture (G3-5's interaction field): R is carved, 0 at rest, 1 cleared, below 0 piled up. The static carvers
     // stand in when there is no texture (the host sends none of them with one).
     float carved = 0.0;
@@ -103,6 +108,13 @@ float fogDepth(vec2 world_xz) {
     float hills = smoothstep(0.2, 0.8, n);
     float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(world_xz * look.w + cover.xy));
     float edge = 1.0 - smoothstep(disc.z - max(disc.w, 1e-3), disc.z, distance(world_xz, disc.xy));
-    float amount = clamp(1.0 - carved, 0.0, 2.0) * edge * coverage;
+    float uncut = clamp(1.0 - carved, 0.0, 2.0) * edge;
+    bank = vec2(uncut, carved);
+    float amount = uncut * coverage;
     return look.x * amount * mix(0.4, 1.2, hills);
+}
+
+float fogDepth(vec2 world_xz) {
+    vec2 unused;
+    return fogDepth(world_xz, unused);
 }

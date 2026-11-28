@@ -2367,8 +2367,8 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   index buffer of (`resolution` + 1)^2 unique vertices (a cache of up to 4 resolutions, built by `GroundFogEffect.prepare` from `GroundFogHint.resolutions`;
   `fwd.w` = 1) or, for a resolution not in it, `6 * resolution^2` non-indexed vertices (`fwd.w` = 0, counted in `GroundFogEffect.stats(&drawer).unindexed`);
   each scene draws its own resolution. Samplers are the noise
-  (repeat, one level), the disturbance (clamp) and, in the fragment, the scene's depth, then the shadow atlas and the light buffer for the lit
-  variant. Two pipelines per target format (plain and lit), created by the effect's `ensure` hook at the frame boundary (`GroundFogEffect.prepare`, through `Drawer.prepareSceneEffect`
+  (repeat, one level), the disturbance (clamp) and, in the fragment, the scene's depth and the optional detail atlas, then the shadow atlas and the light buffer for the lit
+  variant. The plain, lit, FX and shafts pipelines are created by the effect's `ensure` hook at the frame boundary (`GroundFogEffect.prepare`, through `Drawer.prepareSceneEffect`
   warms them), with a colour target only (straight alpha blend), no depth target and back-face culling; the scene's own pass is ended and the
   fog's begun over the same target, which makes the scene's depth a stored (`depth_sampled`) one. The surface shaders are untouched, so a scene
   without ground fog is byte-identical. On Metal the lit fragment's light buffer is the first storage buffer behind the one uniform block

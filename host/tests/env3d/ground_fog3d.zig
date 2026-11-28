@@ -131,6 +131,120 @@ fn floorScene(cam: g3.Camera, list: []const gpu.Instance3d, fog: ?Fog) gpu.Scene
     return withFog(.{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = dark, .instances = list }, fog);
 }
 
+fn fogV2Camera(x: f32) g3.Camera {
+    var cam = g3.Camera.ortho(5, 1, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(x, 5.736, 8.192), Vec3.init(x, 0, 0), Vec3.unit_y);
+    return cam;
+}
+
+test "v2 billows change the fog at fixed coverage" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const floor = try floorMesh(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = floor }};
+    var f = solidFog();
+    f.density = 0.7;
+    const scene = floorScene(fogV2Camera(0), &list, f);
+    const plain = try shoot(rig, scene);
+    fogOf(&scene).billow_strength = 0.8;
+    const billows = try shoot(rig, scene);
+    var changed: usize = 0;
+    for (0..size * size) |i| changed += @intFromBool(@abs(@as(i16, plain[i * 4]) - billows[i * 4]) > 3);
+    try testing.expect(changed > size * size / 10);
+}
+
+test "v2 billow frames are byte-identical when repeated at the same time" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const floor = try floorMesh(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = floor }};
+    var f = solidFog();
+    f.density = 0.7;
+    f.wind = .{ 0, 0 };
+    f.coverage_drift = .{ 0, 0 };
+    f.billow_strength = 0.8;
+    const scene = floorScene(fogV2Camera(0), &list, f);
+    const first = try shoot(rig, scene);
+    fogOf(&scene).time += 4;
+    try testing.expect(!sameShot(&first, &try shoot(rig, scene)));
+    fogOf(&scene).time = f.time;
+    try testing.expect(sameShot(&first, &try shoot(rig, scene)));
+}
+
+test "v2 contact fade reduces the fog discontinuity at raised scene depth" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const floor = try floorMesh(rig);
+    const bytes = try host.shapes.cube(testing.allocator, 1, blackMaterial(), &.{});
+    defer testing.allocator.free(bytes);
+    const step = try rig.drawer.loadMesh(bytes, null);
+    const list = [_]gpu.Instance3d{
+        .{ .mesh = floor },
+        .{ .mesh = step, .world = Mat4.translation(Vec3.init(1, 0.13, 0)).mul(Mat4.scaling(Vec3.init(2, 0.5, 8))) },
+    };
+    var f = solidFog();
+    f.density = 5;
+    const scene = floorScene(fogV2Camera(0), &list, f);
+    const hard = try shoot(rig, scene);
+    fogOf(&scene).contact_fade = 2;
+    const soft = try shoot(rig, scene);
+    try testing.expect(lift(&hard, &soft, 66, 45, 88, 80) > 2000);
+    try testing.expect(lift(&hard, &soft, 66, 45, 88, 80) > 2 * lift(&hard, &soft, 40, 45, 62, 80));
+}
+
+test "v2 dither is visible and stays fixed at a static world-pixel origin" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const floor = try floorMesh(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = floor }};
+    var f = solidFog();
+    f.density = 0.3;
+    f.wind = .{ 0, 0 };
+    f.coverage_drift = .{ 0, 0 };
+    var scene = floorScene(fogV2Camera(0), &list, f);
+    const plain = try shoot(rig, scene);
+    fogOf(&scene).alpha_dither = 1;
+    fogOf(&scene).world_pixel_origin = .{ 27, -31 };
+    const dithered = try shoot(rig, scene);
+    try testing.expect(!sameShot(&plain, &dithered));
+    fogOf(&scene).time += 1;
+    try testing.expect(sameShot(&dithered, &try shoot(rig, scene)));
+    fogOf(&scene).world_pixel_origin = .{ 28, -31 };
+    try testing.expect(!sameShot(&dithered, &try shoot(rig, scene)));
+    scene.camera = fogV2Camera(5.0 / @as(f32, @floatFromInt(size)));
+    const moved = try shoot(rig, scene);
+    var agreement: usize = 0;
+    for (0..size) |y| for (0..size - 1) |x| {
+        agreement += @intFromBool(at(&moved, x, y)[0] == at(&dithered, x + 1, y)[0]);
+    };
+    try testing.expect(agreement > size * (size - 1) * 98 / 100);
+
+    // An already-warmed atlas does not change a fog with its knobs off.
+    fogOf(&scene).* = f;
+    scene.camera = fogV2Camera(0);
+    try testing.expect(sameShot(&plain, &try shoot(rig, scene)));
+}
+
+test "v2 settings sanitize non-finite values and clamp gains" {
+    const invalid: Fog = .{
+        .billow_strength = std.math.nan(f32),
+        .self_shading = -std.math.inf(f32),
+        .edge_erosion = 2,
+        .wisps = -1,
+        .light_bowls = std.math.inf(f32),
+        .contact_fade = 100,
+        .alpha_dither = -0.5,
+    };
+    const safe = invalid.sanitized();
+    try testing.expectEqual(@as(f32, 0), safe.billow_strength);
+    try testing.expectEqual(@as(f32, 0), safe.self_shading);
+    try testing.expectEqual(@as(f32, 1), safe.edge_erosion);
+    try testing.expectEqual(@as(f32, 0), safe.wisps);
+    try testing.expectEqual(@as(f32, 0), safe.light_bowls);
+    try testing.expectEqual(@as(f32, 10), safe.contact_fade);
+    try testing.expectEqual(@as(f32, 0), safe.alpha_dither);
+}
+
 // -- The CPU half --------------------------------------------------------------------------------------------------------------
 
 test "ground fog inputs are sanitised: nothing non-finite or out of range reaches the shader" {
@@ -1225,7 +1339,7 @@ test "the FX pipelines warmed by the hint create nothing mid-frame, and allocate
     defer fx.deinit();
     base.active = &fx;
     try drawer.prepare3d();
-    try fx.prepare(&drawer, .{ .shadows = false, .viewport = .{ size, size }, .fx = true });
+    try fx.prepare(&drawer, .{ .shadows = false, .viewport = .{ size, size }, .fx = true, .detail = true });
     const list = [_]gpu.Instance3d{.{ .mesh = floor }};
     const lamps = [_]gpu.Light3d{ lamp(0, 0.5, 0, 3, 2), lamp(1, 0.5, 1, 3, 2) };
     const counters = gpu.gpu_counters;
@@ -1244,6 +1358,9 @@ test "the FX pipelines warmed by the hint create nothing mid-frame, and allocate
         fog.flow = if (t % 2 == 0) 1 else 0;
         fog.light_glow = if (t % 3 == 0) 1 else 0;
         fog.light_diffuse = if (t % 4 == 0) 1 else 0;
+        fog.billow_strength = 0.5;
+        fog.wisps = 0.4;
+        fog.alpha_dither = 1;
         const scene = withLights(floorScene(grazing(), &list, fog), &lamps);
         const layers = [_]gpu.Layer{.{ .scene3d = scene }};
         if (t == 8) try drawer.wait();

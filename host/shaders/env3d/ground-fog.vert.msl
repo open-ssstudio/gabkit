@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 0692f62254d3fca99a8cbcdd80310e1dbd0822618c0f8ba6c58dba7dcb6df445
+// GabKit source SHA-256: d0b3134aebb6819c7228253298c03f165066eba570cfa50620ae482750fbbfb5
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -40,6 +40,11 @@ struct Fog
     float4 splits;
     float4 shadow_bias;
     ClassicFog dfog;
+    float4 detail;
+    float4 detail_phase;
+    float4 ribbon;
+    float4 finish;
+    float4 pixel;
 };
 
 struct main0_out
@@ -55,76 +60,88 @@ float noiseAt(thread const float2& uv, texture2d<float> t_noise, sampler t_noise
 }
 
 static inline __attribute__((always_inline))
-float fogDepth(thread const float2& world_xz, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _41, texture2d<float> t_disturb, sampler t_disturbSmplr)
+float fogDepth(thread const float2& world_xz, thread float2& bank, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _46, texture2d<float> t_disturb, sampler t_disturbSmplr)
 {
     float carved = 0.0;
-    float2 fuv = (world_xz - _41.field.xy) * _41.field.zw;
-    bool _58 = _41.field.z > 0.0;
-    bool _64;
-    if (_58)
+    float2 fuv = (world_xz - _46.field.xy) * _46.field.zw;
+    bool _63 = _46.field.z > 0.0;
+    bool _69;
+    if (_63)
     {
-        _64 = fuv.x >= 0.0;
+        _69 = fuv.x >= 0.0;
     }
     else
     {
-        _64 = _58;
+        _69 = _63;
     }
-    bool _71;
-    if (_64)
+    bool _76;
+    if (_69)
     {
-        _71 = fuv.x <= 1.0;
+        _76 = fuv.x <= 1.0;
     }
     else
     {
-        _71 = _64;
+        _76 = _69;
     }
-    bool _78;
-    if (_71)
+    bool _83;
+    if (_76)
     {
-        _78 = fuv.y >= 0.0;
+        _83 = fuv.y >= 0.0;
     }
     else
     {
-        _78 = _71;
+        _83 = _76;
     }
-    bool _84;
-    if (_78)
+    bool _89;
+    if (_83)
     {
-        _84 = fuv.y <= 1.0;
+        _89 = fuv.y <= 1.0;
     }
     else
     {
-        _84 = _78;
+        _89 = _83;
     }
-    if (_84)
+    if (_89)
     {
         carved = t_disturb.sample(t_disturbSmplr, fuv, level(0.0)).x;
     }
-    int carvers = int(_41.screen.w);
+    int carvers = int(_46.screen.w);
     for (int i = 0; i < carvers; i++)
     {
-        float4 c = _41.carver[i];
+        float4 c = _46.carver[i];
         carved = fast::max(carved, c.w * (1.0 - smoothstep(0.0, fast::max(c.z, 0.001000000047497451305389404296875), distance(world_xz, c.xy))));
     }
-    float2 p = world_xz * _41.look.z;
-    float2 param = p + _41.drift.xy;
-    float2 param_1 = (p * 1.7000000476837158203125) + _41.drift.zw;
+    float2 p = world_xz * _46.look.z;
+    float2 param = p + _46.drift.xy;
+    float2 param_1 = (p * 1.7000000476837158203125) + _46.drift.zw;
     float n = (noiseAt(param, t_noise, t_noiseSmplr) * 0.60000002384185791015625) + (noiseAt(param_1, t_noise, t_noiseSmplr) * 0.4000000059604644775390625);
     float hills = smoothstep(0.20000000298023223876953125, 0.800000011920928955078125, n);
-    float2 param_2 = (world_xz * _41.look.w) + _41.cover.xy;
-    float coverage = smoothstep(_41.cover.z, _41.cover.z + fast::max(_41.cover.w, 0.001000000047497451305389404296875), noiseAt(param_2, t_noise, t_noiseSmplr));
-    float edge = 1.0 - smoothstep(_41.disc.z - fast::max(_41.disc.w, 0.001000000047497451305389404296875), _41.disc.z, distance(world_xz, _41.disc.xy));
-    float amount = (fast::clamp(1.0 - carved, 0.0, 2.0) * edge) * coverage;
-    return (_41.look.x * amount) * mix(0.4000000059604644775390625, 1.2000000476837158203125, hills);
+    float2 param_2 = (world_xz * _46.look.w) + _46.cover.xy;
+    float coverage = smoothstep(_46.cover.z, _46.cover.z + fast::max(_46.cover.w, 0.001000000047497451305389404296875), noiseAt(param_2, t_noise, t_noiseSmplr));
+    float edge = 1.0 - smoothstep(_46.disc.z - fast::max(_46.disc.w, 0.001000000047497451305389404296875), _46.disc.z, distance(world_xz, _46.disc.xy));
+    float uncut = fast::clamp(1.0 - carved, 0.0, 2.0) * edge;
+    bank = float2(uncut, carved);
+    float amount = uncut * coverage;
+    return (_46.look.x * amount) * mix(0.4000000059604644775390625, 1.2000000476837158203125, hills);
 }
 
-vertex main0_out main0(constant Fog& _41 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], uint gl_VertexIndex [[vertex_id]])
+static inline __attribute__((always_inline))
+float fogDepth(thread const float2& world_xz, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _46, texture2d<float> t_disturb, sampler t_disturbSmplr)
+{
+    float2 param = world_xz;
+    float2 param_1;
+    float _238 = fogDepth(param, param_1, t_noise, t_noiseSmplr, _46, t_disturb, t_disturbSmplr);
+    float2 unused = param_1;
+    return _238;
+}
+
+vertex main0_out main0(constant Fog& _46 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], uint gl_VertexIndex [[vertex_id]])
 {
     main0_out out = {};
-    uint res = uint(_41.grid.w);
+    uint res = uint(_46.grid.w);
     uint id = uint(int(gl_VertexIndex));
     float2 cell;
-    if (_41.fwd.w > 0.5)
+    if (_46.fwd.w > 0.5)
     {
         uint side = res + 1u;
         cell = float2(float(id % side), float(id / side));
@@ -137,10 +154,10 @@ vertex main0_out main0(constant Fog& _41 [[buffer(0)]], texture2d<float> t_noise
         uint cz = uint(((corner == 1u) || (corner == 4u)) || (corner == 5u));
         cell = float2(float((quad % res) + cx), float((quad / res) + cz));
     }
-    float2 xz = _41.grid.xy + (((cell / float2(_41.grid.w)) - float2(0.5)) * _41.grid.z);
+    float2 xz = _46.grid.xy + (((cell / float2(_46.grid.w)) - float2(0.5)) * _46.grid.z);
     float2 param = xz;
-    float3 world = float3(xz.x, (_41.look.y + 0.0199999995529651641845703125) + fogDepth(param, t_noise, t_noiseSmplr, _41, t_disturb, t_disturbSmplr), xz.y);
+    float3 world = float3(xz.x, (_46.look.y + 0.0199999995529651641845703125) + fogDepth(param, t_noise, t_noiseSmplr, _46, t_disturb, t_disturbSmplr), xz.y);
     out.v_world = world;
-    out.gl_Position = _41.view_proj * float4(world, 1.0);
+    out.gl_Position = _46.view_proj * float4(world, 1.0);
     return out;
 }
