@@ -321,16 +321,17 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         if (argv.len < 1) return error.Usage;
         try w.writeAll(",\"name\":");
         try jsonString(w, argv[0]);
-        var call_args = try Args.init(arena, argv[1..]);
-        if (try call_args.option("--json")) |raw| {
-            if (call_args.rest().len != 0) return error.Usage;
+        const words = argv[1..];
+        if (words.len != 0 and eql(u8, words[0], "--json")) {
+            if (words.len != 2) return error.Usage;
+            const raw = words[1];
             const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return error.Usage;
             if (parsed != .object) return error.Usage;
             try w.writeAll(",\"args\":");
             try jsonString(w, raw);
-        } else if (call_args.rest().len != 0) {
+        } else if (words.len != 0) {
             try w.writeAll(",\"args\":");
-            try jsonString(w, try joinWords(arena, call_args.rest()));
+            try jsonString(w, try joinWords(arena, words));
         }
     } else if (eql(u8, name, "query")) {
         if (argv.len != 1) return error.Usage;
@@ -520,7 +521,7 @@ fn exchange(arena: std.mem.Allocator, io: Io, target: Target, request: []const u
     return finish(io, got.line, parsed, save_to, arena);
 }
 
-const Reply = struct { ok: bool = false, png_base64: ?[]const u8 = null, bytes: ?u64 = null, @"error": ?std.json.Value = null, hz: ?u32 = null };
+const Reply = struct { ok: bool = false, png_base64: ?[]const u8 = null, bytes: ?u64 = null, @"error": ?[]const u8 = null, code: ?[]const u8 = null, hint: ?[]const u8 = null, hz: ?u32 = null };
 
 fn badReply() u8 {
     std.debug.print("gk-ctl: the game sent something that is not a reply\n", .{});
@@ -542,7 +543,7 @@ fn readReply(arena: std.mem.Allocator, reader: *Io.net.Stream.Reader, waited_s: 
 fn finish(io: Io, line: []const u8, parsed: Reply, save_to: ?[]const u8, arena: std.mem.Allocator) !u8 {
     // This game does not take our token (an older run's file, or another game): let the caller try the next one.
     if (!parsed.ok) if (parsed.@"error") |e| {
-        if (e == .string and (std.mem.startsWith(u8, e.string, "bad token") or std.mem.startsWith(u8, e.string, "token required"))) return error.AuthFailed;
+        if (std.mem.startsWith(u8, e, "bad token") or std.mem.startsWith(u8, e, "token required")) return error.AuthFailed;
     };
     if (save_to) |file| if (parsed.ok) {
         const decoder = std.base64.standard.Decoder;
@@ -670,6 +671,22 @@ test "call json accepts only objects and help maps to filtered commands" {
     try buildRequest(arena, io, "help", &.{"apply"}, &help.writer, &save_to, &wait);
     try std.testing.expectEqualStrings("{\"cmd\":\"commands\",\"name\":\"apply\"}", help.written());
 
+    request.clearRetainingCapacity();
+    try buildRequest(arena, io, "call", &.{ "apply", "legacy", "--json", "{}" }, &request.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"call\",\"name\":\"apply\",\"args\":\"legacy --json {}\"}", request.written());
+    request.clearRetainingCapacity();
     try std.testing.expectError(error.Usage, buildRequest(arena, io, "call", &.{ "apply", "--json", "[]" }, &request.writer, &save_to, &wait));
     try std.testing.expectError(error.Usage, buildRequest(arena, io, "call", &.{ "apply", "--json", "not-json" }, &request.writer, &save_to, &wait));
+}
+
+test "error reply metadata is additive to the v1 message" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(Reply, arena.allocator(),
+        \\{"ok":false,"error":"cannot apply","frame":10,"code":"rejected","hint":"Choose another item"}
+    , .{ .ignore_unknown_fields = true });
+    try std.testing.expect(!parsed.ok);
+    try std.testing.expectEqualStrings("cannot apply", parsed.@"error".?);
+    try std.testing.expectEqualStrings("rejected", parsed.code.?);
+    try std.testing.expectEqualStrings("Choose another item", parsed.hint.?);
 }

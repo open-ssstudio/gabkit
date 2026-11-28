@@ -10,7 +10,8 @@ zig build scene-edit -- --root /path/to/models --check script.zon --shot out.png
 
 You can also run the same step from `host/` with paths relative to that directory. Each `--root` adds a folder tree. Click a `.glb` or `.gltf` to preview it. **Place** adds it at the origin. Drag a file to the viewport to place it on the grid plane. **Return to scene** restores the scene camera after a preview. A skinned asset has a clip dropdown and Play/Pause in the inspector. Placing a previewed asset carries its playback into the new object.
 
-The asset browser indexes the roots at launch. Opening a mesh runs the baker in-process for that file and its referenced textures, with folder defaults and file-specific `<file>.import.zon` settings. The next open checks the source, its settings, and its dependencies for edits. A failed bake reports its diagnostic in the console and retries when the source, a referenced texture, or their import settings change, or when you click **Reload**. Each root shares one on-disk cache of baked objects, and loaded meshes share GPU textures with matching IDs and payloads. Bake settings and baker changes can leave old cache objects on disk. A changed asset is used for new previews and placements. Existing scene objects keep the version they were placed with. Use `--cache DIR` to choose the bake cache directory. It defaults to `$XDG_CACHE_HOME/gabkit/scene-edit` or `$HOME/.cache/gabkit/scene-edit`.
+The asset browser indexes the roots at launch. Opening a mesh runs the baker in-process for that file and its referenced textures, with folder defaults and file-specific `<file>.import.zon` settings. The next open checks the source, its settings, and its dependencies for edits. A failed bake reports its diagnostic in the console and retries when the source, a referenced texture, or their import settings change, or when you click **Reload**. Each root shares one on-disk cache of baked objects, and loaded meshes share GPU textures with matching IDs and payloads. Bake settings and baker changes can leave old cache objects on disk. The cache identity hashes a Debug executable
+that links the same single-mesh bake and embedded-image paths as the editor. A changed asset is used for new previews and placements. Existing scene objects keep the version they were placed with. Use `--cache DIR` to choose the bake cache directory. It defaults to `$XDG_CACHE_HOME/gabkit/scene-edit` or `$HOME/.cache/gabkit/scene-edit`.
 
 ## Controls
 
@@ -53,7 +54,8 @@ zig build scene-edit -- --root "$RESSS04/art/vendor/kaykit-dungeon-remastered/ad
 Build `gk-scene` from the GabKit root. It installs the same executable as `scene-edit` under a second name in
 `host/zig-out/bin`. On Linux the CLI uses the host's SDL offscreen video driver and the SDL GPU drawer. It runs with
 `DISPLAY` and `WAYLAND_DISPLAY` unset and defaults to lavapipe when no Vulkan driver was selected. Rendering uses a
-fixed 60 Hz step by default. Specify `--gk-fixed-step HZ` before the subcommand to change it.
+fixed 60 Hz step by default. The `assets`, `inspect` and `bake` CLI commands use the catalog and baker directly and
+run without initializing a GPU. Specify `--gk-fixed-step HZ` before the subcommand to change it.
 
 ```sh
 zig build gk-scene
@@ -65,13 +67,16 @@ gk-scene help set_transform
 The CLI, the GUI command palette, host scripts, and live calls use the same command names. Arguments are JSON objects.
 Some commands accept a single bare reference or path. Resolve objects by `#id`, an absolute hierarchy path such as
 `/Tower/Lantern`, or a unique name such as `Lantern`. If multiple objects share a name or path, use `#id`. Transforms
-use local translation, Euler XYZ degrees or a quaternion in XYZW order, and local scale.
+use local translation, Euler XYZ degrees or a quaternion in XYZW order, and local scale. If a `set_transform`
+supplies both `rotation` and `quaternion`, they must describe the same rotation. Either quaternion sign is accepted.
+`open_root` takes a directory path. `bake` warms that directory's cache.
 
 Each command prints a JSON reply of the form `{"ok":true,"result":…}` or
-`{"ok":false,"error":{"code":"…","message":"…","hint":"…"}}`. `exec` prints one reply per command and stops on the
+`{"ok":false,"error":"…","code":"…","hint":"…"}`. `exec` prints one reply per command and stops on the
 first failure. The CLI sends diagnostics to stderr. Large live queries can page through `scene`, `assets`, and `history` using
-`{"limit":30,"offset":0}` and the returned `next_offset`. The scene reply includes the world matrix and indicates
-whether its world TRS represents that matrix without shear. Exit codes are 0 for success, 1 for usage, 2 for a command error,
+`{"limit":30,"offset":0}` and the returned `next_offset`. The scene reply uses arrays inside both `transform` and
+`world_transform`: `translation` and `scale` are XYZ, and `rotation` is XYZW. It also includes the world matrix
+and indicates whether the world TRS represents that matrix without shear. Exit codes are 0 for success, 1 for usage, 2 for a command error,
 and 3 for a bake or I/O failure. `run SCRIPT.zon` runs a host agent script with its expectations and returns the final
 `scene` reply.
 
@@ -88,8 +93,8 @@ test -f "$ART/characters/hero.glb" || node "$RESSS04/tools/cw-export/export.mjs"
 
 gk-scene --cache "$OUT/cache" assets "$ART" | jq '.result.files | length'
 gk-scene --cache "$OUT/cache" --root "$ART" inspect characters/hero.glb | jq '.result.clips'
-gk-scene --cache "$OUT/cache" --root "$ART" turntable characters/hero.glb --views 8 --clip walk \
-  --times 0,0.25,0.5 --shot "$OUT/hero-turntable.png"
+gk-scene --cache "$OUT/cache" --gk-out "$OUT" --root "$ART" turntable characters/hero.glb --views 8 --clip walk \
+  --times 0,0.25,0.5 --shot hero-turntable.png
 ```
 
 Place and frame five props in one session. The final shot uses the isometric camera and a 960 by 540 output size.
@@ -97,14 +102,14 @@ The recording collects the commands that changed the session, including startup 
 scene and compare the final scene replies.
 
 ```sh
-gk-scene --cache "$OUT/cache" --root "$ART" --record "$OUT/props.zon" exec \
+gk-scene --cache "$OUT/cache" --gk-out "$OUT" --root "$ART" --record "$OUT/props.zon" exec \
   --cmd 'place_asset {"path":"props/cw_brazier.glb","position":[-1.5,0,0]}' \
   --cmd 'place_asset {"path":"props/cw_charred_tree.glb","position":[1.5,0,-1.4]}' \
   --cmd 'place_asset {"path":"props/cw_bones.glb","position":[0.65,0,0.95]}' \
   --cmd 'place_asset {"path":"props/cw_basalt.glb","position":[-0.7,0,-1.5]}' \
   --cmd 'place_asset {"path":"props/cw_ash.glb","position":[0,0,-0.25]}' \
   --cmd 'select_path' --cmd 'frame' \
-  --cmd "shot {\"path\":\"$OUT/five-props.png\",\"camera\":{\"preset\":\"iso\"},\"size\":[960,540]}" \
+  --cmd 'shot {"path":"five-props.png","camera":{"preset":"iso"},"size":[960,540]}' \
   --cmd scene > "$OUT/props.ndjson"
 tail -n 1 "$OUT/props.ndjson" > "$OUT/props-scene.json"
 gk-scene --cache "$OUT/cache" run "$OUT/props.zon" > "$OUT/props-replayed.json"
@@ -112,8 +117,8 @@ cmp "$OUT/props-scene.json" "$OUT/props-replayed.json"
 jq '.result.objects[] | [.id,.path]' "$OUT/props-scene.json"
 ```
 
-Use `gk-scene --cache "$OUT/cache" bake "$ART"` to warm a root and `gk-scene --cache "$OUT/cache" --root "$ART" preview characters/hero.glb --clip walk --t 0.25
---camera front --shot "$OUT/hero.png"` to sample a single pose. Cameras can also be specified as
+Use `gk-scene --cache "$OUT/cache" bake "$ART"` to warm a root and `gk-scene --cache "$OUT/cache" --gk-out "$OUT" --root "$ART" preview characters/hero.glb --clip walk --t 0.25
+--camera front --shot hero.png` to sample a single pose. Cameras can also be specified as
 `{"yaw":45,"pitch":30,"distance":6}` in degrees and world units or as
 `{"eye":[4,3,5],"target":[0,0,0]}`. `isolate` hides everything except the addressed object. Call `isolate` with no
 reference to clear isolation, or `show` with no reference to clear isolation and per-object visibility changes.
@@ -126,7 +131,13 @@ Replay with `gk-scene --cache "$OUT/cache" run "$OUT/session.zon"`. To export on
 `exec`, or call `history` over live control with `{"script":true}` and write the reply's `.result.script` as text. Pass a
 `path` with `script:true` to have the editor write a large history export directly to a file.
 Recordings are host agent scripts with semantic `.call` steps and the elapsed animation ticks. They reference the
-original asset roots by absolute path. If you record with a custom `--gk-fixed-step`, replay at the same rate.
+original asset roots by absolute path. The first step checks the editor command set version and fixed-step rate.
+If you record with a custom `--gk-fixed-step`, replay with the same flag value. Legacy scripts without a recording
+header use the rate of the current session.
+
+The scene commands `shot`, `turntable` and `history` write relative to `--gk-out`, or to the current directory by
+default. Use relative paths without parent-directory components or symbolic links below the output directory.
+Each `reserve_ids` call can skip up to 4096 IDs. History exports split larger gaps into consecutive calls.
 
 For live control, start the Debug editor with `--gk-listen` and build `gk-ctl` in `host/`. Pass `--gk-out` to
 the editor and `--dir` to the client to set a shared discovery directory.

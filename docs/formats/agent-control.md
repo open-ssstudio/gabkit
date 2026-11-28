@@ -118,16 +118,16 @@ A step that fails does not end the run; it is the reply to that command only.
 Games may register editor actions alongside legacy commands. A live `call` runs an action synchronously at the frame
 boundary and returns the action's complete JSON envelope with the protocol `id` and `frame` fields added. An action
 receives `args` as JSON text and writes either `{"ok":true,"result":...}` or
-`{"ok":false,"error":{...}}`; a failed action keeps its structured error object in the reply. In scripts and
-`--check` runs, the same callback runs and its reply must contain a boolean `ok`; `ok:false`, malformed JSON or a
-callback error fails that step.
+`{"ok":false,"error":"<message>","code":"<code>","hint":"<hint>"}`. The optional `code` and `hint`
+fields are siblings of the v1 `error` string. In scripts and `--check` runs, the same callback runs and its reply
+must contain a boolean `ok`. A false flag, malformed JSON, or a callback error fails that step.
 
 `gk-ctl call NAME --json '{...}'` validates that the supplied JSON is an object and sends its text in the `args`
-string. Existing `call NAME [ARGS...]` continues to join words into the legacy argument string.
+string. Put `--json` immediately after `NAME`. Elsewhere it is part of the legacy argument string.
 
-When a live action exceeds the 56 KiB reply limit, the host returns `error.code = "reply_too_large"` and recommends
-`limit`/`offset` paging or the local `gk-scene` CLI. Games opt into a structured `not_found` error for unknown live
-`call` names by setting `Agent.structured_calls`; its default keeps the legacy string error.
+When an action exceeds the 56 KiB reply buffer, live control returns `code: "reply_too_large"` and recommends
+`limit`/`offset` paging or the local `gk-scene` CLI. The scripted runner reports `reply_too_large` for the failed step.
+Games opt into a `not_found` code for unknown live `call` names by setting `Agent.structured_calls`.
 
 `shot` without `path` renders to a temporary `<out>/gk-ctl/shot-<pid>.png` (removed again) and returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
 for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
@@ -153,6 +153,9 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 | `cancel` | none | `cancelled`: true when a command was running (it gets the error `cancelled`; a held press is cancelled, not released); false otherwise. Honoured as soon as it is the next line the host has read; a client that disconnects, or is replaced as described under Transport, cancels its command too |
 | `quit` | none | the host stops after the reply is sent; exit code 0, or 2 when a `--gk-script` of this run had failed |
 
+`gk-ctl help NAME` sends a `commands` request filtered by `name`. If the name matches no command, action, or query,
+the host returns `code: "not_found"`. Older games ignore the filter and return the full list.
+
 `query` and `tree` use the screens the game registered with `ctx.agent.addScreen`; paths are the scripts' paths, and
 the rect is where a `tap` would press. Current UI states are not readable from the runtime and are not reported.
 `logs` returns what SDL's log output carried while listening, lines the game passed to `host.agent.logLine`, and
@@ -161,7 +164,6 @@ the rect is where a `tap` would press. Current UI states are not readable from t
 `specs` is a JSON object keyed by registered command, action or query name. Each value has `description`,
 `args` (an array of `name`, `type`, `required`, `default` and `doc`), and `example`. A non-null `default`
 is JSON literal text encoded as a string so clients can interpret it using the declared `type`. Specs are optional.
-The client command `gk-ctl help [NAME]` maps to `commands` with the same optional name filter.
 
 ### Push
 

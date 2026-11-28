@@ -1,5 +1,6 @@
 //! In-memory editor objects and reversible edits. IDs never get reused, including after an undo.
 const std = @import("std");
+const CommandError = @import("command-error.zig").CommandError;
 const g3 = @import("gk_scene3d");
 const Allocator = std.mem.Allocator;
 
@@ -83,9 +84,9 @@ pub const Model = struct {
     }
 
     pub fn add(m: *Model, name: []const u8, parent: ?Id, asset_path: AssetPath, transform: g3.Trs) !Id {
-        if (parent) |id| _ = m.get(id) orelse return error.NoSuchObject;
-        if (!validName(name) or !validTransform(transform)) return error.InvalidObject;
-        const id = std.math.cast(Id, m.objects.items.len + 1) orelse return error.TooManyObjects;
+        if (parent) |id| _ = m.get(id) orelse return CommandError.NoSuchObject;
+        if (!validName(name) or !validTransform(transform)) return CommandError.InvalidObject;
+        const id = std.math.cast(Id, m.objects.items.len + 1) orelse return CommandError.TooManyObjects;
         try m.objects.append(m.a, null);
         errdefer _ = m.objects.pop();
         const a = m.names.allocator();
@@ -105,8 +106,8 @@ pub const Model = struct {
     }
 
     pub fn rename(m: *Model, id: Id, name: []const u8) !void {
-        const before = m.get(id) orelse return error.NoSuchObject;
-        if (!validName(name)) return error.InvalidName;
+        const before = m.get(id) orelse return CommandError.NoSuchObject;
+        if (!validName(name)) return CommandError.InvalidName;
         if (std.mem.eql(u8, before.name, name)) return;
         var after = before;
         after.name = try m.names.allocator().dupe(u8, name);
@@ -123,11 +124,11 @@ pub const Model = struct {
     }
 
     pub fn reparent(m: *Model, id: Id, parent: ?Id) !void {
-        const before = m.get(id) orelse return error.NoSuchObject;
+        const before = m.get(id) orelse return CommandError.NoSuchObject;
         if (before.parent == parent) return;
         if (parent) |p| {
-            _ = m.get(p) orelse return error.NoSuchObject;
-            if (m.belongsTo(p, id)) return error.ParentCycle;
+            _ = m.get(p) orelse return CommandError.NoSuchObject;
+            if (m.belongsTo(p, id)) return CommandError.ParentCycle;
         }
         var after = before;
         after.parent = parent;
@@ -135,7 +136,7 @@ pub const Model = struct {
     }
 
     pub fn remove(m: *Model, id: Id) !void {
-        _ = m.get(id) orelse return error.NoSuchObject;
+        _ = m.get(id) orelse return CommandError.NoSuchObject;
         var changes: std.ArrayList(Change) = .empty;
         defer changes.deinit(m.a);
         for (m.objects.items) |slot| if (slot) |obj| {
@@ -146,13 +147,13 @@ pub const Model = struct {
     }
 
     pub fn duplicate(m: *Model, id: Id) !Id {
-        _ = m.get(id) orelse return error.NoSuchObject;
+        _ = m.get(id) orelse return CommandError.NoSuchObject;
         const old_len = m.objects.items.len;
         var remap = std.AutoHashMap(Id, Id).init(m.a);
         defer remap.deinit();
         for (m.objects.items) |slot| if (slot) |obj| {
             if (!m.belongsTo(obj.id, id)) continue;
-            const new_id = std.math.cast(Id, old_len + remap.count() + 1) orelse return error.TooManyObjects;
+            const new_id = std.math.cast(Id, old_len + remap.count() + 1) orelse return CommandError.TooManyObjects;
             try remap.put(obj.id, new_id);
         };
         const changes = try m.a.alloc(Change, remap.count());
@@ -181,10 +182,10 @@ pub const Model = struct {
     }
 
     pub fn setTransform(m: *Model, id: Id, value: g3.Trs, rotation_hint: ?[3]f32) !void {
-        const before = m.get(id) orelse return error.NoSuchObject;
-        if (!validTransform(value)) return error.InvalidTransform;
+        const before = m.get(id) orelse return CommandError.NoSuchObject;
+        if (!validTransform(value)) return CommandError.InvalidTransform;
         if (rotation_hint) |degrees| for (degrees) |angle| {
-            if (!std.math.isFinite(angle)) return error.InvalidTransform;
+            if (!std.math.isFinite(angle)) return CommandError.InvalidTransform;
         };
         var after = before;
         after.transform = value;
@@ -204,7 +205,7 @@ pub const Model = struct {
     }
 
     pub fn commitTransform(m: *Model, start: Object) !void {
-        const end = m.get(start.id) orelse return error.NoSuchObject;
+        const end = m.get(start.id) orelse return CommandError.NoSuchObject;
         m.previewTransform(start.id, start.transform, start.rotation_hint);
         try m.setTransform(start.id, end.transform, end.rotation_hint);
     }
@@ -233,34 +234,34 @@ pub const Model = struct {
 
     /// Resolve an object ID, absolute hierarchy path, relative hierarchy suffix, or unique name.
     pub fn resolve(m: *const Model, ref: []const u8) !Id {
-        if (ref.len == 0 or !std.unicode.utf8ValidateSlice(ref)) return error.InvalidArg;
+        if (ref.len == 0 or !std.unicode.utf8ValidateSlice(ref)) return CommandError.InvalidArg;
         if (ref[0] == '#') {
-            if (ref.len == 1) return error.InvalidArg;
+            if (ref.len == 1) return CommandError.InvalidArg;
             const id = std.fmt.parseInt(Id, ref[1..], 10) catch |err| switch (err) {
-                error.Overflow => return error.InvalidArg,
+                error.Overflow => return CommandError.InvalidArg,
                 error.InvalidCharacter => {
                     var named: ?Id = null;
                     for (m.objects.items) |slot| {
                         const obj = slot orelse continue;
                         if (!std.mem.eql(u8, obj.name, ref)) continue;
-                        if (named != null) return error.AmbiguousObject;
+                        if (named != null) return CommandError.AmbiguousObject;
                         named = obj.id;
                     }
-                    return named orelse error.InvalidArg;
+                    return named orelse CommandError.InvalidArg;
                 },
             };
-            if (m.get(id) == null) return error.NoSuchObject;
+            if (m.get(id) == null) return CommandError.NoSuchObject;
             return id;
         }
 
         if (std.mem.indexOfScalar(u8, ref, '/') != null) {
             const absolute = ref[0] == '/';
             const ref_path = if (absolute) ref[1..] else ref;
-            if (ref_path.len == 0 or ref_path[ref_path.len - 1] == '/') return error.InvalidArg;
+            if (ref_path.len == 0 or ref_path[ref_path.len - 1] == '/') return CommandError.InvalidArg;
             var names = std.mem.splitScalar(u8, ref_path, '/');
             var count: usize = 0;
             while (names.next()) |name| {
-                if (name.len == 0) return error.InvalidArg;
+                if (name.len == 0) return CommandError.InvalidArg;
                 count += 1;
             }
 
@@ -287,29 +288,29 @@ pub const Model = struct {
                     end = if (start == 0) 0 else start - 1;
                 }
                 if (!matched or (absolute and current != null)) continue;
-                if (found != null) return error.AmbiguousObject;
+                if (found != null) return CommandError.AmbiguousObject;
                 found = leaf.id;
             }
-            return found orelse error.NoSuchObject;
+            return found orelse CommandError.NoSuchObject;
         }
 
         var found: ?Id = null;
         for (m.objects.items) |slot| {
             const obj = slot orelse continue;
             if (!std.mem.eql(u8, obj.name, ref)) continue;
-            if (found != null) return error.AmbiguousObject;
+            if (found != null) return CommandError.AmbiguousObject;
             found = obj.id;
         }
-        return found orelse error.NoSuchObject;
+        return found orelse CommandError.NoSuchObject;
     }
 
     /// Return the canonical absolute hierarchy path of `obj`.
     pub fn path(m: *const Model, a: Allocator, obj: Object) ![]const u8 {
-        var current: ?Object = m.get(obj.id) orelse return error.NoSuchObject;
+        var current: ?Object = m.get(obj.id) orelse return CommandError.NoSuchObject;
         var len: usize = 0;
         while (current) |node| {
             len = try std.math.add(usize, len, node.name.len + 1);
-            current = if (node.parent) |parent| m.get(parent) orelse return error.NoSuchObject else null;
+            current = if (node.parent) |parent| m.get(parent) orelse return CommandError.NoSuchObject else null;
         }
         const result = try a.alloc(u8, len);
         var at = len;
@@ -354,7 +355,7 @@ test "undo restores tree edits and a whole drag atomically, and redo keeps IDs" 
     const path_b: AssetPath = .{ .root = 4, .relative = "b.glb" };
     const a = try m.add("A", null, path_a, .{});
     const b = try m.add("B", a, path_b, .{});
-    try std.testing.expectError(error.ParentCycle, m.reparent(a, b));
+    try std.testing.expectError(CommandError.ParentCycle, m.reparent(a, b));
     try m.rename(b, "Child");
     const copy = try m.duplicate(a);
     const child_copy = m.find("A Copy/Child").?;
@@ -405,9 +406,9 @@ test "resolve supports IDs and absolute or relative paths, and rejects ambiguous
     try std.testing.expectEqual(child, try m.resolve("#3"));
     try std.testing.expectEqual(child, try m.resolve("A/Parent/Leaf"));
     try std.testing.expectEqual(child, try m.resolve("/A/Parent/Leaf"));
-    try std.testing.expectError(error.AmbiguousObject, m.resolve("Leaf"));
-    try std.testing.expectError(error.NoSuchObject, m.resolve("/Parent/Leaf"));
-    try std.testing.expectError(error.InvalidArg, m.resolve("A//Leaf"));
+    try std.testing.expectError(CommandError.AmbiguousObject, m.resolve("Leaf"));
+    try std.testing.expectError(CommandError.NoSuchObject, m.resolve("/Parent/Leaf"));
+    try std.testing.expectError(CommandError.InvalidArg, m.resolve("A//Leaf"));
     const child_path = try m.path(std.testing.allocator, m.get(child).?);
     defer std.testing.allocator.free(child_path);
     try std.testing.expectEqualStrings("/A/Parent/Leaf", child_path);

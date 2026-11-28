@@ -1148,7 +1148,16 @@ fn addAssetBake(
     }).getEmittedBin();
     b.addNamedLazyPath("gk-asset-bake", baker);
 
-    // Follow the compiled baker and its linked dependencies while keeping editor-only rebuilds cache-neutral.
+    // Link the same scene bake paths and build mode as the editor, independent of editor-only code.
+    const scene_identity_probe = b.addExecutable(.{
+        .name = "scene-bake-identity-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/asset-bake/scene-identity-probe.zig"),
+            .target = host,
+            .optimize = .Debug,
+            .imports = imports,
+        }),
+    });
     const identity = b.addRunArtifact(b.addExecutable(.{
         .name = "asset-bake-identity",
         .root_module = b.createModule(.{
@@ -1157,7 +1166,7 @@ fn addAssetBake(
             .optimize = .ReleaseSafe,
         }),
     }));
-    identity.addFileArg(baker);
+    identity.addFileArg(scene_identity_probe.getEmittedBin());
     b.modules.put(b.allocator, "scene_bake_options", b.createModule(.{
         .root_source_file = identity.addOutputFileArg("scene_bake_options.zig"),
     })) catch @panic("OOM");

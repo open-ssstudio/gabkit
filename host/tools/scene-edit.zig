@@ -1,5 +1,6 @@
 //! GabKit's in-memory scene editor.
 const std = @import("std");
+const CommandError = @import("scene-edit/command-error.zig").CommandError;
 const host = @import("gk_host");
 const g3 = @import("gk_scene3d");
 const kit = @import("gk_ui_controls");
@@ -8,6 +9,7 @@ const importer = @import("scene-edit/importer.zig");
 const giz = @import("scene-edit/gizmo.zig");
 const nav = @import("scene-edit/navigation.zig");
 const bindings = @import("scene-edit/bindings.zig");
+const agent = @import("scene-edit/agent.zig");
 const cli = @import("scene-edit/cli.zig");
 const Journal = @import("scene-edit/journal.zig").Journal;
 const stage = @import("scene-edit/stage.zig");
@@ -19,6 +21,8 @@ const gpu = host.gpu;
 const V = g3.Vec3;
 const A = std.mem.Allocator;
 const a = std.heap.c_allocator;
+
+const default_hz = 60;
 
 const usage =
     "scene-edit -- [--root DIR]... [--cache DIR] [--check SCRIPT] [--shot FILE] [--mode 2d|3d] [--record FILE]\n";
@@ -71,7 +75,7 @@ const Window = struct {
             .model = .init(a, options.mode),
             .panels = undefined,
             .stage = undefined,
-            .journal = .{ .path = options.record },
+            .journal = .{ .path = options.record, .fixed_hz = ctx.agent.fixed_hz },
             .registry = &ctx.agent,
             .out_dir = ctx.agent.out_dir,
         };
@@ -94,14 +98,11 @@ const Window = struct {
         try ctx.agent.addScreen(null, &w.panels.screen);
         errdefer ctx.agent.removeScreen(&w.panels.screen);
         try w.registerAgent(ctx);
-        if (w.journal.path != null) {
-            try w.action(.set_mode, .{ .mode = w.model.mode });
-            for (w.catalog.roots) |root| try w.journal.openRoot(root);
-        }
+        try w.journal.recordInitial(w.model.mode, w.catalog.roots);
         if (options.script) |script| try ctx.agent.setScript("scene-edit", script);
         if (options.cli_job) |job| {
             if (job == .commands) {
-                exit_code = try cli.execute(w, io, job.commands);
+                exit_code = try cli.execute(w, io, job.commands, agent.reply);
                 ctx.stop = true;
             }
         }
@@ -162,55 +163,33 @@ const Window = struct {
         try w.inspector();
     }
 
-    pub fn assetIndex(w: *const Window, path: []const u8) !usize {
-        if (path.len == 0) return error.ExpectedAssetPath;
-        var match: ?usize = null;
-        for (w.catalog.files.items, 0..) |file, i| {
-            if (std.mem.eql(u8, path, file.path)) return i;
-            if (std.mem.eql(u8, path, file.relative)) {
-                if (match != null) return error.AmbiguousAssetPath;
-                match = i;
-            }
-        }
-        return match orelse error.AssetNotFound;
+    fn rootsChanged(w: *Window, before: usize) !void {
+        try w.journal.openRoots(w.catalog.roots[before..]);
+        if (w.catalog.roots.len != before) try w.panels.assets(&w.catalog);
     }
 
     pub fn openRoot(w: *Window, path: []const u8) !usize {
-        const count = w.catalog.roots.len;
+        const before = w.catalog.roots.len;
         const index = try w.catalog.addRoot(path);
-        if (w.catalog.roots.len != count) {
-            try w.journal.openRoot(w.catalog.roots[index]);
-            try w.panels.assets(&w.catalog);
-        }
+        try w.rootsChanged(before);
         return index;
     }
 
     pub fn openAsset(w: *Window, path: []const u8) !usize {
-        return w.assetIndex(path) catch |err| switch (err) {
-            error.AssetNotFound => {
-                const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
-                defer a.free(canonical);
-                return w.assetIndex(canonical) catch |failure| switch (failure) {
-                    error.AssetNotFound => {
-                        const dir = std.fs.path.dirname(canonical) orelse return error.AssetNotFound;
-                        _ = try w.openRoot(dir);
-                        return w.assetIndex(canonical);
-                    },
-                    else => return failure,
-                };
-            },
-            else => return err,
-        };
+        const before = w.catalog.roots.len;
+        const result = w.catalog.openAsset(path);
+        try w.rootsChanged(before);
+        return result;
     }
 
     pub fn resolveAsset(w: *Window, path: []const u8, root: ?usize, root_path: ?[]const u8) !usize {
-        if (root != null and root_path != null) return error.InvalidArg;
+        if (root != null and root_path != null) return CommandError.InvalidArg;
         const index = if (root_path) |dir| try w.openRoot(dir) else root orelse return w.openAsset(path);
-        if (index >= w.catalog.roots.len) return error.NoSuchRoot;
+        if (index >= w.catalog.roots.len) return CommandError.NoSuchRoot;
         for (w.catalog.files.items, 0..) |file, i| {
             if (file.root == index and (std.mem.eql(u8, path, file.relative) or std.mem.eql(u8, path, file.path))) return i;
         }
-        return error.AssetNotFound;
+        return CommandError.AssetNotFound;
     }
 
     pub fn resolveObject(w: *const Window, ref: []const u8) !model.Id {
@@ -218,11 +197,29 @@ const Window = struct {
     }
 
     pub fn outputPath(w: *const Window, scratch: A, path: []const u8) ![]const u8 {
-        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidArg;
-        return if (std.fs.path.isAbsolute(path) or std.mem.eql(u8, w.out_dir, "."))
-            path
-        else
-            try std.fs.path.join(scratch, &.{ w.out_dir, path });
+        if (path.len == 0 or std.fs.path.isAbsolute(path) or
+            std.mem.indexOfScalar(u8, path, 0) != null or
+            (@import("builtin").os.tag == .windows and std.mem.indexOfScalar(u8, path, ':') != null))
+        {
+            return CommandError.InvalidArg;
+        }
+
+        var parts = std.mem.tokenizeAny(u8, path, if (@import("builtin").os.tag == .windows) "/\\" else "/");
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, "..")) return CommandError.InvalidArg;
+        }
+
+        parts.reset();
+        var prefix = w.out_dir;
+        while (parts.next()) |part| {
+            prefix = try std.fs.path.join(scratch, &.{ prefix, part });
+            const stat = std.Io.Dir.cwd().statFile(io, prefix, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => break,
+                else => return err,
+            };
+            if (stat.kind == .sym_link) return CommandError.InvalidArg;
+        }
+        return std.fs.path.join(scratch, &.{ w.out_dir, path });
     }
 
     pub fn action(w: *Window, name: agent.Name, args: anytype) anyerror!void {
@@ -299,14 +296,14 @@ const Window = struct {
     }
 
     pub fn duplicate(w: *Window, id: model.Id) !void {
-        const original = w.model.get(id) orelse return error.NoSuchObject;
+        const original = w.model.get(id) orelse return CommandError.NoSuchObject;
         var pending: std.ArrayList(stage.Visual) = .empty;
         defer pending.deinit(a);
         errdefer for (pending.items) |*v| v.deinit(a);
         for (w.model.objects.items) |slot| {
             const obj = slot orelse continue;
             if (!w.model.belongsTo(obj.id, original.id)) continue;
-            const source = w.stage.visuals.getPtr(obj.id) orelse return error.AssetNotLoaded;
+            const source = w.stage.visuals.getPtr(obj.id) orelse return CommandError.AssetNotLoaded;
             try pending.ensureUnusedCapacity(a, 1);
             var v = try stage.Visual.init(a, source.loaded);
             errdefer v.deinit(a);
@@ -361,8 +358,8 @@ const Window = struct {
     }
 
     pub fn play(w: *Window, clip: ?[]const u8, playing: bool, time: ?f32) !void {
-        const p = w.stage.pose(w.model.selection) orelse return error.NoAnimation;
-        if (p.items.len == 0) return error.NoAnimation;
+        const p = w.stage.pose(w.model.selection) orelse return CommandError.NoAnimation;
+        if (p.items.len == 0) return CommandError.NoAnimation;
         if (clip) |name| {
             for (p.items, 0..) |item, i| {
                 if (std.mem.eql(u8, name, item)) {
@@ -370,7 +367,7 @@ const Window = struct {
                     p.time = 0;
                     break;
                 }
-            } else return error.NoSuchClip;
+            } else return CommandError.NoSuchClip;
         }
         if (time) |t| p.time = t;
         p.playing = playing;
@@ -393,7 +390,7 @@ const Window = struct {
             Panels.scale => trs.scale = picking.vec(value.vec3),
             else => return,
         }
-        if (!model.Model.validTransform(trs)) return error.InvalidTransform;
+        if (!model.Model.validTransform(trs)) return CommandError.InvalidTransform;
         if (w.prop_edit == null) w.prop_edit = obj;
         const hint = if (index == Panels.rotation) w.panels.rotationHint() else obj.rotation_hint;
         w.model.previewTransform(obj.id, trs, hint);
@@ -409,7 +406,7 @@ const Window = struct {
     }
 
     fn commitEdit(w: *Window, start: model.Object) anyerror!void {
-        const end = w.model.get(start.id) orelse return error.NoSuchObject;
+        const end = w.model.get(start.id) orelse return CommandError.NoSuchObject;
         w.model.previewTransform(start.id, start.transform, start.rotation_hint);
         var ref: [24]u8 = undefined;
         const t = end.transform;
@@ -487,7 +484,7 @@ const Window = struct {
         const fields = .{ &w.stage.snap.move, &w.stage.snap.rotate, &w.stage.snap.scale };
         const values = [3]?f32{ spec.move, spec.rotate, spec.scale };
         for (values, [3]f32{ 100, 360, 100 }) |value, max| {
-            if (value) |v| if (!std.math.isFinite(v) or v < 0.01 or v > max) return error.InvalidArg;
+            if (value) |v| if (!std.math.isFinite(v) or v < 0.01 or v > max) return CommandError.InvalidArg;
         }
         inline for (fields, values, w.panels.snap_nodes) |field, value, node| {
             if (value) |v| {
@@ -538,12 +535,12 @@ const Window = struct {
             },
             .prop => |item| {
                 const n = try std.fmt.parseFloat(f32, text);
-                if (!std.math.isFinite(n)) return error.InvalidNumber;
+                if (!std.math.isFinite(n)) return CommandError.InvalidNumber;
                 try w.updateProp(item.index, w.panels.numeric(item.index, item.field, n), true);
             },
             .snap => |i| {
                 const n = try std.fmt.parseFloat(f32, text);
-                if (!std.math.isFinite(n)) return error.InvalidNumber;
+                if (!std.math.isFinite(n)) return CommandError.InvalidNumber;
                 try w.snapFromGui(i, std.math.clamp(n, 0.01, if (i == 1) @as(f32, 360) else 100));
             },
         }
@@ -606,7 +603,8 @@ const Window = struct {
             const ray = w.stage.ray(p) orelse return;
             const trs = d.data.sample(ray, w.stage.snap) orelse return;
             const rotation_changed = d.data.tool == .rotate and !std.meta.eql(trs.rotation, d.start.transform.rotation);
-            const hint = if (rotation_changed) kit.props.rotationToDegrees(Panels.xyzw(trs.rotation)) else d.start.rotation_hint;
+            // The inspector derives Euler angles from the quaternion, including near gimbal lock.
+            const hint = if (rotation_changed) null else d.start.rotation_hint;
             w.model.previewTransform(d.start.id, trs, hint);
             try w.panels.transformValues(trs, hint);
         } else {
@@ -760,7 +758,7 @@ const Window = struct {
 
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
         w.input(ctx, e) catch |err| {
-            if (err == error.AssetBakeFailed) return; // The importer already reported the file diagnostic.
+            if (err == CommandError.AssetBakeFailed) return; // The importer already reported the file diagnostic.
             std.debug.print("scene-edit input: {s}\n", .{@errorName(err)});
             try w.panels.say("{s}", .{@errorName(err)});
         };
@@ -872,7 +870,7 @@ const Window = struct {
         const call = agent.readCall(text);
         var matches: [std.enums.values(agent.Name).len]Match = undefined;
         const results = paletteResults(text, &matches);
-        if (results.len == 0) return error.UnknownCommand;
+        if (results.len == 0) return CommandError.UnknownCommand;
         const name = results[w.palette_index].name;
         try w.panels.finishText();
         var out: std.Io.Writer.Allocating = .init(a);
@@ -916,10 +914,30 @@ const Window = struct {
         host.agent.captureFrame(ctx, &w.drawer, display);
     }
 
-    const agent = @import("scene-edit/agent.zig");
     fn registerAgent(w: *Window, ctx: *host.app.Context) !void {
         try agent.register(Window, w, ctx);
     }
+};
+
+const AssetSession = struct {
+    catalog: importer.Catalog,
+    journal: Journal,
+
+    pub fn openRoot(session: *AssetSession, path: []const u8) !usize {
+        const before = session.catalog.roots.len;
+        const index = try session.catalog.addRoot(path);
+        try session.journal.openRoots(session.catalog.roots[before..]);
+        return index;
+    }
+
+    pub fn openAsset(session: *AssetSession, path: []const u8) !usize {
+        const before = session.catalog.roots.len;
+        const result = session.catalog.openAsset(path);
+        try session.journal.openRoots(session.catalog.roots[before..]);
+        return result;
+    }
+
+    pub fn showDiagnostics(_: *AssetSession) void {}
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -1011,7 +1029,7 @@ fn run(init: std.process.Init) !u8 {
             };
             if (host.agent.format.validate(script)) |problem| {
                 std.debug.print("{s} step {d}: {s}\n", .{ path, problem.step, problem.message });
-                return error.InvalidArg;
+                return CommandError.InvalidArg;
             }
         }
         if (shot) |path| {
@@ -1028,9 +1046,28 @@ fn run(init: std.process.Init) !u8 {
     }
     const offscreen = job != null or check != null or shot != null;
     if (offscreen and !headless) try passthrough.append(arena, "--gk-headless");
-    if ((offscreen or record != null) and !fixed) try passthrough.appendSlice(arena, &.{ "--gk-fixed-step", "60" });
+    if ((offscreen or record != null) and !fixed) try passthrough.appendSlice(arena, &.{ "--gk-fixed-step", std.fmt.comptimePrint("{d}", .{default_hz}) });
     const argv = try arena.allocSentinel([*c]u8, passthrough.items.len, null);
     for (passthrough.items, argv) |arg, *ptr| ptr.* = @constCast(arg);
+    if (job) |j| {
+        if (j == .commands and cli.assetOnly(j.commands)) {
+            var bad: []const u8 = "";
+            const parsed = host.agent.flags.parse(argv, &bad) catch {
+                std.debug.print("scene-edit: invalid host flag {s}\n", .{bad});
+                return CommandError.InvalidArg;
+            };
+            var session: AssetSession = .{
+                .catalog = try importer.Catalog.init(a, io, options.roots, options.cache),
+                .journal = .{ .path = options.record, .fixed_hz = parsed.flags.fixed_hz },
+            };
+            defer session.catalog.deinit(null);
+            defer session.journal.deinit();
+            try session.journal.recordInitial(mode, session.catalog.roots);
+            const code = try cli.execute(&session, io, j.commands, agent.replyAsset);
+            try session.journal.save(io);
+            return code;
+        }
+    }
     const rc = host.app.Callbacks(Window).run(@intCast(argv.len), argv.ptr);
     if (exit_code != 0) return exit_code;
     if (rc != 0 and job != null) return cli.report(io, error.HostIoFailure);

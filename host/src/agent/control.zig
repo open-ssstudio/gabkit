@@ -605,6 +605,13 @@ pub const Control = struct {
 
     fn commands(c: *Control, a: *Agent, req: *const protocol.Request) void {
         const selected_name = req.name;
+        if (selected_name) |name| {
+            if (a.findAction(name) == null and !hasName(a.commands[0..a.command_count], name) and
+                !hasName(a.queries[0..a.query_count], name))
+            {
+                return c.failStructured("not_found", "No command or query has that name.", "Use gk-ctl help to list registered commands.");
+            }
+        }
         var r = c.reply(true);
         r.raw(",\"commands\":[");
         var first = true;
@@ -635,6 +642,11 @@ pub const Control = struct {
         };
         r.raw("}");
         r.end();
+    }
+
+    fn hasName(entries: anytype, name: []const u8) bool {
+        for (entries) |entry| if (std.mem.eql(u8, entry.name, name)) return true;
+        return false;
     }
 
     fn matchesName(name: []const u8, selected_name: ?[]const u8) bool {
@@ -701,8 +713,7 @@ pub const Control = struct {
 
     fn failStructured(c: *Control, code: []const u8, message: []const u8, hint: []const u8) void {
         var r = c.reply(false);
-        r.raw(",\"error\":{\"code\":");
-        r.print("{f},\"message\":{f},\"hint\":{f}}}", .{ Json{ .s = code }, Json{ .s = message }, Json{ .s = hint } });
+        r.print(",\"error\":{f},\"code\":{f},\"hint\":{f}", .{ Json{ .s = message }, Json{ .s = code }, Json{ .s = hint } });
         r.end();
     }
 
@@ -1198,7 +1209,7 @@ const Rig = struct {
 
     fn actionReply(_: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
         if (std.mem.eql(u8, args, "{\"fail\":true}")) {
-            try w.writeAll("{\"ok\":false,\"error\":{\"code\":\"rejected\",\"message\":\"cannot apply\"}}");
+            try w.writeAll("{\"ok\":false,\"error\":\"cannot apply\",\"code\":\"rejected\"}");
         } else {
             try w.print("{{\"ok\":true,\"result\":{{\"args\":{s}}}}}", .{args});
         }
@@ -1373,7 +1384,7 @@ test "commands serializes specs and live call merges action envelopes" {
     const failure = c.out[0..c.out_len];
     try std.testing.expect(std.mem.indexOf(u8, failure, "\"id\":8") != null);
     try std.testing.expect(std.mem.indexOf(u8, failure, "\"ok\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, failure, "\"error\":{\"code\":\"rejected\",\"message\":\"cannot apply\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure, "\"error\":\"cannot apply\",\"code\":\"rejected\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, failure, "\"frame\":12") != null);
 
     try a.registerAction("too_big", null, spec, Rig.oversizedAction);
@@ -1391,6 +1402,20 @@ test "commands serializes specs and live call merges action envelopes" {
     try std.testing.expect(std.mem.indexOf(u8, missing, "\"id\":10") != null);
     try std.testing.expect(std.mem.indexOf(u8, missing, "\"code\":\"not_found\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, missing, "gk-ctl help") != null);
+
+    const OldReply = struct { ok: bool, @"error": ?[]const u8 = null };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const legacy = try std.json.parseFromSliceLeaky(OldReply, arena.allocator(), missing, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(!legacy.ok);
+    try std.testing.expect(std.mem.indexOf(u8, legacy.@"error".?, "missing") != null);
+
+    c.out_len = 0;
+    req.name = "TYPO";
+    c.commands(&a, &req);
+    const unknown = try std.json.parseFromSliceLeaky(struct { ok: bool, code: []const u8 }, arena.allocator(), c.out[0..c.out_len], .{ .ignore_unknown_fields = true });
+    try std.testing.expect(!unknown.ok);
+    try std.testing.expectEqualStrings("not_found", unknown.code);
 }
 
 test "pause, step and speed decide how many ticks run" {

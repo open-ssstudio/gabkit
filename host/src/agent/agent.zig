@@ -56,6 +56,7 @@ pub const Agent = struct {
     /// Writes one JSON value, the answer of a `get` over live control. An error fails the `get`.
     pub const QueryFn = *const fn (userdata: ?*anyopaque, w: *std.Io.Writer) anyerror!void;
     /// Writes a complete editor action reply, such as `{"ok":true,"result":...}`.
+    /// Failures use a string `error` with optional sibling `code` and `hint` fields.
     pub const ActionFn = *const fn (userdata: ?*anyopaque, args: []const u8, writer: *std.Io.Writer) anyerror!void;
     pub const Live = enum { running, done, done_next_frame, failed };
 
@@ -579,7 +580,7 @@ pub const Agent = struct {
                 if (a.findAction(c.name)) |action| {
                     var writer: std.Io.Writer = .fixed(a.action_buf);
                     action.run(action.userdata, c.args, &writer) catch |failure| {
-                        a.fail("action \"{s}\" failed: {s}", .{ c.name, @errorName(failure) });
+                        a.fail("action \"{s}\" failed: {s}", .{ c.name, if (failure == error.WriteFailed) "reply_too_large" else @errorName(failure) });
                         return false;
                     };
                     const ok = actionReplyOk(writer.buffered()) orelse {
@@ -1060,7 +1061,7 @@ const Marks = struct {
 const ActionReplies = struct {
     fn run(_: ?*anyopaque, args: []const u8, writer: *std.Io.Writer) anyerror!void {
         if (std.mem.eql(u8, args, "false")) {
-            try writer.writeAll("{\"ok\":false,\"error\":{\"code\":\"rejected\"}}");
+            try writer.writeAll("{\"ok\":false,\"error\":\"cannot apply\",\"code\":\"rejected\"}");
         } else if (std.mem.eql(u8, args, "invalid")) {
             try writer.writeAll("not-json");
         } else {
@@ -1270,6 +1271,18 @@ test "scripted call runs an action and fails when its JSON envelope says ok fals
     try drive(&failed, 10, &seen);
     try std.testing.expectEqual(Agent.Status.failed, failed.status);
     try std.testing.expectEqualStrings("action \"action\" returned ok:false", failed.message());
+
+    var oversized = try testAgent(&ts, ".{ .steps = .{ .{ .call = .{ .name = \"action\" } } } }");
+    defer oversized.deinit();
+    const Big = struct {
+        fn run(_: ?*anyopaque, _: []const u8, out: *std.Io.Writer) !void {
+            try out.splatByteAll(' ', Agent.max_action_reply + 1);
+        }
+    };
+    try oversized.registerAction("action", null, spec, Big.run);
+    seen.clearRetainingCapacity();
+    try drive(&oversized, 10, &seen);
+    try std.testing.expectEqualStrings("action \"action\" failed: reply_too_large", oversized.message());
 
     var invalid = try testAgent(&ts, ".{ .steps = .{ .{ .call = .{ .name = \"action\", .args = \"invalid\" } } } }");
     defer invalid.deinit();

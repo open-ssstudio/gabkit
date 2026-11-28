@@ -1,5 +1,6 @@
 //! Asset roots are indexed for browsing. The selected mesh and its textures bake in place through gk_asset_bake.
 const std = @import("std");
+const CommandError = @import("command-error.zig").CommandError;
 const host = @import("gk_host");
 const bake = @import("gk_asset_bake");
 const gk_assets = @import("gk_assets");
@@ -98,9 +99,44 @@ pub const Catalog = struct {
         return catalog;
     }
 
+    pub fn assetIndex(c: *const Catalog, path: []const u8) !usize {
+        if (path.len == 0) return CommandError.ExpectedAssetPath;
+        var match: ?usize = null;
+        for (c.files.items, 0..) |file, i| {
+            if (std.mem.eql(u8, path, file.path)) return i;
+            if (std.mem.eql(u8, path, file.relative)) {
+                if (match != null) return CommandError.AmbiguousAssetPath;
+                match = i;
+            }
+        }
+        return match orelse CommandError.AssetNotFound;
+    }
+
+    pub fn openAsset(c: *Catalog, path: []const u8) !usize {
+        return c.assetIndex(path) catch |err| switch (err) {
+            CommandError.AssetNotFound => {
+                if (!isGltf(path)) return CommandError.AssetNotFound;
+                const canonical = try Io.Dir.cwd().realPathFileAlloc(c.io, path, c.a);
+                defer c.a.free(canonical);
+                if (!isGltf(canonical)) return CommandError.AssetNotFound;
+                const stat = try Io.Dir.cwd().statFile(c.io, canonical, .{});
+                if (stat.kind != .file) return CommandError.AssetNotFound;
+                return c.assetIndex(canonical) catch |failure| switch (failure) {
+                    CommandError.AssetNotFound => {
+                        const dir = std.fs.path.dirname(canonical) orelse return CommandError.AssetNotFound;
+                        _ = try c.addRoot(dir);
+                        return c.assetIndex(canonical);
+                    },
+                    else => return failure,
+                };
+            },
+            else => return err,
+        };
+    }
+
     /// Appends a root without moving the IDs or invalidating the paths of existing assets.
     pub fn addRoot(c: *Catalog, raw: []const u8) !usize {
-        if (raw.len == 0) return error.InvalidRoot;
+        if (raw.len == 0) return CommandError.InvalidRoot;
         const a = c.a;
         const path = try Io.Dir.cwd().realPathFileAlloc(c.io, raw, a);
         errdefer a.free(path);
@@ -139,6 +175,11 @@ pub const Catalog = struct {
         return index;
     }
 
+    fn isGltf(path: []const u8) bool {
+        const ext = std.fs.path.extension(path);
+        return std.ascii.eqlIgnoreCase(ext, ".glb") or std.ascii.eqlIgnoreCase(ext, ".gltf");
+    }
+
     fn indexRoot(c: *Catalog, path: []const u8, root_index: usize) !void {
         var dir = try std.Io.Dir.cwd().openDir(c.io, path, .{ .iterate = true });
         defer dir.close(c.io);
@@ -146,8 +187,7 @@ pub const Catalog = struct {
         defer walker.deinit();
         while (try walker.next(c.io)) |entry| {
             if (entry.kind != .file) continue;
-            const ext = std.fs.path.extension(entry.basename);
-            if (!std.ascii.eqlIgnoreCase(ext, ".glb") and !std.ascii.eqlIgnoreCase(ext, ".gltf")) continue;
+            if (!isGltf(entry.basename)) continue;
             try c.appendFile(path, entry.path, root_index);
         }
     }
@@ -166,7 +206,7 @@ pub const Catalog = struct {
 
     /// A failed bake can be retried after an input edit or Reload. The baker validates successful content keys.
     pub fn ensureFile(c: *Catalog, index: usize) !*Baked {
-        if (index >= c.files.items.len) return error.NoSuchFile;
+        if (index >= c.files.items.len) return CommandError.NoSuchFile;
         const file = c.files.items[index];
         const state = &c.states[index];
         var arena: std.heap.ArenaAllocator = .init(c.a);
@@ -176,12 +216,12 @@ pub const Catalog = struct {
             error.OutOfMemory => return err,
             else => {
                 try c.reportBake(file.relative, "", err);
-                return error.AssetBakeFailed;
+                return CommandError.AssetBakeFailed;
             },
         };
         if (state.failed == inputs.stamp) {
-            try c.reportBake(file.relative, "last bake failed; edit it or click Reload", error.AssetBakeFailed);
-            return error.AssetBakeFailed;
+            try c.reportBake(file.relative, "last bake failed; edit it or click Reload", CommandError.AssetBakeFailed);
+            return CommandError.AssetBakeFailed;
         }
         var stderr = Io.Writer.Allocating.init(c.a);
         defer stderr.deinit();
@@ -192,7 +232,7 @@ pub const Catalog = struct {
             if (err == error.OutOfMemory) return err;
             try c.reportBake(file.relative, stderr.written(), err);
             state.failed = inputs.stamp;
-            return error.AssetBakeFailed;
+            return CommandError.AssetBakeFailed;
         };
         state.failed = null;
         if (state.baked) |old| if (old.same(&fresh)) return old;
@@ -259,8 +299,8 @@ pub const Catalog = struct {
             .scene_mesh = .{ .path = file.relative, .texture_paths = textures, .context = &receiver, .receive = PackReceiver.receive },
             .identity = baker_identity,
         }, stdout, stderr);
-        if (result.status != .ok) return error.AssetBakeFailed;
-        if (fresh.packWith(gk_assets.idOfPath(file.relative), .mesh) == null) return error.NoMesh;
+        if (result.status != .ok) return CommandError.AssetBakeFailed;
+        if (fresh.packWith(gk_assets.idOfPath(file.relative), .mesh) == null) return CommandError.NoMesh;
     }
 
     const PackReceiver = struct {
@@ -386,3 +426,53 @@ pub const Catalog = struct {
         if (c.roots.len != 0) c.a.free(c.roots);
     }
 };
+
+test "retiring a mesh preserves the texture shared by another loaded mesh" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "models");
+    try tmp.dir.createDirPath(io, "textures");
+    try tmp.dir.writeFile(io, .{ .sub_path = "textures/hero.png", .data = @embedFile("hero.png") });
+    for ([_][]const u8{ "models/a.gltf", "models/b.gltf" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = @embedFile("shared_image.gltf") });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const cache = try std.fs.path.join(a, &.{ root, "cache" });
+    defer a.free(cache);
+
+    const sdl = host.sdl;
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = try gpu.Device.init();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(a, device, .{});
+    defer drawer.deinit();
+
+    var catalog = try Catalog.init(a, io, &.{root}, cache);
+    defer catalog.deinit(&drawer);
+    const first = try catalog.open(0, &drawer);
+    const second = try catalog.open(1, &drawer);
+    try std.testing.expect(first.handle != second.handle);
+    const survivor = catalog.states[1].baked.?;
+    try std.testing.expectEqual(1, survivor.textures.items.len);
+    const key = survivor.textures.items[0];
+    try std.testing.expectEqual(1, catalog.textures.count());
+    try std.testing.expectEqual(2, catalog.textures.get(key).?.refs);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/a.gltf.import.zon", .data = ".{ .pack = \"changed\" }" });
+    _ = try catalog.ensureFile(0);
+    try std.testing.expectEqual(1, catalog.retired.items.len);
+    catalog.discardRetired(0, &drawer);
+    try std.testing.expectEqual(1, catalog.textures.count());
+    try std.testing.expectEqual(1, catalog.textures.get(key).?.refs);
+    try std.testing.expectEqual(second, try catalog.open(1, &drawer));
+
+    survivor.deinit(&catalog, &drawer);
+    a.destroy(survivor);
+    catalog.states[1].baked = null;
+    try std.testing.expectEqual(0, catalog.textures.count());
+}

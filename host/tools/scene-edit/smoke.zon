@@ -30,6 +30,10 @@
         .{ .call = .{ .name = "expect_transform", .args = ".{ .position = .{ 0.5, 0.0, 0.0 }, .rotation = .{ 0.0, 0.0, 0.0 } }" } },
         .{ .key_raw = .{ .code = 122, .mod = 64 } },
         .{ .call = .{ .name = "expect_transform", .args = ".{ .position = .{ 0.0, 0.0, 0.0 }, .rotation = .{ 0.0, 0.0, 0.0 } }" } },
+        // A gizmo rotation near gimbal lock keeps the exact quaternion through commit.
+        .{ .drag = .{ .from = .{ .path = "handles/y" }, .to = .{ .path = "handles/y/89.99" } } },
+        .{ .call = .{ .name = "expect_transform", .args = ".{ .rotation = .{ 0.0, 89.99, 0.0 } }" } },
+        .{ .call = .{ .name = "undo" } },
         // The entered Euler branch survives undo and another edit.
         .{ .tap = .{ .x = 1191, .y = 168 } },
         .{ .text = "120" },

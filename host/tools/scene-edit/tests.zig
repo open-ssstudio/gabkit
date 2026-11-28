@@ -4,6 +4,8 @@ test {
     _ = @import("gizmo.zig");
     _ = @import("picking.zig");
     _ = @import("overlay.zig");
+    _ = @import("agent.zig");
+    _ = @import("command-error.zig");
 }
 
 test "a failed mesh is isolated, cached, and retried after its source changes or Reload" {
@@ -148,3 +150,29 @@ const ImportFixture = struct {
         try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = bytes });
     }
 };
+
+test "opening a missing or non-glTF asset cannot add a catalog root" {
+    var fixture = try ImportFixture.init();
+    defer fixture.deinit();
+    const c = &fixture.catalog;
+    const dir = try fixture.tmp.dir.realPathFileAlloc(c.io, ".", c.a);
+    defer c.a.free(dir);
+    try fixture.tmp.dir.createDirPath(c.io, "directory.glb");
+    try fixture.tmp.dir.writeFile(c.io, .{ .sub_path = "file.txt", .data = "" });
+    for ([_][]const u8{ "missing.glb", "directory.glb", "file.txt" }) |name| {
+        const path = try std.fs.path.join(c.a, &.{ dir, name });
+        defer c.a.free(path);
+        if (std.mem.eql(u8, name, "missing.glb")) {
+            try std.testing.expectError(error.FileNotFound, c.openAsset(path));
+        } else {
+            try std.testing.expectError(error.AssetNotFound, c.openAsset(path));
+        }
+        try std.testing.expectEqual(1, c.roots.len);
+    }
+    try fixture.tmp.dir.writeFile(c.io, .{ .sub_path = "only.GLTF", .data = @embedFile("shared_image.gltf") });
+    const valid = try std.fs.path.join(c.a, &.{ dir, "only.GLTF" });
+    defer c.a.free(valid);
+    const index = try c.openAsset(valid);
+    try std.testing.expectEqualStrings(valid, c.files.items[index].path);
+    try std.testing.expectEqual(2, c.roots.len);
+}

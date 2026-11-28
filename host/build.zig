@@ -830,6 +830,7 @@ pub fn build(b: *std.Build) void {
         .target = scene_host.host.resolved_target.?,
         .optimize = .debug,
         .imports = &.{
+            .{ .name = "gk_ui_controls", .module = scene_host.ui.module("gk_ui_controls") },
             .{ .name = "gk_host", .module = scene_host.host },
             .{ .name = "gk_scene3d", .module = scene_host.gabkit.module("gk_scene3d") },
             .{ .name = "gk_mesh", .module = scene_host.gabkit.module("gk_mesh") },

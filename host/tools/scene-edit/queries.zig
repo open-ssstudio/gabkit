@@ -1,5 +1,6 @@
 //! Structured data queries for the scene editor agent.
 const std = @import("std");
+const CommandError = @import("command-error.zig").CommandError;
 const g3 = @import("gk_scene3d");
 const gk_assets = @import("gk_assets");
 const mesh = @import("gk_mesh");
@@ -16,7 +17,7 @@ pub const Page = struct {
     limit: ?usize = null,
 
     pub fn validate(p: Page) !void {
-        if (p.limit == 0) return error.InvalidArg;
+        if (p.limit == 0) return CommandError.InvalidArg;
     }
 
     pub fn contains(p: Page, index: usize) bool {
@@ -39,7 +40,7 @@ const ObjectData = struct {
     id: model.Id,
     name: []const u8,
     parent: ?model.Id,
-    transform: g3.Trs,
+    transform: TransformData,
     rotation_hint: ?[3]f32,
     components: model.Components,
     path: []const u8,
@@ -73,6 +74,10 @@ fn quat(q: g3.Quat) [4]f32 {
     return .{ q.x, q.y, q.z, q.w };
 }
 
+fn transformData(trs: g3.Trs) TransformData {
+    return .{ .translation = vec3(trs.translation), .rotation = quat(trs.rotation), .scale = vec3(trs.scale) };
+}
+
 fn worldTrs(m: *const model.Model, obj: model.Object, world: g3.Mat4) g3.Trs {
     if (obj.parent == null) return obj.transform;
     const rotation = m.worldRotation(obj);
@@ -101,11 +106,11 @@ fn objectData(m: *const model.Model, a: std.mem.Allocator, obj: model.Object) !O
         .id = obj.id,
         .name = obj.name,
         .parent = obj.parent,
-        .transform = obj.transform,
+        .transform = transformData(obj.transform),
         .rotation_hint = obj.rotation_hint,
         .components = obj.components,
         .path = path,
-        .world_transform = .{ .translation = vec3(trs.translation), .rotation = quat(trs.rotation), .scale = vec3(trs.scale) },
+        .world_transform = transformData(trs),
         .world_matrix = world.m,
         .world_trs_exact = exact,
     };
@@ -122,7 +127,7 @@ fn meshFor(w: anytype, index: usize) !mesh.Mesh {
     const baked = try w.catalog.ensureFile(index);
     if (baked.asset) |loaded| return loaded.mesh;
     const file = w.catalog.files.items[index];
-    const mesh_asset = findMeshAsset(baked, gk_assets.idOfPath(file.relative), .mesh) orelse return error.NoMesh;
+    const mesh_asset = findMeshAsset(baked, gk_assets.idOfPath(file.relative), .mesh) orelse return CommandError.NoMesh;
     return mesh.Mesh.parse(mesh_asset.payload);
 }
 
@@ -158,7 +163,7 @@ fn objectAssetIndex(catalog: *const importer.Catalog, path: model.AssetPath) !us
     for (catalog.files.items, 0..) |file, index| {
         if (file.root == path.root and std.mem.eql(u8, file.relative, path.relative)) return index;
     }
-    return error.NoSuchFile;
+    return CommandError.NoSuchFile;
 }
 
 fn writeSceneObject(json: *Json, m: *const model.Model, a: std.mem.Allocator, obj: model.Object) !void {
@@ -299,7 +304,7 @@ pub fn object(w: anytype, ref: []const u8, out: *Io.Writer) !void {
     var arena: std.heap.ArenaAllocator = .init(w.model.a);
     defer arena.deinit();
     const id = try w.resolveObject(ref);
-    const obj = w.model.get(id) orelse return error.NoSuchObject;
+    const obj = w.model.get(id) orelse return CommandError.NoSuchObject;
     var json: Json = .{ .writer = out };
     try json.beginObject();
     try json.objectField("object");
@@ -331,7 +336,7 @@ pub fn object(w: anytype, ref: []const u8, out: *Io.Writer) !void {
 pub fn asset(w: anytype, path: []const u8, out: *Io.Writer) !void {
     defer w.showDiagnostics();
     const index = try w.openAsset(path);
-    if (index >= w.catalog.files.items.len) return error.NoSuchFile;
+    if (index >= w.catalog.files.items.len) return CommandError.NoSuchFile;
     const file = w.catalog.files.items[index];
     var json: Json = .{ .writer = out };
     try json.beginObject();
@@ -339,12 +344,12 @@ pub fn asset(w: anytype, path: []const u8, out: *Io.Writer) !void {
     try field(&json, "relative", file.relative);
     try field(&json, "root", file.root);
     const baked = w.catalog.ensureFile(index) catch |err| switch (err) {
-        error.AssetBakeFailed => return error.AssetBakeFailed,
+        CommandError.AssetBakeFailed => return CommandError.AssetBakeFailed,
         else => return err,
     };
     try field(&json, "bake_status", "ready");
     const id = gk_assets.idOfPath(file.relative);
-    const mesh_asset = findMeshAsset(baked, id, .mesh) orelse return error.NoMesh;
+    const mesh_asset = findMeshAsset(baked, id, .mesh) orelse return CommandError.NoMesh;
     const data = if (baked.asset) |loaded| loaded.mesh else try mesh.Mesh.parse(mesh_asset.payload);
     try json.objectField("mesh");
     try json.write(try meshStats(w.catalog.a, data));
@@ -377,9 +382,9 @@ pub fn assets(w: anytype, root: ?[]const u8, filter: ?[]const u8, page: Page, ou
             for (w.catalog.roots, 0..) |candidate, i| {
                 if (std.mem.eql(u8, candidate, selector)) break :blk i;
             }
-            return error.NoSuchRoot;
+            return CommandError.NoSuchRoot;
         };
-        if (root_index.? >= w.catalog.roots.len) return error.NoSuchRoot;
+        if (root_index.? >= w.catalog.roots.len) return CommandError.NoSuchRoot;
     }
 
     var json: Json = .{ .writer = out };
@@ -421,7 +426,7 @@ pub fn assets(w: anytype, root: ?[]const u8, filter: ?[]const u8, page: Page, ou
 /// Emit the current view camera and its navigation controls.
 pub fn camera(w: anytype, out: *Io.Writer) !void {
     const camera_value = w.stage.camera();
-    const world = camera_value.view.inverse() orelse return error.InvalidCamera;
+    const world = camera_value.view.inverse() orelse return CommandError.InvalidCamera;
     const eye = world.transformPoint(.zero);
     const direction = w.stage.navigation.focus.sub(eye).normalize(.{ .z = -1 });
     const up = world.transformDir(.unit_y).normalize(.unit_y);

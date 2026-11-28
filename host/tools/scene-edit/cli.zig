@@ -1,5 +1,6 @@
 //! Command-line syntax for the scene editor's shared registry.
 const std = @import("std");
+const CommandError = @import("command-error.zig").CommandError;
 const host = @import("gk_host");
 const agent = @import("agent.zig");
 const Call = host.agent.format.Call;
@@ -151,7 +152,7 @@ pub fn help(io: std.Io, args: []const []const u8) !u8 {
         try agent.help(if (args.len == 0) null else args[0], &reply.writer);
         try reply.writer.writeByte('}');
         break :blk 0;
-    } else try agent.writeError(&reply.writer, error.UnknownCommand);
+    } else try agent.writeError(&reply.writer, CommandError.UnknownCommand);
     try print(io, reply.written());
     return code;
 }
@@ -165,12 +166,19 @@ pub fn report(io: std.Io, err: anyerror) !u8 {
     return code;
 }
 
-pub fn execute(w: anytype, io: std.Io, plan: @FieldType(Job, "commands")) !u8 {
+pub fn assetOnly(plan: @FieldType(Job, "commands")) bool {
+    for (plan.calls) |command| {
+        if (!agent.assetOnly(std.meta.stringToEnum(agent.Name, command.name) orelse return false)) return false;
+    }
+    return true;
+}
+
+pub fn execute(w: anytype, io: std.Io, plan: @FieldType(Job, "commands"), comptime replyFn: anytype) !u8 {
     var reply: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     defer reply.deinit();
     for (plan.calls, 0..) |command, i| {
         reply.clearRetainingCapacity();
-        const code = try agent.reply(w, command.name, command.args, &reply.writer);
+        const code = try replyFn(w, command.name, command.args, &reply.writer);
         if (code != 0 or plan.all_replies or i + 1 == plan.calls.len) try print(io, reply.written());
         if (code != 0) {
             std.debug.print("gk-scene: {s} failed\n", .{command.name});
@@ -181,10 +189,10 @@ pub fn execute(w: anytype, io: std.Io, plan: @FieldType(Job, "commands")) !u8 {
 }
 
 pub fn finishScript(w: anytype, io: std.Io, status: host.agent.Agent.Status) !u8 {
-    if (status == .passed) return execute(w, io, .{ .calls = &.{.{ .name = "scene" }} });
+    if (status == .passed) return execute(w, io, .{ .calls = &.{.{ .name = "scene" }} }, agent.reply);
     if (w.command_error.written().len != 0) {
         try print(io, w.command_error.written());
         return w.command_exit;
     }
-    return report(io, error.ExpectationFailed);
+    return report(io, CommandError.ExpectationFailed);
 }

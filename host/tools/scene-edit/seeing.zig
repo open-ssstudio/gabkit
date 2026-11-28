@@ -1,5 +1,6 @@
 //! Scene-only PNG captures for the scene editor and agent commands.
 const std = @import("std");
+const CommandError = @import("command-error.zig").CommandError;
 const host = @import("gk_host");
 const g3 = @import("gk_scene3d");
 const model = @import("model.zig");
@@ -47,7 +48,7 @@ const max_times: usize = 16;
 
 /// Apply the camera to the editor's persistent navigation state.
 pub fn pose(w: anytype, args: Camera) !void {
-    if (w.model.mode != .@"3d") return error.UnsupportedMode;
+    if (w.model.mode != .@"3d") return CommandError.UnsupportedMode;
     var next = w.stage.navigation;
     try applyCamera(&next, args, .@"3d");
     w.stage.navigation = next;
@@ -55,8 +56,8 @@ pub fn pose(w: anytype, args: Camera) !void {
 
 /// Capture the visible scene without panels, grid, gizmos, or editor selection highlighting.
 pub fn shot(w: anytype, args: Shot) !void {
-    if (args.path.len == 0 or !validSize(args.size)) return error.InvalidArg;
-    if (w.model.mode != .@"3d" and args.camera != null) return error.UnsupportedMode;
+    if (args.path.len == 0 or !validSize(args.size)) return CommandError.InvalidArg;
+    if (w.model.mode != .@"3d" and args.camera != null) return CommandError.UnsupportedMode;
 
     const a = w.stage.a;
     var render_stage = try RenderStage.init(a, &w.stage, args.size, true);
@@ -74,24 +75,24 @@ pub fn shot(w: anytype, args: Shot) !void {
 /// Render an isolated asset or object over an orbit and optional animation-time rows.
 pub fn turntable(w: anytype, args: Turntable) !void {
     if (args.ref.len == 0 or args.path.len == 0 or args.views == 0 or args.views > max_views or args.times.len > max_times)
-        return error.InvalidArg;
-    if (w.model.mode != .@"3d") return error.UnsupportedMode;
-    for (args.times) |time| if (!std.math.isFinite(time) or time < 0) return error.InvalidArg;
-    if (args.clip) |clip| if (clip.len == 0) return error.InvalidArg;
+        return CommandError.InvalidArg;
+    if (w.model.mode != .@"3d") return CommandError.UnsupportedMode;
+    for (args.times) |time| if (!std.math.isFinite(time) or time < 0) return CommandError.InvalidArg;
+    if (args.clip) |clip| if (clip.len == 0) return CommandError.InvalidArg;
 
     const object_id: ?model.Id = w.resolveObject(args.ref) catch |err| switch (err) {
-        error.NoSuchObject => null,
+        CommandError.NoSuchObject => null,
         else => return err,
     };
     const a = w.stage.a;
     const views: usize = @intCast(args.views);
     const rows_count: usize = if (args.times.len == 0) 1 else args.times.len;
-    const cell_count = std.math.mul(usize, views, rows_count) catch return error.InvalidArg;
+    const cell_count = std.math.mul(usize, views, rows_count) catch return CommandError.InvalidArg;
     const sheet_size = [2]u32{
-        std.math.mul(u32, args.views, turntable_cell[0]) catch return error.InvalidArg,
-        std.math.mul(u32, @intCast(rows_count), turntable_cell[1] + label_height) catch return error.InvalidArg,
+        std.math.mul(u32, args.views, turntable_cell[0]) catch return CommandError.InvalidArg,
+        std.math.mul(u32, @intCast(rows_count), turntable_cell[1] + label_height) catch return CommandError.InvalidArg,
     };
-    if (!validSize(sheet_size) or cell_count > max_views * max_times) return error.InvalidArg;
+    if (!validSize(sheet_size) or cell_count > max_views * max_times) return CommandError.InvalidArg;
 
     var render_stage = try RenderStage.init(a, &w.stage, turntable_cell, false);
     defer render_stage.deinit();
@@ -101,17 +102,17 @@ pub fn turntable(w: anytype, args: Turntable) !void {
     var bounds: g3.Aabb = undefined;
     var animation: ?*stage_mod.Pose = null;
     if (object_id) |id| {
-        const object = w.model.get(id) orelse return error.NoSuchObject;
-        const component = object.components.mesh orelse return error.NoMesh;
+        const object = w.model.get(id) orelse return CommandError.NoSuchObject;
+        const component = object.components.mesh orelse return CommandError.NoMesh;
         var visual = try objectVisual(w, a, id, component);
         errdefer visual.deinit(a);
-        bounds = visual.bounds(w.model.world(object)) orelse return error.NoMesh;
+        bounds = visual.bounds(w.model.world(object)) orelse return CommandError.NoMesh;
         try render_stage.stage.visuals.put(a, id, visual);
         visual.pose = null;
         animation = if (render_stage.stage.visuals.getPtr(id).?.pose) |*p| p else null;
         render_stage.stage.isolated = id;
     } else {
-        const index = w.assetIndex(args.ref) catch try w.openAsset(args.ref);
+        const index = try w.openAsset(args.ref);
         if (w.stage.preview_index == index and w.stage.preview != null) {
             var visual = try cloneVisual(a, &w.stage.preview.?);
             errdefer visual.deinit(a);
@@ -125,23 +126,23 @@ pub fn turntable(w: anytype, args: Turntable) !void {
             visual.pose = null;
         }
         const visual = &render_stage.stage.preview.?;
-        bounds = visual.bounds(.identity) orelse return error.NoMesh;
+        bounds = visual.bounds(.identity) orelse return CommandError.NoMesh;
         animation = if (visual.pose) |*p| p else null;
         scene_model.objects.clearRetainingCapacity();
     }
 
     if (args.clip != null or args.times.len != 0) {
-        const pose_state = animation orelse return error.NoAnimation;
-        if (pose_state.items.len == 0) return error.NoAnimation;
+        const pose_state = animation orelse return CommandError.NoAnimation;
+        if (pose_state.items.len == 0) return CommandError.NoAnimation;
     }
     if (args.clip) |name| {
-        const pose_state = animation orelse return error.NoAnimation;
+        const pose_state = animation orelse return CommandError.NoAnimation;
         for (pose_state.items, 0..) |item, i| {
             if (std.mem.eql(u8, item, name)) {
                 pose_state.clip = i;
                 break;
             }
-        } else return error.NoSuchClip;
+        } else return CommandError.NoSuchClip;
     } else if (animation) |pose_state| {
         pose_state.clip = 0;
     }
@@ -195,7 +196,7 @@ fn objectVisual(w: anytype, a: A, id: model.Id, component: model.Mesh) !Visual {
             break;
         }
     }
-    const asset_index = index orelse return error.AssetNotFound;
+    const asset_index = index orelse return CommandError.AssetNotFound;
     const loaded = try w.stage.load(&w.catalog, &w.drawer, asset_index);
     return Visual.init(a, loaded);
 }
@@ -266,14 +267,14 @@ fn cloneVisual(a: A, source: *const Visual) !Visual {
 
 fn applyCamera(navigation: *nav.Navigation, settings: Camera, mode: model.Mode) !void {
     if (settings.eye != null or settings.target != null) {
-        const eye = settings.eye orelse return error.InvalidCamera;
-        const target = settings.target orelse return error.InvalidCamera;
+        const eye = settings.eye orelse return CommandError.InvalidCamera;
+        const target = settings.target orelse return CommandError.InvalidCamera;
         if (settings.preset != null or settings.yaw != null or settings.pitch != null or settings.distance != null)
-            return error.InvalidCamera;
-        if (!finite3(eye) or !finite3(target)) return error.InvalidCamera;
+            return CommandError.InvalidCamera;
+        if (!finite3(eye) or !finite3(target)) return CommandError.InvalidCamera;
         const back = V.init(eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]);
         const distance = back.length();
-        if (!std.math.isFinite(distance) or distance <= 1e-4) return error.InvalidCamera;
+        if (!std.math.isFinite(distance) or distance <= 1e-4) return CommandError.InvalidCamera;
         navigation.focus = V.init(target[0], target[1], target[2]);
         navigation.pose = .perspective;
         navigation.distance = distance;
@@ -294,14 +295,14 @@ fn applyCamera(navigation: *nav.Navigation, settings: Camera, mode: model.Mode) 
         },
     };
     if (settings.yaw != null or settings.pitch != null) {
-        if (settings.yaw) |yaw| if (!std.math.isFinite(yaw)) return error.InvalidCamera;
-        if (settings.pitch) |pitch| if (!std.math.isFinite(pitch) or pitch <= -89.5 or pitch >= 89.5) return error.InvalidCamera;
+        if (settings.yaw) |yaw| if (!std.math.isFinite(yaw)) return CommandError.InvalidCamera;
+        if (settings.pitch) |pitch| if (!std.math.isFinite(pitch) or pitch <= -89.5 or pitch >= 89.5) return CommandError.InvalidCamera;
         if (navigation.pose != .perspective and navigation.pose != .iso) navigation.snap(mode, .perspective);
         if (settings.yaw) |yaw| navigation.yaw = degrees(yaw);
         if (settings.pitch) |pitch| navigation.pitch = degrees(pitch);
     }
     if (settings.distance) |distance| {
-        if (!std.math.isFinite(distance) or distance <= 0) return error.InvalidCamera;
+        if (!std.math.isFinite(distance) or distance <= 0) return CommandError.InvalidCamera;
         if (navigation.pose == .perspective) {
             navigation.distance = distance;
         } else {
