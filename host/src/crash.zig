@@ -425,9 +425,13 @@ const Signals = struct {
                 stack_thread = linux.gettid();
             }
         }
-        if (linux.sigaltstack(&.{ .sp = &alternate, .size = alternate.len, .flags = 0 }, &old_stack) != 0)
-            return error.CrashSignalStack;
-        stack_installed = true;
+        if (linux.sigaltstack(null, &old_stack) != 0) return error.CrashSignalStack;
+        // Preserve a larger stack installed by Zig for the handler we chain to.
+        if (old_stack.flags & linux.SS.DISABLE != 0 or old_stack.size < alternate.len) {
+            if (linux.sigaltstack(&.{ .sp = &alternate, .size = alternate.len, .flags = 0 }, null) != 0)
+                return error.CrashSignalStack;
+            stack_installed = true;
+        }
         errdefer restore();
         var mask: std.c.sigset_t = undefined;
         _ = std.c.sigemptyset(&mask);
