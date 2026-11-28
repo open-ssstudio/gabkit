@@ -1,4 +1,4 @@
-//! The ground fog's sampled 3D field and blue-noise threshold tile. Built at prepare/ensure.
+//! The ground fog's sampled 3D field and blue-noise threshold tile. Built by explicit preparation.
 const std = @import("std");
 const Rng = @import("gk_rng").Rng;
 
@@ -16,7 +16,7 @@ pub fn bake(a: std.mem.Allocator, out: [][4]u8) !void {
     defer a.free(field);
     @memset(field, 0.5);
     var rng = Rng.init(0x64657461696c);
-    // An 8 m period puts the three octaves at 1.6, 0.73 and 0.35 m.
+    // At 8 m per atlas tile, the three octaves are 1.6, 0.73 and 0.35 m across before tilting.
     for ([_]usize{ 5, 11, 23 }, [_]f32{ 0.36, 0.21, 0.12 }) |cells, weight| {
         const lattice = try a.alloc(f32, cells * cells * cells);
         defer a.free(lattice);

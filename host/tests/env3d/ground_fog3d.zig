@@ -7,6 +7,7 @@
 const std = @import("std");
 const host = @import("gk_host");
 const env = @import("../../src/env3d/ground_fog.zig");
+const atlas = @import("../../src/env3d/fog_detail.zig");
 const sim_field = @import("../../src/env3d/field3d.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
@@ -131,20 +132,25 @@ fn floorScene(cam: g3.Camera, list: []const gpu.Instance3d, fog: ?Fog) gpu.Scene
     return withFog(.{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = dark, .instances = list }, fog);
 }
 
-fn fogV2Camera(x: f32) g3.Camera {
+fn fogV2Camera(x: f32, z: f32) g3.Camera {
     var cam = g3.Camera.ortho(5, 1, 0.1, 100, .metal);
-    cam.lookAt(Vec3.init(x, 5.736, 8.192), Vec3.init(x, 0, 0), Vec3.unit_y);
+    cam.lookAt(Vec3.init(x, 5.736, 8.192 + z), Vec3.init(x, 0, z), Vec3.unit_y);
     return cam;
+}
+
+fn prepareDetail(rig: *Rig) !void {
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .detail = true, .viewport = .{ size, size } });
 }
 
 test "v2 billows change the fog at fixed coverage" {
     const rig = try Rig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
     const floor = try floorMesh(rig);
     const list = [_]gpu.Instance3d{.{ .mesh = floor }};
     var f = solidFog();
     f.density = 0.7;
-    const scene = floorScene(fogV2Camera(0), &list, f);
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
     const plain = try shoot(rig, scene);
     fogOf(&scene).billow_strength = 0.8;
     const billows = try shoot(rig, scene);
@@ -156,6 +162,7 @@ test "v2 billows change the fog at fixed coverage" {
 test "v2 billow frames are byte-identical when repeated at the same time" {
     const rig = try Rig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
     const floor = try floorMesh(rig);
     const list = [_]gpu.Instance3d{.{ .mesh = floor }};
     var f = solidFog();
@@ -163,7 +170,7 @@ test "v2 billow frames are byte-identical when repeated at the same time" {
     f.wind = .{ 0, 0 };
     f.coverage_drift = .{ 0, 0 };
     f.billow_strength = 0.8;
-    const scene = floorScene(fogV2Camera(0), &list, f);
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
     const first = try shoot(rig, scene);
     fogOf(&scene).time += 4;
     try testing.expect(!sameShot(&first, &try shoot(rig, scene)));
@@ -184,7 +191,7 @@ test "v2 contact fade reduces the fog discontinuity at raised scene depth" {
     };
     var f = solidFog();
     f.density = 5;
-    const scene = floorScene(fogV2Camera(0), &list, f);
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
     const hard = try shoot(rig, scene);
     fogOf(&scene).contact_fade = 2;
     const soft = try shoot(rig, scene);
@@ -195,13 +202,14 @@ test "v2 contact fade reduces the fog discontinuity at raised scene depth" {
 test "v2 dither is visible and stays fixed at a static world-pixel origin" {
     const rig = try Rig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
     const floor = try floorMesh(rig);
     const list = [_]gpu.Instance3d{.{ .mesh = floor }};
     var f = solidFog();
     f.density = 0.3;
     f.wind = .{ 0, 0 };
     f.coverage_drift = .{ 0, 0 };
-    var scene = floorScene(fogV2Camera(0), &list, f);
+    var scene = floorScene(fogV2Camera(0, 0), &list, f);
     const plain = try shoot(rig, scene);
     fogOf(&scene).alpha_dither = 1;
     fogOf(&scene).world_pixel_origin = .{ 27, -31 };
@@ -211,18 +219,269 @@ test "v2 dither is visible and stays fixed at a static world-pixel origin" {
     try testing.expect(sameShot(&dithered, &try shoot(rig, scene)));
     fogOf(&scene).world_pixel_origin = .{ 28, -31 };
     try testing.expect(!sameShot(&dithered, &try shoot(rig, scene)));
-    scene.camera = fogV2Camera(5.0 / @as(f32, @floatFromInt(size)));
+    scene.camera = fogV2Camera(5.0 / @as(f32, @floatFromInt(size)), 0);
     const moved = try shoot(rig, scene);
-    var agreement: usize = 0;
-    for (0..size) |y| for (0..size - 1) |x| {
-        agreement += @intFromBool(at(&moved, x, y)[0] == at(&dithered, x + 1, y)[0]);
-    };
-    try testing.expect(agreement > size * (size - 1) * 98 / 100);
+    try expectDitherPan(&dithered, &moved, 1, 0);
 
     // An already-warmed atlas does not change a fog with its knobs off.
     fogOf(&scene).* = f;
-    scene.camera = fogV2Camera(0);
+    scene.camera = fogV2Camera(0, 0);
     try testing.expect(sameShot(&plain, &try shoot(rig, scene)));
+}
+
+test "v2 contact fade preserves the opacity of wisps over open ground" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.coverage_cutoff = 1;
+    f.density = 2;
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const bare = try shoot(rig, scene);
+    fogOf(&scene).wisps = 1;
+    const visible = try shoot(rig, scene);
+    try testing.expect(total(&visible) > total(&bare) + 10_000);
+    fogOf(&scene).contact_fade = 0.65;
+    try testing.expect(sameShot(&visible, &try shoot(rig, scene)));
+}
+
+test "v2 self-shading darkens creases at fixed height and density" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.density = 0.65;
+    f.hill_scale = 0.001;
+    var scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const plain = try shoot(rig, scene);
+    fogOf(&scene).self_shading = 1;
+    const shaded = try shoot(rig, scene);
+    try testing.expect(total(&plain) > total(&shaded) + 20_000);
+
+    // The billow normals should respond to a change in sun direction even on a nearly flat macro layer.
+    fogOf(&scene).lighting = 1;
+    scene.lighting.sun = .{ .direction = .{ 1, -0.3, 0 }, .intensity = 1 };
+    const shaded_left = try shoot(rig, scene);
+    fogOf(&scene).self_shading = 0;
+    const flat_left = try shoot(rig, scene);
+    scene.lighting.sun.?.direction[0] = -1;
+    const flat_right = try shoot(rig, scene);
+    fogOf(&scene).self_shading = 1;
+    const shaded_right = try shoot(rig, scene);
+    var flat_delta: u64 = 0;
+    var shaded_delta: u64 = 0;
+    for (0..size * size) |i| {
+        flat_delta += @abs(@as(i16, flat_left[i * 4]) - flat_right[i * 4]);
+        shaded_delta += @abs(@as(i16, shaded_left[i * 4]) - shaded_right[i * 4]);
+    }
+    try testing.expect(shaded_delta > flat_delta + 20_000);
+}
+
+test "v2 edge erosion takes opacity out of a thin bank" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.density = 0.65;
+    f.coverage_softness = 1;
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const plain = try shoot(rig, scene);
+    fogOf(&scene).edge_erosion = 1;
+    const eroded = try shoot(rig, scene);
+    try testing.expect(total(&plain) > total(&eroded) + 20_000);
+}
+
+test "v2 wisps add visible fog in the gaps between banks" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.coverage_cutoff = 1;
+    f.density = 0.8;
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const plain = try shoot(rig, scene);
+    fogOf(&scene).wisps = 1;
+    const wisps = try shoot(rig, scene);
+    try testing.expect(total(&wisps) > total(&plain) + 10_000);
+}
+
+test "v2 billows and ribbons differ across their atlas periods" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.radius = 32;
+    f.edge_softness = 1;
+    f.density = 0.65;
+    f.hill_scale = 0.001;
+    // Measure each feature's signed pixel delta relative to the macro fog at the same location.
+    inline for (.{ "billow_strength", "wisps" }, .{ 8, 4 }) |knob, period| {
+        f.coverage_cutoff = if (period == 4) 1 else 0;
+        f.wind = .{ 0, 1 };
+        var scene = floorScene(fogV2Camera(0, 0), &list, f);
+        const near_plain = try shoot(rig, scene);
+        @field(fogOf(&scene), knob) = 1;
+        const near_detail = try shoot(rig, scene);
+        scene.camera = fogV2Camera(period, 0);
+        @field(fogOf(&scene), knob) = 0;
+        const far_plain = try shoot(rig, scene);
+        @field(fogOf(&scene), knob) = 1;
+        const far_detail = try shoot(rig, scene);
+        var changed: usize = 0;
+        for (0..size * size) |i| {
+            const near = @as(i16, near_detail[i * 4]) - near_plain[i * 4];
+            const far = @as(i16, far_detail[i * 4]) - far_plain[i * 4];
+            changed += @intFromBool(@abs(near - far) > 8);
+        }
+        try testing.expect(changed > size * size / 8);
+
+        // A snapped grid translation across the same patch preserves the world-space field.
+        fogOf(&scene).center[0] += period;
+        fogOf(&scene).center[1] += 2;
+        const recentered = try shoot(rig, scene);
+        var stable: usize = 0;
+        for (0..size * size) |i| {
+            stable += @intFromBool(@abs(@as(i16, recentered[i * 4]) - far_detail[i * 4]) <= 1);
+        }
+        try testing.expect(stable > size * size * 99 / 100);
+    }
+}
+
+fn expectDitherPan(before: *const Shot, after: *const Shot, dx: usize, dy: usize) !void {
+    var agreement: usize = 0;
+    for (0..size - dy) |y| for (0..size - dx) |x| {
+        agreement += @intFromBool(at(after, x, y)[0] == at(before, x + dx, y + dy)[0]);
+    };
+    try testing.expect(agreement > (size - dx) * (size - dy) * 98 / 100);
+}
+
+test "v2 orthographic pan anchors dither when world_pixel_origin is null" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.density = 0.3;
+    var scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const plain = try shoot(rig, scene);
+    fogOf(&scene).alpha_dither = 1;
+    const before = try shoot(rig, scene);
+    try testing.expect(!sameShot(&plain, &before));
+    const pixel = 5.0 / @as(f32, @floatFromInt(size));
+    scene.camera = fogV2Camera(pixel, pixel / 0.5736);
+    try expectDitherPan(&before, &try shoot(rig, scene), 1, 1);
+}
+
+test "v2 explicit world-pixel origin anchors dither under a vertical pan" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.density = 0.3;
+    f.alpha_dither = 1;
+    f.world_pixel_origin = .{ 27, -31 };
+    var scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const before = try shoot(rig, scene);
+    // One vertical pixel on the 35-degree view, projected from a translation in world z.
+    scene.camera = fogV2Camera(0, 5.0 / @as(f32, @floatFromInt(size)) / 0.5736);
+    fogOf(&scene).world_pixel_origin.?[1] += 1;
+    try expectDitherPan(&before, &try shoot(rig, scene), 0, 1);
+}
+
+test "v2 dither cannot round discarded alpha into visible speckles" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.density = 0.001;
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const plain = try shoot(rig, scene);
+    fogOf(&scene).alpha_dither = 1;
+    try testing.expect(sameShot(&plain, &try shoot(rig, scene)));
+}
+
+test "v2 unprepared detail turns on only after explicit prewarm" {
+    var allocations = testing.FailingAllocator.init(testing.allocator, .{});
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    rig.fx.a = allocations.allocator();
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.density = 0.65;
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const plain = try shoot(rig, scene);
+    const textures = gpu.gpu_counters.textures_created;
+    const alloc_count = allocations.allocations;
+    fogOf(&scene).billow_strength = 1;
+    fogOf(&scene).alpha_dither = 1;
+    try testing.expect(sameShot(&plain, &try shoot(rig, scene)));
+    try testing.expectEqual(textures, gpu.gpu_counters.textures_created);
+    try testing.expectEqual(alloc_count, allocations.allocations);
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).detail_unprepared);
+    try prepareDetail(rig);
+    try testing.expect(!sameShot(&plain, &try shoot(rig, scene)));
+    try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).detail_unprepared);
+}
+
+test "v2 atlas creation and upload failures leave plain fog and count failed prepares" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.density = 0.65;
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const plain = try shoot(rig, scene);
+    fogOf(&scene).billow_strength = 1;
+    for ([_]*u32{ &gpu.Health.inject_create_failures, &gpu.Health.inject_transfer_failures }, 1..) |inject, failure| {
+        {
+            gpu.Health.quiet = true;
+            defer gpu.Health.quiet = false;
+            inject.* = 1;
+            defer inject.* = 0;
+            try prepareDetail(rig);
+            try testing.expectEqual(@as(u32, 0), inject.*);
+        }
+        try testing.expectEqual(@as(u32, @intCast(failure)), rig.fx.stats(&rig.drawer).detail_prepare_failures);
+        try testing.expect(sameShot(&plain, &try shoot(rig, scene)));
+        try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).detail_unprepared);
+        try testing.expectEqual(@as(u32, @intCast(failure)), rig.fx.stats(&rig.drawer).detail_prepare_failures);
+    }
+    try prepareDetail(rig);
+    try testing.expect(!sameShot(&plain, &try shoot(rig, scene)));
+    try testing.expectEqual(@as(u32, 2), rig.fx.stats(&rig.drawer).detail_prepare_failures);
+}
+
+test "v2 detail atlas bakes to the same hash twice" {
+    const pixels = try testing.allocator.alloc([4]u8, atlas.width * atlas.height);
+    defer testing.allocator.free(pixels);
+    var first: [32]u8 = undefined;
+    var second: [32]u8 = undefined;
+    try atlas.bake(testing.allocator, pixels);
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(pixels), &first, .{});
+    @memset(pixels, .{ 42, 42, 42, 42 });
+    try atlas.bake(testing.allocator, pixels);
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(pixels), &second, .{});
+    try testing.expectEqual(first, second);
+}
+
+test "v2 detail atlas thresholds contain each byte four times" {
+    const pixels = try testing.allocator.alloc([4]u8, atlas.width * atlas.height);
+    defer testing.allocator.free(pixels);
+    try atlas.bake(testing.allocator, pixels);
+    var histogram: [256]u16 = @splat(0);
+    for (0..atlas.dither_size) |y| for (0..atlas.dither_size) |x| {
+        histogram[pixels[y * atlas.width + x][3]] += 1;
+    };
+    for (histogram) |count| try testing.expectEqual(@as(u16, 4), count);
 }
 
 test "v2 settings sanitize non-finite values and clamp gains" {
@@ -1020,6 +1279,38 @@ test "a light inside the fog brightens it nearby with light_glow, and nothing ch
     const dim = try shoot(rig, withLights(floorScene(cam, &list, less), &lamps));
     try testing.expect(lift(&dim, &off_gain, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
     try testing.expect(lift(&glow, &dim, mid - 8, mid - 8, mid + 8, mid + 8) > 0);
+}
+
+test "v2 light bowls brighten nearby fog and keep the first lamp at capacity" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .fx = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var lamps: [env.fog_max_lights + 1]gpu.Light3d = @splat(lamp(7, 0.5, 0, 2, 4));
+    lamps[0] = lamp(0, 0.5, 0, 2, 0.3);
+    var f = glowFog();
+    f.light_glow = 0;
+    const scene = withLights(floorScene(topDown(), &list, f), &lamps);
+    const plain = try shoot(rig, scene);
+    const just_first = withLights(scene, lamps[0..1]);
+    try testing.expect(sameShot(&plain, &try shoot(rig, just_first)));
+    fogOf(&scene).light_bowls = 1;
+    const single_bowl = try shoot(rig, just_first);
+    try testing.expect(lift(&single_bowl, &plain, 56, 56, 72, 72) > 500);
+    const ranked = try shoot(rig, scene);
+    try testing.expect(sameShot(&plain, &ranked));
+    fogOf(&scene).prioritize_first_light = true;
+    const bowls = try shoot(rig, scene);
+    try testing.expect(sameShot(&bowls, &single_bowl));
+    try testing.expectEqual(@as(i64, 0), lift(&bowls, &plain, 0, 0, 12, 12));
+    try testing.expectEqual(@as(u32, env.fog_max_lights), rig.fx.stats(&rig.drawer).lights_selected);
+
+    fogOf(&scene).carvers[0] = .{ .x = 0, .z = 0, .radius = 2, .strength = 0.47 };
+    fogOf(&scene).carver_count = 1;
+    const rim = try shoot(rig, just_first);
+    fogOf(&scene).light_bowls = 0;
+    const plain_carve = try shoot(rig, just_first);
+    try testing.expect(lift(&rim, &plain_carve, 56, 56, 72, 72) > 2 * lift(&single_bowl, &plain, 56, 56, 72, 72));
 }
 
 test "an FX prepare failure draws plain fog once per scene until the target format changes" {

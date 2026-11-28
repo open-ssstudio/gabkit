@@ -129,7 +129,7 @@ pub const GroundFog3d = struct {
     wisps: f32 = 0,
     /// Extra in-scatter at local lights and around partial carves (0 to 1). Respects `glow_max`.
     light_bowls: f32 = 0,
-    /// Fade over this depth difference along the view ray (metres, 0 to 10).
+    /// Fade over this depth difference along the view ray at surfaces above the fog base (metres, 0 to 10).
     contact_fade: f32 = 0,
     /// Weight of blue-noise alpha quantization before post-processing (0 to 1).
     alpha_dither: f32 = 0,
@@ -206,12 +206,12 @@ pub const GroundFogHint = struct {
     /// The world target's size in physical pixels (`Drawer.worldPixels`; 0: unknown): when set, the readable depth texture the fog samples
     /// is built for that size now, so the first fogged frame creates no texture. A size not warmed here is built by the first frame that has it.
     viewport: [2]u32 = .{ 0, 0 },
-    /// Whether scenes will use the flow or the lights in the fog (`GroundFog3d.flow`, `light_diffuse`, `light_glow`): their pipelines are
+    /// Whether scenes will use flow or fog lighting (`GroundFog3d.flow`, `light_diffuse`, `light_glow`, `light_bowls`): their pipelines are
     /// built now too (with the sun-shadow one when `shadows`). Without it they are built by the first frame that needs them, at the frame boundary.
     fx: bool = false,
     /// Pre-warm the variant for `GroundFog3d.light_shadows > 0` and its FX fallback (FX-lit also when `shadows` is true).
     shafts: bool = false,
-    /// Pre-warm the texture used for billows, self-shading, erosion, wisps and alpha dither.
+    /// Prepare the texture used for billows, self-shading, erosion, wisps and alpha dither. Those features stay off until it is ready.
     detail: bool = false,
 };
 
@@ -659,6 +659,8 @@ pub const Stats = struct {
     shaft_scenes: u32 = 0,
     shadow_lights_selected: u32 = 0,
     fx_prepare_failures: u32 = 0,
+    /// Scenes this frame whose requested texture-driven detail could not draw because the atlas was unavailable.
+    detail_unprepared: u32 = 0,
     /// Lifetime count of failed detail-atlas builds. A detail prewarm retries the upload.
     detail_prepare_failures: u32 = 0,
 };
@@ -679,8 +681,7 @@ pub const GroundFogEffect = struct {
     grids: [gfog_max_grids]Grid = @splat(.{}),
     noise: ?*sdl.SDL_GPUTexture = null,
     detail: ?*sdl.SDL_GPUTexture = null,
-    want_detail: bool = false,
-    detail_failed: bool = false,
+    preparing_detail: bool = false,
     zero: ?*sdl.SDL_GPUTexture = null,
     /// Repeat and clamp, both linear.
     samplers: [2]?*sdl.SDL_GPUSampler = @splat(null),
@@ -746,10 +747,7 @@ pub const GroundFogEffect = struct {
         g.mask |= if (hint.shadows) 3 else 1;
         if (hint.fx or hint.shafts) g.mask |= if (hint.shadows) 12 else 4;
         if (hint.shafts) g.mask |= shaft_bit;
-        if (hint.detail) {
-            g.want_detail = true;
-            g.detail_failed = false;
-        }
+        g.preparing_detail = hint.detail;
         var n: usize = 0;
         for (hint.resolutions) |r| {
             if (n == g.wanted.len) break;
@@ -759,6 +757,7 @@ pub const GroundFogEffect = struct {
         g.preparing = true;
         defer {
             g.preparing = false;
+            g.preparing_detail = false;
             g.wanted = @splat(0);
         }
         try drawer.prepareSceneEffect(g, ensure, hint.viewport);
@@ -825,12 +824,22 @@ pub const GroundFogEffect = struct {
     /// The settings sanitised and turned into the fog pass's uniform (the target's size and the lit fields are filled at draw).
     fn accept(owner: *anyopaque, settings: *const anyopaque, p: *const hooks.SceneParams, out: hooks.PayloadWriter) anyerror!?hooks.Needs {
         const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
-        const f = @as(*const GroundFog3d, @ptrCast(@alignCast(settings))).sanitized();
+        var f = @as(*const GroundFog3d, @ptrCast(@alignCast(settings))).sanitized();
         if (!(f.density > 0 and f.fog_height > 0)) return null;
         const st = g.count(p.frame);
         const ordinal = st.scenes;
         if (ordinal >= 64 and ordinal % 64 == 0) try g.drawn_overflow.append(g.a, 0);
         st.scenes += 1;
+        var spatial_detail = f.billow_strength > 0 or f.self_shading > 0 or f.edge_erosion > 0 or f.wisps > 0;
+        if (g.detail == null and (spatial_detail or f.alpha_dither > 0)) {
+            st.detail_unprepared += 1;
+            spatial_detail = false;
+            f.billow_strength = 0;
+            f.self_shading = 0;
+            f.edge_erosion = 0;
+            f.wisps = 0;
+            f.alpha_dither = 0;
+        }
         const t: f64 = f.time;
         const seed: f64 = @floatFromInt(f.seed % 65536);
         const size = f.radius * 2;
@@ -874,26 +883,31 @@ pub const GroundFogEffect = struct {
         };
         rec.frag.detail = .{ f.billow_strength, f.self_shading, f.edge_erosion, f.wisps };
         rec.frag.finish = .{ f.contact_fade, f.light_bowls, f.alpha_dither, 0 };
-        const spatial_detail = f.billow_strength > 0 or f.self_shading > 0 or f.edge_erosion > 0 or f.wisps > 0;
-        g.want_detail = g.want_detail or spatial_detail or f.alpha_dither > 0;
         if (spatial_detail) {
-            // The shader works in disc-relative coordinates. Reduce the translation and the time phases before the f32 conversion.
+            // Tilt both sampling planes through the atlas slices. Reduce the world term on the CPU so grid snaps
+            // preserve the field and the fragment needs only disc-relative coordinates.
+            const tilt: [2]f32 = .{ 0.03137, 0.04791 };
+            const world_phase = @as(f64, origin[0]) * tilt[0] + @as(f64, origin[1]) * tilt[1];
+            rec.frag.pixel[2..4].* = tilt;
             rec.frag.detail_phase = .{
                 @floatCast(@mod(@as(f64, origin[0]) / 8 + seed * 0.1439, 1)),
                 @floatCast(@mod(@as(f64, origin[1]) / 8 + seed * 0.3967, 1)),
-                @floatCast(@mod(t * f.morph_speed * 0.25 + seed * 0.5179, 1)),
-                @floatCast(@mod(t * f.morph_speed * 0.16 + seed * 0.6299, 1)),
+                @floatCast(@mod(world_phase + t * f.morph_speed * 0.25 + seed * 0.5179, 1)),
+                0,
             };
             if (f.edge_erosion > 0 or f.wisps > 0) {
                 const speed = @sqrt(f.wind[0] * f.wind[0] + f.wind[1] * f.wind[1]);
-                const ax: f64 = if (speed > 0) f.wind[0] / speed else 1;
-                const az: f64 = if (speed > 0) f.wind[1] / speed else 0;
+                const ax: f32 = if (speed > 0) f.wind[0] / speed else 1;
+                const az: f32 = if (speed > 0) f.wind[1] / speed else 0;
+                const along = @as(f64, ax) * origin[0] + @as(f64, az) * origin[1];
+                const across = -@as(f64, az) * origin[0] + @as(f64, ax) * origin[1];
                 rec.frag.ribbon = .{
-                    @floatCast(ax),
-                    @floatCast(az),
-                    @floatCast(@mod((ax * origin[0] + az * origin[1]) / 18 - @as(f64, speed) * t * 0.35, 1)),
-                    @floatCast(@mod((-az * origin[0] + ax * origin[1]) / 4 + seed * 0.3197, 1)),
+                    ax,
+                    az,
+                    @floatCast(@mod(along / 18 - @as(f64, speed) * t * 0.35, 1)),
+                    @floatCast(@mod(across / 4 + seed * 0.3197, 1)),
                 };
+                rec.frag.detail_phase[3] = @floatCast(@mod(along * tilt[0] + across * tilt[1] + t * f.morph_speed * 0.16 + seed * 0.6299, 1));
             }
         }
         if (f.field) |fl| {
@@ -1042,10 +1056,9 @@ pub const GroundFogEffect = struct {
             g.zero = zero;
             g.samplers = .{ repeat, clamped };
         }
-        if (g.want_detail and g.detail == null and !g.detail_failed) {
+        if (g.preparing_detail and g.detail == null) {
             g.detail = g.makeDetail(device) catch null;
-            g.detail_failed = g.detail == null;
-            if (g.detail_failed) g.counts.detail_prepare_failures +|= 1;
+            if (g.detail == null) g.counts.detail_prepare_failures +|= 1;
         }
         for (&g.sets, p.formats) |*set, format| try g.ensureSlot(device, set, format, g.preparing);
         if (g.preparing) for (&g.wanted) |*res| {
@@ -1159,10 +1172,6 @@ pub const GroundFogEffect = struct {
         u.screen[1] = @floatFromInt(p.size[1]);
         u.screen[2] = if (shadowed) 1 else 0;
         u.shading[3] = p.encoding;
-        if (g.detail == null) {
-            u.detail = @splat(0);
-            u.finish[2] = 0;
-        }
         if (u.finish[2] > 0) {
             const period = detail_atlas.dither_size;
             const origin = rec.pixel_origin orelse .{ 0, 0 };

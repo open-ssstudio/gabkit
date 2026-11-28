@@ -33,9 +33,9 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     vec4 detail_phase; // xy: tiled anchor, z: billow churn, w: ribbon churn
     vec4 ribbon;     // xy: wind axis, zw: tiled ribbon anchor
     vec4 finish;     // contact fade (m), light bowls, alpha dither gain
-    vec4 pixel;      // xy: world-pixel offset, modulo the dither tile
+    vec4 pixel;      // xy: world-pixel offset modulo the dither tile; zw: detail atlas slice tilt per metre
 #ifdef FX
-    // G3-4e, the FX variants only (the block above is unchanged): flow-map advection and the lights in the fog.
+    // G3-4e, the FX variants only: flow-map advection and the lights in the fog.
     vec4 fx_flow;     // x: flow gain (0: off), y: period (s), z: largest displacement (m), w: weight of phase b
     vec4 fx_phase;    // x: phase a (0..1), y: phase b, z: light count, w: glow limit (0: off)
     vec4 fx_light;    // x: diffuse gain, y: glow gain, z: glow height (fraction of the layer), w: glow core (m^2)

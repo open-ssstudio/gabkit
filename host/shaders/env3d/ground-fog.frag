@@ -59,17 +59,20 @@ float sunShadowAt(vec3 world, vec3 n, float n_dot_l, float depth) {
 
 #ifdef FX
 // pbr.frag's light falloff (the windowed inverse square, softened by `core`) and spot cone for the light at fx_lights[3 * i].
-float fxAtten(int i, vec3 to_light, float core) {
+float fxAtten(int i, vec3 to_light, float core, float bowl_core, out float bowl) {
     vec4 a = fx_lights[i * 3];
     vec4 b = fx_lights[i * 3 + 1];
     vec4 c = fx_lights[i * 3 + 2];
     float dist2 = dot(to_light, to_light);
     float ratio = dist2 * a.w * a.w;
     float window = clamp(1.0 - ratio * ratio, 0.0, 1.0);
-    float atten = window * window / (dist2 + core);
+    float falloff = window * window;
+    float atten = core > 0.0 ? falloff / (dist2 + core) : 0.0;
+    bowl = bowl_core > 0.0 ? falloff / (dist2 + bowl_core) : 0.0;
     if (c.w > 0.0) {
         float cone = clamp(dot(-to_light, c.xyz) * inversesqrt(max(dist2, 1e-8)) * c.w + b.w, 0.0, 1.0);
         atten *= cone * cone;
+        bowl *= cone * cone;
     }
     return atten;
 }
@@ -225,6 +228,7 @@ void main() {
     float d3 = fogDepth(xz - vec2(0.0, e), b3);
     vec2 bank = (b0 + b1 + b2 + b3) * 0.25;
     float layer = (d0 + d1 + d2 + d3) * 0.25;
+    if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
     float hx = clamp(d0 - d1, -4.0 * e, 4.0 * e);
     float hz = clamp(d2 - d3, -4.0 * e, 4.0 * e);
     vec3 n = normalize(vec3(-hx, 2.0 * e, -hz));
@@ -234,7 +238,8 @@ void main() {
     vec3 to_frag = v_world - eye.xyz;
     float frag_dist = ortho ? viewDepth(gl_FragCoord.z) : length(to_frag);
     vec3 dir = ortho ? fwd.xyz : to_frag / max(frag_dist, 1e-4);
-    float scene_depth = viewDepth(texture(t_depth, gl_FragCoord.xy / screen.xy).r);
+    // Empty fragments can already have diverged. The depth texture has one level.
+    float scene_depth = viewDepth(textureLod(t_depth, gl_FragCoord.xy / screen.xy, 0.0).r);
     float frag_depth = viewDepth(gl_FragCoord.z);
     float forward_cos = max(dot(dir, fwd.xyz), 1e-4);
     float ray_len = max(scene_depth - frag_depth, 0.0) / forward_cos;
@@ -250,8 +255,8 @@ void main() {
         vec2 local = xz - grid.xy;
         float macro_layer = layer;
         float cover = clamp(layer / max(look.x, 0.001), 0.0, 1.0);
-        if (detail.x > 0.0 || detail.y > 0.0) {
-            vec3 billow = fieldAt(local * 0.125 + detail_phase.xy, detail_phase.z);
+        if (cover > 0.0 && (detail.x > 0.0 || detail.y > 0.0)) {
+            vec3 billow = fieldAt(local * 0.125 + detail_phase.xy, detail_phase.z + dot(local, pixel.zw));
             float lobe = smoothstep(0.17, 0.83, billow.r);
             layer *= 1.0 + detail.x * (lobe - 0.5) * 1.1;
             density *= 1.0 + detail.x * (lobe - 0.5) * 1.35;
@@ -260,10 +265,10 @@ void main() {
                 crease = 1.0 - detail.y * 0.62 * (1.0 - smoothstep(0.14, 0.64, billow.r));
             }
         }
-        if (detail.z > 0.0 || detail.w > 0.0) {
+        float edge = 1.0 - smoothstep(0.28, 0.78, cover);
+        if (edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0)) {
             vec2 axes = vec2(dot(local, ribbon.xy), dot(local, vec2(-ribbon.y, ribbon.x)));
-            float strand = fieldAt(axes / vec2(18.0, 4.0) + ribbon.zw, detail_phase.w).r;
-            float edge = 1.0 - smoothstep(0.28, 0.78, cover);
+            float strand = fieldAt(axes / vec2(18.0, 4.0) + ribbon.zw, detail_phase.w + dot(axes, pixel.zw)).r;
             layer *= 1.0 - detail.z * edge * smoothstep(0.36, 0.59, strand);
             streamer = detail.w * clamp(bank.x, 0.0, 1.0) * edge * smoothstep(0.48, 0.78, strand);
             layer += look.x * 0.36 * streamer;
@@ -281,8 +286,11 @@ void main() {
     float floor_fade = smoothstep(0.0, max(shading.y, 1e-3), layer);
     if (streamer > 0.0) floor_fade = max(floor_fade, streamer * 0.75);
     float alpha = (1.0 - exp(-thickness * density)) * floor_fade * smoothstep(0.0, max(shading.z, 1e-3), frag_dist);
-    if (finish.x > 0.0) alpha *= smoothstep(0.0, finish.x, ray_len);
-    if (finish.z > 0.0) alpha = ditherAlpha(alpha);
+    // Reconstruct the opaque surface's Y relative to the base. The floor can sit very close to a thin wisp.
+    if (finish.x > 0.0 && surface.y - look.y + dir.y * ray_len > 0.002) {
+        alpha *= smoothstep(0.0, finish.x, ray_len);
+    }
+    if (finish.z > 0.0 && alpha >= 0.002) alpha = ditherAlpha(alpha);
     if (alpha < 0.002) discard;
 
 #ifdef SHAFTS
@@ -331,6 +339,8 @@ void main() {
             float rim = smoothstep(0.04, 0.47, bank.y) * (1.0 - smoothstep(0.47, 0.97, bank.y));
             bowl_gain = finish.y * (0.42 + 1.55 * rim);
         }
+        float glow_core = fx_light.y > 0.0 ? max(fx_light.w, 1e-3) : 0.0;
+        float bowl_core = bowl_gain > 0.0 ? max(0.15, fx_light.w * 1.6) : 0.0;
         for (int i = 0; i < n_lights; ++i) {
             vec3 colour = fx_lights[i * 3 + 1].rgb;
             vec3 lp = fx_lights[i * 3].xyz;
@@ -339,7 +349,8 @@ void main() {
 #endif
             if (fx_light.x > 0.0) {
                 vec3 to_light = lp - surface;
-                float atten = fxAtten(i, to_light, 0.0625);
+                float unused_bowl;
+                float atten = fxAtten(i, to_light, 0.0625, 0.0, unused_bowl);
                 float l_dot = dot(n, to_light) * inversesqrt(max(dot(to_light, to_light), 1e-8));
 #ifdef SHAFTS
                 if (masked && atten > 0.0) {
@@ -360,8 +371,12 @@ void main() {
 #ifdef SHAFTS
             if (masked) continue;
 #endif
-            if (fx_light.y > 0.0) glow += colour * fxAtten(i, lp - inside, max(fx_light.w, 1e-3));
-            if (bowl_gain > 0.0) bowls += colour * fxAtten(i, lp - inside, max(0.15, fx_light.w * 1.6));
+            if (glow_core > 0.0 || bowl_core > 0.0) {
+                float bowl;
+                float atten = fxAtten(i, lp - inside, glow_core, bowl_core, bowl);
+                if (glow_core > 0.0) glow += colour * atten;
+                if (bowl_core > 0.0) bowls += colour * bowl;
+            }
         }
         vec3 albedo = mix(vec3(1.0), tint.rgb / max(max(tint.r, max(tint.g, tint.b)), 1e-4), 0.5);
         vec3 scatter = albedo * glow * fx_light.y;
