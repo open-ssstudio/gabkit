@@ -27,6 +27,8 @@ pub const Dev = if (enabled) struct {
     panel_open: bool = false,
     console_open: bool = false,
     skip_grave_text: bool = false,
+    held: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
+    owned_keys: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
     commands: console.State = .{},
     agent_bindings: [console.State.max_commands]agent_bridge.Binding = undefined,
     agent: ?*host.agent.Agent = null,
@@ -46,7 +48,6 @@ pub const Dev = if (enabled) struct {
         try agent_bridge.attach(dev, &ctx.agent);
         dev.agent = &ctx.agent;
         ctx.dev = dev;
-        ctx.hover_and_wheel = true;
         dev.time = .init(ctx.origin);
         dev.path = ctx.tune_file orelse overrides.default_path;
         dev.explicit_path = ctx.tune_file != null;
@@ -69,6 +70,7 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn pollOverrides(dev: *Dev, now: u64) void {
+        dev.registry.publishObservedDefaults();
         if (dev.watch) |*watch| {
             if (watch.poll(io, now)) dev.reload();
         }
@@ -77,24 +79,21 @@ pub const Dev = if (enabled) struct {
     pub fn apply(dev: *Dev) void {
         if (dev.registry.apply()) {
             dev.audio_dirty = true;
-            dev.builtin_settings.updateRenderState();
+            dev.builtin_settings.refreshRender();
             dev.touch();
         }
     }
 
     fn discoverAudio(dev: *Dev, ctx: *host.app.Context) void {
-        if (dev.audio_generation == ctx.dev_mixer_generation) return;
-        dev.audio_generation = ctx.dev_mixer_generation;
-        var count: usize = 0;
-        var current = ctx.dev_mixers;
-        while (current) |mixer| : (current = mixer.dev_next) count = @max(count, mixer.busCount());
-        dev.builtin_settings.registerAudio(&dev.registry, count);
+        if (dev.audio_generation == ctx.dev_mixers.generation) return;
+        dev.audio_generation = ctx.dev_mixers.generation;
+        dev.builtin_settings.registerAudio(&dev.registry, ctx.dev_mixers.first);
         dev.audio_dirty = true;
     }
 
     fn publishAudio(dev: *Dev, ctx: *host.app.Context) void {
         if (!dev.audio_dirty) return;
-        dev.builtin_settings.syncAudio(ctx.dev_mixers);
+        dev.builtin_settings.syncAudio(ctx.dev_mixers.first);
         dev.audio_dirty = false;
     }
 
@@ -131,6 +130,34 @@ pub const Dev = if (enabled) struct {
 
     pub fn timeFor(dev: *Dev, ctx: *host.app.Context) *Time {
         return ctx.agent.liveTime() orelse &dev.time;
+    }
+
+    pub fn gameEditKeys(dev: *const Dev, ctx: *const host.app.Context) bool {
+        if (dev.panel) |panel| {
+            if (panel.text_owned) return panel.text_previous and panel.text_edit_keys;
+        }
+        return ctx.edit_keys;
+    }
+
+    /// Keep the owner of a press through repeats and its release, even if the overlay changes focus.
+    pub fn consumeKey(dev: *Dev, ctx: *host.app.Context, raw: *const sdl.SDL_Event, payload: host.app.Event) !bool {
+        const index: usize = raw.key.scancode;
+        if (index == 0 or index >= sdl.SDL_SCANCODE_COUNT) return dev.consume(ctx, payload);
+        const was_owned = dev.owned_keys.isSet(index);
+        if (raw.type == sdl.SDL_EVENT_KEY_UP) {
+            dev.held.unset(index);
+            dev.owned_keys.unset(index);
+            if (was_owned) _ = try dev.consume(ctx, payload);
+            return was_owned;
+        }
+        if (raw.key.repeat and dev.held.isSet(index)) {
+            if (was_owned) _ = try dev.consume(ctx, payload);
+            return was_owned;
+        }
+        const consumed = try dev.consume(ctx, payload);
+        dev.held.set(index);
+        dev.owned_keys.setValue(index, consumed);
+        return consumed;
     }
 
     pub fn consume(dev: *Dev, ctx: *host.app.Context, e: host.app.Event) !bool {
@@ -170,6 +197,7 @@ pub const Dev = if (enabled) struct {
         dev.commands.drain(&dev.registry, dev.touch_callback);
         dev.apply();
         dev.publishAudio(ctx);
+        if (dev.panel) |panel| try panel.beforeFrame(dev, ctx);
         if (dev.visible()) {
             if (dev.panel == null) dev.panel = try Panel.create(ctx);
             try dev.panel.?.update(dev, ctx, dt);
@@ -205,6 +233,9 @@ pub const Dev = if (enabled) struct {
     pub inline fn command(_: *Dev, comptime _: []const u8, comptime _: anytype, comptime _: console.Options) !void {}
     pub inline fn onTouch(_: *Dev, _: *const fn () void) void {}
     pub inline fn log(_: *Dev, _: []const u8) void {}
+    pub inline fn submit(_: *Dev, _: []const u8) !void {}
+    pub inline fn save(_: *Dev) !void {}
+    pub inline fn exportDiff(_: *const Dev, _: []const u8) !void {}
     pub inline fn frame(_: *Dev, _: *const host.app.Context) ?host.gpu.Layer {
         return null;
     }

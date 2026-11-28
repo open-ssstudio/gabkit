@@ -31,7 +31,7 @@ pub fn load(registry: *tune.Registry, source: []const u8, diagnostics: Diagnosti
     }) catch return error.InvalidOverrides;
     if (value != .object) return error.InvalidOverrides;
     for (registry.storage[0..registry.count]) |*row| {
-        if (!value.object.contains(row.meta.path)) row.pending = row.default;
+        if (!value.object.contains(row.meta.path)) row.stageReset();
     }
     var iter = value.object.iterator();
     while (iter.next()) |entry| {
@@ -107,22 +107,32 @@ pub fn write(registry: *const tune.Registry, writer: *std.Io.Writer, format: For
     if (format != .diff) try writer.writeByte('{');
     for (registry.rows()) |*row| {
         const current = row.value();
-        if (format != .all and std.meta.eql(current, row.default)) continue;
+        if (format != .all and !row.changed()) continue;
         if (format == .diff) {
             try writer.print("{s}: ", .{row.meta.path});
-            try writeValue(row, row.default, writer);
+            if (row.built_in)
+                try writer.writeAll("authored")
+            else
+                try writeValue(row, row.default, writer);
             try writer.writeAll(" -> ");
             try writeValue(row, current, writer);
             try writer.writeByte('\n');
             continue;
         }
-        try writer.writeAll(if (first) "\n  " else ",\n  ");
+        if (format == .json) {
+            try writer.writeAll(if (first) "\n  " else ",\n  ");
+        } else if (!first) try writer.writeByte(',');
         first = false;
         try std.json.Stringify.value(row.meta.path, .{}, writer);
         try writer.writeAll(": ");
         try writeValue(row, current, writer);
     }
-    if (format != .diff) try writer.writeAll(if (first) "}\n" else "\n}\n");
+    switch (format) {
+        .json => try writer.writeAll(if (first) "}\n" else "\n}\n"),
+        // Live control frames replies by newline.
+        .all => try writer.writeByte('}'),
+        .diff => {},
+    }
 }
 
 pub fn save(registry: *const tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, format: Format) !void {

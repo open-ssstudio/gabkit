@@ -3,6 +3,7 @@ const std = @import("std");
 const host = @import("../../root.zig");
 const kit = @import("gk_ui_controls");
 const tune = @import("tune.zig");
+const ProfileTab = @import("profile_panel.zig").Tab;
 const console = @import("console.zig");
 const overrides = @import("overrides.zig");
 const Dev = @import("dev.zig").Dev;
@@ -22,6 +23,7 @@ const max_text = console.line_bytes;
 const visible_lines = 17;
 const background: ui.draw.Color = .{ .r = 22, .g = 23, .b = 27, .a = 255 };
 
+const View = enum { tunables, console, profiler };
 const Edit = struct { row: usize, component: ?u32 };
 const Entry = struct { row: usize, section: bool };
 
@@ -46,7 +48,10 @@ pub const Panel = struct {
     lines: [visible_lines]Id = undefined,
     logged: usize = 0,
     log_offset: usize = 0,
-    showing_console: bool = false,
+    view: View = .tunables,
+    profile_selected: bool = false,
+    profile: ProfileTab = .{},
+    graph_held: bool = false,
     search: kit.TextInput,
     edit: kit.TextInput,
     editing: ?Edit = null,
@@ -60,6 +65,7 @@ pub const Panel = struct {
     tips: [tune.Registry.capacity][128]u8 = undefined,
     collapsed: [tune.Registry.capacity]bool = @splat(false),
     shown: [tune.Registry.capacity]?tune.Value = @splat(null),
+    shown_changes: [tune.Registry.capacity]bool = @splat(false),
     count: usize = 0,
     dirty: bool = true,
     painted: bool = false,
@@ -115,6 +121,11 @@ pub const Panel = struct {
         inline for (.{ "Pause", "Speed" }) |name|
             try p.screen.node(p.find("TimeBar/" ++ name ++ "/Label")).reserveText(32, null);
 
+        if (host.profiler.enabled) {
+            try p.profile.bind(&p.screen);
+        } else {
+            try p.screen.node(p.find("ShowProfiler")).set(.visible, false);
+        }
         p.controls = try kit.Controls.init(a, &p.screen, .{ .device = .mouse, .auto_device = true });
         errdefer p.controls.deinit();
         try p.controls.setRows(p.grid, "PropRow", .{ .viewport = 463 });
@@ -186,7 +197,8 @@ pub const Panel = struct {
     }
 
     pub fn say(p: *Panel, line: []const u8) !void {
-        try p.screen.node(p.status).set(.text, .{ .literal = prefix(line, max_text) });
+        var buffer: [max_text]u8 = undefined;
+        try p.screen.node(p.status).set(.text, .{ .literal = singleLine(&buffer, line) });
     }
 
     fn prefix(text: []const u8, limit: usize) []const u8 {
@@ -196,12 +208,20 @@ pub const Panel = struct {
         return text[0..n];
     }
 
+    fn singleLine(buffer: []u8, text: []const u8) []const u8 {
+        const line = prefix(text, buffer.len);
+        for (buffer[0..line.len], line) |*out, byte|
+            out.* = if (byte == '\n' or byte == '\r') ' ' else byte;
+        return buffer[0..line.len];
+    }
+
     fn rebuild(p: *Panel, registry: *const tune.Registry) !void {
         const rows = registry.rows();
         const filter = std.mem.trim(u8, p.search.value(), " \t");
         p.count = 0;
         for (rows, 0..) |*row, i| {
             p.shown[i] = row.value();
+            p.shown_changes[i] = row.changed();
             const group = row.meta.group;
             for (rows[0..i]) |*earlier| {
                 if (std.mem.eql(u8, earlier.meta.group, group)) break;
@@ -249,8 +269,7 @@ pub const Panel = struct {
             if (meta.unit.len != 0) "  " else "",
             prefix(meta.unit, 24),
         }) catch unreachable;
-        const doc = prefix(meta.doc, p.tips[i].len);
-        @memcpy(p.tips[i][0..doc.len], doc);
+        const doc = singleLine(&p.tips[i], meta.doc);
         const safe_min = bounded32(row.min);
         const safe_max = bounded32(row.max);
         p.props[at] = .{
@@ -267,8 +286,8 @@ pub const Panel = struct {
             },
             .value = showValue(row, row.value()),
             .overridden = changed,
-            .items = meta.choices,
-            .desc = p.tips[i][0..doc.len],
+            .items = meta.display_choices,
+            .desc = doc,
             .min = safe_min,
             .max = safe_max,
             .step = bounded32(row.step),
@@ -353,6 +372,13 @@ pub const Panel = struct {
         } else overrides.stageText(row, p.edit.value()) catch return p.say("Invalid value");
     }
 
+    pub fn beforeFrame(p: *Panel, dev: *Dev, ctx: *Context) !void {
+        if (host.profiler.enabled) {
+            p.profile.observe(dev.timeFor(ctx));
+            if (p.profile.startCapture(ctx.agent.captureDir())) |message| try p.say(message);
+        }
+    }
+
     fn drain(p: *Panel, dev: *Dev, ctx: *Context) !void {
         while (p.controls.poll()) |e| {
             if (e.node == p.search_id or e.node == p.edit_id or e.node == p.prompt_id) {
@@ -378,6 +404,16 @@ pub const Panel = struct {
                 const time = dev.timeFor(ctx);
                 if (e.node == p.find("Close")) {
                     if (dev.console_open) dev.console_open = false else dev.panel_open = false;
+                } else if (e.node == p.find("ShowTunables")) {
+                    dev.console_open = false;
+                    dev.panel_open = true;
+                    p.profile_selected = false;
+                } else if (host.profiler.enabled and e.node == p.find("ShowProfiler")) {
+                    dev.console_open = false;
+                    dev.panel_open = true;
+                    p.profile_selected = true;
+                } else if (host.profiler.enabled and p.view == .profiler and p.profile.control(&p.screen, e.node)) {
+                    // The capture is armed at the next frame boundary.
                 } else if (e.node == p.find("TimeBar/Save")) {
                     p.want_save = true;
                 } else if (e.node == p.find("TimeBar/ResetAll")) {
@@ -425,7 +461,7 @@ pub const Panel = struct {
         if (needed) {
             p.text_previous = sdl.SDL_TextInputActive(ctx.window);
             p.text_edit_keys = ctx.edit_keys;
-            try ctx.startTextWith(.{});
+            if (p.text_previous) ctx.edit_keys = true else try ctx.startTextWith(.{});
         } else if (!p.text_previous) {
             try ctx.stopText();
         } else {
@@ -462,6 +498,7 @@ pub const Panel = struct {
         switch (e) {
             .pointer_up, .pointer_cancel => if (p.held and !dev.visible()) {
                 p.held = false;
+                p.graph_held = false;
                 try p.controls.pointerCancel(1);
                 return true;
             },
@@ -474,38 +511,55 @@ pub const Panel = struct {
             .pointer_down => |v| {
                 if (!inside(box, v)) return false;
                 p.held = true;
+                if (host.profiler.enabled and p.view == .profiler and p.profile.clickGraph((v.x - box.x) / scale, (v.y - box.y) / scale)) {
+                    p.graph_held = true;
+                    return true;
+                }
                 const device: kit.controls.Device = if (ctx.pointer_device == .mouse) .mouse else .touch;
                 try p.controls.pointerDownAs(device, 1, (v.x - box.x) / scale, (v.y - box.y) / scale);
             },
             .pointer_move => |s| {
                 if (!p.held) return false;
+                if (p.graph_held) return true;
                 const v = s.position;
                 try p.controls.pointerMove(1, (v.x - box.x) / scale, (v.y - box.y) / scale);
             },
             .pointer_up => |s| {
                 if (!p.held) return false;
                 p.held = false;
+                if (p.graph_held) {
+                    p.graph_held = false;
+                    return true;
+                }
                 const v = s.position;
                 try p.controls.pointerUp(1, (v.x - box.x) / scale, (v.y - box.y) / scale);
             },
             .pointer_cancel => {
                 if (!p.held) return false;
                 p.held = false;
+                p.graph_held = false;
                 try p.controls.pointerCancel(1);
             },
             .long_press => return p.held,
             .hover => |v| {
+                if (host.profiler.enabled and p.view == .profiler)
+                    p.profile.hovered = if (inside(box, v)) .{ (v.x - box.x) / scale, (v.y - box.y) / scale } else null;
                 if (!inside(box, v)) {
                     try p.controls.hoverLeave();
                     return false;
                 }
                 try p.controls.hover((v.x - box.x) / scale, (v.y - box.y) / scale);
             },
-            .hover_leave => try p.controls.hoverLeave(),
+            .hover_leave => {
+                if (host.profiler.enabled) p.profile.hovered = null;
+                try p.controls.hoverLeave();
+            },
             .wheel => |w| {
                 if (!inside(box, w.position)) return false;
                 const sign: f32 = if (w.flipped) 1 else -1;
-                if (p.showing_console) {
+                if (host.profiler.enabled and p.view == .profiler and p.profile.wheel((w.position.x - box.x) / scale, (w.position.y - box.y) / scale, sign * w.dy))
+                    return true;
+                if (p.view == .console) {
                     const max_offset = @min(dev.commands.log_sequence, console.State.max_log) -| visible_lines;
                     if (w.dy * sign < 0) p.log_offset = @min(max_offset, p.log_offset + 3) else p.log_offset -|= 3;
                     try p.refreshLog(dev);
@@ -518,7 +572,12 @@ pub const Panel = struct {
                 if (p.focusedInput()) |input| input.editing(ed.text, ed.start) else return false;
             },
             .key => |k| try p.key(dev, switch (k.key) {
-                .copy, .cut, .paste => return true,
+                .copy, .cut, .paste => {
+                    const input = p.focusedInput() orelse return false;
+                    clipboard(ctx, input, k.key) catch |err| try p.say(@errorName(err));
+                    try p.drain(dev, ctx);
+                    return true;
+                },
                 inline else => |name| @field(kit.Key, @tagName(name)),
             }, .{ .shift = k.shift, .ctrl = k.ctrl, .alt = k.alt }),
             .sdl => |raw| {
@@ -528,7 +587,7 @@ pub const Panel = struct {
                     .shift = raw.key.mod & sdl.SDL_KMOD_SHIFT != 0,
                     .alt = raw.key.mod & sdl.SDL_KMOD_ALT != 0,
                 };
-                if (raw.type == sdl.SDL_EVENT_KEY_DOWN and mods.ctrl and raw.key.key == sdl.SDLK_F and !p.showing_console) {
+                if (raw.type == sdl.SDL_EVENT_KEY_DOWN and mods.ctrl and raw.key.key == sdl.SDLK_F and p.view == .tunables) {
                     _ = try p.controls.focus(p.search_id);
                 } else if (rawKey(raw.key.key)) |k| {
                     if (raw.type == sdl.SDL_EVENT_KEY_UP) _ = try p.controls.keyUp(k) else try p.key(dev, k, mods);
@@ -538,6 +597,21 @@ pub const Panel = struct {
         }
         try p.drain(dev, ctx);
         return true;
+    }
+
+    fn clipboard(ctx: *Context, input: *kit.TextInput, key_code: host.app.Key) !void {
+        var buffer: [max_text:0]u8 = undefined;
+        if (key_code == .paste) {
+            input.insertText(ctx.clipboardText(&buffer));
+            return;
+        }
+        const selected = input.editor.selection();
+        const bytes = input.value()[selected.start..selected.end];
+        if (bytes.len == 0) return;
+        @memcpy(buffer[0..bytes.len], bytes);
+        buffer[bytes.len] = 0;
+        try ctx.setClipboardText(buffer[0..bytes.len :0]);
+        if (key_code == .cut) _ = input.key(.delete, .{});
     }
 
     fn rawKey(code: sdl.SDL_Keycode) ?kit.Key {
@@ -559,6 +633,7 @@ pub const Panel = struct {
     }
 
     pub fn close(p: *Panel, ctx: *Context) !void {
+        if (p.controls.isPopupOpen(p.drop)) try p.controls.closePopup(p.drop);
         try p.syncText(ctx, false);
         p.search.setFocus(false);
         p.edit.setFocus(false);
@@ -578,25 +653,30 @@ pub const Panel = struct {
     }
 
     fn updateMode(p: *Panel, dev: *Dev) !void {
-        if (p.showing_console == dev.console_open and !(dev.console_open and !dev.panel_was_open)) return;
-        p.showing_console = dev.console_open;
+        const next: View = if (dev.console_open) .console else if (p.profile_selected) .profiler else .tunables;
+        if (p.view == next and !(next == .console and !dev.panel_was_open)) return;
+        p.view = next;
+        if (p.controls.isPopupOpen(p.drop)) try p.controls.closePopup(p.drop);
         try p.endEdit(&dev.registry, false);
         try p.controls.blur();
-        try p.screen.node(p.find("Console")).set(.visible, p.showing_console);
-        try p.screen.node(p.search_id).set(.visible, !p.showing_console);
-        try p.screen.node(p.grid).set(.visible, !p.showing_console);
-        if (p.showing_console) {
-            _ = try p.controls.focus(p.prompt_id);
-            p.prompt.setFocus(true);
-            try p.say("Up/Down history   ·   Tab complete   ·   Esc close");
-        } else {
-            try p.say("R resets a row or group   ·   Ctrl+S saves overrides");
+        try p.screen.node(p.find("Console")).set(.visible, next == .console);
+        try p.screen.node(p.find("Profile")).set(.visible, next == .profiler);
+        try p.screen.node(p.search_id).set(.visible, next == .tunables);
+        try p.screen.node(p.grid).set(.visible, next == .tunables);
+        switch (next) {
+            .console => {
+                _ = try p.controls.focus(p.prompt_id);
+                p.prompt.setFocus(true);
+                try p.say("Up/Down history   ·   Tab complete   ·   Esc close");
+            },
+            .tunables => try p.say("R resets a row or group   ·   Ctrl+S saves overrides"),
+            .profiler => try p.say("Select a frame in the graph. GPU sync waits on the fence."),
         }
     }
 
     pub fn update(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !void {
         try p.updateMode(dev);
-        if (p.showing_console and p.logged != dev.commands.log_sequence) try p.refreshLog(dev);
+        if (p.view == .console and p.logged != dev.commands.log_sequence) try p.refreshLog(dev);
         if (p.want_save) {
             p.want_save = false;
             if (dev.save()) |_| {
@@ -609,7 +689,7 @@ pub const Panel = struct {
         try p.screen.node(p.find("TimeBar/Speed/Label")).set(.text, .{ .literal = label });
         try p.screen.node(p.find("TimeBar/Pause/Label")).set(.text, .{ .literal = if (time.paused) "Resume" else "Pause" });
         for (dev.registry.rows(), 0..) |*row, i| {
-            if (p.shown[i] == null or !std.meta.eql(p.shown[i].?, row.value())) {
+            if (p.shown[i] == null or p.shown_changes[i] != row.changed() or !std.meta.eql(p.shown[i].?, row.value())) {
                 p.dirty = true;
                 break;
             }
@@ -621,12 +701,17 @@ pub const Panel = struct {
         try p.prompt.step(dt);
         try p.drain(dev, ctx);
 
+        const graph = if (host.profiler.enabled and p.view == .profiler) blk: {
+            var status: [max_text]u8 = undefined;
+            if (p.profile.captureMessage(&status)) |message| try p.say(message);
+            break :blk try p.profile.draw(&p.screen);
+        } else &.{};
         const display = try p.screen.collectPaint(false);
-        if (!p.painted or display.changed) {
+        if (!p.painted or display.changed or graph.len != 0) {
+            const layers = [_]gpu.Layer{ .{ .ui = .{ .commands = display.list.commands, .textures = &p.white } }, .{ .world = graph } };
             _ = try p.drawer.render(p.target, .{
                 .clear = background,
-                .ui_commands = display.list.commands,
-                .ui_textures = &p.white,
+                .layers = layers[0..if (graph.len == 0) 1 else 2],
                 .text = .capture(p.engine.apiEngine()),
             });
             p.painted = true;
@@ -646,7 +731,7 @@ pub const Panel = struct {
 
     fn place(ctx: *const Context) ui.draw.Rect {
         const pixels = ctx.metrics.pixels;
-        const scale = @min(1, pixels[0] / width, pixels[1] / height);
+        const scale = @min(1, pixels[0] * 0.85 / width, pixels[1] / height);
         return .{ .x = pixels[0] - width * scale, .y = 0, .w = width * scale, .h = height * scale };
     }
 

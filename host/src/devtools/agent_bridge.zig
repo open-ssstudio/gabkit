@@ -156,4 +156,5 @@ test "devtools registers typed commands and tune operations with specs and stage
     try std.testing.expect(get.spec != null);
     try get.run(get.userdata, &out);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"fog.density\"") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out.buffered(), '\n') == null);
 }

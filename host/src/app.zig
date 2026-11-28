@@ -290,8 +290,7 @@ pub const Context = struct {
     /// Agent control (docs/host.md "Agent control"): `--gk-*` flags, scripted input and the UI screens it may address.
     agent: agent.Agent = .{},
     dev: if (devtools.enabled) ?*devtools.Dev else void = if (devtools.enabled) null else {},
-    dev_mixers: if (devtools.enabled) ?*host.audio.Mixer else void = if (devtools.enabled) null else {},
-    dev_mixer_generation: if (devtools.enabled) u64 else void = if (devtools.enabled) 0 else {},
+    dev_mixers: host.audio.DevMixers = .{},
     tune_file: if (devtools.enabled) ?[]const u8 else void = if (devtools.enabled) null else {},
     /// `--gk-seed`, or the script's `.seed`: games that opt in seed their RNG with it.
     agent_seed: ?u64 = null,
@@ -630,7 +629,10 @@ pub fn Callbacks(comptime Game: type) type {
                 try state.ctx.agent.listen(port, config.app_name orelse config.title);
                 state.ctx.agent_active = true;
             }
-            errdefer if (devtools.enabled) if (state.ctx.dev) |dev| dev.deinit();
+            errdefer if (devtools.enabled) {
+                if (state.ctx.dev) |dev| dev.deinit();
+                state.ctx.dev_mixers.detachAll();
+            };
             const dev_scope = devtools.builtins.enter(&state.ctx);
             defer dev_scope.leave();
             try state.game.init(&state.ctx, args);
@@ -656,17 +658,17 @@ pub fn Callbacks(comptime Game: type) type {
             if (life.suspended) {
                 state.clock.reset();
                 try cancelPointer(state);
-                try state.game.event(ctx, .background);
+                try deliverGame(state, .background);
             }
-            if (life.low_memory) try state.game.event(ctx, .low_memory);
+            if (life.low_memory) try deliverGame(state, .low_memory);
             if (life.resumed) {
                 ctx.metrics = try Metrics.fetch(ctx.window);
-                try state.game.event(ctx, .{ .resized = ctx.metrics });
-                try state.game.event(ctx, .foreground);
+                try deliverGame(state, .{ .resized = ctx.metrics });
+                try deliverGame(state, .foreground);
             }
             if (life.terminating) {
                 ctx.stop = true;
-                try state.game.event(ctx, .terminating);
+                try deliverGame(state, .terminating);
             }
             return life.active;
         }
@@ -756,14 +758,55 @@ pub fn Callbacks(comptime Game: type) type {
 
         /// A hold is noticed once per press. Under a fixed step it is counted in whole frames, which f32 seconds
         /// cannot do exactly once the run is long.
+        fn deliverGame(state: *State, payload: Event) !void {
+            const ctx = &state.ctx;
+            const dev_scope = devtools.builtins.enter(ctx);
+            defer dev_scope.leave();
+            try state.game.event(ctx, payload);
+        }
+
         fn deliver(state: *State, payload: Event) !void {
             const ctx = &state.ctx;
             if (devtools.enabled) if (ctx.dev) |dev| {
                 if (try dev.consume(ctx, payload)) return;
             };
-            const dev_scope = devtools.builtins.enter(ctx);
-            defer dev_scope.leave();
-            try state.game.event(ctx, payload);
+            try deliverGame(state, payload);
+        }
+
+        fn keyPayload(ctx: *const Context, raw: *const sdl.SDL_Event, edit_keys: bool) Event {
+            if (raw.type == sdl.SDL_EVENT_KEY_DOWN) {
+                if (raw.key.key == sdl.SDLK_AC_BACK and !raw.key.repeat) return .back;
+                if (edit_keys and sdl.SDL_TextInputActive(ctx.window)) {
+                    if (mapKey(raw.key.key, raw.key.mod, raw.key.repeat)) |key| return .{ .key = key };
+                }
+            }
+            return .{ .sdl = raw };
+        }
+
+        fn deliverKey(state: *State, raw: *const sdl.SDL_Event) !void {
+            const ctx = &state.ctx;
+            const payload = keyPayload(ctx, raw, ctx.edit_keys);
+            if (devtools.enabled) if (ctx.dev) |dev| {
+                if (try dev.consumeKey(ctx, raw, payload)) return;
+                const game_edit_keys = dev.gameEditKeys(ctx);
+                if (game_edit_keys != ctx.edit_keys)
+                    return deliverGame(state, keyPayload(ctx, raw, game_edit_keys));
+            };
+            try deliverGame(state, payload);
+        }
+
+        fn devPointer(ctx: *const Context) bool {
+            if (devtools.enabled) if (ctx.dev) |dev| return dev.visible();
+            return false;
+        }
+
+        fn deliverHoverWheel(state: *State, payload: Event, fallback: ?*const sdl.SDL_Event) !void {
+            const ctx = &state.ctx;
+            if (ctx.hover_and_wheel) return deliver(state, payload);
+            if (devtools.enabled) if (ctx.dev) |dev| {
+                if (try dev.consume(ctx, payload)) return;
+            };
+            if (fallback) |raw| try deliver(state, .{ .sdl = raw });
         }
 
         fn pollLongPress(state: *State, time: f32) !void {
@@ -801,12 +844,12 @@ pub fn Callbacks(comptime Game: type) type {
                 .pointer_up => |p| return pointerEvent(state, pointer, .up, p, time),
                 .pointer_cancel => return pointerEvent(state, pointer, .cancel, .{ .x = 0, .y = 0 }, time),
                 .hover => |p| {
-                    if (!ctx.hover_and_wheel) return ctx.agent.failInput("hover needs Config.hover_and_wheel = true; this game did not opt in", .{});
-                    return deliver(state, .{ .hover = p });
+                    if (!ctx.hover_and_wheel and !devPointer(ctx)) return ctx.agent.failInput("hover needs Config.hover_and_wheel = true; this game did not opt in", .{});
+                    return deliverHoverWheel(state, .{ .hover = p }, null);
                 },
                 .wheel => |w| {
-                    if (!ctx.hover_and_wheel) return ctx.agent.failInput("wheel needs Config.hover_and_wheel = true; this game did not opt in", .{});
-                    return deliver(state, .{ .wheel = w });
+                    if (!ctx.hover_and_wheel and !devPointer(ctx)) return ctx.agent.failInput("wheel needs Config.hover_and_wheel = true; this game did not opt in", .{});
+                    return deliverHoverWheel(state, .{ .wheel = w }, null);
                 },
                 .key => |k| {
                     const sdl_key = keyToSdl(k.key, k.shift, k.ctrl, k.alt);
@@ -934,20 +977,14 @@ pub fn Callbacks(comptime Game: type) type {
                     }
                     ctx.alt_alone = ctx.alt_tap and (e.key.key == sdl.SDLK_LALT or e.key.key == sdl.SDLK_RALT);
                     ctx.agent.recordKey(e.key.key, e.key.mod, e.key.repeat);
-                    const editing = if (ctx.edit_keys and sdl.SDL_TextInputActive(ctx.window)) mapKey(e.key.key, e.key.mod, e.key.repeat) else null;
-                    if (e.key.key == sdl.SDLK_AC_BACK and !e.key.repeat)
-                        try deliver(state, .back)
-                    else if (editing) |key|
-                        try deliver(state, .{ .key = key })
-                    else
-                        try deliver(state, .{ .sdl = e });
+                    try deliverKey(state, e);
                 },
                 sdl.SDL_EVENT_KEY_UP => {
                     const is_alt = e.key.key == sdl.SDLK_LALT or e.key.key == sdl.SDLK_RALT;
                     const tap = ctx.alt_alone and is_alt;
                     if (is_alt) ctx.alt_alone = false;
                     if (tap) try deliver(state, .alt_tap);
-                    try deliver(state, .{ .sdl = e });
+                    try deliverKey(state, e);
                 },
                 sdl.SDL_EVENT_SCREEN_KEYBOARD_SHOWN => try deliver(state, .keyboard_shown),
                 sdl.SDL_EVENT_SCREEN_KEYBOARD_HIDDEN => try deliver(state, .keyboard_hidden),
@@ -977,24 +1014,24 @@ pub fn Callbacks(comptime Game: type) type {
                     if (e.motion.which == sdl.SDL_TOUCH_MOUSEID) return;
                     const position = mousePosition(ctx.metrics, e.motion.x, e.motion.y);
                     // A hovering pen is not a mouse: it gets no hover (a touch screen shows none); only its contact is a pointer.
-                    if (ctx.hover_and_wheel and ctx.active_pointer == null and e.motion.which != sdl.SDL_PEN_MOUSEID) {
+                    if ((ctx.hover_and_wheel or devPointer(ctx)) and ctx.active_pointer == null and e.motion.which != sdl.SDL_PEN_MOUSEID) {
                         ctx.pointer_device = .mouse;
-                        try deliver(state, .{ .hover = position });
+                        try deliverHoverWheel(state, .{ .hover = position }, null);
                     }
                     try pointerEvent(state, .{ .mouse = e.motion.which }, .move, position, e.motion.timestamp);
                 },
-                sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE => if (ctx.hover_and_wheel and e.window.windowID == sdl.SDL_GetWindowID(ctx.window))
-                    try deliver(state, .hover_leave)
+                sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE => if ((ctx.hover_and_wheel or devPointer(ctx)) and e.window.windowID == sdl.SDL_GetWindowID(ctx.window))
+                    try deliverHoverWheel(state, .hover_leave, e)
                 else
                     try deliver(state, .{ .sdl = e }),
-                sdl.SDL_EVENT_MOUSE_WHEEL => if (ctx.hover_and_wheel) {
+                sdl.SDL_EVENT_MOUSE_WHEEL => if (ctx.hover_and_wheel or devPointer(ctx)) {
                     if (e.wheel.which == sdl.SDL_TOUCH_MOUSEID) return;
-                    try deliver(state, .{ .wheel = .{
+                    try deliverHoverWheel(state, .{ .wheel = .{
                         .position = mousePosition(ctx.metrics, e.wheel.mouse_x, e.wheel.mouse_y),
                         .dx = e.wheel.x,
                         .dy = e.wheel.y,
                         .flipped = e.wheel.direction == sdl.SDL_MOUSEWHEEL_FLIPPED,
-                    } });
+                    } }, e);
                 } else try deliver(state, .{ .sdl = e }),
                 sdl.SDL_EVENT_FINGER_DOWN, sdl.SDL_EVENT_FINGER_UP, sdl.SDL_EVENT_FINGER_MOTION, sdl.SDL_EVENT_FINGER_CANCELED => {
                     if (e.tfinger.touchID == sdl.SDL_MOUSE_TOUCHID) return;
@@ -1082,6 +1119,7 @@ pub fn Callbacks(comptime Game: type) type {
                     defer dev_scope.leave();
                     state.game.quit(ctx);
                 }
+                if (devtools.enabled) ctx.dev_mixers.detachAll();
                 ctx.agent.finishRecording();
                 script_exit = ctx.agent.exitCode();
                 const scripted = ctx.agent.has_script and !ctx.agent.script_live;

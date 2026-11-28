@@ -1,0 +1,32 @@
+.{
+    .kind = .component,
+    .name = "ProfileView",
+    .root = .{
+        .name = "ProfileView",
+        .size = .{ .w = 495, .h = 498 },
+        .children = .{
+            .{ .name = "Capture", .instance = "EkButton", .overrides = .{ .x = 0, .w = 105, .@"Label.text" = "Capture 120" } },
+            .{ .name = "ArmSpike", .instance = "EkButton", .overrides = .{ .x = 110, .w = 92, .@"Label.text" = "Arm spike" } },
+            .{ .name = "PauseSpike", .instance = "EkButton", .overrides = .{ .x = 207, .w = 143, .@"Label.text" = "Pause on spike: off" } },
+            .{ .name = "GpuSync", .instance = "EkButton", .overrides = .{ .x = 355, .w = 140, .@"Label.text" = "GPU sync: off" } },
+            .{ .name = "Down", .instance = "EkButton", .overrides = .{ .x = 0, .y = 27, .w = 29, .@"Label.text" = "-" } },
+            .{ .name = "Up", .instance = "EkButton", .overrides = .{ .x = 145, .y = 27, .w = 29, .@"Label.text" = "+" } },
+            .{ .name = "Threshold", .instance = "ConsoleLine", .overrides = .{ .x = 39, .y = 26, .w = 102 } },
+            .{ .name = "Latest", .instance = "EkButton", .overrides = .{ .x = 396, .y = 27, .w = 99, .@"Label.text" = "Follow latest" } },
+            .{ .name = "GraphTitle", .size = .{ .w = 494, .h = 23 }, .offset = .{ 0, 53 }, .text = .{ .style = "ui", .str = "Frame time", .valign = .center, .tint = "#A9B4C8" } },
+            .{ .name = "Selected", .instance = "ConsoleLine", .overrides = .{ .y = 154, .w = 495 } },
+            .{ .name = "Counters", .instance = "ConsoleLine", .overrides = .{ .y = 181, .w = 495 } },
+            .{ .name = "Memory", .instance = "ConsoleLine", .overrides = .{ .y = 204, .w = 495 } },
+            .{ .name = "TimelineTitle", .size = .{ .w = 495, .h = 24 }, .offset = .{ 0, 231 }, .text = .{ .style = "ui", .str = "Thread timeline", .valign = .center, .tint = "#A9B4C8" } },
+            .{ .name = "Threads", .size = .{ .w = 99, .h = 108 }, .offset = .{ 0, 255 }, .clip = true },
+            .{ .name = "ZoneInfo", .instance = "ConsoleLine", .overrides = .{ .y = 364, .w = 495 } },
+            .{ .name = "TopTitle", .size = .{ .w = 495, .h = 24 }, .offset = .{ 0, 390 }, .sprite = .{ .tex = "white.png", .tint = "#23252C" }, .children = .{
+                .{ .name = "Zone", .size = .{ .w = 230, .h = 24 }, .offset = .{ 6, 0 }, .text = .{ .style = "ui", .str = "Top zones", .valign = .center, .tint = "#A9B4C8" } },
+                .{ .name = "Self", .size = .{ .w = 80, .h = 24 }, .offset = .{ 248, 0 }, .text = .{ .style = "ui", .str = "Self (ms)", .valign = .center, .halign = .end, .tint = "#A9B4C8" } },
+                .{ .name = "Total", .size = .{ .w = 80, .h = 24 }, .offset = .{ 338, 0 }, .text = .{ .style = "ui", .str = "Total (ms)", .valign = .center, .halign = .end, .tint = "#A9B4C8" } },
+                .{ .name = "Calls", .size = .{ .w = 53, .h = 24 }, .offset = .{ 432, 0 }, .text = .{ .style = "ui", .str = "Calls", .valign = .center, .halign = .end, .tint = "#A9B4C8" } },
+            } },
+            .{ .name = "Top", .size = .{ .w = 495, .h = 99 }, .offset = .{ 0, 413 }, .clip = true },
+        },
+    },
+}

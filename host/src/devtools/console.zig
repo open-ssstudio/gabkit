@@ -195,8 +195,11 @@ pub const State = struct {
     }
 
     pub fn log(state: *State, line: []const u8) void {
-        state.logs[state.log_sequence % max_log].set(line);
-        state.log_sequence += 1;
+        var lines = std.mem.splitScalar(u8, line, '\n');
+        while (lines.next()) |part| {
+            state.logs[state.log_sequence % max_log].set(std.mem.trimEnd(u8, part, "\r"));
+            state.log_sequence += 1;
+        }
     }
 
     pub fn recent(state: *const State, i: usize) []const u8 {
@@ -253,7 +256,7 @@ pub const State = struct {
             try overrides.stageText(row, words.rest);
         } else if (try words.next() != null) return error.TooManyArguments;
         try writer.print("{s} = ", .{path});
-        try overrides.writeValue(row, row.pending orelse row.value(), writer);
+        try overrides.writeValue(row, if (row.reset_pending) row.default else row.pending orelse row.value(), writer);
         return false;
     }
 

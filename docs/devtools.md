@@ -1,0 +1,130 @@
+# Dev tools
+
+The SDL host exports `gk_devtools`. Use `@import("gk_devtools")` or the equivalent `gk_host.devtools` namespace. A
+game opts in with a `Dev` at a stable address. The existing `-Dagent-control` option controls compilation. It defaults
+to on for Debug, and the host's default ReleaseFast tools leave it off. The Profiler tab also needs `-Dprofiler`.
+
+## Game setup
+
+```zig
+const gk = @import("gk_devtools");
+
+const Fog = struct {
+    density: f32 = 0.5,
+    tint: [3]f32 = .{ 1, 1, 1 },
+
+    pub const tune = .{
+        .density = .{ .min = 0, .max = 2, .step = 0.01, .unit = "/m", .doc = "Ground fog density." },
+        .tint = .color,
+    };
+};
+
+// In the game's init, after initializing its fields at their final addresses.
+try gk.tune.register(&game.dev, "fog", &game.fog);
+try game.dev.command("give_xp", giveXp, .{ .doc = "Grant experience.", .args = &.{"n"} });
+game.dev.onTouch(markRunNonReplayable);
+try game.dev.attach(ctx);
+
+// In frame(), append the optional layer after the game's UI and post brackets.
+if (game.dev.frame(ctx)) |overlay| {
+    layers[count] = overlay;
+    count += 1;
+}
+```
+
+Initialize the `Dev` field with `.{}`. The game reads its own settings directly. The host applies edits at the
+boundary before ticks. The registered pointers and callbacks must remain valid until the game quits. `onTouch` takes
+a `fn () void` and runs after a successful game command or a batch of edits that changed live settings. The app owns
+overlay teardown. With agent control off, `attach`, `register`, `command` and `onTouch` are no-ops and `frame`
+returns null.
+
+Field initializers supply reset values, including values supplied by an enclosing initializer. A field without one uses
+its value at registration. Reflection supports floats, integers up to 128 bits, bools, enums, arrays and Zig vectors
+with two to four float components, and structs with `x/y/z/w` float components. Other plain structs form nested
+groups, producing paths such as `fog.noise.speed`. A `.color` hint marks a float RGB/RGBA array or a colour struct
+with colour channels, including GabKit UI's byte RGBA. `.skip` excludes a field. The numeric editor uses a range
+inferred from the default's magnitude and the type unless a hint supplies bounds. Scalar and vector edits clamp to
+the range. Register up to 256 leaves, including built-ins, and up to 48 game commands within the agent's command
+capacity.
+
+## Panel and console
+
+- **F1** toggles the docked panel. Search matches dotted paths and field docs. An asterisk marks a changed field.
+  **R** resets a row or its group. Use **Reset all** for the entire registry. Hover shows the field's documentation.
+  Tab moves through controls, number fields support keyboard steps and mouse scrubbing, and clicking a value opens
+  exact text entry. The colour swatch opens a numeric RGB or RGBA editor.
+- **Pause**, **Step tick** and **Speed** use the same clock as live agent control. The panel continues receiving
+  input with simulation paused.
+- **Backtick** opens the console. Use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`.
+  Compound values use JSON arrays, colours use channels in 0–1, and enum names can be bare or quoted.
+  **Tab** completes command names, tunable paths and enum values. **Up/Down** recalls command history. Scroll the log
+  to see earlier output. Games can add a line with `dev.log(bytes)` from the host thread.
+- Typed commands accept positional arguments, for example `give_xp 500`, or a JSON object. Zig reflects parameter
+  types. Use `.args` for names in JSON and help. The default name for a single parameter is `n`, and multiple
+  parameters use `arg1`, `arg2` and so on. Arguments containing whitespace use JSON quotes. A returned error is
+  shown in the console or in the agent reply.
+
+The host lazily creates the editkit surface and its text atlas on the first open. The surface and its buffers are reused
+on later opens. The composite layer can go over a game that uses its own UI text engine.
+
+## Overrides
+
+**Ctrl+S** or **Save** atomically writes a flat JSON object (format v1) of non-default fields to `tune/overrides.json`.
+Pass `--tune-file PATH` to load and use another file. The host loads it before the first tick or frame and uses the
+same path for saving. The desktop file watcher applies external edits at the start of a frame. A valid replacement
+resets omitted paths to their defaults. Unknown keys and invalid values are logged. An invalid value leaves that field
+as it was, and an invalid JSON document leaves the settings in place. Documents are limited to 64 KiB.
+`try dev.exportDiff(path)` writes `path: default -> value` for changed rows.
+
+```json
+{
+  "fog.density": 0.6,
+  "fog.tint": [0.8, 0.9, 1.0]
+}
+```
+
+Opt-in adds the host's `bloom`, `grade`, `dof`, `fog` and `lights2d` settings. A registered game path takes
+precedence over the corresponding group. Edited leaves apply to render settings for features the game already uses.
+For built-ins the default mode passes through each authored value. The panel displays the first value it sees as
+a reference. An explicit override forces its value across affected instances and is saved even if it matches that
+reference. Reset restores per-instance authored values. For an SDL mixer created in the app, `audio.master.gain_db` and
+the first 64 buses (`audio.bus0.gain_db` and so on) register as available. Audio edits use the mixer's gain ramp and
+reset restores the game's requested gain.
+
+## Agent control
+
+```sh
+gk-ctl call give_xp --json '{"n":500}'
+gk-ctl set fog.density 0.6
+gk-ctl get tune
+gk-ctl call tune.reset fog
+gk-ctl help tune.set
+```
+
+`get tune` returns current values keyed by dotted path. Tool help reports the typed command's arguments and docs
+via the same `Agent.Spec` as the scene editor. `set` maps to `tune.set`, which also accepts a JSON object with
+`path` and `value` fields. A `--gk-script` can use the same command names.
+
+```zon
+.{ .call = .{ .name = "tune.set", .args = "fog.density 0.6" } }
+```
+
+## Profiler tab
+
+Open **Profiler** to view recent frame times. Click a column to pin its frame, or select **Follow latest** to
+resume following the newest one. The selected frame shows a per-thread timeline, a table ordered by exclusive zone
+time, render counters, memory allocation activity and the submit-to-fence GPU estimate. Hover a timeline zone for
+its name and duration. Scroll the timeline if there are more lanes than fit.
+
+The spike threshold controls the line on the chart, **Arm spike** and **Pause on spike**. **Capture 120** writes a
+120-frame capture, and **Arm spike** waits for a frame over the threshold and keeps its lead-up. Both use the
+[existing profiler capture format](host.md#frame-profiler) and write under `--gk-out` (default `artifacts`).
+**GPU sync** waits on the GPU fence and changes the timing it measures.
+
+## Checks
+
+From `host/`, use `zig build test-devtools` for reflection, overrides, typed commands, registry specs, built-ins and
+the warm allocation check. `zig build horde-devtools -- --check` drives the real app callbacks using a startup file,
+console input and agent commands. It checks saving and hot reload, opens and closes both surfaces, pins a profiler
+frame, and writes `artifacts/dt1/panel.png`, `console.png` and `profiler.png`. `zig build horde-devtools-bin`
+installs the Debug executable for `--gk-listen` sessions.

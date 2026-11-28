@@ -3,7 +3,6 @@ const std = @import("std");
 const sdl = @import("sdl");
 const ogg = @import("audio/ogg.zig");
 const profiler = @import("profile_timeline.zig");
-const dev_builtins = @import("devtools/builtins.zig");
 const dev_enabled = @import("host_options").agent_control;
 const no_dev_gain: u32 = 0xffffffff;
 /// The bus-insert hook: `Insert`, `VTable`, `Info`, `Key`, `Shared`, `Bound`, `vtableOf` (docs/host.md "Bus inserts").
@@ -13,7 +12,8 @@ pub const defaults = struct {
     pub const lowpass = @import("audio/defaults/lowpass.zig");
     pub const duck = @import("audio/defaults/duck.zig");
 };
-const dbToGain = @import("gk_ui_policy").audio.dbToVolume01;
+const audio_policy = @import("gk_ui_policy").audio;
+const dbToGain = audio_policy.dbToVolume01;
 const Allocator = std.mem.Allocator;
 
 pub const sample_rate = 48_000;
@@ -1151,6 +1151,25 @@ const Core = struct {
     }
 };
 
+/// List of mixers created on one app's host thread. The audio callback never accesses it.
+pub const DevMixers = if (dev_enabled) struct {
+    first: ?*Mixer = null,
+    generation: u64 = 0,
+
+    pub fn detachAll(mixers: *DevMixers) void {
+        while (mixers.first) |mixer| {
+            mixer.devOverrideGains(null, &.{});
+            mixer.untrack();
+        }
+    }
+} else struct {};
+
+threadlocal var dev_scope: if (dev_enabled) ?*DevMixers else void = if (dev_enabled) null else {};
+
+pub inline fn setDevMixerScope(mixers: ?*DevMixers) void {
+    if (dev_enabled) dev_scope = mixers;
+}
+
 /// The mixer has a stable address until deinit. Call its methods on one game thread.
 pub const Mixer = struct {
     allocator: Allocator,
@@ -1164,7 +1183,7 @@ pub const Mixer = struct {
     failed_writes: std.atomic.Value(usize) = .init(0),
     dev_next: if (dev_enabled) ?*Mixer else void = if (dev_enabled) null else {},
     dev_previous: if (dev_enabled) ?*?*Mixer else void = if (dev_enabled) null else {},
-    dev_ctx: if (dev_enabled) ?*@import("app.zig").Context else void = if (dev_enabled) null else {},
+    dev_owner: if (dev_enabled) ?*DevMixers else void = if (dev_enabled) null else {},
 
     pub fn init(allocator: Allocator, options: Options) !*Mixer {
         const self = try allocator.create(Mixer);
@@ -1185,23 +1204,29 @@ pub const Mixer = struct {
         }
         if (!sdl.SDL_ClearAudioStream(stream)) return error.AudioQueue;
         self.stream = stream;
-        if (dev_enabled) if (dev_builtins.current()) |ctx| {
-            self.dev_next = ctx.dev_mixers;
-            self.dev_previous = &ctx.dev_mixers;
-            self.dev_ctx = ctx;
+        if (dev_enabled) if (dev_scope) |mixers| {
+            self.dev_next = mixers.first;
+            self.dev_previous = &mixers.first;
+            self.dev_owner = mixers;
             if (self.dev_next) |next| next.dev_previous = &self.dev_next;
-            ctx.dev_mixers = self;
-            ctx.dev_mixer_generation +%= 1;
+            mixers.first = self;
+            mixers.generation +%= 1;
         };
         return self;
     }
 
+    fn untrack(self: *Mixer) void {
+        const previous = self.dev_previous orelse return;
+        previous.* = self.dev_next;
+        if (self.dev_next) |next| next.dev_previous = previous;
+        self.dev_owner.?.generation +%= 1;
+        self.dev_owner = null;
+        self.dev_previous = null;
+        self.dev_next = null;
+    }
+
     pub fn deinit(self: *Mixer) void {
-        if (dev_enabled) if (self.dev_previous) |previous| {
-            previous.* = self.dev_next;
-            if (self.dev_next) |next| next.dev_previous = previous;
-            self.dev_ctx.?.dev_mixer_generation +%= 1;
-        };
+        if (dev_enabled) self.untrack();
         sdl.SDL_DestroyAudioStream(self.stream);
         sdl.SDL_QuitSubSystem(sdl.SDL_INIT_AUDIO);
         // The callback has returned: an applied swap's old frames are ours to free, an unapplied one's new frames too
@@ -1587,15 +1612,22 @@ pub const Mixer = struct {
         return self.core.buses.len;
     }
 
-    /// Only the main thread publishes this value. The audio callback reads it via SharedGain.
-    pub fn devOverrideGains(self: *Mixer, master: dev_builtins.AudioGain, buses: []const dev_builtins.AudioGain) void {
-        if (!dev_enabled) return;
-        self.core.master.dev_gain.store(gainBits(master), .monotonic);
-        for (self.core.buses[0..buses.len], buses) |*bus, gain| bus.dev_gain.store(gainBits(gain), .monotonic);
+    pub fn devRequestedDb(self: *const Mixer, bus: ?usize) f32 {
+        const gain = if (bus) |index| &self.core.buses[index] else &self.core.master;
+        return audio_policy.volumeToDb01(@bitCast(gain.requested.load(.monotonic)));
     }
 
-    fn gainBits(gain: dev_builtins.AudioGain) u32 {
-        return if (gain.override()) |db| @bitCast(dbToGain(db)) else no_dev_gain;
+    /// Only the main thread publishes this value. The audio callback reads it via SharedGain.
+    pub fn devOverrideGains(self: *Mixer, master_db: ?f32, buses_db: []const ?f32) void {
+        if (!dev_enabled) return;
+        self.core.master.dev_gain.store(gainBits(master_db), .monotonic);
+        const count = @min(self.core.buses.len, buses_db.len);
+        for (self.core.buses[0..count], buses_db[0..count]) |*bus, db| bus.dev_gain.store(gainBits(db), .monotonic);
+        for (self.core.buses[count..]) |*bus| bus.dev_gain.store(no_dev_gain, .monotonic);
+    }
+
+    fn gainBits(db: ?f32) u32 {
+        return if (db) |value| @bitCast(dbToGain(value)) else no_dev_gain;
     }
 
     /// Adds an insert to the end of a bus's chain (`options.order` moves it) and returns its id. The insert's `ctx` and

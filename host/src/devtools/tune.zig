@@ -21,6 +21,7 @@ pub const Meta = struct {
     unit: []const u8,
     doc: []const u8,
     choices: []const []const u8 = &.{},
+    display_choices: []const []const u8 = &.{},
     channels: u8 = 0,
     default: ?Value,
     min: ?f64,
@@ -43,13 +44,18 @@ pub const Row = struct {
     step: f64,
     ptr: *anyopaque,
     pending: ?Value = null,
+    reset_pending: bool = false,
+    built_in: bool = false,
+    overridden: bool = false,
+    observed_default: ?Value = null,
     integer_range: IntegerRange,
 
     pub fn value(row: *const Row) Value {
-        return row.meta.read(row.ptr);
+        return if (row.built_in and !row.overridden) row.default else row.meta.read(row.ptr);
     }
 
     pub fn changed(row: *const Row) bool {
+        if (row.built_in) return row.overridden;
         return !std.meta.eql(row.default, row.value());
     }
 
@@ -67,6 +73,12 @@ pub const Row = struct {
                 break :blk .{ .vec = result };
             },
         };
+        row.reset_pending = false;
+    }
+
+    pub fn stageReset(row: *Row) void {
+        row.pending = row.default;
+        row.reset_pending = true;
     }
 
     fn clamp(row: *const Row, n: f64) error{InvalidValue}!f64 {
@@ -154,20 +166,35 @@ pub const Registry = struct {
         var count: usize = 0;
         for (registry.storage[0..registry.count]) |*row| {
             if (!matches(row.meta.path, path)) continue;
-            if (!std.meta.eql(row.pending orelse row.value(), row.default)) count += 1;
-            row.pending = row.default;
+            const changed = if (row.built_in)
+                (if (row.pending != null) !row.reset_pending else row.overridden)
+            else
+                !std.meta.eql(row.pending orelse row.value(), row.default);
+            if (changed) count += 1;
+            row.stageReset();
         }
         return count;
+    }
+
+    pub fn publishObservedDefaults(registry: *Registry) void {
+        for (registry.storage[0..registry.count]) |*row| {
+            const value = row.observed_default orelse continue;
+            row.default = value;
+            row.observed_default = null;
+        }
     }
 
     pub fn apply(registry: *Registry) bool {
         var touched = false;
         for (registry.storage[0..registry.count]) |*row| {
             const value = row.pending orelse continue;
-            row.pending = null;
+            const was_overridden = row.overridden;
             const old = row.value();
-            row.meta.write(row.ptr, value);
-            touched = touched or !std.meta.eql(old, row.value());
+            if (row.built_in) row.overridden = !row.reset_pending;
+            if (!row.built_in or row.overridden) row.meta.write(row.ptr, value);
+            row.pending = null;
+            row.reset_pending = false;
+            touched = touched or was_overridden != row.overridden or !std.meta.eql(old, row.value());
         }
         return touched;
     }
@@ -231,21 +258,6 @@ fn fieldHints(comptime T: type, comptime name: []const u8) Hints {
     return hints;
 }
 
-/// Apply only edited leaves onto a renderer's frame-local copy of its authored settings.
-pub fn overlay(live: anytype, initial: @TypeOf(live.*), edited: @TypeOf(live.*)) void {
-    const T = @TypeOf(live.*);
-    const info = @typeInfo(T).@"struct";
-    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
-        const hints = comptime fieldHints(T, name);
-        if (attrs.@"comptime" or hints.skip) continue;
-        if (@typeInfo(F) == .@"struct" and !hints.color and comptime channels(F, false) == 0) {
-            overlay(&@field(live.*, name), @field(initial, name), @field(edited, name));
-        } else if (!std.meta.eql(@field(initial, name), @field(edited, name))) {
-            @field(live.*, name) = @field(edited, name);
-        }
-    }
-}
-
 fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: usize, comptime defaults: ?T) []const Meta {
     const info = @typeInfo(T);
     if (info != .@"struct" or info.@"struct".layout == .@"packed") @compileError("tune requires a non-packed struct");
@@ -291,7 +303,8 @@ fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: us
                 .kind = kind,
                 .unit = hints.unit,
                 .doc = hints.doc,
-                .choices = enumChoices(F),
+                .choices = enumChoices(F, false),
+                .display_choices = enumChoices(F, true),
                 .channels = dimensions,
                 .default = if (initial) |v| codec.encode(v) else null,
                 .min = hints.min,
@@ -310,11 +323,19 @@ fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: us
     return table;
 }
 
-fn enumChoices(comptime T: type) []const []const u8 {
+fn enumChoices(comptime T: type, comptime display: bool) []const []const u8 {
     if (@typeInfo(T) != .@"enum") return &.{};
     var result: []const []const u8 = &.{};
-    for (@typeInfo(T).@"enum".field_names) |name| result = result ++ &[_][]const u8{name};
+    for (@typeInfo(T).@"enum".field_names) |name|
+        result = result ++ &[_][]const u8{if (display) displayChoice(name) else name};
     return result;
+}
+
+fn displayChoice(name: []const u8) []const u8 {
+    const first_line = std.mem.indexOfAny(u8, name, "\r\n") orelse name.len;
+    var end = @min(128, first_line);
+    while (end < name.len and name[end] & 0xc0 == 0x80) end -= 1;
+    return name[0..end];
 }
 
 const vector_names = [_][]const u8{ "x", "y", "z", "w" };

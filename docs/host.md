@@ -328,6 +328,7 @@ An unknown `--gk-*` flag exits with code 2.
 | `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). |
 | `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
 | `--gk-listen[=port]` | Listen for `gk-ctl` on `127.0.0.1` (see [live control](#agent-control-live-gk-ctl)). |
+| `--tune-file PATH` | In a development build, use this file for startup overrides, hot reload and saving. See [Dev tools](devtools.md). |
 
 ```sh
 cd host && zig build agent-smoke     # headless smoke run of example/agent.zig; exit 2 on a failed step
@@ -2399,6 +2400,11 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   replace the drawer's scan of the command list.
 - Rain shaders (`shaders/env3d/`, the `gk_env3d` module; [Rain](3d.md#rain-g3-5b)): `rain.vert` (6 vertices a streak, no vertex input: the drop's position is a hash of its index and the clock) and `splash.vert` (24 vertices a ring), both over `rain.glsl` (the occlusion map sampler at set 0 binding 0 and the `Rain` uniform block at set 1 binding 0, both in the vertex stage; the fragment stage has the classic fog block at set 3 binding 0 and, with `-DFOG`, the fog volume at set 2 binding 0 and `FogApply` at set 3 binding 1), with `rain.frag` and `rain-fog.frag` (`-DFOG`, one more sampler: the fog volume). They draw into the scene pass with the scene's depth bound (compare greater, no depth write, straight-alpha over blend into the HDR target); `RainEffect.prepare(&drawer, hint)` builds the pipelines of every built target format and the occlusion map (`Drawer.prepareOcclusion`) at a frame boundary, never mid-frame; the streaks and splashes are drawn by the effect's `draw_in_pass` hook inside the scene's main pass. The lit fragment variants of `pbr.frag` (`-DLIGHTS`) take the occlusion map as one more sampler after the shadow ones (a scene without a map binds the 1 x 1 depth the other maps use) and read a `Wet` block inside the material uniform (a scene without `Scene3d.wet` pays one uniform branch, `wet.x > 0`, and the lit path keeps a runtime `* spec_boost` of 1; the unlit `pbr*` variants do not contain the wet code at all and differ from main only by the source-hash header line of the generated `.spv` and `.msl`); `shaders.sh` shifts the Metal sampler slots by one for them; the rain vertex shaders' own artifacts live in `shaders/env3d/` with its `SHA256SUMS`.
 - `zig build scene3d-demo` (`--shot`, `--video`, `--bench`, `--check`); `--check` runs in `zig build test`.
+
+## Dev tools
+
+[Dev tools](devtools.md) covers the opt-in `gk_devtools` module, reflected tunables, the docked editkit panel and
+console, and the profiler tab. Development builds use the existing `-Dagent-control` option.
 
 ## Frame profiler
 

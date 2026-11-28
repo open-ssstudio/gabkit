@@ -31,6 +31,12 @@ pub fn build(b: *std.Build) void {
     const profiler = b.option(bool, "profiler", "Compile the frame profiler (CPU scopes, per-frame counters, overlay, gk-ctl profile, profile expects); default on for debug builds only. Off, every profiler call is a no-op with no storage");
     const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
+    _ = b.addModule("gk_devtools", .{
+        .root_source_file = b.path("src/devtools/api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "gk_host", .module = native.host }},
+    });
     // The optional environment module (ground fog, the interaction field): a game imports it beside gk_host; a game that does not compiles none of it.
     b.modules.put(b.allocator, "gk_env3d", addEnv3d(b, native)) catch @panic("out of memory");
     if (!b.isRoot()) return;

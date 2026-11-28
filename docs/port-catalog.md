@@ -7,6 +7,9 @@ the menu for choosing what to port first. The rules behind every verdict are in 
 Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, read in the local checkout
 `~/ws/snkrx-deps/GabCore`. Sizes are non-test C# lines; "+N tests" counts test lines. Surveyed 2026-11-18.
 
+The host also provides [Dev tools](devtools.md), an opt-in GabKit module for reflected settings, typed console
+commands, agent control and frame profiling.
+
 ## How to read an entry
 
 - **Verdict** is one of:

@@ -100,7 +100,7 @@ pub const Control = struct {
     tmp_path: [96]u8 = undefined,
     capture: ?profiler.CaptureHandle = null,
 
-    time: Time,
+    time: Time = .init(0),
     step_total: u32 = 0,
 
     /// Starts listening and publishes the discovery file. `name` is the game's name. With `hook_log`, SDL's log output

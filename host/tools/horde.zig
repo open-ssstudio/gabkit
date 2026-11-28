@@ -1260,6 +1260,7 @@ const Window = struct {
                 try w.dev.command("dt1.expect_count", expectCount, .{});
                 try w.dev.command("dt1.expect_surface", expectSurface, .{});
                 try w.dev.command("dt1.replace_overrides", replaceOverrides, .{});
+                if (host.profiler.enabled) try w.dev.command("dt1.expect_profile", expectProfile, .{});
             }
             try w.dev.attach(ctx);
             w.dev.onTouch(markTouched);
@@ -1289,6 +1290,11 @@ const Window = struct {
         const dev = &active_window.?.dev;
         if (dev.panel_open != panel or dev.console_open != console or dev.visible() != (panel or console))
             return error.UnexpectedSurface;
+    }
+
+    fn expectProfile() !void {
+        const panel = active_window.?.dev.panel orelse return error.MissingPanel;
+        if (!panel.profile.pinned or panel.profile.snapshot.count == 0) return error.MissingProfileSelection;
     }
 
     fn replaceOverrides() !void {
@@ -1367,6 +1373,7 @@ const Window = struct {
 
 fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
     if (!host.devtools.enabled) return error.DevtoolsDisabled;
+    if (!host.profiler.enabled) return error.ProfilerDisabled;
     const folder = "artifacts/dt1";
     const path = folder ++ "/overrides.json";
     const script = folder ++ "/horde-check.zon";
@@ -1387,7 +1394,7 @@ fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
     window_opts.mode.lights_tier = .low;
     const result = host.app.Callbacks(Window).run(args.len, &pointers);
     if (result != 0) return error.DevtoolsCheckFailed;
-    std.debug.print("horde devtools: startup override, console, agent, save, watch and panel shot passed\n", .{});
+    std.debug.print("horde devtools: startup override, console, agent, save, watch and panel and profiler shots passed\n", .{});
 }
 
 pub fn main(init: std.process.Init) !void {

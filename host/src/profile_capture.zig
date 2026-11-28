@@ -709,16 +709,26 @@ const ZoneOrderContext = struct {
 /// Computes a zone's exclusive duration by removing each contained direct child on the same thread.
 fn zoneSelfTimes(a: std.mem.Allocator, events: []const Event) ![]u64 {
     const self_ns = try a.alloc(u64, events.len);
-    @memset(self_ns, 0);
-    var order: std.ArrayList(usize) = .empty;
+    errdefer a.free(self_ns);
+    const order = try a.alloc(usize, events.len);
+    defer a.free(order);
+    zoneSelfTimesInto(events, self_ns, order);
+    return self_ns;
+}
+
+/// Allocation-free version for a caller with bounded frame storage.
+pub fn zoneSelfTimesInto(events: []const Event, self_ns: []u64, order: []usize) void {
+    @memset(self_ns[0..events.len], 0);
+    var len: usize = 0;
     for (events, 0..) |event, i| if (event.kind == .zone) {
-        try order.append(a, i);
+        order[len] = i;
+        len += 1;
         self_ns[i] = event.end_ns - event.start_ns;
     };
-    std.mem.sort(usize, order.items, ZoneOrderContext{ .events = events }, ZoneOrderContext.less);
+    std.mem.sort(usize, order[0..len], ZoneOrderContext{ .events = events }, ZoneOrderContext.less);
     var active: [256]?usize = @splat(null);
     var thread: ?u8 = null;
-    for (order.items) |event_pos| {
+    for (order[0..len]) |event_pos| {
         const event = events[event_pos];
         if (thread == null or thread.? != event.thread) {
             @memset(active[0..], null);
@@ -739,7 +749,6 @@ fn zoneSelfTimes(a: std.mem.Allocator, events: []const Event) ![]u64 {
         }
         active[depth] = event_pos;
     }
-    return self_ns;
 }
 
 fn spikeLess(profile: *const Profile, left: usize, right: usize) bool {

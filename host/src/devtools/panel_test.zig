@@ -30,9 +30,14 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expectEqual(@as(usize, 0), counter.alloc_index);
     try std.testing.expect(dev.frame(&ctx) == null);
 
+    const space_down: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_SPACE, .key = sdl.SDLK_SPACE, .repeat = false } };
+    const space_up: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_UP, .scancode = sdl.SDL_SCANCODE_SPACE, .key = sdl.SDLK_SPACE, .repeat = false } };
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     dev.panel_open = true;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) != null);
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
+    try std.testing.expect(try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     const warm = counter.alloc_index;
     const resized = counter.resize_index;
     counter.fail_index = warm;
@@ -46,6 +51,7 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     dev.panel_open = false;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) == null);
+    try std.testing.expect(try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
     const grave: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_GRAVE, .repeat = false } };
     try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
     try dev.boundary(&ctx, 1.0 / 60.0);
@@ -57,6 +63,31 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) == null);
+    if (host.profiler.enabled) {
+        try host.profiler.init(.{});
+        defer host.profiler.deinit();
+        dev.panel_open = true;
+        const panel = dev.panel.?;
+        panel.profile_selected = true;
+        host.profiler.global.beginFrame();
+        host.profiler.global.cur.frame_ns = 20 * std.time.ns_per_ms;
+        const zone = host.profiler.zone("devtools test zone");
+        zone.end();
+        host.profiler.global.endFrame();
+        try dev.boundary(&ctx, 1.0 / 60.0);
+        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 700, .y = 190 } }));
+        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 700, .y = 190 } } }));
+        try dev.boundary(&ctx, 1.0 / 60.0);
+        try std.testing.expect(panel.profile.pinned);
+        try std.testing.expect(panel.profile.snapshot.count != 0);
+        panel.profile.pause_on_spike = true;
+        host.profiler.global.beginFrame();
+        host.profiler.global.cur.frame_ns = 30 * std.time.ns_per_ms;
+        host.profiler.global.endFrame();
+        try dev.boundary(&ctx, 1.0 / 60.0);
+        try std.testing.expect(dev.time.paused);
+        try std.testing.expectEqual(@as(u64, 1), panel.profile.snapshot.frame.index);
+    }
     try std.testing.expect(!counter.has_induced_failure);
     try std.testing.expectEqual(warm, counter.alloc_index);
     try std.testing.expectEqual(resized, counter.resize_index);

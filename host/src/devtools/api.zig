@@ -1,0 +1,6 @@
+//! Development tools for games using the SDL host.
+const host = @import("gk_host");
+pub const Dev = host.devtools.Dev;
+pub const enabled = host.devtools.enabled;
+pub const tune = host.tune;
+pub const console = host.console;

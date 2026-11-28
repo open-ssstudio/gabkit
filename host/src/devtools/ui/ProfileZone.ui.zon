@@ -1,0 +1,14 @@
+.{
+    .kind = .component,
+    .name = "ProfileZone",
+    .root = .{
+        .name = "ProfileZone",
+        .size = .{ .w = 495, .h = 19 },
+        .children = .{
+            .{ .name = "Zone", .size = .{ .w = 230, .h = 19 }, .offset = .{ 6, 0 }, .clip = true, .text = .{ .style = "ui", .str = "", .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+            .{ .name = "Self", .size = .{ .w = 80, .h = 19 }, .offset = .{ 248, 0 }, .text = .{ .style = "ui", .str = "", .valign = .center, .halign = .end, .tint = "#D6D9E0" } },
+            .{ .name = "Total", .size = .{ .w = 80, .h = 19 }, .offset = .{ 338, 0 }, .text = .{ .style = "ui", .str = "", .valign = .center, .halign = .end, .tint = "#D6D9E0" } },
+            .{ .name = "Calls", .size = .{ .w = 53, .h = 19 }, .offset = .{ 432, 0 }, .text = .{ .style = "ui", .str = "", .valign = .center, .halign = .end, .tint = "#D6D9E0" } },
+        },
+    },
+}
