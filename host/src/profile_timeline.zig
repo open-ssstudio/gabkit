@@ -12,6 +12,7 @@ pub const max_threads = 32;
 pub const max_names = 512;
 const max_depth = 64;
 pub const max_tracks = 256;
+const max_thread_label = 64;
 const no_label = std.math.maxInt(u16);
 const pages = std.heap.page_allocator;
 
@@ -128,6 +129,9 @@ const Producer = struct {
     registration: u32 = 0,
     serial: u64 = 0,
     binding: enum { unbound, bound, released } = .unbound,
+    last_lane_scan: ?u32 = null,
+    pending_label: [max_thread_label]u8 = @splat(0),
+    pending_label_len: u8 = 0,
     main: bool = false,
     active: bool = false,
     head: u32 = 0,
@@ -189,11 +193,12 @@ var tagged: [if (enabled) max_names / 64 else 0]Atomic(u64) = @splat(.init(0));
 var registration_count: if (enabled) Atomic(u32) else void = if (enabled) .init(0) else {};
 var orphan_memory: if (enabled) AtomicMemory else void = if (enabled) .{} else {};
 var lost: if (enabled) Atomic(u32) else void = if (enabled) .init(0) else {};
+var free_generation: if (enabled) Atomic(u32) else void = if (enabled) .init(0) else {};
 var lane_count: if (enabled) Atomic(usize) else void = if (enabled) .init((Config{}).lane_count) else {};
 var lane_events: if (enabled) Atomic(usize) else void = if (enabled) .init((Config{}).lane_events) else {};
 threadlocal var producer: if (enabled) Producer else void = if (enabled) .{} else {};
 
-const Track = struct { label: [64]u8 = @splat(0), len: u8 = 0, slot: u8 = 0 };
+const Track = struct { label: [max_thread_label]u8 = @splat(0), len: u8 = 0, slot: u8 = 0 };
 var tracks: [if (enabled) max_tracks - max_threads else 0]Track = @splat(.{});
 var tracks_len: usize = 0;
 var tracks_lock: Atomic(bool) = .init(false);
@@ -220,9 +225,28 @@ pub fn workerIdle() void {
 
 fn register(p: *Producer, text: []const u8) void {
     if (p.binding == .bound) return;
+    p.binding = .unbound;
+    const label = if (text.len > 0 and text.len <= max_thread_label and std.unicode.utf8ValidateSlice(text)) text else "worker";
+    if (scanLanes(p, label, free_generation.load(.acquire))) return;
+    @memcpy(p.pending_label[0..label.len], label);
+    p.pending_label_len = @intCast(label.len);
+}
+
+inline fn retryRegistration(p: *Producer) void {
+    if (p.binding != .unbound) return;
+    const generation = free_generation.load(.acquire);
+    if (p.last_lane_scan == generation) return;
+    const label = if (p.pending_label_len == 0) "worker" else p.pending_label[0..p.pending_label_len];
+    _ = scanLanes(p, label, generation);
+}
+
+fn scanLanes(p: *Producer, label: []const u8, generation: u32) bool {
     for (1..lane_count.load(.monotonic)) |i| {
-        if (bindLane(p, i, text, lane_events.load(.monotonic))) return;
+        if (bindLane(p, i, label, lane_events.load(.monotonic))) return true;
     }
+    // A lane freed during the scan must still trigger the next implicit retry.
+    p.last_lane_scan = generation;
+    return false;
 }
 
 fn bindLane(p: *Producer, index: usize, text: []const u8, capacity: usize) bool {
@@ -258,8 +282,7 @@ fn resizeLane(ring: *Lane, capacity: usize) !void {
 }
 
 // Tracks are immutable once published so a reused ring cannot relabel buffered history or captures.
-fn trackId(slot: u8, text: []const u8) u8 {
-    const label = if (text.len > 0 and text.len <= 64 and std.unicode.utf8ValidateSlice(text)) text else "worker";
+fn trackId(slot: u8, label: []const u8) u8 {
     if (std.mem.eql(u8, label, "worker")) return slot;
     while (tracks_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
     defer tracks_lock.store(false, .release);
@@ -316,6 +339,17 @@ pub fn name(id: u16) []const u8 {
     return labels[id].text.load(.acquire).?.*;
 }
 
+pub fn findName(text: []const u8) ?u16 {
+    if (!enabled) return null;
+    const first = std.hash.Fnv1a_32.hash(text) % max_names;
+    for (0..max_names) |probe| {
+        const i = (first + probe) % max_names;
+        const published = labels[i].text.load(.acquire) orelse return null;
+        if (std.mem.eql(u8, published.*, text)) return @intCast(i);
+    }
+    return null;
+}
+
 pub fn prepareMain() void {
     if (!enabled or producer.main) return;
     prepareMainWith(.{}) catch {
@@ -369,6 +403,7 @@ pub fn deinitMain() void {
         ring.* = .{};
     }
     lost.store(0, .monotonic);
+    free_generation.store(0, .monotonic);
     orphan_memory = .{};
     @memset(&tagged, .init(0));
     @memset(&labels, .{});
@@ -402,7 +437,7 @@ pub fn endMain() void {
 }
 
 inline fn current() ?*Producer {
-    if (producer.binding == .unbound) registerThread("worker");
+    retryRegistration(&producer);
     if (producer.ring == null) {
         _ = lost.fetchAdd(1, .monotonic);
         return null;
@@ -515,6 +550,10 @@ pub const AudioRecorder = if (enabled) struct {
 
     pub inline fn zone(recorder: *AudioRecorder, stage: AudioStage) AudioZone {
         const p = &recorder.producer;
+        if (p.ring == null) {
+            if (stage == .callback) _ = lost.fetchAdd(1, .monotonic);
+            return .{};
+        }
         if (stage == .callback) p.resetDepth();
         const id = recorder.names[@backingInt(stage)] orelse return .{};
         return .{ .owner = p, .span = beginZone(p, id) };
@@ -550,8 +589,8 @@ pub fn point(text: []const u8, kind: @FieldType(Event, "kind"), value: f64) void
 }
 
 pub fn allocation(text: []const u8, delta: Memory) void {
-    if (producer.binding == .unbound) registerThread("worker");
     const p = &producer;
+    retryRegistration(p);
     if (p.labelId(text)) |id| {
         const slot = &labels[id];
         if (delta.alloc_bytes >= delta.free_bytes) {
@@ -613,6 +652,7 @@ pub fn collect(start: u64, now: u64) *const Frame {
     f.memory.add(orphan_memory.drain());
     f.dropped = lost.swap(0, .monotonic);
     const main_lane = producer.ring;
+    var freed_lane = false;
     for (&lanes) |*ring| {
         const state = ring.state.load(.acquire);
         if (state != .live and state != .retired) continue;
@@ -636,8 +676,12 @@ pub fn collect(start: u64, now: u64) *const Frame {
         const dropped = ring.dropped.load(.monotonic);
         f.dropped +|= dropped -% ring.seen_dropped;
         ring.seen_dropped = dropped;
-        if (state == .retired and tail == upto) ring.state.store(.free, .release);
+        if (state == .retired and tail == upto) {
+            ring.state.store(.free, .release);
+            freed_lane = true;
+        }
     }
+    if (freed_lane) _ = free_generation.fetchAdd(1, .release);
     if (main_lane != null) for (&tagged, 0..) |*word, group| {
         var bits = word.load(.acquire);
         while (bits != 0) : (bits &= bits - 1) {
@@ -771,7 +815,7 @@ test "50 worker lifetimes can free after unregister without reacquiring a lane" 
     }
 }
 
-test "laneless worker allocations count and registration can retry" {
+test "laneless worker allocations count and implicit retry keeps its registered name" {
     if (!enabled) return error.SkipZigTest;
     try prepareMainWith(.{ .lane_count = 2 });
     defer deinitMain();
@@ -780,12 +824,13 @@ test "laneless worker allocations count and registration can retry" {
         phase: Atomic(u8) = .init(0),
 
         fn run(w: *@This()) void {
-            registerThread("retry-worker");
+            var label = "retry-worker".*;
+            registerThread(&label);
+            @memset(&label, 'x');
             allocation("orphan", .{ .allocs = 2, .alloc_bytes = 18 });
             allocation("orphan", .{ .frees = 1, .free_bytes = 9 });
             w.phase.store(1, .release);
             while (w.phase.load(.acquire) != 2) std.atomic.spinLoopHint();
-            registerThread("retry-worker");
             defer unregisterThread();
             zone("rebound").end();
         }

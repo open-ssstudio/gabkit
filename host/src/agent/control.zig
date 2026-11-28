@@ -447,7 +447,10 @@ pub const Control = struct {
                 .step => switch (a.runLive()) {
                     .running => return,
                     .failed => {
-                        c.fail("{s}", .{a.reasonText()});
+                        if (c.kind == .expect and c.req.budget != null)
+                            c.failStructured("expect_failed", wire.trimUtf8(a.reasonText()), "Check the metric, recent profiler frames and budget threshold.")
+                        else
+                            c.fail("{s}", .{a.reasonText()});
                         a.endLive();
                         c.state = .idle;
                     },
@@ -540,7 +543,10 @@ pub const Control = struct {
         const r = &c.req;
         switch (cmd) {
             .tap, .long_press, .drag, .hover, .wheel, .key, .key_raw, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .log => switch (protocol.toStep(cmd, r)) {
-                .bad => |message| c.fail("{s}", .{message}),
+                .bad => |message| if (cmd == .expect and r.budget != null)
+                    c.failStructured("invalid_arg", message, "Check the budget metric, comparison and frame count.")
+                else
+                    c.fail("{s}", .{message}),
                 .step => |step| {
                     a.beginLive(step);
                     c.state = .step;
@@ -1412,7 +1418,15 @@ test "live control answers over a real socket, in order, with the scripted steps
         try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_split_on\"}", &.{ "\"gpu_sync\":true", "\"gpu_split\":true" });
         try std.testing.expect(p.gpu_sync and p.gpu_split);
         try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_split_off\"}", &.{ "\"gpu_sync\":true", "\"gpu_split\":false" });
+        try r.expectReply(
+            "{\"cmd\":\"expect\",\"budget\":{\"metric\":\"draws\",\"op\":\"lt\",\"value\":-1}}",
+            &.{ "\"ok\":false", "\"error\":", "\"code\":\"expect_failed\"", "\"hint\":" },
+        );
     }
+    try r.expectReply(
+        "{\"cmd\":\"expect\",\"budget\":{\"metric\":\"draws\",\"op\":\"lt\",\"value\":1,\"frames\":0}}",
+        &.{ "\"ok\":false", "\"error\":", "\"code\":\"invalid_arg\"", "\"hint\":" },
+    );
 
     // A tap is the scripted tap: down now, up on the next frame, the reply once both were produced.
     r.seen.clearRetainingCapacity();

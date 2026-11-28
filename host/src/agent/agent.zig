@@ -854,11 +854,12 @@ pub const Agent = struct {
         if (!profiler.enabled) return "the profiler is not compiled in; build with -Dprofiler=true";
         const got = profiler.global.measure(b.metric, b.agg, b.frames) catch |failure| return switch (failure) {
             error.NoFrames => a.note("no frame has been measured for {s} yet; wait a few frames first", .{b.metric}),
-            error.UnknownMetric => a.note("unknown budget metric: {s}", .{b.metric}),
+            error.UnknownMetric => a.note("unknown metric name: {s}", .{b.metric}),
             error.DataDropped => a.note("budget unavailable for {s}: data dropped", .{b.metric}),
         };
         if (b.op.holds(got, b.value)) return null;
-        return a.note("budget broken: {s} {s} over {d} frames is {d:.3}, expected {s} {d}", .{ b.metric, @tagName(b.agg), @min(b.frames, profiler.global.count()), got, b.op.symbol(), b.value });
+        const frames = if (b.agg == .last) 1 else @min(b.frames, profiler.global.count());
+        return a.note("budget broken: {s} {s} over {d} frame{s} is {d:.3}, expected {s} {d}", .{ b.metric, @tagName(b.agg), frames, if (frames == 1) "" else "s", got, b.op.symbol(), b.value });
     }
 
     /// Null when the condition holds, else why not.
@@ -1299,6 +1300,13 @@ test "expect checks a performance budget against the profiler's recent frames" {
     try std.testing.expectEqual(Agent.Status.failed, a.status);
     try std.testing.expectEqual(@as(u32, 2), a.current_index);
     try std.testing.expectEqualStrings("budget broken: draws avg over 2 frames is 6.500, expected < 6", a.message());
+    try std.testing.expectEqualStrings("budget broken: draws last over 1 frame is 8.000, expected < 6", a.checkBudget(.{
+        .metric = "draws",
+        .op = .lt,
+        .value = 6,
+        .frames = 2,
+        .agg = .last,
+    }) orelse return error.BudgetPassed);
 }
 
 test "a budget with an unknown metric or no frames is a problem" {
@@ -1569,10 +1577,6 @@ test "profiler budget fails when the requested metric may have been dropped" {
     const budget: format.Budget = .{ .metric = missing, .op = .lt, .value = 1, .frames = 2, .agg = .max };
 
     profiler.global.beginFrame();
-    profiler.global.endFrame();
-    try std.testing.expect(a.checkBudget(budget) == null);
-
-    profiler.global.beginFrame();
     profiler.plot("retained", 0);
     profiler.plot("dropped", 10);
     profiler.zone("dropped").end();
@@ -1601,6 +1605,26 @@ test "profiler budget fails when the requested metric may have been dropped" {
     }) orelse return error.BudgetPassed);
     try std.testing.expect(a.checkBudget(.{ .metric = "plot:retained", .op = .eq, .value = 0, .frames = 2, .agg = .max }) == null);
     try std.testing.expect(a.checkBudget(.{ .metric = missing, .op = .eq, .value = 0, .frames = 2, .agg = .last }) == null);
+}
+
+test "profiler budget fails for misspelled zone, plot and scope names" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    try profiler.init(.{});
+    defer profiler.deinit();
+    var a: Agent = .{};
+
+    profiler.global.beginFrame();
+    profiler.scope("render").end();
+    profiler.plot("enemies", 1);
+    profiler.global.endFrame();
+
+    for ([_][]const u8{ "zone:reender", "plot:enemeis", "scope:reender" }) |metric| {
+        for ([_]profiler.Op{ .lt, .le }) |op| {
+            const reason = a.checkBudget(.{ .metric = metric, .op = op, .value = 1 }) orelse return error.BudgetPassed;
+            var buf: [80]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "unknown metric name: {s}", .{metric}), reason);
+        }
+    }
 }
 
 test "script capture publication times out in wall time without advancing frames" {

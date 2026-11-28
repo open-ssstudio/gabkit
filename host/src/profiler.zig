@@ -293,7 +293,7 @@ pub const Op = enum {
     }
 };
 
-/// Whether `name` is a metric `metricValue` knows: a `Metric` field, or `scope:NAME`.
+/// Checks metric syntax before recording starts. Named metrics are resolved when measured.
 pub fn knownMetric(name: []const u8) bool {
     for ([_][]const u8{ "scope:", "zone:", "plot:" }) |prefix| {
         if (std.mem.startsWith(u8, name, prefix)) return name.len > prefix.len;
@@ -307,33 +307,38 @@ pub fn ms(ns: u64) f64 {
 
 /// One frame's value of a metric: `frame_ms`, `draws`, ... or `scope:NAME` (the scope's milliseconds).
 pub fn metricValue(f: *const FrameStats, name: []const u8) ?f64 {
+    return readMetric(f, name) catch null;
+}
+
+fn readMetric(f: *const FrameStats, name: []const u8) error{ UnknownMetric, DataDropped }!f64 {
     if (std.mem.startsWith(u8, name, "scope:")) {
         const want = name["scope:".len..];
+        _ = timeline.findName(want) orelse return error.UnknownMetric;
         for (f.scopes[0..f.scope_count]) |s| if (std.mem.eql(u8, s.name, want)) return ms(s.ns);
-        return if (f.scopes_dropped == 0) 0 else null;
+        return if (f.scopes_dropped == 0) 0 else error.DataDropped;
     }
     if (std.mem.startsWith(u8, name, "zone:")) {
+        const id = timeline.findName(name["zone:".len..]) orelse return error.UnknownMetric;
         var total: ?u64 = null;
         if (enabled and f.has_timeline) for (timeline.recent(f.index).slice()) |event| {
-            if (event.kind == .zone and std.mem.eql(u8, timeline.name(event.name), name["zone:".len..]))
+            if (event.kind == .zone and event.name == id)
                 total = (total orelse 0) +| (event.end_ns - event.start_ns);
         };
-        return if (total) |ns| ms(ns) else if (f.zones_dropped == 0) 0 else null;
+        return if (total) |ns| ms(ns) else if (f.zones_dropped == 0) 0 else error.DataDropped;
     }
     if (std.mem.startsWith(u8, name, "plot:")) {
+        const id = timeline.findName(name["plot:".len..]) orelse return error.UnknownMetric;
         var newest: u64 = 0;
         var value: ?f64 = null;
         if (enabled and f.has_timeline) for (timeline.recent(f.index).slice()) |event| {
-            if (event.kind == .plot and event.start_ns >= newest and
-                std.mem.eql(u8, timeline.name(event.name), name["plot:".len..]))
-            {
+            if (event.kind == .plot and event.start_ns >= newest and event.name == id) {
                 newest = event.start_ns;
                 value = event.value;
             }
         };
-        return if (value == null and f.zones_dropped == 0) 0 else value;
+        return value orelse if (f.zones_dropped == 0) 0 else error.DataDropped;
     }
-    const metric = std.meta.stringToEnum(Metric, name) orelse return null;
+    const metric = std.meta.stringToEnum(Metric, name) orelse return error.UnknownMetric;
     return switch (metric) {
         .frame_ms => ms(f.frame_ns),
         .cpu_ms => ms(f.cpu_ns),
@@ -548,8 +553,7 @@ pub const Profiler = struct {
         const n = @min(if (agg == .last) 1 else @max(frames, 1), p.count());
         if (n == 0) return error.NoFrames;
         var values: [if (enabled) ring_len else 0]f64 = undefined;
-        for (0..n) |i| values[i] = metricValue(p.recent(i).?, metric) orelse
-            return if (knownMetric(metric)) error.DataDropped else error.UnknownMetric;
+        for (0..n) |i| values[i] = try readMetric(p.recent(i).?, metric);
         const window = values[0..n];
         switch (agg) {
             .last => return window[0],
@@ -1074,6 +1078,28 @@ test "scope times add up inside a frame" {
     try std.testing.expectEqual(@as(u32, 3), f.scopes[0].calls);
     try std.testing.expectEqualStrings("b", f.scopes[1].name);
     try std.testing.expect(metricValue(f, "scope:a").? >= 0);
+}
+
+test "laneless audio counts one dropped zone per callback" {
+    if (!enabled) return error.SkipZigTest;
+    try init(.{ .lane_count = 1 });
+    defer deinit();
+    var audio = timeline.AudioRecorder.init();
+    defer audio.deinit();
+
+    global.beginFrame();
+    for (0..2) |_| {
+        const callback = audio.zone(.callback);
+        audio.zone(.mix).end();
+        audio.zone(.stream_decode).end();
+        callback.end();
+    }
+    global.endFrame();
+    try std.testing.expectEqual(@as(u32, 2), global.recent(0).?.zones_dropped);
+
+    global.beginFrame();
+    global.endFrame();
+    try std.testing.expectEqual(@as(u32, 0), global.recent(0).?.zones_dropped);
 }
 
 test "nested zones keep time, lane and depth" {

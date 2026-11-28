@@ -2475,8 +2475,8 @@ names per frame). `zone("name")` records only the nested timeline and leaves tho
 Call `host.profiler.registerThread("ai-worker")` on the worker before recording, and
 `defer host.profiler.unregisterThread()` for its exit. A producer that records before registering gets the label
 `worker` and still needs to unregister. A released lane is available after the frame thread drains it.
-Recording stays unbound on that worker until it explicitly registers again. A registration that finds all lanes
-occupied can be retried.
+After unregistering, the worker must explicitly register again. If registration finds all lanes occupied, the
+next profiling operation after a lane is freed retries with the requested label.
 There are up to 256 stable thread tracks, including generic fallback labels used if distinct lane and label pairs
 fill the table. There are 512 event names and 64 levels of nesting.
 The profiler counts and unwinds unfinished inner zones if an enclosing zone ends first. The next frame clears
@@ -2495,7 +2495,9 @@ operations on `ctx.gpa` under the tag `game`. For additional live-byte buckets k
 Successful growth counts as an allocation of the extra bytes and shrinking counts as freeing the released bytes.
 Zones include operations from nested zones on the same thread. Frame totals include operations since the last
 collection, including event-handler and worker allocations between frames. Memory totals include operations
-from threads without a lane and survive timeline overflow. The initial frame is treated as startup. Later frame allocations set `alloc_violation`.
+from threads without a lane and survive timeline overflow. Collection can split operation and byte counts from
+threads without a lane across different frames, with exact totals across those frames.
+The initial frame is treated as startup. Later frame allocations set `alloc_violation`.
 
 **Captures.** In a script use `.{ .capture = .{ .frames = 120 } }` or
 `.{ .capture = .{ .spike = .{ .ms = 20, .before = 30 } } }`. Live use
@@ -2544,11 +2546,12 @@ draws material_switches post_passes light_passes lights lights_dropped shadow_oc
 light_contributors_skipped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
 atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`). Use `scope:NAME` for a
 legacy scope, `zone:NAME` for inclusive timeline milliseconds summed across threads, or `plot:NAME` for the
-latest sample in a frame. Missing names contribute zero when the frame retained all relevant data. Budgets report
-`data dropped` when an absent name could have been lost to scope or timeline drops. A script that uses a budget fails
-validation in a build without the profiler. A budget needs finished frames, so `wait_frames` first; a scripted run at a
-fixed step still measures real wall time, so gate on `max`/`p95` with headroom, or on counters (`draws`, `violations`,
-`textures_created`), which are exact.
+latest sample in a frame. Budgets report `unknown metric name` for a name never interned in the timeline. A known name
+absent from a frame contributes zero when the frame retained all relevant data. Budgets report `data dropped` when an
+absent name could have been lost to scope or timeline drops. A sample present in a frame with drops can under-report.
+A script that uses a budget fails validation in a build without the profiler. A budget needs finished frames, so
+`wait_frames` first. A scripted run at a fixed step still measures real wall time, so gate on `max`/`p95` with headroom,
+or on counters (`draws`, `violations`, `textures_created`), which are exact.
 
 **Where it is shown.** `zig build horde` shows the overlay on F3 with `update`, `build` and `present` scopes;
 `tools/combat-bench` prints the drawer's counters after each timed replay (peak instances, bytes copied, texture
