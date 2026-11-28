@@ -10,7 +10,7 @@ const usage =
     \\usage: gk-ctl [--dir DIR] [--game NAME] [--pid PID] [--port PORT --token TOKEN] [--timeout SECONDS] COMMAND [ARGS]
     \\       --timeout bounds each reply (default 30 s); for wait-ready it is the total time to wait
     \\
-    \\  hello | commands | pause | resume | quit
+    \\  hello | commands | help [NAME] | pause | resume | quit
     \\  tap PATH|X Y        long-press PATH|X Y [--frames N]       drag FROM TO [--frames N]   (a point is X,Y)
     \\  hover PATH|X Y      wheel PATH|X,Y DX DY   (DX DY are Event.wheel's values; the game must set hover_and_wheel)
     \\  key NAME [--shift] [--ctrl] [--alt]    key-raw CODE [--mod M]    text WORDS...
@@ -18,7 +18,7 @@ const usage =
     \\  wait-until text PATH EQUALS | expect visible|not-visible|exists PATH | expect text PATH EQUALS
     \\  expect METRIC OP VALUE [--frames N] [--agg avg|max|p95|last]   a performance budget: expect frame_ms '<' 16.6, expect draws '<=' 100
     \\  profile [N] | profile show|hide|toggle|gpu-sync-on|gpu-sync-off   the newest N frames of the frame profiler (default 30)
-    \\  query PATH | tree [PATH] [--depth N] | get NAME | call NAME [ARGS...] | log WORDS... | logs [N]
+    \\  query PATH | tree [PATH] [--depth N] | get NAME | call NAME [ARGS...] | call NAME --json '{...}' | log WORDS... | logs [N]
     \\  step N | speed X | record start PATH | record stop | run FLOW.zon
     \\  shot [FILE]         saves the PNG to FILE (here); --remote PATH has the game write it instead
     \\  raw '{JSON}'        wait-ready [--timeout SECONDS]
@@ -200,7 +200,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try w.writeAll(argv[0]);
         return;
     }
-    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw")) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else name;
+    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw")) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else name;
     try w.print("{{\"cmd\":\"{s}\"", .{cmd});
     if (eql(u8, name, "tap") or eql(u8, name, "long-press")) {
         const frames = try a.option("--frames");
@@ -321,9 +321,16 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         if (argv.len < 1) return error.Usage;
         try w.writeAll(",\"name\":");
         try jsonString(w, argv[0]);
-        if (argv.len > 1) {
+        var call_args = try Args.init(arena, argv[1..]);
+        if (try call_args.option("--json")) |raw| {
+            if (call_args.rest().len != 0) return error.Usage;
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return error.Usage;
+            if (parsed != .object) return error.Usage;
             try w.writeAll(",\"args\":");
-            try jsonString(w, try joinWords(arena, argv[1..]));
+            try jsonString(w, raw);
+        } else if (call_args.rest().len != 0) {
+            try w.writeAll(",\"args\":");
+            try jsonString(w, try joinWords(arena, call_args.rest()));
         }
     } else if (eql(u8, name, "query")) {
         if (argv.len != 1) return error.Usage;
@@ -370,6 +377,12 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         wait.unbounded = true;
         try w.writeAll(",\"source\":");
         try jsonString(w, source);
+    } else if (eql(u8, name, "help")) {
+        if (argv.len > 1) return error.Usage;
+        if (argv.len == 1) {
+            try w.writeAll(",\"name\":");
+            try jsonString(w, argv[0]);
+        }
     } else if (!(eql(u8, name, "hello") or eql(u8, name, "commands") or eql(u8, name, "pause") or eql(u8, name, "resume") or eql(u8, name, "quit"))) {
         return error.Usage;
     } else if (argv.len != 0) return error.Usage;
@@ -507,7 +520,7 @@ fn exchange(arena: std.mem.Allocator, io: Io, target: Target, request: []const u
     return finish(io, got.line, parsed, save_to, arena);
 }
 
-const Reply = struct { ok: bool = false, png_base64: ?[]const u8 = null, bytes: ?u64 = null, @"error": ?[]const u8 = null, hz: ?u32 = null };
+const Reply = struct { ok: bool = false, png_base64: ?[]const u8 = null, bytes: ?u64 = null, @"error": ?std.json.Value = null, hz: ?u32 = null };
 
 fn badReply() u8 {
     std.debug.print("gk-ctl: the game sent something that is not a reply\n", .{});
@@ -529,7 +542,7 @@ fn readReply(arena: std.mem.Allocator, reader: *Io.net.Stream.Reader, waited_s: 
 fn finish(io: Io, line: []const u8, parsed: Reply, save_to: ?[]const u8, arena: std.mem.Allocator) !u8 {
     // This game does not take our token (an older run's file, or another game): let the caller try the next one.
     if (!parsed.ok) if (parsed.@"error") |e| {
-        if (std.mem.startsWith(u8, e, "bad token") or std.mem.startsWith(u8, e, "token required")) return error.AuthFailed;
+        if (e == .string and (std.mem.startsWith(u8, e.string, "bad token") or std.mem.startsWith(u8, e.string, "token required"))) return error.AuthFailed;
     };
     if (save_to) |file| if (parsed.ok) {
         const decoder = std.base64.standard.Decoder;
@@ -635,4 +648,28 @@ fn waitReady(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const u
     }
     std.debug.print("gk-ctl: no game answered within {d} s (is it running with --gk-listen? --dir is its --gk-out)\n", .{seconds});
     return 3;
+}
+
+test "call json accepts only objects and help maps to filtered commands" {
+    var test_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer test_arena.deinit();
+    const arena = test_arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var request: std.Io.Writer.Allocating = .init(arena);
+    defer request.deinit();
+    var save_to: ?[]const u8 = null;
+    var wait: Wait = .{};
+    try buildRequest(arena, io, "call", &.{ "apply", "--json", "{\"force\":true}" }, &request.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings(
+        "{\"cmd\":\"call\",\"name\":\"apply\",\"args\":\"{\\\"force\\\":true}\"}",
+        request.written(),
+    );
+
+    var help: std.Io.Writer.Allocating = .init(arena);
+    defer help.deinit();
+    try buildRequest(arena, io, "help", &.{"apply"}, &help.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"commands\",\"name\":\"apply\"}", help.written());
+
+    try std.testing.expectError(error.Usage, buildRequest(arena, io, "call", &.{ "apply", "--json", "[]" }, &request.writer, &save_to, &wait));
+    try std.testing.expectError(error.Usage, buildRequest(arena, io, "call", &.{ "apply", "--json", "not-json" }, &request.writer, &save_to, &wait));
 }

@@ -20,6 +20,12 @@
                 } },
                 .{ .name = "Inspector", .instance = "SceneInspector" },
             } },
+            .{ .name = "PaletteMatches", .ignore_layout = true, .visible = false, .offset = .{ 260, 80 }, .size = .{ .w = 570, .h = 154 },
+                .sprite = .{ .tex = "white.png", .tint = "#272D38" }, .children = .{
+                    .{ .name = "Results", .offset = .{ 10, 7 }, .size = .{ .w = 550, .h = 140 },
+                        .text = .{ .style = "ui", .str = "", .tint = "#E5EAF5" } },
+                },
+            },
             .{ .name = "Editor", .instance = "EkField", .overrides = .{ .ignore_layout = true, .visible = false } },
             .{ .name = "DropPop", .instance = "EdDropPop", .overrides = .{ .ignore_layout = true, .visible = false } },
         },

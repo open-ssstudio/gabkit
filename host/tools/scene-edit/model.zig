@@ -231,9 +231,102 @@ pub const Model = struct {
         return rotation.normalize();
     }
 
+    /// Resolve an object ID, absolute hierarchy path, relative hierarchy suffix, or unique name.
+    pub fn resolve(m: *const Model, ref: []const u8) !Id {
+        if (ref.len == 0 or !std.unicode.utf8ValidateSlice(ref)) return error.InvalidArg;
+        if (ref[0] == '#') {
+            if (ref.len == 1) return error.InvalidArg;
+            const id = std.fmt.parseInt(Id, ref[1..], 10) catch |err| switch (err) {
+                error.Overflow => return error.InvalidArg,
+                error.InvalidCharacter => {
+                    var named: ?Id = null;
+                    for (m.objects.items) |slot| {
+                        const obj = slot orelse continue;
+                        if (!std.mem.eql(u8, obj.name, ref)) continue;
+                        if (named != null) return error.AmbiguousObject;
+                        named = obj.id;
+                    }
+                    return named orelse error.InvalidArg;
+                },
+            };
+            if (m.get(id) == null) return error.NoSuchObject;
+            return id;
+        }
+
+        if (std.mem.indexOfScalar(u8, ref, '/') != null) {
+            const absolute = ref[0] == '/';
+            const ref_path = if (absolute) ref[1..] else ref;
+            if (ref_path.len == 0 or ref_path[ref_path.len - 1] == '/') return error.InvalidArg;
+            var names = std.mem.splitScalar(u8, ref_path, '/');
+            var count: usize = 0;
+            while (names.next()) |name| {
+                if (name.len == 0) return error.InvalidArg;
+                count += 1;
+            }
+
+            var found: ?Id = null;
+            for (m.objects.items) |slot| {
+                const leaf = slot orelse continue;
+                var current: ?Object = leaf;
+                var matched = true;
+                var remaining = count;
+                var end = ref_path.len;
+                while (remaining != 0) : (remaining -= 1) {
+                    var start = end;
+                    while (start != 0 and ref_path[start - 1] != '/') start -= 1;
+                    const expected = ref_path[start..end];
+                    const obj = current orelse {
+                        matched = false;
+                        break;
+                    };
+                    if (!std.mem.eql(u8, obj.name, expected)) {
+                        matched = false;
+                        break;
+                    }
+                    current = if (obj.parent) |parent| m.get(parent) else null;
+                    end = if (start == 0) 0 else start - 1;
+                }
+                if (!matched or (absolute and current != null)) continue;
+                if (found != null) return error.AmbiguousObject;
+                found = leaf.id;
+            }
+            return found orelse error.NoSuchObject;
+        }
+
+        var found: ?Id = null;
+        for (m.objects.items) |slot| {
+            const obj = slot orelse continue;
+            if (!std.mem.eql(u8, obj.name, ref)) continue;
+            if (found != null) return error.AmbiguousObject;
+            found = obj.id;
+        }
+        return found orelse error.NoSuchObject;
+    }
+
+    /// Return the canonical absolute hierarchy path of `obj`.
+    pub fn path(m: *const Model, a: Allocator, obj: Object) ![]const u8 {
+        var current: ?Object = m.get(obj.id) orelse return error.NoSuchObject;
+        var len: usize = 0;
+        while (current) |node| {
+            len = try std.math.add(usize, len, node.name.len + 1);
+            current = if (node.parent) |parent| m.get(parent) orelse return error.NoSuchObject else null;
+        }
+        const result = try a.alloc(u8, len);
+        var at = len;
+        current = m.get(obj.id).?;
+        while (current) |node| {
+            at -= node.name.len;
+            @memcpy(result[at..][0..node.name.len], node.name);
+            at -= 1;
+            result[at] = '/';
+            current = if (node.parent) |parent| m.get(parent) else null;
+        }
+        return result;
+    }
+
     /// Accept `#id` or a slash-separated hierarchy path.
-    pub fn find(m: *const Model, path: []const u8) ?Id {
-        var parts = std.mem.splitScalar(u8, path, '/');
+    pub fn find(m: *const Model, query_path: []const u8) ?Id {
+        var parts = std.mem.splitScalar(u8, query_path, '/');
         var parent: ?Id = null;
         while (parts.next()) |name| {
             for (m.objects.items) |slot| {
@@ -243,8 +336,8 @@ pub const Model = struct {
                     break;
                 }
             } else {
-                if (std.mem.startsWith(u8, path, "#")) {
-                    const id = std.fmt.parseInt(Id, path[1..], 10) catch return null;
+                if (std.mem.startsWith(u8, query_path, "#")) {
+                    const id = std.fmt.parseInt(Id, query_path[1..], 10) catch return null;
                     return if (m.get(id) != null) id else null;
                 }
                 return null;
@@ -296,5 +389,26 @@ test "numeric object names remain names and numeric IDs use explicit syntax" {
     try std.testing.expectEqual(id, m.find("#1"));
     const tagged = try m.add("#3 Copy", null, .{ .root = 0, .relative = "copy.glb" }, .{});
     try std.testing.expectEqual(tagged, m.find("#3 Copy"));
+    try std.testing.expectEqual(tagged, try m.resolve("#3 Copy"));
     try std.testing.expectEqual(@as(?Id, null), m.find("#not-an-id"));
+}
+
+test "resolve supports IDs and absolute or relative paths, and rejects ambiguous names" {
+    var m: Model = .init(std.testing.allocator, .@"3d");
+    defer m.deinit();
+    const root_a = try m.add("A", null, .{ .root = 0, .relative = "a.glb" }, .{});
+    const parent = try m.add("Parent", root_a, .{ .root = 0, .relative = "a.glb" }, .{});
+    const child = try m.add("Leaf", parent, .{ .root = 0, .relative = "a.glb" }, .{});
+    const root_b = try m.add("B", null, .{ .root = 0, .relative = "b.glb" }, .{});
+    _ = try m.add("Leaf", root_b, .{ .root = 0, .relative = "b.glb" }, .{});
+
+    try std.testing.expectEqual(child, try m.resolve("#3"));
+    try std.testing.expectEqual(child, try m.resolve("A/Parent/Leaf"));
+    try std.testing.expectEqual(child, try m.resolve("/A/Parent/Leaf"));
+    try std.testing.expectError(error.AmbiguousObject, m.resolve("Leaf"));
+    try std.testing.expectError(error.NoSuchObject, m.resolve("/Parent/Leaf"));
+    try std.testing.expectError(error.InvalidArg, m.resolve("A//Leaf"));
+    const child_path = try m.path(std.testing.allocator, m.get(child).?);
+    defer std.testing.allocator.free(child_path);
+    try std.testing.expectEqualStrings("/A/Parent/Leaf", child_path);
 }

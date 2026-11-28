@@ -1,6 +1,14 @@
 // Fixture root is passed to the tool by the build step.
 .{
     .steps = .{
+        .{ .call = .{ .name = "expect_bindings" } },
+        .{ .key_raw = .{ .code = 112, .mod = 64 } }, // Ctrl+P
+        .{ .expect = .{ .visible = "PaletteMatches" } },
+        .{ .text = "st_mde {\"mode\":\"2d\"}" },
+        .{ .key = .{ .key = .enter } },
+        .{ .expect = .{ .not_visible = "PaletteMatches" } },
+        .{ .expect = .{ .text = .{ .path = "Toolbar/Mode/Label", .equals = "2D" } } },
+        .{ .call = .{ .name = "set_mode", .args = "{\"mode\":\"3d\"}" } },
         .{ .call = .{ .name = "preview_asset", .args = "characters/tube.gltf" } },
         .{ .call = .{ .name = "play_clip", .args = "wave" } },
         .{ .wait_frames = 8 },

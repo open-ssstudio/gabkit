@@ -115,6 +115,20 @@ A `target` is `{"path":"A/B"}` or `{"x":10,"y":20}` (drawable pixels). The same 
 (`frames` of 0, a target with both forms, `text` over 1023 bytes ...): a reply of `ok:false` with the validator's message.
 A step that fails does not end the run; it is the reply to that command only.
 
+Games may register editor actions alongside legacy commands. A live `call` runs an action synchronously at the frame
+boundary and returns the action's complete JSON envelope with the protocol `id` and `frame` fields added. An action
+receives `args` as JSON text and writes either `{"ok":true,"result":...}` or
+`{"ok":false,"error":{...}}`; a failed action keeps its structured error object in the reply. In scripts and
+`--check` runs, the same callback runs and its reply must contain a boolean `ok`; `ok:false`, malformed JSON or a
+callback error fails that step.
+
+`gk-ctl call NAME --json '{...}'` validates that the supplied JSON is an object and sends its text in the `args`
+string. Existing `call NAME [ARGS...]` continues to join words into the legacy argument string.
+
+When a live action exceeds the 56 KiB reply limit, the host returns `error.code = "reply_too_large"` and recommends
+`limit`/`offset` paging or the local `gk-scene` CLI. Games opt into a structured `not_found` error for unknown live
+`call` names by setting `Agent.structured_calls`; its default keeps the legacy string error.
+
 `shot` without `path` renders to a temporary `<out>/gk-ctl/shot-<pid>.png` (removed again) and returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
 for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
 `--gk-out`, parent directories are created) and replies `{"ok":true,"path":"<resolved path>"}`.
@@ -131,7 +145,7 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 | `speed` | `speed` (0.1 to 8) | `speed` |
 | `logs` | `n` (default 50, at most 256) | `lines`: the last `n` log lines, oldest first, each at most 192 bytes |
 | `profile` | optional `n` (default 30, at most 64), optional `action`: `read`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off` | the newest `n` frames of the frame profiler, oldest first, and a summary; `overlay` and `gpu_sync` say the current switches. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
-| `commands` | none | `commands` and `queries`: the names the game registered |
+| `commands` | optional `name` | `commands`, `queries`, and `specs`: the registered names and their optional help metadata; when `name` is present only that name is returned |
 | `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
 | `push` | `action` `begin` (`name`, `size`), `chunk` (`offset`, `data`), `end` (`hash`, optional) or `abort` | see [Push](#push); an error unless the game installed an asset reloader |
 | `record` | `action` `"start"` with `path`, or `"stop"` | `start`: `path`, `fixed_step`; `stop`: `steps`, `path` |
@@ -143,6 +157,11 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 the rect is where a `tap` would press. Current UI states are not readable from the runtime and are not reported.
 `logs` returns what SDL's log output carried while listening, lines the game passed to `host.agent.logLine`, and
 `log` steps; a game can also route `std.log` through `host.agent.logFn`.
+
+`specs` is a JSON object keyed by registered command, action or query name. Each value has `description`,
+`args` (an array of `name`, `type`, `required`, `default` and `doc`), and `example`. A non-null `default`
+is JSON literal text encoded as a string so clients can interpret it using the declared `type`. Specs are optional.
+The client command `gk-ctl help [NAME]` maps to `commands` with the same optional name filter.
 
 ### Push
 
@@ -170,12 +189,14 @@ the reply to `end`. Adding the command keeps protocol version 1.
 | Reply (except a returned shot) | 56 KiB; a larger one becomes `{"ok":false,"error":"reply too large"}` |
 | Returned shot | 1 MiB of PNG |
 | `text` step | 1023 bytes |
-| Registered commands and queries | 32 each |
+| Registered commands and actions | 64 each |
+| Registered queries | 32 |
 | `push` | one chunk 32 KiB raw (about 43 KiB on the wire), one file 256 MiB |
 | Log ring | 256 lines of 192 bytes |
 
-Memory is fixed at startup (336 KiB, one allocation) plus the 48 KiB static log ring; a returned shot allocates its 1.4 MiB reply
-buffer once, on first use. Parsing a request, running a step and answering use no heap after that. The exceptions are
-the ones scripts already have (and `push`'s upload buffer): `run` parses a script, `record` appends to a list, shots render and encode a PNG.
+Memory is fixed at startup (336 KiB, one allocation) plus the 48 KiB static log ring; registering the first action adds a
+56 KiB reply buffer reused by scripted checks. A returned shot allocates its 1.4 MiB reply buffer once, on first use.
+Parsing a request, running a step and answering use no heap after that. The exceptions are the ones scripts already
+have (and `push`'s upload buffer): `run` parses a script, `record` appends to a list, shots render and encode a PNG.
 
 Known limit: a client that half-closes its sending side (for example `nc -N`) can be replaced by any new local connection, which cancels the half-closed client's running command before the newcomer authenticates. `gk-ctl` never half-closes.

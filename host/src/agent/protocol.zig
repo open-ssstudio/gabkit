@@ -72,6 +72,7 @@ pub const Request = struct {
     text_equals: ?script.TextCheck = null,
     timeout_frames: ?u32 = null,
     name: ?[]const u8 = null,
+    /// `call` payload text: legacy words, or serialized JSON-object text for a registered action.
     args: []const u8 = "",
     path: ?[]const u8 = null,
     source: ?[]const u8 = null,

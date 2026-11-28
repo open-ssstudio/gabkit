@@ -4,7 +4,7 @@ const g3 = @import("gk_scene3d");
 const Mode = @import("model.zig").Mode;
 const V = g3.Vec3;
 
-pub const Pose = enum { perspective, front, side, top };
+pub const Pose = enum { perspective, front, side, top, iso };
 
 pub const Navigation = struct {
     focus: V = .{ .y = 0.8 },
@@ -18,7 +18,7 @@ pub const Navigation = struct {
     fn back(n: Navigation, mode: Mode) V {
         if (mode == .@"2d") return .unit_z;
         return switch (n.pose) {
-            .perspective => V.init(@sin(n.yaw) * @cos(n.pitch), @sin(n.pitch), @cos(n.yaw) * @cos(n.pitch)),
+            .perspective, .iso => V.init(@sin(n.yaw) * @cos(n.pitch), @sin(n.pitch), @cos(n.yaw) * @cos(n.pitch)),
             .front => .unit_z,
             .side => .unit_x,
             .top => .unit_y,
@@ -30,7 +30,9 @@ pub const Navigation = struct {
         const perspective = mode == .@"3d" and n.pose == .perspective;
         const eye = n.focus.add(n.back(mode).scale(if (perspective) n.distance else 512));
         var c = if (perspective) g3.Camera.perspective(fov, aspect, 0.01, 2000, clip) else g3.Camera.ortho(n.height, aspect, 0.01, 1400, clip);
-        c.lookAt(eye, n.focus, if (mode == .@"3d" and n.pose == .top) V.unit_z.neg() else .unit_y);
+        const back_direction = n.back(mode);
+        const vertical = mode == .@"3d" and @abs(back_direction.y) > 0.9999;
+        c.lookAt(eye, n.focus, if (vertical) V.unit_z.neg() else .unit_y);
         return c;
     }
 

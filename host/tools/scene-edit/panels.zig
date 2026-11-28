@@ -64,6 +64,7 @@ pub const Panels = struct {
         name: model.Id,
         prop: struct { index: u32, field: u32 },
         snap: usize,
+        palette,
     };
     pub const position = 2;
     pub const rotation = 3;
@@ -208,8 +209,10 @@ pub const Panels = struct {
         return null;
     }
 
-    pub fn assets(p: *Panels, catalog: *const importer.Catalog, roots: []const []const u8) !void {
-        for (roots, 0..) |root, root_index| {
+    pub fn assets(p: *Panels, catalog: *const importer.Catalog) !void {
+        p.files.rows.clearRetainingCapacity();
+        p.files.keys.clearRetainingCapacity();
+        for (catalog.roots, 0..) |root, root_index| {
             const basename = std.fs.path.basename(root);
             try p.files.append(p.a, .{ .label = if (basename.len == 0) root else basename, .icon = 1, .expanded = true }, null);
             var previous: std.ArrayList([]const u8) = .empty;
@@ -379,7 +382,29 @@ pub const Panels = struct {
         _ = p.text.key(.select_all, .{});
     }
 
+    pub fn palette(p: *Panels) !void {
+        const field = p.screen.node(p.edit_node);
+        try field.set(.x, 260);
+        try field.set(.y, 54);
+        try field.set(.w, .{ .px = 570 });
+        try field.set(.visible, true);
+        try p.screen.node(p.find("PaletteMatches")).set(.visible, true);
+        p.editing = .palette;
+        p.text.setValue("");
+        _ = try p.controls.focus(p.edit_node);
+        p.text.setFocus(true);
+    }
+
+    pub fn paletteMatches(p: *Panels, lines: []const u8) !void {
+        try p.label("PaletteMatches/Results", lines);
+    }
+
+    pub fn paletteOpen(p: *const Panels) bool {
+        return if (p.editing) |edit| edit == .palette else false;
+    }
+
     pub fn finishText(p: *Panels) !void {
+        if (p.paletteOpen()) try p.screen.node(p.find("PaletteMatches")).set(.visible, false);
         p.editing = null;
         p.text.setFocus(false);
         try p.controls.blur();

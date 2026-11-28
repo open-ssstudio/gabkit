@@ -14,6 +14,8 @@ itself follows the repo's `AGENTS.md`.
 2. For UI: `docs/ui-stack.md`, and `docs/text.md` for text. §10 of `ui-stack.md` says which milestone is built.
 3. The module's source in `src/<module>/` (or `ui/src/`) for the exact API. Never describe or call an API that is not
    there; a module the catalog has not built is "GabKit: to port" in the game's docs.
+4. To inspect or bake glTF assets, arrange a scene, or render previews from an agent, use `gk-scene` and the
+   [scene editor agent guide](../../../docs/scene-edit.md#agents).
 
 ## Where code goes
 

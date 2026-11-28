@@ -46,7 +46,8 @@ pub const exit_script_failed = 2;
 
 pub const Agent = struct {
     pub const max_screens = 8;
-    pub const max_commands = 32;
+    pub const max_commands = 64;
+    pub const max_action_reply = 56 * 1024;
     pub const max_inputs = 32;
     pub const Status = enum { running, passed, failed };
     pub const max_queries = 32;
@@ -54,7 +55,24 @@ pub const Agent = struct {
     pub const CommandFn = *const fn (userdata: ?*anyopaque, args: []const u8) anyerror!void;
     /// Writes one JSON value, the answer of a `get` over live control. An error fails the `get`.
     pub const QueryFn = *const fn (userdata: ?*anyopaque, w: *std.Io.Writer) anyerror!void;
+    /// Writes a complete editor action reply, such as `{"ok":true,"result":...}`.
+    pub const ActionFn = *const fn (userdata: ?*anyopaque, args: []const u8, writer: *std.Io.Writer) anyerror!void;
     pub const Live = enum { running, done, done_next_frame, failed };
+
+    pub const Arg = struct {
+        name: []const u8,
+        type: []const u8,
+        required: bool = false,
+        /// JSON literal text, kept as text for clients to parse according to `type`.
+        default: ?[]const u8 = null,
+        doc: []const u8,
+    };
+
+    pub const Spec = struct {
+        description: []const u8,
+        args: []const Arg = &.{},
+        example: []const u8,
+    };
 
     pub const ScreenEntry = struct { name: ?[]const u8, screen: *ui.Screen };
     /// Receives a file uploaded with the live `push` command, for hot reload (`host.asset_reload`). One upload at a time.
@@ -69,8 +87,9 @@ pub const Agent = struct {
         /// The upload is abandoned (the client said so or disconnected).
         abort: *const fn (userdata: ?*anyopaque) void,
     };
-    pub const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn };
-    pub const Query = struct { name: []const u8, userdata: ?*anyopaque, run: QueryFn };
+    pub const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn, spec: ?Spec = null };
+    pub const Query = struct { name: []const u8, userdata: ?*anyopaque, run: QueryFn, spec: ?Spec = null };
+    pub const Action = struct { name: []const u8, userdata: ?*anyopaque, run: ActionFn, spec: Spec };
     /// Resolves a tool's projected targets (for example, a viewport handle) to drawable pixels.
     pub const PointerTargets = struct {
         userdata: ?*anyopaque,
@@ -87,6 +106,8 @@ pub const Agent = struct {
     on: bool = false,
     /// The game's name, for live control's discovery file and `hello`.
     name: []const u8 = "",
+    /// Use structured errors for unknown live action calls; legacy games keep the protocol's string error by default.
+    structured_calls: bool = false,
     headless: bool = false,
     /// Live control (control.zig); null unless `--gk-listen`, and then the only cost of it per frame is this check.
     /// Without the build option it is `void` and nothing that uses it is compiled.
@@ -124,6 +145,9 @@ pub const Agent = struct {
     screen_count: u8 = 0,
     commands: [max_commands]Command = undefined,
     command_count: u8 = 0,
+    actions: [max_commands]Action = undefined,
+    action_count: u8 = 0,
+    action_buf: []u8 = &.{},
     queries: [max_queries]Query = undefined,
     query_count: u8 = 0,
     pointer_targets: ?PointerTargets = null,
@@ -177,6 +201,7 @@ pub const Agent = struct {
         if (live_on) if (a.control) |c| c.deinit(a);
         if (a.arena) |*arena| arena.deinit();
         if (a.recorder) |*r| r.deinit();
+        if (a.action_buf.len != 0) a.gpa.free(a.action_buf);
         a.* = .{};
     }
 
@@ -270,16 +295,46 @@ pub const Agent = struct {
 
     /// Makes `call` steps with this `name` run `run`. `name` must outlive the agent.
     pub fn register(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: CommandFn) error{TooManyCommands}!void {
+        try a.registerWithSpec(name, userdata, callback, null);
+    }
+
+    /// Makes `call` steps with this `name` run `run`, and exposes `spec` to live-control help. All spec strings must
+    /// outlive the agent.
+    pub fn registerWithSpec(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: CommandFn, spec: ?Spec) error{TooManyCommands}!void {
         if (a.command_count == max_commands) return error.TooManyCommands;
-        a.commands[a.command_count] = .{ .name = name, .userdata = userdata, .run = callback };
+        a.commands[a.command_count] = .{ .name = name, .userdata = userdata, .run = callback, .spec = spec };
         a.command_count += 1;
     }
 
     /// Makes `get` over live control answer with what `callback` writes. `name` must outlive the agent.
     pub fn registerQuery(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: QueryFn) error{TooManyCommands}!void {
+        try a.registerQueryWithSpec(name, userdata, callback, null);
+    }
+
+    /// Makes `get` over live control answer with what `callback` writes, and exposes `spec` to live-control help. All
+    /// spec strings must outlive the agent.
+    pub fn registerQueryWithSpec(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: QueryFn, spec: ?Spec) error{TooManyCommands}!void {
         if (a.query_count == max_queries) return error.TooManyCommands;
-        a.queries[a.query_count] = .{ .name = name, .userdata = userdata, .run = callback };
+        a.queries[a.query_count] = .{ .name = name, .userdata = userdata, .run = callback, .spec = spec };
         a.query_count += 1;
+    }
+
+    /// Registers a synchronous editor action. Its response buffer is allocated once here and reused by scripted
+    /// `call` steps; the action's spec strings must outlive the agent.
+    pub fn registerAction(a: *Agent, name: []const u8, userdata: ?*anyopaque, spec: Spec, callback: ActionFn) !void {
+        if (a.action_count == max_commands) return error.TooManyCommands;
+        if (a.action_buf.len == 0) a.action_buf = try a.gpa.alloc(u8, max_action_reply);
+        a.actions[a.action_count] = .{ .name = name, .userdata = userdata, .run = callback, .spec = spec };
+        a.action_count += 1;
+    }
+
+    /// Validates the envelope an action callback writes and returns its success flag.
+    pub fn actionReplyOk(bytes: []const u8) ?bool {
+        const Envelope = struct { ok: ?bool = null };
+        var scratch: [4096]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+        const envelope = std.json.parseFromSliceLeaky(Envelope, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return null;
+        return envelope.ok;
     }
 
     /// Installs the receiver of live `push` uploads (null removes it). Called by `host.asset_reload`.
@@ -521,6 +576,22 @@ pub const Agent = struct {
                 a.shot_pending = true;
             },
             .call => |c| {
+                if (a.findAction(c.name)) |action| {
+                    var writer: std.Io.Writer = .fixed(a.action_buf);
+                    action.run(action.userdata, c.args, &writer) catch |failure| {
+                        a.fail("action \"{s}\" failed: {s}", .{ c.name, @errorName(failure) });
+                        return false;
+                    };
+                    const ok = actionReplyOk(writer.buffered()) orelse {
+                        a.fail("action \"{s}\" returned an invalid reply", .{c.name});
+                        return false;
+                    };
+                    if (!ok) {
+                        a.fail("action \"{s}\" returned ok:false", .{c.name});
+                        return false;
+                    }
+                    return a.done();
+                }
                 const command = for (a.commands[0..a.command_count]) |cmd| {
                     if (std.mem.eql(u8, cmd.name, c.name)) break cmd;
                 } else {
@@ -673,6 +744,20 @@ pub const Agent = struct {
             .key => |k| if (rt.localize) |loc| loc.lookup(loc.ptr, k) else k,
             else => null,
         };
+    }
+
+    pub fn findAction(a: *const Agent, name: []const u8) ?Action {
+        for (a.actions[0..a.action_count]) |action| {
+            if (std.mem.eql(u8, action.name, name)) return action;
+        }
+        return null;
+    }
+
+    pub fn findCommand(a: *const Agent, name: []const u8) ?Command {
+        for (a.commands[0..a.command_count]) |command| {
+            if (std.mem.eql(u8, command.name, name)) return command;
+        }
+        return null;
     }
 
     /// Null when the budget holds over the profiler's recent frames, else what was measured.
@@ -972,6 +1057,18 @@ const Marks = struct {
     }
 };
 
+const ActionReplies = struct {
+    fn run(_: ?*anyopaque, args: []const u8, writer: *std.Io.Writer) anyerror!void {
+        if (std.mem.eql(u8, args, "false")) {
+            try writer.writeAll("{\"ok\":false,\"error\":{\"code\":\"rejected\"}}");
+        } else if (std.mem.eql(u8, args, "invalid")) {
+            try writer.writeAll("not-json");
+        } else {
+            try writer.writeAll("{\"ok\":true,\"result\":{\"changed\":true}}");
+        }
+    }
+};
+
 const Seen = struct { u32, Input };
 
 fn drive(a: *Agent, until: u32, seen: *std.ArrayList(Seen)) !void {
@@ -1150,6 +1247,37 @@ test "a failing command or a missing one fails the script" {
     defer seen.deinit(std.testing.allocator);
     try drive(&a, 10, &seen);
     try std.testing.expectEqualStrings("command \"mark\" failed: Boom", a.message());
+}
+
+test "scripted call runs an action and fails when its JSON envelope says ok false" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    const spec: Agent.Spec = .{ .description = "Test action", .example = "call action" };
+
+    var passed = try testAgent(&ts, ".{ .steps = .{ .{ .call = .{ .name = \"action\" } }, .quit } }");
+    defer passed.deinit();
+    try passed.registerAction("action", null, spec, ActionReplies.run);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&passed, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, passed.status);
+
+    var failed = try testAgent(&ts, ".{ .steps = .{ .{ .call = .{ .name = \"action\", .args = \"false\" } } } }");
+    defer failed.deinit();
+    try failed.registerAction("action", null, spec, ActionReplies.run);
+    seen.clearRetainingCapacity();
+    try drive(&failed, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, failed.status);
+    try std.testing.expectEqualStrings("action \"action\" returned ok:false", failed.message());
+
+    var invalid = try testAgent(&ts, ".{ .steps = .{ .{ .call = .{ .name = \"action\", .args = \"invalid\" } } } }");
+    defer invalid.deinit();
+    try invalid.registerAction("action", null, spec, ActionReplies.run);
+    seen.clearRetainingCapacity();
+    try drive(&invalid, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, invalid.status);
+    try std.testing.expectEqualStrings("action \"action\" returned an invalid reply", invalid.message());
 }
 
 test "the frame cap stops a script that never ends" {

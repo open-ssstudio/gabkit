@@ -86,35 +86,57 @@ pub const Catalog = struct {
     textures: std.AutoHashMapUnmanaged(TextureKey, SharedTexture) = .empty,
 
     pub fn init(a: Allocator, io: Io, root_paths: []const []const u8, cache_dir: []const u8) !Catalog {
-        const roots = try a.alloc([:0]const u8, root_paths.len);
-        var owns_inputs = true;
-        errdefer if (owns_inputs) if (roots.len != 0) a.free(roots);
-        @memset(roots, "");
-        const owned_cache_dir = try a.dupe(u8, cache_dir);
-        errdefer if (owns_inputs) a.free(owned_cache_dir);
         var catalog: Catalog = .{
             .a = a,
             .io = io,
-            .cache_dir = owned_cache_dir,
-            .roots = roots,
+            .cache_dir = try a.dupe(u8, cache_dir),
+            .roots = &.{},
         };
-        owns_inputs = false;
         errdefer catalog.deinit(null);
-        for (root_paths, 0..) |raw, i| {
-            if (raw.len == 0) return error.InvalidRoot;
-            roots[i] = try Io.Dir.cwd().realPathFileAlloc(io, raw, a);
+        for (root_paths) |path| _ = try catalog.addRoot(path);
+        std.debug.print("scene-edit: indexed {d} glTF models across {d} roots\n", .{ catalog.files.items.len, catalog.roots.len });
+        return catalog;
+    }
+
+    /// Appends a root without moving the IDs or invalidating the paths of existing assets.
+    pub fn addRoot(c: *Catalog, raw: []const u8) !usize {
+        if (raw.len == 0) return error.InvalidRoot;
+        const a = c.a;
+        const path = try Io.Dir.cwd().realPathFileAlloc(c.io, raw, a);
+        errdefer a.free(path);
+        for (c.roots, 0..) |root, index| {
+            if (std.mem.eql(u8, root, path)) {
+                a.free(path);
+                return index;
+            }
         }
-        for (roots, 0..) |root, i| try catalog.indexRoot(root, i);
-        std.mem.sort(File, catalog.files.items, {}, struct {
+        const count = c.files.items.len;
+        errdefer {
+            for (c.files.items[count..]) |file| {
+                a.free(file.path);
+                a.free(file.relative);
+            }
+            c.files.shrinkRetainingCapacity(count);
+        }
+        const index = c.roots.len;
+        try c.indexRoot(path, index);
+        std.mem.sort(File, c.files.items[count..], {}, struct {
             fn less(_: void, x: File, y: File) bool {
-                if (x.root != y.root) return x.root < y.root;
                 return std.mem.lessThan(u8, x.relative, y.relative);
             }
         }.less);
-        catalog.states = try a.alloc(State, catalog.files.items.len);
-        @memset(catalog.states, .{});
-        std.debug.print("scene-edit: indexed {d} glTF models across {d} roots\n", .{ catalog.files.items.len, roots.len });
-        return catalog;
+        const roots = try a.alloc([:0]const u8, index + 1);
+        errdefer a.free(roots);
+        const states = try a.alloc(State, c.files.items.len);
+        @memcpy(roots[0..index], c.roots);
+        roots[index] = path;
+        @memcpy(states[0..count], c.states);
+        @memset(states[count..], .{});
+        a.free(c.roots);
+        a.free(c.states);
+        c.roots = roots;
+        c.states = states;
+        return index;
     }
 
     fn indexRoot(c: *Catalog, path: []const u8, root_index: usize) !void {

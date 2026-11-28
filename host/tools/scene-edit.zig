@@ -7,6 +7,9 @@ const model = @import("scene-edit/model.zig");
 const importer = @import("scene-edit/importer.zig");
 const giz = @import("scene-edit/gizmo.zig");
 const nav = @import("scene-edit/navigation.zig");
+const bindings = @import("scene-edit/bindings.zig");
+const cli = @import("scene-edit/cli.zig");
+const Journal = @import("scene-edit/journal.zig").Journal;
 const stage = @import("scene-edit/stage.zig");
 const picking = @import("scene-edit/picking.zig");
 const Panels = @import("scene-edit/panels.zig").Panels;
@@ -18,15 +21,18 @@ const A = std.mem.Allocator;
 const a = std.heap.c_allocator;
 
 const usage =
-    "scene-edit -- [--root DIR]... [--cache DIR] [--check SCRIPT] [--shot FILE] [--mode 2d|3d]\n";
+    "scene-edit -- [--root DIR]... [--cache DIR] [--check SCRIPT] [--shot FILE] [--mode 2d|3d] [--record FILE]\n";
 const Options = struct {
     roots: []const []const u8,
     cache: []const u8,
     mode: model.Mode = .@"3d",
     script: ?[]const u8 = null,
+    record: ?[]const u8 = null,
+    cli_job: ?cli.Job = null,
 };
 var options: Options = undefined;
 var io: std.Io = undefined;
+var exit_code: u8 = 0;
 
 const Window = struct {
     pub const config: host.app.Config = .{
@@ -49,6 +55,12 @@ const Window = struct {
     inspector_press: bool = false,
     text_active: bool = false,
     diagnostics_shown: usize = 0,
+    journal: Journal,
+    registry: *host.agent.Agent,
+    command_exit: u8 = 0,
+    command_error: std.Io.Writer.Allocating = .init(a),
+    out_dir: []const u8 = ".",
+    palette_index: usize = 0,
 
     const Capture = struct { button: u8, pan: bool, point: [2]f32 };
 
@@ -59,8 +71,12 @@ const Window = struct {
             .model = .init(a, options.mode),
             .panels = undefined,
             .stage = undefined,
+            .journal = .{ .path = options.record },
+            .registry = &ctx.agent,
+            .out_dir = ctx.agent.out_dir,
         };
         errdefer w.model.deinit();
+        errdefer w.journal.deinit();
         w.drawer = try gpu.Drawer.init(a, ctx.device, .{});
         errdefer w.drawer.deinit();
         w.catalog = try importer.Catalog.init(a, io, options.roots, options.cache);
@@ -70,18 +86,38 @@ const Window = struct {
         w.stage = try stage.Stage.init(a, &w.drawer, options.mode, if (@import("builtin").os.tag == .macos) .metal else .vulkan);
         errdefer w.stage.deinit(&w.drawer);
         try w.drawer.setView3d(1, .{ .ctx = &w.stage, .scene = stage.Stage.view });
-        try w.panels.assets(&w.catalog, options.roots);
+        try w.panels.assets(&w.catalog);
         try w.updateView(ctx);
         try w.refresh();
-        try w.panels.say("{d} model files across {d} roots", .{ w.catalog.files.items.len, options.roots.len });
+        try w.panels.say("{d} model files across {d} roots", .{ w.catalog.files.items.len, w.catalog.roots.len });
         if (options.roots.len == 0) try w.panels.say("Pass --root DIR to browse models.", .{});
         try ctx.agent.addScreen(null, &w.panels.screen);
         errdefer ctx.agent.removeScreen(&w.panels.screen);
         try w.registerAgent(ctx);
+        if (w.journal.path != null) {
+            try w.action(.set_mode, .{ .mode = w.model.mode });
+            for (w.catalog.roots) |root| try w.journal.openRoot(root);
+        }
         if (options.script) |script| try ctx.agent.setScript("scene-edit", script);
+        if (options.cli_job) |job| {
+            if (job == .commands) {
+                exit_code = try cli.execute(w, io, job.commands);
+                ctx.stop = true;
+            }
+        }
     }
 
     pub fn quit(w: *Window, ctx: *host.app.Context) void {
+        if (options.cli_job != null and options.cli_job.? == .script) {
+            exit_code = cli.finishScript(w, io, ctx.agent.status) catch 3;
+            ctx.agent.exit_failed = false;
+        }
+        w.journal.save(io) catch |err| {
+            std.debug.print("scene-edit: write recording: {s}\n", .{@errorName(err)});
+            exit_code = 3;
+        };
+        w.command_error.deinit();
+        w.journal.deinit();
         ctx.agent.removeScreen(&w.panels.screen);
         w.stage.deinit(&w.drawer);
         w.panels.deinit(&w.drawer);
@@ -109,7 +145,7 @@ const Window = struct {
         try w.panels.playback(w.stage.pose(w.model.selection));
     }
 
-    fn toolbar(w: *Window) !void {
+    pub fn toolbar(w: *Window) !void {
         try w.panels.toolbar(w.stage.tool, w.stage.local, w.stage.snap, w.model.mode);
     }
 
@@ -137,6 +173,76 @@ const Window = struct {
             }
         }
         return match orelse error.AssetNotFound;
+    }
+
+    pub fn openRoot(w: *Window, path: []const u8) !usize {
+        const count = w.catalog.roots.len;
+        const index = try w.catalog.addRoot(path);
+        if (w.catalog.roots.len != count) {
+            try w.journal.openRoot(w.catalog.roots[index]);
+            try w.panels.assets(&w.catalog);
+        }
+        return index;
+    }
+
+    pub fn openAsset(w: *Window, path: []const u8) !usize {
+        return w.assetIndex(path) catch |err| switch (err) {
+            error.AssetNotFound => {
+                const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
+                defer a.free(canonical);
+                return w.assetIndex(canonical) catch |failure| switch (failure) {
+                    error.AssetNotFound => {
+                        const dir = std.fs.path.dirname(canonical) orelse return error.AssetNotFound;
+                        _ = try w.openRoot(dir);
+                        return w.assetIndex(canonical);
+                    },
+                    else => return failure,
+                };
+            },
+            else => return err,
+        };
+    }
+
+    pub fn resolveAsset(w: *Window, path: []const u8, root: ?usize, root_path: ?[]const u8) !usize {
+        if (root != null and root_path != null) return error.InvalidArg;
+        const index = if (root_path) |dir| try w.openRoot(dir) else root orelse return w.openAsset(path);
+        if (index >= w.catalog.roots.len) return error.NoSuchRoot;
+        for (w.catalog.files.items, 0..) |file, i| {
+            if (file.root == index and (std.mem.eql(u8, path, file.relative) or std.mem.eql(u8, path, file.path))) return i;
+        }
+        return error.AssetNotFound;
+    }
+
+    pub fn resolveObject(w: *const Window, ref: []const u8) !model.Id {
+        return w.model.resolve(ref);
+    }
+
+    pub fn outputPath(w: *const Window, scratch: A, path: []const u8) ![]const u8 {
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidArg;
+        return if (std.fs.path.isAbsolute(path) or std.mem.eql(u8, w.out_dir, "."))
+            path
+        else
+            try std.fs.path.join(scratch, &.{ w.out_dir, path });
+    }
+
+    pub fn action(w: *Window, name: agent.Name, args: anytype) anyerror!void {
+        try agent.invoke(w, name, args);
+    }
+
+    fn actionRef(w: *Window, name: agent.Name, id: ?model.Id) !void {
+        var buf: [24]u8 = undefined;
+        const ref = if (id) |obj| try std.fmt.bufPrint(&buf, "#{d}", .{obj}) else null;
+        try w.action(name, .{ .ref = ref });
+    }
+
+    pub fn placeFromGui(w: *Window, index: usize, position: V) !void {
+        const file = w.catalog.files.items[index];
+        try w.action(.place_asset, .{ .path = file.relative, .root = file.root, .position = .{ position.x, position.y, position.z } });
+    }
+
+    fn previewFromGui(w: *Window, index: usize) !void {
+        const file = w.catalog.files.items[index];
+        try w.action(.preview_asset, .{ .path = file.relative, .root = file.root });
     }
 
     pub fn preview(w: *Window, index: usize) !void {
@@ -192,9 +298,8 @@ const Window = struct {
         return ray.at(ray.intersectPlane(fallback) orelse return w.stage.navigation.focus);
     }
 
-    fn duplicate(w: *Window) !void {
-        try w.finishInteraction();
-        const original = w.selected() orelse return;
+    pub fn duplicate(w: *Window, id: model.Id) !void {
+        const original = w.model.get(id) orelse return error.NoSuchObject;
         var pending: std.ArrayList(stage.Visual) = .empty;
         defer pending.deinit(a);
         errdefer for (pending.items) |*v| v.deinit(a);
@@ -216,19 +321,17 @@ const Window = struct {
         try w.stage.visuals.ensureUnusedCapacity(a, @intCast(pending.items.len));
         const old_len = w.model.objects.items.len;
         _ = try w.model.duplicate(original.id);
-        for (pending.items, old_len + 1..) |*v, id| {
-            w.stage.visuals.putAssumeCapacity(@intCast(id), v.*);
+        for (pending.items, old_len + 1..) |*v, copy_id| {
+            w.stage.visuals.putAssumeCapacity(@intCast(copy_id), v.*);
             v.pose = null;
         }
         try w.closePreview();
         try w.refresh();
     }
 
-    fn remove(w: *Window) !void {
-        try w.finishInteraction();
-        if (w.stage.preview != null) return;
-        const obj = w.selected() orelse return;
-        try w.model.remove(obj.id);
+    pub fn remove(w: *Window, id: model.Id) !void {
+        try w.closePreview();
+        try w.model.remove(id);
         try w.refresh();
     }
 
@@ -237,8 +340,13 @@ const Window = struct {
         const id = w.model.selection orelse return;
         const parent = w.panels.objectAt(target);
         if (parent == id) return;
-        try w.model.reparent(id, if (pos == .into) parent else if (parent) |p| w.model.get(p).?.parent else null);
-        try w.refresh();
+        const target_id = if (pos == .into) parent else if (parent) |p| w.model.get(p).?.parent else null;
+        var ref_buf: [24]u8 = undefined;
+        var parent_buf: [24]u8 = undefined;
+        try w.action(.reparent, .{
+            .ref = try std.fmt.bufPrint(&ref_buf, "#{d}", .{id}),
+            .parent = if (target_id) |p| try std.fmt.bufPrint(&parent_buf, "#{d}", .{p}) else null,
+        });
     }
 
     pub fn undo(w: *Window, redo: bool) !bool {
@@ -252,7 +360,7 @@ const Window = struct {
         return changed;
     }
 
-    pub fn play(w: *Window, clip: ?[]const u8, playing: bool) !void {
+    pub fn play(w: *Window, clip: ?[]const u8, playing: bool, time: ?f32) !void {
         const p = w.stage.pose(w.model.selection) orelse return error.NoAnimation;
         if (p.items.len == 0) return error.NoAnimation;
         if (clip) |name| {
@@ -264,6 +372,7 @@ const Window = struct {
                 }
             } else return error.NoSuchClip;
         }
+        if (time) |t| p.time = t;
         p.playing = playing;
         try p.evaluate(0);
         try w.inspector();
@@ -273,7 +382,7 @@ const Window = struct {
         if (index == Panels.clip_index) {
             if (!committed) return;
             const pose = w.stage.pose(w.model.selection) orelse return;
-            if (value.choice < pose.items.len) try w.play(pose.items[value.choice], pose.playing);
+            if (value.choice < pose.items.len) try w.action(.play_clip, .{ .clip = pose.items[value.choice], .playing = pose.playing });
             return;
         }
         const obj = w.selected() orelse return;
@@ -292,14 +401,28 @@ const Window = struct {
         if (committed) try w.finishProp();
     }
 
-    pub fn finishProp(w: *Window) !void {
+    pub fn finishProp(w: *Window) anyerror!void {
         if (w.prop_edit) |edit| {
             w.prop_edit = null;
-            try w.model.commitTransform(edit);
+            try w.commitEdit(edit);
         }
     }
 
-    pub fn finishInteraction(w: *Window) !void {
+    fn commitEdit(w: *Window, start: model.Object) anyerror!void {
+        const end = w.model.get(start.id) orelse return error.NoSuchObject;
+        w.model.previewTransform(start.id, start.transform, start.rotation_hint);
+        var ref: [24]u8 = undefined;
+        const t = end.transform;
+        try w.action(.set_transform, .{
+            .ref = try std.fmt.bufPrint(&ref, "#{d}", .{start.id}),
+            .position = .{ t.translation.x, t.translation.y, t.translation.z },
+            .quaternion = Panels.xyzw(t.rotation),
+            .rotation = end.rotation_hint,
+            .scale = .{ t.scale.x, t.scale.y, t.scale.z },
+        });
+    }
+
+    pub fn finishInteraction(w: *Window) anyerror!void {
         try w.cancelDrag();
         if (w.inspector_press) {
             w.inspector_press = false;
@@ -309,7 +432,7 @@ const Window = struct {
         try w.finishProp();
     }
 
-    fn closePreview(w: *Window) !void {
+    pub fn closePreview(w: *Window) !void {
         if (w.stage.preview != null) {
             w.stage.closePreview();
             try w.panels.controls.selectNode(w.panels.asset_tree, null);
@@ -317,52 +440,9 @@ const Window = struct {
     }
 
     fn button(w: *Window, id: ui.host.Id) !void {
-        const p = &w.panels;
-        if (id == p.find("Workspace/Left/Assets/Actions/Place")) {
-            if (w.asset_choice) |i| try w.place(i, .zero);
-        } else if (id == p.find("Workspace/Left/Assets/Actions/Reload")) {
-            w.catalog.reload();
-            if (w.asset_choice) |i| try w.preview(i);
-        } else if (id == p.find("Workspace/Left/Assets/Actions/Scene")) {
-            try w.select(w.model.selection);
-        } else if (id == p.find("Workspace/Left/Hierarchy/Actions/Rename")) {
-            try p.rename(w.selected() orelse return);
-        } else if (id == p.find("Workspace/Left/Hierarchy/Actions/Duplicate")) {
-            try w.duplicate();
-        } else if (id == p.find("Workspace/Left/Hierarchy/Actions/Delete")) {
-            try w.remove();
-        } else if (id == p.find("Workspace/Inspector/Playback/Play")) {
-            if (w.stage.pose(w.model.selection)) |pose| try w.play(null, !pose.playing);
-        } else if (id == p.find("Toolbar/Move")) {
-            w.tool(.move);
-        } else if (id == p.find("Toolbar/Rotate")) {
-            w.tool(.rotate);
-        } else if (id == p.find("Toolbar/Scale")) {
-            w.tool(.scale);
-        } else if (id == p.find("Toolbar/Space")) {
-            w.stage.local = !w.stage.local;
-        } else if (id == p.find("Toolbar/Snap")) {
-            w.stage.snap.enabled = !w.stage.snap.enabled;
-        } else if (id == p.find("Toolbar/Mode")) {
-            w.model.mode = if (w.model.mode == .@"3d") .@"2d" else .@"3d";
-            w.stage.mode = w.model.mode;
-            w.stage.frameSelected(&w.model);
-        } else if (id == p.find("Toolbar/Perspective")) {
-            w.stage.navigation.snap(w.model.mode, .perspective);
-        } else if (id == p.find("Toolbar/Front")) {
-            w.stage.navigation.snap(w.model.mode, .front);
-        } else if (id == p.find("Toolbar/Side")) {
-            w.stage.navigation.snap(w.model.mode, .side);
-        } else if (id == p.find("Toolbar/Top")) {
-            w.stage.navigation.snap(w.model.mode, .top);
-        } else if (id == p.find("Toolbar/Frame")) {
-            w.stage.frameSelected(&w.model);
-        } else if (id == p.find("Toolbar/Undo")) {
-            _ = try w.undo(false);
-        } else if (id == p.find("Toolbar/Redo")) {
-            _ = try w.undo(true);
+        for (bindings.buttons) |binding| {
+            if (id == w.panels.find(binding.path)) return bindings.run(w, binding.action);
         }
-        try w.toolbar();
     }
 
     pub fn tool(w: *Window, value: giz.Tool) void {
@@ -379,45 +459,82 @@ const Window = struct {
                 _ = try p.text.tap(ev.x, ev.y);
             },
             .selected => if (ev.node == p.hierarchy and c.activeNode(p.hierarchy) == ev.index and p.objectAt(ev.index) != w.model.selection) {
-                try w.select(p.objectAt(ev.index));
+                try w.actionRef(.select_path, p.objectAt(ev.index));
             } else if (ev.node == p.asset_tree and c.activeNode(p.asset_tree) == ev.index and w.asset_press == null) {
-                if (p.assetAt(ev.index)) |i| try w.preview(i);
+                if (p.assetAt(ev.index)) |i| try w.previewFromGui(i);
             },
             .activated => if (ev.node == p.hierarchy) {
-                try w.select(p.objectAt(ev.index));
-                w.stage.frameSelected(&w.model);
+                try w.actionRef(.select_path, p.objectAt(ev.index));
+                try w.action(.frame, .{});
             },
             .rename_request => if (ev.node == p.hierarchy) {
-                if (w.model.get(p.objectAt(ev.index) orelse continue)) |obj| try p.rename(obj);
+                if (p.objectAt(ev.index)) |id| {
+                    try w.actionRef(.select_path, id);
+                    try w.action(.begin_rename, .{});
+                }
             },
             .drop => if (ev.node == p.hierarchy) try w.reparent(ev.index, @fromBackingInt(@intCast(ev.aux))),
             .prop_changed, .prop_committed => if (ev.node == p.grid) try w.updateProp(ev.index, ev.prop, ev.kind == .prop_committed),
             .edit_request => if (ev.node == p.grid) {
                 try p.editProp(w.model.selection, ev.index, ev.aux);
             } else if (p.snapIndex(ev.node)) |i| try p.editSnap(i),
-            .value_changed => if (p.snapIndex(ev.node)) |i| w.setSnap(i, ev.value),
+            .value_changed => if (p.snapIndex(ev.node)) |i| try w.snapFromGui(i, ev.value),
             else => {},
         };
     }
 
-    fn setSnap(w: *Window, i: usize, value: f32) void {
-        const field = switch (i) {
-            0 => &w.stage.snap.move,
-            1 => &w.stage.snap.rotate,
-            else => &w.stage.snap.scale,
-        };
-        field.* = value;
+    pub fn setSnap(w: *Window, spec: agent.Snap) !void {
+        const fields = .{ &w.stage.snap.move, &w.stage.snap.rotate, &w.stage.snap.scale };
+        const values = [3]?f32{ spec.move, spec.rotate, spec.scale };
+        for (values, [3]f32{ 100, 360, 100 }) |value, max| {
+            if (value) |v| if (!std.math.isFinite(v) or v < 0.01 or v > max) return error.InvalidArg;
+        }
+        inline for (fields, values, w.panels.snap_nodes) |field, value, node| {
+            if (value) |v| {
+                if (w.panels.controls.value(node) != v) try w.panels.controls.setValue(node, v);
+                field.* = w.panels.controls.value(node).?;
+            }
+        }
+        if (spec.enabled) |enabled| w.stage.snap.enabled = enabled;
+        try w.toolbar();
+    }
+
+    fn snapFromGui(w: *Window, i: usize, v: f32) !void {
+        switch (i) {
+            0 => if (v != w.stage.snap.move) try w.action(.set_snap, .{ .move = v }),
+            1 => if (v != w.stage.snap.rotate) try w.action(.set_snap, .{ .rotate = v }),
+            2 => if (v != w.stage.snap.scale) try w.action(.set_snap, .{ .scale = v }),
+            else => unreachable,
+        }
     }
 
     fn commitText(w: *Window, commit: bool) !void {
         const edit = w.panels.editing orelse return;
+        if (edit == .palette and commit) {
+            const text = std.mem.trim(u8, w.panels.text.value(), " \t\r\n");
+            const call = agent.readCall(text);
+            var matches: [std.enums.values(agent.Name).len]Match = undefined;
+            const results = paletteResults(text, &matches);
+            if (results.len != 0 and call.args.len == 0) {
+                const name = results[w.palette_index].name;
+                for (agent.schema(name).args) |argument| {
+                    if (!argument.required) continue;
+                    var buf: [512]u8 = undefined;
+                    w.panels.text.setValue(try std.fmt.bufPrint(&buf, "{s} {s}", .{ @tagName(name), agent.schema(name).example }));
+                    w.palette_index = 0;
+                    return w.updatePalette();
+                }
+            }
+            return w.runPalette(text);
+        }
         defer w.panels.finishText() catch {};
         if (!commit) return;
         const text = std.mem.trim(u8, w.panels.text.value(), " \t\r\n");
         switch (edit) {
+            .palette => unreachable,
             .name => |id| {
-                try w.model.rename(id, text);
-                try w.refresh();
+                var ref: [24]u8 = undefined;
+                try w.action(.rename, .{ .ref = try std.fmt.bufPrint(&ref, "#{d}", .{id}), .name = text });
             },
             .prop => |item| {
                 const n = try std.fmt.parseFloat(f32, text);
@@ -427,7 +544,7 @@ const Window = struct {
             .snap => |i| {
                 const n = try std.fmt.parseFloat(f32, text);
                 if (!std.math.isFinite(n)) return error.InvalidNumber;
-                try w.panels.controls.setValue(w.panels.snap_nodes[i], n);
+                try w.snapFromGui(i, std.math.clamp(n, 0.01, if (i == 1) @as(f32, 360) else 100));
             },
         }
     }
@@ -457,14 +574,17 @@ const Window = struct {
     }
 
     pub fn down(w: *Window, p: [2]f32, alt: bool) !void {
-        if (w.panels.editing != null and !(try w.panels.contains(w.panels.edit_node, p))) try w.commitText(true);
+        if (w.panels.editing != null and !(try w.panels.contains(w.panels.edit_node, p))) {
+            if (w.panels.paletteOpen()) return w.commitText(false);
+            try w.commitText(true);
+        }
         if (w.viewportHit(p)) {
             try w.finishProp();
             try w.panels.controls.blur();
             if (alt) {
                 w.capture = .{ .button = sdl.SDL_BUTTON_LEFT, .pan = w.model.mode == .@"2d", .point = p };
             } else if (!try w.beginDrag(p) and !w.stage.previewVisible()) {
-                try w.select(if (w.stage.ray(p)) |ray| w.stage.pick(&w.model, ray) else null);
+                try w.actionRef(.select_path, if (w.stage.ray(p)) |ray| w.stage.pick(&w.model, ray) else null);
             }
             return;
         }
@@ -477,9 +597,9 @@ const Window = struct {
     pub fn move(w: *Window, p: [2]f32) !void {
         if (w.capture) |*capture| {
             if (capture.pan) {
-                w.stage.navigation.pan(w.model.mode, w.stage.viewport, w.stage.clip, capture.point, p);
+                try w.action(.pan, .{ .from = capture.point, .to = p });
             } else {
-                w.stage.navigation.orbit(p[0] - capture.point[0], p[1] - capture.point[1]);
+                try w.action(.orbit, .{ .dx = p[0] - capture.point[0], .dy = p[1] - capture.point[1] });
             }
             capture.point = p;
         } else if (w.viewport_drag) |d| {
@@ -508,7 +628,7 @@ const Window = struct {
         if (w.viewport_drag) |d| {
             try w.move(p);
             w.viewport_drag = null;
-            try w.model.commitTransform(d.start);
+            try w.commitEdit(d.start);
             try w.inspector();
             return;
         }
@@ -518,7 +638,7 @@ const Window = struct {
             try w.panels.controls.pointerCancel(1);
             try w.drain();
             w.stage.suspendPreview();
-            w.place(asset.?, w.placePoint(p)) catch |err| {
+            w.placeFromGui(asset.?, w.placePoint(p)) catch |err| {
                 w.stage.resumePreview();
                 w.inspector() catch {};
                 return err;
@@ -529,7 +649,7 @@ const Window = struct {
         try w.drain();
         if (asset) |i| {
             w.stage.resumePreview();
-            if (try w.panels.assetAtPoint(p) == i) try w.preview(i) else try w.inspector();
+            if (try w.panels.assetAtPoint(p) == i) try w.previewFromGui(i) else try w.inspector();
         }
     }
 
@@ -568,19 +688,28 @@ const Window = struct {
     }
 
     fn key(w: *Window, k: kit.Key, mods: kit.Mods) !void {
-        if (w.panels.editing != null) {
+        if (w.panels.paletteOpen() and (k == .up or k == .down)) {
+            w.palette_index = if (k == .up) w.palette_index -| 1 else w.palette_index + 1;
+            try w.updatePalette();
+        } else if (w.panels.editing != null) {
             switch (k) {
                 .enter => try w.commitText(true),
                 .escape => try w.commitText(false),
-                else => _ = w.panels.text.key(k, mods),
+                else => {
+                    _ = w.panels.text.key(k, mods);
+                    if (w.panels.paletteOpen()) {
+                        w.palette_index = 0;
+                        try w.updatePalette();
+                    }
+                },
             }
         } else if (k == .escape and w.viewport_drag != null) {
             try w.cancel();
         } else if (k == .delete) {
-            try w.remove();
+            try w.action(.delete, .{});
         } else {
             if (!try w.panels.controls.key(k, mods) and k == .f2) {
-                if (w.selected()) |obj| try w.panels.rename(obj);
+                if (w.selected() != null) try w.action(.begin_rename, .{});
             }
         }
         try w.drain();
@@ -601,21 +730,12 @@ const Window = struct {
             sdl.SDL_EVENT_KEY_DOWN => {
                 const mods: kit.Mods = .{ .shift = e.key.mod & sdl.SDL_KMOD_SHIFT != 0, .ctrl = e.key.mod & sdl.SDL_KMOD_CTRL != 0, .alt = e.key.mod & sdl.SDL_KMOD_ALT != 0 };
                 if (w.panels.editing == null) {
-                    switch (e.key.key) {
-                        sdl.SDLK_Z => if (mods.ctrl) {
-                            _ = try w.undo(mods.shift);
-                        },
-                        sdl.SDLK_D => if (mods.ctrl) try w.duplicate(),
-                        sdl.SDLK_W => w.tool(.move),
-                        sdl.SDLK_E => w.tool(.rotate),
-                        sdl.SDLK_R => w.tool(.scale),
-                        sdl.SDLK_F => w.stage.frameSelected(&w.model),
-                        sdl.SDLK_KP_1 => w.stage.navigation.snap(w.model.mode, .front),
-                        sdl.SDLK_KP_3 => w.stage.navigation.snap(w.model.mode, .side),
-                        sdl.SDLK_KP_7 => w.stage.navigation.snap(w.model.mode, .top),
-                        else => {},
+                    for (bindings.shortcuts) |binding| {
+                        if (binding.key == e.key.key and binding.ctrl == mods.ctrl and binding.shift == mods.shift and !mods.alt) {
+                            try bindings.run(w, binding.action);
+                            return;
+                        }
                     }
-                    try w.toolbar();
                 }
                 const k: kit.Key = switch (e.key.key) {
                     sdl.SDLK_F2 => .f2,
@@ -665,14 +785,20 @@ const Window = struct {
             .wheel => |m| {
                 const p = [2]f32{ m.position.x, m.position.y };
                 if (w.viewportHit(p)) {
-                    w.stage.navigation.zoom(w.model.mode, w.stage.viewport, w.stage.clip, p[0], p[1], if (m.flipped) -m.dy else m.dy);
+                    try w.action(.zoom, .{ .point = p, .steps = if (m.flipped) -m.dy else m.dy });
                 } else {
                     try w.panels.controls.wheel(p[0], p[1], -m.dx * 44, -m.dy * 44);
                     try w.drain();
                 }
             },
             .sdl => |raw_event| try w.raw(ctx, raw_event),
-            .text => |bytes| if (w.panels.editing != null) w.panels.text.insertText(bytes),
+            .text => |bytes| if (w.panels.editing != null) {
+                w.panels.text.insertText(bytes);
+                if (w.panels.paletteOpen()) {
+                    w.palette_index = 0;
+                    try w.updatePalette();
+                }
+            },
             .editing => |ime| if (w.panels.editing != null) w.panels.text.editing(ime.text, ime.start),
             .key => |k| {
                 const mapped: kit.Key = switch (k.key) {
@@ -695,6 +821,66 @@ const Window = struct {
         try w.syncText(ctx);
     }
 
+    pub fn openPalette(w: *Window) !void {
+        w.palette_index = 0;
+        try w.panels.palette();
+        try w.updatePalette();
+    }
+
+    const Match = struct { name: agent.Name, score: usize };
+
+    fn paletteResults(text: []const u8, matches: []Match) []Match {
+        const needle = agent.readCall(text).name;
+        var len: usize = 0;
+        for (std.enums.values(agent.Name)) |name| {
+            const tag = @tagName(name);
+            var at: usize = 0;
+            var score: usize = 0;
+            for (needle) |letter| {
+                const next = std.mem.indexOfScalarPos(u8, tag, at, std.ascii.toLower(letter)) orelse break;
+                score += next - at;
+                at = next + 1;
+            } else {
+                matches[len] = .{ .name = name, .score = 8 * score + tag.len - needle.len };
+                len += 1;
+            }
+        }
+        std.mem.sort(Match, matches[0..len], {}, struct {
+            fn less(_: void, x: Match, y: Match) bool {
+                if (x.score != y.score) return x.score < y.score;
+                return std.mem.lessThan(u8, @tagName(x.name), @tagName(y.name));
+            }
+        }.less);
+        return matches[0..len];
+    }
+
+    fn updatePalette(w: *Window) !void {
+        var matches: [std.enums.values(agent.Name).len]Match = undefined;
+        const results = paletteResults(w.panels.text.value(), &matches);
+        w.palette_index = @min(w.palette_index, results.len -| 1);
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        if (results.len == 0) try out.writer.writeAll("No matching commands");
+        const start = w.palette_index -| 5;
+        for (results[start..@min(start + 6, results.len)], start..) |match, i| {
+            try out.writer.print("{s} {s}  {s}\n", .{ if (i == w.palette_index) ">" else " ", @tagName(match.name), agent.schema(match.name).description });
+        }
+        try w.panels.paletteMatches(out.written());
+    }
+
+    fn runPalette(w: *Window, text: []const u8) !void {
+        const call = agent.readCall(text);
+        var matches: [std.enums.values(agent.Name).len]Match = undefined;
+        const results = paletteResults(text, &matches);
+        if (results.len == 0) return error.UnknownCommand;
+        const name = results[w.palette_index].name;
+        try w.panels.finishText();
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        const code = try agent.reply(w, @tagName(name), call.args, &out.writer);
+        try w.panels.say("{s}{s}", .{ if (code == 0) "" else "Command failed ", out.written() });
+    }
+
     fn syncText(w: *Window, ctx: *host.app.Context) !void {
         const active = w.panels.editing != null;
         if (!active and w.text_active) try ctx.stopText();
@@ -713,7 +899,8 @@ const Window = struct {
         try w.panels.controls.step(dt);
         if (w.panels.editing != null) try w.panels.text.step(dt);
         try w.drain();
-        try w.stage.step(&w.model, dt);
+        const animated = try w.stage.step(&w.model, dt);
+        if (animated and w.journal.path != null) w.journal.waiting +|= 1;
         try w.panels.playback(w.stage.pose(w.model.selection));
         try w.syncText(ctx);
     }
@@ -736,8 +923,19 @@ const Window = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    const arena = init.arena.allocator();
     io = init.io;
+    const code = run(init) catch |err| switch (err) {
+        error.Usage => blk: {
+            std.debug.print("{s}{s}", .{ usage, cli.usage });
+            break :blk 1;
+        },
+        else => cli.report(io, err) catch 3,
+    };
+    if (code != 0) std.process.exit(code);
+}
+
+fn run(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var roots: std.ArrayList([]const u8) = .empty;
     var passthrough: std.ArrayList([*:0]const u8) = .empty;
@@ -745,25 +943,33 @@ pub fn main(init: std.process.Init) !void {
     var cache: ?[]const u8 = null;
     var check: ?[]const u8 = null;
     var shot: ?[]const u8 = null;
+    var record: ?[]const u8 = null;
     var mode: model.Mode = .@"3d";
+    const exe = std.fs.path.stem(std.fs.path.basename(args[0]));
+    const is_cli = std.mem.eql(u8, exe, "gk-scene");
+    var headless = false;
+    var fixed = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const key = args[i];
+        if (!std.mem.startsWith(u8, key, "--")) break;
         if (std.mem.eql(u8, key, "--help")) {
-            std.debug.print("{s}", .{usage});
-            return;
+            std.debug.print("{s}", .{if (is_cli) cli.usage else usage});
+            return 0;
         }
         if (std.mem.startsWith(u8, key, "--gk-")) {
             try passthrough.append(arena, key);
+            if (std.mem.eql(u8, key, "--gk-headless")) headless = true;
+            if (std.mem.eql(u8, key, "--gk-fixed-step")) fixed = true;
             if (std.mem.eql(u8, key, "--gk-script") or std.mem.eql(u8, key, "--gk-out") or std.mem.eql(u8, key, "--gk-record") or std.mem.eql(u8, key, "--gk-seed") or std.mem.eql(u8, key, "--gk-fixed-step")) {
                 i += 1;
-                if (i == args.len) return error.ExpectedOptionValue;
+                if (i == args.len) return error.Usage;
                 try passthrough.append(arena, args[i]);
             }
             continue;
         }
         i += 1;
-        if (i == args.len) return error.ExpectedOptionValue;
+        if (i == args.len) return error.Usage;
         const value = args[i];
         if (std.mem.eql(u8, key, "--root")) {
             try roots.append(arena, value);
@@ -773,12 +979,17 @@ pub fn main(init: std.process.Init) !void {
             check = value;
         } else if (std.mem.eql(u8, key, "--shot")) {
             shot = value;
+        } else if (std.mem.eql(u8, key, "--record")) {
+            record = value;
         } else if (std.mem.eql(u8, key, "--mode")) {
-            mode = std.meta.stringToEnum(model.Mode, value) orelse return error.InvalidMode;
-        } else {
-            std.debug.print("{s}", .{usage});
-            return error.UnknownOption;
-        }
+            mode = std.meta.stringToEnum(model.Mode, value) orelse return error.Usage;
+        } else return error.Usage;
+    }
+    if (i < args.len and std.mem.eql(u8, args[i], "help")) return cli.help(io, args[i + 1 ..]);
+    const job: ?cli.Job = if (i < args.len) try cli.parse(arena, args[i..]) else if (is_cli) return error.Usage else null;
+    if (job) |j| {
+        if (check != null or shot != null) return error.Usage;
+        if (j == .script) check = j.script;
     }
     const data = init.environ_map.get("XDG_CACHE_HOME") orelse
         try std.fs.path.join(arena, &.{ init.environ_map.get("HOME") orelse ".", ".cache" });
@@ -786,16 +997,22 @@ pub fn main(init: std.process.Init) !void {
         .roots = roots.items,
         .cache = cache orelse try std.fs.path.join(arena, &.{ data, "gabkit", "scene-edit" }),
         .mode = mode,
+        .record = record,
+        .cli_job = job,
     };
     if (check != null or shot != null) {
         var script: host.agent.Script = .{ .steps = &.{} };
         if (check) |path| {
-            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch return error.ScriptIoFailure;
             var diagnostics: std.zon.parse.Diagnostics = undefined;
             script = host.agent.format.parse(a, arena, try arena.dupeSentinel(u8, bytes, 0), &diagnostics) catch |err| {
                 if (err == error.ParseZon) std.debug.print("{f}\n", .{diagnostics.fmt(path)});
                 return err;
             };
+            if (host.agent.format.validate(script)) |problem| {
+                std.debug.print("{s} step {d}: {s}\n", .{ path, problem.step, problem.message });
+                return error.InvalidArg;
+            }
         }
         if (shot) |path| {
             var steps: std.ArrayList(host.agent.Step) = .empty;
@@ -808,10 +1025,14 @@ pub fn main(init: std.process.Init) !void {
         var out: std.Io.Writer.Allocating = .init(arena);
         try std.zon.stringify.serialize(script, .{}, &out.writer);
         options.script = out.written();
-        try passthrough.appendSlice(arena, &.{ "--gk-headless", "--gk-fixed-step", "60" });
     }
+    const offscreen = job != null or check != null or shot != null;
+    if (offscreen and !headless) try passthrough.append(arena, "--gk-headless");
+    if ((offscreen or record != null) and !fixed) try passthrough.appendSlice(arena, &.{ "--gk-fixed-step", "60" });
     const argv = try arena.allocSentinel([*c]u8, passthrough.items.len, null);
     for (passthrough.items, argv) |arg, *ptr| ptr.* = @constCast(arg);
     const rc = host.app.Callbacks(Window).run(@intCast(argv.len), argv.ptr);
-    if (rc != 0) std.process.exit(@intCast(rc));
+    if (exit_code != 0) return exit_code;
+    if (rc != 0 and job != null) return cli.report(io, error.HostIoFailure);
+    return @intCast(rc);
 }

@@ -128,6 +128,22 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.step("gk-ctl", "Build the live-control client gk-ctl into zig-out/bin").dependOn(&b.addInstallArtifact(gk_ctl, .{}).step);
+    const gk_ctl_test_wire = b.createModule(.{
+        .root_source_file = b.path("src/agent/wire.zig"),
+        .target = debug.host.resolved_target.?,
+        .optimize = .debug,
+    });
+    const gk_ctl_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gk-ctl.zig"),
+            .target = debug.host.resolved_target.?,
+            .optimize = .debug,
+            .imports = &.{.{ .name = "wire", .module = gk_ctl_test_wire }},
+        }),
+    });
+    const run_gk_ctl_tests = b.addRunArtifact(gk_ctl_tests);
+    b.step("test-gk-ctl", "Test gk-ctl request validation and help mapping").dependOn(&run_gk_ctl_tests.step);
+    test_step.dependOn(&run_gk_ctl_tests.step);
 
     // Compile-only checks that the client and the socket shim keep building where they cannot run here.
     for ([_][]const u8{ "x86_64-windows-gnu", "aarch64-macos" }) |triple| {
@@ -798,6 +814,11 @@ pub fn build(b: *std.Build) void {
     const scene_edit = addSceneEdit(b, scene_host, scene_ui, editkit_icons);
     const install_scene = b.addInstallArtifact(scene_edit, .{});
     b.step("scene-edit-bin", "Install the scene editor executable").dependOn(&install_scene.step);
+    const scene_cli_name = if (b.graph.host.result.os.tag == .windows) "gk-scene.exe" else "gk-scene";
+    // Install a copy so editor run steps keep using the scene-edit executable name.
+    const install_scene_cli = b.addInstallBinFile(scene_edit.getEmittedBin(), scene_cli_name);
+    const scene_cli = b.step("gk-scene", "Install the headless gk-scene CLI into zig-out/bin");
+    scene_cli.dependOn(&install_scene_cli.step);
     const scene_run = b.addRunArtifact(scene_edit);
     scene_run.addPassthruArgs();
     scene_run.stdio = .inherit;
@@ -867,6 +888,19 @@ pub fn build(b: *std.Build) void {
     scene_agent.stdio = .inherit;
     b.step("test-scene-edit-agent", "Drive the scene editor and capture an offscreen shot").dependOn(&scene_agent.step);
     test_step.dependOn(&scene_agent.step);
+    const scene_cli_test = b.addSystemCommand(&.{ "python3", "-I" });
+    scene_cli_test.addFileArg(b.path("tools/scene-edit/cli-test.py"));
+    scene_cli_test.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = scene_cli_name } });
+    scene_cli_test.step.dependOn(&install_scene_cli.step);
+    scene_cli_test.addDirectoryArg(scene_fixtures);
+    _ = scene_cli_test.addOutputDirectoryArg("scene-cli-output");
+    scene_cli_test.addFileArg(b.path("tools/scene-edit/smoke.zon"));
+    scene_cli_test.setCwd(b.path("."));
+    scene_cli_test.has_side_effects = true;
+    scene_cli_test.stdio = .inherit;
+    b.step("test-scene-cli", "Run the gk-scene headless fixture transcript").dependOn(&scene_cli_test.step);
+    test_step.dependOn(&scene_cli_test.step);
+
     const icons_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/editkit-icons.zig"),
         .target = b.graph.host,

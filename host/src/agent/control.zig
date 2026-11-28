@@ -20,6 +20,8 @@ pub const enabled = @import("host_options").agent_control;
 
 /// A reply that is not a shot fits in this many bytes; a command only starts when the output buffer has this much room.
 const reply_max = 56 * 1024;
+const action_prefix_reserve = 64;
+const action_suffix_reserve = 32;
 const out_cap = 2 * reply_max;
 /// JSON parse scratch: a full line, its escaped strings and the parser's stack.
 const scratch_cap = 96 * 1024;
@@ -514,12 +516,28 @@ pub const Control = struct {
         c.kind = cmd;
         const r = &c.req;
         switch (cmd) {
-            .tap, .long_press, .drag, .hover, .wheel, .key, .key_raw, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .call, .log => switch (protocol.toStep(cmd, r)) {
+            .tap, .long_press, .drag, .hover, .wheel, .key, .key_raw, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .log => switch (protocol.toStep(cmd, r)) {
                 .bad => |message| c.fail("{s}", .{message}),
                 .step => |step| {
                     a.beginLive(step);
                     c.state = .step;
                 },
+            },
+            .call => {
+                const name = r.name orelse return c.fail("call needs a name", .{});
+                if (a.findAction(name)) |action| {
+                    c.callAction(action, r.args);
+                } else if (a.structured_calls and a.findCommand(name) == null) {
+                    var message: [512]u8 = undefined;
+                    const text = std.fmt.bufPrint(&message, "no action \"{s}\" is registered", .{name}) catch "no action is registered";
+                    c.failStructured("not_found", text, "Use `gk-ctl help` to list registered actions.");
+                } else switch (protocol.toStep(cmd, r)) {
+                    .bad => |message| c.fail("{s}", .{message}),
+                    .step => |step| {
+                        a.beginLive(step);
+                        c.state = .step;
+                    },
+                }
             },
             .shot => c.startShot(a, r),
             .hello => c.hello(a),
@@ -553,7 +571,7 @@ pub const Control = struct {
             },
             .logs => c.logs(r),
             .profile => c.profile(r),
-            .commands => c.commands(a),
+            .commands => c.commands(a, r),
             .get => c.get(a, r),
             // Compiled out with asset hot reload: a release build answers as if the command did not exist.
             .push => if (comptime @import("host_options").asset_hot_reload) c.push(a, r) else c.fail("unknown command \"push\"", .{}),
@@ -585,13 +603,106 @@ pub const Control = struct {
         r.end();
     }
 
-    fn commands(c: *Control, a: *Agent) void {
+    fn commands(c: *Control, a: *Agent, req: *const protocol.Request) void {
+        const selected_name = req.name;
         var r = c.reply(true);
         r.raw(",\"commands\":[");
-        for (a.commands[0..a.command_count], 0..) |cmd, i| r.print("{s}{f}", .{ if (i == 0) "" else ",", Json{ .s = cmd.name } });
+        var first = true;
+        for (a.commands[0..a.command_count]) |cmd| if (matchesName(cmd.name, selected_name)) {
+            r.print("{s}{f}", .{ if (first) "" else ",", Json{ .s = cmd.name } });
+            first = false;
+        };
+        for (a.actions[0..a.action_count]) |action| if (matchesName(action.name, selected_name)) {
+            r.print("{s}{f}", .{ if (first) "" else ",", Json{ .s = action.name } });
+            first = false;
+        };
         r.raw("],\"queries\":[");
-        for (a.queries[0..a.query_count], 0..) |q, i| r.print("{s}{f}", .{ if (i == 0) "" else ",", Json{ .s = q.name } });
-        r.raw("]");
+        first = true;
+        for (a.queries[0..a.query_count]) |q| if (matchesName(q.name, selected_name)) {
+            r.print("{s}{f}", .{ if (first) "" else ",", Json{ .s = q.name } });
+            first = false;
+        };
+        r.raw("],\"specs\":{");
+        first = true;
+        for (a.commands[0..a.command_count]) |cmd| if (cmd.spec) |spec| {
+            if (matchesName(cmd.name, selected_name)) writeNamedSpec(&r, &first, cmd.name, spec);
+        };
+        for (a.actions[0..a.action_count]) |action| {
+            if (matchesName(action.name, selected_name)) writeNamedSpec(&r, &first, action.name, action.spec);
+        }
+        for (a.queries[0..a.query_count]) |q| if (q.spec) |spec| {
+            if (matchesName(q.name, selected_name)) writeNamedSpec(&r, &first, q.name, spec);
+        };
+        r.raw("}");
+        r.end();
+    }
+
+    fn matchesName(name: []const u8, selected_name: ?[]const u8) bool {
+        return if (selected_name) |selected| std.mem.eql(u8, name, selected) else true;
+    }
+
+    fn writeNamedSpec(r: *Reply, first: *bool, name: []const u8, spec: Agent.Spec) void {
+        r.print("{s}{f}:", .{ if (first.*) "" else ",", Json{ .s = name } });
+        first.* = false;
+        r.raw("{\"description\":");
+        r.print("{f},\"args\":[", .{Json{ .s = spec.description }});
+        for (spec.args, 0..) |arg, i| {
+            r.print("{s}{{\"name\":{f},\"type\":{f},\"required\":{},\"default\":", .{
+                if (i == 0) "" else ",",
+                Json{ .s = arg.name },
+                Json{ .s = arg.type },
+                arg.required,
+            });
+            if (arg.default) |default| r.print("{f}", .{Json{ .s = default }}) else r.raw("null");
+            r.print(",\"doc\":{f}}}", .{Json{ .s = arg.doc }});
+        }
+        r.raw("],\"example\":");
+        r.print("{f}}}", .{Json{ .s = spec.example }});
+    }
+
+    fn callAction(c: *Control, action: Agent.Action, args: []const u8) void {
+        const reply_start = c.out_len + action_prefix_reserve;
+        const end = c.out_len + reply_max - action_suffix_reserve;
+        var writer: Writer = .fixed(c.out[reply_start..end]);
+        action.run(action.userdata, args, &writer) catch |failure| {
+            if (failure == error.WriteFailed) return c.failStructured(
+                "reply_too_large",
+                "action response exceeded the 56 KiB live-control reply limit",
+                "Use limit/offset to page scene, assets or history data, or run the local gk-scene CLI.",
+            );
+            return c.fail("action \"{s}\" failed: {s}", .{ action.name, @errorName(failure) });
+        };
+        const bytes = std.mem.trim(u8, writer.buffered(), " \t\r\n");
+        const is_success = Agent.actionReplyOk(bytes) orelse return c.fail("action \"{s}\" returned an invalid reply", .{action.name});
+        if (bytes.len < 2 or bytes[0] != '{' or bytes[bytes.len - 1] != '}')
+            return c.fail("action \"{s}\" returned an invalid reply", .{action.name});
+
+        const body = bytes[1 .. bytes.len - 1];
+        var output: Writer = .fixed(c.out[c.out_len..][0..reply_max]);
+        if (c.id) |id| output.print("{{\"id\":{d},", .{id}) catch return c.replyTooLarge() else output.writeByte('{') catch return c.replyTooLarge();
+        const body_at = output.end;
+        const destination = c.out[c.out_len + body_at ..][0..body.len];
+        std.mem.copyForwards(u8, destination, body);
+        output.end += body.len;
+        output.print(",\"frame\":{d}}}\n", .{c.frame}) catch return c.replyTooLarge();
+        c.out_len += output.end;
+        c.replied +%= 1;
+        _ = is_success;
+    }
+
+    fn replyTooLarge(c: *Control) void {
+        const fallback = "{\"ok\":false,\"error\":\"reply too large\"}\n";
+        const room = c.out[c.out_len..];
+        if (room.len < fallback.len) return;
+        @memcpy(room[0..fallback.len], fallback);
+        c.out_len += fallback.len;
+        c.replied +%= 1;
+    }
+
+    fn failStructured(c: *Control, code: []const u8, message: []const u8, hint: []const u8) void {
+        var r = c.reply(false);
+        r.raw(",\"error\":{\"code\":");
+        r.print("{f},\"message\":{f},\"hint\":{f}}}", .{ Json{ .s = code }, Json{ .s = message }, Json{ .s = hint } });
         r.end();
     }
 
@@ -1085,6 +1196,18 @@ const Rig = struct {
         try w.print("{d}", .{r.answer});
     }
 
+    fn actionReply(_: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        if (std.mem.eql(u8, args, "{\"fail\":true}")) {
+            try w.writeAll("{\"ok\":false,\"error\":{\"code\":\"rejected\",\"message\":\"cannot apply\"}}");
+        } else {
+            try w.print("{{\"ok\":true,\"result\":{{\"args\":{s}}}}}", .{args});
+        }
+    }
+
+    fn oversizedAction(_: ?*anyopaque, _: []const u8, w: *Writer) anyerror!void {
+        for (0..reply_max) |_| try w.writeByte(' ');
+    }
+
     /// What the host does each frame around the agent.
     fn frame(r: *Rig) !void {
         for (r.agent.pump()) |input| {
@@ -1190,6 +1313,84 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"logs\",\"n\":3}", &.{"from a client"});
     logFn(.info, .default, "from std.log {d}", .{7});
     try r.expectReply("{\"cmd\":\"logs\",\"n\":1}", &.{"info(default): from std.log 7"});
+}
+
+test "commands serializes specs and live call merges action envelopes" {
+    var a: Agent = .{ .gpa = std.testing.allocator };
+    defer a.deinit();
+    const args = [_]Agent.Arg{.{ .name = "force", .type = "bool", .required = false, .default = "false", .doc = "Overwrite existing data." }};
+    const spec: Agent.Spec = .{
+        .description = "Save the document.",
+        .args = &args,
+        .example = "gk-ctl call apply --json '{\"force\":true}'",
+    };
+    try a.register("mark", null, Rig.mark);
+    try a.registerWithSpec("reset", null, Rig.mark, spec);
+    try a.registerQuery("answer", null, Rig.answerJson);
+    try a.registerAction("apply", null, spec, Rig.actionReply);
+    var scratch: [scratch_cap]u8 = undefined;
+    var out: [reply_max]u8 = undefined;
+    var c: Control = .{
+        .gpa = std.testing.allocator,
+        .listener = net.invalid,
+        .client = 0,
+        .port = 0,
+        .token = undefined,
+        .block = &.{},
+        .in = &.{},
+        .cmd = &.{},
+        .scratch = &scratch,
+        .out = &out,
+        .authed = true,
+    };
+    var req: protocol.Request = .{};
+    c.commands(&a, &req);
+    const all = c.out[0..c.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"commands\":[\"mark\",\"reset\",\"apply\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"queries\":[\"answer\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"specs\":{\"reset\":{\"description\":\"Save the document.\",\"args\":[{\"name\":\"force\",\"type\":\"bool\",\"required\":false,\"default\":\"false\",\"doc\":\"Overwrite existing data.\"}],\"example\":\"gk-ctl call apply --json '{\\\"force\\\":true}'\"}") != null);
+
+    c.out_len = 0;
+    req.name = "apply";
+    c.commands(&a, &req);
+    const help = c.out[0..c.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, help, "\"commands\":[\"apply\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "\"queries\":[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "\"specs\":{\"apply\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "reset") == null);
+
+    c.out_len = 0;
+    c.frame = 12;
+    c.begin(&a, "{\"id\":7,\"cmd\":\"call\",\"name\":\"apply\",\"args\":\"{\\\"value\\\":7}\"}");
+    const success = c.out[0..c.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, success, "\"id\":7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, success, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, success, "\"result\":{\"args\":{\"value\":7}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, success, "\"frame\":12") != null);
+
+    c.out_len = 0;
+    c.begin(&a, "{\"id\":8,\"cmd\":\"call\",\"name\":\"apply\",\"args\":\"{\\\"fail\\\":true}\"}");
+    const failure = c.out[0..c.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, failure, "\"id\":8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure, "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure, "\"error\":{\"code\":\"rejected\",\"message\":\"cannot apply\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure, "\"frame\":12") != null);
+
+    try a.registerAction("too_big", null, spec, Rig.oversizedAction);
+    c.out_len = 0;
+    c.begin(&a, "{\"id\":9,\"cmd\":\"call\",\"name\":\"too_big\",\"args\":\"{}\"}");
+    const large = c.out[0..c.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, large, "\"code\":\"reply_too_large\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, large, "limit/offset") != null);
+    try std.testing.expect(std.mem.indexOf(u8, large, "gk-scene") != null);
+
+    c.out_len = 0;
+    a.structured_calls = true;
+    c.begin(&a, "{\"id\":10,\"cmd\":\"call\",\"name\":\"missing\"}");
+    const missing = c.out[0..c.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, missing, "\"id\":10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, missing, "\"code\":\"not_found\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, missing, "gk-ctl help") != null);
 }
 
 test "pause, step and speed decide how many ticks run" {

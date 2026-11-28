@@ -53,6 +53,11 @@ pub fn build(b: *std.Build) void {
             build_editor.setCwd(b.path("host"));
             build_editor.stdio = .inherit;
             build_editor.has_side_effects = true;
+            const build_cli = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "gk-scene" });
+            build_cli.setCwd(b.path("host"));
+            build_cli.stdio = .inherit;
+            build_cli.has_side_effects = true;
+            b.step("gk-scene", "Install the headless scene editor CLI into host/zig-out/bin").dependOn(&build_cli.step);
             const scene_edit = b.addSystemCommand(&.{"./host/zig-out/bin/scene-edit"});
             scene_edit.step.dependOn(&build_editor.step);
             scene_edit.setCwd(b.path("."));

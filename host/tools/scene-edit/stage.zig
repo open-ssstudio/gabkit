@@ -104,6 +104,8 @@ pub const Stage = struct {
     snap: giz.Snap = .{},
     local: bool = false,
     hovered: ?giz.Handle = null,
+    hidden: std.AutoHashMapUnmanaged(model.Id, void) = .empty,
+    isolated: ?model.Id = null,
     overlay_effect: overlay.Overlay = .{},
     overlay_settings: overlay.OverlaySettings = .{},
     effects: [1]gpu.hooks3d.SceneEffect = undefined,
@@ -129,6 +131,7 @@ pub const Stage = struct {
         while (it.next()) |v| s.a.free(v.parts);
         s.loaded.deinit(s.a);
         s.scratch.deinit();
+        s.hidden.deinit(s.a);
         drawer.unloadMesh(s.ground);
     }
 
@@ -215,13 +218,23 @@ pub const Stage = struct {
         return if (v.pose) |*p| p else null;
     }
 
-    pub fn step(s: *Stage, m: *const model.Model, dt: f32) !void {
-        if (s.preview) |*v| if (v.pose) |*p| try p.evaluate(dt);
+    pub fn step(s: *Stage, m: *const model.Model, dt: f32) !bool {
+        var animated = false;
+        if (s.preview) |*v| if (v.pose) |*p| {
+            try p.evaluate(dt);
+            animated = p.playing;
+        };
         var it = s.visuals.iterator();
         while (it.next()) |entry| {
             if (m.get(entry.key_ptr.*) == null) continue;
-            if (entry.value_ptr.pose) |*p| if (p.playing) try p.evaluate(dt);
+            if (entry.value_ptr.pose) |*p| {
+                if (p.playing) {
+                    try p.evaluate(dt);
+                    animated = true;
+                }
+            }
         }
+        return animated;
     }
 
     pub fn camera(s: *const Stage) g3.Camera {
@@ -236,6 +249,12 @@ pub const Stage = struct {
         s.navigation.frame(s.viewport, bounds);
     }
 
+    pub fn visible(s: *const Stage, m: *const model.Model, id: model.Id) bool {
+        if (s.hidden.contains(id)) return false;
+        if (s.isolated) |only| if (m.get(only) != null) return only == id;
+        return true;
+    }
+
     pub fn frameSelected(s: *Stage, m: *const model.Model) void {
         if (s.previewVisible()) {
             if (s.preview.?.bounds(.identity)) |bounds| s.frame(bounds);
@@ -244,6 +263,7 @@ pub const Stage = struct {
         var bounds: ?g3.Aabb = null;
         for (m.objects.items) |slot| {
             const obj = slot orelse continue;
+            if (!s.visible(m, obj.id)) continue;
             if (m.selection) |id| if (!m.belongsTo(obj.id, id)) continue;
             const v = s.visuals.getPtr(obj.id) orelse continue;
             const b = v.bounds(m.world(obj)) orelse continue;
@@ -257,6 +277,7 @@ pub const Stage = struct {
         var selected: ?model.Id = null;
         for (m.objects.items) |slot| {
             const obj = slot orelse continue;
+            if (!s.visible(m, obj.id)) continue;
             const v = s.visuals.getPtr(obj.id) orelse continue;
             const t = picking.intersect(r, v.loaded.asset.mesh, v.loaded.parts, m.world(obj), v.palettes(), distance) orelse continue;
             distance = t;
@@ -268,6 +289,7 @@ pub const Stage = struct {
     pub fn gizmo(s: *const Stage, a: A, m: *const model.Model) !?giz.Gizmo {
         if (s.previewVisible()) return null;
         const obj = m.get(m.selection orelse return null) orelse return null;
+        if (!s.visible(m, obj.id)) return null;
         return try giz.Gizmo.build(a, s.tool, s.mode, m.world(obj).transformPoint(.zero), if (s.local) m.worldRotation(obj) else .identity, s.camera(), s.viewport);
     }
 
@@ -299,6 +321,7 @@ pub const Stage = struct {
         } else {
             for (m.objects.items) |slot| {
                 const obj = slot orelse continue;
+                if (!s.visible(m, obj.id)) continue;
                 const component = obj.components.mesh orelse continue;
                 const v = s.visuals.getPtr(obj.id) orelse continue;
                 try addVisual(a, &list, v, m.world(obj), m.selection == obj.id, component);
