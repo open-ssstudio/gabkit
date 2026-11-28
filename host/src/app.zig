@@ -7,6 +7,7 @@ const ui = host.ui;
 const Clock = @import("clock.zig").Clock;
 const Lifecycle = @import("clock.zig").Lifecycle;
 const agent = @import("agent/agent.zig");
+const devtools = host.devtools;
 
 pub const Config = struct {
     title: [:0]const u8,
@@ -288,6 +289,8 @@ pub const Context = struct {
     edit_keys: bool = false,
     /// Agent control (docs/host.md "Agent control"): `--gk-*` flags, scripted input and the UI screens it may address.
     agent: agent.Agent = .{},
+    dev: if (devtools.enabled) ?*devtools.Dev else void = if (devtools.enabled) null else {},
+    tune_file: if (devtools.enabled) ?[]const u8 else void = if (devtools.enabled) null else {},
     /// `--gk-seed`, or the script's `.seed`: games that opt in seed their RNG with it.
     agent_seed: ?u64 = null,
     /// Per-frame agent work is on: a script, a recording or a fixed step. Time is then simulated frame time, and with a
@@ -600,6 +603,7 @@ pub fn Callbacks(comptime Game: type) type {
                     .pointer = .init(config.input_policy),
                     .origin = sdl.SDL_GetTicksNS(),
                     .agent = control,
+                    .tune_file = parsed.flags.tune_file,
                     .agent_seed = control.seed,
                     .agent_active = control.on,
                     .hover_and_wheel = config.hover_and_wheel,
@@ -625,6 +629,7 @@ pub fn Callbacks(comptime Game: type) type {
                 state.ctx.agent_active = true;
             }
             try state.game.init(&state.ctx, args);
+            if (devtools.enabled) if (state.ctx.dev) |dev| dev.firstBoundary();
             return state;
         }
 
@@ -680,6 +685,7 @@ pub fn Callbacks(comptime Game: type) type {
                 try setKeyboardInset(state, @floatFromInt(host.keyboard.bottom()));
             if (ctx.stop) return;
             const now = sdl.SDL_GetTicksNS();
+            if (devtools.enabled) if (ctx.dev) |dev| dev.pollOverrides(now);
             // A fixed step runs one tick per frame and tells time by frame count, so a run is the same on any machine.
             const fixed = ctx.agent.fixed_hz;
             const clock_now = if (fixed == null) ctx.agent.clockNs(now) else 0;
@@ -698,6 +704,7 @@ pub fn Callbacks(comptime Game: type) type {
                     return;
                 }
             }
+            if (devtools.enabled) if (ctx.dev) |dev| dev.apply();
             var ticks: u8 = 1;
             var alpha: f32 = 0;
             if (fixed == null) {

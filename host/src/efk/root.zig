@@ -15,7 +15,7 @@ pub const RenderStats = render.Stats;
 pub const pipelineKey = render.pipelineKey;
 
 /// Dev hot reload helper (desktop only): see `Watch.poll` and `Manager.reloadEffect`.
-pub const Watch = if (builtin.abi.isAndroid() or builtin.os.tag == .ios) void else @import("watch.zig").Watch;
+pub const Watch = if (builtin.abi.isAndroid() or builtin.os.tag == .ios) void else @import("../file_watch.zig").Watch;
 
 /// Features of an effect's rendered nodes that are not drawn. See `Effect.unsupported`.
 pub const Unsupported = packed struct(u32) {

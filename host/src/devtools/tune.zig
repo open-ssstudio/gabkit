@@ -26,6 +26,8 @@ pub const Meta = struct {
     min: ?f64,
     max: ?f64,
     step: ?f64,
+    min_int: ?Int = null,
+    max_int: ?Int = null,
     scalar_limit: f64 = std.math.floatMax(f64),
     integer_range: IntegerRange = .{ .min = 0, .max = 0 },
     offset: usize,
@@ -102,8 +104,8 @@ pub const Registry = struct {
             var max = meta.max orelse @max(meta.min orelse 0, if (meta.kind == .color) 1 else radius);
             var int_range = meta.integer_range;
             if (meta.kind == .int) {
-                int_range.min = @max(int_range.min, saturatedInt(@ceil(min)));
-                int_range.max = @min(int_range.max, saturatedInt(@floor(max)));
+                int_range.min = @max(int_range.min, meta.min_int orelse saturatedInt(@ceil(min)));
+                int_range.max = @min(int_range.max, meta.max_int orelse saturatedInt(@floor(max)));
                 // A large default may be rounded in the display range. Inference must still include it.
                 if (meta.min == null) int_range.min = @min(int_range.min, default.int);
                 if (meta.max == null) int_range.max = @max(int_range.max, default.int);
@@ -178,7 +180,16 @@ pub fn register(dev: anytype, comptime group: []const u8, settings: anytype) !vo
     try dev.addTunables(group, settings);
 }
 
-const Hints = struct { min: ?f64 = null, max: ?f64 = null, step: ?f64 = null, unit: []const u8 = "", doc: []const u8 = "", color: bool = false };
+const Hints = struct {
+    min: ?f64 = null,
+    max: ?f64 = null,
+    min_int: ?Int = null,
+    max_int: ?Int = null,
+    step: ?f64 = null,
+    unit: []const u8 = "",
+    doc: []const u8 = "",
+    color: bool = false,
+};
 
 fn fieldHints(comptime T: type, comptime name: []const u8) Hints {
     if (!@hasDecl(T, "tune") or !@hasField(@TypeOf(T.tune), name)) return .{};
@@ -188,7 +199,19 @@ fn fieldHints(comptime T: type, comptime name: []const u8) Hints {
         return .{ .color = true };
     }
     var hints: Hints = .{};
-    for (@typeInfo(@TypeOf(hint)).@"struct".field_names) |field| @field(hints, field) = @field(hint, field);
+    for (@typeInfo(@TypeOf(hint)).@"struct".field_names) |field| {
+        const value = @field(hint, field);
+        switch (@typeInfo(@TypeOf(value))) {
+            .comptime_int, .int => {
+                @field(hints, field) = @as(f64, @floatFromInt(value));
+                if (@typeInfo(@FieldType(T, name)) == .int) {
+                    if (std.mem.eql(u8, field, "min")) hints.min_int = value;
+                    if (std.mem.eql(u8, field, "max")) hints.max_int = value;
+                }
+            },
+            else => @field(hints, field) = value,
+        }
+    }
     if ((hints.min != null and !std.math.isFinite(hints.min.?)) or
         (hints.max != null and !std.math.isFinite(hints.max.?)) or
         (hints.min != null and hints.max != null and hints.min.? > hints.max.?) or
@@ -228,8 +251,8 @@ fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: us
             const limit = if (@typeInfo(scalar) == .float) @as(f64, std.math.floatMax(scalar)) else std.math.floatMax(f64);
             if (kind == .int) {
                 if (@typeInfo(F).int.bits > 128) @compileError("tunables support integers up to 128 bits: " ++ path);
-                const lo = @max(std.math.minInt(F), saturatedInt(@ceil(hints.min orelse -std.math.floatMax(f64))));
-                const hi = @min(std.math.maxInt(F), saturatedInt(@floor(hints.max orelse std.math.floatMax(f64))));
+                const lo = @max(std.math.minInt(F), hints.min_int orelse saturatedInt(@ceil(hints.min orelse -std.math.floatMax(f64))));
+                const hi = @min(std.math.maxInt(F), hints.max_int orelse saturatedInt(@floor(hints.max orelse std.math.floatMax(f64))));
                 if (lo > hi) @compileError("tune range has no representable integer: " ++ path);
             } else if ((hints.min orelse 0) > limit or (hints.max orelse 0) < -limit) {
                 @compileError("tune range is outside the field's type: " ++ path);
@@ -247,6 +270,8 @@ fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: us
                 .min = hints.min,
                 .max = hints.max,
                 .step = hints.step,
+                .min_int = hints.min_int,
+                .max_int = hints.max_int,
                 .scalar_limit = limit,
                 .integer_range = if (kind == .int) .{ .min = std.math.minInt(F), .max = std.math.maxInt(F) } else .{ .min = 0, .max = 0 },
                 .offset = at,

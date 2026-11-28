@@ -1,7 +1,10 @@
 //! The `--gk-*` command-line flags. The host consumes them; the game never sees them in `argv`.
 const std = @import("std");
 
+const dev_enabled = @import("host_options").agent_control;
+
 pub const Flags = struct {
+    tune_file: if (dev_enabled) ?[]const u8 else void = if (dev_enabled) null else {},
     script: ?[]const u8 = null,
     record: ?[]const u8 = null,
     /// Offscreen video and dummy audio: no window is shown.
@@ -29,6 +32,15 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = std.mem.span(args[i]);
+        if (dev_enabled and i != 0 and std.mem.eql(u8, arg, "--tune-file")) {
+            bad.* = arg;
+            i += 1;
+            if (i == args.len) return error.InvalidFlag;
+            const path = std.mem.span(args[i]);
+            if (path.len == 0 or std.mem.startsWith(u8, path, "--")) return error.InvalidFlag;
+            flags.tune_file = path;
+            continue;
+        }
         if (i == 0 or !std.mem.startsWith(u8, arg, "--gk-")) {
             args[kept] = args[i];
             kept += 1;

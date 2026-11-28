@@ -1,8 +1,6 @@
-//! Dev helper: notices that an effect file changed on disk. Poll it from the game loop and call
-//! `Manager.reloadEffect` when it reports a change. Desktop only: on Android and iOS the files live in the app bundle,
-//! so `host.efk` does not export it there. No threads and no inotify: one `stat` at most once per interval, and nothing
-//! allocates.
+//! Monotonic, allocation-free polling for a single development file.
 const std = @import("std");
+
 
 pub const Watch = struct {
     /// Borrowed; must outlive the watch.
@@ -22,8 +20,12 @@ pub const Watch = struct {
 
     pub fn initIn(io: std.Io, dir: std.Io.Dir, path: []const u8) Watch {
         var watch: Watch = .{ .path = path, .dir = dir };
-        watch.seen = watch.signature(io);
+        watch.refresh(io);
         return watch;
+    }
+
+    pub fn refresh(watch: *Watch, io: std.Io) void {
+        watch.seen = watch.signature(io);
     }
 
     fn signature(watch: *const Watch, io: std.Io) ?Signature {

@@ -12,6 +12,7 @@ pub const app = @import("src/app.zig");
 /// Agents: scripted runs (`--gk-script`, `--gk-headless`, recording) and live control (`--gk-listen`, `gk-ctl`); see
 /// docs/host.md "Agent control".
 pub const agent = @import("src/agent/agent.zig");
+pub const devtools = @import("src/devtools/dev.zig");
 pub const tune = @import("src/devtools/tune.zig");
 pub const audio = @import("src/audio.zig");
 /// Store, ads and identity glue (docs/host.md "Store, ads and identity"): Play Billing / StoreKit 2 / fake store for
