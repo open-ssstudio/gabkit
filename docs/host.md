@@ -2205,14 +2205,15 @@ point-light pipeline, pass list, pixels and digest. At tier `off` lighting runs 
   to 16 owners per drawer, with at most one entry per owner per frame. Release each owner with
   `releaseLightContributor(owner)` before freeing it. The game owns the textures and pipelines it creates and
   releases them on the same device.
-- `ensure(owner, *const EnsureParams) !void` gets the RGBA8 and, when HDR is active, RGBA16F format slots. The
-  drawer calls it again at the first boundary using the contributor after a format change. Build or cache
-  pipelines there. `resize(owner, *const ResizeParams) !void` is optional and runs at a boundary for each accepted
-  entry with the target's physical extent and format. Cache size-dependent resources there.
-- `accept(owner, settings, *const AcceptParams, PayloadWriter) !bool` is CPU only. A module may write up to 256
-  bytes including alignment padding. The drawer passes that record to both encoding callbacks and hashes it
-  alongside the tag and order. `AcceptParams` provides the target size, format, logical extent, quality, layer
-  points and camera. World positions map to physical light texels as `(origin + pos * scale) * target_scale`.
+- `ensure(owner, *const EnsureParams) !void` gets the RGBA8 slot and the RGBA16F slot once the drawer builds its
+  HDR pipelines. The HDR slot stays valid across HDR toggles. Build or cache pipelines there.
+  Optional `resize(owner, *const ResizeParams) !void` runs at a boundary for each accepted entry with the target's
+  physical extent and format. Cache size-dependent resources there.
+- `accept(owner, settings, *const AcceptParams, PayloadWriter) !bool` is CPU only and runs before swapchain
+  acquire. Return false when there is no work. A module may write up to 256 bytes including alignment padding.
+  The drawer passes that record to both encoding callbacks and hashes it alongside the tag and order.
+  `AcceptParams` provides the target size, format, logical extent, quality, layer points and camera. World positions
+  map to physical light texels as `(origin + pos * scale) * target_scale`.
 - Optional `preLight(owner, settings, Payload, *const PreLightParams) ?PreLightResult` runs before the target
   opens. It can record work on auxiliary targets and use its bounded scratch transfer to upload to a prepared
   texture or buffer. Reserve `PrepareHint.scratch_bytes` at prepare. Each of the three fenced frame slots has a
@@ -2222,14 +2223,21 @@ point-light pipeline, pass list, pixels and digest. At tier `off` lighting runs 
   sprites. Bind the module's pipeline and return its draw count. Use `hooklight.additive_blend` for additive light,
   or declare another blend when preparing the pipeline. Return zero for a pre-light-only contribution. Both
   encoding stages run by increasing `order` and preserve list order on ties.
-- An unprepared entry, a declined entry, or a failed callback increments `Stats.light_contributors_skipped`. A
-  failed pre-light stage suppresses that entry's draw. Callbacks should validate before recording GPU commands.
-  The drawer can continue past a callback failure, and a callback cannot undo commands it already recorded.
+- Optional `finish(owner, submitted: bool) void` follows GPU submission for entries whose pre-light callback
+  ran. Use it to commit upload cache state when the drawer obtains a submission fence. When `submitted` is false,
+  retry cached uploads on the next frame that needs them.
+- Invalid or unprepared entries and callback failures increment `Stats.light_contributors_skipped`. A failed
+  pre-light stage suppresses that entry's draw. Validate before recording GPU commands, which cannot be undone
+  by a callback.
 
 To enable the built-in module, submit closed world-space polygons (either winding) or axis-aligned boxes.
+Keep the owner in heap or static storage for a stable address and to keep its roughly 84 KiB of atlas and segment
+storage off the stack.
 
 ```zig
-var shadows: gpu.shadow2d.Shadow2d = .{};
+const shadows = try allocator.create(gpu.shadow2d.Shadow2d);
+defer allocator.destroy(shadows);
+shadows.* = .{};
 const walls = [_]gpu.Occluder2d{
     .{ .shape = .{ .box = .{ .min = .{ 20, 8 }, .max = .{ 24, 40 } } } },
 };
@@ -2237,43 +2245,56 @@ const settings: gpu.shadow2d.Shadow2d.Settings = .{ .occluders = &walls };
 const shadow = shadows.contributor(&settings);
 defer shadows.deinit(device);
 try drawer.prepareLightContributor(shadow, gpu.shadow2d.Shadow2d.hint);
-defer drawer.releaseLightContributor(&shadows);
+defer drawer.releaseLightContributor(shadows);
 // Each frame, set LightLayer.contributors = &.{shadow} on the lit bracket.
 ```
 
 One row of a **512 × 32 RGBA8 polar atlas** holds the nearest opaque depth, the nearest translucent depth and its
-opacity in each angular bin. Both blockers fit in the same texel, so translucent geometry can sit in front of an
-opaque enclosure without letting light escape through it.
-The module rasterizes each segment's angular span on the CPU and uploads the rows for the first 32 visible,
-tier-eligible point lights in layer order. Further points stay lit and increment `Stats.shadow_lights_dropped`.
-The point shader compares each tap with the pixel's distance from that light, so ambient, other point lights
-and sprite cookies keep their own contributions. Low uses one hard sample, medium three and high five.
-A light inside an opaque polygon gets conservative distances and hard edges along that enclosure to keep
-the light inside. At reduced light-target resolution the final bilinear multiply can blend across the
-boundary within the footprint of one light texel. Overlapping translucent walls use the nearest translucent hit. Set `casts_onto_itself = false` to record exit edges and light the occluder's interior up to its first exit.
-A non-finite vertex drops its polygon, and non-finite opacity is treated as transparent. At most 128 submitted shapes
-and 512 whole segments are considered. Use simple polygons. Sprite lights could opt in through a future shader
-and row mapping for their batch. Normal-map selection still uses its existing three-light approximation.
+opacity. Bins divide the unit diamond from +X towards +Y. CPU rasterization and shader lookup use the same
+projection, `y / (|x| + |y|)` on the right half with quadrant offsets on the left. Both depths fit in a texel,
+so a nearer translucent hit preserves a farther opaque blocker.
+The first 32 visible, tier-eligible points get rows in layer order. Further points use the base point pipeline
+and increment `Stats.shadow_lights_dropped`. The shader skips all atlas taps for empty rows.
+Shadows attenuate each point's own contribution, so ambient, other points and sprite cookies keep theirs.
 
-The shadow module adds **one texture upload and zero draws or render passes**. The atlas is 65,536 bytes on the
-GPU with up to 65,536 bytes of transfer per frame (2,048 per row) and 196,608 bytes reserved across the three transfer
-slots. The GPU cost scales with the covered point-light pixels and tier tap count. The CPU cost depends on the
-visible points, segment count and subtended angles.
+Low uses one tap. Medium and high take up to three and five, respectively. A conservative bin from inside an
+opaque polygon uses the centre tap only. When filtering a soft bin, the shader ignores taps whose opaque depth
+is more than 1/512 of the light radius farther than the centre depth. If the centre sees an opaque hit and the
+fragment lies beyond that interval, the point contributes zero. This prevents PCF from seeing past thin walls
+when neighbouring bins jump to a farther surface. The high-tier regression at full light-target resolution samples
+every outside pixel centre of a room of four 1-unit boxes with a light 10 units from the nearest wall. Each
+outside sample is limited to 2% of the corresponding bare light. The bound is for that fixture. Other
+geometry can have gaps or miss a bin centre, and bilinear reconstruction can blend across boundaries at reduced
+light-target resolution. Translucent walls use the nearest translucent hit. With `casts_onto_itself = false`,
+exit edges let light reach the occluder's interior up to its first exit.
+
+Non-finite vertices invalidate their polygon, and non-finite opacity is transparent. The module considers the
+first 128 submitted shapes and spends up to 512 segments on whole polygons. `Stats.shadow_occluders_dropped`
+counts submissions past the shape cap. `Stats.shadow_segments_dropped` counts edges in candidate polygons skipped
+because the remainder of the segment budget cannot fit them. The module logs each cause once per owner. Use
+simple polygons. Sprite lights would need their own shader and row mapping. Normal-map selection keeps its
+three-light approximation.
+
+Each row is keyed by the accepted occluder geometry and material flags plus that point's world position and
+radius. `accept` rasterizes changed rows before swapchain acquire, and `preLight` uploads only contiguous runs of
+dirty, populated rows with the fenced scratch transfer. A static scene uploads **0 B/frame** once warm. The atlas
+uses 65,536 GPU bytes, with up to 2,048 transfer bytes per changed, populated row and 196,608 B reserved across
+three transfer slots. The module adds zero render passes and at most one draw when a batch spans the row budget.
 
 Lavapipe (llvmpipe, LLVM 22.1.8), `lighting-demo` at 640 × 384 with five boxes and a 320 × 192 medium light
 target. The timings are medians of 31 alternating A/B samples, each timed through its frame fence.
 
 | Point lights | Draws, bare/shadowed | Render passes, bare/shadowed | Extra upload per frame | Bare (ms) | Shadowed (ms) |
 |---|---:|---:|---:|---:|---:|
-| 5 | 5 / 5 | 3 / 3 | 10,240 B | 1.106 | 1.543 |
-| 32 | 5 / 5 | 3 / 3 | 65,536 B | 1.791 | 4.125 |
+| 5 | 5 / 5 | 3 / 3 | 0 B | 1.217 | 1.416 |
+| 32 | 5 / 5 | 3 / 3 | 0 B | 1.963 | 3.234 |
 
 Both cases showed 0 bytes allocated by the drawer after warm-up. These are end-to-end software Vulkan timings;
 the Mali, Adreno and Metal costs still need device runs.
 
 **Determinism and profiling.** The frame digest covers the lights and the ambient (only when lights are present, so
-existing digests are unchanged). `Stats` and the profiler carry `light_passes`, `lights` and `lights_dropped`, through `gk-ctl profile` and
-budget expects like `post_passes`.
+existing digests are unchanged). `Stats` and the profiler carry `light_passes`, `lights` and `lights_dropped`
+along with both shadow geometry drop counters. See `gk-ctl profile` and budget expects like `post_passes`.
 
 **Example and tests.** `zig build horde -- --lights [off|low|medium|high]` (window, `--shot FILE.png`, `--video`, with or
 without `--post`) draws the horde at night: a dark ambient, the hero's lantern, six flickering torches and a glow on each

@@ -1,18 +1,10 @@
-// GabKit source SHA-256: 2d9923adbd1dac2e238e0e39c17345c964b71f04ba1632759dc06ea10071dee5
+// GabKit source SHA-256: e6227ae08e6452a3e9802f940766425a0a659c9854738dba2c1a440cd94e5344
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
 #include <simd/simd.h>
 
 using namespace metal;
-
-// Implementation of signed integer mod accurate to SPIR-V specification
-template<typename Tx, typename Ty>
-inline Tx spvSMod(Tx x, Ty y)
-{
-    Tx remainder = x - y * (x / y);
-    return select(Tx(remainder + y), remainder, remainder == 0 || (x >= 0) == (y >= 0));
-}
 
 struct Occlusion
 {
@@ -32,95 +24,186 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-float4 entryAt(thread const int& bin, thread const int& row, constant Occlusion& _27, texture2d<float> atlas, sampler atlasSmplr)
+float pseudoAngle(thread const float2& ray)
 {
-    int x = spvSMod(bin + _27.shape.x, _27.shape.x);
+    float q = ray.y / (abs(ray.x) + abs(ray.y));
+    float _100;
+    if (ray.x >= 0.0)
+    {
+        _100 = q;
+    }
+    else
+    {
+        _100 = ((ray.y >= 0.0) ? 2.0 : (-2.0)) - q;
+    }
+    return _100;
+}
+
+static inline __attribute__((always_inline))
+float4 entryAt(thread const int& bin, thread const int& row, constant Occlusion& _51, texture2d<float> atlas, sampler atlasSmplr)
+{
+    int _44;
+    if (bin < 0)
+    {
+        _44 = bin + _51.shape.x;
+    }
+    else
+    {
+        _44 = bin;
+    }
+    int x = _44;
+    if (x >= _51.shape.x)
+    {
+        x -= _51.shape.x;
+    }
     return atlas.read(uint2(int2(x, row)), 0);
 }
 
 static inline __attribute__((always_inline))
-float visibility(thread const float4& entry, thread const float& d)
+float opaqueDepth(thread const float2& rg)
 {
-    float _packed = dot(entry.xy, float2(65280.0, 255.0));
-    float opaque_depth = (_packed - (32768.0 * step(0.5, entry.x))) / 32767.0;
-    if (d > opaque_depth)
+    float _packed = dot(rg, float2(65280.0, 255.0));
+    return (_packed - (32768.0 * step(0.5, rg.x))) / 32767.0;
+}
+
+static inline __attribute__((always_inline))
+float transmission(thread const float2& ba, thread const float& d)
+{
+    float _138;
+    if (d > ba.x)
     {
-        return 0.0;
-    }
-    float _83;
-    if (d > entry.z)
-    {
-        _83 = 1.0 - entry.w;
+        _138 = 1.0 - ba.y;
     }
     else
     {
-        _83 = 1.0;
+        _138 = 1.0;
     }
-    return _83;
+    return _138;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Occlusion& _27 [[buffer(0)]], texture2d<float> atlas [[texture(0)]], sampler atlasSmplr [[sampler(0)]])
+static inline __attribute__((always_inline))
+void addTap(thread const int& bin, thread const int& row, thread const float& d, thread const float& far_depth, thread float& sum, thread float& weight, constant Occlusion& _51, texture2d<float> atlas, sampler atlasSmplr)
+{
+    int param = bin;
+    int param_1 = row;
+    float4 entry = entryAt(param, param_1, _51, atlas, atlasSmplr);
+    float2 param_2 = entry.xy;
+    float depth = opaqueDepth(param_2);
+    if (depth <= far_depth)
+    {
+        float _169;
+        if (d > depth)
+        {
+            _169 = 0.0;
+        }
+        else
+        {
+            float2 param_3 = entry.zw;
+            float param_4 = d;
+            _169 = transmission(param_3, param_4);
+        }
+        sum += _169;
+        weight += 1.0;
+    }
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Occlusion& _51 [[buffer(0)]], texture2d<float> atlas [[texture(0)]], sampler atlasSmplr [[sampler(0)]])
 {
     main0_out out = {};
     float2 offset = (in.texcoord * 2.0) - float2(1.0);
     float d = length(offset);
     float t = 1.0 - d;
-    float _113;
+    float _200;
     if (t > 0.0)
     {
-        _113 = exp2(in.mode.z * log2(t));
+        _200 = exp2(in.mode.z * log2(t));
     }
     else
     {
-        _113 = 0.0;
+        _200 = 0.0;
     }
-    float a = _113;
+    float a = _200;
     int row = int(in.mode.w);
-    if (((row < _27.shape.y) && (d > 0.0)) && (d < 1.0))
+    uint empty_rows = uint(_51.shape.w);
+    bool _229 = row < 32;
+    bool _238;
+    if (_229)
     {
-        float _149;
-        if (abs(offset.x) > 0.0)
+        _238 = (empty_rows & (1u << uint(row))) != 0u;
+    }
+    else
+    {
+        _238 = _229;
+    }
+    bool empty = _238;
+    float2 ray = offset;
+    bool _242 = !empty;
+    bool _249;
+    if (_242)
+    {
+        _249 = row < _51.shape.y;
+    }
+    else
+    {
+        _249 = _242;
+    }
+    bool _252 = _249 && (d < 1.0);
+    bool _260;
+    if (_252)
+    {
+        _260 = any(ray != float2(0.0));
+    }
+    else
+    {
+        _260 = _252;
+    }
+    if (_260)
+    {
+        float2 param = ray;
+        int bin = int(floor(pseudoAngle(param) * (float(_51.shape.x) * 0.25)));
+        int param_1 = bin;
+        int param_2 = row;
+        float4 center = entryAt(param_1, param_2, _51, atlas, atlasSmplr);
+        float2 param_3 = center.xy;
+        float depth = opaqueDepth(param_3);
+        float far_depth = depth + 0.001953125;
+        float _294;
+        if (d > depth)
         {
-            _149 = precise::atan2(offset.y, offset.x);
+            _294 = 0.0;
         }
         else
         {
-            _149 = sign(offset.y) * 1.57079637050628662109375;
+            float2 param_4 = center.zw;
+            float param_5 = d;
+            _294 = transmission(param_4, param_5);
         }
-        float angle = _149;
-        int bin = int(floor(fract(angle * 0.15915493667125701904296875) * float(_27.shape.x)));
-        int param = bin;
-        int param_1 = row;
-        float4 center = entryAt(param, param_1, _27, atlas, atlasSmplr);
-        float4 param_2 = center;
-        float param_3 = d;
-        float transmitted = visibility(param_2, param_3);
-        bool _189 = center.x < 0.5;
-        bool _195;
-        if (_189)
+        float transmitted = _294;
+        if ((center.x < 0.5) && (d <= far_depth))
         {
-            _195 = _27.shape.z > 0;
-        }
-        else
-        {
-            _195 = _189;
-        }
-        if (_195)
-        {
-            for (int i = 1; i <= _27.shape.z; i++)
+            float weight = 1.0;
+            for (int i = 1; i <= _51.shape.z; i++)
             {
-                int param_4 = bin - i;
-                int param_5 = row;
-                float4 param_6 = entryAt(param_4, param_5, _27, atlas, atlasSmplr);
-                float param_7 = d;
-                transmitted += visibility(param_6, param_7);
-                int param_8 = bin + i;
-                int param_9 = row;
-                float4 param_10 = entryAt(param_8, param_9, _27, atlas, atlasSmplr);
-                float param_11 = d;
-                transmitted += visibility(param_10, param_11);
+                int param_6 = bin - i;
+                int param_7 = row;
+                float param_8 = d;
+                float param_9 = far_depth;
+                float param_10 = transmitted;
+                float param_11 = weight;
+                addTap(param_6, param_7, param_8, param_9, param_10, param_11, _51, atlas, atlasSmplr);
+                transmitted = param_10;
+                weight = param_11;
+                int param_12 = bin + i;
+                int param_13 = row;
+                float param_14 = d;
+                float param_15 = far_depth;
+                float param_16 = transmitted;
+                float param_17 = weight;
+                addTap(param_12, param_13, param_14, param_15, param_16, param_17, _51, atlas, atlasSmplr);
+                transmitted = param_16;
+                weight = param_17;
             }
-            transmitted /= float((2 * _27.shape.z) + 1);
+            transmitted /= weight;
         }
         a *= transmitted;
     }

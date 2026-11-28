@@ -140,6 +140,14 @@ fn checkPixels(a: std.mem.Allocator, device: gpu.Device, drawer: *gpu.Drawer, sh
     if (@abs(@as(i16, front) - shaded_front) > 1) return error.FrontLightChanged;
     if (@as(u16, shaded_behind) + 100 > behind) return error.ShadowTooBright;
 
+    points[0].pos = .{ 40.5, 32.5 };
+    _ = try drawer.render(target, frame);
+    try target.readRgba(pixels);
+    if (pixels[(32 * side + 34) * 4] < 140) return error.SeamFrontLight;
+    for (31..34) |y| {
+        if (@abs(@as(i16, pixels[(y * side + 20) * 4]) - ambient) > 1) return error.SeamLeak;
+    }
+
     points[0].pos = .{ 27, 32 };
     _ = try drawer.render(target, frame);
     try target.readRgba(pixels);
@@ -149,7 +157,7 @@ fn checkPixels(a: std.mem.Allocator, device: gpu.Device, drawer: *gpu.Drawer, sh
         if (@abs(@as(i16, pixels[(y * side + x) * 4]) - ambient) > 1) leaks += 1;
     };
     if (leaks != 0 or pixels[(32 * side + 27) * 4] < 140) return error.ClosedBoxLeak;
-    std.debug.print("lighting-demo --shadows check: 6 pixel assertions passed (front {d}->{d}, behind {d}->{d}, closed-box leak pixels {d})\n", .{ front, shaded_front, behind, shaded_behind, leaks });
+    std.debug.print("lighting-demo --shadows check passed: front {d}->{d}, behind {d}->{d}, closed-box leak pixels {d}, negative-X seam dark on both sides\n", .{ front, shaded_front, behind, shaded_behind, leaks });
 }
 
 fn measure(drawer: *gpu.Drawer, target: gpu.Offscreen, scene: *Scene, shadows: *Shadow2d, light_count: usize, allocations: *const std.testing.FailingAllocator) !void {
@@ -169,10 +177,12 @@ fn measure(drawer: *gpu.Drawer, target: gpu.Offscreen, scene: *Scene, shadows: *
             try drawer.wait();
             samples[k][i] = sdl.SDL_GetTicksNS() - start;
         }
+        if (stats[0].draws != stats[1].draws or stats[0].passes != stats[1].passes or
+            stats[1].light_contributors_skipped != 0 or stats[1].uploads != stats[0].uploads or
+            stats[1].upload_bytes != stats[0].upload_bytes) return error.ShadowBudget;
     }
     const bytes = allocations.allocated_bytes - before;
-    if (stats[0].draws != stats[1].draws or stats[0].passes != stats[1].passes or stats[1].light_contributors_skipped != 0 or
-        stats[1].upload_bytes -| stats[0].upload_bytes != light_count * Shadow2d.columns * 4 or bytes != 0) return error.ShadowBudget;
+    if (bytes != 0) return error.ShadowBudget;
     for (&samples) |*n| std.mem.sort(u64, n, {}, std.sort.asc(u64));
     const bare: f64 = @as(f64, @floatFromInt(samples[0][15])) / 1e6;
     const shaded: f64 = @as(f64, @floatFromInt(samples[1][15])) / 1e6;

@@ -36,6 +36,11 @@ pub const Geometry = struct {
     quality: lighting.Quality,
 };
 
+pub const ShadowDrops = struct {
+    occluders: usize = 0,
+    segments: usize = 0,
+};
+
 pub const AcceptParams = struct {
     geometry: Geometry,
     format: sdl.SDL_GPUTextureFormat,
@@ -44,6 +49,8 @@ pub const AcceptParams = struct {
     point: []const lighting.PointLight,
     /// Points that draw, in source order, after culling and the tier cap.
     point_count: u32,
+    /// Optional frame counters for occlusion providers. Valid only during accept.
+    shadow_drops: ?*ShadowDrops = null,
 
     pub fn points(self: *const AcceptParams) Points {
         return .{ .light = self, .remaining = self.point, .left = self.point_count };
@@ -92,14 +99,16 @@ pub const ResizeParams = struct {
 /// from AcceptParams.points. An RGBA8 texel holds a 15-bit opaque distance in RG
 /// (R is the high byte), an 8-bit translucent distance in B, and opacity in A.
 /// The top bit of R selects hard sampling. Max distance in either field means no
-/// hit. Columns are uniform angular bins starting at +X, increasing towards +Y.
-/// Distances are in light radii. The shader averages the taps' transmission.
+/// hit. Columns divide the unit diamond into equal bins starting at +X towards
+/// +Y (project a ray onto |x| + |y| = 1). Distances are in light radii.
 pub const PointOcclusion = struct {
     texture: *sdl.SDL_GPUTexture,
     columns: u16,
     rows: u16,
     /// 0, 1 or 2 bins on either side of the centre tap.
     filter_radius: u8 = 0,
+    /// A set bit marks an unoccluded row in the first 32. Its texels are never read.
+    empty_rows: u32 = 0,
 };
 
 pub const PreLightResult = struct {
@@ -132,7 +141,7 @@ pub const PassParams = struct {
 
 pub const VTable = struct {
     tag: usize,
-    /// CPU only. False or an error declines this contribution.
+    /// CPU only. False is an intentional no-op. An error declines and counts as skipped.
     accept: *const fn (*anyopaque, *const anyopaque, *const AcceptParams, PayloadWriter) anyerror!bool,
     ensure: hook.EnsureFn,
     /// At a boundary, for each accepted entry. Cache resources by size and format.
@@ -142,6 +151,9 @@ pub const VTable = struct {
     /// Encode in the provided pass with the module pipeline's blend. Return the draw count,
     /// 0 for a pre-light-only contributor, or null to skip. Leave the pass open.
     draw: *const fn (*anyopaque, Payload, *const PassParams) ?u32,
+    /// Bookkeeping after a pre-light callback was invoked on a command buffer.
+    /// False means its recorded work may not have reached the GPU.
+    finish: ?*const fn (*anyopaque, bool) void = null,
 };
 
 pub const LightContributor = struct {

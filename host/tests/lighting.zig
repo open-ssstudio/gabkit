@@ -880,17 +880,16 @@ test "light contributor callbacks receive the target, camera, points and HDR for
     try std.testing.expectEqual(probe.formats[hl.slot_hdr], probe.format);
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, probe.events[0..probe.event_count]);
 
-    try drawer.setPostConfig(.{ .quality = .off });
-    probe.event_count = 0;
-    _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
-    try drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
-    probe.fail_hdr = true;
-    probe.event_count = 0;
-    const failed = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
-    _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
-    try std.testing.expectEqual(@as(usize, 1), failed.light_contributors_skipped);
-    try std.testing.expectEqual(@as(usize, 4), probe.ensures);
-    try std.testing.expectEqual(@as(usize, 0), probe.event_count);
+    probe.fail_hdr = true; // A redundant ensure would now also refuse the contribution.
+    for ([_]bool{ false, true, false }) |on| {
+        try drawer.setPostConfig(.{ .quality = if (on) .medium else .off, .hdr = on });
+        probe.event_count = 0;
+        const toggled = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+        try std.testing.expectEqual(@as(usize, 2), probe.ensures);
+        try std.testing.expectEqual(@as(usize, 0), toggled.light_contributors_skipped);
+        try std.testing.expectEqual(probe.formats[if (on) hl.slot_hdr else hl.slot_rgba8], probe.format);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, probe.events[0..probe.event_count]);
+    }
 }
 
 test "unprepared and failing light contributors are skipped and counted" {
@@ -1016,6 +1015,7 @@ test "point lights beyond the shadow budget stay lit" {
     const stats = try renderLit(&drawer, &target, &full_world, .{ .point = &points, .contributors = &.{contributor} }, .{}, &.{}, &pixels);
     try std.testing.expectEqual(@as(usize, points.len), stats.lights);
     try std.testing.expectEqual(@as(usize, 1), stats.shadow_lights_dropped);
+    try std.testing.expectEqual(@as(usize, 5), stats.draws); // One extra draw switches to the base point pipeline.
     try std.testing.expect(redAt(&pixels, 40, 32) > 70);
 }
 
@@ -1131,4 +1131,217 @@ test "an ensure failure during initial prepare leaves registry capacity availabl
     var probes: [gpu.Drawer.light_contributor_capacity]LightProbe = @splat(.{});
     for (&probes) |*probe| try drawer.prepareLightContributor(hl.contributor(LightProbe, probe, &.{}, 0), .{});
     for (&probes) |*probe| drawer.releaseLightContributor(probe);
+}
+
+test "depth-aware PCF keeps light inside a room made of separate thin walls" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, .{ .quality = .high, .scale = 1 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var shadows: Shadow2d = .{};
+    defer shadows.deinit(device);
+    const walls = [_]gpu.Occluder2d{
+        .{ .shape = .{ .box = .{ .min = .{ 4.4, 5.4 }, .max = .{ 59.4, 6.4 } } } },
+        .{ .shape = .{ .box = .{ .min = .{ 4.4, 58.4 }, .max = .{ 59.4, 59.4 } } } },
+        .{ .shape = .{ .box = .{ .min = .{ 4.4, 6.4 }, .max = .{ 5.4, 58.4 } } } },
+        .{ .shape = .{ .box = .{ .min = .{ 58.4, 6.4 }, .max = .{ 59.4, 58.4 } } } },
+    };
+    const item = shadows.contributor(&.{ .occluders = &walls });
+    try drawer.prepareLightContributor(item, Shadow2d.hint);
+    defer drawer.releaseLightContributor(&shadows);
+    const points = [_]gpu.PointLight{.{ .pos = .{ 48.4, 28.5 }, .radius = 64, .falloff = 0 }};
+    var layer: gpu.LightLayer = .{ .ambient = black, .point = &points };
+    var bare: [size * size * 4]u8 = undefined;
+    var shaded: [size * size * 4]u8 = undefined;
+    _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &bare);
+    layer.contributors = &.{item};
+    _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &shaded);
+    try std.testing.expect(redAt(&shaded, 48, 28) > 100);
+    var worst: f32 = 0;
+    for (0..size) |y| for (0..size) |x| {
+        if (x >= 4 and x < 59 and y >= 5 and y < 59) continue;
+        const lit = redAt(&bare, x, y);
+        const shadowed = redAt(&shaded, x, y);
+        if (lit == 0) {
+            try std.testing.expectEqual(@as(u8, 0), shadowed);
+            continue;
+        }
+        const ratio = @as(f32, @floatFromInt(shadowed)) / @as(f32, @floatFromInt(lit));
+        worst = @max(worst, ratio);
+    };
+    // Every pixel centre outside the outer edges gets at most 2% of the bare point light.
+    if (worst > 0.02) std.debug.print("Thin-room light transmission {d:.1}% exceeds 2%\n", .{worst * 100});
+    try std.testing.expect(worst <= 0.02);
+}
+
+test "point shadow crosses the negative-X angular seam" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var shadows: Shadow2d = .{};
+    defer shadows.deinit(device);
+    const walls = [_]gpu.Occluder2d{.{ .shape = .{ .box = .{ .min = .{ 25, 12 }, .max = .{ 29, 52 } } } }};
+    const item = shadows.contributor(&.{ .occluders = &walls });
+    try drawer.prepareLightContributor(item, Shadow2d.hint);
+    defer drawer.releaseLightContributor(&shadows);
+    const points = [_]gpu.PointLight{.{ .pos = .{ 40.5, 32.5 }, .radius = 48, .falloff = 0 }};
+    const layer: gpu.LightLayer = .{ .ambient = black, .point = &points, .contributors = &.{item} };
+    var pixels: [size * size * 4]u8 = undefined;
+    _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expect(redAt(&pixels, 34, 32) > 100);
+    try expectNear("both sides of the negative-X seam", &.{ redAt(&pixels, 20, 31), redAt(&pixels, 20, 32), redAt(&pixels, 20, 33) }, &.{ 0, 0, 0 }, 1);
+}
+
+test "shadow stats count truncated shapes and whole polygons over the segment budget" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var shadows: Shadow2d = .{};
+    defer shadows.deinit(device);
+    var walls: [Shadow2d.max_occluders + 2]gpu.Occluder2d = @splat(.{ .shape = .{ .box = .{ .min = .{ 25, 12 }, .max = .{ 29, 52 } } } });
+    // The first 127 boxes leave room for four edges. Drop the whole pentagon.
+    walls[Shadow2d.max_occluders - 1].shape = .{ .polygon = &.{ .{ 32, 12 }, .{ 36, 12 }, .{ 38, 15 }, .{ 36, 18 }, .{ 32, 18 } } };
+    var settings: Shadow2d.Settings = .{ .occluders = &walls };
+    const item = shadows.contributor(&settings);
+    try drawer.prepareLightContributor(item, Shadow2d.hint);
+    defer drawer.releaseLightContributor(&shadows);
+    const points = [_]gpu.PointLight{.{ .pos = .{ 14.5, 32.5 }, .radius = 48 }};
+    const layer: gpu.LightLayer = .{ .point = &points, .contributors = &.{item} };
+    var pixels: [size * size * 4]u8 = undefined;
+    for (0..2) |_| {
+        const stats = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+        try std.testing.expectEqual(@as(usize, 2), stats.shadow_occluders_dropped);
+        try std.testing.expectEqual(@as(usize, 5), stats.shadow_segments_dropped);
+        try std.testing.expectEqual(@as(usize, 0), stats.light_contributors_skipped);
+    }
+    settings.occluders = walls[0..1];
+    const clean = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 0), clean.shadow_occluders_dropped);
+    try std.testing.expectEqual(@as(usize, 0), clean.shadow_segments_dropped);
+}
+
+test "shadow atlas skips empty and cached rows, and updates just the changed row" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var shadows: Shadow2d = .{};
+    defer shadows.deinit(device);
+    var walls = [_]gpu.Occluder2d{.{ .shape = .{ .box = .{ .min = .{ 25, 12 }, .max = .{ 29, 52 } } } }};
+    const item = shadows.contributor(&.{ .occluders = &walls });
+    try drawer.prepareLightContributor(item, Shadow2d.hint);
+    defer drawer.releaseLightContributor(&shadows);
+    var points = [_]gpu.PointLight{
+        .{ .pos = .{ 58.5, 32.5 }, .radius = 8, .falloff = 0 },
+        .{ .pos = .{ 14.5, 32.5 }, .radius = 48, .falloff = 0 },
+    };
+    var layer: gpu.LightLayer = .{ .ambient = black, .point = &points, .contributors = &.{item} };
+    var pixels: [size * size * 4]u8 = undefined;
+    const row_bytes = Shadow2d.columns * 4;
+    const first = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 1), first.uploads);
+    try std.testing.expectEqual(@as(u64, row_bytes), first.upload_bytes - first.vertex_upload_bytes);
+    try std.testing.expect(redAt(&pixels, 58, 32) > 100);
+    try std.testing.expectEqual(@as(u8, 0), redAt(&pixels, 40, 32));
+    const cached = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 0), cached.uploads);
+
+    walls[0].shape.box.min[1] = 40;
+    const changed_wall = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(u64, row_bytes), changed_wall.upload_bytes - changed_wall.vertex_upload_bytes);
+    try std.testing.expect(redAt(&pixels, 40, 32) > 100);
+    walls[0].shape.box.min[1] = 12;
+    _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+
+    points[0].radius = 40;
+    points[1].intensity = 0; // Falloff and intensity do not change a row's depths.
+    const moved = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 1), moved.uploads);
+    try std.testing.expectEqual(@as(u64, row_bytes), moved.upload_bytes - moved.vertex_upload_bytes);
+    try std.testing.expectEqual(@as(u8, 0), redAt(&pixels, 20, 32));
+    try std.testing.expect(redAt(&pixels, 50, 32) > 100);
+
+    // The atlas row contains blockers now. Returning to empty must not read those texels.
+    points[0].pos = .{ 49.5, 56.5 };
+    points[0].radius = 2.25;
+    const empty = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 0), empty.uploads);
+    try std.testing.expect(redAt(&pixels, 47, 56) > 100);
+
+    layer.origin = .{ 400, 400 };
+    const inactive = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 0), inactive.lights);
+    try std.testing.expectEqual(@as(usize, 0), inactive.light_contributors_skipped);
+}
+
+const AngularBinProbe = struct {
+    pub const Settings = struct {};
+    const texels = blk: {
+        var pixels: [Shadow2d.columns][4]u8 = undefined;
+        for (&pixels, 0..) |*entry, i| entry.* = if ((i / 2) % 2 == 0) .{ 0, 0, 255, 0 } else .{ 127, 255, 255, 0 };
+        break :blk pixels;
+    };
+    atlas: *sdl.SDL_GPUTexture,
+
+    pub fn ensure(_: *AngularBinProbe, _: *const hl.EnsureParams) !void {}
+
+    pub fn accept(_: *AngularBinProbe, _: *const Settings, _: *const hl.AcceptParams, _: hl.PayloadWriter) !bool {
+        return true;
+    }
+
+    pub fn preLight(p: *AngularBinProbe, _: *const Settings, _: hl.Payload, ctx: *const hl.PreLightParams) ?hl.PreLightResult {
+        ctx.scratch.uploadRgba8(.{ .texture = p.atlas, .w = Shadow2d.columns, .h = 1, .d = 1 }, std.mem.sliceAsBytes(&texels)) catch return null;
+        return .{ .point_occlusion = .{ .texture = p.atlas, .columns = Shadow2d.columns, .rows = 1 } };
+    }
+
+    pub fn draw(_: *AngularBinProbe, _: hl.Payload, _: *const hl.PassParams) ?u32 {
+        return 0;
+    }
+};
+
+test "point shader selects the CPU diamond bins across all quadrants" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var probe: AngularBinProbe = .{ .atlas = try device.image(Shadow2d.columns, 1, 1, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false) };
+    defer sdl.SDL_ReleaseGPUTexture(device.handle, probe.atlas);
+    const item = hl.contributor(AngularBinProbe, &probe, &.{}, 0);
+    try drawer.prepareLightContributor(item, .{ .scratch_bytes = @sizeOf(@TypeOf(AngularBinProbe.texels)) });
+    defer drawer.releaseLightContributor(&probe);
+    const points = [_]gpu.PointLight{.{ .pos = .{ 32, 32 }, .radius = 32, .falloff = 0 }};
+    var pixels: [size * size * 4]u8 = undefined;
+    _ = try renderLit(&drawer, &target, &full_world, .{ .ambient = black, .point = &points, .contributors = &.{item} }, .{}, &.{}, &pixels);
+    var checked: usize = 0;
+    for (0..size) |y| for (0..size) |x| {
+        const dx = @as(f64, @floatFromInt(x)) - 31.5;
+        const dy = @as(f64, @floatFromInt(y)) - 31.5;
+        if (dx * dx + dy * dy >= 31 * 31) continue;
+        const u = @abs(dy) / (@abs(dx) + @abs(dy));
+        const quarter = if (dy > 0) (if (dx > 0) u else 2 - u) else (if (dx > 0) 4 - u else 2 + u);
+        const column = quarter * (Shadow2d.columns / 4);
+        // True mediump devices may round to a neighbouring bin very close to an edge.
+        if (@abs(column - @round(column)) < 0.25) continue;
+        const index: usize = @intFromFloat(@floor(column));
+        try std.testing.expectEqual(AngularBinProbe.texels[index][0] != 0, redAt(&pixels, x, y) > 100);
+        checked += 1;
+    };
+    try std.testing.expect(checked >= 1000);
 }

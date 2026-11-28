@@ -22,6 +22,7 @@ pub const Ref = struct {
     payload: hook.Payload,
     scratch_bytes: u32,
     ready: bool = true,
+    invoked_pre_light: bool = false,
 };
 
 pub const Frame = struct {
@@ -32,6 +33,7 @@ pub const Frame = struct {
     passes: usize = 0,
     pre_draws: usize = 0,
     shadow_lights_dropped: usize = 0,
+    shadow_drops: hook.ShadowDrops = .{},
 
     pub fn entries(frame: *const Frame) []const Ref {
         return frame.refs[0..frame.len];
@@ -134,6 +136,7 @@ pub fn reset(state: *State) void {
     state.frame.passes = 0;
     state.frame.pre_draws = 0;
     state.frame.shadow_lights_dropped = 0;
+    state.frame.shadow_drops = .{};
     state.payloads.clearRetainingCapacity();
 }
 
@@ -142,25 +145,29 @@ pub fn accept(state: *State, device: dev.Device, headless: bool, formats: Format
     state.frame.light = params;
     var pre_light = false;
     for (items) |item| {
-        if (state.acceptOne(device, headless, formats, item)) {
-            pre_light = pre_light or item.vtable.preLight != null;
-        } else state.frame.skipped += 1;
+        switch (state.acceptOne(device, headless, formats, item)) {
+            .accepted => pre_light = pre_light or item.vtable.preLight != null,
+            .inactive => {},
+            .skipped => state.frame.skipped += 1,
+        }
     }
     return pre_light;
 }
 
-fn acceptOne(state: *State, device: dev.Device, headless: bool, formats: Formats, item: hook.LightContributor) bool {
-    if (item.tag != item.vtable.tag or state.frame.len == capacity) return false;
-    const at = state.indexOf(item.owner) orelse return false;
+const Acceptance = enum { accepted, inactive, skipped };
+
+fn acceptOne(state: *State, device: dev.Device, headless: bool, formats: Formats, item: hook.LightContributor) Acceptance {
+    if (item.tag != item.vtable.tag or state.frame.len == capacity) return .skipped;
+    const at = state.indexOf(item.owner) orelse return .skipped;
     const entry = &state.registry[at];
-    if (item.vtable != entry.vtable) return false;
-    for (state.frame.entries()) |ref| if (ref.item.owner == item.owner) return false;
+    if (item.vtable != entry.vtable) return .skipped;
+    for (state.frame.entries()) |ref| if (ref.item.owner == item.owner) return .skipped;
     if (!headless and !std.mem.eql(sdl.SDL_GPUTextureFormat, &entry.formats, &formats)) {
         state.ensure(device, formats, entry) catch |err| {
             sdl.SDL_Log("GabKit light contributor not rebuilt for a new format: %s", @errorName(err).ptr);
         };
     }
-    if (!entry.ready) return false;
+    if (!entry.ready) return .skipped;
 
     const start = state.payloads.items.len;
     // Fixed capacity per record with the shared payload writer. A callback cannot
@@ -169,8 +176,10 @@ fn acceptOne(state: *State, device: dev.Device, headless: bool, formats: Formats
     record.capacity = start + payload_capacity;
     state.invoking = true;
     defer state.invoking = false;
-    const accepted = item.vtable.accept(item.owner, item.settings, &state.frame.light, .{ .list = &record, .a = .failing }) catch return false;
-    if (!accepted) return false;
+    var params = state.frame.light;
+    params.shadow_drops = &state.frame.shadow_drops;
+    const accepted = item.vtable.accept(item.owner, item.settings, &params, .{ .list = &record, .a = .failing }) catch return .skipped;
+    if (!accepted) return .inactive;
     state.payloads.items.len = record.items.len;
 
     var i = state.frame.len;
@@ -178,5 +187,14 @@ fn acceptOne(state: *State, device: dev.Device, headless: bool, formats: Formats
         state.frame.refs[i] = state.frame.refs[i - 1];
     state.frame.refs[i] = .{ .item = item, .payload = @alignCast(record.items[start..]), .scratch_bytes = entry.scratch_bytes };
     state.frame.len += 1;
-    return true;
+    return .accepted;
+}
+
+pub fn finish(state: *State, submitted: bool) void {
+    state.invoking = true;
+    defer state.invoking = false;
+    for (state.frame.entries()) |ref| {
+        if (ref.invoked_pre_light) if (ref.item.vtable.finish) |callback|
+            callback(ref.item.owner, submitted);
+    }
 }

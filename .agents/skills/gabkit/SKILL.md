@@ -160,6 +160,11 @@ vendor or fork GabKit code into a game.
   snapped camera and pass its fraction (0 to 1) as `Params.subpixel`; `drawer.postPixelScale` gives layer units per texel and the
   target has one overscan texel right and bottom. HDR and pixel_height are set at `enablePost` / `setPostConfig` outside the
   compose window. With Effekseer, warm `manager.warm(effects, .{ .format = drawer.postWorldFormat() })` after `enablePost`. Recipe: `host/tools/hdr-demo.zig`.
+- 2D light contributors (`docs/host.md`, "Light contributors and point shadows"): register with
+  `drawer.prepareLightContributor(item, hint)` at a frame boundary and submit through `LightLayer.contributors`.
+  Use `gpu.shadow2d.Shadow2d` for point-light shadows from world-space boxes or simple polygons. Keep the owner at a stable
+  address in heap or static storage, prepare with `Shadow2d.hint`, and release the registration before deinit.
+  Recipe: `host/tools/lighting-demo.zig` with `--shadows`.
 - Tooltips: `controls.setTooltipCards(&card_nodes, .{ .fill, .links }, .{})` (hidden last root children) and
   `setTooltipSource(node, .{ .subject = .{ .kind, .id }, .strategy })`; GabKit owns the triggers (mouse dwell and travel,
   focus, touch tap and swap, long-press on a button without a click), the relation resolver (dedup, no self or ancestor

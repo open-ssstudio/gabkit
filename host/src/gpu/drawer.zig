@@ -1040,7 +1040,7 @@ pub const Builtins = struct {
     dof_settings: dof_effect.Dof.Settings = undefined,
 };
 
-const stage_count = @backingInt(hookpost.Stage.frame) + 1;
+const stage_count = @intFromEnum(hookpost.Stage.frame) + 1;
 
 /// An accepted frame effect (`Frame.frame_effects`), in run order: the module's owner and vtable and where its payload sits in `Drawer.ffx_bytes`.
 const FfxRef = struct {
@@ -1076,7 +1076,7 @@ const FxPlan = struct {
     final_in: bool = false,
 
     fn count(plan: FxPlan, stage: hookpost.Stage) u32 {
-        return plan.end[@backingInt(stage)] - plan.begin[@backingInt(stage)];
+        return plan.end[@intFromEnum(stage)] - plan.begin[@intFromEnum(stage)];
     }
 };
 
@@ -1201,6 +1201,8 @@ pub const Stats = struct {
     light_contributors_skipped: usize = 0,
     /// Points over a published shadow atlas's row budget. They still draw unshadowed.
     shadow_lights_dropped: usize = 0,
+    shadow_occluders_dropped: usize = 0,
+    shadow_segments_dropped: usize = 0,
     /// Post effects (`PostParams.effects`) drawn this frame, and the ones skipped because a target or pipeline was missing (not prepared:
     /// `Drawer.preparePostEffect`) or the effect declined while drawing. Both 0 without effects.
     post_effects: usize = 0,
@@ -3092,7 +3094,7 @@ pub const Drawer = struct {
             if (!e.vtable.passthrough) needs = needs.merge(postfx.FxStages.of(e.stage));
             const slot = drawer.fx_list.items.len;
             try drawer.fx_list.append(drawer.allocator, .{ .owner = e.owner, .vtable = e.vtable, .stage = e.stage, .order = e.order, .post_draw = index, .at = @intCast(at), .len = @intCast(drawer.fx_bytes.items.len - at), .builtin = kind, .passes = passes, .settings = e.settings });
-            const st = @backingInt(e.stage);
+            const st = @intFromEnum(e.stage);
             if (plan.end[st] == plan.begin[st]) plan.begin[st] = @intCast(slot);
             plan.end[st] = @intCast(slot + 1);
         }
@@ -3153,7 +3155,7 @@ pub const Drawer = struct {
 
     /// Lists the passes of one stage's accepted effects.
     fn appendFx(drawer: *Drawer, plan: FxPlan, stage: hookpost.Stage, at: usize, index: u32) void {
-        const st = @backingInt(stage);
+        const st = @intFromEnum(stage);
         for (plan.begin[st]..plan.end[st]) |k|
             drawer.passes.appendAssumeCapacity(.{ .post = .{ .fx = @intCast(k) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
     }
@@ -3188,6 +3190,7 @@ pub const Drawer = struct {
             // The target saturates at 1 and the shader holds these in mediump: clamp so they cannot reach inf.
             drawer.batch.pointLight(drawer.solid.?, quad.center, quad.half, l.color, @min(l.intensity, 1024), @min(l.falloff, 64));
         }
+        std.debug.assert(drawer.batch.used - point_start == @as(usize, frame.point) * 4);
         for (layer.sprites) |l| {
             const cx = layer.origin[0] + l.pos[0] * layer.scale;
             const cy = layer.origin[1] + l.pos[1] * layer.scale;
@@ -4405,7 +4408,7 @@ pub const Drawer = struct {
 
     fn lightFormats(drawer: *const Drawer) [hook.slot_count]sdl.SDL_GPUTextureFormat {
         const invalid = sdl.SDL_GPU_TEXTUREFORMAT_INVALID;
-        return .{ dev.rgba, invalid, if (drawer.post.wantsHdr()) postfx.hdr_format else invalid };
+        return .{ dev.rgba, invalid, if (drawer.hdr_ready) postfx.hdr_format else invalid };
     }
 
     /// Registers a contributor and reserves its pipelines and upload capacity at a frame boundary.
@@ -5989,7 +5992,9 @@ pub const Drawer = struct {
         };
         const draws = drawer.encodeFrame(cmd, slot, output, pipelines, visible_prefix, ranges, paints.len, instance_bytes, particle_bytes, atlas_uploads);
         const encoded = Profile.mark(profile, .encode, .submit, acquired);
-        slot.arm(device.submitFenced(cmd) orelse {
+        const fence = device.submitFenced(cmd);
+        if (drawer.light_hooks.frame.len != 0) drawer.light_hooks.finish(fence != null);
+        slot.arm(fence orelse {
             // SDL may have submitted the copy before the swapchain presentation failed.
             drawer.unfenced_submit = true;
             drawer.finishExternal(false);
@@ -6032,6 +6037,8 @@ pub const Drawer = struct {
             .lights_dropped = if (drawer.light_frame) |lit| lit.dropped else 0,
             .light_contributors_skipped = drawer.light_hooks.frame.skipped,
             .shadow_lights_dropped = drawer.light_hooks.frame.shadow_lights_dropped,
+            .shadow_occluders_dropped = drawer.light_hooks.frame.shadow_drops.occluders,
+            .shadow_segments_dropped = drawer.light_hooks.frame.shadow_drops.segments,
             .post_effects = drawer.fx_drawn,
             .post_effects_skipped = drawer.fx_skipped + drawer.fx_refused,
             .composite_overrides = drawer.comp_drawn,
@@ -6064,6 +6071,8 @@ pub const Drawer = struct {
                 .light_passes = stats.light_passes,
                 .lights = stats.lights,
                 .lights_dropped = stats.lights_dropped,
+                .shadow_occluders_dropped = stats.shadow_occluders_dropped,
+                .shadow_segments_dropped = stats.shadow_segments_dropped,
             });
         }
         return stats;
@@ -6098,6 +6107,7 @@ pub const Drawer = struct {
         for (frame.refs[0..frame.len]) |*ref| {
             if (!ref.ready) continue;
             const pre = ref.item.vtable.preLight orelse continue;
+            ref.invoked_pre_light = true;
             scratch.limit = scratch.cursor + ref.scratch_bytes;
             const result = pre(ref.item.owner, ref.item.settings, ref.payload, &.{
                 .light = &frame.light,
@@ -6661,7 +6671,13 @@ pub const Drawer = struct {
                 // A material run draws unmasked: no shader combines the two.
                 const masked = if (material.id == .default) pipelines.maskedFor(run) else null;
                 const p = if (material.id != .default) pipelines.forMaterial(run, material.id) else masked orelse pipelines.forRun(run);
-                const map = if (with_lights and run.light) occlusion else null;
+                var occluded_indices: u32 = 0;
+                if (with_lights and run.light) if (occlusion) |o| {
+                    const first_vertex = @as(usize, @intCast(run.base_vertex)) + @as(usize, run.first) / 6 * 4;
+                    const first_row: u32 = @intFromFloat(drawer.batch.vertices[first_vertex].glyph.mode[2]);
+                    occluded_indices = @min(run.count, (o.rows -| first_row) * 6);
+                };
+                const map = if (occluded_indices != 0) occlusion else null;
                 const selected_pipe = if (map != null)
                     drawer.light_hooks.occluded[drawer.light_hooks.frame.light.format_slot].?
                 else
@@ -6669,7 +6685,7 @@ pub const Drawer = struct {
                 if (active_pipeline != selected_pipe) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, selected_pipe);
                     if (map) |o| {
-                        const shape: [4]i32 = .{ o.columns, o.rows, o.filter_radius, 0 };
+                        const shape: [4]i32 = .{ o.columns, o.rows, o.filter_radius, @bitCast(o.empty_rows) };
                         sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &shape, @sizeOf(@TypeOf(shape)));
                         sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = o.texture, .sampler = drawer.samplers[0] }, 1);
                     }
@@ -6725,7 +6741,15 @@ pub const Drawer = struct {
                         sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
                         vertex_stale = false;
                     }
-                    sdl.SDL_DrawGPUIndexedPrimitives(pass, run.count, 1, run.first, run.base_vertex, 0);
+                    const count = if (map != null) occluded_indices else run.count;
+                    sdl.SDL_DrawGPUIndexedPrimitives(pass, count, 1, run.first, run.base_vertex, 0);
+                    if (count != run.count) {
+                        // Only the run straddling the atlas budget needs a second draw.
+                        sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                        active_pipeline = p;
+                        sdl.SDL_DrawGPUIndexedPrimitives(pass, run.count - count, 1, run.first + count, run.base_vertex, 0);
+                        draws += 1;
+                    }
                 }
                 draws += 1;
             }
@@ -6928,6 +6952,8 @@ pub const HeadlessDrawer = struct {
             .lights = drawer.lightsDrawn(),
             .lights_dropped = if (drawer.light_frame) |lit| lit.dropped else 0,
             .light_contributors_skipped = drawer.light_hooks.frame.skipped,
+            .shadow_occluders_dropped = drawer.light_hooks.frame.shadow_drops.occluders,
+            .shadow_segments_dropped = drawer.light_hooks.frame.shadow_drops.segments,
             // What a GPU frame would count as skipped before encoding (an unregistered, declining or failing override); a draw that gives up is GPU-only.
             .composite_overrides_skipped = drawer.comp_refused,
             // The frame effects that accepted: what a GPU frame would try to draw.

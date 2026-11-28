@@ -65,6 +65,8 @@ pub const FrameStats = struct {
     lights: u32 = 0,
     /// Lights over the tier's cap that were not drawn.
     lights_dropped: u32 = 0,
+    shadow_occluders_dropped: u32 = 0,
+    shadow_segments_dropped: u32 = 0,
     command_buffers: u32 = 0,
     submits: u32 = 0,
     /// GPU creates or submits that broke the frame-boundary rule (docs/host.md); always zero in a correct game.
@@ -98,6 +100,8 @@ pub const PresentSample = struct {
     light_passes: usize = 0,
     lights: usize = 0,
     lights_dropped: usize = 0,
+    shadow_occluders_dropped: usize = 0,
+    shadow_segments_dropped: usize = 0,
 };
 
 /// A running scope; `end` adds its time to the frame. Empty (and free) when the profiler is off.
@@ -150,6 +154,8 @@ pub const Metric = enum {
     command_buffers,
     submits,
     violations,
+    shadow_occluders_dropped,
+    shadow_segments_dropped,
 };
 
 pub const Agg = enum { last, avg, max, p95 };
@@ -226,6 +232,8 @@ pub fn metricValue(f: *const FrameStats, name: []const u8) ?f64 {
         .light_passes => @floatFromInt(f.light_passes),
         .lights => @floatFromInt(f.lights),
         .lights_dropped => @floatFromInt(f.lights_dropped),
+        .shadow_occluders_dropped => @floatFromInt(f.shadow_occluders_dropped),
+        .shadow_segments_dropped => @floatFromInt(f.shadow_segments_dropped),
         .command_buffers => @floatFromInt(f.command_buffers),
         .submits => @floatFromInt(f.submits),
         .violations => @floatFromInt(f.violations),
@@ -292,6 +300,8 @@ pub const Profiler = struct {
         f.light_passes += @intCast(s.light_passes);
         f.lights += @intCast(s.lights);
         f.lights_dropped += @intCast(s.lights_dropped);
+        f.shadow_occluders_dropped +|= @intCast(@min(s.shadow_occluders_dropped, std.math.maxInt(u32)));
+        f.shadow_segments_dropped +|= @intCast(@min(s.shadow_segments_dropped, std.math.maxInt(u32)));
         f.presents += 1;
     }
 
@@ -393,8 +403,7 @@ pub const Profiler = struct {
             try w.print("{s}{{\"i\":{d},\"frame_ms\":{d:.3},\"cpu_ms\":{d:.3},\"gpu_ms\":{d:.3},\"fence_wait_ms\":{d:.3},\"ticks\":{d}," ++
                 "\"stages_ms\":{{\"setup\":{d:.3},\"prepare\":{d:.3},\"staging\":{d:.3},\"acquire\":{d:.3},\"encode\":{d:.3},\"submit\":{d:.3}}}," ++
                 "\"draws\":{d},\"vertices\":{d},\"quads\":{d},\"instances\":{d},\"uploads\":{d},\"upload_bytes\":{d}," ++
-                "\"textures_created\":{d},\"texture_bytes_created\":{d},\"texture_bytes_resident\":{d},\"atlas_pages\":{d},\"material_switches\":{d},\"post_passes\":{d},\"light_passes\":{d},\"lights\":{d},\"lights_dropped\":{d}," ++
-                "\"command_buffers\":{d},\"submits\":{d},\"violations\":{d}", .{
+                "\"textures_created\":{d},\"texture_bytes_created\":{d},\"texture_bytes_resident\":{d},\"atlas_pages\":{d},\"material_switches\":{d},\"post_passes\":{d},\"light_passes\":{d},\"lights\":{d},\"lights_dropped\":{d}", .{
                 if (i == take - 1) "" else ",",
                 f.index,
                 ms(f.frame_ns),
@@ -423,6 +432,10 @@ pub const Profiler = struct {
                 f.light_passes,
                 f.lights,
                 f.lights_dropped,
+            });
+            try w.print(",\"shadow_occluders_dropped\":{d},\"shadow_segments_dropped\":{d},\"command_buffers\":{d},\"submits\":{d},\"violations\":{d}", .{
+                f.shadow_occluders_dropped,
+                f.shadow_segments_dropped,
                 f.command_buffers,
                 f.submits,
                 f.violations,
@@ -602,7 +615,7 @@ test "scopes, counters and the ring" {
         const t = scope("sim");
         t.end();
         p.setTicks(2);
-        p.present(.{ .draws = i, .instances = 5, .resident_bytes = 100 });
+        p.present(.{ .draws = i, .instances = 5, .resident_bytes = 100, .shadow_occluders_dropped = 2, .shadow_segments_dropped = 5 });
         p.endFrame();
     }
     try std.testing.expectEqual(@as(usize, ring_len), p.count());
@@ -610,6 +623,8 @@ test "scopes, counters and the ring" {
     try std.testing.expectEqual(@as(u8, 0), p.recent(0).?.scope_count);
     try std.testing.expectEqual(@as(u32, ring_len + 9), p.recent(0).?.draws);
     try std.testing.expectEqual(@as(f64, ring_len + 8), metricValue(p.recent(1).?, "draws").?);
+    try std.testing.expectEqual(@as(f64, 2), p.aggregate("shadow_occluders_dropped", .last, 1).?);
+    try std.testing.expectEqual(@as(f64, 5), p.aggregate("shadow_segments_dropped", .last, 1).?);
     try std.testing.expectEqual(@as(?f64, null), metricValue(p.recent(0).?, "nope"));
     try std.testing.expectEqual(@as(f64, ring_len + 9), p.aggregate("draws", .max, 30).?);
     try std.testing.expectEqual(@as(f64, ring_len + 9), p.aggregate("draws", .last, 1).?);
@@ -618,6 +633,7 @@ test "scopes, counters and the ring" {
     var w: std.Io.Writer = .fixed(&buf);
     try p.writeJson(&w, 3);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"frames\":[{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"shadow_occluders_dropped\":2,\"shadow_segments_dropped\":5") != null);
 }
 
 test "scope times add up inside a frame" {
