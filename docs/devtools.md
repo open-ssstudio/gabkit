@@ -20,6 +20,9 @@ const Fog = struct {
 };
 
 // In the game's init, after initializing its fields at their final addresses.
+try game.dev.init(ctx.gpa, .{});
+errdefer game.dev.deinit();
+game.dev.declareGroups(&.{"combat", "scene"});
 try gk.tune.register(&game.dev, "fog", &game.fog);
 try game.dev.command("give_xp", giveXp, .{ .doc = "Grant experience.", .args = &.{"n"} });
 game.dev.onTouch(markRunNonReplayable);
@@ -32,11 +35,14 @@ if (game.dev.frame(ctx)) |overlay| {
 }
 ```
 
-Initialize the `Dev` field with `.{}`. The game reads its own settings directly. The host applies edits at the
-boundary before ticks. The registered pointers and callbacks must remain valid until the game quits. `onTouch` takes
-a `fn () void` and runs after a successful game command or a batch of edits that changed live settings. The app owns
-overlay teardown. With agent control off, `attach`, `register`, `command` and `onTouch` are no-ops and `frame`
-returns null.
+Initialize the `Dev` field with `.{}` and call `dev.init(ctx.gpa, .{})` before registering game settings. A game
+that only uses the built-ins can call `attach` directly. SDL app teardown releases the attached dev tools. If
+initialization fails before attachment, release the dev tools with `dev.deinit()`.
+
+The game reads its own settings directly. The host applies edits at the boundary before ticks. The registered
+pointers and callbacks must remain valid until the game quits. `onTouch` takes a `fn () void` and runs after a
+successful game command or a batch of edits that changed live settings. With agent control off, setup calls are
+no-ops and `frame` returns null.
 
 Field initializers supply reset values, including values supplied by an enclosing initializer. A field without one uses
 its value at registration. Reflection supports floats, integers up to 128 bits, bools, enums, arrays and Zig vectors
@@ -45,8 +51,12 @@ groups, producing paths such as `fog.noise.speed`. A `.color` hint marks a float
 with colour channels, including GabKit UI's byte RGBA. `.skip` excludes a field. Dragging and stepping use bounds
 inferred from the default's magnitude and the field's type wherever a min or max hint is absent. Exact entries,
 console, agent and file writes clamp to declared bounds and the field's own range. Byte colour channels accept
-normalized values from 0 to 1. A clamp is reported. Register up to 256 leaves, including built-ins, and up to
-48 game commands within the agent's command capacity.
+normalized values from 0 to 1. A clamp is reported.
+
+The registry holds 1,024 leaves by default, including render and audio built-ins. Set
+`dev.init(ctx.gpa, .{ .tune_capacity = 2048 })` to change that limit for the session. The registry allocates its row
+storage once. A registration that would exceed the limit returns `error.TooManyTunables` and logs the requested
+total and capacity. Register up to 48 game commands within the agent's command capacity.
 
 ## Panel and console
 
@@ -68,13 +78,20 @@ normalized values from 0 to 1. A clamp is reported. Register up to 256 leaves, i
   callback. Copy the bytes if the game needs to retain them. Arguments containing whitespace use JSON quotes.
   A returned error is shown in the console or in the agent reply.
 
-The host reserves override storage at attachment. It creates the editkit surface and text atlas on the first open
-and reuses their buffers on later opens. The composite layer can go over a game that uses its own UI text engine.
+The host reserves override storage at attachment. It creates the editkit surface, text atlas and capacity-sized
+panel buffers on the first open and reuses them on later opens. The grid recycles the visible widgets. Value changes
+update the affected properties, and a search or new registration rebuilds the list. The composite layer can go over
+a game that uses its own UI text engine.
 If creating or updating the surface fails, the host logs the error once and disables the overlay for the rest of the run.
 
 ## Overrides
 
-**Ctrl+S** or **Save** atomically writes a flat JSON object (format v1) of non-default fields to `tune/overrides.json`.
+**Ctrl+S** or **Save** atomically writes a flat JSON object (format v1) to `tune/overrides.json`. For registered
+paths it writes current non-default values and removes paths at their defaults. It carries forward every unregistered
+member from the existing file, preserving the spelling of its key, its value, and the order among those members.
+Save returns an error if the existing file is malformed or the host detects an edit during the save. Documents are
+limited to 64 KiB.
+
 Pass `--tune-file PATH` or `--tune-file=PATH` to use another file. Loading happens at the first frame boundary
 after attachment, before the game's tick and draw. The host uses the same path for saving. If the game never
 attaches, the host warns at shutdown.
@@ -82,9 +99,13 @@ attaches, the host warns at shutdown.
 The first load edits only paths present in the file. On reload the desktop watcher resets an omitted path if the
 previous load or save supplied its value. Late registrations, including audio rows, receive matching values from the
 cached document. Invalid entries leave their fields in place, and malformed documents preserve the cache.
-Invalid entries are logged when matched. Unresolved paths are logged at a frame boundary after loading, once per path
-for each change in document content. Documents are limited to 64 KiB. Saving updates the cache and retains unresolved
-entries for future registration. It skips changed fields with non-finite values and logs each skipped path.
+Invalid entries are logged when matched. Unresolved paths are logged at a frame boundary, once per path for each
+change in document content. Call `dev.declareGroups(&.{"combat", "scene"})` before the first frame to suppress
+unknown-path logs for settings you expect to register later. Prefixes match on a dot boundary, so `combat.damage`
+matches `combat` and `combat_ui.scale` still logs. The call replaces the declaration list. Keep the slice and strings
+valid until replacement or shutdown. A declared path's saved value applies when its row registers.
+
+Saving updates the cache and skips changed fields with non-finite values, logging each skipped path.
 `try dev.exportDiff(path)` writes `path: default -> value` for changed rows.
 
 ```json

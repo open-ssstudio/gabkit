@@ -204,7 +204,8 @@ pub inline fn active() ?*Settings {
 
 test "devtools builtins overlay edited leaves and keep the game's live settings otherwise" {
     var settings: Settings = .{};
-    var registry: tune.Registry = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
     try settings.register(&registry);
 
     const original: post.Params = .{ .bloom = .{ .threshold = 0.3, .scatter = 0.45, .intensity = 0.25 }, .grade = .{ .strength = 0.8 } };

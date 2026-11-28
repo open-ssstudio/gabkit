@@ -30,7 +30,8 @@ test "reflect scalar, vector, colour and nested fields" {
         };
     };
     var settings: Settings = .{ .density = 1 };
-    var registry: tune.Registry = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
     try tune.register(&registry, "fog", &settings);
     try eq(@as(usize, 13), registry.rows().len);
     try eqs("fog.transform.position", registry.rows()[11].meta.path);
@@ -96,7 +97,8 @@ test "typed writes use declared and type bounds without the inferred panel range
         pub const tune = .{ .bounded = .{ .max = 10 } };
     };
     var settings: Settings = .{};
-    var registry: tune.Registry = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
     try registry.addTunables("game", &settings);
     try std.testing.expectEqual(@as(f64, 200), registry.find("game.count").?.max);
     try registry.set("game.count", .{ .int = 1000 });

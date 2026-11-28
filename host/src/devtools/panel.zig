@@ -18,14 +18,31 @@ const Value = kit.props.Value;
 const width = 520;
 const height = 630;
 const canvas: [2]f32 = .{ width, height };
-const max_props = 2 * tune.Registry.capacity;
 const max_text = console.line_bytes;
 const visible_lines = 17;
 const background: ui.draw.Color = .{ .r = 22, .g = 23, .b = 27, .a = 255 };
 
 const View = enum { tunables, console, profiler };
 const Edit = struct { row: usize, component: ?u32 };
-const Entry = struct { row: usize, section: bool };
+const Entry = struct {
+    row: usize,
+    section: bool,
+    label: [128]u8 = undefined,
+};
+
+const RowDisplay = struct {
+    tip: [128]u8 = undefined,
+    number_labels: [4][64]u8 = undefined,
+    collapsed: bool = false,
+    shown: tune.Value = undefined,
+    changed: bool = false,
+    prop: ?u32 = null,
+    group: usize = undefined,
+    reset_group: usize = undefined,
+    parent_group: ?usize = null,
+    section: ?u32 = null,
+    changed_leaves: usize = 0,
+};
 
 pub const Panel = struct {
     a: std.mem.Allocator,
@@ -60,28 +77,34 @@ pub const Panel = struct {
     text_edit_keys: bool = false,
     held: bool = false,
     mouse_position: ?host.input.Vec2 = null,
-    props: [max_props]Prop = undefined,
-    entries: [max_props]Entry = undefined,
-    labels: [max_props][128]u8 = undefined,
-    tips: [tune.Registry.capacity][128]u8 = undefined,
-    number_labels: [tune.Registry.capacity][4][64]u8 = undefined,
-    collapsed: [tune.Registry.capacity]bool = @splat(false),
-    shown: [tune.Registry.capacity]?tune.Value = @splat(null),
-    shown_changes: [tune.Registry.capacity]bool = @splat(false),
+    props: []Prop,
+    entries: []Entry,
+    row_display: []RowDisplay,
     count: usize = 0,
+    registered_count: usize = 0,
     dirty: bool = true,
     painted: bool = false,
     want_save: bool = false,
 
-    pub fn create(ctx: *Context) !*Panel {
+    pub fn create(ctx: *Context, capacity: usize) !*Panel {
         const a = ctx.gpa;
         const p = try a.create(Panel);
         errdefer a.destroy(p);
+        const props = try a.alloc(Prop, 2 * capacity);
+        errdefer a.free(props);
+        const entries = try a.alloc(Entry, props.len);
+        errdefer a.free(entries);
+        const row_display = try a.alloc(RowDisplay, capacity);
+        errdefer a.free(row_display);
+        @memset(row_display, .{});
         var project = try ui.Project.load(a, @embedFile("devtools.uib"));
         errdefer project.deinit();
         p.* = .{
             .a = a,
             .project = project,
+            .props = props,
+            .entries = entries,
+            .row_display = row_display,
             .engine = try host.text.Engine.init(a, std.Io.Threaded.global_single_threaded.io(), .{}),
             .screen = undefined,
             .controls = undefined,
@@ -134,8 +157,8 @@ pub const Panel = struct {
         try p.controls.setRows(p.find("Drop/List"), "EkListRowPlain", .{ .viewport = 132, .label_bytes = 128 });
         try p.controls.setTooltipNode(p.find("Tip"));
         // Reserve the visibility map once, including room for every registered leaf to start a group.
-        p.props = @splat(.{ .name = "", .kind = .section, .collapsed = true });
-        try p.controls.setProps(p.grid, &p.props, p.drop);
+        @memset(p.props, .{ .name = "", .kind = .section, .collapsed = true });
+        try p.controls.setProps(p.grid, p.props, p.drop);
         try p.controls.setProps(p.grid, p.props[0..0], p.drop);
         try p.controls.setNameWidth(p.grid, 164);
         p.search = try p.makeInput(p.search_id, 64);
@@ -178,6 +201,9 @@ pub const Panel = struct {
         p.screen.deinit();
         p.project.deinit();
         p.engine.deinit();
+        a.free(p.row_display);
+        a.free(p.entries);
+        a.free(p.props);
         a.destroy(p);
     }
 
@@ -220,63 +246,106 @@ pub const Panel = struct {
     fn rebuild(p: *Panel, registry: *const tune.Registry) !void {
         const rows = registry.rows();
         const filter = std.mem.trim(u8, p.search.value(), " \t");
+        const displays = p.row_display[0..rows.len];
         p.count = 0;
-        for (rows, 0..) |*row, i| {
-            p.shown[i] = row.value();
-            p.shown_changes[i] = row.changed();
+        for (rows, displays, 0..) |*row, *display, i| {
             const group = row.meta.group;
-            for (rows[0..i]) |*earlier| {
-                if (std.mem.eql(u8, earlier.meta.group, group)) break;
-            } else {
-                const section = p.count;
-                p.count += 1;
-                var changed = false;
-                for (rows[i..], i..) |*child, j| {
-                    if (child.changed() and inGroup(child.meta.path, group)) changed = true;
-                    if (!std.mem.eql(u8, child.meta.group, group)) continue;
-                    if (filter.len != 0 and std.ascii.findIgnoreCase(child.meta.path, filter) == null and
-                        std.ascii.findIgnoreCase(child.meta.doc, filter) == null) continue;
-                    p.addProp(child, j);
+            display.group = for (rows[0..i], 0..) |*earlier, j| {
+                if (std.mem.eql(u8, earlier.meta.group, group)) break j;
+            } else i;
+            display.reset_group = display.group;
+            display.prop = null;
+            display.section = null;
+            display.changed_leaves = 0;
+            display.shown = row.value();
+            display.changed = row.changedValue(display.shown);
+        }
+        for (rows, displays, 0..) |*row, *display, i| {
+            if (display.group != i) continue;
+            const group = row.meta.group;
+            display.parent_group = null;
+            var parent_len: usize = 0;
+            const section_index = p.count;
+            p.count += 1;
+            for (rows, displays, 0..) |*child, *child_display, j| {
+                const other = child.meta.group;
+                if (child_display.group == j and other.len > parent_len and tune.inGroup(group, other)) {
+                    display.parent_group = j;
+                    parent_len = other.len;
                 }
-                if (p.count == section + 1) {
-                    p.count -= 1;
-                    continue;
-                }
-                p.entries[section] = .{ .row = i, .section = true };
-                p.props[section] = .{
-                    .name = prefix(group, 128),
-                    .kind = .section,
-                    .collapsed = filter.len == 0 and p.collapsed[i],
-                    .overridden = changed,
-                };
+                if (group.len > rows[child_display.reset_group].meta.group.len and tune.inGroup(child.meta.path, group))
+                    child_display.reset_group = i;
+                if (child_display.group != i) continue;
+                if (filter.len != 0 and std.ascii.findIgnoreCase(child.meta.path, filter) == null and
+                    std.ascii.findIgnoreCase(child.meta.doc, filter) == null) continue;
+                p.addProp(child, j);
             }
+            if (p.count == section_index + 1) {
+                p.count = section_index;
+                continue;
+            }
+            display.section = @intCast(section_index);
+            p.entries[section_index] = .{ .row = i, .section = true };
+            p.props[section_index] = .{
+                .name = prefix(group, 128),
+                .kind = .section,
+                .collapsed = filter.len == 0 and display.collapsed,
+            };
+        }
+        for (displays) |*display| {
+            if (display.changed) _ = p.updateGroup(display.reset_group, true, false);
         }
         try p.controls.setProps(p.grid, p.props[0..p.count], p.drop);
+        p.registered_count = rows.len;
         p.dirty = false;
     }
 
-    fn inGroup(path: []const u8, group: []const u8) bool {
-        return path.len > group.len and path[group.len] == '.' and std.mem.startsWith(u8, path, group);
+    fn updateValues(p: *Panel, registry: *const tune.Registry) void {
+        var redraw = false;
+        for (registry.rows(), p.row_display[0..registry.count]) |*row, *display| {
+            const current = row.value();
+            const changed = row.changedValue(current);
+            const flag_changed = changed != display.changed;
+            if (!flag_changed and tune.equal(display.shown, current)) continue;
+            display.shown = current;
+            display.changed = changed;
+            if (flag_changed and p.updateGroup(display.reset_group, changed, true)) redraw = true;
+            if (display.prop) |prop| {
+                p.writePropValue(row, display, prop);
+                if (p.controls.propRowNode(p.grid, prop) != null) redraw = true;
+            }
+        }
+        if (redraw) p.controls.invalidateRows(p.grid);
+    }
+
+    fn updateGroup(p: *Panel, group: usize, changed: bool, check_visible: bool) bool {
+        var redraw = false;
+        var next: ?usize = group;
+        while (next) |at| {
+            const display = &p.row_display[at];
+            next = display.parent_group;
+            if (changed) display.changed_leaves += 1 else display.changed_leaves -= 1;
+            const overridden = display.changed_leaves != 0;
+            if (display.section) |index| {
+                const prop = &p.props[index];
+                if (prop.overridden != overridden) {
+                    prop.overridden = overridden;
+                    if (check_visible and p.controls.propRowNode(p.grid, index) != null) redraw = true;
+                }
+            }
+        }
+        return redraw;
     }
 
     fn addProp(p: *Panel, row: *const tune.Row, i: usize) void {
         const at = p.count;
         p.count += 1;
         p.entries[at] = .{ .row = i, .section = false };
+        const display = &p.row_display[i];
+        display.prop = @intCast(at);
         const meta = row.meta;
-        const changed = row.changed();
-        const name = std.fmt.bufPrint(&p.labels[at], "{s}{s}{s}{s}", .{
-            if (changed) "* " else "",
-            prefix(meta.name, 94),
-            if (meta.unit.len != 0) "  " else "",
-            prefix(meta.unit, 24),
-        }) catch unreachable;
-        const doc = singleLine(&p.tips[i], meta.doc);
-        const safe_min = bounded32(row.min);
-        const safe_max = bounded32(row.max);
-        const value = row.value();
         p.props[at] = .{
-            .name = name,
+            .name = undefined,
             .kind = switch (meta.kind) {
                 .bool => .bool,
                 .int => .int,
@@ -287,16 +356,28 @@ pub const Panel = struct {
                 .vec4 => .rect,
                 .color => .color,
             },
-            .value = showValue(row, value),
-            .number_text = numberText(row, value, &p.number_labels[i]),
-            .overridden = changed,
             .items = meta.display_choices,
-            .desc = doc,
-            .min = safe_min,
-            .max = safe_max,
+            .desc = singleLine(&display.tip, meta.doc),
+            .min = bounded32(row.min),
+            .max = bounded32(row.max),
             .step = bounded32(row.step),
             .decimals = if (row.step >= 1) 0 else @intFromFloat(std.math.clamp(@ceil(-@log10(row.step)), 1, 6)),
         };
+        p.writePropValue(row, display, at);
+    }
+
+    fn writePropValue(p: *Panel, row: *const tune.Row, display: *RowDisplay, at: usize) void {
+        const meta = row.meta;
+        const prop = &p.props[at];
+        prop.name = std.fmt.bufPrint(&p.entries[at].label, "{s}{s}{s}{s}", .{
+            if (display.changed) "* " else "",
+            prefix(meta.name, 94),
+            if (meta.unit.len != 0) "  " else "",
+            prefix(meta.unit, 24),
+        }) catch unreachable;
+        prop.overridden = display.changed;
+        prop.value = showValue(row, display.shown);
+        prop.number_text = numberText(row, display.shown, &display.number_labels);
     }
 
     fn numberText(row: *const tune.Row, value: tune.Value, labels: *[4][64]u8) [4]?[]const u8 {
@@ -414,11 +495,11 @@ pub const Panel = struct {
                 if (e.kind == .pressed) _ = try input.tap(e.x, e.y);
             }
             if (e.node == p.grid and e.index < p.count) {
-                const entry = p.entries[e.index];
+                const entry = &p.entries[e.index];
                 const row = &dev.registry.storage[entry.row];
                 switch (e.kind) {
                     .toggled => if (entry.section) {
-                        p.collapsed[entry.row] = p.props[e.index].collapsed;
+                        p.row_display[entry.row].collapsed = p.props[e.index].collapsed;
                     },
                     .prop_changed, .prop_committed => try p.stageProp(row, e.prop, e.aux),
                     .edit_request => try p.beginEdit(&dev.registry, entry.row, if (row.meta.channels > 0) e.aux else null),
@@ -741,13 +822,12 @@ pub const Panel = struct {
         const label = std.fmt.bufPrint(&speed, "Speed {d}x", .{time.speed}) catch unreachable;
         try p.screen.node(p.find("TimeBar/Speed/Label")).set(.text, .{ .literal = label });
         try p.screen.node(p.find("TimeBar/Pause/Label")).set(.text, .{ .literal = if (time.paused and time.step_left == 0) "Resume" else "Pause" });
-        for (dev.registry.rows(), 0..) |*row, i| {
-            if (p.shown[i] == null or p.shown_changes[i] != row.changed() or !tune.equal(p.shown[i].?, row.value())) {
-                p.dirty = true;
-                break;
-            }
+        if (p.view == .tunables) {
+            if (p.dirty or p.registered_count != dev.registry.count)
+                try p.rebuild(&dev.registry)
+            else
+                p.updateValues(&dev.registry);
         }
-        if (p.dirty) try p.rebuild(&dev.registry);
         try p.controls.step(dt);
         try p.search.step(dt);
         try p.edit.step(dt);

@@ -22,7 +22,8 @@ test "save and reload only non-default overrides and export their diff" {
     defer dir.cleanup();
     const path = "tune/overrides.json";
     var value: Settings = .{};
-    var registry: tune.Registry = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
     try tune.register(&registry, "fog", &value);
     try registry.set("fog.count", .{ .int = std.math.maxInt(u64) });
     try registry.set("fog.mode", .{ .choice = 1 });
@@ -34,15 +35,14 @@ test "save and reload only non-default overrides and export their diff" {
     try std.testing.expect(registry.find("fog.count").?.from_file);
     try std.testing.expect(registry.find("fog.mode").?.from_file);
     try std.testing.expect(!registry.find("fog.density").?.from_file);
-    try std.testing.expectEqualStrings("18446744073709551615", cache.values.get("fog.count").?.number_string);
-    try std.testing.expectEqualStrings("high", cache.values.get("fog.mode").?.string);
     const json = try dir.dir.readFile(io, path, &buffer);
     try std.testing.expect(std.mem.indexOf(u8, json, "fog.density") == null);
     try std.testing.expect(std.mem.indexOf(u8, json, "18446744073709551615") != null);
     var copy: Settings = .{};
-    var other: tune.Registry = .{};
+    var other_rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var other: tune.Registry = .init(&other_rows);
     try tune.register(&other, "fog", &copy);
-    try cache.loadFile(&other, dir.dir, io, path, &buffer, .{});
+    try cache.loadFile(&other, dir.dir, io, path, .{});
     try std.testing.expect(other.apply());
     try std.testing.expectEqual(value, copy);
 
@@ -64,7 +64,8 @@ test "diagnose JSON writes and reset only omitted rows owned by the previous fil
         }
     };
     var value: Settings = .{ .count = 9, .enabled = true };
-    var registry: tune.Registry = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
     try tune.register(&registry, "fog", &value);
     var reports: Reports = .{};
     var cache: overrides.Cache = .{};
@@ -78,9 +79,9 @@ test "diagnose JSON writes and reset only omitted rows owned by the previous fil
     try std.testing.expect(value.enabled);
     try std.testing.expectEqual([3]f32{ 0.5, 1, 0 }, value.tint);
     try std.testing.expectEqual(@as(usize, 0), reports.unknown);
-    cache.reportUnknown(&registry, .{ .ctx = &reports, .report = Reports.notify });
+    cache.reportUnknown(&registry, &.{}, .{ .ctx = &reports, .report = Reports.notify });
     try std.testing.expectEqual(@as(usize, 1), reports.unknown);
-    cache.reportUnknown(&registry, .{ .ctx = &reports, .report = Reports.notify });
+    cache.reportUnknown(&registry, &.{}, .{ .ctx = &reports, .report = Reports.notify });
     try std.testing.expectEqual(@as(usize, 1), reports.unknown);
     try std.testing.expectEqual(@as(usize, 1), reports.invalid);
     try std.testing.expectError(error.InvalidOverrides, cache.load(&registry, "{", .{}));
@@ -109,12 +110,13 @@ test "unknown overrides are reported once per load content and retained for late
         }
     };
     var cache: overrides.Cache = .{};
-    var registry: tune.Registry = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
     var reports: Reports = .{};
     const diagnostics: overrides.Diagnostics = .{ .ctx = &reports, .report = Reports.notify };
     for ([_][]const u8{ "{\"late.count\":7}", "{\"late.count\":7}", "{\"late.count\":8}" }, [_]usize{ 1, 1, 2 }) |source, count| {
         try cache.load(&registry, source, diagnostics);
-        cache.reportUnknown(&registry, diagnostics);
+        cache.reportUnknown(&registry, &.{}, diagnostics);
         try std.testing.expectEqual(count, reports.unknown);
     }
     var late: struct { count: u32 = 0 } = .{};
@@ -132,7 +134,8 @@ test "JSON saves shortest field-width floats and skips non-finite changes" {
         bad: f64 = 0,
         large: f64 = 0,
     } = .{ .scalar = 0.6, .vector = .{ 0.6, 0.7 }, .bad = std.math.inf(f64), .large = 1e200 };
-    var registry: tune.Registry = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
     try registry.addTunables("game", &values);
     try std.testing.expect(!registry.find("game.unchanged_nan").?.changed());
     values.unchanged_nan = @bitCast(@as(u32, 0x7fc00002));
@@ -154,4 +157,161 @@ test "JSON saves shortest field-width floats and skips non-finite changes" {
     try overrides.write(&registry, &out, .{ .format = .json, .diagnostics = .{ .ctx = &reports, .report = Reports.report } });
     try std.testing.expect(reports.nan and reports.inf);
     try std.testing.expectEqualStrings("{\n  \"game.scalar\": 0.6,\n  \"game.vector\": [0.6,0.7],\n  \"game.large\": 1e200\n}\n", out.buffered());
+}
+
+test "capacity supports saving, reloading and exporting 1000 edited tunables" {
+    @setEvalBranchQuota(100_000);
+    const Batch = struct {
+        a: u32 = 0,
+        b: u32 = 0,
+        c: u32 = 0,
+        d: u32 = 0,
+        e: u32 = 0,
+        f: u32 = 0,
+        g: u32 = 0,
+        h: u32 = 0,
+        i: u32 = 0,
+        j: u32 = 0,
+        k: u32 = 0,
+        l: u32 = 0,
+        m: u32 = 0,
+        n: u32 = 0,
+        o: u32 = 0,
+        p: u32 = 0,
+        q: u32 = 0,
+        r: u32 = 0,
+        s: u32 = 0,
+        t: u32 = 0,
+        u: u32 = 0,
+        v: u32 = 0,
+        w: u32 = 0,
+        x: u32 = 0,
+        y: u32 = 0,
+    };
+    const Group = struct {
+        layer0: Batch = .{},
+        layer1: Batch = .{},
+        layer2: Batch = .{},
+        layer3: Batch = .{},
+        layer4: Batch = .{},
+        layer5: Batch = .{},
+        layer6: Batch = .{},
+        layer7: Batch = .{},
+        layer8: Batch = .{},
+        layer9: Batch = .{},
+    };
+    var values: [4]Group = @splat(.{});
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    inline for (&values, 0..) |*batch, i| {
+        try registry.addTunables(std.fmt.comptimePrint("group{d}", .{i}), batch);
+    }
+    try std.testing.expectEqual(1000, registry.rows().len);
+    for (registry.rows(), 1..) |row, i| try registry.set(row.meta.path, .{ .int = i });
+    try std.testing.expect(registry.apply());
+
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var cache: overrides.Cache = .{};
+    var buffer: [overrides.max_file_bytes + 1]u8 = undefined;
+    _ = try cache.saveFile(&registry, temp.dir, io, "settings.json", &buffer);
+
+    var copy: [4]Group = @splat(.{});
+    var other_rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var other: tune.Registry = .init(&other_rows);
+    inline for (&copy, 0..) |*batch, i| {
+        try other.addTunables(std.fmt.comptimePrint("group{d}", .{i}), batch);
+    }
+    try cache.loadFile(&other, temp.dir, io, "settings.json", .{});
+    try std.testing.expect(other.apply());
+    try std.testing.expectEqualDeep(values, copy);
+    try overrides.save(&other, temp.dir, io, "settings.diff", .{ .format = .diff });
+    const diff = try temp.dir.readFile(io, "settings.diff", &buffer);
+    try std.testing.expectEqual(1000, std.mem.count(u8, diff, "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, diff, "group3.layer9.y: 0 -> 1000\n"));
+
+    var extra: struct { value: u8 = 0 } = .{};
+    inline for (0..24) |i| {
+        try registry.addTunables(std.fmt.comptimePrint("extra{d}", .{i}), &extra);
+    }
+    try std.testing.expectError(error.TooManyTunables, registry.addTunables("full", &extra));
+    try std.testing.expectEqual(1024, registry.rows().len);
+}
+
+test "saving preserves the existing file's unowned members verbatim and in order" {
+    const Reports = struct {
+        count: usize = 0,
+        typo_data: bool = false,
+        later_count: bool = false,
+
+        fn notify(ctx: ?*anyopaque, path: []const u8, problem: overrides.Problem) void {
+            const reports: *@This() = @ptrCast(@alignCast(ctx.?));
+            reports.count += 1;
+            if (problem == .unknown_path and std.mem.eql(u8, path, "typo.data")) reports.typo_data = true;
+            if (problem == .unknown_path and std.mem.eql(u8, path, "later.count")) reports.later_count = true;
+        }
+    };
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var settings: Settings = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try registry.addTunables("fog", &settings);
+    var cache: overrides.Cache = .{};
+    var buffer: [overrides.max_file_bytes + 1]u8 = undefined;
+    const path = "settings.json";
+    try cache.load(&registry, "{\"late.count\":3}", .{});
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data =
+        \\{"fog.count":99,"late.\u0063ount"  :  7,"typo.data": { "inner": ["\u0061", 1.00e+02] },"later.count":8}
+    });
+    _ = try cache.saveFile(&registry, temp.dir, io, path, &buffer);
+    const want =
+        \\{
+        \\  "late.\u0063ount"  :  7,
+        \\  "typo.data": { "inner": ["\u0061", 1.00e+02] },
+        \\  "later.count":8
+        \\}
+        \\
+    ;
+    try std.testing.expectEqualStrings(want, try temp.dir.readFile(io, path, &buffer));
+    _ = try cache.saveFile(&registry, temp.dir, io, path, &buffer);
+    try std.testing.expectEqualStrings(want, try temp.dir.readFile(io, path, &buffer));
+
+    var reports: Reports = .{};
+    const diagnostics: overrides.Diagnostics = .{ .ctx = &reports, .report = Reports.notify };
+    cache.reportUnknown(&registry, &.{"late"}, diagnostics);
+    try std.testing.expectEqual(2, reports.count);
+    try std.testing.expect(reports.typo_data and reports.later_count);
+
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data = "{" });
+    try std.testing.expectError(error.InvalidOverrides, cache.saveFile(&registry, temp.dir, io, path, &buffer));
+    try std.testing.expectEqualStrings("{", try temp.dir.readFile(io, path, &buffer));
+
+    var late: struct { count: u32 = 0 } = .{};
+    const previous = registry.count;
+    try registry.addTunables("late", &late);
+    cache.stageNewRows(registry.storage[previous..registry.count], .{});
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(7, late.count);
+}
+
+test "overrides count only top-level members when reserving the document index" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var cache: overrides.Cache = .{};
+    var registry: tune.Registry = .{};
+    var bytes: [overrides.max_file_bytes + 1]u8 = undefined;
+    const prefix = "{\"late.payload\":\"";
+    const size = 55_000;
+    @memcpy(bytes[0..prefix.len], prefix);
+    @memset(bytes[prefix.len..size], ':');
+    @memcpy(bytes[size..][0..2], "\"}");
+    const path = "settings.json";
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data = bytes[0 .. size + 2] });
+    _ = try cache.saveFile(&registry, temp.dir, io, path, &bytes);
+    const saved = try temp.dir.readFile(io, path, &bytes);
+    try std.testing.expectEqual(size - prefix.len + 1, std.mem.count(u8, saved, ":"));
 }

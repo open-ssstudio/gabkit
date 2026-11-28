@@ -17,11 +17,17 @@ const dir = std.Io.Dir.cwd();
 const OverrideStorage = struct {
     allocator: std.mem.Allocator,
     cache: overrides.Cache = .{},
-    bytes: [overrides.max_file_bytes + 1]u8 = undefined,
+    bytes: [overrides.max_file_bytes]u8 = undefined,
+};
+
+pub const Options = struct {
+    tune_capacity: usize = tune.Registry.default_capacity,
 };
 
 pub const Dev = if (enabled) struct {
     registry: tune.Registry = .{},
+    registry_allocator: ?std.mem.Allocator = null,
+    declared_groups: []const []const u8 = &.{},
     builtin_settings: builtins.Settings = .{},
     audio_dirty: bool = true,
     audio_generation: u64 = 0,
@@ -38,14 +44,28 @@ pub const Dev = if (enabled) struct {
     held: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
     owned_keys: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
     commands: console.State = .{},
-    set_reply: [host.agent.Agent.max_action_reply]u8 = undefined,
     agent_bindings: [console.State.max_commands]agent_bridge.Binding = undefined,
     agent: ?*host.agent.Agent = null,
     touch_callback: ?*const fn () void = null,
     panel_was_open: bool = false,
     time: Time = .init(0),
 
+    /// Call before the first game registration. An attach without game rows initializes the default capacity.
+    pub fn init(dev: *Dev, allocator: std.mem.Allocator, options: Options) !void {
+        if (dev.registry_allocator != null) return error.DevtoolsAlreadyInitialized;
+        if (options.tune_capacity == 0 or options.tune_capacity > std.math.maxInt(u32) / 2)
+            return error.InvalidTuneCapacity;
+        dev.registry = .init(try allocator.alloc(tune.Row, options.tune_capacity));
+        dev.registry_allocator = allocator;
+    }
+
+    /// Borrow the list and its strings until replaced or the dev tools shut down.
+    pub fn declareGroups(dev: *Dev, groups: []const []const u8) void {
+        dev.declared_groups = groups;
+    }
+
     pub fn addTunables(dev: *Dev, comptime group: []const u8, settings: anytype) !void {
+        if (dev.registry_allocator == null) return error.DevtoolsNotInitialized;
         const previous = dev.registry.count;
         try dev.registry.addTunables(group, settings);
         if (dev.override_storage) |storage|
@@ -54,8 +74,14 @@ pub const Dev = if (enabled) struct {
 
     pub fn attach(dev: *Dev, ctx: *host.app.Context) !void {
         std.debug.assert(ctx.dev == null and dev.agent == null);
+        const initialize = dev.registry_allocator == null;
+        if (initialize) try dev.init(ctx.gpa, .{});
+        errdefer if (initialize) dev.freeRegistry();
         const previous = dev.registry.count;
-        errdefer dev.registry.count = previous;
+        errdefer {
+            dev.registry.count = previous;
+            dev.builtin_settings = .{};
+        }
         try dev.builtin_settings.register(&dev.registry);
         const storage = try ctx.gpa.create(OverrideStorage);
         errdefer ctx.gpa.destroy(storage);
@@ -71,7 +97,7 @@ pub const Dev = if (enabled) struct {
 
     fn reload(dev: *Dev) void {
         const storage = dev.override_storage.?;
-        storage.cache.loadFile(&dev.registry, dir, io, dev.path, &storage.bytes, .{}) catch |err| {
+        storage.cache.loadFile(&dev.registry, dir, io, dev.path, .{}) catch |err| {
             if (err != error.FileNotFound or dev.explicit_path)
                 std.log.scoped(.tune).warn("{s}: {s}", .{ dev.path, @errorName(err) });
         };
@@ -223,10 +249,10 @@ pub const Dev = if (enabled) struct {
         dev.commands.drain(&dev.registry, dev.touch_callback);
         dev.apply();
         dev.publishAudio(ctx);
-        dev.override_storage.?.cache.reportUnknown(&dev.registry, .{});
+        dev.override_storage.?.cache.reportUnknown(&dev.registry, dev.declared_groups, .{});
         if (dev.panel) |panel| try panel.beforeFrame(dev, ctx);
         if (dev.visible()) {
-            if (dev.panel == null) dev.panel = try Panel.create(ctx);
+            if (dev.panel == null) dev.panel = try Panel.create(ctx, dev.registry.storage.len);
             const panel = dev.panel.?;
             if (!dev.panel_was_open) panel.sampleMouse(ctx);
             try panel.update(dev, ctx, dt);
@@ -264,11 +290,20 @@ pub const Dev = if (enabled) struct {
         }
         if (dev.panel) |panel| panel.destroy();
         dev.panel = null;
+        dev.builtin_settings = .{};
+        dev.freeRegistry();
+    }
+
+    fn freeRegistry(dev: *Dev) void {
+        const allocator = dev.registry_allocator orelse return;
+        allocator.free(dev.registry.storage);
+        dev.registry = .{};
+        dev.registry_allocator = null;
     }
 
     pub fn save(dev: *Dev) !void {
         const storage = dev.override_storage orelse return error.DevtoolsNotAttached;
-        const stat = try storage.cache.saveFile(&dev.registry, dir, io, dev.path, storage.bytes[0..overrides.max_file_bytes]);
+        const stat = try storage.cache.saveFile(&dev.registry, dir, io, dev.path, &storage.bytes);
         if (dev.watch) |*watch| watch.acknowledgeWrite(stat);
     }
 
@@ -276,6 +311,9 @@ pub const Dev = if (enabled) struct {
         try overrides.save(&dev.registry, dir, io, path, .{ .format = .diff });
     }
 } else struct {
+    pub inline fn init(_: *Dev, _: std.mem.Allocator, _: Options) !void {}
+    pub inline fn declareGroups(_: *Dev, _: []const []const u8) void {}
+    pub inline fn deinit(_: *Dev) void {}
     pub fn addTunables(_: *Dev, comptime _: []const u8, _: anytype) !void {}
     pub inline fn attach(_: *Dev, _: *host.app.Context) !void {}
     pub inline fn command(_: *Dev, comptime _: []const u8, comptime _: anytype, comptime _: console.Options) !void {}

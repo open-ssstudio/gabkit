@@ -28,6 +28,7 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
         .tune_file = path[0..path_len],
     };
     var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{});
     defer dev.deinit();
     var settings: struct { density: f32 = 0.5, enabled: bool = false, count: u32 = 100, large: f64 = 1 } = .{};
     try host.tune.register(&dev, "fog", &settings);
@@ -161,3 +162,119 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 610, .y = 180 } } }));
     try std.testing.expect(!try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 180 } }));
 }
+
+test "devtools panel searches, collapses and scrolls 600 rows without warm allocations" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev panel scale", 960, 640, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 960, 640 }, .window = .{ 960, 640 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev panel scale" }).input_policy),
+        .origin = 0,
+        .gpa = counter.allocator(),
+        .tune_file = path[0..path_len],
+    };
+    var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{ .tune_capacity = 1200 });
+    defer dev.deinit();
+    try dev.attach(&ctx);
+    try std.testing.expectEqual(1200, dev.registry.storage.len);
+
+    var small: ScaleRows = .{};
+    try small.fill(&dev, "small", 256);
+    dev.panel_open = true;
+    const dt = 1.0 / 60.0;
+    try dev.boundary(&ctx, dt);
+    const panel = dev.panel.?;
+    try std.testing.expectEqual(2400, panel.props.len);
+    const warm = counter.alloc_index;
+    const resized = counter.resize_index;
+    counter.fail_index = warm;
+    counter.resize_fail_index = resized;
+
+    var large: ScaleRows = .{};
+    try large.fill(&dev, "large", 600);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(dev.frame(&ctx) != null);
+
+    const last: u32 = @intCast(panel.count - 1);
+    try std.testing.expect(panel.controls.propRowNode(panel.grid, last) == null);
+    const needle = dev.registry.rows()[599].meta.path;
+    try dev.registry.set(needle, .{ .int = 42 });
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(try dev.consume(&ctx, .{ .wheel = .{ .position = .{ .x = 700, .y = 300 }, .dx = 0, .dy = -10000 } }));
+    try dev.boundary(&ctx, dt);
+    const last_row = panel.controls.propRowNode(panel.grid, last).?;
+    const last_field = panel.screen.runtime.findFrom(last_row, "Num1/Value").?;
+    try std.testing.expectEqualStrings("42", panel.screen.runtime.readNode(last_field).?.p.text.?.str.literal);
+
+    const ctrl_f: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_F, .mod = sdl.SDL_KMOD_CTRL } };
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &ctrl_f }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .text = needle }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(2, panel.count);
+    try std.testing.expect(panel.controls.propRowNode(panel.grid, 1) != null);
+    try std.testing.expect(try dev.consume(&ctx, .{ .key = .{ .key = .select_all, .shift = false, .ctrl = true, .alt = false, .repeat = false } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .key = .{ .key = .backspace, .shift = false, .ctrl = false, .alt = false, .repeat = false } }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(last + 1, panel.count);
+
+    try panel.controls.scrollTo(panel.grid, 0, 0);
+    const section = panel.controls.propRowNode(panel.grid, 0).?;
+    const expander = panel.screen.runtime.findFrom(section, "Expander").?;
+    const rect = (try panel.screen.read(expander)).rect;
+    const point: host.input.Vec2 = .{ .x = 440 + rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = point }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = point } }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(panel.props[0].collapsed);
+    try std.testing.expect(panel.controls.propRowNode(panel.grid, 1) == null);
+
+    for (1..9) |i| {
+        try dev.registry.set("small0.stats0.count", .{ .int = i });
+        try dev.boundary(&ctx, dt);
+    }
+    try std.testing.expect(!counter.has_induced_failure);
+    try std.testing.expectEqual(warm, counter.alloc_index);
+    try std.testing.expectEqual(resized, counter.resize_index);
+}
+
+const ScaleRows = struct {
+    const Stats = struct { heat: f32 = 0, speed: f32 = 0, enabled: bool = false, count: u32 = 0 };
+    const Batch = struct {
+        stats0: Stats = .{},
+        stats1: Stats = .{},
+        stats2: Stats = .{},
+        stats3: Stats = .{},
+        stats4: Stats = .{},
+        stats5: Stats = .{},
+    };
+    batches: [25]Batch = @splat(.{}),
+    extra: [24]struct { count: u32 = 0 } = @splat(.{}),
+
+    fn fill(rows: *ScaleRows, dev: *Dev, comptime prefix: []const u8, target: usize) !void {
+        @setEvalBranchQuota(100_000);
+        inline for (&rows.batches, 0..) |*batch, i| {
+            if (dev.registry.count + 24 <= target)
+                try dev.addTunables(std.fmt.comptimePrint("{s}{d}", .{ prefix, i }), batch);
+        }
+        inline for (&rows.extra, 0..) |*extra, i| {
+            if (dev.registry.count < target)
+                try dev.addTunables(std.fmt.comptimePrint("{s}extra{d}", .{ prefix, i }), extra);
+        }
+        try std.testing.expectEqual(target, dev.registry.count);
+    }
+};

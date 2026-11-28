@@ -365,7 +365,8 @@ test "devtools console reflects types and rejects invalid typed invocations" {
 test "devtools console stages settings and completes commands, paths and enums" {
     var state: State = .{};
     var settings: struct { density: f32 = 0.5, mode: enum { low, high } = .low } = .{};
-    var registry: tune.Registry = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
     try tune.register(&registry, "fog", &settings);
     var scratch: [line_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("set ", state.complete(&registry, "se", &scratch).?);
@@ -395,7 +396,8 @@ test "console reports applied clamps and truncates long successful echoes" {
         };
     };
     var state: State = .{};
-    var registry: tune.Registry = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
     var settings: Settings = .{};
     try registry.addTunables(group, &settings);
     try state.submit("set " ++ group ++ ".count 1000");

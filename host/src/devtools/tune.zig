@@ -57,7 +57,11 @@ pub const Row = struct {
 
     pub fn changed(row: *const Row) bool {
         if (row.built_in) return row.overridden;
-        return !equal(row.default, row.value());
+        return row.changedValue(row.value());
+    }
+
+    pub fn changedValue(row: *const Row, current: Value) bool {
+        return if (row.built_in) row.overridden else !equal(row.default, current);
     }
 
     /// Returns whether the requested value exceeded a declared or type bound.
@@ -94,16 +98,28 @@ pub const Row = struct {
 };
 
 pub const Registry = struct {
-    pub const capacity = 256;
-    storage: [capacity]Row = undefined,
+    pub const default_capacity = 1024;
+    storage: []Row = &.{},
     count: usize = 0,
+
+    pub fn init(storage: []Row) Registry {
+        return .{ .storage = storage };
+    }
 
     pub fn addTunables(registry: *Registry, comptime group: []const u8, settings: anytype) !void {
         const ptr = @typeInfo(@TypeOf(settings)).pointer;
         if (ptr.attrs.@"const" or ptr.size != .one) @compileError("tune requires a mutable struct pointer");
         if (group.len == 0) @compileError("tune group cannot be empty");
-        const table = comptime descriptors(ptr.child, group, 0, null);
-        if (table.len > capacity - registry.count) return error.TooManyTunables;
+        const table = comptime blk: {
+            @setEvalBranchQuota(1_000_000);
+            break :blk descriptors(ptr.child, group, 0, null);
+        };
+        if (table.len > registry.storage.len - registry.count) {
+            std.log.scoped(.tune).warn("{s}: {d} tunables exceed capacity {d} ({d} already registered)", .{
+                group, registry.count + table.len, registry.storage.len, registry.count,
+            });
+            return error.TooManyTunables;
+        }
         for (table) |*meta| {
             if (registry.find(meta.path) != null) return error.DuplicateTunable;
         }
@@ -147,7 +163,7 @@ pub const Registry = struct {
     }
 
     pub fn indexOf(registry: *const Registry, path: []const u8) ?usize {
-        for (registry.rows(), 0..) |row, i| {
+        for (registry.rows(), 0..) |*row, i| {
             if (std.mem.eql(u8, path, row.meta.path)) return i;
         }
         return null;
@@ -217,8 +233,11 @@ pub fn equal(a: Value, b: Value) bool {
 }
 
 fn matches(name: []const u8, path: []const u8) bool {
-    return path.len == 0 or std.mem.eql(u8, name, path) or
-        (name.len > path.len and name[path.len] == '.' and std.mem.startsWith(u8, name, path));
+    return path.len == 0 or std.mem.eql(u8, name, path) or inGroup(name, path);
+}
+
+pub fn inGroup(path: []const u8, group: []const u8) bool {
+    return group.len != 0 and path.len > group.len and path[group.len] == '.' and std.mem.startsWith(u8, path, group);
 }
 
 fn saturatedInt(n: f64) Int {

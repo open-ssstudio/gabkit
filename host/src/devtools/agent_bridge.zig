@@ -48,14 +48,14 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
     }
     const registered = dev.agent_bindings[0..dev.commands.command_count];
     for (registered) |item| try checkName(agent, item.command.name);
-    try agent.registerActionBuffered(set_name, dev, .{
+    try agent.registerAction(set_name, dev, .{
         .description = "Stage a tunable edit at the host frame boundary. Returns the applied value and whether it was clamped to declared or type bounds.",
         .args = &.{
             .{ .name = "path", .type = "string", .required = true, .doc = "Dotted tunable path from get tune." },
             .{ .name = "value", .type = "JSON", .required = true, .doc = "The value in the target field's type. Bare enum names also work in positional form." },
         },
         .example = "gk-ctl set fog.density 0.6",
-    }, set, &dev.set_reply);
+    }, set);
     try agent.registerWithSpec(reset_name, dev, reset, .{
         .description = "Stage a reset of a field, group or every tunable.",
         .args = &.{.{ .name = "path", .type = "string", .required = true, .doc = "A dotted path, or * for all." }},
@@ -138,6 +138,8 @@ test "devtools registers typed commands and tune operations with specs and stage
     var agent: Agent = .{};
     defer agent.deinit();
     var dev: Dev = .{};
+    try dev.init(std.testing.allocator, .{});
+    defer dev.deinit();
     var fog: struct {
         density: f32 = 0.5,
         count: u32 = 100,

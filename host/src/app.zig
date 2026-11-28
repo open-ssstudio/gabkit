@@ -2062,9 +2062,11 @@ test "devtools app loads the flagged file after late attach and applies it to la
     try Rig.C.advance(&rig.state);
     try std.testing.expectEqual(@as(usize, 1), rig.state.game.frames);
     rig.state.ctx.tune_file = path[0..path_len];
+    try dev.init(rig.state.ctx.gpa, .{});
+    defer dev.deinit();
+    dev.declareGroups(&.{"late"});
     try dev.addTunables("initial", &initial);
     try dev.attach(&rig.state.ctx);
-    defer dev.deinit();
 
     try std.testing.expectEqual(@as(u32, 100), initial.count);
     try Rig.C.advance(&rig.state);
@@ -2074,8 +2076,8 @@ test "devtools app loads the flagged file after late attach and applies it to la
     try dev.save();
     var bytes: [512]u8 = undefined;
     const saved = try temp.dir.readFile(io, "tune.json", &bytes);
-    try std.testing.expect(std.mem.indexOf(u8, saved, "\"late.mode\": \"second\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, saved, "\"audio.bus1.gain_db\": -6") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"late.mode\":\"second\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"audio.bus1.gain_db\":-6") != null);
 
     // A malformed replacement leaves the cached strings and arrays available for registrations.
     try temp.dir.writeFile(io, .{ .sub_path = "tune.json", .data = "{" });
@@ -2156,9 +2158,10 @@ test "devtools app disables a failing panel once and profiles boundary allocatio
 
     var dev: devtools.Dev = .{};
     var settings: struct { count: u32 = 0 } = .{};
+    try dev.init(rig.state.ctx.gpa, .{});
+    defer dev.deinit();
     try dev.addTunables("game", &settings);
     try dev.attach(&rig.state.ctx);
-    defer dev.deinit();
     if (host.profiler.enabled) {
         host.profiler.deinit();
         try host.profiler.init(.{});

@@ -16,45 +16,109 @@ pub const Diagnostics = struct {
     }
 };
 
+const Member = struct {
+    // Even at the file limit, the closing brace follows the last member.
+    start: u16,
+    value: u16,
+    end: u16,
+};
+
+fn memberCount(scanner: *std.json.Scanner) !usize {
+    if (try scanner.next() != .object_begin) return error.ExpectedObject;
+    var count: usize = 0;
+    while (try scanner.peekNextTokenType() == .string) {
+        try scanner.skipValue();
+        switch (try scanner.peekNextTokenType()) {
+            .object_end, .array_end, .end_of_document => return error.ExpectedValue,
+            else => {},
+        }
+        try scanner.skipValue();
+        count += 1;
+    }
+    if (try scanner.next() != .object_end or try scanner.next() != .end_of_document)
+        return error.ExpectedObject;
+    return count;
+}
+
+const Document = struct {
+    bytes: [max_file_bytes + 1]u8 = undefined,
+    // Space for the member index, decoded escaped keys and scanner nesting.
+    scratch: [8 * max_file_bytes]u8 = undefined,
+    members: std.StringArrayHashMapUnmanaged(Member) = .{},
+
+    fn parse(doc: *Document, source: []const u8) !void {
+        if (source.len > max_file_bytes) return error.OverridesTooLarge;
+        doc.scan(source) catch return error.InvalidOverrides;
+    }
+
+    fn scan(doc: *Document, source: []const u8) !void {
+        var fixed: std.heap.FixedBufferAllocator = .init(&doc.scratch);
+        const a = fixed.allocator();
+        var scanner: std.json.Scanner = .initCompleteInput(a, source);
+        defer scanner.deinit();
+        const count = try memberCount(&scanner);
+        scanner.deinit();
+        fixed.reset();
+        scanner = .initCompleteInput(a, source);
+        doc.members = .{};
+        try doc.members.ensureTotalCapacity(a, count);
+        _ = try scanner.next();
+        for (0..count) |_| {
+            _ = try scanner.peekNextTokenType();
+            const start = scanner.cursor;
+            const key = switch (try scanner.nextAllocMax(a, .alloc_if_needed, max_file_bytes)) {
+                .string, .allocated_string => |key| key,
+                else => unreachable,
+            };
+            _ = try scanner.peekNextTokenType();
+            const value = scanner.cursor;
+            try scanner.skipValue();
+            const entry = doc.members.getOrPutAssumeCapacity(key);
+            if (entry.found_existing) return error.DuplicateField;
+            entry.value_ptr.* = .{ .start = @intCast(start), .value = @intCast(value), .end = @intCast(scanner.cursor) };
+        }
+    }
+
+    fn get(doc: *const Document, path: []const u8) ?[]const u8 {
+        const member = doc.members.get(path) orelse return null;
+        return doc.bytes[member.value..member.end];
+    }
+};
+
+fn digestOf(source: []const u8) [std.crypto.hash.sha2.Sha256.digest_length]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+    return digest;
+}
+
 /// Owns the most recent valid document. Parse into the inactive buffer so a bad edit leaves it intact.
 pub const Cache = struct {
-    scratch: [2][2 * max_file_bytes]u8 = undefined,
+    documents: [2]Document = @splat(.{}),
     active: u1 = 0,
-    values: std.json.ObjectMap = .{},
     digest: ?[std.crypto.hash.sha2.Sha256.digest_length]u8 = null,
     report_pending: bool = false,
 
-    pub fn loadFile(cache: *Cache, registry: *tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, bytes: []u8, diagnostics: Diagnostics) !void {
-        const source = try dir.readFile(io, path, bytes);
-        try cache.load(registry, source, diagnostics);
-    }
-
-    fn parse(cache: *Cache, source: []const u8) !std.json.ObjectMap {
-        if (source.len > max_file_bytes) return error.OverridesTooLarge;
-        var fixed: std.heap.FixedBufferAllocator = .init(&cache.scratch[cache.active ^ 1]);
-        const value = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), source, .{
-            .parse_numbers = false,
-            .allocate = .alloc_always,
-        }) catch return error.InvalidOverrides;
-        if (value != .object) return error.InvalidOverrides;
-        return value.object;
-    }
-
-    fn publish(cache: *Cache, values: std.json.ObjectMap, source: []const u8) bool {
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
-        const changed = if (cache.digest) |old| !std.mem.eql(u8, &old, &digest) else true;
-        cache.digest = digest;
-        cache.active ^= 1;
-        cache.values = values;
-        return changed;
+    pub fn loadFile(cache: *Cache, registry: *tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, diagnostics: Diagnostics) !void {
+        const doc = &cache.documents[cache.active ^ 1];
+        const source = try dir.readFile(io, path, &doc.bytes);
+        try cache.loadDocument(doc, registry, source, diagnostics);
     }
 
     pub fn load(cache: *Cache, registry: *tune.Registry, source: []const u8, diagnostics: Diagnostics) !void {
-        const values = try cache.parse(source);
-        if (cache.publish(values, source)) cache.report_pending = true;
+        if (source.len > max_file_bytes) return error.OverridesTooLarge;
+        const doc = &cache.documents[cache.active ^ 1];
+        @memcpy(doc.bytes[0..source.len], source);
+        try cache.loadDocument(doc, registry, doc.bytes[0..source.len], diagnostics);
+    }
+
+    fn loadDocument(cache: *Cache, doc: *Document, registry: *tune.Registry, source: []const u8, diagnostics: Diagnostics) !void {
+        try doc.parse(source);
+        const digest = digestOf(source);
+        if (cache.changed(digest)) cache.report_pending = true;
+        cache.digest = digest;
+        cache.active ^= 1;
         for (registry.storage[0..registry.count]) |*row| {
-            if (cache.values.get(row.meta.path)) |entry| {
+            if (doc.get(row.meta.path)) |entry| {
                 stageFile(row, entry, diagnostics);
             } else if (row.from_file) {
                 row.stageReset();
@@ -63,34 +127,58 @@ pub const Cache = struct {
         }
     }
 
+    fn changed(cache: *const Cache, digest: [std.crypto.hash.sha2.Sha256.digest_length]u8) bool {
+        return if (cache.digest) |old| !std.mem.eql(u8, &old, &digest) else true;
+    }
+
     pub fn saveFile(cache: *Cache, registry: *tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, bytes: []u8) !?std.Io.File.Stat {
-        const source = try serialize(registry, bytes, .{ .format = .json, .cache = cache });
-        // Keep the old document and ownership if serialization, parsing or replacement fails.
-        const values = try cache.parse(source);
-        const stat = try replaceFile(dir, io, path, source);
-        _ = cache.publish(values, source);
+        const doc = &cache.documents[cache.active ^ 1];
+        const existing = try readForSave(dir, io, path, &doc.bytes);
+        const external_change = if (existing) |file| blk: {
+            try doc.parse(file.source);
+            break :blk cache.changed(digestOf(file.source));
+        } else false;
+        const source = try serialize(registry, bytes[0..@min(bytes.len, max_file_bytes)], .{
+            .format = .json,
+            .document = if (existing != null) doc else null,
+        });
+        // Validate the merged document before replacing the file or changing ownership.
+        @memcpy(doc.bytes[0..source.len], source);
+        try doc.parse(doc.bytes[0..source.len]);
+        const stat = try replaceFile(dir, io, path, source, .{
+            .unchanged = if (existing) |file| file.stat else null,
+        });
+        cache.digest = digestOf(source);
+        cache.active ^= 1;
+        cache.report_pending = cache.report_pending or external_change;
         for (registry.storage[0..registry.count]) |*row|
-            row.from_file = cache.values.contains(row.meta.path);
+            row.from_file = doc.members.contains(row.meta.path);
         return stat;
     }
 
     pub fn stageNewRows(cache: *const Cache, rows: []tune.Row, diagnostics: Diagnostics) void {
+        const doc = &cache.documents[cache.active];
         for (rows) |*row| {
-            if (cache.values.get(row.meta.path)) |entry| stageFile(row, entry, diagnostics);
+            if (doc.get(row.meta.path)) |entry| stageFile(row, entry, diagnostics);
         }
     }
 
-    pub fn reportUnknown(cache: *Cache, registry: *const tune.Registry, diagnostics: Diagnostics) void {
+    pub fn reportUnknown(cache: *Cache, registry: *const tune.Registry, declared_groups: []const []const u8, diagnostics: Diagnostics) void {
         if (!cache.report_pending) return;
         cache.report_pending = false;
-        for (cache.values.keys()) |path| {
-            if (registry.indexOf(path) == null) diagnostics.report(diagnostics.ctx, path, .unknown_path);
+        paths: for (cache.documents[cache.active].members.keys()) |path| {
+            if (registry.indexOf(path) != null) continue;
+            for (declared_groups) |group| {
+                if (tune.inGroup(path, group)) continue :paths;
+            }
+            diagnostics.report(diagnostics.ctx, path, .unknown_path);
         }
     }
 };
 
-fn stageFile(row: *tune.Row, value: std.json.Value, diagnostics: Diagnostics) void {
-    const clamped = stageJson(row, value) catch {
+fn stageFile(row: *tune.Row, source: []const u8, diagnostics: Diagnostics) void {
+    var scratch: [max_file_bytes + 1024]u8 = undefined;
+    const clamped = stageLiteral(row, source, &scratch) catch {
         diagnostics.report(diagnostics.ctx, row.meta.path, .invalid_value);
         return;
     };
@@ -104,7 +192,11 @@ pub fn stageText(row: *tune.Row, source: []const u8) !bool {
     if (row.meta.kind == .choice and (text.len == 0 or text[0] != '"'))
         return stageJson(row, .{ .string = text });
     var scratch: [2048]u8 = undefined;
-    var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+    return stageLiteral(row, text, &scratch);
+}
+
+fn stageLiteral(row: *tune.Row, text: []const u8, scratch: []u8) !bool {
+    var fixed: std.heap.FixedBufferAllocator = .init(scratch);
     const value = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), text, .{
         .parse_numbers = false,
     }) catch return error.InvalidValue;
@@ -193,7 +285,7 @@ fn finite(row: *const tune.Row, value: tune.Value) bool {
 pub const WriteOptions = struct {
     format: Format,
     diagnostics: Diagnostics = .{},
-    cache: ?*const Cache = null,
+    document: ?*const Document = null,
 };
 
 pub fn write(registry: *const tune.Registry, writer: *std.Io.Writer, options: WriteOptions) std.Io.Writer.Error!void {
@@ -203,7 +295,7 @@ pub fn write(registry: *const tune.Registry, writer: *std.Io.Writer, options: Wr
     if (format != .diff) try writer.writeByte('{');
     for (registry.rows()) |*row| {
         const current = row.value();
-        if (format != .all and !row.changed()) continue;
+        if (format != .all and !row.changedValue(current)) continue;
         if (format != .all and !finite(row, current)) {
             diagnostics.report(diagnostics.ctx, row.meta.path, .non_finite);
             continue;
@@ -227,15 +319,12 @@ pub fn write(registry: *const tune.Registry, writer: *std.Io.Writer, options: Wr
         try writer.writeAll(": ");
         try writeValue(row, current, writer);
     }
-    if (format == .json) if (options.cache) |cache| {
-        // Preserve entries for settings that may still register in a later frame.
-        for (cache.values.keys(), cache.values.values()) |path, value| {
+    if (format == .json) if (options.document) |doc| {
+        for (doc.members.keys(), doc.members.values()) |path, member| {
             if (registry.indexOf(path) != null) continue;
             try writer.writeAll(if (first) "\n  " else ",\n  ");
             first = false;
-            try std.json.Stringify.value(path, .{}, writer);
-            try writer.writeAll(": ");
-            try std.json.Stringify.value(value, .{}, writer);
+            try writer.writeAll(doc.bytes[member.start..member.end]);
         }
     };
     switch (format) {
@@ -248,7 +337,7 @@ pub fn write(registry: *const tune.Registry, writer: *std.Io.Writer, options: Wr
 
 pub fn save(registry: *const tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, options: WriteOptions) !void {
     var bytes: [max_file_bytes]u8 = undefined;
-    _ = try replaceFile(dir, io, path, try serialize(registry, &bytes, options));
+    _ = try replaceFile(dir, io, path, try serialize(registry, &bytes, options), .any);
 }
 
 fn serialize(registry: *const tune.Registry, bytes: []u8, options: WriteOptions) ![]const u8 {
@@ -257,12 +346,63 @@ fn serialize(registry: *const tune.Registry, bytes: []u8, options: WriteOptions)
     return writer.buffered();
 }
 
-fn replaceFile(dir: std.Io.Dir, io: std.Io, path: []const u8, source: []const u8) !?std.Io.File.Stat {
+const SaveSource = struct {
+    source: []const u8,
+    stat: std.Io.File.Stat,
+};
+
+fn readForSave(dir: std.Io.Dir, io: std.Io, path: []const u8, buffer: []u8) !?SaveSource {
+    const file = dir.openFile(io, path, .{ .allow_directory = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    var reader = file.reader(io, &.{});
+    const len = reader.interface.readSliceShort(buffer) catch return reader.err.?;
+    return .{ .source = buffer[0..len], .stat = stat };
+}
+
+const ExpectedFile = union(enum) {
+    any,
+    unchanged: ?std.Io.File.Stat,
+};
+
+fn replaceFile(dir: std.Io.Dir, io: std.Io, path: []const u8, source: []const u8, expected: ExpectedFile) !?std.Io.File.Stat {
     var file = try dir.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, source);
     try file.file.sync(io);
     const stat = file.file.stat(io) catch null;
+    if (expected == .unchanged) {
+        const current: ?std.Io.File.Stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (expected.unchanged) |previous| {
+            const observed = current orelse return error.OverridesChanged;
+            if (previous.inode != observed.inode or previous.size != observed.size or
+                previous.mtime.nanoseconds != observed.mtime.nanoseconds or
+                previous.ctime.nanoseconds != observed.ctime.nanoseconds)
+                return error.OverridesChanged;
+        } else if (current != null) return error.OverridesChanged;
+    }
     try file.replace(io);
     return stat;
+}
+
+test "devtools tune-file save detects an editor replacement after reading" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = "overrides.json";
+    var bytes: [128]u8 = undefined;
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data = "{}" });
+    const snapshot = (try readForSave(temp.dir, io, path, &bytes)).?;
+    const editor = "{\"late.count\":7}";
+    _ = try replaceFile(temp.dir, io, path, editor, .any);
+    try std.testing.expectError(error.OverridesChanged, replaceFile(temp.dir, io, path, "{}\n", .{
+        .unchanged = snapshot.stat,
+    }));
+    try std.testing.expectEqualStrings(editor, try temp.dir.readFile(io, path, &bytes));
 }

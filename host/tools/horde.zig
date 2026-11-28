@@ -1173,6 +1173,9 @@ fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
             .origin = 0,
             .tune_file = opts.tune_file,
         };
+        try offline_dev.init(init.gpa, .{});
+        errdefer offline_dev.deinit();
+        errdefer offline_ctx.agent.deinit();
         try host.tune.register(&offline_dev, "horde", &offline_tuning);
         try offline_dev.attach(&offline_ctx);
         try offline_dev.boundary(&offline_ctx, dt);
@@ -1260,6 +1263,8 @@ const Window = struct {
         errdefer w.demo.deinit();
         if (host.devtools.enabled) {
             if (window_opts.devtools_check and !sdl.SDL_SetWindowSize(ctx.window, 960, 640)) return error.DevtoolsWindowSize;
+            try w.dev.init(ctx.gpa, .{});
+            errdefer if (ctx.dev == null) w.dev.deinit();
             try host.tune.register(&w.dev, "horde", &w.tuning);
             try w.dev.command("set_enemy_count", setEnemyCount, .{ .doc = "Set the number of enemies in the demo.", .example = "gk-ctl call set_enemy_count --json '{\"n\":300}'" });
             if (window_opts.devtools_check) {
