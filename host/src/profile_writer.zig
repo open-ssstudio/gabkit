@@ -16,6 +16,7 @@ const unmapped = std.math.maxInt(u16);
 pub const Capture = struct {
     request: Request = .{ .frames = 0 },
     state: std.atomic.Value(Status) = .init(.idle),
+    write_error: ?anyerror = null,
     worker: ?std.Thread = null,
     signal: std.Io.Event = .unset,
     armed: bool = false,
@@ -125,6 +126,10 @@ pub const Capture = struct {
         return c.state.load(.acquire);
     }
 
+    pub fn failure(c: *const Capture) ?anyerror {
+        return if (c.status() == .failed) c.write_error else null;
+    }
+
     pub fn submit(c: *Capture) void {
         c.armed = false;
         c.phase.store(.write, .monotonic);
@@ -150,13 +155,12 @@ pub const Capture = struct {
     }
 
     fn writeJob(c: *Capture) void {
-        var threaded: std.Io.Threaded = .init(pages, .{});
-        defer threaded.deinit();
-        const io = threaded.io();
+        const io = std.Io.Threaded.global_single_threaded.io();
         c.signal.waitUncancelable(io);
         const result: Status = if (c.phase.load(.acquire) == .cancelled) .idle else if (c.writeFile(io)) |published|
             if (published) .ready else .idle
         else |err| failed: {
+            c.write_error = err;
             std.log.warn("profiler capture: {s}", .{@errorName(err)});
             break :failed .failed;
         };
@@ -173,9 +177,10 @@ pub const Capture = struct {
         defer file.deinit(io);
         var buffer: [4096]u8 = undefined;
         var output = file.file.writerStreaming(io, &buffer);
-        try data.writeHeaderWithFlag(&output.interface, c.threads[0..c.threads_len], c.names[0..c.names_len], c.written, c.truncated);
-        try output.interface.writeAll(c.writer.buffered());
-        try output.interface.flush();
+        data.writeHeaderWithFlag(&output.interface, c.threads[0..c.threads_len], c.names[0..c.names_len], c.written, c.truncated) catch |err|
+            return output.err orelse err;
+        output.interface.writeAll(c.writer.buffered()) catch |err| return output.err orelse err;
+        output.interface.flush() catch |err| return output.err orelse err;
         // The rename or link is irrevocable once this transition succeeds.
         if (c.phase.cmpxchgStrong(.write, .publish, .acq_rel, .acquire) != null) return false;
         if (c.replace) try file.replace(io) else try file.link(io);

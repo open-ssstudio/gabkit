@@ -258,9 +258,9 @@ GabKit is built so that coding agents can make games with it end to end, and lat
   ([Agent control](host.md#agent-control-scripted-runs)); a running development build can also be inspected and driven
   live over a loopback socket with `gk-ctl` ([live control](host.md#agent-control-live-gk-ctl)), compiled out of
   shipping builds.
-- **Every frame is measurable.** The host profiler keeps the last 240 frames (CPU scopes, drawer stage times, draws,
-  uploads, textures, command buffers, an approximate GPU time), draws an overlay, answers `gk-ctl profile` and lets a
-  script assert a budget (`expect frame_ms < 16.6`); compiled out of release builds
+- **Every frame is measurable.** The host profiler keeps recent frame counters and thread timelines, draws an overlay,
+  answers `gk-ctl profile` and lets a script assert a budget (`expect frame_ms < 16.6`). It compiles out of release
+  builds by default
   ([Frame profiler](host.md#frame-profiler)). The drawer also creates no GPU object mid-frame
   ([No GPU work mid-frame](host.md#no-gpu-work-mid-frame)).
 - **Iteration is live.** Where it is cheap, edits apply without a rebuild (hot reload of effects and of UI,

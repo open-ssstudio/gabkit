@@ -666,6 +666,10 @@ pub fn Callbacks(comptime Game: type) type {
             const ctx = &state.ctx;
             if (ctx.stop) return;
             if (!try synchronizeLifecycle(state) or state.minimized or state.occluded) {
+                if (host.profiler.enabled) {
+                    ctx.agent.pollCaptureDeadline();
+                    if (ctx.agent.finished()) ctx.stop = true;
+                }
                 // Desktop callbacks may keep running when the platform has no blocking pump.
                 sdl.SDL_Delay(16);
                 return;
@@ -1047,14 +1051,22 @@ pub fn Callbacks(comptime Game: type) type {
                 state.game.quit(ctx);
                 ctx.agent.finishRecording();
                 script_exit = ctx.agent.exitCode();
+                const scripted = ctx.agent.has_script and !ctx.agent.script_live;
+                const writer_stalled = host.profiler.enabled and ctx.agent.captureWriterStalled();
                 ctx.agent.deinit();
                 ctx.destroyCursors();
                 sdl.SDL_ReleaseWindowFromGPUDevice(ctx.device.handle, ctx.window);
                 ctx.device.deinit();
                 sdl.SDL_DestroyWindow(ctx.window);
                 sdl.SDL_DestroyMutex(state.deferred.mutex);
-                host.profiler.deinit();
-                if (builtin.mode == .debug and Game.config.gpa == null) _ = state.debug_gpa.deinit();
+                // SDL is shutting down. Joining a timed-out writer would defeat the publication deadline.
+                if (!writer_stalled) host.profiler.deinit();
+                if (builtin.mode == .debug and Game.config.gpa == null) {
+                    if (state.debug_gpa.deinit() == .leak and scripted) {
+                        std.debug.print("script failed: game allocator leaked at shutdown\n", .{});
+                        script_exit = agent.exit_script_failed;
+                    }
+                }
                 std.heap.c_allocator.destroy(state);
             }
             host.assets.deinit();

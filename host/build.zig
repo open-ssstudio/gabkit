@@ -50,6 +50,9 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .imports = &.{.{ .name = "profile_capture", .module = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = b.graph.host, .optimize = .debug }) }},
     }) });
+    gk_prof_tool_tests.root_module.addAnonymousImport("horde.gkprof", .{
+        .root_source_file = b.path("tests/data/profiler/horde.gkprof"),
+    });
     const run_gk_prof_tool_tests = b.addRunArtifact(gk_prof_tool_tests);
     run_gk_prof_tool_tests.setCwd(b.path("."));
     test_gk_prof_step.dependOn(&run_gk_prof_tool_tests.step);
@@ -60,7 +63,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
-    const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "allocations in an event handler" } });
+    const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "allocations in an event handler", "profiler budget fails" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
     const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, false) orelse return;
     const profiler_bench = b.step("profiler-bench", "Measure the CPU time to record zones and scopes in Debug and ReleaseFast");
@@ -339,7 +342,7 @@ pub fn build(b: *std.Build) void {
     const tsan_tests = b.addTest(.{
         .name = "audio-tsan",
         .root_module = tsan_audio,
-        .filters = &.{ "threaded callback", "concurrent thread ring drain" },
+        .filters = &.{ "threaded callback", "concurrent thread ring drain", "concurrent worker lane recycling" },
     });
     b.step("test-audio-tsan", "Run the threaded audio test with ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
 

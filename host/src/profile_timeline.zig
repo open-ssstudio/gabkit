@@ -86,6 +86,14 @@ const AtomicMemory = struct {
         }
     }
 
+    fn drain(totals: *AtomicMemory) Memory {
+        var memory: Memory = undefined;
+        inline for (.{ "allocs", "alloc_bytes", "frees", "free_bytes" }) |field| {
+            @field(memory, field) = @field(totals, field).swap(0, .monotonic);
+        }
+        return memory;
+    }
+
     fn load(totals: *const AtomicMemory) Memory {
         var memory: Memory = undefined;
         inline for (.{ "allocs", "alloc_bytes", "frees", "free_bytes" }) |field| {
@@ -119,7 +127,7 @@ const Producer = struct {
     track: u8 = 0,
     registration: u32 = 0,
     serial: u64 = 0,
-    registered: bool = false,
+    binding: enum { unbound, bound, released } = .unbound,
     main: bool = false,
     active: bool = false,
     head: u32 = 0,
@@ -133,6 +141,12 @@ const Producer = struct {
     inline fn drop(p: *Producer, count: u32) void {
         p.dropped +%= count;
         p.ring.?.dropped.store(p.dropped, .monotonic);
+    }
+
+    inline fn resetDepth(p: *Producer) void {
+        if (p.depth == 0) return;
+        p.drop(p.depth);
+        p.depth = 0;
     }
 
     inline fn push(p: *Producer, record: Record) void {
@@ -173,6 +187,7 @@ const LabelSlot = struct {
 var label_slots: [if (enabled) max_names + max_threads else 0]LabelSlot = @splat(.{});
 var tagged: [if (enabled) max_names / 64 else 0]Atomic(u64) = @splat(.init(0));
 var registration_count: if (enabled) Atomic(u32) else void = if (enabled) .init(0) else {};
+var orphan_memory: if (enabled) AtomicMemory else void = if (enabled) .{} else {};
 var lost: if (enabled) Atomic(u32) else void = if (enabled) .init(0) else {};
 var lane_count: if (enabled) Atomic(usize) else void = if (enabled) .init((Config{}).lane_count) else {};
 var lane_events: if (enabled) Atomic(usize) else void = if (enabled) .init((Config{}).lane_events) else {};
@@ -193,19 +208,21 @@ pub fn unregisterThread() void {
 
 fn release(p: *Producer) void {
     if (p.ring) |ring| {
-        if (p.depth != 0) p.drop(p.depth);
+        p.resetDepth();
         ring.state.store(.retired, .release);
     }
-    p.* = .{};
+    p.* = .{ .binding = .released };
+}
+
+pub fn workerIdle() void {
+    if (enabled and !producer.main) producer.resetDepth();
 }
 
 fn register(p: *Producer, text: []const u8) void {
-    if (p.registered) return;
-    p.registered = true;
+    if (p.binding == .bound) return;
     for (1..lane_count.load(.monotonic)) |i| {
         if (bindLane(p, i, text, lane_events.load(.monotonic))) return;
     }
-    _ = lost.fetchAdd(1, .monotonic);
 }
 
 fn bindLane(p: *Producer, index: usize, text: []const u8, capacity: usize) bool {
@@ -227,7 +244,7 @@ fn bindLane(p: *Producer, index: usize, text: []const u8, capacity: usize) bool 
     p.ring = ring;
     p.track = track;
     p.registration = registration_count.fetchAdd(1, .monotonic) +% 1;
-    p.registered = true;
+    p.binding = .bound;
     ring.state.store(.live, .release);
     return true;
 }
@@ -304,7 +321,7 @@ pub fn prepareMain() void {
     prepareMainWith(.{}) catch {
         // The flat profiler still works if the OS cannot reserve timeline storage.
         producer.main = true;
-        producer.registered = true;
+        producer.binding = .bound;
     };
 }
 
@@ -352,6 +369,7 @@ pub fn deinitMain() void {
         ring.* = .{};
     }
     lost.store(0, .monotonic);
+    orphan_memory = .{};
     @memset(&tagged, .init(0));
     @memset(&labels, .{});
     @memset(&label_slots, .{});
@@ -367,10 +385,7 @@ pub fn deinitMain() void {
 
 pub fn beginMain() void {
     prepareMain();
-    if (producer.depth != 0) {
-        producer.drop(producer.depth);
-        producer.depth = 0;
-    }
+    producer.resetDepth();
     producer.active = true;
 }
 
@@ -387,7 +402,7 @@ pub fn endMain() void {
 }
 
 inline fn current() ?*Producer {
-    if (!producer.registered) registerThread("worker");
+    if (producer.binding == .unbound) registerThread("worker");
     if (producer.ring == null) {
         _ = lost.fetchAdd(1, .monotonic);
         return null;
@@ -435,8 +450,11 @@ pub inline fn begin(text: []const u8) Span {
 
 inline fn beginZone(p: *Producer, id: u16) Span {
     if (p.depth == max_depth) {
-        p.drop(1);
-        return .{ .id = id };
+        if (p.main) {
+            p.drop(1);
+            return .{ .id = id };
+        }
+        p.resetDepth();
     }
     const depth = p.depth;
     p.serial +%= 1;
@@ -497,6 +515,7 @@ pub const AudioRecorder = if (enabled) struct {
 
     pub inline fn zone(recorder: *AudioRecorder, stage: AudioStage) AudioZone {
         const p = &recorder.producer;
+        if (stage == .callback) p.resetDepth();
         const id = recorder.names[@backingInt(stage)] orelse return .{};
         return .{ .owner = p, .span = beginZone(p, id) };
     }
@@ -531,7 +550,7 @@ pub fn point(text: []const u8, kind: @FieldType(Event, "kind"), value: f64) void
 }
 
 pub fn allocation(text: []const u8, delta: Memory) void {
-    if (!producer.registered) registerThread("worker");
+    if (producer.binding == .unbound) registerThread("worker");
     const p = &producer;
     if (p.labelId(text)) |id| {
         const slot = &labels[id];
@@ -546,7 +565,7 @@ pub fn allocation(text: []const u8, delta: Memory) void {
     }
     p.memory.add(delta);
     if (!p.main) {
-        if (p.ring) |ring| ring.memory.add(delta);
+        if (p.ring) |ring| ring.memory.add(delta) else orphan_memory.add(delta);
     }
 }
 
@@ -591,6 +610,7 @@ pub fn collect(start: u64, now: u64) *const Frame {
     f.len = 0;
     f.memory = producer.memory.since(producer.frame_memory);
     producer.frame_memory = producer.memory;
+    f.memory.add(orphan_memory.drain());
     f.dropped = lost.swap(0, .monotonic);
     const main_lane = producer.ring;
     for (&lanes) |*ring| {
@@ -680,4 +700,164 @@ test "concurrent thread ring drain stays ordered through wraparound" {
     }
     try std.testing.expect(ordered);
     try std.testing.expectEqual(batches * batch_size, received);
+}
+
+test "worker nesting recovers from 200 leaked outer zones" {
+    if (!enabled) return error.SkipZigTest;
+    try prepareMainWith(.{ .frame_events = max_events });
+    defer deinitMain();
+    const Worker = struct {
+        fn run() void {
+            registerThread("leaky-worker");
+            defer unregisterThread();
+            for (0..200) |_| {
+                _ = zone("leak");
+                zone("still-recording").end();
+            }
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{});
+    thread.join();
+    const frame = collect(0, nowNs());
+    try std.testing.expectEqual(@as(usize, 200), frame.slice().len);
+    try std.testing.expectEqual(@as(u32, 200), frame.dropped);
+}
+
+test "audio callback resets 200 leaked outer zones" {
+    if (!enabled) return error.SkipZigTest;
+    prepareMain();
+    defer deinitMain();
+    var audio = AudioRecorder.init();
+    defer audio.deinit();
+    const Callback = struct {
+        fn run(recorder: *AudioRecorder) void {
+            for (0..200) |_| {
+                _ = recorder.zone(.callback);
+                recorder.zone(.mix).end();
+            }
+            recorder.zone(.callback).end();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Callback.run, .{&audio});
+    thread.join();
+    const frame = collect(0, nowNs());
+    try std.testing.expectEqual(@as(usize, 201), frame.slice().len);
+    try std.testing.expectEqual(@as(u32, 200), frame.dropped);
+    for (frame.slice()[0..200]) |event| try std.testing.expectEqual(@as(u8, 1), event.depth);
+    try std.testing.expectEqual(@as(u8, 0), frame.slice()[200].depth);
+}
+
+test "50 worker lifetimes can free after unregister without reacquiring a lane" {
+    if (!enabled) return error.SkipZigTest;
+    try prepareMainWith(.{ .lane_count = 3 });
+    defer deinitMain();
+    const Worker = struct {
+        fn run() void {
+            registerThread("short-lived");
+            zone("job").end();
+            allocation("lifetime-memory", .{ .allocs = 1, .alloc_bytes = 8 });
+            unregisterThread();
+            allocation("lifetime-memory", .{ .frees = 1, .free_bytes = 8 });
+        }
+    };
+    for (0..50) |_| {
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{});
+        thread.join();
+        const frame = collect(0, nowNs());
+        try std.testing.expectEqual(@as(usize, 2), frame.slice().len);
+        try std.testing.expectEqualStrings("job", name(frame.slice()[0].name));
+        try std.testing.expectEqualDeep(Memory{ .allocs = 1, .alloc_bytes = 8, .frees = 1, .free_bytes = 8 }, frame.memory);
+        for (lanes[1..3]) |*lane| try std.testing.expectEqual(.free, lane.state.load(.monotonic));
+    }
+}
+
+test "laneless worker allocations count and registration can retry" {
+    if (!enabled) return error.SkipZigTest;
+    try prepareMainWith(.{ .lane_count = 2 });
+    defer deinitMain();
+    var holder = AudioRecorder.init();
+    const Worker = struct {
+        phase: Atomic(u8) = .init(0),
+
+        fn run(w: *@This()) void {
+            registerThread("retry-worker");
+            allocation("orphan", .{ .allocs = 2, .alloc_bytes = 18 });
+            allocation("orphan", .{ .frees = 1, .free_bytes = 9 });
+            w.phase.store(1, .release);
+            while (w.phase.load(.acquire) != 2) std.atomic.spinLoopHint();
+            registerThread("retry-worker");
+            defer unregisterThread();
+            zone("rebound").end();
+        }
+    };
+    var worker: Worker = .{};
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    while (worker.phase.load(.acquire) != 1) std.atomic.spinLoopHint();
+    holder.deinit();
+    const memory = collect(0, nowNs()).memory;
+    worker.phase.store(2, .release);
+    thread.join();
+    const next = collect(0, nowNs());
+    try std.testing.expectEqualDeep(Memory{ .allocs = 2, .alloc_bytes = 18, .frees = 1, .free_bytes = 9 }, memory);
+    try std.testing.expectEqualDeep(Memory{}, next.memory);
+    try std.testing.expectEqual(@as(usize, 2), next.slice().len);
+    try std.testing.expectEqualStrings("rebound", name(next.slice()[0].name));
+    try std.testing.expectEqualStrings("retry-worker", threadName(next.slice()[0].thread));
+}
+
+test "concurrent worker lane recycling preserves allocation totals" {
+    if (!enabled) return error.SkipZigTest;
+    try prepareMainWith(.{ .lane_count = 3 });
+    defer deinitMain();
+    const jobs = 200;
+    const Workers = struct {
+        done: Atomic(usize) = .init(0),
+
+        fn run(workers: *@This()) void {
+            defer _ = workers.done.fetchAdd(1, .release);
+            for (0..jobs) |_| {
+                const deadline = nowNs() + 5 * std.time.ns_per_s;
+                while (producer.ring == null) {
+                    registerThread("recycling-worker");
+                    if (nowNs() >= deadline) return;
+                    std.atomic.spinLoopHint();
+                }
+                allocation("recycling", .{ .allocs = 1, .alloc_bytes = 8 });
+                zone("recycling-job").end();
+                unregisterThread();
+                allocation("recycling", .{ .frees = 1, .free_bytes = 8 });
+            }
+        }
+    };
+    var workers: Workers = .{};
+    var threads: [3]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |thread| thread.join();
+    var spawn_error: ?std.Thread.SpawnError = null;
+    for (&threads) |*thread| {
+        thread.* = std.Thread.spawn(.{}, Workers.run, .{&workers}) catch |err| {
+            spawn_error = err;
+            break;
+        };
+        spawned += 1;
+    }
+    var memory: Memory = .{};
+    var zones: usize = 0;
+    while (true) {
+        const done = workers.done.load(.acquire) == spawned;
+        const frame = collect(0, nowNs());
+        memory.add(frame.memory);
+        for (frame.slice()) |event| {
+            if (event.kind == .zone) zones += 1;
+        }
+        if (done) break;
+    }
+    if (spawn_error) |err| return err;
+    try std.testing.expectEqual(jobs * threads.len, zones);
+    try std.testing.expectEqualDeep(Memory{
+        .allocs = jobs * threads.len,
+        .alloc_bytes = jobs * threads.len * 8,
+        .frees = jobs * threads.len,
+        .free_bytes = jobs * threads.len * 8,
+    }, memory);
 }

@@ -507,6 +507,7 @@ pub const Control = struct {
         } else c.fail("step {d} ({s}): {s}", .{ a.current_index + 1, a.kind, a.reasonText() });
         a.endScript();
         c.state = .idle;
+        c.flush();
     }
 
     fn begin(c: *Control, a: *Agent, line: []const u8) void {
@@ -910,7 +911,7 @@ pub const Control = struct {
             },
             .failed => {
                 c.state = .idle;
-                c.failStructured("capture_failed", "profiler capture failed", "Check the capture settings and output directory.");
+                c.failCapture(handle.failure().?);
             },
         }
     }

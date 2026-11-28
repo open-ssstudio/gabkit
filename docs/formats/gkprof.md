@@ -64,7 +64,7 @@ The ordered counters are:
 | 40 | `light_contributors_skipped` | | |
 
 `gpu_sync` and `gpu_split` are numeric status counters. Experimental per-pass measurements use ordinary zone names.
-Version 1 stored only counters 0–37. The reader reports zero for counters 38–40 in version 1 captures.
+The format starts at version 2. Readers reject all other versions.
 
 ## Events
 

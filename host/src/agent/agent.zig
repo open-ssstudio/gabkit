@@ -99,6 +99,7 @@ pub const Agent = struct {
     const Press = struct { from: Vec2, to: Vec2, frames: u32, moves: bool };
     pub const Found = struct { screen: *ui.Screen, id: ui.tree.Id };
     const Cond = enum { visible, hidden, exists, text };
+    const capture_timeout_s = 10;
 
     /// Allocates the script, the recording, live control's buffers and nothing else; replaced in tests to prove the frame path allocates nothing.
     gpa: std.mem.Allocator = std.heap.c_allocator,
@@ -171,6 +172,8 @@ pub const Agent = struct {
     /// This agent started the profiler capture and must release it on failure or cancellation.
     capture: ?profiler.CaptureHandle = null,
     capture_waiting: bool = false,
+    capture_wait_started_ns: if (profiler.enabled) ?u64 else void = if (profiler.enabled) null else {},
+    capture_timed_out: if (profiler.enabled) ?profiler.CaptureHandle else void = if (profiler.enabled) null else {},
     shot_buf: [1024:0]u8 = undefined,
     shot_len: usize = 0,
     reason: [256]u8 = undefined,
@@ -537,6 +540,38 @@ pub const Agent = struct {
     fn cancelOwnedCapture(a: *Agent) void {
         if (a.capture) |handle| handle.cancel();
         a.capture = null;
+        if (profiler.enabled) {
+            a.capture_waiting = false;
+            a.capture_wait_started_ns = null;
+        }
+    }
+
+    /// Keeps the publication deadline active even when SDL skips rendering.
+    pub fn pollCaptureDeadline(a: *Agent) void {
+        if (!profiler.enabled) return;
+        const handle = a.capture orelse return;
+        if (handle.status() != .pending or !handle.submitted()) return;
+        a.waitForCapture(sdl.SDL_GetTicksNS());
+        if (live_on and a.script_live and a.status == .failed) {
+            if (a.control) |c| c.scriptDone(a);
+        }
+    }
+
+    pub fn captureWriterStalled(a: *const Agent) bool {
+        if (!profiler.enabled) return false;
+        const handle = a.capture_timed_out orelse return false;
+        return handle.status() == .pending;
+    }
+
+    fn waitForCapture(a: *Agent, now: u64) void {
+        const start = a.capture_wait_started_ns orelse now;
+        if (now -| start >= capture_timeout_s * std.time.ns_per_s) {
+            a.capture_timed_out = a.capture;
+            a.fail("profiler capture publication timed out after {d} seconds", .{capture_timeout_s});
+            return;
+        }
+        a.capture_wait_started_ns = start;
+        a.capture_waiting = true;
     }
 
     /// True when the step is done and the next one may start in this frame; false ends the frame's work.
@@ -608,21 +643,23 @@ pub const Agent = struct {
                     a.phase = 1;
                     return false;
                 }
-                switch (a.capture.?.status()) {
+                const handle = a.capture.?;
+                switch (handle.status()) {
                     .idle => {
                         a.fail("profiler capture stopped before completion", .{});
                         return false;
                     },
                     .pending => {
-                        a.capture_waiting = a.capture.?.submitted();
+                        if (handle.submitted()) a.waitForCapture(sdl.SDL_GetTicksNS());
                         return false;
                     },
                     .ready => {
                         a.capture = null;
+                        a.capture_wait_started_ns = null;
                         return a.done();
                     },
                     .failed => {
-                        a.fail("profiler capture failed", .{});
+                        a.fail("profiler capture failed: {s}", .{@errorName(handle.failure().?)});
                         return false;
                     },
                 }
@@ -815,8 +852,11 @@ pub const Agent = struct {
     /// Null when the budget holds over the profiler's recent frames, else what was measured.
     pub fn checkBudget(a: *Agent, b: format.Budget) ?[]const u8 {
         if (!profiler.enabled) return "the profiler is not compiled in; build with -Dprofiler=true";
-        const got = profiler.global.aggregate(b.metric, b.agg, b.frames) orelse
-            return a.note("no frame has been measured for {s} yet; wait a few frames first", .{b.metric});
+        const got = profiler.global.measure(b.metric, b.agg, b.frames) catch |failure| return switch (failure) {
+            error.NoFrames => a.note("no frame has been measured for {s} yet; wait a few frames first", .{b.metric}),
+            error.UnknownMetric => a.note("unknown budget metric: {s}", .{b.metric}),
+            error.DataDropped => a.note("budget unavailable for {s}: data dropped", .{b.metric}),
+        };
         if (b.op.holds(got, b.value)) return null;
         return a.note("budget broken: {s} {s} over {d} frames is {d:.3}, expected {s} {d}", .{ b.metric, @tagName(b.agg), @min(b.frames, profiler.global.count()), got, b.op.symbol(), b.value });
     }
@@ -1518,4 +1558,85 @@ test "a node clipped away at its centre is not hittable, and the search does not
     try std.testing.expectEqualStrings("node \"Clipped/Clip/Far\" is not hittable at its centre (clipped)", a.message());
     a.status = .running;
     try std.testing.expect(a.resolve(.{ .path = "Clipped/Clip" }, true) != null);
+}
+
+test "profiler budget fails when the requested metric may have been dropped" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    try profiler.init(.{ .frame_events = 1 });
+    defer profiler.deinit();
+    var a: Agent = .{};
+    const missing = "plot:dropped";
+    const budget: format.Budget = .{ .metric = missing, .op = .lt, .value = 1, .frames = 2, .agg = .max };
+
+    profiler.global.beginFrame();
+    profiler.global.endFrame();
+    try std.testing.expect(a.checkBudget(budget) == null);
+
+    profiler.global.beginFrame();
+    profiler.plot("retained", 0);
+    profiler.plot("dropped", 10);
+    profiler.zone("dropped").end();
+    inline for (0..profiler.max_scopes + 1) |i| {
+        profiler.scope(std.fmt.comptimePrint("budget-scope-{d}", .{i})).end();
+    }
+    profiler.global.endFrame();
+    profiler.global.beginFrame();
+    profiler.plot("retained", 0);
+    profiler.global.endFrame();
+    try std.testing.expectEqualStrings("budget unavailable for " ++ missing ++ ": data dropped", a.checkBudget(budget) orelse return error.BudgetPassed);
+    try std.testing.expectEqualStrings("budget unavailable for zone:dropped: data dropped", a.checkBudget(.{
+        .metric = "zone:dropped",
+        .op = .lt,
+        .value = 1,
+        .frames = 2,
+        .agg = .max,
+    }) orelse return error.BudgetPassed);
+    const scope_metric = std.fmt.comptimePrint("scope:budget-scope-{d}", .{profiler.max_scopes});
+    try std.testing.expectEqualStrings("budget unavailable for " ++ scope_metric ++ ": data dropped", a.checkBudget(.{
+        .metric = scope_metric,
+        .op = .lt,
+        .value = 1,
+        .frames = 2,
+        .agg = .max,
+    }) orelse return error.BudgetPassed);
+    try std.testing.expect(a.checkBudget(.{ .metric = "plot:retained", .op = .eq, .value = 0, .frames = 2, .agg = .max }) == null);
+    try std.testing.expect(a.checkBudget(.{ .metric = missing, .op = .eq, .value = 0, .frames = 2, .agg = .last }) == null);
+}
+
+test "script capture publication times out in wall time without advancing frames" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    var a: Agent = .{ .has_script = true, .kind = "capture", .script_name = "timeout.zon" };
+    a.waitForCapture(123);
+    try std.testing.expect(a.capture_waiting);
+    a.capture = .{ .generation = 0, .path = "" };
+    a.waitForCapture(123 + 10 * std.time.ns_per_s);
+    try std.testing.expect(!a.capture_waiting);
+    try std.testing.expectEqual(@as(u64, 0), a.capture_timed_out.?.generation);
+    try std.testing.expectEqual(@as(u32, 0), a.frame);
+    try std.testing.expectEqual(exit_script_failed, a.exitCode());
+    try std.testing.expectEqualStrings("profiler capture publication timed out after 10 seconds", a.message());
+}
+
+test "script reports the capture writer's file error" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    try profiler.init(.{});
+    defer profiler.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "not-a-directory", .{});
+    file.close(std.testing.io);
+    var path_buf: [128]u8 = undefined;
+    const out = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/not-a-directory", .{tmp.sub_path});
+    var a: Agent = .{ .gpa = std.testing.allocator, .out_dir = out, .frame = 1 };
+    defer a.deinit();
+    try a.setScript("file-error.zon", ".{ .steps = .{ .{ .capture = .{ .frames = 1 } } } }");
+    _ = a.pump();
+    profiler.global.beginFrame();
+    profiler.global.endFrame();
+    while (a.status == .running) {
+        _ = a.pump();
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expectEqual(exit_script_failed, a.exitCode());
+    try std.testing.expectEqualStrings("profiler capture failed: NotDir", a.message());
 }

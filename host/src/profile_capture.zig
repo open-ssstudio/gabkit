@@ -1,13 +1,11 @@
 const std = @import("std");
 
-const v1_counter_names = [_][]const u8{
-    "frame_ns",    "cpu_ns",            "gpu_ns",      "fence_wait_ns", "setup_ns",        "prepare_ns",     "staging_ns",      "acquire_ns",       "encode_ns",             "submit_ns",
-    "ticks",       "draws",             "vertices",    "quads",         "instances",       "uploads",        "upload_bytes",    "textures_created", "texture_bytes_created", "texture_bytes_resident",
-    "atlas_pages", "material_switches", "post_passes", "light_passes",  "lights",          "lights_dropped", "command_buffers", "submits",          "violations",            "presents",
-    "allocs",      "alloc_bytes",       "frees",       "free_bytes",    "alloc_violation", "zones_dropped",  "gpu_sync",        "gpu_split",
-};
-pub const counter_names = v1_counter_names ++ [_][]const u8{
-    "shadow_occluders_dropped", "shadow_segments_dropped", "light_contributors_skipped",
+pub const counter_names = [_][]const u8{
+    "frame_ns",                   "cpu_ns",            "gpu_ns",      "fence_wait_ns", "setup_ns",        "prepare_ns",     "staging_ns",      "acquire_ns",       "encode_ns",                "submit_ns",
+    "ticks",                      "draws",             "vertices",    "quads",         "instances",       "uploads",        "upload_bytes",    "textures_created", "texture_bytes_created",    "texture_bytes_resident",
+    "atlas_pages",                "material_switches", "post_passes", "light_passes",  "lights",          "lights_dropped", "command_buffers", "submits",          "violations",               "presents",
+    "allocs",                     "alloc_bytes",       "frees",       "free_bytes",    "alloc_violation", "zones_dropped",  "gpu_sync",        "gpu_split",        "shadow_occluders_dropped", "shadow_segments_dropped",
+    "light_contributors_skipped",
 };
 
 pub const max_file_bytes = 64 * 1024 * 1024;
@@ -115,11 +113,7 @@ pub fn writeFrame(w: *std.Io.Writer, frame: Frame) std.Io.Writer.Error!void {
 pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     if (bytes.len < fixed_header_len or !std.mem.eql(u8, bytes[0..4], magic)) return error.CorruptData;
     var r: Reader = .{ .bytes = bytes, .pos = 4 };
-    const counter_count = switch (try r.fixedInt(u16)) {
-        1 => v1_counter_names.len,
-        version => counter_names.len,
-        else => return error.VersionMismatch,
-    };
+    if (try r.fixedInt(u16) != version) return error.VersionMismatch;
     const flags = try r.fixedInt(u16);
     if (flags & ~truncated_flag != 0) return error.CorruptData;
     const thread_count = try r.fixedInt(u16);
@@ -146,7 +140,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     }
 
     // Index, start, counters and event count each take at least one byte.
-    if (frame_count > r.remaining() / (3 + counter_count)) return error.CorruptData;
+    if (frame_count > r.remaining() / (3 + counter_names.len)) return error.CorruptData;
     const frames = try a.alloc(Frame, frame_count);
     errdefer a.free(frames);
     var parsed_frames: usize = 0;
@@ -154,8 +148,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     for (frames) |*frame| {
         frame.index = try r.varint();
         frame.start_ns = try r.varint();
-        frame.counters = @splat(0);
-        for (frame.counters[0..counter_count]) |*counter| counter.* = try r.varint();
+        for (&frame.counters) |*counter| counter.* = try r.varint();
         const event_count_u64 = try r.varint();
         const event_count = std.math.cast(usize, event_count_u64) orelse return error.CorruptData;
         if (event_count > r.remaining() / min_event_len) return error.CorruptData;
@@ -974,4 +967,11 @@ fn testProfile(allocator: std.mem.Allocator, duration: u64, uploads: u64, frame_
         .events = &events,
     });
     return decode(allocator, encoded.written());
+}
+
+test "the capture format starts at version 2" {
+    var v1_header: [fixed_header_len]u8 = @splat(0);
+    @memcpy(v1_header[0..4], magic);
+    v1_header[4] = 1;
+    try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &v1_header));
 }

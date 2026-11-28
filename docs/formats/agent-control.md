@@ -118,7 +118,8 @@ A step that fails does not end the run; it is the reply to that command only.
 
 Performance budgets accept the frame metrics (including `allocs`, `alloc_bytes`, `frees` and `free_bytes`), `scope:NAME`
 for a named profiler scope in milliseconds, `zone:NAME` for named zone time in milliseconds, and `plot:NAME` for the
-latest plotted value. Budgets still use the newest finished frames and the same `agg` and comparison behavior.
+latest plotted value. Budgets use the newest finished frames. A missing name contributes zero unless the frame
+reported drops for that metric type, in which case the budget fails with `data dropped`.
 
 Games may register editor actions alongside legacy commands. A live `call` runs an action synchronously at the frame
 boundary and returns the action's complete JSON envelope with the protocol `id` and `frame` fields added. An action
@@ -166,7 +167,8 @@ the host returns `code: "not_found"`. Older games ignore the filter and return t
 and `spikes` also work as top-level commands). `gk-ctl profile capture N [--out FILE]` records a fixed number of
 frames. `gk-ctl profile capture-spike --ms T [--before K] [--out FILE]` records the first frame over the threshold and
 its preceding frames. `gk-ctl capture N` and `gk-ctl capture spike --ms T [--before K]` are aliases. Output names are basenames ending in `.gkprof`; the host
-creates the output directories. Both capture commands wait for the file write. For these commands, `--timeout SECONDS`
+creates the output directories. Both capture commands wait for the file write and report the error name on failure.
+For these commands, `--timeout SECONDS`
 is a hard reply deadline; without it, fixed captures add their expected frame time and spike captures wait up to ten
 minutes.
 

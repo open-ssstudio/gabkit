@@ -148,3 +148,35 @@ test "export rejects the input path without changing the capture" {
     const after = try cwd.readFileAlloc(io, path, arena.allocator(), .limited(4096));
     try std.testing.expectEqualSlices(u8, before, after);
 }
+
+test "decode the version 2 horde capture fixture" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const bytes = @embedFile("horde.gkprof");
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, bytes[4..6], .little));
+    const profile = try capture.decode(arena.allocator(), bytes);
+    try std.testing.expectEqual(@as(usize, 120), profile.frames.len);
+    try std.testing.expect(!profile.truncated);
+    try std.testing.expectEqualStrings("main", profile.threads[0]);
+    try std.testing.expect(eventCount(&profile) > profile.frames.len);
+}
+
+test "diff compares version 2 horde capture counters" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = @embedFile("horde.gkprof");
+    const baseline = try capture.decode(a, bytes);
+    const candidate = try capture.decode(a, bytes);
+    const shadow_segments = comptime for (capture.counter_names, 0..) |name, i| {
+        if (std.mem.eql(u8, name, "shadow_segments_dropped")) break i;
+    } else unreachable;
+    for (candidate.frames) |*frame| frame.counters[shadow_segments] += 4;
+
+    const report = try capture.compare(a, &baseline, &candidate);
+    try std.testing.expect(report.zones.len > 0);
+    for (report.zones) |zone| try std.testing.expectEqual(@as(?f64, 0), zone.delta);
+    const largest = report.counters[0];
+    try std.testing.expectEqualStrings("shadow_segments_dropped", largest.name);
+    try std.testing.expectEqual(@as(?f64, 4), largest.delta);
+}

@@ -158,9 +158,14 @@ pub inline fn registerThread(name: []const u8) void {
     if (enabled) timeline.registerThread(name);
 }
 
-/// Release a worker's ring after its last profiling operation, including implicit registration.
+/// Releases the worker lane and disables implicit registration until the next explicit registration.
 pub inline fn unregisterThread() void {
     if (enabled) timeline.unregisterThread();
+}
+
+/// Ends the worker's current job. Counts and clears any unfinished zones on the calling worker.
+pub inline fn workerIdle() void {
+    if (enabled) timeline.workerIdle();
 }
 
 /// Prepare storage before game callbacks or workers start. Run on the frame thread.
@@ -305,30 +310,28 @@ pub fn metricValue(f: *const FrameStats, name: []const u8) ?f64 {
     if (std.mem.startsWith(u8, name, "scope:")) {
         const want = name["scope:".len..];
         for (f.scopes[0..f.scope_count]) |s| if (std.mem.eql(u8, s.name, want)) return ms(s.ns);
-        return 0;
+        return if (f.scopes_dropped == 0) 0 else null;
     }
     if (std.mem.startsWith(u8, name, "zone:")) {
-        if (!enabled or !f.has_timeline) return 0;
-        var total: u64 = 0;
-        for (timeline.recent(f.index).slice()) |event| {
+        var total: ?u64 = null;
+        if (enabled and f.has_timeline) for (timeline.recent(f.index).slice()) |event| {
             if (event.kind == .zone and std.mem.eql(u8, timeline.name(event.name), name["zone:".len..]))
-                total +|= event.end_ns - event.start_ns;
-        }
-        return ms(total);
+                total = (total orelse 0) +| (event.end_ns - event.start_ns);
+        };
+        return if (total) |ns| ms(ns) else if (f.zones_dropped == 0) 0 else null;
     }
     if (std.mem.startsWith(u8, name, "plot:")) {
-        if (!enabled or !f.has_timeline) return 0;
         var newest: u64 = 0;
-        var value: f64 = 0;
-        for (timeline.recent(f.index).slice()) |event| {
+        var value: ?f64 = null;
+        if (enabled and f.has_timeline) for (timeline.recent(f.index).slice()) |event| {
             if (event.kind == .plot and event.start_ns >= newest and
                 std.mem.eql(u8, timeline.name(event.name), name["plot:".len..]))
             {
                 newest = event.start_ns;
                 value = event.value;
             }
-        }
-        return value;
+        };
+        return if (value == null and f.zones_dropped == 0) 0 else value;
     }
     const metric = std.meta.stringToEnum(Metric, name) orelse return null;
     return switch (metric) {
@@ -535,13 +538,18 @@ pub const Profiler = struct {
         return &p.ring[(p.finished - 1 - i) % p.ring.len];
     }
 
-    /// `agg` of `metric` over the newest `frames` finished frames; null for an unknown metric or no finished frame.
+    /// `agg` of `metric` over the newest `frames` finished frames, or null when unavailable.
     pub fn aggregate(p: *const Profiler, metric: []const u8, agg: Agg, frames: usize) ?f64 {
-        if (!enabled) return null;
-        const n = @min(@max(frames, 1), p.count());
-        if (n == 0) return null;
+        return p.measure(metric, agg, frames) catch null;
+    }
+
+    pub fn measure(p: *const Profiler, metric: []const u8, agg: Agg, frames: usize) error{ NoFrames, UnknownMetric, DataDropped }!f64 {
+        if (!enabled) return error.NoFrames;
+        const n = @min(if (agg == .last) 1 else @max(frames, 1), p.count());
+        if (n == 0) return error.NoFrames;
         var values: [if (enabled) ring_len else 0]f64 = undefined;
-        for (0..n) |i| values[i] = metricValue(p.recent(i).?, metric) orelse return null;
+        for (0..n) |i| values[i] = metricValue(p.recent(i).?, metric) orelse
+            return if (knownMetric(metric)) error.DataDropped else error.UnknownMetric;
         const window = values[0..n];
         switch (agg) {
             .last => return window[0],
@@ -855,6 +863,10 @@ pub const CaptureHandle = struct {
 
     pub fn status(handle: CaptureHandle) profile_writer.Status {
         return if (enabled and handle.generation == capture.generation) capture.status() else .idle;
+    }
+
+    pub fn failure(handle: CaptureHandle) ?anyerror {
+        return if (enabled and handle.generation == capture.generation) capture.failure() else null;
     }
 
     pub fn submitted(handle: CaptureHandle) bool {
@@ -1242,7 +1254,7 @@ test "a leaked zone every frame preserves parent and legacy scope totals" {
         try std.testing.expectEqual(@as(usize, if (i == 1) 2 else 1), timeline.recent(f.index).slice().len);
         if (i == 1) {
             try std.testing.expect(metricValue(f, "scope:leak-at-boundary").? > 0);
-            try std.testing.expectEqual(@as(f64, 0), metricValue(f, "zone:leak-at-boundary").?);
+            try std.testing.expectEqual(@as(?f64, null), metricValue(f, "zone:leak-at-boundary"));
         }
         try std.testing.expect(metricValue(f, "scope:enclosing-leak").? > 0);
         try std.testing.expect(metricValue(f, "zone:enclosing-leak").? > 0);
@@ -1325,4 +1337,30 @@ test "capture pressure publishes a valid prefix and releases its buffer" {
     try std.testing.expect(profile.truncated);
     try std.testing.expect(profile.frames.len > 0 and profile.frames.len < 40);
     for (profile.frames, 0..) |frame, i| try std.testing.expectEqual(i, frame.index);
+}
+
+test "workerIdle drops unfinished jobs and restores an outermost zone" {
+    if (!enabled) return error.SkipZigTest;
+    try init(.{});
+    defer deinit();
+    const Worker = struct {
+        fn run() void {
+            registerThread("job-loop");
+            defer unregisterThread();
+            for (0..200) |_| {
+                _ = zone("unfinished-job");
+                workerIdle();
+                zone("next-job").end();
+            }
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{});
+    thread.join();
+    global.beginFrame();
+    global.endFrame();
+    const frame = global.recent(0).?;
+    try std.testing.expectEqual(@as(u32, 200), frame.zones_dropped);
+    const events = timeline.recent(frame.index).slice();
+    try std.testing.expectEqual(@as(usize, 200), events.len);
+    for (events) |event| try std.testing.expectEqual(@as(u8, 0), event.depth);
 }

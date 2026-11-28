@@ -335,7 +335,8 @@ zig-out/bin/mygame --gk-script flows/upgrade.zon --gk-headless --gk-out artifact
 ```
 
 Exit codes: 0 when the last step finishes (or `quit` runs); 2 when a step fails, the script does not parse or
-validate, the script file cannot be read, or a flag is invalid; 1 for ordinary startup or runtime failures (no GPU).
+validate, the script file cannot be read, a flag is invalid, or the Debug game allocator finds a leak at shutdown;
+1 for ordinary startup or runtime failures (no GPU).
 A failed step prints one line to stderr: `script <file> step <n> (<kind>): <reason>`, with `n` counted from 1.
 A script that does not parse prints `file:line:column: error: ...`; one that parses but cannot run prints
 `script <file> step <n>: <reason>`; both exit 2 before any window exists.
@@ -2474,12 +2475,17 @@ names per frame). `zone("name")` records only the nested timeline and leaves tho
 Call `host.profiler.registerThread("ai-worker")` on the worker before recording, and
 `defer host.profiler.unregisterThread()` for its exit. A producer that records before registering gets the label
 `worker` and still needs to unregister. A released lane is available after the frame thread drains it.
+Recording stays unbound on that worker until it explicitly registers again. A registration that finds all lanes
+occupied can be retried.
 There are up to 256 stable thread tracks, including generic fallback labels used if distinct lane and label pairs
 fill the table. There are 512 event names and 64 levels of nesting.
 The profiler counts and unwinds unfinished inner zones if an enclosing zone ends first. The next frame clears
-and counts any unfinished main-thread zones. Worker zones are assigned to the frame boundary that drains them.
-Long worker zones can span frames. `profiler.mark("boss_spawn")` records an instant event and
-`profiler.plot("enemies", enemy_count)` records a finite numeric sample on that thread's counter track.
+and counts any unfinished main-thread zones. Call `host.profiler.workerIdle()` after each job and before waiting
+for the next job to count and clear any unfinished zones on that worker. At the nesting limit, a new worker zone
+discards the full unfinished stack and begins at depth zero. Each audio callback clears its producer's unfinished
+stack before recording the callback. Long worker zones can span frames and are assigned to the frame boundary
+that drains them. `profiler.mark("boss_spawn")` records an instant event and `profiler.plot("enemies", enemy_count)`
+records a finite numeric sample on that thread's counter track.
 
 **Memory.** Use `ctx.gpa` for game-owned allocations. `app.Config.gpa` selects the backing allocator. The
 default is a checked allocator in Debug and the C allocator in other builds. The profiler counts successful
@@ -2488,8 +2494,8 @@ operations on `ctx.gpa` under the tag `game`. For additional live-byte buckets k
 `allocator()`. Free with the original allocator and keep tags alive for the process.
 Successful growth counts as an allocation of the extra bytes and shrinking counts as freeing the released bytes.
 Zones include operations from nested zones on the same thread. Frame totals include operations since the last
-collection, including event-handler and worker allocations between frames. Memory totals survive timeline
-overflow. The initial frame is treated as startup. Later frame allocations set `alloc_violation`.
+collection, including event-handler and worker allocations between frames. Memory totals include operations
+from threads without a lane and survive timeline overflow. The initial frame is treated as startup. Later frame allocations set `alloc_violation`.
 
 **Captures.** In a script use `.{ .capture = .{ .frames = 120 } }` or
 `.{ .capture = .{ .spike = .{ .ms = 20, .before = 30 } } }`. Live use
@@ -2500,7 +2506,8 @@ requested number of previous frames and the trigger frame. The file lands in `--
 writer thread when requested. The last frame hands off the encoded frames for atomic publication. A full buffer
 publishes the complete prefix with a truncation flag. Frame counts range from 1 to 4096, and pre-roll is limited by
 the configured history. A spike request must reserve enough space for its pre-roll and trigger frame.
-Script capture steps wait for publication without advancing the simulation.
+Script capture steps wait for publication without advancing the simulation and fail after 10 seconds of waiting
+for the writer. Capture failures in scripts and live replies include the file error name.
 See [gkprof.md](formats/gkprof.md).
 
 Build the offline tool with `zig build gk-prof` in `host/`. `gk-prof export horde.gkprof --chrome horde.json`
@@ -2537,7 +2544,8 @@ draws material_switches post_passes light_passes lights lights_dropped shadow_oc
 light_contributors_skipped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
 atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`). Use `scope:NAME` for a
 legacy scope, `zone:NAME` for inclusive timeline milliseconds summed across threads, or `plot:NAME` for the
-latest sample in a frame. Missing names contribute zero. A script that uses a budget fails
+latest sample in a frame. Missing names contribute zero when the frame retained all relevant data. Budgets report
+`data dropped` when an absent name could have been lost to scope or timeline drops. A script that uses a budget fails
 validation in a build without the profiler. A budget needs finished frames, so `wait_frames` first; a scripted run at a
 fixed step still measures real wall time, so gate on `max`/`p95` with headroom, or on counters (`draws`, `violations`,
 `textures_created`), which are exact.
