@@ -14,6 +14,11 @@ const overrides = @import("overrides.zig");
 pub const enabled = @import("host_options").agent_control;
 const io = std.Io.Threaded.global_single_threaded.io();
 const dir = std.Io.Dir.cwd();
+const OverrideStorage = struct {
+    allocator: std.mem.Allocator,
+    cache: overrides.Cache = .{},
+    bytes: [overrides.max_file_bytes + 1]u8 = undefined,
+};
 
 pub const Dev = if (enabled) struct {
     registry: tune.Registry = .{},
@@ -21,7 +26,7 @@ pub const Dev = if (enabled) struct {
     audio_dirty: bool = true,
     audio_generation: u64 = 0,
     watch: ?Watch = null,
-    loaded_overrides: overrides.Cache = .{},
+    override_storage: ?*OverrideStorage = null,
     path: []const u8 = overrides.default_path,
     explicit_path: bool = false,
     panel: ?*Panel = null,
@@ -43,7 +48,8 @@ pub const Dev = if (enabled) struct {
     pub fn addTunables(dev: *Dev, comptime group: []const u8, settings: anytype) !void {
         const previous = dev.registry.count;
         try dev.registry.addTunables(group, settings);
-        dev.loaded_overrides.stageNewRows(dev.registry.storage[previous..dev.registry.count], .{});
+        if (dev.override_storage) |storage|
+            storage.cache.stageNewRows(dev.registry.storage[previous..dev.registry.count], .{});
     }
 
     pub fn attach(dev: *Dev, ctx: *host.app.Context) !void {
@@ -51,7 +57,11 @@ pub const Dev = if (enabled) struct {
         const previous = dev.registry.count;
         errdefer dev.registry.count = previous;
         try dev.builtin_settings.register(&dev.registry);
+        const storage = try ctx.gpa.create(OverrideStorage);
+        errdefer ctx.gpa.destroy(storage);
+        storage.* = .{ .allocator = ctx.gpa };
         try agent_bridge.attach(dev, &ctx.agent);
+        dev.override_storage = storage;
         dev.agent = &ctx.agent;
         ctx.dev = dev;
         dev.time = .init(ctx.origin);
@@ -60,7 +70,8 @@ pub const Dev = if (enabled) struct {
     }
 
     fn reload(dev: *Dev) void {
-        dev.loaded_overrides.loadFile(&dev.registry, dir, io, dev.path, .{}) catch |err| {
+        const storage = dev.override_storage.?;
+        storage.cache.loadFile(&dev.registry, dir, io, dev.path, &storage.bytes, .{}) catch |err| {
             if (err != error.FileNotFound or dev.explicit_path)
                 std.log.scoped(.tune).warn("{s}: {s}", .{ dev.path, @errorName(err) });
         };
@@ -86,7 +97,7 @@ pub const Dev = if (enabled) struct {
         dev.audio_generation = ctx.dev_mixers.generation;
         const previous = dev.registry.count;
         dev.builtin_settings.registerAudio(&dev.registry, ctx.dev_mixers.first);
-        dev.loaded_overrides.stageNewRows(dev.registry.storage[previous..dev.registry.count], .{});
+        dev.override_storage.?.cache.stageNewRows(dev.registry.storage[previous..dev.registry.count], .{});
         dev.audio_dirty = true;
     }
 
@@ -212,6 +223,7 @@ pub const Dev = if (enabled) struct {
         dev.commands.drain(&dev.registry, dev.touch_callback);
         dev.apply();
         dev.publishAudio(ctx);
+        dev.override_storage.?.cache.reportUnknown(&dev.registry, .{});
         if (dev.panel) |panel| try panel.beforeFrame(dev, ctx);
         if (dev.visible()) {
             if (dev.panel == null) dev.panel = try Panel.create(ctx);
@@ -238,21 +250,26 @@ pub const Dev = if (enabled) struct {
         dev.panel_was_open = false;
         if (dev.panel) |panel| {
             dev.disabled_press = panel.held;
-            panel.close(ctx) catch {};
+            panel.close(ctx) catch |err|
+                sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit dev tools panel cleanup: %s", @errorName(err).ptr);
             panel.destroy();
             dev.panel = null;
         }
     }
 
     pub fn deinit(dev: *Dev) void {
-        dev.loaded_overrides.reportUnknown(&dev.registry, .{});
+        if (dev.override_storage) |storage| {
+            storage.allocator.destroy(storage);
+            dev.override_storage = null;
+        }
         if (dev.panel) |panel| panel.destroy();
         dev.panel = null;
     }
 
     pub fn save(dev: *Dev) !void {
-        try overrides.save(&dev.registry, dir, io, dev.path, .{ .format = .json, .cache = &dev.loaded_overrides });
-        if (dev.watch) |*watch| watch.refresh(io);
+        const storage = dev.override_storage orelse return error.DevtoolsNotAttached;
+        const stat = try storage.cache.saveFile(&dev.registry, dir, io, dev.path, storage.bytes[0..overrides.max_file_bytes]);
+        if (dev.watch) |*watch| watch.acknowledgeWrite(stat);
     }
 
     pub fn exportDiff(dev: *const Dev, path: []const u8) !void {

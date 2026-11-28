@@ -5,6 +5,8 @@ pub const Time = struct {
 
     paused: bool = false,
     step_left: u32 = 0,
+    stepped_ticks: u32 = 0,
+    interrupted_at: ?u32 = null,
     speed: f32 = 1,
     budget: f32 = 0,
     last_real: u64,
@@ -24,6 +26,11 @@ pub const Time = struct {
         if (!paused) t.step_left = 0;
     }
 
+    pub fn interruptStep(t: *Time) void {
+        t.interrupted_at = t.stepped_ticks;
+        t.step_left = 0;
+    }
+
     /// Continuous virtual time for the ordinary host clock.
     pub fn scaledNow(t: *Time, now: u64) u64 {
         const elapsed = now -| t.last_real;
@@ -37,6 +44,7 @@ pub const Time = struct {
         if (t.paused) {
             if (t.step_left == 0) return 0;
             t.step_left -= 1;
+            t.stepped_ticks +%= 1;
             return 1;
         }
         if (!fixed or t.speed == 1) {

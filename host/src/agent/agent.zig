@@ -185,6 +185,13 @@ pub const Agent = struct {
         return if (!a.out_explicit and std.mem.eql(u8, a.out_dir, ".")) "artifacts" else a.out_dir;
     }
 
+    /// Keep a finished capture's handle valid until its script or live reply has collected it.
+    pub fn ownsCapture(a: *const Agent) bool {
+        if (a.capture != null) return true;
+        if (live_on) if (a.control) |c| return c.capture != null;
+        return false;
+    }
+
     /// Builds the agent from the parsed flags. Prints the reason and returns `error.InvalidScript` for a script that
     /// cannot be read, parsed or validated; call before SDL starts.
     pub fn init(f: Flags, hz: u16) error{InvalidScript}!Agent {

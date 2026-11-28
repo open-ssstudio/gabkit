@@ -1,5 +1,5 @@
 .{
-    .max_frames = 180,
+    .max_frames = 240,
     .steps = .{
         .{ .call = .{ .name = "dt1.expect_speed", .args = "0.5" } },
         .{ .call = .{ .name = "dt1.expect_surface", .args = "false false" } },
@@ -26,6 +26,9 @@
         .{ .tap = .{ .x = 880, .y = 190 } }, // Pin a recorded frame
         .{ .call = .{ .name = "dt1.expect_profile" } },
         .{ .shot = "profiler.png" },
+        .{ .tap = .{ .x = 500, .y = 96 } }, // Capture 120
+        .{ .wait_frames = 122 },
+        .{ .call = .{ .name = "dt1.expect_capture" } },
         .{ .key_raw = .{ .code = 1073741882 } },
         .{ .call = .{ .name = "dt1.expect_surface", .args = "false false" } },
     },

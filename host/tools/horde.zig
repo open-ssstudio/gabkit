@@ -144,6 +144,7 @@ const Options = struct {
     seconds: f32 = 10,
     seconds_explicit: bool = false,
     devtools_check: bool = false,
+    devtools_prof: if (host.devtools.enabled) []const u8 else void = if (host.devtools.enabled) "zig-out/bin/gk-prof" else {},
     tune_file: if (host.devtools.enabled) ?[]const u8 else void = if (host.devtools.enabled) null else {},
 
     fn parse(args: []const [*c]u8) !Options {
@@ -155,6 +156,10 @@ const Options = struct {
                 o.action = .check;
             } else if (std.mem.eql(u8, arg, "--devtools")) {
                 o.devtools_check = true;
+            } else if (host.devtools.enabled and std.mem.eql(u8, arg, "--devtools-prof")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.devtools_prof = std.mem.span(args[i]);
             } else if (std.mem.eql(u8, arg, "--legacy")) {
                 o.mode.legacy = true;
             } else if (std.mem.eql(u8, arg, "--post")) {
@@ -1240,6 +1245,7 @@ var window_init: std.process.Init = undefined;
 var window_opts: Options = .{};
 
 var active_window: ?*Window = null;
+var check_capture_path: ?[]const u8 = null;
 
 const Window = struct {
     pub const config: host.app.Config = .{ .title = "GabKit horde", .width = 450, .height = 900, .profiler_key = sdl.SDLK_F3, .gpa = std.heap.c_allocator };
@@ -1261,7 +1267,10 @@ const Window = struct {
                 try w.dev.command("dt1.expect_count", expectCount, .{});
                 try w.dev.command("dt1.expect_surface", expectSurface, .{});
                 try w.dev.command("dt1.replace_overrides", replaceOverrides, .{});
-                if (host.profiler.enabled) try w.dev.command("dt1.expect_profile", expectProfile, .{});
+                if (host.profiler.enabled) {
+                    try w.dev.command("dt1.expect_profile", expectProfile, .{});
+                    try w.dev.command("dt1.expect_capture", expectCapture, .{});
+                }
             }
             try w.dev.attach(ctx);
             w.dev.onTouch(markTouched);
@@ -1296,6 +1305,13 @@ const Window = struct {
     fn expectProfile() !void {
         const panel = active_window.?.dev.panel orelse return error.MissingPanel;
         if (!panel.profile.pinned or panel.profile.snapshot.count == 0) return error.MissingProfileSelection;
+    }
+
+    fn expectCapture() !void {
+        const panel = active_window.?.dev.panel orelse return error.MissingPanel;
+        const capture = panel.profile.handle orelse return error.MissingCapture;
+        if (!capture.submitted()) return error.CaptureStillRecording;
+        check_capture_path = try window_init.arena.allocator().dupe(u8, capture.path);
     }
 
     fn replaceOverrides() !void {
@@ -1393,9 +1409,19 @@ fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
     window_opts.mode.post_tier = .low;
     window_opts.mode.lights = true;
     window_opts.mode.lights_tier = .low;
+    check_capture_path = null;
     const result = host.app.Callbacks(Window).run(args.len, &pointers);
     if (result != 0) return error.DevtoolsCheckFailed;
-    std.debug.print("horde devtools: startup override, console, agent, save, watch and panel and profiler shots passed\n", .{});
+    const capture_path = check_capture_path orelse return error.MissingCapture;
+    const a = init.arena.allocator();
+    const summary = try std.process.run(a, init.io, .{ .argv = &.{ opts.devtools_prof, "summary", capture_path } });
+    if (summary.term != .exited or summary.term.exited != 0) {
+        std.debug.print("{s}", .{summary.stderr});
+        return error.CaptureSummaryFailed;
+    }
+    const stats = try std.json.parseFromSliceLeaky(struct { frame_count: usize, truncated: bool }, a, summary.stdout, .{ .ignore_unknown_fields = true });
+    if (stats.frame_count != 120 or stats.truncated) return error.IncompleteCapture;
+    std.debug.print("horde devtools: startup override, console, agent, save, watch, panel and profiler shots passed; gk-prof read {d} frames from {s}\n", .{ stats.frame_count, capture_path });
 }
 
 pub fn main(init: std.process.Init) !void {

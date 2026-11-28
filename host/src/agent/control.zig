@@ -101,7 +101,7 @@ pub const Control = struct {
     capture: ?profiler.CaptureHandle = null,
 
     time: Time = .init(0),
-    step_total: u32 = 0,
+    step_start: u32 = 0,
 
     /// Starts listening and publishes the discovery file. `name` is the game's name. With `hook_log`, SDL's log output
     /// also fills the ring `logs` reads. Allocates its buffers here; nothing afterwards except documented exceptions.
@@ -481,9 +481,10 @@ pub const Control = struct {
         c.frame = a.frame;
         switch (c.state) {
             .settle => c.settle(a),
-            .step_n => if (c.time.step_left == 0) {
+            .step_n => if (c.time.step_left == 0 or c.time.interrupted_at != null) {
+                const last = c.time.interrupted_at orelse c.time.stepped_ticks;
                 var r = c.reply(true);
-                r.print(",\"ticks\":{d}", .{c.step_total});
+                r.print(",\"ticks\":{d}", .{last -% c.step_start});
                 r.end();
                 c.state = .idle;
             },
@@ -578,7 +579,8 @@ pub const Control = struct {
                 if (!c.time.paused) return c.fail("step needs the game paused; send pause first", .{});
                 if (n == 0 or n > 1_000_000) return c.fail("n must be between 1 and 1000000", .{});
                 c.time.step_left = n;
-                c.step_total = n;
+                c.time.interrupted_at = null;
+                c.step_start = c.time.stepped_ticks;
                 c.state = .step_n;
             },
             .speed => {
@@ -1185,14 +1187,14 @@ pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comp
 const TestUi = agent_mod.TestUi;
 const Seen = struct { u32, agent_mod.Input };
 
-const TestClient = struct {
+pub const TestClient = struct {
     stream: std.Io.net.Stream,
     reader: std.Io.net.Stream.Reader,
     writer: std.Io.net.Stream.Writer,
     rbuf: []u8,
     wbuf: [1024]u8 = undefined,
 
-    fn connect(port: u16) !*TestClient {
+    pub fn connect(port: u16) !*TestClient {
         const io = std.Io.Threaded.global_single_threaded.io();
         const c = try std.testing.allocator.create(TestClient);
         errdefer std.testing.allocator.destroy(c);
@@ -1204,7 +1206,7 @@ const TestClient = struct {
         return c;
     }
 
-    fn close(c: *TestClient) void {
+    pub fn close(c: *TestClient) void {
         c.stream.close(std.Io.Threaded.global_single_threaded.io());
         std.testing.allocator.free(c.rbuf);
         std.testing.allocator.destroy(c);
@@ -1216,13 +1218,13 @@ const TestClient = struct {
     }
 
     /// One segment, so Nagle does not hold the newline back until the peer's delayed ACK.
-    fn sendLine(c: *TestClient, bytes: []const u8) !void {
+    pub fn sendLine(c: *TestClient, bytes: []const u8) !void {
         try c.writer.interface.writeAll(bytes);
         try c.writer.interface.writeByte('\n');
         try c.writer.interface.flush();
     }
 
-    fn line(c: *TestClient) !?[]u8 {
+    pub fn line(c: *TestClient) !?[]u8 {
         return c.lineWithin(20_000);
     }
 

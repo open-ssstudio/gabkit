@@ -27,17 +27,22 @@ test "save and reload only non-default overrides and export their diff" {
     try registry.set("fog.count", .{ .int = std.math.maxInt(u64) });
     try registry.set("fog.mode", .{ .choice = 1 });
     try std.testing.expect(registry.apply());
-    try overrides.save(&registry, dir.dir, io, path, .{ .format = .json });
-
+    var cache: overrides.Cache = .{};
     var buffer: [512]u8 = undefined;
+    if (try cache.saveFile(&registry, dir.dir, io, path, &buffer)) |stat|
+        try std.testing.expectEqual(stat.inode, (try dir.dir.statFile(io, path, .{})).inode);
+    try std.testing.expect(registry.find("fog.count").?.from_file);
+    try std.testing.expect(registry.find("fog.mode").?.from_file);
+    try std.testing.expect(!registry.find("fog.density").?.from_file);
+    try std.testing.expectEqualStrings("18446744073709551615", cache.values.get("fog.count").?.number_string);
+    try std.testing.expectEqualStrings("high", cache.values.get("fog.mode").?.string);
     const json = try dir.dir.readFile(io, path, &buffer);
     try std.testing.expect(std.mem.indexOf(u8, json, "fog.density") == null);
     try std.testing.expect(std.mem.indexOf(u8, json, "18446744073709551615") != null);
     var copy: Settings = .{};
     var other: tune.Registry = .{};
     try tune.register(&other, "fog", &copy);
-    var cache: overrides.Cache = .{};
-    try cache.loadFile(&other, dir.dir, io, path, .{});
+    try cache.loadFile(&other, dir.dir, io, path, &buffer, .{});
     try std.testing.expect(other.apply());
     try std.testing.expectEqual(value, copy);
 
@@ -75,6 +80,8 @@ test "diagnose JSON writes and reset only omitted rows owned by the previous fil
     try std.testing.expectEqual(@as(usize, 0), reports.unknown);
     cache.reportUnknown(&registry, .{ .ctx = &reports, .report = Reports.notify });
     try std.testing.expectEqual(@as(usize, 1), reports.unknown);
+    cache.reportUnknown(&registry, .{ .ctx = &reports, .report = Reports.notify });
+    try std.testing.expectEqual(@as(usize, 1), reports.unknown);
     try std.testing.expectEqual(@as(usize, 1), reports.invalid);
     try std.testing.expectError(error.InvalidOverrides, cache.load(&registry, "{", .{}));
     try std.testing.expect(!registry.apply());
@@ -90,6 +97,31 @@ test "diagnose JSON writes and reset only omitted rows owned by the previous fil
     try std.testing.expect(registry.apply());
     try std.testing.expectEqual(@as(f32, 1.25), value.density);
     try std.testing.expectEqual(@as(u64, 100000), value.count);
+}
+
+test "unknown overrides are reported once per load content and retained for late registration" {
+    const Reports = struct {
+        unknown: usize = 0,
+        fn notify(ctx: ?*anyopaque, path: []const u8, problem: overrides.Problem) void {
+            if (problem != .unknown_path or !std.mem.eql(u8, path, "late.count")) return;
+            const reports: *@This() = @ptrCast(@alignCast(ctx.?));
+            reports.unknown += 1;
+        }
+    };
+    var cache: overrides.Cache = .{};
+    var registry: tune.Registry = .{};
+    var reports: Reports = .{};
+    const diagnostics: overrides.Diagnostics = .{ .ctx = &reports, .report = Reports.notify };
+    for ([_][]const u8{ "{\"late.count\":7}", "{\"late.count\":7}", "{\"late.count\":8}" }, [_]usize{ 1, 1, 2 }) |source, count| {
+        try cache.load(&registry, source, diagnostics);
+        cache.reportUnknown(&registry, diagnostics);
+        try std.testing.expectEqual(count, reports.unknown);
+    }
+    var late: struct { count: u32 = 0 } = .{};
+    try registry.addTunables("late", &late);
+    cache.stageNewRows(registry.storage[0..registry.count], diagnostics);
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(@as(u32, 8), late.count);
 }
 
 test "JSON saves shortest field-width floats and skips non-finite changes" {

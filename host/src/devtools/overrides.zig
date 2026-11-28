@@ -21,24 +21,38 @@ pub const Cache = struct {
     scratch: [2][2 * max_file_bytes]u8 = undefined,
     active: u1 = 0,
     values: std.json.ObjectMap = .{},
+    digest: ?[std.crypto.hash.sha2.Sha256.digest_length]u8 = null,
+    report_pending: bool = false,
 
-    pub fn loadFile(cache: *Cache, registry: *tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, diagnostics: Diagnostics) !void {
-        var bytes: [max_file_bytes + 1]u8 = undefined;
-        const source = try dir.readFile(io, path, &bytes);
+    pub fn loadFile(cache: *Cache, registry: *tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, bytes: []u8, diagnostics: Diagnostics) !void {
+        const source = try dir.readFile(io, path, bytes);
         try cache.load(registry, source, diagnostics);
     }
 
-    pub fn load(cache: *Cache, registry: *tune.Registry, source: []const u8, diagnostics: Diagnostics) !void {
+    fn parse(cache: *Cache, source: []const u8) !std.json.ObjectMap {
         if (source.len > max_file_bytes) return error.OverridesTooLarge;
-        const next = cache.active ^ 1;
-        var fixed: std.heap.FixedBufferAllocator = .init(&cache.scratch[next]);
+        var fixed: std.heap.FixedBufferAllocator = .init(&cache.scratch[cache.active ^ 1]);
         const value = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), source, .{
             .parse_numbers = false,
             .allocate = .alloc_always,
         }) catch return error.InvalidOverrides;
         if (value != .object) return error.InvalidOverrides;
-        cache.active = next;
-        cache.values = value.object;
+        return value.object;
+    }
+
+    fn publish(cache: *Cache, values: std.json.ObjectMap, source: []const u8) bool {
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+        const changed = if (cache.digest) |old| !std.mem.eql(u8, &old, &digest) else true;
+        cache.digest = digest;
+        cache.active ^= 1;
+        cache.values = values;
+        return changed;
+    }
+
+    pub fn load(cache: *Cache, registry: *tune.Registry, source: []const u8, diagnostics: Diagnostics) !void {
+        const values = try cache.parse(source);
+        if (cache.publish(values, source)) cache.report_pending = true;
         for (registry.storage[0..registry.count]) |*row| {
             if (cache.values.get(row.meta.path)) |entry| {
                 stageFile(row, entry, diagnostics);
@@ -49,13 +63,26 @@ pub const Cache = struct {
         }
     }
 
+    pub fn saveFile(cache: *Cache, registry: *tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, bytes: []u8) !?std.Io.File.Stat {
+        const source = try serialize(registry, bytes, .{ .format = .json, .cache = cache });
+        // Keep the old document and ownership if serialization, parsing or replacement fails.
+        const values = try cache.parse(source);
+        const stat = try replaceFile(dir, io, path, source);
+        _ = cache.publish(values, source);
+        for (registry.storage[0..registry.count]) |*row|
+            row.from_file = cache.values.contains(row.meta.path);
+        return stat;
+    }
+
     pub fn stageNewRows(cache: *const Cache, rows: []tune.Row, diagnostics: Diagnostics) void {
         for (rows) |*row| {
             if (cache.values.get(row.meta.path)) |entry| stageFile(row, entry, diagnostics);
         }
     }
 
-    pub fn reportUnknown(cache: *const Cache, registry: *const tune.Registry, diagnostics: Diagnostics) void {
+    pub fn reportUnknown(cache: *Cache, registry: *const tune.Registry, diagnostics: Diagnostics) void {
+        if (!cache.report_pending) return;
+        cache.report_pending = false;
         for (cache.values.keys()) |path| {
             if (registry.indexOf(path) == null) diagnostics.report(diagnostics.ctx, path, .unknown_path);
         }
@@ -221,11 +248,21 @@ pub fn write(registry: *const tune.Registry, writer: *std.Io.Writer, options: Wr
 
 pub fn save(registry: *const tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, options: WriteOptions) !void {
     var bytes: [max_file_bytes]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&bytes);
+    _ = try replaceFile(dir, io, path, try serialize(registry, &bytes, options));
+}
+
+fn serialize(registry: *const tune.Registry, bytes: []u8, options: WriteOptions) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(bytes);
     write(registry, &writer, options) catch return error.OverridesTooLarge;
+    return writer.buffered();
+}
+
+fn replaceFile(dir: std.Io.Dir, io: std.Io, path: []const u8, source: []const u8) !?std.Io.File.Stat {
     var file = try dir.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
     defer file.deinit(io);
-    try file.file.writeStreamingAll(io, writer.buffered());
+    try file.file.writeStreamingAll(io, source);
     try file.file.sync(io);
+    const stat = file.file.stat(io) catch null;
     try file.replace(io);
+    return stat;
 }

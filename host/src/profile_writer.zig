@@ -19,6 +19,7 @@ pub const Capture = struct {
     write_error: ?anyerror = null,
     worker: ?std.Thread = null,
     signal: std.Io.Event = .unset,
+    reserved: bool = false,
     armed: bool = false,
     phase: std.atomic.Value(enum(u8) { encode, write, publish, cancelled }) = .init(.encode),
     truncated: bool = false,
@@ -37,10 +38,9 @@ pub const Capture = struct {
     scratch: []data.Event = no_events,
     buffer: []u8 = &.{},
 
-    pub fn requestFile(c: *Capture, req: Request, out_dir: []const u8, basename: ?[]const u8, index: u64, config: timeline.Config) ![]const u8 {
+    pub fn requestFile(c: *Capture, req: Request, out_dir: []const u8, basename: ?[]const u8, index: u64, config: timeline.Config, in_frame: bool) ![]const u8 {
         if (c.status() == .pending) return error.CapturePending;
         try validate(req, basename, config);
-        c.join();
         var default_buf: [64]u8 = undefined;
         const file = basename orelse generated: {
             var suffix: u64 = undefined;
@@ -49,16 +49,34 @@ pub const Capture = struct {
         };
         var path_buf: [1024]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ out_dir, file });
+        if (!in_frame) try c.arm(config);
+        @memcpy(c.file_path[0..path.len], path);
+        c.path_len = path.len;
+        c.replace = basename != null;
+        c.request = req;
+        c.reserved = in_frame;
+        c.generation +%= 1;
+        c.state.store(.pending, .monotonic);
+        return c.file_path[0..path.len];
+    }
+
+    pub fn armReserved(c: *Capture, config: timeline.Config) void {
+        if (!c.reserved) return;
+        c.reserved = false;
+        c.arm(config) catch |err| {
+            c.write_error = err;
+            c.state.store(.failed, .release);
+        };
+    }
+
+    fn arm(c: *Capture, config: timeline.Config) !void {
+        c.join();
         const buffer = try pages.alloc(u8, config.capture_bytes);
         errdefer pages.free(buffer);
         const scratch = try pages.alloc(data.Event, config.frame_events);
         errdefer pages.free(scratch);
         c.signal.reset();
         c.worker = try std.Thread.spawn(.{}, writeJob, .{c});
-        @memcpy(c.file_path[0..path.len], path);
-        c.path_len = path.len;
-        c.replace = basename != null;
-        c.request = req;
         c.written = 0;
         c.names_len = 0;
         c.threads_len = 0;
@@ -70,9 +88,6 @@ pub const Capture = struct {
         c.truncated = false;
         c.phase.store(.encode, .monotonic);
         c.armed = true;
-        c.generation +%= 1;
-        c.state.store(.pending, .monotonic);
-        return c.file_path[0..path.len];
     }
 
     fn validate(req: Request, basename: ?[]const u8, config: timeline.Config) !void {
@@ -137,7 +152,10 @@ pub const Capture = struct {
     }
 
     pub fn cancel(c: *Capture) void {
-        if (c.armed) {
+        if (c.reserved) {
+            c.reserved = false;
+            c.state.store(.idle, .monotonic);
+        } else if (c.armed) {
             c.armed = false;
             c.phase.store(.cancelled, .monotonic);
             c.signal.set(std.Io.Threaded.global_single_threaded.io());

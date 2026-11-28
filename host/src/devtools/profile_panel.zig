@@ -119,10 +119,14 @@ pub const Tab = if (profiler.enabled) struct {
         return true;
     }
 
-    pub fn startCapture(tab: *Tab, out: []const u8) ?[]const u8 {
+    pub fn startCapture(tab: *Tab, agent: *const host.agent.Agent) ?[]const u8 {
         const request = tab.pending orelse return null;
         tab.pending = null;
-        tab.handle = profiler.startCapture(request, out, null) catch |err| return @errorName(err);
+        if (agent.ownsCapture()) {
+            tab.handle = null;
+            return "CapturePending";
+        }
+        tab.handle = profiler.startCapture(request, agent.captureDir(), null) catch |err| return @errorName(err);
         return "Capture queued";
     }
 

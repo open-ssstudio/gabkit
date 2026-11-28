@@ -185,7 +185,7 @@ pub fn init(options: Config) !void {
 
 pub fn deinit() void {
     if (!enabled) return;
-    if (capture.armed) cancelCapture();
+    if (capture.armed or capture.reserved) cancelCapture();
     capture.join();
     global.deinit();
     if (overlay_state) |state| std.heap.page_allocator.destroy(state);
@@ -473,7 +473,10 @@ pub const Profiler = struct {
         if (!enabled or !p.in_frame) return;
         p.in_frame = false;
         p.prev_start = if (p.recent(0)) |last| last.start_ns else 0;
-        if (p == &global) timeline.discardMain();
+        if (p == &global) {
+            timeline.discardMain();
+            capture.armReserved(config);
+        }
     }
 
     fn endEnabledFrame(p: *Profiler) void {
@@ -508,6 +511,7 @@ pub const Profiler = struct {
         }
         p.ring[p.finished % p.ring.len] = f.*;
         p.finished += 1;
+        if (p == &global) capture.armReserved(config);
     }
 
     inline fn addScope(p: *Profiler, name: []const u8, id: ?u16, ns: u64) void {
@@ -882,7 +886,7 @@ pub const CaptureHandle = struct {
     }
 
     pub fn submitted(handle: CaptureHandle) bool {
-        return enabled and handle.generation == capture.generation and !capture.armed;
+        return enabled and handle.generation == capture.generation and !capture.reserved and !capture.armed;
     }
 
     pub fn cancel(handle: CaptureHandle) void {
@@ -892,8 +896,8 @@ pub const CaptureHandle = struct {
 
 pub fn startCapture(request: CaptureRequest, out_dir: []const u8, basename: ?[]const u8) !CaptureHandle {
     if (!enabled) return error.ProfilerDisabled;
-    if (global.in_frame) return error.CaptureInFrame;
-    const path = try capture.requestFile(request, out_dir, basename, global.finished, config);
+    // In-frame callers reserve the handle now. Allocation and recording start after the measured frame.
+    const path = try capture.requestFile(request, out_dir, basename, global.finished, config, global.in_frame);
     return .{ .path = path, .generation = capture.generation };
 }
 
@@ -1263,6 +1267,34 @@ test "a stale capture handle cannot cancel a later request" {
     first.cancel();
     try std.testing.expectEqual(.idle, first.status());
     try std.testing.expectEqual(.pending, later.status());
+}
+
+test "an in-frame capture can be canceled or armed after a discarded frame" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    defer deinit();
+    var path: [128]u8 = undefined;
+    const out = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}", .{temp.sub_path});
+    global.beginFrame();
+    const canceled = try startCapture(.{ .frames = 1 }, out, "canceled.gkprof");
+    try std.testing.expectEqual(.pending, canceled.status());
+    try std.testing.expect(!canceled.submitted());
+    try std.testing.expectError(error.CapturePending, startCapture(.{ .frames = 1 }, out, null));
+    canceled.cancel();
+    global.discardFrame();
+    try std.testing.expectEqual(.idle, canceled.status());
+
+    global.beginFrame();
+    const kept = try startCapture(.{ .frames = 1 }, out, "kept.gkprof");
+    global.discardFrame();
+    try std.testing.expectEqual(@as(usize, 0), global.count());
+    try std.testing.expectEqual(.pending, kept.status());
+    global.beginFrame();
+    global.endFrame();
+    capture.join();
+    try std.testing.expectEqual(.ready, kept.status());
 }
 
 test "a leaked zone every frame preserves parent and legacy scope totals" {

@@ -660,8 +660,9 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 ### Time: pause, step, speed
 
 Frames always advance (commands run on frame boundaries, `query` and `tap` work while paused); the game's ticks are
-what `pause` stops. `step N` runs exactly `N` ticks of `1/hz` while paused, one per frame, and replies after the last;
-it needs `pause` first and leaves the game paused. `speed X` (0.1 to 8) scales the clock: without a fixed step it
+what `pause` stops. `step N` requires a paused game and requests `N` ticks of `1/hz`, one per frame.
+It leaves the game paused and replies with the number of ticks completed. The reply comes after the last tick
+or when **Pause** in the dev tools panel interrupts the step. `speed X` (0.1 to 8) scales the clock: without a fixed step it
 multiplies real time, with one it is ticks per frame (the fraction carries over); the shell never runs more than
 `Config.max_catch_up` ticks in a frame, which caps both.
 

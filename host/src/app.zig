@@ -1524,6 +1524,13 @@ fn AgentRig(comptime Game: type) type {
             for (0..n) |_| _ = C.iterate(&rig.state);
         }
 
+        fn click(rig: *@This(), x: f32, y: f32) !void {
+            var raw: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = x, .y = y } };
+            try C.handleEvent(&rig.state, &raw, true);
+            raw.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+            try C.handleEvent(&rig.state, &raw, true);
+        }
+
         /// A real touch event; `timestamp` is SDL's wall clock, which a fixed step must ignore.
         fn finger(rig: *@This(), kind: u32, x: f32, y: f32, timestamp: u64) void {
             var e: sdl.SDL_Event = .{ .tfinger = .{ .type = kind, .touchID = 3, .fingerID = 5, .x = x, .y = y, .timestamp = timestamp } };
@@ -2000,11 +2007,20 @@ const DevTestGame = struct {
     hover_events: usize = 0,
     raw_wheel: usize = 0,
     raw_leave: usize = 0,
+    hover_leave: usize = 0,
+    clipboard_keys: usize = 0,
 
     pub fn event(game: *@This(), _: *Context, e: Event) !void {
         switch (e) {
-            .key => game.mapped_keys += 1,
-            .hover, .hover_leave, .wheel => game.hover_events += 1,
+            .key => |key| {
+                game.mapped_keys += 1;
+                switch (key.key) {
+                    .copy, .cut, .paste => game.clipboard_keys += 1,
+                    else => {},
+                }
+            },
+            .hover, .wheel => game.hover_events += 1,
+            .hover_leave => game.hover_leave += 1,
             .sdl => |raw| switch (raw.type) {
                 sdl.SDL_EVENT_KEY_DOWN, sdl.SDL_EVENT_KEY_UP => game.raw_keys += 1,
                 sdl.SDL_EVENT_MOUSE_WHEEL => game.raw_wheel += 1,
@@ -2086,6 +2102,28 @@ test "devtools app loads the flagged file after late attach and applies it to la
     try std.testing.expectApproxEqAbs(@as(f32, 0.5011872), @as(f32, @bitCast(mixer.core.buses[1].dev_gain.load(.monotonic))), 0.00001);
 }
 
+test "devtools app watcher sees an editor replacement that raced a save" {
+    const Watch = @import("file_watch.zig").Watch;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var watch: Watch = .initIn(io, temp.dir, "tune.json");
+    try temp.dir.writeFile(io, .{ .sub_path = "tune.json", .data = "{\"fog.density\":0.6}" });
+    const saved = try temp.dir.statFile(io, "tune.json", .{});
+    var editor = try temp.dir.createFileAtomic(io, "tune.json", .{ .replace = true });
+    defer editor.deinit(io);
+    try editor.file.writeStreamingAll(io, "{\"fog.density\":0.7}");
+    try editor.file.setTimestamps(io, .{ .modify_timestamp = .{ .new = saved.mtime } });
+    try editor.replace(io);
+    const replacement = try temp.dir.statFile(io, "tune.json", .{});
+    try std.testing.expectEqual(saved.mtime, replacement.mtime);
+    try std.testing.expectEqual(saved.size, replacement.size);
+    try std.testing.expect(saved.inode != replacement.inode);
+    watch.acknowledgeWrite(saved);
+    try std.testing.expect(watch.poll(io, 0));
+    try std.testing.expect(!watch.poll(io, std.time.ns_per_s));
+}
+
 test "devtools app disables a failing panel once and profiles boundary allocations" {
     if (!devtools.enabled) return error.SkipZigTest;
     const Rig = AgentRig(DevTestGame);
@@ -2162,16 +2200,13 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     const Rig = AgentRig(DevTestGame);
     const Test = struct {
         fn key(state: *Rig.C.State, code: sdl.SDL_Keycode, scancode: sdl.SDL_Scancode) !void {
-            var raw: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = code, .scancode = scancode } };
-            try Rig.C.handleEvent(state, &raw, true);
-            raw.key.type = sdl.SDL_EVENT_KEY_UP;
-            try Rig.C.handleEvent(state, &raw, true);
+            try keyWithMods(state, code, scancode, 0);
         }
 
-        fn click(state: *Rig.C.State, x: f32, y: f32) !void {
-            var raw: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = x, .y = y } };
+        fn keyWithMods(state: *Rig.C.State, code: sdl.SDL_Keycode, scancode: sdl.SDL_Scancode, mods: sdl.SDL_Keymod) !void {
+            var raw: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = code, .scancode = scancode, .mod = mods } };
             try Rig.C.handleEvent(state, &raw, true);
-            raw.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+            raw.key.type = sdl.SDL_EVENT_KEY_UP;
             try Rig.C.handleEvent(state, &raw, true);
         }
     };
@@ -2204,21 +2239,31 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     try Rig.C.handleEvent(&rig.state, &hover, true);
     try std.testing.expectEqual(input.Vec2{ .x = 600, .y = 300 }, panel.mouse_position.?);
     try Test.key(&rig.state, sdl.SDLK_RIGHT, sdl.SDL_SCANCODE_RIGHT);
+    try Test.keyWithMods(&rig.state, sdl.SDLK_C, sdl.SDL_SCANCODE_C, sdl.SDL_KMOD_CTRL);
+    try Test.keyWithMods(&rig.state, sdl.SDLK_X, sdl.SDL_SCANCODE_X, sdl.SDL_KMOD_CTRL);
+    try Test.keyWithMods(&rig.state, sdl.SDLK_V, sdl.SDL_SCANCODE_V, sdl.SDL_KMOD_CTRL);
+    try std.testing.expectEqual(@as(usize, 3), rig.state.game.clipboard_keys);
     var wheel: sdl.SDL_Event = .{ .wheel = .{ .type = sdl.SDL_EVENT_MOUSE_WHEEL, .which = 1, .y = -1, .mouse_x = 600, .mouse_y = 300 } };
     try Rig.C.handleEvent(&rig.state, &wheel, true);
     try std.testing.expectEqual(@as(usize, 0), rig.state.game.raw_wheel);
     wheel.wheel.mouse_x = 20;
     try Rig.C.handleEvent(&rig.state, &wheel, true);
-    hover.motion.x = 20;
     try Rig.C.handleEvent(&rig.state, &hover, true);
     var leave: sdl.SDL_Event = .{ .window = .{ .type = sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE, .windowID = sdl.SDL_GetWindowID(rig.window) } };
     try Rig.C.handleEvent(&rig.state, &leave, true);
     try std.testing.expectEqual(@as(usize, 1), rig.state.game.raw_wheel);
     try std.testing.expectEqual(@as(usize, 1), rig.state.game.raw_leave);
     try std.testing.expectEqual(@as(usize, 0), rig.state.game.hover_events);
+    try std.testing.expect(panel.mouse_position == null);
+    ctx.hover_and_wheel = true;
+    try Rig.C.handleEvent(&rig.state, &hover, true);
+    try Rig.C.handleEvent(&rig.state, &leave, true);
+    try std.testing.expectEqual(@as(usize, 1), rig.state.game.hover_leave);
+    try std.testing.expectEqual(@as(usize, 1), rig.state.game.raw_leave);
 
-    try Test.click(&rig.state, 500, 97);
+    try rig.click(500, 97);
     try std.testing.expect(panel.search.isFocused());
+    hover.motion.x = 20;
     try Rig.C.handleEvent(&rig.state, &hover, true);
     var letters: [3:0]u8 = "abc".*;
     var input_event: sdl.SDL_Event = .{ .text = .{ .type = sdl.SDL_EVENT_TEXT_INPUT, .text = &letters } };
@@ -2230,14 +2275,32 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     input_event.text.text = &space;
     try Rig.C.handleEvent(&rig.state, &input_event, true);
     try std.testing.expectEqualStrings("ab c", panel.search.value());
-    try std.testing.expectEqual(@as(usize, 1), rig.state.game.mapped_keys);
-    try std.testing.expectEqual(@as(usize, 5), rig.state.game.raw_keys);
+    try ctx.setClipboardText("d");
+    try Test.keyWithMods(&rig.state, sdl.SDLK_V, sdl.SDL_SCANCODE_V, sdl.SDL_KMOD_CTRL);
+    try std.testing.expectEqualStrings("ab dc", panel.search.value());
+    try std.testing.expectEqual(@as(usize, 3), rig.state.game.clipboard_keys);
+    try std.testing.expectEqual(@as(usize, 4), rig.state.game.mapped_keys);
+    try std.testing.expectEqual(@as(usize, 8), rig.state.game.raw_keys);
 }
 
-test "devtools panel time buttons preserve a pending multi-tick step" {
+const DevAppRig = AgentRig(DevTestGame);
+
+fn waitForDevReply(rig: *DevAppRig, client: *host.agent.control.TestClient, previous: u32) ![]const u8 {
+    const control = rig.state.ctx.agent.control.?;
+    for (0..400) |frame| {
+        if (control.replied != previous) return (try client.line()) orelse error.ConnectionClosed;
+        if (frame > 20) sdl.SDL_Delay(1);
+        try DevAppRig.C.advance(&rig.state);
+    }
+    return error.NoReply;
+}
+
+test "devtools panel Pause interrupts a live step and reports completed ticks" {
     if (!devtools.enabled) return error.SkipZigTest;
-    const Rig = AgentRig(DevTestGame);
-    var rig: Rig = undefined;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var out_buf: [128]u8 = undefined;
+    var rig: DevAppRig = undefined;
     try rig.init(agent_test_policy);
     defer rig.deinit();
     rig.fixedStep(60);
@@ -2247,23 +2310,170 @@ test "devtools panel time buttons preserve a pending multi-tick step" {
     ctx.device = try host.gpu.Device.init();
     defer ctx.device.deinit();
     ctx.gpa = std.testing.allocator;
+    ctx.agent.out_dir = try std.fmt.bufPrint(&out_buf, ".zig-cache/tmp/{s}", .{temp.sub_path});
+    try host.agent.control.Control.start(&ctx.agent, 0, "Panel step", false);
+    const control = ctx.agent.control.?;
+    const client = try host.agent.control.TestClient.connect(control.port);
+    defer client.close();
     var dev: devtools.Dev = .{};
     try dev.attach(ctx);
     defer dev.deinit();
     dev.panel_open = true;
-    dev.time.setPaused(true);
-    try Rig.C.advance(&rig.state);
-    dev.time.step_left = 3;
-    try Rig.C.advance(&rig.state);
-    for ([_]f32{ 480, 570 }) |x| {
-        var click: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = x, .y = 56 } };
-        try Rig.C.handleEvent(&rig.state, &click, true);
-        click.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
-        try Rig.C.handleEvent(&rig.state, &click, true);
-        try std.testing.expect(dev.time.paused);
-        try std.testing.expectEqual(@as(u32, 2), dev.time.step_left);
+    var request: [128]u8 = undefined;
+    try client.sendLine(try std.fmt.bufPrint(&request, "{{\"token\":\"{s}\",\"cmd\":\"pause\"}}", .{control.token}));
+    try std.testing.expect(std.mem.indexOf(u8, try waitForDevReply(&rig, client, 0), "\"ok\":true") != null);
+    const before_ticks = rig.state.game.ticks;
+    const before_reply = control.replied;
+    try client.sendLine("{\"cmd\":\"step\",\"n\":10}");
+    for (0..400) |frame| {
+        if (control.time.step_left != 0) break;
+        if (frame > 20) sdl.SDL_Delay(1);
+        try DevAppRig.C.advance(&rig.state);
     }
-    for (0..3) |_| try Rig.C.advance(&rig.state);
-    try std.testing.expectEqual(@as(usize, 3), rig.state.game.ticks);
-    try std.testing.expect(dev.time.paused and dev.time.step_left == 0);
+    try std.testing.expectEqual(@as(u32, 9), control.time.step_left);
+    try rig.click(570, 56); // Step tick leaves the live request in place.
+    try std.testing.expectEqual(@as(u32, 9), control.time.step_left);
+    try DevAppRig.C.advance(&rig.state);
+    try rig.click(480, 56); // Pause ends it after two ticks.
+    const reply = try waitForDevReply(&rig, client, before_reply);
+    const decoded = try std.json.parseFromSlice(struct { ok: bool, ticks: u32 }, std.testing.allocator, reply, .{ .ignore_unknown_fields = true });
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value.ok);
+    try std.testing.expectEqual(@as(u32, 2), decoded.value.ticks);
+    try std.testing.expectEqual(before_ticks + 2, rig.state.game.ticks);
+    try std.testing.expect(control.time.paused and control.time.step_left == 0);
+    try rig.click(480, 56); // Resume still works after the request ends.
+    try DevAppRig.C.advance(&rig.state);
+    try std.testing.expectEqual(before_ticks + 3, rig.state.game.ticks);
+}
+
+test "devtools app captures from script, live control and profiler buttons" {
+    if (!devtools.enabled or !host.profiler.enabled) return error.SkipZigTest;
+    const profiler = host.profiler;
+    const capture_data = @import("profile_capture.zig");
+    profiler.deinit();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    defer profiler.deinit();
+    var out_buf: [128]u8 = undefined;
+    const out = try std.fmt.bufPrint(&out_buf, ".zig-cache/tmp/{s}", .{temp.sub_path});
+    var rig: DevAppRig = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    try std.testing.expect(sdl.SDL_SetWindowSize(rig.window, 960, 640));
+    const ctx = &rig.state.ctx;
+    ctx.metrics = try Metrics.fetch(rig.window);
+    ctx.device = try host.gpu.Device.init();
+    defer ctx.device.deinit();
+    ctx.gpa = std.testing.allocator;
+    ctx.agent.out_dir = out;
+    var dev: devtools.Dev = .{};
+    try dev.attach(ctx);
+    defer dev.deinit();
+
+    const Check = struct {
+        fn liveCapture(app: *DevAppRig, control: *host.agent.control.Control, previous_reply: u32) !u64 {
+            for (0..400) |frame| {
+                if (control.capture != null) return profiler.global.recent(0).?.index + 1;
+                if (control.replied != previous_reply) return error.CaptureRejected;
+                if (frame > 20) sdl.SDL_Delay(1);
+                try DevAppRig.C.advance(&app.state);
+            }
+            return error.MissingLiveCapture;
+        }
+
+        fn file(dir: std.Io.Dir, name: []const u8, first: u64, count: usize) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const bytes = try dir.readFileAlloc(std.testing.io, name, a, .limited(16 * 1024 * 1024));
+            const decoded = try capture_data.decode(a, bytes);
+            try std.testing.expectEqual(count, decoded.frames.len);
+            try std.testing.expectEqual(first, decoded.frames[0].index);
+        }
+    };
+    try ctx.agent.startScript("capture", ".{ .steps = .{ .{ .capture = .{ .frames = 2 } } } }");
+    try DevAppRig.C.advance(&rig.state);
+    try DevAppRig.C.advance(&rig.state);
+    try std.testing.expectEqual(.running, ctx.agent.status);
+    const script_capture = ctx.agent.capture orelse return error.MissingScriptCapture;
+    try std.testing.expectEqual(.pending, script_capture.status());
+    for (0..400) |frame| {
+        if (ctx.agent.status != .running) break;
+        if (frame > 20) sdl.SDL_Delay(1);
+        try DevAppRig.C.advance(&rig.state);
+    }
+    try std.testing.expectEqual(.passed, ctx.agent.status);
+    try Check.file(temp.dir, std.fs.path.basename(script_capture.path), 2, 2);
+    ctx.agent.endScript();
+    ctx.stop = false;
+
+    try host.agent.control.Control.start(&ctx.agent, 0, "Capture test", false);
+    const control = ctx.agent.control.?;
+    const client = try host.agent.control.TestClient.connect(control.port);
+    defer client.close();
+    var request: [200]u8 = undefined;
+    try client.sendLine(try std.fmt.bufPrint(&request, "{{\"token\":\"{s}\",\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":2,\"out\":\"live.gkprof\"}}", .{control.token}));
+    const first_live_frame = try Check.liveCapture(&rig, control, 0);
+    const reply = try waitForDevReply(&rig, client, 0);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "\"ok\":true") != null);
+    try Check.file(temp.dir, "live.gkprof", first_live_frame, 2);
+    const previous_reply = control.replied;
+    try client.sendLine("{\"cmd\":\"profile\",\"action\":\"capture\",\"ms\":1,\"before\":0,\"out\":\"spike.gkprof\"}");
+    const spike_frame = try Check.liveCapture(&rig, control, previous_reply);
+    sdl.SDL_Delay(2);
+    try std.testing.expect(std.mem.indexOf(u8, try waitForDevReply(&rig, client, previous_reply), "\"ok\":true") != null);
+    try Check.file(temp.dir, "spike.gkprof", spike_frame, 1);
+
+    dev.panel_open = true;
+    try DevAppRig.C.advance(&rig.state);
+    try rig.click(840, 20);
+    try DevAppRig.C.advance(&rig.state);
+
+    try rig.click(500, 96);
+    try DevAppRig.C.advance(&rig.state);
+    const panel_capture = dev.panel.?.profile.handle orelse return error.MissingPanelCapture;
+    const first_panel_frame = profiler.global.recent(0).?.index + 1;
+    for (0..500) |frame| {
+        if (panel_capture.status() != .pending) break;
+        if (frame > 120) sdl.SDL_Delay(1);
+        try DevAppRig.C.advance(&rig.state);
+    }
+    try std.testing.expectEqual(.ready, panel_capture.status());
+    try Check.file(temp.dir, std.fs.path.basename(panel_capture.path), first_panel_frame, 120);
+
+    try rig.click(600, 96); // Arm spike
+    try DevAppRig.C.advance(&rig.state);
+    const panel_spike = dev.panel.?.profile.handle orelse return error.MissingPanelCapture;
+    try std.testing.expectEqual(.pending, panel_spike.status());
+    panel_spike.cancel();
+
+    // Reproduce publication after the live poll but before the panel handles its request.
+    const uncollected_reply = control.replied;
+    try client.sendLine("{\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":1,\"out\":\"uncollected.gkprof\"}");
+    profiler.global.beginFrame();
+    for (0..400) |frame| {
+        if (control.capture != null or control.replied != uncollected_reply) break;
+        if (frame > 20) sdl.SDL_Delay(1);
+        _ = ctx.agent.pump();
+    }
+    profiler.global.endFrame();
+    const uncollected = control.capture orelse return error.MissingLiveCapture;
+    profiler.global.beginFrame();
+    profiler.global.endFrame();
+    for (0..400) |_| {
+        if (uncollected.status() != .pending) break;
+        sdl.SDL_Delay(1);
+    }
+    try std.testing.expectEqual(.ready, uncollected.status());
+    try rig.click(500, 96);
+    try dev.boundary(ctx, 1.0 / 60.0);
+    const panel = dev.panel.?;
+    try std.testing.expect(panel.profile.handle == null);
+    const status = panel.screen.runtime.readNode(panel.status).?.p.text.?.str.literal;
+    try std.testing.expectEqualStrings("CapturePending", status);
+    const kept_reply = try waitForDevReply(&rig, client, uncollected_reply);
+    try std.testing.expect(std.mem.indexOf(u8, kept_reply, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kept_reply, "uncollected.gkprof") != null);
 }

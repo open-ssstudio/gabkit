@@ -56,7 +56,8 @@ normalized values from 0 to 1. A clamp is reported. Register up to 256 leaves, i
   exact text entry. The colour swatch opens a numeric RGB or RGBA editor. Keyboard navigation goes to the panel
   while a panel control has focus or the mouse is over the panel.
 - **Pause**, **Step tick** and **Speed** use the same clock as live agent control. The panel continues receiving
-  input with simulation paused. Live `step N` runs through its requested ticks before the panel can resume the clock.
+  input with simulation paused. **Pause** interrupts an active live `step N` and leaves the game paused.
+  The live reply reports the ticks completed before the interruption.
 - **Backtick** opens the console. Use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`.
   Compound values use JSON arrays, colours use channels in 0–1, and enum names can be bare or quoted.
   **Tab** completes command names, tunable paths and enum values. **Up/Down** recalls command history. Scroll the log
@@ -67,9 +68,9 @@ normalized values from 0 to 1. A clamp is reported. Register up to 256 leaves, i
   callback. Copy the bytes if the game needs to retain them. Arguments containing whitespace use JSON quotes.
   A returned error is shown in the console or in the agent reply.
 
-The host lazily creates the editkit surface and its text atlas on the first open. The surface and its buffers are reused
-on later opens. The composite layer can go over a game that uses its own UI text engine. If creating or updating
-the surface fails, the host logs the error once and disables the overlay for the rest of the run.
+The host reserves override storage at attachment. It creates the editkit surface and text atlas on the first open
+and reuses their buffers on later opens. The composite layer can go over a game that uses its own UI text engine.
+If creating or updating the surface fails, the host logs the error once and disables the overlay for the rest of the run.
 
 ## Overrides
 
@@ -78,12 +79,12 @@ Pass `--tune-file PATH` or `--tune-file=PATH` to use another file. Loading happe
 after attachment, before the game's tick and draw. The host uses the same path for saving. If the game never
 attaches, the host warns at shutdown.
 
-The first load edits only paths present in the file. On reload the desktop watcher resets an omitted path only
-if a previous load supplied its value. Late registrations, including audio rows, receive matching values from the
-last valid load. Invalid entries leave their fields in place, and malformed documents preserve the last valid load.
-Invalid entries are logged when matched and unresolved keys are logged at shutdown. Documents are limited to
-64 KiB. Saving retains unresolved entries for future registration. It skips changed fields with non-finite values
-and logs each skipped path.
+The first load edits only paths present in the file. On reload the desktop watcher resets an omitted path if the
+previous load or save supplied its value. Late registrations, including audio rows, receive matching values from the
+cached document. Invalid entries leave their fields in place, and malformed documents preserve the cache.
+Invalid entries are logged when matched. Unresolved paths are logged at a frame boundary after loading, once per path
+for each change in document content. Documents are limited to 64 KiB. Saving updates the cache and retains unresolved
+entries for future registration. It skips changed fields with non-finite values and logs each skipped path.
 `try dev.exportDiff(path)` writes `path: default -> value` for changed rows.
 
 ```json
@@ -138,5 +139,6 @@ The spike threshold controls the line on the chart, **Arm spike** and **Pause on
 From `host/`, use `zig build test-devtools` for reflection, overrides, typed commands, registry specs, built-ins and
 the warm allocation check. `zig build horde-devtools -- --check` drives the real app callbacks using a startup file,
 console input and agent commands. It checks saving and hot reload, opens and closes both surfaces, pins a profiler
-frame, and writes `artifacts/dt1/panel.png`, `console.png` and `profiler.png`. `zig build horde-devtools-bin`
+frame, and verifies a 120-frame panel capture with `gk-prof summary`. It writes `artifacts/dt1/panel.png`,
+`console.png` and `profiler.png`. `zig build horde-devtools-bin`
 installs the Debug executable for `--gk-listen` sessions.

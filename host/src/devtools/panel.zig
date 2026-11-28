@@ -402,7 +402,7 @@ pub const Panel = struct {
     pub fn beforeFrame(p: *Panel, dev: *Dev, ctx: *Context) !void {
         if (host.profiler.enabled) {
             p.profile.observe(dev.timeFor(ctx));
-            if (p.profile.startCapture(ctx.agent.captureDir())) |message| try p.say(message);
+            if (p.profile.startCapture(&ctx.agent)) |message| try p.say(message);
         }
     }
 
@@ -446,7 +446,7 @@ pub const Panel = struct {
                 } else if (e.node == p.find("TimeBar/ResetAll")) {
                     _ = dev.registry.reset("");
                 } else if (e.node == p.find("TimeBar/Pause")) {
-                    if (time.step_left == 0) time.setPaused(!time.paused);
+                    if (time.step_left != 0) time.interruptStep() else time.setPaused(!time.paused);
                 } else if (e.node == p.find("TimeBar/Step")) {
                     time.setPaused(true);
                     if (time.step_left == 0) time.step_left = 1;
@@ -488,13 +488,13 @@ pub const Panel = struct {
         if (needed) {
             p.text_previous = sdl.SDL_TextInputActive(ctx.window);
             p.text_edit_keys = ctx.edit_keys;
+            // Starting SDL text input can fail after changing ctx.edit_keys.
+            p.text_owned = true;
             if (p.text_previous) ctx.edit_keys = true else try ctx.startTextWith(.{});
-        } else if (!p.text_previous) {
-            try ctx.stopText();
         } else {
-            ctx.edit_keys = p.text_edit_keys;
+            p.text_owned = false;
+            if (p.text_previous) ctx.edit_keys = p.text_edit_keys else try ctx.stopText();
         }
-        p.text_owned = needed;
     }
 
     fn focusedInput(p: *Panel) ?*kit.TextInput {
@@ -597,11 +597,11 @@ pub const Panel = struct {
                 try p.controls.hover((v.x - box.x) / scale, (v.y - box.y) / scale);
             },
             .hover_leave => {
-                const hovered = if (p.mouse_position) |point| inside(box, point) else false;
                 p.mouse_position = null;
                 if (host.profiler.enabled) p.profile.hovered = null;
                 try p.controls.hoverLeave();
-                if (!hovered) return false;
+                try p.drain(dev, ctx);
+                return false;
             },
             .wheel => |w| {
                 p.mouse_position = w.position;
@@ -624,7 +624,8 @@ pub const Panel = struct {
             .key => |k| {
                 if (!p.ownsKeyboard(box)) return false;
                 switch (k.key) {
-                    .copy, .cut, .paste => if (p.focusedInput()) |input| {
+                    .copy, .cut, .paste => {
+                        const input = p.focusedInput() orelse return false;
                         clipboard(ctx, input, k.key) catch |err| try p.say(@errorName(err));
                     },
                     inline else => |name| try p.key(dev, @field(kit.Key, @tagName(name)), .{ .shift = k.shift, .ctrl = k.ctrl, .alt = k.alt }),
@@ -739,7 +740,7 @@ pub const Panel = struct {
         var speed: [32]u8 = undefined;
         const label = std.fmt.bufPrint(&speed, "Speed {d}x", .{time.speed}) catch unreachable;
         try p.screen.node(p.find("TimeBar/Speed/Label")).set(.text, .{ .literal = label });
-        try p.screen.node(p.find("TimeBar/Pause/Label")).set(.text, .{ .literal = if (time.paused) "Resume" else "Pause" });
+        try p.screen.node(p.find("TimeBar/Pause/Label")).set(.text, .{ .literal = if (time.paused and time.step_left == 0) "Resume" else "Pause" });
         for (dev.registry.rows(), 0..) |*row, i| {
             if (p.shown[i] == null or p.shown_changes[i] != row.changed() or !tune.equal(p.shown[i].?, row.value())) {
                 p.dirty = true;

@@ -4,6 +4,12 @@ const sdl = host.sdl;
 const Dev = host.devtools.Dev;
 
 test "devtools panel stages edits, allocates lazily and reuses the warm surface" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
     host.agent.applyHeadless();
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     defer sdl.SDL_Quit();
@@ -19,15 +25,17 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
         .pointer = .init((host.app.Config{ .title = "Dev panel" }).input_policy),
         .origin = 0,
         .gpa = counter.allocator(),
+        .tune_file = path[0..path_len],
     };
     var dev: Dev = .{};
     defer dev.deinit();
     var settings: struct { density: f32 = 0.5, enabled: bool = false, count: u32 = 100, large: f64 = 1 } = .{};
     try host.tune.register(&dev, "fog", &settings);
     try dev.attach(&ctx);
+    const attached = counter.alloc_index;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.panel == null);
-    try std.testing.expectEqual(@as(usize, 0), counter.alloc_index);
+    try std.testing.expectEqual(attached, counter.alloc_index);
     try std.testing.expect(dev.frame(&ctx) == null);
 
     const space_down: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_SPACE, .key = sdl.SDLK_SPACE, .repeat = false } };
@@ -81,6 +89,20 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expectEqual(@as(f32, 0.5), settings.density);
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expectEqual(@as(f32, 0.625), settings.density);
+    const ctrl_s: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_S, .mod = sdl.SDL_KMOD_CTRL } };
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &ctrl_s }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.registry.find("fog.density").?.from_file);
+    var saved: [512]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, try temp.dir.readFile(io, "overrides.json", &saved), "\"fog.density\": 0.625") != null);
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{\"fog.enabled\":true}" });
+    dev.watch.?.next_ns = 0;
+    dev.pollOverrides(sdl.SDL_GetTicksNS());
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expectEqual(@as(f32, 0.5), settings.density);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &ctrl_s }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(std.mem.indexOf(u8, try temp.dir.readFile(io, "overrides.json", &saved), "fog.density") == null);
     try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) == null);
@@ -116,7 +138,25 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     dev.panel_open = true;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 180 } }));
+    dev.console_open = true;
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(sdl.SDL_TextInputActive(ctx.window) and ctx.edit_keys);
+    const Probe = struct {
+        var logged = false;
+        fn log(_: ?*anyopaque, _: c_int, _: sdl.SDL_LogPriority, message: [*c]const u8) callconv(.c) void {
+            if (std.mem.indexOf(u8, std.mem.span(message), "panel cleanup: UnknownNode") != null) logged = true;
+        }
+    };
+    var output: sdl.SDL_LogOutputFunction = null;
+    var userdata: ?*anyopaque = null;
+    sdl.SDL_GetLogOutputFunction(&output, &userdata);
+    sdl.SDL_SetLogOutputFunction(Probe.log, null);
+    defer sdl.SDL_SetLogOutputFunction(output, userdata);
+    Probe.logged = false;
+    dev.panel.?.edit_id = std.math.maxInt(@TypeOf(dev.panel.?.edit_id));
     dev.disablePanel(&ctx);
+    try std.testing.expect(Probe.logged);
+    try std.testing.expect(!sdl.SDL_TextInputActive(ctx.window) and !ctx.edit_keys);
     try std.testing.expect(try dev.consume(&ctx, .{ .pointer_move = .{ .position = .{ .x = 610, .y = 180 } } }));
     try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 610, .y = 180 } } }));
     try std.testing.expect(!try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 180 } }));

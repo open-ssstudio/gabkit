@@ -1,17 +1,24 @@
 //! Monotonic, allocation-free polling for a single development file.
 const std = @import("std");
 
-
 pub const Watch = struct {
     /// Borrowed; must outlive the watch.
     path: []const u8,
     dir: std.Io.Dir,
     interval_ns: u64 = std.time.ns_per_s,
-    /// The file's modification time and size when last seen, or null while it is missing.
+    /// The file seen at the last poll or written by this process, or null while it is missing.
     seen: ?Signature = null,
     next_ns: u64 = 0,
 
-    const Signature = struct { mtime: i96, size: u64 };
+    const Signature = struct {
+        inode: std.Io.File.INode,
+        mtime: i96,
+        size: u64,
+
+        fn fromStat(stat: std.Io.File.Stat) Signature {
+            return .{ .inode = stat.inode, .mtime = stat.mtime.nanoseconds, .size = stat.size };
+        }
+    };
 
     /// Watches `path` relative to the current directory.
     pub fn init(io: std.Io, path: []const u8) Watch {
@@ -28,12 +35,17 @@ pub const Watch = struct {
         watch.seen = watch.signature(io);
     }
 
-    fn signature(watch: *const Watch, io: std.Io) ?Signature {
-        const stat = watch.dir.statFile(io, watch.path, .{}) catch return null;
-        return .{ .mtime = stat.mtime.nanoseconds, .size = stat.size };
+    /// Acknowledge the file we wrote, even if another process has since replaced the path.
+    pub fn acknowledgeWrite(watch: *Watch, stat: ?std.Io.File.Stat) void {
+        watch.seen = if (stat) |value| .fromStat(value) else null;
     }
 
-    /// True once per change of the file's modification time or size. `now_ns` is any monotonic clock the caller owns
+    fn signature(watch: *const Watch, io: std.Io) ?Signature {
+        const stat = watch.dir.statFile(io, watch.path, .{}) catch return null;
+        return .fromStat(stat);
+    }
+
+    /// True once per change of the file's identity, modification time or size. `now_ns` is any monotonic clock the caller owns
     /// (for example `SDL_GetTicksNS`): calls less than an interval after the last check return false without
     /// touching the file system. A file that disappears and comes back counts as changed when it returns.
     pub fn poll(watch: *Watch, io: std.Io, now_ns: u64) bool {
@@ -47,7 +59,7 @@ pub const Watch = struct {
             watch.seen = current;
             return true;
         };
-        if (previous.mtime == current.mtime and previous.size == current.size) return false;
+        if (std.meta.eql(previous, current)) return false;
         watch.seen = current;
         return true;
     }

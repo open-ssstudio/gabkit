@@ -446,6 +446,8 @@ pub fn build(b: *std.Build) void {
     b.step("horde-devtools-bin", "Install the Debug horde for live devtools checks").dependOn(&horde_devtools_bin.step);
     const horde_devtools = b.addRunArtifact(horde_debug);
     horde_devtools.addArg("--devtools");
+    horde_devtools.addArg("--devtools-prof");
+    horde_devtools.addArtifactArg(gk_prof);
     horde_devtools.addPassthruArgs();
     horde_devtools.stdio = .inherit;
     horde_devtools.setCwd(b.path("."));
