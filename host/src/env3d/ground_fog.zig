@@ -119,8 +119,9 @@ pub const GroundFog3d = struct {
     flow: f32 = 0,
     flow_period: f32 = 1.6,
     flow_max: f32 = 1.2,
-    /// Bounded, zero-mean deformation of the second hill layer (metres, 0 to 3). In this mode both hills
-    /// and the detail also follow a shared wind translation. Set wind and coverage_drift to zero for still air.
+    /// Stationary curl-noise deformation of both hills, coverage and detail (metres, 0 to 3).
+    /// Wind translates them together, with separate ribbon drift disabled and atlas slice tilt set to zero.
+    /// The broad detail lobe follows the primary hill. morph_speed drives atlas churn, while flow_period sets the hill phases.
     idle_morph: f32 = 0,
     /// When flow is enabled, carry billows, erosion and wisps with the field's two-phase flow map.
     detail_flow: bool = false,
@@ -1032,8 +1033,13 @@ pub const GroundFogEffect = struct {
             motion.detail_wind_and_carve[2] = f.carve_density_power;
             if (f.idle_morph > 0) {
                 motion.idle_flow[0] = f.idle_morph;
-                motion.idle_flow[2] = @floatCast(@mod(t * 0.31 + seed * 0.2981 + detail_wind_z * 1.13 / std.math.tau, 1) * std.math.tau);
-                motion.idle_flow[3] = @floatCast(@mod(t * 0.23 + seed * 0.6527 + detail_wind_x * 1.13 / std.math.tau, 1) * std.math.tau);
+                const field_flow = rec.field != null and f.flow > 0;
+                const idle = flowPhases(t + if (field_flow) 0 else seed * 0.2981, f.flow_period);
+                // A slower modulation breaks exact repeats without moving the stream function.
+                const envelope: f32 = @floatCast(0.8 + 0.2 * @cos(t * 0.70710678118 + seed * 0.6527));
+                motion.idle_flow[2] = idle.a * envelope;
+                motion.idle_flow[3] = -idle.b * envelope;
+                motion.detail_wind_and_carve[3] = idle.blend;
                 // Same world-space period as sliceWarp() in the fragment shader.
                 const warp_period = 8.0 * 1.618034;
                 motion.detail_wind_and_carve[0] = @floatCast(@mod(detail_wind_x / warp_period, 1));

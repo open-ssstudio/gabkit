@@ -41,8 +41,8 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     vec4 fx_light;    // x: diffuse gain, y: glow gain, z: glow height (fraction of the layer), w: glow core (m^2)
     vec4 fx_lights[48]; // 16 lights of 3 vec4s: xyz position, w 1 / range; rgb colour * intensity, w spot offset; xyz spot axis, w spot scale (> 0: a spot)
 #ifdef MOTION
-    vec4 fx_motion;   // x: idle warp amplitude (m), y: advect detail, zw: idle phases (radians)
-    vec4 fx_detail_wind_and_carve; // xy: the slice warp's wind offset (noise-uv), z: carve density power
+    vec4 fx_motion;   // x: idle warp amplitude (m), y: advect detail, zw: ages of the two idle phases, with opposite signs
+    vec4 fx_detail_wind_and_carve; // xy: the slice warp's wind offset (noise-uv), z: carve density power, w: idle phase b weight
 #endif
 #endif
 #ifdef SHAFTS
@@ -67,14 +67,40 @@ vec2 flowOffset(vec2 vel_ms, float phase) {
 #endif
 
 #ifdef MOTION
-bool hasFlow(vec2 vel) {
-    return fx_flow.x > 0.0 && dot(vel, vel) > 1e-8;
+vec2 idleCurl(vec2 xz) {
+    // A central difference of the stationary stream function. Rotating its gradient gives zero divergence and no drift.
+    vec2 p = xz * 0.033 + drift.xy + vec2(0.387, 0.137);
+    const vec2 dx = vec2(0.018, 0.0);
+    vec2 grad = vec2(noiseAt(p + dx) - noiseAt(p - dx), noiseAt(p + dx.yx) - noiseAt(p - dx.yx));
+    return vec2(grad.y, -grad.x) * (3.2 * fx_motion.x);
+}
+
+vec2 fieldOffset(vec2 vel, float age, float speed_per_age) {
+    return vel * (age / (1.0 + speed_per_age * age));
+}
+
+vec2 hillSamples(vec2 p) {
+    return vec2(noiseAt(p + drift.xy), noiseAt(p * 1.7 + drift.zw));
+}
+
+void motionOffsets(vec2 vel, vec2 curl, out vec2 offset_a, out vec2 offset_b, out float weight) {
+    // A phase resets at zero weight. Use the uniform clock to skip its tap and ease back into the blend.
+    weight = fx_flow.x > 0.0 ? fx_flow.w : fx_detail_wind_and_carve.w;
+    weight = clamp((weight - 0.02) / 0.96, 0.0, 1.0);
+    offset_a = curl * fx_motion.z;
+    offset_b = curl * fx_motion.w;
+    if (fx_flow.x > 0.0 && dot(vel, vel) > 1e-8) {
+        vel *= fx_flow.x * fx_flow.y;
+        float speed = length(vel) / max(fx_flow.z, 1e-3);
+        if (weight < 1.0) offset_a += fieldOffset(vel, fx_phase.x, speed);
+        if (weight > 0.0) offset_b += fieldOffset(vel, fx_phase.y, speed);
+    }
 }
 #endif
 
 // How thick the fog is above the ground at a world point (metres).
 #ifdef MOTION
-float fogDepth(vec2 world_xz, out vec3 bank, out vec2 vel) {
+float fogDepth(vec2 world_xz, vec2 curl, out vec3 bank, out vec2 offset_a, out vec2 offset_b, out float weight) {
 #else
 float fogDepth(vec2 world_xz, out vec2 bank) {
 #endif
@@ -82,11 +108,7 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
     // stand in when there is no texture (the host sends none of them with one).
     float carved = 0.0;
 #ifdef FX
-#ifdef MOTION
-    vel = vec2(0.0);
-#else
     vec2 vel = vec2(0.0); // the field's flow in metres per second (GB is uv per second over the window)
-#endif
 #endif
     vec2 fuv = (world_xz - field.xy) * field.zw;
     if (field.z > 0.0 && fuv.x >= 0.0 && fuv.x <= 1.0 && fuv.y >= 0.0 && fuv.y <= 1.0) {
@@ -94,9 +116,15 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
         vec3 d = textureLod(t_disturb, fuv, 0.0).rgb;
         carved = d.r;
         // Bring advection to rest before the field window ends, leaving the carve channel unchanged.
-        vec2 to_edge = min(fuv, 1.0 - fuv);
-        float flow_fade = smoothstep(0.0, 0.05, min(to_edge.x, to_edge.y));
-        vel = (d.gb / max(field.zw, vec2(1e-6))) * flow_fade;
+#ifdef MOTION
+        if (fx_flow.x > 0.0) {
+#endif
+            vec2 to_edge = min(fuv, 1.0 - fuv);
+            float flow_fade = smoothstep(0.0, 0.05, min(to_edge.x, to_edge.y));
+            vel = (d.gb / max(field.zw, vec2(1e-6))) * flow_fade;
+#ifdef MOTION
+        }
+#endif
 #else
         carved = textureLod(t_disturb, fuv, 0.0).r;
 #endif
@@ -108,30 +136,14 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
         carved = max(carved, c.w * (1.0 - smoothstep(0.0, max(c.z, 1e-3), distance(world_xz, c.xy))));
     }
 #ifdef MOTION
-    vec2 p = world_xz * look.z;
-#ifdef FX
-    vec2 second = p * 1.7 + drift.zw;
-    if (fx_motion.x > 0.0) {
-        // Each displacement component depends on the other axis. Local shear changes sign across
-        // the bank and through time, without adding a scroll to the world's noise coordinates.
-        second += sin(world_xz.yx * 1.13 + fx_motion.zw) * (fx_motion.x * look.z * 1.7);
+    motionOffsets(vel, curl, offset_a, offset_b, weight);
+    vec2 p = (world_xz - (weight >= 1.0 ? offset_b : offset_a)) * look.z;
+    vec2 layers = hillSamples(p);
+    if (weight > 0.0 && weight < 1.0 && any(notEqual(offset_a, offset_b))) {
+        layers = mix(layers, hillSamples((world_xz - offset_b) * look.z), weight);
     }
-    float n1, n2;
-    if (hasFlow(vel)) {
-        // Two phases offset by half a period, cross-faded as one resets (a flow map): the noise is carried along the flow.
-        vec2 oa = flowOffset(vel, fx_phase.x) * look.z;
-        vec2 ob = flowOffset(vel, fx_phase.y) * look.z;
-        n1 = mix(noiseAt(p + drift.xy - oa), noiseAt(p + drift.xy - ob), fx_flow.w);
-        n2 = mix(noiseAt(second - oa * 1.7), noiseAt(second - ob * 1.7), fx_flow.w);
-    } else {
-        n1 = noiseAt(p + drift.xy);
-        n2 = noiseAt(second);
-    }
-#else
-    float n1 = noiseAt(p + drift.xy);
-    float n2 = noiseAt(p * 1.7 + drift.zw);
-#endif
-    float hills = smoothstep(0.2, 0.8, n1 * 0.6 + n2 * 0.4);
+    float n1 = layers.x;
+    float hills = smoothstep(0.2, 0.8, layers.x * 0.6 + layers.y * 0.4);
 #else
     vec2 p = world_xz * look.z;
 #ifdef FX
@@ -151,7 +163,13 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
 #endif
     float hills = smoothstep(0.2, 0.8, n);
 #endif
+#ifdef MOTION
+    // Coverage changes more slowly than the hills because its world scale is lower.
+    vec2 coverage_xz = world_xz - curl * mix(fx_motion.z, fx_motion.w, weight);
+    float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(coverage_xz * look.w + cover.xy));
+#else
     float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(world_xz * look.w + cover.xy));
+#endif
     float edge = 1.0 - smoothstep(disc.z - max(disc.w, 1e-3), disc.z, distance(world_xz, disc.xy));
     float uncut = clamp(1.0 - carved, 0.0, 2.0) * edge;
 #ifdef MOTION
@@ -160,16 +178,18 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
     bank = vec2(uncut, carved);
 #endif
     float amount = uncut * coverage;
+#ifdef MOTION
+    // The dense lip can be bright and full without a steep enough crest to fold the raster proxy.
+    if (fx_detail_wind_and_carve.z > 0.0 && carved < 0.0) {
+        amount = (1.0 - 0.45 * max(carved, -1.0)) * edge * coverage;
+    }
+#endif
     return look.x * amount * mix(0.4, 1.2, hills);
 }
 
+#ifndef MOTION
 float fogDepth(vec2 world_xz) {
-#ifdef MOTION
-    vec3 bank;
-    vec2 vel;
-    return fogDepth(world_xz, bank, vel);
-#else
     vec2 unused;
     return fogDepth(world_xz, unused);
-#endif
 }
+#endif

@@ -6,6 +6,9 @@
 // at its top. The fog is lit like a rough surface (a wrapped Lambert of the sun with its cascaded shadow plus the ambient, SHADOW)
 // mixed with its own colour by `lighting`. Output is encoded like the scene's (misc.x).
 layout(location=0) in vec3 v_world;
+#ifdef MOTION
+layout(location=1) in vec2 v_curl;
+#endif
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_noise;
 layout(set=2,binding=1) uniform sampler2D t_disturb;
@@ -240,16 +243,22 @@ float ditherAlpha(float alpha) {
 
 void main() {
 #ifdef MOTION
-    float e = grid.z / grid.w;
     vec2 xz = v_world.xz;
-    vec3 b0, b1, b2, b3;
-    vec2 v0, v1, v2, v3;
-    float d0 = fogDepth(xz + vec2(e, 0.0), b0, v0);
-    float d1 = fogDepth(xz - vec2(e, 0.0), b1, v1);
-    float d2 = fogDepth(xz + vec2(0.0, e), b2, v2);
-    float d3 = fogDepth(xz - vec2(0.0, e), b3, v3);
-    vec3 bank = (b0 + b1 + b2 + b3) * 0.25;
-    float layer = (d0 + d1 + d2 + d3) * 0.25;
+    vec3 bank;
+    vec2 offset_a, offset_b;
+    float weight;
+    float layer = fogDepth(xz, v_curl, bank, offset_a, offset_b, weight);
+    // Recover the world-space slope from the pixel quad before any discard. This avoids evaluating the
+    // complete flow map another three times, and preserves the small ridges that the vertex grid misses.
+    vec2 dx = dFdx(xz);
+    vec2 dy = dFdy(xz);
+    float dhx = dFdx(layer);
+    float dhy = dFdy(layer);
+    float det = dx.x * dy.y - dx.y * dy.x;
+    vec2 slope = (vec2(dy.y, -dy.x) * dhx + vec2(-dx.y, dx.x) * dhy)
+               * sign(det) / max(abs(det), 1e-8);
+    vec3 n = normalize(vec3(-clamp(slope.x, -2.0, 2.0), 1.0, -clamp(slope.y, -2.0, 2.0)));
+    if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
 #else
     float e = grid.z / grid.w;
     vec2 xz = v_world.xz;
@@ -260,11 +269,11 @@ void main() {
     float d3 = fogDepth(xz - vec2(0.0, e), b3);
     vec2 bank = (b0 + b1 + b2 + b3) * 0.25;
     float layer = (d0 + d1 + d2 + d3) * 0.25;
-#endif
     if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
     float hx = clamp(d0 - d1, -4.0 * e, 4.0 * e);
     float hz = clamp(d2 - d3, -4.0 * e, 4.0 * e);
     vec3 n = normalize(vec3(-hx, 2.0 * e, -hz));
+#endif
 
     // The scene behind the fog, along the view ray.
     bool ortho = eye.w > 0.5;
@@ -283,8 +292,12 @@ void main() {
     vec3 surface = v_world;
     float density = tint.a;
 #ifdef MOTION
-    if (fx_detail_wind_and_carve.z > 0.0 && bank.y > 0.0) {
-        density *= pow(max(1.0 - bank.y, 0.0), fx_detail_wind_and_carve.z);
+    float lip = 0.0;
+    float lip_crease = 1.0;
+    float curl_shade = 1.0;
+    if (fx_detail_wind_and_carve.z > 0.0) {
+        if (bank.y > 0.0) density *= pow(max(1.0 - bank.y, 0.0), fx_detail_wind_and_carve.z);
+        lip = smoothstep(0.025, 0.48, -bank.y);
     }
 #endif
     float crease = 1.0;
@@ -294,38 +307,35 @@ void main() {
         float macro_layer = layer;
         float cover = clamp(layer / max(look.x, 0.001), 0.0, 1.0);
         float edge = 1.0 - smoothstep(0.28, 0.78, cover);
-        bool sample_billows = (cover > 0.0 || (detail.w > 0.0 && bank.x > 0.0)) && (detail.x > 0.0 || detail.y > 0.0);
-        bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
 #ifdef MOTION
-        vec2 local_a = local;
-        vec2 warp_xz = xz;
-#ifdef FX
-        vec2 local_b = local;
-        float warp_b = 0.0;
-        // Reuse the field reads already made for the height normal. The offset moves the entire sampled
-        // pattern, including the tilted slice and its warp, and samples each phase before blending.
-        vec2 vel = (v0 + v1 + v2 + v3) * 0.25;
-        bool advect = fx_motion.y > 0.5 && (sample_billows || sample_ribbons) && hasFlow(vel);
-        if (advect) {
-            vec2 offset_a = flowOffset(vel, fx_phase.x);
-            vec2 offset_b = flowOffset(vel, fx_phase.y);
-            local_a -= offset_a;
-            warp_xz -= offset_a;
-            local_b -= offset_b;
-            warp_b = sliceWarp(xz - offset_b);
-        }
+        edge = max(edge, lip * 0.62);
 #endif
-        // Both planes share a world-space tap with a period of 8 times the golden ratio.
-        float warp_a = (sample_billows || sample_ribbons) ? sliceWarp(warp_xz) : 0.0;
+        bool sample_billows = (cover > 0.0 || (detail.w > 0.0 && bank.x > 0.0)) && (detail.x > 0.0 || detail.y > 0.0);
+#ifdef MOTION
+        // Blend the small idle displacements into a shared detail anchor. Field advection still samples
+        // both phases independently, so a strong local flow can wrap without smearing the atlas.
+        vec2 idle_a = v_curl * fx_motion.z;
+        vec2 idle_b = v_curl * fx_motion.w;
+        vec2 idle = mix(idle_a, idle_b, weight);
+        offset_a = fx_motion.y > 0.5 ? offset_a - idle_a : vec2(0.0);
+        offset_b = fx_motion.y > 0.5 ? offset_b - idle_b : vec2(0.0);
+        vec2 flow_anchor = mix(offset_a, offset_b, weight);
+        // Let advected filaments show through the lip while the disturbed fog is still moving.
+        float curl = smoothstep(0.035, 0.38, length(flow_anchor));
+        edge = max(edge, curl * 0.65);
+        bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
+        vec2 local_a = local - idle - (weight >= 1.0 ? offset_b : offset_a);
+        vec2 local_b = local - idle - offset_b;
+        bool blend = weight > 0.0 && weight < 1.0 && any(notEqual(offset_a, offset_b));
+        // The low-frequency slice warp is shared across the two phases.
+        float warp_a = (sample_billows || sample_ribbons) ? sliceWarp(xz - idle - flow_anchor) : 0.0;
         if (sample_billows) {
             vec3 billow = billowAt(local_a, warp_a);
-#ifdef FX
-            if (advect) billow = mix(billow, billowAt(local_b, warp_b), fx_flow.w);
-#endif
+            if (blend) billow = mix(billow, billowAt(local_b, warp_a), weight);
             float lobe = billow.r;
 #ifdef FX
             // Anchor the broad body to the primary hill while the atlas changes the fine surface.
-            if (fx_motion.x > 0.0) lobe = mix(lobe, bank.z, 0.65);
+            if (fx_motion.x > 0.0) lobe = mix(lobe, bank.z, 0.72 * (1.0 - lip));
 #endif
             float swell = smoothstep(0.17, 0.83, lobe);
             layer *= 1.0 + detail.x * (swell - 0.5) * 1.1;
@@ -337,14 +347,15 @@ void main() {
         }
         if (sample_ribbons) {
             float strand = strandAt(local_a, warp_a);
-#ifdef FX
-            if (advect) strand = mix(strand, strandAt(local_b, warp_b), fx_flow.w);
-#endif
+            if (blend) strand = mix(strand, strandAt(local_b, warp_a), weight);
+            lip_crease = mix(1.0, 0.68 + 0.5 * smoothstep(0.24, 0.65, strand), lip);
+            curl_shade = 1.0 - 0.58 * curl * smoothstep(0.38, 0.68, strand);
             layer *= 1.0 - detail.z * edge * smoothstep(0.36, 0.59, strand);
             streamer = detail.w * clamp(bank.x, 0.0, 1.0) * edge * smoothstep(0.48, 0.78, strand);
             layer += look.x * 0.36 * streamer;
         }
 #else
+        bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
         // Both planes share a stationary world-space tap with a period of 8 times the golden ratio.
         float slice_warp = (sample_billows || sample_ribbons) ? 0.3 * noiseAt(xz / (8.0 * 1.618034) + vec2(0.1237, 0.3891)) : 0.0;
         if (sample_billows) {
@@ -366,6 +377,9 @@ void main() {
         }
 #endif
         // Move the effective top along the same pixel's ray. The original mesh remains the raster proxy.
+#ifdef MOTION
+        macro_layer = v_world.y - look.y - 0.02;
+#endif
         float shift = (macro_layer - layer) / descent * smoothstep(0.02, 0.22, -dir.y);
         surface += dir * shift;
         frag_depth += shift * forward_cos;
@@ -411,6 +425,9 @@ void main() {
     vec3 ambient = mix(ground.rgb, sky.rgb, n.y * 0.5 + 0.5);
     vec3 c = tint.rgb * shading.x * (sun_light + ambient) + tint.rgb * (1.0 - shading.x);
     if (detail.y > 0.0) c *= crease;
+#ifdef MOTION
+    c *= (1.0 + 0.62 * lip) * lip_crease * curl_shade;
+#endif
 #ifdef FX
     int n_lights = min(int(fx_phase.z), 16);
 #ifdef SHAFTS

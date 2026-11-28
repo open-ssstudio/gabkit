@@ -5,6 +5,9 @@
 // or, for a resolution without one, non-indexed with 6 vertices a quad (the quad and its corner from gl_VertexIndex). The mesh is
 // centred on the player, snapped to a texel by the CPU.
 layout(location=0) out vec3 v_world;
+#ifdef MOTION
+layout(location=1) out vec2 v_curl;
+#endif
 layout(set=0,binding=0) uniform sampler2D t_noise;
 layout(set=0,binding=1) uniform sampler2D t_disturb;
 #define GFOG_UBO_SET 1
@@ -27,7 +30,15 @@ void main() {
     }
     vec2 xz = grid.xy + (cell / grid.w - 0.5) * grid.z;
     // A small lift keeps a cleared surface from z-fighting with the ground.
+#ifdef MOTION
+    v_curl = fx_motion.x > 0.0 ? idleCurl(xz) : vec2(0.0);
+    vec3 bank;
+    vec2 offset_a, offset_b;
+    float weight;
+    vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz, v_curl, bank, offset_a, offset_b, weight), xz.y);
+#else
     vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz), xz.y);
+#endif
     v_world = world;
     gl_Position = view_proj * vec4(world, 1.0);
 }

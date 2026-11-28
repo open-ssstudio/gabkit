@@ -46,7 +46,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -374,6 +374,7 @@ fn gfRefPitch(t: f32) f32 {
 }
 
 const FogMotion = enum { none, idle, push, wake, curls };
+const FogMotionCost = enum { full, before, hills_only };
 
 fn wakeHero(t: f32) HeroPath {
     const travel = std.math.clamp(t - 0.5, 0, 3.75);
@@ -417,7 +418,8 @@ const Demo = struct {
     gf_ref: bool = false,
     gf_dense: bool = false,
     gf_motion: FogMotion = .none,
-    gf_motion_before: bool = false,
+    gf_motion_cost: FogMotionCost = .full,
+    gf_motion_close: bool = false,
     gf_seed: u32 = gf_seed,
     gf_list: []gpu.Instance3d = &.{},
     gf_count: usize = 0,
@@ -587,11 +589,18 @@ const Demo = struct {
                 // The Godot orbit view: a spring arm 8 m long on a pivot 1 m above the player, fov 50.
                 const hero = gfRefHero(d.time);
                 const fixed = d.gf_motion != .none;
-                const t0 = if (fixed) Vec3.init(0, 0.45, 0) else Vec3.init(hero.x, 1.0, hero.z);
+                const t0 = if (d.gf_motion_close) switch (d.gf_motion) {
+                    .wake => blk: {
+                        const walker = wakeHero(d.time);
+                        break :blk Vec3.init(walker.x - 0.7, 0.52, walker.z);
+                    },
+                    .curls => Vec3.init(0.38, 0.48, -0.32),
+                    else => Vec3.init(0, 0.50, 0),
+                } else if (fixed) Vec3.init(0, 0.45, 0) else Vec3.init(hero.x, 1.0, hero.z);
                 const pitch = d.gf_over.pitch orelse if (fixed) 0.68 else gfRefPitch(d.time);
                 const yaw = d.gf_over.yaw orelse if (fixed) 0.25 else 0.8 + d.time * 0.22;
                 var cam = g3.Camera.perspective(50.0 * std.math.pi / 180.0, d.aspect, 0.1, 100, .metal);
-                const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(8).add(t0);
+                const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(if (d.gf_motion_close) 4.1 else 8).add(t0);
                 cam.lookAt(eye, t0, Vec3.unit_y);
                 return cam;
             }
@@ -889,15 +898,11 @@ const Demo = struct {
         f.time = t;
         f.shadows = d.gf_over.sun_lit;
         f.seed = d.gf_seed;
-        if (d.gf_motion_before) {
-            const defaults: env3d.GroundFog3d = .{};
-            f.wind = defaults.wind;
-            f.coverage_drift = defaults.coverage_drift;
-            f.morph_speed = defaults.morph_speed;
-            f.flow = 0;
+        if (d.gf_motion_close) f.radius = 14;
+        if (d.gf_motion_cost != .full) {
             f.idle_morph = 0;
             f.detail_flow = false;
-            f.carve_density_power = 0;
+            if (d.gf_motion_cost == .before) f.flow = 0;
         }
         if (d.thick) |*thick| {
             const field3d = d.sceneField().?;
@@ -1075,18 +1080,18 @@ const Demo = struct {
                     .reach = 1.45,
                     .life = 0.27,
                     .speed = 4.8,
-                    .width = 0.28,
-                    .pile = 0.55,
-                    .spin = if (d.gf_motion_before) 0 else 0.45,
+                    .width = 0.36,
+                    .pile = 0.9,
+                    .spin = 0.62,
                 } else .{
-                    .center = .{ 0.9, 0.35 },
-                    .radius = 0.3,
-                    .reach = 0.55,
-                    .life = 0.23,
-                    .speed = 3.8,
-                    .width = 0.27,
-                    .pile = 0.45,
-                    .spin = if (d.gf_motion_before) 0 else 0.95,
+                    .center = .{ 0.9, -0.65 },
+                    .radius = 0.24,
+                    .reach = 0.48,
+                    .life = 0.26,
+                    .speed = 3.7,
+                    .width = 0.23,
+                    .pile = 0.40,
+                    .spin = 1,
                 });
                 return;
             }
@@ -1570,7 +1575,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var ground_ref = false;
     var ground_dense = false;
     var fog_motion: FogMotion = .none;
-    var fog_motion_before = false;
+    var fog_motion_cost: FogMotionCost = .full;
+    var fog_motion_close = false;
     var ground_unindexed = false;
     var ground_seed: u32 = gf_seed;
     var seed_given = false;
@@ -1689,7 +1695,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             i += 1;
             fog_motion = std.meta.stringToEnum(FogMotion, args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--fog-motion-before")) {
-            fog_motion_before = true;
+            if (fog_motion_cost != .full) return error.InvalidArguments;
+            fog_motion_cost = .before;
+        } else if (std.mem.eql(u8, arg, "--fog-motion-hills-only")) {
+            if (fog_motion_cost != .full) return error.InvalidArguments;
+            fog_motion_cost = .hills_only;
+        } else if (std.mem.eql(u8, arg, "--fog-motion-close")) {
+            fog_motion_close = true;
         } else if (std.mem.eql(u8, arg, "--seed") and has_value) {
             i += 1;
             ground_seed = try std.fmt.parseInt(u32, args[i], 10);
@@ -1712,7 +1724,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const water_fog = water and (ground or shafts);
     if (no_water and !water) return error.InvalidArguments;
     if (ground_dense and (!ground_ref or rain or water)) return error.InvalidArguments;
-    if ((fog_motion != .none or fog_motion_before) and !ground_dense) return error.InvalidArguments;
+    if ((fog_motion != .none or fog_motion_cost != .full) and !ground_dense) return error.InvalidArguments;
+    if (fog_motion_close and fog_motion == .none) return error.InvalidArguments;
     if (field_on and fog_motion == .idle) return error.InvalidArguments;
     if (water) {
         if (dof == .lens) return error.InvalidArguments;
@@ -1766,7 +1779,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer drawer.deinit();
     // The check renders small (CI runs it on a software rasteriser); the others at the real size.
     const small = chosen == .check;
-    const review_video = fog_motion != .none and chosen == .video;
+    const review_video = fog_motion != .none and chosen == .video and !fog_motion_close;
     const w: u32 = if (small) 640 else if (review_video) 960 else full_w;
     const h: u32 = if (small) 360 else if (review_video) 540 else full_h;
     var target = try gpu.Offscreen.init(device, w, h);
@@ -1803,10 +1816,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.canvas_h = @floatFromInt(h);
     if (ground_ref and fog_motion != .idle) field_on = true;
     if (field_on) {
+        var dense_params: env3d.FieldParams3d = .denseBank();
+        if (fog_motion_cost != .full) dense_params.rim_refill = 0;
         demo.field = try env3d.Field3d.init(a, &drawer, .{
-            .size = if (thick) thick_size else if (showcase) 40 else if (ground_ref) gf_ref_field_size else field_size,
+            .size = if (thick) thick_size else if (showcase) 40 else if (ground_dense) 24 else if (ground_ref) gf_ref_field_size else field_size,
             .crowd_capacity = if (thick and !thick_plain) thick_capacity else 0,
-            .params = if (thick) thick_field_params else if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_dense and !fog_motion_before) .denseBank() else if (ground_ref) gf_ref_field_params else .{},
+            .params = if (thick) thick_field_params else if (showcase) .{ .refill = 0.15, .vorticity = 2 } else if (ground_dense) dense_params else if (ground_ref) gf_ref_field_params else .{},
             .resolution = field_res,
             .debug_view = field_debug or chosen == .check,
         });
@@ -1817,7 +1832,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.gf_ref = ground_ref;
     demo.gf_dense = ground_dense;
     demo.gf_motion = fog_motion;
-    demo.gf_motion_before = fog_motion_before;
+    demo.gf_motion_cost = fog_motion_cost;
+    demo.gf_motion_close = fog_motion_close;
     demo.gf_seed = if (ground_ref and !seed_given) 0 else ground_seed;
     if (ground and (!rain or thick)) try demo.setGroundFog(iso);
     demo.gf_rain = ground and rain;
@@ -1841,7 +1857,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (thick) try drawer.prepareLights(.{ .shadows = demo.thick.?.shadows(), .skinned = true, .vat = true });
     if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
     if (ground) {
-        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .motion = ground_dense and !fog_motion_before, .shafts = shafts, .detail = ground_dense, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} });
+        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .motion = ground_dense, .shafts = shafts, .detail = ground_dense, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} });
         try demo.gfx.listenFormats();
     }
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
@@ -2369,6 +2385,8 @@ fn checkFog(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, d
 fn benchField(drawer: *gpu.Drawer, demo: *Demo, frames: usize) !void {
     const a = demo.a;
     const f = &demo.field.?;
+    // The whole-frame benchmark rewinds to t = 0 after the field-only run.
+    defer f.reset();
     const tiny = try gpu.Offscreen.init(drawer.device, 16, 16);
     defer tiny.deinit();
     const with = try a.alloc(u64, frames);
@@ -2873,6 +2891,8 @@ fn meanLuma(px: []const u8) f64 {
 const GroundShot = struct { t: f32, off: bool = false, sun_lit: bool = true, carve: bool = true, carver: ?[2]f32 = null, field: ?gpu.Texture = null, pitch: ?f32 = null, yaw: ?f32 = null };
 
 fn groundShot(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, shot: GroundShot) !void {
+    // Compare independent shots; repeated renders would otherwise accumulate the reference hero's carve.
+    if (demo.gf_ref) if (demo.field) |*sim| sim.reset();
     demo.effects_off = shot.off;
     demo.gf_over = .{ .pitch = shot.pitch, .yaw = shot.yaw, .sun_lit = shot.sun_lit, .carve_lantern = shot.carve, .carver = shot.carver, .field = shot.field };
     _ = try drawer.render(target.*, try demo.frame(shot.t));
@@ -3402,8 +3422,10 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
     const stats = drawer.scene3dStats();
     try expect(drawer.hdrActive(), "the HDR world target is active");
-    try expect(demo.gfx.stats(drawer).scenes == 1 and stats.fog_scenes == 0 and stats.distance_fog_scenes == 0, "one ground-fogged scene and no other fog");
-    try expect(stats.skinned == gf_heroes, "the heroes are drawn");
+    const ref = demo.gf_ref;
+    try expect(demo.gfx.stats(drawer).scenes == 1 and stats.fog_scenes == 0, "one ground-fogged scene and no volumetric fog");
+    try expect(stats.distance_fog_scenes == @intFromBool(ref), "only the reference scene has distance fog");
+    try expect(stats.skinned == (if (ref) @as(u32, 1) else gf_heroes), "the heroes are drawn");
     try expect(stats.shadow_views >= 2, "the sun's cascades are rendered");
     // Deterministic, and animated by the time input.
     try groundShot(drawer, target, demo, other, .{ .t = t, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
@@ -3415,6 +3437,13 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     try expect(demo.gfx.stats(drawer).scenes == 0, "off means no fog");
     try expect(pixelHash(px) != pixelHash(off), "the fog changes the picture");
     try expect(meanLuma(px) > meanLuma(off) + 1.0, "the fog brightens the dark floor");
+
+    if (ref) {
+        // The reference scene has its own hero, boxes, fog colours and live field.
+        if (demo.field) |*sim| try expect(sim.stats().steps > 0, "the reference scene steps its interaction field");
+        std.debug.print("crowd-demo reference ground fog check: passed\n", .{});
+        return;
+    }
 
     // The heroes' feet and heads: the fog covers the feet of most of them (the pixel changed), never a head (it did not).
     const submerged = try heroesInFog(drawer, target, demo, px, off, t, view_pitch);

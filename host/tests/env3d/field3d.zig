@@ -77,12 +77,19 @@ const rows = 12;
 const count = cols * rows;
 const spacing = 1.6;
 
-test "rim refill substeps keep the front within one texel per pass" {
+test "rim refill keeps real time at dense and maximum refill rates" {
     var core = field.Core.init(.{ .size = 24, .resolution = 1024, .params = .denseBank() });
-    core.begin(.{ 0, 0 }, dt);
-    try testing.expectEqual(@as(u32, 4), core.step.substeps);
-    try testing.expectApproxEqAbs(@as(f32, dt), core.step.dt * 4, 1e-6);
-    try testing.expect(core.step.dt * core.config.params.rim_refill * 1.4 <= core.texel);
+    const frame_dt: f32 = 1.0 / 30.0;
+    core.begin(.{ 0, 0 }, frame_dt);
+    try testing.expectEqual(@as(u32, 1), core.step.substeps);
+    try testing.expectApproxEqAbs(frame_dt, core.step.dt, 1e-6);
+
+    var fast: field.Params = .denseBank();
+    fast.rim_refill = 50;
+    core = field.Core.init(.{ .size = 24, .resolution = 256, .params = fast });
+    core.begin(.{ 0, 0 }, frame_dt);
+    try testing.expectEqual(@as(u32, 1), core.step.substeps);
+    try testing.expectApproxEqAbs(frame_dt, core.step.dt, 1e-6);
 }
 
 test "a dense bank burst opens quickly and refills from an uneven rim before the centre" {
@@ -120,7 +127,7 @@ test "a dense bank burst opens quickly and refills from an uneven rim before the
                 .life = 0.27,
                 .speed = 4.8,
                 .width = 0.28,
-                .pile = 0.55,
+                // A ring without a pile has a symmetric forcing profile. Only the refill adds noise.
                 .spin = 0.45,
             };
             f.burst(burst);
@@ -144,8 +151,18 @@ test "a dense bank burst opens quickly and refills from an uneven rim before the
             const v = texel(out, f.rect(), world_size, x, z)[0];
             if (check_scrolled) try testing.expectApproxEqAbs(texel(control, fixed.rect(), world_size, x, z)[0], v, 0.015);
             ring += v / probes;
-            least = @min(least, v);
-            most = @max(most, v);
+            // The four rotated texel centres are equidistant from the burst, including on an even grid.
+            if (k % 4 == 0) {
+                const half_texel = @as(f32, world_size) / (2.0 * res);
+                const symmetric = [_][2]f32{
+                    .{ 1.25, half_texel },   .{ -half_texel, 1.25 },
+                    .{ -1.25, -half_texel }, .{ half_texel, -1.25 },
+                };
+                const probe = symmetric[k / 4];
+                const rotated = texel(out, f.rect(), world_size, probe[0], probe[1])[0];
+                least = @min(least, rotated);
+                most = @max(most, rotated);
+            }
         }
         const t = @as(f32, @floatFromInt(i + 1)) * dt;
         if (i == 14) {

@@ -51,7 +51,8 @@ void main() {
     float dt = a.x;
     vec2 px = vec2(d.x);
     vec2 base = uv + c.xy;
-    vec2 vel = prevAt(base).gb;
+    vec4 previous = prevAt(base);
+    vec2 vel = previous.gb;
     vec4 nl = prevAt(base - vec2(px.x, 0.0));
     vec4 nr = prevAt(base + vec2(px.x, 0.0));
     vec4 nd = prevAt(base - vec2(0.0, px.y));
@@ -65,16 +66,16 @@ void main() {
     vec2 l2 = prevAt(base - vec2(2.0 * px.x, 0.0)).gb;
     vec2 u2 = prevAt(base + vec2(0.0, 2.0 * px.y)).gb;
     vec2 d2 = prevAt(base - vec2(0.0, 2.0 * px.y)).gb;
-    vec2 ru = prevAt(base + px).gb;
-    vec2 rd = prevAt(base + vec2(px.x, -px.y)).gb;
-    vec2 lu = prevAt(base + vec2(-px.x, px.y)).gb;
-    vec2 ld = prevAt(base - px).gb;
+    vec3 ru = prevAt(base + px).rgb;
+    vec3 rd = prevAt(base + vec2(px.x, -px.y)).rgb;
+    vec3 lu = prevAt(base + vec2(-px.x, px.y)).rgb;
+    vec3 ld = prevAt(base - px).rgb;
     vec2 inv2 = 1.0 / (2.0 * px);
     float curl = (nr.b - nl.b) * inv2.x - (nu.g - nd.g) * inv2.y;
-    float curl_r = (r2.y - c0.y) * inv2.x - (ru.x - rd.x) * inv2.y;
-    float curl_l = (c0.y - l2.y) * inv2.x - (lu.x - ld.x) * inv2.y;
-    float curl_u = (ru.y - lu.y) * inv2.x - (u2.x - c0.x) * inv2.y;
-    float curl_d = (rd.y - ld.y) * inv2.x - (c0.x - d2.x) * inv2.y;
+    float curl_r = (r2.y - c0.y) * inv2.x - (ru.g - rd.g) * inv2.y;
+    float curl_l = (c0.y - l2.y) * inv2.x - (lu.g - ld.g) * inv2.y;
+    float curl_u = (ru.b - lu.b) * inv2.x - (u2.x - c0.x) * inv2.y;
+    float curl_d = (rd.b - ld.b) * inv2.x - (c0.x - d2.x) * inv2.y;
     // Points toward the stronger eddies; the force spins the flow around them so they do not die out.
     vec2 grad_curl = vec2(abs(curl_r) - abs(curl_l), abs(curl_u) - abs(curl_d));
     vec2 n_curl = grad_curl / max(length(grad_curl), 1e-5);
@@ -95,12 +96,13 @@ void main() {
     float carved = 1.0 - max(h - h * div * dt, 0.0);
     if (rim.z > 0.0 && carved > 0.0) {
         // An upwind step toward adjacent fog. A flat clear interior has no gradient and stays clear until the front reaches it.
-        // Use the taps already read for diffusion. World-space variation stays put even when the field window scrolls.
-        float donor = max(0.0, min(min(sr.r, sl.r), min(su.r, sd.r)));
-        float gradient = max(0.0, here.r - donor);
+        // Reuse the pressure and confinement stencil for the refill flux at this cell.
+        float axis_donor = min(min(nr.r, nl.r), min(nu.r, nd.r));
+        float diagonal_donor = min(min(ru.r, rd.r), min(lu.r, ld.r));
+        float gradient = max(previous.r - axis_donor, (previous.r - diagonal_donor) * 0.70710678);
         if (gradient > 0.0) {
             vec2 world = rim.xy + uv * rim.z;
-            float variation = mix(0.5, 1.4, rimNoise(world));
+            float variation = mix(0.12, 1.95, rimNoise(world));
             carved = max(0.0, carved - min(rim.w * variation, 1.0) * gradient);
         }
     } else {
@@ -146,15 +148,32 @@ void main() {
             vec2 out_dir = (uv - s0.xy) / max(rd0, 1e-5);
             // exp(-x * x), not pow(x, 2): pow of a negative base is undefined (NaN on real drivers), and a NaN stays in the field.
             float ring_x = (rd0 - s1.x) / max(s2.y, 1e-5);
-            float ring = exp(-ring_x * ring_x);
+            float front = ring_x;
+            float crest = 0.5;
+            if (rim.z > 0.0 && s2.z > 0.0 && ring_x > -2.0) {
+                crest = rimNoise(rim.xy + uv * rim.z);
+                front -= 1.8 * (crest - 0.5);
+            }
+            float ring = exp(-front * front);
             vec2 push_dir = out_dir;
             if (s1.z != 0.0) push_dir += vec2(-out_dir.y, out_dir.x) * s1.z;
+            if (rim.z > 0.0) push_dir *= mix(0.65, 1.35, crest);
             v = mix(v, push_dir * s2.w, ring * s1.y * burst_k);
             float inner = rim.z > 0.0 ? 0.78 : 0.4;
             float clear_k = rim.z > 0.0 ? carve_k : burst_k;
             carved = mix(carved, 1.0, (1.0 - sstep(s1.x * inner, s1.x, rd0)) * s1.y * clear_k);
             // A landing poof: the rim also heaps up to -pile (carved < 0 is fog above rest). Off at 0.
-            if (s2.z > 0.0) carved = mix(carved, -s2.z, ring * s1.y * burst_k);
+            if (s2.z > 0.0) {
+                float pile_k = burst_k;
+                float pile_ring = ring;
+                if (rim.z > 0.0 && ring_x > -2.0) {
+                    // Deposit displaced fog just outside the clearing front, with a corrugated crest.
+                    float lip = front - 0.52;
+                    pile_ring = exp(-lip * lip * 1.4);
+                    pile_k = 1.0 - exp(-38.0 * dt);
+                }
+                carved = mix(carved, -s2.z, pile_ring * s1.y * pile_k);
+            }
         }
     }
 

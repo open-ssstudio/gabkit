@@ -1611,44 +1611,61 @@ fn phaseShift(a: *const Shot, b: *const Shot) [2]i32 {
     return shift;
 }
 
+fn changedFogPixels(a: *const Shot, b: *const Shot) usize {
+    var changed: usize = 0;
+    for (0..size * size) |i| {
+        if (@abs(@as(i32, a[i * 4 + 1]) - b[i * 4 + 1]) >= 2) changed += 1;
+    }
+    return changed;
+}
+
 test "dense bank changes shape in place over one second and travels with wind" {
     const rig = try Rig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
     try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .detail = true, .motion = true, .viewport = .{ size, size } });
     const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
-    // Include several lobes so the peak measures motion of the bank as a whole.
     var cam = g3.Camera.ortho(11, 1, 0.1, 100, .metal);
     cam.lookAt(Vec3.init(0, 9, 0), Vec3.zero, Vec3.init(0, 0, -1));
+
     var fog: Fog = .denseBank();
     fog.shadows = false;
+    fog.lighting = 0;
+    fog.self_shading = 0;
+    fog.edge_erosion = 0;
+    fog.wisps = 0;
+    fog.density = 2;
+    // Flatten coverage and hills across this view. The remaining image texture comes from the moving billows.
+    fog.hill_scale = 0.001;
+    fog.coverage_scale = 0.001;
+    fog.coverage_cutoff = 0;
+    fog.coverage_softness = 0.01;
     fog.time = 0.25;
     const before = try shoot(rig, floorScene(cam, &list, fog));
     fog.time += 1;
     const after = try shoot(rig, floorScene(cam, &list, fog));
     const calm = phaseShift(&before, &after);
-    try testing.expect(!sameShot(&before, &after));
+    const changed = changedFogPixels(&before, &after);
     try testing.expect(sameShot(&after, &try shoot(rig, floorScene(cam, &list, fog))));
 
-    fog.wind = .{ 0.08, 0 };
+    fog.wind = .{ 0.0015, 0 };
     fog.time = 0.25;
     const windy_before = try shoot(rig, floorScene(cam, &list, fog));
     fog.time += 1;
     const windy_after = try shoot(rig, floorScene(cam, &list, fog));
     const windy = phaseShift(&windy_before, &windy_after);
-    std.debug.print("dense bank phase shifts in pixels: idle {any}, windy {any}\n", .{ calm, windy });
+    std.debug.print("dense billow phases: idle {any}, windy {any}, {d} changed pixels\n", .{ calm, windy, changed });
+    try testing.expect(changed > size * size / 8);
     try testing.expect(@abs(calm[0]) <= 4 and @abs(calm[1]) <= 4);
     try testing.expect(windy[0] <= -8);
 
     fog.wind = .{ 0, 0 };
+    fog.hill_scale = Fog.denseBank().hill_scale;
     fog.billow_strength = 0;
-    fog.self_shading = 0;
-    fog.edge_erosion = 0;
-    fog.wisps = 0;
-    fog.density = 2;
     fog.time = 0.25;
     const hills = try shoot(rig, floorScene(cam, &list, fog));
     fog.time += 1;
-    try testing.expect(!sameShot(&hills, &try shoot(rig, floorScene(cam, &list, fog))));
+    const evolved = try shoot(rig, floorScene(cam, &list, fog));
+    try testing.expect(changedFogPixels(&hills, &evolved) > size * size / 20);
 }
 
 test "carve extinction makes a partial carve clearer and preserves the intact bank" {
@@ -1674,6 +1691,31 @@ test "carve extinction makes a partial carve clearer and preserves the intact ba
         try testing.expect(@as(u32, at(&thinned, centre, centre)[1]) + 40 < at(&height_only, centre, centre)[1]);
         try testing.expectEqual(at(&height_only, centre + 45, centre), at(&thinned, centre + 45, centre));
     }
+}
+
+test "detail flow translates billows in the direction of a uniform field" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .detail = true, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var cam = g3.Camera.ortho(8, 1, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 9, 0), Vec3.zero, Vec3.init(0, 0, -1));
+    var fog = solidFog();
+    fog.density = 1;
+    fog.hill_scale = 0.001;
+    fog.coverage_scale = 0.001;
+    fog.billow_strength = 1;
+    fog.flow = 1;
+    fog.flow_period = 2;
+    fog.flow_max = 6;
+    fog.time = 1; // Phase a has age 0.5 and weight 1, a single translation of about 1.2 m.
+    fog.field = .{ .texture = try flowTexture(rig, 4, 0), .rect = .{ -50, -50, 50, 50 } };
+    const held = try shoot(rig, floorScene(cam, &list, fog));
+    fog.detail_flow = true;
+    const advected = try shoot(rig, floorScene(cam, &list, fog));
+    const shift = phaseShift(&held, &advected);
+    std.debug.print("uniform field billow phase shift: {any} pixels\n", .{shift});
+    try testing.expect(shift[0] >= 12 and shift[0] <= 24 and @abs(shift[1]) <= 4);
 }
 
 test "detail flow carries the atlas in the velocity of a spinning field burst" {

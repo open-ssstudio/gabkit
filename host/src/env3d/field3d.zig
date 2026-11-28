@@ -80,7 +80,7 @@ pub const Params = struct {
     /// Field settings for a dense ground bank, with quick stamps and a slower return from the rim.
     pub fn denseBank() Params {
         return .{
-            .refill = 2.8,
+            .refill = 1.55,
             .rim_refill = 3.3,
             .damping = 1.25,
             .wave_speed = 0.32,
@@ -240,7 +240,8 @@ fn clampOr(v: f32, fallback: f32, lo: f32, hi: f32) f32 {
     return std.math.clamp(finiteOr(v, fallback), lo, hi);
 }
 
-/// Sim passes a frame may take. A frame longer than `max_substeps * maxStep` (a hitch) is the only one that runs slower than real time.
+/// Sim passes a frame may take. The pressure limit caps simulated time at `max_substeps * maxStep`.
+/// Rim refill saturates its per-pass rate independently.
 pub const max_substeps = 4;
 
 /// The largest dt one sim pass takes: the explicit pressure wave crosses at most half a texel (`wave_speed * dt <= texel / 2`), and
@@ -323,9 +324,7 @@ pub const Core = struct {
         const origin = c.originFor(center);
         const frame_dt = clampOr(dt, 0, 0, 1);
         const p = c.config.params;
-        var stable = maxStep(c.texel, p.wave_speed);
-        // Refill uses one neighbouring texel per pass. The noise can speed the front up by 40%.
-        if (p.rim_refill > 0) stable = @min(stable, c.texel / (1.4 * p.rim_refill));
+        const stable = maxStep(c.texel, p.wave_speed);
         const total = @min(frame_dt, stable * max_substeps);
         const passes: u32 = if (total <= 0) 1 else @min(max_substeps, @as(u32, @intFromFloat(@ceil(total / stable))));
         var step: Step = .{ .origin = origin, .frame_dt = frame_dt, .dt = total / @as(f32, @floatFromInt(passes)), .substeps = passes };
