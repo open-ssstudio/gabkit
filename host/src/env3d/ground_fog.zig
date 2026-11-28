@@ -124,6 +124,9 @@ pub const GroundFog3d = struct {
     idle_morph: f32 = 0,
     /// When flow is enabled, carry billows, erosion and wisps with the field's two-phase flow map.
     detail_flow: bool = false,
+    /// For a positive carve, multiply density by the remaining height fraction raised to this power (0 to 8).
+    /// Zero uses the height change alone.
+    carve_density_power: f32 = 0,
     /// Relative height and density variation of the billows (0 to 1). Their churn follows `morph_speed`.
     billow_strength: f32 = 0,
     /// Directional lighting of the billows and occlusion in their creases (0 to 1).
@@ -162,6 +165,7 @@ pub const GroundFog3d = struct {
             .flow_period = 1.9,
             .flow_max = 1.4,
             .detail_flow = true,
+            .carve_density_power = 5.5,
             .billow_strength = 0.7,
             .self_shading = 0.85,
             .edge_erosion = 0.7,
@@ -204,6 +208,7 @@ pub const GroundFog3d = struct {
         f.flow_period = std.math.clamp(finiteOrDefault(f.flow_period, d.flow_period), 0.2, 30);
         f.flow_max = std.math.clamp(finiteOrDefault(f.flow_max, d.flow_max), 0.01, 20);
         f.idle_morph = std.math.clamp(finiteOrDefault(f.idle_morph, d.idle_morph), 0, 3);
+        f.carve_density_power = std.math.clamp(finiteOrDefault(f.carve_density_power, d.carve_density_power), 0, 8);
         inline for (.{ "billow_strength", "self_shading", "edge_erosion", "wisps", "light_bowls", "alpha_dither" }) |name| {
             @field(f, name) = std.math.clamp(finiteOrDefault(@field(f, name), 0), 0, 1);
         }
@@ -243,7 +248,7 @@ pub const GroundFogHint = struct {
     /// Whether scenes will use flow or fog lighting (`GroundFog3d.flow`, `light_diffuse`, `light_glow`, `light_bowls`): their pipelines are
     /// built now too (with the sun-shadow one when `shadows`). Without it they are built by the first frame that needs them, at the frame boundary.
     fx: bool = false,
-    /// Also prewarm the variants for `idle_morph` and `detail_flow`, including the motion shafts variant when `shafts` is set.
+    /// Also prewarm the variants for `idle_morph`, `detail_flow` and `carve_density_power`, including shafts when requested.
     motion: bool = false,
     /// Pre-warm the variant for `GroundFog3d.light_shadows > 0` and its FX fallback (FX-lit also when `shadows` is true).
     shafts: bool = false,
@@ -304,7 +309,7 @@ const FxBlock = extern struct {
 const UniformFx = extern struct { base: Uniform, fx: FxBlock };
 const MotionBlock = extern struct {
     idle_flow: [4]f32 = @splat(0),
-    detail_wind: [4]f32 = @splat(0),
+    detail_wind_and_carve: [4]f32 = @splat(0),
 };
 const UniformMotion = extern struct { fx: UniformFx, motion: MotionBlock };
 const max_shaft_lights = 4;
@@ -531,7 +536,11 @@ fn fogLight(l: *const hooks.Light, tint: [3]f32) FogLight {
 
 /// Whether a scene with these (sanitised) settings draws through the FX pipelines.
 pub fn fxActive(f: GroundFog3d, has_field: bool, picked: u32) bool {
-    return f.idle_morph > 0 or (f.flow > 0 and has_field) or ((f.light_diffuse > 0 or f.light_glow > 0 or f.light_bowls > 0) and picked > 0);
+    return f.idle_morph > 0 or carveThinning(f, has_field) or (f.flow > 0 and has_field) or ((f.light_diffuse > 0 or f.light_glow > 0 or f.light_bowls > 0) and picked > 0);
+}
+
+fn carveThinning(f: GroundFog3d, has_field: bool) bool {
+    return f.carve_density_power > 0 and (has_field or f.carver_count > 0);
 }
 
 pub const gfog_noise_size = 256;
@@ -996,7 +1005,7 @@ pub const GroundFogEffect = struct {
         // accept can see the sun direction. The cascade count is available on the lit pass at draw.
         const may_use_shafts = p.lit and f.light_shadows > 0 and (shaft_pick.count > 0 or rec.shadows);
         rec.fx = fxActive(f, rec.field != null, pick.count);
-        rec.motion = f.idle_morph > 0 or (f.detail_flow and f.flow > 0 and rec.field != null and spatial_detail);
+        rec.motion = f.idle_morph > 0 or carveThinning(f, rec.field != null) or (f.detail_flow and f.flow > 0 and rec.field != null and spatial_detail);
         try out.put(rec);
         const plain: u3 = if (p.lit and rec.shadows) 1 else 0;
         g.mask |= @as(u8, 1) << plain;
@@ -1020,14 +1029,15 @@ pub const GroundFogEffect = struct {
         if (rec.motion) {
             var motion: MotionBlock = .{};
             motion.idle_flow[1] = if (f.detail_flow) 1 else 0;
+            motion.detail_wind_and_carve[2] = f.carve_density_power;
             if (f.idle_morph > 0) {
                 motion.idle_flow[0] = f.idle_morph;
                 motion.idle_flow[2] = @floatCast(@mod(t * 0.31 + seed * 0.2981 + detail_wind_z * 1.13 / std.math.tau, 1) * std.math.tau);
                 motion.idle_flow[3] = @floatCast(@mod(t * 0.23 + seed * 0.6527 + detail_wind_x * 1.13 / std.math.tau, 1) * std.math.tau);
                 // Same world-space period as sliceWarp() in the fragment shader.
                 const warp_period = 8.0 * 1.618034;
-                motion.detail_wind[0] = @floatCast(@mod(detail_wind_x / warp_period, 1));
-                motion.detail_wind[1] = @floatCast(@mod(detail_wind_z / warp_period, 1));
+                motion.detail_wind_and_carve[0] = @floatCast(@mod(detail_wind_x / warp_period, 1));
+                motion.detail_wind_and_carve[1] = @floatCast(@mod(detail_wind_z / warp_period, 1));
             }
             try out.put(motion);
             g.mask |= @as(u8, 1) << (plain + motion_pipeline);

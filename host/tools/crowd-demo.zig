@@ -897,6 +897,7 @@ const Demo = struct {
             f.flow = 0;
             f.idle_morph = 0;
             f.detail_flow = false;
+            f.carve_density_power = 0;
         }
         if (d.thick) |*thick| {
             const field3d = d.sceneField().?;

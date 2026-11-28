@@ -222,7 +222,7 @@ float strandAt(vec2 local, float warp) {
 float sliceWarp(vec2 xz) {
     vec2 uv = xz / (8.0 * 1.618034) + vec2(0.1237, 0.3891);
 #ifdef FX
-    uv += fx_detail_wind.xy;
+    uv += fx_detail_wind_and_carve.xy;
 #endif
     return 0.3 * noiseAt(uv);
 }
@@ -282,6 +282,11 @@ void main() {
     float descent = max(-dir.y, 0.02);
     vec3 surface = v_world;
     float density = tint.a;
+#ifdef MOTION
+    if (fx_detail_wind_and_carve.z > 0.0 && bank.y > 0.0) {
+        density *= pow(max(1.0 - bank.y, 0.0), fx_detail_wind_and_carve.z);
+    }
+#endif
     float crease = 1.0;
     float streamer = 0.0;
     if (any(greaterThan(detail, vec4(0.0)))) {

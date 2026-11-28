@@ -1,4 +1,4 @@
-// GabKit source SHA-256: d1ac79af197b24b9181e8b45d9dbd601b4eab769b7d1cdc5bec0f92bc05987fb
+// GabKit source SHA-256: d19616a52a116f2e8a657a1ce6641b56eb9c75a849c6d6f3ab927da84e2aee26
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -50,7 +50,7 @@ struct Fog
     float4 fx_light;
     float4 fx_lights[48];
     float4 fx_motion;
-    float4 fx_detail_wind;
+    float4 fx_detail_wind_and_carve;
 };
 
 struct main0_out

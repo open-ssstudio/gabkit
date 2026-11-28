@@ -42,7 +42,7 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     vec4 fx_lights[48]; // 16 lights of 3 vec4s: xyz position, w 1 / range; rgb colour * intensity, w spot offset; xyz spot axis, w spot scale (> 0: a spot)
 #ifdef MOTION
     vec4 fx_motion;   // x: idle warp amplitude (m), y: advect detail, zw: idle phases (radians)
-    vec4 fx_detail_wind; // xy: the detail slice warp's wind offset (noise-uv)
+    vec4 fx_detail_wind_and_carve; // xy: the slice warp's wind offset (noise-uv), z: carve density power
 #endif
 #endif
 #ifdef SHAFTS

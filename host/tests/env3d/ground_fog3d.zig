@@ -1651,6 +1651,31 @@ test "dense bank changes shape in place over one second and travels with wind" {
     try testing.expect(!sameShot(&hills, &try shoot(rig, floorScene(cam, &list, fog))));
 }
 
+test "carve extinction makes a partial carve clearer and preserves the intact bank" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const texels: [16][4]u8 = @splat(.{ 166, 0, 0, 255 });
+    const texture = try rig.drawer.loadRgba(std.mem.asBytes(&texels), 4, 4, 16);
+    for ([_]bool{ false, true }) |use_field| {
+        var fog = solidFog();
+        if (use_field) {
+            fog.field = .{ .texture = texture, .rect = .{ -1.5, -1.5, 1.5, 1.5 } };
+        } else {
+            fog.carvers[0] = .{ .x = 0, .z = 0, .radius = 1.5, .strength = 0.65 };
+            fog.carver_count = 1;
+        }
+        const height_only = try shoot(rig, floorScene(topDown(), &list, fog));
+        fog.carve_density_power = Fog.denseBank().carve_density_power;
+        const thinned = try shoot(rig, floorScene(topDown(), &list, fog));
+        const centre = size / 2;
+        try testing.expect(@as(u32, at(&thinned, centre, centre)[1]) + 40 < at(&height_only, centre, centre)[1]);
+        try testing.expectEqual(at(&height_only, centre + 45, centre), at(&thinned, centre + 45, centre));
+    }
+}
+
 test "detail flow carries the atlas in the velocity of a spinning field burst" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
