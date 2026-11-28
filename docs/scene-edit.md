@@ -10,7 +10,7 @@ zig build scene-edit -- --root /path/to/models --check script.zon --shot out.png
 
 You can also run the same step from `host/` with paths relative to that directory. Each `--root` adds a folder tree. Click a `.glb` or `.gltf` to preview it. **Place** adds it at the origin. Drag a file to the viewport to place it on the grid plane. **Return to scene** restores the scene camera after a preview. A skinned asset has a clip dropdown and Play/Pause in the inspector. Placing a previewed asset carries its playback into the new object.
 
-The asset browser indexes the roots at launch. Opening a mesh runs the baker in-process for that file and its referenced textures, with folder defaults and file-specific `<file>.import.zon` settings. The next open checks the source, its settings, and its dependencies for edits. A failed bake reports its diagnostic in the console and retries when the source or its settings change, or when you click **Reload**. A changed asset is used for new previews and placements. Existing scene objects keep the version they were placed with. Use `--cache DIR` to choose the bake cache directory. It defaults to `$XDG_CACHE_HOME/gabkit/scene-edit` or `$HOME/.cache/gabkit/scene-edit`.
+The asset browser indexes the roots at launch. Opening a mesh runs the baker in-process for that file and its referenced textures, with folder defaults and file-specific `<file>.import.zon` settings. The next open checks the source, its settings, and its dependencies for edits. A failed bake reports its diagnostic in the console and retries when the source, a referenced texture, or their import settings change, or when you click **Reload**. Each root shares one on-disk cache of baked objects, and loaded meshes share GPU textures with matching IDs and payloads. Bake settings and baker changes can leave old cache objects on disk. A changed asset is used for new previews and placements. Existing scene objects keep the version they were placed with. Use `--cache DIR` to choose the bake cache directory. It defaults to `$XDG_CACHE_HOME/gabkit/scene-edit` or `$HOME/.cache/gabkit/scene-edit`.
 
 ## Controls
 
@@ -30,7 +30,7 @@ The asset browser indexes the roots at launch. Opening a mesh runs the baker in-
 | Reparent | Drag a hierarchy row into another object or the Scene row. Local TRS is preserved |
 | Undo and redo | Ctrl+Z and Ctrl+Shift+Z, or toolbar buttons |
 
-In the inspector, drag a numeric field to scrub or click it to type. Rotation fields keep each object’s edited Euler XYZ degrees and store a quaternion. Gizmos, undo, redo, and agent edits refresh the displayed angles when they change that quaternion. The gizmo also edits local TRS through the parent transform. World-axis scaling projects onto local axes so the model can stay in TRS form. In 2D, the viewport looks down -Z, move and scale use the XY axes, and rotation uses Z.
+In the inspector, drag a numeric field to scrub or click it to type. Rotation fields keep each object’s edited Euler XYZ degrees and store a quaternion. Undo, redo and duplicate carry the stored angles with the transform. Agent Euler edits store the supplied angles, and a gizmo rotation derives new angles from the result. The gizmo also edits local TRS through the parent transform. World-axis scaling projects onto local axes so the model can stay in TRS form. In 2D, the viewport looks down -Z, move and scale use the XY axes, and rotation uses Z.
 
 ## Preview resss04 and KayKit
 

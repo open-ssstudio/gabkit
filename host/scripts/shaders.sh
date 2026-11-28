@@ -343,6 +343,16 @@ done
   done
   sha256sum ground-fog.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* ground-fog-fx.vert* ground-fog-fx.frag* ground-fog-fx-lit.frag* ground-fog-shafts.frag* field-sim.frag* field-debug.frag* field-crowd.vert* field-crowd.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* water-shore.glsl water-surface.vert* water-surface.frag* water-surface-fog.frag* water-reflect.frag* water-wave.frag* water-source.vert* water-source.frag* > SHA256SUMS
 )
+# The scene editor's private line pipeline has its own SHA256SUMS.
+(
+  cd "$here/tools/scene-edit/shaders"
+  for source in line.vert line.frag; do
+    "$glslang_bin" --target-env vulkan1.0 -V "$source" -o "$source.spv"
+    "$cross_bin" "$source.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$source.msl"
+    sed -i -e "s/[[:blank:]]*$//" -e '${/^$/d;}' "$source.msl"
+  done
+  sha256sum line.vert* line.frag* > SHA256SUMS
+)
 mkdir -p "$work/efk-metal"
 for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
   # Effekseer's sources are already in SDL's SPIR-V layout (scripts/efk-shaders.py). SDL Metal wants storage

@@ -58,9 +58,6 @@ pub const Panels = struct {
     text: kit.TextInput,
     editing: ?Edit = null,
     log: std.ArrayList([]const u8) = .empty,
-    rotation_hints: std.AutoHashMapUnmanaged(model.Id, RotationHint) = .empty,
-
-    const RotationHint = struct { quaternion: [4]f32, degrees: [3]f32 };
     const max_console_lines = 512;
 
     const Edit = union(enum) {
@@ -157,7 +154,6 @@ pub const Panels = struct {
         p.files.deinit(p.a);
         for (p.log.items) |line| p.a.free(line);
         p.log.deinit(p.a);
-        p.rotation_hints.deinit(p.a);
         p.text.deinit();
         p.controls.deinit();
         p.screen.deinit();
@@ -184,12 +180,6 @@ pub const Panels = struct {
         }
         try p.controls.setItems(p.console, p.log.items);
         try p.controls.scrollToIndex(p.console, @intCast(p.log.items.len - 1));
-    }
-
-    pub fn scrollConsole(p: *Panels, point: [2]f32, delta: f32) !bool {
-        if (!(try p.contains(p.console, point))) return false;
-        try p.controls.wheel(point[0], point[1], 0, delta);
-        return true;
     }
 
     fn deviceRect(p: *Panels, id: Id) !g3.Viewport {
@@ -298,7 +288,7 @@ pub const Panels = struct {
         return .{ v.x, v.y, v.z };
     }
 
-    fn xyzw(q: g3.Quat) [4]f32 {
+    pub fn xyzw(q: g3.Quat) [4]f32 {
         return .{ q.x, q.y, q.z, q.w };
     }
 
@@ -311,12 +301,13 @@ pub const Panels = struct {
             .{ .kind = .string, .name = "Name", .value = .{ .string = name }, .read_only = obj == null },
             .{ .kind = .section, .name = "Transform" },
             .{ .kind = .vec3, .name = "Position", .value = .{ .vec3 = xyz(obj_trs.translation) }, .min = -10000, .max = 10000, .step = 0.05, .decimals = 2 },
-            .{ .kind = .rotation, .name = "Rotation °", .value = .{ .rotation = xyzw(obj_trs.rotation) }, .rotation_hint = if (obj) |o| try p.rotationHint(o.id, obj_trs.rotation) else null, .min = -180, .max = 180, .step = 1, .decimals = 1 },
+            .{ .kind = .rotation, .name = "Rotation °", .value = .{ .rotation = xyzw(obj_trs.rotation) }, .min = -180, .max = 180, .step = 1, .decimals = 1 },
             .{ .kind = .vec3, .name = "Scale", .value = .{ .vec3 = xyz(obj_trs.scale) }, .min = -10000, .max = 10000, .step = 0.05, .decimals = 2 },
             .{ .kind = .section, .name = "Mesh" },
             .{ .kind = .asset, .name = "Asset path", .value = .{ .string = path }, .read_only = true },
             .{ .kind = .choice, .name = "Clip", .value = .{ .choice = if (pose) |x| @intCast(x.clip) else 0 }, .items = if (pose) |x| x.items else &.{} },
         };
+        if (obj) |o| p.showRotationHint(o.transform, o.rotation_hint);
         const show_anim = pose != null and pose.?.items.len > 0;
         try p.screen.node(p.find("Workspace/Inspector/Playback")).set(.visible, show_anim);
         const show_grid = obj != null or preview != null;
@@ -329,38 +320,22 @@ pub const Panels = struct {
         try p.controls.setProps(p.grid, p.props[0..if (show_anim) 8 else 7], p.popup);
     }
 
-    fn sameRotation(a: [4]f32, b: [4]f32) bool {
-        var same: bool = true;
-        var opposite: bool = true;
-        for (a, b) |x, y| {
-            same = same and @abs(x - y) <= 1e-6;
-            opposite = opposite and @abs(x + y) <= 1e-6;
-        }
-        return same or opposite;
+    fn showRotationHint(p: *Panels, trs: g3.Trs, hint: ?[3]f32) void {
+        const degrees = hint orelse kit.props.rotationToDegrees(xyzw(trs.rotation));
+        const prop = &p.props[rotation];
+        prop.rotation_hint = degrees;
+        // Agent-supplied angles may extend beyond the normal scrub range.
+        prop.min = @min(-180, degrees[0], degrees[1], degrees[2]);
+        prop.max = @max(180, degrees[0], degrees[1], degrees[2]);
     }
 
-    fn rotationHint(p: *Panels, id: model.Id, rotation_value: g3.Quat) ![3]f32 {
-        const quaternion = xyzw(rotation_value);
-        if (p.rotation_hints.getPtr(id)) |hint| {
-            if (sameRotation(hint.quaternion, quaternion)) return hint.degrees;
-            hint.* = .{ .quaternion = quaternion, .degrees = kit.props.rotationToDegrees(quaternion) };
-            return hint.degrees;
-        }
-        const degrees = kit.props.rotationToDegrees(quaternion);
-        try p.rotation_hints.put(p.a, id, .{ .quaternion = quaternion, .degrees = degrees });
-        return degrees;
+    pub fn rotationHint(p: *const Panels) [3]f32 {
+        const prop = p.props[rotation];
+        return prop.rotation_hint orelse kit.props.rotationToDegrees(prop.value.rotation);
     }
 
-    /// Records the degrees captured by the property controls before converting them to quaternion storage.
-    pub fn rotationEdited(p: *Panels, id: model.Id, rotation_value: g3.Quat) !void {
-        const degrees = p.props[rotation].rotation_hint orelse kit.props.rotationToDegrees(xyzw(rotation_value));
-        try p.rotation_hints.put(p.a, id, .{ .quaternion = xyzw(rotation_value), .degrees = degrees });
-        p.props[rotation].rotation_hint = degrees;
-    }
-
-    pub fn transformValues(p: *Panels, id: model.Id, trs: g3.Trs) !void {
-        const degrees = try p.rotationHint(id, trs.rotation);
-        p.props[rotation].rotation_hint = degrees;
+    pub fn transformValues(p: *Panels, trs: g3.Trs, hint: ?[3]f32) !void {
+        p.showRotationHint(trs, hint);
         try p.controls.setPropValue(p.grid, position, .{ .vec3 = xyz(trs.translation) });
         try p.controls.setPropValue(p.grid, rotation, .{ .rotation = xyzw(trs.rotation) });
         try p.controls.setPropValue(p.grid, scale, .{ .vec3 = xyz(trs.scale) });
@@ -431,7 +406,7 @@ pub const Panels = struct {
         }
         const value = switch (prop.value) {
             .vec3 => |v| v[field],
-            .rotation => |q| (prop.rotation_hint orelse kit.props.rotationToDegrees(q))[field],
+            .rotation => p.rotationHint()[field],
             else => return,
         };
         var name: [12]u8 = undefined;
@@ -446,17 +421,13 @@ pub const Panels = struct {
         try p.beginText(.{ .snap = i }, p.snap_nodes[i], try std.fmt.bufPrint(&buf, "{d:.2}", .{value}));
     }
 
-    pub fn numeric(p: *Panels, id: model.Id, index: u32, field: u32, n: f32) !Value {
+    pub fn numeric(p: *Panels, index: u32, field: u32, n: f32) Value {
         const prop = p.props[index];
         const value = std.math.clamp(n, prop.min, prop.max);
         if (prop.kind == .rotation) {
-            const quaternion = prop.value.rotation;
-            const degrees = try p.rotationHint(id, .{ .x = quaternion[0], .y = quaternion[1], .z = quaternion[2], .w = quaternion[3] });
-            const edited = kit.props.editRotationDegrees(degrees, field, value);
-            const result = kit.props.rotationFromDegrees(edited);
-            try p.rotation_hints.put(p.a, id, .{ .quaternion = result, .degrees = edited });
+            const edited = kit.props.editRotationDegrees(p.rotationHint(), field, value);
             p.props[index].rotation_hint = edited;
-            return .{ .rotation = result };
+            return .{ .rotation = kit.props.rotationFromDegrees(edited) };
         }
         var xyz_ = prop.value.vec3;
         xyz_[field] = value;

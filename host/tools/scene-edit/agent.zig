@@ -77,7 +77,7 @@ pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void
             var arena: std.heap.ArenaAllocator = .init(a);
             defer arena.deinit();
             const t = try parse(Transform, arena.allocator(), args);
-            try editor.model.setTransform(obj.id, t.apply(obj.transform));
+            try editor.model.setTransform(obj.id, t.apply(obj.transform), t.rotation orelse obj.rotation_hint);
             try editor.inspector();
         }
         fn undo(ud: ?*anyopaque, _: []const u8) !void {
@@ -152,6 +152,25 @@ pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void
                 return error.TransformMismatch;
             }
         }
+        fn expectRotationFields(ud: ?*anyopaque, args: []const u8) !void {
+            const editor = window(ud);
+            const panels = &editor.panels;
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            const degrees = try parse([3]f32, arena.allocator(), args);
+            const row = panels.controls.propRowNode(panels.grid, @TypeOf(panels.*).rotation) orelse return error.NoRotationRow;
+            const paths = [_][]const u8{ "Num1/Value", "Num2/Value", "Num3/Value" };
+            for (degrees, paths) |expected, path| {
+                const node = panels.screen.runtime.findFrom(row, path) orelse return error.NoRotationField;
+                const text = host.agent.Agent.textOfId(.{ .screen = &panels.screen, .id = node }) orelse return error.NoRotationText;
+                var buf: [24]u8 = undefined;
+                const want = try std.fmt.bufPrint(&buf, "{d:.1}", .{expected});
+                if (!std.mem.eql(u8, text, want)) {
+                    std.debug.print("scene-edit {s} displays {s}, expected {s}\n", .{ path, text, want });
+                    return error.RotationDisplayMismatch;
+                }
+            }
+        }
         fn expectCount(ud: ?*anyopaque, args: []const u8) !void {
             var count: usize = 0;
             for (window(ud).model.objects.items) |slot| {
@@ -199,11 +218,11 @@ pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void
         }
     };
     const commands = .{
-        .{ "select_path", C.select },       .{ "preview_asset", C.preview },            .{ "open_root", C.openRoot },
-        .{ "place_asset", C.place },        .{ "set_transform", C.transform },          .{ "undo", C.undo },
-        .{ "redo", C.redo },                .{ "frame", C.frame },                      .{ "play_clip", C.play },
-        .{ "pause_clip", C.pause },         .{ "expect_selection", C.expectSelection }, .{ "expect_transform", C.expectTransform },
-        .{ "expect_count", C.expectCount }, .{ "expect_playing", C.expectPlaying },
+        .{ "select_path", C.select },                          .{ "preview_asset", C.preview },            .{ "open_root", C.openRoot },
+        .{ "place_asset", C.place },                           .{ "set_transform", C.transform },          .{ "undo", C.undo },
+        .{ "redo", C.redo },                                   .{ "frame", C.frame },                      .{ "play_clip", C.play },
+        .{ "pause_clip", C.pause },                            .{ "expect_selection", C.expectSelection }, .{ "expect_transform", C.expectTransform },
+        .{ "expect_rotation_fields", C.expectRotationFields }, .{ "expect_count", C.expectCount },         .{ "expect_playing", C.expectPlaying },
     };
     inline for (commands) |binding| try ctx.agent.register(binding[0], w, binding[1]);
     try ctx.agent.registerQuery("scene", w, C.scene);

@@ -25,19 +25,21 @@ pub const File = struct {
     root: usize,
 };
 
-const OwnedTexture = struct { id: gk_assets.Id, texture: gpu.Texture };
+const TextureKey = struct { root: usize, id: gk_assets.Id, payload_hash: u64 };
+const SharedTexture = struct { texture: gpu.Texture, refs: usize = 1 };
 
 const Baked = struct {
     packs: std.ArrayList(Packed) = .empty,
-    textures: std.ArrayList(OwnedTexture) = .empty,
+    textures: std.ArrayList(TextureKey) = .empty,
     asset: ?Asset = null,
 
-    fn deinit(b: *Baked, a: Allocator, drawer: ?*gpu.Drawer) void {
+    fn deinit(b: *Baked, c: *Catalog, drawer: ?*gpu.Drawer) void {
+        const a = c.a;
         if (b.asset) |*asset| {
             drawer.?.unloadMesh(asset.handle);
             if (asset.rig) |*rig| rig.deinit(a);
         }
-        for (b.textures.items) |item| drawer.?.releaseTexture(item.texture);
+        if (drawer) |d| c.releaseTextures(b, d);
         b.textures.deinit(a);
         for (b.packs.items) |pack| {
             a.free(pack.name);
@@ -81,6 +83,7 @@ pub const Catalog = struct {
     // Placed objects and undo history still reference old mesh versions after an asset is edited.
     retired: std.ArrayList(*Baked) = .empty,
     diagnostics: std.ArrayList([]const u8) = .empty,
+    textures: std.AutoHashMapUnmanaged(TextureKey, SharedTexture) = .empty,
 
     pub fn init(a: Allocator, io: Io, root_paths: []const []const u8, cache_dir: []const u8) !Catalog {
         const roots = try a.alloc([:0]const u8, root_paths.len);
@@ -139,23 +142,34 @@ pub const Catalog = struct {
         for (c.states) |*state| state.failed = null;
     }
 
-    /// Check one source and its import settings. Successful bakes let the baker validate all content/dependency keys.
-    /// Failed files are retried when the source or applicable settings change, or on an explicit Reload.
+    /// A failed bake can be retried after an input edit or Reload. The baker validates successful content keys.
     pub fn ensureFile(c: *Catalog, index: usize) !*Baked {
         if (index >= c.files.items.len) return error.NoSuchFile;
         const file = c.files.items[index];
         const state = &c.states[index];
-        const stamp = try c.sourceStamp(file);
-        if (state.failed == stamp) return error.AssetBakeFailed;
+        var arena: std.heap.ArenaAllocator = .init(c.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const inputs = c.readInputs(a, file) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                try c.reportBake(file.relative, "", err);
+                return error.AssetBakeFailed;
+            },
+        };
+        if (state.failed == inputs.stamp) {
+            try c.reportBake(file.relative, "last bake failed; edit it or click Reload", error.AssetBakeFailed);
+            return error.AssetBakeFailed;
+        }
         var stderr = Io.Writer.Allocating.init(c.a);
         defer stderr.deinit();
         var stdout = Io.Writer.Discarding.init(&.{});
         var fresh: Baked = .{};
-        defer fresh.deinit(c.a, null);
-        c.bakeFile(file, &fresh, &stdout.writer, &stderr.writer) catch |err| {
+        defer fresh.deinit(c, null);
+        c.bakeFile(a, file, inputs.textures, &fresh, &stdout.writer, &stderr.writer) catch |err| {
             if (err == error.OutOfMemory) return err;
             try c.reportBake(file.relative, stderr.written(), err);
-            state.failed = stamp;
+            state.failed = inputs.stamp;
             return error.AssetBakeFailed;
         };
         state.failed = null;
@@ -166,7 +180,7 @@ pub const Catalog = struct {
             if (old.asset != null) {
                 try c.retired.append(c.a, old);
             } else {
-                old.deinit(c.a, null);
+                old.deinit(c, null);
                 c.a.destroy(old);
             }
         }
@@ -176,25 +190,31 @@ pub const Catalog = struct {
         return stored;
     }
 
-    fn sourceStamp(c: *const Catalog, file: File) !u64 {
-        var arena: std.heap.ArenaAllocator = .init(c.a);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const root = c.roots[file.root];
+    const Inputs = struct { stamp: u64, textures: []const []const u8 };
+
+    fn readInputs(c: *const Catalog, a: Allocator, file: File) !Inputs {
+        const root = try Io.Dir.cwd().openDir(c.io, c.roots[file.root], .{});
+        defer root.close(c.io);
         var stamp = std.hash.Wyhash.init(0);
-        c.statInput(&stamp, file.path);
-        c.statInput(&stamp, try std.fmt.allocPrint(a, "{s}.import.zon", .{file.path}));
-        var dir = std.fs.path.dirname(file.path) orelse unreachable;
-        while (true) {
-            c.statInput(&stamp, try std.fs.path.join(a, &.{ dir, "folder.import.zon" }));
-            if (std.mem.eql(u8, dir, root)) break;
-            dir = std.fs.path.dirname(dir) orelse unreachable;
-        }
-        return stamp.final();
+        try c.stampAsset(a, root, &stamp, file.relative);
+        const textures = try bake.project.sceneTexturePaths(a, c.io, root, file.relative);
+        for (textures) |texture| try c.stampAsset(a, root, &stamp, texture);
+        return .{ .stamp = stamp.final(), .textures = textures };
     }
 
-    fn statInput(c: *const Catalog, hash: *std.hash.Wyhash, path: []const u8) void {
-        const stat = Io.Dir.cwd().statFile(c.io, path, .{}) catch |err| {
+    fn stampAsset(c: *const Catalog, a: Allocator, root: Io.Dir, stamp: *std.hash.Wyhash, path: []const u8) !void {
+        c.statInput(root, stamp, path);
+        c.statInput(root, stamp, try std.fmt.allocPrint(a, "{s}{s}", .{ path, bake.project.sidecar_suffix }));
+        var parent = std.fs.path.dirnamePosix(path);
+        while (parent) |dir| : (parent = std.fs.path.dirnamePosix(dir)) {
+            c.statInput(root, stamp, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, bake.project.defaults_file }));
+        }
+        c.statInput(root, stamp, bake.project.defaults_file);
+    }
+
+    fn statInput(c: *const Catalog, root: Io.Dir, hash: *std.hash.Wyhash, path: []const u8) void {
+        hash.update(path);
+        const stat = root.statFile(c.io, path, .{}) catch |err| {
             hash.update(@errorName(err));
             return;
         };
@@ -204,48 +224,38 @@ pub const Catalog = struct {
         hash.update(std.mem.asBytes(&stat.ctime.nanoseconds));
     }
 
-    fn bakeFile(c: *Catalog, file: File, fresh: *Baked, stdout: *Io.Writer, stderr: *Io.Writer) !void {
-        var arena: std.heap.ArenaAllocator = .init(c.a);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const sub = try std.fmt.allocPrint(a, "{s}/root-{x:0>16}/mesh-{x:0>16}", .{
-            c.cache_dir, std.hash.Wyhash.hash(0, c.roots[file.root]), std.hash.Wyhash.hash(0, file.relative),
+    fn bakeFile(c: *Catalog, a: Allocator, file: File, textures: []const []const u8, fresh: *Baked, stdout: *Io.Writer, stderr: *Io.Writer) !void {
+        const cache = try std.fmt.allocPrint(a, "{s}/root-{x:0>16}/bake-cache", .{
+            c.cache_dir, std.hash.Wyhash.hash(0, c.roots[file.root]),
         });
-        const output = try std.fs.path.join(a, &.{ sub, "out" });
-        const cache = try std.fs.path.join(a, &.{ sub, "bake-cache" });
+        var receiver: PackReceiver = .{ .a = c.a, .baked = fresh };
         const result = try bake.run(c.a, c.io, .{
             .source = c.roots[file.root],
-            .out = output,
+            .out = "",
             .cache = cache,
             .embed_mesh_images = true,
-            .scene_mesh = file.relative,
+            .scene_mesh = .{ .path = file.relative, .texture_paths = textures, .context = &receiver, .receive = PackReceiver.receive },
             .identity = baker_identity,
         }, stdout, stderr);
         if (result.status != .ok) return error.AssetBakeFailed;
-
-        var cache_dir = try Io.Dir.cwd().openDir(c.io, cache, .{});
-        defer cache_dir.close(c.io);
-        const publication_lock: ?Io.File = cache_dir.createFile(c.io, "lock", .{ .truncate = false, .lock = .exclusive }) catch |err| switch (err) {
-            error.FileLocksUnsupported => null,
-            else => return err,
-        };
-        defer if (publication_lock) |lock| lock.close(c.io);
-        const dir = try Io.Dir.cwd().openDir(c.io, output, .{});
-        defer dir.close(c.io);
-        const manifest = try dir.readFileAlloc(c.io, "asset-bake.outputs", a, .limited(16 << 20));
-        var lines = std.mem.splitScalar(u8, manifest, '\n');
-        while (lines.next()) |line| {
-            const name = std.mem.trim(u8, line, "\r ");
-            if (!std.mem.endsWith(u8, name, ".gkpack") or std.fs.path.dirname(name) != null) continue;
-            const bytes = try dir.readFileAllocOptions(c.io, name, c.a, .limited(1 << 31), .fromByteUnits(gk_assets.alignment), null);
-            errdefer c.a.free(bytes);
-            const view = try gk_assets.Pack.parse(bytes);
-            const owned_name = try c.a.dupe(u8, name);
-            errdefer c.a.free(owned_name);
-            try fresh.packs.append(c.a, .{ .name = owned_name, .bytes = bytes, .view = view });
-        }
         if (fresh.packWith(gk_assets.idOfPath(file.relative), .mesh) == null) return error.NoMesh;
     }
+
+    const PackReceiver = struct {
+        a: Allocator,
+        baked: *Baked,
+
+        fn receive(ctx: *anyopaque, name: []const u8, payload: []const u8) !void {
+            const r: *PackReceiver = @ptrCast(@alignCast(ctx));
+            const bytes = try r.a.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), payload.len);
+            errdefer r.a.free(bytes);
+            @memcpy(bytes, payload);
+            const view = try gk_assets.Pack.parse(bytes);
+            const owned_name = try r.a.dupe(u8, name);
+            errdefer r.a.free(owned_name);
+            try r.baked.packs.append(r.a, .{ .name = owned_name, .bytes = bytes, .view = view });
+        }
+    };
 
     fn reportBake(c: *Catalog, path: []const u8, message: []const u8, err: anyerror) !void {
         const detail = if (message.len == 0) @errorName(err) else message;
@@ -268,37 +278,50 @@ pub const Catalog = struct {
             asset.rig = try gk_anim3d.Rig.load(c.a, anim.payload);
         }
         try baked.textures.ensureUnusedCapacity(c.a, mesh.image_count);
-        errdefer {
-            for (baked.textures.items) |item| drawer.releaseTexture(item.texture);
-            baked.textures.clearRetainingCapacity();
-        }
-        var resolve: ResolveContext = .{ .catalog = c, .baked = baked, .drawer = drawer };
+        try c.textures.ensureUnusedCapacity(c.a, mesh.image_count);
+        errdefer c.releaseTextures(baked, drawer);
+        var resolve: ResolveContext = .{ .catalog = c, .baked = baked, .drawer = drawer, .root = c.files.items[index].root };
         const resolver: gpu.MeshTextureResolver = .{ .ctx = &resolve, .resolve = resolveTexture };
         asset.handle = try drawer.loadMesh(payload, resolver);
         baked.asset = asset;
         return &baked.asset.?;
     }
 
-    const ResolveContext = struct { catalog: *Catalog, baked: *Baked, drawer: *gpu.Drawer };
+    const ResolveContext = struct { catalog: *Catalog, baked: *Baked, drawer: *gpu.Drawer, root: usize };
 
     fn resolveTexture(ctx: ?*anyopaque, uri: []const u8) ?gpu.Texture {
         const resolve: *ResolveContext = @ptrCast(@alignCast(ctx.?));
         const c = resolve.catalog;
         const id = gk_assets.idOfPath(uri);
-        for (resolve.baked.textures.items) |item| if (item.id == id) return item.texture;
+        for (resolve.baked.textures.items) |key| {
+            if (key.id == id) return c.textures.get(key).?.texture;
+        }
         if (resolve.baked.packWith(id, .texture)) |pack| {
+            const key: TextureKey = .{ .root = resolve.root, .id = id, .payload_hash = pack.findKind(id, .texture).?.content_hash };
+            if (c.textures.getPtr(key)) |shared| {
+                shared.refs += 1;
+                resolve.baked.textures.appendAssumeCapacity(key);
+                return shared.texture;
+            }
             const loaded = host.asset_pack.loadTextureFrom(pack, resolve.drawer, id, false) catch |err| {
                 c.recordDiagnostic(std.fmt.allocPrint(c.a, "texture {s}: {s}", .{ uri, @errorName(err) }) catch return null);
                 return null;
             };
-            resolve.baked.textures.append(c.a, .{ .id = id, .texture = loaded.texture }) catch {
-                resolve.drawer.releaseTexture(loaded.texture);
-                return null;
-            };
+            c.textures.putAssumeCapacityNoClobber(key, .{ .texture = loaded.texture });
+            resolve.baked.textures.appendAssumeCapacity(key);
             return loaded.texture;
         }
         c.recordDiagnostic(std.fmt.allocPrint(c.a, "texture {s} is missing from the baked packs", .{uri}) catch return null);
         return null;
+    }
+
+    fn releaseTextures(c: *Catalog, baked: *Baked, drawer: *gpu.Drawer) void {
+        for (baked.textures.items) |key| {
+            const shared = c.textures.getPtr(key).?;
+            shared.refs -= 1;
+            if (shared.refs == 0) drawer.releaseTexture(c.textures.fetchRemove(key).?.value.texture);
+        }
+        baked.textures.clearRetainingCapacity();
     }
 
     fn recordDiagnostic(c: *Catalog, message: []const u8) void {
@@ -312,20 +335,22 @@ pub const Catalog = struct {
     pub fn discardRetired(c: *Catalog, index: usize, drawer: *gpu.Drawer) void {
         const baked = c.retired.swapRemove(index);
         std.debug.assert(!baked.asset.?.placed);
-        baked.deinit(c.a, drawer);
+        baked.deinit(c, drawer);
         c.a.destroy(baked);
     }
 
     pub fn deinit(c: *Catalog, drawer: ?*gpu.Drawer) void {
         for (c.states) |state| if (state.baked) |baked| {
-            baked.deinit(c.a, drawer);
+            baked.deinit(c, drawer);
             c.a.destroy(baked);
         };
         for (c.retired.items) |baked| {
-            baked.deinit(c.a, drawer);
+            baked.deinit(c, drawer);
             c.a.destroy(baked);
         }
         c.retired.deinit(c.a);
+        std.debug.assert(c.textures.count() == 0);
+        c.textures.deinit(c.a);
         c.a.free(c.states);
         for (c.roots) |root| if (root.len != 0) c.a.free(root);
         for (c.files.items) |file| {

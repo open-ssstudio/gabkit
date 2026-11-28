@@ -44,8 +44,8 @@ const Window = struct {
     capture: ?Capture = null,
     asset_press: ?usize = null,
     asset_choice: ?usize = null,
-    viewport_drag: ?struct { id: model.Id, data: giz.Drag } = null,
-    prop_edit: ?struct { id: model.Id, start: g3.Trs } = null,
+    viewport_drag: ?struct { start: model.Object, data: giz.Drag } = null,
+    prop_edit: ?model.Object = null,
     inspector_press: bool = false,
     text_active: bool = false,
     diagnostics_shown: usize = 0,
@@ -285,9 +285,9 @@ const Window = struct {
             else => return,
         }
         if (!model.Model.validTransform(trs)) return error.InvalidTransform;
-        if (w.prop_edit == null) w.prop_edit = .{ .id = obj.id, .start = obj.transform };
-        if (index == Panels.rotation) try w.panels.rotationEdited(obj.id, trs.rotation);
-        w.model.previewTransform(obj.id, trs);
+        if (w.prop_edit == null) w.prop_edit = obj;
+        const hint = if (index == Panels.rotation) w.panels.rotationHint() else obj.rotation_hint;
+        w.model.previewTransform(obj.id, trs, hint);
         try w.panels.controls.setPropValue(w.panels.grid, index, value);
         if (committed) try w.finishProp();
     }
@@ -295,7 +295,7 @@ const Window = struct {
     pub fn finishProp(w: *Window) !void {
         if (w.prop_edit) |edit| {
             w.prop_edit = null;
-            try w.model.commitTransform(edit.id, edit.start);
+            try w.model.commitTransform(edit);
         }
     }
 
@@ -422,7 +422,7 @@ const Window = struct {
             .prop => |item| {
                 const n = try std.fmt.parseFloat(f32, text);
                 if (!std.math.isFinite(n)) return error.InvalidNumber;
-                try w.updateProp(item.index, try w.panels.numeric((w.selected() orelse return).id, item.index, item.field, n), true);
+                try w.updateProp(item.index, w.panels.numeric(item.index, item.field, n), true);
             },
             .snap => |i| {
                 const n = try std.fmt.parseFloat(f32, text);
@@ -449,7 +449,7 @@ const Window = struct {
             .miss => return false,
             .blocked => return true,
             .drag => |drag| {
-                w.viewport_drag = .{ .id = obj.id, .data = drag };
+                w.viewport_drag = .{ .start = obj, .data = drag };
                 w.stage.hovered = drag.handle;
                 return true;
             },
@@ -485,8 +485,10 @@ const Window = struct {
         } else if (w.viewport_drag) |d| {
             const ray = w.stage.ray(p) orelse return;
             const trs = d.data.sample(ray, w.stage.snap) orelse return;
-            w.model.previewTransform(d.id, trs);
-            try w.panels.transformValues(d.id, trs);
+            const rotation_changed = d.data.tool == .rotate and !std.meta.eql(trs.rotation, d.start.transform.rotation);
+            const hint = if (rotation_changed) kit.props.rotationToDegrees(Panels.xyzw(trs.rotation)) else d.start.rotation_hint;
+            w.model.previewTransform(d.start.id, trs, hint);
+            try w.panels.transformValues(trs, hint);
         } else {
             if (w.asset_press != null and w.stage.previewVisible() and w.viewportHit(p)) {
                 w.stage.suspendPreview();
@@ -506,7 +508,7 @@ const Window = struct {
         if (w.viewport_drag) |d| {
             try w.move(p);
             w.viewport_drag = null;
-            try w.model.commitTransform(d.id, d.data.start);
+            try w.model.commitTransform(d.start);
             try w.inspector();
             return;
         }
@@ -533,10 +535,10 @@ const Window = struct {
 
     pub fn cancelDrag(w: *Window) !void {
         if (w.viewport_drag) |d| {
-            w.model.previewTransform(d.id, d.data.start);
+            w.model.previewTransform(d.start.id, d.start.transform, d.start.rotation_hint);
             w.viewport_drag = null;
             w.stage.hovered = null;
-            try w.panels.transformValues(d.id, d.data.start);
+            try w.panels.transformValues(d.start.transform, d.start.rotation_hint);
         }
     }
 
@@ -664,7 +666,7 @@ const Window = struct {
                 const p = [2]f32{ m.position.x, m.position.y };
                 if (w.viewportHit(p)) {
                     w.stage.navigation.zoom(w.model.mode, w.stage.viewport, w.stage.clip, p[0], p[1], if (m.flipped) -m.dy else m.dy);
-                } else if (!try w.panels.scrollConsole(p, (if (m.flipped) m.dy else -m.dy) * 44)) {
+                } else {
                     try w.panels.controls.wheel(p[0], p[1], -m.dx * 44, -m.dy * 44);
                     try w.drain();
                 }

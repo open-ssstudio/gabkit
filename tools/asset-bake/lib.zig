@@ -32,8 +32,9 @@ pub const Options = struct {
     /// Bake PNG and JPEG images stored in glTF buffer views as texture entries beside their mesh. The default keeps
     /// rejecting embedded images, so regular game asset roots keep the external-file contract.
     embed_mesh_images: bool = false,
-    /// Scene-editor importer mode: bake this root-relative mesh and its external textures.
-    scene_mesh: ?[]const u8 = null,
+    /// Scene-editor importer mode: bake one root-relative mesh and its textures into a shared object cache.
+    /// Packs are delivered in memory. Supply `cache`; `out` and `check` are for the disk-output mode.
+    scene_mesh: ?SceneMesh = null,
     /// The `ui-bake` executable (the gabkit_ui package); needed only when the root holds `*.ui` folders.
     ui_bake: ?[]const u8 = null,
     /// Packs that must exist (have at least one asset); a missing one is an error.
@@ -51,6 +52,15 @@ pub const Options = struct {
     /// Test hook: runs right after an input file was read for the content key, with its path relative to the source.
     after_key_read: ?*const fn (userdata: ?*anyopaque, file: []const u8) void = null,
     after_key_read_userdata: ?*anyopaque = null,
+};
+
+pub const SceneMesh = struct {
+    path: []const u8,
+    /// Reuse paths discovered by `project.sceneTexturePaths` for this model and root, when already available.
+    texture_paths: ?[]const []const u8 = null,
+    context: *anyopaque,
+    /// Called for each assembled pack. The byte slice is owned by the baker for the duration of the call.
+    receive: *const fn (*anyopaque, name: []const u8, bytes: []const u8) anyerror!void,
 };
 
 /// A hash of the running executable: a rebuilt baker may bake differently, so it invalidates the cache.
@@ -190,8 +200,9 @@ const Runner = struct {
             r.diags.err(r.opts.source, "cannot open the asset root: {s}", .{@errorName(e)});
             return .{ .status = .errors };
         };
-        const proj = if (r.opts.scene_mesh) |path|
-            try project.scanSceneMesh(r.a, r.io, r.root, &r.diags, path)
+        defer r.root.close(r.io);
+        const proj = if (r.opts.scene_mesh) |scene|
+            try project.scanSceneMesh(r.a, r.io, r.root, &r.diags, scene.path, scene.texture_paths)
         else
             try project.scan(r.a, r.io, r.root, &r.diags);
         r.list = proj.assets;
@@ -205,20 +216,24 @@ const Runner = struct {
         }
         if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets };
 
+        if (r.opts.scene_mesh != null and (r.opts.cache == null or r.opts.check)) return error.InvalidSceneBakeOptions;
         r.cache_path = r.opts.cache orelse try r.join(r.opts.out, ".asset-cache");
         const cache_existed = dirExists(r.io, cwd, r.cache_path);
         if (!r.opts.check) {
-            cwd.createDirPath(r.io, r.opts.out) catch |e| return r.ioFail("create the output directory", r.opts.out, e);
+            if (r.opts.scene_mesh == null)
+                cwd.createDirPath(r.io, r.opts.out) catch |e| return r.ioFail("create the output directory", r.opts.out, e);
             inline for (.{ "objects", "deps" }) |sub| {
                 const dir = try r.join(r.cache_path, sub);
                 cwd.createDirPath(r.io, dir) catch |e| return r.ioFail("create the cache directory", dir, e);
             }
-            // The cache and the outputs are different directories: pruning the cache must never reach an output.
-            const real_out = cwd.realPathFileAlloc(r.io, r.opts.out, r.a) catch |e| return r.ioFail("resolve the output directory", r.opts.out, e);
-            const real_cache = cwd.realPathFileAlloc(r.io, r.cache_path, r.a) catch |e| return r.ioFail("resolve the cache directory", r.cache_path, e);
-            if (std.mem.eql(u8, real_out, real_cache)) {
-                r.diags.err(r.cache_path, "the cache directory must differ from the output directory", .{});
-                return error.Reported;
+            if (r.opts.scene_mesh == null) {
+                // The cache and the outputs are different directories: pruning the cache must never reach an output.
+                const real_out = cwd.realPathFileAlloc(r.io, r.opts.out, r.a) catch |e| return r.ioFail("resolve the output directory", r.opts.out, e);
+                const real_cache = cwd.realPathFileAlloc(r.io, r.cache_path, r.a) catch |e| return r.ioFail("resolve the cache directory", r.cache_path, e);
+                if (std.mem.eql(u8, real_out, real_cache)) {
+                    r.diags.err(r.cache_path, "the cache directory must differ from the output directory", .{});
+                    return error.Reported;
+                }
             }
         }
         r.cache_dir = cwd.openDir(r.io, r.cache_path, .{}) catch |e| switch (e) {
@@ -242,7 +257,7 @@ const Runner = struct {
                 },
                 else => return r.ioFail("lock the cache", lock_path, e),
             };
-            r.sweepScratch();
+            if (r.opts.scene_mesh == null) r.sweepScratch();
         }
 
         if (r.opts.ui_bake) |exe| {
@@ -264,6 +279,17 @@ const Runner = struct {
         for (0..r.list.len) |i| _ = try r.keyOf(i);
         if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets };
 
+        if (r.opts.scene_mesh) |scene| {
+            try r.bakeObjects();
+            out.baked = r.baked;
+            out.cached = r.cached;
+            if (r.diags.errors != 0) return out;
+            const packs = try r.assemblePacks(pack_names);
+            if (r.diags.errors == 0) for (packs.items) |pack| try scene.receive(scene.context, pack.name, pack.bytes);
+            // Other meshes use this cache too. Keep their objects, and publish no per-mesh copies of the packs.
+            return out;
+        }
+
         const aggregate = r.aggregateKey();
         var out_dir = cwd.openDir(r.io, r.opts.out, .{}) catch |e| switch (e) {
             error.FileNotFound => if (r.opts.check) null else return r.ioFail("open the output directory", r.opts.out, e),
@@ -279,9 +305,7 @@ const Runner = struct {
             return out;
         }
 
-        for (0..r.list.len) |i| _ = try r.objectOf(i);
-        if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets, .baked = r.baked, .cached = r.cached };
-        try r.checkMeshImages();
+        try r.bakeObjects();
         if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets, .baked = r.baked, .cached = r.cached };
 
         const files = try r.assemble(pack_names);
@@ -344,6 +368,11 @@ const Runner = struct {
         });
         try r.out_w.flush();
         return out;
+    }
+
+    fn bakeObjects(r: *Runner) !void {
+        for (0..r.list.len) |i| _ = try r.objectOf(i);
+        if (r.diags.errors == 0) try r.checkMeshImages();
     }
 
     fn packNames(r: *Runner) ![]const []const u8 {
@@ -617,10 +646,8 @@ const Runner = struct {
         }
     }
 
-    /// Packs, `assets.zig` and the generated sources, sorted by name.
-    fn assemble(r: *Runner, pack_names: []const []const u8) ![]const OutFile {
+    fn assemblePacks(r: *Runner, pack_names: []const []const u8) !std.ArrayList(OutFile) {
         var files: std.ArrayList(OutFile) = .empty;
-        var gens: std.ArrayList(gen.GenFile) = .empty;
         for (pack_names) |pack| {
             var entries: std.ArrayList(assets.NewEntry) = .empty;
             var owner: std.AutoHashMapUnmanaged(assets.Id, []const u8) = .empty;
@@ -647,6 +674,13 @@ const Runner = struct {
             };
             try files.append(r.a, .{ .name = try std.fmt.allocPrint(r.a, "{s}.gkpack", .{pack}), .bytes = bytes });
         }
+        return files;
+    }
+
+    /// Packs, `assets.zig` and the generated sources, sorted by name.
+    fn assemble(r: *Runner, pack_names: []const []const u8) ![]const OutFile {
+        var files = try r.assemblePacks(pack_names);
+        var gens: std.ArrayList(gen.GenFile) = .empty;
         for (r.list, 0..) |_, i| {
             for (r.objects[i].?.gens) |g| {
                 try files.append(r.a, .{ .name = g.name, .bytes = g.bytes });

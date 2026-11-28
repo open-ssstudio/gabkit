@@ -200,8 +200,9 @@ const Scanner = struct {
         }
         const classified = classifyFile(name) orelse return;
         if (classified.kind != kind) return;
+        const before = s.found.items.len;
         try s.addAsset(dir, null, path, name, false, classified, layers);
-        if (s.found.items.len != 0 and s.found.items[s.found.items.len - 1].kind != kind) {
+        if (s.found.items.len > before and s.found.items[s.found.items.len - 1].kind != kind) {
             const asset = s.found.pop().?;
             s.diags.err(path, "expected a {s} asset, found {s}", .{ @tagName(kind), @tagName(asset.kind) });
         }
@@ -405,28 +406,47 @@ pub fn scan(a: Allocator, io: Io, root: Io.Dir, diags: *Diags) !Project {
 }
 
 /// Select one editor mesh and the external textures its materials reference, using project-relative IDs and settings.
-pub fn scanSceneMesh(a: Allocator, io: Io, root: Io.Dir, diags: *Diags, path: []const u8) !Project {
+pub fn scanSceneMesh(a: Allocator, io: Io, root: Io.Dir, diags: *Diags, path: []const u8, texture_paths: ?[]const []const u8) !Project {
     var s: Scanner = .{ .a = a, .io = io, .root = root, .diags = diags, .scene_edit = true };
     try s.scanFile(root, "", path, .{}, .mesh);
     if (s.found.items.len == 0 and diags.errors == 0) diags.err(path, "mesh is excluded by the asset import rules", .{});
     if (diags.errors != 0) return .{ .assets = s.found.items };
 
-    // Parse only the chosen mesh. An invalid document is diagnosed by its bake.
-    const bytes = root.readFileAlloc(io, path, a, .limited(1 << 30)) catch return .{ .assets = s.found.items };
-    const json = gltfJson(bytes) orelse return .{ .assets = s.found.items };
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch return .{ .assets = s.found.items };
+    for (texture_paths orelse try sceneTexturePaths(a, io, root, path)) |texture_path| {
+        const before = s.found.items.len;
+        s.scanFile(root, "", texture_path, .{}, .texture) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => {
+                diags.err(texture_path, "cannot read texture referenced by '{s}': {s}", .{ path, @errorName(err) });
+                continue;
+            },
+            else => return err,
+        };
+        if (s.found.items.len != before) applyMeshMips(&s.found.items[before], path, diags);
+    }
+    return .{ .assets = try finishScan(a, diags, s.found.items) };
+}
+
+/// External, root-relative texture paths in the selected scene, including paths that do not exist yet.
+pub fn sceneTexturePaths(a: Allocator, io: Io, root: Io.Dir, path: []const u8) ![]const []const u8 {
+    // An unreadable or invalid document is diagnosed by its bake.
+    const bytes = root.readFileAlloc(io, path, a, .limited(1 << 30)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    const json = gltfJson(bytes) orelse return &.{};
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
     const base = std.fs.path.dirnamePosix(path) orelse "";
     var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var paths: std.ArrayList([]const u8) = .empty;
     const used_materials = try sceneMaterials(a, doc);
     for (try materialTextureUris(a, doc, used_materials)) |uri| {
         const texture_path = resolveUri(a, base, uri) orelse continue;
-        if ((try seen.getOrPut(a, texture_path)).found_existing) continue;
-        const before = s.found.items.len;
-        try s.scanFile(root, "", texture_path, .{}, .texture);
-        if (s.found.items.len == before) continue;
-        applyMeshMips(&s.found.items[before], path, diags);
+        if (!(try seen.getOrPut(a, texture_path)).found_existing) try paths.append(a, texture_path);
     }
-    return .{ .assets = try finishScan(a, diags, s.found.items) };
+    return paths.items;
 }
 
 fn finishScan(a: Allocator, diags: *Diags, found: []Asset) ![]Asset {
@@ -602,10 +622,12 @@ fn resolveUri(a: Allocator, dir: []const u8, uri: []const u8) ?[]const u8 {
             k += 1;
         }
     }
+    const relative = decoded[0..n];
+    if (relative[0] == '/' or std.mem.indexOfAny(u8, relative, ":\\\x00") != null or !std.unicode.utf8ValidateSlice(relative)) return null;
     var parts: std.ArrayList([]const u8) = .empty;
     var dirs = std.mem.splitScalar(u8, dir, '/');
     while (dirs.next()) |p| if (p.len != 0) parts.append(a, p) catch return null;
-    var it = std.mem.splitScalar(u8, decoded[0..n], '/');
+    var it = std.mem.splitScalar(u8, relative, '/');
     while (it.next()) |p| {
         if (p.len == 0 or std.mem.eql(u8, p, ".")) continue;
         if (std.mem.eql(u8, p, "..")) {
@@ -614,6 +636,15 @@ fn resolveUri(a: Allocator, dir: []const u8, uri: []const u8) ?[]const u8 {
     }
     if (parts.items.len == 0) return null;
     return std.mem.join(a, "/", parts.items) catch null;
+}
+
+test "texture URIs are validated after percent decoding" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "%2Ftexture.png", "C%3A%2Ftexture.png", "%5C%5Chost%5Ctexture.png", "texture.png%00", "%ff.png", "%2E%2E/%2E%2E/texture.png" }) |uri|
+        try std.testing.expect(resolveUri(a, "models", uri) == null);
+    try std.testing.expectEqualStrings("textures/hero color.png", resolveUri(a, "models", "../textures/hero%20color.png").?);
 }
 
 test "classification" {
@@ -755,7 +786,7 @@ test "scene-edit scans only the selected mesh and its textures with sidecars" {
     try d.writeFile(io, .{ .sub_path = "art/preview.ui/wood.png", .data = "ui texture" });
 
     var diags = Diags.init(a);
-    const selected = try scanSceneMesh(a, io, d, &diags, "models/hero.gltf");
+    const selected = try scanSceneMesh(a, io, d, &diags, "models/hero.gltf", null);
     try std.testing.expectEqual(@as(u32, 0), diags.errors);
     try std.testing.expectEqual(@as(usize, 2), selected.assets.len);
     try std.testing.expectEqualStrings("models/hero.gltf", selected.assets[0].path);
@@ -764,7 +795,7 @@ test "scene-edit scans only the selected mesh and its textures with sidecars" {
     try std.testing.expectEqualStrings("assets", selected.assets[1].pack);
     try std.testing.expect(!selected.assets[1].settings.texture.mips);
 
-    const other = try scanSceneMesh(a, io, d, &diags, "characters/hero.gltf");
+    const other = try scanSceneMesh(a, io, d, &diags, "characters/hero.gltf", null);
     try std.testing.expectEqual(@as(usize, 1), other.assets.len);
     try std.testing.expect(!other.assets[0].settings.mesh.optimize);
     try std.testing.expect(!std.mem.eql(u8, selected.assets[0].name, other.assets[0].name));

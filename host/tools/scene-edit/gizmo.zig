@@ -259,8 +259,11 @@ pub const Drag = struct {
                     const b = point.sub(d.center).normalizeOrNull() orelse return null;
                     break :blk std.math.atan2(d.axis.dot(a.cross(b)), a.dot(b));
                 };
-                const local_axis = d.parent_rotation.conjugate().rotate(d.axis);
-                result.rotation = g3.Quat.fromAxisAngle(local_axis, quantize(angle, snap.enabled, snap.rotate * std.math.pi / 180.0)).mul(d.start.rotation).normalize();
+                const radians = quantize(angle, snap.enabled, snap.rotate * std.math.pi / 180.0);
+                if (radians != 0) {
+                    const local_axis = d.parent_rotation.conjugate().rotate(d.axis);
+                    result.rotation = g3.Quat.fromAxisAngle(local_axis, radians).mul(d.start.rotation).normalize();
+                }
             },
             .scale => {
                 const amount = quantize(delta.dot(d.axis) / d.size, snap.enabled, snap.scale);

@@ -821,8 +821,14 @@ pub fn build(b: *std.Build) void {
     scene_tests.root_module.addAnonymousImport("bare.glb", .{
         .root_source_file = scene_host.gabkit.path("tests/fixtures/assets-project/models/bare.glb"),
     });
+    scene_tests.root_module.addAnonymousImport("shared_image.gltf", .{
+        .root_source_file = scene_host.gabkit.path("tests/fixtures/assets-project/mesh-cases/shared_image.gltf"),
+    });
+    scene_tests.root_module.addAnonymousImport("hero.png", .{
+        .root_source_file = scene_host.gabkit.path("tests/fixtures/assets-project/textures/hero.png"),
+    });
     const run_scene_tests = b.addRunArtifact(scene_tests);
-    b.step("test-scene-edit", "Run the headless scene model, picking and gizmo tests").dependOn(&run_scene_tests.step);
+    b.step("test-scene-edit", "Run the headless scene editor, importer and shader tests").dependOn(&run_scene_tests.step);
     test_step.dependOn(&run_scene_tests.step);
 
     const generate_scene_fixture = b.addExecutable(.{

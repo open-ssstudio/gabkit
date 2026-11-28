@@ -191,7 +191,7 @@ test "property grid: vec3 and rotation show three number fields and commit typed
     for (e.prop.rotation, full_precision) |actual, expected| try t.expectApproxEqAbs(expected, actual, 1e-6);
     try c.pointerUp(1, p[0] + 16, p[1]);
     e = try find(c, .prop_committed);
-    try t.expect(e.prop == .rotation);
+    for (e.prop.rotation, full_precision) |actual, expected| try t.expectApproxEqAbs(expected, actual, 1e-6);
     try c.setPropValue(grid, 1, e.prop);
     try t.expectEqualStrings("22.0", numText(&rig, 1, "Num2"));
 

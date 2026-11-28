@@ -16,6 +16,7 @@ pub const Object = struct {
     name: []const u8,
     parent: ?Id = null,
     transform: g3.Trs = .{},
+    rotation_hint: ?[3]f32 = null,
     components: Components = .{},
 };
 
@@ -179,26 +180,33 @@ pub const Model = struct {
             std.math.isFinite(value.rotation.dot(value.rotation));
     }
 
-    pub fn setTransform(m: *Model, id: Id, value: g3.Trs) !void {
+    pub fn setTransform(m: *Model, id: Id, value: g3.Trs, rotation_hint: ?[3]f32) !void {
         const before = m.get(id) orelse return error.NoSuchObject;
         if (!validTransform(value)) return error.InvalidTransform;
+        if (rotation_hint) |degrees| for (degrees) |angle| {
+            if (!std.math.isFinite(angle)) return error.InvalidTransform;
+        };
         var after = before;
         after.transform = value;
-        after.transform.rotation = value.rotation.normalize();
-        if (std.meta.eql(before.transform, after.transform)) return;
+        if (!std.meta.eql(value.rotation, before.transform.rotation))
+            after.transform.rotation = value.rotation.normalize();
+        after.rotation_hint = rotation_hint;
+        if (std.meta.eql(before.transform, after.transform) and std.meta.eql(before.rotation_hint, after.rotation_hint)) return;
         try m.record(&.{.{ .id = id, .before = before, .after = after }}, m.selection);
     }
 
-    /// A live edit owns its starting transform until release, then records exactly one command.
-    pub fn previewTransform(m: *Model, id: Id, value: g3.Trs) void {
+    /// A live edit owns its starting transform and display hint until release.
+    pub fn previewTransform(m: *Model, id: Id, value: g3.Trs, rotation_hint: ?[3]f32) void {
         std.debug.assert(validTransform(value));
-        m.objects.items[id - 1].?.transform = value;
+        const obj = &m.objects.items[id - 1].?;
+        obj.transform = value;
+        obj.rotation_hint = rotation_hint;
     }
 
-    pub fn commitTransform(m: *Model, id: Id, start: g3.Trs) !void {
-        const end = (m.get(id) orelse return error.NoSuchObject).transform;
-        m.previewTransform(id, start);
-        try m.setTransform(id, end);
+    pub fn commitTransform(m: *Model, start: Object) !void {
+        const end = m.get(start.id) orelse return error.NoSuchObject;
+        m.previewTransform(start.id, start.transform, start.rotation_hint);
+        try m.setTransform(start.id, end.transform, end.rotation_hint);
     }
 
     pub fn world(m: *const Model, obj: Object) g3.Mat4 {
@@ -268,9 +276,10 @@ test "undo restores tree edits and a whole drag atomically, and redo keeps IDs" 
     try std.testing.expect(m.get(copy) == null);
     try std.testing.expect(m.redo());
     try std.testing.expectEqual(child_copy, m.find("A Copy/Child").?);
-    m.previewTransform(b, .{ .translation = .unit_x });
-    m.previewTransform(b, .{ .translation = .unit_y });
-    try m.commitTransform(b, .{});
+    const start = m.get(b).?;
+    m.previewTransform(b, .{ .translation = .unit_x }, null);
+    m.previewTransform(b, .{ .translation = .unit_y }, null);
+    try m.commitTransform(start);
     try std.testing.expect(!m.redo());
     try std.testing.expectEqual(g3.Vec3.unit_y, m.get(b).?.transform.translation);
     try std.testing.expect(m.undo());
