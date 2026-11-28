@@ -2787,7 +2787,7 @@ pub const Drawer = struct {
                 drawer.frame_post = true;
                 if (try drawer.finishPass(active, main, false)) main_started = true;
                 const logical = postfx.logicalSize(drawer.post.effective(), main.width, main.height);
-                if (lit) try drawer.lightPass(main, logical, lights.?.*, sample, tuning);
+                if (lit) try drawer.lightPass(main, logical, lights.?.*, sample, if (dev_enabled) tuning else {});
                 active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
                 drawer.batch.beginPass(logical[0], logical[1]);
             },
@@ -3175,7 +3175,7 @@ pub const Drawer = struct {
 
     /// Records the light pass of a lit bracket (cleared to the ambient colour, the lights as quads) ahead of the world
     /// pass, so the light target is complete when the world pass reads it; the `lights` layer later adds only the multiply.
-    fn lightPass(drawer: *Drawer, main: Target, logical: [2]u32, authored: lighting.Layer, sample: batch.Sample, tuning: ?*dev_builtins.Settings) !void {
+    fn lightPass(drawer: *Drawer, main: Target, logical: [2]u32, authored: lighting.Layer, sample: batch.Sample, tuning: if (dev_enabled) ?*dev_builtins.Settings else void) !void {
         const layer = if (dev_enabled) if (tuning) |settings| settings.lightParams(authored) else authored else authored;
         const zone = profiler.zone("host.drawer.light");
         defer zone.end();

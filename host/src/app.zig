@@ -758,14 +758,14 @@ pub fn Callbacks(comptime Game: type) type {
 
         /// A hold is noticed once per press. Under a fixed step it is counted in whole frames, which f32 seconds
         /// cannot do exactly once the run is long.
-        fn deliverGame(state: *State, payload: Event) !void {
+        inline fn deliverGame(state: *State, payload: Event) !void {
             const ctx = &state.ctx;
             const dev_scope = devtools.builtins.enter(ctx);
             defer dev_scope.leave();
             try state.game.event(ctx, payload);
         }
 
-        fn deliver(state: *State, payload: Event) !void {
+        inline fn deliver(state: *State, payload: Event) !void {
             const ctx = &state.ctx;
             if (devtools.enabled) if (ctx.dev) |dev| {
                 if (try dev.consume(ctx, payload)) return;
@@ -773,7 +773,7 @@ pub fn Callbacks(comptime Game: type) type {
             try deliverGame(state, payload);
         }
 
-        fn keyPayload(ctx: *const Context, raw: *const sdl.SDL_Event, edit_keys: bool) Event {
+        inline fn keyPayload(ctx: *const Context, raw: *const sdl.SDL_Event, edit_keys: bool) Event {
             if (raw.type == sdl.SDL_EVENT_KEY_DOWN) {
                 if (raw.key.key == sdl.SDLK_AC_BACK and !raw.key.repeat) return .back;
                 if (edit_keys and sdl.SDL_TextInputActive(ctx.window)) {
@@ -783,7 +783,7 @@ pub fn Callbacks(comptime Game: type) type {
             return .{ .sdl = raw };
         }
 
-        fn deliverKey(state: *State, raw: *const sdl.SDL_Event) !void {
+        inline fn deliverKey(state: *State, raw: *const sdl.SDL_Event) !void {
             const ctx = &state.ctx;
             const payload = keyPayload(ctx, raw, ctx.edit_keys);
             if (devtools.enabled) if (ctx.dev) |dev| {
@@ -795,14 +795,14 @@ pub fn Callbacks(comptime Game: type) type {
             try deliverGame(state, payload);
         }
 
-        fn devPointer(ctx: *const Context) bool {
+        inline fn devPointer(ctx: *const Context) bool {
             if (devtools.enabled) if (ctx.dev) |dev| return dev.visible();
             return false;
         }
 
-        fn deliverHoverWheel(state: *State, payload: Event, fallback: ?*const sdl.SDL_Event) !void {
+        inline fn deliverHoverWheel(state: *State, payload: Event, fallback: ?*const sdl.SDL_Event) !void {
             const ctx = &state.ctx;
-            if (ctx.hover_and_wheel) return deliver(state, payload);
+            if (!devtools.enabled or ctx.hover_and_wheel) return deliver(state, payload);
             if (devtools.enabled) if (ctx.dev) |dev| {
                 if (try dev.consume(ctx, payload)) return;
             };
