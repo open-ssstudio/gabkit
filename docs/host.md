@@ -2411,7 +2411,7 @@ drawer reports each present. A `profiler.FrameStats` holds:
 | `draws`, `vertices`, `quads`, `instances` | `Stats` of the presents; instances are sprite plus particle instances |
 | `material_switches` | draws whose [sprite material](#sprite-materials) differs from the previous draw's (0 in a frame with no material) |
 | `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post; 1 for a lit frame with post off, the composite that applies no effect; the world pass is not counted) |
-| `light_passes`, `lights`, `lights_dropped` | the [2D lighting](#2d-lighting) pass (0 or 1), the lights drawn this frame (point plus sprite) and the lights over the tier's cap that were not |
+| `light_passes`, `lights`, `lights_dropped`, `shadow_occluders_dropped`, `shadow_segments_dropped` | the [2D lighting](#2d-lighting) pass (0 or 1), the lights drawn this frame (point plus sprite) and the lights over the tier's cap that were not, and the occluders and polygon segments the shadow2d contributor left out over its caps |
 | `uploads`, `upload_bytes` | copies (atlas regions, deferred textures and region tables) and every byte copied to the GPU: vertices, paints, instances, particles, atlas pixels, textures |
 | `textures_created`, `texture_bytes_created` | GPU textures created in the frame |
 | `texture_bytes_resident`, `atlas_pages` | GPU memory of the drawer's textures and atlas arrays now; atlas pages in use |
@@ -2456,7 +2456,7 @@ a key it did not ask to give up; horde sets `SDLK_F3`; the key is consumed while
 
 **`gk-ctl profile [N]`** (live control) returns `{"ok":true,"overlay":false,"gpu_sync":false,"total":N,"kept":N,
 "frames":[...oldest first, each with frame_ms, cpu_ms, gpu_ms, fence_wait_ms, ticks, stages_ms{...}, draws,
-vertices, quads, instances, material_switches, post_passes, light_passes, lights, lights_dropped, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
+vertices, quads, instances, material_switches, post_passes, light_passes, lights, lights_dropped, shadow_occluders_dropped, shadow_segments_dropped, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
 atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|gpu_ms:{avg,p95,
 max}}}` for the newest `N` frames (default 30, at most 64). `profile show|hide|toggle|gpu-sync-on|gpu-sync-off`
 changes the overlay or the sync mode and returns the same reply. A build without the profiler replies `the profiler is
@@ -2468,7 +2468,7 @@ not compiled in`. See [agent-control.md](formats/agent-control.md).
 at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`); a failure says
 `budget broken: draws avg over 2 frames is 6.500, expected < 6`. Metrics are the field names above in milliseconds
 or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
-draws material_switches post_passes light_passes lights lights_dropped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
+draws material_switches post_passes light_passes lights lights_dropped shadow_occluders_dropped shadow_segments_dropped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
 atlas_pages command_buffers submits violations`) and `scope:NAME` for a scope. A script that uses a budget fails
 validation in a build without the profiler. A budget needs finished frames, so `wait_frames` first; a scripted run at a
 fixed step still measures real wall time, so gate on `max`/`p95` with headroom, or on counters (`draws`, `violations`,
