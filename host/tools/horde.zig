@@ -126,6 +126,11 @@ const Scene = struct {
     view: View,
 };
 
+const HordeTuning = struct {
+    speed: f32 = 1,
+    pub const tune = .{ .speed = .{ .min = 0, .max = 4, .step = 0.05, .unit = "x", .doc = "Simulation speed of the horde demo." } };
+};
+
 const Options = struct {
     mode: Mode = .{},
     action: union(enum) {
@@ -138,6 +143,8 @@ const Options = struct {
     count_explicit: bool = false,
     seconds: f32 = 10,
     seconds_explicit: bool = false,
+    devtools_check: bool = false,
+    tune_file: if (host.devtools.enabled) ?[]const u8 else void = if (host.devtools.enabled) null else {},
 
     fn parse(args: []const [*c]u8) !Options {
         var o: Options = .{};
@@ -146,6 +153,8 @@ const Options = struct {
             const arg = std.mem.span(args[i]);
             if (std.mem.eql(u8, arg, "--check")) {
                 o.action = .check;
+            } else if (std.mem.eql(u8, arg, "--devtools")) {
+                o.devtools_check = true;
             } else if (std.mem.eql(u8, arg, "--legacy")) {
                 o.mode.legacy = true;
             } else if (std.mem.eql(u8, arg, "--post")) {
@@ -856,21 +865,24 @@ const Demo = struct {
         return stats;
     }
 
-    fn renderWindow(d: *Demo, ctx: *host.app.Context) !gpu.Stats {
-        const pixels = ctx.metrics.pixels;
+    fn renderWindow(d: *Demo, ctx: *host.app.Context, dev: *host.devtools.Dev) !gpu.Stats {
+        var play_metrics = ctx.metrics;
+        if (host.devtools.enabled and window_opts.devtools_check)
+            play_metrics.pixels[0] -= @min(520, play_metrics.pixels[0] * 0.75);
+        const pixels = play_metrics.pixels;
         const scale = @min(pixels[0] / arena_w, pixels[1] / arena_h);
         const view: View = .{
             .scale = scale,
             .ox = (pixels[0] - arena_w * scale) * 0.5,
             .oy = (pixels[1] - arena_h * scale) * 0.5,
         };
-        var layers: [10]gpu.Layer = undefined;
+        var layers: [11]gpu.Layer = undefined;
         const build_scope = host.profiler.scope("build");
         var count = d.fillLayers(d.build(view), layers[0..8]);
         build_scope.end();
         var text: ?gpu.Text = null;
         if (d.hud) |*h| {
-            h.screen.view = ctx.metrics.applyWithScaler(&h.screen.runtime, .letterbox);
+            h.screen.view = play_metrics.applyWithScaler(&h.screen.runtime, .letterbox);
             layers[count] = try h.layer();
             count += 1;
             text = gpu.Text.capture(h.engine.apiEngine());
@@ -881,9 +893,16 @@ const Demo = struct {
             layers[count] = .{ .world = overlay };
             count += 1;
         }
+        if (dev.frame(ctx)) |layer| {
+            layers[count] = layer;
+            count += 1;
+        }
         const present_scope = host.profiler.scope("present");
         defer present_scope.end();
-        return d.drawer.present(ctx.window, .{ .layers = layers[0..count], .text = text, .clear = bg });
+        const frame: gpu.Frame = .{ .layers = layers[0..count], .text = text, .clear = bg };
+        const stats = try d.drawer.present(ctx.window, frame);
+        host.agent.captureFrame(ctx, &d.drawer, frame);
+        return stats;
     }
 };
 
@@ -1137,10 +1156,31 @@ fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
     defer target.deinit();
     var demo = try Demo.init(init.gpa, init.io, device, opts.count, opts.mode, true, false);
     defer demo.deinit();
+    var offline_dev: host.devtools.Dev = .{};
+    var offline_tuning: HordeTuning = .{};
+    var offline_ctx: if (host.devtools.enabled) host.app.Context else void = undefined;
+    const scope: ?host.devtools.builtins.Scope = if (host.devtools.enabled and opts.tune_file != null) blk: {
+        offline_ctx = .{
+            .window = undefined,
+            .device = device,
+            .metrics = undefined,
+            .pointer = .init(Window.config.input_policy),
+            .origin = 0,
+            .tune_file = opts.tune_file,
+        };
+        try host.tune.register(&offline_dev, "horde", &offline_tuning);
+        try offline_dev.attach(&offline_ctx);
+        offline_dev.firstBoundary(&offline_ctx);
+        break :blk host.devtools.builtins.enter(&offline_ctx);
+    } else null;
+    defer if (scope) |active| {
+        active.leave();
+        offline_dev.deinit();
+    };
     // No frame times are recorded: the HUD's median would print this machine's load into the picture, and shots must
     // match byte for byte across runs (the HUD reads 0.0 ms here).
     for (0..150) |_| {
-        try demo.update(dt);
+        try demo.update(dt * offline_tuning.speed);
         demo.stats = try demo.renderOffscreen(target, demo.build(offscreen_view), true);
     }
     demo.refreshHud();
@@ -1198,12 +1238,81 @@ fn runVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
 var window_init: std.process.Init = undefined;
 var window_opts: Options = .{};
 
+var active_window: ?*Window = null;
+
 const Window = struct {
     pub const config: host.app.Config = .{ .title = "GabKit horde", .width = 450, .height = 900, .profiler_key = sdl.SDLK_F3, .gpa = std.heap.c_allocator };
     demo: Demo = undefined,
+    dev: host.devtools.Dev = .{},
+    tuning: if (host.devtools.enabled) HordeTuning else void = if (host.devtools.enabled) .{} else {},
+    touched: bool = false,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
+        w.* = .{};
         w.demo = try Demo.init(ctx.gpa, window_init.io, ctx.device, window_opts.count, window_opts.mode, true, true);
+        errdefer w.demo.deinit();
+        if (host.devtools.enabled) {
+            if (window_opts.devtools_check and !sdl.SDL_SetWindowSize(ctx.window, 960, 640)) return error.DevtoolsWindowSize;
+            try host.tune.register(&w.dev, "horde", &w.tuning);
+            try w.dev.command("set_enemy_count", setEnemyCount, .{ .doc = "Set the number of enemies in the demo.", .example = "gk-ctl call set_enemy_count --json '{\"n\":300}'" });
+            if (window_opts.devtools_check) {
+                try w.dev.command("dt1.expect_speed", expectSpeed, .{});
+                try w.dev.command("dt1.expect_count", expectCount, .{});
+                try w.dev.command("dt1.expect_surface", expectSurface, .{});
+                try w.dev.command("dt1.replace_overrides", replaceOverrides, .{});
+            }
+            try w.dev.attach(ctx);
+            w.dev.onTouch(markTouched);
+            active_window = w;
+        }
+    }
+
+    fn markTouched() void {
+        active_window.?.touched = true;
+    }
+
+    fn setEnemyCount(n: usize) !void {
+        if (n < 1 or n > max_count) return error.InvalidEnemyCount;
+        active_window.?.demo.setCount(n);
+    }
+
+    fn expectSpeed(n: f32) !void {
+        if (active_window.?.tuning.speed != n) return error.UnexpectedSpeed;
+    }
+
+    fn expectCount(n: usize) !void {
+        const w = active_window.?;
+        if (w.demo.count != n or !w.touched) return error.UnexpectedCountOrTouch;
+    }
+
+    fn expectSurface(panel: bool, console: bool) !void {
+        const dev = &active_window.?.dev;
+        if (dev.panel_open != panel or dev.console_open != console or dev.visible() != (panel or console))
+            return error.UnexpectedSurface;
+    }
+
+    fn replaceOverrides() !void {
+        const dev = &active_window.?.dev;
+        const io = window_init.io;
+        const dir = std.Io.Dir.cwd();
+        var bytes: [1024]u8 = undefined;
+        const saved = try dir.readFile(io, dev.path, &bytes);
+        var scratch: [2048]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+        const copy = try std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), saved, .{});
+        if (copy != .object or copy.object.count() != 2) return error.UnexpectedOverrides;
+        const speed = copy.object.get("horde.speed") orelse return error.UnexpectedOverrides;
+        const bloom = copy.object.get("bloom.intensity") orelse return error.UnexpectedOverrides;
+        if (speed != .float or speed.float != 0.75 or bloom != .float or bloom.float != 0.875)
+            return error.UnexpectedOverrides;
+        var update = try dir.createFileAtomic(io, dev.path, .{ .replace = true });
+        defer update.deinit(io);
+        try update.file.writeStreamingAll(io, "{\"horde.speed\":1.25,\"bloom.intensity\":0.45}\n");
+        try update.replace(io);
+        // The check advances simulated frames; let the normal watcher poll again without a wall-clock delay.
+        dev.watch.?.next_ns = 0;
+        dev.watch.?.interval_ns = 0;
+        try dev.exportDiff("artifacts/dt1/overrides.diff");
     }
 
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
@@ -1233,7 +1342,7 @@ const Window = struct {
         const update_scope = host.profiler.scope("update");
         defer update_scope.end();
         const t = cpuTime();
-        if (!w.demo.paused) try w.demo.update(dt_s);
+        if (!w.demo.paused) try w.demo.update(if (host.devtools.enabled) dt_s * w.tuning.speed else dt_s);
         w.demo.update_ns = cpuTime() - t;
     }
 
@@ -1241,7 +1350,7 @@ const Window = struct {
         w.demo.hudTick();
         host.profiler.plot("enemies", w.demo.count);
         const t = cpuTime();
-        w.demo.stats = w.demo.renderWindow(ctx) catch |err| {
+        w.demo.stats = w.demo.renderWindow(ctx, &w.dev) catch |err| {
             if (err == error.SwapchainUnavailable) return;
             return err;
         };
@@ -1251,9 +1360,35 @@ const Window = struct {
     }
 
     pub fn quit(w: *Window, _: *host.app.Context) void {
+        if (host.devtools.enabled) active_window = null;
         w.demo.deinit();
     }
 };
+
+fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
+    if (!host.devtools.enabled) return error.DevtoolsDisabled;
+    const folder = "artifacts/dt1";
+    const path = folder ++ "/overrides.json";
+    const script = folder ++ "/horde-check.zon";
+    const dir = std.Io.Dir.cwd();
+    try dir.createDirPath(init.io, folder);
+    try dir.writeFile(init.io, .{ .sub_path = path, .data = "{\"horde.speed\":0.5}\n" });
+    try dir.writeFile(init.io, .{ .sub_path = script, .data = @embedFile("horde-devtools/check.zon") });
+    const args = [_][:0]const u8{ "horde", "--tune-file", path, "--gk-script", script, "--gk-headless", "--gk-out", folder };
+    var pointers: [args.len:null][*c]u8 = undefined;
+    pointers[args.len] = null;
+    for (args, pointers[0..]) |arg, *ptr| ptr.* = @constCast(arg.ptr);
+    window_init = init;
+    window_opts = opts;
+    window_opts.count = 240;
+    window_opts.mode.post = true;
+    window_opts.mode.post_tier = .low;
+    window_opts.mode.lights = true;
+    window_opts.mode.lights_tier = .low;
+    const result = host.app.Callbacks(Window).run(args.len, &pointers);
+    if (result != 0) return error.DevtoolsCheckFailed;
+    std.debug.print("horde devtools: startup override, console, agent, save, watch and panel shot passed\n", .{});
+}
 
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
@@ -1271,10 +1406,12 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("invalid host flag: {s}\n", .{bad_flag});
         return err;
     };
-    const opts = Options.parse(parsed.rest[1..]) catch |err| {
+    var opts = Options.parse(parsed.rest[1..]) catch |err| {
         std.debug.print("{s}", .{usage});
         return err;
     };
+    if (host.devtools.enabled) opts.tune_file = parsed.flags.tune_file;
+    if (opts.devtools_check and opts.action == .check) return devtoolsCheck(init, opts);
     switch (opts.action) {
         .check => (if (opts.mode.lights) runLightCheck(init, if (opts.count_explicit) opts.count else 1000, opts.mode.post, opts.mode.post_tier) else if (opts.mode.post) runPostCheck(init, if (opts.count_explicit) opts.count else 1000) else runCheck(init, if (opts.count_explicit) opts.count else 1000, opts.mode)) catch |err| {
             std.debug.print("horde check: {s}\n", .{@errorName(err)});

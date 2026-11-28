@@ -1,0 +1,26 @@
+.{
+    .max_frames = 180,
+    .steps = .{
+        .{ .call = .{ .name = "dt1.expect_speed", .args = "0.5" } },
+        .{ .call = .{ .name = "dt1.expect_surface", .args = "false false" } },
+        .{ .key_raw = .{ .code = 96 } }, // Backtick
+        .{ .call = .{ .name = "dt1.expect_surface", .args = "false true" } },
+        .{ .text = "set horde.speed 0.75" },
+        .{ .key = .{ .key = .enter } },
+        .{ .call = .{ .name = "dt1.expect_speed", .args = "0.75" } },
+        .{ .call = .{ .name = "tune.set", .args = "bloom.intensity 0.875" } },
+        .{ .call = .{ .name = "set_enemy_count", .args = "{\"n\":300}" } },
+        .{ .call = .{ .name = "dt1.expect_count", .args = "300" } },
+        .{ .key_raw = .{ .code = 115, .mod = 64 } }, // Ctrl+S
+        .{ .call = .{ .name = "dt1.replace_overrides" } },
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "dt1.expect_speed", .args = "1.25" } },
+        .{ .key_raw = .{ .code = 96 } },
+        .{ .call = .{ .name = "dt1.expect_surface", .args = "false false" } },
+        .{ .key_raw = .{ .code = 1073741882 } }, // F1
+        .{ .call = .{ .name = "dt1.expect_surface", .args = "true false" } },
+        .{ .shot = "panel.png" },
+        .{ .key_raw = .{ .code = 1073741882 } },
+        .{ .call = .{ .name = "dt1.expect_surface", .args = "false false" } },
+    },
+}

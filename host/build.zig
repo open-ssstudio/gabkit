@@ -436,6 +436,15 @@ pub fn build(b: *std.Build) void {
     horde_profile.stdio = .inherit;
     horde_profile.setCwd(b.path(".."));
     b.step("horde-profile", "Run the horde demo on the Debug host with agent control and the profiler").dependOn(&horde_profile.step);
+    const horde_devtools_bin = b.addInstallArtifact(horde_debug, .{ .dest_sub_path = "horde-devtools" });
+    b.step("horde-devtools-bin", "Install the Debug horde for live devtools checks").dependOn(&horde_devtools_bin.step);
+    const horde_devtools = b.addRunArtifact(horde_debug);
+    horde_devtools.addArg("--devtools");
+    horde_devtools.addPassthruArgs();
+    horde_devtools.stdio = .inherit;
+    horde_devtools.setCwd(b.path("."));
+    horde_devtools.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/dt1/prefs");
+    b.step("horde-devtools", "Run the development horde, or --check its dev tools").dependOn(&horde_devtools.step);
     const horde_check = b.addRunArtifact(horde_debug);
     horde_check.addArg("--check");
     horde_check.stdio = .inherit;
