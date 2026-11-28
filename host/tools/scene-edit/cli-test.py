@@ -64,7 +64,7 @@ error('select_path {"ref":"missing"}', "not_found")
 error('set_transform {"scale":[1,2]}', "invalid_arg")
 error("delete", "nothing_selected")
 error("unknown_command", "not_found")
-for path in (str(output / "absolute.png"), "../escape.png", "nested/../escape.png"):
+for path in (str(output / "absolute.png"), "../escape.png", "nested/../escape.png", "nested/", ".", "nested/."):
     error(f'shot {json.dumps({"path": path})}', "invalid_arg")
     error(f'turntable {json.dumps({"ref": "characters/tube.gltf", "path": path})}', "invalid_arg")
     error(f'history {json.dumps({"script": True, "path": path})}', "invalid_arg")
@@ -74,6 +74,10 @@ if os.name != "nt":
     link.unlink(missing_ok=True)
     link.symlink_to(output.parent.resolve(), target_is_directory=True)
     error('history {"script":true,"path":"escape-link/escaped.zon"}', "invalid_arg")
+    final_link = output / "linked-history.zon"
+    final_link.unlink(missing_ok=True)
+    final_link.symlink_to(output.parent / "escaped.zon")
+    error('history {"script":true,"path":"linked-history.zon"}', "invalid_arg")
 assert execute('set_mode {"mode":"2d"}', 'orbit {"dx":1,"dy":1}', code=2)[-1]["code"] == "unsupported_mode"
 
 place = 'place_asset {"path":"props/triangle.glb"}'
@@ -96,6 +100,46 @@ assert execute(f'asset {json.dumps({"path": str(bad / "broken.glb")})}', code=3)
 
 def script_call(name, args):
     return f'.{{ .call = .{{ .name = {json.dumps(name)}, .args = {json.dumps(args)} }} }}'
+
+
+reload_flow = output / "scrub-reload.zon"
+reload_record = output / "scrub-reload-record.zon"
+reload_flow.write_text('.{ .steps = .{ ' + ", ".join([
+    script_call("place_asset", '{"path":"props/triangle.glb"}'),
+    script_call("preview_asset", "characters/tube.gltf"),
+    script_call("play_clip", "wave"),
+    ".{ .wait_frames = 8 }",
+    script_call("expect_playing", "wave"),
+    script_call("scrub_reload", ""),
+]) + ' } }')
+scrubbed = run("--record", reload_record, "run", reload_flow, rooted=True)[-1]
+reload_source = reload_record.read_text()
+assert reload_source.index(".wait_frames = 8") < reload_source.index('.name = "set_transform"') < reload_source.index('.name = "reload"')
+assert reload_source.count('.name = "set_transform"') == 1
+assert run("run", reload_record)[-1] == scrubbed
+assert scrubbed["result"]["objects"][0]["transform"]["rotation"] != [0, 0, 0, 1]
+
+if os.name != "nt":
+    real_output = output / "real-output"
+    real_output.mkdir(exist_ok=True)
+    linked_output = output / "linked-output"
+    linked_output.unlink(missing_ok=True)
+    linked_output.symlink_to(real_output, target_is_directory=True)
+    for command, relative in (
+        ("shot", "linked-shot.png"),
+        ("turntable", "linked-turntable.png"),
+        ("history", "linked-nested/linked-history.zon"),
+    ):
+        dest = real_output / relative
+        dest.unlink(missing_ok=True)
+        args = {"path": relative}
+        if command == "history":
+            args["script"] = True
+        if command == "turntable":
+            args.update(ref="characters/tube.gltf", views=2)
+        replies = run("--gk-out", linked_output, "exec", "--cmd", place, "--cmd",
+                      f'{command} {json.dumps(args)}', rooted=True)
+        assert dest.is_file() and Path(replies[-1]["result"]["path"]) == dest, replies[-1]
 
 
 failure_flow = output / "failure.zon"
@@ -168,8 +212,10 @@ assert run("run", custom_rate, code=2)[-1]["code"] == "recording_rate_mismatch"
 history = execute(place, place, "undo", place, 'reparent {"parent":"#1"}', "scene",
                   "history --script")
 history_path = output / "history.zon"
-history_path.write_text(history[-1]["result"]["script"])
-assert run("run", history_path)[-1] == history[-2], "active undo history changed scene JSON"
+history_source = history[-1]["result"]["script"]
+assert '.name = "recording_info"' in history_source and "fixed_hz" not in history_source
+history_path.write_text(history_source)
+assert run("--gk-fixed-step", "30", "run", history_path)[-1] == history[-2], "active undo history changed scene JSON"
 
 exported = output / "exported-history.zon"
 execute(place, f'history {json.dumps({"script": True, "path": exported.name})}')

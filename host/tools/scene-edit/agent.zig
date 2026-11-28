@@ -359,7 +359,7 @@ fn makeSchema(comptime name: Name) Agent.Spec {
         ),
         .recording_info => spec("Check the command version and fixed-step rate of a scene recording.", &.{
             arg("version", "u32", "Scene editor command set version"),
-            arg("fixed_hz", "u16", "Recorded animation ticks per second"),
+            arg("fixed_hz", "u16", "Recorded animation ticks per second, when present"),
         },
             \\{"version":1,"fixed_hz":60}
         ),
@@ -470,11 +470,8 @@ fn executeCommand(w: anytype, comptime name: Name, input: []const u8, out: *Writ
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    // Finish an in-flight inspector edit before taking the undo cursor for the next action.
-    switch (name) {
-        .select_path, .preview_asset, .place_asset, .set_transform, .rename, .duplicate, .delete, .reparent, .undo, .redo, .return_to_scene => try w.finishInteraction(),
-        else => {},
-    }
+    // Finishing an interaction can run a command of its own.
+    if (recorded(name)) try w.finishInteraction();
     const before = w.model.cursor;
     const next_id = w.model.objects.items.len + 1;
     const selection = w.model.selection;
@@ -654,8 +651,7 @@ fn executeCommand(w: anytype, comptime name: Name, input: []const u8, out: *Writ
         .diagnostics => return queries.diagnostics(w, out),
         .history => {
             const v = try parse(T, scratch, args);
-            const path = if (v.path) |p| try w.outputPath(scratch, p) else null;
-            return w.journal.history(w, v.script, path, .{ .offset = v.offset, .limit = v.limit }, out);
+            return w.journal.history(w, v.script, v.path, .{ .offset = v.offset, .limit = v.limit }, out);
         },
         .shot => {
             const v = try pathArgs(T, scratch, args);
@@ -684,9 +680,11 @@ fn executeCommand(w: anytype, comptime name: Name, input: []const u8, out: *Writ
                 std.debug.print("scene-edit: recording command version {d}, editor supports {d}\n", .{ info.version, RecordingInfo.command_version });
                 return CommandError.RecordingVersionMismatch;
             }
-            if (info.fixed_hz == 0 or info.fixed_hz != w.journal.fixed_hz) {
-                std.debug.print("scene-edit: recording requires --gk-fixed-step {d} (current rate: {?d})\n", .{ info.fixed_hz, w.journal.fixed_hz });
-                return CommandError.RecordingRateMismatch;
+            if (info.fixed_hz) |hz| {
+                if (hz == 0 or hz != w.journal.fixed_hz) {
+                    std.debug.print("scene-edit: recording requires --gk-fixed-step {d} (current rate: {?d})\n", .{ hz, w.journal.fixed_hz });
+                    return CommandError.RecordingRateMismatch;
+                }
             }
         },
         .begin_rename => try w.panels.rename(w.selected() orelse return CommandError.NoSelection),
@@ -880,6 +878,22 @@ fn Callbacks(comptime Window: type) type {
             const p = editor.stage.pose(editor.model.selection) orelse return CommandError.NoAnimation;
             if (!p.playing or p.time <= 0 or !std.mem.eql(u8, p.items[p.clip], args)) return CommandError.ClipNotPlaying;
         }
+        fn scrubReload(ud: ?*anyopaque, _: []const u8) !void {
+            const editor = window(ud);
+            // Expose the object's inspector while the asset preview keeps ticking.
+            editor.stage.suspendPreview();
+            try editor.inspector();
+            try editor.down(.{ 1136, 168 }, false);
+            try editor.move(.{ 1176, 168 });
+            if (editor.prop_edit == null or editor.journal.waiting == 0) return CommandError.ExpectationFailed;
+            // Leave exactly one command reservation, including its pending wait.
+            const timeline = &editor.journal.timeline;
+            var packed_timeline = try std.ArrayList(host.agent.Step).initCapacity(a, timeline.items.len + 2);
+            packed_timeline.appendSliceAssumeCapacity(timeline.items);
+            timeline.deinit(a);
+            timeline.* = packed_timeline;
+            try editor.action(.reload, .{});
+        }
         fn handles(ud: ?*anyopaque, writer: *std.Io.Writer) !void {
             const editor = window(ud);
             var arena: std.heap.ArenaAllocator = .init(a);
@@ -899,7 +913,7 @@ fn Callbacks(comptime Window: type) type {
     };
 }
 
-pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void {
+pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context, scripted: bool) !void {
     const C = Callbacks(Window);
     ctx.agent.structured_calls = true;
     inline for (std.enums.values(Name)) |name| try ctx.agent.registerAction(@tagName(name), w, schema(name), C.callback(name));
@@ -912,6 +926,7 @@ pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context) !void
         .{ "expect_playing", C.expectPlaying },                .{ "expect_bindings", C.expectBindings },
     };
     inline for (checks) |check| try ctx.agent.register(check[0], w, check[1]);
+    if (scripted and w.journal.path != null) try ctx.agent.register("scrub_reload", w, C.scrubReload);
     ctx.agent.pointer_targets = .{ .userdata = w, .resolve = C.pointerTarget };
 }
 

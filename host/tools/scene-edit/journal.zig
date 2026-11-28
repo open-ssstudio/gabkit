@@ -11,7 +11,7 @@ pub const RecordingInfo = struct {
     // Bump when semantic scene commands change incompatibly.
     pub const command_version = 1;
     version: u32,
-    fixed_hz: u16,
+    fixed_hz: ?u16 = null,
 };
 
 pub const Journal = struct {
@@ -21,6 +21,7 @@ pub const Journal = struct {
     timeline: std.ArrayList(Step) = .empty,
     edits: std.ArrayList(Edit) = .empty,
     waiting: u32 = 0,
+    prepared: bool = false,
 
     const Edit = struct { call: Call, next_id: usize, selection: ?model.Id };
 
@@ -31,17 +32,24 @@ pub const Journal = struct {
     }
 
     pub fn prepare(j: *Journal, call: Call, edit: bool) !?Call {
+        std.debug.assert(!j.prepared);
         if (j.path == null and !edit) return null;
         if (j.path != null) try j.timeline.ensureUnusedCapacity(a, 2);
         if (edit) try j.edits.ensureUnusedCapacity(a, 1);
-        return .{ .name = call.name, .args = try j.data.allocator().dupe(u8, call.args) };
+        const args = try j.data.allocator().dupe(u8, call.args);
+        j.prepared = true;
+        return .{ .name = call.name, .args = args };
     }
 
     pub fn discard(j: *Journal, call: Call) void {
+        std.debug.assert(j.prepared);
+        j.prepared = false;
         j.data.allocator().free(call.args);
     }
 
     pub fn commit(j: *Journal, owned: Call, cursor: ?usize, next_id: usize, selection: ?model.Id) void {
+        std.debug.assert(j.prepared);
+        j.prepared = false;
         if (j.path != null) {
             if (j.waiting != 0) {
                 j.timeline.appendAssumeCapacity(.{ .wait_frames = j.waiting });
@@ -63,7 +71,8 @@ pub const Journal = struct {
     }
 
     pub fn openRoots(j: *Journal, roots: []const [:0]const u8) !void {
-        if (j.path == null) return;
+        if (j.path == null or roots.len == 0) return;
+        std.debug.assert(!j.prepared);
         for (roots) |path| {
             const payload = try std.json.Stringify.valueAlloc(j.data.allocator(), .{ .root = path }, .{});
             try j.timeline.append(a, .{ .call = .{ .name = "open_root", .args = payload } });
@@ -89,12 +98,12 @@ pub const Journal = struct {
         });
         try steps.appendSlice(arena, j.timeline.items);
         try script(steps.items, &out.writer);
-        try writeScript(io, path, out.written());
+        if (std.fs.path.dirname(path)) |dir| if (dir.len != 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+        try writeScript(io, .cwd(), path, out.written());
     }
 
-    fn writeScript(io: std.Io, path: []const u8, contents: []const u8) !void {
-        if (std.fs.path.dirname(path)) |dir| if (dir.len != 0) try std.Io.Dir.cwd().createDirPath(io, dir);
-        var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    pub fn writeScript(io: std.Io, dir: std.Io.Dir, path: []const u8, contents: []const u8) !void {
+        var file = try dir.createFileAtomic(io, path, .{ .replace = true });
         defer file.deinit(io);
         try file.file.writeStreamingAll(io, contents);
         try file.replace(io);
@@ -146,6 +155,7 @@ pub const Journal = struct {
         defer temporary.deinit();
         const arena = temporary.allocator();
         var steps: std.ArrayList(Step) = .empty;
+        try append(&steps, arena, "recording_info", .{ .version = RecordingInfo.command_version });
         try append(&steps, arena, "set_mode", .{ .mode = w.model.mode });
         for (w.catalog.roots) |root| try append(&steps, arena, "open_root", .{ .root = root });
         var next_id: usize = 1;
@@ -160,8 +170,8 @@ pub const Journal = struct {
         var text: std.Io.Writer.Allocating = .init(arena);
         try script(steps.items, &text.writer);
         if (path) |dest| {
-            try writeScript(w.catalog.io, dest, text.written());
-            return std.json.Stringify.value(.{ .path = dest }, .{}, out);
+            const written = try w.writeHistory(arena, dest, text.written());
+            return std.json.Stringify.value(.{ .path = written }, .{}, out);
         }
         try std.json.Stringify.value(.{ .script = text.written() }, .{}, out);
     }

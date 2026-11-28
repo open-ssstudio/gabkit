@@ -69,7 +69,9 @@ Some commands accept a single bare reference or path. Resolve objects by `#id`, 
 `/Tower/Lantern`, or a unique name such as `Lantern`. If multiple objects share a name or path, use `#id`. Transforms
 use local translation, Euler XYZ degrees or a quaternion in XYZW order, and local scale. If a `set_transform`
 supplies both `rotation` and `quaternion`, they must describe the same rotation. Either quaternion sign is accepted.
-`open_root` takes a directory path. `bake` warms that directory's cache.
+`open_root` takes a directory path and indexes its tree. Opening a glTF by absolute path when it is outside the
+catalog also indexes its entire parent tree. Recordings and history exports reopen discovered roots with
+`open_root` to preserve root indices and relative asset references. `bake` warms a directory's cache.
 
 Each command prints a JSON reply of the form `{"ok":true,"result":…}` or
 `{"ok":false,"error":"…","code":"…","hint":"…"}`. `exec` prints one reply per command and stops on the
@@ -133,10 +135,19 @@ Replay with `gk-scene --cache "$OUT/cache" run "$OUT/session.zon"`. To export on
 Recordings are host agent scripts with semantic `.call` steps and the elapsed animation ticks. They reference the
 original asset roots by absolute path. The first step checks the editor command set version and fixed-step rate.
 If you record with a custom `--gk-fixed-step`, replay with the same flag value. Legacy scripts without a recording
-header use the rate of the current session.
+header use the rate of the current session. History exports also check the command set version. They omit the
+fixed-step rate because they contain no animation waits.
 
 The scene commands `shot`, `turntable` and `history` write relative to `--gk-out`, or to the current directory by
-default. Use relative paths without parent-directory components or symbolic links below the output directory.
+default. The editor resolves the output directory at startup, so `--gk-out` can itself be a symbolic link.
+Use relative file paths without a trailing separator, final `.`, parent-directory components, or symbolic links below
+the output directory. History exports open each destination directory without following symbolic links, then replace
+the file atomically.
+
+PNG writes use SDL's path-based encoder. A local process that swaps a checked path before the encoder opens it can
+redirect the write, and an existing hardlink can expose the write through another path. The loopback, token-gated
+editor is a development tool that runs with the user's own filesystem permissions and trust.
+
 Each `reserve_ids` call can skip up to 4096 IDs. History exports split larger gaps into consecutive calls.
 
 For live control, start the Debug editor with `--gk-listen` and build `gk-ctl` in `host/`. Pass `--gk-out` to

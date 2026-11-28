@@ -20,6 +20,7 @@ const sdl = host.sdl;
 const gpu = host.gpu;
 const V = g3.Vec3;
 const A = std.mem.Allocator;
+const Dir = std.Io.Dir;
 const a = std.heap.c_allocator;
 
 const default_hz = 60;
@@ -33,6 +34,8 @@ const Options = struct {
     script: ?[]const u8 = null,
     record: ?[]const u8 = null,
     cli_job: ?cli.Job = null,
+    out_path: [:0]const u8 = undefined,
+    out_dir: Dir = undefined,
 };
 var options: Options = undefined;
 var io: std.Io = undefined;
@@ -63,7 +66,6 @@ const Window = struct {
     registry: *host.agent.Agent,
     command_exit: u8 = 0,
     command_error: std.Io.Writer.Allocating = .init(a),
-    out_dir: []const u8 = ".",
     palette_index: usize = 0,
 
     const Capture = struct { button: u8, pan: bool, point: [2]f32 };
@@ -77,7 +79,6 @@ const Window = struct {
             .stage = undefined,
             .journal = .{ .path = options.record, .fixed_hz = ctx.agent.fixed_hz },
             .registry = &ctx.agent,
-            .out_dir = ctx.agent.out_dir,
         };
         errdefer w.model.deinit();
         errdefer w.journal.deinit();
@@ -196,8 +197,9 @@ const Window = struct {
         return w.model.resolve(ref);
     }
 
-    pub fn outputPath(w: *const Window, scratch: A, path: []const u8) ![]const u8 {
-        if (path.len == 0 or std.fs.path.isAbsolute(path) or
+    fn outputParts(path: []const u8) !std.mem.TokenIterator(u8, .any) {
+        if (path.len == 0 or std.fs.path.isSep(path[path.len - 1]) or
+            std.mem.eql(u8, std.fs.path.basename(path), ".") or std.fs.path.isAbsolute(path) or
             std.mem.indexOfScalar(u8, path, 0) != null or
             (@import("builtin").os.tag == .windows and std.mem.indexOfScalar(u8, path, ':') != null))
         {
@@ -210,16 +212,49 @@ const Window = struct {
         }
 
         parts.reset();
-        var prefix = w.out_dir;
+        return parts;
+    }
+
+    fn outputEntryExists(dir: Dir, path: []const u8) !bool {
+        const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        if (stat.kind == .sym_link) return CommandError.InvalidArg;
+        return true;
+    }
+
+    pub fn outputPath(_: *const Window, scratch: A, path: []const u8) ![]const u8 {
+        var parts = try outputParts(path);
+        var prefix: []const u8 = options.out_path;
         while (parts.next()) |part| {
             prefix = try std.fs.path.join(scratch, &.{ prefix, part });
-            const stat = std.Io.Dir.cwd().statFile(io, prefix, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => break,
+            if (!try outputEntryExists(.cwd(), prefix)) break;
+        }
+        return std.fs.path.join(scratch, &.{ options.out_path, path });
+    }
+
+    pub fn writeHistory(_: *const Window, scratch: A, path: []const u8, contents: []const u8) ![]const u8 {
+        var parts = try outputParts(path);
+        const dest = try std.fs.path.join(scratch, &.{ options.out_path, path });
+        var dir = options.out_dir;
+        defer if (dir.handle != options.out_dir.handle) dir.close(io);
+        var part = parts.next().?;
+        while (parts.next()) |next| : (part = next) {
+            if (std.mem.eql(u8, part, ".")) continue;
+            const child = dir.createDirPathOpen(io, part, .{ .open_options = .{ .follow_symlinks = false } }) catch |err| switch (err) {
+                error.NotDir, error.SymLinkLoop => return CommandError.InvalidArg,
                 else => return err,
             };
-            if (stat.kind == .sym_link) return CommandError.InvalidArg;
+            errdefer child.close(io);
+            // Windows can return a handle to the reparse point itself.
+            if ((try child.stat(io)).kind != .directory) return CommandError.InvalidArg;
+            if (dir.handle != options.out_dir.handle) dir.close(io);
+            dir = child;
         }
-        return std.fs.path.join(scratch, &.{ w.out_dir, path });
+        _ = try outputEntryExists(dir, part);
+        try Journal.writeScript(io, dir, part, contents);
+        return dest;
     }
 
     pub fn action(w: *Window, name: agent.Name, args: anytype) anyerror!void {
@@ -915,7 +950,7 @@ const Window = struct {
     }
 
     fn registerAgent(w: *Window, ctx: *host.app.Context) !void {
-        try agent.register(Window, w, ctx);
+        try agent.register(Window, w, ctx, options.script != null);
     }
 };
 
@@ -967,6 +1002,7 @@ fn run(init: std.process.Init) !u8 {
     const is_cli = std.mem.eql(u8, exe, "gk-scene");
     var headless = false;
     var fixed = false;
+    var out_arg: ?usize = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const key = args[i];
@@ -982,6 +1018,7 @@ fn run(init: std.process.Init) !u8 {
             if (std.mem.eql(u8, key, "--gk-script") or std.mem.eql(u8, key, "--gk-out") or std.mem.eql(u8, key, "--gk-record") or std.mem.eql(u8, key, "--gk-seed") or std.mem.eql(u8, key, "--gk-fixed-step")) {
                 i += 1;
                 if (i == args.len) return error.Usage;
+                if (std.mem.eql(u8, key, "--gk-out")) out_arg = passthrough.items.len;
                 try passthrough.append(arena, args[i]);
             }
             continue;
@@ -1067,6 +1104,15 @@ fn run(init: std.process.Init) !u8 {
             try session.journal.save(io);
             return code;
         }
+    }
+    const out_path = if (out_arg) |index| std.mem.span(passthrough.items[index]) else ".";
+    options.out_dir = try Dir.cwd().createDirPathOpen(io, out_path, .{});
+    defer options.out_dir.close(io);
+    var out_buffer: [Dir.max_path_bytes]u8 = undefined;
+    const out_len = try options.out_dir.realPath(io, &out_buffer);
+    options.out_path = try arena.dupeSentinel(u8, out_buffer[0..out_len], 0);
+    if (out_arg) |index| {
+        if (!std.mem.eql(u8, out_path, ".")) argv[index] = @constCast(options.out_path.ptr);
     }
     const rc = host.app.Callbacks(Window).run(@intCast(argv.len), argv.ptr);
     if (exit_code != 0) return exit_code;

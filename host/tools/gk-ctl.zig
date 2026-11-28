@@ -521,7 +521,15 @@ fn exchange(arena: std.mem.Allocator, io: Io, target: Target, request: []const u
     return finish(io, got.line, parsed, save_to, arena);
 }
 
-const Reply = struct { ok: bool = false, png_base64: ?[]const u8 = null, bytes: ?u64 = null, @"error": ?[]const u8 = null, code: ?[]const u8 = null, hint: ?[]const u8 = null, hz: ?u32 = null };
+const Reply = struct {
+    ok: bool = false,
+    png_base64: ?[]const u8 = null,
+    bytes: ?u64 = null,
+    @"error": std.json.Value = .null,
+    code: ?[]const u8 = null,
+    hint: ?[]const u8 = null,
+    hz: ?u32 = null,
+};
 
 fn badReply() u8 {
     std.debug.print("gk-ctl: the game sent something that is not a reply\n", .{});
@@ -542,9 +550,14 @@ fn readReply(arena: std.mem.Allocator, reader: *Io.net.Stream.Reader, waited_s: 
 /// Prints the reply (or saves its shot) and gives the exit code; a token the game refuses is an error to the caller.
 fn finish(io: Io, line: []const u8, parsed: Reply, save_to: ?[]const u8, arena: std.mem.Allocator) !u8 {
     // This game does not take our token (an older run's file, or another game): let the caller try the next one.
-    if (!parsed.ok) if (parsed.@"error") |e| {
-        if (std.mem.startsWith(u8, e, "bad token") or std.mem.startsWith(u8, e, "token required")) return error.AuthFailed;
-    };
+    if (!parsed.ok) {
+        if (parsed.@"error" == .string) {
+            const message = parsed.@"error".string;
+            if (std.mem.startsWith(u8, message, "bad token") or std.mem.startsWith(u8, message, "token required")) return error.AuthFailed;
+        }
+        if (parsed.code) |code| std.debug.print("gk-ctl: {s}\n", .{code});
+        if (parsed.hint) |hint| std.debug.print("gk-ctl: {s}\n", .{hint});
+    }
     if (save_to) |file| if (parsed.ok) {
         const decoder = std.base64.standard.Decoder;
         const encoded = parsed.png_base64 orelse return error.NoShot;
@@ -686,7 +699,12 @@ test "error reply metadata is additive to the v1 message" {
         \\{"ok":false,"error":"cannot apply","frame":10,"code":"rejected","hint":"Choose another item"}
     , .{ .ignore_unknown_fields = true });
     try std.testing.expect(!parsed.ok);
-    try std.testing.expectEqualStrings("cannot apply", parsed.@"error".?);
+    try std.testing.expectEqualStrings("cannot apply", parsed.@"error".string);
     try std.testing.expectEqualStrings("rejected", parsed.code.?);
     try std.testing.expectEqualStrings("Choose another item", parsed.hint.?);
+
+    const object = try std.json.parseFromSliceLeaky(Reply, arena.allocator(),
+        \\{"ok":false,"error":{"reason":"game-specific"}}
+    , .{});
+    try std.testing.expectEqualStrings("game-specific", object.@"error".object.get("reason").?.string);
 }
