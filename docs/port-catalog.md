@@ -27,7 +27,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 - **Used by** names the two known consumers:
   - **snkrx** uses it today. Under rule 1, snkrx's `Logic`/`Meta` and its 96 content behaviours would move to
     Zig.
-  - **resss02** has it in its planned module list (`idle-001/docs/resss02-technical.md` §2.3).
+  - **resss02** has it in its planned module list (Task Specs Hub, project RS02: `technical/resss02-technical.md` §2.3).
 
 ## Summary
 
