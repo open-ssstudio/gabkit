@@ -229,21 +229,54 @@ test "v2 dither is visible and stays fixed at a static world-pixel origin" {
     try testing.expect(sameShot(&plain, &try shoot(rig, scene)));
 }
 
-test "v2 contact fade preserves the opacity of wisps over open ground" {
+test "v2 contact fade preserves floor wisps over a lowered base and softens prop feet" {
     const rig = try Rig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
     try prepareDetail(rig);
-    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const floor = try floorMesh(rig);
+    const bytes = try host.shapes.cube(testing.allocator, 1, blackMaterial(), &.{});
+    defer testing.allocator.free(bytes);
+    const prop = try rig.drawer.loadMesh(bytes, null);
+    var list = [_]gpu.Instance3d{
+        .{ .mesh = floor },
+        .{ .mesh = prop, .world = Mat4.translation(Vec3.init(1, 0.03, 0)).mul(Mat4.scaling(Vec3.init(2, 0.06, 8))) },
+    };
     var f = solidFog();
+    f.base_y = -0.06;
+    f.contact_floor_y = 0;
     f.coverage_cutoff = 1;
     f.density = 2;
-    const scene = floorScene(fogV2Camera(0, 0), &list, f);
+    var scene = floorScene(fogV2Camera(0, 0), list[0..1], f);
     const bare = try shoot(rig, scene);
     fogOf(&scene).wisps = 1;
     const visible = try shoot(rig, scene);
     try testing.expect(total(&visible) > total(&bare) + 10_000);
     fogOf(&scene).contact_fade = 0.65;
     try testing.expect(sameShot(&visible, &try shoot(rig, scene)));
+
+    scene.instances = &list;
+    const softened = try shoot(rig, scene);
+    fogOf(&scene).contact_fade = 0;
+    const hard = try shoot(rig, scene);
+    try testing.expect(lift(&hard, &softened, 66, 45, 112, 80) > 100);
+    try testing.expectEqual(@as(i64, 0), lift(&hard, &softened, 20, 45, 62, 80));
+
+    // Both props sit inside the blend band. The taller one relies on the perspective
+    // expansion, since it would get the full fade in the orthographic view.
+    const cameras = [_]g3.Camera{ scene.camera, lookCamera(Vec3.init(0, 95, 0.6), Vec3.zero, 0.06) };
+    for (cameras, [_]f32{ 0.012, 0.06 }) |camera, height| {
+        scene.camera = camera;
+        list[1].world = Mat4.translation(Vec3.init(1, height * 0.5, 0)).mul(Mat4.scaling(Vec3.init(2, height, 8)));
+        fogOf(&scene).contact_fade = 0;
+        const unfaded = try shoot(rig, scene);
+        fogOf(&scene).contact_fade = 0.65;
+        fogOf(&scene).contact_floor_y = 0;
+        const blended = try shoot(rig, scene);
+        fogOf(&scene).contact_floor_y = -1;
+        const full_fade = try shoot(rig, scene);
+        try testing.expect(lift(&unfaded, &blended, 66, 45, 106, 80) > 100);
+        try testing.expect(lift(&blended, &full_fade, 66, 45, 106, 80) > 100);
+    }
 }
 
 test "v2 self-shading darkens creases at fixed height and density" {
@@ -309,46 +342,99 @@ test "v2 wisps add visible fog in the gaps between banks" {
     try testing.expect(total(&wisps) > total(&plain) + 10_000);
 }
 
-test "v2 billows and ribbons differ across their atlas periods" {
+test "v2 wisps keep their opacity and color across zero bank coverage" {
     const rig = try Rig.init(testing.allocator);
     defer rig.deinit(testing.allocator);
     try prepareDetail(rig);
     const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
     var f = solidFog();
-    f.radius = 32;
+    f.fog_height = 0.25;
+    f.density = 6;
+    f.coverage_scale = 0.07;
+    f.coverage_cutoff = 0.45;
+    f.coverage_softness = 0.26;
+    const scene = floorScene(fogV2Camera(0, 0), &list, f);
+    const banks = try shoot(rig, scene);
+    fogOf(&scene).wisps = 1;
+    fogOf(&scene).billow_strength = 1;
+    // A slight cutoff change moves the contour through visible streamers. White fog on black
+    // measures opacity with shading off, then also picks up any discontinuity in crease color.
+    var largest: [2]u16 = @splat(0);
+    for ([_]f32{ 0, 1 }, &largest) |shading, *delta| {
+        fogOf(&scene).self_shading = shading;
+        fogOf(&scene).coverage_cutoff = f.coverage_cutoff;
+        const before = try shoot(rig, scene);
+        fogOf(&scene).coverage_cutoff += 0.001;
+        const after = try shoot(rig, scene);
+        var visible: usize = 0;
+        for (0..size * size) |i| {
+            if (banks[i * 4] != 0 or before[i * 4] < 16) continue;
+            delta.* = @max(delta.*, @abs(@as(i16, before[i * 4]) - after[i * 4]));
+            visible += 1;
+        }
+        try testing.expect(visible > size * size / 16);
+    }
+    std.debug.print("contour largest opacity/color deltas={any}\n", .{largest});
+    try testing.expect(largest[0] <= 3 and largest[1] <= 3);
+}
+
+test "v2 billows and ribbons differ across their atlas near-periods" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try prepareDetail(rig);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var f = solidFog();
+    f.radius = 64;
     f.edge_softness = 1;
     f.density = 0.65;
-    f.hill_scale = 0.001;
-    // Measure each feature's signed pixel delta relative to the macro fog at the same location.
-    inline for (.{ "billow_strength", "wisps" }, .{ 8, 4 }) |knob, period| {
-        f.coverage_cutoff = if (period == 4) 1 else 0;
+    f.hill_scale = 0.07;
+    // Compare the crease color relative to unshaded fog, or the opacity of isolated wisps.
+    // The ribbon offset is (18, -12) in the wind frame, about 21.6 m in world space.
+    var correlations: [3]f64 = undefined;
+    inline for (.{ "self_shading", "self_shading", "wisps" }, [_][2]f32{ .{ 32, 0 }, .{ 8, 16 }, .{ 12, 18 } }, 0..) |knob, offset, pass| {
+        f.coverage_cutoff = if (comptime std.mem.eql(u8, knob, "wisps")) 1 else 0;
         f.wind = .{ 0, 1 };
         var scene = floorScene(fogV2Camera(0, 0), &list, f);
         const near_plain = try shoot(rig, scene);
         @field(fogOf(&scene), knob) = 1;
         const near_detail = try shoot(rig, scene);
-        scene.camera = fogV2Camera(period, 0);
+        scene.camera = fogV2Camera(offset[0], offset[1]);
         @field(fogOf(&scene), knob) = 0;
         const far_plain = try shoot(rig, scene);
         @field(fogOf(&scene), knob) = 1;
         const far_detail = try shoot(rig, scene);
-        var changed: usize = 0;
+        var sum_near: f64 = 0;
+        var sum_far: f64 = 0;
+        var sum_near_sq: f64 = 0;
+        var sum_far_sq: f64 = 0;
+        var sum_product: f64 = 0;
         for (0..size * size) |i| {
-            const near = @as(i16, near_detail[i * 4]) - near_plain[i * 4];
-            const far = @as(i16, far_detail[i * 4]) - far_plain[i * 4];
-            changed += @intFromBool(@abs(near - far) > 8);
+            const near = @as(f64, @floatFromInt(near_detail[i * 4])) / @as(f64, @floatFromInt(@max(near_plain[i * 4], 1)));
+            const far = @as(f64, @floatFromInt(far_detail[i * 4])) / @as(f64, @floatFromInt(@max(far_plain[i * 4], 1)));
+            sum_near += near;
+            sum_far += far;
+            sum_near_sq += near * near;
+            sum_far_sq += far * far;
+            sum_product += near * far;
         }
-        try testing.expect(changed > size * size / 8);
+        const count = size * size;
+        const covariance = sum_product - sum_near * sum_far / count;
+        const near_variance = sum_near_sq - sum_near * sum_near / count;
+        const far_variance = sum_far_sq - sum_far * sum_far / count;
+        correlations[pass] = covariance / @sqrt(near_variance * far_variance);
 
         // A snapped grid translation across the same patch preserves the world-space field.
-        fogOf(&scene).center[0] += period;
-        fogOf(&scene).center[1] += 2;
+        fogOf(&scene).center = .{ offset[0], offset[1] + 2 };
         const recentered = try shoot(rig, scene);
         var stable: usize = 0;
         for (0..size * size) |i| {
             stable += @intFromBool(@abs(@as(i16, recentered[i * 4]) - far_detail[i * 4]) <= 1);
         }
         try testing.expect(stable > size * size * 99 / 100);
+    }
+    std.debug.print("near-period correlations={any}\n", .{correlations});
+    for (correlations, [3]f64{ 0.72, 0.72, 0.85 }) |correlation, limit| {
+        try testing.expect(correlation < limit);
     }
 }
 
@@ -492,6 +578,8 @@ test "v2 settings sanitize non-finite values and clamp gains" {
         .wisps = -1,
         .light_bowls = std.math.inf(f32),
         .contact_fade = 100,
+        .contact_floor_y = std.math.inf(f32),
+        .base_y = -0.06,
         .alpha_dither = -0.5,
     };
     const safe = invalid.sanitized();
@@ -501,6 +589,8 @@ test "v2 settings sanitize non-finite values and clamp gains" {
     try testing.expectEqual(@as(f32, 0), safe.wisps);
     try testing.expectEqual(@as(f32, 0), safe.light_bowls);
     try testing.expectEqual(@as(f32, 10), safe.contact_fade);
+    try testing.expectEqual(safe.base_y, safe.contact_floor_y.?);
+    try testing.expectEqual(@as(?f32, null), (Fog{}).sanitized().contact_floor_y);
     try testing.expectEqual(@as(f32, 0), safe.alpha_dither);
 }
 

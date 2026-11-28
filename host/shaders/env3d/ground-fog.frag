@@ -255,8 +255,13 @@ void main() {
         vec2 local = xz - grid.xy;
         float macro_layer = layer;
         float cover = clamp(layer / max(look.x, 0.001), 0.0, 1.0);
-        if (cover > 0.0 && (detail.x > 0.0 || detail.y > 0.0)) {
-            vec3 billow = fieldAt(local * 0.125 + detail_phase.xy, detail_phase.z + dot(local, pixel.zw));
+        float edge = 1.0 - smoothstep(0.28, 0.78, cover);
+        bool sample_billows = (cover > 0.0 || (detail.w > 0.0 && bank.x > 0.0)) && (detail.x > 0.0 || detail.y > 0.0);
+        bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
+        // A different spatial frequency breaks the atlas's near-periods. Both planes share the tap.
+        float slice_warp = (sample_billows || sample_ribbons) ? 0.3 * noiseAt(xz * (look.z * 1.618034) + drift.xy) : 0.0;
+        if (sample_billows) {
+            vec3 billow = fieldAt(local * 0.125 + detail_phase.xy, detail_phase.z + dot(local, pixel.zw) + slice_warp);
             float lobe = smoothstep(0.17, 0.83, billow.r);
             layer *= 1.0 + detail.x * (lobe - 0.5) * 1.1;
             density *= 1.0 + detail.x * (lobe - 0.5) * 1.35;
@@ -265,10 +270,9 @@ void main() {
                 crease = 1.0 - detail.y * 0.62 * (1.0 - smoothstep(0.14, 0.64, billow.r));
             }
         }
-        float edge = 1.0 - smoothstep(0.28, 0.78, cover);
-        if (edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0)) {
+        if (sample_ribbons) {
             vec2 axes = vec2(dot(local, ribbon.xy), dot(local, vec2(-ribbon.y, ribbon.x)));
-            float strand = fieldAt(axes / vec2(18.0, 4.0) + ribbon.zw, detail_phase.w + dot(axes, pixel.zw)).r;
+            float strand = fieldAt(axes / vec2(18.0, 4.0) + ribbon.zw, detail_phase.w + dot(axes, pixel.zw) + slice_warp).r;
             layer *= 1.0 - detail.z * edge * smoothstep(0.36, 0.59, strand);
             streamer = detail.w * clamp(bank.x, 0.0, 1.0) * edge * smoothstep(0.48, 0.78, strand);
             layer += look.x * 0.36 * streamer;
@@ -286,9 +290,12 @@ void main() {
     float floor_fade = smoothstep(0.0, max(shading.y, 1e-3), layer);
     if (streamer > 0.0) floor_fade = max(floor_fade, streamer * 0.75);
     float alpha = (1.0 - exp(-thickness * density)) * floor_fade * smoothstep(0.0, max(shading.z, 1e-3), frag_dist);
-    // Reconstruct the opaque surface's Y relative to the base. The floor can sit very close to a thin wisp.
-    if (finish.x > 0.0 && surface.y - look.y + dir.y * ray_len > 0.002) {
-        alpha *= smoothstep(0.0, finish.x, ray_len);
+    float height_above_floor = surface.y - finish.w + dir.y * ray_len;
+    if (finish.x > 0.0 && height_above_floor > 0.002) {
+        // Allow a wider transition as perspective depth loses precision.
+        float blend_height = ortho ? 0.02 : max(0.02, 0.001 * frag_depth);
+        float contact = smoothstep(0.002, 0.002 + blend_height, height_above_floor);
+        alpha *= mix(1.0, smoothstep(0.0, finish.x, ray_len), contact);
     }
     if (finish.z > 0.0 && alpha >= 0.002) alpha = ditherAlpha(alpha);
     if (alpha < 0.002) discard;

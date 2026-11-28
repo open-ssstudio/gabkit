@@ -8,7 +8,7 @@
 layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     mat4 view_proj;
     vec4 grid;       // xy: the mesh centre (snapped to a texel), z: its size in metres, w: quads per side
-    vec4 look;       // x: fog height, y: ground y, z: hill scale, w: coverage scale
+    vec4 look;       // x: fog height, y: base world Y, z: hill scale, w: coverage scale
     vec4 drift;      // xy: the hills' offset in noise-uv, zw: the second layer's
     vec4 cover;      // xy: the coverage offset in noise-uv, z: cutoff, w: softness
     vec4 disc;       // xy: the player (the disc's centre), z: radius, w: edge softness
@@ -32,7 +32,7 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     vec4 detail;     // billows, self-shading, erosion, wisps
     vec4 detail_phase; // xy: tiled anchor, z: billow churn, w: ribbon churn
     vec4 ribbon;     // xy: wind axis, zw: tiled ribbon anchor
-    vec4 finish;     // contact fade (m), light bowls, alpha dither gain
+    vec4 finish;     // contact fade (m), light bowls, alpha dither gain, contact floor world Y
     vec4 pixel;      // xy: world-pixel offset modulo the dither tile; zw: detail atlas slice tilt per metre
 #ifdef FX
     // G3-4e, the FX variants only: flow-map advection and the lights in the fog.

@@ -55,7 +55,7 @@ pub const GroundFog3d = struct {
     edge_softness: f32 = 16,
     /// Quads per side of the grid mesh (32 to 512): the mesh covers `2 * radius`; the pixel shader keeps the shape smooth below it.
     resolution: u16 = 256,
-    /// World Y of the flat ground the fog sits on.
+    /// World Y of the fog layer's base.
     base_y: f32 = 0,
     /// The fog's greatest height above the ground (0 to 100 m; the hills vary it from 0.4 to 1.2 times) and the extinction per
     /// metre of view ray (0 to 100). Either at 0 is no fog.
@@ -129,8 +129,10 @@ pub const GroundFog3d = struct {
     wisps: f32 = 0,
     /// Extra in-scatter at local lights and around partial carves (0 to 1). Respects `glow_max`.
     light_bowls: f32 = 0,
-    /// Fade over this depth difference along the view ray at surfaces above the fog base (metres, 0 to 10).
+    /// Fade over this depth difference along the view ray at surfaces above the contact floor (metres, 0 to 10).
     contact_fade: f32 = 0,
+    /// World Y of the floor used by contact fade (-1e6 to 1e6). Null follows `base_y`.
+    contact_floor_y: ?f32 = null,
     /// Weight of blue-noise alpha quantization before post-processing (0 to 1).
     alpha_dither: f32 = 0,
     /// Low-resolution world pixel at the viewport's top-left, before the post upscale's subpixel slide.
@@ -175,6 +177,7 @@ pub const GroundFog3d = struct {
             @field(f, name) = std.math.clamp(finiteOrDefault(@field(f, name), 0), 0, 1);
         }
         f.contact_fade = std.math.clamp(finiteOrDefault(f.contact_fade, 0), 0, 10);
+        if (f.contact_floor_y) |y| f.contact_floor_y = std.math.clamp(finiteOrDefault(y, f.base_y), -1e6, 1e6);
         for (&f.carvers) |*c| {
             c.x = std.math.clamp(finiteOrDefault(c.x, 0), -1e6, 1e6);
             c.z = std.math.clamp(finiteOrDefault(c.z, 0), -1e6, 1e6);
@@ -882,7 +885,7 @@ pub const GroundFogEffect = struct {
             .pixel_origin = f.world_pixel_origin,
         };
         rec.frag.detail = .{ f.billow_strength, f.self_shading, f.edge_erosion, f.wisps };
-        rec.frag.finish = .{ f.contact_fade, f.light_bowls, f.alpha_dither, 0 };
+        rec.frag.finish = .{ f.contact_fade, f.light_bowls, f.alpha_dither, f.contact_floor_y orelse f.base_y };
         if (spatial_detail) {
             // Tilt both sampling planes through the atlas slices. Reduce the world term on the CPU so grid snaps
             // preserve the field and the fragment needs only disc-relative coordinates.
