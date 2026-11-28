@@ -47,12 +47,16 @@ float rimNoise(vec2 world) {
                mix(rimHash(i + vec2(0.0, 1.0)), rimHash(i + 1.0), w.x), w.y);
 }
 
+// Mirrored in field3d.zig for the pass count.
+const float rim_span = 0.24;
+const float rim_max_variation = 1.95;
+
 void main() {
     float dt = a.x;
     vec2 px = vec2(d.x);
     // Keep the rim stencil wide enough to resolve the same front on fine grids. The refill blend
     // uses the spacing between those samples, so its rate still measures metres per second.
-    vec2 span = rim.z > 0.0 ? max(px, vec2(0.24 / rim.z)) : px;
+    vec2 span = rim.z > 0.0 ? max(px, vec2(rim_span / rim.z)) : px;
     vec2 base = uv + c.xy;
     vec4 previous = prevAt(base);
     vec2 vel = previous.gb;
@@ -110,7 +114,7 @@ void main() {
         float gradient = max(here.r - axis_donor, (here.r - diagonal_donor) * 0.70710678);
         if (gradient > 0.0) {
             vec2 world = rim.xy + uv * rim.z;
-            float variation = mix(0.30, 1.95, rimNoise(world));
+            float variation = mix(0.30, rim_max_variation, rimNoise(world));
             float k = min(rim.w * variation * (px.x / span.x), 1.0);
             carved = max(0.0, carved - k * gradient);
         }

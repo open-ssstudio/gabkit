@@ -244,6 +244,10 @@ fn clampOr(v: f32, fallback: f32, lo: f32, hi: f32) f32 {
 /// Rim refill can add passes up to this limit without reducing simulated time.
 pub const max_substeps = 4;
 
+// Mirrored in field-sim.frag, in metres and as a multiplier of the refill rate.
+const rim_span: f32 = 0.24;
+const rim_max_variation: f32 = 1.95;
+
 /// The largest dt one sim pass takes: the explicit pressure wave crosses at most half a texel (`wave_speed * dt <= texel / 2`), and
 /// never more than 1/30 s. A longer frame is split into equal passes (`Step.substeps`), so the field keeps real time.
 pub fn maxStep(texel: f32, wave_speed: f32) f32 {
@@ -327,8 +331,8 @@ pub const Core = struct {
         const stable = maxStep(c.texel, p.wave_speed);
         const total = @min(frame_dt, stable * max_substeps);
         const pressure_passes = @ceil(total / stable);
-        // Match the maximum variation in field-sim.frag so the fastest tongue can advance one texel per pass.
-        const rim_passes = @ceil(p.rim_refill * 1.95 * frame_dt / c.texel);
+        // Keep the fastest tongue within one donor spacing per pass.
+        const rim_passes = @ceil(p.rim_refill * rim_max_variation * frame_dt / @max(c.texel, rim_span));
         const passes: u32 = @intFromFloat(@min(max_substeps, @max(1, pressure_passes, rim_passes)));
         var step: Step = .{ .origin = origin, .frame_dt = frame_dt, .dt = total / @as(f32, @floatFromInt(passes)), .substeps = passes };
         if (c.committed == null or c.force_reset) {

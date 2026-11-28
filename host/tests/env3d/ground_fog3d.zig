@@ -1658,6 +1658,57 @@ test "dense fog motion keeps the lit surface smooth at pixel scale" {
     try testing.expect(motion <= before * 1.15 + 0.1);
 }
 
+test "motion fog shades opposite walls of a stamped crater in the sun direction" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var field = try sim_field.Field.init(a, &rig.drawer, .{ .size = 12, .resolution = 128, .params = .denseBank() });
+    defer {
+        rig.drawer.wait() catch {};
+        field.deinit();
+    }
+    for (0..24) |_| {
+        field.begin(.{ 0, 0 }, 1.0 / 60.0);
+        field.disc(.{ .center = .{ 0, 0 }, .radius = 1.6, .softness = 0.65 });
+        _ = try rig.drawer.render(rig.target, .{ .layers = &.{field.layer()} });
+    }
+
+    var cam = g3.Camera.ortho(4, 1, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 8, 0), Vec3.zero, Vec3.init(0, 0, -1));
+    var fog = solidFog();
+    fog.hill_scale = 0.001;
+    fog.coverage_cutoff = 0;
+    fog.coverage_scale = 0.001;
+    fog.lighting = 1;
+    fog.shadows = false;
+    fog.carve_density_power = 1;
+    fog.field = .{ .texture = field.texture(), .rect = field.rect() };
+    const sun: gpu.Sun3d = .{ .direction = .{ 0.95, -0.31, 0 }, .color = .{ 1, 1, 1 }, .intensity = 1 };
+    for ([_]u16{ 256, 128 }) |resolution| {
+        fog.resolution = resolution;
+        var scene = floorScene(cam, &list, fog);
+        scene.lighting.sun = sun;
+        const from_left = try shoot(rig, scene);
+        scene.lighting.sun.?.direction[0] = -sun.direction[0];
+        const from_right = try shoot(rig, scene);
+
+        // Reverse the sun to cancel any opacity or coverage difference between the walls.
+        const x0 = 24;
+        const x1 = 34;
+        const y0 = 59;
+        const y1 = 69;
+        const pixels = (x1 - x0) * (y1 - y0);
+        const right = lift(&from_left, &from_right, size - x1, y0, size - x0, y1);
+        const left = lift(&from_right, &from_left, x0, y0, x1, y1);
+        std.debug.print("crater walls ({d} quads): sun-facing lift (green levels) left {d:.1}, right {d:.1}\n", .{
+            resolution, @as(f64, @floatFromInt(left)) / pixels, @as(f64, @floatFromInt(right)) / pixels,
+        });
+        try testing.expect(left > 12 * pixels and right > 12 * pixels);
+    }
+}
+
 test "dense bank changes shape in place over one second and travels with wind" {
     const rig = try Rig.init(testing.allocator);
     defer rig.deinit(testing.allocator);

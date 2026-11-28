@@ -81,17 +81,20 @@ const count = cols * rows;
 const spacing = 1.6;
 
 test "rim refill keeps real time at dense and maximum refill rates" {
-    var core = field.Core.init(.{ .size = 24, .resolution = 256, .params = .denseBank() });
-    core.begin(.{ 0, 0 }, dt);
-    try testing.expectEqual(@as(u32, 1), core.step.substeps);
-
-    core = field.Core.init(.{ .size = 24, .resolution = 1024, .params = .denseBank() });
     const frame_dt: f32 = 1.0 / 30.0;
-    core.begin(.{ 0, 0 }, frame_dt);
-    try testing.expectEqual(field.max_substeps, core.step.substeps);
-    try testing.expectApproxEqAbs(frame_dt, core.step.dt * @as(f32, @floatFromInt(core.step.substeps)), 1e-6);
-
+    for ([_]u32{ 256, 1024 }) |resolution| {
+        var core = field.Core.init(.{ .size = 24, .resolution = resolution, .params = .denseBank() });
+        core.begin(.{ 0, 0 }, frame_dt);
+        try testing.expectEqual(@as(u32, 1), core.step.substeps);
+        try testing.expectEqual(frame_dt, core.step.dt);
+    }
     var fast: field.Params = .denseBank();
+    fast.rim_refill = 5;
+    var core = field.Core.init(.{ .size = 24, .resolution = 1024, .params = fast });
+    core.begin(.{ 0, 0 }, frame_dt);
+    try testing.expectEqual(@as(u32, 2), core.step.substeps);
+    try testing.expectEqual(frame_dt / 2, core.step.dt);
+
     fast.rim_refill = 50;
     core = field.Core.init(.{ .size = 24, .resolution = 256, .params = fast });
     core.begin(.{ 0, 0 }, frame_dt);

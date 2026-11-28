@@ -8,6 +8,7 @@
 layout(location=0) in vec3 v_world;
 #ifdef MOTION
 layout(location=1) in vec2 v_curl;
+layout(location=2) in vec2 v_amount_back;
 #endif
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_noise;
@@ -246,17 +247,23 @@ void main() {
     vec2 xz = v_world.xz;
     vec3 bank;
     vec2 offset_a, offset_b, coverage_xz;
-    float weight, amount;
-    float layer = fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz, amount);
+    float weight;
+    float layer = fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz);
     if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
-    // A fixed world-space interval spans the bilinear noise texels even on close views. Reuse the
-    // centre's field, disc fade and phase offsets so these taps only read hills and coverage.
-    float e = max(grid.z / grid.w, 0.19);
+    // Span the bilinear noise texels and share the centre's phase offsets. A fine mesh can carry
+    // the backward samples so the centred stencil needs only two extra fragment field taps.
+    float e = motionNormalStep();
     vec2 dx = vec2(e, 0.0);
     vec2 dz = dx.yx;
-    float hx = look.x * motionHeight(motionHills(xz + dx, offset_a, offset_b, weight), coverage_xz + dx, amount) - layer;
-    float hz = look.x * motionHeight(motionHills(xz + dz, offset_a, offset_b, weight), coverage_xz + dz, amount) - layer;
-    vec3 n = normalize(vec3(-clamp(hx, -2.0 * e, 2.0 * e), e, -clamp(hz, -2.0 * e, 2.0 * e)));
+    vec2 amount_back = v_amount_back;
+    if (!motionNormalMeshSamples()) {
+        amount_back = vec2(sampleMotionAmount(xz - dx), sampleMotionAmount(xz - dz));
+    }
+    float hx = motionHeight(motionHills(xz + dx, offset_a, offset_b, weight), coverage_xz + dx, sampleMotionAmount(xz + dx))
+             - motionHeight(motionHills(xz - dx, offset_a, offset_b, weight), coverage_xz - dx, amount_back.x);
+    float hz = motionHeight(motionHills(xz + dz, offset_a, offset_b, weight), coverage_xz + dz, sampleMotionAmount(xz + dz))
+             - motionHeight(motionHills(xz - dz, offset_a, offset_b, weight), coverage_xz - dz, amount_back.y);
+    vec3 n = normalize(vec3(-clamp(look.x * hx, -4.0 * e, 4.0 * e), 2.0 * e, -clamp(look.x * hz, -4.0 * e, 4.0 * e)));
 #else
     float e = grid.z / grid.w;
     vec2 xz = v_world.xz;

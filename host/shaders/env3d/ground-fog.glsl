@@ -57,6 +57,10 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
 // mip chain either, and a mip would soften the lumps.
 float noiseAt(vec2 uv) { return textureLod(t_noise, uv, 0.0).r; }
 
+// Use the same falloffs for the height and the normal stencil.
+#define CARVE_AT(c, xz) ((c).w * (1.0 - smoothstep(0.0, max((c).z, 1e-3), distance((xz), (c).xy))))
+#define DISC_EDGE_AT(xz) (1.0 - smoothstep(disc.z - max(disc.w, 1e-3), disc.z, distance((xz), disc.xy)))
+
 #ifdef FX
 // The flow map's displacement (m) of one phase: the field's velocity (m/s) over the phase's age, compressed smoothly towards `fx_flow.z`
 // so a fast flow never stretches the noise.
@@ -67,6 +71,32 @@ vec2 flowOffset(vec2 vel_ms, float phase) {
 #endif
 
 #ifdef MOTION
+const float min_normal_step = 0.19;
+
+float motionNormalStep() { return max(grid.z / grid.w, min_normal_step); }
+
+bool motionNormalMeshSamples() {
+    return field.z > 0.0 && grid.z / grid.w <= min_normal_step;
+}
+
+float motionAmount(float carved, float edge) {
+    // Keep a full, bright lip without a steep enough crest to fold the raster proxy.
+    if (fx_detail_wind_and_carve.z > 0.0 && carved < 0.0) {
+        return (1.0 - 0.45 * max(carved, -1.0)) * edge;
+    }
+    return clamp(1.0 - carved, 0.0, 2.0) * edge;
+}
+
+float sampleMotionAmount(vec2 xz) {
+    vec2 uv = (xz - field.xy) * field.zw;
+    float carved = 0.0;
+    if (field.z > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+        carved = textureLod(t_disturb, uv, 0.0).r;
+    }
+    for (int i = 0; i < int(screen.w); ++i) carved = max(carved, CARVE_AT(carver[i], xz));
+    return motionAmount(carved, DISC_EDGE_AT(xz));
+}
+
 vec2 idleCurl(vec2 xz) {
     // A central difference of the stationary stream function. Rotating its gradient gives zero divergence and no drift.
     vec2 p = xz * 0.033 + drift.xy + vec2(0.387, 0.137);
@@ -115,7 +145,7 @@ void motionOffsets(vec2 vel, vec2 curl, out vec2 offset_a, out vec2 offset_b, ou
 // How thick the fog is above the ground at a world point (metres).
 #ifdef MOTION
 float fogDepth(vec2 world_xz, vec2 curl, out vec3 bank, out vec2 offset_a, out vec2 offset_b, out float weight,
-               out vec2 coverage_xz, out float amount) {
+               out vec2 coverage_xz) {
 #else
 float fogDepth(vec2 world_xz, out vec2 bank) {
 #endif
@@ -148,7 +178,7 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
     for (int i = 0; i < carvers; ++i) {
         vec4 c = carver[i];
         // A wide, smooth falloff (flat at the centre and at the rim): a dent, not a crater wall.
-        carved = max(carved, c.w * (1.0 - smoothstep(0.0, max(c.z, 1e-3), distance(world_xz, c.xy))));
+        carved = max(carved, CARVE_AT(c, world_xz));
     }
 #ifdef MOTION
     motionOffsets(vel, curl, offset_a, offset_b, weight);
@@ -174,16 +204,11 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
     float hills = smoothstep(0.2, 0.8, n);
     float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(world_xz * look.w + cover.xy));
 #endif
-    float edge = 1.0 - smoothstep(disc.z - max(disc.w, 1e-3), disc.z, distance(world_xz, disc.xy));
+    float edge = DISC_EDGE_AT(world_xz);
     float uncut = clamp(1.0 - carved, 0.0, 2.0) * edge;
 #ifdef MOTION
     bank = vec3(uncut, carved, layers.x);
-    amount = uncut;
-    // The dense lip can be bright and full without a steep enough crest to fold the raster proxy.
-    if (fx_detail_wind_and_carve.z > 0.0 && carved < 0.0) {
-        amount = (1.0 - 0.45 * max(carved, -1.0)) * edge;
-    }
-    return look.x * motionHeight(layers, coverage_xz, amount);
+    return look.x * motionHeight(layers, coverage_xz, motionAmount(carved, edge));
 #else
     bank = vec2(uncut, carved);
     float amount = uncut * coverage;

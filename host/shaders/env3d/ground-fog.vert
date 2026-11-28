@@ -7,6 +7,7 @@
 layout(location=0) out vec3 v_world;
 #ifdef MOTION
 layout(location=1) out vec2 v_curl;
+layout(location=2) out vec2 v_amount_back;
 #endif
 layout(set=0,binding=0) uniform sampler2D t_noise;
 layout(set=0,binding=1) uniform sampler2D t_disturb;
@@ -32,10 +33,15 @@ void main() {
     // A small lift keeps a cleared surface from z-fighting with the ground.
 #ifdef MOTION
     v_curl = fx_motion.x > 0.0 ? idleCurl(xz) : vec2(0.0);
+    v_amount_back = vec2(0.0);
+    if (motionNormalMeshSamples()) {
+        vec2 dx = vec2(min_normal_step, 0.0);
+        v_amount_back = vec2(sampleMotionAmount(xz - dx), sampleMotionAmount(xz - dx.yx));
+    }
     vec3 bank;
     vec2 offset_a, offset_b, coverage_xz;
-    float weight, amount;
-    vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz, amount), xz.y);
+    float weight;
+    vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz), xz.y);
 #else
     vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz), xz.y);
 #endif
