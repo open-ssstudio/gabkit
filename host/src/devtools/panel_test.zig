@@ -46,6 +46,17 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     dev.panel_open = false;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) == null);
+    const grave: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_GRAVE, .repeat = false } };
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(try dev.consume(&ctx, .{ .text = "set fog.density 0.625" }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .key = .{ .key = .enter, .shift = false, .ctrl = false, .alt = false, .repeat = false } }));
+    try std.testing.expectEqual(@as(f32, 0.5), settings.density);
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expectEqual(@as(f32, 0.625), settings.density);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.frame(&ctx) == null);
     try std.testing.expect(!counter.has_induced_failure);
     try std.testing.expectEqual(warm, counter.alloc_index);
     try std.testing.expectEqual(resized, counter.resize_index);

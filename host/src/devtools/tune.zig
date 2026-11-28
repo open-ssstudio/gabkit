@@ -143,13 +143,17 @@ pub const Registry = struct {
         try row.stage(edit);
     }
 
+    pub fn hasPath(registry: *const Registry, path: []const u8) bool {
+        if (path.len == 0) return true;
+        for (registry.rows()) |*row| if (matches(row.meta.path, path)) return true;
+        return false;
+    }
+
     /// Empty path resets all rows. A group matches on a dot boundary.
     pub fn reset(registry: *Registry, path: []const u8) usize {
         var count: usize = 0;
         for (registry.storage[0..registry.count]) |*row| {
-            const name = row.meta.path;
-            if (path.len != 0 and !std.mem.eql(u8, name, path) and
-                !(name.len > path.len and name[path.len] == '.' and std.mem.startsWith(u8, name, path))) continue;
+            if (!matches(row.meta.path, path)) continue;
             if (!std.meta.eql(row.pending orelse row.value(), row.default)) count += 1;
             row.pending = row.default;
         }
@@ -168,6 +172,11 @@ pub const Registry = struct {
         return touched;
     }
 };
+
+fn matches(name: []const u8, path: []const u8) bool {
+    return path.len == 0 or std.mem.eql(u8, name, path) or
+        (name.len > path.len and name[path.len] == '.' and std.mem.startsWith(u8, name, path));
+}
 
 fn saturatedInt(n: f64) Int {
     if (n >= @as(f64, @floatFromInt(std.math.maxInt(Int)))) return std.math.maxInt(Int);

@@ -1,0 +1,9 @@
+.{
+    .kind = .component,
+    .name = "ConsoleLine",
+    .root = .{
+        .name = "ConsoleLine",
+        .size = .{ .w = 479, .h = 26 },
+        .text = .{ .style = "ui", .str = "", .valign = .center, .wrap = .none, .tint = "#D6D9E0" },
+    },
+}

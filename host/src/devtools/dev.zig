@@ -5,6 +5,7 @@ const Panel = @import("panel.zig").Panel;
 const Time = @import("../dev_time.zig").Time;
 const sdl = host.sdl;
 const Watch = @import("../file_watch.zig").Watch;
+pub const console = @import("console.zig");
 pub const tune = @import("tune.zig");
 const overrides = @import("overrides.zig");
 
@@ -19,6 +20,10 @@ pub const Dev = if (enabled) struct {
     explicit_path: bool = false,
     panel: ?*Panel = null,
     panel_open: bool = false,
+    console_open: bool = false,
+    skip_grave_text: bool = false,
+    commands: console.State = .{},
+    touch_callback: ?*const fn () void = null,
     panel_was_open: bool = false,
     time: Time = .init(0),
 
@@ -56,7 +61,31 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn apply(dev: *Dev) void {
-        _ = dev.registry.apply();
+        if (dev.registry.apply()) dev.touch();
+    }
+
+    pub fn command(dev: *Dev, comptime name: []const u8, comptime callback: anytype, comptime options: console.Options) !void {
+        try dev.commands.add(comptime console.reflect(name, callback, options));
+    }
+
+    pub fn onTouch(dev: *Dev, callback: *const fn () void) void {
+        dev.touch_callback = callback;
+    }
+
+    pub fn touch(dev: *Dev) void {
+        if (dev.touch_callback) |notify| notify();
+    }
+
+    pub fn submit(dev: *Dev, line: []const u8) !void {
+        try dev.commands.submit(line);
+    }
+
+    pub fn log(dev: *Dev, line: []const u8) void {
+        dev.commands.log(line);
+    }
+
+    pub fn visible(dev: *const Dev) bool {
+        return dev.panel_open or dev.console_open;
     }
 
     pub fn timeFor(dev: *Dev, ctx: *host.app.Context) *Time {
@@ -70,12 +99,23 @@ pub const Dev = if (enabled) struct {
                     if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) dev.panel_open = !dev.panel_open;
                     return true;
                 }
-                if (dev.panel_open and raw.key.key == sdl.SDLK_S and raw.key.mod & sdl.SDL_KMOD_CTRL != 0) {
+                if (raw.key.key == sdl.SDLK_GRAVE) {
+                    if (raw.type == sdl.SDL_EVENT_KEY_DOWN) {
+                        dev.skip_grave_text = true;
+                        if (!raw.key.repeat) dev.console_open = !dev.console_open;
+                    }
+                    return true;
+                }
+                if (dev.visible() and raw.key.key == sdl.SDLK_S and raw.key.mod & sdl.SDL_KMOD_CTRL != 0) {
                     if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) {
                         if (dev.panel) |p| p.want_save = true;
                     }
                     return true;
                 }
+            },
+            .text => |text| if (dev.skip_grave_text and std.mem.eql(u8, text, "`")) {
+                dev.skip_grave_text = false;
+                return true;
             },
             else => {},
         }
@@ -84,19 +124,21 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn boundary(dev: *Dev, ctx: *host.app.Context, dt: f32) !void {
+        dev.skip_grave_text = false;
+        dev.commands.drain(&dev.registry, dev.touch_callback);
         dev.apply();
-        if (dev.panel_open) {
+        if (dev.visible()) {
             if (dev.panel == null) dev.panel = try Panel.create(ctx);
             try dev.panel.?.update(dev, ctx, dt);
         } else if (dev.panel_was_open) {
             try dev.panel.?.close(ctx);
         }
-        dev.panel_was_open = dev.panel_open;
+        dev.panel_was_open = dev.visible();
     }
 
     /// Append the layer after the game's UI. The host prepared its contents before entering the game callbacks.
     pub fn frame(dev: *Dev, ctx: *const host.app.Context) ?host.gpu.Layer {
-        if (!dev.panel_open) return null;
+        if (!dev.visible()) return null;
         if (dev.panel) |p| if (p.painted) return p.layer(ctx);
         return null;
     }
@@ -117,6 +159,9 @@ pub const Dev = if (enabled) struct {
 } else struct {
     pub fn addTunables(_: *Dev, comptime _: []const u8, _: anytype) !void {}
     pub fn attach(_: *Dev, _: *host.app.Context) void {}
+    pub inline fn command(_: *Dev, comptime _: []const u8, comptime _: anytype, comptime _: console.Options) !void {}
+    pub inline fn onTouch(_: *Dev, _: *const fn () void) void {}
+    pub inline fn log(_: *Dev, _: []const u8) void {}
     pub inline fn frame(_: *Dev, _: *const host.app.Context) ?host.gpu.Layer {
         return null;
     }

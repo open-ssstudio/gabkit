@@ -3,6 +3,7 @@ const std = @import("std");
 const host = @import("../../root.zig");
 const kit = @import("gk_ui_controls");
 const tune = @import("tune.zig");
+const console = @import("console.zig");
 const overrides = @import("overrides.zig");
 const Dev = @import("dev.zig").Dev;
 const ui = host.ui;
@@ -17,7 +18,8 @@ const width = 520;
 const height = 630;
 const canvas: [2]f32 = .{ width, height };
 const max_props = 2 * tune.Registry.capacity;
-const max_text = 192;
+const max_text = console.line_bytes;
+const visible_lines = 17;
 const background: ui.draw.Color = .{ .r = 22, .g = 23, .b = 27, .a = 255 };
 
 const Edit = struct { row: usize, component: ?u32 };
@@ -39,6 +41,12 @@ pub const Panel = struct {
     status: Id,
     search_id: Id,
     edit_id: Id,
+    prompt_id: Id,
+    prompt: kit.TextInput,
+    lines: [visible_lines]Id = undefined,
+    logged: usize = 0,
+    log_offset: usize = 0,
+    showing_console: bool = false,
     search: kit.TextInput,
     edit: kit.TextInput,
     editing: ?Edit = null,
@@ -79,6 +87,8 @@ pub const Panel = struct {
             .edit_id = undefined,
             .search = undefined,
             .edit = undefined,
+            .prompt_id = undefined,
+            .prompt = undefined,
         };
         errdefer p.engine.deinit();
         const style = try p.engine.addStyle(.{ .name = "ui", .fonts = host.text.bundled_fonts, .size = 15, .mode = .sdf });
@@ -100,6 +110,7 @@ pub const Panel = struct {
         p.status = p.find("Status");
         p.search_id = p.find("Search");
         p.edit_id = p.find("Edit");
+        p.prompt_id = p.find("Console/Prompt");
         try p.screen.node(p.status).reserveText(max_text, null);
         inline for (.{ "Pause", "Speed" }) |name|
             try p.screen.node(p.find("TimeBar/" ++ name ++ "/Label")).reserveText(32, null);
@@ -118,6 +129,16 @@ pub const Panel = struct {
         errdefer p.search.deinit();
         p.edit = try p.makeInput(p.edit_id, 128);
         errdefer p.edit.deinit();
+        p.prompt = try p.makeInput(p.prompt_id, max_text);
+        errdefer p.prompt.deinit();
+        const log = p.find("Console/Log");
+        try p.screen.reserve("ConsoleLine", visible_lines);
+        for (&p.lines, 0..) |*id, i| {
+            id.* = try p.screen.addItem(log, "ConsoleLine");
+            const node = p.screen.node(id.*);
+            try node.setPositionOffset(.{ 8, 8 + 26 * @as(f32, @floatFromInt(i)) });
+            try node.reserveText(max_text, null);
+        }
         // Hidden labels such as a row's reset button may shape for the first time well after opening.
         for (p.screen.runtime.nodes, 0..) |*node, i| {
             if (node.p.text != null and node.reserved_text == null)
@@ -137,6 +158,7 @@ pub const Panel = struct {
         const a = p.a;
         p.drawer.deinit();
         p.target.deinit();
+        p.prompt.deinit();
         p.edit.deinit();
         p.search.deinit();
         p.controls.deinit();
@@ -333,8 +355,8 @@ pub const Panel = struct {
 
     fn drain(p: *Panel, dev: *Dev, ctx: *Context) !void {
         while (p.controls.poll()) |e| {
-            if (e.node == p.search_id or e.node == p.edit_id) {
-                const input = if (e.node == p.search_id) &p.search else &p.edit;
+            if (e.node == p.search_id or e.node == p.edit_id or e.node == p.prompt_id) {
+                const input = if (e.node == p.search_id) &p.search else if (e.node == p.edit_id) &p.edit else &p.prompt;
                 if (e.kind == .focus_changed) input.setFocus(e.focused);
                 if (e.kind == .pressed) _ = try input.tap(e.x, e.y);
             }
@@ -355,7 +377,7 @@ pub const Panel = struct {
             if (e.kind == .clicked) {
                 const time = dev.timeFor(ctx);
                 if (e.node == p.find("Close")) {
-                    dev.panel_open = false;
+                    if (dev.console_open) dev.console_open = false else dev.panel_open = false;
                 } else if (e.node == p.find("TimeBar/Save")) {
                     p.want_save = true;
                 } else if (e.node == p.find("TimeBar/ResetAll")) {
@@ -385,11 +407,20 @@ pub const Panel = struct {
             .canceled => try p.endEdit(&dev.registry, false),
             .submitted => try p.endEdit(&dev.registry, true),
         };
-        try p.syncText(ctx, dev.panel_open);
+        while (p.prompt.poll()) |e| switch (e) {
+            .changed => {},
+            .submitted => {
+                dev.submit(p.prompt.value()) catch |err| dev.log(@errorName(err));
+                p.prompt.setValue("");
+                p.log_offset = 0;
+            },
+            .canceled => dev.console_open = false,
+        };
+        try p.syncText(ctx, dev.visible());
     }
 
     fn syncText(p: *Panel, ctx: *Context, open: bool) !void {
-        const needed = open and (p.search.wantsText() or p.edit.wantsText());
+        const needed = open and (p.search.wantsText() or p.edit.wantsText() or p.prompt.wantsText());
         if (needed == p.text_owned) return;
         if (needed) {
             p.text_previous = sdl.SDL_TextInputActive(ctx.window);
@@ -403,22 +434,40 @@ pub const Panel = struct {
         p.text_owned = needed;
     }
 
-    fn key(p: *Panel, k: kit.Key, mods: kit.Mods) !void {
-        if (p.edit.isFocused() and p.edit.key(k, mods)) return;
-        if (p.search.isFocused() and p.search.key(k, mods)) return;
+    fn focusedInput(p: *Panel) ?*kit.TextInput {
+        if (p.prompt.isFocused()) return &p.prompt;
+        if (p.edit.isFocused()) return &p.edit;
+        if (p.search.isFocused()) return &p.search;
+        return null;
+    }
+
+    fn key(p: *Panel, dev: *Dev, k: kit.Key, mods: kit.Mods) !void {
+        if (p.prompt.isFocused()) switch (k) {
+            .up, .down => {
+                p.prompt.setValue(dev.commands.recall(k == .up));
+                return;
+            },
+            .tab => {
+                var bytes: [max_text]u8 = undefined;
+                if (dev.commands.complete(&dev.registry, p.prompt.value(), &bytes)) |matched| p.prompt.setValue(matched);
+                return;
+            },
+            else => {},
+        };
+        if (p.focusedInput()) |input| if (input.key(k, mods)) return;
         _ = try p.controls.key(k, mods);
     }
 
     pub fn consume(p: *Panel, dev: *Dev, ctx: *Context, e: host.app.Event) !bool {
         switch (e) {
-            .pointer_up, .pointer_cancel => if (p.held and !dev.panel_open) {
+            .pointer_up, .pointer_cancel => if (p.held and !dev.visible()) {
                 p.held = false;
                 try p.controls.pointerCancel(1);
                 return true;
             },
             else => {},
         }
-        if (!dev.panel_open) return false;
+        if (!dev.visible()) return false;
         const box = place(ctx);
         const scale = box.w / width;
         switch (e) {
@@ -456,15 +505,19 @@ pub const Panel = struct {
             .wheel => |w| {
                 if (!inside(box, w.position)) return false;
                 const sign: f32 = if (w.flipped) 1 else -1;
-                try p.controls.wheel((w.position.x - box.x) / scale, (w.position.y - box.y) / scale, sign * 40 * w.dx, sign * 40 * w.dy);
+                if (p.showing_console) {
+                    const max_offset = @min(dev.commands.log_sequence, console.State.max_log) -| visible_lines;
+                    if (w.dy * sign < 0) p.log_offset = @min(max_offset, p.log_offset + 3) else p.log_offset -|= 3;
+                    try p.refreshLog(dev);
+                } else try p.controls.wheel((w.position.x - box.x) / scale, (w.position.y - box.y) / scale, sign * 40 * w.dx, sign * 40 * w.dy);
             },
             .text => |bytes| {
-                if (p.edit.isFocused()) p.edit.insertText(bytes) else if (p.search.isFocused()) p.search.insertText(bytes) else return false;
+                if (p.focusedInput()) |input| input.insertText(bytes) else return false;
             },
             .editing => |ed| {
-                if (p.edit.isFocused()) p.edit.editing(ed.text, ed.start) else if (p.search.isFocused()) p.search.editing(ed.text, ed.start) else return false;
+                if (p.focusedInput()) |input| input.editing(ed.text, ed.start) else return false;
             },
-            .key => |k| try p.key(switch (k.key) {
+            .key => |k| try p.key(dev, switch (k.key) {
                 .copy, .cut, .paste => return true,
                 inline else => |name| @field(kit.Key, @tagName(name)),
             }, .{ .shift = k.shift, .ctrl = k.ctrl, .alt = k.alt }),
@@ -475,10 +528,10 @@ pub const Panel = struct {
                     .shift = raw.key.mod & sdl.SDL_KMOD_SHIFT != 0,
                     .alt = raw.key.mod & sdl.SDL_KMOD_ALT != 0,
                 };
-                if (raw.type == sdl.SDL_EVENT_KEY_DOWN and mods.ctrl and raw.key.key == sdl.SDLK_F) {
+                if (raw.type == sdl.SDL_EVENT_KEY_DOWN and mods.ctrl and raw.key.key == sdl.SDLK_F and !p.showing_console) {
                     _ = try p.controls.focus(p.search_id);
                 } else if (rawKey(raw.key.key)) |k| {
-                    if (raw.type == sdl.SDL_EVENT_KEY_UP) _ = try p.controls.keyUp(k) else try p.key(k, mods);
+                    if (raw.type == sdl.SDL_EVENT_KEY_UP) _ = try p.controls.keyUp(k) else try p.key(dev, k, mods);
                 } else return p.text_owned;
             },
             else => return false,
@@ -509,13 +562,41 @@ pub const Panel = struct {
         try p.syncText(ctx, false);
         p.search.setFocus(false);
         p.edit.setFocus(false);
+        p.prompt.setFocus(false);
         p.editing = null;
         try p.screen.node(p.edit_id).set(.visible, false);
         try p.controls.blur();
         try p.controls.hoverLeave();
     }
 
+    fn refreshLog(p: *Panel, dev: *const Dev) !void {
+        for (p.lines, 0..) |id, i| {
+            const line = dev.commands.recent(p.log_offset + (p.lines.len - 1 - i));
+            try p.screen.node(id).set(.text, .{ .literal = line });
+        }
+        p.logged = dev.commands.log_sequence;
+    }
+
+    fn updateMode(p: *Panel, dev: *Dev) !void {
+        if (p.showing_console == dev.console_open and !(dev.console_open and !dev.panel_was_open)) return;
+        p.showing_console = dev.console_open;
+        try p.endEdit(&dev.registry, false);
+        try p.controls.blur();
+        try p.screen.node(p.find("Console")).set(.visible, p.showing_console);
+        try p.screen.node(p.search_id).set(.visible, !p.showing_console);
+        try p.screen.node(p.grid).set(.visible, !p.showing_console);
+        if (p.showing_console) {
+            _ = try p.controls.focus(p.prompt_id);
+            p.prompt.setFocus(true);
+            try p.say("Up/Down history   ·   Tab complete   ·   Esc close");
+        } else {
+            try p.say("R resets a row or group   ·   Ctrl+S saves overrides");
+        }
+    }
+
     pub fn update(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !void {
+        try p.updateMode(dev);
+        if (p.showing_console and p.logged != dev.commands.log_sequence) try p.refreshLog(dev);
         if (p.want_save) {
             p.want_save = false;
             if (dev.save()) |_| {
@@ -537,6 +618,7 @@ pub const Panel = struct {
         try p.controls.step(dt);
         try p.search.step(dt);
         try p.edit.step(dt);
+        try p.prompt.step(dt);
         try p.drain(dev, ctx);
 
         const display = try p.screen.collectPaint(false);

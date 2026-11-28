@@ -18,6 +18,10 @@
             } },
             .{ .name = "Search", .instance = "EkField", .overrides = .{ .x = 12, .y = 84, .w = 495, .h = 27, .@"Placeholder.text" = "Search tunables" } },
             .{ .name = "Grid", .instance = "PropBox", .overrides = .{ .x = 12, .y = 119, .w = 495, .h = 463 } },
+            .{ .name = "Console", .size = .{ .w = 495, .h = 498 }, .offset = .{ 12, 84 }, .visible = false, .children = .{
+                .{ .name = "Log", .size = .{ .w = 495, .h = 457 }, .clip = true, .sprite = .{ .tex = "white.png", .tint = "#0F1116" } },
+                .{ .name = "Prompt", .instance = "EkField", .overrides = .{ .y = 468, .w = 495, .h = 30, .@"Placeholder.text" = "Enter a command or type help" } },
+            } },
             .{ .name = "Status", .size = .{ .w = 495, .h = 27 }, .offset = .{ 12, 589 }, .clip = true, .text = .{ .style = "ui", .str = "R resets a row or group   ·   Ctrl+S saves overrides", .valign = .center, .wrap = .none, .tint = "#A9B4C8" } },
             .{ .name = "Edit", .instance = "EkField", .overrides = .{ .x = 14, .y = 569, .w = 490, .h = 26, .visible = false } },
             .{ .name = "Drop", .instance = "EkDropPop", .overrides = .{ .visible = false, .w = 200, .h = 132, .@"List.w" = 200, .@"List.h" = 132 } },

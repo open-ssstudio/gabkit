@@ -1,0 +1,348 @@
+//! Bounded console history, log and command queue. The host drains the queue at the frame boundary.
+const std = @import("std");
+const tune = @import("tune.zig");
+const overrides = @import("overrides.zig");
+
+pub const line_bytes = 192;
+const whitespace = " \t\r\n";
+
+pub const Arg = struct { name: []const u8, type: []const u8 };
+pub const Command = struct {
+    name: []const u8,
+    doc: []const u8,
+    example: []const u8,
+    args: []const Arg,
+    invoke: *const fn ([]const u8) anyerror!void,
+};
+
+pub const Options = struct {
+    doc: []const u8 = "",
+    /// Zig function reflection exposes parameter types. Supply names for JSON and agent help when needed.
+    args: []const []const u8 = &.{},
+    example: []const u8 = "",
+};
+
+pub fn reflect(comptime name: []const u8, comptime function: anytype, comptime options: Options) Command {
+    const Fn = @TypeOf(function);
+    const Args = std.meta.ArgsTuple(Fn);
+    const members = @typeInfo(Args).@"struct".field_types;
+    if (options.args.len != 0 and options.args.len != members.len) @compileError("console argument names must match function arity");
+    const args = comptime blk: {
+        var info: [members.len]Arg = undefined;
+        for (members, 0..) |T, i| {
+            const arg_name = if (options.args.len != 0)
+                options.args[i]
+            else if (members.len == 1)
+                "n"
+            else
+                std.fmt.comptimePrint("arg{d}", .{i + 1});
+            for (info[0..i]) |other| {
+                if (std.mem.eql(u8, other.name, arg_name)) @compileError("duplicate console argument: " ++ arg_name);
+            }
+            info[i] = .{ .name = arg_name, .type = if (T == []const u8) "string" else @typeName(T) };
+        }
+        const frozen = info;
+        break :blk &frozen;
+    };
+    const Invoke = struct {
+        fn run(raw: []const u8) !void {
+            var scratch: [4096]u8 = undefined;
+            var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+            const allocator = fixed.allocator();
+            var values: Args = undefined;
+            var words: Words = .{ .rest = std.mem.trim(u8, raw, whitespace) };
+            if (words.rest.len > 0 and words.rest[0] == '{') {
+                const value = try parse(allocator, words.rest);
+                if (value != .object or value.object.count() != args.len) return error.InvalidArguments;
+                inline for (members, args, 0..) |T, arg, i| {
+                    const item = value.object.get(arg.name) orelse return error.InvalidArguments;
+                    values[i] = try std.json.parseFromValueLeaky(T, allocator, item, .{});
+                }
+            } else {
+                inline for (members, 0..) |T, i| {
+                    const word = (try words.next()) orelse return error.MissingArgument;
+                    if (T == []const u8 or @typeInfo(T) == .@"enum") {
+                        const item: std.json.Value = if (word[0] == '"') try parse(allocator, word) else .{ .string = word };
+                        values[i] = try std.json.parseFromValueLeaky(T, allocator, item, .{});
+                    } else {
+                        values[i] = try std.json.parseFromSliceLeaky(T, allocator, word, .{});
+                    }
+                }
+                if (try words.next() != null) return error.TooManyArguments;
+            }
+            const Return = @typeInfo(Fn).@"fn".return_type.?;
+            if (@typeInfo(Return) == .error_union) {
+                _ = try @call(.auto, function, values);
+            } else {
+                _ = @call(.auto, function, values);
+            }
+        }
+
+        fn parse(allocator: std.mem.Allocator, text: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, allocator, text, .{ .parse_numbers = false });
+        }
+    };
+    return .{ .name = name, .doc = options.doc, .example = if (options.example.len == 0) name else options.example, .args = args, .invoke = Invoke.run };
+}
+
+const Words = struct {
+    rest: []const u8,
+
+    fn next(w: *Words) !?[]const u8 {
+        w.rest = std.mem.trimStart(u8, w.rest, whitespace);
+        if (w.rest.len == 0) return null;
+        var quoted = false;
+        var escaped = false;
+        var nesting: usize = 0;
+        for (w.rest, 0..) |c, i| {
+            if (quoted) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') quoted = false;
+                continue;
+            }
+            switch (c) {
+                '"' => quoted = true,
+                '[', '{' => nesting += 1,
+                ']', '}' => if (nesting != 0) {
+                    nesting -= 1;
+                } else return error.InvalidArguments,
+                ' ', '\t', '\r', '\n' => if (nesting == 0) {
+                    const token = w.rest[0..i];
+                    w.rest = w.rest[i..];
+                    return token;
+                },
+                else => {},
+            }
+        }
+        if (quoted or nesting != 0) return error.InvalidArguments;
+        const tail = w.rest;
+        w.rest = "";
+        return tail;
+    }
+};
+
+const builtins = [_][]const u8{ "set", "get", "reset", "help" };
+
+const Line = struct {
+    bytes: [line_bytes]u8 = undefined,
+    len: u8 = 0,
+
+    fn set(line: *Line, input: []const u8) void {
+        var len = @min(input.len, line.bytes.len);
+        if (len < input.len) while (len != 0 and input[len] & 0xc0 == 0x80) {
+            len -= 1;
+        };
+        @memcpy(line.bytes[0..len], input[0..len]);
+        line.len = @intCast(len);
+    }
+
+    fn get(line: *const Line) []const u8 {
+        return line.bytes[0..line.len];
+    }
+};
+
+pub const State = struct {
+    pub const max_commands = 48;
+    pub const max_queue = 8;
+    pub const max_log = 40;
+    pub const max_history = 24;
+    commands: [max_commands]Command = undefined,
+    command_count: usize = 0,
+    queue: [max_queue]Line = @splat(.{}),
+    queue_len: usize = 0,
+    logs: [max_log]Line = @splat(.{}),
+    log_sequence: usize = 0,
+    history: [max_history]Line = @splat(.{}),
+    history_count: usize = 0,
+    history_position: usize = 0,
+
+    pub fn add(state: *State, cmd: Command) !void {
+        if (cmd.name.len == 0 or std.mem.indexOfAny(u8, cmd.name, whitespace) != null) return error.InvalidCommandName;
+        for (&builtins) |name| if (std.mem.eql(u8, cmd.name, name)) return error.DuplicateCommand;
+        if (state.find(cmd.name) != null) return error.DuplicateCommand;
+        if (state.command_count == max_commands) return error.TooManyCommands;
+        state.commands[state.command_count] = cmd;
+        state.command_count += 1;
+    }
+
+    pub fn find(state: *const State, name: []const u8) ?Command {
+        for (state.commands[0..state.command_count]) |cmd| if (std.mem.eql(u8, name, cmd.name)) return cmd;
+        return null;
+    }
+
+    pub fn submit(state: *State, source: []const u8) !void {
+        const line = std.mem.trim(u8, source, whitespace);
+        if (line.len == 0) return;
+        if (line.len > line_bytes) return error.CommandTooLong;
+        if (state.queue_len == max_queue) return error.CommandQueueFull;
+        state.queue[state.queue_len].set(line);
+        state.queue_len += 1;
+        state.history[state.history_count % max_history].set(line);
+        state.history_count += 1;
+        state.history_position = 0;
+    }
+
+    pub fn recall(state: *State, older: bool) []const u8 {
+        state.history_position = if (older)
+            @min(state.history_position + 1, state.history_count, max_history)
+        else
+            state.history_position -| 1;
+        if (state.history_position == 0) return "";
+        return state.history[(state.history_count - state.history_position) % max_history].get();
+    }
+
+    pub fn log(state: *State, line: []const u8) void {
+        state.logs[state.log_sequence % max_log].set(line);
+        state.log_sequence += 1;
+    }
+
+    pub fn recent(state: *const State, i: usize) []const u8 {
+        if (i >= @min(state.log_sequence, max_log)) return "";
+        return state.logs[(state.log_sequence - 1 - i) % max_log].get();
+    }
+
+    pub fn drain(state: *State, registry: *tune.Registry, touch: ?*const fn () void) void {
+        for (state.queue[0..state.queue_len]) |*entry| {
+            var buffer: [line_bytes]u8 = undefined;
+            const line = entry.get();
+            state.log(std.fmt.bufPrint(&buffer, "> {s}", .{line}) catch line);
+            var out: std.Io.Writer = .fixed(&buffer);
+            const touched = state.execute(registry, line, &out) catch |err| {
+                state.log(@errorName(err));
+                continue;
+            };
+            if (out.end != 0) state.log(out.buffered());
+            if (touched) if (touch) |notify| notify();
+        }
+        state.queue_len = 0;
+    }
+
+    /// Runs one already queued command on the host thread. True means a game command ran.
+    fn execute(state: *State, registry: *tune.Registry, line: []const u8, writer: *std.Io.Writer) !bool {
+        var words: Words = .{ .rest = line };
+        const name = (try words.next()) orelse return false;
+        if (state.find(name)) |command| {
+            try command.invoke(words.rest);
+            try writer.writeAll("OK");
+            return true;
+        }
+        if (std.mem.eql(u8, name, "help")) {
+            const requested = (try words.next()) orelse {
+                try writer.writeAll("set PATH VALUE   get PATH   reset PATH   help COMMAND");
+                for (state.commands[0..state.command_count]) |cmd| state.log(cmd.name);
+                return false;
+            };
+            const cmd = state.find(requested) orelse return error.UnknownCommand;
+            try writer.print("{s}: {s}", .{ cmd.name, cmd.doc });
+            return false;
+        }
+        if (!std.mem.eql(u8, name, "reset") and !std.mem.eql(u8, name, "set") and !std.mem.eql(u8, name, "get")) return error.UnknownCommand;
+        const path = (try words.next()) orelse return error.MissingPath;
+        if (std.mem.eql(u8, name, "reset")) {
+            if (try words.next() != null) return error.TooManyArguments;
+            const group = if (std.mem.eql(u8, path, "*")) "" else path;
+            if (!registry.hasPath(group)) return error.UnknownPath;
+            try writer.print("Reset {d} changed settings", .{registry.reset(group)});
+            return false;
+        }
+        const row = registry.find(path) orelse return error.UnknownPath;
+        if (std.mem.eql(u8, name, "set")) {
+            try overrides.stageText(row, words.rest);
+        } else if (try words.next() != null) return error.TooManyArguments;
+        try writer.print("{s} = ", .{path});
+        try overrides.writeValue(row, row.pending orelse row.value(), writer);
+        return false;
+    }
+
+    pub fn complete(state: *State, registry: *tune.Registry, line: []const u8, output: *[line_bytes]u8) ?[]const u8 {
+        var words = std.mem.tokenizeAny(u8, line, whitespace);
+        var result: Completion = .{ .prefix = "" };
+        var start: usize = 0;
+        const first = words.next() orelse "";
+        if (first.len == line.len) {
+            result.prefix = first;
+            for (&builtins) |cmd| result.add(cmd);
+            for (state.commands[0..state.command_count]) |cmd| result.add(cmd.name);
+        } else if (std.mem.eql(u8, first, "set") or std.mem.eql(u8, first, "get") or std.mem.eql(u8, first, "reset")) {
+            const path = words.next() orelse "";
+            if (path.len == 0 or path.ptr + path.len == line.ptr + line.len) {
+                result.prefix = path;
+                start = if (path.len == 0) line.len else @intFromPtr(path.ptr) - @intFromPtr(line.ptr);
+                for (registry.rows()) |*row| result.add(row.meta.path);
+            } else if (std.mem.eql(u8, first, "set")) {
+                const row = registry.find(path) orelse return null;
+                if (row.meta.kind != .choice) return null;
+                const value = words.next() orelse "";
+                if (value.len != 0 and value.ptr + value.len != line.ptr + line.len) return null;
+                result.prefix = value;
+                start = if (value.len == 0) line.len else @intFromPtr(value.ptr) - @intFromPtr(line.ptr);
+                for (row.meta.choices) |choice| result.add(choice);
+            }
+        }
+        const matched = result.common orelse return null;
+        const suffix = if (result.matches == 1) " " else "";
+        if (matched.len == result.prefix.len and result.matches > 1) {
+            for (result.examples[0..@min(result.matches, result.examples.len)]) |example| state.log(example);
+            return null;
+        }
+        return std.fmt.bufPrint(output, "{s}{s}{s}", .{ line[0..start], matched, suffix }) catch null;
+    }
+};
+
+const Completion = struct {
+    prefix: []const u8,
+    common: ?[]const u8 = null,
+    matches: usize = 0,
+    examples: [8][]const u8 = undefined,
+
+    fn add(c: *Completion, candidate: []const u8) void {
+        if (!std.mem.startsWith(u8, candidate, c.prefix)) return;
+        if (c.matches < c.examples.len) c.examples[c.matches] = candidate;
+        c.matches += 1;
+        if (c.common) |prev| {
+            var count: usize = c.prefix.len;
+            while (count < @min(prev.len, candidate.len) and prev[count] == candidate[count]) count += 1;
+            c.common = prev[0..count];
+        } else c.common = candidate;
+    }
+};
+
+test "devtools console reflects types and rejects invalid typed invocations" {
+    const CommandState = struct {
+        var last: u32 = 0;
+        fn give(n: u32, label: []const u8, mode: enum { warm, cold }) !void {
+            if (!std.mem.eql(u8, label, "red moon") or mode != .cold) return error.IncorrectArguments;
+            last = n;
+        }
+    };
+    const cmd = comptime reflect("give", CommandState.give, .{ .args = &.{ "n", "label", "mode" } });
+    try cmd.invoke("3 \"red moon\" cold");
+    try std.testing.expectEqual(@as(u32, 3), CommandState.last);
+    try cmd.invoke("{\"label\":\"red moon\",\"n\":8,\"mode\":\"cold\"}");
+    try std.testing.expectEqual(@as(u32, 8), CommandState.last);
+    try std.testing.expectError(error.UnexpectedToken, cmd.invoke("true \"red moon\" cold"));
+    try std.testing.expectError(error.InvalidArguments, cmd.invoke("{\"label\":\"red moon\"}"));
+}
+
+test "devtools console stages settings and completes commands, paths and enums" {
+    var state: State = .{};
+    var settings: struct { density: f32 = 0.5, mode: enum { low, high } = .low } = .{};
+    var registry: tune.Registry = .{};
+    try tune.register(&registry, "fog", &settings);
+    var scratch: [line_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("set ", state.complete(&registry, "se", &scratch).?);
+    try std.testing.expectEqualStrings("set fog.density ", state.complete(&registry, "set fog.d", &scratch).?);
+    try std.testing.expectEqualStrings("set fog.mode high ", state.complete(&registry, "set fog.mode hi", &scratch).?);
+    try state.submit("set fog.density 0.75");
+    try state.submit("get fog.density");
+    state.drain(&registry, null);
+    try std.testing.expectEqual(@as(f32, 0.5), settings.density);
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(@as(f32, 0.75), settings.density);
+    try std.testing.expectEqualStrings("get fog.density", state.recall(true));
+    try std.testing.expectEqualStrings("set fog.density 0.75", state.recall(true));
+    try std.testing.expectEqualStrings("get fog.density", state.recall(false));
+}

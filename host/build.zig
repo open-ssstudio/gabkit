@@ -66,7 +66,7 @@ pub fn build(b: *std.Build) void {
         const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{"devtools panel"} });
         devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
     }
-    for ([_][]const u8{ "tune_test", "overrides_test" }) |name| {
+    for ([_][]const u8{ "tune_test", "overrides_test", "console" }) |name| {
         const module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/devtools/{s}.zig", .{name})), .target = b.graph.host, .optimize = .debug });
         const unit = b.addRunArtifact(b.addTest(.{ .root_module = module }));
         devtools_tests.dependOn(&unit.step);
