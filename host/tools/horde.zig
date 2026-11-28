@@ -1170,12 +1170,13 @@ fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
         };
         try host.tune.register(&offline_dev, "horde", &offline_tuning);
         try offline_dev.attach(&offline_ctx);
-        offline_dev.firstBoundary(&offline_ctx);
+        try offline_dev.boundary(&offline_ctx, dt);
         break :blk host.devtools.builtins.enter(&offline_ctx);
     } else null;
     defer if (scope) |active| {
         active.leave();
         offline_dev.deinit();
+        offline_ctx.agent.deinit();
     };
     // No frame times are recorded: the HUD's median would print this machine's load into the picture, and shots must
     // match byte for byte across runs (the HUD reads 0.0 ms here).

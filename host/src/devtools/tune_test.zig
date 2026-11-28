@@ -86,3 +86,26 @@ test "reflect scalar, vector, colour and nested fields" {
     try eq(@as(f32, 0.5), settings.density);
     try eq(@as(f32, 8), settings.transform.strength);
 }
+
+test "typed writes use declared and type bounds without the inferred panel range" {
+    const Settings = struct {
+        count: u32 = 100,
+        zero: u32 = 0,
+        scalar: f32 = 1,
+        bounded: u8 = 5,
+        pub const tune = .{ .bounded = .{ .max = 10 } };
+    };
+    var settings: Settings = .{};
+    var registry: tune.Registry = .{};
+    try registry.addTunables("game", &settings);
+    try std.testing.expectEqual(@as(f64, 200), registry.find("game.count").?.max);
+    try registry.set("game.count", .{ .int = 1000 });
+    try registry.set("game.zero", .{ .int = 50 });
+    try registry.set("game.scalar", .{ .float = 30 });
+    try std.testing.expect(try registry.find("game.bounded").?.stage(.{ .int = 256 }));
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqualDeep(Settings{ .count = 1000, .zero = 50, .scalar = 30, .bounded = 10 }, settings);
+    try std.testing.expect(try registry.find("game.zero").?.stage(.{ .int = -1 }));
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(@as(u32, 0), settings.zero);
+}

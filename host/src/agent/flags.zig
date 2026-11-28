@@ -32,11 +32,15 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = std.mem.span(args[i]);
-        if (dev_enabled and i != 0 and std.mem.eql(u8, arg, "--tune-file")) {
+        if (dev_enabled and i != 0 and
+            (std.mem.eql(u8, arg, "--tune-file") or std.mem.startsWith(u8, arg, "--tune-file=")))
+        {
             bad.* = arg;
-            i += 1;
-            if (i == args.len) return error.InvalidFlag;
-            const path = std.mem.span(args[i]);
+            const path = if (arg.len > "--tune-file".len) arg["--tune-file=".len..] else blk: {
+                i += 1;
+                if (i == args.len) return error.InvalidFlag;
+                break :blk std.mem.span(args[i]);
+            };
             if (path.len == 0 or std.mem.startsWith(u8, path, "--")) return error.InvalidFlag;
             flags.tune_file = path;
             continue;
@@ -111,5 +115,24 @@ test "a bad agent flag is named" {
         }
         try std.testing.expectError(error.InvalidFlag, parse(argv[0..case.len], &bad));
         try std.testing.expectEqualStrings(want, bad);
+    }
+}
+
+test "devtools tune-file accepts both forms and rejects missing or flag-like values" {
+    if (!dev_enabled) return error.SkipZigTest;
+    var bad: []const u8 = "";
+    for ([_][]const [:0]const u8{ &.{ "game", "--tune-file", "tune.json", "level" }, &.{ "game", "--tune-file=tune.json", "level" } }) |args| {
+        var argv: [4][*c]u8 = undefined;
+        for (args, 0..) |arg, i| argv[i] = @constCast(arg.ptr);
+        const parsed = try parse(argv[0..args.len], &bad);
+        try std.testing.expectEqualStrings("tune.json", parsed.flags.tune_file.?);
+        try std.testing.expectEqual(@as(usize, 2), parsed.rest.len);
+        try std.testing.expectEqualStrings("level", std.mem.span(parsed.rest[1]));
+    }
+    for ([_][]const [:0]const u8{ &.{ "game", "--tune-file" }, &.{ "game", "--tune-file", "--gk-headless" }, &.{ "game", "--tune-file=" }, &.{ "game", "--tune-file=--gk-headless" } }) |args| {
+        var argv: [3][*c]u8 = undefined;
+        for (args, 0..) |arg, i| argv[i] = @constCast(arg.ptr);
+        try std.testing.expectError(error.InvalidFlag, parse(argv[0..args.len], &bad));
+        try std.testing.expectEqualStrings(args[1], bad);
     }
 }

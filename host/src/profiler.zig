@@ -468,6 +468,14 @@ pub const Profiler = struct {
         if (enabled) p.endEnabledFrame();
     }
 
+    /// An agent pump can end the run or wait for a capture before simulation starts.
+    pub inline fn discardFrame(p: *Profiler) void {
+        if (!enabled or !p.in_frame) return;
+        p.in_frame = false;
+        p.prev_start = if (p.recent(0)) |last| last.start_ns else 0;
+        if (p == &global) timeline.discardMain();
+    }
+
     fn endEnabledFrame(p: *Profiler) void {
         if (!p.in_frame) return;
         p.in_frame = false;
@@ -1389,4 +1397,33 @@ test "workerIdle drops unfinished jobs and restores an outermost zone" {
     const events = timeline.recent(frame.index).slice();
     try std.testing.expectEqual(@as(usize, 200), events.len);
     for (events) |event| try std.testing.expectEqual(@as(u8, 0), event.depth);
+}
+
+test "discarding early frames preserves history and leaves space for the next frame's zones" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    try init(.{ .lane_events = 8 });
+    defer deinit();
+    global.beginFrame();
+    global.discardFrame();
+    try std.testing.expectEqual(@as(usize, 0), global.count());
+    try std.testing.expectEqual(@as(u64, 0), global.prev_start);
+
+    global.beginFrame();
+    global.endFrame();
+    const start = global.recent(0).?.start_ns;
+    for (0..64) |_| {
+        global.beginFrame();
+        zone("watch while waiting").end();
+        global.discardFrame();
+    }
+    try std.testing.expectEqual(@as(usize, 1), global.count());
+    try std.testing.expectEqual(start, global.recent(0).?.start_ns);
+    try std.testing.expectEqual(start, global.prev_start);
+
+    global.beginFrame();
+    zone("next game frame").end();
+    global.endFrame();
+    try std.testing.expectEqual(@as(u32, 0), global.recent(0).?.zones_dropped);
+    try std.testing.expect(try global.measure("zone:next game frame", .last, 1) > 0);
 }

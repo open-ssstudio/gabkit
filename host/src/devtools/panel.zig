@@ -59,10 +59,12 @@ pub const Panel = struct {
     text_previous: bool = false,
     text_edit_keys: bool = false,
     held: bool = false,
+    mouse_position: ?host.input.Vec2 = null,
     props: [max_props]Prop = undefined,
     entries: [max_props]Entry = undefined,
     labels: [max_props][128]u8 = undefined,
     tips: [tune.Registry.capacity][128]u8 = undefined,
+    number_labels: [tune.Registry.capacity][4][64]u8 = undefined,
     collapsed: [tune.Registry.capacity]bool = @splat(false),
     shown: [tune.Registry.capacity]?tune.Value = @splat(null),
     shown_changes: [tune.Registry.capacity]bool = @splat(false),
@@ -204,7 +206,7 @@ pub const Panel = struct {
     fn prefix(text: []const u8, limit: usize) []const u8 {
         if (text.len <= limit) return text;
         var n = limit;
-        while (text[n] & 0xc0 == 0x80) n -= 1;
+        while (n > 0 and text[n] & 0xc0 == 0x80) n -= 1;
         return text[0..n];
     }
 
@@ -272,6 +274,7 @@ pub const Panel = struct {
         const doc = singleLine(&p.tips[i], meta.doc);
         const safe_min = bounded32(row.min);
         const safe_max = bounded32(row.max);
+        const value = row.value();
         p.props[at] = .{
             .name = name,
             .kind = switch (meta.kind) {
@@ -284,7 +287,8 @@ pub const Panel = struct {
                 .vec4 => .rect,
                 .color => .color,
             },
-            .value = showValue(row, row.value()),
+            .value = showValue(row, value),
+            .number_text = numberText(row, value, &p.number_labels[i]),
             .overridden = changed,
             .items = meta.display_choices,
             .desc = doc,
@@ -293,6 +297,28 @@ pub const Panel = struct {
             .step = bounded32(row.step),
             .decimals = if (row.step >= 1) 0 else @intFromFloat(std.math.clamp(@ceil(-@log10(row.step)), 1, 6)),
         };
+    }
+
+    fn numberText(row: *const tune.Row, value: tune.Value, labels: *[4][64]u8) [4]?[]const u8 {
+        var result: [4]?[]const u8 = @splat(null);
+        if (value == .int) {
+            const n: f64 = @floatFromInt(value.int);
+            if (n < row.min or n > row.max or @abs(n) > 0x1p24)
+                result[0] = std.fmt.bufPrint(&labels[0], "{d}", .{value.int}) catch unreachable;
+        } else if (value == .float or (value == .vec and row.meta.kind != .color)) {
+            const values = if (value == .float) &.{value.float} else value.vec[0..row.meta.channels];
+            for (values, 0..) |n, i| {
+                if (n >= row.min and n <= row.max and @abs(n) <= std.math.floatMax(f32)) continue;
+                if (!std.math.isFinite(n)) {
+                    result[i] = if (std.math.isNan(n)) "nan" else if (n < 0) "-inf" else "inf";
+                    continue;
+                }
+                var writer: std.Io.Writer = .fixed(&labels[i]);
+                overrides.writeFloat(row, n, &writer) catch unreachable;
+                result[i] = writer.buffered();
+            }
+        }
+        return result;
     }
 
     fn bounded32(v: f64) f32 {
@@ -336,7 +362,7 @@ pub const Panel = struct {
             .rect => |v| edit.vec[component] = v[component],
             else => return,
         }
-        row.stage(edit) catch try p.say("Invalid value");
+        if (row.stage(edit) catch return p.say("Invalid value")) try p.say("Value clamped");
     }
 
     fn beginEdit(p: *Panel, registry: *tune.Registry, row_id: usize, component: ?u32) !void {
@@ -346,7 +372,7 @@ pub const Panel = struct {
         var out: std.Io.Writer = .fixed(&bytes);
         if (component) |i| {
             const n = if (v == .vec) v.vec[i] else v.float;
-            try std.json.Stringify.value(n, .{}, &out);
+            try overrides.writeFloat(row, n, &out);
         } else try overrides.writeValue(row, v, &out);
         p.editing = .{ .row = row_id, .component = component };
         try p.screen.node(p.edit_id).set(.visible, true);
@@ -365,11 +391,12 @@ pub const Panel = struct {
         p.edit.setFocus(false);
         if (!commit) return;
         const row = &registry.storage[what.row];
-        if (what.component) |part| {
+        const clamped = if (what.component) |part| blk: {
             var edit = row.pending orelse row.value();
             edit.vec[part] = std.fmt.parseFloat(f64, p.edit.value()) catch return p.say("Invalid number");
-            row.stage(edit) catch return p.say("Invalid number");
+            break :blk row.stage(edit) catch return p.say("Invalid number");
         } else overrides.stageText(row, p.edit.value()) catch return p.say("Invalid value");
+        if (clamped) try p.say("Value clamped");
     }
 
     pub fn beforeFrame(p: *Panel, dev: *Dev, ctx: *Context) !void {
@@ -419,7 +446,7 @@ pub const Panel = struct {
                 } else if (e.node == p.find("TimeBar/ResetAll")) {
                     _ = dev.registry.reset("");
                 } else if (e.node == p.find("TimeBar/Pause")) {
-                    time.setPaused(!time.paused);
+                    if (time.step_left == 0) time.setPaused(!time.paused);
                 } else if (e.node == p.find("TimeBar/Step")) {
                     time.setPaused(true);
                     if (time.step_left == 0) time.step_left = 1;
@@ -494,6 +521,21 @@ pub const Panel = struct {
         _ = try p.controls.key(k, mods);
     }
 
+    pub fn sampleMouse(p: *Panel, ctx: *const Context) void {
+        if (sdl.SDL_GetMouseFocus() != ctx.window) return;
+        var x: f32 = 0;
+        var y: f32 = 0;
+        _ = sdl.SDL_GetMouseState(&x, &y);
+        p.mouse_position = .{
+            .x = x * ctx.metrics.pixels[0] / ctx.metrics.window[0],
+            .y = y * ctx.metrics.pixels[1] / ctx.metrics.window[1],
+        };
+    }
+
+    fn ownsKeyboard(p: *const Panel, box: ui.draw.Rect) bool {
+        return p.controls.focused() != null or if (p.mouse_position) |point| inside(box, point) else false;
+    }
+
     pub fn consume(p: *Panel, dev: *Dev, ctx: *Context, e: host.app.Event) !bool {
         switch (e) {
             .pointer_up, .pointer_cancel => if (p.held and !dev.visible()) {
@@ -509,6 +551,7 @@ pub const Panel = struct {
         const scale = box.w / width;
         switch (e) {
             .pointer_down => |v| {
+                if (ctx.pointer_device == .mouse) p.mouse_position = v;
                 if (!inside(box, v)) return false;
                 p.held = true;
                 if (host.profiler.enabled and p.view == .profiler and p.profile.clickGraph((v.x - box.x) / scale, (v.y - box.y) / scale)) {
@@ -519,12 +562,14 @@ pub const Panel = struct {
                 try p.controls.pointerDownAs(device, 1, (v.x - box.x) / scale, (v.y - box.y) / scale);
             },
             .pointer_move => |s| {
+                if (ctx.pointer_device == .mouse) p.mouse_position = s.position;
                 if (!p.held) return false;
                 if (p.graph_held) return true;
                 const v = s.position;
                 try p.controls.pointerMove(1, (v.x - box.x) / scale, (v.y - box.y) / scale);
             },
             .pointer_up => |s| {
+                if (ctx.pointer_device == .mouse) p.mouse_position = s.position;
                 if (!p.held) return false;
                 p.held = false;
                 if (p.graph_held) {
@@ -542,6 +587,7 @@ pub const Panel = struct {
             },
             .long_press => return p.held,
             .hover => |v| {
+                p.mouse_position = v;
                 if (host.profiler.enabled and p.view == .profiler)
                     p.profile.hovered = if (inside(box, v)) .{ (v.x - box.x) / scale, (v.y - box.y) / scale } else null;
                 if (!inside(box, v)) {
@@ -551,10 +597,14 @@ pub const Panel = struct {
                 try p.controls.hover((v.x - box.x) / scale, (v.y - box.y) / scale);
             },
             .hover_leave => {
+                const hovered = if (p.mouse_position) |point| inside(box, point) else false;
+                p.mouse_position = null;
                 if (host.profiler.enabled) p.profile.hovered = null;
                 try p.controls.hoverLeave();
+                if (!hovered) return false;
             },
             .wheel => |w| {
+                p.mouse_position = w.position;
                 if (!inside(box, w.position)) return false;
                 const sign: f32 = if (w.flipped) 1 else -1;
                 if (host.profiler.enabled and p.view == .profiler and p.profile.wheel((w.position.x - box.x) / scale, (w.position.y - box.y) / scale, sign * w.dy))
@@ -571,17 +621,18 @@ pub const Panel = struct {
             .editing => |ed| {
                 if (p.focusedInput()) |input| input.editing(ed.text, ed.start) else return false;
             },
-            .key => |k| try p.key(dev, switch (k.key) {
-                .copy, .cut, .paste => {
-                    const input = p.focusedInput() orelse return false;
-                    clipboard(ctx, input, k.key) catch |err| try p.say(@errorName(err));
-                    try p.drain(dev, ctx);
-                    return true;
-                },
-                inline else => |name| @field(kit.Key, @tagName(name)),
-            }, .{ .shift = k.shift, .ctrl = k.ctrl, .alt = k.alt }),
+            .key => |k| {
+                if (!p.ownsKeyboard(box)) return false;
+                switch (k.key) {
+                    .copy, .cut, .paste => if (p.focusedInput()) |input| {
+                        clipboard(ctx, input, k.key) catch |err| try p.say(@errorName(err));
+                    },
+                    inline else => |name| try p.key(dev, @field(kit.Key, @tagName(name)), .{ .shift = k.shift, .ctrl = k.ctrl, .alt = k.alt }),
+                }
+            },
             .sdl => |raw| {
                 if (raw.type != sdl.SDL_EVENT_KEY_DOWN and raw.type != sdl.SDL_EVENT_KEY_UP) return false;
+                if (!p.ownsKeyboard(box)) return false;
                 const mods: kit.Mods = .{
                     .ctrl = raw.key.mod & sdl.SDL_KMOD_CTRL != 0,
                     .shift = raw.key.mod & sdl.SDL_KMOD_SHIFT != 0,
@@ -633,8 +684,9 @@ pub const Panel = struct {
     }
 
     pub fn close(p: *Panel, ctx: *Context) !void {
-        if (p.controls.isPopupOpen(p.drop)) try p.controls.closePopup(p.drop);
         try p.syncText(ctx, false);
+        p.mouse_position = null;
+        if (p.controls.isPopupOpen(p.drop)) try p.controls.closePopup(p.drop);
         p.search.setFocus(false);
         p.edit.setFocus(false);
         p.prompt.setFocus(false);
@@ -689,7 +741,7 @@ pub const Panel = struct {
         try p.screen.node(p.find("TimeBar/Speed/Label")).set(.text, .{ .literal = label });
         try p.screen.node(p.find("TimeBar/Pause/Label")).set(.text, .{ .literal = if (time.paused) "Resume" else "Pause" });
         for (dev.registry.rows(), 0..) |*row, i| {
-            if (p.shown[i] == null or p.shown_changes[i] != row.changed() or !std.meta.eql(p.shown[i].?, row.value())) {
+            if (p.shown[i] == null or p.shown_changes[i] != row.changed() or !tune.equal(p.shown[i].?, row.value())) {
                 p.dirty = true;
                 break;
             }
@@ -739,3 +791,8 @@ pub const Panel = struct {
         return point.x >= box.x and point.x < box.x + box.w and point.y >= box.y and point.y < box.y + box.h;
     }
 };
+
+test "devtools panel prefix stops at the start of the buffer" {
+    try std.testing.expectEqualStrings("a", Panel.prefix("aé", 2));
+    try std.testing.expectEqualStrings("", Panel.prefix("\x80\x80", 1));
+}

@@ -436,6 +436,12 @@ pub fn endMain() void {
     producer.active = false;
 }
 
+/// Drop the abandoned frame's main-lane events without advancing its allocation baseline.
+pub fn discardMain() void {
+    endMain();
+    if (producer.ring) |ring| ring.consumed.store(ring.published.load(.acquire), .release);
+}
+
 inline fn current() ?*Producer {
     retryRegistration(&producer);
     if (producer.ring == null) {

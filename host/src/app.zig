@@ -636,7 +636,6 @@ pub fn Callbacks(comptime Game: type) type {
             const dev_scope = devtools.builtins.enter(&state.ctx);
             defer dev_scope.leave();
             try state.game.init(&state.ctx, args);
-            if (devtools.enabled) if (state.ctx.dev) |dev| dev.firstBoundary(&state.ctx);
             return state;
         }
 
@@ -694,11 +693,18 @@ pub fn Callbacks(comptime Game: type) type {
                 try setKeyboardInset(state, @floatFromInt(host.keyboard.bottom()));
             if (ctx.stop) return;
             const now = sdl.SDL_GetTicksNS();
-            if (devtools.enabled) if (ctx.dev) |dev| dev.pollOverrides(now);
+            const initial_dev = if (devtools.enabled) ctx.dev else null;
+            const early_profile = host.profiler.enabled and initial_dev != null;
+            if (early_profile) host.profiler.global.beginFrame();
+            defer if (early_profile) host.profiler.global.discardFrame();
+            if (initial_dev) |d| {
+                const watch_zone = host.profiler.zone("frame.devtools.watch");
+                defer watch_zone.end();
+                d.pollOverrides(now);
+            }
             // A fixed step runs one tick per frame and tells time by frame count, so a run is the same on any machine.
             const fixed = ctx.agent.fixed_hz;
-            const dev = if (devtools.enabled) ctx.dev else null;
-            const time_controls = if (dev) |d| d.timeFor(ctx) else null;
+            const time_controls = if (initial_dev) |d| d.timeFor(ctx) else null;
             const clock_now = if (fixed != null) 0 else if (time_controls) |t| t.scaledNow(now) else ctx.agent.clockNs(now);
             const dt = 1 / @as(f32, @floatFromInt(fixed orelse state.clock.hz));
             const time = if (fixed != null) seconds(ctx.agent.timeNs()) else seconds(now -| ctx.origin);
@@ -715,7 +721,9 @@ pub fn Callbacks(comptime Game: type) type {
                     return;
                 }
             }
-            if (dev) |d| try d.boundary(ctx, dt);
+            try pollLongPress(state, time);
+            if (ctx.stop) return;
+            const dev = if (devtools.enabled) ctx.dev else null;
             var ticks: u8 = 1;
             var alpha: f32 = 0;
             if (fixed == null) {
@@ -724,17 +732,23 @@ pub fn Callbacks(comptime Game: type) type {
                 ticks = step.ticks;
                 alpha = step.alpha;
             }
-            // Paused, or running at another speed, under live control.
-            if (time_controls) |t| {
-                ticks = t.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
-            } else if (ctx.agent.on) ticks = ctx.agent.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
-            try pollLongPress(state, time);
-            if (ctx.stop) return;
             {
-                if (host.profiler.enabled) host.profiler.global.beginFrame();
+                if (host.profiler.enabled and !early_profile) host.profiler.global.beginFrame();
                 defer if (host.profiler.enabled) host.profiler.global.endFrame();
                 const frame_zone = host.profiler.zone("frame");
                 defer frame_zone.end();
+                if (dev) |d| {
+                    const dev_zone = host.profiler.zone("frame.devtools");
+                    defer dev_zone.end();
+                    d.boundary(ctx, dt) catch |err| {
+                        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit dev tools panel disabled: %s", @errorName(err).ptr);
+                        d.disablePanel(ctx);
+                    };
+                }
+                // Paused, or running at another speed, under live control.
+                if (dev) |d| {
+                    ticks = d.timeFor(ctx).tickPlan(fixed != null, ticks, state.clock.max_catch_up);
+                } else if (ctx.agent.on) ticks = ctx.agent.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
                 if (host.profiler.enabled) host.profiler.global.setTicks(ticks);
                 for (0..ticks) |_| {
                     const tick_zone = host.profiler.zone("frame.tick");
@@ -756,8 +770,6 @@ pub fn Callbacks(comptime Game: type) type {
             }
         }
 
-        /// A hold is noticed once per press. Under a fixed step it is counted in whole frames, which f32 seconds
-        /// cannot do exactly once the run is long.
         inline fn deliverGame(state: *State, payload: Event) !void {
             const ctx = &state.ctx;
             const dev_scope = devtools.builtins.enter(ctx);
@@ -809,6 +821,8 @@ pub fn Callbacks(comptime Game: type) type {
             if (fallback) |raw| try deliver(state, .{ .sdl = raw });
         }
 
+        /// A hold is noticed once per press. Under a fixed step it is counted in whole frames, which f32 seconds
+        /// cannot do exactly once the run is long.
         fn pollLongPress(state: *State, time: f32) !void {
             const ctx = &state.ctx;
             const fired = if (ctx.agent.fixed_hz) |hz| held: {
@@ -1113,7 +1127,13 @@ pub fn Callbacks(comptime Game: type) type {
                     _ = report(failure);
                     break :logged false;
                 };
-                if (devtools.enabled) if (ctx.dev) |dev| dev.deinit();
+                if (devtools.enabled) {
+                    if (ctx.dev) |dev| {
+                        dev.deinit();
+                    } else if (ctx.tune_file != null) {
+                        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit ignored --tune-file because the game never attached dev tools");
+                    }
+                }
                 {
                     const dev_scope = devtools.builtins.enter(ctx);
                     defer dev_scope.leave();
@@ -1968,4 +1988,282 @@ test "allocations in an event handler are charged to the next frame" {
     try std.testing.expect(f.alloc_violation);
     rig.frames(1);
     try std.testing.expect(!host.profiler.global.recent(0).?.alloc_violation);
+}
+
+const DevTestGame = struct {
+    pub const config: Config = .{ .title = "Dev tools app test" };
+
+    frames: usize = 0,
+    ticks: usize = 0,
+    raw_keys: usize = 0,
+    mapped_keys: usize = 0,
+    hover_events: usize = 0,
+    raw_wheel: usize = 0,
+    raw_leave: usize = 0,
+
+    pub fn event(game: *@This(), _: *Context, e: Event) !void {
+        switch (e) {
+            .key => game.mapped_keys += 1,
+            .hover, .hover_leave, .wheel => game.hover_events += 1,
+            .sdl => |raw| switch (raw.type) {
+                sdl.SDL_EVENT_KEY_DOWN, sdl.SDL_EVENT_KEY_UP => game.raw_keys += 1,
+                sdl.SDL_EVENT_MOUSE_WHEEL => game.raw_wheel += 1,
+                sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE => game.raw_leave += 1,
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    pub fn tick(game: *@This(), _: *Context, _: f32) !void {
+        game.ticks += 1;
+    }
+
+    pub fn frame(game: *@This(), _: *Context, _: f32) !void {
+        game.frames += 1;
+    }
+};
+
+test "devtools app loads the flagged file after late attach and applies it to late tunables and a late mixer" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "tune.json", .data =
+        \\{"initial.count":1000,"late.mode":"second","late.offset":[10,20],"audio.master.gain_db":-12,"audio.bus1.gain_db":-6}
+    });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "tune.json", &path);
+    const Rig = AgentRig(DevTestGame);
+    var rig: Rig = undefined;
+    host.agent.applyHeadless();
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+
+    var dev: devtools.Dev = .{};
+    var initial: struct { count: u32 = 100, untouched: u32 = 0 } = .{ .untouched = 7 };
+    try Rig.C.advance(&rig.state);
+    try std.testing.expectEqual(@as(usize, 1), rig.state.game.frames);
+    rig.state.ctx.tune_file = path[0..path_len];
+    try dev.addTunables("initial", &initial);
+    try dev.attach(&rig.state.ctx);
+    defer dev.deinit();
+
+    try std.testing.expectEqual(@as(u32, 100), initial.count);
+    try Rig.C.advance(&rig.state);
+    try std.testing.expectEqual(@as(u32, 1000), initial.count);
+    try std.testing.expectEqual(@as(u32, 7), initial.untouched);
+    try std.testing.expect(dev.registry.find("audio.master.gain_db") == null);
+    try dev.save();
+    var bytes: [512]u8 = undefined;
+    const saved = try temp.dir.readFile(io, "tune.json", &bytes);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"late.mode\": \"second\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"audio.bus1.gain_db\": -6") != null);
+
+    // A malformed replacement leaves the cached strings and arrays available for registrations.
+    try temp.dir.writeFile(io, .{ .sub_path = "tune.json", .data = "{" });
+    dev.watch.?.next_ns = 0;
+    try Rig.C.advance(&rig.state);
+    const Late = struct { mode: enum { first, second } = .first, offset: [2]f32 = @splat(0) };
+    var late: Late = .{};
+    try dev.addTunables("late", &late);
+    try std.testing.expectEqual(Late{}, late);
+    const scope = devtools.builtins.enter(&rig.state.ctx);
+    const mixer = host.audio.Mixer.init(std.testing.allocator, .{ .clips = 1, .voices = 1, .buses = 2 }) catch |err| {
+        scope.leave();
+        return err;
+    };
+    scope.leave();
+    defer mixer.deinit();
+    _ = mixer.setMasterDb(-3);
+    try Rig.C.advance(&rig.state);
+    try std.testing.expectEqual(Late{ .mode = .second, .offset = .{ 10, 20 } }, late);
+    const master = dev.registry.find("audio.master.gain_db").?;
+    try std.testing.expect(master.from_file and master.overridden);
+    try std.testing.expectApproxEqAbs(@as(f64, -3), master.default.float, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25118864), @as(f32, @bitCast(mixer.core.master.dev_gain.load(.monotonic))), 0.00001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5011872), @as(f32, @bitCast(mixer.core.buses[1].dev_gain.load(.monotonic))), 0.00001);
+}
+
+test "devtools app disables a failing panel once and profiles boundary allocations" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const Rig = AgentRig(DevTestGame);
+    const Probe = struct {
+        var allocator: std.mem.Allocator = undefined;
+        var counted: usize = 0;
+        var disable_logs: usize = 0;
+
+        fn touch() void {
+            const bytes = allocator.alloc(u8, 73) catch return;
+            defer allocator.free(bytes);
+            counted += 1;
+        }
+
+        fn log(_: ?*anyopaque, _: c_int, _: sdl.SDL_LogPriority, message: [*c]const u8) callconv(.c) void {
+            if (std.mem.startsWith(u8, std.mem.span(message), "GabKit dev tools panel disabled:")) disable_logs += 1;
+        }
+    };
+    var rig: Rig = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    var output: sdl.SDL_LogOutputFunction = null;
+    var userdata: ?*anyopaque = null;
+    sdl.SDL_GetLogOutputFunction(&output, &userdata);
+    sdl.SDL_SetLogOutputFunction(Probe.log, null);
+    defer sdl.SDL_SetLogOutputFunction(output, userdata);
+    Probe.disable_logs = 0;
+    Probe.counted = 0;
+
+    var dev: devtools.Dev = .{};
+    var settings: struct { count: u32 = 0 } = .{};
+    try dev.addTunables("game", &settings);
+    try dev.attach(&rig.state.ctx);
+    defer dev.deinit();
+    if (host.profiler.enabled) {
+        host.profiler.deinit();
+        try host.profiler.init(.{});
+        rig.state.counting_gpa = .{ .backing = std.testing.allocator };
+        Probe.allocator = rig.state.counting_gpa.allocator();
+        dev.onTouch(Probe.touch);
+    }
+    defer if (host.profiler.enabled) host.profiler.deinit();
+    try Rig.C.advance(&rig.state);
+    if (host.profiler.enabled) {
+        try dev.submit("set game.count 3");
+        try Rig.C.advance(&rig.state);
+        try std.testing.expectEqual(@as(u32, 3), settings.count);
+        try std.testing.expectEqual(@as(usize, 1), Probe.counted);
+        const frame = host.profiler.global.recent(0).?;
+        try std.testing.expectEqual(@as(u64, 73), frame.alloc_bytes);
+        try std.testing.expect(frame.alloc_violation);
+        try std.testing.expect(try host.profiler.global.measure("zone:frame.devtools.watch", .last, 1) > 0);
+    }
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    rig.state.ctx.gpa = failing.allocator();
+    dev.panel_open = true;
+    const frames_before = rig.state.game.frames;
+    const ticks_before = rig.state.game.ticks;
+    try Rig.C.advance(&rig.state);
+    try std.testing.expect(failing.has_induced_failure and dev.panel_disabled and !dev.visible());
+    var f1: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_F1, .key = sdl.SDLK_F1 } };
+    try Rig.C.handleEvent(&rig.state, &f1, true);
+    try Rig.C.advance(&rig.state);
+    try std.testing.expectEqual(frames_before + 2, rig.state.game.frames);
+    try std.testing.expectEqual(ticks_before + 2, rig.state.game.ticks);
+    try std.testing.expectEqual(@as(usize, 1), Probe.disable_logs);
+    try std.testing.expectEqual(@as(usize, 1), rig.state.game.raw_keys);
+}
+
+test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fallback" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const Rig = AgentRig(DevTestGame);
+    const Test = struct {
+        fn key(state: *Rig.C.State, code: sdl.SDL_Keycode, scancode: sdl.SDL_Scancode) !void {
+            var raw: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = code, .scancode = scancode } };
+            try Rig.C.handleEvent(state, &raw, true);
+            raw.key.type = sdl.SDL_EVENT_KEY_UP;
+            try Rig.C.handleEvent(state, &raw, true);
+        }
+
+        fn click(state: *Rig.C.State, x: f32, y: f32) !void {
+            var raw: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = x, .y = y } };
+            try Rig.C.handleEvent(state, &raw, true);
+            raw.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+            try Rig.C.handleEvent(state, &raw, true);
+        }
+    };
+    var rig: Rig = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    try std.testing.expect(sdl.SDL_SetWindowSize(rig.window, 960, 640));
+    const ctx = &rig.state.ctx;
+    ctx.metrics = try Metrics.fetch(rig.window);
+    ctx.device = try host.gpu.Device.init();
+    defer ctx.device.deinit();
+    ctx.gpa = std.testing.allocator;
+    var dev: devtools.Dev = .{};
+    try dev.attach(ctx);
+    defer dev.deinit();
+
+    try ctx.startTextWith(.{});
+    try Test.key(&rig.state, sdl.SDLK_F1, sdl.SDL_SCANCODE_F1);
+    try Rig.C.advance(&rig.state);
+    const panel = dev.panel.?;
+    try std.testing.expect(panel.controls.focused() == null);
+    try Test.key(&rig.state, sdl.SDLK_LEFT, sdl.SDL_SCANCODE_LEFT);
+    try Test.key(&rig.state, sdl.SDLK_UP, sdl.SDL_SCANCODE_UP);
+    try Test.key(&rig.state, sdl.SDLK_SPACE, sdl.SDL_SCANCODE_SPACE);
+    try std.testing.expectEqual(@as(usize, 1), rig.state.game.mapped_keys);
+    try std.testing.expectEqual(@as(usize, 5), rig.state.game.raw_keys);
+
+    var hover: sdl.SDL_Event = .{ .motion = .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .which = 1, .x = 600, .y = 300 } };
+    try Rig.C.handleEvent(&rig.state, &hover, true);
+    try std.testing.expectEqual(input.Vec2{ .x = 600, .y = 300 }, panel.mouse_position.?);
+    try Test.key(&rig.state, sdl.SDLK_RIGHT, sdl.SDL_SCANCODE_RIGHT);
+    var wheel: sdl.SDL_Event = .{ .wheel = .{ .type = sdl.SDL_EVENT_MOUSE_WHEEL, .which = 1, .y = -1, .mouse_x = 600, .mouse_y = 300 } };
+    try Rig.C.handleEvent(&rig.state, &wheel, true);
+    try std.testing.expectEqual(@as(usize, 0), rig.state.game.raw_wheel);
+    wheel.wheel.mouse_x = 20;
+    try Rig.C.handleEvent(&rig.state, &wheel, true);
+    hover.motion.x = 20;
+    try Rig.C.handleEvent(&rig.state, &hover, true);
+    var leave: sdl.SDL_Event = .{ .window = .{ .type = sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE, .windowID = sdl.SDL_GetWindowID(rig.window) } };
+    try Rig.C.handleEvent(&rig.state, &leave, true);
+    try std.testing.expectEqual(@as(usize, 1), rig.state.game.raw_wheel);
+    try std.testing.expectEqual(@as(usize, 1), rig.state.game.raw_leave);
+    try std.testing.expectEqual(@as(usize, 0), rig.state.game.hover_events);
+
+    try Test.click(&rig.state, 500, 97);
+    try std.testing.expect(panel.search.isFocused());
+    try Rig.C.handleEvent(&rig.state, &hover, true);
+    var letters: [3:0]u8 = "abc".*;
+    var input_event: sdl.SDL_Event = .{ .text = .{ .type = sdl.SDL_EVENT_TEXT_INPUT, .text = &letters } };
+    try Rig.C.handleEvent(&rig.state, &input_event, true);
+    try Test.key(&rig.state, sdl.SDLK_LEFT, sdl.SDL_SCANCODE_LEFT);
+    try Test.key(&rig.state, sdl.SDLK_UP, sdl.SDL_SCANCODE_UP);
+    try Test.key(&rig.state, sdl.SDLK_SPACE, sdl.SDL_SCANCODE_SPACE);
+    var space: [1:0]u8 = " ".*;
+    input_event.text.text = &space;
+    try Rig.C.handleEvent(&rig.state, &input_event, true);
+    try std.testing.expectEqualStrings("ab c", panel.search.value());
+    try std.testing.expectEqual(@as(usize, 1), rig.state.game.mapped_keys);
+    try std.testing.expectEqual(@as(usize, 5), rig.state.game.raw_keys);
+}
+
+test "devtools panel time buttons preserve a pending multi-tick step" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const Rig = AgentRig(DevTestGame);
+    var rig: Rig = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    try std.testing.expect(sdl.SDL_SetWindowSize(rig.window, 960, 640));
+    const ctx = &rig.state.ctx;
+    ctx.metrics = try Metrics.fetch(rig.window);
+    ctx.device = try host.gpu.Device.init();
+    defer ctx.device.deinit();
+    ctx.gpa = std.testing.allocator;
+    var dev: devtools.Dev = .{};
+    try dev.attach(ctx);
+    defer dev.deinit();
+    dev.panel_open = true;
+    dev.time.setPaused(true);
+    try Rig.C.advance(&rig.state);
+    dev.time.step_left = 3;
+    try Rig.C.advance(&rig.state);
+    for ([_]f32{ 480, 570 }) |x| {
+        var click: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = x, .y = 56 } };
+        try Rig.C.handleEvent(&rig.state, &click, true);
+        click.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+        try Rig.C.handleEvent(&rig.state, &click, true);
+        try std.testing.expect(dev.time.paused);
+        try std.testing.expectEqual(@as(u32, 2), dev.time.step_left);
+    }
+    for (0..3) |_| try Rig.C.advance(&rig.state);
+    try std.testing.expectEqual(@as(usize, 3), rig.state.game.ticks);
+    try std.testing.expect(dev.time.paused and dev.time.step_left == 0);
 }

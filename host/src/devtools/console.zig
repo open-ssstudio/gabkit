@@ -15,12 +15,30 @@ pub const Command = struct {
     invoke: *const fn ([]const u8) anyerror!void,
 };
 
+/// Commands take string arguments as []const u8. Their bytes are valid only during the callback.
 pub const Options = struct {
     doc: []const u8 = "",
     /// Zig function reflection exposes parameter types. Supply names for JSON and agent help when needed.
     args: []const []const u8 = &.{},
     example: []const u8 = "",
 };
+
+fn argumentUsesSafePointers(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => T == []const u8,
+        .optional => |info| argumentUsesSafePointers(info.child),
+        .array => |info| argumentUsesSafePointers(info.child),
+        .vector => |info| argumentUsesSafePointers(info.child),
+        .@"struct" => |info| allArgsUseSafePointers(info.field_types),
+        .@"union" => |info| allArgsUseSafePointers(info.field_types),
+        else => true,
+    };
+}
+
+fn allArgsUseSafePointers(comptime fields: []const type) bool {
+    inline for (fields) |T| if (!argumentUsesSafePointers(T)) return false;
+    return true;
+}
 
 pub fn reflect(comptime name: []const u8, comptime function: anytype, comptime options: Options) Command {
     const Fn = @TypeOf(function);
@@ -30,6 +48,7 @@ pub fn reflect(comptime name: []const u8, comptime function: anytype, comptime o
     const args = comptime blk: {
         var info: [members.len]Arg = undefined;
         for (members, 0..) |T, i| {
+            if (!argumentUsesSafePointers(T)) @compileError("console pointer arguments must be []const u8");
             const arg_name = if (options.args.len != 0)
                 options.args[i]
             else if (members.len == 1)
@@ -252,12 +271,25 @@ pub const State = struct {
             return false;
         }
         const row = registry.find(path) orelse return error.UnknownPath;
-        if (std.mem.eql(u8, name, "set")) {
-            try overrides.stageText(row, words.rest);
-        } else if (try words.next() != null) return error.TooManyArguments;
-        try writer.print("{s} = ", .{path});
-        try overrides.writeValue(row, if (row.reset_pending) row.default else row.pending orelse row.value(), writer);
+        const clamped = if (std.mem.eql(u8, name, "set")) try overrides.stageText(row, words.rest) else blk: {
+            if (try words.next() != null) return error.TooManyArguments;
+            break :blk false;
+        };
+        const current = row.pending orelse row.value();
+        writeEcho(writer, row, current, clamped) catch {
+            const suffix = if (clamped) "... (clamped)" else "...";
+            const written = writer.end;
+            writer.end = @min(written, writer.buffer.len - suffix.len);
+            while (writer.end != 0 and writer.end < written and writer.buffer[writer.end] & 0xc0 == 0x80) writer.end -= 1;
+            writer.writeAll(suffix) catch unreachable;
+        };
         return false;
+    }
+
+    fn writeEcho(writer: *std.Io.Writer, row: *const tune.Row, current: tune.Value, clamped: bool) !void {
+        try writer.print("{s} = ", .{row.meta.path});
+        try overrides.writeValue(row, current, writer);
+        if (clamped) try writer.writeAll(" (clamped)");
     }
 
     pub fn complete(state: *State, registry: *tune.Registry, line: []const u8, output: *[line_bytes]u8) ?[]const u8 {
@@ -348,4 +380,40 @@ test "devtools console stages settings and completes commands, paths and enums" 
     try std.testing.expectEqualStrings("get fog.density", state.recall(true));
     try std.testing.expectEqualStrings("set fog.density 0.75", state.recall(true));
     try std.testing.expectEqualStrings("get fog.density", state.recall(false));
+}
+
+test "console reports applied clamps and truncates long successful echoes" {
+    const name: [163]u8 = @splat('g');
+    const group: []const u8 = &name;
+    const Settings = struct {
+        count: u32 = 100,
+        bounded: u8 = 5,
+        vector: [4]f32 = @splat(0),
+        pub const tune = .{
+            .bounded = .{ .max = 10 },
+            .vector = .{ .max = 0.12345678 },
+        };
+    };
+    var state: State = .{};
+    var registry: tune.Registry = .{};
+    var settings: Settings = .{};
+    try registry.addTunables(group, &settings);
+    try state.submit("set " ++ group ++ ".count 1000");
+    try state.submit("set " ++ group ++ ".bounded 256");
+    try state.submit("set " ++ group ++ ".vector [1,1,1,1]");
+    state.drain(&registry, null);
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(@as(u32, 1000), settings.count);
+    try std.testing.expectEqualStrings(group ++ ".bounded = 10 (clamped)", state.recent(2));
+    try std.testing.expectEqual(@as([4]f32, @splat(0.12345678)), settings.vector);
+    try std.testing.expect(std.mem.startsWith(u8, state.recent(0), group ++ ".vector = ["));
+    try std.testing.expect(std.mem.endsWith(u8, state.recent(0), "... (clamped)"));
+}
+
+test "typed console arguments permit only const string references" {
+    try std.testing.expect(argumentUsesSafePointers([]const u8));
+    try std.testing.expect(argumentUsesSafePointers(struct { names: [2]?[]const u8 }));
+    try std.testing.expect(!argumentUsesSafePointers([]u8));
+    try std.testing.expect(!argumentUsesSafePointers([]const u32));
+    try std.testing.expect(!argumentUsesSafePointers(struct { name: ?[]u8 }));
 }

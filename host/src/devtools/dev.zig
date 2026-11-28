@@ -21,15 +21,19 @@ pub const Dev = if (enabled) struct {
     audio_dirty: bool = true,
     audio_generation: u64 = 0,
     watch: ?Watch = null,
+    loaded_overrides: overrides.Cache = .{},
     path: []const u8 = overrides.default_path,
     explicit_path: bool = false,
     panel: ?*Panel = null,
     panel_open: bool = false,
+    panel_disabled: bool = false,
+    disabled_press: bool = false,
     console_open: bool = false,
     skip_grave_text: bool = false,
     held: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
     owned_keys: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
     commands: console.State = .{},
+    set_reply: [host.agent.Agent.max_action_reply]u8 = undefined,
     agent_bindings: [console.State.max_commands]agent_bridge.Binding = undefined,
     agent: ?*host.agent.Agent = null,
     touch_callback: ?*const fn () void = null,
@@ -37,7 +41,9 @@ pub const Dev = if (enabled) struct {
     time: Time = .init(0),
 
     pub fn addTunables(dev: *Dev, comptime group: []const u8, settings: anytype) !void {
+        const previous = dev.registry.count;
         try dev.registry.addTunables(group, settings);
+        dev.loaded_overrides.stageNewRows(dev.registry.storage[previous..dev.registry.count], .{});
     }
 
     pub fn attach(dev: *Dev, ctx: *host.app.Context) !void {
@@ -53,17 +59,8 @@ pub const Dev = if (enabled) struct {
         dev.explicit_path = ctx.tune_file != null;
     }
 
-    pub fn firstBoundary(dev: *Dev, ctx: *host.app.Context) void {
-        dev.discoverAudio(ctx);
-        // Take the signature before reading, so a concurrent replacement is noticed on the next poll.
-        dev.watch = .initIn(io, dir, dev.path);
-        dev.reload();
-        dev.apply();
-        dev.publishAudio(ctx);
-    }
-
     fn reload(dev: *Dev) void {
-        overrides.loadFile(&dev.registry, dir, io, dev.path, .{}) catch |err| {
+        dev.loaded_overrides.loadFile(&dev.registry, dir, io, dev.path, .{}) catch |err| {
             if (err != error.FileNotFound or dev.explicit_path)
                 std.log.scoped(.tune).warn("{s}: {s}", .{ dev.path, @errorName(err) });
         };
@@ -87,7 +84,9 @@ pub const Dev = if (enabled) struct {
     fn discoverAudio(dev: *Dev, ctx: *host.app.Context) void {
         if (dev.audio_generation == ctx.dev_mixers.generation) return;
         dev.audio_generation = ctx.dev_mixers.generation;
+        const previous = dev.registry.count;
         dev.builtin_settings.registerAudio(&dev.registry, ctx.dev_mixers.first);
+        dev.loaded_overrides.stageNewRows(dev.registry.storage[previous..dev.registry.count], .{});
         dev.audio_dirty = true;
     }
 
@@ -125,7 +124,7 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn visible(dev: *const Dev) bool {
-        return dev.panel_open or dev.console_open;
+        return !dev.panel_disabled and (dev.panel_open or dev.console_open);
     }
 
     pub fn timeFor(dev: *Dev, ctx: *host.app.Context) *Time {
@@ -161,6 +160,17 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn consume(dev: *Dev, ctx: *host.app.Context, e: host.app.Event) !bool {
+        if (dev.panel_disabled) {
+            if (!dev.disabled_press) return false;
+            switch (e) {
+                .pointer_move, .long_press => return true,
+                .pointer_up, .pointer_cancel => {
+                    dev.disabled_press = false;
+                    return true;
+                },
+                else => return false,
+            }
+        }
         switch (e) {
             .sdl => |raw| if (raw.type == sdl.SDL_EVENT_KEY_DOWN or raw.type == sdl.SDL_EVENT_KEY_UP) {
                 if (raw.key.key == sdl.SDLK_F1) {
@@ -194,13 +204,20 @@ pub const Dev = if (enabled) struct {
     pub fn boundary(dev: *Dev, ctx: *host.app.Context, dt: f32) !void {
         dev.skip_grave_text = false;
         dev.discoverAudio(ctx);
+        if (dev.watch == null) {
+            // Take the signature before reading so a concurrent replacement is noticed on the next poll.
+            dev.watch = .initIn(io, dir, dev.path);
+            dev.reload();
+        }
         dev.commands.drain(&dev.registry, dev.touch_callback);
         dev.apply();
         dev.publishAudio(ctx);
         if (dev.panel) |panel| try panel.beforeFrame(dev, ctx);
         if (dev.visible()) {
             if (dev.panel == null) dev.panel = try Panel.create(ctx);
-            try dev.panel.?.update(dev, ctx, dt);
+            const panel = dev.panel.?;
+            if (!dev.panel_was_open) panel.sampleMouse(ctx);
+            try panel.update(dev, ctx, dt);
         } else if (dev.panel_was_open) {
             try dev.panel.?.close(ctx);
         }
@@ -214,18 +231,32 @@ pub const Dev = if (enabled) struct {
         return null;
     }
 
+    pub fn disablePanel(dev: *Dev, ctx: *host.app.Context) void {
+        dev.panel_disabled = true;
+        dev.panel_open = false;
+        dev.console_open = false;
+        dev.panel_was_open = false;
+        if (dev.panel) |panel| {
+            dev.disabled_press = panel.held;
+            panel.close(ctx) catch {};
+            panel.destroy();
+            dev.panel = null;
+        }
+    }
+
     pub fn deinit(dev: *Dev) void {
+        dev.loaded_overrides.reportUnknown(&dev.registry, .{});
         if (dev.panel) |panel| panel.destroy();
         dev.panel = null;
     }
 
     pub fn save(dev: *Dev) !void {
-        try overrides.save(&dev.registry, dir, io, dev.path, .json);
+        try overrides.save(&dev.registry, dir, io, dev.path, .{ .format = .json, .cache = &dev.loaded_overrides });
         if (dev.watch) |*watch| watch.refresh(io);
     }
 
     pub fn exportDiff(dev: *const Dev, path: []const u8) !void {
-        try overrides.save(&dev.registry, dir, io, path, .diff);
+        try overrides.save(&dev.registry, dir, io, path, .{ .format = .diff });
     }
 } else struct {
     pub fn addTunables(_: *Dev, comptime _: []const u8, _: anytype) !void {}

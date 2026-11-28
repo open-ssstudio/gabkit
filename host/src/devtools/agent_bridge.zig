@@ -38,7 +38,8 @@ pub fn addCommand(item: *Binding, agent: *Agent) !void {
 }
 
 pub fn attach(dev: *Dev, agent: *Agent) !void {
-    if (2 + dev.commands.command_count > Agent.max_commands - agent.command_count or
+    if (1 + dev.commands.command_count > Agent.max_commands - agent.command_count or
+        agent.action_count == Agent.max_commands or
         agent.query_count == Agent.max_queries) return error.TooManyCommands;
     try checkName(agent, set_name);
     try checkName(agent, reset_name);
@@ -47,14 +48,14 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
     }
     const registered = dev.agent_bindings[0..dev.commands.command_count];
     for (registered) |item| try checkName(agent, item.command.name);
-    try agent.registerWithSpec(set_name, dev, set, .{
-        .description = "Stage a tunable edit at the host frame boundary. Numeric values clamp to their fields' ranges.",
+    try agent.registerActionBuffered(set_name, dev, .{
+        .description = "Stage a tunable edit at the host frame boundary. Returns the applied value and whether it was clamped to declared or type bounds.",
         .args = &.{
             .{ .name = "path", .type = "string", .required = true, .doc = "Dotted tunable path from get tune." },
             .{ .name = "value", .type = "JSON", .required = true, .doc = "The value in the target field's type. Bare enum names also work in positional form." },
         },
         .example = "gk-ctl set fog.density 0.6",
-    });
+    }, set, &dev.set_reply);
     try agent.registerWithSpec(reset_name, dev, reset, .{
         .description = "Stage a reset of a field, group or every tunable.",
         .args = &.{.{ .name = "path", .type = "string", .required = true, .doc = "A dotted path, or * for all." }},
@@ -81,22 +82,27 @@ fn runCommand(ctx: ?*anyopaque, args: []const u8) !void {
     item.dev.touch();
 }
 
-fn set(ctx: ?*anyopaque, raw: []const u8) !void {
+fn set(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !void {
     const dev = owner(ctx);
     const args = std.mem.trim(u8, raw, whitespace);
     if (args.len == 0) return error.MissingPath;
-    if (args[0] == '{') {
+    const row, const clamped = if (args[0] == '{') blk: {
         var scratch: [4096]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
         const parsed = try std.json.parseFromSliceLeaky(struct { path: []const u8, value: std.json.Value }, fixed.allocator(), args, .{
             .parse_numbers = false,
         });
         const row = dev.registry.find(parsed.path) orelse return error.UnknownPath;
-        return overrides.stageJson(row, parsed.value);
-    }
-    const split = std.mem.indexOfAny(u8, args, whitespace) orelse return error.MissingValue;
-    const row = dev.registry.find(args[0..split]) orelse return error.UnknownPath;
-    try overrides.stageText(row, args[split..]);
+        break :blk .{ row, try overrides.stageJson(row, parsed.value) };
+    } else blk: {
+        const split = std.mem.indexOfAny(u8, args, whitespace) orelse return error.MissingValue;
+        const row = dev.registry.find(args[0..split]) orelse return error.UnknownPath;
+        break :blk .{ row, try overrides.stageText(row, args[split..]) };
+    };
+    if (clamped) (overrides.Diagnostics{}).report(null, row.meta.path, .clamped_value);
+    try writer.writeAll("{\"ok\":true,\"value\":");
+    try overrides.writeValue(row, row.pending.?, writer);
+    try writer.print(",\"clamped\":{s}}}", .{if (clamped) "true" else "false"});
 }
 
 fn reset(ctx: ?*anyopaque, raw: []const u8) !void {
@@ -115,7 +121,7 @@ fn reset(ctx: ?*anyopaque, raw: []const u8) !void {
 }
 
 fn query(ctx: ?*anyopaque, writer: *std.Io.Writer) !void {
-    try overrides.write(&owner(ctx).registry, writer, .all);
+    try overrides.write(&owner(ctx).registry, writer, .{ .format = .all });
 }
 
 test "devtools registers typed commands and tune operations with specs and stages live changes" {
@@ -132,7 +138,11 @@ test "devtools registers typed commands and tune operations with specs and stage
     var agent: Agent = .{};
     defer agent.deinit();
     var dev: Dev = .{};
-    var fog: struct { density: f32 = 0.5 } = .{};
+    var fog: struct {
+        density: f32 = 0.5,
+        count: u32 = 100,
+        pub const tune = .{ .density = .{ .max = 1 } };
+    } = .{};
     try host.tune.register(&dev, "fog", &fog);
     try dev.command("give_xp", Counter.give, .{ .doc = "Grant experience." });
     dev.onTouch(Counter.mark);
@@ -142,16 +152,28 @@ test "devtools registers typed commands and tune operations with specs and stage
     try std.testing.expectEqualStrings("u32", give.spec.?.args[0].type);
     try give.run(give.userdata, "{\"n\":500}");
     try std.testing.expectEqual(@as(u32, 500), Counter.called);
-    const tune_set = agent.findCommand(set_name).?;
-    try std.testing.expectEqual(@as(usize, 2), tune_set.spec.?.args.len);
-    try tune_set.run(tune_set.userdata, "{\"path\":\"fog.density\",\"value\":0.625}");
+    const tune_set = agent.findAction(set_name).?;
+    try std.testing.expectEqual(@as(usize, 2), tune_set.spec.args.len);
+    var scratch: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&scratch);
+    try tune_set.run(tune_set.userdata, "{\"path\":\"fog.density\",\"value\":0.625}", &out);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"value\":0.625,\"clamped\":false}", out.buffered());
     try std.testing.expectEqual(@as(f32, 0.5), fog.density);
     dev.apply();
     try std.testing.expectEqual(@as(f32, 0.625), fog.density);
     try std.testing.expectEqual(@as(u32, 2), Counter.touches);
 
-    var scratch: [512]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&scratch);
+    out.end = 0;
+    try tune_set.run(tune_set.userdata, "fog.density 10", &out);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"value\":1,\"clamped\":true}", out.buffered());
+    out.end = 0;
+    try tune_set.run(tune_set.userdata, "fog.count 1000", &out);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"value\":1000,\"clamped\":false}", out.buffered());
+    dev.apply();
+    try std.testing.expectEqual(@as(f32, 1), fog.density);
+    try std.testing.expectEqual(@as(u32, 1000), fog.count);
+
+    out.end = 0;
     const get = agent.queries[0];
     try std.testing.expect(get.spec != null);
     try get.run(get.userdata, &out);

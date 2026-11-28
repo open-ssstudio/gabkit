@@ -202,6 +202,8 @@ pub const Prop = struct {
     step: f32 = 0,
     /// Digits after the point of a float, vector, rotation or rect.
     decimals: u8 = 2,
+    /// Optional display text for numeric components, up to 64 bytes. Edits still use the numeric range.
+    number_text: [4]?[]const u8 = @splat(null),
     /// The names of a choice.
     items: []const []const u8 = &.{},
     /// The tooltip.
@@ -505,7 +507,11 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
             const n = maybe orelse continue;
             const ni = c.controlOf(n) orelse continue;
             try widgets.setFields(c, ni, if (range_ok) p.min else -100_000, if (range_ok) p.max else 100_000, step, if (whole) 0 else p.decimals, values[k]);
-            if (mixed) try setText(c, c.list.items[ni].value.text, "\u{2014}");
+            if (mixed) {
+                try setText(c, c.list.items[ni].value.text, "\u{2014}");
+            } else if (p.number_text[k]) |text| {
+                try setText(c, c.list.items[ni].value.text, text);
+            }
             tip(c, n, p.desc);
         }
     }

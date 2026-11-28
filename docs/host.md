@@ -2425,13 +2425,13 @@ With the option off, instrumentation compiles away. With it on, the host reserve
 The default history event pool is about 1.9 MiB. Each registered lane reserves its ring once (32 KiB by default).
 A drained ring's storage is reused for the next registration.
 
-**Per frame.** The host brackets every `Game.tick`s plus `Game.frame` (`profiler.global.beginFrame`/`endFrame`) and the
-drawer reports each present. A `profiler.FrameStats` holds:
+**Per frame.** The host brackets dev tools polling and updates, the `Game.tick` callbacks and `Game.frame` with
+`profiler.global.beginFrame` and `endFrame`. The drawer reports each present. A `profiler.FrameStats` holds:
 
 | Field | Meaning |
 |---|---|
 | `frame_ns` | wall time from the previous frame's start: the delivered frame time |
-| `cpu_ns`, `ticks` | the game's callbacks (including the drawer's blocking waits) and how many ticks ran |
+| `cpu_ns`, `ticks` | host and game work during the profiled frame (including the drawer's blocking waits) and how many ticks ran |
 | `setup_ns`, `prepare_ns`, `staging_ns`, `acquire_ns`, `encode_ns`, `submit_ns` | the drawer's stage times of the frame's last present (what `Frame.profile` gives, always on while the profiler is) |
 | `fence_wait_ns` | time the CPU blocked on a frame fence: large means GPU-bound. Exact |
 | `gpu_ns` | **approximate** GPU time, see below |

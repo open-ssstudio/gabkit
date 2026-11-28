@@ -42,38 +42,48 @@ Field initializers supply reset values, including values supplied by an enclosin
 its value at registration. Reflection supports floats, integers up to 128 bits, bools, enums, arrays and Zig vectors
 with two to four float components, and structs with `x/y/z/w` float components. Other plain structs form nested
 groups, producing paths such as `fog.noise.speed`. A `.color` hint marks a float RGB/RGBA array or a colour struct
-with colour channels, including GabKit UI's byte RGBA. `.skip` excludes a field. The numeric editor uses a range
-inferred from the default's magnitude and the type unless a hint supplies bounds. Scalar and vector edits clamp to
-the range. Register up to 256 leaves, including built-ins, and up to 48 game commands within the agent's command
-capacity.
+with colour channels, including GabKit UI's byte RGBA. `.skip` excludes a field. Dragging and stepping use bounds
+inferred from the default's magnitude and the field's type wherever a min or max hint is absent. Exact entries,
+console, agent and file writes clamp to declared bounds and the field's own range. Byte colour channels accept
+normalized values from 0 to 1. A clamp is reported. Register up to 256 leaves, including built-ins, and up to
+48 game commands within the agent's command capacity.
 
 ## Panel and console
 
 - **F1** toggles the docked panel. Search matches dotted paths and field docs. An asterisk marks a changed field.
   **R** resets a row or its group. Use **Reset all** for the entire registry. Hover shows the field's documentation.
   Tab moves through controls, number fields support keyboard steps and mouse scrubbing, and clicking a value opens
-  exact text entry. The colour swatch opens a numeric RGB or RGBA editor.
+  exact text entry. The colour swatch opens a numeric RGB or RGBA editor. Keyboard navigation goes to the panel
+  while a panel control has focus or the mouse is over the panel.
 - **Pause**, **Step tick** and **Speed** use the same clock as live agent control. The panel continues receiving
-  input with simulation paused.
+  input with simulation paused. Live `step N` runs through its requested ticks before the panel can resume the clock.
 - **Backtick** opens the console. Use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`.
   Compound values use JSON arrays, colours use channels in 0–1, and enum names can be bare or quoted.
   **Tab** completes command names, tunable paths and enum values. **Up/Down** recalls command history. Scroll the log
   to see earlier output. Games can add a line with `dev.log(bytes)` from the host thread.
 - Typed commands accept positional arguments, for example `give_xp 500`, or a JSON object. Zig reflects parameter
   types. Use `.args` for names in JSON and help. The default name for a single parameter is `n`, and multiple
-  parameters use `arg1`, `arg2` and so on. Arguments containing whitespace use JSON quotes. A returned error is
-  shown in the console or in the agent reply.
+  parameters use `arg1`, `arg2` and so on. The only pointer type accepted in an argument is `[]const u8`. Its bytes are valid only during the
+  callback. Copy the bytes if the game needs to retain them. Arguments containing whitespace use JSON quotes.
+  A returned error is shown in the console or in the agent reply.
 
 The host lazily creates the editkit surface and its text atlas on the first open. The surface and its buffers are reused
-on later opens. The composite layer can go over a game that uses its own UI text engine.
+on later opens. The composite layer can go over a game that uses its own UI text engine. If creating or updating
+the surface fails, the host logs the error once and disables the overlay for the rest of the run.
 
 ## Overrides
 
 **Ctrl+S** or **Save** atomically writes a flat JSON object (format v1) of non-default fields to `tune/overrides.json`.
-Pass `--tune-file PATH` to load and use another file. The host loads it before the first tick or frame and uses the
-same path for saving. The desktop file watcher applies external edits at the start of a frame. A valid replacement
-resets omitted paths to their defaults. Unknown keys and invalid values are logged. An invalid value leaves that field
-as it was, and an invalid JSON document leaves the settings in place. Documents are limited to 64 KiB.
+Pass `--tune-file PATH` or `--tune-file=PATH` to use another file. Loading happens at the first frame boundary
+after attachment, before the game's tick and draw. The host uses the same path for saving. If the game never
+attaches, the host warns at shutdown.
+
+The first load edits only paths present in the file. On reload the desktop watcher resets an omitted path only
+if a previous load supplied its value. Late registrations, including audio rows, receive matching values from the
+last valid load. Invalid entries leave their fields in place, and malformed documents preserve the last valid load.
+Invalid entries are logged when matched and unresolved keys are logged at shutdown. Documents are limited to
+64 KiB. Saving retains unresolved entries for future registration. It skips changed fields with non-finite values
+and logs each skipped path.
 `try dev.exportDiff(path)` writes `path: default -> value` for changed rows.
 
 ```json
@@ -85,11 +95,12 @@ as it was, and an invalid JSON document leaves the settings in place. Documents 
 
 Opt-in adds the host's `bloom`, `grade`, `dof`, `fog` and `lights2d` settings. A registered game path takes
 precedence over the corresponding group. Edited leaves apply to render settings for features the game already uses.
-For built-ins the default mode passes through each authored value. The panel displays the first value it sees as
-a reference. An explicit override forces its value across affected instances and is saved even if it matches that
+For built-ins the default mode passes through each authored value. The displayed default freezes at the
+first authored render value observed for the group. An explicit override forces its value across affected instances and is saved even if it matches that
 reference. Reset restores per-instance authored values. For an SDL mixer created in the app, `audio.master.gain_db` and
-the first 64 buses (`audio.bus0.gain_db` and so on) register as available. Audio edits use the mixer's gain ramp and
-reset restores the game's requested gain.
+the first 64 buses (`audio.bus0.gain_db` and so on) register as available. An audio row's displayed default is the
+game's requested gain at registration. Audio edits use the mixer's gain ramp and reset restores the game's
+current requested gain.
 
 ## Agent control
 
@@ -103,7 +114,8 @@ gk-ctl help tune.set
 
 `get tune` returns current values keyed by dotted path. Tool help reports the typed command's arguments and docs
 via the same `Agent.Spec` as the scene editor. `set` maps to `tune.set`, which also accepts a JSON object with
-`path` and `value` fields. A `--gk-script` can use the same command names.
+`path` and `value` fields. The live reply gives the value staged for the field and a `clamped` boolean. A
+`--gk-script` can use the same command names.
 
 ```zon
 .{ .call = .{ .name = "tune.set", .args = "fog.density 0.6" } }

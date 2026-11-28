@@ -27,9 +27,10 @@ pub const Meta = struct {
     min: ?f64,
     max: ?f64,
     step: ?f64,
-    min_int: ?Int = null,
-    max_int: ?Int = null,
-    scalar_limit: f64 = std.math.floatMax(f64),
+    scalar_limit: f64,
+    scalar_bits: u16,
+    byte_color: bool,
+    normalize: *const fn (Value) Value,
     integer_range: IntegerRange = .{ .min = 0, .max = 0 },
     offset: usize,
     read: *const fn (*const anyopaque) Value,
@@ -48,7 +49,7 @@ pub const Row = struct {
     built_in: bool = false,
     overridden: bool = false,
     observed_default: ?Value = null,
-    integer_range: IntegerRange,
+    from_file: bool = false,
 
     pub fn value(row: *const Row) Value {
         return if (row.built_in and !row.overridden) row.default else row.meta.read(row.ptr);
@@ -56,24 +57,26 @@ pub const Row = struct {
 
     pub fn changed(row: *const Row) bool {
         if (row.built_in) return row.overridden;
-        return !std.meta.eql(row.default, row.value());
+        return !equal(row.default, row.value());
     }
 
-    pub fn stage(row: *Row, edit: Value) error{InvalidValue}!void {
+    /// Returns whether the requested value exceeded a declared or type bound.
+    pub fn stage(row: *Row, edit: Value) error{InvalidValue}!bool {
         if (std.meta.activeTag(edit) != std.meta.activeTag(row.default)) return error.InvalidValue;
-        row.pending = switch (edit) {
+        const bounded: Value = switch (edit) {
             .bool => edit,
             .choice => |v| if (v < row.meta.choices.len) edit else return error.InvalidValue,
-            .int => |v| .{ .int = std.math.clamp(v, row.integer_range.min, row.integer_range.max) },
+            .int => |v| .{ .int = std.math.clamp(v, row.meta.integer_range.min, row.meta.integer_range.max) },
             .float => |v| .{ .float = try row.clamp(v) },
             .vec => |v| blk: {
-                var result: [4]f64 = @splat(0);
-                for (result[0..row.meta.channels], v[0..row.meta.channels]) |*out, component|
-                    out.* = try row.clamp(component);
+                var result = v;
+                for (result[0..row.meta.channels]) |*component| component.* = try row.clamp(component.*);
                 break :blk .{ .vec = result };
             },
         };
+        row.pending = row.meta.normalize(bounded);
         row.reset_pending = false;
+        return !equal(bounded, edit);
     }
 
     pub fn stageReset(row: *Row) void {
@@ -83,7 +86,10 @@ pub const Row = struct {
 
     fn clamp(row: *const Row, n: f64) error{InvalidValue}!f64 {
         if (!std.math.isFinite(n)) return error.InvalidValue;
-        return std.math.clamp(n, row.min, row.max);
+        const meta = row.meta;
+        const lo = if (meta.byte_color) 0 else -meta.scalar_limit;
+        const hi = if (meta.byte_color) 1 else meta.scalar_limit;
+        return std.math.clamp(n, @max(lo, meta.min orelse lo), @min(hi, meta.max orelse hi));
     }
 };
 
@@ -114,15 +120,13 @@ pub const Registry = struct {
             const radius = @min(meta.scalar_limit, 2 * @max(1, magnitude));
             var min = meta.min orelse @min(meta.max orelse 0, if (meta.kind == .color) 0 else -radius);
             var max = meta.max orelse @max(meta.min orelse 0, if (meta.kind == .color) 1 else radius);
-            var int_range = meta.integer_range;
+            const int_range = meta.integer_range;
             if (meta.kind == .int) {
-                int_range.min = @max(int_range.min, meta.min_int orelse saturatedInt(@ceil(min)));
-                int_range.max = @min(int_range.max, meta.max_int orelse saturatedInt(@floor(max)));
-                // A large default may be rounded in the display range. Inference must still include it.
-                if (meta.min == null) int_range.min = @min(int_range.min, default.int);
-                if (meta.max == null) int_range.max = @max(int_range.max, default.int);
-                min = @floatFromInt(int_range.min);
-                max = @floatFromInt(int_range.max);
+                // An inferred display bound must include the exact default even when f64 rounds it.
+                const drag_min = if (meta.min != null) int_range.min else @min(default.int, saturatedInt(@ceil(min)));
+                const drag_max = if (meta.max != null) int_range.max else @max(default.int, saturatedInt(@floor(max)));
+                min = @floatFromInt(std.math.clamp(drag_min, int_range.min, int_range.max));
+                max = @floatFromInt(std.math.clamp(drag_max, int_range.min, int_range.max));
             }
             min = @max(min, -meta.scalar_limit);
             max = @min(max, meta.scalar_limit);
@@ -133,7 +137,6 @@ pub const Registry = struct {
                 .min = min,
                 .max = max,
                 .step = meta.step orelse if (meta.kind == .int) 1 else @max(0.001, radius / 200),
-                .integer_range = int_range,
             };
             registry.count += 1;
         }
@@ -143,16 +146,20 @@ pub const Registry = struct {
         return registry.storage[0..registry.count];
     }
 
-    pub fn find(registry: *Registry, path: []const u8) ?*Row {
-        for (registry.storage[0..registry.count]) |*row| {
-            if (std.mem.eql(u8, path, row.meta.path)) return row;
+    pub fn indexOf(registry: *const Registry, path: []const u8) ?usize {
+        for (registry.rows(), 0..) |row, i| {
+            if (std.mem.eql(u8, path, row.meta.path)) return i;
         }
         return null;
     }
 
+    pub fn find(registry: *Registry, path: []const u8) ?*Row {
+        return &registry.storage[registry.indexOf(path) orelse return null];
+    }
+
     pub fn set(registry: *Registry, path: []const u8, edit: Value) !void {
         const row = registry.find(path) orelse return error.UnknownPath;
-        try row.stage(edit);
+        if (try row.stage(edit)) std.log.scoped(.tune).warn("{s}: clamped_value", .{path});
     }
 
     pub fn hasPath(registry: *const Registry, path: []const u8) bool {
@@ -169,7 +176,7 @@ pub const Registry = struct {
             const changed = if (row.built_in)
                 (if (row.pending != null) !row.reset_pending else row.overridden)
             else
-                !std.meta.eql(row.pending orelse row.value(), row.default);
+                !equal(row.pending orelse row.value(), row.default);
             if (changed) count += 1;
             row.stageReset();
         }
@@ -194,11 +201,20 @@ pub const Registry = struct {
             if (!row.built_in or row.overridden) row.meta.write(row.ptr, value);
             row.pending = null;
             row.reset_pending = false;
-            touched = touched or was_overridden != row.overridden or !std.meta.eql(old, row.value());
+            touched = touched or was_overridden != row.overridden or !equal(old, row.value());
         }
         return touched;
     }
 };
+
+pub fn equal(a: Value, b: Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .float => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.float)),
+        .vec => |v| std.mem.eql(u64, &@as([4]u64, @bitCast(v)), &@as([4]u64, @bitCast(b.vec))),
+        else => std.meta.eql(a, b),
+    };
+}
 
 fn matches(name: []const u8, path: []const u8) bool {
     return path.len == 0 or std.mem.eql(u8, name, path) or
@@ -288,12 +304,17 @@ fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: us
             };
             const scalar = if (dimensions == 0) F else componentType(F, hints.color);
             const limit = if (@typeInfo(scalar) == .float) @as(f64, std.math.floatMax(scalar)) else std.math.floatMax(f64);
-            if (kind == .int) {
+            const byte_color = dimensions != 0 and scalar == u8;
+            const int_range: IntegerRange = if (kind == .int) blk: {
                 if (@typeInfo(F).int.bits > 128) @compileError("tunables support integers up to 128 bits: " ++ path);
                 const lo = @max(std.math.minInt(F), hints.min_int orelse saturatedInt(@ceil(hints.min orelse -std.math.floatMax(f64))));
                 const hi = @min(std.math.maxInt(F), hints.max_int orelse saturatedInt(@floor(hints.max orelse std.math.floatMax(f64))));
                 if (lo > hi) @compileError("tune range has no representable integer: " ++ path);
-            } else if ((hints.min orelse 0) > limit or (hints.max orelse 0) < -limit) {
+                break :blk .{ .min = lo, .max = hi };
+            } else .{ .min = 0, .max = 0 };
+            if ((hints.min orelse 0) > (if (byte_color) 1 else limit) or
+                (hints.max orelse 0) < (if (byte_color) 0 else -limit))
+            {
                 @compileError("tune range is outside the field's type: " ++ path);
             }
             table = table ++ &[_]Meta{.{
@@ -310,10 +331,11 @@ fn descriptors(comptime T: type, comptime group: []const u8, comptime offset: us
                 .min = hints.min,
                 .max = hints.max,
                 .step = hints.step,
-                .min_int = hints.min_int,
-                .max_int = hints.max_int,
                 .scalar_limit = limit,
-                .integer_range = if (kind == .int) .{ .min = std.math.minInt(F), .max = std.math.maxInt(F) } else .{ .min = 0, .max = 0 },
+                .scalar_bits = if (@typeInfo(scalar) == .float) @bitSizeOf(scalar) else 0,
+                .byte_color = byte_color,
+                .integer_range = int_range,
+                .normalize = codec.normalize,
                 .offset = at,
                 .read = codec.read,
                 .write = codec.write,
@@ -406,8 +428,17 @@ fn Codec(comptime T: type, comptime n: u8, comptime color: bool) type {
             return encode(field.*);
         }
 
+        fn normalize(value: Value) Value {
+            return encode(decode(value));
+        }
+
         fn write(ptr: *anyopaque, value: Value) void {
             const field: *align(1) T = @ptrCast(ptr);
+            if (@typeInfo(T) == .@"enum" and value.choice >= @typeInfo(T).@"enum".field_names.len) return;
+            field.* = decode(value);
+        }
+
+        fn decode(value: Value) T {
             if (n != 0) {
                 const C = componentType(T, color);
                 var next: T = undefined;
@@ -415,10 +446,9 @@ fn Codec(comptime T: type, comptime n: u8, comptime color: bool) type {
                     const x: C = if (C == u8) @intFromFloat(@round(std.math.clamp(value.vec[i], 0, 1) * 255)) else @floatCast(value.vec[i]);
                     if (@typeInfo(T) == .@"struct") @field(next, names[i]) = x else next[i] = x;
                 }
-                field.* = next;
-                return;
+                return next;
             }
-            field.* = switch (@typeInfo(T)) {
+            return switch (@typeInfo(T)) {
                 .int => @intCast(value.int),
                 .float => @floatCast(value.float),
                 .bool => value.bool,
@@ -426,7 +456,7 @@ fn Codec(comptime T: type, comptime n: u8, comptime color: bool) type {
                     inline for (@typeInfo(T).@"enum".field_values, 0..) |tag, i| {
                         if (value.choice == i) break :blk @fromBackingInt(@intCast(tag));
                     }
-                    return;
+                    unreachable;
                 },
                 else => unreachable,
             };

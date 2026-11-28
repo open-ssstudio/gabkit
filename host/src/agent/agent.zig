@@ -90,7 +90,7 @@ pub const Agent = struct {
     };
     pub const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn, spec: ?Spec = null };
     pub const Query = struct { name: []const u8, userdata: ?*anyopaque, run: QueryFn, spec: ?Spec = null };
-    pub const Action = struct { name: []const u8, userdata: ?*anyopaque, run: ActionFn, spec: Spec };
+    pub const Action = struct { name: []const u8, userdata: ?*anyopaque, run: ActionFn, spec: Spec, script_reply: []u8 };
     /// Resolves a tool's projected targets (for example, a viewport handle) to drawable pixels.
     pub const PointerTargets = struct {
         userdata: ?*anyopaque,
@@ -339,7 +339,13 @@ pub const Agent = struct {
     pub fn registerAction(a: *Agent, name: []const u8, userdata: ?*anyopaque, spec: Spec, callback: ActionFn) !void {
         if (a.action_count == max_commands) return error.TooManyCommands;
         if (a.action_buf.len == 0) a.action_buf = try a.gpa.alloc(u8, max_action_reply);
-        a.actions[a.action_count] = .{ .name = name, .userdata = userdata, .run = callback, .spec = spec };
+        try a.registerActionBuffered(name, userdata, spec, callback, a.action_buf);
+    }
+
+    /// Uses caller-owned reply storage for scripted calls. The storage must outlive the registration.
+    pub fn registerActionBuffered(a: *Agent, name: []const u8, userdata: ?*anyopaque, spec: Spec, callback: ActionFn, script_reply: []u8) error{TooManyCommands}!void {
+        if (a.action_count == max_commands) return error.TooManyCommands;
+        a.actions[a.action_count] = .{ .name = name, .userdata = userdata, .run = callback, .spec = spec, .script_reply = script_reply };
         a.action_count += 1;
     }
 
@@ -671,7 +677,7 @@ pub const Agent = struct {
             },
             .call => |c| {
                 if (a.findAction(c.name)) |action| {
-                    var writer: std.Io.Writer = .fixed(a.action_buf);
+                    var writer: std.Io.Writer = .fixed(action.script_reply);
                     action.run(action.userdata, c.args, &writer) catch |failure| {
                         a.fail("action \"{s}\" failed: {s}", .{ c.name, if (failure == error.WriteFailed) "reply_too_large" else @errorName(failure) });
                         return false;

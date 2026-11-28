@@ -22,7 +22,7 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     };
     var dev: Dev = .{};
     defer dev.deinit();
-    var settings: struct { density: f32 = 0.5, enabled: bool = false } = .{};
+    var settings: struct { density: f32 = 0.5, enabled: bool = false, count: u32 = 100, large: f64 = 1 } = .{};
     try host.tune.register(&dev, "fog", &settings);
     try dev.attach(&ctx);
     try dev.boundary(&ctx, 1.0 / 60.0);
@@ -37,6 +37,9 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) != null);
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .hover = .{ .x = 900, .y = 600 } }));
     try std.testing.expect(try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     const warm = counter.alloc_index;
     const resized = counter.resize_index;
@@ -48,6 +51,24 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expect(!settings.enabled);
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(settings.enabled);
+    try dev.submit("set fog.count 1000");
+    try dev.submit("set fog.large 1e200");
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    const panel_surface = dev.panel.?;
+    const expected = [_][]const u8{ "1000", "1e200" };
+    for (expected, 3..) |want, i| {
+        const row = panel_surface.controls.propRowNode(panel_surface.grid, @intCast(i)).?;
+        const field = panel_surface.screen.runtime.findFrom(row, "Num1").?;
+        const value = panel_surface.screen.runtime.findFrom(field, "Value").?;
+        try std.testing.expectEqualStrings(want, panel_surface.screen.runtime.readNode(value).?.p.text.?.str.literal);
+        if (i == 4) {
+            const rect = (try panel_surface.screen.read(field)).rect;
+            const point: host.input.Vec2 = .{ .x = 440 + rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+            try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = point }));
+            try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = point } }));
+            try std.testing.expectEqualStrings(want, panel_surface.edit.value());
+        }
+    }
     dev.panel_open = false;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) == null);
@@ -91,4 +112,12 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expect(!counter.has_induced_failure);
     try std.testing.expectEqual(warm, counter.alloc_index);
     try std.testing.expectEqual(resized, counter.resize_index);
+
+    dev.panel_open = true;
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 180 } }));
+    dev.disablePanel(&ctx);
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_move = .{ .position = .{ .x = 610, .y = 180 } } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 610, .y = 180 } } }));
+    try std.testing.expect(!try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 180 } }));
 }
