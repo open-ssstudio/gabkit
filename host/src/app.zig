@@ -272,6 +272,8 @@ pub const Context = struct {
     metrics: Metrics,
     pointer: input.Tracker,
     origin: u64,
+    /// Game allocator. The development profiler counts its allocations, with "game" as the default tag.
+    gpa: std.mem.Allocator = host.profiler.gameAllocator(),
     active_pointer: ?Pointer = null,
     /// The device of the latest `pointer_down`, `pointer_move`, `pointer_up` or `hover` (read it inside that event): a
     /// finger or a scripted touch is `.touch`; the touch pseudo mouse SDL adds is dropped, so a mouse event is a mouse.
@@ -557,6 +559,7 @@ pub fn Callbacks(comptime Game: type) type {
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
             if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | config.init_flags)) return error.SdlInit;
+            host.profiler.prepareMainThread();
             try host.assets.init(config.asset_root);
             // A headless run on macOS uses a real (Cocoa) window: hide it, and keep one pixel per point so scripted
             // coordinates and layouts match the offscreen driver on other platforms (a Retina window would double them).
@@ -681,19 +684,25 @@ pub fn Callbacks(comptime Game: type) type {
             }
             try pollLongPress(state, time);
             if (ctx.stop) return;
-            host.profiler.global.beginFrame();
-            host.profiler.global.setTicks(ticks);
-            for (0..ticks) |_| {
-                try state.game.tick(ctx, dt);
-                if (ctx.stop) return;
-            }
             {
+                host.profiler.global.beginFrame();
+                defer host.profiler.global.endFrame();
+                const frame_zone = host.profiler.zone("frame");
+                defer frame_zone.end();
+                host.profiler.global.setTicks(ticks);
+                for (0..ticks) |_| {
+                    const tick_zone = host.profiler.zone("frame.tick");
+                    defer tick_zone.end();
+                    try state.game.tick(ctx, dt);
+                    if (ctx.stop) return;
+                }
+                const draw_zone = host.profiler.zone("frame.draw");
+                defer draw_zone.end();
                 // GPU creation and submits are only legal at the drawer's frame boundary: `Drawer.present` closes this window.
                 host.gpu.Guard.compose_open = true;
                 defer host.gpu.Guard.compose_open = false;
                 try state.game.frame(ctx, alpha);
             }
-            host.profiler.global.endFrame();
             if (ctx.agent.on) {
                 ctx.agent.endFrame();
                 if (ctx.agent.finished()) ctx.stop = true;

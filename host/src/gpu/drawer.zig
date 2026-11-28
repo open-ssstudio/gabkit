@@ -1040,7 +1040,7 @@ pub const Builtins = struct {
     dof_settings: dof_effect.Dof.Settings = undefined,
 };
 
-const stage_count = @intFromEnum(hookpost.Stage.frame) + 1;
+const stage_count = @backingInt(hookpost.Stage.frame) + 1;
 
 /// An accepted frame effect (`Frame.frame_effects`), in run order: the module's owner and vtable and where its payload sits in `Drawer.ffx_bytes`.
 const FfxRef = struct {
@@ -1076,7 +1076,7 @@ const FxPlan = struct {
     final_in: bool = false,
 
     fn count(plan: FxPlan, stage: hookpost.Stage) u32 {
-        return plan.end[@intFromEnum(stage)] - plan.begin[@intFromEnum(stage)];
+        return plan.end[@backingInt(stage)] - plan.begin[@backingInt(stage)];
     }
 };
 
@@ -3094,7 +3094,7 @@ pub const Drawer = struct {
             if (!e.vtable.passthrough) needs = needs.merge(postfx.FxStages.of(e.stage));
             const slot = drawer.fx_list.items.len;
             try drawer.fx_list.append(drawer.allocator, .{ .owner = e.owner, .vtable = e.vtable, .stage = e.stage, .order = e.order, .post_draw = index, .at = @intCast(at), .len = @intCast(drawer.fx_bytes.items.len - at), .builtin = kind, .passes = passes, .settings = e.settings });
-            const st = @intFromEnum(e.stage);
+            const st = @backingInt(e.stage);
             if (plan.end[st] == plan.begin[st]) plan.begin[st] = @intCast(slot);
             plan.end[st] = @intCast(slot + 1);
         }
@@ -3155,7 +3155,7 @@ pub const Drawer = struct {
 
     /// Lists the passes of one stage's accepted effects.
     fn appendFx(drawer: *Drawer, plan: FxPlan, stage: hookpost.Stage, at: usize, index: u32) void {
-        const st = @intFromEnum(stage);
+        const st = @backingInt(stage);
         for (plan.begin[st]..plan.end[st]) |k|
             drawer.passes.appendAssumeCapacity(.{ .post = .{ .fx = @intCast(k) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
     }
@@ -3173,6 +3173,8 @@ pub const Drawer = struct {
     /// Records the light pass of a lit bracket (cleared to the ambient colour, the lights as quads) ahead of the world
     /// pass, so the light target is complete when the world pass reads it; the `lights` layer later adds only the multiply.
     fn lightPass(drawer: *Drawer, main: Target, logical: [2]u32, layer: lighting.Layer, sample: batch.Sample) !void {
+        const zone = profiler.zone("host.drawer.light");
+        defer zone.end();
         const resolved = drawer.light.config.resolve();
         const light_pass: RenderPass = .{ .post = .light, .clear = layer.ambient, .first_run = drawer.batch.run_count };
         drawer.batch.beginPass(logical[0], logical[1]);
@@ -3249,7 +3251,11 @@ pub const Drawer = struct {
                 .point = layer.point,
                 .point_count = frame.point,
             };
-            const pre_light = drawer.light_hooks.accept(drawer.device, drawer.headless, drawer.lightFormats(), params, layer.contributors);
+            const pre_light = blk: {
+                const accept_zone = profiler.zone("host.drawer.light.accept");
+                defer accept_zone.end();
+                break :blk drawer.light_hooks.accept(drawer.device, drawer.headless, drawer.lightFormats(), params, layer.contributors);
+            };
             if (pre_light) {
                 // Point vertices are consecutive before the sprite-light runs.
                 for (0..frame.point) |i| {
@@ -4293,16 +4299,20 @@ pub const Drawer = struct {
         std.debug.assert(!drawer.headless);
         var own: Profile = .{ .clock = profiler.nowNs };
         const prof = ownProfile(frame, &own);
-        const start = Profile.begin(prof, .setup);
         errdefer {
             if (prof) |p| if (p.on_stage) |onStage| onStage(.outside);
         }
-        try drawer.queueFrameText(frame.text);
-        if (drawer.device.handle != target.device.handle) return error.WrongDevice;
-        try drawer.ensureMasks(frame);
-        try drawer.ensureParticleMaterials(frame);
-        try drawer.ensureScene3d(frame, null);
-        const ready = Profile.mark(prof, .setup, .prepare, start);
+        const ready = blk: {
+            const setup_zone = profiler.zone("host.drawer.setup");
+            defer setup_zone.end();
+            const start = Profile.begin(prof, .setup);
+            try drawer.queueFrameText(frame.text);
+            if (drawer.device.handle != target.device.handle) return error.WrongDevice;
+            try drawer.ensureMasks(frame);
+            try drawer.ensureParticleMaterials(frame);
+            try drawer.ensureScene3d(frame, null);
+            break :blk Profile.mark(prof, .setup, .prepare, start);
+        };
         return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, prof, drawer.pipelines, ready);
     }
 
@@ -4312,21 +4322,25 @@ pub const Drawer = struct {
         dev.Guard.compose_open = false;
         var own: Profile = .{ .clock = profiler.nowNs };
         const prof = ownProfile(frame, &own);
-        const start = Profile.begin(prof, .setup);
         errdefer {
             if (prof) |p| if (p.on_stage) |onStage| onStage(.outside);
         }
-        try drawer.queueFrameText(frame.text);
-        try drawer.ensureMasks(frame);
-        try drawer.ensureParticleMaterials(frame);
-        const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
-        drawer.refreshComposites();
-        drawer.refreshFrameEffects();
-        try drawer.ensureScene3d(frame, drawer.swapchain_format);
-        drawer.notifyFormats();
-        const pixels = try drawer.drawableSize(window);
-        const ready = Profile.mark(prof, .setup, .prepare, start);
-        return drawer.renderTarget(.{ .window = window, .width = pixels.width, .height = pixels.height, .format = try drawer.windowFormat(window) }, frame, prof, pipelines, ready);
+        const setup = blk: {
+            const setup_zone = profiler.zone("host.drawer.setup");
+            defer setup_zone.end();
+            const start = Profile.begin(prof, .setup);
+            try drawer.queueFrameText(frame.text);
+            try drawer.ensureMasks(frame);
+            try drawer.ensureParticleMaterials(frame);
+            const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
+            drawer.refreshComposites();
+            drawer.refreshFrameEffects();
+            try drawer.ensureScene3d(frame, drawer.swapchain_format);
+            drawer.notifyFormats();
+            const pixels = try drawer.drawableSize(window);
+            break :blk .{ .pipelines = pipelines, .pixels = pixels, .ready = Profile.mark(prof, .setup, .prepare, start) };
+        };
+        return drawer.renderTarget(.{ .window = window, .width = setup.pixels.width, .height = setup.pixels.height, .format = try drawer.windowFormat(window) }, frame, prof, setup.pipelines, setup.ready);
     }
 
     fn windowFormat(drawer: *const Drawer, window: *sdl.SDL_Window) !sdl.SDL_GPUTextureFormat {
@@ -5912,27 +5926,44 @@ pub const Drawer = struct {
         if (profiler.enabled) for (&drawer.slots) |*other| other.observe(device);
         // Textures the game requested while composing are created now, before this frame's command buffer exists.
         if (drawer.lazy_dirty) try drawer.createLazy();
-        const cpu = try drawer.prepareCpu(target, frame);
-        const slot = &drawer.slots[drawer.next_slot];
-        try slot.wait(device);
-        if (try slot.paint.reserve(device, drawer.paint_entries.items.len, @sizeOf(draw.PaintEntry))) slot.paint_revision = null;
-        const prepared = Profile.mark(profile, .prepare, .staging, start);
+        var cpu: CpuFrame = undefined;
+        var slot: *Slot = undefined;
+        const prepared = blk: {
+            const zone = profiler.zone("host.drawer.prepare");
+            defer zone.end();
+            cpu = try drawer.prepareCpu(target, frame);
+            slot = &drawer.slots[drawer.next_slot];
+            try slot.wait(device);
+            if (try slot.paint.reserve(device, drawer.paint_entries.items.len, @sizeOf(draw.PaintEntry))) slot.paint_revision = null;
+            break :blk Profile.mark(profile, .prepare, .staging, start);
+        };
 
-        const uploads = try drawer.uploadBeforeDraw(slot);
-        const prefix_vertices = if (drawer.prefix) |prefix| prefix.vertices else 0;
-        const reuse_prefix = drawer.prefix != null and slot.prefix_uploaded;
-        var dirty = if (reuse_prefix) slot.dirty_vertices else VertexRanges{};
-        dirty.include(.{ .begin = if (reuse_prefix) prefix_vertices else 0, .end = drawer.batch.used });
-        const ranges = dirty.items[0..dirty.len];
-        const vertex_bytes = try drawer.stageVertices(slot, ranges);
-
-        const paints: []const u8 = if (slot.paint_revision == drawer.paint_revision) &.{} else cpu.paints;
-        try slot.paint.stage(device, 0, paints);
-        const instance_bytes = try drawer.stageInstances(slot);
-        const particle_bytes = try drawer.stageParticles(slot);
-        if (drawer.lazy_dirty) try drawer.stageLazyRecovering();
+        var uploads: []const atlas.Region = undefined;
+        var dirty: VertexRanges = undefined;
+        var ranges: []const VertexRange = undefined;
+        var vertex_bytes: usize = undefined;
+        var paints: []const u8 = undefined;
+        var instance_bytes: usize = undefined;
+        var particle_bytes: usize = undefined;
         const visible_prefix = cpu.visible_prefix;
-        const staged = Profile.mark(profile, .staging, .acquire, prepared);
+        const staged = blk: {
+            const zone = profiler.zone("host.drawer.staging");
+            defer zone.end();
+            uploads = try drawer.uploadBeforeDraw(slot);
+            const prefix_vertices = if (drawer.prefix) |prefix| prefix.vertices else 0;
+            const reuse_prefix = drawer.prefix != null and slot.prefix_uploaded;
+            dirty = if (reuse_prefix) slot.dirty_vertices else VertexRanges{};
+            dirty.include(.{ .begin = if (reuse_prefix) prefix_vertices else 0, .end = drawer.batch.used });
+            ranges = dirty.items[0..dirty.len];
+            vertex_bytes = try drawer.stageVertices(slot, ranges);
+
+            paints = if (slot.paint_revision == drawer.paint_revision) &.{} else cpu.paints;
+            try slot.paint.stage(device, 0, paints);
+            instance_bytes = try drawer.stageInstances(slot);
+            particle_bytes = try drawer.stageParticles(slot);
+            if (drawer.lazy_dirty) try drawer.stageLazyRecovering();
+            break :blk Profile.mark(profile, .staging, .acquire, prepared);
+        };
         // The post targets are made or resized here too, never while the command buffer records.
         try drawer.ensurePost(target.width, target.height);
         try drawer.ensureFrameStage(target);
@@ -5940,66 +5971,128 @@ pub const Drawer = struct {
         try drawer.stageScenes(target, slot);
         // External owners create their GPU resources now: no texture is created while the command buffer records.
         try drawer.reserveExternal();
-        const cmd = device.command() catch |err| {
-            drawer.finishExternal(false);
-            return err;
-        };
-        dev.Guard.frame_recording = true;
-        defer dev.Guard.frame_recording = false;
-        var output = target;
-        if (target.window) |window| {
-            if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height)) {
-                dev.Health.failed("swapchain acquire");
-                _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
-                drawer.finishExternal(false);
-                drawer.swapchain.reset();
-                return if (dev.Health.lost()) error.DeviceLost else error.SwapchainAcquire;
-            }
-            if (output.texture == null) {
-                // Nothing to draw into, but the external layers' uploads and compute steps still run.
-                drawer.swapchain.reset();
-                // Deferred textures are uploaded first: an external layer may sample one while it prepares. The entries
-                // stay staged (this buffer is not a presented frame), so the next frame uploads them again, harmlessly.
-                if (drawer.lazy_dirty) drawer.encodeLazy(cmd);
-                drawer.prepareExternal(cmd) catch {};
-                drawer.submitWithoutFrame(cmd);
-                return error.SwapchainUnavailable;
-            }
-            drawer.swapchain.acquired(@intFromPtr(output.texture), output.width, output.height);
-            if (output.width != target.width or output.height != target.height) {
-                // Recover from a missed event without overwriting a newer size from the watch.
-                const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
-                const actual: DrawableSize.Pixels = .{ .width = output.width, .height = output.height };
-                _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
-            }
-        }
-        // Deferred textures are uploaded before the external layers prepare, which may sample them (compute steps do).
-        if (drawer.lazy_dirty) drawer.encodeLazy(cmd);
-        // After the acquire: a window frame cannot cancel its command buffer any more, so a failure here submits it.
-        drawer.prepareExternal(cmd) catch |err| {
-            if (target.window != null) {
-                drawer.submitWithoutFrame(cmd);
-            } else {
-                _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
-                drawer.finishExternal(false);
-            }
-            return err;
-        };
-        const acquired = Profile.mark(profile, .acquire, .encode, staged);
         const atlas_uploads: ?StagedAtlas = if (uploads.len == 0) null else .{
             .staging = drawer.atlas_staging.?,
             .regions = uploads,
         };
-        const draws = drawer.encodeFrame(cmd, slot, output, pipelines, visible_prefix, ranges, paints.len, instance_bytes, particle_bytes, atlas_uploads);
+        const split_sync = profiler.enabled and profiler.global.gpu_sync and profiler.global.gpu_split;
+        var cmd: *sdl.SDL_GPUCommandBuffer = undefined;
+        var output = target;
+        var frame_recording = false;
+        defer {
+            if (frame_recording) dev.Guard.frame_recording = false;
+        }
+        const acquired = blk: {
+            const zone = profiler.zone("host.drawer.acquire");
+            defer zone.end();
+            if (split_sync) {
+                const upload_cmd = device.command() catch |err| {
+                    drawer.finishExternal(false);
+                    return err;
+                };
+                dev.Guard.frame_recording = true;
+                frame_recording = true;
+                if (drawer.lazy_dirty) drawer.encodeLazy(upload_cmd);
+                drawer.encodeFrameUploads(upload_cmd, slot, ranges, paints.len, instance_bytes, particle_bytes, atlas_uploads);
+                {
+                    const split_zone = profiler.zone("gpu.split.uploads");
+                    var split_zone_active = true;
+                    defer {
+                        if (split_zone_active) split_zone.end();
+                    }
+                    const fence = device.submitFenced(upload_cmd) orelse {
+                        drawer.unfenced_submit = true;
+                        drawer.finishExternal(false);
+                        return error.GpuSubmit;
+                    };
+                    const wait_start = profiler.nowNs();
+                    const waited = device.waitFence(fence);
+                    split_zone.end();
+                    split_zone_active = false;
+                    dev.bump(&dev.counters.fence_wait_ns, profiler.nowNs() -| wait_start);
+                    sdl.SDL_ReleaseGPUFence(device.handle, fence);
+                    if (!waited) {
+                        drawer.unfenced_submit = true;
+                        drawer.finishExternal(false);
+                        return error.GpuWait;
+                    }
+                }
+            }
+            cmd = device.command() catch |err| {
+                drawer.finishExternal(false);
+                return err;
+            };
+            if (!frame_recording) {
+                dev.Guard.frame_recording = true;
+                frame_recording = true;
+            }
+            if (target.window) |window| {
+                if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height)) {
+                    dev.Health.failed("swapchain acquire");
+                    _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+                    drawer.finishExternal(false);
+                    drawer.swapchain.reset();
+                    return if (dev.Health.lost()) error.DeviceLost else error.SwapchainAcquire;
+                }
+                if (output.texture == null) {
+                    // Nothing to draw into, but the external layers' uploads and compute steps still run.
+                    drawer.swapchain.reset();
+                    // Deferred textures are uploaded first: an external layer may sample them while it prepares. The entries
+                    // stay staged (this buffer is not a presented frame), so the next frame uploads them again, harmlessly.
+                    if (!split_sync and drawer.lazy_dirty) drawer.encodeLazy(cmd);
+                    drawer.prepareExternal(cmd) catch {};
+                    drawer.submitWithoutFrame(cmd);
+                    return error.SwapchainUnavailable;
+                }
+                drawer.swapchain.acquired(@intFromPtr(output.texture), output.width, output.height);
+                if (output.width != target.width or output.height != target.height) {
+                    // Recover from a missed event without overwriting a newer size from the watch.
+                    const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
+                    const actual: DrawableSize.Pixels = .{ .width = output.width, .height = output.height };
+                    _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
+                }
+            }
+            // Deferred textures are uploaded before the external layers prepare, which may sample them (compute steps do).
+            if (!split_sync and drawer.lazy_dirty) drawer.encodeLazy(cmd);
+            // After the acquire: a window frame cannot cancel its command buffer any more, so a failure here submits it.
+            drawer.prepareExternal(cmd) catch |err| {
+                if (target.window != null) {
+                    drawer.submitWithoutFrame(cmd);
+                } else {
+                    _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+                    drawer.finishExternal(false);
+                }
+                return err;
+            };
+            break :blk Profile.mark(profile, .acquire, .encode, staged);
+        };
+        const draws = blk: {
+            const zone = profiler.zone("host.drawer.encode");
+            defer zone.end();
+            break :blk if (split_sync)
+                drawer.encodeFrameDraw(cmd, slot, output, pipelines, visible_prefix)
+            else
+                drawer.encodeFrame(cmd, slot, output, pipelines, visible_prefix, ranges, paints.len, instance_bytes, particle_bytes, atlas_uploads);
+        };
         const encoded = Profile.mark(profile, .encode, .submit, acquired);
-        const fence = device.submitFenced(cmd);
-        if (drawer.light_hooks.frame.len != 0) drawer.light_hooks.finish(fence != null);
-        slot.arm(fence orelse {
-            // SDL may have submitted the copy before the swapchain presentation failed.
-            drawer.unfenced_submit = true;
-            drawer.finishExternal(false);
-            return error.GpuSubmit;
-        });
+        const submit_zone = profiler.zone("host.drawer.submit");
+        var submit_zone_active = true;
+        defer {
+            if (submit_zone_active) submit_zone.end();
+        }
+        {
+            const render_zone: profiler.Scoped = if (split_sync) profiler.zone("gpu.split.render") else .{};
+            defer render_zone.end();
+            const fence = device.submitFenced(cmd);
+            if (drawer.light_hooks.frame.len != 0) drawer.light_hooks.finish(fence != null);
+            slot.arm(fence orelse {
+                // SDL may have submitted the copy before the swapchain presentation failed.
+                drawer.unfenced_submit = true;
+                drawer.finishExternal(false);
+                return error.GpuSubmit;
+            });
+            if (split_sync) slot.wait(device) catch {};
+        }
         drawer.finishExternal(true);
         drawer.commitLazy();
         slot.prefix_uploaded = drawer.prefix != null;
@@ -6010,10 +6103,11 @@ pub const Drawer = struct {
         drawer.next_slot = (drawer.next_slot + 1) % drawer.slots.len;
         const instances = @as(usize, drawer.instance_count) + drawer.particle_count;
         drawer.commitCpu();
-        // GPU time measured to the fence: it blocks the CPU, so only on request (`Profiler.gpu_sync`). The frame is
-        // submitted and booked by now, so a failed wait (already logged) cannot leave the drawer half-committed.
-        if (profiler.enabled and profiler.global.gpu_sync) slot.wait(device) catch {};
+        // Sync-only mode preserves the normal submit and bookkeeping order.
+        if (profiler.enabled and profiler.global.gpu_sync and !split_sync) slot.wait(device) catch {};
         _ = Profile.mark(profile, .submit, .outside, encoded);
+        submit_zone.end();
+        submit_zone_active = false;
         const stats: Stats = .{
             .quads = drawer.quadCount(),
             .draws = draws,
@@ -6073,6 +6167,7 @@ pub const Drawer = struct {
                 .lights_dropped = stats.lights_dropped,
                 .shadow_occluders_dropped = stats.shadow_occluders_dropped,
                 .shadow_segments_dropped = stats.shadow_segments_dropped,
+                .light_contributors_skipped = stats.light_contributors_skipped,
             });
         }
         return stats;
@@ -6097,6 +6192,8 @@ pub const Drawer = struct {
     }
 
     fn prepareLightPass(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target) ?hooklight.PointOcclusion {
+        const zone = profiler.zone("host.drawer.light.pre_light");
+        defer zone.end();
         const frame = &drawer.light_hooks.frame;
         var scratch: hooklight.ScratchUpload = .{
             .device = drawer.device,
@@ -6142,6 +6239,8 @@ pub const Drawer = struct {
     }
 
     fn drawLightContributors(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, target: Target, occlusion: ?hooklight.PointOcclusion) usize {
+        const zone = profiler.zone("host.drawer.light.draw");
+        defer zone.end();
         const frame = &drawer.light_hooks.frame;
         const w = target.physW();
         const h = target.physH();
@@ -6167,6 +6266,13 @@ pub const Drawer = struct {
     }
 
     fn encodeFrame(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, output: Target, pipelines: pipeline.Set, visible_prefix: usize, ranges: []const VertexRange, paint_bytes: usize, instance_bytes: usize, particle_bytes: usize, uploads: ?StagedAtlas) usize {
+        drawer.encodeFrameUploads(cmd, slot, ranges, paint_bytes, instance_bytes, particle_bytes, uploads);
+        return drawer.encodeFrameDraw(cmd, slot, output, pipelines, visible_prefix);
+    }
+
+    /// Records the frame's texture and buffer copies. Kept separate so opt-in split profiling can submit and wait for
+    /// this complete upload group before acquiring the swapchain command buffer.
+    fn encodeFrameUploads(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, ranges: []const VertexRange, paint_bytes: usize, instance_bytes: usize, particle_bytes: usize, uploads: ?StagedAtlas) void {
         if (uploads) |staged| drawer.encodeUploads(cmd, staged);
         const scene_bytes = drawer.scene.staged.any();
         if (ranges.len != 0 or paint_bytes != 0 or instance_bytes != 0 or particle_bytes != 0 or scene_bytes) {
@@ -6197,6 +6303,9 @@ pub const Drawer = struct {
             }
             sdl.SDL_EndGPUCopyPass(copy);
         }
+    }
+
+    fn encodeFrameDraw(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, output: Target, pipelines: pipeline.Set, visible_prefix: usize) usize {
         var draws: usize = 0;
         // The frame stage: the primary target's passes draw into the frame target, which the stage's passes then read.
         var main_out = output;
@@ -6213,6 +6322,13 @@ pub const Drawer = struct {
         }
         for (drawer.passes.items) |pass| {
             if (pass.post.isChain()) {
+                const zone = switch (pass.post) {
+                    .resolve => profiler.zone("host.drawer.post.resolve"),
+                    .fx => profiler.zone("host.drawer.post.effect"),
+                    .final_in => profiler.zone("host.drawer.post.final_in"),
+                    else => unreachable,
+                };
+                defer zone.end();
                 draws += switch (pass.post) {
                     .resolve => drawer.encodeResolve(cmd, drawer.slotIndex(slot), pass),
                     .fx => |k| drawer.encodeFx(cmd, drawer.slotIndex(slot), pass, k),
@@ -6237,6 +6353,8 @@ pub const Drawer = struct {
             const pass_pipelines = if (offscreen != null) drawer.pipelines else if (pass.post == .world or pass.post == .light) drawer.worldPipelines() else pipelines;
             const runs = drawer.batch.runs[pass.first_run..pass.end_run];
             const prefix = if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0;
+            const light_zone: profiler.Scoped = if (pass.post == .light) profiler.zone("host.drawer.light") else .{};
+            defer light_zone.end();
             // warm records several command buffers at once. Contributors with scratch
             // transfers run only in submitted frames whose slot has already been fenced.
             if (pass.post == .light and drawer.light_hooks.frame.len != 0 and dev.Guard.frame_recording) {
@@ -6247,7 +6365,11 @@ pub const Drawer = struct {
                 draws += drawer.encode(cmd, slot, pass_target, pass.clear, runs, pass_pipelines, prefix, false, null);
             }
         }
-        if (drawer.ffx_use) _ = drawer.encodeFrameStage(cmd, drawer.slotIndex(slot), output);
+        if (drawer.ffx_use) {
+            const zone = profiler.zone("host.drawer.post.frame_effects");
+            defer zone.end();
+            _ = drawer.encodeFrameStage(cmd, drawer.slotIndex(slot), output);
+        }
         return draws;
     }
 

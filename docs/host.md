@@ -2299,8 +2299,10 @@ Both cases showed 0 bytes allocated by the drawer after warm-up. These are end-t
 the Mali, Adreno and Metal costs still need device runs.
 
 **Determinism and profiling.** The frame digest covers the lights and the ambient (only when lights are present, so
-existing digests are unchanged). `Stats` and the profiler carry `light_passes`, `lights` and `lights_dropped`
-along with both shadow geometry drop counters. See `gk-ctl profile` and budget expects like `post_passes`.
+existing digests are unchanged). `Stats` and the profiler carry `light_passes`, `lights`, `lights_dropped`,
+`light_contributors_skipped` and both shadow geometry drop counters. See `gk-ctl profile` and budget expects like
+`post_passes`. The `host.drawer.light` zone includes child zones for the contributors' `accept`, `preLight` and
+`draw` phases during frame preparation and encoding.
 
 **Example and tests.** `zig build horde -- --lights [off|low|medium|high]` (window, `--shot FILE.png`, `--video`, with or
 without `--post`) draws the horde at night: a dark ambient, the hero's lantern, six flickering torches and a glow on each
@@ -2399,10 +2401,9 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
 
 ## Frame profiler
 
-`host.profiler` records what each frame cost in a fixed ring of the last 240 frames and shows it three ways: an overlay
-drawn with the drawer, `gk-ctl profile`, and budget assertions in agent scripts. It is a build option: `-Dprofiler`,
-default **on in Debug, off otherwise**. Off, every call below is a no-op, the ring has no storage and the drawer skips
-its timers, so a ReleaseFast game pays nothing (the combat bench builds without it). Nothing allocates per frame.
+`host.profiler` keeps counters and timelines for the latest 240 frames. Read them through the HUD, live control,
+script budgets or a `.gkprof` capture. The `-Dprofiler` build option defaults to **on in Debug, off otherwise**.
+With the option off, instrumentation compiles away. With it on, recording uses fixed storage.
 
 **Per frame.** The host brackets every `Game.tick`s plus `Game.frame` (`profiler.global.beginFrame`/`endFrame`) and the
 drawer reports each present. A `profiler.FrameStats` holds:
@@ -2417,12 +2418,16 @@ drawer reports each present. A `profiler.FrameStats` holds:
 | `draws`, `vertices`, `quads`, `instances` | `Stats` of the presents; instances are sprite plus particle instances |
 | `material_switches` | draws whose [sprite material](#sprite-materials) differs from the previous draw's (0 in a frame with no material) |
 | `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post; 1 for a lit frame with post off, the composite that applies no effect; the world pass is not counted) |
-| `light_passes`, `lights`, `lights_dropped`, `shadow_occluders_dropped`, `shadow_segments_dropped` | the [2D lighting](#2d-lighting) pass (0 or 1), the lights drawn this frame (point plus sprite) and the lights over the tier's cap that were not, and the occluders and polygon segments the shadow2d contributor left out over its caps |
+| `light_passes`, `lights`, `lights_dropped`, `shadow_occluders_dropped`, `shadow_segments_dropped` | [2D lighting](#2d-lighting) passes including contributor passes, lights drawn this frame (point plus sprite), lights over the tier's cap, and occluders and polygon segments the shadow2d contributor left out over its caps |
+| `light_contributors_skipped` | invalid or unprepared 2D light contributors and failed contributor callbacks |
 | `uploads`, `upload_bytes` | copies (atlas regions, deferred textures and region tables) and every byte copied to the GPU: vertices, paints, instances, particles, atlas pixels, textures |
 | `textures_created`, `texture_bytes_created` | GPU textures created in the frame |
 | `texture_bytes_resident`, `atlas_pages` | GPU memory of the drawer's textures and atlas arrays now; atlas pages in use |
 | `command_buffers`, `submits`, `violations` | from `gpu.gpu_counters`; violations are always 0 in a correct game |
-| `scopes` | up to 24 named CPU scopes with total time and call count |
+| `scopes` | up to 24 named main-thread scopes with total time and call count |
+| `allocs`, `alloc_bytes`, `frees`, `free_bytes` | successful operations and requested byte deltas through the counting allocator |
+| `alloc_violation` | a frame after the first completed frame made a counted allocation |
+| `zones_dropped` | lost recorder entries or overflowed lane, name or nesting capacity |
 
 `Stats` gained `instances`, `uploads`, `upload_bytes`, `texture_bytes_resident` and `atlas_pages` (defaults keep
 existing code compiling); `Drawer.residentBytes()` and `atlasPages()` read the last two.
@@ -2433,8 +2438,12 @@ drawer already does when it reuses the slot. `gpu_ns` is the mean submit-to-sign
 frame, so it includes queueing and presentation and is at most about one frame late. `fence_wait_ns` is exact but is
 only the time the CPU was stopped. For a tighter number turn on `gpu_sync` (`gk-ctl profile gpu-sync-on`, or
 `profiler.global.gpu_sync = true`): the drawer then waits for each frame's fence right after submitting it, so `gpu_ns`
-measures the fence itself, at the cost of the CPU no longer running ahead: use it to learn how long the GPU takes, not
-to measure frame rate.
+measures submit-to-fence time while the CPU waits. The experimental `gk-ctl profile gpu-split-on` also separates
+the final uploads and the render chain into two fenced submits. Atlas batches that already submitted earlier are
+outside these samples. Zones named `gpu.split.uploads` and
+`gpu.split.render` show submit-and-wait measurements for those groups. The extra wait and submit perturb timing.
+SDL GPU currently exposes no per-pass queries. A native timestamp backend could attach samples to the same
+pass-group names and capture stream.
 
 **CPU scopes.**
 
@@ -2443,13 +2452,40 @@ const s = host.profiler.scope("ai");
 defer s.end();
 ```
 
-`scope(name)` returns a value whose `end` adds the elapsed time to the scope `name` in the current frame (calls sum).
-Names are string literals (matched by pointer, then by value); a frame holds 24 distinct names, more are counted in
-`scopes_dropped`. A scope outside a frame (before the first `beginFrame`) is ignored. The profiler is single-threaded: it
-records the thread that called `beginFrame`, and a scope ended on any other thread (a worker, an asset loader) is
-dropped, counted per frame in `scopes_foreign` (shown in `gk-ctl profile` when non-zero) and never timed. Scope names are
-JSON-escaped in `gk-ctl profile`. `begin` is `scope`. Disabled it
-is an empty struct.
+End a scope on the thread that began it, in reverse order of creation. Names are UTF-8 strings of at most 240
+bytes that live for the process, typically literals. `scope` also keeps the original main-thread totals (24 distinct
+names per frame). `zone("name")` records only the nested timeline and leaves those slots available to the game.
+`begin` is an alias for `scope`. The host instruments tick and draw callbacks, drawer stages, post, lighting,
+3D phases and the audio mix, inserts and stream decode.
+
+Call `host.profiler.registerThread("ai-worker")` once from each game worker. The first registration sets its label,
+and unregistered producers get the label `worker`. Each lane has a wait-free single-producer ring of 1024 entries.
+The recorder supports up to 32 thread registrations over a process lifetime, 512 names, 64 levels of nesting and
+512 timeline events per frame. Worker zones and memory operations are assigned to the frame boundary that drains their completed event.
+Long zones can span frame boundaries. `profiler.mark("boss_spawn")` records an instant event and
+`profiler.plot("enemies", enemy_count)` records a finite numeric sample on that thread's counter track.
+
+**Memory.** Use `ctx.gpa` for game-owned allocations. It wraps the host's C allocator with the tag `game`.
+For additional live-byte buckets keep a `profiler.CountingAllocator{ .backing = std.heap.c_allocator, .tag = "assets" }`
+at a stable address and call `allocator()`. Free with the original allocator and keep tags alive for the process.
+Successful growth counts as an allocation of the extra bytes and shrinking counts as freeing the released bytes.
+Zones include memory operations from nested zones on the same thread. In-frame main-thread totals survive timeline
+overflow. A worker lane can lose entries under overflow, which increments `zones_dropped`. The initial frame is
+treated as startup. Later frame allocations set `alloc_violation`.
+
+**Captures.** In a script use `.{ .capture = .{ .frames = 120 } }` or
+`.{ .capture = .{ .spike = .{ .ms = 20, .before = 30 } } }`. Live use
+`gk-ctl profile capture 120 --out horde.gkprof` or `gk-ctl profile capture-spike --ms 20 --before 30`.
+The spike trigger uses the delivered `frame_ms`, strictly greater than the threshold. It includes up to the
+requested number of previous frames and the trigger frame. The file lands in `--gk-out` (defaults to
+`artifacts` for live control). A fixed 32 MiB buffer holds the encoded data and the final frame boundary
+writes the file atomically. Frame counts range from 1 to 4096, and pre-roll is limited to 240.
+See [gkprof.md](formats/gkprof.md).
+
+Build the offline tool with `zig build gk-prof` in `host/`. `gk-prof export horde.gkprof --chrome horde.json`
+writes a trace for Perfetto or Chrome tracing. `gk-prof summary horde.gkprof [--frames a..b]` prints JSON
+zone and counter statistics, and `gk-prof diff base.gkprof candidate.gkprof` prints JSON deltas.
+Run `zig build horde-profile -- --gk-headless --gk-listen --gk-out DIR` for the Debug demo.
 
 **Overlay.** `host.profiler.overlay(x, y, scale)` returns solid quads (`[]const gpu.World`, target pixels, built into
 fixed storage with a built-in 3 x 5 font, so it needs no font or UI) for a frame-time graph (the last 90 frames, 16.6 ms
@@ -2462,11 +2498,13 @@ a key it did not ask to give up; horde sets `SDLK_F3`; the key is consumed while
 
 **`gk-ctl profile [N]`** (live control) returns `{"ok":true,"overlay":false,"gpu_sync":false,"total":N,"kept":N,
 "frames":[...oldest first, each with frame_ms, cpu_ms, gpu_ms, fence_wait_ms, ticks, stages_ms{...}, draws,
-vertices, quads, instances, material_switches, post_passes, light_passes, lights, lights_dropped, shadow_occluders_dropped, shadow_segments_dropped, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
+vertices, quads, instances, material_switches, post_passes, light_passes, lights, lights_dropped, shadow_occluders_dropped,
+shadow_segments_dropped, light_contributors_skipped, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
 atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|gpu_ms:{avg,p95,
 max}}}` for the newest `N` frames (default 30, at most 64). `profile show|hide|toggle|gpu-sync-on|gpu-sync-off`
 changes the overlay or the sync mode and returns the same reply. A build without the profiler replies `the profiler is
-not compiled in`. See [agent-control.md](formats/agent-control.md).
+not compiled in`. `profile top --frames N`, `profile zones` and `profile spikes` query the most expensive
+zones, timelines in the latest frame and delivered frames over 16.6 ms. See [agent-control.md](formats/agent-control.md).
 
 **Budgets in scripts.** `expect` takes a performance budget as well as node conditions:
 `.{ .expect = .{ .budget = .{ .metric = "frame_ms", .op = .lt, .value = 16.6 } } }`, `gk-ctl expect frame_ms '<' 16.6`,
@@ -2474,8 +2512,11 @@ not compiled in`. See [agent-control.md](formats/agent-control.md).
 at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`); a failure says
 `budget broken: draws avg over 2 frames is 6.500, expected < 6`. Metrics are the field names above in milliseconds
 or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
-draws material_switches post_passes light_passes lights lights_dropped shadow_occluders_dropped shadow_segments_dropped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
-atlas_pages command_buffers submits violations`) and `scope:NAME` for a scope. A script that uses a budget fails
+draws material_switches post_passes light_passes lights lights_dropped shadow_occluders_dropped shadow_segments_dropped
+light_contributors_skipped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
+atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`). Use `scope:NAME` for a
+legacy scope, `zone:NAME` for inclusive timeline milliseconds summed across threads, or `plot:NAME` for the
+latest sample in a frame. Missing names contribute zero. A script that uses a budget fails
 validation in a build without the profiler. A budget needs finished frames, so `wait_frames` first; a scripted run at a
 fixed step still measures real wall time, so gate on `max`/`p95` with headroom, or on counters (`draws`, `violations`,
 `textures_created`), which are exact.

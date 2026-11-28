@@ -6,6 +6,7 @@ const std = @import("std");
 const gk_assets = @import("gk_assets");
 const host_assets = @import("assets.zig");
 const drawer_mod = @import("gpu/drawer.zig");
+const profiler = @import("profile_timeline.zig");
 
 pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead };
 
@@ -30,6 +31,8 @@ pub const Pack = struct {
     /// Reads `rel_path` (relative to the `host.assets` root, e.g. `"main.gkpack"`) and validates its structure. Call
     /// `verify` as well for a content-hash check.
     pub fn open(allocator: std.mem.Allocator, rel_path: []const u8) Error!Pack {
+        const zone = profiler.zone("host.assets.pack.open");
+        defer zone.end();
         const len = try host_assets.size(rel_path);
         const bytes = try allocator.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), len);
         errdefer allocator.free(bytes);

@@ -24,7 +24,9 @@ script that uses it, with a line and column); changing the meaning of an existin
 Parsing is strict: an unknown field or step kind is an error with its line and column. Load-time validation then
 rejects, naming the step (counted from 1): a target with both or neither of `path` and `x`/`y`, `frames = 0`,
 `text` over 1023 bytes, `wait_seconds` that is negative, not finite or over 65535, a `wait_until` that does not
-set exactly one condition, and `alt` on `select_all`, `copy`, `paste` or `cut`.
+set exactly one condition, `alt` on `select_all`, `copy`, `paste` or `cut`, and invalid capture requests. Captures need
+the profiler (`-Dprofiler`, on in Debug): frame captures take 1 to 4096 frames; spike captures need a positive finite
+`ms` threshold and `before` at most 240 (default 60).
 
 ## Step
 
@@ -45,14 +47,24 @@ A tagged union, written `.{ .kind = payload }` (`.quit` has no payload).
 | `wait_until` | `{ visible, hidden, exists: ?string, text_equals: ?TextCheck, timeout_frames: u32 = 600 }`, exactly one condition set |
 | `expect` | one of `.visible`, `.not_visible`, `.exists` (a path), `.text = TextCheck` or `.budget = .{ .metric, .op, .value, .frames = 60, .agg = .avg }`, a frame-profiler budget (host.md "Frame profiler"): `.op` is `.lt .le .gt .ge .eq`, `.agg` is `.last .avg .max .p95`; needs a build with `-Dprofiler` (on in Debug) |
 | `shot` | string, a PNG path |
+| `capture` | `profiler.CaptureRequest`: `.frames = N` or `.spike = .{ .ms = T, .before = K }`; waits until the `.gkprof` file is complete |
 | `call` | `{ name: string, args: string = "" }` |
 | `log` | string |
 | `quit` | none |
+
+Budget metrics include the frame fields (including `allocs`, `alloc_bytes`, `frees` and `free_bytes`), `scope:NAME` for
+a named scope's milliseconds, `zone:NAME` for named zone time in milliseconds, and `plot:NAME` for the latest plotted
+value. The aggregate and comparison rules are documented in [agent-control.md](agent-control.md).
 
 `TextCheck` is `{ path: string, equals: string }`. A `Target` is `{ path: ?string, x: ?f32, y: ?f32 }` with either
 `path` or both `x` and `y`: a node path, or **drawable pixels**. Coordinates depend on the window's pixel size, so a
 recording made at 2x pixel density does not replay at 1x; prefer path targets. Step semantics are in
 [Agent control](../host.md#agent-control-scripted-runs).
+
+Capture files are written under `--gk-out` (`artifacts` by default). The script step uses an automatic basename; live
+control exposes optional `.gkprof` output basenames. A frame capture writes the next `N` finished frames. A spike
+capture waits until a frame exceeds `ms`, then includes up to `before` earlier frames and the spike frame. See the live
+wire contract in [agent-control.md](agent-control.md).
 
 ## Recorder output
 

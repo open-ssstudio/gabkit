@@ -108,12 +108,17 @@ time, in the order they arrived. "Step" commands are the scripted steps of
 | `wait_until` | one of `visible`, `hidden`, `exists` (paths) or `text_equals` `{path, equals}`; `timeout_frames` (default 600) | the condition holds, or an error at the timeout |
 | `expect` | one of `visible`, `not_visible`, `exists`, `text_equals` or `budget` (`{"metric":"frame_ms","op":"lt","value":16.6,"frames":60,"agg":"avg"}`, `op` one of `lt le gt ge eq`, `agg` one of `last avg max p95`) | at once |
 | `shot` | `path` (optional) | the frame was captured (below) |
+| `capture` | in a script, `.capture = .{ .frames = N }` or `.capture = .{ .spike = .{ .ms = T, .before = K } }` | the `.gkprof` file was written; the spike form waits for a frame over `T` ms |
 | `call` | `name`, `args` (default "") | the game's command returned |
 | `log` | `text` | at once |
 
 A `target` is `{"path":"A/B"}` or `{"x":10,"y":20}` (drawable pixels). The same validation as at script load applies
 (`frames` of 0, a target with both forms, `text` over 1023 bytes ...): a reply of `ok:false` with the validator's message.
 A step that fails does not end the run; it is the reply to that command only.
+
+Performance budgets accept the frame metrics (including `allocs`, `alloc_bytes`, `frees` and `free_bytes`), `scope:NAME`
+for a named profiler scope in milliseconds, `zone:NAME` for named zone time in milliseconds, and `plot:NAME` for the
+latest plotted value. Budgets still use the newest finished frames and the same `agg` and comparison behavior.
 
 Games may register editor actions alongside legacy commands. A live `call` runs an action synchronously at the frame
 boundary and returns the action's complete JSON envelope with the protocol `id` and `frame` fields added. An action
@@ -144,17 +149,29 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 | `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran; an error unless paused |
 | `speed` | `speed` (0.1 to 8) | `speed` |
 | `logs` | `n` (default 50, at most 256) | `lines`: the last `n` log lines, oldest first, each at most 192 bytes |
-| `profile` | optional `n` (default 30, at most 64), optional `action`: `read`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off` | the newest `n` frames of the frame profiler, oldest first, and a summary; `overlay` and `gpu_sync` say the current switches. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
+| `profile` | optional `n` or read `frames` (default 30, at most 64); other actions have their own frame fields below; optional `action`: `read`, `top`, `zones`, `spikes`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off`, `gpu_split_on`, `gpu_split_off`, `capture` | default/read returns the newest profiler frames, oldest first, and a summary including `live_bytes` (latest bytes by allocation tag); `top` returns the busiest zones over `frames` (default 60, up to 240); `zones` returns up to 128 zone events from the latest frame; `spikes` returns frames over 16.6 ms in the newest `frames` (default 60, up to 240). `capture` accepts exactly one of `frames` (1 to 4096) or `ms` (positive finite spike threshold), optional `before` (0 to 240, default 60, only with `ms`) and optional `out` (a `.gkprof` basename with no path separators). It waits until the capture file is complete and replies with its `path`; files are written under `--gk-out` (`artifacts` by default). `gpu_split_on` enables split timing and GPU sync; `gpu_split_off` disables split timing. Existing `show`, `hide`, `toggle`, `gpu_sync_on` and `gpu_sync_off` actions are unchanged. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
 | `commands` | optional `name` | `commands`, `queries`, and `specs`: the registered names and their optional help metadata; when `name` is present only that name is returned |
 | `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
 | `push` | `action` `begin` (`name`, `size`), `chunk` (`offset`, `data`), `end` (`hash`, optional) or `abort` | see [Push](#push); an error unless the game installed an asset reloader |
 | `record` | `action` `"start"` with `path`, or `"stop"` | `start`: `path`, `fixed_step`; `stop`: `steps`, `path` |
 | `run` | `source` (the script text) or `path` (a file the host reads); `name` | `steps`, when the script passed; its failure, as `step N (kind): reason`, is an error |
-| `cancel` | none | `cancelled`: true when a command was running (it gets the error `cancelled`; a held press is cancelled, not released); false otherwise. Honoured as soon as it is the next line the host has read; a client that disconnects, or is replaced as described under Transport, cancels its command too |
+| `cancel` | none | `cancelled`: true when a command was running (it gets the error `cancelled`; a held press is cancelled, not released, and a pending profiler capture is abandoned); false otherwise. Honoured as soon as it is the next line the host has read; a client that disconnects, or is replaced as described under Transport, cancels its command too |
 | `quit` | none | the host stops after the reply is sent; exit code 0, or 2 when a `--gk-script` of this run had failed |
 
 `gk-ctl help NAME` sends a `commands` request filtered by `name`. If the name matches no command, action, or query,
 the host returns `code: "not_found"`. Older games ignore the filter and return the full list.
+
+`gk-ctl profile [--frames N]` reads the existing frame summary (`profile N` remains accepted). `gk-ctl profile top
+[--frames N]`, `gk-ctl profile zones`, and `gk-ctl profile spikes [--frames N]` expose the timeline queries (`zones`
+and `spikes` also work as top-level commands). `gk-ctl profile capture N [--out FILE]` records a fixed number of
+frames. `gk-ctl profile capture-spike --ms T [--before K] [--out FILE]` records the first frame over the threshold and
+its preceding frames. `gk-ctl capture N` and `gk-ctl capture spike --ms T [--before K]` are aliases. Output names are basenames ending in `.gkprof`; the host
+creates the output directories. Both capture commands wait for the file write. For these commands, `--timeout SECONDS`
+is a hard reply deadline; without it, fixed captures add their expected frame time and spike captures wait up to ten
+minutes.
+
+Live `profile` errors keep the v1 `error` string and add a `code` and a `hint`. Capture failures include the cause
+in the error string when available.
 
 `query` and `tree` use the screens the game registered with `ctx.agent.addScreen`; paths are the scripts' paths, and
 the rect is where a `tap` would press. Current UI states are not readable from the runtime and are not reported.

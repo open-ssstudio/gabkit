@@ -16,6 +16,7 @@ const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
 const hooks = @import("hooks3d.zig");
 const hdr_format = @import("post.zig").hdr_format;
+const profiler = @import("../profiler.zig");
 
 pub const Texture = batch.Texture;
 pub const Filter = batch.Filter;
@@ -2793,7 +2794,7 @@ pub const State = struct {
                 };
                 cfog = .{
                     .color = .{ f.color[0], f.color[1], f.color[2], f.max_opacity },
-                    .curve = .{ f.start, 1 / (f.end - f.start), @floatFromInt(@intFromEnum(f.curve)), k },
+                    .curve = .{ f.start, 1 / (f.end - f.start), @floatFromInt(@backingInt(f.curve)), k },
                     // An orthographic camera has no eye to measure from: it takes the view depth.
                     .mode = .{ if (f.distance == .radial and !ortho) 1 else 0, if (f.per_vertex) 1 else 0, 0, norm },
                     .view_z = .{ -view.m[2], -view.m[6], -view.m[10], -view.m[14] },
@@ -4817,17 +4818,35 @@ pub const State = struct {
         const fog_on = fog_pipes != null;
         const pipes = if (fog_pipes) |f| f else base_pipes;
         // The shadow maps first: a depth-only pass over the atlas, before the colour pass that samples it.
-        if (lit and drawable and scene.shadow_end != scene.shadow_begin) s.encodeShadow(cmd, slot, &scene, solid, resolver);
+        if (lit and drawable and scene.shadow_end != scene.shadow_begin) {
+            const zone = profiler.zone("host.scene3d.shadows");
+            defer zone.end();
+            s.encodeShadow(cmd, slot, &scene, solid, resolver);
+        }
         // The occlusion map, drawn again when it is due, before the colour pass that samples it.
         var occ = scene.occ;
         if (occ) |*od| {
-            if (!(lit and drawable and od.granted and s.occ_tex != null and s.occ_size == od.request.resolution)) od.granted = false else if (od.refresh) s.encodeOcclusion(cmd, slot, od, scene.clip_bits, solid, resolver);
+            if (!(lit and drawable and od.granted and s.occ_tex != null and s.occ_size == od.request.resolution)) {
+                od.granted = false;
+            } else if (od.refresh) {
+                const zone = profiler.zone("host.scene3d.occlusion");
+                defer zone.end();
+                s.encodeOcclusion(cmd, slot, od, scene.clip_bits, solid, resolver);
+            }
         }
         const occ_texture: ?*sdl.SDL_GPUTexture = if (s.occActive(occ)) s.occ_tex else null;
-        if (fog_on) s.encodeFog(cmd, slot, &scene, solid, resolver);
+        if (fog_on) {
+            const zone = profiler.zone("host.scene3d.fog_compute");
+            defer zone.end();
+            s.encodeFog(cmd, slot, &scene, solid, resolver);
+        }
         // The occlusion: the depth prepass, the horizon search and the blur, before the colour pass that samples the result.
         const ao_pipes: ?Pipes = if (drawable and s.aoReady(&scene, pw, ph)) s.aoPipesFor(format, fog_on) else null;
-        if (ao_pipes != null) s.encodeAo(cmd, slot, &scene, vp, scissor.?, solid, resolver);
+        if (ao_pipes != null) {
+            const zone = profiler.zone("host.scene3d.ao");
+            defer zone.end();
+            s.encodeAo(cmd, slot, &scene, vp, scissor.?, solid, resolver);
+        }
         const ao_texture: ?*sdl.SDL_GPUTexture = if (ao_pipes != null) s.ao_tex[2] else null;
         const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
             .texture = scene.depth,
@@ -4901,12 +4920,15 @@ pub const State = struct {
         const has_opaque = for (effects) |e| {
             if (e.vtable.draw_in_pass_opaque != null) break true;
         } else false;
-        const split = if (has_opaque) scene.draws_blended else scene.draws_end;
+        const split = scene.draws_blended;
         const phases = [_][]const Draw{ s.draws.items[scene.draws_begin..split], s.draws.items[split..scene.draws_end] };
-        // Only a scene with an opaque hook splits its draw queue. The empty blended phase still runs the hook.
-        for (phases[0..if (has_opaque) @as(usize, 2) else 1], 0..) |phase, phase_index| for (queue: {
-            if (phase_index != 0) {
-                if (pass) |rp| for (effects) |e| if (e.vtable.draw_in_pass_opaque) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), &effect_params.?, rp);
+        for (phases, 0..) |phase, phase_index| {
+            if (phase_index != 0 and has_opaque) {
+                if (pass) |rp| {
+                    const zone = profiler.zone("host.scene3d.hooks.opaque");
+                    defer zone.end();
+                    for (effects) |e| if (e.vtable.draw_in_pass_opaque) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), &effect_params.?, rp);
+                }
                 if (phase.len != 0) {
                     // Effects own their bindings. Reestablish the scene uniforms and force the next draw to bind its pipeline.
                     active = null;
@@ -4915,122 +4937,130 @@ pub const State = struct {
                     if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
                 }
             }
-            break :queue phase;
-        }) |*d| switch (d.kind) {
-            .mesh => {
-                const rec = s.meshes.items[d.mesh].rec.?;
-                const prim = rec.prims[d.prim];
-                const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
-                const p = if (lit) ps.lit[@ctz(litMeshBit(d.variant))] orelse continue else ps.mesh[d.variant] orelse continue;
-                if (active != p) {
-                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
-                    active = p;
-                    if (slot0_billboard) {
-                        pushScene(cmd, lit, &lit_full, &scene_full);
-                        slot0_billboard = false;
+            const phase_zone = if (phase_index == 0) profiler.zone("host.scene3d.opaque") else profiler.zone("host.scene3d.blended");
+            defer phase_zone.end();
+            for (phase) |*d| switch (d.kind) {
+                .mesh => {
+                    const rec = s.meshes.items[d.mesh].rec.?;
+                    const prim = rec.prims[d.prim];
+                    const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
+                    const p = if (lit) ps.lit[@ctz(litMeshBit(d.variant))] orelse continue else ps.mesh[d.variant] orelse continue;
+                    if (active != p) {
+                        sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                        active = p;
+                        if (slot0_billboard) {
+                            pushScene(cmd, lit, &lit_full, &scene_full);
+                            slot0_billboard = false;
+                        }
+                        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1);
+                        if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
                     }
-                    sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1);
-                    if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
-                }
-                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, scene.clip_bits, 0, 0 }, .cfog = vertex_cfog };
-                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
-                sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, &prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, occ_texture);
-                sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
-                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
-                sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
-                draws += 1;
-            },
-            .skin => {
-                const rec = &s.meshes.items[d.mesh].rec.?;
-                const prim = &rec.prims[d.prim];
-                const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
-                const p = (if (lit) ps.lit[@ctz(litSkinBit(d.variant, prim.skin_wide))] else ps.skin[@as(usize, d.variant) * 2 + @intFromBool(prim.skin_wide)]) orelse continue;
-                if (active != p) {
-                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
-                    active = p;
-                    if (slot0_billboard) {
-                        pushScene(cmd, lit, &lit_full, &scene_full);
-                        slot0_billboard = false;
+                    const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, scene.clip_bits, 0, 0 }, .cfog = vertex_cfog };
+                    sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
+                    sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
+                    s.bindMaterial(pass, &prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, occ_texture);
+                    sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
+                    sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                    sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
+                    draws += 1;
+                },
+                .skin => {
+                    const rec = &s.meshes.items[d.mesh].rec.?;
+                    const prim = &rec.prims[d.prim];
+                    const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
+                    const p = (if (lit) ps.lit[@ctz(litSkinBit(d.variant, prim.skin_wide))] else ps.skin[@as(usize, d.variant) * 2 + @intFromBool(prim.skin_wide)]) orelse continue;
+                    if (active != p) {
+                        sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                        active = p;
+                        if (slot0_billboard) {
+                            pushScene(cmd, lit, &lit_full, &scene_full);
+                            slot0_billboard = false;
+                        }
+                        if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
+                        const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
+                        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
                     }
-                    if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
-                    const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, bufs.palette.buffer };
+                    const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, scene.clip_bits, 0, 0 }, .cfog = vertex_cfog };
+                    sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
+                    sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
+                    s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, occ_texture);
+                    const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
+                    sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
+                    sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                    sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
+                    draws += 1;
+                },
+                .vat => {
+                    const rec = &s.meshes.items[d.mesh].rec.?;
+                    const prim = &rec.prims[d.prim];
+                    const vat = &s.vats.items[d.aux].rec.?;
+                    const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
+                    const p = (if (lit) ps.lit[@ctz(litVatBit(d.variant))] else ps.vat[d.variant]) orelse continue;
+                    if (active != p) {
+                        sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                        active = p;
+                        if (slot0_billboard) {
+                            pushScene(cmd, lit, &lit_full, &scene_full);
+                            slot0_billboard = false;
+                        }
+                        if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
+                    }
+                    // The atlas differs per VAT: bound with the records for every draw (the pipeline is shared).
+                    const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, vat.atlas };
                     sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
-                }
-                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ d.first, scene.clip_bits, 0, 0 }, .cfog = vertex_cfog };
-                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
-                sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, occ_texture);
-                const streams = [2]sdl.SDL_GPUBufferBinding{ .{ .buffer = prim.vertices }, .{ .buffer = prim.skin_vertices } };
-                sdl.SDL_BindGPUVertexBuffers(pass, 0, &streams, 2);
-                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
-                sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
-                draws += 1;
-            },
-            .vat => {
-                const rec = &s.meshes.items[d.mesh].rec.?;
-                const prim = &rec.prims[d.prim];
-                const vat = &s.vats.items[d.aux].rec.?;
-                const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
-                const p = (if (lit) ps.lit[@ctz(litVatBit(d.variant))] else ps.vat[d.variant]) orelse continue;
-                if (active != p) {
-                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
-                    active = p;
-                    if (slot0_billboard) {
-                        pushScene(cmd, lit, &lit_full, &scene_full);
-                        slot0_billboard = false;
+                    const uniform: VatUniform = .{
+                        .view_proj = view_proj,
+                        .draw = .{ d.first, scene.clip_bits, vat.vertex_count, vat.bases[prim.gk_index] },
+                        .bound_min = vat.bound_min,
+                        .bound_size = vat.bound_size,
+                        .cfog = vertex_cfog,
+                    };
+                    sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
+                    sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
+                    s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, occ_texture);
+                    sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
+                    sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                    sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
+                    draws += 1;
+                },
+                .billboard => {
+                    const p = (if (fog_on) pipe_set.billboard[d.variant] else base_pipes.?.billboard[d.variant]) orelse continue;
+                    if (active != p) {
+                        sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                        active = p;
+                        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &cfog, @sizeOf(ClassicFogUniform));
+                        if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &fog_apply, @sizeOf(FogApply));
+                        slot0_billboard = true;
                     }
-                    if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &bufs.lit.buffer, 1);
-                }
-                // The atlas differs per VAT: bound with the records for every draw (the pipeline is shared).
-                const storage = [2]?*sdl.SDL_GPUBuffer{ bufs.records.buffer, vat.atlas };
-                sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 2);
-                const uniform: VatUniform = .{
-                    .view_proj = view_proj,
-                    .draw = .{ d.first, scene.clip_bits, vat.vertex_count, vat.bases[prim.gk_index] },
-                    .bound_min = vat.bound_min,
-                    .bound_size = vat.bound_size,
-                    .cfog = vertex_cfog,
-                };
-                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
-                sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
-                s.bindMaterial(pass, prim, solid, resolver, lit, fog_texture, if (d.variant < 4) ao_texture else null, occ_texture);
-                sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
-                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
-                sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
-                draws += 1;
-            },
-            .billboard => {
-                const p = (if (fog_on) pipe_set.billboard[d.variant] else base_pipes.?.billboard[d.variant]) orelse continue;
-                if (active != p) {
-                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
-                    active = p;
-                    sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &cfog, @sizeOf(ClassicFogUniform));
-                    if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &fog_apply, @sizeOf(FogApply));
-                    slot0_billboard = true;
-                }
-                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ 0, 0, 0, 0 }, .cfog = vertex_cfog };
-                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
-                const filter: sdl.SDL_GPUFilter = if (d.filter == .point) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
-                const smp = s.billboardSampler(filter);
-                const sprite_binding: sdl.SDL_GPUTextureSamplerBinding = .{ .texture = resolver.resolve(resolver.ctx, d.texture.?), .sampler = smp };
-                if (fog_texture) |volume| {
-                    const bindings = [2]sdl.SDL_GPUTextureSamplerBinding{ sprite_binding, .{ .texture = volume, .sampler = s.fog_sampler } };
-                    sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, 2);
-                } else sdl.SDL_BindGPUFragmentSamplers(pass, 0, &sprite_binding, 1);
-                sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = bufs.vertices.buffer }, 1);
-                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = quad_indices }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
-                sdl.SDL_DrawGPUIndexedPrimitives(pass, d.count * 6, 1, 0, @intCast(d.first), 0);
-                draws += 1;
-            },
-        };
+                    const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ 0, 0, 0, 0 }, .cfog = vertex_cfog };
+                    sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
+                    const filter: sdl.SDL_GPUFilter = if (d.filter == .point) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
+                    const smp = s.billboardSampler(filter);
+                    const sprite_binding: sdl.SDL_GPUTextureSamplerBinding = .{ .texture = resolver.resolve(resolver.ctx, d.texture.?), .sampler = smp };
+                    if (fog_texture) |volume| {
+                        const bindings = [2]sdl.SDL_GPUTextureSamplerBinding{ sprite_binding, .{ .texture = volume, .sampler = s.fog_sampler } };
+                        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, 2);
+                    } else sdl.SDL_BindGPUFragmentSamplers(pass, 0, &sprite_binding, 1);
+                    sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = bufs.vertices.buffer }, 1);
+                    sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = quad_indices }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                    sdl.SDL_DrawGPUIndexedPrimitives(pass, d.count * 6, 1, 0, @intCast(d.first), 0);
+                    draws += 1;
+                },
+            };
+        }
         // The late in-pass hooks draw over the blended draws. The post-scene hooks can read the stored depth.
         if (effect_params) |*params| {
-            if (pass) |rp| for (effects) |e| if (e.vtable.draw_in_pass) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), params, rp);
+            {
+                const zone = profiler.zone("host.scene3d.hooks.in_pass");
+                defer zone.end();
+                if (pass) |rp| for (effects) |e| if (e.vtable.draw_in_pass) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), params, rp);
+            }
             sdl.SDL_EndGPURenderPass(pass);
             pass_open = false;
             // The depth is stored and sampleable only when an effect asked for it (`Needs.depth`); one that did cannot draw without it.
             if (scene.effects_depth) params.depth = scene.depth orelse return draws;
+            const zone = profiler.zone("host.scene3d.hooks.post_scene");
+            defer zone.end();
             for (effects) |e| e.vtable.draw(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), params);
         }
         return draws;

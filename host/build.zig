@@ -35,11 +35,41 @@ pub fn build(b: *std.Build) void {
     b.modules.put(b.allocator, "gk_env3d", addEnv3d(b, native)) catch @panic("out of memory");
     if (!b.isRoot()) return;
 
+    const gk_prof_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/profile_capture.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    }) });
+    const run_gk_prof_tests = b.addRunArtifact(gk_prof_tests);
+    const test_gk_prof_step = b.step("test-gk-prof", "Test the gk-prof capture codec, reports and file safety");
+    test_gk_prof_step.dependOn(&run_gk_prof_tests.step);
+    test_step.dependOn(&run_gk_prof_tests.step);
+    const gk_prof_tool_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gk-prof.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+        .imports = &.{.{ .name = "profile_capture", .module = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = b.graph.host, .optimize = .debug }) }},
+    }) });
+    const run_gk_prof_tool_tests = b.addRunArtifact(gk_prof_tool_tests);
+    run_gk_prof_tool_tests.setCwd(b.path("."));
+    test_gk_prof_step.dependOn(&run_gk_prof_tool_tests.step);
+    test_step.dependOn(&run_gk_prof_tool_tests.step);
+
     const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
+    const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test" } });
+    b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
+    const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, false) orelse return;
+    const profiler_bench = b.step("profiler-bench", "Measure the CPU time to record a zone in Debug and ReleaseFast");
+    for ([_]Modules{ debug, bench_host }) |mode| {
+        const exe = executable(b, mode, "profiler-bench", "tools/profiler-bench.zig");
+        const run = b.addRunArtifact(exe);
+        run.stdio = .inherit;
+        profiler_bench.dependOn(&run.step);
+    }
     // The environment module's own tests (its shader digests, the field's core and the ground fog's CPU and GPU checks) run on the debug host.
     const env3d_tests = b.addTest(.{ .root_module = addEnv3d(b, debug) });
     const run_env3d_tests = b.addRunArtifact(env3d_tests);
@@ -147,9 +177,33 @@ pub fn build(b: *std.Build) void {
     b.step("test-gk-ctl", "Test gk-ctl request validation and help mapping").dependOn(&run_gk_ctl_tests.step);
     test_step.dependOn(&run_gk_ctl_tests.step);
 
+    const gk_prof_capture = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = target, .optimize = optimize });
+    const gk_prof = b.addExecutable(.{
+        .name = "gk-prof",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gk-prof.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "profile_capture", .module = gk_prof_capture }},
+        }),
+    });
+    b.step("gk-prof", "Build the offline profiler CLI gk-prof into zig-out/bin").dependOn(&b.addInstallArtifact(gk_prof, .{}).step);
+    const gk_prof_cross = b.step("gk-prof-cross", "Compile-check gk-prof for Windows and macOS");
+
     // Compile-only checks that the client and the socket shim keep building where they cannot run here.
     for ([_][]const u8{ "x86_64-windows-gnu", "aarch64-macos" }) |triple| {
         const other = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable);
+        const offline_profiler = b.addExecutable(.{
+            .name = b.fmt("gk-prof-{s}", .{triple}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/gk-prof.zig"),
+                .target = other,
+                .optimize = .safe,
+                .imports = &.{.{ .name = "profile_capture", .module = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = other, .optimize = .safe }) }},
+            }),
+        });
+        cross.dependOn(&offline_profiler.step);
+        gk_prof_cross.dependOn(&offline_profiler.step);
         const other_wire = b.createModule(.{ .root_source_file = b.path("src/agent/wire.zig"), .target = other, .optimize = .safe });
         const client = b.addExecutable(.{
             .name = b.fmt("gk-ctl-{s}", .{triple}),
@@ -282,7 +336,11 @@ pub fn build(b: *std.Build) void {
     const tsan_audio = b.allocator.create(std.Build.Module) catch @panic("out of memory");
     tsan_audio.init(b, .{ .existing = audio_tests });
     tsan_audio.sanitize_thread = true;
-    const tsan_tests = b.addTest(.{ .root_module = tsan_audio, .filters = &.{"threaded callback"} });
+    const tsan_tests = b.addTest(.{
+        .name = "audio-tsan",
+        .root_module = tsan_audio,
+        .filters = &.{ "threaded callback", "concurrent thread ring drain" },
+    });
     b.step("test-audio-tsan", "Run the threaded audio test with ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
 
     // Streamed music: `--check` runs headless on SDL's dummy driver and asserts the streams advanced and crossfaded.
@@ -358,7 +416,13 @@ pub fn build(b: *std.Build) void {
     horde_step.dependOn(&horde_run.step);
 
     // The check only needs the debug modules `zig build test` already compiles.
-    const horde_check = b.addRunArtifact(addHordeDemo(b, debug, gabkit_dep, horde_set));
+    const horde_debug = addHordeDemo(b, debug, gabkit_dep, horde_set);
+    const horde_profile = b.addRunArtifact(horde_debug);
+    horde_profile.addPassthruArgs();
+    horde_profile.stdio = .inherit;
+    horde_profile.setCwd(b.path(".."));
+    b.step("horde-profile", "Run the horde demo on the Debug host with agent control and the profiler").dependOn(&horde_profile.step);
+    const horde_check = b.addRunArtifact(horde_debug);
     horde_check.addArg("--check");
     horde_check.stdio = .inherit;
     horde_check.setCwd(b.path(".."));

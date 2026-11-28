@@ -2,6 +2,7 @@
 const std = @import("std");
 const sdl = @import("sdl");
 const ogg = @import("audio/ogg.zig");
+const profiler = @import("profile_timeline.zig");
 /// The bus-insert hook: `Insert`, `VTable`, `Info`, `Key`, `Shared`, `Bound`, `vtableOf` (docs/host.md "Bus inserts").
 pub const insert = @import("audio/insert.zig");
 /// The built-in inserts, written against `insert` only.
@@ -530,6 +531,7 @@ const Core = struct {
     clip_generations: []std.atomic.Value(u32),
     streams: []Stream,
     stream_scratch: [chunk_frames]Frame = undefined,
+    profile: profiler.AudioRecorder = .{},
     buses: []SharedGain,
     master: SharedGain = .{},
     started: bool = false,
@@ -858,7 +860,11 @@ const Core = struct {
         const n = output.len;
         std.debug.assert(n <= chunk_frames);
         const scratch = self.stream_scratch[0..n];
-        const produced = s.pull(scratch);
+        const produced = blk: {
+            const zone = self.profile.zone(.stream_decode);
+            defer zone.end();
+            break :blk s.pull(scratch);
+        };
         const bus = self.buses[s.bus].ramp;
         if (self.submixOf(s.bus, n)) |submix| {
             // The bus's gain and the master's apply after its inserts, in `finishRouted`.
@@ -1015,6 +1021,8 @@ const Core = struct {
 
     /// Runs the inserts of every routed bus over its submix and sums the result into `output` with the bus and master gains.
     fn finishRouted(self: *Core, output: []Frame) void {
+        const zone = self.profile.zone(.inserts);
+        defer zone.end();
         const n = output.len;
         // Sidechain sources: the pre-insert signal (copied when the bus's own chain is about to change the submix).
         for (0..self.insert_buses) |b| {
@@ -1156,6 +1164,7 @@ pub const Mixer = struct {
         errdefer self.core.deinit(allocator);
         if (!sdl.SDL_InitSubSystem(sdl.SDL_INIT_AUDIO)) return error.AudioInit;
         errdefer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_AUDIO);
+        self.core.profile = .init();
         const stream = sdl.SDL_OpenAudioDeviceStream(sdl.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, getCallback, self) orelse
             return error.AudioOpen;
         errdefer sdl.SDL_DestroyAudioStream(stream);
@@ -1644,6 +1653,8 @@ pub const Mixer = struct {
     fn getCallback(userdata: ?*anyopaque, audio_stream: ?*sdl.SDL_AudioStream, additional_amount: c_int, _: c_int) callconv(.c) void {
         const self: *Mixer = @ptrCast(@alignCast(userdata.?));
         const stream = audio_stream.?;
+        const zone = self.core.profile.zone(.callback);
+        defer zone.end();
         var frames: usize = @intCast(@divTrunc(additional_amount, @sizeOf(Frame)));
 
         // SDL 3.4's request from an empty queue omits the resampler's right
@@ -1674,6 +1685,8 @@ pub const Mixer = struct {
     }
 
     fn render(self: *Mixer, frames: usize, sink: anytype, comptime put: fn (@TypeOf(sink), []const Frame) bool) void {
+        const zone = self.core.profile.zone(.render);
+        defer zone.end();
         self.core.syncInserts();
         const limit = self.commands.write.load(.acquire);
         const clip_count = self.clipCount();
@@ -1686,7 +1699,11 @@ pub const Mixer = struct {
         var remaining = frames;
         while (remaining > 0) {
             const chunk = self.scratch[0..@min(remaining, chunk_frames)];
-            self.core.mix(chunk);
+            {
+                const mix_zone = self.core.profile.zone(.mix);
+                defer mix_zone.end();
+                self.core.mix(chunk);
+            }
             if (!put(sink, chunk)) {
                 _ = self.failed_writes.fetchAdd(1, .monotonic);
                 break;
@@ -2229,6 +2246,7 @@ test "threaded callback drains commands while the producer publishes clips" {
         .stream = undefined,
     };
     defer mixer.core.deinit(allocator);
+    mixer.core.profile = .init();
     var stress: Stress = .{ .mixer = &mixer };
     const consumer = try std.Thread.spawn(.{}, Stress.consume, .{&stress});
     {
@@ -2793,9 +2811,9 @@ test "seeks in damaged multi-page files fail instead of aborting, as loop probes
     for (pinned) |case| _ = try exerciseDamaged(allocator, case.file, case.seed);
 
     var counts = [_]usize{ 0, 0, 0 };
-    for (0..300) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.multipage44, seed))] += 1;
-    for (0..60) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.stereo44, seed))] += 1;
-    for (0..60) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.mono48, seed))] += 1;
+    for (0..300) |seed| counts[@backingInt(try exerciseDamaged(allocator, fixtures.multipage44, seed))] += 1;
+    for (0..60) |seed| counts[@backingInt(try exerciseDamaged(allocator, fixtures.stereo44, seed))] += 1;
+    for (0..60) |seed| counts[@backingInt(try exerciseDamaged(allocator, fixtures.mono48, seed))] += 1;
     for (counts) |count| try std.testing.expect(count > 0);
 }
 

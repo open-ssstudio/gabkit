@@ -167,6 +167,8 @@ pub const Agent = struct {
     /// The key whose release is due on the next frame.
     release: ?format.RawKey = null,
     shot_pending: bool = false,
+    /// This agent started the profiler capture and must release it on failure or cancellation.
+    capture: ?profiler.CaptureHandle = null,
     shot_buf: [1024:0]u8 = undefined,
     shot_len: usize = 0,
     reason: [256]u8 = undefined,
@@ -199,6 +201,7 @@ pub const Agent = struct {
     }
 
     pub fn deinit(a: *Agent) void {
+        a.cancelOwnedCapture();
         if (live_on) if (a.control) |c| c.deinit(a);
         if (a.arena) |*arena| arena.deinit();
         if (a.recorder) |*r| r.deinit();
@@ -253,6 +256,7 @@ pub const Agent = struct {
     /// Loads a script for live control's `run`, replacing the finished one. The script runs on the following frames,
     /// the same as a script from `--gk-script`, and `scriptDone` is told when it ends. Allocates: parsing is exempt.
     pub fn startScript(a: *Agent, name: []const u8, bytes: []const u8) error{InvalidScript}!void {
+        a.cancelOwnedCapture();
         if (a.arena) |*arena| _ = arena.reset(.retain_capacity);
         a.has_script = false;
         if (a.arena == null) a.arena = .init(a.gpa);
@@ -267,6 +271,7 @@ pub const Agent = struct {
 
     /// The live script is over: the executor is free for commands again.
     pub fn endScript(a: *Agent) void {
+        a.cancelOwnedCapture();
         a.has_script = false;
         a.script_live = false;
         a.status = .running;
@@ -459,6 +464,7 @@ pub const Agent = struct {
     }
 
     fn fail(a: *Agent, comptime fmt: []const u8, args: anytype) void {
+        a.cancelOwnedCapture();
         const text = std.fmt.bufPrint(&a.reason, fmt, args) catch a.reason[0..];
         a.reason_len = text.len;
         a.current = null;
@@ -503,6 +509,7 @@ pub const Agent = struct {
     /// Drops the current step (live control's `cancel`, or its client left). A press in progress is cancelled, so the
     /// game's pointer is not left down and the gesture completes nothing.
     pub fn cancelStep(a: *Agent) void {
+        a.cancelOwnedCapture();
         if (a.current) |step| switch (step) {
             .tap, .long_press, .drag => if (a.phase == 1) a.emit(.pointer_cancel),
             else => {},
@@ -518,6 +525,11 @@ pub const Agent = struct {
 
     fn note(a: *Agent, comptime fmt: []const u8, args: anytype) []const u8 {
         return std.fmt.bufPrint(&a.scratch, fmt, args) catch a.scratch[0..];
+    }
+
+    fn cancelOwnedCapture(a: *Agent) void {
+        if (a.capture) |handle| handle.cancel();
+        a.capture = null;
     }
 
     /// True when the step is done and the next one may start in this frame; false ends the frame's work.
@@ -575,6 +587,36 @@ pub const Agent = struct {
                 a.shot_buf[written.len] = 0;
                 a.shot_len = written.len;
                 a.shot_pending = true;
+            },
+            .capture => |request| {
+                if (!profiler.enabled) {
+                    a.fail("the profiler is not compiled in; build with -Dprofiler=true", .{});
+                    return false;
+                }
+                if (a.phase == 0) {
+                    const out_dir = if (std.mem.eql(u8, a.out_dir, ".")) "artifacts" else a.out_dir;
+                    a.capture = profiler.startCapture(request, out_dir, null) catch |failure| {
+                        a.fail("profiler capture failed: {s}", .{@errorName(failure)});
+                        return false;
+                    };
+                    a.phase = 1;
+                    return false;
+                }
+                switch (a.capture.?.status()) {
+                    .idle => {
+                        a.fail("profiler capture stopped before completion", .{});
+                        return false;
+                    },
+                    .pending => return false,
+                    .ready => {
+                        a.capture = null;
+                        return a.done();
+                    },
+                    .failed => {
+                        a.fail("profiler capture failed", .{});
+                        return false;
+                    },
+                }
             },
             .call => |c| {
                 if (a.findAction(c.name)) |action| {

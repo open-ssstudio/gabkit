@@ -24,6 +24,7 @@ const asset_pack = @import("asset_pack.zig");
 const audio = @import("audio.zig");
 const agent_mod = @import("agent/agent.zig");
 const ui_reload = @import("ui_reload.zig");
+const profiler = @import("profiler.zig");
 
 pub const enabled = @import("host_options").asset_hot_reload;
 
@@ -296,6 +297,8 @@ const Impl = struct {
     }
 
     fn readPackFile(r: *Impl) !PackBuf {
+        const zone = profiler.zone("host.assets.reload.read_pack");
+        defer zone.end();
         var buf: [1024]u8 = undefined;
         const path = try r.packPath(&buf);
         const file = try Io.Dir.cwd().openFile(r.io, path, .{});
@@ -418,6 +421,8 @@ const Impl = struct {
     /// Call from the game's `tick` (before it reads slots), outside the compose window, with its `dt` in seconds.
     pub fn tick(r: *Impl, dt: f32) Outcome {
         std.debug.assert(!dev.Guard.composing());
+        const zone = profiler.zone("host.assets.reload.tick");
+        defer zone.end();
         var out: Outcome = .{};
         if (r.opts.mixer) |m| _ = m.reclaimClips();
         const busy = r.stepLanding();
@@ -505,7 +510,11 @@ const Impl = struct {
     // --- bake and diff -----------------------------------------------------------------------------------------------
 
     fn bakeAndAdopt(r: *Impl) bool {
-        r.bake() catch return false;
+        {
+            const zone = profiler.zone("host.assets.reload.bake");
+            defer zone.end();
+            r.bake() catch return false;
+        }
         const pack = r.readPackFile() catch |err| return r.fail("cannot read the baked pack: {s}", .{@errorName(err)});
         // An unchanged bake rewrites nothing; a rewritten pack with the same bytes is not a reload either.
         if (r.current) |c| if (std.mem.eql(u8, c.bytes, pack.bytes)) {
@@ -545,6 +554,8 @@ const Impl = struct {
 
     /// Applies `next` (takes ownership: it is kept on success and freed otherwise). Returns whether a reload landed.
     fn adopt(r: *Impl, next: PackBuf) bool {
+        const zone = profiler.zone("host.assets.reload.adopt");
+        defer zone.end();
         var keep = false;
         defer if (!keep) next.free(r.gpa);
         next.view.verify() catch |err| return r.fail("the pack does not verify ({s}); the previous assets keep running", .{@errorName(err)});
@@ -688,6 +699,8 @@ const Impl = struct {
     /// A hash of every file's path, size and modification time under the source folder (dot files skipped). Cheap enough
     /// to run once a second; a change in it means "bake again", and the baker decides what really changed.
     fn sourceFingerprint(r: *Impl) !u64 {
+        const zone = profiler.zone("host.assets.reload.fingerprint");
+        defer zone.end();
         var dir = try Io.Dir.cwd().openDir(r.io, r.opts.source.?, .{ .iterate = true });
         defer dir.close(r.io);
         const arena = r.walk_arena.?;

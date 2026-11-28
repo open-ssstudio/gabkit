@@ -51,6 +51,8 @@ pub const State = enum {
     step_n,
     /// A `run` script: the reply goes out when it ends.
     script,
+    /// A profiler capture: the reply goes out after the `.gkprof` file is complete.
+    capture,
 };
 
 pub const Control = struct {
@@ -97,6 +99,7 @@ pub const Control = struct {
     frame: u32 = 0,
     shot_png: bool = false,
     tmp_path: [96]u8 = undefined,
+    capture: ?profiler.CaptureHandle = null,
 
     paused: bool = false,
     step_left: u32 = 0,
@@ -170,6 +173,7 @@ pub const Control = struct {
             c.flush();
             sdl.SDL_Delay(1);
         }
+        if (c.capture) |handle| handle.cancel();
         c.dropClient();
         net.close(c.listener);
         net.shutdown();
@@ -216,6 +220,10 @@ pub const Control = struct {
             .idle => return,
             .step, .settle => a.cancelStep(),
             .step_n => c.step_left = 0,
+            .capture => {
+                if (c.capture) |handle| handle.cancel();
+                c.capture = null;
+            },
             .script => {
                 a.cancelStep();
                 a.endScript();
@@ -234,7 +242,10 @@ pub const Control = struct {
         const env = protocol.parseEnvelope(fba.allocator(), c.in[0..nl]) catch return;
         if (!std.mem.eql(u8, env.cmd, "cancel")) return;
         if (env.token) |t| if (!wire.tokenEql(t, &c.token)) return;
-        c.fail("cancelled", .{});
+        if (c.state == .capture)
+            c.failStructured("cancelled", "cancelled", "Start another capture when ready.")
+        else
+            c.fail("cancelled", .{});
         c.cancel(a);
         c.consume(nl + 1);
         c.id = env.id;
@@ -365,6 +376,7 @@ pub const Control = struct {
         c: *Control,
         w: Writer,
         failed: bool = false,
+        overflow_hint: ?[]const u8 = null,
 
         fn print(r: *Reply, comptime fmt: []const u8, args: anytype) void {
             r.w.print(fmt, args) catch {
@@ -385,6 +397,7 @@ pub const Control = struct {
             if (c.client == net.invalid or c.cmd_gen != c.conn_gen) return;
             r.raw("}\n");
             if (r.failed) {
+                if (r.overflow_hint) |hint| return c.failStructured("reply_too_large", "reply too large", hint);
                 const fallback = "{\"ok\":false,\"error\":\"reply too large\"}\n";
                 const room = c.out[c.out_len..];
                 if (room.len >= fallback.len) {
@@ -450,6 +463,10 @@ pub const Control = struct {
                         break;
                     },
                 },
+                .capture => {
+                    c.finishCapture();
+                    if (c.state != .idle) return;
+                },
                 .settle, .step_n, .script => break,
             }
             if (!c.ready()) break;
@@ -475,6 +492,7 @@ pub const Control = struct {
                 r.end();
                 c.state = .idle;
             },
+            .capture => c.finishCapture(),
             else => {},
         }
         c.flush();
@@ -512,7 +530,12 @@ pub const Control = struct {
             c.authed = true;
         }
         const cmd = std.meta.stringToEnum(protocol.Cmd, env.cmd) orelse return c.fail("unknown command \"{s}\"", .{env.cmd});
-        c.req = protocol.parseRequest(scratch, line) catch |failure| return c.fail("invalid arguments for {s}: {s}", .{ env.cmd, @errorName(failure) });
+        c.req = protocol.parseRequest(scratch, line) catch |failure| {
+            if (cmd != .profile) return c.fail("invalid arguments for {s}: {s}", .{ env.cmd, @errorName(failure) });
+            var buf: [512]u8 = undefined;
+            const message = std.fmt.bufPrint(&buf, "invalid arguments for profile: {s}", .{@errorName(failure)}) catch "invalid arguments for profile";
+            return c.failStructured("invalid_arg", message, "See the profile commands in gk-ctl --help.");
+        };
         c.kind = cmd;
         const r = &c.req;
         switch (cmd) {
@@ -570,7 +593,7 @@ pub const Control = struct {
                 rep.end();
             },
             .logs => c.logs(r),
-            .profile => c.profile(r),
+            .profile => c.profile(a, r),
             .commands => c.commands(a, r),
             .get => c.get(a, r),
             // Compiled out with asset hot reload: a release build answers as if the command did not exist.
@@ -783,20 +806,108 @@ pub const Control = struct {
         r.end();
     }
 
-    /// The profiler's newest frames, oldest first (at most `max_profile_frames`; a reply is one line), and its
-    /// summary. `action` first changes the overlay or GPU sync mode.
-    fn profile(c: *Control, req: *const protocol.Request) void {
-        if (!profiler.enabled) return c.fail("the profiler is not compiled in; build the game with -Dprofiler=true", .{});
+    /// The profiler's newest frames, zones, spikes or capture. `action` can also change profiler switches.
+    fn profile(c: *Control, a: *Agent, req: *const protocol.Request) void {
+        if (!profiler.enabled) return c.failStructured(
+            "profiler_disabled",
+            "the profiler is not compiled in; build the game with -Dprofiler=true",
+            "Use a Debug build or enable the profiler in the game build.",
+        );
         const p = &profiler.global;
         if (req.action) |action| {
-            if (std.mem.eql(u8, action, "show")) p.overlay = true else if (std.mem.eql(u8, action, "hide")) p.overlay = false else if (std.mem.eql(u8, action, "toggle")) p.overlay = !p.overlay else if (std.mem.eql(u8, action, "gpu_sync_on")) p.gpu_sync = true else if (std.mem.eql(u8, action, "gpu_sync_off")) p.gpu_sync = false else if (std.mem.eql(u8, action, "read")) {} else return c.fail("profile action must be read, show, hide, toggle, gpu_sync_on or gpu_sync_off", .{});
+            if (std.mem.eql(u8, action, "show")) p.overlay = true else if (std.mem.eql(u8, action, "hide")) p.overlay = false else if (std.mem.eql(u8, action, "toggle")) p.overlay = !p.overlay else if (std.mem.eql(u8, action, "gpu_sync_on")) p.gpu_sync = true else if (std.mem.eql(u8, action, "gpu_sync_off")) p.gpu_sync = false else if (std.mem.eql(u8, action, "gpu_split_on")) {
+                p.gpu_sync = true;
+                p.gpu_split = true;
+            } else if (std.mem.eql(u8, action, "gpu_split_off")) p.gpu_split = false else if (std.mem.eql(u8, action, "read") or std.mem.eql(u8, action, "top") or std.mem.eql(u8, action, "zones") or std.mem.eql(u8, action, "spikes") or std.mem.eql(u8, action, "capture")) {} else return c.failStructured(
+                "invalid_arg",
+                "profile action must be read, top, show, hide, toggle, gpu_sync_on, gpu_sync_off, gpu_split_on, gpu_split_off, zones, spikes or capture",
+                "See the profile commands in gk-ctl --help.",
+            );
+        }
+        if (req.action) |action| {
+            if (std.mem.eql(u8, action, "top") or std.mem.eql(u8, action, "zones") or std.mem.eql(u8, action, "spikes")) {
+                const frames = req.frames orelse 60;
+                if (frames == 0 or frames > profiler.ring_len) return c.failStructured(
+                    "invalid_arg",
+                    std.fmt.comptimePrint("query frames must be between 1 and {d}", .{profiler.ring_len}),
+                    "Choose a valid --frames count.",
+                );
+                var r = c.reply(true);
+                r.overflow_hint = "Try fewer frames or use a capture with gk-prof.";
+                r.raw(",");
+                const query_kind: profiler.Query = if (std.mem.eql(u8, action, "top")) .top else if (std.mem.eql(u8, action, "zones")) .zones else .spikes;
+                profiler.writeQuery(&r.w, query_kind, frames) catch {
+                    r.failed = true;
+                };
+                r.end();
+                return;
+            }
+            if (std.mem.eql(u8, action, "capture")) return c.startCapture(a, req);
         }
         var r = c.reply(true);
+        r.overflow_hint = "Try fewer frames or use a capture with gk-prof.";
         r.print(",\"overlay\":{},", .{p.overlay});
-        p.writeJson(&r.w, @min(req.n orelse 30, max_profile_frames)) catch {
+        p.writeJson(&r.w, @min(req.frames orelse req.n orelse 30, max_profile_frames)) catch {
             r.failed = true;
         };
         r.end();
+    }
+
+    fn startCapture(c: *Control, a: *Agent, req: *const protocol.Request) void {
+        const frames = req.frames;
+        const ms = req.ms;
+        if ((frames == null) == (ms == null)) return c.failStructured(
+            "invalid_arg",
+            "profile capture needs exactly one of frames or ms",
+            "Use profile capture N for a fixed length or profile capture-spike --ms T for a spike.",
+        );
+        if (frames != null and req.before != null) return c.failStructured(
+            "invalid_arg",
+            "capture before only applies to a spike capture",
+            "Use --before with profile capture-spike.",
+        );
+        const request: profiler.CaptureRequest = if (frames) |n|
+            .{ .frames = n }
+        else
+            .{ .spike = .{ .ms = ms.?, .before = req.before orelse 60 } };
+        const out_dir = if (std.mem.eql(u8, a.out_dir, ".")) "artifacts" else a.out_dir;
+        c.capture = profiler.startCapture(request, out_dir, req.out) catch |failure| return c.failCapture(failure);
+        c.state = .capture;
+    }
+
+    fn failCapture(c: *Control, failure: anyerror) void {
+        var buf: [512]u8 = undefined;
+        const message = std.fmt.bufPrint(&buf, "profiler capture failed: {s}", .{@errorName(failure)}) catch "profiler capture failed";
+        switch (failure) {
+            error.InvalidFrameCount => c.failStructured("invalid_arg", message, "Choose a capture length from 1 to 4096 frames."),
+            error.InvalidSpike => c.failStructured("invalid_arg", message, "Use a positive finite --ms and a valid --before count."),
+            error.InvalidCaptureName => c.failStructured("invalid_arg", message, "Use a .gkprof basename for --out."),
+            error.CapturePending => c.failStructured("capture_pending", message, "Wait for the current capture to finish."),
+            else => c.failStructured("capture_failed", message, "Check the capture settings and output directory."),
+        }
+    }
+
+    fn finishCapture(c: *Control) void {
+        const handle = c.capture.?;
+        if (handle.status() == .pending) return;
+        c.capture = null;
+        switch (handle.status()) {
+            .idle => {
+                c.state = .idle;
+                c.failStructured("capture_stopped", "profiler capture stopped before completion", "Start another capture.");
+            },
+            .pending => unreachable,
+            .ready => {
+                c.state = .idle;
+                var r = c.reply(true);
+                r.print(",\"path\":{f}", .{Json{ .s = handle.path }});
+                r.end();
+            },
+            .failed => {
+                c.state = .idle;
+                c.failStructured("capture_failed", "profiler capture failed", "Check the capture settings and output directory.");
+            },
+        }
     }
 
     fn record(c: *Control, a: *Agent, req: *const protocol.Request) void {
@@ -1283,6 +1394,19 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"get\",\"name\":\"answer\"}", &.{"\"value\":42"});
     try r.expectReply("{\"cmd\":\"get\",\"name\":\"nope\"}", &.{"no query \\\"nope\\\""});
     try r.expectReply("{\"cmd\":\"commands\"}", &.{ "\"commands\":[\"mark\"]", "\"queries\":[\"answer\"]" });
+    if (profiler.enabled) {
+        const p = &profiler.global;
+        const old_sync = p.gpu_sync;
+        const old_split = p.gpu_split;
+        defer {
+            p.gpu_sync = old_sync;
+            p.gpu_split = old_split;
+        }
+        try r.expectReply("{\"cmd\":\"profile\"}", &.{ "\"live_bytes\":{", "\"gpu_split\":" });
+        try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_split_on\"}", &.{ "\"gpu_sync\":true", "\"gpu_split\":true" });
+        try std.testing.expect(p.gpu_sync and p.gpu_split);
+        try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_split_off\"}", &.{ "\"gpu_sync\":true", "\"gpu_split\":false" });
+    }
 
     // A tap is the scripted tap: down now, up on the next frame, the reply once both were produced.
     r.seen.clearRetainingCapacity();
@@ -1549,6 +1673,114 @@ test "a client that leaves mid-command gets no stale reply for the next one" {
     const reply = (try r.client.line()).?;
     try std.testing.expect(std.mem.indexOf(u8, reply, "\"id\":2,\"ok\":true") != null);
     try std.testing.expect(c.state == .idle);
+}
+
+test "live capture completion replies with its output path" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    const r = try Rig.create();
+    defer r.destroy();
+    const c = r.ctl();
+    profiler.cancelCapture();
+    r.agent.out_dir = "artifacts/dtp";
+    const path = try std.testing.allocator.dupeSentinel(u8, "artifacts/dtp/control-test.gkprof", 0);
+    defer std.testing.allocator.free(path);
+    defer _ = sdl.SDL_RemovePath(path.ptr);
+
+    try r.expectReply(
+        "{\"id\":19,\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":1,\"out\":\"dir/bad.gkprof\"}",
+        &.{ "\"id\":19", "\"ok\":false", "\"error\":\"profiler capture failed: InvalidCaptureName\"", "\"code\":\"invalid_arg\"", "\"hint\":" },
+    );
+
+    const before = c.replied;
+    try r.client.sendLine("{\"id\":20,\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":1,\"out\":\"control-test.gkprof\"}");
+    for (0..10) |_| {
+        if (c.state == .capture) break;
+        try r.frame();
+    }
+    try std.testing.expect(c.state == .capture);
+    try std.testing.expect(profiler.captureStatus() == .pending);
+    profiler.global.beginFrame();
+    profiler.global.endFrame();
+    try r.waitReplies(before, 1);
+    const reply = (try r.client.line()).?;
+    try std.testing.expect(std.mem.indexOf(u8, reply, "\"path\":\"artifacts/dtp/control-test.gkprof\"") != null);
+    try std.testing.expect(sdl.SDL_GetPathInfo(path.ptr, null));
+}
+
+test "canceling live and scripted captures releases the profiler" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    const r = try Rig.create();
+    defer r.destroy();
+    const c = r.ctl();
+    profiler.cancelCapture();
+
+    try r.client.sendLine("{\"id\":21,\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":100}");
+    for (0..10) |_| {
+        if (c.state == .capture) break;
+        try r.frame();
+    }
+    try std.testing.expect(c.state == .capture);
+    try std.testing.expect(profiler.captureStatus() == .pending);
+    r.client.close();
+    r.client = try TestClient.connect(c.port);
+    try r.frames(2);
+    try std.testing.expect(c.state == .idle);
+    try std.testing.expect(profiler.captureStatus() == .idle);
+
+    const hello = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":22,\"token\":\"{s}\",\"cmd\":\"hello\"}}", .{c.token});
+    defer std.testing.allocator.free(hello);
+    try r.expectReply(hello, &.{"\"id\":22,\"ok\":true"});
+
+    try r.client.sendLine("{\"id\":23,\"cmd\":\"run\",\"source\":\".{ .max_frames = 100, .steps = .{ .{ .capture = .{ .frames = 100 } } } }\"}");
+    for (0..10) |_| {
+        if (c.state == .script and profiler.captureStatus() == .pending) break;
+        try r.frame();
+    }
+    try std.testing.expect(c.state == .script);
+    try std.testing.expect(profiler.captureStatus() == .pending);
+    const before = c.replied;
+    try r.client.sendLine("{\"id\":24,\"cmd\":\"cancel\"}");
+    try r.waitReplies(before, 2);
+    const original = (try r.client.line()).?;
+    const cancelled = (try r.client.line()).?;
+    try std.testing.expect(std.mem.indexOf(u8, original, "cancelled") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cancelled, "\"cancelled\":true") != null);
+    try std.testing.expect(c.state == .idle);
+    try std.testing.expect(profiler.captureStatus() == .idle);
+}
+
+test "a live script max_frames cancels its pending spike capture" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    const r = try Rig.create();
+    defer r.destroy();
+    profiler.cancelCapture();
+
+    try r.expectReply("{\"id\":25,\"cmd\":\"run\",\"source\":\".{ .max_frames = 1, .steps = .{ .{ .capture = .{ .spike = .{ .ms = 1000000 } } } } }\"}", &.{ "step 1 (capture)", "not finished after 1 frames" });
+    try std.testing.expect(profiler.captureStatus() == .idle);
+    try std.testing.expect(r.ctl().state == .idle);
+
+    _ = try profiler.startCapture(.{ .spike = .{ .ms = 1000000 } }, "artifacts/dtp", null);
+    try std.testing.expect(profiler.captureStatus() == .pending);
+    profiler.cancelCapture();
+    try std.testing.expect(profiler.captureStatus() == .idle);
+}
+
+test "deinit cancels a direct live capture" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    const r = try Rig.create();
+    defer r.destroy();
+    profiler.cancelCapture();
+    const c = r.ctl();
+    try r.client.sendLine("{\"id\":26,\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":100}");
+    for (0..10) |_| {
+        if (c.state == .capture) break;
+        try r.frame();
+    }
+    try std.testing.expect(c.state == .capture);
+    try std.testing.expect(profiler.captureStatus() == .pending);
+
+    r.agent.deinit();
+    try std.testing.expect(profiler.captureStatus() == .idle);
 }
 
 test "an unauthenticated connection is dropped after a while" {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sdl = @import("sdl");
+const profiler = @import("profile_timeline.zig");
 
 pub const Error = error{ InvalidPath, NotFound, TooLarge, Io };
 // In Zig 0.17.1, Threaded's blocking openFile, length, readPositionalAll and close
@@ -36,6 +37,8 @@ pub fn deinit() void {
 }
 
 pub fn read(a: std.mem.Allocator, rel_path: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
+    const zone = profiler.zone("host.assets.read");
+    defer zone.end();
     const source = try open(rel_path);
     defer source.close();
     const bytes = try a.alloc(u8, try source.length());

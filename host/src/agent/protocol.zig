@@ -78,6 +78,10 @@ pub const Request = struct {
     source: ?[]const u8 = null,
     action: ?[]const u8 = null,
     n: ?u32 = null,
+    /// `profile`: a frame window, capture spike threshold, and optional output basename.
+    ms: ?f64 = null,
+    before: ?u32 = null,
+    out: ?[]const u8 = null,
     depth: ?u32 = null,
     speed: ?f32 = null,
     /// `expect` of a performance budget.
@@ -193,6 +197,16 @@ test "a request parses without allocating from the heap and aliases its line" {
     try std.testing.expectEqualStrings("tap", env.cmd);
     try std.testing.expectEqualStrings("Shop/Claim", req.target.?.path.?);
     try std.testing.expect(@intFromPtr(req.target.?.path.?.ptr) >= @intFromPtr(line.ptr) and @intFromPtr(req.target.?.path.?.ptr) < @intFromPtr(line.ptr) + line.len);
+}
+
+test "profile capture fields parse additively" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const req = try parseRequest(arena.allocator(), "{\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":120,\"ms\":18.5,\"before\":30,\"out\":\"battle.gkprof\",\"future\":true}");
+    try std.testing.expectEqual(@as(?u32, 120), req.frames);
+    try std.testing.expectEqual(@as(?f64, 18.5), req.ms);
+    try std.testing.expectEqual(@as(?u32, 30), req.before);
+    try std.testing.expectEqualStrings("battle.gkprof", req.out.?);
 }
 
 test "every scripted command maps onto its step and is validated" {

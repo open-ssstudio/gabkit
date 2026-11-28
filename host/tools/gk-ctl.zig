@@ -17,7 +17,10 @@ const usage =
     \\  wait-frames N | wait-seconds S | wait-until visible|hidden|exists PATH [--timeout-frames N]
     \\  wait-until text PATH EQUALS | expect visible|not-visible|exists PATH | expect text PATH EQUALS
     \\  expect METRIC OP VALUE [--frames N] [--agg avg|max|p95|last]   a performance budget: expect frame_ms '<' 16.6, expect draws '<=' 100
-    \\  profile [N] | profile show|hide|toggle|gpu-sync-on|gpu-sync-off   the newest N frames of the frame profiler (default 30)
+    \\  profile [N | --frames N] | profile top [--frames N] | profile zones | profile spikes [--frames N]
+    \\  profile capture N [--out FILE] | profile capture-spike --ms T [--before K] [--out FILE]
+    \\  profile show|hide|toggle|gpu-sync-on|gpu-sync-off|gpu-split-on|gpu-split-off
+    \\  zones | spikes | capture N [--out FILE] | capture spike --ms T [--before K] [--out FILE]
     \\  query PATH | tree [PATH] [--depth N] | get NAME | call NAME [ARGS...] | call NAME --json '{...}' | log WORDS... | logs [N]
     \\  step N | speed X | record start PATH | record stop | run FLOW.zon
     \\  shot [FILE]         saves the PNG to FILE (here); --remote PATH has the game write it instead
@@ -67,8 +70,11 @@ fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
         } else return error.Usage;
     }
     if (i >= argv.len) return error.Usage;
-    const name = try normalize(arena, argv[i]);
-    const args = argv[i + 1 ..];
+    const raw_name = try normalize(arena, argv[i]);
+    const raw_args = argv[i + 1 ..];
+    const dispatched = dispatchProfile(raw_name, raw_args);
+    const name = dispatched.name;
+    const args = dispatched.args;
 
     if (std.mem.eql(u8, name, "wait-ready")) {
         var wait_s = timeout_s;
@@ -82,6 +88,9 @@ fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
     var save_to: ?[]const u8 = null;
     var wait: Wait = .{};
     try buildRequest(arena, io, name, args, &req.writer, &save_to, &wait);
+    // Capture commands normally add their expected run time (or use the long spike default), while an explicit
+    // --timeout is a hard bound for these open-ended operations.
+    if (timeout_set and (std.mem.eql(u8, name, "capture") or std.mem.eql(u8, name, "capture-spike"))) wait = .{};
     // A script has no known length: wait up to ten minutes for it unless told otherwise.
     const reply_s: u32 = if (wait.unbounded and !timeout_set) @max(timeout_s, 600) else timeout_s;
 
@@ -110,6 +119,22 @@ fn normalize(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
     const copy = try arena.dupe(u8, name);
     std.mem.replaceScalar(u8, copy, '_', '-');
     return copy;
+}
+
+const Dispatched = struct { name: []const u8, args: []const []const u8 };
+
+fn dispatchProfile(name: []const u8, args: []const []const u8) Dispatched {
+    if (args.len == 0) return .{ .name = name, .args = args };
+    if (std.mem.eql(u8, name, "capture") and std.mem.eql(u8, args[0], "spike"))
+        return .{ .name = "capture-spike", .args = args[1..] };
+    if (std.mem.eql(u8, name, "profile")) {
+        if (std.mem.eql(u8, args[0], "capture") and args.len > 1 and std.mem.eql(u8, args[1], "spike"))
+            return .{ .name = "capture-spike", .args = args[2..] };
+        for ([_][]const u8{ "zones", "spikes", "capture", "capture-spike" }) |subcommand| {
+            if (std.mem.eql(u8, args[0], subcommand)) return .{ .name = subcommand, .args = args[1..] };
+        }
+    }
+    return .{ .name = name, .args = args };
 }
 
 // Requests
@@ -200,7 +225,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try w.writeAll(argv[0]);
         return;
     }
-    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw")) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else name;
+    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw")) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else if (eql(u8, name, "zones") or eql(u8, name, "spikes") or eql(u8, name, "capture") or eql(u8, name, "capture-spike")) "profile" else name;
     try w.print("{{\"cmd\":\"{s}\"", .{cmd});
     if (eql(u8, name, "tap") or eql(u8, name, "long-press")) {
         const frames = try a.option("--frames");
@@ -261,17 +286,56 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try w.print(",\"seconds\":{d}", .{try number(argv[0])});
         wait.seconds = try number(argv[0]);
     } else if (eql(u8, name, "profile")) {
-        if (argv.len > 1) return error.Usage;
-        if (argv.len == 1) {
-            const arg = argv[0];
+        const frames = try a.option("--frames");
+        const r = a.rest();
+        if (r.len == 1 and eql(u8, r[0], "top")) {
+            try w.writeAll(",\"action\":\"top\"");
+            if (frames) |n| try w.print(",\"frames\":{d}", .{try count(u32, n)});
+        } else if (frames) |n| {
+            if (r.len != 0) return error.Usage;
+            try w.print(",\"frames\":{d}", .{try count(u32, n)});
+        } else if (r.len > 1) return error.Usage else if (r.len == 1) {
+            const arg = r[0];
             if (std.fmt.parseUnsigned(u32, arg, 10)) |n| {
                 try w.print(",\"n\":{d}", .{n});
             } else |_| {
-                const action: []const u8 = if (eql(u8, arg, "gpu-sync-on")) "gpu_sync_on" else if (eql(u8, arg, "gpu-sync-off")) "gpu_sync_off" else arg;
-                if (!(eql(u8, action, "show") or eql(u8, action, "hide") or eql(u8, action, "toggle") or eql(u8, action, "gpu_sync_on") or eql(u8, action, "gpu_sync_off"))) return error.Usage;
+                const action: []const u8 = if (eql(u8, arg, "gpu-sync-on")) "gpu_sync_on" else if (eql(u8, arg, "gpu-sync-off")) "gpu_sync_off" else if (eql(u8, arg, "gpu-split-on")) "gpu_split_on" else if (eql(u8, arg, "gpu-split-off")) "gpu_split_off" else arg;
+                if (!(eql(u8, action, "show") or eql(u8, action, "hide") or eql(u8, action, "toggle") or eql(u8, action, "gpu_sync_on") or eql(u8, action, "gpu_sync_off") or eql(u8, action, "gpu_split_on") or eql(u8, action, "gpu_split_off"))) return error.Usage;
                 try w.print(",\"action\":\"{s}\"", .{action});
             }
         }
+    } else if (eql(u8, name, "zones") or eql(u8, name, "spikes")) {
+        const frames = if (eql(u8, name, "spikes")) try a.option("--frames") else null;
+        if (a.rest().len != 0) return error.Usage;
+        try w.print(",\"action\":\"{s}\"", .{name});
+        if (frames) |n| try w.print(",\"frames\":{d}", .{try count(u32, n)});
+    } else if (eql(u8, name, "capture")) {
+        const out = try a.option("--out");
+        const r = a.rest();
+        if (r.len != 1) return error.Usage;
+        const frames = try count(u32, r[0]);
+        try w.writeAll(",\"action\":\"capture\"");
+        try w.print(",\"frames\":{d}", .{frames});
+        if (out) |path| {
+            try w.writeAll(",\"out\":");
+            try jsonString(w, path);
+        }
+        wait.frames = frames;
+    } else if (eql(u8, name, "capture-spike")) {
+        const ms = try a.option("--ms") orelse return error.Usage;
+        const before = try a.option("--before");
+        const out = try a.option("--out");
+        if (a.rest().len != 0) return error.Usage;
+        const threshold = try number(ms);
+        if (threshold <= 0) return error.Usage;
+        try w.writeAll(",\"action\":\"capture\"");
+        try w.print(",\"ms\":{d}", .{threshold});
+        if (before) |n| try w.print(",\"before\":{d}", .{try count(u32, n)});
+        if (out) |path| {
+            try w.writeAll(",\"out\":");
+            try jsonString(w, path);
+        }
+        wait.unbounded = true;
     } else if (eql(u8, name, "expect") and isBudget(argv)) {
         const frames = try a.option("--frames");
         const agg = try a.option("--agg");
@@ -388,6 +452,74 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         return error.Usage;
     } else if (argv.len != 0) return error.Usage;
     try w.writeByte('}');
+}
+
+test "gk-ctl builds profiler query and capture requests" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var read: Io.Writer.Allocating = .init(allocator);
+    var save_to: ?[]const u8 = null;
+    var wait: Wait = .{};
+    try buildRequest(allocator, io, "profile", &.{ "--frames", "90" }, &read.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"frames\":90}", read.written());
+
+    var top: Io.Writer.Allocating = .init(allocator);
+    wait = .{};
+    try buildRequest(allocator, io, "profile", &.{ "top", "--frames", "120" }, &top.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"top\",\"frames\":120}", top.written());
+
+    var zones: Io.Writer.Allocating = .init(allocator);
+    try buildRequest(allocator, io, "zones", &.{}, &zones.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"zones\"}", zones.written());
+
+    var spikes: Io.Writer.Allocating = .init(allocator);
+    try buildRequest(allocator, io, "spikes", &.{ "--frames", "45" }, &spikes.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"spikes\",\"frames\":45}", spikes.written());
+
+    var split: Io.Writer.Allocating = .init(allocator);
+    try buildRequest(allocator, io, "profile", &.{"gpu-split-on"}, &split.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"gpu_split_on\"}", split.written());
+
+    var count_capture: Io.Writer.Allocating = .init(allocator);
+    wait = .{};
+    try buildRequest(allocator, io, "capture", &.{ "120", "--out", "battle.gkprof" }, &count_capture.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":120,\"out\":\"battle.gkprof\"}", count_capture.written());
+    try std.testing.expectEqual(@as(u64, 120), wait.frames);
+
+    var spike: Io.Writer.Allocating = .init(allocator);
+    wait = .{};
+    try buildRequest(allocator, io, "capture-spike", &.{ "--ms", "19.5", "--before", "32", "--out", "spike.gkprof" }, &spike.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"capture\",\"ms\":19.5,\"before\":32,\"out\":\"spike.gkprof\"}", spike.written());
+    try std.testing.expect(wait.unbounded);
+}
+
+test "gk-ctl dispatches profiler subcommands before building requests" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dispatched = dispatchProfile("profile", &.{ "capture", "120", "--out", "horde.gkprof" });
+    try std.testing.expectEqualStrings("capture", dispatched.name);
+    var request: Io.Writer.Allocating = .init(allocator);
+    var save_to: ?[]const u8 = null;
+    var wait: Wait = .{};
+    try buildRequest(allocator, io, dispatched.name, dispatched.args, &request.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":120,\"out\":\"horde.gkprof\"}", request.written());
+
+    const zones = dispatchProfile("profile", &.{"zones"});
+    try std.testing.expectEqualStrings("zones", zones.name);
+    var query: Io.Writer.Allocating = .init(allocator);
+    try buildRequest(allocator, io, zones.name, zones.args, &query.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"zones\"}", query.written());
+
+    const spike_alias = dispatchProfile("capture", &.{ "spike", "--ms", "19.5", "--before", "32" });
+    try std.testing.expectEqualStrings("capture-spike", spike_alias.name);
+    var spike: Io.Writer.Allocating = .init(allocator);
+    try buildRequest(allocator, io, spike_alias.name, spike_alias.args, &spike.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"capture\",\"ms\":19.5,\"before\":32}", spike.written());
 }
 
 // push

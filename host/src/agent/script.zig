@@ -37,7 +37,9 @@ pub const WaitUntil = struct {
 /// fence_wait_ms, setup_ms, prepare_ms, staging_ms, acquire_ms, encode_ms, submit_ms, ticks, draws, vertices, quads,
 /// instances, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident, atlas_pages,
 /// material_switches, post_passes, light_passes, lights, lights_dropped, shadow_occluders_dropped, shadow_segments_dropped,
-/// command_buffers, submits, violations, and `scope:NAME` (a `profiler.scope` in milliseconds). Needs the profiler
+/// light_contributors_skipped, command_buffers, submits, violations, allocs,
+/// alloc_bytes, frees, free_bytes, `scope:NAME` (a `profiler.scope` in milliseconds), `zone:NAME` (zone time in ms),
+/// and `plot:NAME` (the latest plot value). Needs the profiler
 /// (`-Dprofiler`, on in Debug).
 pub const Budget = struct {
     metric: []const u8,
@@ -73,6 +75,8 @@ pub const Step = union(enum) {
     wait_until: WaitUntil,
     expect: Expect,
     shot: []const u8,
+    /// Capture a fixed number of frames or the frames around a frame-time spike.
+    capture: profiler.CaptureRequest,
     call: Call,
     log: []const u8,
     quit,
@@ -127,6 +131,7 @@ pub fn validate(script: Script) ?Problem {
                 .budget => |b| if (!profiler.enabled) "the profiler is not compiled in; build with -Dprofiler=true" else if (!profiler.knownMetric(b.metric)) "unknown budget metric (see script.Budget)" else if (!std.math.isFinite(b.value)) "budget value must be finite" else if (b.frames == 0 or b.frames > profiler.ring_len) "budget frames must be between 1 and 240" else null,
                 else => null,
             },
+            .capture => |request| captureProblem(request),
             .wait_until => |w| blk: {
                 const set = @as(u8, @intFromBool(w.visible != null)) + @intFromBool(w.hidden != null) +
                     @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null);
@@ -137,6 +142,14 @@ pub fn validate(script: Script) ?Problem {
         if (message) |m| return .{ .step = n, .message = m };
     }
     return null;
+}
+
+fn captureProblem(request: profiler.CaptureRequest) ?[]const u8 {
+    if (!profiler.enabled) return "the profiler is not compiled in; build with -Dprofiler=true";
+    return switch (request) {
+        .frames => |frames| if (frames == 0 or frames > profiler.max_capture_frames) "capture frames must be between 1 and 4096" else null,
+        .spike => |spike| if (!std.math.isFinite(spike.ms) or spike.ms <= 0) "capture spike ms must be finite and greater than 0" else if (spike.before > profiler.ring_len) "capture before must be at most 240" else null,
+    };
 }
 
 fn targetProblem(t: Target) ?[]const u8 {
@@ -206,6 +219,29 @@ test "hover and wheel steps parse and validate" {
     try std.testing.expect(validate(.{ .steps = &nan }) != null);
     const both = [_]Step{.{ .hover = .{ .path = "A", .x = 1 } }};
     try std.testing.expect(validate(.{ .steps = &both }) != null);
+}
+
+test "capture steps parse count and spike requests" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const parsed = try parseText(
+        \\.{ .steps = .{
+        \\    .{ .capture = .{ .frames = 120 } },
+        \\    .{ .capture = .{ .spike = .{ .ms = 18.5, .before = 30 } } },
+        \\} }
+    , &diagnostics, arena.allocator());
+    try std.testing.expectEqual(@as(u32, 120), parsed.steps[0].capture.frames);
+    try std.testing.expectEqual(@as(f64, 18.5), parsed.steps[1].capture.spike.ms);
+    try std.testing.expectEqual(@as(u32, 30), parsed.steps[1].capture.spike.before);
+    try std.testing.expectEqual(if (profiler.enabled) @as(?Problem, null) else @as(?Problem, .{ .step = 1, .message = "the profiler is not compiled in; build with -Dprofiler=true" }), validate(parsed));
+
+    for ([_]Step{
+        .{ .capture = .{ .frames = 0 } },
+        .{ .capture = .{ .frames = 4097 } },
+        .{ .capture = .{ .spike = .{ .ms = 0 } } },
+        .{ .capture = .{ .spike = .{ .ms = 12, .before = 241 } } },
+    }) |step| try std.testing.expect(validate(.{ .steps = &.{step} }) != null);
 }
 
 test "a syntax or type error reports the line and column" {

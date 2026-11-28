@@ -84,6 +84,25 @@ const Game = struct {
     pub fn frame(game: *Game, ctx: *host.app.Context, _: f32) !void {
         game.frames += 1;
         if (game.frames == warmup) game.baseline = Memory.sample();
+        if (host.profiler.enabled) switch (game.frames) {
+            warmup + 1 => {
+                const zone = host.profiler.scope("test.game-allocation");
+                defer zone.end();
+                const memory = try ctx.gpa.alloc(u8, 73);
+                ctx.gpa.free(memory);
+            },
+            warmup + 2 => {
+                const previous = host.profiler.global.recent(0).?;
+                if (previous.allocs != 1 or previous.alloc_bytes != 73 or previous.frees != 1 or
+                    previous.free_bytes != 73 or !previous.alloc_violation) return error.GameAllocationMissing;
+            },
+            warmup + 3 => {
+                const previous = host.profiler.global.recent(0).?;
+                if (previous.allocs != 0 or previous.alloc_bytes != 0 or previous.alloc_violation)
+                    return error.QuietGameFrameAllocated;
+            },
+            else => {},
+        };
         if (game.frames != warmup + measured) return;
         const delta = Memory.sample().diff(game.baseline);
         std.debug.print("SDL callback shell over {d} warm frames: {d} allocation calls, {d} requested bytes\n", .{ measured, delta.calls, delta.bytes });

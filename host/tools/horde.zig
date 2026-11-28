@@ -139,11 +139,11 @@ const Options = struct {
     seconds: f32 = 10,
     seconds_explicit: bool = false,
 
-    fn parse(args: []const [:0]const u8) !Options {
+    fn parse(args: []const [*c]u8) !Options {
         var o: Options = .{};
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
-            const arg = args[i];
+            const arg = std.mem.span(args[i]);
             if (std.mem.eql(u8, arg, "--check")) {
                 o.action = .check;
             } else if (std.mem.eql(u8, arg, "--legacy")) {
@@ -151,7 +151,7 @@ const Options = struct {
             } else if (std.mem.eql(u8, arg, "--post")) {
                 o.mode.post = true;
                 if (i + 1 < args.len) {
-                    if (std.meta.stringToEnum(gpu.PostQuality, args[i + 1])) |tier| {
+                    if (std.meta.stringToEnum(gpu.PostQuality, std.mem.span(args[i + 1]))) |tier| {
                         o.mode.post_tier = tier;
                         i += 1;
                     }
@@ -159,7 +159,7 @@ const Options = struct {
             } else if (std.mem.eql(u8, arg, "--lights")) {
                 o.mode.lights = true;
                 if (i + 1 < args.len) {
-                    if (std.meta.stringToEnum(gpu.LightQuality, args[i + 1])) |tier| {
+                    if (std.meta.stringToEnum(gpu.LightQuality, std.mem.span(args[i + 1]))) |tier| {
                         o.mode.lights_tier = tier;
                         i += 1;
                     }
@@ -173,21 +173,21 @@ const Options = struct {
             } else if (std.mem.eql(u8, arg, "--count")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
-                o.count = try std.fmt.parseInt(usize, args[i], 10);
+                o.count = try std.fmt.parseInt(usize, std.mem.span(args[i]), 10);
                 o.count_explicit = true;
             } else if (std.mem.eql(u8, arg, "--seconds")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
-                o.seconds = try std.fmt.parseFloat(f32, args[i]);
+                o.seconds = try std.fmt.parseFloat(f32, std.mem.span(args[i]));
                 o.seconds_explicit = true;
             } else if (std.mem.eql(u8, arg, "--video")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
-                o.action = .{ .video = args[i] };
+                o.action = .{ .video = std.mem.span(args[i]) };
             } else if (std.mem.eql(u8, arg, "--shot")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
-                o.action = .{ .shot = args[i] };
+                o.action = .{ .shot = std.mem.span(args[i]) };
             } else return error.InvalidArguments;
         }
         if (o.count == 0) return error.InvalidArguments;
@@ -1203,7 +1203,7 @@ const Window = struct {
     demo: Demo = undefined,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
-        w.demo = try Demo.init(window_init.gpa, window_init.io, ctx.device, window_opts.count, window_opts.mode, true, true);
+        w.demo = try Demo.init(ctx.gpa, window_init.io, ctx.device, window_opts.count, window_opts.mode, true, true);
     }
 
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
@@ -1239,6 +1239,7 @@ const Window = struct {
 
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {
         w.demo.hudTick();
+        host.profiler.plot("enemies", w.demo.count);
         const t = cpuTime();
         w.demo.stats = w.demo.renderWindow(ctx) catch |err| {
             if (err == error.SwapchainUnavailable) return;
@@ -1263,7 +1264,14 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return;
     }
-    const opts = Options.parse(args[1..]) catch |err| {
+    const argv = try a.allocSentinel([*c]u8, args.len, null);
+    for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
+    var bad_flag: []const u8 = "";
+    const parsed = host.agent.flags.parse(try a.dupe([*c]u8, argv), &bad_flag) catch |err| {
+        std.debug.print("invalid host flag: {s}\n", .{bad_flag});
+        return err;
+    };
+    const opts = Options.parse(parsed.rest[1..]) catch |err| {
         std.debug.print("{s}", .{usage});
         return err;
     };
@@ -1277,8 +1285,6 @@ pub fn main(init: std.process.Init) !void {
         .window => {
             window_init = init;
             window_opts = opts;
-            const argv = try a.allocSentinel([*c]u8, args.len, null);
-            for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
             const rc = host.app.Callbacks(Window).run(@intCast(argv.len), argv.ptr);
             if (rc != 0) return error.WindowFailed;
         },
