@@ -37,6 +37,9 @@ pub const Config = struct {
     /// consumed. 0, the default, leaves every key to the game (`gk-ctl profile show` still works): a game that draws
     /// the overlay opts in, for example with `sdl.SDLK_F3`.
     profiler_key: sdl.SDL_Keycode = 0,
+    profiler: host.profiler.Config = .{},
+    /// Override the game allocator. Debug defaults to a checked allocator and other builds use libc.
+    gpa: ?std.mem.Allocator = null,
     input_policy: input.Config = .{
         .max_tap_distance = 12,
         .max_tap_time = 0.35,
@@ -512,6 +515,10 @@ pub fn Callbacks(comptime Game: type) type {
     return struct {
         const State = struct {
             game: Game = undefined,
+            debug_gpa: if (builtin.mode == .debug) std.heap.DebugAllocator(.{}) else void =
+                if (builtin.mode == .debug) .init else {},
+            counting_gpa: if (host.profiler.enabled) host.profiler.CountingAllocator else void =
+                if (host.profiler.enabled) .{ .backing = std.heap.c_allocator } else {},
             ctx: Context,
             clock: Clock,
             life: Lifecycle = .{},
@@ -559,7 +566,8 @@ pub fn Callbacks(comptime Game: type) type {
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
             if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | config.init_flags)) return error.SdlInit;
-            host.profiler.prepareMainThread();
+            try host.profiler.init(config.profiler);
+            errdefer host.profiler.deinit();
             try host.assets.init(config.asset_root);
             // A headless run on macOS uses a real (Cocoa) window: hide it, and keep one pixel per point so scripted
             // coordinates and layouts match the offscreen driver on other platforms (a Retina window would double them).
@@ -603,6 +611,14 @@ pub fn Callbacks(comptime Game: type) type {
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
             };
+            const backing = config.gpa orelse if (builtin.mode == .debug) state.debug_gpa.allocator() else a;
+            errdefer if (builtin.mode == .debug and config.gpa == null) {
+                _ = state.debug_gpa.deinit();
+            };
+            if (host.profiler.enabled) {
+                state.counting_gpa = .{ .backing = backing };
+                state.ctx.gpa = state.counting_gpa.allocator();
+            } else state.ctx.gpa = backing;
             errdefer state.ctx.agent.deinit();
             if (parsed.flags.listen) |port| {
                 try state.ctx.agent.listen(port, config.app_name orelse config.title);
@@ -662,14 +678,7 @@ pub fn Callbacks(comptime Game: type) type {
             const now = sdl.SDL_GetTicksNS();
             // A fixed step runs one tick per frame and tells time by frame count, so a run is the same on any machine.
             const fixed = ctx.agent.fixed_hz;
-            var ticks: u8 = 1;
-            var alpha: f32 = 0;
-            if (fixed == null) {
-                // Live control may run the clock fast or slow; it is the real time otherwise.
-                const step = state.clock.advance(ctx.agent.clockNs(now));
-                ticks = step.ticks;
-                alpha = step.alpha;
-            }
+            const clock_now = if (fixed == null) ctx.agent.clockNs(now) else 0;
             const dt = 1 / @as(f32, @floatFromInt(fixed orelse state.clock.hz));
             const time = if (fixed != null) seconds(ctx.agent.timeNs()) else seconds(now -| ctx.origin);
             if (ctx.agent.on) {
@@ -679,17 +688,30 @@ pub fn Callbacks(comptime Game: type) type {
                 for (ctx.agent.pump()) |scripted| try deliverAgent(state, scripted);
                 if (ctx.agent.finished()) ctx.stop = true;
                 if (ctx.stop) return;
-                // Paused, or running at another speed, under live control.
-                ticks = ctx.agent.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
+                // A scripted capture waits for publication without consuming simulation frames.
+                if (host.profiler.enabled and ctx.agent.capture_waiting) {
+                    sdl.SDL_Delay(1);
+                    return;
+                }
             }
+            var ticks: u8 = 1;
+            var alpha: f32 = 0;
+            if (fixed == null) {
+                // Live control may run the clock fast or slow; it is the real time otherwise.
+                const step = state.clock.advance(clock_now);
+                ticks = step.ticks;
+                alpha = step.alpha;
+            }
+            // Paused, or running at another speed, under live control.
+            if (ctx.agent.on) ticks = ctx.agent.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
             try pollLongPress(state, time);
             if (ctx.stop) return;
             {
-                host.profiler.global.beginFrame();
-                defer host.profiler.global.endFrame();
+                if (host.profiler.enabled) host.profiler.global.beginFrame();
+                defer if (host.profiler.enabled) host.profiler.global.endFrame();
                 const frame_zone = host.profiler.zone("frame");
                 defer frame_zone.end();
-                host.profiler.global.setTicks(ticks);
+                if (host.profiler.enabled) host.profiler.global.setTicks(ticks);
                 for (0..ticks) |_| {
                     const tick_zone = host.profiler.zone("frame.tick");
                     defer tick_zone.end();
@@ -1031,6 +1053,8 @@ pub fn Callbacks(comptime Game: type) type {
                 ctx.device.deinit();
                 sdl.SDL_DestroyWindow(ctx.window);
                 sdl.SDL_DestroyMutex(state.deferred.mutex);
+                host.profiler.deinit();
+                if (builtin.mode == .debug and Game.config.gpa == null) _ = state.debug_gpa.deinit();
                 std.heap.c_allocator.destroy(state);
             }
             host.assets.deinit();
@@ -1829,4 +1853,36 @@ test "a recording stores the tracker's classification of real presses" {
     try std.testing.expect(steps[0] == .tap);
     try std.testing.expect(steps[steps.len - 1] == .drag);
     try std.testing.expectEqual(@as(u32, 3), steps[steps.len - 1].drag.frames);
+}
+
+test "allocations in an event handler are charged to the next frame" {
+    if (!host.profiler.enabled) return error.SkipZigTest;
+    const Game = struct {
+        pub const config: Config = .{ .title = "Event allocations" };
+        pub fn event(_: *@This(), ctx: *Context, e: Event) !void {
+            if (e != .back) return;
+            const bytes = try ctx.gpa.alloc(u8, 73);
+            ctx.gpa.free(bytes);
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Game) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    host.profiler.deinit();
+    defer host.profiler.deinit();
+    rig.fixedStep(60);
+    rig.frames(1);
+    var e: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_AC_BACK } };
+    try std.testing.expectEqual(@as(sdl.SDL_AppResult, sdl.SDL_APP_CONTINUE), Callbacks(Game).event(&rig.state, &e));
+    rig.frames(1);
+    const f = host.profiler.global.recent(0).?;
+    try std.testing.expectEqual(@as(u64, 1), f.allocs);
+    try std.testing.expectEqual(@as(u64, 73), f.alloc_bytes);
+    try std.testing.expectEqual(@as(u64, 1), f.frees);
+    try std.testing.expectEqual(@as(u64, 73), f.free_bytes);
+    try std.testing.expect(f.alloc_violation);
+    rig.frames(1);
+    try std.testing.expect(!host.profiler.global.recent(0).?.alloc_violation);
 }

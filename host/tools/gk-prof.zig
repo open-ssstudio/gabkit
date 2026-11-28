@@ -3,7 +3,7 @@ const std = @import("std");
 const capture = @import("profile_capture");
 
 const Io = std.Io;
-const max_capture_bytes = 256 * 1024 * 1024;
+const max_capture_bytes = capture.max_file_bytes;
 const usage =
     \\usage: gk-prof export FILE --chrome OUT.json
     \\       gk-prof summary FILE [--frames FIRST..LAST]

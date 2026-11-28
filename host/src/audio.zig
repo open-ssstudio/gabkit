@@ -605,6 +605,7 @@ const Core = struct {
     }
 
     fn deinit(self: *Core, allocator: Allocator) void {
+        self.profile.deinit();
         for (self.clips[0..self.clip_count.load(.monotonic)]) |clip| allocator.free(clip.frames);
         for (self.streams) |*slot| {
             if (slot.phase.load(.monotonic) != .free) slot.release(allocator);
@@ -2231,6 +2232,15 @@ test "threaded callback drains commands while the producer publishes clips" {
             return true;
         }
 
+        fn drainAudioZones() usize {
+            const frame = profiler.collect(0, profiler.nowNs());
+            var zones: usize = 0;
+            for (frame.slice()) |record| {
+                if (std.mem.eql(u8, profiler.threadName(record.thread), "audio")) zones += 1;
+            }
+            return zones;
+        }
+
         fn consume(self: *@This()) void {
             while (!self.done.load(.acquire)) self.mixer.render(32, self, write);
             self.mixer.render(fade_frames + chunk_frames + 1, self, write);
@@ -2245,14 +2255,18 @@ test "threaded callback drains commands while the producer publishes clips" {
         .core = try Core.init(allocator, .{ .voices = 8, .clips = clip_capacity, .buses = 2 }),
         .stream = undefined,
     };
+    defer if (@import("host_options").profiler) profiler.deinitMain();
     defer mixer.core.deinit(allocator);
     mixer.core.profile = .init();
+    if (@import("host_options").profiler) profiler.prepareMain();
+    var drained_audio_zones: usize = 0;
     var stress: Stress = .{ .mixer = &mixer };
     const consumer = try std.Thread.spawn(.{}, Stress.consume, .{&stress});
     {
         defer consumer.join();
         defer stress.done.store(true, .release);
         for (0..clip_capacity - 1) |i| {
+            if (@import("host_options").profiler) drained_audio_zones += Stress.drainAudioZones();
             const bus = i % 2;
             const clip = try testClip(&mixer.core, allocator, &.{.{ 0.125, -0.125 }}, .{ .bus = bus });
             _ = mixer.setMasterDb(if (bus == 0) -6 else 0);
@@ -2268,6 +2282,14 @@ test "threaded callback drains commands while the producer publishes clips" {
         _ = mixer.setMasterDb(0);
         while (!mixer.stopAll()) std.atomic.spinLoopHint();
         while ((try mixer.play(final, .{ .loop = true })) == null) std.atomic.spinLoopHint();
+        if (@import("host_options").profiler) {
+            for (0..10_000) |_| {
+                if (drained_audio_zones != 0) break;
+                std.Thread.yield() catch {};
+                drained_audio_zones += Stress.drainAudioZones();
+            }
+            try std.testing.expect(drained_audio_zones > 0);
+        }
     }
     try std.testing.expect(stress.saw_final);
     try std.testing.expect(stress.chunks >= 2);

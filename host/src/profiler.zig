@@ -10,8 +10,10 @@ const data = @import("profile_capture.zig");
 const profile_writer = @import("profile_writer.zig");
 
 pub const enabled = @import("host_options").profiler;
-/// Frames kept (four seconds at 60 Hz).
+/// Maximum configured frames kept (four seconds at 60 Hz).
 pub const ring_len = timeline.history_len;
+pub const Config = timeline.Config;
+var config: Config = .{};
 /// Distinct scope names per frame; more are counted in `scopes_dropped` and not timed.
 pub const max_scopes = 24;
 
@@ -120,16 +122,12 @@ pub const PresentSample = struct {
 pub const Scoped = if (enabled) struct {
     span: timeline.Span = .{},
     legacy_name: ?[]const u8 = null,
-    legacy_start: ?u64 = null,
+    start: u64 = 0,
 
     pub inline fn end(s: Scoped) void {
         const elapsed = timeline.endSpan(s.span);
         if (s.legacy_name) |name| {
-            if (elapsed) |ns| {
-                global.addScope(name, ns);
-            } else if (s.legacy_start) |start| {
-                if (timeline.mainActive()) global.addScope(name, nowNs() -| start);
-            }
+            if (timeline.mainActive()) global.addScope(name, s.span.labelId(), elapsed orelse timeline.nowNs() -| s.start);
         }
     }
 } else struct {
@@ -142,8 +140,8 @@ pub inline fn scope(name: []const u8) Scoped {
     const span = timeline.begin(name);
     return .{
         .span = span,
-        .legacy_name = name,
-        .legacy_start = if (!span.valid() and timeline.mainActive()) nowNs() else null,
+        .legacy_name = if (timeline.mainThread()) name else null,
+        .start = if (span.valid()) span.start_ns else timeline.nowNs(),
     };
 }
 
@@ -160,8 +158,50 @@ pub inline fn registerThread(name: []const u8) void {
     if (enabled) timeline.registerThread(name);
 }
 
+/// Release a worker's ring after its last profiling operation, including implicit registration.
+pub inline fn unregisterThread() void {
+    if (enabled) timeline.unregisterThread();
+}
+
+/// Prepare storage before game callbacks or workers start. Run on the frame thread.
+pub fn init(options: Config) !void {
+    if (!enabled) return;
+    try options.validate();
+    const ring = try std.heap.page_allocator.alloc(FrameStats, options.history_frames);
+    errdefer std.heap.page_allocator.free(ring);
+    const new_overlay = if (overlay_state == null) try createOverlay() else null;
+    errdefer if (new_overlay) |state| std.heap.page_allocator.destroy(state);
+    try timeline.prepareMainWith(options);
+    if (new_overlay) |state| overlay_state = state;
+    std.heap.page_allocator.free(global.ring);
+    global = .{ .ring = ring, .overlay = global.overlay, .gpu_sync = global.gpu_sync, .gpu_split = global.gpu_split };
+    config = options;
+}
+
+pub fn deinit() void {
+    if (!enabled) return;
+    if (capture.armed) cancelCapture();
+    capture.join();
+    global.deinit();
+    if (overlay_state) |state| std.heap.page_allocator.destroy(state);
+    overlay_state = null;
+    timeline.deinitMain();
+    config = .{};
+}
+
 pub fn prepareMainThread() void {
-    if (enabled) timeline.prepareMain();
+    if (!enabled) return;
+    timeline.prepareMain();
+    if (overlay_state == null) overlay_state = createOverlay() catch null;
+    if (global.ring.len == 0) {
+        global.ring = std.heap.page_allocator.alloc(FrameStats, config.history_frames) catch return;
+    }
+}
+
+fn createOverlay() !*Overlay {
+    const state = try std.heap.page_allocator.create(Overlay);
+    state.len = 0;
+    return state;
 }
 
 pub inline fn mark(name: []const u8) void {
@@ -332,7 +372,8 @@ pub fn metricValue(f: *const FrameStats, name: []const u8) ?f64 {
 }
 
 pub const Profiler = struct {
-    ring: [if (enabled) ring_len else 0]FrameStats = undefined,
+    ring: []FrameStats = &.{},
+    scope_slots: [if (enabled) timeline.max_names else 0]u8 = @splat(0),
     /// Frames finished so far; the newest is `ring[(finished - 1) % ring_len]`.
     finished: u64 = 0,
     cur: FrameStats = .{},
@@ -348,20 +389,40 @@ pub const Profiler = struct {
     /// Experimental pass group timings. Requires gpu_sync.
     gpu_split: bool = false,
 
-    /// Start of the game's callbacks for one frame.
-    pub fn beginFrame(p: *Profiler) void {
+    pub fn deinit(p: *Profiler) void {
         if (!enabled) return;
+        std.heap.page_allocator.free(p.ring);
+        p.* = .{};
+    }
+
+    /// Start of the game's callbacks for one frame.
+    pub inline fn beginFrame(p: *Profiler) void {
+        if (enabled) p.beginEnabledFrame();
+    }
+
+    fn beginEnabledFrame(p: *Profiler) void {
+        if (p.ring.len == 0) {
+            if (p == &global) {
+                prepareMainThread();
+                if (p.ring.len == 0) return;
+            } else {
+                p.ring = std.heap.page_allocator.alloc(FrameStats, ring_len) catch return;
+            }
+        }
         const now = timeline.nowNs();
         p.cur = .{ .index = p.finished, .start_ns = now };
         p.cur.frame_ns = if (p.prev_start == 0) 0 else now -| p.prev_start;
         p.prev_start = now;
         p.frame_start = now;
         p.base = dev.counters;
-        if (p == &global) timeline.beginMain();
+        if (p == &global) {
+            timeline.beginMain();
+            @memset(&p.scope_slots, 0);
+        }
         p.in_frame = true;
     }
 
-    pub fn setTicks(p: *Profiler, ticks: u32) void {
+    pub inline fn setTicks(p: *Profiler, ticks: u32) void {
         if (enabled) p.cur.ticks = ticks;
     }
 
@@ -395,8 +456,12 @@ pub const Profiler = struct {
     }
 
     /// End of the game's callbacks: folds the GPU counters in and pushes the frame into the ring.
-    pub fn endFrame(p: *Profiler) void {
-        if (!enabled or !p.in_frame) return;
+    pub inline fn endFrame(p: *Profiler) void {
+        if (enabled) p.endEnabledFrame();
+    }
+
+    fn endEnabledFrame(p: *Profiler) void {
+        if (!p.in_frame) return;
         p.in_frame = false;
         const now = dev.counters;
         const f = &p.cur;
@@ -422,24 +487,32 @@ pub const Profiler = struct {
             f.alloc_violation = p.finished != 0 and f.allocs != 0;
             f.zones_dropped = frame.dropped;
             f.has_timeline = true;
-            if (capture.status == .pending) advanceCapture(p, frame.slice()) catch |err| {
-                capture.status = .failed;
-                std.log.warn("profiler capture: {s}", .{@errorName(err)});
-            };
+            if (capture.armed) advanceCapture(p, frame.slice());
             timeline.keep(p.finished);
         }
-        p.ring[p.finished % ring_len] = f.*;
+        p.ring[p.finished % p.ring.len] = f.*;
         p.finished += 1;
     }
 
-    fn addScope(p: *Profiler, name: []const u8, ns: u64) void {
-        if (!p.in_frame) return;
+    inline fn addScope(p: *Profiler, name: []const u8, id: ?u16, ns: u64) void {
         const f = &p.cur;
-        for (f.scopes[0..f.scope_count]) |*s| {
-            if (s.name.ptr == name.ptr and s.name.len == name.len or std.mem.eql(u8, s.name, name)) {
-                s.ns += ns;
-                s.calls += 1;
+        if (id) |interned| {
+            const slot = &p.scope_slots[interned];
+            if (slot.* != 0) {
+                const s = &f.scopes[slot.* - 1];
+                s.ns +|= ns;
+                s.calls +|= 1;
                 return;
+            }
+            if (f.scope_count < max_scopes) slot.* = f.scope_count + 1;
+        } else {
+            // A rejected timeline label can still feed an existing flat budget.
+            for (f.scopes[0..f.scope_count]) |*s| {
+                if (std.mem.eql(u8, s.name, name)) {
+                    s.ns +|= ns;
+                    s.calls +|= 1;
+                    return;
+                }
             }
         }
         if (f.scope_count == max_scopes) {
@@ -453,13 +526,13 @@ pub const Profiler = struct {
     /// Frames available, at most `ring_len`.
     pub fn count(p: *const Profiler) usize {
         if (!enabled) return 0;
-        return @intCast(@min(p.finished, ring_len));
+        return @intCast(@min(p.finished, p.ring.len));
     }
 
     /// The `i`th newest finished frame (0 is the latest).
     pub fn recent(p: *const Profiler, i: usize) ?*const FrameStats {
         if (!enabled or i >= p.count()) return null;
-        return &p.ring[(p.finished - 1 - i) % ring_len];
+        return &p.ring[(p.finished - 1 - i) % p.ring.len];
     }
 
     /// `agg` of `metric` over the newest `frames` finished frames; null for an unknown metric or no finished frame.
@@ -705,13 +778,18 @@ fn size(buf: []u8, bytes: u64) []const u8 {
     return (if (bytes >= 1 << 20) std.fmt.bufPrint(buf, "{d:.1}M", .{f / (1 << 20)}) else if (bytes >= 1 << 10) std.fmt.bufPrint(buf, "{d:.0}K", .{f / (1 << 10)}) else std.fmt.bufPrint(buf, "{d}", .{bytes})) catch "";
 }
 
-var overlay_state: Overlay = .{};
+var overlay_state: ?*Overlay = null;
 
 /// The overlay's quads while it is shown (F3, `gk-ctl profile show`), else none: append it to the frame's layers as
 /// `.{ .world = host.profiler.overlay(8, 8, 2) }`, last so it covers the scene.
-pub fn overlay(x: f32, y: f32, scale: f32) []const batch.World {
+pub inline fn overlay(x: f32, y: f32, scale: f32) []const batch.World {
     if (!enabled or !global.overlay) return &.{};
-    return overlay_state.build(&global, x, y, scale);
+    return buildOverlay(x, y, scale);
+}
+
+fn buildOverlay(x: f32, y: f32, scale: f32) []const batch.World {
+    const state = overlay_state orelse return &.{};
+    return state.build(&global, x, y, scale);
 }
 
 /// The profiler the host drives (around every game frame) and the drawer reports to.
@@ -776,7 +854,11 @@ pub const CaptureHandle = struct {
     generation: u64,
 
     pub fn status(handle: CaptureHandle) profile_writer.Status {
-        return if (enabled and handle.generation == capture.generation) capture.status else .idle;
+        return if (enabled and handle.generation == capture.generation) capture.status() else .idle;
+    }
+
+    pub fn submitted(handle: CaptureHandle) bool {
+        return enabled and handle.generation == capture.generation and !capture.armed;
     }
 
     pub fn cancel(handle: CaptureHandle) void {
@@ -786,16 +868,17 @@ pub const CaptureHandle = struct {
 
 pub fn startCapture(request: CaptureRequest, out_dir: []const u8, basename: ?[]const u8) !CaptureHandle {
     if (!enabled) return error.ProfilerDisabled;
-    const path = try capture.requestFile(request, out_dir, basename, global.finished);
+    if (global.in_frame) return error.CaptureInFrame;
+    const path = try capture.requestFile(request, out_dir, basename, global.finished, config);
     return .{ .path = path, .generation = capture.generation };
 }
 
 pub fn cancelCapture() void {
-    if (enabled and capture.status == .pending) capture.status = .idle;
+    if (enabled) capture.cancel();
 }
 
 pub fn captureStatus() profile_writer.Status {
-    return if (enabled) capture.status else .idle;
+    return if (enabled) capture.status() else .idle;
 }
 
 fn capturedFrame(frame: *const FrameStats, events: []const data.Event) data.Frame {
@@ -807,7 +890,7 @@ fn capturedFrame(frame: *const FrameStats, events: []const data.Event) data.Fram
     return .{ .index = frame.index, .start_ns = frame.start_ns, .counters = counters, .events = events };
 }
 
-fn advanceCapture(p: *const Profiler, events: []const data.Event) !void {
+fn advanceCapture(p: *const Profiler, events: []const data.Event) void {
     switch (capture.request) {
         .frames => {},
         .spike => |spike| {
@@ -816,21 +899,21 @@ fn advanceCapture(p: *const Profiler, events: []const data.Event) !void {
             while (remaining != 0) {
                 remaining -= 1;
                 const frame = p.recent(remaining).?;
-                try capture.add(capturedFrame(frame, timeline.recent(frame.index).slice()));
+                if (!capture.add(capturedFrame(frame, timeline.recent(frame.index).slice()))) return;
             }
         },
     }
-    try capture.add(capturedFrame(&p.cur, events));
+    if (!capture.add(capturedFrame(&p.cur, events))) return;
     switch (capture.request) {
-        .frames => |count| if (capture.written == count) try capture.commit(),
-        .spike => try capture.commit(),
+        .frames => |count| if (capture.written == count) capture.submit(),
+        .spike => capture.submit(),
     }
 }
 
 pub const Query = enum { top, zones, spikes };
 
 /// Writes the live-query payload as a JSON object body.
-pub fn writeQuery(w: *std.Io.Writer, query: Query, frames: usize) std.Io.Writer.Error!void {
+pub fn writeQuery(w: *std.Io.Writer, query: Query, frames: usize, spike_ms: f64) std.Io.Writer.Error!void {
     if (!enabled) return;
     const n = @min(frames, global.count());
     switch (query) {
@@ -862,11 +945,11 @@ pub fn writeQuery(w: *std.Io.Writer, query: Query, frames: usize) std.Io.Writer.
             try w.print("],\"truncated\":{}", .{truncated});
         },
         .spikes => {
-            try w.writeAll("\"threshold_ms\":16.6,\"spikes\":[");
+            try w.print("\"threshold_ms\":{d},\"spikes\":[", .{spike_ms});
             var first = true;
             for (0..n) |i| {
                 const frame = global.recent(i).?;
-                if (ms(frame.frame_ns) <= 16.6) continue;
+                if (ms(frame.frame_ns) <= spike_ms) continue;
                 if (!first) try w.writeByte(',');
                 first = false;
                 try std.json.Stringify.value(.{ .i = frame.index, .frame_ms = ms(frame.frame_ns), .allocs = frame.allocs }, .{}, w);
@@ -930,7 +1013,9 @@ fn writeQueryRow(w: *std.Io.Writer, written: *usize, row: anytype) std.Io.Writer
 
 test "scopes, counters and the ring" {
     if (!enabled) return error.SkipZigTest;
+    defer deinit();
     var p: Profiler = .{};
+    defer p.deinit();
     for (0..ring_len + 10) |i| {
         p.beginFrame();
         const s = scope("sim");
@@ -962,7 +1047,8 @@ test "scopes, counters and the ring" {
 
 test "scope times add up inside a frame" {
     if (!enabled) return error.SkipZigTest;
-    global = .{};
+    deinit();
+    defer deinit();
     global.beginFrame();
     for (0..3) |_| {
         const s = scope("a");
@@ -976,12 +1062,12 @@ test "scope times add up inside a frame" {
     try std.testing.expectEqual(@as(u32, 3), f.scopes[0].calls);
     try std.testing.expectEqualStrings("b", f.scopes[1].name);
     try std.testing.expect(metricValue(f, "scope:a").? >= 0);
-    global = .{};
 }
 
 test "nested zones keep time, lane and depth" {
     if (!enabled) return error.SkipZigTest;
-    global = .{};
+    deinit();
+    defer deinit();
     global.beginFrame();
     const parent = scope("quote\"and\\slash");
     const child = scope("child");
@@ -1003,11 +1089,13 @@ test "nested zones keep time, lane and depth" {
 
 test "thread rings retain worker zones with overflow reported" {
     if (!enabled) return error.SkipZigTest;
-    global = .{};
+    deinit();
+    defer deinit();
     global.beginFrame();
     const Worker = struct {
         fn run() void {
             registerThread("worker-test");
+            defer unregisterThread();
             for (0..timeline.queue_len + 4) |_| scope("work").end();
         }
     };
@@ -1028,7 +1116,8 @@ test "thread rings retain worker zones with overflow reported" {
 
 test "ctx allocator counts a warm game frame and a quiet frame" {
     if (!enabled) return error.SkipZigTest;
-    global = .{};
+    deinit();
+    defer deinit();
     global.beginFrame();
     global.endFrame();
     global.beginFrame();
@@ -1056,15 +1145,19 @@ test "ctx allocator counts a warm game frame and a quiet frame" {
 
 test "worker allocations between frames count at the next boundary" {
     if (!enabled) return error.SkipZigTest;
-    global = .{};
+    deinit();
+    defer deinit();
     global.beginFrame();
     global.endFrame();
     const Worker = struct {
         fn run() void {
             registerThread("memory-worker");
+            defer unregisterThread();
             const a = gameAllocator();
-            const bytes = a.alloc(u8, 27) catch @panic("test allocation failed");
-            a.free(bytes);
+            for (0..10_000) |_| {
+                const bytes = a.alloc(u8, 27) catch @panic("test allocation failed");
+                a.free(bytes);
+            }
         }
     };
     const thread = try std.Thread.spawn(.{}, Worker.run, .{});
@@ -1072,17 +1165,20 @@ test "worker allocations between frames count at the next boundary" {
     global.beginFrame();
     global.endFrame();
     const frame = global.recent(0).?;
-    try std.testing.expectEqual(@as(u64, 1), frame.allocs);
-    try std.testing.expectEqual(@as(u64, 27), frame.alloc_bytes);
-    try std.testing.expectEqual(@as(u64, 1), frame.frees);
+    try std.testing.expectEqual(@as(u64, 10_000), frame.allocs);
+    try std.testing.expectEqual(@as(u64, 270_000), frame.alloc_bytes);
+    try std.testing.expectEqual(@as(u64, 10_000), frame.frees);
+    try std.testing.expectEqual(@as(u64, 270_000), frame.free_bytes);
+    try std.testing.expectEqual(@as(u32, 0), frame.zones_dropped);
     try std.testing.expect(frame.alloc_violation);
 }
 
 test "spike waits through the threshold and writes the trigger plus preceding history" {
     if (!enabled) return error.SkipZigTest;
-    global = .{};
+    deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    defer deinit();
     const io = std.testing.io;
     const a = std.testing.allocator;
     var path_buf: [128]u8 = undefined;
@@ -1095,8 +1191,10 @@ test "spike waits through the threshold and writes the trigger plus preceding hi
         plot("sample", index);
         mark("test-marker");
         global.endFrame();
-        try std.testing.expectEqual(if (index < 4) profile_writer.Status.pending else .ready, captureStatus());
+        if (index < 4) try std.testing.expectEqual(.pending, captureStatus());
     }
+    capture.join();
+    try std.testing.expectEqual(.ready, captureStatus());
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     const bytes = try tmp.dir.readFileAlloc(io, "spike.gkprof", arena.allocator(), .limited(8192));
@@ -1119,4 +1217,112 @@ test "a stale capture handle cannot cancel a later request" {
     first.cancel();
     try std.testing.expectEqual(.idle, first.status());
     try std.testing.expectEqual(.pending, later.status());
+}
+
+test "a leaked zone every frame preserves parent and legacy scope totals" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    defer deinit();
+    var stale: Scoped = .{};
+    for (0..200) |i| {
+        global.beginFrame();
+        const enclosing = scope("enclosing-leak");
+        _ = zone("leak");
+        enclosing.end();
+        // Also leave a whole stack open, for the next frame to clear.
+        if (i == 0) stale = scope("leak-at-boundary");
+        if (i == 1) {
+            const current = zone("fresh");
+            stale.end();
+            current.end();
+        }
+        global.endFrame();
+        const f = global.recent(0).?;
+        try std.testing.expectEqual(@as(u32, if (i == 1) 2 else 1), f.zones_dropped);
+        try std.testing.expectEqual(@as(usize, if (i == 1) 2 else 1), timeline.recent(f.index).slice().len);
+        if (i == 1) {
+            try std.testing.expect(metricValue(f, "scope:leak-at-boundary").? > 0);
+            try std.testing.expectEqual(@as(f64, 0), metricValue(f, "zone:leak-at-boundary").?);
+        }
+        try std.testing.expect(metricValue(f, "scope:enclosing-leak").? > 0);
+        try std.testing.expect(metricValue(f, "zone:enclosing-leak").? > 0);
+    }
+}
+
+test "100 worker lifetimes release and reuse drained lanes without relabeling history" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    try init(.{ .lane_count = 2, .history_frames = 120 });
+    defer deinit();
+    const Worker = struct {
+        fn run(label: []const u8, i: usize) void {
+            if (i % 2 == 0) registerThread(label);
+            defer unregisterThread();
+            plot("lifetime", i);
+        }
+    };
+    for (0..100) |i| {
+        var buf: [32]u8 = undefined;
+        const label = if (i % 2 == 0) try std.fmt.bufPrint(&buf, "lifetime-{d}", .{i}) else "worker";
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{ label, i });
+        thread.join();
+        global.beginFrame();
+        global.endFrame();
+        try std.testing.expectEqual(@as(u32, 0), global.recent(0).?.zones_dropped);
+    }
+    for (0..100) |i| {
+        var buf: [32]u8 = undefined;
+        const label = if (i % 2 == 0) try std.fmt.bufPrint(&buf, "lifetime-{d}", .{i}) else "worker";
+        const events = timeline.recent(global.recent(99 - i).?.index).slice();
+        for (events) |e| {
+            if (e.kind != .plot) continue;
+            try std.testing.expectEqualStrings(label, timeline.threadName(e.thread));
+            try std.testing.expectEqual(@as(f64, @floatFromInt(i)), e.value);
+            break;
+        } else return error.MissingWorkerEvent;
+    }
+}
+
+test "profiler config bounds history and event capacity" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    try init(.{ .history_frames = 3, .frame_events = 2, .lane_events = 4 });
+    defer deinit();
+    for (0..5) |_| {
+        global.beginFrame();
+        for (0..5) |_| mark("bounded");
+        global.endFrame();
+    }
+    try std.testing.expectEqual(@as(usize, 3), global.count());
+    const frame = global.recent(0).?;
+    try std.testing.expectEqual(@as(usize, 2), timeline.recent(frame.index).slice().len);
+    try std.testing.expectEqual(@as(u32, 3), frame.zones_dropped);
+}
+
+test "capture pressure publishes a valid prefix and releases its buffer" {
+    if (!enabled) return error.SkipZigTest;
+    try init(.{ .capture_bytes = data.frameByteBound((Config{}).frame_events) });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer deinit();
+    var path_buf: [128]u8 = undefined;
+    const out = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try std.testing.expectError(error.SpikeCaptureTooLarge, startCapture(.{ .spike = .{ .ms = 20, .before = 1 } }, out, null));
+    const handle = try startCapture(.{ .frames = 40 }, out, "truncated.gkprof");
+    try std.testing.expectEqual(data.frameByteBound((Config{}).frame_events), capture.buffer.len);
+    for (0..40) |_| {
+        global.beginFrame();
+        for (0..200) |_| mark("pressure");
+        global.endFrame();
+    }
+    capture.join();
+    try std.testing.expectEqual(.ready, handle.status());
+    try std.testing.expectEqual(@as(usize, 0), capture.buffer.len);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const bytes = try tmp.dir.readFileAlloc(std.testing.io, "truncated.gkprof", arena.allocator(), .limited(data.max_file_bytes));
+    const profile = try data.decode(arena.allocator(), bytes);
+    try std.testing.expect(profile.truncated);
+    try std.testing.expect(profile.frames.len > 0 and profile.frames.len < 40);
+    for (profile.frames, 0..) |frame, i| try std.testing.expectEqual(i, frame.index);
 }

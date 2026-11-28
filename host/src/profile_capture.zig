@@ -10,6 +10,20 @@ pub const counter_names = v1_counter_names ++ [_][]const u8{
     "shadow_occluders_dropped", "shadow_segments_dropped", "light_contributors_skipped",
 };
 
+pub const max_file_bytes = 64 * 1024 * 1024;
+pub const max_tables_bytes = 16 + 256 * (2 + 64) + 512 * (2 + 240);
+pub fn frameByteBound(events: usize) usize {
+    return (3 + counter_names.len) * 10 + events * (5 + 8 + 6 * 10);
+}
+const truncated_flag: u16 = 1;
+
+fn counterIndex(comptime name: []const u8) usize {
+    inline for (counter_names, 0..) |counter, i| {
+        if (comptime std.mem.eql(u8, name, counter)) return i;
+    }
+    @compileError("unknown counter: " ++ name);
+}
+
 pub const EventKind = enum(u8) { zone = 0, mark = 1, plot = 2, live_bytes = 3 };
 
 pub const Event = struct {
@@ -37,6 +51,7 @@ pub const Profile = struct {
     threads: []const []const u8,
     names: []const []const u8,
     frames: []Frame,
+    truncated: bool = false,
 
     pub fn deinit(self: *Profile, a: std.mem.Allocator) void {
         for (self.threads) |name| a.free(name);
@@ -58,12 +73,16 @@ const min_event_len = 19; // kind/thread/depth, name, timestamps, value, and fou
 
 /// The header follows the tables; frames can be buffered and written as they finish.
 pub fn writeHeader(w: *std.Io.Writer, threads: []const []const u8, names: []const []const u8, frame_count: usize) std.Io.Writer.Error!void {
+    return writeHeaderWithFlag(w, threads, names, frame_count, false);
+}
+
+pub fn writeHeaderWithFlag(w: *std.Io.Writer, threads: []const []const u8, names: []const []const u8, frame_count: usize, truncated: bool) std.Io.Writer.Error!void {
     std.debug.assert(threads.len <= @as(usize, std.math.maxInt(u8) + 1));
     std.debug.assert(names.len <= std.math.maxInt(u16));
     std.debug.assert(frame_count <= std.math.maxInt(u32));
     try w.writeAll(magic);
     try writeFixedInt(w, u16, version);
-    try writeFixedInt(w, u16, 0); // reserved flags
+    try writeFixedInt(w, u16, if (truncated) truncated_flag else 0);
     try writeFixedInt(w, u16, @intCast(threads.len));
     try writeFixedInt(w, u16, @intCast(names.len));
     try writeFixedInt(w, u32, @intCast(frame_count));
@@ -101,7 +120,8 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
         version => counter_names.len,
         else => return error.VersionMismatch,
     };
-    if (try r.fixedInt(u16) != 0) return error.CorruptData;
+    const flags = try r.fixedInt(u16);
+    if (flags & ~truncated_flag != 0) return error.CorruptData;
     const thread_count = try r.fixedInt(u16);
     const name_count = try r.fixedInt(u16);
     const frame_count: usize = try r.fixedInt(u32);
@@ -160,7 +180,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
         parsed_frames += 1;
     }
     if (r.remaining() != 0) return error.CorruptData;
-    return .{ .threads = threads, .names = names, .frames = frames };
+    return .{ .threads = threads, .names = names, .frames = frames, .truncated = flags & truncated_flag != 0 };
 }
 
 fn writeString(w: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
@@ -553,7 +573,7 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     std.mem.sort(ZoneStat, zones_by_self, {}, zoneSelfLess);
 
     try w.writeAll("{\"ok\":true,\"command\":\"summary\",\"frame_count\":");
-    try w.print("{d},\"frame_range\":", .{selected.items.len});
+    try w.print("{d},\"truncated\":{},\"frame_range\":", .{ selected.items.len, profile.truncated });
     if (range) |r| try w.print("{{\"first\":{d},\"last\":{d}}}", .{ r.first, r.last }) else try w.writeAll("null");
     try w.writeAll(",\"zones_by_total\":");
     try writeZoneRows(a, profile, samples.items, zones_by_total, selected.items.len, w);
@@ -566,12 +586,13 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     for (spikes[0..@min(spikes.len, 10)], 0..) |frame_pos, spike_index| {
         if (spike_index != 0) try w.writeByte(',');
         const frame = profile.frames[frame_pos];
-        try w.print("{{\"frame\":{d},\"frame_ns\":{d}}}", .{ frame.index, frame.counters[0] });
+        try w.print("{{\"frame\":{d},\"frame_ns\":{d}}}", .{ frame.index, frame.counters[counterIndex("frame_ns")] });
     }
 
     const totals = sumSelectedCounters(profile, selected.items);
     try w.print("],\"allocations\":{{\"allocs\":{d},\"alloc_bytes\":{d},\"frees\":{d},\"free_bytes\":{d},\"alloc_violation\":{d}}},\"counters\":[", .{
-        totals[30], totals[31], totals[32], totals[33], totals[34],
+        totals[counterIndex("allocs")],     totals[counterIndex("alloc_bytes")],     totals[counterIndex("frees")],
+        totals[counterIndex("free_bytes")], totals[counterIndex("alloc_violation")],
     });
     for (counter_names, 0..) |name, counter_index| {
         var maximum: u64 = 0;
@@ -729,8 +750,8 @@ fn zoneSelfTimes(a: std.mem.Allocator, events: []const Event) ![]u64 {
 }
 
 fn spikeLess(profile: *const Profile, left: usize, right: usize) bool {
-    const left_value = profile.frames[left].counters[0];
-    const right_value = profile.frames[right].counters[0];
+    const left_value = profile.frames[left].counters[counterIndex("frame_ns")];
+    const right_value = profile.frames[right].counters[counterIndex("frame_ns")];
     if (left_value != right_value) return left_value > right_value;
     return profile.frames[left].index < profile.frames[right].index;
 }

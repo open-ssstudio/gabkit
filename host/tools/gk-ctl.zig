@@ -17,7 +17,7 @@ const usage =
     \\  wait-frames N | wait-seconds S | wait-until visible|hidden|exists PATH [--timeout-frames N]
     \\  wait-until text PATH EQUALS | expect visible|not-visible|exists PATH | expect text PATH EQUALS
     \\  expect METRIC OP VALUE [--frames N] [--agg avg|max|p95|last]   a performance budget: expect frame_ms '<' 16.6, expect draws '<=' 100
-    \\  profile [N | --frames N] | profile top [--frames N] | profile zones | profile spikes [--frames N]
+    \\  profile [N | --frames N] | profile top [--frames N] | profile zones | profile spikes [--frames N] [--ms T]
     \\  profile capture N [--out FILE] | profile capture-spike --ms T [--before K] [--out FILE]
     \\  profile show|hide|toggle|gpu-sync-on|gpu-sync-off|gpu-split-on|gpu-split-off
     \\  zones | spikes | capture N [--out FILE] | capture spike --ms T [--before K] [--out FILE]
@@ -305,10 +305,17 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
             }
         }
     } else if (eql(u8, name, "zones") or eql(u8, name, "spikes")) {
-        const frames = if (eql(u8, name, "spikes")) try a.option("--frames") else null;
+        const spikes = eql(u8, name, "spikes");
+        const frames = if (spikes) try a.option("--frames") else null;
+        const threshold = if (spikes) try a.option("--ms") else null;
         if (a.rest().len != 0) return error.Usage;
         try w.print(",\"action\":\"{s}\"", .{name});
         if (frames) |n| try w.print(",\"frames\":{d}", .{try count(u32, n)});
+        if (threshold) |raw| {
+            const ms = try std.fmt.parseFloat(f64, raw);
+            if (!std.math.isFinite(ms) or ms <= 0) return error.Usage;
+            try w.print(",\"ms\":{d}", .{ms});
+        }
     } else if (eql(u8, name, "capture")) {
         const out = try a.option("--out");
         const r = a.rest();

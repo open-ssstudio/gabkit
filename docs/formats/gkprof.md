@@ -11,7 +11,7 @@ have been finalized, followed by frames in capture order.
 |---|---:|---|
 | 0 | 4 | magic `GKPF` |
 | 4 | 2 | format version, `2` |
-| 6 | 2 | reserved flags, must be `0` |
+| 6 | 2 | flags, bit 0 indicates truncation |
 | 8 | 2 | thread-name count |
 | 10 | 2 | event-name count |
 | 12 | 4 | frame count |
@@ -19,7 +19,10 @@ have been finalized, followed by frames in capture order.
 
 Each table string is `u16 byte_length` followed by UTF-8 bytes. Event names cover zones, markers, plots and live-byte
 tags. Event names are referenced by `u16`; threads are referenced by `u8`, so a capture has at most 256 threads.
-Tables and names must be finalized before `writeHeader` is called.
+The recorder defaults to 16 concurrent lanes and supports up to 32. A reused lane can have multiple historical
+thread labels, so its captures can contain up to 256 distinct tracks. Tables and names are finalized before the
+header is written. When the capture buffer fills, the file contains the complete frames that fit and sets bit 0.
+Readers reject other flag bits.
 
 ## Frames
 
@@ -96,13 +99,13 @@ gk-prof summary FILE [--frames FIRST..LAST]
 gk-prof diff BASELINE CANDIDATE
 ```
 
-All commands write one JSON result object per line to stdout. Input captures are limited to 256 MiB by the CLI.
+All commands write one JSON result object per line to stdout. Input captures are limited to 64 MiB by the CLI.
 
 `export` also writes a Chrome/Perfetto trace-event JSON file. The trace has process and thread metadata, an explicit
 `origin_ns` metadata event, complete (`X`) zone events, instant (`i`) markers and counter (`C`) events for plots and
 live-byte samples. Trace timestamps are microseconds relative to the earliest frame or event.
 
-`summary` selects an inclusive frame-index range when requested. It returns separate top-20 zone arrays sorted by
+`summary` selects an inclusive frame-index range when requested. It reports `truncated` and returns separate top-20 zone arrays sorted by
 inclusive total and self total time, with p50, p95 and max per-frame distributions. Self time subtracts contained
 direct child zones on the same thread using all events in the capture, so children that finish in an earlier frame
 still count when the parent is in the selected range. It also returns the ten slowest selected frames, allocation

@@ -13,6 +13,7 @@ pub const Flags = struct {
     listen: ?u16 = null,
     /// Shots with a relative path land here.
     out: []const u8 = ".",
+    out_explicit: bool = false,
 };
 
 pub const Parsed = struct {
@@ -57,6 +58,7 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
             flags.record = value;
         } else if (std.mem.eql(u8, name, "out")) {
             flags.out = value;
+            flags.out_explicit = true;
         } else if (std.mem.eql(u8, name, "fixed-step")) {
             const hz = std.fmt.parseInt(u16, value, 10) catch return error.InvalidFlag;
             if (hz == 0) return error.InvalidFlag;

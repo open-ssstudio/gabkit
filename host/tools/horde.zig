@@ -1199,7 +1199,7 @@ var window_init: std.process.Init = undefined;
 var window_opts: Options = .{};
 
 const Window = struct {
-    pub const config: host.app.Config = .{ .title = "GabKit horde", .width = 450, .height = 900, .profiler_key = sdl.SDLK_F3 };
+    pub const config: host.app.Config = .{ .title = "GabKit horde", .width = 450, .height = 900, .profiler_key = sdl.SDLK_F3, .gpa = std.heap.c_allocator };
     demo: Demo = undefined,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {

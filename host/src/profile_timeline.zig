@@ -6,12 +6,31 @@ const data = @import("profile_capture.zig");
 const enabled = @import("host_options").profiler;
 
 pub const history_len = 240;
-pub const queue_len = 1024;
+pub const queue_len = 512;
 pub const max_events = 512;
 pub const max_threads = 32;
 pub const max_names = 512;
 const max_depth = 64;
-const no_lane = std.math.maxInt(u8);
+pub const max_tracks = 256;
+const no_label = std.math.maxInt(u16);
+const pages = std.heap.page_allocator;
+
+pub const Config = struct {
+    history_frames: usize = 120,
+    frame_events: usize = 256,
+    lane_count: usize = 16,
+    lane_events: usize = queue_len,
+    capture_bytes: usize = 8 * 1024 * 1024,
+
+    pub fn validate(c: Config) !void {
+        if (c.history_frames == 0 or c.history_frames > history_len or
+            c.frame_events == 0 or c.frame_events > max_events or
+            c.lane_count == 0 or c.lane_count > max_threads or
+            !std.math.isPowerOfTwo(c.lane_events) or c.lane_events > 32768 or
+            c.capture_bytes < data.frameByteBound(c.frame_events) or c.capture_bytes > data.max_file_bytes - data.max_tables_bytes)
+            return error.InvalidProfilerConfig;
+    }
+};
 const Atomic = std.atomic.Value;
 
 pub fn nowNs() u64 {
@@ -40,29 +59,52 @@ pub const Memory = struct {
 
     inline fn since(a: Memory, b: Memory) Memory {
         return .{
-            .allocs = a.allocs - b.allocs,
-            .alloc_bytes = a.alloc_bytes - b.alloc_bytes,
-            .frees = a.frees - b.frees,
-            .free_bytes = a.free_bytes - b.free_bytes,
+            .allocs = a.allocs -% b.allocs,
+            .alloc_bytes = a.alloc_bytes -% b.alloc_bytes,
+            .frees = a.frees -% b.frees,
+            .free_bytes = a.free_bytes -% b.free_bytes,
         };
     }
 };
 
-const Record = struct {
-    event: data.Event,
-    memory_only: bool = false,
-};
 const Event = data.Event;
+const Record = Event;
+comptime {
+    std.debug.assert(@sizeOf(Record) == 64);
+}
+
+const AtomicMemory = struct {
+    allocs: Atomic(u64) = .init(0),
+    alloc_bytes: Atomic(u64) = .init(0),
+    frees: Atomic(u64) = .init(0),
+    free_bytes: Atomic(u64) = .init(0),
+
+    fn add(totals: *AtomicMemory, delta: Memory) void {
+        inline for (.{ "allocs", "alloc_bytes", "frees", "free_bytes" }) |field| {
+            const value = @field(delta, field);
+            if (value != 0) _ = @field(totals, field).fetchAdd(value, .monotonic);
+        }
+    }
+
+    fn load(totals: *const AtomicMemory) Memory {
+        var memory: Memory = undefined;
+        inline for (.{ "allocs", "alloc_bytes", "frees", "free_bytes" }) |field| {
+            @field(memory, field) = @field(totals, field).load(.monotonic);
+        }
+        return memory;
+    }
+};
 
 const Lane = struct {
-    announced: Atomic(bool) = .init(false),
-    label: [64]u8 = undefined,
-    label_len: u8 = 0,
+    state: Atomic(enum(u8) { free, reserved, live, retired }) = .init(.free),
     consumed: Atomic(u32) = .init(0),
     published: Atomic(u32) = .init(0),
     dropped: Atomic(u32) = .init(0),
     seen_dropped: u32 = 0,
-    records: [queue_len]Record = undefined,
+    memory: AtomicMemory = .{},
+    seen_memory: Memory = .{},
+    records: []Record = &.{},
+    record_mask: u32 = 0,
 };
 
 const Label = struct {
@@ -70,9 +112,13 @@ const Label = struct {
     live: Atomic(u64) = .init(0),
 };
 
-const Cached = struct { text: []const u8 = "", id: u16 = 0 };
+const Cached = struct { ptr: ?[*]const u8 = null, len: usize = 0, id: u16 = 0 };
+const Snapshot = struct { memory: Memory = .{}, serial: u64 = 0 };
 const Producer = struct {
-    id: u8 = no_lane,
+    ring: ?*Lane = null,
+    track: u8 = 0,
+    registration: u32 = 0,
+    serial: u64 = 0,
     registered: bool = false,
     main: bool = false,
     active: bool = false,
@@ -81,25 +127,22 @@ const Producer = struct {
     depth: u8 = 0,
     memory: Memory = .{},
     frame_memory: Memory = .{},
-    snapshots: [max_depth]Memory = undefined,
+    snapshots: [max_depth]Snapshot = @splat(.{}),
     cache: [64]Cached = @splat(.{}),
 
-    inline fn lane(p: *const Producer) *Lane {
-        return &lanes[p.id];
-    }
-
-    inline fn drop(p: *Producer) void {
-        p.dropped +%= 1;
-        p.lane().dropped.store(p.dropped, .monotonic);
+    inline fn drop(p: *Producer, count: u32) void {
+        p.dropped +%= count;
+        p.ring.?.dropped.store(p.dropped, .monotonic);
     }
 
     inline fn push(p: *Producer, record: Record) void {
-        const ring = p.lane();
-        if (p.head -% ring.consumed.load(.acquire) == queue_len) {
-            p.drop();
+        const ring = p.ring.?;
+        const mask = ring.record_mask;
+        if (p.head -% ring.consumed.load(.acquire) > mask) {
+            p.drop(1);
             return;
         }
-        ring.records[p.head % queue_len] = record;
+        ring.records[p.head & mask] = record;
         p.head +%= 1;
         ring.published.store(p.head, .release);
     }
@@ -107,16 +150,16 @@ const Producer = struct {
     inline fn labelId(p: *Producer, text: []const u8) ?u16 {
         const index = (@intFromPtr(text.ptr) >> 2) % p.cache.len;
         const entry = &p.cache[index];
-        if (entry.text.ptr == text.ptr and entry.text.len == text.len and text.len != 0) return entry.id;
+        if (entry.ptr == text.ptr and entry.len == text.len and text.len != 0) return entry.id;
         const id = intern(text) orelse {
-            if (p.id == no_lane) {
+            if (p.ring == null) {
                 _ = lost.fetchAdd(1, .monotonic);
             } else {
-                p.drop();
+                p.drop(1);
             }
             return null;
         };
-        entry.* = .{ .text = text, .id = id };
+        entry.* = .{ .ptr = text.ptr, .len = text.len, .id = id };
         return id;
     }
 };
@@ -125,45 +168,101 @@ var lanes: [if (enabled) max_threads else 0]Lane = @splat(.{});
 var labels: [if (enabled) max_names else 0]Label = @splat(.{});
 const LabelSlot = struct {
     claimed: Atomic(bool) = .init(false),
-    text: []const u8 = undefined,
+    text: []const u8 = "",
 };
 var label_slots: [if (enabled) max_names + max_threads else 0]LabelSlot = @splat(.{});
 var tagged: [if (enabled) max_names / 64 else 0]Atomic(u64) = @splat(.init(0));
-var next_lane: if (enabled) Atomic(u32) else void = if (enabled) .init(1) else {};
+var registration_count: if (enabled) Atomic(u32) else void = if (enabled) .init(0) else {};
 var lost: if (enabled) Atomic(u32) else void = if (enabled) .init(0) else {};
+var lane_count: if (enabled) Atomic(usize) else void = if (enabled) .init((Config{}).lane_count) else {};
+var lane_events: if (enabled) Atomic(usize) else void = if (enabled) .init((Config{}).lane_events) else {};
 threadlocal var producer: if (enabled) Producer else void = if (enabled) .{} else {};
+
+const Track = struct { label: [64]u8 = @splat(0), len: u8 = 0, slot: u8 = 0 };
+var tracks: [if (enabled) max_tracks - max_threads else 0]Track = @splat(.{});
+var tracks_len: usize = 0;
+var tracks_lock: Atomic(bool) = .init(false);
 
 pub fn registerThread(text: []const u8) void {
     if (enabled) register(&producer, text);
 }
 
+pub fn unregisterThread() void {
+    if (enabled and !producer.main) release(&producer);
+}
+
+fn release(p: *Producer) void {
+    if (p.ring) |ring| {
+        if (p.depth != 0) p.drop(p.depth);
+        ring.state.store(.retired, .release);
+    }
+    p.* = .{};
+}
+
 fn register(p: *Producer, text: []const u8) void {
     if (p.registered) return;
     p.registered = true;
-    const index = next_lane.fetchAdd(1, .monotonic);
-    if (index >= max_threads) {
-        _ = lost.fetchAdd(1, .monotonic);
-        return;
+    for (1..lane_count.load(.monotonic)) |i| {
+        if (bindLane(p, i, text, lane_events.load(.monotonic))) return;
     }
-    bindLane(p, index, text);
+    _ = lost.fetchAdd(1, .monotonic);
 }
 
-fn bindLane(p: *Producer, index: u32, text: []const u8) void {
+fn bindLane(p: *Producer, index: usize, text: []const u8, capacity: usize) bool {
     const ring = &lanes[index];
-    const label = if (text.len > 0 and text.len <= ring.label.len and std.unicode.utf8ValidateSlice(text)) text else "worker";
-    @memcpy(ring.label[0..label.len], label);
-    ring.label_len = @intCast(label.len);
-    p.id = @intCast(index);
+    if (ring.state.load(.monotonic) != .free or
+        ring.state.cmpxchgStrong(.free, .reserved, .acquire, .monotonic) != null) return false;
+
+    resizeLane(ring, capacity) catch {
+        ring.state.store(.free, .release);
+        return false;
+    };
+    const track = if (index == 0) 0 else trackId(@intCast(index), text);
+    ring.consumed.store(0, .monotonic);
+    ring.published.store(0, .monotonic);
+    ring.dropped.store(0, .monotonic);
+    ring.seen_dropped = 0;
+    ring.memory = .{};
+    ring.seen_memory = .{};
+    p.ring = ring;
+    p.track = track;
+    p.registration = registration_count.fetchAdd(1, .monotonic) +% 1;
     p.registered = true;
-    p.head = 0;
-    p.dropped = 0;
-    p.depth = 0;
-    ring.announced.store(true, .release);
+    ring.state.store(.live, .release);
+    return true;
+}
+
+fn resizeLane(ring: *Lane, capacity: usize) !void {
+    if (ring.records.len == capacity) return;
+    const records = try pages.alloc(Record, capacity);
+    pages.free(ring.records);
+    ring.records = records;
+    ring.record_mask = @intCast(capacity - 1);
+}
+
+// Tracks are immutable once published so a reused ring cannot relabel buffered history or captures.
+fn trackId(slot: u8, text: []const u8) u8 {
+    const label = if (text.len > 0 and text.len <= 64 and std.unicode.utf8ValidateSlice(text)) text else "worker";
+    if (std.mem.eql(u8, label, "worker")) return slot;
+    while (tracks_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    defer tracks_lock.store(false, .release);
+    for (tracks[0..tracks_len], 0..) |*track, id| {
+        if (track.slot == slot and std.mem.eql(u8, track.label[0..track.len], label)) return @intCast(max_threads + id);
+    }
+    if (tracks_len == tracks.len) return slot;
+    const id = tracks_len;
+    const track = &tracks[id];
+    track.slot = slot;
+    track.len = @intCast(label.len);
+    @memcpy(track.label[0..label.len], label);
+    tracks_len += 1;
+    return @intCast(max_threads + id);
 }
 
 pub fn threadName(id: usize) []const u8 {
-    const ring = &lanes[id];
-    return ring.label[0..ring.label_len];
+    if (id < max_threads) return if (id == 0) "main" else "worker";
+    const track = &tracks[id - max_threads];
+    return track.label[0..track.len];
 }
 
 fn intern(text: []const u8) ?u16 {
@@ -202,17 +301,81 @@ pub fn name(id: u16) []const u8 {
 
 pub fn prepareMain() void {
     if (!enabled or producer.main) return;
-    // Keep one slot available for the frame thread even if workers registered first.
-    if (producer.id == no_lane) {
-        if (!lanes[0].announced.load(.acquire)) bindLane(&producer, 0, "main") else registerThread("main");
+    prepareMainWith(.{}) catch {
+        // The flat profiler still works if the OS cannot reserve timeline storage.
+        producer.main = true;
+        producer.registered = true;
+    };
+}
+
+pub fn prepareMainWith(config: Config) !void {
+    if (!enabled) return;
+    const resize_history = history.len != config.history_frames or collecting.events.len != config.frame_events;
+    const frames: []Frame = if (resize_history) try pages.alloc(Frame, config.history_frames) else &.{};
+    errdefer pages.free(frames);
+    const events: []Event = if (resize_history) try pages.alloc(Event, (config.history_frames + 1) * config.frame_events) else &.{};
+    errdefer pages.free(events);
+
+    const main = &lanes[0];
+    if (producer.ring != main) {
+        var next: Producer = .{};
+        if (!bindLane(&next, 0, "main", config.lane_events)) return error.ProfilerLaneUnavailable;
+        if (producer.ring != null) release(&producer);
+        producer = next;
+    } else if (main.records.len != config.lane_events) {
+        try resizeLane(main, config.lane_events);
+        main.published.store(0, .monotonic);
+        main.consumed.store(0, .monotonic);
+        producer.head = 0;
     }
+    if (resize_history) {
+        for (frames, 1..) |*frame, i| frame.* = .{
+            .events = events[i * config.frame_events ..][0..config.frame_events],
+        };
+        pages.free(history);
+        pages.free(history_events);
+        history = frames;
+        history_events = events;
+        collecting = .{ .events = events[0..config.frame_events] };
+    }
+    lane_count.store(config.lane_count, .monotonic);
+    lane_events.store(config.lane_events, .monotonic);
     producer.main = true;
+}
+
+// Only the frame thread calls this, after the other producers and capture writer have stopped.
+pub fn deinitMain() void {
+    if (!enabled) return;
+    producer = .{};
+    for (&lanes) |*ring| {
+        pages.free(ring.records);
+        ring.* = .{};
+    }
+    lost.store(0, .monotonic);
+    @memset(&tagged, .init(0));
+    @memset(&labels, .{});
+    @memset(&label_slots, .{});
+    tracks_len = 0;
+    pages.free(history);
+    pages.free(history_events);
+    history = &.{};
+    history_events = &.{};
+    collecting = .{};
+    lane_count.store((Config{}).lane_count, .monotonic);
+    lane_events.store((Config{}).lane_events, .monotonic);
 }
 
 pub fn beginMain() void {
     prepareMain();
-    producer.frame_memory = producer.memory;
+    if (producer.depth != 0) {
+        producer.drop(producer.depth);
+        producer.depth = 0;
+    }
     producer.active = true;
+}
+
+pub fn mainThread() bool {
+    return producer.main;
 }
 
 pub fn mainActive() bool {
@@ -225,7 +388,7 @@ pub fn endMain() void {
 
 inline fn current() ?*Producer {
     if (!producer.registered) registerThread("worker");
-    if (producer.id == no_lane) {
+    if (producer.ring == null) {
         _ = lost.fetchAdd(1, .monotonic);
         return null;
     }
@@ -235,12 +398,17 @@ inline fn current() ?*Producer {
 
 pub const Span = struct {
     start_ns: u64 = 0,
-    id: u16 = 0,
+    serial: u64 = 0,
+    registration: u32 = 0,
+    id: u16 = no_label,
     depth: u8 = 0,
-    lane: u8 = no_lane,
 
     pub fn valid(span: Span) bool {
-        return span.lane != no_lane;
+        return span.serial != 0;
+    }
+
+    pub fn labelId(span: Span) ?u16 {
+        return if (span.id == no_label) null else span.id;
     }
 };
 
@@ -267,13 +435,14 @@ pub inline fn begin(text: []const u8) Span {
 
 inline fn beginZone(p: *Producer, id: u16) Span {
     if (p.depth == max_depth) {
-        p.drop();
-        return .{};
+        p.drop(1);
+        return .{ .id = id };
     }
     const depth = p.depth;
-    p.snapshots[depth] = p.memory;
-    p.depth += 1;
-    return .{ .start_ns = nowNs(), .id = id, .depth = depth, .lane = p.id };
+    p.serial +%= 1;
+    p.snapshots[depth] = .{ .memory = p.memory, .serial = p.serial };
+    p.depth +%= 1;
+    return .{ .start_ns = nowNs(), .id = id, .depth = depth, .registration = p.registration, .serial = p.serial };
 }
 
 pub inline fn endSpan(s: Span) ?u64 {
@@ -282,26 +451,26 @@ pub inline fn endSpan(s: Span) ?u64 {
 }
 
 inline fn finishZone(p: *Producer, s: Span) ?u64 {
-    if (!s.valid()) return null;
-    if (p.id != s.lane or p.depth != s.depth + 1) {
-        if (p.id != no_lane) p.drop();
-        return null;
-    }
+    if (p.ring == null or p.registration != s.registration or s.depth >= p.depth or
+        p.snapshots[s.depth].serial != s.serial) return null;
+
     const now = nowNs();
+    const leaked = p.depth -% s.depth -% 1;
+    if (leaked != 0) p.drop(leaked);
     p.depth = s.depth;
-    const memory = p.memory.since(p.snapshots[s.depth]);
-    p.push(.{ .event = .{
+    const memory = p.memory.since(p.snapshots[s.depth].memory);
+    p.push(.{
         .start_ns = s.start_ns,
         .end_ns = now,
         .name = s.id,
-        .thread = s.lane,
+        .thread = p.track,
         .depth = s.depth,
         .allocs = memory.allocs,
         .alloc_bytes = memory.alloc_bytes,
         .frees = memory.frees,
         .free_bytes = memory.free_bytes,
-    } });
-    return if (p.main and p.active) now -| s.start_ns else null;
+    });
+    return now -| s.start_ns;
 }
 
 pub const AudioStage = enum { callback, render, mix, inserts, stream_decode };
@@ -314,12 +483,16 @@ pub const AudioRecorder = if (enabled) struct {
     pub fn init() AudioRecorder {
         var recorder: AudioRecorder = .{};
         register(&recorder.producer, "audio");
-        if (recorder.producer.id != no_lane) {
+        if (recorder.producer.ring != null) {
             inline for (std.enums.values(AudioStage), &recorder.names) |stage, *id| {
                 id.* = recorder.producer.labelId("host.audio." ++ @tagName(stage));
             }
         }
         return recorder;
+    }
+
+    pub fn deinit(recorder: *AudioRecorder) void {
+        release(&recorder.producer);
     }
 
     pub inline fn zone(recorder: *AudioRecorder, stage: AudioStage) AudioZone {
@@ -331,6 +504,8 @@ pub const AudioRecorder = if (enabled) struct {
     pub fn init() AudioRecorder {
         return .{};
     }
+
+    pub fn deinit(_: *AudioRecorder) void {}
 
     pub inline fn zone(_: *AudioRecorder, _: AudioStage) AudioZone {
         return .{};
@@ -352,7 +527,7 @@ pub fn point(text: []const u8, kind: @FieldType(Event, "kind"), value: f64) void
     const p = current() orelse return;
     const id = p.labelId(text) orelse return;
     const now = nowNs();
-    p.push(.{ .event = .{ .start_ns = now, .end_ns = now, .name = id, .thread = p.id, .kind = kind, .value = value } });
+    p.push(.{ .start_ns = now, .end_ns = now, .name = id, .thread = p.track, .kind = kind, .value = value });
 }
 
 pub fn allocation(text: []const u8, delta: Memory) void {
@@ -369,28 +544,15 @@ pub fn allocation(text: []const u8, delta: Memory) void {
         const word = &tagged[id / 64];
         if (word.load(.monotonic) & bit == 0) _ = word.fetchOr(bit, .release);
     }
-    if (p.main) {
-        if (p.active) p.memory.add(delta);
-        return;
-    }
-    _ = current() orelse return;
     p.memory.add(delta);
-    const now = nowNs();
-    p.push(.{ .memory_only = true, .event = .{
-        .start_ns = now,
-        .end_ns = now,
-        .name = 0,
-        .thread = p.id,
-        .allocs = delta.allocs,
-        .alloc_bytes = delta.alloc_bytes,
-        .frees = delta.frees,
-        .free_bytes = delta.free_bytes,
-    } });
+    if (!p.main) {
+        if (p.ring) |ring| ring.memory.add(delta);
+    }
 }
 
 pub const Frame = struct {
     len: usize = 0,
-    events: [max_events]Event = undefined,
+    events: []Event = &.{},
     memory: Memory = .{},
     dropped: u32 = 0,
 
@@ -408,15 +570,18 @@ pub const Frame = struct {
     }
 };
 
-var history: [if (enabled) history_len else 0]Frame = undefined;
+var history: []Frame = &.{};
+var history_events: []Event = &.{};
 var collecting: if (enabled) Frame else void = if (enabled) .{} else {};
+const empty_frame: Frame = .{};
 
 pub fn recent(index: u64) *const Frame {
-    return &history[index % history_len];
+    return if (history.len == 0) &empty_frame else &history[index % history.len];
 }
 
 pub fn keep(index: u64) void {
-    const f = &history[index % history_len];
+    if (history.len == 0) return;
+    const f = &history[index % history.len];
     f.len = collecting.len;
     @memcpy(f.events[0..f.len], collecting.slice());
 }
@@ -425,31 +590,33 @@ pub fn collect(start: u64, now: u64) *const Frame {
     const f = &collecting;
     f.len = 0;
     f.memory = producer.memory.since(producer.frame_memory);
+    producer.frame_memory = producer.memory;
     f.dropped = lost.swap(0, .monotonic);
-    const count = @min(next_lane.load(.monotonic), max_threads);
-    const main_lane: ?*Lane = if (producer.id == no_lane) null else producer.lane();
-    for (lanes[0..count]) |*ring| {
-        if (!ring.announced.load(.acquire)) continue;
+    const main_lane = producer.ring;
+    for (&lanes) |*ring| {
+        const state = ring.state.load(.acquire);
+        if (state != .live and state != .retired) continue;
         const upto = ring.published.load(.acquire);
         const previous = ring.consumed.load(.monotonic);
         var tail = previous;
-        while (tail != upto) : (tail +%= 1) {
-            const entry = &ring.records[tail % queue_len];
-            const event = entry.event;
-            if (event.end_ns > now) break;
-            if (entry.memory_only) {
-                f.memory.add(.{
-                    .allocs = event.allocs,
-                    .alloc_bytes = event.alloc_bytes,
-                    .frees = event.frees,
-                    .free_bytes = event.free_bytes,
-                });
-            } else if (main_lane != ring or event.end_ns >= start) f.append(event);
+        if (tail != upto) {
+            const mask = ring.record_mask;
+            while (tail != upto) : (tail +%= 1) {
+                const event = ring.records[tail & mask];
+                if (event.end_ns > now) break;
+                if (main_lane != ring or event.end_ns >= start) f.append(event);
+            }
+            ring.consumed.store(tail, .release);
         }
-        if (tail != previous) ring.consumed.store(tail, .release);
+        if (main_lane != ring) {
+            const memory = ring.memory.load();
+            f.memory.add(memory.since(ring.seen_memory));
+            ring.seen_memory = memory;
+        }
         const dropped = ring.dropped.load(.monotonic);
         f.dropped +|= dropped -% ring.seen_dropped;
         ring.seen_dropped = dropped;
+        if (state == .retired and tail == upto) ring.state.store(.free, .release);
     }
     if (main_lane != null) for (&tagged, 0..) |*word, group| {
         var bits = word.load(.acquire);
@@ -458,7 +625,7 @@ pub fn collect(start: u64, now: u64) *const Frame {
             f.append(.{
                 .kind = .live_bytes,
                 .name = @intCast(id),
-                .thread = producer.id,
+                .thread = producer.track,
                 .start_ns = now,
                 .end_ns = now,
                 .value = @floatFromInt(labels[id].live.load(.monotonic)),
@@ -471,6 +638,7 @@ pub fn collect(start: u64, now: u64) *const Frame {
 test "concurrent thread ring drain stays ordered through wraparound" {
     if (!enabled) return error.SkipZigTest;
     prepareMain();
+    defer deinitMain();
     const batches = 24;
     const batch_size = 192;
     const Worker = struct {
@@ -479,6 +647,7 @@ test "concurrent thread ring drain stays ordered through wraparound" {
 
         fn run(worker: *@This()) void {
             registerThread("concurrent-worker");
+            defer unregisterThread();
             for (0..batches) |batch_index| {
                 while (worker.start.load(.acquire) <= batch_index) std.atomic.spinLoopHint();
                 for (0..batch_size) |i| point("concurrent-index", .plot, @floatFromInt(batch_index * batch_size + i));

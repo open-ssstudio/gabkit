@@ -129,6 +129,7 @@ pub const Agent = struct {
     fixed_hz: ?u16 = null,
     hz: u16 = 60,
     out_dir: []const u8 = ".",
+    out_explicit: bool = false,
     /// The frame being processed; the first is 0.
     frame: u32 = 0,
     status: Status = .running,
@@ -169,6 +170,7 @@ pub const Agent = struct {
     shot_pending: bool = false,
     /// This agent started the profiler capture and must release it on failure or cancellation.
     capture: ?profiler.CaptureHandle = null,
+    capture_waiting: bool = false,
     shot_buf: [1024:0]u8 = undefined,
     shot_len: usize = 0,
     reason: [256]u8 = undefined,
@@ -176,10 +178,14 @@ pub const Agent = struct {
     scratch: [192]u8 = undefined,
     name_buf: [256]u8 = undefined,
 
+    pub fn captureDir(a: *const Agent) []const u8 {
+        return if (!a.out_explicit and std.mem.eql(u8, a.out_dir, ".")) "artifacts" else a.out_dir;
+    }
+
     /// Builds the agent from the parsed flags. Prints the reason and returns `error.InvalidScript` for a script that
     /// cannot be read, parsed or validated; call before SDL starts.
     pub fn init(f: Flags, hz: u16) error{InvalidScript}!Agent {
-        var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .fixed_hz = f.fixed_hz, .headless = f.headless };
+        var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
         errdefer a.deinit();
         if (f.script) |path| try a.loadScript(path);
         // A recording is in frames, so the game must run on frame time for it to replay the same.
@@ -407,6 +413,7 @@ pub const Agent = struct {
     /// the game has laid out its screens; steps start on frame 1.
     pub fn pump(a: *Agent) []const Input {
         a.input_len = 0;
+        if (profiler.enabled) a.capture_waiting = false;
         if (a.frame < 1) return &.{};
         if (live_on) if (a.control) |c| c.poll(a);
         const scripted = a.has_script and a.status == .running;
@@ -594,8 +601,7 @@ pub const Agent = struct {
                     return false;
                 }
                 if (a.phase == 0) {
-                    const out_dir = if (std.mem.eql(u8, a.out_dir, ".")) "artifacts" else a.out_dir;
-                    a.capture = profiler.startCapture(request, out_dir, null) catch |failure| {
+                    a.capture = profiler.startCapture(request, a.captureDir(), null) catch |failure| {
                         a.fail("profiler capture failed: {s}", .{@errorName(failure)});
                         return false;
                     };
@@ -607,7 +613,10 @@ pub const Agent = struct {
                         a.fail("profiler capture stopped before completion", .{});
                         return false;
                     },
-                    .pending => return false,
+                    .pending => {
+                        a.capture_waiting = a.capture.?.submitted();
+                        return false;
+                    },
                     .ready => {
                         a.capture = null;
                         return a.done();

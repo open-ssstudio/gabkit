@@ -138,7 +138,7 @@ pub const Control = struct {
             .virt = now,
         };
         try wire.newToken(std.Io.Threaded.global_single_threaded.io(), &c.token);
-        try c.publish(a.out_dir, name);
+        try c.publish(a.captureDir(), name);
         if (hook_log) {
             sdl.SDL_GetLogOutputFunction(&previous_log, &previous_log_data);
             sdl.SDL_SetLogOutputFunction(captureLog, null);
@@ -149,8 +149,7 @@ pub const Control = struct {
         std.debug.print("gk: live control on 127.0.0.1:{d}, discovery {s}\n", .{ bound, c.discovery[0..c.discovery_len] });
     }
 
-    fn publish(c: *Control, out_dir: []const u8, name: []const u8) !void {
-        const dir = if (std.mem.eql(u8, out_dir, ".")) "artifacts" else out_dir;
+    fn publish(c: *Control, dir: []const u8, name: []const u8) !void {
         var safe: [64]u8 = undefined;
         const pid = net.pid();
         const path = std.fmt.bufPrint(&c.discovery, "{s}/gk-ctl/{s}-{d}.zon", .{ dir, wire.fileSafe(&safe, name), pid }) catch return error.PathTooLong;
@@ -832,11 +831,17 @@ pub const Control = struct {
                     std.fmt.comptimePrint("query frames must be between 1 and {d}", .{profiler.ring_len}),
                     "Choose a valid --frames count.",
                 );
+                const spike_ms = req.ms orelse 16.6;
+                if (!std.math.isFinite(spike_ms) or spike_ms <= 0) return c.failStructured(
+                    "invalid_arg",
+                    "spike threshold must be finite and greater than zero",
+                    "Use a positive finite --ms.",
+                );
                 var r = c.reply(true);
                 r.overflow_hint = "Try fewer frames or use a capture with gk-prof.";
                 r.raw(",");
                 const query_kind: profiler.Query = if (std.mem.eql(u8, action, "top")) .top else if (std.mem.eql(u8, action, "zones")) .zones else .spikes;
-                profiler.writeQuery(&r.w, query_kind, frames) catch {
+                profiler.writeQuery(&r.w, query_kind, frames, spike_ms) catch {
                     r.failed = true;
                 };
                 r.end();
@@ -870,8 +875,7 @@ pub const Control = struct {
             .{ .frames = n }
         else
             .{ .spike = .{ .ms = ms.?, .before = req.before orelse 60 } };
-        const out_dir = if (std.mem.eql(u8, a.out_dir, ".")) "artifacts" else a.out_dir;
-        c.capture = profiler.startCapture(request, out_dir, req.out) catch |failure| return c.failCapture(failure);
+        c.capture = profiler.startCapture(request, a.captureDir(), req.out) catch |failure| return c.failCapture(failure);
         c.state = .capture;
     }
 
@@ -881,6 +885,7 @@ pub const Control = struct {
         switch (failure) {
             error.InvalidFrameCount => c.failStructured("invalid_arg", message, "Choose a capture length from 1 to 4096 frames."),
             error.InvalidSpike => c.failStructured("invalid_arg", message, "Use a positive finite --ms and a valid --before count."),
+            error.SpikeCaptureTooLarge => c.failStructured("invalid_arg", message, "Try a smaller --before count."),
             error.InvalidCaptureName => c.failStructured("invalid_arg", message, "Use a .gkprof basename for --out."),
             error.CapturePending => c.failStructured("capture_pending", message, "Wait for the current capture to finish."),
             else => c.failStructured("capture_failed", message, "Check the capture settings and output directory."),
@@ -1065,8 +1070,8 @@ pub const Control = struct {
 
     fn startShot(c: *Control, a: *Agent, req: *const protocol.Request) void {
         c.shot_png = req.path == null;
-        // Beside the discovery file: `shot` joins a relative path to the out dir, and `.` means `artifacts` here.
-        const path = req.path orelse (if (std.mem.eql(u8, a.out_dir, "."))
+        // Temporary screenshots live beside the discovery file.
+        const path = req.path orelse (if (!a.out_explicit and std.mem.eql(u8, a.out_dir, "."))
             std.fmt.bufPrint(&c.tmp_path, "artifacts/gk-ctl/shot-{d}.png", .{net.pid()})
         else
             std.fmt.bufPrint(&c.tmp_path, "gk-ctl/shot-{d}.png", .{net.pid()})) catch unreachable;

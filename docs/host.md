@@ -2401,9 +2401,22 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
 
 ## Frame profiler
 
-`host.profiler` keeps counters and timelines for the latest 240 frames. Read them through the HUD, live control,
+`host.profiler` keeps counters and timelines for the latest 120 frames by default. Read them through the HUD, live control,
 script budgets or a `.gkprof` capture. The `-Dprofiler` build option defaults to **on in Debug, off otherwise**.
-With the option off, instrumentation compiles away. With it on, recording uses fixed storage.
+With the option off, instrumentation compiles away. With it on, the host reserves recording storage from the page allocator at startup. Configure it through
+`app.Config.profiler`, or call `try profiler.init(config)` before starting a standalone recorder and
+`profiler.deinit()` after its producers have stopped. `profiler.Config` defaults are:
+
+| Field | Default | Range |
+|---|---:|---:|
+| `history_frames` | 120 | 1–240 |
+| `frame_events` | 256 | 1–512 |
+| `lane_count` (including main) | 16 | 1–32 |
+| `lane_events` | 512 | powers of two from 1 to 32,768 |
+| `capture_bytes` (encoded frames) | 8 MiB | one worst-case frame through 64 MiB less table reserve |
+
+The default history event pool is about 1.9 MiB. Each registered lane reserves its ring once (32 KiB by default).
+A drained ring's storage is reused for the next registration.
 
 **Per frame.** The host brackets every `Game.tick`s plus `Game.frame` (`profiler.global.beginFrame`/`endFrame`) and the
 drawer reports each present. A `profiler.FrameStats` holds:
@@ -2458,28 +2471,36 @@ names per frame). `zone("name")` records only the nested timeline and leaves tho
 `begin` is an alias for `scope`. The host instruments tick and draw callbacks, drawer stages, post, lighting,
 3D phases and the audio mix, inserts and stream decode.
 
-Call `host.profiler.registerThread("ai-worker")` once from each game worker. The first registration sets its label,
-and unregistered producers get the label `worker`. Each lane has a wait-free single-producer ring of 1024 entries.
-The recorder supports up to 32 thread registrations over a process lifetime, 512 names, 64 levels of nesting and
-512 timeline events per frame. Worker zones and memory operations are assigned to the frame boundary that drains their completed event.
-Long zones can span frame boundaries. `profiler.mark("boss_spawn")` records an instant event and
+Call `host.profiler.registerThread("ai-worker")` on the worker before recording, and
+`defer host.profiler.unregisterThread()` for its exit. A producer that records before registering gets the label
+`worker` and still needs to unregister. A released lane is available after the frame thread drains it.
+There are up to 256 stable thread tracks, including generic fallback labels used if distinct lane and label pairs
+fill the table. There are 512 event names and 64 levels of nesting.
+The profiler counts and unwinds unfinished inner zones if an enclosing zone ends first. The next frame clears
+and counts any unfinished main-thread zones. Worker zones are assigned to the frame boundary that drains them.
+Long worker zones can span frames. `profiler.mark("boss_spawn")` records an instant event and
 `profiler.plot("enemies", enemy_count)` records a finite numeric sample on that thread's counter track.
 
-**Memory.** Use `ctx.gpa` for game-owned allocations. It wraps the host's C allocator with the tag `game`.
-For additional live-byte buckets keep a `profiler.CountingAllocator{ .backing = std.heap.c_allocator, .tag = "assets" }`
-at a stable address and call `allocator()`. Free with the original allocator and keep tags alive for the process.
+**Memory.** Use `ctx.gpa` for game-owned allocations. `app.Config.gpa` selects the backing allocator. The
+default is a checked allocator in Debug and the C allocator in other builds. The profiler counts successful
+operations on `ctx.gpa` under the tag `game`. For additional live-byte buckets keep a
+`profiler.CountingAllocator{ .backing = backing, .tag = "assets" }` at a stable address and call
+`allocator()`. Free with the original allocator and keep tags alive for the process.
 Successful growth counts as an allocation of the extra bytes and shrinking counts as freeing the released bytes.
-Zones include memory operations from nested zones on the same thread. In-frame main-thread totals survive timeline
-overflow. A worker lane can lose entries under overflow, which increments `zones_dropped`. The initial frame is
-treated as startup. Later frame allocations set `alloc_violation`.
+Zones include operations from nested zones on the same thread. Frame totals include operations since the last
+collection, including event-handler and worker allocations between frames. Memory totals survive timeline
+overflow. The initial frame is treated as startup. Later frame allocations set `alloc_violation`.
 
 **Captures.** In a script use `.{ .capture = .{ .frames = 120 } }` or
 `.{ .capture = .{ .spike = .{ .ms = 20, .before = 30 } } }`. Live use
 `gk-ctl profile capture 120 --out horde.gkprof` or `gk-ctl profile capture-spike --ms 20 --before 30`.
 The spike trigger uses the delivered `frame_ms`, strictly greater than the threshold. It includes up to the
 requested number of previous frames and the trigger frame. The file lands in `--gk-out` (defaults to
-`artifacts` for live control). A fixed 32 MiB buffer holds the encoded data and the final frame boundary
-writes the file atomically. Frame counts range from 1 to 4096, and pre-roll is limited to 240.
+`artifacts`; explicit `--gk-out .` uses the working directory). A capture reserves its buffer and starts a
+writer thread when requested. The last frame hands off the encoded frames for atomic publication. A full buffer
+publishes the complete prefix with a truncation flag. Frame counts range from 1 to 4096, and pre-roll is limited by
+the configured history. A spike request must reserve enough space for its pre-roll and trigger frame.
+Script capture steps wait for publication without advancing the simulation.
 See [gkprof.md](formats/gkprof.md).
 
 Build the offline tool with `zig build gk-prof` in `host/`. `gk-prof export horde.gkprof --chrome horde.json`
