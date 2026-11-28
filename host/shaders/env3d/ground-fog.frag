@@ -8,7 +8,7 @@
 layout(location=0) in vec3 v_world;
 #ifdef MOTION
 layout(location=1) in vec2 v_curl;
-layout(location=2) in vec2 v_amount_back;
+#define MOTION_NORMAL
 #endif
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_noise;
@@ -247,23 +247,11 @@ void main() {
     vec2 xz = v_world.xz;
     vec3 bank;
     vec2 offset_a, offset_b, coverage_xz;
-    float weight;
-    float layer = fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz);
+    float weight, profile, amount, disc_edge;
+    vec2 amount_slope;
+    float layer = fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz, profile, amount, amount_slope, disc_edge);
     if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
-    // Span the bilinear noise texels and share the centre's phase offsets. A fine mesh can carry
-    // the backward samples so the centred stencil needs only two extra fragment field taps.
-    float e = motionNormalStep();
-    vec2 dx = vec2(e, 0.0);
-    vec2 dz = dx.yx;
-    vec2 amount_back = v_amount_back;
-    if (!motionNormalMeshSamples()) {
-        amount_back = vec2(sampleMotionAmount(xz - dx), sampleMotionAmount(xz - dz));
-    }
-    float hx = motionHeight(motionHills(xz + dx, offset_a, offset_b, weight), coverage_xz + dx, sampleMotionAmount(xz + dx))
-             - motionHeight(motionHills(xz - dx, offset_a, offset_b, weight), coverage_xz - dx, amount_back.x);
-    float hz = motionHeight(motionHills(xz + dz, offset_a, offset_b, weight), coverage_xz + dz, sampleMotionAmount(xz + dz))
-             - motionHeight(motionHills(xz - dz, offset_a, offset_b, weight), coverage_xz - dz, amount_back.y);
-    vec3 n = normalize(vec3(-clamp(look.x * hx, -4.0 * e, 4.0 * e), 2.0 * e, -clamp(look.x * hz, -4.0 * e, 4.0 * e)));
+    vec2 billow_slope = vec2(0.0);
 #else
     float e = grid.z / grid.w;
     vec2 xz = v_world.xz;
@@ -322,16 +310,16 @@ void main() {
         vec2 idle_a = v_curl * fx_motion.z;
         vec2 idle_b = v_curl * fx_motion.w;
         vec2 idle = mix(idle_a, idle_b, weight);
-        offset_a = fx_motion.y > 0.5 ? offset_a - idle_a : vec2(0.0);
-        offset_b = fx_motion.y > 0.5 ? offset_b - idle_b : vec2(0.0);
-        vec2 flow_anchor = mix(offset_a, offset_b, weight);
+        vec2 detail_a = fx_motion.y > 0.5 ? offset_a - idle_a : vec2(0.0);
+        vec2 detail_b = fx_motion.y > 0.5 ? offset_b - idle_b : vec2(0.0);
+        vec2 flow_anchor = mix(detail_a, detail_b, weight);
         // Let advected filaments show through the lip while the disturbed fog is still moving.
         float curl = smoothstep(0.035, 0.38, length(flow_anchor));
         edge = max(edge, curl * 0.65);
         bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
-        vec2 local_a = local - idle - (weight >= 1.0 ? offset_b : offset_a);
-        vec2 local_b = local - idle - offset_b;
-        bool blend = weight > 0.0 && weight < 1.0 && any(notEqual(offset_a, offset_b));
+        vec2 local_a = local - idle - (weight >= 1.0 ? detail_b : detail_a);
+        vec2 local_b = local - idle - detail_b;
+        bool blend = weight > 0.0 && weight < 1.0 && any(notEqual(detail_a, detail_b));
         // The low-frequency slice warp is shared across the two phases.
         float warp_a = (sample_billows || sample_ribbons) ? sliceWarp(xz - idle - flow_anchor) : 0.0;
         if (sample_billows) {
@@ -346,7 +334,7 @@ void main() {
             layer *= 1.0 + detail.x * (swell - 0.5) * 1.1;
             density *= 1.0 + detail.x * (swell - 0.5) * 1.35;
             if (detail.y > 0.0) {
-                n = normalize(n - vec3(billow.g - 0.5, 0.0, billow.b - 0.5) * (9.0 * detail.y * smoothstep(0.0, 0.3, cover)));
+                billow_slope = (billow.gb - 0.5) * (9.0 * detail.y * smoothstep(0.0, 0.3, cover));
                 crease = 1.0 - detail.y * 0.62 * (1.0 - smoothstep(0.14, 0.64, lobe));
             }
         }
@@ -406,6 +394,26 @@ void main() {
     }
     if (finish.z > 0.0 && alpha >= 0.002) alpha = ditherAlpha(alpha);
     if (alpha < 0.002) discard;
+
+#ifdef MOTION
+    if (field.z > 0.0 && profile > 0.0 && disc_edge > 0.0) {
+        vec2 uv = (xz - field.xy) * field.zw;
+        if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+            amount_slope += disc_edge * fieldFillSlope(uv, bank.y);
+        }
+    }
+    // Span the bilinear noise texels with two taps that share the centre's phase offsets.
+    // The product rule adds the independent slope of the carve, pile and disc fade.
+    float e = max(grid.z / grid.w, 0.19);
+    vec2 dx = vec2(e, 0.0);
+    vec2 dz = dx.yx;
+    vec2 profiles = vec2(motionProfile(motionHills(xz + dx, offset_a, offset_b, weight), coverage_xz + dx),
+                         motionProfile(motionHills(xz + dz, offset_a, offset_b, weight), coverage_xz + dz));
+    vec2 rise = look.x * (amount * (profiles - profile) + (profile * e) * amount_slope);
+    rise = clamp(rise, -2.0 * e, 2.0 * e);
+    vec3 n = normalize(vec3(-rise.x, e, -rise.y));
+    if (any(notEqual(billow_slope, vec2(0.0)))) n = normalize(n - vec3(billow_slope.x, 0.0, billow_slope.y));
+#endif
 
 #ifdef SHAFTS
     float sun_visibility;

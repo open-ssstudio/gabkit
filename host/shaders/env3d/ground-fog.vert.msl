@@ -1,4 +1,4 @@
-// GabKit source SHA-256: f316f915c435e7f230dd65e7d486d5ca530762fea2008e403a25eea7627e9f53
+// GabKit source SHA-256: b26d6e5d8c14e19d2fb70e6aa1c14306f8945b365fca94f2125d575357e0b2c8
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>

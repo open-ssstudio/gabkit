@@ -71,31 +71,26 @@ vec2 flowOffset(vec2 vel_ms, float phase) {
 #endif
 
 #ifdef MOTION
-const float min_normal_step = 0.19;
-
-float motionNormalStep() { return max(grid.z / grid.w, min_normal_step); }
-
-bool motionNormalMeshSamples() {
-    return field.z > 0.0 && grid.z / grid.w <= min_normal_step;
-}
-
-float motionAmount(float carved, float edge) {
+float motionFill(float carved) {
     // Keep a full, bright lip without a steep enough crest to fold the raster proxy.
     if (fx_detail_wind_and_carve.z > 0.0 && carved < 0.0) {
-        return (1.0 - 0.45 * max(carved, -1.0)) * edge;
+        return 1.0 - 0.45 * max(carved, -1.0);
     }
-    return clamp(1.0 - carved, 0.0, 2.0) * edge;
+    return clamp(1.0 - carved, 0.0, 2.0);
 }
 
-float sampleMotionAmount(vec2 xz) {
-    vec2 uv = (xz - field.xy) * field.zw;
-    float carved = 0.0;
-    if (field.z > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
-        carved = textureLod(t_disturb, uv, 0.0).r;
-    }
-    for (int i = 0; i < int(screen.w); ++i) carved = max(carved, CARVE_AT(carver[i], xz));
-    return motionAmount(carved, DISC_EDGE_AT(xz));
+#ifdef MOTION_NORMAL
+vec2 fieldFillSlope(vec2 uv, float carved) {
+    // Span the field texels in world space so the derivative cannot show the edges of bilinear cells.
+    // Call only inside the field, so each forward tap can leave the window on just one axis.
+    const float step_m = 0.10;
+    vec2 next = uv + step_m * field.zw;
+    vec2 forward = vec2(next.x <= 1.0 ? textureLod(t_disturb, vec2(next.x, uv.y), 0.0).r : 0.0,
+                        next.y <= 1.0 ? textureLod(t_disturb, vec2(uv.x, next.y), 0.0).r : 0.0);
+    if (all(equal(forward, vec2(carved)))) return vec2(0.0);
+    return (vec2(motionFill(forward.x), motionFill(forward.y)) - motionFill(carved)) / step_m;
 }
+#endif
 
 vec2 idleCurl(vec2 xz) {
     // A central difference of the stationary stream function. Rotating its gradient gives zero divergence and no drift.
@@ -121,10 +116,10 @@ vec2 motionHills(vec2 xz, vec2 offset_a, vec2 offset_b, float weight) {
     return layers;
 }
 
-float motionHeight(vec2 layers, vec2 coverage_xz, float amount) {
+float motionProfile(vec2 layers, vec2 coverage_xz) {
     float hills = smoothstep(0.2, 0.8, layers.x * 0.6 + layers.y * 0.4);
     float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(coverage_xz * look.w + cover.xy));
-    return amount * coverage * mix(0.4, 1.2, hills);
+    return coverage * mix(0.4, 1.2, hills);
 }
 
 void motionOffsets(vec2 vel, vec2 curl, out vec2 offset_a, out vec2 offset_b, out float weight) {
@@ -145,7 +140,11 @@ void motionOffsets(vec2 vel, vec2 curl, out vec2 offset_a, out vec2 offset_b, ou
 // How thick the fog is above the ground at a world point (metres).
 #ifdef MOTION
 float fogDepth(vec2 world_xz, vec2 curl, out vec3 bank, out vec2 offset_a, out vec2 offset_b, out float weight,
-               out vec2 coverage_xz) {
+               out vec2 coverage_xz
+#ifdef MOTION_NORMAL
+               , out float profile, out float amount, out vec2 amount_slope, out float edge
+#endif
+) {
 #else
 float fogDepth(vec2 world_xz, out vec2 bank) {
 #endif
@@ -154,6 +153,9 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
     float carved = 0.0;
 #ifdef FX
     vec2 vel = vec2(0.0); // the field's flow in metres per second (GB is uv per second over the window)
+#endif
+#ifdef MOTION_NORMAL
+    vec2 fill_slope = vec2(0.0);
 #endif
     vec2 fuv = (world_xz - field.xy) * field.zw;
     if (field.z > 0.0 && fuv.x >= 0.0 && fuv.x <= 1.0 && fuv.y >= 0.0 && fuv.y <= 1.0) {
@@ -178,7 +180,18 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
     for (int i = 0; i < carvers; ++i) {
         vec4 c = carver[i];
         // A wide, smooth falloff (flat at the centre and at the rim): a dent, not a crater wall.
+#ifdef MOTION_NORMAL
+        vec2 radial = world_xz - c.xy;
+        float inv_radius = 1.0 / max(c.z, 1e-3);
+        float t = clamp(length(radial) * inv_radius, 0.0, 1.0);
+        float carve = c.w * (1.0 - t * t * (3.0 - 2.0 * t));
+        if (carve > carved) {
+            carved = carve;
+            fill_slope = (6.0 * c.w * (1.0 - t) * inv_radius * inv_radius) * radial;
+        }
+#else
         carved = max(carved, CARVE_AT(c, world_xz));
+#endif
     }
 #ifdef MOTION
     motionOffsets(vel, curl, offset_a, offset_b, weight);
@@ -204,11 +217,31 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
     float hills = smoothstep(0.2, 0.8, n);
     float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(world_xz * look.w + cover.xy));
 #endif
+#ifdef MOTION_NORMAL
+    vec2 radial = world_xz - disc.xy;
+    float disc_distance = length(radial);
+    float disc_width = max(disc.w, 1e-3);
+    float disc_start = disc.z - disc_width;
+    edge = 1.0 - smoothstep(disc_start, disc.z, disc_distance);
+#else
     float edge = DISC_EDGE_AT(world_xz);
+#endif
     float uncut = clamp(1.0 - carved, 0.0, 2.0) * edge;
 #ifdef MOTION
     bank = vec3(uncut, carved, layers.x);
-    return look.x * motionHeight(layers, coverage_xz, motionAmount(carved, edge));
+    float fill = motionFill(carved);
+#ifdef MOTION_NORMAL
+    amount = fill * edge;
+    profile = motionProfile(layers, coverage_xz);
+    amount_slope = edge * fill_slope;
+    if (edge > 0.0 && edge < 1.0 && disc_distance > 0.0) {
+        float t = (disc_distance - disc_start) / disc_width;
+        amount_slope -= (6.0 * t * (1.0 - t) * fill / (disc_width * disc_distance)) * radial;
+    }
+    return look.x * amount * profile;
+#else
+    return look.x * (fill * edge) * motionProfile(layers, coverage_xz);
+#endif
 #else
     bank = vec2(uncut, carved);
     float amount = uncut * coverage;

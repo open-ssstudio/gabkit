@@ -1685,27 +1685,36 @@ test "motion fog shades opposite walls of a stamped crater in the sun direction"
     fog.shadows = false;
     fog.carve_density_power = 1;
     fog.field = .{ .texture = field.texture(), .rect = field.rect() };
-    const sun: gpu.Sun3d = .{ .direction = .{ 0.95, -0.31, 0 }, .color = .{ 1, 1, 1 }, .intensity = 1 };
     for ([_]u16{ 256, 128 }) |resolution| {
         fog.resolution = resolution;
-        var scene = floorScene(cam, &list, fog);
-        scene.lighting.sun = sun;
-        const from_left = try shoot(rig, scene);
-        scene.lighting.sun.?.direction[0] = -sun.direction[0];
-        const from_right = try shoot(rig, scene);
+        for ([_]bool{ true, false }) |along_x| {
+            const axis: usize = if (along_x) 0 else 2;
+            var scene = floorScene(cam, &list, fog);
+            scene.lighting.sun = .{ .direction = .{ 0, -0.31, 0 }, .color = .{ 1, 1, 1 }, .intensity = 1 };
+            scene.lighting.sun.?.direction[axis] = 0.95;
+            const from_low = try shoot(rig, scene);
+            scene.lighting.sun.?.direction[axis] = -0.95;
+            const from_high = try shoot(rig, scene);
 
-        // Reverse the sun to cancel any opacity or coverage difference between the walls.
-        const x0 = 24;
-        const x1 = 34;
-        const y0 = 59;
-        const y1 = 69;
-        const pixels = (x1 - x0) * (y1 - y0);
-        const right = lift(&from_left, &from_right, size - x1, y0, size - x0, y1);
-        const left = lift(&from_right, &from_left, x0, y0, x1, y1);
-        std.debug.print("crater walls ({d} quads): sun-facing lift (green levels) left {d:.1}, right {d:.1}\n", .{
-            resolution, @as(f64, @floatFromInt(left)) / pixels, @as(f64, @floatFromInt(right)) / pixels,
-        });
-        try testing.expect(left > 12 * pixels and right > 12 * pixels);
+            // Reverse the sun to cancel any opacity or coverage difference between the walls.
+            const a0 = 24;
+            const a1 = 34;
+            const b0 = 59;
+            const b1 = 69;
+            const pixels = (a1 - a0) * (b1 - b0);
+            const low = if (along_x)
+                lift(&from_high, &from_low, a0, b0, a1, b1)
+            else
+                lift(&from_high, &from_low, b0, a0, b1, a1);
+            const high = if (along_x)
+                lift(&from_low, &from_high, size - a1, b0, size - a0, b1)
+            else
+                lift(&from_low, &from_high, b0, size - a1, b1, size - a0);
+            std.debug.print("crater walls ({d} quads, {s}): sun-facing lift (green levels) {d:.1}, {d:.1}\n", .{
+                resolution, if (along_x) "X" else "Z", @as(f64, @floatFromInt(low)) / pixels, @as(f64, @floatFromInt(high)) / pixels,
+            });
+            try testing.expect(low > 12 * pixels and high > 12 * pixels);
+        }
     }
 }
 

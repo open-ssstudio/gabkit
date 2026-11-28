@@ -1,4 +1,4 @@
-// GabKit source SHA-256: f316f915c435e7f230dd65e7d486d5ca530762fea2008e403a25eea7627e9f53
+// GabKit source SHA-256: b26d6e5d8c14e19d2fb70e6aa1c14306f8945b365fca94f2125d575357e0b2c8
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -57,7 +57,6 @@ struct main0_out
 {
     float3 v_world [[user(locn0)]];
     float2 v_curl [[user(locn1)]];
-    float2 v_amount_back [[user(locn2)]];
     float4 gl_Position [[position]];
 };
 
@@ -68,78 +67,15 @@ float noiseAt(thread const float2& uv, texture2d<float> t_noise, sampler t_noise
 }
 
 static inline __attribute__((always_inline))
-float2 idleCurl(thread const float2& xz, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _95)
+float2 idleCurl(thread const float2& xz, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _86)
 {
-    float2 p = ((xz * 0.032999999821186065673828125) + _95.drift.xy) + float2(0.3869999945163726806640625, 0.1369999945163726806640625);
+    float2 p = ((xz * 0.032999999821186065673828125) + _86.drift.xy) + float2(0.3869999945163726806640625, 0.1369999945163726806640625);
     float2 param = p + float2(0.017999999225139617919921875, 0.0);
     float2 param_1 = p - float2(0.017999999225139617919921875, 0.0);
     float2 param_2 = p + float2(0.0, 0.017999999225139617919921875);
     float2 param_3 = p - float2(0.0, 0.017999999225139617919921875);
     float2 grad = float2(noiseAt(param, t_noise, t_noiseSmplr) - noiseAt(param_1, t_noise, t_noiseSmplr), noiseAt(param_2, t_noise, t_noiseSmplr) - noiseAt(param_3, t_noise, t_noiseSmplr));
-    return float2(grad.y, -grad.x) * (3.2000000476837158203125 * _95.fx_motion.x);
-}
-
-static inline __attribute__((always_inline))
-bool motionNormalMeshSamples(constant Fog& _95)
-{
-    bool _102 = _95.field.z > 0.0;
-    bool _114;
-    if (_102)
-    {
-        _114 = (_95.grid.z / _95.grid.w) <= 0.189999997615814208984375;
-    }
-    else
-    {
-        _114 = _102;
-    }
-    return _114;
-}
-
-static inline __attribute__((always_inline))
-float motionAmount(thread const float& carved, thread const float& edge, constant Fog& _95)
-{
-    if ((_95.fx_detail_wind_and_carve.z > 0.0) && (carved < 0.0))
-    {
-        return (1.0 - (0.449999988079071044921875 * fast::max(carved, -1.0))) * edge;
-    }
-    return fast::clamp(1.0 - carved, 0.0, 2.0) * edge;
-}
-
-static inline __attribute__((always_inline))
-float sampleMotionAmount(thread const float2& xz, constant Fog& _95, texture2d<float> t_disturb, sampler t_disturbSmplr)
-{
-    float2 uv = (xz - _95.field.xy) * _95.field.zw;
-    float carved = 0.0;
-    bool _158 = _95.field.z > 0.0;
-    bool _166;
-    if (_158)
-    {
-        _166 = all(uv >= float2(0.0));
-    }
-    else
-    {
-        _166 = _158;
-    }
-    bool _173;
-    if (_166)
-    {
-        _173 = all(uv <= float2(1.0));
-    }
-    else
-    {
-        _173 = _166;
-    }
-    if (_173)
-    {
-        carved = t_disturb.sample(t_disturbSmplr, uv, level(0.0)).x;
-    }
-    for (int i = 0; i < int(_95.screen.w); i++)
-    {
-        carved = fast::max(carved, _95.carver[i].w * (1.0 - smoothstep(0.0, fast::max(_95.carver[i].z, 0.001000000047497451305389404296875), distance(xz, _95.carver[i].xy))));
-    }
-    float param = carved;
-    float param_1 = 1.0 - smoothstep(_95.disc.z - fast::max(_95.disc.w, 0.001000000047497451305389404296875), _95.disc.z, distance(xz, _95.disc.xy));
-    return motionAmount(param, param_1, _95);
+    return float2(grad.y, -grad.x) * (3.2000000476837158203125 * _86.fx_motion.x);
 }
 
 static inline __attribute__((always_inline))
@@ -149,46 +85,46 @@ float2 fieldOffset(thread const float2& vel, thread const float& age, thread con
 }
 
 static inline __attribute__((always_inline))
-void motionOffsets(thread float2& vel, thread const float2& curl, thread float2& offset_a, thread float2& offset_b, thread float& weight, constant Fog& _95)
+void motionOffsets(thread float2& vel, thread const float2& curl, thread float2& offset_a, thread float2& offset_b, thread float& weight, constant Fog& _86)
 {
-    float _410;
-    if (_95.fx_flow.x > 0.0)
+    float _287;
+    if (_86.fx_flow.x > 0.0)
     {
-        _410 = _95.fx_flow.w;
+        _287 = _86.fx_flow.w;
     }
     else
     {
-        _410 = _95.fx_detail_wind_and_carve.w;
+        _287 = _86.fx_detail_wind_and_carve.w;
     }
-    weight = _410;
+    weight = _287;
     weight = fast::clamp((weight - 0.0199999995529651641845703125) / 0.959999978542327880859375, 0.0, 1.0);
-    offset_a = curl * _95.fx_motion.z;
-    offset_b = curl * _95.fx_motion.w;
-    bool _435 = _95.fx_flow.x > 0.0;
-    bool _443;
-    if (_435)
+    offset_a = curl * _86.fx_motion.z;
+    offset_b = curl * _86.fx_motion.w;
+    bool _312 = _86.fx_flow.x > 0.0;
+    bool _320;
+    if (_312)
     {
-        _443 = dot(vel, vel) > 9.9999999392252902907785028219223e-09;
+        _320 = dot(vel, vel) > 9.9999999392252902907785028219223e-09;
     }
     else
     {
-        _443 = _435;
+        _320 = _312;
     }
-    if (_443)
+    if (_320)
     {
-        vel *= (_95.fx_flow.x * _95.fx_flow.y);
-        float speed = length(vel) / fast::max(_95.fx_flow.z, 0.001000000047497451305389404296875);
+        vel *= (_86.fx_flow.x * _86.fx_flow.y);
+        float speed = length(vel) / fast::max(_86.fx_flow.z, 0.001000000047497451305389404296875);
         if (weight < 1.0)
         {
             float2 param = vel;
-            float param_1 = _95.fx_phase.x;
+            float param_1 = _86.fx_phase.x;
             float param_2 = speed;
             offset_a += fieldOffset(param, param_1, param_2);
         }
         if (weight > 0.0)
         {
             float2 param_3 = vel;
-            float param_4 = _95.fx_phase.y;
+            float param_4 = _86.fx_phase.y;
             float param_5 = speed;
             offset_b += fieldOffset(param_3, param_4, param_5);
         }
@@ -196,103 +132,113 @@ void motionOffsets(thread float2& vel, thread const float2& curl, thread float2&
 }
 
 static inline __attribute__((always_inline))
-float2 hillSamples(thread const float2& p, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _95)
+float2 hillSamples(thread const float2& p, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _86)
 {
-    float2 param = p + _95.drift.xy;
-    float2 param_1 = (p * 1.7000000476837158203125) + _95.drift.zw;
+    float2 param = p + _86.drift.xy;
+    float2 param_1 = (p * 1.7000000476837158203125) + _86.drift.zw;
     return float2(noiseAt(param, t_noise, t_noiseSmplr), noiseAt(param_1, t_noise, t_noiseSmplr));
 }
 
 static inline __attribute__((always_inline))
-float2 motionHills(thread const float2& xz, thread const float2& offset_a, thread const float2& offset_b, thread const float& weight, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _95)
+float2 motionHills(thread const float2& xz, thread const float2& offset_a, thread const float2& offset_b, thread const float& weight, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _86)
 {
-    float2 param = (xz - select(offset_a, offset_b, bool2(weight >= 1.0))) * _95.look.z;
-    float2 layers = hillSamples(param, t_noise, t_noiseSmplr, _95);
-    bool _338 = (weight > 0.0) && (weight < 1.0);
-    bool _345;
-    if (_338)
+    float2 param = (xz - select(offset_a, offset_b, bool2(weight >= 1.0))) * _86.look.z;
+    float2 layers = hillSamples(param, t_noise, t_noiseSmplr, _86);
+    bool _215 = (weight > 0.0) && (weight < 1.0);
+    bool _222;
+    if (_215)
     {
-        _345 = any(offset_a != offset_b);
+        _222 = any(offset_a != offset_b);
     }
     else
     {
-        _345 = _338;
+        _222 = _215;
     }
-    if (_345)
+    if (_222)
     {
-        float2 param_1 = (xz - offset_b) * _95.look.z;
-        layers = mix(layers, hillSamples(param_1, t_noise, t_noiseSmplr, _95), float2(weight));
+        float2 param_1 = (xz - offset_b) * _86.look.z;
+        layers = mix(layers, hillSamples(param_1, t_noise, t_noiseSmplr, _86), float2(weight));
     }
     return layers;
 }
 
 static inline __attribute__((always_inline))
-float motionHeight(thread const float2& layers, thread const float2& coverage_xz, thread const float& amount, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _95)
+float motionFill(thread const float& carved, constant Fog& _86)
 {
-    float hills = smoothstep(0.20000000298023223876953125, 0.800000011920928955078125, (layers.x * 0.60000002384185791015625) + (layers.y * 0.4000000059604644775390625));
-    float2 param = (coverage_xz * _95.look.w) + _95.cover.xy;
-    float coverage = smoothstep(_95.cover.z, _95.cover.z + fast::max(_95.cover.w, 0.001000000047497451305389404296875), noiseAt(param, t_noise, t_noiseSmplr));
-    return (amount * coverage) * mix(0.4000000059604644775390625, 1.2000000476837158203125, hills);
+    if ((_86.fx_detail_wind_and_carve.z > 0.0) && (carved < 0.0))
+    {
+        return 1.0 - (0.449999988079071044921875 * fast::max(carved, -1.0));
+    }
+    return fast::clamp(1.0 - carved, 0.0, 2.0);
 }
 
 static inline __attribute__((always_inline))
-float fogDepth(thread const float2& world_xz, thread const float2& curl, thread float3& bank, thread float2& offset_a, thread float2& offset_b, thread float& weight, thread float2& coverage_xz, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _95, texture2d<float> t_disturb, sampler t_disturbSmplr)
+float motionProfile(thread const float2& layers, thread const float2& coverage_xz, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _86)
+{
+    float hills = smoothstep(0.20000000298023223876953125, 0.800000011920928955078125, (layers.x * 0.60000002384185791015625) + (layers.y * 0.4000000059604644775390625));
+    float2 param = (coverage_xz * _86.look.w) + _86.cover.xy;
+    float coverage = smoothstep(_86.cover.z, _86.cover.z + fast::max(_86.cover.w, 0.001000000047497451305389404296875), noiseAt(param, t_noise, t_noiseSmplr));
+    return coverage * mix(0.4000000059604644775390625, 1.2000000476837158203125, hills);
+}
+
+static inline __attribute__((always_inline))
+float fogDepth(thread const float2& world_xz, thread const float2& curl, thread float3& bank, thread float2& offset_a, thread float2& offset_b, thread float& weight, thread float2& coverage_xz, texture2d<float> t_noise, sampler t_noiseSmplr, constant Fog& _86, texture2d<float> t_disturb, sampler t_disturbSmplr)
 {
     float carved = 0.0;
     float2 vel = float2(0.0);
-    float2 fuv = (world_xz - _95.field.xy) * _95.field.zw;
-    bool _503 = _95.field.z > 0.0;
-    bool _509;
-    if (_503)
+    float2 fuv = (world_xz - _86.field.xy) * _86.field.zw;
+    bool _382 = _86.field.z > 0.0;
+    bool _388;
+    if (_382)
     {
-        _509 = fuv.x >= 0.0;
+        _388 = fuv.x >= 0.0;
     }
     else
     {
-        _509 = _503;
+        _388 = _382;
     }
-    bool _515;
-    if (_509)
+    bool _394;
+    if (_388)
     {
-        _515 = fuv.x <= 1.0;
+        _394 = fuv.x <= 1.0;
     }
     else
     {
-        _515 = _509;
+        _394 = _388;
     }
-    bool _521;
-    if (_515)
+    bool _400;
+    if (_394)
     {
-        _521 = fuv.y >= 0.0;
+        _400 = fuv.y >= 0.0;
     }
     else
     {
-        _521 = _515;
+        _400 = _394;
     }
-    bool _527;
-    if (_521)
+    bool _406;
+    if (_400)
     {
-        _527 = fuv.y <= 1.0;
+        _406 = fuv.y <= 1.0;
     }
     else
     {
-        _527 = _521;
+        _406 = _400;
     }
-    if (_527)
+    if (_406)
     {
         float3 d = t_disturb.sample(t_disturbSmplr, fuv, level(0.0)).xyz;
         carved = d.x;
-        if (_95.fx_flow.x > 0.0)
+        if (_86.fx_flow.x > 0.0)
         {
             float2 to_edge = fast::min(fuv, float2(1.0) - fuv);
             float flow_fade = smoothstep(0.0, 0.0500000007450580596923828125, fast::min(to_edge.x, to_edge.y));
-            vel = (d.yz / fast::max(_95.field.zw, float2(9.9999999747524270787835121154785e-07))) * flow_fade;
+            vel = (d.yz / fast::max(_86.field.zw, float2(9.9999999747524270787835121154785e-07))) * flow_fade;
         }
     }
-    int carvers = int(_95.screen.w);
+    int carvers = int(_86.screen.w);
     for (int i = 0; i < carvers; i++)
     {
-        float4 c = _95.carver[i];
+        float4 c = _86.carver[i];
         carved = fast::max(carved, c.w * (1.0 - smoothstep(0.0, fast::max(c.z, 0.001000000047497451305389404296875), distance(world_xz, c.xy))));
     }
     float2 param = vel;
@@ -300,7 +246,7 @@ float fogDepth(thread const float2& world_xz, thread const float2& curl, thread 
     float2 param_2;
     float2 param_3;
     float param_4;
-    motionOffsets(param, param_1, param_2, param_3, param_4, _95);
+    motionOffsets(param, param_1, param_2, param_3, param_4, _86);
     offset_a = param_2;
     offset_b = param_3;
     weight = param_4;
@@ -308,26 +254,25 @@ float fogDepth(thread const float2& world_xz, thread const float2& curl, thread 
     float2 param_6 = offset_a;
     float2 param_7 = offset_b;
     float param_8 = weight;
-    float2 layers = motionHills(param_5, param_6, param_7, param_8, t_noise, t_noiseSmplr, _95);
-    coverage_xz = world_xz - (curl * mix(_95.fx_motion.z, _95.fx_motion.w, weight));
-    float edge = 1.0 - smoothstep(_95.disc.z - fast::max(_95.disc.w, 0.001000000047497451305389404296875), _95.disc.z, distance(world_xz, _95.disc.xy));
+    float2 layers = motionHills(param_5, param_6, param_7, param_8, t_noise, t_noiseSmplr, _86);
+    coverage_xz = world_xz - (curl * mix(_86.fx_motion.z, _86.fx_motion.w, weight));
+    float edge = 1.0 - smoothstep(_86.disc.z - fast::max(_86.disc.w, 0.001000000047497451305389404296875), _86.disc.z, distance(world_xz, _86.disc.xy));
     float uncut = fast::clamp(1.0 - carved, 0.0, 2.0) * edge;
     bank = float3(uncut, carved, layers.x);
     float param_9 = carved;
-    float param_10 = edge;
-    float2 param_11 = layers;
-    float2 param_12 = coverage_xz;
-    float param_13 = motionAmount(param_9, param_10, _95);
-    return _95.look.x * motionHeight(param_11, param_12, param_13, t_noise, t_noiseSmplr, _95);
+    float fill = motionFill(param_9, _86);
+    float2 param_10 = layers;
+    float2 param_11 = coverage_xz;
+    return (_86.look.x * (fill * edge)) * motionProfile(param_10, param_11, t_noise, t_noiseSmplr, _86);
 }
 
-vertex main0_out main0(constant Fog& _95 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], uint gl_VertexIndex [[vertex_id]])
+vertex main0_out main0(constant Fog& _86 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], uint gl_VertexIndex [[vertex_id]])
 {
     main0_out out = {};
-    uint res = uint(_95.grid.w);
+    uint res = uint(_86.grid.w);
     uint id = uint(int(gl_VertexIndex));
     float2 cell;
-    if (_95.fwd.w > 0.5)
+    if (_86.fwd.w > 0.5)
     {
         uint side = res + 1u;
         cell = float2(float(id % side), float(id / side));
@@ -340,41 +285,33 @@ vertex main0_out main0(constant Fog& _95 [[buffer(0)]], texture2d<float> t_noise
         uint cz = uint(((corner == 1u) || (corner == 4u)) || (corner == 5u));
         cell = float2(float((quad % res) + cx), float((quad / res) + cz));
     }
-    float2 xz = _95.grid.xy + (((cell / float2(_95.grid.w)) - float2(0.5)) * _95.grid.z);
-    float2 _768;
-    if (_95.fx_motion.x > 0.0)
+    float2 xz = _86.grid.xy + (((cell / float2(_86.grid.w)) - float2(0.5)) * _86.grid.z);
+    float2 _656;
+    if (_86.fx_motion.x > 0.0)
     {
         float2 param = xz;
-        _768 = idleCurl(param, t_noise, t_noiseSmplr, _95);
+        _656 = idleCurl(param, t_noise, t_noiseSmplr, _86);
     }
     else
     {
-        _768 = float2(0.0);
+        _656 = float2(0.0);
     }
-    out.v_curl = _768;
-    out.v_amount_back = float2(0.0);
-    if (motionNormalMeshSamples(_95))
-    {
-        float2 dx = float2(0.189999997615814208984375, 0.0);
-        float2 param_1 = xz - dx;
-        float2 param_2 = xz - dx.yx;
-        out.v_amount_back = float2(sampleMotionAmount(param_1, _95, t_disturb, t_disturbSmplr), sampleMotionAmount(param_2, _95, t_disturb, t_disturbSmplr));
-    }
-    float2 param_3 = xz;
-    float2 param_4 = out.v_curl;
-    float3 param_5;
-    float2 param_6;
+    out.v_curl = _656;
+    float2 param_1 = xz;
+    float2 param_2 = out.v_curl;
+    float3 param_3;
+    float2 param_4;
+    float2 param_5;
+    float param_6;
     float2 param_7;
-    float param_8;
-    float2 param_9;
-    float _814 = fogDepth(param_3, param_4, param_5, param_6, param_7, param_8, param_9, t_noise, t_noiseSmplr, _95, t_disturb, t_disturbSmplr);
-    float3 bank = param_5;
-    float2 offset_a = param_6;
-    float2 offset_b = param_7;
-    float weight = param_8;
-    float2 coverage_xz = param_9;
-    float3 world = float3(xz.x, (_95.look.y + 0.0199999995529651641845703125) + _814, xz.y);
+    float _684 = fogDepth(param_1, param_2, param_3, param_4, param_5, param_6, param_7, t_noise, t_noiseSmplr, _86, t_disturb, t_disturbSmplr);
+    float3 bank = param_3;
+    float2 offset_a = param_4;
+    float2 offset_b = param_5;
+    float weight = param_6;
+    float2 coverage_xz = param_7;
+    float3 world = float3(xz.x, (_86.look.y + 0.0199999995529651641845703125) + _684, xz.y);
     out.v_world = world;
-    out.gl_Position = _95.view_proj * float4(world, 1.0);
+    out.gl_Position = _86.view_proj * float4(world, 1.0);
     return out;
 }
