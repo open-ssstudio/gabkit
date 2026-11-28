@@ -46,7 +46,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -407,6 +407,7 @@ const Demo = struct {
     thick: ?Thick = null,
     /// `--ground-fog --ref`: the reference-like scene and camera.
     gf_ref: bool = false,
+    gf_dense: bool = false,
     gf_seed: u32 = gf_seed,
     gf_list: []gpu.Instance3d = &.{},
     gf_count: usize = 0,
@@ -873,7 +874,10 @@ const Demo = struct {
     /// The fog of `--ground-fog` at time `t`: the Godot project's defaults, following the hero (`--ref`) with a carver on it, or the
     /// lantern bearer's carver (or the check's) on the walking heroes' circles; the sun's shadow.
     fn groundFogSettings(d: *Demo, t: f32) env3d.GroundFog3d {
-        var f: env3d.GroundFog3d = .{ .time = t, .shadows = d.gf_over.sun_lit, .seed = d.gf_seed };
+        var f: env3d.GroundFog3d = if (d.gf_dense) .denseBank() else .{};
+        f.time = t;
+        f.shadows = d.gf_over.sun_lit;
+        f.seed = d.gf_seed;
         if (d.thick) |*thick| {
             const field3d = d.sceneField().?;
             return .{
@@ -1503,6 +1507,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var shafts = false;
     var shaft_lights: ?u8 = null;
     var ground_ref = false;
+    var ground_dense = false;
     var ground_unindexed = false;
     var ground_seed: u32 = gf_seed;
     var seed_given = false;
@@ -1613,6 +1618,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--ref")) {
             ground = true;
             ground_ref = true;
+        } else if (std.mem.eql(u8, arg, "--fog-preset") and has_value) {
+            i += 1;
+            if (!std.mem.eql(u8, args[i], "dense")) return error.InvalidArguments;
+            ground_dense = true;
         } else if (std.mem.eql(u8, arg, "--seed") and has_value) {
             i += 1;
             ground_seed = try std.fmt.parseInt(u32, args[i], 10);
@@ -1634,6 +1643,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
     const water_fog = water and (ground or shafts);
     if (no_water and !water) return error.InvalidArguments;
+    if (ground_dense and (!ground_ref or rain or water)) return error.InvalidArguments;
     if (water) {
         if (dof == .lens) return error.InvalidArguments;
         if (mode) |m| {
@@ -1724,6 +1734,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.post_height = post_height;
     try demo.setClassic(look, iso);
     demo.gf_ref = ground_ref;
+    demo.gf_dense = ground_dense;
     demo.gf_seed = if (ground_ref and !seed_given) 0 else ground_seed;
     if (ground and (!rain or thick)) try demo.setGroundFog(iso);
     demo.gf_rain = ground and rain;
@@ -1747,7 +1758,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (thick) try drawer.prepareLights(.{ .shadows = demo.thick.?.shadows(), .skinned = true, .vat = true });
     if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
     if (ground) {
-        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .shafts = shafts, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} });
+        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .shafts = shafts, .detail = ground_dense, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} });
         try demo.gfx.listenFormats();
     }
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });

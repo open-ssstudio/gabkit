@@ -139,6 +139,23 @@ pub const GroundFog3d = struct {
     /// Null derives the origin from the orthographic view; a perspective viewport defaults to its own origin.
     world_pixel_origin: ?[2]i32 = null,
 
+    /// A low, nearly opaque blue-white bank with shaded lobes and broken edges.
+    pub fn denseBank() GroundFog3d {
+        return .{
+            .fog_height = 0.72,
+            .density = 52,
+            .color = .{ 0.73, 1.04, 1.55 },
+            .lighting = 0.77,
+            .ground_softness = 0.075,
+            .hill_scale = 0.07,
+            .coverage_softness = 0.64,
+            .billow_strength = 0.7,
+            .self_shading = 0.85,
+            .edge_erosion = 0.7,
+            .wisps = 0.45,
+        };
+    }
+
     /// This fog with every field inside its limits (non-finite values take the defaults).
     pub fn sanitized(in: GroundFog3d) GroundFog3d {
         const d: GroundFog3d = .{};
