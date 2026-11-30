@@ -1326,3 +1326,76 @@ test "a migrating restore is atomic at every allocation, budget and late BadImag
     try testing.expectError(error.BadImage, snapshot.restore(ta, long, c, &report));
     try testing.expectEqualSlices(u8, cb, std.mem.asBytes(c));
 }
+
+const CleanW = struct {
+    arr: [2]Tab = @splat(.{}),
+    o_null: ?Tab = null,
+    o_set: ?Tab = null,
+    u: union(enum) { none, t: Tab } = .none,
+};
+
+test "an unchanged container array, optional and union restore clean" {
+    const gpa = testing.allocator;
+    const x = try gpa.create(CleanW);
+    x.* = .{};
+    defer destroyWorld(gpa, x);
+    try x.arr[0].start(gpa, 6);
+    _ = try x.arr[0].add(.{ .v = 1 });
+    try x.arr[1].start(gpa, 3);
+    x.o_set = .{};
+    try x.o_set.?.start(gpa, 4);
+    _ = try x.o_set.?.add(.{ .v = 2 });
+    x.u = .{ .t = .{} };
+    try x.u.t.start(gpa, 5);
+    _ = try x.u.t.add(.{ .v = 3 });
+    const img = try snapshot.writeAlloc(gpa, x, .{});
+    defer gpa.free(img);
+
+    const y = try gpa.create(CleanW);
+    y.* = .{};
+    defer destroyWorld(gpa, y);
+    var report: Report = .{};
+    _ = try snapshot.restore(gpa, img, y, &report);
+    try testing.expectEqual(@as(u32, 0), report.converted.count);
+    try testing.expect(report.isClean());
+    try testing.expectEqual(gk_world.hash(x), gk_world.hash(y));
+    try testing.expect(y.o_null == null);
+    try testing.expectEqual(@as(u32, 1), y.o_set.?.count());
+    try testing.expectEqual(@as(u32, 1), y.u.t.count());
+}
+
+test "a changed container array, optional and union are still reported converted" {
+    const gpa = testing.allocator;
+    const Row2 = struct { v: u32 = 0, w: u8 = 0 };
+    const Tab2 = TableOf(Row2, .runtime, .{ .warn = false });
+    const Old = struct { arr: [2]Tab = @splat(.{}), o: ?Tab = null, u: union(enum) { none, t: Tab } = .none, grown: [2]Tab = @splat(.{}), v: union(enum) { none, t: Tab } = .none };
+    const New = struct {
+        arr: [2]Tab2 = @splat(.{}),
+        o: ?Tab2 = null,
+        u: union(enum) { none, t: Tab2 } = .none,
+        grown: [3]Tab = @splat(.{}),
+        v: union(enum) { none, t: Tab, extra: u8 } = .none,
+    };
+    const x = try gpa.create(Old);
+    x.* = .{};
+    defer destroyWorld(gpa, x);
+    try x.arr[0].start(gpa, 4);
+    x.o = .{};
+    try x.o.?.start(gpa, 4);
+    x.u = .{ .t = .{} };
+    try x.u.t.start(gpa, 4);
+    const img = try snapshot.writeAlloc(gpa, x, .{});
+    defer gpa.free(img);
+
+    const y = try gpa.create(New);
+    y.* = .{};
+    defer destroyWorld(gpa, y);
+    var report: Report = .{};
+    _ = try snapshot.restore(gpa, img, y, &report);
+    try testing.expect(!report.isClean());
+    try testing.expect(report.converted.contains("New.arr"));
+    try testing.expect(report.converted.contains("New.o"));
+    try testing.expect(report.converted.contains("New.u"));
+    try testing.expect(report.converted.contains("New.grown"));
+    try testing.expect(report.converted.contains("New.v"));
+}

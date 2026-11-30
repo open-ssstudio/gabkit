@@ -401,7 +401,8 @@ fn joinPath(buf: []u8, a: []const u8, b: []const u8) []const u8 {
 /// Resolve `node` against the target type once: the exact-match flag, field slots, and report entries.
 pub fn prepare(comptime T: type, node: *Node, ctx: *Ctx, comptime path: []const u8) void {
     node.resolved = true;
-    node.same = (!comptime registry.hasContainer(T)) and std.mem.eql(u8, node.text, comptime registry.signature(T));
+    const unchanged = std.mem.eql(u8, node.text, comptime registry.signature(T));
+    node.same = (!comptime registry.hasContainer(T)) and unchanged;
     if (node.same) return;
     const info = @typeInfo(T);
     if (info == .optional and node.kind != .optional) {
@@ -410,7 +411,11 @@ pub fn prepare(comptime T: type, node: *Node, ctx: *Ctx, comptime path: []const 
         return prepare(info.optional.child, node, ctx, path ++ ".?");
     }
     if (info != .@"struct" or comptime registry.isContainer(T) or registry.isText(T)) {
-        if (comptime !registry.isContainer(T)) ctx.report.converted.add(path);
+        // A container-holding array, optional or union is never `same` (containers are read through `convertInto`), but
+        // an identical signature means nothing in it changed.
+        if (comptime !registry.isContainer(T)) {
+            if (!unchanged) ctx.report.converted.add(path);
+        }
         return;
     }
     if (node.kind != .@"struct") return;
