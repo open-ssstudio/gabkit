@@ -560,6 +560,23 @@ pub const Profile = struct {
     }
 };
 
+/// A call that blocks in the swapchain acquire or the submit that presents (vsync, the compositor or GPU back-pressure). It
+/// gets its own timeline zone and `dev.counters.present_wait_ns`, so the profiler reports idle time apart from work. Window
+/// frames only: an offscreen render never presents.
+const PresentWait = struct {
+    zone: profiler.Scoped,
+    start: u64,
+
+    inline fn begin() PresentWait {
+        return .{ .zone = profiler.zone(profiler.present_wait_zone), .start = if (profiler.enabled) profiler.nowNs() else 0 };
+    }
+
+    inline fn end(wait: PresentWait) void {
+        wait.zone.end();
+        if (profiler.enabled) dev.bump(&dev.counters.present_wait_ns, profiler.nowNs() -| wait.start);
+    }
+};
+
 /// The caller's profile, or one on the host clock when the profiler is on, so every present reports its stage times.
 fn ownProfile(frame: Frame, own: *Profile) ?*Profile {
     return frame.profile orelse if (profiler.enabled) own else null;
@@ -3880,7 +3897,10 @@ pub const Drawer = struct {
         }
         // SDL may present the acquired texture or recycle the buffer without a fence.
         drawer.unfenced_submit = true;
-        drawer.finishExternal(drawer.device.submit(cmd));
+        const blocked = PresentWait.begin();
+        const submitted = drawer.device.submit(cmd);
+        blocked.end();
+        drawer.finishExternal(submitted);
     }
 
     /// Lets every owner of the frame's external layers create its GPU resources before the command buffer exists.
@@ -6111,7 +6131,10 @@ pub const Drawer = struct {
                 frame_recording = true;
             }
             if (target.window) |window| {
-                if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height)) {
+                const blocked = PresentWait.begin();
+                const got_swapchain = sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height);
+                blocked.end();
+                if (!got_swapchain) {
                     dev.Health.failed("swapchain acquire");
                     _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
                     drawer.finishExternal(false);
@@ -6167,7 +6190,11 @@ pub const Drawer = struct {
         {
             const render_zone: profiler.Scoped = if (split_sync) profiler.zone("gpu.split.render") else .{};
             defer render_zone.end();
+            // SDL submits the buffer and presents it here; with vsync on, the present can block until the next refresh.
+            // An offscreen render presents nothing: its submit is work, not a wait.
+            const blocked = if (target.window != null) PresentWait.begin() else null;
             const fence = device.submitFenced(cmd);
+            if (blocked) |waited| waited.end();
             if (drawer.light_hooks.frame.len != 0) drawer.light_hooks.finish(fence != null);
             slot.arm(fence orelse {
                 // SDL may have submitted the copy before the swapchain presentation failed.

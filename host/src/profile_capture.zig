@@ -7,12 +7,13 @@ const base_counter_names = [_][]const u8{
     "atlas_pages",                "material_switches", "post_passes", "light_passes",  "lights",          "lights_dropped", "command_buffers", "submits",          "violations",               "presents",
     "allocs",                     "alloc_bytes",       "frees",       "free_bytes",    "alloc_violation", "zones_dropped",  "gpu_sync",        "gpu_split",        "shadow_occluders_dropped", "shadow_segments_dropped",
     "light_contributors_skipped",
+    "present_wait_ns",
 };
 
-/// Added in version 3: the frame's hardware counter deltas in `hw_counters.Event` order (`hw_` plus the event name),
+/// Added in version 4: the frame's hardware counter deltas in `hw_counters.Event` order (`hw_` plus the event name),
 /// then a flags word: bit 0 counters were read, bit 1 a group was multiplexed and scaled, bits 2.. the events that
 /// were counted completely (bit 2 + the `Event` index). An event outside the mask is stored as 0 and means
-/// "unavailable", not zero; a version 2 file has none.
+/// "unavailable", not zero; a version 2 or 3 file has none.
 pub const hw_counter_names = blk: {
     var names: [hwc.event_count + 1][]const u8 = undefined;
     for (std.enums.values(hwc.Event), 0..) |e, i| names[i] = "hw_" ++ @tagName(e);
@@ -34,6 +35,29 @@ pub fn counterApplies(frame: *const Frame, i: usize) bool {
     const flags = frame.counters[hw_flags_index];
     return flags & hw_flag_valid != 0 and (flags >> hw_flag_mask_shift) & (@as(u64, 1) << @intCast(i - base_counter_count)) != 0;
 }
+
+/// Counters stored per capture version: `{2: 41, 3: 42, 4: 52}`. A file reads with the counters after its count at zero;
+/// a newer version extends `countersInVersion` and `counter_names` together. Every other version is `VersionMismatch`.
+const v2_counter_count = 41;
+const v3_counter_count = 42;
+const v4_counter_count = 52;
+comptime {
+    std.debug.assert(base_counter_count == v3_counter_count);
+    std.debug.assert(counter_names.len == v4_counter_count);
+}
+
+fn countersInVersion(file_version: u16) ?usize {
+    return switch (file_version) {
+        2 => v2_counter_count,
+        3 => v3_counter_count,
+        4 => v4_counter_count,
+        else => null,
+    };
+}
+
+/// The timeline zone around a blocking present call (swapchain acquire, presenting submit). Summaries list it last and
+/// flag it as a wait: it is idle time until the display releases a frame, not cost.
+pub const present_wait_zone = "host.present.wait";
 
 pub const max_file_bytes = 64 * 1024 * 1024;
 pub const max_tables_bytes = 16 + 256 * (2 + 64) + 512 * (2 + 240);
@@ -77,6 +101,9 @@ pub const Profile = struct {
     names: []const []const u8,
     frames: []Frame,
     truncated: bool = false,
+    /// The capture version the file was written with: version 2 `cpu_ns` includes the present wait, versions 3 and 4
+    /// exclude it. Only version 4 carries hardware counters.
+    version: u16 = current_version,
 
     pub fn deinit(self: *Profile, a: std.mem.Allocator) void {
         for (self.threads) |name| a.free(name);
@@ -92,8 +119,9 @@ pub const Profile = struct {
 pub const FrameRange = struct { first: u64, last: u64 };
 
 const magic = "GKPF";
-const version: u16 = 3;
-const min_version: u16 = 2;
+/// Version 3 added the `present_wait_ns` counter and made `cpu_ns` exclude it; version 4 added the hardware counters.
+/// Version 2 and 3 files still decode.
+const current_version: u16 = 4;
 const fixed_header_len = 16;
 const min_event_len = 19; // kind/thread/depth, name, timestamps, value, and four counters
 
@@ -107,7 +135,7 @@ pub fn writeHeaderWithFlag(w: *std.Io.Writer, threads: []const []const u8, names
     std.debug.assert(names.len <= std.math.maxInt(u16));
     std.debug.assert(frame_count <= std.math.maxInt(u32));
     try w.writeAll(magic);
-    try writeFixedInt(w, u16, version);
+    try writeFixedInt(w, u16, current_version);
     try writeFixedInt(w, u16, if (truncated) truncated_flag else 0);
     try writeFixedInt(w, u16, @intCast(threads.len));
     try writeFixedInt(w, u16, @intCast(names.len));
@@ -118,9 +146,14 @@ pub fn writeHeaderWithFlag(w: *std.Io.Writer, threads: []const []const u8, names
 
 /// Writes one self-contained frame into the caller's preallocated output buffer.
 pub fn writeFrame(w: *std.Io.Writer, frame: Frame) std.Io.Writer.Error!void {
+    return writeFrameCounters(w, frame, counter_names.len);
+}
+
+/// `writeFrame` with only the first `stored` counters: tests use it to build an older version's layout.
+fn writeFrameCounters(w: *std.Io.Writer, frame: Frame, stored: usize) std.Io.Writer.Error!void {
     try writeVarint(w, frame.index);
     try writeVarint(w, frame.start_ns);
-    for (frame.counters) |value| try writeVarint(w, value);
+    for (frame.counters[0..stored]) |value| try writeVarint(w, value);
     try writeVarint(w, frame.events.len);
     for (frame.events) |event| {
         try w.writeByte(@backingInt(event.kind));
@@ -142,9 +175,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     if (bytes.len < fixed_header_len or !std.mem.eql(u8, bytes[0..4], magic)) return error.CorruptData;
     var r: Reader = .{ .bytes = bytes, .pos = 4 };
     const file_version = try r.fixedInt(u16);
-    if (file_version < min_version or file_version > version) return error.VersionMismatch;
-    // Version 2 captures stop after the base counters; the hardware counters read as zero.
-    const stored_counters = if (file_version == 2) base_counter_count else counter_names.len;
+    const file_counters = countersInVersion(file_version) orelse return error.VersionMismatch;
     const flags = try r.fixedInt(u16);
     if (flags & ~truncated_flag != 0) return error.CorruptData;
     const thread_count = try r.fixedInt(u16);
@@ -171,7 +202,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     }
 
     // Index, start, counters and event count each take at least one byte.
-    if (frame_count > r.remaining() / (3 + stored_counters)) return error.CorruptData;
+    if (frame_count > r.remaining() / (3 + file_counters)) return error.CorruptData;
     const frames = try a.alloc(Frame, frame_count);
     errdefer a.free(frames);
     var parsed_frames: usize = 0;
@@ -180,7 +211,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
         frame.index = try r.varint();
         frame.start_ns = try r.varint();
         frame.counters = @splat(0);
-        for (frame.counters[0..stored_counters]) |*counter| counter.* = try r.varint();
+        for (frame.counters[0..file_counters]) |*counter| counter.* = try r.varint();
         const event_count_u64 = try r.varint();
         const event_count = std.math.cast(usize, event_count_u64) orelse return error.CorruptData;
         if (event_count > r.remaining() / min_event_len) return error.CorruptData;
@@ -205,7 +236,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
         parsed_frames += 1;
     }
     if (r.remaining() != 0) return error.CorruptData;
-    return .{ .threads = threads, .names = names, .frames = frames, .truncated = flags & truncated_flag != 0 };
+    return .{ .threads = threads, .names = names, .frames = frames, .truncated = flags & truncated_flag != 0, .version = file_version };
 }
 
 fn writeString(w: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
@@ -336,14 +367,21 @@ fn nsToUs(ns: u64) f64 {
 
 pub const DiffEntry = struct {
     name: []const u8,
-    baseline: f64,
-    candidate: f64,
+    /// Null only for a hardware counter the side never counted (see `available`).
+    baseline: ?f64,
+    candidate: ?f64,
     delta: ?f64,
     percent: ?f64,
     impact: f128,
+    /// False for a hardware counter that one side lacks, such as any capture without hardware counters (versions 2 and 3):
+    /// there is no delta, not a delta of zero.
+    available: bool = true,
 };
 
 pub const DiffReport = struct {
+    /// True when exactly one capture is version 2 and the other side's `cpu_ns` was raised by `present_wait_ns` to the
+    /// version 2 meaning (the whole callback span). Versions 3 and 4 share one meaning and never normalise.
+    cpu_normalised: bool = false,
     zones: []DiffEntry,
     counters: []DiffEntry,
     plots: []DiffEntry,
@@ -374,19 +412,39 @@ pub fn compare(a: std.mem.Allocator, baseline: *const Profile, candidate: *const
     }
     std.mem.sort(DiffEntry, zones.items, {}, diffImpactLess);
 
-    const old_counters = sumCounters(baseline);
-    const new_counters = sumCounters(candidate);
+    // Version 2 `cpu_ns` is the callback span; versions 3 and 4 exclude the present wait. When exactly one side is version 2,
+    // compare on the old meaning, where `cpu_ns + present_wait_ns` is exactly the version 2 span.
+    const normalise = (baseline.version == 2) != (candidate.version == 2);
+    const old_counters = sumCounters(baseline, normalise);
+    const new_counters = sumCounters(candidate, normalise);
     var counters: std.ArrayList(DiffEntry) = .empty;
     for (counter_names, 0..) |name, i| {
-        // A hardware event is compared per frame that counted it, and only when both captures have such frames (a
-        // version 2 capture has none), so a missing counter never shows up as a regression.
-        const old_frames = if (i < base_counter_count) baseline.frames.len else countFrames(baseline, i);
-        const new_frames = if (i < base_counter_count) candidate.frames.len else countFrames(candidate, i);
-        if (i >= hw_flags_index or (i >= base_counter_count and (old_frames == 0 or new_frames == 0))) continue;
+        if (i == hw_flags_index) continue;
+        if (i < base_counter_count) {
+            try counters.append(a, makeDiff(name, perFrame(old_counters[i], baseline.frames.len), perFrame(new_counters[i], candidate.frames.len)));
+            continue;
+        }
+        // A hardware event is compared per frame that counted it. A side with no such frame (every version 2 and 3
+        // capture, or a PMU without the event) has no value: the row is not available, never a change to or from zero.
+        const old_frames = countFrames(baseline, i);
+        const new_frames = countFrames(candidate, i);
+        if (old_frames == 0 or new_frames == 0) {
+            try counters.append(a, .{
+                .name = name,
+                .baseline = if (old_frames == 0) null else perFrame(old_counters[i], old_frames),
+                .candidate = if (new_frames == 0) null else perFrame(new_counters[i], new_frames),
+                .delta = null,
+                .percent = null,
+                .impact = 0,
+                .available = false,
+            });
+            continue;
+        }
         try counters.append(a, makeDiff(name, perFrame(old_counters[i], old_frames), perFrame(new_counters[i], new_frames)));
     }
     std.mem.sort(DiffEntry, counters.items, {}, diffImpactLess);
     return .{
+        .cpu_normalised = normalise,
         .zones = try zones.toOwnedSlice(a),
         .counters = try counters.toOwnedSlice(a),
         .plots = try namedDiffs(a, baseline, candidate, .plot),
@@ -403,12 +461,15 @@ fn addZoneTotals(map: *std.StringHashMap(u128), profile: *const Profile) !void {
     };
 }
 
-fn sumCounters(profile: *const Profile) [counter_names.len]u128 {
+/// Per-counter sums, each hardware event over the frames that counted it. With `legacy_cpu`, a version 3 or 4 profile's
+/// `cpu_ns` includes its present wait (the version 2 meaning).
+fn sumCounters(profile: *const Profile, legacy_cpu: bool) [counter_names.len]u128 {
     var totals: [counter_names.len]u128 = @splat(0);
     for (profile.frames) |*frame| {
         for (frame.counters, 0..) |value, i| {
             if (counterApplies(frame, i)) totals[i] += value;
         }
+        if (legacy_cpu and profile.version >= 3) totals[counterIndex("cpu_ns")] += frame.counters[counterIndex("present_wait_ns")];
     }
     return totals;
 }
@@ -525,7 +586,9 @@ fn diffImpactLess(_: void, left: DiffEntry, right: DiffEntry) bool {
 pub fn writeDiff(a: std.mem.Allocator, baseline: *const Profile, candidate: *const Profile, w: *std.Io.Writer) !void {
     const report = try compare(a, baseline, candidate);
     try w.writeAll("{\"ok\":true,\"command\":\"diff\",\"normalization\":\"per_frame_mean\",\"baseline_frames\":");
-    try w.print("{d},\"candidate_frames\":{d},\"zones\":", .{ baseline.frames.len, candidate.frames.len });
+    try w.print("{d},\"candidate_frames\":{d},\"baseline_version\":{d},\"candidate_version\":{d}", .{ baseline.frames.len, candidate.frames.len, baseline.version, candidate.version });
+    if (report.cpu_normalised) try w.writeAll(",\"note\":\"one capture is version 2: cpu_ns is compared as the callback span (cpu_ns + present_wait_ns, the version 2 meaning)\"");
+    try w.writeAll(",\"zones\":");
     try writeDiffEntries(report.zones, w);
     try w.writeAll(",\"counters\":");
     try writeDiffEntries(report.counters, w);
@@ -542,18 +605,27 @@ fn writeDiffEntries(rows: []const DiffEntry, w: *std.Io.Writer) std.Io.Writer.Er
         if (i != 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
         try writeJsonString(w, row.name);
-        try w.print(",\"baseline\":{d},\"candidate\":{d},\"delta\":", .{ row.baseline, row.candidate });
+        try w.writeAll(",\"baseline\":");
+        try writeOptional(w, row.baseline);
+        try w.writeAll(",\"candidate\":");
+        try writeOptional(w, row.candidate);
+        try w.writeAll(",\"delta\":");
         if (row.delta) |delta| try w.print("{d}", .{delta}) else try w.writeAll("null");
         try w.writeAll(",\"percent\":");
         if (row.percent) |percent| try w.print("{d}", .{percent}) else try w.writeAll("null");
+        if (!row.available) try w.writeAll(",\"available\":false");
         try w.writeByte('}');
     }
     try w.writeByte(']');
 }
 
-const Occurrence = struct { name: u16, frame: usize, total: u128, self: u128 };
+fn writeOptional(w: *std.Io.Writer, value: ?f64) std.Io.Writer.Error!void {
+    if (value) |v| try w.print("{d}", .{v}) else try w.writeAll("null");
+}
+
+const Occurrence = struct { name: u16, frame: usize, total: u128, self: u128, work: u128 };
 const ZoneSample = struct { total: u128, self: u128 };
-const ZoneStat = struct { name: u16, total: u128 = 0, self: u128 = 0, sample_start: usize = 0, sample_len: usize = 0 };
+const ZoneStat = struct { name: u16, total: u128 = 0, self: u128 = 0, work: u128 = 0, sample_start: usize = 0, sample_len: usize = 0 };
 
 /// Writes inclusive/exclusive zone distributions, worst frames, allocation totals, and every counter.
 pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?FrameRange, w: *std.Io.Writer) !void {
@@ -572,16 +644,29 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     }
     const self_ns = try zoneSelfTimes(a, all_events);
 
+    var wait_name: ?u16 = null;
+    for (profile.names, 0..) |name, id| {
+        if (std.mem.eql(u8, name, present_wait_zone)) wait_name = @intCast(id);
+    }
+    const waited_ns = try a.alloc(u64, all_events.len);
+    if (wait_name) |id| {
+        const order = try a.alloc(usize, all_events.len);
+        zoneWaitedInto(all_events, id, waited_ns, order);
+    } else @memset(waited_ns, 0);
     var occurrences: std.ArrayList(Occurrence) = .empty;
     for (selected.items, 0..) |frame_pos, selected_pos| {
         const frame = profile.frames[frame_pos];
         for (frame.events, 0..) |event, event_pos| {
             if (event.kind != .zone) continue;
+            const total = event.end_ns - event.start_ns;
+            // Work is inclusive time minus the present waits inside the zone; the wait zone itself is not work.
+            const waited = waited_ns[frame_offsets[frame_pos] + event_pos];
             try occurrences.append(a, .{
                 .name = event.name,
                 .frame = selected_pos,
-                .total = event.end_ns - event.start_ns,
+                .total = total,
                 .self = self_ns[frame_offsets[frame_pos] + event_pos],
+                .work = if (wait_name != null and event.name == wait_name.?) 0 else total -| waited,
             });
         }
     }
@@ -599,6 +684,7 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
             while (i < occurrences.items.len and occurrences.items[i].name == name and occurrences.items[i].frame == frame) : (i += 1) {
                 total += occurrences.items[i].total;
                 self += occurrences.items[i].self;
+                stat.work += occurrences.items[i].work;
             }
             stat.total += total;
             stat.self += self;
@@ -612,9 +698,11 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     const zones_by_self = try a.dupe(ZoneStat, zones.items);
     std.mem.sort(ZoneStat, zones_by_total, {}, zoneTotalLess);
     std.mem.sort(ZoneStat, zones_by_self, {}, zoneSelfLess);
+    waitLast(profile, zones_by_total);
+    waitLast(profile, zones_by_self);
 
     try w.writeAll("{\"ok\":true,\"command\":\"summary\",\"frame_count\":");
-    try w.print("{d},\"truncated\":{},\"frame_range\":", .{ selected.items.len, profile.truncated });
+    try w.print("{d},\"version\":{d},\"truncated\":{},\"frame_range\":", .{ selected.items.len, profile.version, profile.truncated });
     if (range) |r| try w.print("{{\"first\":{d},\"last\":{d}}}", .{ r.first, r.last }) else try w.writeAll("null");
     try w.writeAll(",\"zones_by_total\":");
     try writeZoneRows(a, profile, samples.items, zones_by_total, selected.items.len, w);
@@ -672,12 +760,23 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     try w.writeAll("}\n");
 }
 
+/// Moves the present wait zone behind every cost zone, keeping the rest in order.
+fn waitLast(profile: *const Profile, zones: []ZoneStat) void {
+    for (zones, 0..) |zone, i| {
+        if (!std.mem.eql(u8, profile.names[zone.name], present_wait_zone)) continue;
+        std.mem.rotate(ZoneStat, zones[i..], 1);
+        return;
+    }
+}
+
 fn occurrenceLess(_: void, left: Occurrence, right: Occurrence) bool {
     if (left.name != right.name) return left.name < right.name;
     return left.frame < right.frame;
 }
 
+/// By work (inclusive time without the present waits inside the zone), so a zone that only blocks does not rank high.
 fn zoneTotalLess(_: void, left: ZoneStat, right: ZoneStat) bool {
+    if (left.work != right.work) return left.work > right.work;
     if (left.total != right.total) return left.total > right.total;
     if (left.self != right.self) return left.self > right.self;
     return left.name < right.name;
@@ -695,8 +794,10 @@ fn writeZoneRows(a: std.mem.Allocator, profile: *const Profile, samples: []const
         if (i != 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
         try writeJsonString(w, profile.names[zone.name]);
-        try w.print(",\"inclusive_total_ns\":{d},\"self_total_ns\":{d},\"inclusive_p50_ns\":{d},\"inclusive_p95_ns\":{d},\"inclusive_max_ns\":{d},\"self_p50_ns\":{d},\"self_p95_ns\":{d},\"self_max_ns\":{d}}}", .{
+        if (std.mem.eql(u8, profile.names[zone.name], present_wait_zone)) try w.writeAll(",\"wait\":true");
+        try w.print(",\"inclusive_total_ns\":{d},\"work_total_ns\":{d},\"self_total_ns\":{d},\"inclusive_p50_ns\":{d},\"inclusive_p95_ns\":{d},\"inclusive_max_ns\":{d},\"self_p50_ns\":{d},\"self_p95_ns\":{d},\"self_max_ns\":{d}}}", .{
             zone.total,
+            zone.work,
             zone.self,
             try percentile(a, samples, zone, frame_count, .total, 50),
             try percentile(a, samples, zone, frame_count, .total, 95),
@@ -806,6 +907,37 @@ pub fn zoneSelfTimesInto(events: []const Event, self_ns: []u64, order: []usize) 
                 } else {
                     @memset(active[0..depth], null);
                 }
+            }
+        }
+        active[depth] = event_pos;
+    }
+}
+
+/// For each zone, the time of the `wait_name` zones (leaves) it contains on its thread, found in one depth-stack pass.
+/// Allocation-free: `waited` and `order` hold at least `events.len` entries.
+pub fn zoneWaitedInto(events: []const Event, wait_name: u16, waited: []u64, order: []usize) void {
+    @memset(waited[0..events.len], 0);
+    var len: usize = 0;
+    for (events, 0..) |event, i| if (event.kind == .zone) {
+        order[len] = i;
+        len += 1;
+    };
+    std.mem.sort(usize, order[0..len], ZoneOrderContext{ .events = events }, ZoneOrderContext.less);
+    var active: [256]?usize = @splat(null);
+    var thread: ?u8 = null;
+    for (order[0..len]) |event_pos| {
+        const event = events[event_pos];
+        if (thread == null or thread.? != event.thread) {
+            @memset(active[0..], null);
+            thread = event.thread;
+        }
+        const depth: usize = event.depth;
+        @memset(active[depth..], null);
+        if (event.name == wait_name) {
+            for (active[0..depth]) |maybe| {
+                const ancestor_pos = maybe orelse continue;
+                const ancestor = events[ancestor_pos];
+                if (ancestor.start_ns <= event.start_ns and ancestor.end_ns >= event.end_ns) waited[ancestor_pos] += event.end_ns - event.start_ns;
             }
         }
         active[depth] = event_pos;
@@ -1042,11 +1174,172 @@ fn testProfile(allocator: std.mem.Allocator, duration: u64, uploads: u64, frame_
     return decode(allocator, encoded.written());
 }
 
-test "the capture format starts at version 2" {
-    var v1_header: [fixed_header_len]u8 = @splat(0);
-    @memcpy(v1_header[0..4], magic);
-    v1_header[4] = 1;
-    try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &v1_header));
+test "the capture format is version 4 and still reads versions 2 and 3" {
+    var header: [fixed_header_len]u8 = @splat(0);
+    @memcpy(header[0..4], magic);
+    header[4] = 1;
+    try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
+    header[4] = current_version + 1;
+    try std.testing.expectEqual(@as(u8, 5), header[4]);
+    try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
+
+    // A version 2 file: no tables, one frame of 41 counters (each its index + 1) and no events.
+    var v2: [fixed_header_len + 2 + v2_counter_count + 1]u8 = @splat(0);
+    @memcpy(v2[0..4], magic);
+    v2[4] = 2;
+    v2[12] = 1; // frame count
+    v2[fixed_header_len + 1] = 5; // start_ns, after the index byte
+    for (0..v2_counter_count) |i| v2[fixed_header_len + 2 + i] = @intCast(i + 1);
+    var old = try decode(std.testing.allocator, &v2);
+    defer old.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 2), old.frames[0].counters[counterIndex("cpu_ns")]);
+    try std.testing.expectEqual(@as(u64, v2_counter_count), old.frames[0].counters[counterIndex("light_contributors_skipped")]);
+    try std.testing.expectEqual(@as(u64, 0), old.frames[0].counters[counterIndex("present_wait_ns")]);
+    try std.testing.expectEqual(@as(u16, 2), old.version);
+
+    // A version 4 file round trips the present wait, the hardware counters and their flags.
+    var counters: [counter_names.len]u64 = @splat(0);
+    counters[counterIndex("present_wait_ns")] = 14_500_000;
+    for (base_counter_count..hw_flags_index) |i| counters[i] = 1_000 + i;
+    counters[hw_flags_index] = hw_flag_valid | all_hw_mask;
+    var encoded: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer encoded.deinit();
+    try writeHeader(&encoded.writer, &.{}, &.{}, 1);
+    try writeFrame(&encoded.writer, .{ .index = 0, .start_ns = 0, .counters = counters, .events = &.{} });
+    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, encoded.written()[4..6], .little));
+    var current = try decode(std.testing.allocator, encoded.written());
+    defer current.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 4), current.version);
+    try std.testing.expectEqualSlices(u64, &counters, &current.frames[0].counters);
+    for (base_counter_count..hw_flags_index) |i| try std.testing.expect(counterApplies(&current.frames[0], i));
+
+    // A version 3 file: 42 counters, the present wait last. The hardware counters read as zero and are not available.
+    var v3: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer v3.deinit();
+    try writeHeader(&v3.writer, &.{}, &.{}, 1);
+    std.mem.writeInt(u16, v3.written()[4..6], 3, .little);
+    try writeFrameCounters(&v3.writer, .{ .index = 0, .start_ns = 0, .counters = counters, .events = &.{} }, v3_counter_count);
+    var middle = try decode(std.testing.allocator, v3.written());
+    defer middle.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 3), middle.version);
+    try std.testing.expectEqual(@as(u64, 14_500_000), middle.frames[0].counters[counterIndex("present_wait_ns")]);
+    for (base_counter_count..counter_names.len) |i| {
+        try std.testing.expectEqual(@as(u64, 0), middle.frames[0].counters[i]);
+        try std.testing.expect(!counterApplies(&middle.frames[0], i));
+    }
+
+    // A forged version 3 file with the 51-counter layout an unshipped branch once wrote: rejected, never read.
+    var forged: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer forged.deinit();
+    try writeHeader(&forged.writer, &.{}, &.{}, 1);
+    std.mem.writeInt(u16, forged.written()[4..6], 3, .little);
+    var forged_counters: [counter_names.len]u64 = @splat(0);
+    for (0..base_counter_count - 1) |i| forged_counters[i] = counters[i];
+    for (base_counter_count - 1..51) |i| forged_counters[i] = 1_000_000 + i;
+    try writeFrameCounters(&forged.writer, .{ .index = 0, .start_ns = 0, .counters = forged_counters, .events = &.{} }, 51);
+    try std.testing.expectError(error.CorruptData, decode(std.testing.allocator, forged.written()));
+}
+
+test "diff normalises cpu_ns only against version 2 and marks missing hardware counters not available" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{"x"};
+    var counters: [counter_names.len]u64 = @splat(0);
+    counters[counterIndex("cpu_ns")] = 6_000;
+    counters[counterIndex("present_wait_ns")] = 4_000;
+    for (base_counter_count..hw_flags_index) |i| counters[i] = 500;
+    counters[hw_flags_index] = hw_flag_valid | all_hw_mask;
+    const frame: Frame = .{ .index = 0, .start_ns = 0, .counters = counters, .events = &.{} };
+
+    var v4_bytes: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&v4_bytes.writer, &threads, &names, 1);
+    try writeFrame(&v4_bytes.writer, frame);
+    const v4 = try decode(a, v4_bytes.written());
+    var v3_bytes: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&v3_bytes.writer, &threads, &names, 1);
+    std.mem.writeInt(u16, v3_bytes.written()[4..6], 3, .little);
+    try writeFrameCounters(&v3_bytes.writer, frame, v3_counter_count);
+    const v3 = try decode(a, v3_bytes.written());
+
+    // Versions 3 and 4 share the cpu_ns meaning: no normalisation, no cpu change.
+    const report = try compare(a, &v3, &v4);
+    try std.testing.expect(!report.cpu_normalised);
+    var hw_rows: usize = 0;
+    for (report.counters) |row| {
+        if (std.mem.eql(u8, row.name, "cpu_ns")) try std.testing.expectEqual(@as(?f64, 0), row.delta);
+        try std.testing.expect(!std.mem.eql(u8, row.name, "hw_flags"));
+        if (!std.mem.startsWith(u8, row.name, "hw_")) continue;
+        hw_rows += 1;
+        try std.testing.expect(!row.available);
+        try std.testing.expectEqual(@as(?f64, null), row.baseline);
+        try std.testing.expectEqual(@as(?f64, 500), row.candidate);
+        try std.testing.expectEqual(@as(?f64, null), row.delta);
+    }
+    try std.testing.expectEqual(@as(usize, hwc.event_count), hw_rows);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try writeDiff(a, &v3, &v4, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"name\":\"hw_cycles\",\"baseline\":null,\"candidate\":500,\"delta\":null,\"percent\":null,\"available\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"note\":") == null);
+}
+
+test "a summary lists the present wait zone last and flags it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{ present_wait_zone, "work" };
+    const counters: [counter_names.len]u64 = @splat(0);
+    const events = [_]Event{
+        .{ .start_ns = 1_000, .end_ns = 9_000, .name = 0 },
+        .{ .start_ns = 9_000, .end_ns = 9_500, .name = 1 },
+    };
+    var encoded: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&encoded.writer, &threads, &names, 1);
+    try writeFrame(&encoded.writer, .{ .index = 0, .start_ns = 1_000, .counters = counters, .events = &events });
+    const profile = try decode(a, encoded.written());
+    var out: std.Io.Writer.Allocating = .init(a);
+    try writeSummary(a, &profile, null, &out.writer);
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    for ([_][]const u8{ "zones_by_total", "zones_by_self" }) |key| {
+        const rows = json.object.get(key).?.array.items;
+        try std.testing.expectEqualStrings("work", rows[0].object.get("name").?.string);
+        try std.testing.expect(rows[0].object.get("wait") == null);
+        try std.testing.expectEqualStrings(present_wait_zone, rows[1].object.get("name").?.string);
+        try std.testing.expect(rows[1].object.get("wait").?.bool);
+    }
+}
+
+test "a summary ranks zones by work, without the present waits inside them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{ present_wait_zone, "submit", "encode" };
+    const counters: [counter_names.len]u64 = @splat(0);
+    // submit is 10 us of which 9 us is the wait; encode is 4 us of real work.
+    const events = [_]Event{
+        .{ .start_ns = 1_000, .end_ns = 11_000, .name = 1 },
+        .{ .start_ns = 2_000, .end_ns = 11_000, .name = 0, .depth = 1 },
+        .{ .start_ns = 12_000, .end_ns = 16_000, .name = 2 },
+    };
+    var encoded: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&encoded.writer, &threads, &names, 1);
+    try writeFrame(&encoded.writer, .{ .index = 0, .start_ns = 1_000, .counters = counters, .events = &events });
+    const profile = try decode(a, encoded.written());
+    var out: std.Io.Writer.Allocating = .init(a);
+    try writeSummary(a, &profile, null, &out.writer);
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    try std.testing.expectEqual(@as(i64, 4), json.object.get("version").?.integer);
+    const rows = json.object.get("zones_by_total").?.array.items;
+    try std.testing.expectEqualStrings("encode", rows[0].object.get("name").?.string);
+    try std.testing.expectEqual(@as(i64, 4_000), rows[0].object.get("work_total_ns").?.integer);
+    try std.testing.expectEqualStrings("submit", rows[1].object.get("name").?.string);
+    try std.testing.expectEqual(@as(i64, 10_000), rows[1].object.get("inclusive_total_ns").?.integer);
+    try std.testing.expectEqual(@as(i64, 1_000), rows[1].object.get("work_total_ns").?.integer);
+    try std.testing.expectEqualStrings(present_wait_zone, rows[2].object.get("name").?.string);
+    try std.testing.expectEqual(@as(i64, 0), rows[2].object.get("work_total_ns").?.integer);
 }
 
 fn hwTestFrame(index: u64, flags: u64, counts: [hwc.event_count]u64) Frame {
@@ -1059,7 +1352,7 @@ fn hwTestFrame(index: u64, flags: u64, counts: [hwc.event_count]u64) Frame {
 
 const all_hw_mask: u64 = ((1 << hwc.event_count) - 1) << hw_flag_mask_shift;
 
-test "version 3 hardware counters and flags round trip unchanged" {
+test "version 4 hardware counters and flags round trip unchanged" {
     const threads = [_][]const u8{"main"};
     const names = [_][]const u8{"x"};
     const full: [hwc.event_count]u64 = .{ 1_000_000, 2_500_000, 300_000, 3_000, 40_000, 5_000, 600, 700_000, 7_000 };
@@ -1071,7 +1364,7 @@ test "version 3 hardware counters and flags round trip unchanged" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const profile = try decode(arena.allocator(), encoded.written());
-    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, encoded.written()[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, encoded.written()[4..6], .little));
     try std.testing.expectEqual(@as(usize, 1), profile.frames.len);
     const got = profile.frames[0].counters;
     try std.testing.expectEqualSlices(u64, &full, got[base_counter_count..][0..hwc.event_count]);
@@ -1097,14 +1390,14 @@ test "summary and diff aggregate hardware counters only over frames that have th
     without_miss[cycles] = 200;
     without_miss[l1d_miss] = 0;
 
-    var v3: std.Io.Writer.Allocating = .init(a);
-    try writeHeader(&v3.writer, &threads, &names, 3);
-    try writeFrame(&v3.writer, hwTestFrame(1, hw_flag_valid | all_hw_mask, with_all));
-    try writeFrame(&v3.writer, hwTestFrame(2, hw_flag_valid | mask_without_l1d_miss, without_miss));
-    try writeFrame(&v3.writer, hwTestFrame(3, 0, @splat(0)));
-    const candidate = try decode(a, v3.written());
+    var v4: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&v4.writer, &threads, &names, 3);
+    try writeFrame(&v4.writer, hwTestFrame(1, hw_flag_valid | all_hw_mask, with_all));
+    try writeFrame(&v4.writer, hwTestFrame(2, hw_flag_valid | mask_without_l1d_miss, without_miss));
+    try writeFrame(&v4.writer, hwTestFrame(3, 0, @splat(0)));
+    const candidate = try decode(a, v4.written());
 
-    // A capture without hardware counters, as every version 2 file decodes.
+    // A capture without hardware counters, as every version 2 and 3 file decodes.
     var v2: std.Io.Writer.Allocating = .init(a);
     try writeHeader(&v2.writer, &threads, &names, 1);
     try writeFrame(&v2.writer, hwTestFrame(1, 0, @splat(0)));
@@ -1131,14 +1424,20 @@ test "summary and diff aggregate hardware counters only over frames that have th
     }
     try std.testing.expect(seen_miss and seen_cycles);
 
-    // Version 2 against version 3: no hardware counter appears in the diff.
+    // Against a capture without hardware counters: every hardware row is not available, never a change from zero.
     const report = try compare(a, &baseline, &candidate);
-    for (report.counters) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, "hw_"));
-    // Version 3 against version 3: per counted frame, so the 400 and 200 cycle frames average 300.
+    for (report.counters) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "hw_")) continue;
+        try std.testing.expect(!entry.available);
+        try std.testing.expectEqual(@as(?f64, null), entry.baseline);
+        try std.testing.expectEqual(@as(?f64, null), entry.delta);
+    }
+    // Hardware counters on both sides: per counted frame, so the 400 and 200 cycle frames average 300.
     const same = try compare(a, &candidate, &candidate);
     const found = for (same.counters) |entry| {
         if (std.mem.eql(u8, entry.name, "hw_cycles")) break entry;
     } else return error.MissingCycles;
-    try std.testing.expectEqual(@as(f64, 300), found.baseline);
+    try std.testing.expectEqual(@as(?f64, 300), found.baseline);
+    try std.testing.expect(found.available);
     for (same.counters) |entry| try std.testing.expect(!std.mem.eql(u8, entry.name, "hw_flags"));
 }

@@ -176,11 +176,18 @@ pub const Tab = if (profiler.enabled) struct {
             return tab.plot[0..tab.plot_count];
         }
         const frame = &tab.snapshot.frame;
-        try write(screen, find(screen, "Selected"), "Frame {d}{s}   {d:.2} ms   CPU {d:.2} ms   GPU {d:.2} ms (est.)", .{
+        // `frame_ns` times the frame before, so this frame's delivered time is the next frame's. The newest one has no next
+        // frame yet (and an old pinned one may have left the history): show its callback span instead.
+        const age = if (latest) |newest| newest.index -| frame.index else std.math.maxInt(u64);
+        const exact = age > 0 and age < profiler.global.count();
+        const delivered = if (exact) profiler.global.deliveredNs(@intCast(age)) else frame.cpu_ns +| frame.present_wait_ns;
+        try write(screen, find(screen, "Selected"), "Frame {d}{s}   {d:.2} ms{s}   Work {d:.2}   Wait {d:.2}   GPU~ {d:.2}", .{
             frame.index,
             if (tab.pinned) " pinned" else "",
-            profiler.ms(frame.frame_ns),
+            profiler.ms(delivered),
+            if (exact) "" else " (span)",
             profiler.ms(frame.cpu_ns),
+            profiler.ms(frame.present_wait_ns),
             profiler.ms(frame.gpu_ns),
         });
         try write(screen, find(screen, "Counters"), "{d} ticks    {d} draws    {d} quads    {d} KiB uploaded    {d} zones dropped", .{
@@ -201,12 +208,12 @@ pub const Tab = if (profiler.enabled) struct {
         tab.graph_count = count;
         if (count == 0) return;
         var top = tab.threshold_ms * 1.2;
-        for (0..count) |i| top = @max(top, profiler.ms(profiler.global.recent(i).?.frame_ns));
+        for (0..count) |i| top = @max(top, profiler.ms(profiler.global.deliveredNs(i)));
         const step = graph.w / asFloat(count);
         for (0..count) |i| {
             const sample = profiler.global.recent(count - 1 - i).?;
             tab.graph_indices[i] = sample.index;
-            const ms = profiler.ms(sample.frame_ns);
+            const ms = profiler.ms(profiler.global.deliveredNs(count - 1 - i));
             const h: f32 = @max(1, graph.h * @as(f32, @floatCast(ms / top)));
             const selected = tab.has_frame and tab.snapshot.frame.index == sample.index;
             tab.solid(.{ .x = graph.x + step * asFloat(i), .y = graph.y + graph.h - h, .w = @max(1, step - 1), .h = h }, if (selected) ui.draw.Color.white else if (ms > tab.threshold_ms) warm else accent);
@@ -218,7 +225,8 @@ pub const Tab = if (profiler.enabled) struct {
     fn makeTimeline(tab: *Tab, screen: *ui.Screen, events: []const capture.Event) !void {
         tab.solid(lanes, background);
         var tracks: std.StaticBitSet(timeline.max_tracks) = .empty;
-        var end = tab.snapshot.frame.start_ns +| tab.snapshot.frame.cpu_ns;
+        // The callbacks' span: work plus the present wait.
+        var end = tab.snapshot.frame.start_ns +| tab.snapshot.frame.cpu_ns +| tab.snapshot.frame.present_wait_ns;
         const start = tab.snapshot.frame.start_ns;
         for (events) |e| {
             if (e.kind == .live_bytes or e.end_ns < start) continue;
@@ -274,8 +282,11 @@ pub const Tab = if (profiler.enabled) struct {
         var self_ns: [timeline.max_events]u64 = undefined;
         var order: [timeline.max_events]usize = undefined;
         capture.zoneSelfTimesInto(events, &self_ns, &order);
+        // The present wait is idle time until vsync, not cost: it stays out of the table (the Wait figure above shows it).
+        const wait_id = timeline.findName(profiler.present_wait_zone);
         for (events, 0..) |event, i| {
             if (event.kind != .zone) continue;
+            if (wait_id != null and event.name == wait_id.?) continue;
             const total = &totals[event.name];
             total.self +|= self_ns[i];
             total.total +|= event.end_ns -| event.start_ns;
