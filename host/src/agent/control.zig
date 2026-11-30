@@ -1161,8 +1161,30 @@ pub const Control = struct {
 var previous_log: sdl.SDL_LogOutputFunction = null;
 var previous_log_data: ?*anyopaque = null;
 
+/// Receives every line `logFn` and the SDL capture see, with the scope's name ("" for SDL's). The dev tools set it to
+/// feed their console log; it runs on the logging thread, so it must be safe from any thread. The dev tools set and clear
+/// it on the host thread (attach and detach) with `setLogSink` while another thread may be logging: the pointer is read
+/// and written atomically, and a logger can still call the previous sink for a moment, which is harmless because the
+/// sink is a plain function that touches only static state.
+pub const LogSink = *const fn (level: std.log.Level, scope: []const u8, text: []const u8) void;
+var log_sink: ?LogSink = null;
+
+pub fn setLogSink(sink: ?LogSink) void {
+    @atomicStore(?LogSink, &log_sink, sink, .monotonic);
+}
+
+pub fn logSink() ?LogSink {
+    return @atomicLoad(?LogSink, &log_sink, .monotonic);
+}
+
 fn captureLog(_: ?*anyopaque, category: c_int, priority: sdl.SDL_LogPriority, message: [*c]const u8) callconv(.c) void {
-    if (message != null) logLine(std.mem.span(message));
+    if (message != null) {
+        logLine(std.mem.span(message));
+        if (enabled) if (logSink()) |sink| {
+            const level: std.log.Level = if (priority >= sdl.SDL_LOG_PRIORITY_ERROR) .err else if (priority >= sdl.SDL_LOG_PRIORITY_WARN) .warn else .info;
+            sink(level, "", std.mem.span(message));
+        };
+    }
     if (previous_log) |forward| forward(previous_log_data, category, priority, message);
 }
 
@@ -1208,6 +1230,12 @@ pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comp
     var w: Writer = .fixed(&buf);
     w.print("{s}({t}): " ++ format, .{ level.asText(), scope } ++ args) catch {};
     logLine(w.buffered());
+    if (enabled) if (logSink()) |sink| {
+        var text: [ring.line_len]u8 = undefined;
+        var tw: Writer = .fixed(&text);
+        tw.print(format, args) catch {};
+        sink(level, @tagName(scope), tw.buffered());
+    };
     std.log.defaultLog(level, scope, format, args);
 }
 

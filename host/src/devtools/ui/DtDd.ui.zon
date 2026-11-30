@@ -1,0 +1,24 @@
+.{
+    .kind = .component,
+    .name = "DtDd",
+    .root = .{
+        .name = "DtDd",
+        .size = .{ .w = .fill, .h = 18 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "line" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "raised" } },
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -22 }, .h = .{ .percent = 100 } }, .offset = .{ 6, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "text" } },
+            .{ .name = "Arrow", .size = .{ .w = 16, .h = 16 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -2, 1 }, .sprite = .{ .tex = "icons.png", .region = .{ 112, 0, 16, 16 }, .tint = "dim" } },
+        },
+    },
+    .behaviors = .{"dropdown"},
+    .states = .{
+        .dropdown = .{
+            .enabled = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "raised" } },
+            .highlighted = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "hover" } },
+            .pushed = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "press" } },
+            .disabled = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "bg" } },
+            .focused = .{ .{ "Frame", .tint, "accent" }, .{ "Bg", .tint, "raised" } },
+        },
+    },
+}

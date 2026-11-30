@@ -1,0 +1,12 @@
+.{
+    .kind = .component,
+    .name = "DtDiv",
+    .root = .{
+        .name = "DtDiv",
+        .size = .{ .w = 7, .h = .{ .percent = 100 } },
+        .children = .{
+            .{ .name = "Line", .size = .{ .w = 1, .h = .{ .percent = 100 } }, .offset = .{ 3, 0 }, .sprite = .{ .tex = "white.png", .tint = "edge" } },
+        },
+    },
+    .behaviors = .{"draggable"},
+}

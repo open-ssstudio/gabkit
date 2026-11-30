@@ -345,6 +345,11 @@ pub const Twin = struct {
         try twin.reference.moveItem(item, before);
     }
 
+    pub fn moveNode(twin: *Twin, node: tree.Id, before: ?tree.Id) !void {
+        try twin.incremental.moveNode(node, before);
+        try twin.reference.moveNode(node, before);
+    }
+
     fn translate(_: *anyopaque, key: []const u8) []const u8 {
         if (schema.eql(key, "twin.short")) return "short";
         if (schema.eql(key, "twin.long")) return "a longer translated string";

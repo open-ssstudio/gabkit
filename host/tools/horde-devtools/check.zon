@@ -1,6 +1,8 @@
 .{
-    .max_frames = 240,
+    .max_frames = 700,
     .steps = .{
+        .{ .wait_frames = 90 }, // Past the startup allocations, so the closed count is the steady state
+        .{ .call = .{ .name = "dt1.allocs", .args = "closed" } },
         .{ .call = .{ .name = "dt1.expect_speed", .args = "0.5" } },
         .{ .call = .{ .name = "dt1.expect_surface", .args = "false false" } },
         .{ .key_raw = .{ .code = 96 } }, // Backtick
@@ -21,14 +23,76 @@
         .{ .key_raw = .{ .code = 1073741882 } }, // F1
         .{ .call = .{ .name = "dt1.expect_surface", .args = "true false" } },
         .{ .shot = "panel.png" },
-        .{ .tap = .{ .x = 840, .y = 20 } }, // Profiler tab
+        .{ .wait_frames = 30 },
+        .{ .call = .{ .name = "dt1.allocs", .args = "open" } },
+        .{ .key_raw = .{ .code = 96 } }, // Backtick with the shell open: the Console window closes
+        .{ .wait_frames = 4 },
+        .{ .call = .{ .name = "dt1.expect_open", .args = "console false" } },
+        .{ .key_raw = .{ .code = 96 } }, // and opens again, in front, with the prompt focused
+        .{ .wait_frames = 40 },
+        .{ .call = .{ .name = "dt1.expect_open", .args = "console true" } },
+        .{ .call = .{ .name = "dt1.allocs", .args = "open" } },
+        .{ .tap = .{ .x = 750, .y = 93 } }, // The Tunables search field takes focus
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "dt1.expect_focus", .args = "true" } },
+        .{ .tap = .{ .x = 300, .y = 300 } }, // A press on the game gives the keyboard back
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "dt1.expect_focus", .args = "false" } },
+        .{ .call = .{ .name = "dt1.expect_presses", .args = "1" } },
+        .{ .tap = .{ .x = 750, .y = 93 } },
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "dt1.expect_focus", .args = "true" } },
+        // Closing the window with its title bar button drops the focus; Ctrl+F brings it back with the search focused.
+        .{ .tap = .{ .x = 947, .y = 64 } },
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "dt1.expect_open", .args = "tunables false" } },
+        .{ .call = .{ .name = "dt1.expect_focus", .args = "false" } },
+        .{ .key_raw = .{ .code = 102, .mod = 64 } },
         .{ .wait_frames = 3 },
-        .{ .tap = .{ .x = 880, .y = 190 } }, // Pin a recorded frame
+        .{ .call = .{ .name = "dt1.expect_open", .args = "tunables true" } },
+        .{ .call = .{ .name = "dt1.expect_focus", .args = "true" } },
+        .{ .tap = .{ .x = 300, .y = 300 } },
+        .{ .call = .{ .name = "dt1.expect_presses", .args = "2" } },
+        // Drag the Console by its title bar, then resize it from its top edge.
+        .{ .drag = .{ .from = .{ .x = 200, .y = 432 }, .to = .{ .x = 200, .y = 332 }, .frames = 8 } },
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "dt1.expect_rect", .args = "console 0 320 620 198" } },
+        .{ .drag = .{ .from = .{ .x = 200, .y = 320 }, .to = .{ .x = 200, .y = 280 }, .frames = 8 } },
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "dt1.expect_rect", .args = "console 0 280 620 238" } },
+        .{ .call = .{ .name = "dt1.allocs", .args = "open" } },
+        // Fold and unfold the Tunables window with its collapse button.
+        .{ .tap = .{ .x = 927, .y = 64 } },
+        .{ .wait_frames = 20 },
+        .{ .call = .{ .name = "dt1.expect_collapsed", .args = "tunables true" } },
+        .{ .shot = "folded.png" },
+        .{ .tap = .{ .x = 927, .y = 64 } },
+        .{ .wait_frames = 20 },
+        .{ .call = .{ .name = "dt1.expect_collapsed", .args = "tunables false" } },
+        // A press inside a semi-transparent window stays in the window; one beside it reaches the game.
+        .{ .call = .{ .name = "dt1.opacity", .args = "tunables 0.5" } },
+        .{ .wait_frames = 2 },
+        .{ .tap = .{ .x = 800, .y = 560 } },
+        .{ .tap = .{ .x = 300, .y = 150 } },
+        .{ .call = .{ .name = "dt1.expect_presses", .args = "3" } },
+        .{ .shot = "translucent.png" },
+        .{ .call = .{ .name = "dt1.opacity", .args = "tunables 1" } },
+        // The Profiler opens from hidden at its default rectangle, nodes included, above Tunables' search row.
+        .{ .call = .{ .name = "dt1.window", .args = "profiler open" } },
+        .{ .wait_frames = 3 },
+        .{ .call = .{ .name = "dt1.expect_rect", .args = "profiler 8 60 400 473" } },
+        .{ .tap = .{ .x = 268, .y = 194 } }, // Pin a recorded frame
         .{ .call = .{ .name = "dt1.expect_profile" } },
         .{ .shot = "profiler.png" },
-        .{ .tap = .{ .x = 500, .y = 96 } }, // Capture 120
+        .{ .wait_frames = 30 },
+        .{ .call = .{ .name = "dt1.allocs", .args = "open" } }, // The plots are pooled quads: nothing allocates
+        .{ .tap = .{ .x = 59, .y = 101 } }, // Capture 120
         .{ .wait_frames = 122 },
         .{ .call = .{ .name = "dt1.expect_capture" } },
+        // Its visible close button, where the window is drawn, closes it.
+        .{ .tap = .{ .x = 395, .y = 72 } },
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "dt1.expect_open", .args = "profiler false" } },
         .{ .key_raw = .{ .code = 1073741882 } },
         .{ .call = .{ .name = "dt1.expect_surface", .args = "false false" } },
     },

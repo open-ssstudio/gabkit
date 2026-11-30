@@ -68,10 +68,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
-        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file" } });
+        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows" } });
         devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
     }
-    for ([_][]const u8{ "tune_test", "overrides_test", "console" }) |name| {
+    // `console` and `log` import the agent's wire helpers, so they run inside the host module (the filters above).
+    for ([_][]const u8{ "tune_test", "overrides_test" }) |name| {
         const module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/devtools/{s}.zig", .{name})), .target = b.graph.host, .optimize = .debug });
         const unit = b.addRunArtifact(b.addTest(.{ .root_module = module }));
         devtools_tests.dependOn(&unit.step);
@@ -1691,9 +1692,13 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }
     if (live_control) {
         host.addImport("gk_ui_controls", ui.module("gk_ui_controls"));
-        const skin = addDevPanelSkin(b, ui);
+        const dev_icons = addIconAtlas(b);
+        const skin = addDevPanelSkin(b, ui, dev_icons);
         host.addAnonymousImport("devtools.uib", .{ .root_source_file = skin.uib });
+        if (!b.top_level_steps.contains("devtools-skin"))
+            b.step("devtools-skin", "Bake the development overlay skin only").dependOn(&b.addInstallFileWithDir(skin.uib, .prefix, "devtools.uib").step);
         host.addAnonymousImport("devtools-white.png", .{ .root_source_file = b.path("tools/editkit/white.png") });
+        host.addAnonymousImport("devtools-icons.png", .{ .root_source_file = dev_icons.path(b, "icons.png") });
         host.addCSourceFile(.{ .file = b.path("src/agent/net.c") });
         if (target.result.os.tag == .windows) host.linkSystemLibrary("ws2_32", .{});
     }
@@ -2025,19 +2030,21 @@ fn addDataviewsDemo(b: *std.Build, m: Modules, skin: gabkit_ui_build.UiBake) *st
 }
 
 /// The overlay uses editkit controls and the editor's recycled property rows.
-fn addDevPanelSkin(b: *std.Build, ui: *std.Build.Dependency) gabkit_ui_build.UiBake {
+fn addDevPanelSkin(b: *std.Build, ui: *std.Build.Dependency, icons: std.Build.LazyPath) gabkit_ui_build.UiBake {
     const project = b.addWriteFiles();
     _ = project.addCopyDirectory(b.path("src/devtools/ui"), ".", .{});
-    for ([_][]const u8{ "EkButton", "EkField", "EkDropPop", "EkListBox", "EkListRowPlain", "EkTip" }) |name| {
+    for ([_][]const u8{ "EkButton", "EkField", "EkDropdown", "EkIconButton", "EkMenuBar", "EkMenuBarItem", "EkMenuPopup", "EkMenuRow", "EkDropPop", "EkListBox", "EkListRowPlain", "EkTip", "EkWindow" }) |name| {
         const file = b.fmt("{s}.ui.zon", .{name});
         _ = project.addCopyFile(b.path(b.fmt("tools/editkit/{s}", .{file})), file);
     }
-    for ([_][]const u8{ "PropBox", "PropRow", "Div", "Exp", "DChk", "DNum", "DDd", "DSw", "DBtn" }) |name| {
-        const file = b.fmt("{s}.ui.zon", .{name});
-        _ = project.addCopyFile(b.path(b.fmt("tools/dataviews/{s}", .{file})), file);
-    }
     _ = project.addCopyFile(b.path("tools/editkit/white.png"), "white.png");
-    return gabkit_ui_build.addUiBake(b, ui, .{ .project = project.getDirectory(), .out_name = "devtools.uib" });
+    // The shell draws its icons from the editkit atlas; the bake only needs the file to resolve `icons.png`.
+    _ = project.addCopyFile(icons.path(b, "icons.png"), "icons.png");
+    return gabkit_ui_build.addUiBake(b, ui, .{
+        .project = project.getDirectory(),
+        .out_name = "devtools.uib",
+        .palette = b.path("src/devtools/ui/palette.json"),
+    });
 }
 
 /// The editor skin's icon atlas (`icons.png`), drawn by `tools/editkit-icons.zig` at build time.

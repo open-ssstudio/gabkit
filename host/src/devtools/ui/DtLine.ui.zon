@@ -1,0 +1,11 @@
+// One line of dim 11 px text, used by the profiler view.
+.{
+    .kind = .component,
+    .name = "DtLine",
+    .root = .{
+        .name = "DtLine",
+        .size = .{ .w = .{ .percent = 100 }, .h = 16 },
+        .clip = true,
+        .text = .{ .style = "small", .str = "", .valign = .center, .wrap = .none, .max_lines = 1, .tint = "text" },
+    },
+}

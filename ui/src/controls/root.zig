@@ -13,6 +13,7 @@ pub const tree = @import("tree.zig");
 pub const props = @import("props.zig");
 pub const menus = @import("menus.zig");
 pub const panels = @import("panels.zig");
+pub const window = @import("window.zig");
 pub const color = @import("color.zig");
 pub const tooltips = @import("tooltips.zig");
 pub const Editor = edit.Editor;
@@ -33,6 +34,7 @@ test {
     _ = @import("props.zig");
     _ = @import("menus.zig");
     _ = @import("panels.zig");
+    _ = @import("window.zig");
     _ = @import("color.zig");
     _ = @import("tooltips.zig");
 }

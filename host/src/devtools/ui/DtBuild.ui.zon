@@ -1,0 +1,21 @@
+// The status slot for the host's build result: a dot and a label, coloured by the `build` state.
+.{
+    .kind = .component,
+    .name = "DtBuild",
+    .root = .{
+        .name = "DtBuild",
+        .size = .{ .w = 260, .h = 22 },
+        .children = .{
+            .{ .name = "Dot", .size = .{ .w = 16, .h = 16 }, .offset = .{ 0, 3 }, .sprite = .{ .tex = "icons.png", .region = .{ 112, 48, 16, 16 }, .tint = "faint" } },
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -20 }, .h = .{ .percent = 100 } }, .offset = .{ 18, 0 }, .text = .{ .style = "small", .str = "no dev build", .halign = .start, .valign = .center, .wrap = .none, .tint = "dim" } },
+        },
+    },
+    .states = .{
+        .build = .{
+            .none = .{ .{ "Dot", .tint, "faint" }, .{ "Label", .tint, "dim" } },
+            .ok = .{ .{ "Dot", .tint, "ok" }, .{ "Label", .tint, "text" } },
+            .building = .{ .{ "Dot", .tint, "warn" }, .{ "Label", .tint, "text" } },
+            .failed = .{ .{ "Dot", .tint, "err" }, .{ "Label", .tint, "err" } },
+        },
+    },
+}
