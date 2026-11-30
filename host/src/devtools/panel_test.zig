@@ -350,3 +350,192 @@ const ScaleRows = struct {
         try std.testing.expectEqual(target, dev.registry.count);
     }
 };
+
+const timeline = @import("../profile_timeline.zig");
+const capture = @import("../profile_capture.zig");
+
+test {
+    // The expansion list's own tests.
+    _ = @import("profile_panel.zig");
+}
+
+test "devtools panel Profiler call tree: a thread label picks the lane, a toggle outlives the frame, the wheel clamps, a hovered row lights" {
+    if (host.profiler.enabled) try profilerCallTree() else return error.SkipZigTest;
+}
+
+const call_leaves = 70;
+const call_names = names: {
+    @setEvalBranchQuota(100_000);
+    var out: [6 + call_leaves][]const u8 = undefined;
+    out[0..6].* = .{ "ct.frame", "ct.a", "ct.b", "ct.c", "ct.big", "ct.job" };
+    for (0..call_leaves) |i| out[6 + i] = std.fmt.comptimePrint("ct.z{d:0>2}", .{i});
+    break :names out;
+};
+
+fn callZone(name: []const u8, thread: u8, depth: u8, start: u64, end: u64) capture.Event {
+    return .{ .name = timeline.findName(name).?, .thread = thread, .depth = depth, .start_ns = start, .end_ns = end };
+}
+
+/// Pins a synthetic frame. Main lane: frame > a (4000 ns) > {c (1000), b (800)}, then 70 leaves of 50 ns, and with `big`
+/// a 5000 ns leaf that sorts first. The worker lane: job > b.
+fn pinCallFrame(tab: anytype, index: u64, shift: u64, big: bool) void {
+    const events = &tab.snapshot.events;
+    var n: usize = 0;
+    events[n] = callZone("ct.frame", 0, 0, 0, 20_000);
+    n += 1;
+    for ([_]capture.Event{
+        callZone("ct.a", 0, 1, shift, shift + 4000),
+        callZone("ct.b", 0, 2, shift + 100, shift + 900),
+        callZone("ct.c", 0, 2, shift + 1000, shift + 2000),
+        callZone("ct.job", 1, 0, 0, 5000),
+        callZone("ct.b", 1, 1, 10, 20),
+    }) |e| {
+        events[n] = e;
+        n += 1;
+    }
+    inline for (call_names[6..], 0..) |name, i| {
+        events[n] = callZone(name, 0, 1, 4100 + i * 80, 4100 + i * 80 + 50);
+        n += 1;
+    }
+    if (big) {
+        events[n] = callZone("ct.big", 0, 1, 10_000, 15_000);
+        n += 1;
+    }
+    tab.snapshot.count = n;
+    tab.snapshot.frame = .{ .index = index, .start_ns = 0, .cpu_ns = 20_000 };
+    tab.pinned = true;
+    tab.has_frame = true;
+}
+
+fn profilerCallTree() !void {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev profiler", 1280, 1000, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 1280, 1000 }, .window = .{ 1280, 1000 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev profiler" }).input_policy),
+        .origin = 0,
+        .gpa = std.testing.allocator,
+        .tune_file = path[0..path_len],
+    };
+    defer ctx.agent.deinit();
+    var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{});
+    defer dev.deinit();
+    try dev.attach(&ctx);
+    defer dev.detach(&ctx);
+    try host.profiler.init(.{});
+    defer host.profiler.deinit();
+    const dt = 1.0 / 60.0;
+    // The tree shows names from the timeline's table: record each once.
+    @setEvalBranchQuota(20_000);
+    host.profiler.global.beginFrame();
+    inline for (call_names) |name| host.profiler.zone(name).end();
+    host.profiler.global.endFrame();
+
+    dev.panel_open = true;
+    try dev.boundary(&ctx, dt);
+    const panel = dev.panel.?;
+    const Win = host.devtools.windows.Win;
+    for ([_]Win{ .tunables, .world, .console }) |w| panel.set.hide(@intFromEnum(w));
+    panel.set.show(@intFromEnum(Win.profiler));
+    try dev.boundary(&ctx, dt);
+    const tab = &panel.profile;
+    pinCallFrame(tab, 1, 0, false);
+    tab.invalidate();
+    try dev.boundary(&ctx, dt);
+
+    const Probe = struct {
+        fn name(t: anytype, row: usize) []const u8 {
+            return timeline.name(t.tree.nodes[t.flat[row]].name);
+        }
+        fn shows(t: anytype, text: []const u8) bool {
+            for (t.flat[0..t.flat_len]) |node| if (std.mem.eql(u8, timeline.name(t.tree.nodes[node].name), text)) return true;
+            return false;
+        }
+        fn zoneTint(t: anytype, p: anytype, row: usize) []const u8 {
+            return p.screen.runtime.readNode(t.cells[row].zone).?.p.text.?.tint;
+        }
+        fn press(d: *Dev, c: *host.app.Context, x: f32, y: f32) !void {
+            try std.testing.expect(try d.consume(c, .{ .pointer_down = .{ .x = x, .y = y } }));
+            try std.testing.expect(try d.consume(c, .{ .pointer_up = .{ .position = .{ .x = x, .y = y } } }));
+        }
+    };
+    const threads, const rows = tab.treeRects();
+    const visible: usize = @intFromFloat(rows.h / 16);
+    try std.testing.expect(visible >= 4 and visible < 74);
+    const row_x = rows.x + 20;
+    const rowY = struct {
+        fn at(box: anytype, row: usize) f32 {
+            return box.y + 16 * @as(f32, @floatFromInt(row)) + 8;
+        }
+    }.at;
+    try std.testing.expectEqual(@as(u8, 0), tab.lane);
+    // frame, a, a's children (c before b, by total), then the leaves: the first two depths are open.
+    try std.testing.expectEqual(@as(usize, 74), tab.flat_len);
+    try std.testing.expectEqualStrings("ct.a", Probe.name(tab, 1));
+    try std.testing.expectEqualStrings("ct.c", Probe.name(tab, 2));
+
+    // Hovering a row lights its name.
+    try std.testing.expect(try dev.consume(&ctx, .{ .hover = .{ .x = row_x, .y = rowY(rows, 2) } }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("#6AA5F2", Probe.zoneTint(tab, panel, 2));
+    try std.testing.expectEqualStrings("#D8DBE2", Probe.zoneTint(tab, panel, 1));
+    try std.testing.expect(try dev.consume(&ctx, .{ .hover = .{ .x = row_x, .y = rowY(rows, 3) } }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("#D8DBE2", Probe.zoneTint(tab, panel, 2));
+    try std.testing.expectEqualStrings("#6AA5F2", Probe.zoneTint(tab, panel, 3));
+
+    // Collapsing `a` hides its two children.
+    try Probe.press(&dev, &ctx, row_x, rowY(rows, 1));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(usize, 72), tab.flat_len);
+    try std.testing.expect(!Probe.shows(tab, "ct.c"));
+    // A newer frame where `a` moved in time and sorts second: it stays collapsed, by its name path.
+    pinCallFrame(tab, 2, 50, true);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(usize, 73), tab.flat_len);
+    try std.testing.expectEqualStrings("ct.big", Probe.name(tab, 1));
+    try std.testing.expectEqualStrings("ct.a", Probe.name(tab, 2));
+    try std.testing.expect(!Probe.shows(tab, "ct.c") and !Probe.shows(tab, "ct.b"));
+    try Probe.press(&dev, &ctx, row_x, rowY(rows, 2));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(usize, 75), tab.flat_len);
+    try std.testing.expectEqualStrings("ct.c", Probe.name(tab, 3));
+
+    // The wheel stops at the last full page and at the top, even between draws.
+    const last = tab.flat_len - visible;
+    for (0..40) |_| {
+        try std.testing.expect(try dev.consume(&ctx, .{ .wheel = .{ .position = .{ .x = row_x, .y = rowY(rows, 1) }, .dx = 0, .dy = 1 } }));
+        try std.testing.expect(tab.tree_offset <= last);
+    }
+    try std.testing.expectEqual(last, tab.tree_offset);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(last, tab.tree_offset);
+    for (0..40) |_| try std.testing.expect(try dev.consume(&ctx, .{ .wheel = .{ .position = .{ .x = row_x, .y = rowY(rows, 1) }, .dx = 0, .dy = -1 } }));
+    try std.testing.expectEqual(@as(usize, 0), tab.tree_offset);
+    try dev.boundary(&ctx, dt);
+
+    // The second thread label shows the worker's tree; the first brings the main thread back.
+    try Probe.press(&dev, &ctx, threads.x + 4, rowY(threads, 1));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u8, 1), tab.lane);
+    try std.testing.expectEqual(@as(usize, 2), tab.flat_len);
+    try std.testing.expectEqualStrings("ct.job", Probe.name(tab, 0));
+    try Probe.press(&dev, &ctx, threads.x + 4, rowY(threads, 0));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u8, 0), tab.lane);
+    try std.testing.expectEqual(@as(usize, 75), tab.flat_len);
+}
