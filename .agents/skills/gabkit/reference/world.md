@@ -16,6 +16,11 @@ A `.runtime` table must be started (and resized) with the allocator its owner fr
 `gpa` passed to `world.App.headless`, and `engine.appOf(ctx).gpa` in an engine game; `App.deinit` releases runtime
 containers with it, so another allocator leaks or frees foreign memory.
 
+Rules code has no allocator of its own (`world.Ctx` carries none, and rules never call `appOf`), so a rules `start` cannot
+start a `.runtime` table. Start it from the code that owns the App: a rules helper that takes an `Allocator`, called from
+the engine game's `start` with `engine.appOf(ctx).gpa`, and in rules tests on `app.world` with the `gpa` given to
+`App.headless`. Rules that must run with no client at all keep comptime capacities.
+
 ```zig
 const world = gabkit.world;
 pub const World = struct {

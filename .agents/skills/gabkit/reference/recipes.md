@@ -554,7 +554,7 @@ const engine = host.engine;
 
 /// One screen, painted and registered with agent control by `engine.ui`. Add it after `engine.defaults`.
 pub const Hud = struct {
-    pub const transient = true; // start rebuilds it; never part of a snapshot
+    pub const transient = true; // marks state a snapshot skips; restore does not re-run start today (docs/engine.md)
     pub const State = struct {
         project: ?host.ui.Project = null,
         screen: ?host.ui.Screen = null,
