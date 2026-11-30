@@ -162,9 +162,9 @@ pub const Frame = struct {
         try f.layers.push(item);
     }
 
-    /// The state of a plugin, as `Ctx.get`.
+    /// The state of a plugin, as `ctx.get`; a plugin that was not added panics.
     pub fn get(f: *Frame, comptime P: type) *@import("app.zig").StateOf(P) {
-        return f.ctx.get(P);
+        return f.ctx.get(P) orelse @panic("engine: plugin not added: " ++ @import("app.zig").pluginName(P));
     }
 
     pub const Mark = [5]usize;

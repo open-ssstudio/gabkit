@@ -1,10 +1,11 @@
 # Engine App and plugins (`host.engine`)
 
 A game declares a World and plain functions; the engine owns the World, runs the fixed tick and the frame, and keeps
-every engine feature's state in plugins. Code: `host/src/engine/`; example: `host/example/engine/`. Status: E2a.
-The old `host.app.Callbacks(Game)` still works and is unchanged; ports of the existing examples and the horde demo,
-the deletion of `Callbacks`, and moving the remaining hidden globals into plugin state are E2b. The World module
-(`gk_world`: `Table`, `List`, registry, snapshot, headless App) is E1 and is not wired in yet; see "Not yet".
+every engine feature's state in plugins. Code: `host/src/engine/`; example: `host/example/engine/`. Status: E2a, joined
+to the World layer (E1, [world.md](world.md)): the Loop runs on `gabkit.world.App.headless`, which holds the World, the
+seed and the tick count and does snapshot, restore and hash, and every hook takes the one core context
+`gabkit.world.Ctx`. The old `host.app.Callbacks(Game)` still works and is unchanged; ports of the existing examples and
+the horde demo, the deletion of `Callbacks`, and moving the remaining hidden globals into plugin state are E2b.
 
 ## The game module
 
@@ -12,7 +13,7 @@ the deletion of `Callbacks`, and moving the remaining hidden globals into plugin
 const engine = @import("gk_host").engine;
 
 pub const config: engine.Config = .{ .title = "units", .width = 360, .height = 640, .hz = 30 };
-pub const World = struct { rng: engine.Rng = .{ .s = @splat(0) }, units: [24]Unit = @splat(.{}) };
+pub const World = struct { rng: engine.Rng = .{}, units: [24]Unit = @splat(.{}) };   // or engine.world.Table(...)
 
 pub fn plugins(app: *engine.App) !void { try app.add(engine.defaults); }   // optional: this is the default
 pub fn start(world: *World, ctx: *engine.Ctx) !void { world.rng = ctx.rng(.units); }
@@ -33,8 +34,9 @@ pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 - `pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }` (optional) sizes the frame's lists; see Frame.
 - A mobile build exports the SDL callbacks with `comptime { engine.exportMobile(Game); }` (it exports nothing on desktop, so it needs no guard), so it never names
   `Callbacks`.
-- The World is any struct with a default for every field. The engine's loop holds it, in memory the host's state owns;
-  `start` runs on the freshly defaulted World.
+- The World is any struct of gk_world containers and plain fields with a default for every field (checked at comptime
+  by the registry). The core App allocates it from the gpa, so it stays put, and `start` runs on the freshly defaulted
+  World. Keep each `Rng` in the World (`world.rng = ctx.rng(.units)` in `start`): it is then part of the snapshot.
 - `tick` runs `Config.hz` times a second with the host's catch-up, pause and time-scale rules (`host/src/app.zig`
   `advance` is unchanged and drives `Loop` through its `Callbacks` contract). Nothing is scheduled: the game calls
   its own functions in the order it writes them.
@@ -42,12 +44,23 @@ pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 
 ## Ctx
 
-`ctx.seed`, `ctx.dt` (fixed tick seconds), `ctx.ticks` (completed; inside a tick, its index), `ctx.time` (`ticks * dt`),
-`ctx.alpha` (valid in `frame`), `ctx.args` (argv after the host's `--gk-*` flags), `ctx.host` (`?*host.app.Context`,
-null when stepping without a window), `ctx.get(Plugin)` (a plugin's `State`; a plugin that was not added panics),
-`ctx.quit()`, and `ctx.rng(.stream)`: a `gk.Rng` seeded `ctx.seed ^ fnv64(@tagName(stream))` (GabKit's FNV-1a 64, GKIT-D42), so
-the same seed and name give the same sequence and different names are independent. It returns a fresh generator; keep
-it in the World, where its state belongs.
+There is one type, `engine.Ctx = gabkit.world.Ctx`, and every hook takes `*engine.Ctx`: `start`, `tick`, `frame`,
+`event`, `quit` and the plugin hooks. The same `tick` function therefore runs under `gabkit.world.App.headless` (a plain
+test or simulation) and under the engine, and gives the same World hash from the same seed and tick count. Fields:
+`ctx.seed`, `ctx.ticks` (completed; inside a tick, its index), `ctx.hz`, `ctx.dt` (fixed tick seconds), `ctx.time`
+(`ticks / hz`) and `ctx.alpha` (interpolation factor, 0 to 1: set before `frame`, 0 in `start`, `tick` and headless).
+`ctx.rng(.stream)` returns a `gk.Rng` by value seeded `ctx.seed ^ fnv64(@tagName(stream))` (GabKit's FNV-1a 64, GKIT-D42),
+so the same seed and name give the same sequence and different names are independent; keep it in the World, where its
+state belongs. The core App saves only ticks and seed (`gk.app`, 16 bytes).
+
+Plugin and host access goes through the Ctx's `ext`, which the engine fills (the core names no host type):
+
+- `ctx.get(Plugin)` is `?*Plugin.State` (null for a stateless plugin, one that was not added, and in a plain gk_world
+  headless run, which has no plugins). `Frame.get(Plugin)` is the same but panics when the plugin was not added.
+- `engine.host(ctx)` is `?*host.app.Context` (window, device, input, agent), null when stepping without a window. It is
+  not available in a plain gk_world headless run.
+- `engine.args(ctx)` is argv after the host's `--gk-*` flags; `engine.quit(ctx)` ends the run at the next frame
+  boundary; `engine.appOf(ctx)` is the engine App (for plugins).
 
 ## Plugins
 
@@ -116,10 +129,10 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 | Plugin | State and behaviour |
 |---|---|
 | `engine.render` | The `gpu.Drawer`. `present` calls `Drawer.present` on `f.display()` and then `agent.captureFrame`. A swapchain that is gone skips the frame; atlas exhaustion quits. Replaceable (`app.replace`) |
-| `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before, up to 8, and registers it with agent control (the top first); `detach(ctx, &screen)`. The texture table and the screen must outlive their attachment (detach before freeing them) |
-| `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown |
+| `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before, up to 8, and registers it with agent control (the top first); `detach(ctx, &screen)`. The texture table and the screen must outlive their attachment (detach before freeing them) |
+| `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).?.open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
-| `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).dev, ..)`); `ready` attaches. Empty without `-Dagent-control` |
+| `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches. Empty without `-Dagent-control` |
 | `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) |
 | `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over everything |
 
@@ -147,7 +160,7 @@ pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExcee
 
 On screen the order is `below`, `layers`, `screens`, `above`; `f.display()` composes it into the `gpu.Frame` the drawer
 takes (always as `layers`, so it carries the paint table, textures and effects), and `f.text` is the shared glyph atlas.
-`f.get(Plugin)` is `ctx.get`. Capacities are the game's: `pub const frame_capacity: engine.FrameCapacity = .{ .world =
+`f.get(Plugin)` is `ctx.get(Plugin).?`. Capacities are the game's: `pub const frame_capacity: engine.FrameCapacity = .{ .world =
 8192, .overlay = 4096, .layers = 16, .screens = 8, .effects = 4 }`. Using `draw` for anything but filling the frame is
 a mistake: the World is const.
 
@@ -156,18 +169,21 @@ a mistake: the World is const.
 ```zig
 var h = try engine.headless(Game, gpa, .{ .seed = 7 });   // start has run; plugins that need a window stand down
 defer h.deinit();                                          // game quit, plugin deinit, free
-try h.tick(600);                                           // stops early when the game called ctx.quit()
-h.hash(); h.world(); h.ticks();                            // World hash (gk_hash.hashValue), *const World, ticks done
+try h.tick(600);                                           // stops early when the game called engine.quit(ctx)
+h.hash(); h.world(); h.ticks();                            // gabkit.world.hash, *const World, ticks done
+const image = try h.writeSnapshotAlloc(gpa);               // World + ticks + seed (gk.app); h.restore(image, &report)
 ```
 
-That handle is the whole headless surface; the loop behind it is not public (`HeadlessOptions` is `.seed` and `.hz`: the tick rate, the game's `Config.hz` when null), and the `gk_world` machinery will sit
-behind the same handle. It is how `host/example/engine/game.zig` tests; `src/engine/headless_test.zig` reaches the
-loop for lifecycle, failure and frame tests.
+That handle is the whole headless surface; the loop behind it is not public (`HeadlessOptions` is `.seed` and `.hz`: the
+tick rate, the game's `Config.hz` when null). Its World, seed, tick count, snapshot, restore and hash are
+`gabkit.world.App.headless`'s (the Loop holds one), so an image written here restores in a plain gk_world headless App
+of the same World and the other way round: there is one headless path. A restore replaces the World, the tick count and
+the seed; plugin state is not in the image. It is how `host/example/engine/game.zig` tests;
+`src/engine/headless_test.zig` reaches the loop for lifecycle, failure and frame tests.
 
 ## Not yet
 
-- The `gk_world` pieces: the engine-owned World memory kept across restarts, registry hooks, snapshot and restore,
-  and `ctx.rng` as registered streams. Waiting on E1 (`e1-world`).
+- Live restart and plugin-state snapshots (E3), registry hooks and agent paths over the World.
 - E2b: porting the examples and horde, deleting `Callbacks(Game)`, moving the hidden globals (drawer guard flags,
   profiler `global`, assets root, crash state) into plugin state.
 - The failure line is drawn by the profiler overlay path (profiler builds); the dev tools console drawer takes it over

@@ -17,6 +17,10 @@ pub const Options = struct {
     seed: u64 = 0,
     gabkit_build: u64 = 0,
     game_build: u64 = 0,
+    /// Ticks per second; the game's `config.hz` (30 when it declares none) when null.
+    hz: ?u32 = null,
+    /// What `ctx.get` reaches in this run (the host App's plugins); null for a plain headless run.
+    ext: ?*const Ext = null,
 };
 
 const default_hz: u32 = 30;
@@ -25,6 +29,23 @@ pub fn hzOf(comptime Game: type) u32 {
     if (@hasDecl(Game, "config") and @hasField(@TypeOf(Game.config), "hz")) return Game.config.hz;
     return default_hz;
 }
+
+/// A comptime-unique key per type: the address of a per-type variable.
+pub const TypeId = *const anyopaque;
+
+pub fn typeId(comptime T: type) TypeId {
+    return &struct {
+        const tag = T;
+        var unique: u8 = 0;
+    }.unique;
+}
+
+/// How a host App lets a hook reach what the core cannot name (plugins, the host context): `get` returns the object
+/// registered under `id`, or null. `ptr` is the host's own and is passed back unchanged.
+pub const Ext = struct {
+    ptr: *anyopaque,
+    get: *const fn (ptr: *anyopaque, id: TypeId) ?*anyopaque,
+};
 
 /// What a hook sees besides the World.
 pub const Ctx = struct {
@@ -38,6 +59,27 @@ pub const Ctx = struct {
     dt: f32 = 1.0 / @as(f32, default_hz),
     /// Simulated seconds: `ticks / hz`.
     time: f64 = 0,
+    /// How far this frame is into the next tick, 0 to 1, for interpolating drawn positions. The host App sets it
+    /// before `frame`; it is 0 everywhere else (headless, `start`, `tick`).
+    alpha: f32 = 0,
+    /// The host's extension, null in a plain headless run.
+    ext: ?*const Ext = null,
+
+    /// What the host registered for `T`, or null: a plain headless run has no extension, so it always gives null
+    /// there. In the engine `T` is a plugin type (the result is its `State`) or a registered state type. A type with
+    /// a `State` declaration stands for that state.
+    pub fn get(ctx: *const Ctx, comptime T: type) ?*Target(T) {
+        const ext = ctx.ext orelse return null;
+        const found = ext.get(ext.ptr, typeId(T)) orelse return null;
+        return @ptrCast(@alignCast(found));
+    }
+
+    fn Target(comptime T: type) type {
+        return switch (@typeInfo(T)) {
+            .@"struct", .@"enum", .@"union", .@"opaque" => if (@hasDecl(T, "State")) T.State else T,
+            else => T,
+        };
+    }
 
     /// A generator for the named stream, by value: `var r = ctx.rng(.loot)`. It is seeded `seed ^ fnv64(name)`, so
     /// the same seed and name always give the same sequence and different names give independent ones. The state
@@ -60,15 +102,18 @@ pub fn Headless(comptime Game: type) type {
         tick_count: u64 = 0,
         gabkit_build: u64,
         game_build: u64,
+        hz: u32,
+        ext: ?*const Ext,
 
-        fn context(self: *const Self) Ctx {
-            const hz = comptime hzOf(Game);
+        /// The Ctx for the next hook call (a fresh value each time; `alpha` is 0).
+        pub fn context(self: *const Self) Ctx {
             return .{
                 .seed = self.seed,
                 .ticks = self.tick_count,
-                .hz = hz,
-                .dt = 1.0 / @as(f32, @floatFromInt(hz)),
-                .time = @as(f64, @floatFromInt(self.tick_count)) / @as(f64, @floatFromInt(hz)),
+                .hz = self.hz,
+                .dt = 1.0 / @as(f32, @floatFromInt(self.hz)),
+                .time = @as(f64, @floatFromInt(self.tick_count)) / @as(f64, @floatFromInt(self.hz)),
+                .ext = self.ext,
             };
         }
 
@@ -82,6 +127,8 @@ pub fn Headless(comptime Game: type) type {
                 .seed = opts.seed,
                 .gabkit_build = opts.gabkit_build,
                 .game_build = opts.game_build,
+                .hz = opts.hz orelse hzOf(Game),
+                .ext = opts.ext,
             };
             errdefer memory.releaseRuntime(gpa, world);
             if (@hasDecl(Game, "start")) {

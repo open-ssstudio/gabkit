@@ -1007,6 +1007,41 @@ test "App: restore is all or none, and ctx.rng is a by-value stream" {
     try testing.expect(r1.next() != r3.next());
 }
 
+const ExtThing = struct { n: u32 = 0 };
+const ExtPlugin = struct {
+    pub const State = struct { hits: u32 = 0 };
+};
+
+test "Ctx: get reaches what the host's extension registers, by type; a plain run reaches nothing" {
+    var thing: ExtThing = .{ .n = 7 };
+    var plugin: ExtPlugin.State = .{ .hits = 2 };
+    const Host = struct {
+        thing: *ExtThing,
+        plugin: *ExtPlugin.State,
+        fn get(ptr: *anyopaque, id: gk_world.TypeId) ?*anyopaque {
+            const h: *@This() = @ptrCast(@alignCast(ptr));
+            if (id == gk_world.typeId(ExtThing)) return h.thing;
+            if (id == gk_world.typeId(ExtPlugin)) return h.plugin;
+            return null;
+        }
+    };
+    var host: Host = .{ .thing = &thing, .plugin = &plugin };
+    const ext: gk_world.Ext = .{ .ptr = &host, .get = Host.get };
+    const ctx: gk_world.Ctx = .{ .seed = 1, .ext = &ext, .alpha = 0.25 };
+    try testing.expect(ctx.get(ExtThing).? == &thing);
+    try testing.expect(ctx.get(ExtPlugin).? == &plugin);
+    try testing.expect(ctx.get(u32) == null);
+    try testing.expectEqual(@as(f32, 0.25), ctx.alpha);
+    const plain: gk_world.Ctx = .{ .seed = 1 };
+    try testing.expect(plain.get(ExtThing) == null);
+    // A headless run given an extension hands it to every hook's Ctx.
+    var app = try App.headless(testing.allocator, .{ .seed = 1, .hz = 60, .ext = &ext }, Sim);
+    defer app.deinit();
+    try testing.expect(app.context().get(ExtThing).? == &thing);
+    try testing.expectEqual(@as(u32, 60), app.context().hz);
+    try testing.expect(app.context().alpha == 0);
+}
+
 test "world hash: the buffered hasher equals the unbuffered one" {
     var a = try App.headless(testing.allocator, .{ .seed = 11 }, Sim);
     defer a.deinit();

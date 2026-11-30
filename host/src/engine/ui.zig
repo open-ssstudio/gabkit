@@ -5,6 +5,7 @@ const std = @import("std");
 const host = @import("../../root.zig");
 const gpu = host.gpu;
 const Ctx = @import("app.zig").Ctx;
+const hostOf = @import("app.zig").hostOf;
 const Frame = @import("frame.zig").Frame;
 
 pub const name = "ui";
@@ -50,7 +51,7 @@ pub const State = struct {
             s.slots[kept] = slot;
             kept += 1;
         }
-        if (ctx.host) |hc| hc.agent.removeScreen(screen);
+        if (hostOf(ctx)) |hc| hc.agent.removeScreen(screen);
         s.count = kept;
     }
 
@@ -60,7 +61,7 @@ pub const State = struct {
 
     /// Agent control hit-tests front to back: the top of the stack first.
     fn syncAgent(s: *State, ctx: *Ctx) !void {
-        const hc = ctx.host orelse return;
+        const hc = hostOf(ctx) orelse return;
         for (s.slots[0..s.count]) |slot| hc.agent.removeScreen(slot.screen);
         var i = s.count;
         while (i > 0) {
@@ -72,7 +73,7 @@ pub const State = struct {
 };
 
 pub fn start(s: *State, ctx: *Ctx) !void {
-    if (ctx.host == null) return;
+    if (hostOf(ctx) == null) return;
     s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, .{});
 }
 
@@ -83,7 +84,7 @@ pub fn deinit(s: *State, ctx: *Ctx) void {
 }
 
 pub fn draw(s: *State, f: *Frame) !void {
-    const hc = f.ctx.host orelse return;
+    const hc = hostOf(f.ctx) orelse return;
     if (s.count == 0) return;
     for (s.slots[0..s.count]) |slot| {
         const screen = slot.screen;

@@ -5,6 +5,8 @@ const host = @import("../../root.zig");
 const sdl = host.sdl;
 const App = @import("app.zig").App;
 const Ctx = @import("app.zig").Ctx;
+const appOf = @import("app.zig").appOf;
+const hostOf = @import("app.zig").hostOf;
 const Frame = @import("frame.zig").Frame;
 
 pub const render = @import("render.zig");
@@ -76,21 +78,21 @@ pub const devtools = struct {
 
     pub fn start(s: *State, ctx: *Ctx) !void {
         if (!host.devtools.enabled) return;
-        if (ctx.host == null) return;
-        try s.dev.init(ctx.app.gpa, .{});
+        if (hostOf(ctx) == null) return;
+        try s.dev.init(appOf(ctx).gpa, .{});
         s.initialised = true;
     }
 
     pub fn ready(s: *State, ctx: *Ctx) !void {
         if (!host.devtools.enabled) return;
-        const hc = ctx.host orelse return;
+        const hc = hostOf(ctx) orelse return;
         try s.dev.attach(hc);
     }
 
     /// The host detaches an attached instance at shutdown before the game quits; both calls are safe to repeat.
     pub fn deinit(s: *State, ctx: *Ctx) void {
         if (!host.devtools.enabled or !s.initialised) return;
-        if (ctx.host) |hc| s.dev.detach(hc);
+        if (hostOf(ctx)) |hc| s.dev.detach(hc);
         s.dev.deinit();
         s.initialised = false;
     }
@@ -103,17 +105,17 @@ pub const agent = struct {
     pub const State = struct {};
 
     pub fn start(_: *State, ctx: *Ctx) !void {
-        const hc = ctx.host orelse return;
-        try hc.agent.registerQuery("engine", ctx.app, query);
+        const hc = hostOf(ctx) orelse return;
+        try hc.agent.registerQuery("engine", appOf(ctx), query);
     }
 
     fn query(userdata: ?*anyopaque, w: *std.Io.Writer) !void {
         const app: *App = @ptrCast(@alignCast(userdata));
-        const hc = app.ctx.host;
+        const hc = app.host;
         const live_paused = if (hc) |h| if (h.agent.liveTime()) |t| t.paused else false else false;
         try w.print("{{\"ticks\":{d},\"seed\":{d},\"seed_source\":\"{s}\",\"paused\":{}", .{
-            app.ctx.ticks,
-            app.ctx.seed,
+            app.ticks,
+            app.seed,
             if (app.seed_entropy) "entropy" else "given",
             live_paused or app.failure != null,
         });
@@ -140,10 +142,10 @@ pub const profiler = struct {
 
     pub fn draw(s: *State, f: *Frame) !void {
         try f.above.pushAll(host.profiler.overlay(8, 8, 2));
-        if (!host.profiler.enabled or f.ctx.app.failure == null) return;
+        if (!host.profiler.enabled or appOf(f.ctx).failure == null) return;
         const scale = 2;
         const fit: usize = @intFromFloat(@max(0, (f.size[0] - 24) / (4 * scale)));
-        const text = f.ctx.app.failureText();
+        const text = appOf(f.ctx).failureText();
         const shown = text[0..@min(text.len, fit)];
         const y = f.size[1] - 8 - (6 * scale + 4);
         s.note.len = 0;

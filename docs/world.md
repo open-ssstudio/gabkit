@@ -110,12 +110,21 @@ try app.tick(600);
 ```
 
 `gabkit.world.Ctx` is one non-generic struct: `seed`, `ticks` (completed before this tick), `hz`, `dt` (f32 seconds),
-`time` (f64 seconds, `ticks / hz`) and `rng(.name)`, which returns a fresh `Rng` by value seeded
+`time` (f64 seconds, `ticks / hz`), `alpha` (f32, the interpolation factor a host App sets before `frame`; 0 in headless,
+`start` and `tick`), `ext` and `get(T)`, and `rng(.name)`, which returns a fresh `Rng` by value seeded
 `seed ^ fnv64(@tagName(name))` for any enum literal. There is no stream declaration and the App keeps no random state:
 the game stores its `Rng`s in the World, so they are part of the snapshot and the hash. The App saves only `ticks` and
 `seed` (the `gk.app` state), so a restored run continues exactly: same seed and ticks give the same hash.
 `app.writeSnapshot`, `writeSnapshotAlloc`, `restore` and `hash` wrap the functions above. `app.restore` is all or none:
 an image without a well-formed `gk.app` state is `BadImage`, and any failure changes nothing.
+
+`ext: ?*const Ext` is how a host App lets a hook reach what the core cannot name, without the core naming host types:
+`Ext = struct { ptr: *anyopaque, get: *const fn (ptr, id: TypeId) ?*anyopaque }`, and `ctx.get(T)` returns the object
+the host registered under `typeId(T)` (a comptime-unique key), or null. A type with a `State` declaration stands for that
+state (`ctx.get(Plugin)` is a `?*Plugin.State`). A plain headless run has no extension unless `Options.ext` gives one
+(`.{ .ext = &ext }`), so `ctx.get` is always null there; the engine host App sets it to reach its plugins and the host
+context ([engine.md](engine.md)). `Options.hz` overrides the game's `config.hz`, and `app.context()` is the Ctx the
+next hook call gets (a fresh value each time).
 
 ## Performance
 

@@ -1,5 +1,7 @@
-//! The engine App: the plugin registry, the plugin state and the per-run context. It is not generic over the game:
-//! the game's World lives in `Loop(Game)`, and plugins reach engine state through `Ctx`.
+//! The engine App: the plugin registry, the plugin state and the host handles. It is not generic over the game: the
+//! game's World lives in `Loop(Game)`, and every hook receives the one core context, `gabkit.world.Ctx`. A plugin
+//! reaches the App through `appOf(ctx)`, the host context through `hostOf(ctx)` and another plugin's state through
+//! `ctx.get(Plugin)`, all by the Ctx's `ext` (the App's `Ext`, filled by the Loop).
 //!
 //! A plugin is a struct with an optional `pub const State` and optional hooks, or a function `fn (*App) !void` that adds
 //! other plugins. Hooks run in the order plugins were added, then the game's. There is no scheduler and no query
@@ -7,8 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../../root.zig");
-const Rng = @import("gk_rng").Rng;
-const fnv64 = @import("gk_hash").fnv64;
+const gk_world = @import("gk_world");
 const Frame = @import("frame.zig").Frame;
 
 pub const Event = host.app.Event;
@@ -34,41 +35,29 @@ pub fn pluginName(comptime P: type) [:0]const u8 {
     return if (@hasDecl(P, "name")) P.name else @typeName(P);
 }
 
-pub const Ctx = struct {
-    app: *App,
-    /// The host context: window, device, input, agent. Null when the App runs without a window (tests, simulations);
-    /// plugins that need it do nothing then.
-    host: ?*host.app.Context = null,
-    /// Arguments left after the host took its `--gk-*` flags.
-    args: []const [*c]u8 = &.{},
-    seed: u64,
-    /// The fixed tick length in seconds.
-    dt: f32,
-    /// Ticks completed so far; inside a tick it is the index of that tick.
-    ticks: u64 = 0,
-    /// Simulated seconds: `ticks * dt`.
-    time: f64 = 0,
-    /// How far this frame is into the next tick; valid in `frame`, and in `draw` through `Frame.alpha`.
-    alpha: f32 = 0,
+/// The core context (`gabkit.world.Ctx`): the same type a plain headless run gives the game's functions.
+pub const Ctx = gk_world.Ctx;
 
-    /// The state of plugin `P`. Asking for a plugin that was never added is a bug in the game's `plugins`.
-    pub fn get(ctx: *Ctx, comptime P: type) *StateOf(P) {
-        return ctx.app.get(P) orelse @panic("engine: plugin not added: " ++ comptime pluginName(P));
-    }
+/// The App behind a Ctx the Loop made. A Ctx without the engine's `ext` (a plain gk_world headless run) is a bug here.
+pub fn appOf(ctx: *const Ctx) *App {
+    return ctx.get(App) orelse @panic("engine: this Ctx has no engine App (is it from a plain gk_world headless run?)");
+}
 
-    /// A generator for the named stream (GKIT-D42): seeded `ctx.seed ^ fnv64(@tagName(stream))`, so the same seed and
-    /// name always give the same sequence and different names give independent sequences. Keep the result in the
-    /// World, which is where its state belongs.
-    pub fn rng(ctx: *const Ctx, comptime stream: anytype) Rng {
-        return Rng.init(ctx.seed ^ comptime fnv64(@tagName(stream)));
-    }
+/// The host context (window, device, input, agent), or null when the App runs without a window (tests, simulations);
+/// plugins that need it do nothing then.
+pub fn hostOf(ctx: *const Ctx) ?*host.app.Context {
+    return ctx.get(host.app.Context);
+}
 
-    /// Ends the run at the next frame boundary.
-    pub fn quit(ctx: *Ctx) void {
-        if (ctx.host) |h| h.stop = true;
-        ctx.app.quit_requested = true;
-    }
-};
+/// The arguments left after the host took its `--gk-*` flags (empty without a window).
+pub fn args(ctx: *const Ctx) []const [*c]u8 {
+    return appOf(ctx).args;
+}
+
+/// Ends the run at the next frame boundary.
+pub fn quit(ctx: *const Ctx) void {
+    appOf(ctx).quit();
+}
 
 const Hooks = struct {
     start: ?LifecycleFn = null,
@@ -80,9 +69,9 @@ const Hooks = struct {
     present: ?DrawFn = null,
     event: ?EventFn = null,
 };
-const LifecycleFn = *const fn (*App, ?*anyopaque) anyerror!void;
+const LifecycleFn = *const fn (*Ctx, ?*anyopaque) anyerror!void;
 const DrawFn = *const fn (*Frame, ?*anyopaque) anyerror!void;
-const EventFn = *const fn (*App, ?*anyopaque, Event) anyerror!void;
+const EventFn = *const fn (*Ctx, ?*anyopaque, Event) anyerror!void;
 
 pub const Entry = struct {
     id: *const anyopaque,
@@ -98,7 +87,15 @@ pub const Entry = struct {
 
 pub const App = struct {
     gpa: std.mem.Allocator,
-    ctx: Ctx,
+    /// The host context; null when stepping without a window.
+    host: ?*host.app.Context = null,
+    /// Arguments left after the host took its `--gk-*` flags.
+    args: []const [*c]u8 = &.{},
+    /// What `ctx.get` reaches: the Loop passes `&app.ext` to the core App as the Ctx's `ext`.
+    ext: gk_world.Ext = undefined,
+    /// Mirrors of the core App's tick count and seed, kept by the Loop for the agent's `engine` query, which has no Ctx.
+    ticks: u64 = 0,
+    seed: u64 = 0,
     entries: [max_plugins]Entry = undefined,
     count: usize = 0,
     /// Set while a hook failure holds the run; see `check`.
@@ -112,9 +109,21 @@ pub const App = struct {
     note: [note_capacity]u8 = undefined,
     note_len: usize = 0,
 
-    /// Initialises in place: `ctx.app` points back at the App, so it must not move afterwards.
-    pub fn init(app: *App, gpa: std.mem.Allocator, seed: u64, dt: f32) void {
-        app.* = .{ .gpa = gpa, .ctx = .{ .app = app, .seed = seed, .dt = dt } };
+    /// Initialises in place: `ext` points back at the App, so it must not move afterwards.
+    pub fn init(app: *App, gpa: std.mem.Allocator) void {
+        app.* = .{ .gpa = gpa };
+        app.ext = .{ .ptr = app, .get = extGet };
+    }
+
+    /// A Ctx on this App for code that has no core App behind it (unit tests of hooks).
+    pub fn testCtx(app: *App) Ctx {
+        return .{ .seed = app.seed, .ext = &app.ext };
+    }
+
+    /// Ends the run at the next frame boundary.
+    pub fn quit(app: *App) void {
+        if (app.host) |h| h.stop = true;
+        app.quit_requested = true;
     }
 
     /// Frees plugin state. `Loop` runs the plugins' `deinit` hooks first.
@@ -212,7 +221,7 @@ pub const App = struct {
     /// agent control with no script driving the run. Decided at failure time, because a live `run` starts a script
     /// after the launch.
     fn shouldHold(app: *const App) bool {
-        const hc = app.ctx.host orelse return app.pause_on_error;
+        const hc = app.host orelse return app.pause_on_error;
         return hc.agent.listening() and !hc.agent.has_script;
     }
 
@@ -234,7 +243,7 @@ pub const App = struct {
                 return;
             }
             app.report(hook, who, err);
-            if (app.ctx.host) |hc| if (hc.agent.script_live) {
+            if (app.host) |hc| if (hc.agent.script_live) {
                 var buf: [note_capacity]u8 = undefined;
                 _ = hc.agent.failLiveScript(failureLine(&buf, hook, who, err));
                 return;
@@ -254,7 +263,7 @@ pub const App = struct {
     fn hold(app: *App, hook: Hook, who: [:0]const u8, id: ?*const anyopaque, err: anyerror) void {
         app.failure = .{ .hook = hook, .who = who, .err = err, .id = id };
         app.note_len = failureLine(&app.note, hook, who, err).len;
-        const hc = app.ctx.host orelse return;
+        const hc = app.host orelse return;
         hc.agent.holdRun(app.failureText());
         // The agent's own pause state: ticks stop, `hello` says paused, `gk-ctl resume` resumes.
         const time = hc.agent.liveTime() orelse return;
@@ -270,7 +279,7 @@ pub const App = struct {
     pub fn resumeRun(app: *App) void {
         app.failure = null;
         app.note_len = 0;
-        if (app.ctx.host) |hc| hc.agent.unhold();
+        if (app.host) |hc| hc.agent.unhold();
     }
 };
 
@@ -280,11 +289,16 @@ fn failureLine(buf: []u8, hook: Hook, who: []const u8, err: anyerror) []const u8
     return std.fmt.bufPrint(buf, "{s} hook of {s:.64} failed: {s:.64}", .{ @tagName(hook), who, @errorName(err) }) catch buf[0..0];
 }
 
-fn typeId(comptime T: type) *const anyopaque {
-    return &struct {
-        const tag = T;
-        var unique: u8 = 0;
-    }.unique;
+const typeId = gk_world.typeId;
+
+/// The `Ext.get` of the App: the App itself, the host context (null without a window) and a plugin's state by its
+/// plugin type (null for a stateless plugin or one that was not added).
+fn extGet(ptr: *anyopaque, id: gk_world.TypeId) ?*anyopaque {
+    const app: *App = @ptrCast(@alignCast(ptr));
+    if (id == typeId(App)) return app;
+    if (id == typeId(host.app.Context)) return app.host;
+    for (app.plugins()) |entry| if (entry.id == id) return entry.state;
+    return null;
 }
 
 fn hooksOf(comptime P: type) Hooks {
@@ -301,9 +315,9 @@ fn hooksOf(comptime P: type) Hooks {
 }
 
 /// Calls a plugin hook: `(state, args...)` when the plugin has a `State`, `(args...)` otherwise.
-fn callHook(comptime P: type, comptime f: anytype, state: ?*anyopaque, args: anytype) anyerror!void {
+fn callHook(comptime P: type, comptime f: anytype, state: ?*anyopaque, call_args: anytype) anyerror!void {
     const S = StateOf(P);
-    const full = if (S == void) args else .{@as(*S, @ptrCast(@alignCast(state.?)))} ++ args;
+    const full = if (S == void) call_args else .{@as(*S, @ptrCast(@alignCast(state.?)))} ++ call_args;
     if (@typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?) == .error_union) {
         try @call(.auto, f, full);
     } else {
@@ -314,10 +328,10 @@ fn callHook(comptime P: type, comptime f: anytype, state: ?*anyopaque, args: any
 fn lifecycle(comptime P: type, comptime hook: Hook) ?LifecycleFn {
     if (!@hasDecl(P, @tagName(hook))) return null;
     return &struct {
-        fn run(app: *App, state: ?*anyopaque) anyerror!void {
+        fn run(ctx: *Ctx, state: ?*anyopaque) anyerror!void {
             const zone = host.profiler.zone("engine." ++ @tagName(hook) ++ "." ++ pluginName(P));
             defer zone.end();
-            try callHook(P, @field(P, @tagName(hook)), state, .{&app.ctx});
+            try callHook(P, @field(P, @tagName(hook)), state, .{ctx});
         }
     }.run;
 }
@@ -336,10 +350,10 @@ fn drawHook(comptime P: type, comptime hook: Hook) ?DrawFn {
 fn eventHook(comptime P: type) ?EventFn {
     if (!@hasDecl(P, "event")) return null;
     return &struct {
-        fn run(app: *App, state: ?*anyopaque, ev: Event) anyerror!void {
+        fn run(ctx: *Ctx, state: ?*anyopaque, ev: Event) anyerror!void {
             const zone = host.profiler.zone("engine.event." ++ pluginName(P));
             defer zone.end();
-            try callHook(P, P.event, state, .{ &app.ctx, ev });
+            try callHook(P, P.event, state, .{ ctx, ev });
         }
     }.run;
 }
@@ -368,7 +382,7 @@ fn addBoth(app: *App) !void {
 
 test "engine plugins: add runs functions, keeps order and refuses duplicates" {
     var app: App = undefined;
-    app.init(testing.allocator, 1, 1.0 / 30.0);
+    app.init(testing.allocator);
     defer app.deinit();
     try app.add(addBoth);
     try testing.expectEqual(@as(usize, 2), app.count);
@@ -377,29 +391,45 @@ test "engine plugins: add runs functions, keeps order and refuses duplicates" {
     try testing.expect(app.get(Counter) != null);
     try testing.expect(app.entries[1].state == null);
     const entry = app.entries[0];
-    try entry.hooks.start.?(&app, entry.state);
-    try entry.hooks.tick.?(&app, entry.state);
-    try testing.expectEqual(@as(u32, 1), app.ctx.get(Counter).ticks);
-    try testing.expect(app.ctx.get(Counter).started);
-    try app.entries[1].hooks.tick.?(&app, null);
+    var ctx = app.testCtx();
+    try entry.hooks.start.?(&ctx, entry.state);
+    try entry.hooks.tick.?(&ctx, entry.state);
+    try testing.expectEqual(@as(u32, 1), ctx.get(Counter).?.ticks);
+    try testing.expect(ctx.get(Counter).?.started);
+    try app.entries[1].hooks.tick.?(&ctx, null);
 }
 
-test "engine ctx: streams are seeded by name and run seed" {
+test "engine ctx: one core Ctx, plugin state by get, the App and no host without a window" {
     var app: App = undefined;
-    app.init(testing.allocator, 42, 0.1);
+    app.init(testing.allocator);
     defer app.deinit();
-    var a = app.ctx.rng(.combat);
-    var b = app.ctx.rng(.combat);
-    var c = app.ctx.rng(.loot);
+    try app.add(Counter);
+    try app.add(Stateless);
+    var ctx = app.testCtx();
+    try testing.expect(ctx.get(Counter) == app.get(Counter).?);
+    try testing.expect(ctx.get(Stateless) == null);
+    try testing.expect(ctx.get(Third) == null);
+    try testing.expect(appOf(&ctx) == &app);
+    try testing.expect(hostOf(&ctx) == null);
+    quit(&ctx);
+    try testing.expect(app.quit_requested);
+    // Streams are the core's: seeded by name and run seed.
+    ctx.seed = 42;
+    var a = ctx.rng(.combat);
+    var b = ctx.rng(.combat);
+    var c = ctx.rng(.loot);
     try testing.expectEqual(a.next(), b.next());
     try testing.expect(a.next() != c.next());
+    // A plain Ctx has no extension.
+    const plain: Ctx = .{ .seed = 1 };
+    try testing.expect(plain.get(Counter) == null);
 }
 
 test "engine check: pauses in dev mode and returns the error otherwise" {
     quiet_in_tests = true;
     defer quiet_in_tests = false;
     var app: App = undefined;
-    app.init(testing.allocator, 0, 0.1);
+    app.init(testing.allocator);
     defer app.deinit();
     app.pause_on_error = true;
     try app.check(.tick, "game", error.Boom);
@@ -415,7 +445,7 @@ test "engine check: a long name is cut and the hook and the error still print" {
     quiet_in_tests = true;
     defer quiet_in_tests = false;
     var app: App = undefined;
-    app.init(testing.allocator, 0, 0.1);
+    app.init(testing.allocator);
     defer app.deinit();
     app.pause_on_error = true;
     const who: [:0]const u8 = "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp";
@@ -427,7 +457,7 @@ test "engine check: a long name is cut and the hook and the error still print" {
 
 test "engine plugins: replace keeps the position and refuses a missing or duplicate plugin" {
     var app: App = undefined;
-    app.init(testing.allocator, 1, 0.1);
+    app.init(testing.allocator);
     defer app.deinit();
     try app.add(Stateless);
     try app.add(Counter);

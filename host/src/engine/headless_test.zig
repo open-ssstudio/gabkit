@@ -32,7 +32,7 @@ const Probe = struct {
         if (fail_at == world.steps) return error.Probe;
         world.total +%= world.rng.next() >> 40;
         world.steps += 1;
-        if (quit_at == world.steps) ctx.quit();
+        if (quit_at == world.steps) engine.quit(ctx);
     }
 
     pub fn quit(_: *World, _: *engine.Ctx) void {
@@ -138,24 +138,24 @@ test "engine headless: a failing tick ends the run by default, or holds with sta
     const L = Loop(Probe);
     const loop = try testing.allocator.create(L);
     defer testing.allocator.destroy(loop);
-    try loop.setup(testing.allocator, null, &.{}, .{ .seed = 3, .dt = 0.1 });
+    try loop.setup(testing.allocator, null, &.{}, .{ .seed = 3, .hz = 10 });
     defer loop.teardown();
     Probe.fail_at = 5;
     defer Probe.fail_at = null;
     try testing.expectError(error.Probe, loop.tickN(20));
-    try testing.expectEqual(@as(u32, 5), loop.world.steps);
+    try testing.expectEqual(@as(u32, 5), loop.core.world.steps);
     try testing.expect(loop.app.failure == null);
 
     loop.app.pause_on_error = true;
     try loop.tickN(20);
-    try testing.expectEqual(@as(u32, 5), loop.world.steps);
+    try testing.expectEqual(@as(u32, 5), loop.core.world.steps);
     try testing.expectEqualStrings("game", loop.app.failure.?.who);
     try testing.expectEqual(engine.Hook.tick, loop.app.failure.?.hook);
     try testing.expectEqualStrings("tick hook of game failed: Probe", loop.app.failureText());
     Probe.fail_at = null;
     loop.app.resumeRun();
     try loop.tickN(3);
-    try testing.expectEqual(@as(u32, 8), loop.world.steps);
+    try testing.expectEqual(@as(u32, 8), loop.core.world.steps);
 }
 
 const Lives = struct {
@@ -219,7 +219,7 @@ test "engine headless: teardown after a failed start runs the deinit of the plug
 
 test "engine headless: adding the defaults twice is refused" {
     var app: engine.App = undefined;
-    app.init(testing.allocator, 0, 0.1);
+    app.init(testing.allocator);
     defer app.deinit();
     try app.add(engine.defaults);
     try testing.expectError(error.PluginAlreadyAdded, app.add(engine.defaults));
@@ -307,7 +307,7 @@ const Drawing = struct {
 fn drawingLoop() !*Loop(Drawing) {
     const loop = try testing.allocator.create(Loop(Drawing));
     errdefer testing.allocator.destroy(loop);
-    try loop.setup(testing.allocator, null, &.{}, .{ .dt = 0.1 });
+    try loop.setup(testing.allocator, null, &.{}, .{ .hz = 10 });
     Drawing.draws = 0;
     Drawing.fail_draw = false;
     Drawing.fail_tick = false;
@@ -322,7 +322,7 @@ test "engine headless: a replaced render still gets the frame, and the profiler 
     try testing.expectEqualStrings("spy", loop.app.entries[0].name);
     try testing.expectEqual(@as(usize, 7), loop.app.count);
     try loop.frameOnce(.{ 100, 100 }, 0);
-    const spy = loop.app.ctx.get(Spy);
+    const spy = loop.core.context().get(Spy).?;
     try testing.expectEqual(@as(u32, 1), spy.presents);
     try testing.expectEqual(@as(usize, 1), spy.below);
     try testing.expectEqualStrings("w", spy.kinds[0..spy.kind_count]);
@@ -336,7 +336,7 @@ test "engine frame: layers, a textured UI screen, effects and the over list reac
     defer loop.teardown();
     Drawing.layered = true;
     try loop.frameOnce(.{ 100, 100 }, 0.5);
-    const spy = loop.app.ctx.get(Spy);
+    const spy = loop.core.context().get(Spy).?;
     try testing.expectEqualStrings("wwwuw", spy.kinds[0..spy.kind_count]);
     try testing.expectEqual(@as(usize, 1), spy.ui_textures);
     try testing.expectEqual(@as(usize, 1), spy.ui_paints);
@@ -348,7 +348,8 @@ test "engine frame: a full list fails the push, and the capacity is the game's" 
     const loop = try drawingLoop();
     defer testing.allocator.destroy(loop);
     defer loop.teardown();
-    var f = loop.storage.frame(&loop.app.ctx, 0, .{ 1, 1 });
+    var frame_ctx = loop.core.context();
+    var f = loop.storage.frame(&frame_ctx, 0, .{ 1, 1 });
     for (0..8) |_| try f.solid(0, 0, 1, 1, .{ .r = 0, .g = 0, .b = 0, .a = 255 });
     try testing.expectError(error.CapacityExceeded, f.solid(0, 0, 1, 1, .{ .r = 0, .g = 0, .b = 0, .a = 255 }));
     try testing.expect(loop.storage.notes[0].warned);
@@ -362,7 +363,7 @@ test "engine headless: a held failure skips tick and frame hooks but still draws
     defer loop.teardown();
     loop.app.pause_on_error = true;
     try loop.frameOnce(.{ 100, 100 }, 0);
-    const spy = loop.app.ctx.get(Spy);
+    const spy = loop.core.context().get(Spy).?;
     try testing.expectEqual(@as(u32, 1), spy.frames);
     Drawing.fail_tick = true;
     try loop.tickN(1);
@@ -388,7 +389,7 @@ test "engine headless: a failed game draw presents without the game's commands a
     loop.app.pause_on_error = true;
     Drawing.fail_draw = true;
     try loop.frameOnce(.{ 100, 100 }, 0);
-    const spy = loop.app.ctx.get(Spy);
+    const spy = loop.core.context().get(Spy).?;
     try testing.expectEqual(engine.Hook.draw, loop.app.failure.?.hook);
     try testing.expectEqual(@as(u32, 1), spy.presents);
     try testing.expectEqual(@as(usize, 0), spy.below);
@@ -413,7 +414,7 @@ test "engine headless: a draw that fails while another failure is held still lea
     try testing.expectEqual(engine.Hook.tick, loop.app.failure.?.hook);
     Drawing.fail_draw = true;
     try loop.frameOnce(.{ 100, 100 }, 0);
-    const spy = loop.app.ctx.get(Spy);
+    const spy = loop.core.context().get(Spy).?;
     try testing.expectEqual(engine.Hook.tick, loop.app.failure.?.hook);
     try testing.expectEqual(@as(u32, 1), Drawing.draws);
     try testing.expectEqual(@as(usize, 0), spy.below);
@@ -422,9 +423,74 @@ test "engine headless: a draw that fails while another failure is held still lea
 test "engine headless: ctx.rng seeds a stream with the run seed xor fnv64 of its name (GKIT-D42)" {
     var h1 = try engine.headless(Probe, testing.allocator, .{});
     defer h1.deinit();
-    const seed = h1.loop.app.ctx.seed;
+    const ctx = h1.loop.core.context();
+    const seed = ctx.seed;
     try testing.expectEqual(engine.default_seed, seed);
-    var r = h1.loop.app.ctx.rng(.combat);
+    var r = ctx.rng(.combat);
     var want = engine.Rng.init(seed ^ engine.hash.fnv64("combat"));
     try testing.expectEqual(want.next(), r.next());
+}
+
+/// One game's functions, written once: they run under a plain `gabkit.world.App.headless` and under the engine.
+const Shared = struct {
+    pub const World = struct {
+        loot: engine.Rng = .{},
+        total: u64 = 0,
+        last_ticks: u64 = 0,
+    };
+    pub fn start(world: *World, ctx: *engine.Ctx) !void {
+        world.loot = ctx.rng(.loot);
+    }
+    pub fn tick(world: *World, ctx: *engine.Ctx) !void {
+        world.total +%= world.loot.next() >> 32;
+        world.last_ticks = ctx.ticks;
+    }
+};
+const PlainShared = struct {
+    pub const config = .{ .hz = 30 };
+    pub const World = Shared.World;
+    pub const start = Shared.start;
+    pub const tick = Shared.tick;
+};
+const EngineShared = struct {
+    pub const config: engine.Config = .{ .title = "shared", .hz = 30 };
+    pub const World = Shared.World;
+    pub const start = Shared.start;
+    pub const tick = Shared.tick;
+};
+
+test "engine headless: the same tick function gives the same World hash under gk_world and under the engine" {
+    var plain = try engine.world.App.headless(testing.allocator, .{ .seed = 99 }, PlainShared);
+    defer plain.deinit();
+    try plain.tick(250);
+    var eng = try engine.headless(EngineShared, testing.allocator, .{ .seed = 99 });
+    defer eng.deinit();
+    try eng.tick(250);
+    try testing.expectEqual(plain.hash(), eng.hash());
+    try testing.expectEqual(plain.tick_count, eng.ticks());
+    try testing.expect(plain.world.total != 0);
+    // A plain run has no plugins to reach; the engine's Ctx does.
+    try testing.expect(plain.context().get(engine.audio) == null);
+    try testing.expect(eng.loop.core.context().get(engine.audio) != null);
+    try testing.expect(engine.host(&eng.loop.core.context()) == null);
+}
+
+test "engine headless: snapshot and restore carry ticks and seed through gk.app, in both directions" {
+    var eng = try engine.headless(EngineShared, testing.allocator, .{ .seed = 5 });
+    defer eng.deinit();
+    try eng.tick(40);
+    const image = try eng.writeSnapshotAlloc(testing.allocator);
+    defer testing.allocator.free(image);
+    try eng.tick(10);
+    var report: engine.world.RestoreReport = .{};
+    try eng.restore(image, &report);
+    try testing.expectEqual(@as(u64, 40), eng.ticks());
+    try eng.tick(10);
+    var plain = try engine.world.App.headless(testing.allocator, .{ .seed = 5 }, PlainShared);
+    defer plain.deinit();
+    try plain.restore(image, &report);
+    try testing.expectEqual(@as(u64, 40), plain.tick_count);
+    try plain.tick(10);
+    try testing.expectEqual(plain.hash(), eng.hash());
+    try testing.expectEqual(@as(u64, 50), eng.loop.app.ticks);
 }

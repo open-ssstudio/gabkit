@@ -6,6 +6,7 @@ const host = @import("../../root.zig");
 const sdl = host.sdl;
 const gpu = host.gpu;
 const Ctx = @import("app.zig").Ctx;
+const hostOf = @import("app.zig").hostOf;
 const Frame = @import("frame.zig").Frame;
 
 pub const name = "render";
@@ -21,7 +22,7 @@ pub const State = struct {
 };
 
 pub fn start(s: *State, ctx: *Ctx) !void {
-    const hc = ctx.host orelse return;
+    const hc = hostOf(ctx) orelse return;
     s.drawer = try gpu.Drawer.init(s.counting.allocator(), hc.device, .{});
 }
 
@@ -31,14 +32,14 @@ pub fn deinit(s: *State, _: *Ctx) void {
 }
 
 pub fn present(s: *State, f: *Frame) !void {
-    const hc = f.ctx.host orelse return;
+    const hc = hostOf(f.ctx) orelse return;
     const drawer = &(s.drawer orelse return);
     const display = f.display();
     _ = drawer.present(hc.window, display) catch |failure| switch (failure) {
         error.SwapchainUnavailable => return,
         error.AtlasCapacity => {
             sdl.SDL_Log("%s", sdl.SDL_GetError());
-            f.ctx.quit();
+            @import("app.zig").quit(f.ctx);
             return;
         },
         else => return failure,

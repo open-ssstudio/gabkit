@@ -25,7 +25,7 @@ pub const World = struct {
 
 pub fn start(world: *World, ctx: *engine.Ctx) !void {
     world.rng = ctx.rng(.units);
-    for (ctx.args) |arg| {
+    for (engine.args(ctx)) |arg| {
         const text = std.mem.span(arg);
         if (std.mem.startsWith(u8, text, "--fail-tick=")) world.fail_tick = try std.fmt.parseInt(u64, text["--fail-tick=".len..], 10);
     }
@@ -34,7 +34,7 @@ pub fn start(world: *World, ctx: *engine.Ctx) !void {
         u.vel = .{ (world.rng.float01() - 0.5) * 240, (world.rng.float01() - 0.5) * 240 };
     }
     // Live control: `gk-ctl get units` answers with the World's hash.
-    if (ctx.host) |hc| try hc.agent.registerQuery("units", world, hashQuery);
+    if (engine.host(ctx)) |hc| try hc.agent.registerQuery("units", world, hashQuery);
 }
 
 pub fn tick(world: *World, ctx: *engine.Ctx) !void {
@@ -69,7 +69,7 @@ pub fn draw(world: *const World, f: *engine.Frame) !void {
 
 pub fn event(_: *World, ctx: *engine.Ctx, ev: engine.Event) !void {
     switch (ev) {
-        .back => ctx.quit(),
+        .back => engine.quit(ctx),
         else => {},
     }
 }
