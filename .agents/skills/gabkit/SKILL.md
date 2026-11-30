@@ -174,6 +174,19 @@ vendor or fork GabKit code into a game.
   hot reload call both again. The older `setTooltip` text tip still works. Recipe: `host/tools/tooltip-demo.zig`;
   docs/ui-stack.md "Global tooltip (U12)".
 
+## Dev loop
+
+- A desktop game's `build.zig` calls `host.addGame` (`host/build.zig`), which gives two fixed profiles: **dev** (Debug, Zig's
+  own x86_64 backend on Linux, dev tools and agent control on) and **release** (LLVM ReleaseSafe, nothing dev-only).
+  Never pick a profile with a per-command flag; `zig build release` builds the release profile.
+- **One watcher per worktree:** run `zig build dev` once, in the background. It rebuilds on save, relaunches the game after
+  each successful build (the old game keeps running after a failed one) and writes `.gk-dev/status.zon`:
+  `.{ .build, .ok, .errors = .{ .{ .file, .line, .column, .message } }, .bin }`.
+- **Your compile check is the next `.build` number** in that file: edit, wait for the number to increase, read `.ok` and
+  `.errors`. Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from nothing when an
+  incremental build looks wrong; arguments after a second `--` go to the game. Stop the watcher by PID when you finish.
+  Details: `docs/dev-loop.md`.
+
 ## Verify in the game
 
 - `zig build test` (Zig) or the game's test suite proves the headless rules only; device behaviour, GPU drivers and

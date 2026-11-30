@@ -29,6 +29,7 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | In-app purchase order coordinator (`gk_store`): wire contract, what the server must verify, fake store | `docs/store.md` |
 | Account auth protocol core (`gk_auth`): session machine, PKCE, identity linking, wire contract | `docs/auth.md` |
 | Motion: tween, punch, shake, sequences, UI binding (`gk_motion.Motions`, `Screen.applyMotions`) | `docs/motion.md` |
+| Dev loop: build profiles (dev, release), `zig build dev` watcher, `.gk-dev/status.zon`, `--clean`, platform notes | `docs/dev-loop.md` |
 | Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets` | `docs/assets.md` |
 | On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack) | `docs/formats/*.md` |
 
@@ -86,6 +87,10 @@ scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixel
 - Visual changes end with renders (`zig build shot`, the text demo, or conformance) that a person looks at. A passing
   test is not a visual check.
 - Performance claims cite `zig build bench` / `text-bench` medians (ReleaseFast) and bytes per frame.
+- **Dev loop (agent rule).** Run one watcher per worktree: `zig build dev` in the game or fixture's build root (for the
+  consumer fixture, `host/tests/consumer`), in a background process, never through the build gate. Its compile check is the
+  next `.build` number in `.gk-dev/status.zon` (`.ok`, `.errors`); do not run one-shot dev-profile builds. The watcher also
+  relaunches the game. Stop it by PID when done. `zig build release` is the clean LLVM build (`docs/dev-loop.md`).
 - **Combat bench.** Run `cd tools/combat-bench && zig build check` and `zig build bench` (RTX 3060; cite the numbers
   against `baselines/`) only for changes to per-frame code (host rendering, UI layout, draw and text, anim, sequencing
   and similar hot paths) or when asked. Other changes skip it; it is in no default or root test step. A change that

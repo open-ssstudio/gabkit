@@ -197,6 +197,15 @@ pub fn build(b: *std.Build) void {
     b.step("test-gk-ctl", "Test gk-ctl request validation and help mapping").dependOn(&run_gk_ctl_tests.step);
     test_step.dependOn(&run_gk_ctl_tests.step);
 
+    const gk_dev_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gk-dev.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    }) });
+    const run_gk_dev_tests = b.addRunArtifact(gk_dev_tests);
+    b.step("test-gk-dev", "Test the dev watcher's error parser").dependOn(&run_gk_dev_tests.step);
+    test_step.dependOn(&run_gk_dev_tests.step);
+
     const gk_prof_capture = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = target, .optimize = optimize });
     const gk_prof = b.addExecutable(.{
         .name = "gk-prof",
@@ -1336,6 +1345,104 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\
     , .{ .n = n, .samplers = options.samplers });
     return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
+}
+
+/// The two build profiles of a desktop game (docs/dev-loop.md). They are fixed here, never chosen by a per-command flag.
+pub const Profile = enum {
+    /// Debug, Zig's own x86_64 backend and linker on Linux x86_64 (LLVM Debug elsewhere), DevTools and agent control on.
+    dev,
+    /// LLVM ReleaseSafe (ReleaseFast with `GameOptions.release_optimize`), no dev tools.
+    release,
+};
+
+pub const GameOptions = struct {
+    /// The executable's name.
+    name: []const u8,
+    /// The game's root source file. It imports `gk_host`.
+    root_source_file: std.Build.LazyPath,
+    /// A desktop target: the dev profile is for the machine you edit on.
+    target: std.Build.ResolvedTarget,
+    /// The caller's name for GabKit's host package in its `build.zig.zon`.
+    dependency: []const u8 = "gabkit_host",
+    /// The release profile's mode.
+    release_optimize: enum { safe, fast } = .safe,
+    /// Imports of the game module besides `gk_host`, which `addGame` adds from each profile's own dependency.
+    imports: []const std.Build.Module.Import = &.{},
+};
+
+pub const Game = struct {
+    dev: *std.Build.Step.Compile,
+    release: *std.Build.Step.Compile,
+    /// The host package built for each profile (for `module("gk_devtools")` and the like).
+    dev_dependency: *std.Build.Dependency,
+    release_dependency: *std.Build.Dependency,
+    /// What `zig build dev` rebuilds on every edit: the dev binary under the watcher's prefix (`.gk-dev/out`). Make files the
+    /// running game reads beside its binary depend on this step (`addInstallFileWithDir(..., .bin, ...)`).
+    dev_build: *std.Build.Step,
+};
+
+/// Adds the dev and release profiles of a desktop game and the steps `dev` (the watcher: rebuilds on save, relaunches the game,
+/// writes `.gk-dev/status.zon`), `dev-build` (what the watcher rebuilds) and `release` (installs the release binary). The
+/// caller decides what the default install step builds. Add `.gk-dev/` to the game's `.gitignore`.
+pub fn addGame(b: *std.Build, options: GameOptions) Game {
+    const target = options.target;
+    std.debug.assert(!target.result.abi.isAndroid() and target.result.os.tag != .ios);
+    const own_backend = target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux;
+    var built: [2]*std.Build.Step.Compile = undefined;
+    var deps: [2]*std.Build.Dependency = undefined;
+    for ([_]Profile{ .dev, .release }, 0..) |profile, i| {
+        const optimize: std.builtin.OptimizeMode = switch (profile) {
+            .dev => .Debug,
+            .release => if (options.release_optimize == .fast) .ReleaseFast else .ReleaseSafe,
+        };
+        const dep = switch (profile) {
+            .dev => b.dependency(options.dependency, .{ .target = target, .optimize = optimize, .@"agent-control" = true }),
+            .release => b.dependency(options.dependency, .{ .target = target, .optimize = optimize }),
+        };
+        const game = b.createModule(.{
+            .root_source_file = options.root_source_file,
+            .target = target,
+            .optimize = optimize,
+            .omit_frame_pointer = false,
+            .imports = options.imports,
+        });
+        game.addImport("gk_host", dep.module("gk_host"));
+        const exe = b.addExecutable(.{ .name = options.name, .root_module = game });
+        if (target.result.os.tag == .linux) {
+            exe.use_llvm = profile == .release or !own_backend;
+            exe.use_lld = exe.use_llvm.?;
+            // The own linker and incremental updates skip the hash of the whole binary.
+            if (profile == .release) exe.build_id = .sha1;
+        } else if (profile == .dev) {
+            exe.use_llvm = true;
+        }
+        built[i] = exe;
+        deps[i] = dep;
+    }
+    const dev_dep = deps[0];
+
+    const dev_install = b.addInstallArtifact(built[0], .{});
+    const dev_build = b.step("dev-build", "What `zig build dev` rebuilds: the dev profile, installed under .gk-dev/out");
+    dev_build.dependOn(&dev_install.step);
+
+    const release_step = b.step("release", "Build and install the release profile (LLVM ReleaseSafe)");
+    release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
+
+    const watcher = b.addExecutable(.{ .name = "gk-dev", .root_module = b.createModule(.{
+        .root_source_file = dev_dep.path("tools/gk-dev.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    }) });
+    const run = b.addRunArtifact(watcher);
+    run.addArg(b.graph.zig_exe);
+    run.addDirectoryArg(b.path("."));
+    run.addArgs(&.{ "dev-build", b.fmt("bin/{s}", .{built[0].out_filename}) });
+    run.addPassthruArgs();
+    run.has_side_effects = true;
+    run.stdio = .inherit;
+    b.step("dev", "Run the dev loop: rebuild on save, relaunch the game, write .gk-dev/status.zon (-- --clean starts from nothing)").dependOn(&run.step);
+
+    return .{ .dev = built[0], .release = built[1], .dev_dependency = deps[0], .release_dependency = deps[1], .dev_build = dev_build };
 }
 
 pub const AndroidApkOptions = android_apk.Options;

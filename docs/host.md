@@ -2918,6 +2918,8 @@ zig build gk-ctl             # the live-control client into zig-out/bin (see Age
 zig build test-agent-live    # the example driven over its socket by gk-ctl
 ```
 
+A game's own `zig build dev` (from `host.addGame`) is the watcher that rebuilds on save and relaunches the game: [dev-loop.md](dev-loop.md).
+
 `scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, `sprite-particle.vert`, the fragment shaders and the
 Effekseer shaders (below). For Metal it moves the two instanced vertex shaders' storage buffers behind their uniform
 block, as it does for the paint table.

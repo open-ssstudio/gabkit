@@ -21,22 +21,18 @@ pub fn build(b: *std.Build) void {
     const text = host_module.import_table.get("gk_ui_text").?;
     if (ui.import_table.get("gk_ui_text_api").? != text.import_table.get("gk_ui_text_api").?)
         @panic("gk_ui and gk_ui_text must share the consumer's text API module");
-    const game = mobileGame(b, dep, target, optimize);
     if (target.result.abi.isAndroid()) {
-        const lib = host.addMobileApp(b, host_module, game);
+        const lib = host.addMobileApp(b, host_module, mobileGame(b, dep, target, optimize));
         lib.root_module.strip = b.option(bool, "cross-strip", "Strip the Android library") orelse lib.root_module.strip;
         b.installArtifact(lib);
     } else {
-        b.installBinFile("assets/fixture/message.txt", "fixture/message.txt");
-        game.addImport("gk_host", host_module);
-        game.omit_frame_pointer = false;
-        const exe = b.addExecutable(.{ .name = "consumer", .root_module = game });
-        if (target.result.os.tag == .linux) {
-            exe.build_id = .sha1;
-            exe.use_lld = true;
-            exe.use_llvm = true;
-        }
-        b.installArtifact(exe);
+        // The desktop game builds in two fixed profiles (docs/dev-loop.md): `zig build dev` for the watcher, `zig build release`
+        // (also the default step) for the LLVM ReleaseSafe binary. `-Doptimize` still sizes the checks and the Android builds below.
+        const game = host.addGame(b, .{ .name = "consumer", .target = target, .root_source_file = dep.path("example/mobile.zig") });
+        const fixture = b.addInstallFileWithDir(b.path("assets/fixture/message.txt"), .bin, "fixture/message.txt");
+        b.getInstallStep().dependOn(&fixture.step);
+        game.dev_build.dependOn(&fixture.step);
+        b.installArtifact(game.release);
     }
 
     // A consumer-owned sprite material (docs/host.md "Custom materials"): `materials/stripes.frag` is compiled by
