@@ -15,7 +15,9 @@ pub fn build(b: *std.Build) void {
         const game = host.addGame(b, .{ .name = "minimal", .target = target, .create_game = desktopGame });
         b.installArtifact(game.release);
         // The game reads hello.txt beside its binary: one copy per profile (`.bin` for release, `game.dev_bin` for dev).
-        b.installBinFile("assets/hello.txt", "hello.txt");
+        const release_asset = b.addInstallBinFile(b.path("assets/hello.txt"), "hello.txt");
+        b.getInstallStep().dependOn(&release_asset.step);
+        game.release_step.dependOn(&release_asset.step);
         const dev_asset = b.addInstallFileWithDir(b.path("assets/hello.txt"), game.dev_bin, "hello.txt");
         dev_asset.step.dependOn(game.marker); // it reads a file the edits change: the marker stamps first
         game.dev_build.dependOn(&dev_asset.step);

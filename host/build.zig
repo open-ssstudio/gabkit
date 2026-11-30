@@ -1471,6 +1471,9 @@ pub const Game = struct {
     /// already depends on it. A step you add afterwards that reads a file the dev build reads (an asset install, a generator) must
     /// `dependOn(game.marker)`, or an agent's compile check can pair its edit with a build that read the file earlier.
     marker: *std.Build.Step,
+    /// The `release` step: it installs the release binary into `.bin`. Make files the release game reads beside its binary
+    /// (assets installed into `.bin`) a dependency of it, so `zig build release` into a clean prefix gives a game that runs.
+    release_step: *std.Build.Step,
     /// Where the dev profile installs its binary, under the install prefix. It is not `.bin`, so a one-shot `dev-build` never
     /// overwrites the release binary.
     dev_bin: std.Build.InstallDir = .{ .custom = "dev/bin" },
@@ -1695,7 +1698,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
         deps[i] = dep;
     }
     const dev_dep = deps[0];
-    var result: Game = .{ .dev = built[0], .release = built[1], .dev_dependency = deps[0], .release_dependency = deps[1], .dev_build = undefined, .marker = undefined };
+    var result: Game = .{ .dev = built[0], .release = built[1], .dev_dependency = deps[0], .release_dependency = deps[1], .dev_build = undefined, .marker = undefined, .release_step = undefined };
 
     const dev_install = b.addInstallArtifact(built[0], .{ .dest_dir = .{ .override = result.dev_bin } });
     result.dev_build = b.step(b.fmt("{s}dev-build", .{options.step_prefix}), "What the dev step rebuilds: the dev profile, installed under dev/bin of the prefix");
@@ -1706,6 +1709,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
 
     const release_step = b.step(b.fmt("{s}release", .{options.step_prefix}), "Build and install the release profile (LLVM ReleaseSafe)");
     release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
+    result.release_step = release_step;
 
     const watcher = b.addExecutable(.{ .name = "gk-dev", .root_module = b.createModule(.{
         .root_source_file = dev_dep.path("tools/gk-dev.zig"),

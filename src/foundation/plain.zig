@@ -9,6 +9,8 @@
 //! - `member(comptime path, comptime name, comptime variant: bool) void`: called for every struct field and union
 //!   variant before it is checked.
 //!
+//! Every hook must be `pub`: the walk finds them with `@hasDecl`, so a private or misspelled hook is silently ignored.
+//!
 //! Every struct field needs a default; a union variant of type `void` is not walked. Everything else is not plain data.
 
 /// Compile error naming the offending path when `T` breaks the rules of `Rules`.
