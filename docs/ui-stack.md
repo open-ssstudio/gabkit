@@ -849,7 +849,9 @@ One engine for all text, every script, English included. The U3 [text implementa
   The draw list patches in place while the culled subtrees stay the same. A node whose own command count changes (a
   label with more or fewer glyphs) is spliced into the list and the later nodes' ranges move, when the list uses no paint
   table and no soft masks and the node had commands before; the frame then reports a change with no patched span
-  (`Cache.splices` counts them). Otherwise, as for a node that had none, the list is rebuilt.
+  (`Cache.splices` counts them). Each splice moves the rest of the list, so a pass that would splice more than
+  `Cache.max_splices` nodes (128, about 1.3 rebuilds of a 4100-command list) rebuilds instead. Otherwise, as for a
+  node that had none, the list is rebuilt.
 - **Transitions:** a state category can declare a default tween, and each state can override it, in `.ui.zon`
   (`.transitions`, see [the format](formats/ui-bin.md#source)). Entering a state with a non-zero transition starts a
   tween for every numeric property the selection changes, from the value on screen, so retargeting a tween halfway
