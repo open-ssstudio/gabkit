@@ -117,7 +117,7 @@ pub fn build(b: *std.Build) void {
         .lock_dir = "sdk/lock",
     };
     // Test ids, keys and the license-tester account setup are in docs/host.md "Owner steps"; nothing real lives in the repo.
-    const demo_options = host.storeDemoOptions(b, sdk_id);
+    const demo_options = host.examples.storeDemoOptions(b, sdk_id);
     sdk_game_options = demo_options;
     const sdk_app = host.addAndroidApp(b, dep, .{
         .optimize = optimize,
@@ -253,7 +253,7 @@ fn apkGame(
 
 var sdk_game_options: ?*std.Build.Module = null;
 
-/// The SDK variant's game: the store, ads and identity demo with the build's ids (`host.storeDemoOptions`).
+/// The SDK variant's game: the store, ads and identity demo with the build's ids (`host.examples.storeDemoOptions`).
 fn sdkGame(
     b: *std.Build,
     dep: *std.Build.Dependency,
