@@ -79,14 +79,20 @@ for snkrx's C# parity reference and are removed when snkrx deletes its C# game. 
 
 ### Bake from a dependent build
 
-Declare the GabKit `ui/` package in `build.zig.zon` as `gabkit_ui`. In the game's `build.zig`, pass the
-target-configured dependency to the build helper. The tools run for the build machine, and the
-bindings module imports the game's target-configured `gk_ui`.
+A game that fetched the release tarball (`scripts/package.py`) has one dependency, `gabkit_host`, and reaches the UI
+package through it: `@import("gabkit_host").gabkit_ui_build` is the build helper module and
+`dep.builder.dependency("gabkit_ui", ...)` is the target-configured package (a checkout consumer may instead declare
+`gabkit_ui` as a path dependency and `@import("gabkit_ui")`). In the game's `build.zig`, pass the target-configured
+dependency to the build helper. The tools run for the build machine, and the bindings module imports the game's
+target-configured `gk_ui`. `addAssets` with a `.ui_bake` input is not available to a tarball consumer until the
+prebuilt tools exist (R8 of the 0.1.0 plan): `ui/build.zig` builds `ui-bake` only when it is the root package.
 
 ```zig
-const ui_build = @import("gabkit_ui");
+const host = @import("gabkit_host");
+const ui_build = host.gabkit_ui_build;
 // Inside build(), with the game's target, optimize, and module.
-const dep = b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize });
+const gk = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
+const dep = gk.builder.dependency("gabkit_ui", .{ .target = target, .optimize = optimize });
 const baked = ui_build.addUiBake(b, dep, .{
     .project = b.path("art"),
     .out_name = "game.uib",

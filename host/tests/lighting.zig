@@ -776,23 +776,23 @@ const LightProbe = struct {
         p.event_count += 1;
     }
 
-    pub fn accept(self: *LightProbe, settings: *const Settings, p: *const hl.AcceptParams, out: hl.PayloadWriter) !bool {
+    pub fn accept(self: *LightProbe, settings: *const Settings, p: *const hl.AcceptParams, out: hl.PayloadWriter) hl.AcceptError!bool {
         self.event(1);
         self.geometry = p.geometry;
         self.point = p.point[0];
-        if (settings.fail_accept) return error.ProbeAccept;
+        if (settings.fail_accept) return error.OutOfMemory;
         try out.put(@as(u32, @intFromBool(settings.fail_draw)));
         return true;
     }
 
-    pub fn ensure(self: *LightProbe, p: *const hl.EnsureParams) !void {
+    pub fn ensure(self: *LightProbe, p: *const hl.EnsureParams) hl.Error!void {
         self.formats = p.formats;
         self.ensures += 1;
-        if (self.fail_prepare) return error.ProbePrepare;
-        if (self.fail_hdr and p.formats[hl.slot_hdr] != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.ProbeHdr;
+        if (self.fail_prepare) return error.EffectFailed;
+        if (self.fail_hdr and p.formats[hl.slot_hdr] != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.TextureCreation;
     }
 
-    pub fn resize(self: *LightProbe, p: *const hl.ResizeParams) !void {
+    pub fn resize(self: *LightProbe, p: *const hl.ResizeParams) hl.Error!void {
         self.event(2);
         self.format = p.format;
     }
@@ -1025,11 +1025,11 @@ const BlendLight = struct {
 
     pub const Settings = struct {};
 
-    pub fn accept(_: *BlendLight, _: *const Settings, _: *const hl.AcceptParams, _: hl.PayloadWriter) !bool {
+    pub fn accept(_: *BlendLight, _: *const Settings, _: *const hl.AcceptParams, _: hl.PayloadWriter) hl.AcceptError!bool {
         return true;
     }
 
-    pub fn ensure(self: *BlendLight, p: *const hl.EnsureParams) !void {
+    pub fn ensure(self: *BlendLight, p: *const hl.EnsureParams) hl.Error!void {
         try self.pipes.ensure(p, host.shaders.post_copy, 1, 0, &.{ hl.slot_rgba8, hl.slot_hdr });
     }
 
@@ -1127,7 +1127,7 @@ test "an ensure failure during initial prepare leaves registry capacity availabl
     var drawer = try newDrawer(device, exact);
     defer drawer.deinit();
     var failed: LightProbe = .{ .fail_prepare = true };
-    try std.testing.expectError(error.ProbePrepare, drawer.prepareLightContributor(hl.contributor(LightProbe, &failed, &.{}, 0), .{}));
+    try std.testing.expectError(error.EffectFailed, drawer.prepareLightContributor(hl.contributor(LightProbe, &failed, &.{}, 0), .{}));
     var probes: [gpu.Drawer.light_contributor_capacity]LightProbe = @splat(.{});
     for (&probes) |*probe| try drawer.prepareLightContributor(hl.contributor(LightProbe, probe, &.{}, 0), .{});
     for (&probes) |*probe| drawer.releaseLightContributor(probe);
@@ -1297,9 +1297,9 @@ const AngularBinProbe = struct {
     };
     atlas: *sdl.SDL_GPUTexture,
 
-    pub fn ensure(_: *AngularBinProbe, _: *const hl.EnsureParams) !void {}
+    pub fn ensure(_: *AngularBinProbe, _: *const hl.EnsureParams) hl.Error!void {}
 
-    pub fn accept(_: *AngularBinProbe, _: *const Settings, _: *const hl.AcceptParams, _: hl.PayloadWriter) !bool {
+    pub fn accept(_: *AngularBinProbe, _: *const Settings, _: *const hl.AcceptParams, _: hl.PayloadWriter) hl.AcceptError!bool {
         return true;
     }
 

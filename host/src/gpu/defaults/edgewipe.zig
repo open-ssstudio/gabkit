@@ -101,7 +101,7 @@ pub const EdgeWipe = struct {
         };
     }
 
-    pub fn accept(self: *EdgeWipe, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *EdgeWipe, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
         if (p.size[0] == 0 or p.size[1] == 0) return false;
         const record: Record = .{
             .uniform = uniform(s, @floatFromInt(p.size[0]), @floatFromInt(p.size[1]), self.strip != null),
@@ -111,7 +111,7 @@ pub const EdgeWipe = struct {
         return true;
     }
 
-    pub fn ensure(self: *EdgeWipe, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *EdgeWipe, p: *const hp.EnsureParams) hp.Error!void {
         try self.pipes.ensure(p, host.shaders.post_edgewipe, 3, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
     }
 

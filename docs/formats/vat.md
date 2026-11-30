@@ -219,7 +219,7 @@ range and a texture over `vat_max_size`.
 
 ## Errors
 
-`Vat.parse` returns `Truncated` (the blob ends early), `BadMagic`, `UnsupportedVersion`, `BadFlags` (flags or a clip flag bit
+`Vat.parse` returns `CorruptData` (the blob ends early or the magic is wrong), `VersionMismatch`, `BadFlags` (flags or a clip flag bit
 the version does not know), `BadSize` (the file size field or the texture data length is wrong), `BadOffset` (a section is not
 where the counts put it), `BadRange` (a name outside the strings), `BadReserved` (nonzero reserved bytes), `BadValue` (a zero
 count, too many frames, a non-finite or unordered bound or clip box, `fps` not finite or not above 0), `BadPrimitive` (primitives
@@ -228,6 +228,6 @@ not ascending, empty, a wrong `vertex_base` or total), `BadClip` (non-contiguous
 
 ## Versioning
 
-Version 1. `Vat.parse` switches on the version with one arm for 1 and returns `UnsupportedVersion` for any other, then
+Version 1. `Vat.parse` switches on the version with one arm for 1 and returns `VersionMismatch` for any other, then
 rejects nonzero flags (header flags are 0 in version 1; clip flag bit 0 is the only clip flag) and nonzero reserved bytes.
 Additive changes bump the version and add an arm; a version 1 file stays readable by the version 1 arm.

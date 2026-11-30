@@ -41,11 +41,11 @@ test "load borrows validated tables and names" {
     try testing.expectEqualStrings("run", set.nameText(set.clip_names[0]));
     try testing.expectEqualStrings("fx", set.nameText(set.event_names[0]));
     for (0..fixture.bytes().len) |i| {
-        try testing.expectError(error.InvalidBlob, format.SpriteSet.load(fixture.bytes()[0..i]));
+        try testing.expectError(error.CorruptData, format.SpriteSet.load(fixture.bytes()[0..i]));
     }
     var misaligned: [256]u8 align(4) = undefined;
     @memcpy(misaligned[1..][0..fixture.bytes().len], fixture.bytes());
-    try testing.expectError(error.InvalidBlob, format.SpriteSet.load(misaligned[1..][0..fixture.bytes().len]));
+    try testing.expectError(error.CorruptData, format.SpriteSet.load(misaligned[1..][0..fixture.bytes().len]));
     var incompatible = fixture;
     incompatible.header.version += 1;
     try testing.expectError(error.VersionMismatch, format.SpriteSet.load(incompatible.bytes()));
@@ -104,11 +104,11 @@ test "reject corrupted header, tables, bounds, counts, enumerants and strings" {
         } else {
             @field(&target[0], mutation[1]) = mutation[2];
         }
-        try testing.expectError(error.InvalidBlob, format.SpriteSet.load(std.mem.asBytes(&damaged)[0..fixture.bytes().len]));
+        try testing.expectError(error.CorruptData, format.SpriteSet.load(std.mem.asBytes(&damaged)[0..fixture.bytes().len]));
     }
     var bad_utf8 = fixture;
     bad_utf8.strings[3] = 0xFF;
-    try testing.expectError(error.InvalidBlob, format.SpriteSet.load(bad_utf8.bytes()));
+    try testing.expectError(error.CorruptData, format.SpriteSet.load(bad_utf8.bytes()));
 }
 
 test "quad honors source pivot, trim, and UV flip" {

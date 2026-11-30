@@ -394,12 +394,12 @@ pub const ExternalLayer = struct {
         /// Called once per owner before the frame's command buffer is acquired (and so before `prepare`): create every
         /// GPU texture or buffer the frame's `prepare` will need, because creating a texture is not done while a command
         /// buffer is recording (see docs/host.md, "No GPU work mid-frame").
-        reserve: *const fn (owner: *anyopaque) anyerror!void,
-        prepare: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) anyerror!void,
+        reserve: *const fn (owner: *anyopaque) hook.Error!void,
+        prepare: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) hook.Error!void,
         finish: *const fn (owner: *anyopaque, submitted: bool) void,
-        draw: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32,
+        draw: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) hook.Error!u32,
         /// When set, runs in place of `reserve` after the frame slot has been waited. Warm-up can encode these staged contents more than once.
-        reserve_frame: ?*const fn (owner: *anyopaque, drawer: *const Drawer, frame_slot: usize) anyerror!void = null,
+        reserve_frame: ?*const fn (owner: *anyopaque, drawer: *const Drawer, frame_slot: usize) hook.Error!void = null,
     };
 };
 

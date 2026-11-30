@@ -430,6 +430,8 @@ the script arena, and `zig build test-shell` repeats the shell's zero-SDL-alloca
 gestures and keys), and an inactive agent costs a branch per frame. Layout a `Screen` does for `read` or `hitTest` is the
 game's own cost, the same as drawing it.
 
+To gate a game's shots against approved ones, see the [visual regression gate](shot-gate.md).
+
 ### Recorder
 
 `--gk-record out.zon` writes what the user did as a script, with `.version = 1`. A press and release becomes the
@@ -1863,6 +1865,8 @@ into the same HDR world target and go through this chain, so a 3D game and a 2D 
 pixel-art upscale (G3-1 did this: [3D scenes](#3d-scenes)).
 
 ### Post-processing hooks
+
+Hook functions fail with two closed error sets, never `anyerror`: `accept` with `hook.AcceptError` (`error{OutOfMemory}`, the payload write) and `ensure`, `resize`, format `notify` and an external layer's `reserve`, `prepare`, `draw` with `hook.Error` (the GPU creation and submission names, `EffectUnavailable`, `EffectFailed`; `hook.narrow(err)` maps any other name onto `EffectFailed` and logs it once). The names are listed in `host/src/gpu/hook.zig`.
 
 A game or a module (like `gk_env3d`) adds fullscreen passes to the post chain without the renderer importing it: `PostParams.effects` lists
 `gpu.PostEffect`s (`{ owner, settings, tag, vtable, stage, order }`). Nothing is added to the renderer for an effect; an empty list (the default) adds no pass, no

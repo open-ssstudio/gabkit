@@ -91,33 +91,6 @@ pub const all = [_]Shader{
     .{ .name = "sprite_unlit_vs", .stage = .vertex, .spirv = @embedFile("../../shaders/effekseer/sprite_unlit_vs.vert.spv"), .msl = @embedFile("../../shaders/effekseer/sprite_unlit_vs.vert.msl"), .num_samplers = 0, .num_storage_buffers = 0, .num_uniform_buffers = 1 },
 };
 
-/// Artifact names under host/shaders for the SHA-256 check in root.zig.
-pub const artifact_pairs = .{
-    .{ "effekseer/ad_model_distortion_ps.frag", "effekseer/ad_model_distortion_ps.frag" },
-    .{ "effekseer/ad_model_distortion_vs.vert", "effekseer/ad_model_distortion_vs.vert" },
-    .{ "effekseer/ad_model_lit_ps.frag", "effekseer/ad_model_lit_ps.frag" },
-    .{ "effekseer/ad_model_lit_vs.vert", "effekseer/ad_model_lit_vs.vert" },
-    .{ "effekseer/ad_model_unlit_ps.frag", "effekseer/ad_model_unlit_ps.frag" },
-    .{ "effekseer/ad_model_unlit_vs.vert", "effekseer/ad_model_unlit_vs.vert" },
-    .{ "effekseer/ad_sprite_distortion_vs.vert", "effekseer/ad_sprite_distortion_vs.vert" },
-    .{ "effekseer/ad_sprite_lit_vs.vert", "effekseer/ad_sprite_lit_vs.vert" },
-    .{ "effekseer/ad_sprite_unlit_vs.vert", "effekseer/ad_sprite_unlit_vs.vert" },
-    .{ "effekseer/gpu_particles_clear_cs.comp", "effekseer/gpu_particles_clear_cs.comp" },
-    .{ "effekseer/gpu_particles_render_ps.frag", "effekseer/gpu_particles_render_ps.frag" },
-    .{ "effekseer/gpu_particles_render_vs.vert", "effekseer/gpu_particles_render_vs.vert" },
-    .{ "effekseer/gpu_particles_spawn_cs.comp", "effekseer/gpu_particles_spawn_cs.comp" },
-    .{ "effekseer/gpu_particles_update_cs.comp", "effekseer/gpu_particles_update_cs.comp" },
-    .{ "effekseer/model_distortion_ps.frag", "effekseer/model_distortion_ps.frag" },
-    .{ "effekseer/model_distortion_vs.vert", "effekseer/model_distortion_vs.vert" },
-    .{ "effekseer/model_lit_ps.frag", "effekseer/model_lit_ps.frag" },
-    .{ "effekseer/model_lit_vs.vert", "effekseer/model_lit_vs.vert" },
-    .{ "effekseer/model_unlit_ps.frag", "effekseer/model_unlit_ps.frag" },
-    .{ "effekseer/model_unlit_vs.vert", "effekseer/model_unlit_vs.vert" },
-    .{ "effekseer/sprite_distortion_vs.vert", "effekseer/sprite_distortion_vs.vert" },
-    .{ "effekseer/sprite_lit_vs.vert", "effekseer/sprite_lit_vs.vert" },
-    .{ "effekseer/sprite_unlit_vs.vert", "effekseer/sprite_unlit_vs.vert" },
-};
-
 pub fn find(name: []const u8) ?*const Shader {
     for (&all) |*s| if (@import("std").mem.eql(u8, s.name, name)) return s;
     return null;

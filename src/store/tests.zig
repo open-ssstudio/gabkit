@@ -598,14 +598,14 @@ test "persistence format: golden bytes, round trip, and damage is detected" {
     @memcpy(bad[0..blob.len], blob);
     bad[12] ^= 1;
     var c3 = newCoord();
-    try testing.expectError(error.Corrupt, c3.load(bad[0..blob.len]));
-    try testing.expectError(error.Truncated, c3.load(blob[0..5]));
+    try testing.expectError(error.CorruptData, c3.load(bad[0..blob.len]));
+    try testing.expectError(error.CorruptData, c3.load(blob[0..5]));
     @memcpy(bad[0..blob.len], blob);
     bad[0] = 'X';
-    try testing.expectError(error.BadMagic, c3.load(bad[0..blob.len]));
+    try testing.expectError(error.CorruptData, c3.load(bad[0..blob.len]));
     @memcpy(bad[0..blob.len], blob);
     bad[4] = 9;
-    try testing.expectError(error.UnsupportedVersion, c3.load(bad[0..blob.len]));
+    try testing.expectError(error.VersionMismatch, c3.load(bad[0..blob.len]));
     // An empty table round-trips.
     var empty = newCoord();
     const eb = try empty.save(&buf);
@@ -907,7 +907,7 @@ test "load is all or nothing" {
     raw[good.len - 4] = 0;
     const bad = withCrc(&padded, raw[0 .. good.len - 3]);
     var c2 = newCoord();
-    try testing.expectError(error.Corrupt, c2.load(bad));
+    try testing.expectError(error.CorruptData, c2.load(bad));
     try testing.expectEqual(@as(usize, 0), c2.orderCount());
 
     // A table that does not fit loads nothing, not a prefix.
@@ -926,7 +926,7 @@ test "load is all or nothing" {
     tail[head.len + 2] = 200; // ... claiming 200 bytes that are not there
     var out: [Coord.max_save_bytes + 8]u8 = undefined;
     var c4 = newCoord();
-    try testing.expectError(error.Corrupt, c4.load(withCrc(&out, tail[0 .. head.len + 3])));
+    try testing.expectError(error.CorruptData, c4.load(withCrc(&out, tail[0 .. head.len + 3])));
     try testing.expectEqual(@as(usize, 0), c4.orderCount());
 }
 

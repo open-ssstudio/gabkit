@@ -40,7 +40,7 @@ The baker is deterministic: the same sources and options produce the same bytes.
 
 The number symbols string is `decimal`, `group` and the percent pattern joined by `0x1f`, kept in the string pool. A locale
 with the default symbols (`.`, `,`, `{}%`) stores 0 and 0 and takes no pool space. A blob written before these fields has the
-same bytes as zero, so the layout stays v1: no version bump. `Catalog.load` returns `Corrupt` when the string is out of the pool
+same bytes as zero, so the layout stays v1: no version bump. `Catalog.load` returns `CorruptData` when the string is out of the pool
 or does not decode into valid symbols (separators of 1 to 8 bytes, a pattern of at most 16 bytes with exactly one `{}`, no
 control characters). Argument specifiers (`{n:SPEC}`) are part of the entry's markup and plain text, so the content hash
 covers them; the schema hash still folds only the argument index mask.
@@ -48,7 +48,7 @@ covers them; the schema hash still folds only the argument index mask.
 **Header flag bit 2, numbers.** The baker sets it exactly when the locale has non-default number symbols or any entry's
 markup (a missing entry's fallback text included) has an `{n:SPEC}` slot; a blob with neither never has it, so it is
 byte-identical to what the previous format version wrote. Readers from before number formats (main at 0c7dac7) reject
-unknown flags, so they refuse every such blob with `Corrupt`, the same way, instead of loading some of them and showing a raw
+unknown flags, so they refuse every such blob with `CorruptData`, the same way, instead of loading some of them and showing a raw
 `{0:P}`. Reading these blobs needs this version or later, which accepts the flag. Older blobs, flag clear and the old
 reserved bytes zero, still load unchanged with the default symbols. The version stays 1: the flag is the compatibility gate.
 

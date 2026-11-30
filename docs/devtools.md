@@ -24,8 +24,8 @@ try game.dev.init(ctx.gpa, .{});
 errdefer if (ctx.dev == null) game.dev.deinit();
 game.dev.declareGroups(&.{"combat", "scene"});
 try gk.tune.register(&game.dev, "fog", &game.fog);
-try game.dev.command("give_xp", giveXp, .{ .doc = "Grant experience.", .args = &.{"n"} });
-game.dev.onTouch(markRunNonReplayable);
+try game.dev.command("give_xp", giveXp, &game, .{ .doc = "Grant experience.", .args = &.{"n"} });
+game.dev.onTouch(&game, markRunNonReplayable);
 try game.dev.attach(ctx);
 
 // In frame(), append the optional layer after the game's UI and post brackets.
@@ -42,7 +42,7 @@ asserts: call `dev.detach(ctx)` first (the host does both at shutdown), because 
 instance.
 
 The game reads its own settings directly. The host applies edits at the boundary before ticks. The registered
-pointers and callbacks must remain valid until the game quits. `onTouch` takes a `fn () void` and runs after a
+pointers and callbacks must remain valid until the game quits. `onTouch` takes a context pointer and a `fn (*T) void` and runs after a
 successful game command or a batch of edits that changed live settings. With agent control off, setup calls are
 no-ops and `frame` returns null.
 
