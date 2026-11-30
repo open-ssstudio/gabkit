@@ -28,6 +28,8 @@ pub const Node = struct {
     declared: u16 = 0,
     /// Array and vector length, text capacity.
     len: u32 = 0,
+    /// A non-exhaustive enum (signature ends in `_`): any value of its width is valid, not only the named ones.
+    open: bool = false,
     /// Element, payload or row type; for a union, its tag enum.
     child: ?*Node = null,
     members: []Member = &.{},
@@ -196,15 +198,26 @@ pub const Parser = struct {
             if (backing.kind != .int) return error.BadImage;
             try p.eat(')');
             try p.eat('{');
+            // Member values must fit the declared width: `u3` holds 0..7, `i4` -8..7.
+            const lo: i128 = if (backing.signed) -(@as(i128, 1) << @intCast(backing.declared - 1)) else 0;
+            const hi: i128 = (@as(i128, 1) << @intCast(if (backing.signed) backing.declared - 1 else backing.declared)) - 1;
             var list: std.ArrayList(Member) = .empty;
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             var values: std.AutoHashMapUnmanaged(i128, void) = .empty;
+            var open = false;
             while (p.peek() != '}') {
                 if (list.items.len > 0) try p.eat(',');
                 const mname = try p.ident();
+                // A bare `_` closes a non-exhaustive enum: it is last and has no value.
+                if (std.mem.eql(u8, mname, "_") and p.peek() != '=') {
+                    if (p.peek() != '}') return error.BadImage;
+                    open = true;
+                    break;
+                }
                 if ((try seen.getOrPut(p.arena, mname)).found_existing) return error.BadImage;
                 try p.eat('=');
                 const value = try p.number();
+                if (value < lo or value > hi) return error.BadImage;
                 // A value twice would make one image tag mean two variants.
                 if ((try values.getOrPut(p.arena, value)).found_existing) return error.BadImage;
                 try list.append(p.arena, .{ .name = mname, .value = value });
@@ -214,6 +227,7 @@ pub const Parser = struct {
             n.bits = backing.bits;
             n.declared = backing.declared;
             n.signed = backing.signed;
+            n.open = open;
             n.members = try list.toOwnedSlice(p.arena);
             return n;
         }

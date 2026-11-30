@@ -38,7 +38,7 @@ fn imageWith(out: *B, sig: []const u8, world: []const u8, states: []const u8) []
     out.* = .{};
     out.b("GKWI");
     out.u32_(20);
-    out.u32_(1);
+    out.u32_(snapshot.format_version);
     out.b(&@as([16]u8, @splat(0)));
     out.u32_(@intCast(sig.len));
     out.b(sig);
@@ -192,7 +192,7 @@ test "a single-variant enum and union round trip (u0 tag)" {
 
 const Caps = struct { pets: Tab = .{}, bag: Lst = .{}, empty: Tab = .{}, unstarted: Tab = .{}, o: ?Tab = null };
 
-test "runtime containers restore the saved capacity, or the live one when larger" {
+test "runtime containers restore exactly the saved capacity" {
     const gpa = testing.allocator;
     const x = try gpa.create(Caps);
     defer gpa.destroy(x);
@@ -227,7 +227,7 @@ test "runtime containers restore the saved capacity, or the live one when larger
     try y.unstarted.start(gpa, 3);
     _ = try y.unstarted.add(.{});
 
-    // A smaller live container takes the saved capacity, and keeps it on a later restore of a smaller image.
+    // A smaller live container takes the saved capacity; a later image that saved it unstarted leaves it unstarted.
     const z = try gpa.create(Caps);
     defer gpa.destroy(z);
     z.* = .{};
@@ -242,10 +242,13 @@ test "runtime containers restore the saved capacity, or the live one when larger
     const img2 = try snapshot.writeAlloc(gpa, small, .{});
     defer gpa.free(img2);
     _ = try snapshot.restore(gpa, img2, z, &report);
-    try testing.expectEqual(@as(u32, 100), z.pets.capacity());
+    try testing.expectEqual(@as(u32, 0), z.pets.capacity());
+    try testing.expectEqual(@as(u32, 0), z.bag.capacity());
+    try z.pets.start(gpa, 7);
+    _ = try z.pets.add(.{});
 }
 
-test "a List of zero-size rows round trips; an absurd count is BadImage" {
+test "a List of zero-size rows round trips; a length past the capacity is BadImage" {
     const gpa = testing.allocator;
     const Empty = struct {};
     const EW = struct { gold: u8 = 0, l: gk_world.List(Empty, 64) = .{} };
@@ -258,6 +261,7 @@ test "a List of zero-size rows round trips; an absurd count is BadImage" {
     _ = try snapshot.restore(gpa, img, &y, &report);
     try testing.expectEqual(@as(u32, 40), y.l.len());
 
+    // Zero-size rows in the image and the World: no bytes and no loop, so any length up to the capacity is cheap.
     const RW = struct { l: gk_world.ListOf(Empty, .runtime, .{ .warn = false }) = .{} };
     const sig = comptime registry.signature(RW);
     var wb: B = .{};
@@ -265,6 +269,13 @@ test "a List of zero-size rows round trips; an absurd count is BadImage" {
     wb.u32_(1 << 21);
     var ib: B = .{};
     var r: RW = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &r);
+    try testing.expectEqual(@as(?anyerror, null), restoreErr(RW, gpa, &r, image(&ib, sig, wb.slice())));
+    try testing.expectEqual(@as(u32, 1 << 21), r.l.len());
+    try testing.expectEqual(@as(u32, 1 << 22), r.l.capacity());
+    wb = .{};
+    wb.u32_(1 << 21);
+    wb.u32_((1 << 21) + 1);
     try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(RW, gpa, &r, image(&ib, sig, wb.slice())));
 }
 
@@ -444,7 +455,8 @@ test "the restore budget: over it is RestoreBudgetExceeded and nothing changes" 
     _ = try snapshot.restoreWith(gpa, img, y, &report, .{ .max_container_bytes = need });
     try testing.expectEqual(gk_world.hash(x), gk_world.hash(y));
 
-    // Storage started like the live World counts too: a live table of 1000 over an image of 512 needs 1000 slots.
+    // A live table of 1000 over an image of 512 restores at 512 slots, charged at 512: the live capacity does not
+    // enter the charge.
     const T2 = struct { t: Tab = .{} };
     const big = try gpa.create(T2);
     big.* = .{};
@@ -458,10 +470,13 @@ test "the restore budget: over it is RestoreBudgetExceeded and nothing changes" 
     try small.t.start(gpa, 512);
     const img2 = try snapshot.writeAlloc(gpa, small, .{});
     defer gpa.free(img2);
-    try testing.expectError(error.RestoreBudgetExceeded, snapshot.restoreWith(gpa, img2, big, &report, .{ .max_container_bytes = need }));
+    try testing.expectError(error.RestoreBudgetExceeded, snapshot.restoreWith(gpa, img2, big, &report, .{ .max_container_bytes = need - 1 }));
     try testing.expectEqual(h1, gk_world.hash(big));
     try testing.expectEqual(@as(u32, 1000), big.t.capacity());
     try testing.expectEqual(@as(u32, 1), big.t.count());
+    _ = try snapshot.restoreWith(gpa, img2, big, &report, .{ .max_container_bytes = need });
+    try testing.expectEqual(@as(u32, 512), big.t.capacity());
+    try testing.expectEqual(@as(u32, 0), big.t.count());
 }
 
 /// Refuses any single request above `limit` and records the largest one.
@@ -505,14 +520,15 @@ test "a tiny image cannot make a restore allocate much: zero-size image rows, hu
     var ib: B = .{};
     var wb: B = .{};
 
-    // An image list of empty rows claiming 2^20 of them into a List of 2 KiB rows: each row must cost a byte.
+    // An image list of empty rows claiming 2^20 of them into a List of 2 KiB rows: the saved capacity is charged
+    // before any row is made, and it is over the budget.
     wb.u32_(0xffff_ffff);
     wb.u32_(1 << 20);
     const x = try testing.allocator.create(BW);
     defer testing.allocator.destroy(x);
     x.* = .{};
     defer gk_world.memory.releaseRuntime(gpa, x);
-    try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(BW, gpa, x, image(&ib, "{l:list{}}", wb.slice())));
+    try testing.expectEqual(@as(?anyerror, error.RestoreBudgetExceeded), restoreErr(BW, gpa, x, image(&ib, "{l:list{}}", wb.slice())));
     // The same with no rows: the saved capacity alone is over the budget.
     wb = .{};
     wb.u32_(0xffff_ffff);
@@ -533,20 +549,19 @@ test "a tiny image cannot make a restore allocate much: zero-size image rows, hu
     try testing.expectEqual(@as(u32, 0), y.t.capacity());
     try testing.expect(lim.largest < 64 << 10);
 
-    // Zero-size rows in the World: the 2^20 bound per list applies, and their capacity costs nothing.
+    // Zero-size rows in the World and the image: their capacity and rows cost nothing, so any length restores, with
+    // no allocation and no per-row loop.
     const Empty = struct {};
     const EW = struct { l: gk_world.ListOf(Empty, .runtime, .{ .warn = false }) = .{} };
     var e: EW = .{};
     defer gk_world.memory.releaseRuntime(gpa, &e);
     wb = .{};
     wb.u32_(0xffff_ffff);
-    wb.u32_(1 << 20);
+    wb.u32_(0xffff_fff0);
+    lim.largest = 0;
     try testing.expectEqual(@as(?anyerror, null), restoreErr(EW, gpa, &e, image(&ib, "{l:list{}}", wb.slice())));
-    try testing.expectEqual(@as(u32, 1 << 20), e.l.len());
-    wb = .{};
-    wb.u32_(0xffff_ffff);
-    wb.u32_((1 << 20) + 1);
-    try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(EW, gpa, &e, image(&ib, "{l:list{}}", wb.slice())));
+    try testing.expectEqual(@as(u32, 0xffff_fff0), e.l.len());
+    try testing.expect(lim.largest < 64 << 10);
 }
 
 test "every allocation failure while restoring capacities is atomic" {
@@ -697,4 +712,346 @@ test "an enum or union tag naming one value twice is BadImage" {
     var v: V = .{};
     try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(V, gpa, &v, image(&ib, "{z:enum(u8){a=0,b=0};k:u8}", &.{ 0, 1 })));
     try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(V, gpa, &v, image(&ib, "{z:union(enum(u8){a=0,b=0}){a:u8;b:u8};k:u8}", &.{ 0, 0, 1 })));
+}
+
+// -- exact saved capacity, zero-byte rows, budgets, non-exhaustive enums (GKIT-13.5 round 5) ---------------------
+
+const RewindWorld = struct { b: Lst = .{}, t: Tab = .{}, spare: Tab = .{}, gold: u32 = 0 };
+
+/// Push until full; returns how many pushes and adds succeeded.
+fn fill(x: *RewindWorld, n: u32) u32 {
+    var ok: u32 = 0;
+    for (0..n) |i| {
+        if (x.b.push(.{ .v = @intCast(i) })) |_| ok += 1 else |_| {}
+        if (x.t.add(.{ .v = @intCast(i) })) |_| ok += 1 else |_| {}
+    }
+    return ok;
+}
+
+test "a rewind replays the saved run: exact saved capacity, same hash, same CapacityExceeded point" {
+    const gpa = testing.allocator;
+    const x = try gpa.create(RewindWorld);
+    x.* = .{};
+    defer destroyWorld(gpa, x);
+    try x.b.start(gpa, 4);
+    try x.t.start(gpa, 4);
+    _ = try x.b.push(.{ .v = 1 });
+    _ = try x.t.add(.{ .v = 1 });
+    // `spare` is saved unstarted.
+    const img = try snapshot.writeAlloc(gpa, x, .{});
+    defer gpa.free(img);
+
+    // The original run, from the image into a fresh World.
+    const orig = try gpa.create(RewindWorld);
+    orig.* = .{};
+    defer destroyWorld(gpa, orig);
+    var report: Report = .{};
+    _ = try snapshot.restore(gpa, img, orig, &report);
+    const orig_ok = fill(orig, 6);
+
+    // The live run grows its containers and starts `spare`, then rewinds to the image.
+    try x.b.resize(gpa, 8);
+    try x.t.resize(gpa, 8);
+    try x.spare.start(gpa, 16);
+    _ = try x.spare.add(.{});
+    _ = fill(x, 2);
+    _ = try snapshot.restore(gpa, img, x, &report);
+    try testing.expectEqual(@as(u32, 4), x.b.capacity());
+    try testing.expectEqual(@as(u32, 4), x.t.capacity());
+    try testing.expectEqual(@as(u32, 0), x.spare.capacity()); // saved unstarted: unstarted again
+    try testing.expectEqual(orig_ok, fill(x, 6));
+    try testing.expectEqual(gk_world.hash(orig), gk_world.hash(x));
+    try testing.expectError(error.CapacityExceeded, x.b.push(.{}));
+    try testing.expectError(error.CapacityExceeded, x.t.add(.{}));
+    // An unstarted container starts again normally (no assert, and the leak checker sees no lost storage).
+    try x.spare.start(gpa, 3);
+    _ = try x.spare.add(.{});
+
+    // Repeated rewinds never grow memory.
+    var fa = std.testing.FailingAllocator.init(gpa, .{});
+    const a = fa.allocator();
+    const y = try gpa.create(RewindWorld);
+    y.* = .{};
+    defer gpa.destroy(y);
+    defer gk_world.memory.releaseRuntime(a, y);
+    _ = try snapshot.restore(a, img, y, &report);
+    const held = fa.allocated_bytes - fa.freed_bytes;
+    for (0..20) |k| {
+        try y.b.resize(a, @intCast(8 + k));
+        if (k % 2 == 0) try y.spare.start(a, 5) else _ = fill(y, 3);
+        _ = try snapshot.restore(a, img, y, &report);
+        try testing.expectEqual(held, fa.allocated_bytes - fa.freed_bytes);
+        try testing.expectEqual(@as(u32, 4), y.b.capacity());
+    }
+}
+
+test "every allocation failure during a rewind is atomic" {
+    const ta = testing.allocator;
+    const src = try ta.create(RewindWorld);
+    src.* = .{};
+    defer destroyWorld(ta, src);
+    try src.b.start(ta, 4);
+    try src.t.start(ta, 6);
+    _ = fill(src, 3);
+    const img = try snapshot.writeAlloc(ta, src, .{});
+    defer ta.free(img);
+
+    const live = try ta.create(RewindWorld);
+    live.* = .{ .gold = 5 };
+    defer destroyWorld(ta, live);
+    try live.b.start(ta, 9);
+    try live.spare.start(ta, 2);
+    _ = try live.spare.add(.{ .v = 3 });
+    const h0 = gk_world.hash(live);
+    var report: Report = .{};
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(ta, .{ .fail_index = i });
+        if (snapshot.restore(fa.allocator(), img, live, &report)) |_| {
+            try testing.expect(!fa.has_induced_failure);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(h0, gk_world.hash(live));
+            try testing.expectEqual(@as(u32, 9), live.b.capacity());
+            try testing.expectEqual(@as(u32, 0), live.t.capacity());
+            try testing.expectEqual(@as(u32, 2), live.spare.capacity());
+        }
+    }
+    try testing.expect(i > 3);
+    try testing.expectEqual(gk_world.hash(src), gk_world.hash(live));
+    try testing.expectEqual(@as(u32, 4), live.b.capacity());
+    try testing.expectEqual(@as(u32, 6), live.t.capacity());
+    try testing.expectEqual(@as(u32, 0), live.spare.capacity());
+}
+
+test "list rows that encoded to no bytes migrate to a row with bytes" {
+    const gpa = testing.allocator;
+    const K1 = enum { a };
+    const K2 = enum { a, b };
+    const ZV1 = struct { l: gk_world.ListOf(struct { k: K1 = .a }, .runtime, .{ .warn = false }) = .{} };
+    const ZV2 = struct { l: gk_world.ListOf(struct { k: K2 = .b }, .runtime, .{ .warn = false }) = .{} };
+    var v1: ZV1 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &v1);
+    try v1.l.start(gpa, 200);
+    for (0..100) |_| _ = try v1.l.push(.{});
+    const img = try snapshot.writeAlloc(gpa, &v1, .{});
+    defer gpa.free(img);
+    var v2: ZV2 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &v2);
+    var report: Report = .{};
+    _ = try snapshot.restore(gpa, img, &v2, &report); // an enum gains a variant: u0 to u1
+    try testing.expectEqual(@as(u32, 100), v2.l.len());
+    try testing.expectEqual(@as(u32, 200), v2.l.capacity());
+    for (0..100) |i| try testing.expectEqual(K2.a, v2.l.read(@intCast(i)).?.k);
+
+    const Empty = struct {};
+    const ZE1 = struct { l: gk_world.ListOf(Empty, .runtime, .{ .warn = false }) = .{}, gold: u8 = 0 };
+    const ZE2 = struct { l: gk_world.ListOf(struct { hp: u32 = 10 }, .runtime, .{ .warn = false }) = .{}, gold: u8 = 0 };
+    var e1: ZE1 = .{ .gold = 3 };
+    defer gk_world.memory.releaseRuntime(gpa, &e1);
+    try e1.l.start(gpa, 50);
+    for (0..40) |_| _ = try e1.l.push(.{});
+    const img2 = try snapshot.writeAlloc(gpa, &e1, .{});
+    defer gpa.free(img2);
+    var e2: ZE2 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &e2);
+    _ = try snapshot.restore(gpa, img2, &e2, &report); // an empty row gains a field
+    try testing.expectEqual(@as(u32, 40), e2.l.len());
+    try testing.expectEqual(@as(u32, 50), e2.l.capacity());
+    try testing.expectEqual(@as(u32, 10), e2.l.read(39).?.hp);
+    try testing.expectEqual(@as(u8, 3), e2.gold);
+
+    // Comptime capacity: the capacity bounds the rows, not a constant.
+    const ZC = struct { l: gk_world.List(struct { hp: u32 = 10 }, 64) = .{}, gold: u8 = 0 };
+    var c: ZC = .{};
+    var e3: ZE1 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &e3);
+    try e3.l.start(gpa, 64);
+    for (0..64) |_| _ = try e3.l.push(.{});
+    const img3 = try snapshot.writeAlloc(gpa, &e3, .{});
+    defer gpa.free(img3);
+    try testing.expectEqual(@as(?anyerror, null), restoreErr(ZC, gpa, &c, img3));
+    try testing.expectEqual(@as(u32, 64), c.l.len());
+    try e3.l.resize(gpa, 65);
+    _ = try e3.l.push(.{});
+    const img4 = try snapshot.writeAlloc(gpa, &e3, .{});
+    defer gpa.free(img4);
+    try testing.expectEqual(@as(?anyerror, error.CapacityExceeded), restoreErr(ZC, gpa, &c, img4));
+    const BigEmpty = struct { l: gk_world.List(Empty, 1 << 22) = .{} };
+    var be: BigEmpty = .{};
+    var wb: B = .{};
+    wb.u32_(1 << 22);
+    wb.u32_((1 << 20) + 5);
+    var ib: B = .{};
+    try testing.expectEqual(@as(?anyerror, null), restoreErr(BigEmpty, gpa, &be, image(&ib, comptime registry.signature(BigEmpty), wb.slice())));
+    try testing.expectEqual(@as(u32, (1 << 20) + 5), be.l.len());
+}
+
+test "a World restores its own image under a budget just above its saved bytes" {
+    const Big = struct { x: [256]u64 = @splat(0) };
+    const BigTab = TableOf(Big, .runtime, .{ .warn = false, .layout = .rows });
+    const LW = struct { t: BigTab = .{} };
+    const LG = struct {
+        pub const World = LW;
+    };
+    const gpa = testing.allocator;
+    var a = try gk_world.App.headless(gpa, .{}, LG);
+    defer a.deinit();
+    try a.world.t.start(gpa, 1000);
+    _ = try a.world.t.add(.{});
+    const img = try a.writeSnapshotAlloc(gpa);
+    defer gpa.free(img);
+    const saved: usize = 1000 * (@sizeOf(Big) + 16) + (1000 + 63) / 64 * 8;
+    var report: Report = .{};
+    try testing.expectError(error.RestoreBudgetExceeded, a.restoreWith(img, &report, .{ .max_container_bytes = saved - 1 }));
+    try a.restoreWith(img, &report, .{ .max_container_bytes = saved + 1 });
+    try testing.expectEqual(@as(u32, 1), a.world.t.count());
+}
+
+test "a type section over the limit is BadImage before it is parsed" {
+    const gpa = testing.allocator;
+    const V = struct { a: u8 = 0, b: u8 = 0 };
+    var v: V = .{};
+    var ib: B = .{};
+    var report: Report = .{};
+    const img = image(&ib, "{a:u8;b:u8}", &.{ 1, 2 });
+    try testing.expectError(error.BadImage, snapshot.restoreWith(gpa, img, &v, &report, .{ .max_type_bytes = 10 }));
+    try testing.expectEqual(V{}, v);
+    _ = try snapshot.restoreWith(gpa, img, &v, &report, .{ .max_type_bytes = 11 });
+    try testing.expectEqual(V{ .a = 1, .b = 2 }, v);
+
+    // The default limit (1 MiB): a valid 2 MiB section (one long dropped field name) is refused before anything is
+    // allocated, and restores when the limit allows it.
+    const n: usize = 2 << 20;
+    const tail = ":u8;a:u8;b:u8}";
+    const big = try gpa.alloc(u8, n + 64);
+    defer gpa.free(big);
+    var at: usize = 0;
+    const put = struct {
+        fn bytes(buf: []u8, pos: *usize, x: []const u8) void {
+            @memcpy(buf[pos.*..][0..x.len], x);
+            pos.* += x.len;
+        }
+        fn u32_(buf: []u8, pos: *usize, x: u32) void {
+            std.mem.writeInt(u32, buf[pos.*..][0..4], x, .little);
+            pos.* += 4;
+        }
+    };
+    put.bytes(big, &at, "GKWI");
+    put.u32_(big, &at, 20);
+    put.u32_(big, &at, snapshot.format_version);
+    put.bytes(big, &at, &@as([16]u8, @splat(0)));
+    put.u32_(big, &at, @intCast(n));
+    put.bytes(big, &at, "{");
+    @memset(big[at..][0 .. n - 1 - tail.len], 'x');
+    at += n - 1 - tail.len;
+    put.bytes(big, &at, tail);
+    put.u32_(big, &at, 3);
+    put.bytes(big, &at, &.{ 9, 1, 2 });
+    put.u32_(big, &at, 4);
+    put.u32_(big, &at, 0);
+    var lim: Limit = .{ .child = gpa, .limit = 1 << 20 };
+    v = .{};
+    try testing.expectError(error.BadImage, snapshot.restore(lim.allocator(), big[0..at], &v, &report));
+    try testing.expectEqual(@as(usize, 0), lim.largest);
+    try testing.expectEqual(V{}, v);
+    _ = try snapshot.restoreWith(gpa, big[0..at], &v, &report, .{ .max_type_bytes = n });
+    try testing.expectEqual(V{ .a = 1, .b = 2 }, v);
+}
+
+const Ne = enum(u8) { a, b, _ };
+const Ne2 = enum(u8) { a, b, c, _ };
+const UnitId = enum(u16) { _ };
+
+test "non-exhaustive enums: any value of the width restores, drops, migrates by raw value" {
+    const gpa = testing.allocator;
+    const NX1 = struct { e: Ne = .a, k: u8 = 0, id: UnitId = @enumFromInt(0), oid: ?UnitId = null };
+    const NX2 = struct { k: u8 = 0 };
+    const NX3 = struct { e: Ne2 = .a, k: u8 = 0, id: enum(u32) { _ } = @enumFromInt(0), oid: ?UnitId = null };
+    try testing.expectEqualStrings("{e:enum(u8){a=0,b=1,_};k:u8;id:enum(u16){_};oid:?enum(u16){_}}", comptime registry.signature(NX1));
+    var x: NX1 = .{ .e = @enumFromInt(77), .k = 5, .id = @enumFromInt(4000), .oid = @enumFromInt(9) };
+    const img = try snapshot.writeAlloc(gpa, &x, .{});
+    defer gpa.free(img);
+    var report: Report = .{};
+
+    var same: NX1 = .{};
+    _ = try snapshot.restore(gpa, img, &same, &report);
+    try testing.expectEqual(x, same);
+    try testing.expect(report.isClean());
+
+    var y: NX2 = .{};
+    _ = try snapshot.restore(gpa, img, &y, &report); // the fields dropped
+    try testing.expectEqual(@as(u8, 5), y.k);
+
+    var z: NX3 = .{};
+    _ = try snapshot.restore(gpa, img, &z, &report); // kept, the enum gained a variant, the id widened
+    try testing.expectEqual(@as(u8, 77), @intFromEnum(z.e));
+    try testing.expectEqual(@as(u32, 4000), @intFromEnum(z.id));
+    try testing.expectEqual(@as(u16, 9), @intFromEnum(z.oid.?));
+    try testing.expectEqual(@as(u8, 5), z.k);
+    // A named value still maps by name; an unnamed one that a newer enum names maps by raw value.
+    var ib: B = .{};
+    var nz: NX3 = .{};
+    try testing.expectEqual(@as(?anyerror, null), restoreErr(NX3, gpa, &nz, image(&ib, "{e:enum(u8){b=1,_}}", &.{1})));
+    try testing.expectEqual(Ne2.b, nz.e);
+    try testing.expectEqual(@as(?anyerror, null), restoreErr(NX3, gpa, &nz, image(&ib, "{e:enum(u8){a=0,b=1,_}}", &.{2})));
+    try testing.expectEqual(Ne2.c, nz.e);
+    // Into an exhaustive enum an unnamed value must name a member by its raw value.
+    const EX = struct { e: enum(u8) { a, b, c } = .a };
+    var ex: EX = .{};
+    try testing.expectEqual(@as(?anyerror, null), restoreErr(EX, gpa, &ex, image(&ib, "{e:enum(u8){a=0,b=1,_}}", &.{2})));
+    try testing.expectEqual(@as(u8, 2), @intFromEnum(ex.e));
+    try testing.expectEqual(@as(?anyerror, error.UnknownVariant), restoreErr(EX, gpa, &ex, image(&ib, "{e:enum(u8){a=0,b=1,_}}", &.{77})));
+    // A wider raw value than the World's enum holds.
+    const NS = struct { e: enum(u4) { a, _ } = .a };
+    var ns: NS = .{};
+    try testing.expectEqual(@as(?anyerror, error.OutOfRange), restoreErr(NS, gpa, &ns, image(&ib, "{e:enum(u8){a=0,_}}", &.{77})));
+    // An exhaustive image enum keeps the strict member check, kept or dropped.
+    try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(NX3, gpa, &nz, image(&ib, "{e:enum(u8){a=0,b=1}}", &.{77})));
+    try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(NX2, gpa, &y, image(&ib, "{e:enum(u8){a=0,b=1};k:u8}", &.{ 77, 1 })));
+    try testing.expectEqual(@as(?anyerror, null), restoreErr(NX2, gpa, &y, image(&ib, "{e:enum(u8){a=0,b=1,_};k:u8}", &.{ 77, 1 })));
+    // Outside the declared width is damage in either kind.
+    try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(NX2, gpa, &y, image(&ib, "{e:enum(u3){a=0,_};k:u8}", &.{ 8, 1 })));
+}
+
+test "enum signatures: member values must fit the width, and `_` only closes the list" {
+    const gpa = testing.allocator;
+    const V = struct { k: u8 = 0 };
+    var v: V = .{};
+    var ib: B = .{};
+    const cases = [_]struct { []const u8, []const u8, ?anyerror }{
+        .{ "{z:enum(u3){p=0,q=7};k:u8}", &.{ 7, 1 }, null },
+        .{ "{z:enum(u3){p=0,q=8};k:u8}", &.{ 0, 1 }, error.BadImage },
+        .{ "{z:enum(i4){p=-8,q=7};k:u8}", &.{ 0xf8, 1 }, null },
+        .{ "{z:enum(i4){p=-9};k:u8}", &.{ 0, 1 }, error.BadImage },
+        .{ "{z:enum(u0){p=1};k:u8}", &.{1}, error.BadImage },
+        .{ "{z:enum(u8){_,p=1};k:u8}", &.{ 0, 1 }, error.BadImage },
+        .{ "{z:enum(u8){p=1,_,q=2};k:u8}", &.{ 0, 1 }, error.BadImage },
+        .{ "{z:enum(u8){_};k:u8}", &.{ 200, 1 }, null },
+        .{ "{z:union(enum(u8){a=0,_}){a:u8};k:u8}", &.{ 1, 1 }, error.BadImage },
+    };
+    for (cases) |c| {
+        v = .{};
+        testing.expectEqual(c[2], restoreErr(V, gpa, &v, image(&ib, c[0], c[1]))) catch |err| {
+            std.debug.print("case {s}\n", .{c[0]});
+            return err;
+        };
+    }
+}
+
+test "a dropped table repeating a free slot is BadImage" {
+    const gpa = testing.allocator;
+    const V = struct { k: u8 = 0 };
+    var v: V = .{};
+    var ib: B = .{};
+    var wb: B = .{};
+    for ([_]u32{ 2, 2, 2, 1, 1, 1, 1 }) |n| wb.u32_(n);
+    wb.u8_(1);
+    try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(V, gpa, &v, image(&ib, "{z:table{v:u8};k:u8}", wb.slice())));
+    wb = .{};
+    for ([_]u32{ 2, 2, 2, 1, 0, 1, 1 }) |n| wb.u32_(n);
+    wb.u8_(1);
+    try testing.expectEqual(@as(?anyerror, null), restoreErr(V, gpa, &v, image(&ib, "{z:table{v:u8};k:u8}", wb.slice())));
+    try testing.expectEqual(@as(u8, 1), v.k);
 }

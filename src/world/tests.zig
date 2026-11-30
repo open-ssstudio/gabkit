@@ -325,6 +325,8 @@ test "restore rejects damaged images and leaves the world alone" {
     bad[0] = 'G';
     bad[8] = 77; // format version
     try testing.expectError(error.UnsupportedVersion, a.restore(bad, &report));
+    bad[8] = 1; // v1, which could not mark non-exhaustive enums: not read
+    try testing.expectError(error.BadImage, a.restore(bad, &report));
     try testing.expectEqual(before, a.hash());
 }
 
@@ -595,7 +597,7 @@ test "runtime capacity: start, resize, snapshot" {
     // Into an unstarted World each container takes the image's capacity.
     try testing.expectEqual(@as(u32, 8), w2.units.capacity());
     try testing.expectEqual(@as(u32, 5), w2.bullets.capacity());
-    // Into a started World with larger containers the live capacity stays.
+    // Into a started World with larger containers: still exactly the saved capacity.
     const w3 = try gpa.create(W);
     defer gpa.destroy(w3);
     w3.* = .{};
@@ -604,8 +606,8 @@ test "runtime capacity: start, resize, snapshot" {
     try w3.bullets.start(gpa, 9);
     _ = try gk_world.snapshot.restore(gpa, img, w3, &report);
     try testing.expectEqual(h, gk_world.hash(w3));
-    try testing.expectEqual(@as(u32, 12), w3.units.capacity());
-    try testing.expectEqual(@as(u32, 9), w3.bullets.capacity());
+    try testing.expectEqual(@as(u32, 8), w3.units.capacity());
+    try testing.expectEqual(@as(u32, 5), w3.bullets.capacity());
     // Restoring over a started world frees the old storage (the leak checker verifies it).
     _ = try gk_world.snapshot.restore(gpa, img, w, &report);
     try testing.expectEqual(h, gk_world.hash(w));
@@ -662,7 +664,7 @@ fn craft(buf: []u8, sig: []const u8, world: []const u8) []const u8 {
     var n: usize = 0;
     put(buf, &n, "GKWI");
     put32(buf, &n, 20);
-    put32(buf, &n, 1);
+    put32(buf, &n, gk_world.snapshot.format_version);
     put(buf, &n, &@as([16]u8, @splat(0)));
     put32(buf, &n, @intCast(sig.len));
     put(buf, &n, sig);

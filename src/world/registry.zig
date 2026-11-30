@@ -3,8 +3,8 @@
 //!
 //! The signature is `gk_hash.signature` for every container-free type (the same text the save module and the hash
 //! profiles use) with these differences: integers keep their declared width (`u5`, where gk_hash writes the wire width
-//! `u8`; the parser rounds it up again), and there are `text(N)` for `FixedString` and `table{row}` / `list{row}` for
-//! the containers. Capacity and layout are not part of it.
+//! `u8`; the parser rounds it up again), a non-exhaustive enum ends in `_` (`enum(u16){_}`), and there are `text(N)`
+//! for `FixedString` and `table{row}` / `list{row}` for the containers. Capacity and layout are not part of it.
 
 const std = @import("std");
 const gk_hash = @import("gk_hash");
@@ -177,6 +177,8 @@ fn sig(comptime T: type) []const u8 {
             inline for (e.field_names, e.field_values, 0..) |name, value, i| {
                 out = out ++ (if (i > 0) "," else "") ++ name ++ std.fmt.comptimePrint("={d}", .{value});
             }
+            // A non-exhaustive enum ends in `_`: every value of its width is valid, named or not.
+            if (e.mode != .exhaustive) out = out ++ (if (e.field_names.len > 0) "," else "") ++ "_";
             return out ++ "}";
         },
         .vector => |v| return std.fmt.comptimePrint("@Vector({d},", .{v.len}) ++ sig(v.child) ++ ")",

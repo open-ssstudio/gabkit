@@ -357,7 +357,8 @@ pub const Ctx = struct {
     budget: u64 = default_max_container_bytes,
 
     /// Take `bytes` of container storage from the budget before allocating it; `RestoreBudgetExceeded` when it does
-    /// not fit. Storage started like the live World counts too, so the total a restore holds stays within the budget.
+    /// not fit. Every container read from the image is charged at its saved capacity; storage started like the live
+    /// World for a container the image lacks is not.
     pub fn charge(c: *Ctx, comptime path: []const u8, bytes: u64) Error!void {
         if (bytes > c.budget) return c.fail(path, error.RestoreBudgetExceeded);
         c.budget -= bytes;
@@ -379,7 +380,7 @@ fn defaultOf(comptime T: type) T {
         .@"struct" => .{},
         .int, .float => 0,
         .bool => false,
-        .@"enum" => |e| @enumFromInt(e.field_values[0]),
+        .@"enum" => |e| if (e.field_values.len == 0) @enumFromInt(0) else @enumFromInt(e.field_values[0]),
         .optional => null,
         .vector => @splat(0),
         .array => |a| @splat(defaultOf(a.child)),
@@ -487,34 +488,35 @@ pub fn fits(node: *const Node, count: u64, r: *const Reader) error{BadImage}!voi
 
 /// Skip one encoded value described by `node`, validating it as a read would: a dropped field must be as well formed
 /// as a kept one. Counts are checked against the remaining bytes first, so a damaged image fails fast and a count of
-/// empty values costs nothing.
-pub fn skip(node: *const Node, r: *Reader) error{BadImage}!void {
+/// empty values costs nothing. `gpa` holds a dropped table's free-slot set while it is checked.
+pub fn skip(node: *const Node, r: *Reader, gpa: Allocator) error{ BadImage, OutOfMemory }!void {
     switch (node.kind) {
         .void => {},
         .int => _ = try readSrcInt(node, r),
         .float => _ = try r.bytes(node.bits / 8),
         .@"enum" => {
             const v = try readSrcInt(node, r);
-            for (node.members) |m| {
+            // A non-exhaustive enum holds any value of its width.
+            if (!node.open) for (node.members) |m| {
                 if (m.value == v) break;
             } else return error.BadImage;
         },
         .bool => if ((try r.int(u8)) > 1) return error.BadImage,
         .optional => switch (try r.int(u8)) {
             0 => {},
-            1 => try skip(node.child.?, r),
+            1 => try skip(node.child.?, r, gpa),
             else => return error.BadImage,
         },
         .array, .vector => {
             const child = node.child.?;
             if (child.min_size == 0) return;
             try fits(child, node.len, r);
-            for (0..node.len) |_| try skip(child, r);
+            for (0..node.len) |_| try skip(child, r, gpa);
         },
-        .@"struct" => for (node.members) |m| try skip(m.node.?, r),
+        .@"struct" => for (node.members) |m| try skip(m.node.?, r, gpa),
         .@"union" => {
             const tag = try readSrcInt(node.child.?, r);
-            for (node.members) |m| if (m.value == tag) return skip(m.node.?, r);
+            for (node.members) |m| if (m.value == tag) return skip(m.node.?, r, gpa);
             return error.BadImage;
         },
         .text => {
@@ -529,7 +531,7 @@ pub fn skip(node: *const Node, r: *Reader) error{BadImage}!void {
             const child = node.child.?;
             if (child.min_size == 0) return;
             try fits(child, len, r);
-            for (0..len) |_| try skip(child, r);
+            for (0..len) |_| try skip(child, r, gpa);
         },
         .table => {
             const cap = try r.r32();
@@ -537,12 +539,22 @@ pub fn skip(node: *const Node, r: *Reader) error{BadImage}!void {
             const free = try r.r32();
             if (free > len or len > cap) return error.BadImage;
             if (@as(u64, free) * 4 + @as(u64, len) * 4 > r.remaining()) return error.BadImage;
-            for (0..free) |_| if ((try r.r32()) >= len) return error.BadImage;
+            // A slot listed twice in the free list is damage, as in a kept table. The count was checked against the
+            // image above, so the set is at most a bit per 4 image bytes.
+            if (free > 0) {
+                var seen = try std.bit_set.Dynamic.initEmpty(gpa, len);
+                defer seen.deinit(gpa);
+                for (0..free) |_| {
+                    const f = try r.r32();
+                    if (f >= len or seen.isSet(f)) return error.BadImage;
+                    seen.set(f);
+                }
+            }
             for (0..len) |_| if ((try r.r32()) == 0) return error.BadImage; // generations start at 1
             const child = node.child.?;
             if (child.min_size == 0) return;
             try fits(child, len - free, r);
-            for (0..len - free) |_| try skip(child, r);
+            for (0..len - free) |_| try skip(child, r, gpa);
         },
     }
 }
@@ -593,12 +605,18 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
         .@"enum" => |e| {
             if (node.kind != .@"enum") return ctx.fail(path, error.TypeChanged);
             const v = try readSrcInt(node, r);
+            // A named value maps by name.
             for (node.members) |m| if (m.value == v) {
                 out.* = std.meta.stringToEnum(T, m.name) orelse return ctx.fail(path ++ "." ++ "?", error.UnknownVariant);
                 return;
             };
-            _ = e;
-            return error.BadImage;
+            // An unnamed value is valid only in a non-exhaustive image enum, and maps by raw value.
+            if (!node.open) return error.BadImage;
+            const raw = std.math.cast(e.tag_type, v) orelse return ctx.fail(path, error.OutOfRange);
+            out.* = if (e.mode == .exhaustive)
+                std.enums.fromInt(T, raw) orelse return ctx.fail(path ++ "." ++ "?", error.UnknownVariant)
+            else
+                @enumFromInt(raw);
         },
         .vector => |vi| {
             if (node.kind != .vector or node.len != vi.len) return ctx.fail(path, error.TypeChanged);
@@ -649,7 +667,7 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
             if (node.kind != .@"struct") return ctx.fail(path, error.TypeChanged);
             for (node.members) |*m| {
                 if (m.slot == schema.no_slot) {
-                    try skip(m.node.?, r);
+                    try skip(m.node.?, r, ctx.gpa);
                     continue;
                 }
                 inline for (st.field_names, st.field_types, st.field_attrs, 0..) |name, FT, attr, fi| {

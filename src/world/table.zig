@@ -500,13 +500,12 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             if (@as(u64, src_len) * 4 + @as(u64, free_count) * 4 > r.remaining()) return error.BadImage;
             try codec.fits(node.child.?, src_len - free_count, r);
             if (rt) {
-                // Capacity is image state: the saved one, or the live one when larger (a scratch table is started like
-                // the live one; unpaired it is unstarted). Charged to the restore budget before it is allocated.
-                const want = @max(self.capacity(), src_cap);
-                try ctx.charge(path, restoreBytes(want));
-                if (want != self.capacity()) {
+                // Capacity is image state: exactly the saved one (0 leaves the table unstarted), so a rewind replays
+                // the saved run. Charged to the restore budget before it is allocated.
+                try ctx.charge(path, restoreBytes(src_cap));
+                if (src_cap != self.capacity()) {
                     self.release(ctx.gpa);
-                    self.start(ctx.gpa, want) catch return error.OutOfMemory;
+                    if (src_cap > 0) self.start(ctx.gpa, src_cap) catch return error.OutOfMemory;
                 }
             }
             const cap_now = self.capacity();
