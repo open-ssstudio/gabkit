@@ -1537,9 +1537,11 @@ pub const Panel = struct {
         }
         update_zone.end();
         update_open = false;
-        const layout_zone = host.profiler.zone("devtools.layout");
-        const display = try p.screen.collectPaint(false);
-        layout_zone.end();
+        const display = layout: {
+            const layout_zone = host.profiler.zone("devtools.layout");
+            defer layout_zone.end();
+            break :layout try p.screen.collectPaint(false);
+        };
         if (!p.painted or display.changed) {
             const render_zone = host.profiler.zone("devtools.render");
             defer render_zone.end();
