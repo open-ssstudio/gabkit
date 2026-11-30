@@ -618,6 +618,9 @@ they disconnect; the 5 second token limit bounds it).
 ### `gk-ctl`
 
 `zig build gk-ctl` (in `host/`) installs `zig-out/bin/gk-ctl`, a std-only client that shares only `wire.zig` with the host.
+A game built with `host.addGame` runs it in its own repo as `zig build gk-ctl -- COMMAND [ARGS]` (the step is built from the
+GabKit dependency and runs from the build root, where `zig build dev` runs the game, so `artifacts` resolves without
+`--dir`; [dev-loop.md](dev-loop.md)).
 `zig build cross` also compile-checks it and the socket shim `net.c` for Windows (`x86_64-windows-gnu`) and macOS
 (`aarch64-macos`), compile only: nothing runs there.
 

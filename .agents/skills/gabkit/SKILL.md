@@ -210,5 +210,5 @@ vendor or fork GabKit code into a game.
   exit 2 on a failed step (`docs/host.md`, Agent control). Register the UI screens with `ctx.agent.addScreen` and call
   `host.agent.captureFrame` after presenting.
 - Or attach to a running development build: `game --gk-listen`, then `gk-ctl wait-ready`, `tree`, `query`, `tap`, `shot`
-  (`docs/host.md`, Agent control: live); expose game values with `ctx.agent.registerQuery`.
+  (`docs/host.md`, Agent control: live; in a game repo built with `addGame` it is `zig build gk-ctl -- wait-ready`, run from the build root); expose game values with `ctx.agent.registerQuery`.
 - After pulling a newer GabKit, rebuild, rerun the game's tests and re-render its screens.

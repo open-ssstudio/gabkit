@@ -62,9 +62,10 @@ module's import graph and panics if any module imports a `gk_host` that is not t
 | `zig build release` | Builds and installs the release profile into `zig-out/bin` |
 | `zig build dev` | The watcher (below) |
 | `zig build dev-build` | The dev profile, installed into `dev/bin` under the install prefix (the watcher uses `.gk-dev/out/dev/bin`), so a one-shot run never replaces the release binary in `bin`. It is what the watcher rebuilds; agents wait on the status file instead of running it |
+| `zig build gk-ctl -- <args>` | Builds the live-control client from the GabKit dependency (for the build host) and runs it from the build root, where the watcher runs the game, so it finds the game's `artifacts/gk-ctl` discovery file with no flags: `zig build gk-ctl -- wait-ready --timeout 60`, `zig build gk-ctl -- quit`. A game started with another `--gk-out` takes `-- --dir DIR COMMAND` (see [host.md](host.md#gk-ctl)). With no game running it exits 1 after `gk-ctl: no running game found` |
 
-`GameOptions.step_prefix` (default none) puts a prefix on all three names (`"tool-"` gives `tool-dev`, `tool-dev-build`,
-`tool-release`), so a second `addGame` in the same `build.zig` does not collide on step names. A prefixed game's watcher
+`GameOptions.step_prefix` (default none) puts a prefix on all four names (`"tool-"` gives `tool-dev`, `tool-dev-build`,
+`tool-release`, `tool-gk-ctl`), so a second `addGame` in the same `build.zig` does not collide on step names. A prefixed game's watcher
 keeps its state in `.gk-dev-tool` instead of `.gk-dev`.
 
 CI, the reviewer's full suite and every release build stay clean one-shot LLVM builds.
@@ -351,8 +352,8 @@ with a long build (`"building":true`): do not trust an older status. Look at the
 the watcher. There is no touch-`build.zig` fallback: editing `build.zig` is itself a build that `wait` answers.
 
 Do not run one-shot `zig build` for the dev profile (it would also pay the full cold build in another cache). Never edit while
-the watcher is down and trust an old status. The game's `--gk-listen` live control (`gk-ctl`) works on the relaunched game as
-before; pass the arguments after the second `--`.
+the watcher is down and trust an old status. The game's `--gk-listen` live control (`zig build gk-ctl -- <args>`) works on the relaunched game as
+before; pass the game's arguments after the second `--`.
 
 ## Platforms
 

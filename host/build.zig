@@ -1290,6 +1290,14 @@ pub fn build(b: *std.Build) void {
     consumer_material_check.setCwd(b.path("tests/consumer"));
     consumer_material_check.has_side_effects = true;
     b.step("consumer-material-check", "Build tests/consumer, register and draw its own custom sprite material (needs a GPU; skips without one)").dependOn(&consumer_material_check.step);
+    const consumer_gk_ctl_check = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "gk-ctl", "--", "hello" });
+    consumer_gk_ctl_check.setCwd(b.path("tests/consumer"));
+    consumer_gk_ctl_check.has_side_effects = true;
+    // No game runs here, so the step is right when gk-ctl itself ran and found none (it exits 3, which zig build reports as 1).
+    consumer_gk_ctl_check.expectExitCode(1);
+    consumer_gk_ctl_check.expectStdErrMatch("gk-ctl: no running game found in artifacts/gk-ctl");
+    b.step("consumer-gk-ctl-check", "Build tests/consumer and run its `zig build gk-ctl -- hello` step (addGame's gk-ctl) with no game running").dependOn(&consumer_gk_ctl_check.step);
+    cross.dependOn(&consumer_gk_ctl_check.step);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
         const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
@@ -1434,7 +1442,7 @@ pub const GameOptions = struct {
     dependency: []const u8 = "gabkit_host",
     /// The release profile's mode.
     release_optimize: enum { safe, fast } = .safe,
-    /// Prepended to the step names `dev`, `dev-build` and `release`, so one build.zig can hold several games (`"tool-"` gives
+    /// Prepended to the step names `dev`, `dev-build`, `release` and `gk-ctl`, so one build.zig can hold several games (`"tool-"` gives
     /// `tool-dev`). A non-empty prefix also moves the watcher's state to `.gk-dev-<prefix>`.
     step_prefix: []const u8 = "",
 };
@@ -1640,7 +1648,8 @@ fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, game: *std.Buil
 }
 
 /// Adds the dev and release profiles of a desktop game and the steps `dev` (the watcher: rebuilds on save, relaunches the game,
-/// writes `.gk-dev/status.zon`), `dev-build` (what the watcher rebuilds) and `release` (installs the release binary), each with
+/// writes `.gk-dev/status.zon`), `dev-build` (what the watcher rebuilds), `release` (installs the release binary) and `gk-ctl`
+/// (`zig build gk-ctl -- <args>`: the live-control client, run from the build root where the watcher runs the game), each with
 /// `GameOptions.step_prefix`. The caller decides what the default install step builds. Add `.gk-dev*/` to the game's `.gitignore`.
 pub fn addGame(b: *std.Build, options: GameOptions) Game {
     const target = options.target;
@@ -1703,6 +1712,24 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     run.has_side_effects = true;
     run.stdio = .inherit;
     b.step(b.fmt("{s}dev", .{options.step_prefix}), "Run the dev loop: rebuild on save, relaunch the game, write .gk-dev/status.zon (-- --clean starts from nothing)").dependOn(&run.step);
+
+    const ctl = b.addExecutable(.{ .name = "gk-ctl", .root_module = b.createModule(.{
+        .root_source_file = dev_dep.path("tools/gk-ctl.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+        .imports = &.{.{ .name = "wire", .module = b.createModule(.{
+            .root_source_file = dev_dep.path("src/agent/wire.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }) }},
+    }) });
+    const ctl_run = b.addRunArtifact(ctl);
+    // The watcher runs the game from the build root and gk-ctl looks in ./artifacts (the game's --gk-out): the same place.
+    ctl_run.setCwd(b.path("."));
+    ctl_run.addPassthruArgs();
+    ctl_run.has_side_effects = true;
+    ctl_run.stdio = .inherit;
+    b.step(b.fmt("{s}gk-ctl", .{options.step_prefix}), "Run gk-ctl against the running dev game: zig build gk-ctl -- <command> (try -- help)").dependOn(&ctl_run.step);
 
     return result;
 }
