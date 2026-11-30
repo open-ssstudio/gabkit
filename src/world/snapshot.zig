@@ -202,7 +202,7 @@ pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, re
 
     // The scratch World starts unstarted: each container the image holds is allocated once, at its saved capacity, as
     // it is read; only those it lacks are then started like the live World's. So a restore holds at most the live
-    // World plus the restored one, not a third copy at the live capacities.
+    // World plus the restored one, not a second copy at the live capacities.
     var ctx: codec.Ctx = .{ .gpa = gpa, .report = report, .budget = opts.max_container_bytes };
     var wr: codec.Reader = .{ .data = sec.world_bytes };
     try codec.convertInto(World, root, &wr, &ctx, scratch, comptime registry.shortName(@typeName(World)));

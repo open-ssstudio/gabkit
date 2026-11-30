@@ -86,7 +86,7 @@ The image holds live rows only, plus free-slot order and per-slot generations, s
 the next spawns reuse the same slots. Restore builds a scratch World and swaps it in only on success: a failed restore
 leaves the World untouched (also on `OutOfMemory`) and `report.failedPath()` names the field. The scratch World
 allocates each container once, at the capacity it ends with, so at its peak a restore (or rewind) holds the live World
-plus the restored one and the parsed type section, not a third copy at the live capacities.
+plus the restored one and the parsed type section, not a second copy at the live capacities.
 
 Capacity is image state. Every runtime-capacity container in the image restores to exactly the capacity it was saved
 with, whatever the live World holds: top-level or nested, in a fresh World or in a live one being rewound (tick,
