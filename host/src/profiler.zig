@@ -30,9 +30,11 @@ pub const ScopeTime = struct { name: []const u8 = "", ns: u64 = 0, calls: u32 = 
 /// What one frame cost. Times are nanoseconds. `gpu_ns` is an approximation, see `Profiler.gpu_sync`.
 pub const FrameStats = struct {
     index: u64 = 0,
-    /// Wall time from the previous frame's start to this one's: the delivered frame time.
+    /// Wall time from the previous frame's start to this one's: the delivered time of the previous frame (N-1), not of this
+    /// one. Frame N's own delivered time is `recent(N+1).frame_ns`, see `Profiler.deliveredNs`.
     frame_ns: u64 = 0,
-    /// CPU work: the game's `tick`s and `frame` callbacks, including the drawer's CPU work, minus `present_wait_ns`.
+    /// CPU work: the game's `tick`s and `frame` callbacks, including the drawer's CPU work and its fence waits
+    /// (`fence_wait_ns`), minus `present_wait_ns`.
     cpu_ns: u64 = 0,
     ticks: u32 = 0,
     // The drawer's stages of the last present in the frame.
@@ -45,8 +47,8 @@ pub const FrameStats = struct {
     /// Time the CPU blocked waiting for a frame's fence: when this is large the GPU is the bottleneck. Exact.
     fence_wait_ns: u64 = 0,
     /// Time the drawer blocked in the swapchain acquire and in the submit that presents, until the display released a
-    /// frame (vsync). Idle time, not cost: `cpu_ns` excludes it, and `frame_ns` is about `cpu_ns + present_wait_ns`
-    /// plus the host loop outside the callbacks. Zone `present_wait_zone`.
+    /// frame (vsync, the compositor or GPU back-pressure). Idle time, not cost: `cpu_ns` excludes it, and for frame N
+    /// `frame_ns(N+1)` is about `cpu_ns(N) + present_wait_ns(N)` plus ~30 us of host loop. Zone `present_wait_zone`.
     present_wait_ns: u64 = 0,
     /// Approximate GPU time of a frame: from its submit to the moment we saw its fence signalled, so at most one
     /// frame late (and including queueing and presentation). SDL GPU exposes no timestamp queries. Zero when no
@@ -566,6 +568,13 @@ pub const Profiler = struct {
         return &p.ring[(p.finished - 1 - i) % p.ring.len];
     }
 
+    /// The delivered time of the `i`th newest frame: the next frame's `frame_ns`, since `frame_ns` measures the frame before
+    /// it. The newest frame has no next one yet, so it reports its callback span (`cpu_ns + present_wait_ns`).
+    pub fn deliveredNs(p: *const Profiler, i: usize) u64 {
+        const f = p.recent(i).?;
+        return if (i > 0) p.recent(i - 1).?.frame_ns else f.cpu_ns +| f.present_wait_ns;
+    }
+
     /// `agg` of `metric` over the newest `frames` finished frames, or null when unavailable.
     pub fn aggregate(p: *const Profiler, metric: []const u8, agg: Agg, frames: usize) ?f64 {
         return p.measure(metric, agg, frames) catch null;
@@ -778,8 +787,7 @@ pub const Overlay = struct {
         var i = n;
         while (i > 0) {
             i -= 1;
-            const f = p.recent(i).?;
-            const v = ms(f.frame_ns);
+            const v = ms(p.deliveredNs(i));
             const h: f32 = @floatCast(@min(v / 33.3, 1) * graph_h);
             const color: draw.Color = if (v <= 16.7) .{ .r = 80, .g = 200, .b = 110, .a = 255 } else if (v <= 33.3) .{ .r = 230, .g = 190, .b = 60, .a = 255 } else .{ .r = 230, .g = 80, .b = 70, .a = 255 };
             o.rect(gx + @as(f32, @floatFromInt(n - 1 - i)) * bar, gy + graph_h - h, bar, h, color);
@@ -791,7 +799,7 @@ pub const Overlay = struct {
         const frame_avg = p.aggregate("frame_ms", .avg, window) orelse 0;
         const last = p.recent(0) orelse &FrameStats{};
         o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "FRAME {d:.1} MS  {d:.0} FPS", .{ frame_avg, if (frame_avg > 0) 1000 / frame_avg else 0 }) catch "");
-        o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "WORK {d:.1} WAIT {d:.1} GPU {d:.1} FENCE {d:.1}", .{ ms(last.cpu_ns), ms(last.present_wait_ns), ms(last.gpu_ns), ms(last.fence_wait_ns) }) catch "");
+        o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "WORK {d:.1} WAIT {d:.1} GPU~ {d:.1} FEN {d:.1}", .{ ms(last.cpu_ns), ms(last.present_wait_ns), ms(last.gpu_ns), ms(last.fence_wait_ns) }) catch "");
         o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "DRAWS {d}  VERT {d}  INST {d}", .{ last.draws, last.vertices, last.instances }) catch "");
         var up: [16]u8 = undefined;
         var res: [16]u8 = undefined;
@@ -1022,25 +1030,17 @@ fn writeTop(w: *std.Io.Writer, n: usize) std.Io.Writer.Error!void {
     const wait_id = timeline.findName(present_wait_zone);
     for (0..n) |i| {
         const events = timeline.recent(global.recent(i).?.index).slice();
-        // A frame has one acquire wait and one present wait per present (a screenshot adds more); extra ones are not subtracted.
-        var waits: [8]struct { thread: u8, start: u64, end: u64 } = undefined;
-        var wait_count: usize = 0;
-        if (wait_id) |id| for (events) |event| {
-            if (event.kind != .zone or event.name != id or wait_count == waits.len) continue;
-            waits[wait_count] = .{ .thread = event.thread, .start = event.start_ns, .end = event.end_ns };
-            wait_count += 1;
-        };
-        for (events) |event| {
+        // The time present waits inside a zone (same thread, contained) spent blocked is idle, not cost.
+        var waited: [timeline.max_events]u64 = undefined;
+        var order: [timeline.max_events]usize = undefined;
+        if (wait_id) |id| data.zoneWaitedInto(events, id, &waited, &order) else @memset(waited[0..events.len], 0);
+        for (events, 0..) |event, k| {
             if (event.kind != .zone) continue;
             const row = &rows[event.name];
             row.id = event.name;
             row.time +|= event.end_ns - event.start_ns;
             row.calls += 1;
-            if (wait_id == null or event.name == wait_id.?) continue;
-            // The time a present wait inside this zone (same thread, contained) spent blocked is idle, not cost.
-            for (waits[0..wait_count]) |inner| {
-                if (inner.thread == event.thread and inner.start >= event.start_ns and inner.end <= event.end_ns) row.waited +|= inner.end - inner.start;
-            }
+            row.waited +|= waited[k];
         }
     }
     var len: usize = 0;
@@ -1539,4 +1539,50 @@ test "discarding early frames preserves history and leaves space for the next fr
     global.endFrame();
     try std.testing.expectEqual(@as(u32, 0), global.recent(0).?.zones_dropped);
     try std.testing.expect(try global.measure("zone:next game frame", .last, 1) > 0);
+}
+
+test "a window present records its acquire and submit waits and an offscreen render records none" {
+    if (!enabled) return error.SkipZigTest;
+    const agent = @import("agent/agent.zig");
+    const drawer_mod = @import("gpu/drawer.zig");
+    deinit();
+    agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    try init(.{});
+    defer deinit();
+    const window = sdl.SDL_CreateWindow("Present wait", 128, 128, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try dev.Device.init();
+    defer device.deinit();
+    try std.testing.expect(sdl.SDL_ClaimWindowForGPUDevice(device.handle, window));
+    defer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
+    var drawer = try drawer_mod.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    var target = try drawer_mod.Offscreen.init(device, 64, 64);
+    defer target.deinit();
+
+    global.beginFrame();
+    _ = try drawer.present(window, .{});
+    global.endFrame();
+    // Zone names are published on first use, so look it up after the present.
+    const wait_id = timeline.findName(present_wait_zone);
+    try std.testing.expect(wait_id != null);
+    const presented = global.recent(0).?;
+    var waits: usize = 0;
+    for (timeline.recent(presented.index).slice()) |event| {
+        if (event.kind == .zone and wait_id != null and event.name == wait_id.?) waits += 1;
+    }
+    // One for the swapchain acquire, one for the submit that presents.
+    try std.testing.expectEqual(@as(usize, 2), waits);
+    try std.testing.expect(presented.present_wait_ns > 0);
+
+    global.beginFrame();
+    _ = try drawer.render(target, .{});
+    global.endFrame();
+    const rendered = global.recent(0).?;
+    for (timeline.recent(rendered.index).slice()) |event| {
+        try std.testing.expect(!(event.kind == .zone and wait_id != null and event.name == wait_id.?));
+    }
+    try std.testing.expectEqual(@as(u64, 0), rendered.present_wait_ns);
 }

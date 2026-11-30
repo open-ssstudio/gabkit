@@ -66,8 +66,12 @@ The ordered counters are:
 `gpu_sync` and `gpu_split` are numeric status counters. Experimental per-pass measurements use ordinary zone names.
 Version 3 added `present_wait_ns` (index 41), the time blocked in the swapchain acquire and the presenting submit
 (zone `host.present.wait`), and made `cpu_ns` exclude it. Readers accept versions 2 and 3 and reject others. A version 2
-file decodes with `present_wait_ns` zero, and its `cpu_ns` still includes the wait. `gk-prof summary` lists the wait
-zone after every cost zone in `zones_by_total` and `zones_by_self` and flags it with `"wait":true`.
+file decodes with `present_wait_ns` zero, and its `cpu_ns` still includes the wait. The decoder reads a fixed counter
+count per version (`{2: 41, 3: 42}`); a later version extends that table. `gk-prof summary` prints the capture `version`,
+adds `work_total_ns` (inclusive time minus the `host.present.wait` zones inside the zone; 0 for the wait zone) to every zone
+row, sorts `zones_by_total` by it, and lists the wait zone last in both arrays, flagged with `"wait":true`.
+`gk-prof diff` prints `baseline_version` and `candidate_version`. When they differ it compares `cpu_ns` on the version 2
+meaning (a version 3 capture's `cpu_ns + present_wait_ns` is exactly the version 2 callback span) and adds a `note` saying so.
 
 ## Events
 

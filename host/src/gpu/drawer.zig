@@ -560,8 +560,9 @@ pub const Profile = struct {
     }
 };
 
-/// A call that blocks until the display releases a frame (vsync): the swapchain acquire and the submit that presents. It gets
-/// its own timeline zone and `dev.counters.present_wait_ns`, so the profiler reports idle time apart from work.
+/// A call that blocks in the swapchain acquire or the submit that presents (vsync, the compositor or GPU back-pressure). It
+/// gets its own timeline zone and `dev.counters.present_wait_ns`, so the profiler reports idle time apart from work. Window
+/// frames only: an offscreen render never presents.
 const PresentWait = struct {
     zone: profiler.Scoped,
     start: u64,
@@ -6190,9 +6191,10 @@ pub const Drawer = struct {
             const render_zone: profiler.Scoped = if (split_sync) profiler.zone("gpu.split.render") else .{};
             defer render_zone.end();
             // SDL submits the buffer and presents it here; with vsync on, the present can block until the next refresh.
-            const blocked = PresentWait.begin();
+            // An offscreen render presents nothing: its submit is work, not a wait.
+            const blocked = if (target.window != null) PresentWait.begin() else null;
             const fence = device.submitFenced(cmd);
-            blocked.end();
+            if (blocked) |waited| waited.end();
             if (drawer.light_hooks.frame.len != 0) drawer.light_hooks.finish(fence != null);
             slot.arm(fence orelse {
                 // SDL may have submitted the copy before the swapchain presentation failed.

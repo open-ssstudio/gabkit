@@ -2490,9 +2490,9 @@ A drained ring's storage is reused for the next registration.
 
 | Field | Meaning |
 |---|---|
-| `frame_ns` | wall time from the previous frame's start: the delivered frame time |
-| `cpu_ns`, `ticks` | CPU **work** of the profiled frame: the host and game callbacks minus `present_wait_ns`, so idle time until vsync never counts as cost (the panel and overlay call it Work); and how many ticks ran |
-| `present_wait_ns` | time the drawer blocked in the swapchain acquire (`SDL_WaitAndAcquireGPUSwapchainTexture`) and the presenting submit (`device.submitFenced`) until the display released a frame: idle time under vsync, in timeline zone `host.present.wait`. See below |
+| `frame_ns` | wall time from the previous frame's start to this one's, so it is the delivered time of the **previous** frame: frame N's own is `frame_ns` of N+1 (`Profiler.deliveredNs`; the newest frame reports its callback span) |
+| `cpu_ns`, `ticks` | CPU **work** of the profiled frame: the host and game callbacks minus `present_wait_ns`, so idle time until vsync never counts as cost (the panel and overlay call it Work); and how many ticks ran. Work includes `fence_wait_ns` (the GPU-sync and slot-reuse fence waits), which stays visible as FENCE |
+| `present_wait_ns` | time the drawer was blocked in the swapchain acquire (`SDL_WaitAndAcquireGPUSwapchainTexture`) or the presenting submit (`device.submitFenced`): vsync, compositor or GPU back-pressure (on lavapipe, the software rasteriser). Window frames only; timeline zone `host.present.wait`. See below |
 | `setup_ns`, `prepare_ns`, `staging_ns`, `acquire_ns`, `encode_ns`, `submit_ns` | the drawer's stage times of the frame's last present (what `Frame.profile` gives, always on while the profiler is) |
 | `fence_wait_ns` | time the CPU blocked on a frame fence: large means GPU-bound. Exact |
 | `gpu_ns` | **approximate** GPU time, see below |
@@ -2513,18 +2513,24 @@ A drained ring's storage is reused for the next registration.
 `Stats` gained `instances`, `uploads`, `upload_bytes`, `texture_bytes_resident` and `atlas_pages` (defaults keep
 existing code compiling); `Drawer.residentBytes()` and `atlasPages()` read the last two.
 
-**The present wait.** With vsync on (SDL's default present mode, which the host does not change) a frame that finishes early
-blocks until the next refresh. Where it blocks depends on the driver and compositor: in the swapchain acquire (observed
-on Wayland, NVIDIA) or inside the submit that presents (observed on X11). The drawer wraps both calls in the zone
-`host.present.wait` and adds their time to `present_wait_ns`; `cpu_ns` is the frame's callback span minus that wait, and
-`frame_ns` is about `cpu_ns + present_wait_ns` plus the host loop outside the callbacks. SDL's submit cannot be split
-into command submission and presentation, so the submit-side wait zone includes SDL's command submission (normally tens
-of microseconds) as well as the present; the stage times `acquire_ns` and `submit_ns` still include the whole stage, wait
+**The present wait.** Wait is time blocked in the swapchain acquire or the presenting submit: vsync, compositor or GPU
+back-pressure (on lavapipe, the software rasteriser), so it is not only vsync. With vsync on (SDL's default present mode,
+which the host does not change) a frame that finishes early blocks until the next refresh; where it blocks depends on the
+driver and compositor: in the swapchain acquire (observed on Wayland, NVIDIA) or inside the submit that presents (observed
+on X11). The drawer wraps both calls of a window frame in the zone `host.present.wait` (two zones per present) and adds
+their time to `present_wait_ns`; an offscreen `Drawer.render` presents nothing, so its submit is work and records no wait.
+`cpu_ns` is the frame's callback span minus that wait. For frame N, `frame_ns(N+1)` is about
+`cpu_ns(N) + present_wait_ns(N) + ~30 us` (the host loop outside the callbacks, measured in a window run; a headless run's loop adds more). SDL's submit cannot be split into command
+submission and presentation, so the submit-side wait zone includes SDL's command submission (normally tens of
+microseconds) as well as the present; the stage times `acquire_ns` and `submit_ns` still include the whole stage, wait
 included. `host.drawer.acquire` and `host.drawer.submit` stay around the wait, so their inclusive time contains it while
-their self time does not. `fence_wait_ns` is unrelated: it is the `gpu_sync` or slot-reuse fence wait. The Profiler tab
-shows `Work` and `Wait` and leaves the wait zone out of its top-zones table; `gk-ctl profile top` sorts by `work_ms` (a
-zone's inclusive time minus the present wait inside it) and flags the wait zone with `"wait":true`; `gk-prof summary`
-lists the zone last with `"wait":true`. A headless run, which presents to an offscreen swapchain, reports a wait near zero.
+their self time does not. `fence_wait_ns` is separate: it is the `gpu_sync` or slot-reuse fence wait, and it stays inside
+Work (shown as FENCE). To tell a GPU-bound frame from an idle one, read `GPU~` and `FENCE`: a large Wait with a small
+`GPU~` is idle time until the display; a large Wait or FENCE with a large `GPU~` means the GPU is the limit. The Profiler
+tab shows `Work`, `Wait` and `GPU~` and leaves the wait zone out of its top-zones table; `gk-ctl profile top` sorts by
+`work_ms` (a zone's inclusive time minus the present waits inside it) and flags the wait zone with `"wait":true`;
+`gk-prof summary` adds `work_total_ns` to each zone row, sorts `zones_by_total` by it, and lists the wait zone last with
+`"wait":true`.
 
 **GPU time is approximate.** SDL's GPU API has no timestamp queries. The profiler arms a timestamp at each submit and
 takes it when it sees the fence signalled: either a non-blocking query at the start of the next present or the wait the

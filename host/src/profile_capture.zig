@@ -9,8 +9,21 @@ pub const counter_names = [_][]const u8{
     "present_wait_ns",
 };
 
-/// Counters in a version 2 capture: the names before `present_wait_ns`. A v2 file reads with the later counters at zero.
-const v2_counter_count = counter_names.len - 1;
+/// Counters stored per capture version: `{2: 41, 3: 42}`. A file reads with the counters after its count at zero; a newer
+/// version extends `countersInVersion` and `counter_names` together.
+const v2_counter_count = 41;
+const v3_counter_count = 42;
+comptime {
+    std.debug.assert(counter_names.len == v3_counter_count);
+}
+
+fn countersInVersion(file_version: u16) ?usize {
+    return switch (file_version) {
+        2 => v2_counter_count,
+        3 => v3_counter_count,
+        else => null,
+    };
+}
 
 /// The timeline zone around a blocking present call (swapchain acquire, presenting submit). Summaries list it last and
 /// flag it as a wait: it is idle time until the display releases a frame, not cost.
@@ -58,6 +71,8 @@ pub const Profile = struct {
     names: []const []const u8,
     frames: []Frame,
     truncated: bool = false,
+    /// The capture version the file was written with: version 2 `cpu_ns` includes the present wait, version 3 excludes it.
+    version: u16 = current_version,
 
     pub fn deinit(self: *Profile, a: std.mem.Allocator) void {
         for (self.threads) |name| a.free(name);
@@ -74,8 +89,7 @@ pub const FrameRange = struct { first: u64, last: u64 };
 
 const magic = "GKPF";
 /// Version 3 added the `present_wait_ns` counter and made `cpu_ns` exclude it. Version 2 files still decode.
-const version: u16 = 3;
-const min_version: u16 = 2;
+const current_version: u16 = 3;
 const fixed_header_len = 16;
 const min_event_len = 19; // kind/thread/depth, name, timestamps, value, and four counters
 
@@ -89,7 +103,7 @@ pub fn writeHeaderWithFlag(w: *std.Io.Writer, threads: []const []const u8, names
     std.debug.assert(names.len <= std.math.maxInt(u16));
     std.debug.assert(frame_count <= std.math.maxInt(u32));
     try w.writeAll(magic);
-    try writeFixedInt(w, u16, version);
+    try writeFixedInt(w, u16, current_version);
     try writeFixedInt(w, u16, if (truncated) truncated_flag else 0);
     try writeFixedInt(w, u16, @intCast(threads.len));
     try writeFixedInt(w, u16, @intCast(names.len));
@@ -124,8 +138,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     if (bytes.len < fixed_header_len or !std.mem.eql(u8, bytes[0..4], magic)) return error.CorruptData;
     var r: Reader = .{ .bytes = bytes, .pos = 4 };
     const file_version = try r.fixedInt(u16);
-    if (file_version < min_version or file_version > version) return error.VersionMismatch;
-    const file_counters: usize = if (file_version == 2) v2_counter_count else counter_names.len;
+    const file_counters = countersInVersion(file_version) orelse return error.VersionMismatch;
     const flags = try r.fixedInt(u16);
     if (flags & ~truncated_flag != 0) return error.CorruptData;
     const thread_count = try r.fixedInt(u16);
@@ -186,7 +199,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
         parsed_frames += 1;
     }
     if (r.remaining() != 0) return error.CorruptData;
-    return .{ .threads = threads, .names = names, .frames = frames, .truncated = flags & truncated_flag != 0 };
+    return .{ .threads = threads, .names = names, .frames = frames, .truncated = flags & truncated_flag != 0, .version = file_version };
 }
 
 fn writeString(w: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
@@ -325,6 +338,9 @@ pub const DiffEntry = struct {
 };
 
 pub const DiffReport = struct {
+    /// True when the captures' versions differ and the version 3 side's `cpu_ns` was raised by `present_wait_ns` to the
+    /// version 2 meaning (the whole callback span).
+    cpu_normalised: bool = false,
     zones: []DiffEntry,
     counters: []DiffEntry,
     plots: []DiffEntry,
@@ -355,12 +371,16 @@ pub fn compare(a: std.mem.Allocator, baseline: *const Profile, candidate: *const
     }
     std.mem.sort(DiffEntry, zones.items, {}, diffImpactLess);
 
-    const old_counters = sumCounters(baseline);
-    const new_counters = sumCounters(candidate);
+    // Version 2 `cpu_ns` is the callback span; version 3 excludes the present wait. Across versions compare on the old meaning,
+    // where version 3 `cpu_ns + present_wait_ns` is exactly the version 2 span.
+    const normalise = baseline.version != candidate.version;
+    const old_counters = sumCounters(baseline, normalise);
+    const new_counters = sumCounters(candidate, normalise);
     const counters = try a.alloc(DiffEntry, counter_names.len);
     for (counter_names, 0..) |name, i| counters[i] = makeDiff(name, perFrame(old_counters[i], baseline.frames.len), perFrame(new_counters[i], candidate.frames.len));
     std.mem.sort(DiffEntry, counters, {}, diffImpactLess);
     return .{
+        .cpu_normalised = normalise,
         .zones = try zones.toOwnedSlice(a),
         .counters = counters,
         .plots = try namedDiffs(a, baseline, candidate, .plot),
@@ -377,10 +397,12 @@ fn addZoneTotals(map: *std.StringHashMap(u128), profile: *const Profile) !void {
     };
 }
 
-fn sumCounters(profile: *const Profile) [counter_names.len]u128 {
+/// Per-counter sums. With `legacy_cpu`, a version 3 profile's `cpu_ns` includes its present wait (the version 2 meaning).
+fn sumCounters(profile: *const Profile, legacy_cpu: bool) [counter_names.len]u128 {
     var totals: [counter_names.len]u128 = @splat(0);
     for (profile.frames) |frame| {
         for (frame.counters, 0..) |value, i| totals[i] += value;
+        if (legacy_cpu and profile.version >= 3) totals[counterIndex("cpu_ns")] += frame.counters[counterIndex("present_wait_ns")];
     }
     return totals;
 }
@@ -490,7 +512,9 @@ fn diffImpactLess(_: void, left: DiffEntry, right: DiffEntry) bool {
 pub fn writeDiff(a: std.mem.Allocator, baseline: *const Profile, candidate: *const Profile, w: *std.Io.Writer) !void {
     const report = try compare(a, baseline, candidate);
     try w.writeAll("{\"ok\":true,\"command\":\"diff\",\"normalization\":\"per_frame_mean\",\"baseline_frames\":");
-    try w.print("{d},\"candidate_frames\":{d},\"zones\":", .{ baseline.frames.len, candidate.frames.len });
+    try w.print("{d},\"candidate_frames\":{d},\"baseline_version\":{d},\"candidate_version\":{d}", .{ baseline.frames.len, candidate.frames.len, baseline.version, candidate.version });
+    if (report.cpu_normalised) try w.writeAll(",\"note\":\"the capture versions differ: cpu_ns is compared as the callback span (version 3 cpu_ns + present_wait_ns, the version 2 meaning)\"");
+    try w.writeAll(",\"zones\":");
     try writeDiffEntries(report.zones, w);
     try w.writeAll(",\"counters\":");
     try writeDiffEntries(report.counters, w);
@@ -516,9 +540,9 @@ fn writeDiffEntries(rows: []const DiffEntry, w: *std.Io.Writer) std.Io.Writer.Er
     try w.writeByte(']');
 }
 
-const Occurrence = struct { name: u16, frame: usize, total: u128, self: u128 };
+const Occurrence = struct { name: u16, frame: usize, total: u128, self: u128, work: u128 };
 const ZoneSample = struct { total: u128, self: u128 };
-const ZoneStat = struct { name: u16, total: u128 = 0, self: u128 = 0, sample_start: usize = 0, sample_len: usize = 0 };
+const ZoneStat = struct { name: u16, total: u128 = 0, self: u128 = 0, work: u128 = 0, sample_start: usize = 0, sample_len: usize = 0 };
 
 /// Writes inclusive/exclusive zone distributions, worst frames, allocation totals, and every counter.
 pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?FrameRange, w: *std.Io.Writer) !void {
@@ -537,16 +561,29 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     }
     const self_ns = try zoneSelfTimes(a, all_events);
 
+    var wait_name: ?u16 = null;
+    for (profile.names, 0..) |name, id| {
+        if (std.mem.eql(u8, name, present_wait_zone)) wait_name = @intCast(id);
+    }
+    const waited_ns = try a.alloc(u64, all_events.len);
+    if (wait_name) |id| {
+        const order = try a.alloc(usize, all_events.len);
+        zoneWaitedInto(all_events, id, waited_ns, order);
+    } else @memset(waited_ns, 0);
     var occurrences: std.ArrayList(Occurrence) = .empty;
     for (selected.items, 0..) |frame_pos, selected_pos| {
         const frame = profile.frames[frame_pos];
         for (frame.events, 0..) |event, event_pos| {
             if (event.kind != .zone) continue;
+            const total = event.end_ns - event.start_ns;
+            // Work is inclusive time minus the present waits inside the zone; the wait zone itself is not work.
+            const waited = waited_ns[frame_offsets[frame_pos] + event_pos];
             try occurrences.append(a, .{
                 .name = event.name,
                 .frame = selected_pos,
-                .total = event.end_ns - event.start_ns,
+                .total = total,
                 .self = self_ns[frame_offsets[frame_pos] + event_pos],
+                .work = if (wait_name != null and event.name == wait_name.?) 0 else total -| waited,
             });
         }
     }
@@ -564,6 +601,7 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
             while (i < occurrences.items.len and occurrences.items[i].name == name and occurrences.items[i].frame == frame) : (i += 1) {
                 total += occurrences.items[i].total;
                 self += occurrences.items[i].self;
+                stat.work += occurrences.items[i].work;
             }
             stat.total += total;
             stat.self += self;
@@ -581,7 +619,7 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     waitLast(profile, zones_by_self);
 
     try w.writeAll("{\"ok\":true,\"command\":\"summary\",\"frame_count\":");
-    try w.print("{d},\"truncated\":{},\"frame_range\":", .{ selected.items.len, profile.truncated });
+    try w.print("{d},\"version\":{d},\"truncated\":{},\"frame_range\":", .{ selected.items.len, profile.version, profile.truncated });
     if (range) |r| try w.print("{{\"first\":{d},\"last\":{d}}}", .{ r.first, r.last }) else try w.writeAll("null");
     try w.writeAll(",\"zones_by_total\":");
     try writeZoneRows(a, profile, samples.items, zones_by_total, selected.items.len, w);
@@ -640,7 +678,9 @@ fn occurrenceLess(_: void, left: Occurrence, right: Occurrence) bool {
     return left.frame < right.frame;
 }
 
+/// By work (inclusive time without the present waits inside the zone), so a zone that only blocks does not rank high.
 fn zoneTotalLess(_: void, left: ZoneStat, right: ZoneStat) bool {
+    if (left.work != right.work) return left.work > right.work;
     if (left.total != right.total) return left.total > right.total;
     if (left.self != right.self) return left.self > right.self;
     return left.name < right.name;
@@ -659,8 +699,9 @@ fn writeZoneRows(a: std.mem.Allocator, profile: *const Profile, samples: []const
         try w.writeAll("{\"name\":");
         try writeJsonString(w, profile.names[zone.name]);
         if (std.mem.eql(u8, profile.names[zone.name], present_wait_zone)) try w.writeAll(",\"wait\":true");
-        try w.print(",\"inclusive_total_ns\":{d},\"self_total_ns\":{d},\"inclusive_p50_ns\":{d},\"inclusive_p95_ns\":{d},\"inclusive_max_ns\":{d},\"self_p50_ns\":{d},\"self_p95_ns\":{d},\"self_max_ns\":{d}}}", .{
+        try w.print(",\"inclusive_total_ns\":{d},\"work_total_ns\":{d},\"self_total_ns\":{d},\"inclusive_p50_ns\":{d},\"inclusive_p95_ns\":{d},\"inclusive_max_ns\":{d},\"self_p50_ns\":{d},\"self_p95_ns\":{d},\"self_max_ns\":{d}}}", .{
             zone.total,
+            zone.work,
             zone.self,
             try percentile(a, samples, zone, frame_count, .total, 50),
             try percentile(a, samples, zone, frame_count, .total, 95),
@@ -770,6 +811,37 @@ pub fn zoneSelfTimesInto(events: []const Event, self_ns: []u64, order: []usize) 
                 } else {
                     @memset(active[0..depth], null);
                 }
+            }
+        }
+        active[depth] = event_pos;
+    }
+}
+
+/// For each zone, the time of the `wait_name` zones (leaves) it contains on its thread, found in one depth-stack pass.
+/// Allocation-free: `waited` and `order` hold at least `events.len` entries.
+pub fn zoneWaitedInto(events: []const Event, wait_name: u16, waited: []u64, order: []usize) void {
+    @memset(waited[0..events.len], 0);
+    var len: usize = 0;
+    for (events, 0..) |event, i| if (event.kind == .zone) {
+        order[len] = i;
+        len += 1;
+    };
+    std.mem.sort(usize, order[0..len], ZoneOrderContext{ .events = events }, ZoneOrderContext.less);
+    var active: [256]?usize = @splat(null);
+    var thread: ?u8 = null;
+    for (order[0..len]) |event_pos| {
+        const event = events[event_pos];
+        if (thread == null or thread.? != event.thread) {
+            @memset(active[0..], null);
+            thread = event.thread;
+        }
+        const depth: usize = event.depth;
+        @memset(active[depth..], null);
+        if (event.name == wait_name) {
+            for (active[0..depth]) |maybe| {
+                const ancestor_pos = maybe orelse continue;
+                const ancestor = events[ancestor_pos];
+                if (ancestor.start_ns <= event.start_ns and ancestor.end_ns >= event.end_ns) waited[ancestor_pos] += event.end_ns - event.start_ns;
             }
         }
         active[depth] = event_pos;
@@ -1008,7 +1080,7 @@ test "the capture format is version 3 and still reads version 2" {
     @memcpy(header[0..4], magic);
     header[4] = 1;
     try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
-    header[4] = version + 1;
+    header[4] = current_version + 1;
     try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
 
     // A version 2 file: no tables, one frame of 41 counters (each its index + 1) and no events.
@@ -1023,6 +1095,7 @@ test "the capture format is version 3 and still reads version 2" {
     try std.testing.expectEqual(@as(u64, 2), old.frames[0].counters[counterIndex("cpu_ns")]);
     try std.testing.expectEqual(@as(u64, v2_counter_count), old.frames[0].counters[counterIndex("light_contributors_skipped")]);
     try std.testing.expectEqual(@as(u64, 0), old.frames[0].counters[counterIndex("present_wait_ns")]);
+    try std.testing.expectEqual(@as(u16, 2), old.version);
 
     // A version 3 file round trips the new counter.
     var counters: [counter_names.len]u64 = @splat(0);
@@ -1061,4 +1134,35 @@ test "a summary lists the present wait zone last and flags it" {
         try std.testing.expectEqualStrings(present_wait_zone, rows[1].object.get("name").?.string);
         try std.testing.expect(rows[1].object.get("wait").?.bool);
     }
+}
+
+test "a summary ranks zones by work, without the present waits inside them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{ present_wait_zone, "submit", "encode" };
+    const counters: [counter_names.len]u64 = @splat(0);
+    // submit is 10 us of which 9 us is the wait; encode is 4 us of real work.
+    const events = [_]Event{
+        .{ .start_ns = 1_000, .end_ns = 11_000, .name = 1 },
+        .{ .start_ns = 2_000, .end_ns = 11_000, .name = 0, .depth = 1 },
+        .{ .start_ns = 12_000, .end_ns = 16_000, .name = 2 },
+    };
+    var encoded: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&encoded.writer, &threads, &names, 1);
+    try writeFrame(&encoded.writer, .{ .index = 0, .start_ns = 1_000, .counters = counters, .events = &events });
+    const profile = try decode(a, encoded.written());
+    var out: std.Io.Writer.Allocating = .init(a);
+    try writeSummary(a, &profile, null, &out.writer);
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    try std.testing.expectEqual(@as(i64, 3), json.object.get("version").?.integer);
+    const rows = json.object.get("zones_by_total").?.array.items;
+    try std.testing.expectEqualStrings("encode", rows[0].object.get("name").?.string);
+    try std.testing.expectEqual(@as(i64, 4_000), rows[0].object.get("work_total_ns").?.integer);
+    try std.testing.expectEqualStrings("submit", rows[1].object.get("name").?.string);
+    try std.testing.expectEqual(@as(i64, 10_000), rows[1].object.get("inclusive_total_ns").?.integer);
+    try std.testing.expectEqual(@as(i64, 1_000), rows[1].object.get("work_total_ns").?.integer);
+    try std.testing.expectEqualStrings(present_wait_zone, rows[2].object.get("name").?.string);
+    try std.testing.expectEqual(@as(i64, 0), rows[2].object.get("work_total_ns").?.integer);
 }

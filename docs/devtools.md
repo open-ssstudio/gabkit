@@ -158,9 +158,11 @@ via the same `Agent.Spec` as the scene editor. `set` maps to `tune.set`, which a
 
 Open **Profiler** to view recent frame times. Click a column to pin its frame, or select **Follow latest** to
 resume following the newest one. The selected frame shows a per-thread timeline, a table ordered by exclusive zone
-time, render counters, memory allocation activity and the submit-to-fence GPU estimate (`GPU~`). The headline shows the frame
-time, then, in milliseconds, **Work** (CPU time without the vsync wait) and **Wait** (the time the drawer blocked in the swapchain acquire and
-the presenting submit, zone `host.present.wait`); the wait is idle time, so the table leaves it out. Hover a timeline zone for
+time, render counters, memory allocation activity and the submit-to-fence GPU estimate (`GPU~`). The headline shows the frame's
+delivered time (the next frame's `frame_ns`; the newest frame shows its callback span, marked `(span)`), then, in milliseconds,
+**Work** (CPU time without the wait; it includes FENCE, the GPU-sync and slot-reuse fence waits) and **Wait** (time blocked in
+the swapchain acquire or the presenting submit: vsync, compositor or GPU back-pressure, zone `host.present.wait`); the wait is
+idle time, so the table leaves it out. Read `GPU~` next to Wait to tell a GPU-bound frame from an idle one. Hover a timeline zone for
 its name and duration. Scroll the timeline if there are more lanes than fit.
 
 The spike threshold controls the line on the chart, **Arm spike** and **Pause on spike**. **Capture 120** writes a

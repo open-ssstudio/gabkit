@@ -176,10 +176,16 @@ pub const Tab = if (profiler.enabled) struct {
             return tab.plot[0..tab.plot_count];
         }
         const frame = &tab.snapshot.frame;
-        try write(screen, find(screen, "Selected"), "Frame {d}{s}   {d:.2} ms   Work {d:.2}   Wait {d:.2}   GPU~ {d:.2}", .{
+        // `frame_ns` times the frame before, so this frame's delivered time is the next frame's. The newest one has no next
+        // frame yet (and an old pinned one may have left the history): show its callback span instead.
+        const age = if (latest) |newest| newest.index -| frame.index else std.math.maxInt(u64);
+        const exact = age > 0 and age < profiler.global.count();
+        const delivered = if (exact) profiler.global.deliveredNs(@intCast(age)) else frame.cpu_ns +| frame.present_wait_ns;
+        try write(screen, find(screen, "Selected"), "Frame {d}{s}   {d:.2} ms{s}   Work {d:.2}   Wait {d:.2}   GPU~ {d:.2}", .{
             frame.index,
             if (tab.pinned) " pinned" else "",
-            profiler.ms(frame.frame_ns),
+            profiler.ms(delivered),
+            if (exact) "" else " (span)",
             profiler.ms(frame.cpu_ns),
             profiler.ms(frame.present_wait_ns),
             profiler.ms(frame.gpu_ns),
@@ -202,12 +208,12 @@ pub const Tab = if (profiler.enabled) struct {
         tab.graph_count = count;
         if (count == 0) return;
         var top = tab.threshold_ms * 1.2;
-        for (0..count) |i| top = @max(top, profiler.ms(profiler.global.recent(i).?.frame_ns));
+        for (0..count) |i| top = @max(top, profiler.ms(profiler.global.deliveredNs(i)));
         const step = graph.w / asFloat(count);
         for (0..count) |i| {
             const sample = profiler.global.recent(count - 1 - i).?;
             tab.graph_indices[i] = sample.index;
-            const ms = profiler.ms(sample.frame_ns);
+            const ms = profiler.ms(profiler.global.deliveredNs(count - 1 - i));
             const h: f32 = @max(1, graph.h * @as(f32, @floatCast(ms / top)));
             const selected = tab.has_frame and tab.snapshot.frame.index == sample.index;
             tab.solid(.{ .x = graph.x + step * asFloat(i), .y = graph.y + graph.h - h, .w = @max(1, step - 1), .h = h }, if (selected) ui.draw.Color.white else if (ms > tab.threshold_ms) warm else accent);

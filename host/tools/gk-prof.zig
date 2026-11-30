@@ -180,3 +180,46 @@ test "diff compares version 2 horde capture counters" {
     try std.testing.expectEqualStrings("shadow_segments_dropped", largest.name);
     try std.testing.expectEqual(@as(?f64, 4), largest.delta);
 }
+
+test "diff of a version 2 capture against a version 3 capture of the same frames reports no false cpu change" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const baseline = try capture.decode(a, @embedFile("horde.gkprof"));
+    try std.testing.expectEqual(@as(u16, 2), baseline.version);
+    const cpu = comptime counterIndex("cpu_ns");
+    const wait = comptime counterIndex("present_wait_ns");
+
+    // The same frames as a version 3 file: 40% of each callback span moves from cpu_ns into present_wait_ns.
+    var encoded: std.Io.Writer.Allocating = .init(a);
+    try capture.writeHeader(&encoded.writer, baseline.threads, baseline.names, baseline.frames.len);
+    for (baseline.frames) |frame| {
+        var v3 = frame;
+        v3.counters[wait] = frame.counters[cpu] * 2 / 5;
+        v3.counters[cpu] = frame.counters[cpu] - v3.counters[wait];
+        try capture.writeFrame(&encoded.writer, v3);
+    }
+    const candidate = try capture.decode(a, encoded.written());
+    try std.testing.expectEqual(@as(u16, 3), candidate.version);
+
+    for ([_]struct { *const capture.Profile, *const capture.Profile }{ .{ &baseline, &candidate }, .{ &candidate, &baseline } }) |pair| {
+        const report = try capture.compare(a, pair[0], pair[1]);
+        try std.testing.expect(report.cpu_normalised);
+        for (report.counters) |row| {
+            if (std.mem.eql(u8, row.name, "cpu_ns")) try std.testing.expectEqual(@as(?f64, 0), row.delta);
+        }
+        var out: std.Io.Writer.Allocating = .init(a);
+        try capture.writeDiff(a, pair[0], pair[1], &out.writer);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"baseline_version\":") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"note\":") != null);
+    }
+    const same = try capture.compare(a, &baseline, &baseline);
+    try std.testing.expect(!same.cpu_normalised);
+}
+
+fn counterIndex(comptime name: []const u8) usize {
+    inline for (capture.counter_names, 0..) |counter, i| {
+        if (comptime std.mem.eql(u8, name, counter)) return i;
+    }
+    @compileError("unknown counter: " ++ name);
+}
