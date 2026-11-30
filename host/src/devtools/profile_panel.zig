@@ -50,7 +50,7 @@ const pick_tint = "#6AA5F2";
 const graph_pool = history_count + 1;
 /// The lane separators and one bar per timeline event: the whole worst case, nothing is dropped.
 const lanes_pool = rows + timeline.max_events;
-/// Expanded or collapsed rows the user toggled, by name path; the oldest toggle is forgotten past this.
+/// Expanded or collapsed rows the user toggled, by name path; the least recently toggled is forgotten past this.
 const expansion_slots = 256;
 
 const Snapshot = struct {
@@ -123,9 +123,9 @@ pub const Tab = if (profiler.enabled) struct {
     flat_len: usize = 0,
     /// The hottest path (by work, wait left out): expanded by default.
     hot: std.StaticBitSet(call_tree.capacity) = .empty,
+    /// The toggles, the most recent last.
     expansions: [expansion_slots]Expansion = undefined,
     expansions_len: usize = 0,
-    expansions_next: usize = 0,
     tree_offset: usize = 0,
     /// Bumped by a toggle, so `due` draws again.
     tree_version: u32 = 0,
@@ -205,6 +205,11 @@ pub const Tab = if (profiler.enabled) struct {
     /// The plotted rectangles in canvas pixels, for tests.
     pub fn plotRects(tab: *const Tab) [2]Rect {
         return .{ tab.graphRect(), tab.lanesRect() };
+    }
+
+    /// The thread labels' and the shown call tree rows' rectangles in canvas pixels, for tests.
+    pub fn treeRects(tab: *const Tab) [2]Rect {
+        return .{ tab.threadsRect(), tab.treeRect() };
     }
 
     pub fn bind(tab: *Tab, screen: *ui.Screen) !void {
@@ -336,11 +341,12 @@ pub const Tab = if (profiler.enabled) struct {
 
     pub fn wheel(tab: *Tab, x: f32, y: f32, dy: f32) bool {
         if (contains(tab.treeRect(), x, y)) {
-            if (dy < 0) tab.tree_offset += 3 else tab.tree_offset -|= 3;
+            // `dy` is positive for wheel down here, as for the console and the Tunables grid: later rows.
+            if (dy > 0) tab.tree_offset = @min(tab.tree_offset + 3, tab.flat_len -| tab.visibleRows()) else tab.tree_offset -|= 3;
             return true;
         }
         if (!contains(tab.lanesRect(), x, y)) return false;
-        if (dy < 0) tab.lane_offset += 1 else tab.lane_offset -|= 1;
+        if (dy > 0) tab.lane_offset += 1 else tab.lane_offset -|= 1;
         return true;
     }
 
@@ -363,18 +369,17 @@ pub const Tab = if (profiler.enabled) struct {
         const path = tab.tree.nodes[node].path;
         const open = !tab.expanded(node);
         tab.tree_version +%= 1;
-        for (tab.expansions[0..tab.expansions_len]) |*e| if (e.path == path) {
-            e.open = open;
-            return;
-        };
-        const slot = if (tab.expansions_len < expansion_slots) slot: {
-            tab.expansions_len += 1;
-            break :slot tab.expansions_len - 1;
-        } else slot: {
-            defer tab.expansions_next = (tab.expansions_next + 1) % expansion_slots;
-            break :slot tab.expansions_next;
-        };
-        tab.expansions[slot] = .{ .path = path, .open = open };
+        // A toggled path moves to the end; a full list forgets its first, the least recently toggled.
+        const len = tab.expansions_len;
+        const drop: ?usize = for (tab.expansions[0..len], 0..) |e, i| {
+            if (e.path == path) break i;
+        } else if (len == expansion_slots) 0 else null;
+        if (drop) |i| {
+            std.mem.copyForwards(Expansion, tab.expansions[i .. len - 1], tab.expansions[i + 1 .. len]);
+            tab.expansions_len -= 1;
+        }
+        tab.expansions[tab.expansions_len] = .{ .path = path, .open = open };
+        tab.expansions_len += 1;
     }
 
     /// Writes the labels, the plots' rect lists and the call tree rows. Nothing allocates: the bars and the rows live
@@ -652,4 +657,32 @@ fn label(screen: *ui.Screen, id: Id, text: []const u8) !void {
 fn write(screen: *ui.Screen, id: Id, comptime fmt: []const u8, args: anytype) !void {
     var buffer: [160]u8 = undefined;
     try label(screen, id, std.fmt.bufPrint(&buffer, fmt, args) catch "");
+}
+
+test "devtools panel call tree expansions forget the least recently toggled path, not a repeated one" {
+    if (profiler.enabled) {
+        const tab = try std.testing.allocator.create(Tab);
+        defer std.testing.allocator.destroy(tab);
+        tab.* = .{};
+        const count = expansion_slots + 2;
+        tab.tree.len = count;
+        // Deep rows off the hottest path: collapsed until toggled.
+        for (tab.tree.nodes[0..count], 0..) |*n, i| n.* = .{ .name = @intCast(i), .depth = 5, .path = i + 1 };
+        for (0..expansion_slots) |i| tab.toggle(@intCast(i));
+        try std.testing.expectEqual(expansion_slots, tab.expansions_len);
+        // Toggling row 0 again closes it and makes it the most recent: the next new path forgets row 1 instead.
+        tab.toggle(0);
+        try std.testing.expect(!tab.expanded(0));
+        tab.toggle(expansion_slots);
+        try std.testing.expectEqual(expansion_slots, tab.expansions_len);
+        try std.testing.expect(tab.expanded(expansion_slots));
+        try std.testing.expect(!tab.expanded(1));
+        try std.testing.expect(tab.expanded(2));
+        tab.toggle(0);
+        try std.testing.expect(tab.expanded(0));
+        tab.toggle(expansion_slots + 1);
+        try std.testing.expect(!tab.expanded(2));
+        try std.testing.expect(tab.expanded(0) and tab.expanded(3));
+        for (tab.expansions[0..tab.expansions_len], 0..) |e, i| for (tab.expansions[0..i]) |o| try std.testing.expect(o.path != e.path);
+    }
 }
