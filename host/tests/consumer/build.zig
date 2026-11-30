@@ -32,7 +32,9 @@ pub fn build(b: *std.Build) void {
         const fixture = b.addInstallFileWithDir(b.path("assets/fixture/message.txt"), .bin, "fixture/message.txt");
         b.getInstallStep().dependOn(&fixture.step);
         // The dev binary lives in `game.dev_bin`, so its copy of the file sits beside it.
-        game.dev_build.dependOn(&b.addInstallFileWithDir(b.path("assets/fixture/message.txt"), game.dev_bin, "fixture/message.txt").step);
+        const dev_fixture = b.addInstallFileWithDir(b.path("assets/fixture/message.txt"), game.dev_bin, "fixture/message.txt");
+        dev_fixture.step.dependOn(game.marker); // it reads a file the edits change: the marker stamps first
+        game.dev_build.dependOn(&dev_fixture.step);
         b.installArtifact(game.release);
     }
 

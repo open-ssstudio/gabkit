@@ -189,14 +189,17 @@ vendor or fork GabKit code into a game.
   each successful build (the old game keeps running after a failed one) and writes `.gk-dev/status.zon`:
   `.{ .build, .ok, .errors = .{ .{ .file, .line, .column, .message } }, .bin, .finished, .started, .building }` (`.finished`
   and `.started` are wall-clock ns; `.started` is a lower bound of the start of the build the result belongs to).
-- **Your compile check is a build that started after your last save:** note `save_time` (`date +%s%N`) after the batch of
-  edits, then wait for `.started > save_time` and `.building == false`, then read `.ok` and `.errors`. A build running when
-  you saved never qualifies: a build-start marker step stamps `.started` before the build reads any file, in every
-  directory under the game's build root, `host/`, the GabKit core root and the dev executable's module trees. If `.started`
-  never passes the save, the edit was outside those roots or in a directory created since the last configure: `touch
-  build.zig` (never trust an older status). Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from nothing when an
-  incremental build looks wrong; arguments after a second `--` go to the game. Stop the watcher by PID when you finish.
-  Details: `docs/dev-loop.md`.
+- **Your compile check is a build that started after your last save:** after the batch of edits run
+  `.gk-dev/gk-dev wait FILE...` with every file you wrote (`--timeout SECONDS`, default 120). It computes `save_time` = the
+  newest file modification time + 10 ms (never `date` in a later call: that is after the build that has your edit), waits for
+  `.started > save_time` and `.building == false` in the status, and prints `{"ok","build","errors"}`; exit 0 ok, 1 build
+  failed, 2 timeout. A build running when you saved never qualifies: a build-start marker the build prints stamps `.started`
+  before any step reads a source, for every directory under the game's build root, `host/`, the GabKit core root and the
+  dev executable's module trees. On a timeout the edit was outside those roots, in a directory created since the last
+  configure, or the watcher is down or busy: never trust an older status (there is no touch-`build.zig` fallback). A step you
+  add to `game.dev_build` that reads files must `dependOn(game.marker)`. Do not run one-shot `zig build` for the dev
+  profile. `zig build dev -- --clean` restarts from nothing when an incremental build looks wrong; arguments after a second
+  `--` go to the game. Stop the watcher by PID when you finish. Details: `docs/dev-loop.md`.
 
 ## Verify in the game
 

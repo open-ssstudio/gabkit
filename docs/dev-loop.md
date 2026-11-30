@@ -32,6 +32,7 @@ pub fn build(b: *std.Build) void {
     const assets = b.addInstallFileWithDir(b.path("assets/message.txt"), .bin, "message.txt");
     b.getInstallStep().dependOn(&assets.step);
     const dev_assets = b.addInstallFileWithDir(b.path("assets/message.txt"), game.dev_bin, "message.txt");
+    dev_assets.step.dependOn(game.marker); // it reads a file the edits change: see "The build-start marker"
     game.dev_build.dependOn(&dev_assets.step);
 }
 
@@ -81,19 +82,25 @@ zig build dev -- --clean -- ARGS   # arguments after the second `--` go to the g
 (`-fno-incremental` on targets without Zig's own backend). The flags are fixed in the wrapper, not options of yours. The
 watcher:
 
-1. Reads the nested build's output. Every rebuild ends with a `Build Summary:` line; the errors printed before it are
-   parsed into the status file. The nested zig prints nothing when a build starts, so the start comes from the build-start
-   marker instead (see "The build-start marker").
+1. Reads the nested build's output on one pipe, from one thread. Every rebuild ends with a `Build Summary:` line; the errors
+   printed before it are parsed into the status file. The nested zig prints nothing when a build starts, so the start comes
+   from the build-start marker, a line the build itself prints on the same pipe (see "The build-start marker").
 2. Writes `.gk-dev/status.zon` for each build, atomically (a temporary file, then a rename), after saving the build
    counter to `.gk-dev/build`.
-3. On a successful build, stops the running game (SIGTERM, then SIGKILL after 1.5 s) and starts the new binary in the
-   build root with the game arguments. The first success only starts it. On a failed build the old game keeps running.
-   If the status cannot be written the failure is logged and the game is relaunched anyway.
+3. On a successful build that changed the installed game binary (inode, size or modification time), stops the running game
+   (SIGTERM, then SIGKILL after 1.5 s) and starts the new binary in the build root with the game arguments. The first
+   success only starts it. On a failed build, or a successful one that left the binary as it was, the game keeps running.
+   The restart runs on the watcher's main thread, within 10 ms of the build ending plus the compare of the binary (60 ms), so the next build is published while the
+   old game is still stopping. If the status cannot be written the failure is logged and the game is relaunched anyway.
+   The whole checkout is watched (see "Watched roots"), so a write anywhere in it starts a build, which is cheap; only a
+   changed binary relaunches the game.
 4. Keeps one watcher per build root: a second `zig build dev` there exits with a message. The lock is released when the
    watcher dies, however it dies.
 5. Polls the mtimes of `build.zig` and `build.zig.zon` while the nested zig runs (every 200 ms). Zig's `--watch` does not
    reconfigure when they change, so a change stops the nested zig (SIGTERM to its process group, SIGKILL after 3 s) and
-   starts it again, which reconfigures and builds with the new file; that build gets its own number.
+   starts it again, which reconfigures and builds with the new file; that build gets its own number. The watcher publishes
+   `.building = true` when it sees the change and stamps the restarted build's start just before it spawns the new nested zig,
+   after the old one and its reader are gone.
 
 The dev profile has its own cache (`.gk-dev/cache`), so a watcher never contends for cache locks with another
 `zig build` in the same tree. The first start compiles SDL, FreeType and HarfBuzz for Debug once, which takes a minute.
@@ -106,9 +113,9 @@ A retry that fails with the same message is not reported as a new build; a build
 
 The nested zig and the game each run in their own process group, and `gk-dev` stops groups, so a compile server or a
 helper the game forked goes with them. SIGINT, SIGTERM and SIGHUP (and, on Linux, the death of the parent `zig build`)
-only set a flag; the main loop sees it within 200 ms and shuts down in order: SIGTERM to the game's group (SIGKILL after
+only set a flag; the main loop sees it within 10 ms (after a game restart or a stop of the nested zig in progress) and shuts down in order: SIGTERM to the game's group (SIGKILL after
 3 s, so a game that ignores SIGTERM does not survive), then to the nested zig's group (SIGKILL after 3 s), then the
-lock-file records are emptied and `gk-dev` exits. The shutdown waits for a game spawn in progress, so no child is ever
+lock-file records are emptied and `gk-dev` exits. The main loop is the only thread that starts or stops a game, so the shutdown never overlaps a spawn: no child is ever
 left unrecorded, and no game starts after it. (The signals are not blocked around spawns: a child inherits the signal
 mask through exec and would then ignore SIGTERM.)
 
@@ -131,6 +138,9 @@ keeps counting up across clean restarts.
 
 ### `.gk-dev/status.zon`
 
+Written by the watcher; next to it the watcher keeps `.gk-dev/gk-dev`, a link to its own executable that serves `gk-dev wait` (see
+"The agent rule").
+
 ```zig
 .{
     .build = 12,
@@ -152,73 +162,102 @@ keeps counting up across clean restarts.
 | `.errors` | One entry per `error:` line, in print order (at most 64). A location-less error has `.file = ""` and zeros. Notes and source excerpts are not included. Paths are as the compiler printed them, relative to the build root for the game's own files |
 | `.bin` | The dev binary's absolute path. After a failed build it is the last good binary, if any |
 | `.finished` | When the watcher saw the build end: nanoseconds of wall clock since the Unix epoch |
-| `.started` | A lower bound, in the same clock, of the start of the build that `.ok` and `.errors` belong to; it only grows. While `.building` is true it is the start of the build in flight |
-| `.building` | A build is in flight: its marker (or a restart of the nested zig) was seen and its summary has not. Then `.build`, `.ok`, `.errors` and `.finished` are still those of the previous build (after a watcher start: `.ok = false`, no errors, `.finished = 0`) |
+| `.started` | A lower bound, in the same clock, of the start of the build that `.ok` and `.errors` belong to. It changes only together with a result (never while `.building`), to that build's marker, or to the spawn of the nested zig for a build that ran none; a result with no marker at all leaves it as it was |
+| `.building` | A build is in flight: the nested zig was started or its marker was seen, and its summary was not. Then `.build`, `.ok`, `.errors`, `.finished` and `.started` are still those of the previous build (after a watcher start: `.ok = false`, no errors, `.finished = 0`, `.started` = the watcher's start) |
 
-The file is local only. A watcher does not delete it at startup: after a restart it shows `.building = true` and a fresh `.started` until the
+The file is local only. A watcher does not delete it at startup: after a restart it shows `.building = true` until the
 first build finishes, so `.started` and `.building` (not the file's existence) say how fresh it is.
 
 ## The build-start marker
 
 `zig build --watch` prints nothing when a rebuild begins (Zig 0.17.1: its progress pipe is not passed through, and `--watch`
 excludes the build-server protocol), so the dev profile adds the start itself. `addGame` builds the helper
-`tools/gk-dev-mark.zig` and runs it as a step that every step on the way to the dev binary depends on, the game's and the
-engine's, so none of them reads a source before it ran. The step writes `SEQUENCE NANOSECONDS` (wall clock) to
-`.gk-dev/build-started` through a temporary file and a rename. It re-runs whenever anything in its watched directories
-changes, and the watcher publishes what it reads as `.started` and `.building` within 25 ms.
+`tools/gk-dev-mark.zig` and runs it as a step (`game.marker`) that every step on the way to the dev binary depends on, so none
+of them reads a source before it ran. The step prints `gk-dev-mark NANOSECONDS` (wall clock) on stderr, which it inherits, so the line
+reaches the watcher on the same pipe as the nested zig's errors and `Build Summary:` lines, in the order the builds ran: a
+marker belongs to the next summary, and a summary with no marker since the previous one is a build that ran none. There is no marker
+file and nothing to poll.
 
-The marker stamps before any input of that build is read, so `.started` is never later than the true start. An edit that
-fires no marker leaves `.started` where it was, and the agent rule below then waits instead of reading the wrong build.
+The marker prints only when the environment variable `GK_DEV_MARK` equals the state directory it was built for (`.gk-dev` of its
+game); the watcher sets it for the nested zig and nothing else does. A one-shot `zig build dev-build` from another shell, or the
+marker of another game of the same `build.zig` (or of another checkout sharing a host step), prints nothing and never moves
+`.started`. The step stays `has_side_effects`, so it is never skipped as cached.
+
+**Which steps depend on it.** Zig 0.17.1 adds the edges between a compile step and the steps that generate files of its module
+graph (root sources, include and library paths, C sources, linked objects) only while it serializes the build, after `build()`
+returned. `addGame` makes them explicit first (`addModuleStepDependencies` in `host/build.zig`, a copy of Zig's
+`createModuleDependenciesForStep`), then walks everything that leads to the dev binary and makes each step but the top-level
+step depend on the marker: every compile (the game, SDL, FreeType, HarfBuzz, `gk_ui_text_native`, `ui-bake`), `translate-c`, the
+`options` and `WriteFile` steps, the `ui-bake` run and the install. `zig build dev-build --summary all` shows it: each of those has a
+`run exe gk-dev-mark` beneath it (a repeat is folded into "reused dependencies").
+
+A step you add **after** `addGame` returns is not in that walk. If it reads a file that the dev build reads (an asset install, a
+generator), call `step.dependOn(game.marker)`; otherwise it can read an edit before the marker stamps, and the agent rule can
+pair that edit with an earlier build. Edits to `build.zig` itself are the watcher's job (below).
 
 **Watched roots.** Every directory below these roots, found at configure time:
 
 - the game's build root (where `zig build dev` runs),
 - the host package root (`host/`),
 - the GabKit core root (the host's parent directory), and
-- the module tree (the directory of the root source file) of every module in the dev executable's import graph, wherever it
-  lives.
+- the module tree (the directory of the root source file) of every module of every compile step leading to the dev binary,
+  wherever it lives.
 
-Not watched: `.git`, `.zig-cache`, `zig-cache`, `zig-out`, `zig-pkg`, `node_modules`, `.gk-dev*` (the watcher's own state),
-`docs` and `artifacts` (no module root is below them; agents write there constantly), and fetched packages in Zig's global
-cache (immutable by hash). Plus `build.zig` and `build.zig.zon`: the watcher polls them, restarts the nested zig and stamps
-`.started` at that moment, since the restarted build may run no marker.
+Not watched: `.git`, `.zig-cache`, `zig-cache`, `zig-out`, `zig-pkg`, `node_modules` and `.gk-dev*` (the watcher's own state) at any
+depth; `docs` and `artifacts` only directly below a root (no module root is below them; agents write there constantly); and
+fetched packages (below the project's `zig-pkg/`, immutable by hash). Plus `build.zig` and `build.zig.zon`: the watcher polls them,
+restarts the nested zig, and stamps the new build's start when it spawns it.
 
 Zig 0.17.1 watches a directory non-recursively and has no custom steps, so the marker is a Run step whose inputs are one
 directory input per watched directory (an `Options` path-directory input each); any entry added, removed or changed in a
-watched directory re-runs it. The marker step is `has_side_effects`, so it is never skipped as cached.
+watched directory re-runs it. The checkout is watched as a whole, so a write by anything (a scratch file in `tools/`, a game
+saving into the tree) starts a build, which is cheap, but only a changed game binary relaunches the game. Keep runtime files
+(saves, logs) under `.gk-dev` or outside the roots anyway.
 
-**Known gaps** (each makes `.started` stay low, so the agent rule waits; none makes it read the wrong build):
+**Known gaps** (each leaves `.started` low, so the agent rule waits or times out; none makes it read a build that lacks the edit):
 
 - A directory created after the last configure is not watched until `build.zig` changes: edits of files inside it fire no
-  marker (creating it does, in its parent). `touch build.zig` reconfigures.
+  marker (creating it does, in its parent). Reconfigure by editing `build.zig`, or restart the watcher.
 - An edit outside the roots, or in an excluded directory, that the build still reads (an `@embedFile` or a build step input
   from another checkout) fires no marker. Zig only lets a module import below its root source file's directory, so source
   files stay inside the module trees; a build step reading a file outside them is the case.
-- Writes inside a watched directory by anything, including the game, rebuild and relaunch it. Keep runtime files (saves,
-  logs) under `.gk-dev` or outside the roots.
-- A build that ran no marker, and whose end the watcher reads after the next build's marker already appeared, can take that
-  marker as its own. That needs a build with no marker followed by a build starting before the watcher reads the previous summary
-  line.
 
 The marker costs nothing the build was not doing: see "Marker overhead" at the end of the Platforms section for the measurement.
 
 ## The agent rule
 
-Run one watcher per worktree (`zig build dev` in its own terminal or background process). After a batch of edits:
+Run one watcher per worktree (`zig build dev` in its own terminal or background process). After a batch of edits, call
 
-1. Note the time of your last save, `save_time` (wall clock, nanoseconds since the epoch, as `date +%s%N`).
-2. Poll `.gk-dev/status.zon` until `.started > save_time` and `.building == false`: the build that finished began after your
-   save, so it saw your edit. A build that was running when you saved has a `.started` at or below `save_time` and is never
-   taken for the answer; the rebuild for your edit fires a later marker.
-3. Read `.ok` and `.errors` of that status.
+```sh
+.gk-dev/gk-dev wait FILE...        # every file you wrote, created or deleted; --timeout SECONDS (default 120)
+```
 
-If `.started` does not pass `save_time` within a few seconds (about three times the usual rebuild), the edit was outside the
-watched roots (see the gaps above) or the watcher is down: do not trust an older status; touch `build.zig` or restart the
-watcher.
+The watcher links itself there. `wait` takes `save_time` = the newest modification time of the files plus 10 ms (a file that is
+gone counts by its directory), polls `.gk-dev/status.zon` until `.started > save_time and .building == false`, and prints
+`{"ok":true,"build":13,"errors":[],"started":...,"finished":...,"save_time":...}` (exit 0), the same with `"ok":false` and the
+compiler's errors (exit 1), or `{"timeout":true,"build":..,"building":..,"started":..,"save_time":..}` after the timeout (exit 2).
+The file times, not the clock of your next command, decide `save_time`: a later `date` would be after the build that has your
+edit and the rule would never be met. By hand, the same is
 
-Do not run one-shot `zig build` for the dev profile. Never edit while the watcher is down and trust an old status. The
-game's `--gk-listen` live control (`gk-ctl`) works on the relaunched game as before; pass the arguments after the
-second `--`.
+```sh
+save=$(( $(stat -c %.9Y FILE... | tr -d . | sort -n | tail -1) + 10000000 ))   # ns; or date -r FILE +%s%N
+# then wait for .started > $save and .building = false in .gk-dev/status.zon
+```
+
+Why it is sound: `.started` changes only together with a result, to a lower bound of the start of the build that produced it
+(the marker of that build, which ran before the build read any source, or, for a restarted nested zig, the instant it was
+spawned). A build whose `.started` is above the newest save began after your edit was on disk, so it read it. A build that
+was running when you saved has a `.started` at or below it and is never taken for the answer, and a build that ran no marker
+keeps the old `.started`. File times come from a coarse kernel clock that can lag the wall clock by up to 10 ms: the margin
+covers that.
+
+If `wait` times out (exit 2) the edit was outside the watched roots (see the gaps above), or the watcher is down or busy
+with a long build (`"building":true`): do not trust an older status. Look at the watcher output, extend `--timeout`, or restart
+the watcher. There is no touch-`build.zig` fallback: editing `build.zig` is itself a build that `wait` answers.
+
+Do not run one-shot `zig build` for the dev profile (it would also pay the full cold build in another cache). Never edit while
+the watcher is down and trust an old status. The game's `--gk-listen` live control (`gk-ctl`) works on the relaunched game as
+before; pass the arguments after the second `--`.
 
 ## Platforms
 
@@ -237,11 +276,12 @@ state: 25 s on the consumer fixture at that load. The first `zig build dev` of a
 empty incremental state (15 to 60 s; a clean start also recompiles SDL and the text libraries, a few minutes under load).
 The dev binary is large (about 400 MB with debug info) and is copied into `.gk-dev/out` on every build.
 
-Marker overhead, same fixture (Linux x86_64, machine at load 11 to 21, 4 comment-only edits of a game, host and core file):
-the marker process takes 4.6 ms (median of 50 runs, 6.6 ms at p90: spawn, one read, one write and a rename). A whole build
-from the marker's stamp to the watcher's status, including the marker and the re-check of every step that depends on it, took
-21 to 26 ms, and the status followed the save by 80 to 93 ms (0.10 s median before the marker existed, at a similar load), so
-the marker adds no measurable time over that noise. The 20 ms budget holds with room.
+Marker overhead (Linux x86_64, the consumer fixture, machine at load 5 to 20): the marker is a process that reads one environment
+variable and writes one line; the helper took 4.6 ms (median of 50 runs) when it also read and wrote a file. A game edit
+reached `.started` 0.05 to 0.14 s after the save (Zig's own change debounce) and `.finished` 0.19 s (a scratch file) to 1.1 s
+(the first edit after a restart of the watcher) after the save. Nothing polls: the marker line and the summary arrive on the pipe. A relaunch decision
+reads the installed binary once: hashing the 400 MB Debug binary takes 60 ms (the watcher is built ReleaseSafe; Debug would take 1.1 s), on
+the watcher's main thread, while the next build can already be published.
 Only Linux x86_64 was measured. On Windows a running exe cannot be replaced, so the watcher starts every build from its own
 copy, `.gk-dev/run/NAME-<build>.exe`, deletes the copy when that game exits and clears the folder at startup, so the
 install target is never the running image. It ends the game with TerminateProcess (no SIGTERM grace period) and has no

@@ -1396,6 +1396,10 @@ pub const Game = struct {
     /// What `zig build dev` rebuilds on every edit: the dev binary under the watcher's prefix (`.gk-dev/out`). Make files the
     /// running game reads beside its binary depend on this step and install into `dev_bin`.
     dev_build: *std.Build.Step,
+    /// The build-start marker (docs/dev-loop.md "The build-start marker"). Every step the game's graph had when `addGame` returned
+    /// already depends on it. A step you add afterwards that reads a file the dev build reads (an asset install, a generator) must
+    /// `dependOn(game.marker)`, or an agent's compile check can pair its edit with a build that read the file earlier.
+    marker: *std.Build.Step,
     /// Where the dev profile installs its binary, under the install prefix. It is not `.bin`, so a one-shot `dev-build` never
     /// overwrites the release binary.
     dev_bin: std.Build.InstallDir = .{ .custom = "dev/bin" },
@@ -1439,41 +1443,89 @@ fn moduleRootDir(module: *std.Build.Module) ?[]const u8 {
 }
 
 /// Directories never watched: caches, installs, fetched packages (immutable by hash) and the watcher's own state.
-/// `docs` and `artifacts` are not build inputs by construction (no module root is under them) and agents write there constantly.
 fn skipWatchDir(name: []const u8) bool {
-    for ([_][]const u8{ ".git", ".zig-cache", "zig-cache", "zig-out", "zig-pkg", "node_modules", "docs", "artifacts" }) |n| if (std.mem.eql(u8, name, n)) return true;
+    for ([_][]const u8{ ".git", ".zig-cache", "zig-cache", "zig-out", "zig-pkg", "node_modules" }) |n| if (std.mem.eql(u8, name, n)) return true;
     return std.mem.startsWith(u8, name, ".gk-dev");
 }
 
-fn collectWatchDirs(b: *std.Build, dir: []const u8, out: *std.StringArrayHashMapUnmanaged(void)) void {
+/// `docs` and `artifacts` directly below a watched root (a build root, the host or core root, a module tree) are not build inputs
+/// and agents write there constantly. A directory of that name deeper down is watched.
+fn skipRootChild(name: []const u8) bool {
+    return std.mem.eql(u8, name, "docs") or std.mem.eql(u8, name, "artifacts");
+}
+
+fn collectWatchDirs(b: *std.Build, dir: []const u8, out: *std.StringArrayHashMapUnmanaged(void), is_root: bool) void {
     const graph = b.graph;
-    // Fetched packages live in the global cache and never change in place.
-    if (std.mem.indexOf(u8, dir, "/zig/p/") != null) return;
+    // Fetched packages live in the project's `zig-pkg/` and never change in place (the name is their hash).
+    if (std.mem.indexOf(u8, dir, "/zig-pkg/") != null) return;
     if ((out.getOrPut(graph.arena, dir) catch @panic("out of memory")).found_existing) return;
     var handle = std.Io.Dir.cwd().openDir(graph.io, dir, .{ .iterate = true }) catch return;
     defer handle.close(graph.io);
     var it = handle.iterate();
     while (it.next(graph.io) catch return) |entry| {
-        if (entry.kind != .directory or skipWatchDir(entry.name)) continue;
-        collectWatchDirs(b, std.fs.path.join(graph.arena, &.{ dir, entry.name }) catch @panic("out of memory"), out);
+        if (entry.kind != .directory or skipWatchDir(entry.name) or (is_root and skipRootChild(entry.name))) continue;
+        collectWatchDirs(b, std.fs.path.join(graph.arena, &.{ dir, entry.name }) catch @panic("out of memory"), out, false);
+    }
+}
+
+/// What Zig 0.17.1 adds to a Compile step only while it serializes the build graph, after `build()` returned
+/// (`std/Build/Serialize.zig` `createModuleDependenciesForStep`): the step that generates each file of the step's module graph
+/// (root sources, include directories, library paths, C sources, linked objects and libraries). It is done here, at configure time,
+/// on the real step: the edges are the ones Zig adds later (`dependOn` and `addStepDependencies` ignore a repeat), and the walk in
+/// `addBuildMarker` can then see them. Keep in step with that function when Zig changes.
+fn addModuleStepDependencies(step: *std.Build.Step) void {
+    const compile = step.cast(std.Build.Step.Compile) orelse return;
+    for (compile.root_module.getGraph().modules) |mod| {
+        if (mod.root_source_file) |lp| lp.addStepDependencies(step);
+        for (mod.include_dirs.items) |include_dir| switch (include_dir) {
+            .path, .path_system, .path_after, .framework_path, .framework_path_system, .embed_path => |lp| lp.addStepDependencies(step),
+            .other_step => |other| {
+                other.getEmittedIncludeTree().addStepDependencies(step);
+                step.dependOn(&other.step);
+            },
+            .config_header_step => |other| step.dependOn(&other.step),
+        };
+        for (mod.lib_paths.items) |lp| lp.addStepDependencies(step);
+        for (mod.rpaths.items) |rpath| switch (rpath) {
+            .lazy_path => |lp| lp.addStepDependencies(step),
+            .special => {},
+        };
+        for (mod.link_objects.items) |link_object| switch (link_object) {
+            .static_path, .assembly_file => |lp| lp.addStepDependencies(step),
+            .other_step => |other| step.dependOn(&other.step),
+            .system_lib => {},
+            .c_source_file => |source| source.file.addStepDependencies(step),
+            .c_source_files => |source_files| source_files.root.addStepDependencies(step),
+            .win32_resource_file => |rc_source| {
+                rc_source.file.addStepDependencies(step);
+                for (rc_source.include_paths) |lp| lp.addStepDependencies(step);
+            },
+        };
     }
 }
 
 /// The build-start marker (docs/dev-loop.md "The agent rule"). A zig build in watch mode prints nothing when a rebuild begins, so the
-/// dev profile makes every step of the game that could read an edited file depend on a Run step of `tools/gk-dev-mark.zig`, which
-/// stamps the start into the state directory. That Run step re-runs whenever anything in the module trees of the game's import
-/// graph changes: Zig only lets a module import files below its root source file's directory, so those trees hold every source and
-/// `@embedFile` the dev binary can read. A superset of the compile's inputs only makes the marker fire more often, which is the safe
-/// direction. Zig 0.17.1 has no recursive directory watch for a Run step, so each directory is an `Options` path-directory input.
-fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, exe: *std.Build.Step.Compile, final: *std.Build.Step, state_name: []const u8) void {
+/// dev profile makes every step that leads to the dev binary (and so could read an edited file) depend on a Run step of
+/// `tools/gk-dev-mark.zig`, which prints the start on stderr. Only the watcher turns it on (`GK_DEV_MARK`, see `gk-dev-mark.zig`).
+/// The Run step re-runs whenever anything in the module trees of the game's import graph changes: Zig only lets a module import
+/// files below its root source file's directory, so those trees hold every source and `@embedFile` the dev binary can read. A
+/// superset of the compile's inputs only makes the marker fire more often, which is the safe direction. Zig 0.17.1 has no recursive
+/// directory watch for a Run step, so each directory is an `Options` path-directory input.
+///
+/// The walk covers the steps the game's graph has now, with the module-graph edges Zig would add later made explicit
+/// (`addModuleStepDependencies`). A step added afterwards (for example one installing a file beside the dev binary) is not in it:
+/// it must `dependOn` the returned step itself. Returns the marker.
+fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, final: *std.Build.Step, state_name: []const u8) *std.Build.Step {
     const arena = b.graph.arena;
-    // Every step that leads to the binary (the game's and the engine's), found before the marker's own steps exist: none may read a source before the marker stamps.
+    // Every step that leads to the binary (the game's and the engine's), found before the marker's own steps exist: none may read a
+    // source before the marker stamps.
     var readers: std.ArrayList(*std.Build.Step) = .empty;
     var seen_steps: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
     var stack: std.ArrayList(*std.Build.Step) = .empty;
     stack.append(arena, final) catch @panic("out of memory");
     while (stack.pop()) |step| {
         if ((seen_steps.getOrPut(arena, step) catch @panic("out of memory")).found_existing) continue;
+        addModuleStepDependencies(step);
         if (step.tag != .top_level) readers.append(arena, step) catch @panic("out of memory");
         for (step.dependencies.items) |dependency| stack.append(arena, dependency) catch @panic("out of memory");
     }
@@ -1482,16 +1534,13 @@ fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, exe: *std.Build
     // directory: `.gabkit = .{ .path = ".." }`), then every module tree of the import graph wherever it lives.
     var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
     const host_root = buildRootPath(dev_dep.builder);
-    collectWatchDirs(b, buildRootPath(b), &dirs);
-    collectWatchDirs(b, host_root, &dirs);
-    if (std.fs.path.dirname(host_root)) |core_root| collectWatchDirs(b, core_root, &dirs);
-    var seen_modules: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
-    var module_stack: std.ArrayList(*std.Build.Module) = .empty;
-    module_stack.append(arena, exe.root_module) catch @panic("out of memory");
-    while (module_stack.pop()) |module| {
-        if ((seen_modules.getOrPut(arena, module) catch @panic("out of memory")).found_existing) continue;
-        if (moduleRootDir(module)) |dir| collectWatchDirs(b, dir, &dirs);
-        for (module.import_table.values()) |imported| module_stack.append(arena, imported) catch @panic("out of memory");
+    collectWatchDirs(b, buildRootPath(b), &dirs, true);
+    collectWatchDirs(b, host_root, &dirs, true);
+    if (std.fs.path.dirname(host_root)) |core_root| collectWatchDirs(b, core_root, &dirs, true);
+    for (readers.items) |step| {
+        const compile = step.cast(std.Build.Step.Compile) orelse continue;
+        for (compile.root_module.getGraph().modules) |module|
+            if (moduleRootDir(module)) |dir| collectWatchDirs(b, dir, &dirs, true);
     }
 
     const inputs = b.addOptions();
@@ -1504,12 +1553,14 @@ fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, exe: *std.Build
         .optimize = .debug,
     }) });
     const marker = b.addRunArtifact(helper);
-    marker.addArg(std.fs.path.join(arena, &.{ buildRootPath(b), state_name, "build-started" }) catch @panic("out of memory"));
+    marker.addArg(std.fs.path.join(arena, &.{ buildRootPath(b), state_name }) catch @panic("out of memory"));
     marker.step.dependOn(&inputs.step);
-    // It always runs when it is in a rebuild; the directory inputs decide whether it is.
+    // It always runs when it is in a rebuild (the directory inputs decide whether it is), and it inherits stderr: the line it
+    // prints reaches the watcher on the pipe of the nested zig, in order with the build summaries.
     marker.has_side_effects = true;
-    exe.step.dependOn(&marker.step);
+    marker.stdio = .inherit;
     for (readers.items) |step| step.dependOn(&marker.step);
+    return &marker.step;
 }
 
 /// Adds the dev and release profiles of a desktop game and the steps `dev` (the watcher: rebuilds on save, relaunches the game,
@@ -1547,14 +1598,14 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
         deps[i] = dep;
     }
     const dev_dep = deps[0];
-    var result: Game = .{ .dev = built[0], .release = built[1], .dev_dependency = deps[0], .release_dependency = deps[1], .dev_build = undefined };
+    var result: Game = .{ .dev = built[0], .release = built[1], .dev_dependency = deps[0], .release_dependency = deps[1], .dev_build = undefined, .marker = undefined };
 
     const dev_install = b.addInstallArtifact(built[0], .{ .dest_dir = .{ .override = result.dev_bin } });
     result.dev_build = b.step(b.fmt("{s}dev-build", .{options.step_prefix}), "What the dev step rebuilds: the dev profile, installed under dev/bin of the prefix");
     result.dev_build.dependOn(&dev_install.step);
     // Own state directory per prefix, so two games' caches, locks and statuses never mix.
     const state_name = if (options.step_prefix.len != 0) b.fmt(".gk-dev-{s}", .{std.mem.trimEnd(u8, options.step_prefix, "-")}) else ".gk-dev";
-    addBuildMarker(b, dev_dep, built[0], &dev_install.step, state_name);
+    result.marker = addBuildMarker(b, dev_dep, &dev_install.step, state_name);
 
     const release_step = b.step(b.fmt("{s}release", .{options.step_prefix}), "Build and install the release profile (LLVM ReleaseSafe)");
     release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
@@ -1562,7 +1613,8 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     const watcher = b.addExecutable(.{ .name = "gk-dev", .root_module = b.createModule(.{
         .root_source_file = dev_dep.path("tools/gk-dev.zig"),
         .target = b.graph.host,
-        .optimize = .debug,
+        // It hashes the game binary (400 MB with debug info) after every build: 60 ms in ReleaseSafe, over a second in Debug.
+        .optimize = .safe,
     }) });
     const run = b.addRunArtifact(watcher);
     run.addArg(b.graph.zig_exe);
