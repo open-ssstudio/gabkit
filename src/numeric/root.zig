@@ -1,6 +1,8 @@
-//! gk_numeric: stat store, resource store, big-number display, small formatters, struct merge.
+//! gk_numeric: stat store, resource store, big-number display, small formatters, struct merge, deterministic Vec2.
 
 pub const dmath = @import("dmath.zig");
+pub const vec2 = @import("vec2.zig");
+pub const Vec2 = vec2.Vec2;
 pub const stats = @import("stats.zig");
 pub const StatStore = stats.StatStore;
 pub const resources = @import("resources.zig");
@@ -16,6 +18,7 @@ pub const MergeStrategy = merge_mod.Strategy;
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = vec2;
     _ = stats;
     _ = resources;
     _ = bignum;
