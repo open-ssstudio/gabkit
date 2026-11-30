@@ -1406,6 +1406,100 @@ fn requireSingleHost(b: *std.Build, root: *std.Build.Module, host: *std.Build.Mo
     }
 }
 
+/// The absolute path of the directory holding `owner`'s build.zig (falls back to the path as given).
+fn buildRootPath(owner: *std.Build) []const u8 {
+    const graph = owner.graph;
+    const raw = owner.root.toString(graph.arena) catch @panic("out of memory");
+    return std.Io.Dir.cwd().realPathFileAlloc(graph.io, raw, graph.arena) catch raw;
+}
+
+/// The directory of a module's root source file, absolute; null for a generated or unresolvable root.
+fn moduleRootDir(module: *std.Build.Module) ?[]const u8 {
+    const lazy = module.root_source_file orelse return null;
+    const owner: *std.Build, const sub_path: []const u8 = switch (lazy) {
+        .src_path => |p| .{ p.owner, p.sub_path },
+        .dependency => |d| .{ d.dependency.builder, d.sub_path },
+        else => return null,
+    };
+    const arena = owner.graph.arena;
+    const file = std.fs.path.join(arena, &.{ buildRootPath(owner), sub_path }) catch @panic("out of memory");
+    return std.fs.path.dirname(file);
+}
+
+/// Directories never watched: caches, installs, fetched packages (immutable by hash) and the watcher's own state.
+/// `docs` and `artifacts` are not build inputs by construction (no module root is under them) and agents write there constantly.
+fn skipWatchDir(name: []const u8) bool {
+    for ([_][]const u8{ ".git", ".zig-cache", "zig-cache", "zig-out", "zig-pkg", "node_modules", "docs", "artifacts" }) |n| if (std.mem.eql(u8, name, n)) return true;
+    return std.mem.startsWith(u8, name, ".gk-dev");
+}
+
+fn collectWatchDirs(b: *std.Build, dir: []const u8, out: *std.StringArrayHashMapUnmanaged(void)) void {
+    const graph = b.graph;
+    // Fetched packages live in the global cache and never change in place.
+    if (std.mem.indexOf(u8, dir, "/zig/p/") != null) return;
+    if ((out.getOrPut(graph.arena, dir) catch @panic("out of memory")).found_existing) return;
+    var handle = std.Io.Dir.cwd().openDir(graph.io, dir, .{ .iterate = true }) catch return;
+    defer handle.close(graph.io);
+    var it = handle.iterate();
+    while (it.next(graph.io) catch return) |entry| {
+        if (entry.kind != .directory or skipWatchDir(entry.name)) continue;
+        collectWatchDirs(b, std.fs.path.join(graph.arena, &.{ dir, entry.name }) catch @panic("out of memory"), out);
+    }
+}
+
+/// The build-start marker (docs/dev-loop.md "The agent rule"). A zig build in watch mode prints nothing when a rebuild begins, so the
+/// dev profile makes every step of the game that could read an edited file depend on a Run step of `tools/gk-dev-mark.zig`, which
+/// stamps the start into the state directory. That Run step re-runs whenever anything in the module trees of the game's import
+/// graph changes: Zig only lets a module import files below its root source file's directory, so those trees hold every source and
+/// `@embedFile` the dev binary can read. A superset of the compile's inputs only makes the marker fire more often, which is the safe
+/// direction. Zig 0.17.1 has no recursive directory watch for a Run step, so each directory is an `Options` path-directory input.
+fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, exe: *std.Build.Step.Compile, final: *std.Build.Step, state_name: []const u8) void {
+    const arena = b.graph.arena;
+    // Every step that leads to the binary (the game's and the engine's), found before the marker's own steps exist: none may read a source before the marker stamps.
+    var readers: std.ArrayList(*std.Build.Step) = .empty;
+    var seen_steps: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    var stack: std.ArrayList(*std.Build.Step) = .empty;
+    stack.append(arena, final) catch @panic("out of memory");
+    while (stack.pop()) |step| {
+        if ((seen_steps.getOrPut(arena, step) catch @panic("out of memory")).found_existing) continue;
+        if (step.tag != .top_level) readers.append(arena, step) catch @panic("out of memory");
+        for (step.dependencies.items) |dependency| stack.append(arena, dependency) catch @panic("out of memory");
+    }
+
+    // The roots the coordinator named: the game's build root, the host package root and the GabKit core root (the host's parent
+    // directory: `.gabkit = .{ .path = ".." }`), then every module tree of the import graph wherever it lives.
+    var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
+    const host_root = buildRootPath(dev_dep.builder);
+    collectWatchDirs(b, buildRootPath(b), &dirs);
+    collectWatchDirs(b, host_root, &dirs);
+    if (std.fs.path.dirname(host_root)) |core_root| collectWatchDirs(b, core_root, &dirs);
+    var seen_modules: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    var module_stack: std.ArrayList(*std.Build.Module) = .empty;
+    module_stack.append(arena, exe.root_module) catch @panic("out of memory");
+    while (module_stack.pop()) |module| {
+        if ((seen_modules.getOrPut(arena, module) catch @panic("out of memory")).found_existing) continue;
+        if (moduleRootDir(module)) |dir| collectWatchDirs(b, dir, &dirs);
+        for (module.import_table.values()) |imported| module_stack.append(arena, imported) catch @panic("out of memory");
+    }
+
+    const inputs = b.addOptions();
+    for (dirs.keys(), 0..) |dir, i|
+        inputs.addOptionPathDirectory(b.fmt("d{d}", .{i}), b.graph.cwdRelativePath(dir));
+
+    const helper = b.addExecutable(.{ .name = "gk-dev-mark", .root_module = b.createModule(.{
+        .root_source_file = dev_dep.path("tools/gk-dev-mark.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    }) });
+    const marker = b.addRunArtifact(helper);
+    marker.addArg(std.fs.path.join(arena, &.{ buildRootPath(b), state_name, "build-started" }) catch @panic("out of memory"));
+    marker.step.dependOn(&inputs.step);
+    // It always runs when it is in a rebuild; the directory inputs decide whether it is.
+    marker.has_side_effects = true;
+    exe.step.dependOn(&marker.step);
+    for (readers.items) |step| step.dependOn(&marker.step);
+}
+
 /// Adds the dev and release profiles of a desktop game and the steps `dev` (the watcher: rebuilds on save, relaunches the game,
 /// writes `.gk-dev/status.zon`), `dev-build` (what the watcher rebuilds) and `release` (installs the release binary), each with
 /// `GameOptions.step_prefix`. The caller decides what the default install step builds. Add `.gk-dev*/` to the game's `.gitignore`.
@@ -1446,6 +1540,9 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     const dev_install = b.addInstallArtifact(built[0], .{ .dest_dir = .{ .override = result.dev_bin } });
     result.dev_build = b.step(b.fmt("{s}dev-build", .{options.step_prefix}), "What the dev step rebuilds: the dev profile, installed under dev/bin of the prefix");
     result.dev_build.dependOn(&dev_install.step);
+    // Own state directory per prefix, so two games' caches, locks and statuses never mix.
+    const state_name = if (options.step_prefix.len != 0) b.fmt(".gk-dev-{s}", .{std.mem.trimEnd(u8, options.step_prefix, "-")}) else ".gk-dev";
+    addBuildMarker(b, dev_dep, built[0], &dev_install.step, state_name);
 
     const release_step = b.step(b.fmt("{s}release", .{options.step_prefix}), "Build and install the release profile (LLVM ReleaseSafe)");
     release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
@@ -1459,9 +1556,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     run.addArg(b.graph.zig_exe);
     run.addDirectoryArg(b.path("."));
     run.addArgs(&.{ result.dev_build.name, b.fmt("dev/bin/{s}", .{built[0].out_filename}) });
-    // Own state directory per prefix, so two games' caches, locks and statuses never mix.
-    if (options.step_prefix.len != 0)
-        run.addArgs(&.{ "--state", b.fmt(".gk-dev-{s}", .{std.mem.trimEnd(u8, options.step_prefix, "-")}) });
+    if (options.step_prefix.len != 0) run.addArgs(&.{ "--state", state_name });
     // Zig's incremental mode needs its own backend; with LLVM it prints "TODO implement saving linker state for lld".
     if (!own_backend) run.addArg("--no-incremental");
     run.addPassthruArgs();

@@ -20,10 +20,67 @@ const stop_grace_ms = 1500;
 /// The same on an orderly shutdown of the watcher, for the game and for the nested zig.
 const shutdown_grace_ms = 3000;
 const poll_ms = 200;
+/// How often the main loop reads the build-start marker; a build shorter than this may only be seen when it ends.
+const marker_poll_ms = 25;
 
 pub const Error = struct { file: []const u8, line: u32, column: u32, message: []const u8 };
-/// `finished` is the wall clock (nanoseconds since the Unix epoch) at the moment the watcher saw the build end.
-pub const Status = struct { build: u64, ok: bool, errors: []const Error, bin: []const u8, finished: i64 };
+/// `finished` is the wall clock (nanoseconds since the Unix epoch) at the moment the watcher saw the build end. `started` is a
+/// lower bound (same clock) of the start of the build that `ok` and `errors` belong to; while `building` is true it is the start of
+/// the build in flight and the result fields are those of the previous build. See `Phase`.
+pub const Status = struct { build: u64, ok: bool, errors: []const Error, bin: []const u8, finished: i64, started: i64, building: bool };
+
+/// What `gk-dev-mark` wrote: a counter and the wall clock of the start of a build.
+const Marker = struct { seq: u64, ns: i64 };
+
+fn parseMarker(text: []const u8) ?Marker {
+    var it = std.mem.tokenizeAny(u8, text, " \r\n");
+    const seq = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+    const ns = std.fmt.parseInt(i64, it.next() orelse return null, 10) catch return null;
+    return .{ .seq = seq, .ns = ns };
+}
+
+/// The build-start bookkeeping behind `.started` and `.building` (docs/dev-loop.md "The agent rule"). The invariant that makes the
+/// agent rule sound: `started` never exceeds the true start of the build whose result is published, and it only grows. A marker
+/// belongs to the build that wrote it. A result with no marker (a build outside the watched roots) keeps the old `started`, so an
+/// agent waiting for `started > save_time` waits on, never reads the wrong build.
+const Phase = struct {
+    /// Counter of the last consumed marker.
+    seq: u64 = 0,
+    started: i64 = 0,
+    /// A build is in flight: a marker (or a restart) has been seen since the last result.
+    building: bool = true,
+    /// The build in flight has its marker (or a restart stamp).
+    marked: bool = false,
+
+    /// A marker was read (null when there is none). True when the published state changes.
+    fn onMarker(p: *Phase, m: ?Marker) bool {
+        const mk = m orelse return false;
+        if (mk.seq <= p.seq) return false;
+        p.seq = mk.seq;
+        p.started = @max(p.started, mk.ns);
+        p.building = true;
+        p.marked = true;
+        return true;
+    }
+
+    /// The nested zig restarted at `now` (build.zig changed; the next build starts after this instant).
+    fn onRestart(p: *Phase, now: i64) void {
+        p.started = @max(p.started, now);
+        p.building = true;
+        p.marked = true;
+    }
+
+    /// The build summary arrived. A build faster than the marker poll may not have been seen in flight: the first unseen marker
+    /// is its own. Two or more unseen ones are not attributable here and stay for `onMarker`, which reads them as the next build's.
+    fn onFinish(p: *Phase, m: ?Marker) void {
+        if (!p.marked) if (m) |mk| if (mk.seq == p.seq + 1) {
+            p.seq = mk.seq;
+            p.started = @max(p.started, mk.ns);
+        };
+        p.building = false;
+        p.marked = false;
+    }
+};
 
 /// Process group ids (each child leads its own group, so the pid is the id); 0 when none.
 var zig_pid: std.atomic.Value(i32) = .init(0);
@@ -79,6 +136,13 @@ const Watcher = struct {
     /// thread can take it while a stop joins that thread.
     rec_mutex: Io.Mutex = .init,
     build: u64 = 0,
+    /// `build-started`, and the start bookkeeping (mutex held).
+    marker_path: []const u8 = "",
+    phase: Phase = .{},
+    /// Owned copy of the last result, rewritten into the status while the next build is in flight.
+    last_ok: bool = false,
+    last_errors: []Error = &.{},
+    last_finished: i64 = 0,
     game: ?*Game = null,
     /// Set by the shutdown (mutex held): no game starts after it.
     closing: bool = false,
@@ -128,6 +192,7 @@ const Watcher = struct {
         const unparsed = [_]Error{.{ .file = "", .line = 0, .column = 0, .message = "the build failed without a parsed error; see the watcher output" }};
         var errors: []const Error = w.pending.items;
         if (!ok and errors.len == 0) errors = &unparsed;
+        w.phase.onFinish(w.readMarker());
         w.publish(if (ok) &.{} else errors, ok);
         if (ok) {
             w.log("build {d} ok", .{w.build});
@@ -141,14 +206,74 @@ const Watcher = struct {
     fn publish(w: *Watcher, errors: []const Error, ok: bool) void {
         w.build +|= 1;
         storeBuild(w.io, w.state_dir, w.build) catch |err| w.log("build counter not saved: {t}", .{err});
-        w.writeStatus(errors, ok) catch |err| w.log("status not written: {t}", .{err});
+        w.keepResult(errors, ok);
+        w.last_finished = @intCast(Io.Clock.real.now(w.io).nanoseconds);
+        w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
+        // The next build's marker may already be there.
+        w.observe();
     }
 
-    fn writeStatus(w: *Watcher, errors: []const Error, ok: bool) !void {
+    fn keepResult(w: *Watcher, errors: []const Error, ok: bool) void {
+        const copy = w.gpa.alloc(Error, errors.len) catch {
+            w.last_ok = false; // out of memory: say failed rather than keep a result that does not match
+            return;
+        };
+        var n: usize = 0;
+        for (errors) |e| {
+            const file = w.gpa.dupe(u8, e.file) catch break;
+            const message = w.gpa.dupe(u8, e.message) catch {
+                w.gpa.free(file);
+                break;
+            };
+            copy[n] = .{ .file = file, .line = e.line, .column = e.column, .message = message };
+            n += 1;
+        }
+        for (w.last_errors) |e| {
+            w.gpa.free(e.file);
+            w.gpa.free(e.message);
+        }
+        w.gpa.free(w.last_errors);
+        w.last_errors = copy[0..n];
+        w.last_ok = ok and n == errors.len;
+    }
+
+    fn readMarker(w: *Watcher) ?Marker {
+        const text = Io.Dir.cwd().readFileAlloc(w.io, w.marker_path, w.gpa, .limited(64)) catch return null;
+        defer w.gpa.free(text);
+        return parseMarker(text);
+    }
+
+    /// Mutex held. Picks up a new build-start marker and publishes `building`.
+    fn observe(w: *Watcher) void {
+        if (!w.phase.onMarker(w.readMarker())) return;
+        w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
+    }
+
+    /// Called by the main loop between ticks; skips the tick when a game spawn or stop holds the mutex.
+    fn pollMarker(w: *Watcher) void {
+        if (!w.mutex.tryLock()) return;
+        defer w.mutex.unlock(w.io);
+        w.observe();
+    }
+
+    /// Mutex held: the nested zig is about to restart, so a build that does not run the marker (build.zig changed) starts now.
+    fn markRestart(w: *Watcher) void {
+        w.phase.onRestart(@intCast(Io.Clock.real.now(w.io).nanoseconds));
+        w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
+    }
+
+    fn writeStatus(w: *Watcher) !void {
         var aw: Io.Writer.Allocating = .init(w.gpa);
         defer aw.deinit();
-        const finished: i64 = @intCast(Io.Clock.real.now(w.io).nanoseconds);
-        try std.zon.stringify.serialize(Status{ .build = w.build, .ok = ok, .errors = errors, .bin = w.bin, .finished = finished }, .{}, &aw.writer);
+        try std.zon.stringify.serialize(Status{
+            .build = w.build,
+            .ok = w.last_ok,
+            .errors = w.last_errors,
+            .bin = w.bin,
+            .finished = w.last_finished,
+            .started = w.phase.started,
+            .building = w.phase.building,
+        }, .{}, &aw.writer);
         try aw.writer.writeByte('\n');
         const cwd = Io.Dir.cwd();
         try cwd.writeFile(w.io, .{ .sub_path = w.status_tmp, .data = aw.written() });
@@ -580,6 +705,7 @@ pub fn main(init: std.process.Init) !void {
         .status_path = try std.fs.path.join(arena, &.{ state_dir, "status.zon" }),
         .status_tmp = try std.fs.path.join(arena, &.{ state_dir, "status.zon.tmp" }),
         .game_args = game_args,
+        .marker_path = try std.fs.path.join(arena, &.{ state_dir, "build-started" }),
     };
 
     const cwd = Io.Dir.cwd();
@@ -599,6 +725,9 @@ pub fn main(init: std.process.Init) !void {
 
     // Build numbers only go up: the previous run's status stays in place and its number is the floor.
     w.build = loadBuild(io, arena, state_dir);
+    // The first build is the one in flight. A marker left by an earlier run is not its marker.
+    w.phase.started = @intCast(Io.Clock.real.now(io).nanoseconds);
+    if (w.readMarker()) |m| w.phase.seq = m.seq;
     if (clean) {
         w.log("clean: discarding {s}/cache and out; the next build compiles the dev profile from nothing", .{state_dir});
         inline for (.{ "cache", "out" }) |sub| {
@@ -638,6 +767,9 @@ pub fn main(init: std.process.Init) !void {
         try std.fs.path.join(arena, &.{ root, "build.zig.zon" }),
     };
     w.log("watching {s} (step {s}); status in {s}", .{ root, w.step, w.status_path });
+    w.mutex.lockUncancelable(io);
+    w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
+    w.mutex.unlock(io);
     while (true) {
         var before: [build_files.len]i96 = undefined;
         for (build_files, &before) |f, *t| t.* = mtime(&w, cwd, f);
@@ -656,12 +788,18 @@ pub fn main(init: std.process.Init) !void {
         const pump_thread = try std.Thread.spawn(.{}, pump, .{ &w, run.child.stderr.? });
         const wait_thread = try std.Thread.spawn(.{}, waitZig, .{ &w, &run });
         var restart = false;
-        while (!run.exited.load(.acquire)) {
-            w.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
+        var tick: u32 = 0;
+        while (!run.exited.load(.acquire)) : (tick +%= 1) {
+            w.io.sleep(.fromMilliseconds(marker_poll_ms), .awake) catch {};
             if (shutdown_requested.load(.acquire)) shutdown(&w, &run);
+            w.pollMarker();
+            if (tick % (poll_ms / marker_poll_ms) != 0) continue;
             if (!restart and changed(&w, cwd, &build_files, &before)) {
                 w.log("build.zig or build.zig.zon changed; restarting the nested build", .{});
                 restart = true;
+                w.mutex.lockUncancelable(io);
+                w.markRestart();
+                w.mutex.unlock(io);
                 stopZig(&w, &run);
             }
         }
@@ -680,12 +818,13 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(text);
         w.mutex.lockUncancelable(io);
         const errors = if (w.pending.items.len != 0) w.pending.items else &[_]Error{.{ .file = "", .line = 0, .column = 0, .message = text }};
+        w.phase.onFinish(null);
         if (w.last_failure == null or !std.mem.eql(u8, w.last_failure.?, errors[0].message)) {
             w.publish(errors, false);
             w.log("build {d} failed: the watcher stopped ({s}); retrying when build.zig changes", .{ w.build, text });
             if (w.last_failure) |prev| gpa.free(prev);
             w.last_failure = try gpa.dupe(u8, errors[0].message);
-        }
+        } else w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
         w.mutex.unlock(io);
         w.clearPending();
         var waited: u32 = 0;
@@ -693,7 +832,67 @@ pub fn main(init: std.process.Init) !void {
             w.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
             if (shutdown_requested.load(.acquire)) shutdown(&w, null);
         }
+        // A build.zig edit starts a build that may not run the marker (nothing it watches changed).
+        if (changed(&w, cwd, &build_files, &before)) {
+            w.mutex.lockUncancelable(io);
+            w.markRestart();
+            w.mutex.unlock(io);
+        }
     }
+}
+
+test "parseMarker reads the counter and the time, rejects anything else" {
+    const m = parseMarker("7 1796037883462388463\n").?;
+    try std.testing.expectEqual(@as(u64, 7), m.seq);
+    try std.testing.expectEqual(@as(i64, 1796037883462388463), m.ns);
+    try std.testing.expect(parseMarker("") == null);
+    try std.testing.expect(parseMarker("7") == null);
+    try std.testing.expect(parseMarker("x 5") == null);
+}
+
+test "the start only grows, and only a marker of the build in flight sets it" {
+    var p: Phase = .{ .seq = 4, .started = 100 };
+    // A stale marker (or none) changes nothing.
+    try std.testing.expect(!p.onMarker(.{ .seq = 4, .ns = 90 }));
+    try std.testing.expect(!p.onMarker(null));
+    try std.testing.expectEqual(@as(i64, 100), p.started);
+    // Build 5 starts: building, started moves to its marker.
+    try std.testing.expect(p.onMarker(.{ .seq = 5, .ns = 200 }));
+    try std.testing.expect(p.building and p.marked);
+    try std.testing.expectEqual(@as(i64, 200), p.started);
+    // It ends with its marker already consumed: the result belongs to started = 200.
+    p.onFinish(.{ .seq = 5, .ns = 200 });
+    try std.testing.expect(!p.building);
+    try std.testing.expectEqual(@as(i64, 200), p.started);
+    // A build without a marker (outside the watched roots) leaves started alone: an agent waiting for a later start waits on.
+    p.onFinish(null);
+    try std.testing.expectEqual(@as(i64, 200), p.started);
+    // A build faster than the poll is seen only at its end: its marker is the next one.
+    p.onFinish(.{ .seq = 6, .ns = 300 });
+    try std.testing.expectEqual(@as(i64, 300), p.started);
+    try std.testing.expectEqual(@as(u64, 6), p.seq);
+    // Two unseen markers cannot be told apart: the result keeps the old start and both stay for the next poll, which reads the
+    // newer one as the build now in flight.
+    p.onFinish(.{ .seq = 8, .ns = 500 });
+    try std.testing.expectEqual(@as(i64, 300), p.started);
+    try std.testing.expectEqual(@as(u64, 6), p.seq);
+    try std.testing.expect(p.onMarker(.{ .seq = 8, .ns = 500 }));
+    try std.testing.expect(p.building);
+    try std.testing.expectEqual(@as(i64, 500), p.started);
+}
+
+test "a restart stamps the start without a marker" {
+    var p: Phase = .{ .started = 100, .building = false };
+    p.onRestart(250);
+    try std.testing.expect(p.building and p.marked);
+    try std.testing.expectEqual(@as(i64, 250), p.started);
+    // A clock that went back never lowers it.
+    p.onRestart(10);
+    try std.testing.expectEqual(@as(i64, 250), p.started);
+    // The restarted build ends without any marker.
+    p.onFinish(null);
+    try std.testing.expect(!p.building);
+    try std.testing.expectEqual(@as(i64, 250), p.started);
 }
 
 test "parseError reads located and bare errors, skips framing" {
