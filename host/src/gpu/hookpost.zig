@@ -157,7 +157,7 @@ pub const PassParams = struct {
     /// A linear and a nearest sampler, both clamped to the edge.
     linear: *sdl.SDL_GPUSampler,
     nearest: *sdl.SDL_GPUSampler,
-    /// The depth of a 3D scene of **this bracket** that keeps it (a scene with `Scene3d.dof` or `soft_particles` drawn between its `post_world`
+    /// The depth of a 3D scene of **this bracket** that keeps it (a scene with `Scene3d.dof`, `soft_particles` or `keep_depth` drawn between its `post_world`
     /// and its `post` layer), sampleable (the depth format, reverse-mapped by the scene's `clip_map` like the renderer's own passes) at the world
     /// target's size; null when the bracket has none (another bracket's scene is not offered), and for every stage but `hdr_scene` and
     /// `hdr_pre_composite`.
@@ -168,6 +168,19 @@ pub const PassParams = struct {
     /// prepared or captured, was released, or whose size is not the drawable's now (the game re-prepares and re-captures after a resize).
     /// Only the `frame` stage is offered them; every other stage gets all null. An effect that needs one and finds null returns false.
     snapshots: [snapshot_slots]?*sdl.SDL_GPUTexture = @splat(null),
+};
+
+/// What `VTable.warm` is given: a render pass open on a 1 x 1 target of `format` (format slot `format_slot`), on one of the command buffers
+/// `Drawer.warm` encodes. Bind the effect's pipelines of that slot (`FullscreenPipes.bindAll`) and its own textures with `sampler`
+/// (`SDL_BindGPUFragmentSamplers`) so SDL tracks them on that command buffer, as the drawer does for its built-in effects; draw nothing, create
+/// nothing, leave the pass open. `bindAll(p.pass, p.format_slot)` does not check the pipelines' built format against `format`: after a
+/// swapchain format change, re-`ensure` the effect (prepare it again) before `Drawer.warm`.
+pub const WarmParams = struct {
+    pass: *sdl.SDL_GPURenderPass,
+    format: sdl.SDL_GPUTextureFormat,
+    format_slot: usize,
+    /// A nearest sampler, clamped to the edge.
+    sampler: *sdl.SDL_GPUSampler,
 };
 
 pub const VTable = struct {
@@ -192,6 +205,10 @@ pub const VTable = struct {
     /// (`error.PassthroughOffWorld`) and a frame skips it, for `ldr` and `final`. The `frame` stage refuses it the same way (`prepareFrameEffect`
     /// returns `error.PassthroughOffWorld`; a frame skips it and counts `Stats.frame_effects_skipped`).
     passthrough: bool = false,
+    /// Optional. `Drawer.warm` calls it for an effect `preparePostEffect` or `prepareFrameEffect` registered (`Drawer.forgetEffect` drops it): once
+    /// in each format slot's pass of every command buffer warm encodes, where it binds the built-in effects' pipelines. See `WarmParams`. An
+    /// error fails `Drawer.warm`.
+    warm: ?*const fn (owner: *anyopaque, params: WarmParams) hook.Error!void = null,
 };
 
 /// One effect of a frame (`PostParams.effects`): the module's owner object (pipelines, counters; one per module and effect type, shared

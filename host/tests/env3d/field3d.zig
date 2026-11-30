@@ -422,10 +422,10 @@ test "warm crowd frames in flight allocate no memory or GPU buffers and never re
     grid(&pts);
     for (pts, &prev) |p2, *q| q.* = .{ p2[0] - dt, p2[1] };
     const CheckSlot = struct {
-        fn reserve(owner: *anyopaque, drawer: *const gpu.Drawer, frame_slot: usize) gpu.hook.Error!void {
+        fn reserve(owner: *anyopaque, frame: gpu.ExternalLayer.ReserveFrame) gpu.hook.Error!void {
             const f_check: *field.Field = @ptrCast(@alignCast(owner));
-            try f_check.layer().external.vtable.reserve_frame.?(owner, drawer, frame_slot);
-            testing.expectEqual(@as(?usize, frame_slot), f_check.crowd_staged) catch @panic("crowd not staged for the frame slot");
+            try f_check.layer().external.vtable.reserve_frame.?(owner, frame);
+            testing.expectEqual(@as(?usize, frame.slot), f_check.crowd_staged) catch @panic("crowd not staged for the frame slot");
         }
     };
     var layer = f.layer();

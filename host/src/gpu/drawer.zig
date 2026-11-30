@@ -399,8 +399,28 @@ pub const ExternalLayer = struct {
         finish: *const fn (owner: *anyopaque, submitted: bool) void,
         draw: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) hook.Error!u32,
         /// When set, runs in place of `reserve` after the frame slot has been waited. Warm-up can encode these staged contents more than once.
-        reserve_frame: ?*const fn (owner: *anyopaque, drawer: *const Drawer, frame_slot: usize) hook.Error!void = null,
+        reserve_frame: ?*const fn (owner: *anyopaque, frame: ReserveFrame) hook.Error!void = null,
     };
+
+    /// What `VTable.reserve_frame` gets: the drawer's device, its identity (compare it with the one the owner was bound
+    /// to) and the frame slot whose fence has been waited.
+    pub const ReserveFrame = struct {
+        device: *sdl.SDL_GPUDevice,
+        drawer_id: DrawerId,
+        slot: usize,
+    };
+};
+
+/// A drawer's identity (`Drawer.id`): handed out by `Drawer.init` from a process-wide counter, never reused within a
+/// process run, so an owner can tell which drawer calls it without holding a pointer to it.
+pub const DrawerId = enum(u64) {
+    _,
+
+    var next: std.atomic.Value(u64) = .init(0);
+
+    fn fresh() DrawerId {
+        return @enumFromInt(next.fetchAdd(1, .monotonic) + 1);
+    }
 };
 
 pub const Layer = union(enum) {
@@ -730,17 +750,17 @@ const WarmTracking = struct {
         }, 1, null) orelse error.GpuRenderPass;
     }
 
-    fn encode(tracking: WarmTracking, drawer: *const Drawer, cmd: *sdl.SDL_GPUCommandBuffer, target: Target) !void {
+    fn encode(tracking: WarmTracking, drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, target: Target) !void {
         {
             const pass = try loadPass(cmd, target.texture.?);
             defer sdl.SDL_EndGPURenderPass(pass);
             // SDL tracks these resources on bind, before any draw or descriptor update.
             drawer.pipelines.bindAll(pass);
-            // The built-in effects' pipelines (RGBA8 slot here, the HDR slot in the HDR pass below). A game's effects are not tracked: `warm` runs
-            // the frame it is given, which draws them (a registry of prepared effects, and a `VTable.warm`, are not built).
+            // The built-in effects' pipelines (RGBA8 slot here, the HDR slot in the HDR pass below), then the registered game effects'.
             drawer.builtin.bloom.bindAll(pass, hook.slot_rgba8);
             drawer.builtin.dof.bindAll(pass, hook.slot_rgba8);
             drawer.ffx.copy.bindAll(pass, hook.slot_rgba8);
+            try drawer.warmEffects(pass, dev.rgba, hook.slot_rgba8);
             const solid = drawer.solid.?.handle;
             for (drawer.samplers) |sampler|
                 sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = solid, .sampler = sampler }, 1);
@@ -758,6 +778,7 @@ const WarmTracking = struct {
             defer sdl.SDL_EndGPURenderPass(pass);
             drawer.swapchain_pipelines.bindAll(pass);
             drawer.ffx.copy.bindAll(pass, hook.slot_swapchain);
+            try drawer.warmEffects(pass, drawer.warm_swapchain_format, hook.slot_swapchain);
         }
         if (tracking.hdr_target) |texture| {
             const pass = try loadPass(cmd, texture);
@@ -765,6 +786,7 @@ const WarmTracking = struct {
             drawer.hdr_pipelines.bindAll(pass);
             drawer.builtin.bloom.bindAll(pass, hook.slot_hdr);
             drawer.builtin.dof.bindAll(pass, hook.slot_hdr);
+            try drawer.warmEffects(pass, postfx.hdr_format, hook.slot_hdr);
         }
     }
 };
@@ -1075,6 +1097,11 @@ const FfxRef = struct {
     skip: bool = false,
 };
 
+/// The post and frame effects with a `VTable.warm` that `preparePostEffect` and `prepareFrameEffect` registered (`Drawer.effect_registry_capacity`
+/// at once), by owner and vtable: what `Drawer.warm` warms.
+const effect_registry_slots = 32;
+const WarmEffect = struct { owner: *anyopaque, vtable: *const hookpost.VTable };
+
 /// The frame effects `Drawer.prepareFrameEffect` was given (`Drawer.frame_effect_capacity` at once): what the drawer calls `ensure` of again when
 /// the swapchain's format changes.
 const frame_effect_slots = 16;
@@ -1371,6 +1398,8 @@ pub const Drawer = struct {
     pub const frame_slot_count = slot_count;
 
     device: Device,
+    /// This drawer's identity (`ExternalLayer.ReserveFrame.drawer_id`).
+    id: DrawerId,
     allocator: std.mem.Allocator,
     options: Options,
     batch: batch.Batch,
@@ -1426,6 +1455,11 @@ pub const Drawer = struct {
     /// `refreshFrameEffects` is calling their `ensure` (`prepareFrameEffect` and `releaseFrameEffect` are not allowed from there).
     ffx_prepared: [frame_effect_slots]PreparedFrameEffect = undefined,
     ffx_prepared_count: usize = 0,
+    /// The effects `Drawer.warm` warms (the first `warm_effect_count` entries; fixed capacity, never allocated).
+    warm_effects: [effect_registry_slots]WarmEffect = undefined,
+    warm_effect_count: usize = 0,
+    /// `warm` is calling the registered effects' `warm` (the registry must not change under it).
+    effects_warming: bool = false,
     ffx_refreshing: bool = false,
     logged_ffx_resize: bool = false,
     /// Effects drawn and skipped by the last encoded frame (`Stats.post_effects`, `post_effects_skipped`).
@@ -1616,6 +1650,7 @@ pub const Drawer = struct {
         return .{
             .frame_materials = frame_materials,
             .device = device,
+            .id = .fresh(),
             .allocator = a,
             .options = options,
             .batch = geometry,
@@ -2863,6 +2898,8 @@ pub const Drawer = struct {
             added.dof = null;
             drawer.scene.stats.dof_ignored += 1;
         }
+        // Only a post bracket's effects read a kept depth (a lights-only bracket with post off has none).
+        if (active.post != .world or !drawer.post.on()) added.keep_depth = false;
         const index = try drawer.scene.addScene(added, w, h);
         if (drawer.scene.dof_frame) |dof_index| if (dof_index == index) {
             drawer.frame_dof = true;
@@ -2921,6 +2958,7 @@ pub const Drawer = struct {
             scene.ao = null;
             scene.dof = null;
             scene.soft_particles = false;
+            scene.keep_depth = false;
             const index = try drawer.scene.addScene(scene, target.tw, target.th);
             const at = drawer.batch.run_count;
             // The texture holds premultiplied colour, so the clear is premultiplied too.
@@ -3936,7 +3974,7 @@ pub const Drawer = struct {
             } else false;
             if (seen) continue;
             if (layer.vtable.reserve_frame) |reserve| {
-                try reserve(layer.owner, drawer, drawer.next_slot);
+                try reserve(layer.owner, .{ .device = drawer.device.handle, .drawer_id = drawer.id, .slot = drawer.next_slot });
             } else {
                 try layer.vtable.reserve(layer.owner);
             }
@@ -4861,6 +4899,13 @@ pub const Drawer = struct {
         return postfx.physicalSize(drawer.post.config, width, height);
     }
 
+    /// The size in layer units a `scene3d` layer draws in on the post world pass, for a drawable of `width` x `height`: the drawable's, plus
+    /// the overscan texel in pixel-art mode (`dof_effect.SceneView.target`).
+    pub fn worldLayerPixels(drawer: *const Drawer, width: u32, height: u32) [2]u32 {
+        if (!drawer.post.on()) return .{ width, height };
+        return postfx.logicalSize(drawer.post.effective(), width, height);
+    }
+
     /// Builds what a scene with `Scene3d.ao` needs, now: the occlusion textures for `hint.viewport`, the occlusion and blur
     /// pipelines, the occlusion variants of the pipelines of the shapes the hint names, the depth-only prepass pipelines and a
     /// readable depth texture, so the first frame with occlusion creates nothing (docs/3d.md "Ambient occlusion"). Call
@@ -4969,10 +5014,13 @@ pub const Drawer = struct {
         if (effect.vtable.passthrough) return error.PassthroughOffWorld;
         if (drawer.headless) return;
         const formats = drawer.frameFormats();
-        const entry: *PreparedFrameEffect = for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
+        const known: ?*PreparedFrameEffect = for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
             if (e.owner == effect.owner) break e;
-        } else blk: {
-            if (drawer.ffx_prepared_count == frame_effect_capacity) return error.FrameEffectRegistryFull;
+        } else null;
+        if (known == null and drawer.ffx_prepared_count == frame_effect_capacity) return error.FrameEffectRegistryFull;
+        const warm_added = try drawer.registerWarm(effect.owner, effect.vtable);
+        errdefer if (warm_added) drawer.dropWarm(effect.owner, effect.vtable);
+        const entry = known orelse blk: {
             drawer.ffx_prepared_count += 1;
             break :blk &drawer.ffx_prepared[drawer.ffx_prepared_count - 1];
         };
@@ -4992,10 +5040,61 @@ pub const Drawer = struct {
         }
     }
 
-    /// Forgets a frame effect's owner (`prepareFrameEffect`): the drawer stops calling its `ensure` at frame boundaries. Call it before the owner
-    /// is freed (and before its `deinit`). Safe for an owner that was never prepared; not from inside an `ensure` the drawer calls at a boundary.
+    /// The most effects with a `VTable.warm` that `preparePostEffect` and `prepareFrameEffect` keep for `warm` at once.
+    pub const effect_registry_capacity = effect_registry_slots;
+
+    /// Remembers an effect with a `VTable.warm` for `warm` (once per owner and vtable); true when the pair is new, so a prepare that fails
+    /// after it can drop it again (`dropWarm`).
+    fn registerWarm(drawer: *Drawer, owner: *anyopaque, vtable: *const hookpost.VTable) !bool {
+        std.debug.assert(!drawer.effects_warming);
+        if (vtable.warm == null) return false;
+        for (drawer.warm_effects[0..drawer.warm_effect_count]) |e| {
+            if (e.owner == owner and e.vtable == vtable) return false;
+        }
+        if (drawer.warm_effect_count == effect_registry_capacity) return error.EffectRegistryFull;
+        drawer.warm_effects[drawer.warm_effect_count] = .{ .owner = owner, .vtable = vtable };
+        drawer.warm_effect_count += 1;
+        return true;
+    }
+
+    fn dropWarm(drawer: *Drawer, owner: *anyopaque, vtable: *const hookpost.VTable) void {
+        for (drawer.warm_effects[0..drawer.warm_effect_count], 0..) |e, i| {
+            if (e.owner != owner or e.vtable != vtable) continue;
+            drawer.warm_effect_count -= 1;
+            drawer.warm_effects[i] = drawer.warm_effects[drawer.warm_effect_count];
+            return;
+        }
+    }
+
+    /// Forgets every effect of `owner` that `preparePostEffect` or `prepareFrameEffect` registered for `warm`. **A game calls it before it frees
+    /// a post effect it prepared** (the drawer keeps the pointer to call `VTable.warm`; `releaseFrameEffect` does it for a frame effect). Safe for
+    /// an owner never prepared; `deinit` needs nothing. Not from inside a `warm` hook.
+    pub fn forgetEffect(drawer: *Drawer, owner: *anyopaque) void {
+        std.debug.assert(!drawer.effects_warming);
+        var i: usize = 0;
+        while (i < drawer.warm_effect_count) {
+            if (drawer.warm_effects[i].owner == owner) {
+                drawer.warm_effect_count -= 1;
+                drawer.warm_effects[i] = drawer.warm_effects[drawer.warm_effect_count];
+            } else i += 1;
+        }
+    }
+
+    /// Calls `VTable.warm` of every registered effect on a warm pass of format slot `slot`.
+    fn warmEffects(drawer: *Drawer, pass: *sdl.SDL_GPURenderPass, format: sdl.SDL_GPUTextureFormat, slot: usize) hook.Error!void {
+        std.debug.assert(!drawer.effects_warming);
+        drawer.effects_warming = true;
+        defer drawer.effects_warming = false;
+        const params: hookpost.WarmParams = .{ .pass = pass, .format = format, .format_slot = slot, .sampler = drawer.samplers[0].? };
+        for (drawer.warm_effects[0..drawer.warm_effect_count]) |e| try e.vtable.warm.?(e.owner, params);
+    }
+
+    /// Forgets a frame effect's owner (`prepareFrameEffect`): the drawer stops calling its `ensure` at frame boundaries and its `warm`
+    /// (`forgetEffect` of the owner). Call it before the owner is freed (and before its `deinit`). Safe for an owner that was never prepared;
+    /// not from inside an `ensure` the drawer calls at a boundary.
     pub fn releaseFrameEffect(drawer: *Drawer, owner: *anyopaque) void {
         std.debug.assert(!drawer.ffx_refreshing);
+        drawer.forgetEffect(owner);
         for (drawer.ffx_prepared[0..drawer.ffx_prepared_count], 0..) |e, i| {
             if (e.owner != owner) continue;
             drawer.ffx_prepared_count -= 1;
@@ -5296,6 +5395,8 @@ pub const Drawer = struct {
         if (!drawer.post.enabled) return error.PostNotEnabled;
         if (effect.vtable.passthrough and !effect.stage.onWorld()) return error.PassthroughOffWorld;
         if (effect.stage == .frame) return error.FrameStageEffect;
+        const warm_added = try drawer.registerWarm(effect.owner, effect.vtable);
+        errdefer if (warm_added) drawer.dropWarm(effect.owner, effect.vtable);
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         drawer.prepareHdr();
@@ -5978,6 +6079,8 @@ pub const Drawer = struct {
                 digest.value(scene.view_proj, 1024);
                 digest.value(scene.viewport, 64);
                 digest.add(scene.draws_end - scene.draws_begin);
+                // Only a scene that keeps its depth for its post effects adds to the digest, so every other frame keeps its golden.
+                if (scene.keep) digest.add(0x6b656570);
             }
             // Hash the draws and records as if every caster reference still had an inline record.
             // This keeps the digest independent of record sharing and GPU buffer offsets.
@@ -7237,6 +7340,11 @@ pub const HeadlessDrawer = struct {
     /// See `Drawer.releaseFrameEffect`: nothing was built or remembered on a headless drawer (a no-op, safe to call for symmetry).
     pub fn releaseFrameEffect(h: *HeadlessDrawer, owner: *anyopaque) void {
         h.inner.releaseFrameEffect(owner);
+    }
+
+    /// See `Drawer.forgetEffect`: nothing was registered on a headless drawer (a no-op, safe to call for symmetry).
+    pub fn forgetEffect(h: *HeadlessDrawer, owner: *anyopaque) void {
+        h.inner.forgetEffect(owner);
     }
 
     /// See `Drawer.prepareSnapshot`: validates the slot and size; there is no texture to make.
