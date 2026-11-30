@@ -157,15 +157,17 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             return .{ .t = self, .end = self.n };
         }
 
-        /// Bytes a runtime list of capacity `n` allocates.
+        /// Bytes a runtime list of capacity `n` is charged: what it allocates, and at least one byte a slot, so the
+        /// budget also bounds the length of a zero-size row type (every later hash, size and `rows` pass loops over it).
         fn restoreBytes(n: u32) u64 {
-            return @as(u64, n) * @sizeOf(T);
+            return @as(u64, n) * @max(@sizeOf(T), 1);
         }
 
         /// Stream: capacity (snapshot only), length, then the rows in order.
         pub fn writeImage(self: *const Self, s: *codec.Sink) void {
             s.meta32(self.capacity());
             s.w32(self.n);
+            if (comptime (codec.rawSize(T) orelse 1) == 0) return; // rows that write nothing
             for (0..self.n) |i| switch (opts.layout) {
                 .columns => inline for (all_names) |nm| codec.write(s, @FieldType(T, nm), &@field(self.store.data, nm)[i]),
                 .rows => codec.write(s, T, &self.store.data[i]),

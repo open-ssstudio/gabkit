@@ -341,7 +341,7 @@ pub fn readInto(comptime T: type, r: *Reader, out: *T) error{BadImage}!void {
                     return;
                 }
             }
-            unreachable;
+            return error.BadImage;
         },
         else => @compileError("codec: unsupported type " ++ @typeName(T)),
     }

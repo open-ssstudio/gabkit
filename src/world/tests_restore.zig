@@ -549,19 +549,72 @@ test "a tiny image cannot make a restore allocate much: zero-size image rows, hu
     try testing.expectEqual(@as(u32, 0), y.t.capacity());
     try testing.expect(lim.largest < 64 << 10);
 
-    // Zero-size rows in the World and the image: their capacity and rows cost nothing, so any length restores, with
-    // no allocation and no per-row loop.
+    // Zero-size rows in the World and the image allocate nothing, but every later hash, size and `rows` pass loops over
+    // the length, so each slot is charged one byte: a 4-billion-row list is over the default budget.
     const Empty = struct {};
-    const EW = struct { l: gk_world.ListOf(Empty, .runtime, .{ .warn = false }) = .{} };
+    const EW = struct { l: gk_world.ListOf(Empty, .runtime, .{ .warn = false }) = .{}, k: u8 = 0 };
     var e: EW = .{};
     defer gk_world.memory.releaseRuntime(gpa, &e);
     wb = .{};
-    wb.u32_(0xffff_ffff);
     wb.u32_(0xffff_fff0);
+    wb.u32_(0xffff_fff0);
+    wb.u8_(1);
     lim.largest = 0;
-    try testing.expectEqual(@as(?anyerror, null), restoreErr(EW, gpa, &e, image(&ib, "{l:list{}}", wb.slice())));
-    try testing.expectEqual(@as(u32, 0xffff_fff0), e.l.len());
+    try testing.expectEqual(@as(?anyerror, error.RestoreBudgetExceeded), restoreErr(EW, gpa, &e, image(&ib, "{l:list{};k:u8}", wb.slice())));
+    try testing.expectEqual(@as(u32, 0), e.l.len());
+    try testing.expectEqual(@as(u8, 0), e.k);
+    // A small one still restores, with no allocation.
+    wb = .{};
+    wb.u32_(1 << 20);
+    wb.u32_((1 << 20) - 3);
+    wb.u8_(1);
+    try testing.expectEqual(@as(?anyerror, null), restoreErr(EW, gpa, &e, image(&ib, "{l:list{};k:u8}", wb.slice())));
+    try testing.expectEqual(@as(u32, (1 << 20) - 3), e.l.len());
+    try testing.expectEqual(@as(u8, 1), e.k);
     try testing.expect(lim.largest < 64 << 10);
+}
+
+test "a union tag outside the variants is BadImage and leaves the World unchanged" {
+    const gpa = testing.allocator;
+    const U = union(enum(u8)) { a: u32, b: void };
+    const W = struct { u: U = .{ .b = {} }, k: u8 = 0 };
+    var x: W = .{ .u = .{ .a = 5 }, .k = 3 };
+    const h0 = snapshot.hash(&x);
+    var ib: B = .{};
+    // Same signature (read directly) and a migrated one (`a` widened), both with tag 7.
+    try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(W, gpa, &x, image(&ib, comptime registry.signature(W), &.{ 7, 9 })));
+    try testing.expectEqual(@as(?anyerror, error.BadImage), restoreErr(W, gpa, &x, image(&ib, "{u:union(enum(u8){a=0,b=1}){a:u16;b:void};k:u8}", &.{ 7, 9 })));
+    try testing.expectEqual(h0, snapshot.hash(&x));
+    try testing.expectEqual(@as(u32, 5), x.u.a);
+}
+
+test "a World far larger than the stack restores (no World-sized temporary)" {
+    const gpa = testing.allocator;
+    // 16 MiB of comptime-capacity rows, twice the usual 8 MiB main-thread stack.
+    const HW = struct { l: gk_world.List(struct { a: u8 = 7 }, 1 << 24) = .{}, k: u8 = 0 };
+    const x = try gpa.create(HW);
+    defer gpa.destroy(x);
+    x.* = .{ .k = 4 };
+    for (0..3) |i| _ = try x.l.push(.{ .a = @intCast(i) });
+    const img = try snapshot.writeAlloc(gpa, x, .{});
+    defer gpa.free(img);
+    const y = try gpa.create(HW);
+    defer gpa.destroy(y);
+    y.* = .{};
+    // On a 4 MiB thread stack: the main thread's stack size depends on how the test binary starts (with or without libc).
+    const Run = struct {
+        fn run(a: std.mem.Allocator, bytes: []const u8, to: *HW, out: *?anyerror) void {
+            var report: Report = .{};
+            out.* = if (snapshot.restore(a, bytes, to, &report)) |_| null else |e| e;
+        }
+    };
+    var err: ?anyerror = error.NotRun;
+    const t = try std.Thread.spawn(.{ .stack_size = 4 << 20 }, Run.run, .{ gpa, img, y, &err });
+    t.join();
+    try testing.expectEqual(@as(?anyerror, null), err);
+    try testing.expectEqual(@as(u32, 3), y.l.len());
+    try testing.expectEqual(@as(u8, 2), y.l.read(2).?.a);
+    try testing.expectEqual(@as(u8, 4), y.k);
 }
 
 test "every allocation failure while restoring capacities is atomic" {

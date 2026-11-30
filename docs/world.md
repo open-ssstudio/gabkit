@@ -21,7 +21,7 @@ const World = struct {
 
 Allowed field types: integers of 1 to 64 bits, floats, bool, enums (non-exhaustive ones too, such as a typed id
 `enum(u16) { _ }`), `@Vector`, arrays, optionals, structs, tagged
-unions (a variant may be `void`), `FixedString(n)`, packed-struct flags, table `Id`s, `gk.Rng` (its default is a valid
+unions (a variant may be `void`; the tag enum must be exhaustive), `FixedString(n)`, packed-struct flags, table `Id`s, `gk.Rng` (its default is a valid
 unseeded state), and containers (`Table`, `List`) anywhere above a row.
 A table or list row may not hold a container; slices and pointers are rejected. Validation runs at comptime and names
 the field (`World.units.Unit.name: []const u8`).
@@ -91,7 +91,8 @@ with, whatever the live World holds: top-level or nested, in a fresh World or in
 snapshot, tick, restore). A container saved unstarted is unstarted after the restore, and `start` works on it again.
 So a restored or rewound run fails `CapacityExceeded` exactly where the saved run did, and replays it with the same
 hash. A game that wants more room calls `resize` after the restore. A container the image lacks (a field added since
-the save) is started like the live World's.
+the save) is started like the live World's, except inside an optional or a union: there it comes out unstarted, and
+the game calls `start` on it.
 
 `snapshot.restoreWith(gpa, bytes, &world, &report, opts)` (and `app.restoreWith(bytes, &report, opts)`) takes
 `RestoreOptions`; `restore` uses the defaults:
@@ -111,9 +112,9 @@ Format: [formats/world-image.md](formats/world-image.md).
 Migration, matched by field name: a field the image lacks takes its default (`report.added`); a field the image has and
 the World lacks is dropped (`report.dropped`); `pub const renamed = .{ .new_name = "old_name" }` in a struct maps an old
 name (`report.renamed`); integers and floats convert when the value fits (`error.OutOfRange` otherwise, also for an f64 beyond the f32 range),
-enums map by variant name (`error.UnknownVariant`); an unnamed value of a non-exhaustive enum maps by raw value (into a
-non-exhaustive enum when it fits its tag, `error.OutOfRange` otherwise; into an exhaustive one only when a member has
-that value, `error.UnknownVariant` otherwise), fixed arrays and text may grow (shrinking one is
+enums map by variant name (`error.UnknownVariant`); an unnamed value of a non-exhaustive enum maps by raw value (a
+value outside the target enum's tag type is `error.OutOfRange`, exhaustive target or not; into a non-exhaustive enum
+any other value maps; into an exhaustive one only when a member has that value, `error.UnknownVariant` otherwise), fixed arrays and text may grow (shrinking one is
 `error.TypeChanged`), a field made optional (`X` to `?X`) keeps its value, and any other type change is
 `error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image, also in a dropped field) is
 `error.BadImage`; restore never panics or loops on one.

@@ -206,7 +206,8 @@ pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, re
     if (wr.remaining() != 0) return error.BadImage;
 
     memory.releaseRuntime(gpa, world);
-    world.* = scratch.*;
+    // A byte copy, not `world.* = scratch.*`: a Debug build copies an aggregate through a World-sized stack temporary.
+    @memcpy(std.mem.asBytes(world), std.mem.asBytes(scratch));
     ok = true;
     return sec.info;
 }

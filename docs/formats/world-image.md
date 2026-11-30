@@ -43,14 +43,16 @@ table's free list may not repeat a slot, also past a smaller comptime capacity.
 
 The capacity of a runtime container is image state: it restores to exactly the image's capacity, whatever the live
 container held (an image capacity of 0 leaves it unstarted), so a restored or rewound run replays the saved one. A
-runtime container the image lacks is started like the live World's. Because the image chooses the capacity,
+runtime container the image lacks is started like the live World's, except inside an optional or a union, where it
+comes out unstarted. Because the image chooses the capacity,
 allocation is bounded by the **restore budget**, not by the image size: `RestoreOptions.max_container_bytes` (default
 512 MiB) caps the bytes the runtime containers read from the image hold (rows plus per-slot bookkeeping, at their
 saved capacities). Each is charged before it is allocated; past the budget the restore fails with
 `RestoreBudgetExceeded` and changes nothing. Storage started like the live World for a container the image lacks is
 not charged, and comptime capacities live inside the World and are not charged. List rows whose image encoding takes
 no bytes are bounded by the capacity (charged, or comptime), not by the image: they all read the same value, so one is
-converted and copied, and rows of a zero-size World type are not looped over at all.
+converted and copied, and rows of a zero-size World type are not looped over at all. A runtime list of a zero-size
+row type is charged one byte a slot, so the budget also bounds its length.
 
 ## Type signature
 

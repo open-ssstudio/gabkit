@@ -127,6 +127,8 @@ fn check(comptime T: type, comptime path: []const u8, comptime in_row: bool) voi
         },
         .@"union" => |u| {
             if (u.tag_type == null) @compileError(path ++ ": untagged union " ++ @typeName(T));
+            // An unnamed tag value would select no variant: the tag must name exactly the variants.
+            if (@typeInfo(u.tag_type.?).@"enum".mode != .exhaustive) @compileError(path ++ ": union tag must be exhaustive, found non-exhaustive " ++ @typeName(u.tag_type.?));
             for (u.field_names, u.field_types) |name, FT| {
                 if (!validName(name)) @compileError(path ++ "." ++ name ++ ": variant names must be letters, digits and underscores");
                 if (FT != void) check(FT, path ++ "." ++ name, in_row); // a void variant carries no payload
