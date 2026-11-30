@@ -38,7 +38,9 @@ pub fn main(init: std.process.Init) !void {
     try init.environ_map.put("XDG_DATA_HOME", scratch);
     try init.environ_map.put("SDL_LOGGING", "*=info");
     if (std.c.setrlimit(.CORE, &.{ .cur = 0, .max = 0 }) != 0) return error.DisableCoreDumps;
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+    // A hang guard, not a speed check: a debug child spends over a second of CPU printing its stack trace, which a loaded
+    // machine stretches many times over, so the bound is far above that.
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } };
 
     for (cases) |case| {
         const failed = try std.process.run(a, io, .{
