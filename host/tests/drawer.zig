@@ -1660,6 +1660,76 @@ test "cached UI prefix matches uncached frames through atlas growth and recovery
     try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "patch with filter swap");
 }
 
+test "cached UI prefix patches a rect list that keeps its quad count in place, and rebuilds when the count changes" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    const opts: gpu.Options = .{ .max_quads = 32 };
+    var cached = try gpu.Drawer.init(std.testing.allocator, device, opts);
+    defer cached.deinit();
+    var reference = try gpu.Drawer.init(std.testing.allocator, device, opts);
+    defer reference.deinit();
+    var ct = try gpu.Offscreen.init(device, 32, 32);
+    defer ct.deinit();
+    var rt = try gpu.Offscreen.init(device, 32, 32);
+    defer rt.deinit();
+
+    var items: [6]ui.draw.RectFill = undefined;
+    const Plot = struct {
+        fn fill(out: []ui.draw.RectFill, frame: usize) void {
+            for (out, 0..) |*item, i| {
+                const v: u8 = @intCast((frame * 37 + i * 41) % 256);
+                const x: f32 = @floatFromInt(i * 4);
+                const h: f32 = @floatFromInt(4 + (frame + i) % 12);
+                item.* = .{ .rect = .{ .x = x, .y = 24 - h, .w = 3, .h = h }, .tint = .{ .r = v, .g = 255 - v, .b = @intCast(i * 40), .a = 255 } };
+            }
+        }
+    };
+    Plot.fill(&items, 0);
+    var commands = [_]ui.draw.Command{
+        .{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .tint = .{ .r = 20, .g = 20, .b = 60, .a = 255 } } },
+        .{ .rects = .{ .items = &items, .node = .{ .x = 2, .y = 2, .w = 26, .h = 26 }, .k = .{ 1, 1 }, .b = .{ 0, 0 }, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 200 } } },
+        .{ .solid = .{ .dst = .{ .x = 24, .y = 24, .w = 6, .h = 6 }, .tint = .{ .r = 255, .g = 255, .b = 0, .a = 255 } } },
+    };
+    var layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands, .revision = 1 } }};
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects first frame");
+    try std.testing.expectEqual(1, cached.prefix_builds);
+
+    // New colours and positions, the same length: patched in place, the same pixels as a rebuild.
+    for (1..6) |frame| {
+        Plot.fill(&items, frame);
+        layers[0].ui.revision.? += 1;
+        layers[0].ui.patched = .{ .begin = 1, .end = 2 };
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects patched");
+        try std.testing.expectEqual(1, cached.prefix_builds);
+        try std.testing.expectEqual(frame, cached.prefix_patches);
+    }
+    // A shorter list draws fewer quads: rebuilt.
+    commands[1].rects.items = items[0..5];
+    layers[0].ui.revision.? += 1;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects shorter");
+    try std.testing.expectEqual(2, cached.prefix_builds);
+    // The same length with an item moved out of the node also draws fewer quads: rebuilt.
+    items[2].rect.x = 40;
+    layers[0].ui.revision.? += 1;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects item outside");
+    try std.testing.expectEqual(3, cached.prefix_builds);
+    // Back inside: one more quad, rebuilt; the next colour or position change patches again.
+    items[2].rect.x = 9;
+    items[2].tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    layers[0].ui.revision.? += 1;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects item back");
+    try std.testing.expectEqual(4, cached.prefix_builds);
+    items[2].tint = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    items[3].rect.y -= 3;
+    layers[0].ui.revision.? += 1;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects patched after rebuild");
+    try std.testing.expectEqual(4, cached.prefix_builds);
+}
+
 fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     const rgba = [_]u8{
         0,   0,   255, 255,

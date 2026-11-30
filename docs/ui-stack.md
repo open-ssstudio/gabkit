@@ -292,7 +292,11 @@ rect and multiplied by its alpha, as one display-list command (`draw.Command.rec
 a timeline of hundreds of bars without a node per bar. The node borrows the slice until the next `setRects` or its
 removal; to change it, write the items and call `setRects` again. That re-emits the node's own commands only, whatever
 the list's length (an empty list draws no command, so a change to or from empty splices or rebuilds, as below), and
-runs no layout. Hot reload does not carry a rect list.
+runs no layout. Hot reload does not carry a rect list. In the SDL drawer, a patched list that still draws the same
+number of rects (empty, non-finite and outside items draw none) writes its quads into the cached UI layer in place; a
+changed count prepares the whole cached layer again. Measured in Debug with 3000 quads and one 64-item list changing
+every frame, the whole prepare took 1324 us per frame when the layer was prepared again and 731 us when the list was
+patched in place.
 
 Use `Screen.replaceTexture(id, width, height, region)` or `replaceTextureNamed` to update a
 registered runtime texture in place. The tree keeps the ID and bindings, validates live sprite
