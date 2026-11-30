@@ -14,6 +14,9 @@ const Cap = store_mod.Cap;
 pub const Options = table.Options;
 pub const Stats = table.Stats;
 
+/// The most rows an image may claim for a list whose rows encode to zero bytes.
+const max_empty_rows: u32 = 1 << 20;
+
 pub fn List(comptime T: type, comptime cap_spec: anytype) type {
     return ListOf(T, cap_spec, .{});
 }
@@ -171,15 +174,18 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             const src_cap = try r.r32();
             const src_len = try r.r32();
             if (src_len > src_cap) return error.BadImage;
-            // The length must fit in what is left of the image (an empty row counts as one byte) before anything
-            // is allocated for it.
-            if (src_len > r.remaining() / @max(node.child.?.min_size, 1)) return error.BadImage;
+            // The length must fit in what is left of the image before anything is allocated for it. Rows that encode
+            // to zero bytes cost the image nothing, so their count is bounded by a constant instead.
+            try codec.fits(node.child.?, src_len, r);
+            if (node.child.?.min_size == 0 and src_len > max_empty_rows) return error.BadImage;
             if (cap.runtime) {
-                // A scratch list started like the live one keeps its capacity; the image's capacity is never used.
-                if (src_len > self.capacity()) {
-                    if (self.capacity() == 0) {
-                        self.start(ctx.gpa, src_len) catch return error.OutOfMemory;
-                    } else self.resize(ctx.gpa, src_len) catch |e| switch (e) {
+                // A scratch list started like the live one keeps its capacity, grown to the rows the image holds. With
+                // no started counterpart it takes the image's capacity, bounded (see `codec.freshCapacity`).
+                if (self.capacity() == 0) {
+                    const n = codec.freshCapacity(src_len, src_cap);
+                    if (n > 0) self.start(ctx.gpa, n) catch return error.OutOfMemory;
+                } else if (src_len > self.capacity()) {
+                    self.resize(ctx.gpa, src_len) catch |e| switch (e) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.CapacityExceeded => unreachable,
                     };

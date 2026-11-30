@@ -494,12 +494,14 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             if (@as(u64, src_len) * 4 + @as(u64, free_count) * 4 > r.remaining()) return error.BadImage;
             try codec.fits(node.child.?, src_len - free_count, r);
             if (rt) {
-                // Runtime capacity: a scratch table started like the live one keeps its capacity; the image's own
-                // capacity is never allocated, only the slots it uses.
-                if (src_len > self.capacity()) {
-                    if (self.capacity() == 0) {
-                        self.start(ctx.gpa, src_len) catch return error.OutOfMemory;
-                    } else self.resize(ctx.gpa, src_len) catch |e| switch (e) {
+                // Runtime capacity: a scratch table started like the live one keeps its capacity, grown to the slots
+                // the image uses. With no started counterpart it takes the image's capacity, bounded (see
+                // `codec.freshCapacity`), so it can take more rows.
+                if (self.capacity() == 0) {
+                    const n = codec.freshCapacity(src_len, src_cap);
+                    if (n > 0) self.start(ctx.gpa, n) catch return error.OutOfMemory;
+                } else if (src_len > self.capacity()) {
+                    self.resize(ctx.gpa, src_len) catch |e| switch (e) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.CapacityExceeded => unreachable,
                     };
@@ -515,11 +517,19 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             while (i < eff_len) : (i += 1) self.setAlive(i, true);
             var prev: u32 = none_index;
             var dropped: u32 = 0;
+            // One bit per dropped tail slot: a slot listed twice is damage (the live slots are caught by the mask).
+            const seen_tail = ctx.gpa.alloc(u64, (@as(usize, dropped_needed) + 63) / 64) catch return error.OutOfMemory;
+            defer ctx.gpa.free(seen_tail);
+            @memset(seen_tail, 0);
             var k: u32 = 0;
             while (k < free_count) : (k += 1) {
                 const f = try r.r32();
                 if (f >= src_len) return error.BadImage;
                 if (f >= eff_len) {
+                    const bit = f - eff_len;
+                    const m = @as(u64, 1) << @intCast(bit % 64);
+                    if (seen_tail[bit / 64] & m != 0) return error.BadImage;
+                    seen_tail[bit / 64] |= m;
                     dropped += 1;
                     continue;
                 }

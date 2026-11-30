@@ -592,9 +592,9 @@ test "runtime capacity: start, resize, snapshot" {
     var report: gk_world.RestoreReport = .{};
     _ = try gk_world.snapshot.restore(gpa, img, w2, &report);
     try testing.expectEqual(h, gk_world.hash(w2));
-    // Into an unstarted World each container is sized to the slots the image uses, not to the image's capacity.
-    try testing.expectEqual(@as(u32, 5), w2.units.capacity());
-    try testing.expectEqual(@as(u32, 3), w2.bullets.capacity());
+    // Into an unstarted World each container takes the image's capacity, bounded by twice the slots used plus 64.
+    try testing.expectEqual(@as(u32, 8), w2.units.capacity());
+    try testing.expectEqual(@as(u32, 5), w2.bullets.capacity());
     // Into a started World the live capacity stays.
     const w3 = try gpa.create(W);
     defer gpa.destroy(w3);

@@ -407,7 +407,7 @@ pub fn prepare(comptime T: type, node: *Node, ctx: *Ctx, comptime path: []const 
     for (node.members) |*m| {
         var found = false;
         inline for (names, 0..) |tn, fi| {
-            if (!attrs[fi].@"comptime" and !found and std.mem.eql(u8, tn, m.name)) {
+            if (!attrs[fi].@"comptime" and !found and !claimed[fi] and std.mem.eql(u8, tn, m.name)) {
                 m.slot = fi;
                 claimed[fi] = true;
                 found = true;
@@ -436,15 +436,32 @@ pub fn isSame(comptime T: type, node: *Node, ctx: *Ctx, comptime path: []const u
     return node.same;
 }
 
+/// Read an integer of the image's wire width, checked against its declared width (`u29` holds 0..2^29-1).
 fn readSrcInt(node: *const Node, r: *Reader) error{BadImage}!i128 {
     const nb: usize = node.bits / 8;
+    if (nb == 0) return 0; // `u0`
     const b = try r.bytes(nb);
     var u: u64 = 0;
     for (b, 0..) |x, k| u |= @as(u64, x) << @intCast(k * 8);
-    if (!node.signed) return u;
+    if (!node.signed) {
+        if (node.declared < 64 and (u >> @intCast(node.declared)) != 0) return error.BadImage;
+        return u;
+    }
     const shift: u6 = @intCast(64 - node.bits);
-    const sv: i64 = @bitCast(u << shift);
-    return sv >> shift;
+    const sv: i64 = (@as(i64, @bitCast(u << shift))) >> shift;
+    if (node.declared < node.bits) {
+        const lim: i64 = @as(i64, 1) << @intCast(node.declared - 1);
+        if (sv < -lim or sv >= lim) return error.BadImage;
+    }
+    return sv;
+}
+
+/// The capacity of a runtime container that has no started live counterpart: the image's saved capacity, bounded to
+/// twice the slots in use plus 64 so a damaged image cannot ask for a huge allocation, and never below the slots in
+/// use. An image container that was never started (saved capacity 0) stays unstarted.
+pub fn freshCapacity(src_len: u32, src_cap: u32) u32 {
+    const bound = @as(u64, src_len) * 2 + 64;
+    return @intCast(@max(@as(u64, src_len), @min(@as(u64, src_cap), bound)));
 }
 
 fn readSrcFloat(node: *const Node, r: *Reader) error{BadImage}!f64 {
@@ -582,9 +599,13 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
                     else => return error.BadImage,
                 }
             }
-            var p: o.child = out.* orelse defaultOf(o.child);
-            errdefer if (comptime registry.hasContainer(o.child)) memory.releaseRuntime(ctx.gpa, &p);
+            // A payload with containers is built fresh and never aliases `out`, so releasing it on failure cannot free
+            // storage `out` still owns; `out`'s own containers are released only once the new payload is complete.
+            const owns = comptime registry.hasContainer(o.child);
+            var p: o.child = if (owns) defaultOf(o.child) else (out.* orelse defaultOf(o.child));
+            errdefer if (owns) memory.releaseRuntime(ctx.gpa, &p);
             try convertInto(o.child, payload_node, r, ctx, &p, path ++ ".?");
+            if (owns) memory.releaseRuntime(ctx.gpa, out);
             out.* = p;
         },
         .@"struct" => |st| {
@@ -595,6 +616,7 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
             if (comptime registry.isText(T)) {
                 if (node.kind != .text or node.len > T.capacity) return ctx.fail(path, error.TypeChanged);
                 const len = try r.r32();
+                if (len > node.len) return error.BadImage; // longer than the image's own text(N)
                 const b = try r.bytes(len);
                 out.set(b) catch return error.BadImage; // the image's own capacity bounds the text
                 return;
@@ -627,6 +649,7 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
                         var p: FT = defaultOf(FT);
                         errdefer if (comptime registry.hasContainer(FT)) memory.releaseRuntime(ctx.gpa, &p);
                         try convertInto(FT, m.node.?, r, ctx, &p, path ++ "." ++ name);
+                        if (comptime registry.hasContainer(T)) memory.releaseRuntime(ctx.gpa, out);
                         out.* = @unionInit(T, name, p);
                         return;
                     }

@@ -134,6 +134,14 @@ fn parseSections(image: []const u8) RestoreError!Sections {
     const type_text = try section(&r);
     const world_bytes = try section(&r);
     info.states = try section(&r);
+    if (r.remaining() != 0) return error.BadImage;
+    // The state section must be exactly its entries: a count that runs short or long is damage.
+    var sr: codec.Reader = .{ .data = info.states };
+    for (0..try sr.r32()) |_| {
+        _ = try sr.bytes(try sr.r32());
+        _ = try sr.bytes(try sr.r32());
+    }
+    if (sr.remaining() != 0) return error.BadImage;
     return .{ .info = info, .type_text = type_text, .world_bytes = world_bytes };
 }
 
@@ -146,7 +154,8 @@ pub fn inspect(image: []const u8) RestoreError!Info {
 /// Restore `image` into `world`. A fresh World is built on the side and swapped in only on success, so a failed
 /// restore leaves `world` untouched; `report` lists what migration changed, and names the field that failed.
 /// Runtime-capacity containers are allocated from `gpa`: each keeps the capacity of the live container (grown when
-/// the image uses more slots), and the old storage is released on success.
+/// the image uses more slots); one with no started live counterpart takes the image's capacity, bounded (see
+/// `codec.freshCapacity`). The old storage is released on success.
 pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report: *Report) RestoreError!Info {
     const World = worldType(@TypeOf(world));
     comptime registry.validate(World);

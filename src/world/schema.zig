@@ -22,8 +22,10 @@ pub const Node = struct {
     /// The exact signature text of this subtree.
     text: []const u8,
     signed: bool = false,
-    /// Integer, float and enum backing width in bits (whole bytes).
+    /// Integer, float and enum backing width in bits (whole bytes; 0 for an unsigned `u0`).
     bits: u16 = 0,
+    /// Declared integer width (`u29`: 29); the wire width `bits` is this rounded up to whole bytes.
+    declared: u16 = 0,
     /// Array and vector length, text capacity.
     len: u32 = 0,
     /// Element, payload or row type; for a union, its tag enum.
@@ -115,9 +117,12 @@ pub const Parser = struct {
 
     fn intNode(p: *Parser, start: usize, name: []const u8) ParseError!*Node {
         const bits = std.fmt.parseInt(u16, name[1..], 10) catch return error.BadImage;
-        if (bits == 0 or bits > 64) return error.BadImage;
+        const signed = name[0] == 'i';
+        // `u0` is the tag of a single-variant enum: no bytes on the wire.
+        if (bits > 64 or (bits == 0 and signed)) return error.BadImage;
         const n = try p.make(.int, start);
-        n.signed = name[0] == 'i';
+        n.signed = signed;
+        n.declared = bits;
         n.bits = (bits + 7) / 8 * 8; // the wire width
         return n;
     }
@@ -192,15 +197,18 @@ pub const Parser = struct {
             try p.eat(')');
             try p.eat('{');
             var list: std.ArrayList(Member) = .empty;
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
             while (p.peek() != '}') {
                 if (list.items.len > 0) try p.eat(',');
                 const mname = try p.ident();
+                if ((try seen.getOrPut(p.arena, mname)).found_existing) return error.BadImage;
                 try p.eat('=');
                 try list.append(p.arena, .{ .name = mname, .value = try p.number() });
             }
             p.pos += 1;
             const n = try p.make(.@"enum", start);
             n.bits = backing.bits;
+            n.declared = backing.declared;
             n.signed = backing.signed;
             n.members = try list.toOwnedSlice(p.arena);
             return n;
@@ -211,14 +219,9 @@ pub const Parser = struct {
             if (tag.kind != .@"enum") return error.BadImage;
             try p.eat(')');
             const body = try p.structBody(p.pos, .@"union");
-            for (body.members) |*m| {
-                var found = false;
-                for (tag.members) |tm| if (std.mem.eql(u8, tm.name, m.name)) {
-                    m.value = tm.value;
-                    found = true;
-                };
-                if (!found) return error.BadImage;
-            }
+            var tags: std.StringHashMapUnmanaged(i128) = .empty;
+            for (tag.members) |tm| try tags.put(p.arena, tm.name, tm.value);
+            for (body.members) |*m| m.value = tags.get(m.name) orelse return error.BadImage;
             body.child = tag;
             body.text = p.text[start..p.pos];
             return body;
@@ -229,9 +232,12 @@ pub const Parser = struct {
     fn structBody(p: *Parser, start: usize, kind: Kind) ParseError!*Node {
         try p.eat('{');
         var list: std.ArrayList(Member) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
         while (p.peek() != '}') {
             if (list.items.len > 0) try p.eat(';');
             const mname = try p.ident();
+            // A name twice would map two image fields onto one slot of the World.
+            if ((try seen.getOrPut(p.arena, mname)).found_existing) return error.BadImage;
             try p.eat(':');
             try list.append(p.arena, .{ .name = mname, .node = try p.node() });
         }

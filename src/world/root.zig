@@ -33,4 +33,5 @@ pub const hash = snapshot.hash;
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("tests.zig");
+    _ = @import("tests_restore.zig");
 }

@@ -82,8 +82,11 @@ const h = gabkit.world.hash(&world);                                            
 The image holds live rows only, plus free-slot order and per-slot generations, so ids stay valid across a restore and
 the next spawns reuse the same slots. Restore builds a scratch World and swaps it in only on success: a failed restore
 leaves the World untouched and `report.failedPath()` names the field. Runtime-capacity containers keep the live
-container's capacity (grown when the image uses more slots; the image's own capacity is never allocated), including a
-container the image lacks. Format: [formats/world-image.md](formats/world-image.md).
+container's capacity, including a container the image lacks. When the image uses more slots the capacity grows to
+exactly the slot count, and that grown capacity is kept by later restores. A container with no started live
+counterpart (every container of a fresh `.{}` World, and any container inside an optional or a union) takes the
+image's saved capacity, bounded to twice the slots used plus 64 and never below the slots used (a container saved
+unstarted stays unstarted), so the next `add` or `push` has room. Format: [formats/world-image.md](formats/world-image.md).
 
 Migration, matched by field name: a field the image lacks takes its default (`report.added`); a field the image has and
 the World lacks is dropped (`report.dropped`); `pub const renamed = .{ .new_name = "old_name" }` in a struct maps an old
