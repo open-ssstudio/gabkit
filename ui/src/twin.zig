@@ -8,8 +8,9 @@ const layout = @import("layout.zig");
 const emit = @import("emit.zig");
 const draw = @import("draw.zig");
 
-pub const mask_op = 43;
-pub const add_item_op = 46;
+pub const rects_op = 43;
+pub const mask_op = 44;
+pub const add_item_op = 47;
 pub const operation_count = add_item_op + 3;
 
 pub const Twin = struct {
@@ -28,6 +29,11 @@ pub const Twin = struct {
     size_modes: SizeModes = .{},
     alternate_style: ?[]const u8 = null,
     has_components: bool,
+    /// The rect lists `rects_op` gives the first nodes: one stable buffer per node index, borrowed by both trees until
+    /// that node's next list.
+    rect_items: [rect_nodes][8]draw.RectFill = undefined,
+
+    const rect_nodes = 32;
 
     const runtime_textures = [_]struct { name: []const u8, size: [2]u32, region: ?[4]u32 }{
         .{ .name = "twin.runtime-a", .size = .{ 34, 28 }, .region = null },
@@ -289,6 +295,28 @@ pub const Twin = struct {
                 try twin.reference.setPositionOffset(id, offset);
             },
             42 => try twin.write(id, .rotation, if (random.boolean()) 0 else val - 65),
+            rects_op => {
+                const index: u32 = @truncate(id);
+                if (index < rect_nodes) {
+                    const items = &twin.rect_items[index];
+                    const len = if (random.uintLessThan(u8, 4) == 0) 0 else random.uintLessThan(usize, items.len + 1);
+                    for (items[0..len]) |*item| {
+                        // Some items are cut to the node, empty or not finite, so the drawn count differs from the length.
+                        const nan = random.uintLessThan(u8, 40) == 0;
+                        item.* = .{
+                            .rect = .{
+                                .x = if (nan) std.math.nan(f32) else @as(f32, @floatFromInt(random.intRangeAtMost(i16, -20, 120))) / 3,
+                                .y = @as(f32, @floatFromInt(random.intRangeAtMost(i16, -20, 120))) / 3,
+                                .w = @as(f32, @floatFromInt(random.intRangeAtMost(i16, -5, 80))) / 2,
+                                .h = @as(f32, @floatFromInt(random.intRangeAtMost(i16, -5, 80))) / 2,
+                            },
+                            .tint = .{ .r = random.int(u8), .g = random.int(u8), .b = random.int(u8), .a = random.int(u8) },
+                        };
+                    }
+                    try twin.incremental.setRects(id, items[0..len]);
+                    try twin.reference.setRects(id, items[0..len]);
+                }
+            },
             mask_op => try twin.writeMask(id, .mask, !n.p.mask),
             mask_op + 1 => try twin.writeMask(id, .mask_invert, !n.p.mask_invert),
             mask_op + 2 => try twin.writeMask(id, .mask_show_graphic, !n.p.mask_show_graphic),

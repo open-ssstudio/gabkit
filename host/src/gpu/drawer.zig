@@ -1407,6 +1407,9 @@ pub const Drawer = struct {
     options: Options,
     batch: batch.Batch,
     prefix: ?Prefix = null,
+    /// How many times the cached UI prefix was prepared from scratch, and patched in place (tests and measurements).
+    prefix_builds: u64 = 0,
+    prefix_patches: u64 = 0,
     command_positions: std.ArrayList(CommandPosition) = .empty,
     paint_entries: std.ArrayList(draw.PaintEntry) = .empty,
     /// The frame's resolved soft masks, one-based by a run's `mask` (`appendMasks`).
@@ -2798,6 +2801,7 @@ pub const Drawer = struct {
                 .moving_clips = drawer.batch.moving_clips.items.len,
                 .last = if (runs > 0) drawer.batch.runs[runs - 1] else null,
             };
+            drawer.prefix_builds += 1;
             for (&drawer.slots) |*slot| {
                 slot.prefix_uploaded = false;
                 slot.dirty_vertices.len = 0;
@@ -3773,48 +3777,33 @@ pub const Drawer = struct {
             const mid = left + (right - left) / 2;
             if (runEnd(runs[mid]) <= range.begin) left = mid + 1 else right = mid;
         }
-        var run_index = left;
-        // A single UI command emits at most the nine quads of a nine-slice.
+        // A single UI command emits at most the nine quads of a nine-slice; a rect list is patched one rect at a time.
         var vertices: [9 * 4]batch.Vertex = undefined;
         var one_run: [1]batch.Run = undefined;
-        var scratch: batch.Batch = .{ .vertices = &vertices, .runs = &one_run, .chunk_vertices = vertices.len, .a = drawer.allocator };
-        const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
+        var patch: UiPatch = .{
+            .runs = runs,
+            .run_index = left,
+            .scratch = .{ .vertices = &vertices, .runs = &one_run, .chunk_vertices = vertices.len, .a = drawer.allocator },
+            .sample = if (drawer.options.linear) .sprite_linear else .sprite_point,
+        };
         for (display.commands[span.begin..span.end], span.begin..) |*command, i| {
             const position = positions[i];
             const scissor: CommandPosition.Scissor = .from(command);
             if (!std.meta.eql(position.scissor, scissor)) return false;
-            // A rect list can outgrow the scratch, and its quad count changes with its items.
-            if (command.* == .rects) return false;
             if (scissor != .none) continue;
-            const end = if (i + 1 == span.end) range.end else positions[i + 1].vertex;
-            scratch.reset(0);
-            scratch.clips[0] = position.clip;
-            scratch.moving_stack[0] = position.moving_clip;
-            try drawer.prepareUiCommand(&scratch, display, command, i, sample, 0, 0);
-            if (scratch.used != end - position.vertex) return false;
-            if (scratch.used == 0) continue;
-            const next = one_run[0];
-            const previous_slot = drawer.batch.vertices[position.vertex].glyph.layer_and_slot >> 16;
-            if (previous_slot != next.paint_slot) return false;
-            while (true) {
-                const run = &runs[run_index];
-                if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or
-                    !std.meta.eql(run.mask, next.mask) or
-                    run.sprite_pipeline != next.sprite_pipeline or run.straight_only != next.straight_only) return false;
-                // Retain a conservative bound for runs that also cover unpatched vertices.
-                const bounds = [4]f32{
-                    @min(run.bounds[0], next.bounds[0]), @min(run.bounds[1], next.bounds[1]),
-                    @max(run.bounds[2], next.bounds[2]), @max(run.bounds[3], next.bounds[3]),
-                };
-                if (run.paint_slot != 0 and !std.meta.eql(run.bounds, bounds)) {
-                    run.bounds = bounds;
-                    prefix.visible_paint = null;
-                }
-                const run_end = runEnd(run.*);
-                if (end >= run_end) run_index += 1;
-                if (end <= run_end) break;
+            patch.position = position;
+            patch.cursor = position.vertex;
+            patch.end = if (i + 1 == span.end) range.end else positions[i + 1].vertex;
+            switch (command.*) {
+                // Patched in place while it draws as many quads as before (the same items, or as many visible);
+                // otherwise the layer is rebuilt.
+                .rects => |*r| for (0..r.items.len) |k| if (r.solid(k)) |q| {
+                    const one: draw.Command = .{ .solid = q };
+                    if (!try drawer.patchCommand(&patch, display, &one, i)) return false;
+                },
+                else => if (!try drawer.patchCommand(&patch, display, command, i)) return false,
             }
-            @memcpy(drawer.batch.vertices[position.vertex..end], vertices[0..scratch.used]);
+            if (patch.cursor != patch.end) return false;
         }
         if (runs.len != 0) prefix.last = runs[runs.len - 1];
         prefix.layer = display;
@@ -3822,6 +3811,57 @@ pub const Drawer = struct {
         for (&drawer.slots) |*slot| {
             if (slot.prefix_uploaded) slot.dirty_vertices.include(range);
         }
+        drawer.prefix_patches += 1;
+        return true;
+    }
+
+    /// `patchPrefix`'s walk over the cached vertices and runs of the patched span.
+    const UiPatch = struct {
+        runs: []batch.Run,
+        run_index: usize,
+        scratch: batch.Batch,
+        sample: batch.Sample,
+        position: CommandPosition = undefined,
+        /// The next cached vertex the command writes, and the end of the command's cached vertices.
+        cursor: usize = 0,
+        end: usize = 0,
+    };
+
+    /// Writes one command's quads over the cached vertices at `patch.cursor`. False when they do not fit the command's
+    /// cached vertices or runs; the layer is then rebuilt.
+    fn patchCommand(drawer: *Drawer, patch: *UiPatch, display: UiLayer, command: *const draw.Command, i: usize) !bool {
+        const scratch = &patch.scratch;
+        scratch.reset(0);
+        scratch.clips[0] = patch.position.clip;
+        scratch.moving_stack[0] = patch.position.moving_clip;
+        try drawer.prepareUiCommand(scratch, display, command, i, patch.sample, 0, 0);
+        const end = patch.cursor + scratch.used;
+        if (end > patch.end) return false;
+        if (scratch.used == 0) return true;
+        const next = scratch.runs[0];
+        const previous_slot = drawer.batch.vertices[patch.cursor].glyph.layer_and_slot >> 16;
+        if (previous_slot != next.paint_slot) return false;
+        const prefix = &drawer.prefix.?;
+        while (true) {
+            const run = &patch.runs[patch.run_index];
+            if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or
+                !std.meta.eql(run.mask, next.mask) or
+                run.sprite_pipeline != next.sprite_pipeline or run.straight_only != next.straight_only) return false;
+            // Retain a conservative bound for runs that also cover unpatched vertices.
+            const bounds = [4]f32{
+                @min(run.bounds[0], next.bounds[0]), @min(run.bounds[1], next.bounds[1]),
+                @max(run.bounds[2], next.bounds[2]), @max(run.bounds[3], next.bounds[3]),
+            };
+            if (run.paint_slot != 0 and !std.meta.eql(run.bounds, bounds)) {
+                run.bounds = bounds;
+                prefix.visible_paint = null;
+            }
+            const run_end = runEnd(run.*);
+            if (end >= run_end) patch.run_index += 1;
+            if (end <= run_end) break;
+        }
+        @memcpy(drawer.batch.vertices[patch.cursor..end], scratch.vertices[0..scratch.used]);
+        patch.cursor = end;
         return true;
     }
 
@@ -5764,6 +5804,8 @@ pub const Drawer = struct {
         const suffix = if (head != null) layers[1..] else layers;
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {
+            // A patch that fails partway has rewritten some cached vertices: never reuse that prefix.
+            errdefer drawer.prefix = null;
             if (head == null or !prefix.matchesStorage(head.?, target, drawer.options)) {
                 drawer.prefix = null;
             } else if (prefix.layer.revision == head.?.revision) {

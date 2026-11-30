@@ -242,3 +242,67 @@ test "devtools panel call tree holds a full frame of distinct zones" {
     try std.testing.expectEqual(@as(u16, 1), t.len);
     try std.testing.expectEqual(@as(u16, 0), t.root().kids_len);
 }
+
+test "devtools panel call tree keeps overlapping siblings apart and never wraps a self time" {
+    var t: Tree = .{};
+    // frame [0,100] > a [0,70] > x [10,20]; b [30,100] overlaps a at the same depth > y [40,50] (inside both by time).
+    const events = [_]capture.Event{
+        zone(1, 0, 0, 100), zone(2, 1, 0, 70), zone(4, 2, 10, 20), zone(3, 1, 30, 100), zone(5, 2, 40, 50),
+    };
+    t.build(&events, 0, null);
+    const frame_at = find(&t, 0, 1).?;
+    const a = find(&t, frame_at, 2).?;
+    const b = find(&t, frame_at, 3).?;
+    // A zone of the same depth never encloses another: b is a's sibling, and y goes under the zone open when it starts.
+    try std.testing.expectEqual(frame_at, t.nodes[b].parent);
+    try std.testing.expect(find(&t, b, 5) != null);
+    try std.testing.expect(find(&t, a, 5) == null);
+    try std.testing.expect(find(&t, a, 4) != null);
+    // The children's 140 ns exceed the frame's 100: its self time saturates at zero.
+    try std.testing.expectEqual(@as(u64, 100), t.nodes[frame_at].total_ns);
+    try std.testing.expectEqual(@as(u64, 0), t.nodes[frame_at].self_ns);
+    try std.testing.expectEqual(@as(u64, 60), t.nodes[a].self_ns);
+    try std.testing.expectEqual(@as(u64, 60), t.nodes[b].self_ns);
+}
+
+test "devtools panel call tree counts a wait inside a wait once" {
+    var t: Tree = .{};
+    // frame [0,100] > present [10,90] (wait) > present [20,30] (wait, nested)
+    const events = [_]capture.Event{ zone(1, 0, 0, 100), zone(9, 1, 10, 90), zone(9, 2, 20, 30) };
+    t.build(&events, 0, 9);
+    const frame_at = find(&t, 0, 1).?;
+    const outer = find(&t, frame_at, 9).?;
+    const inner = find(&t, outer, 9).?;
+    try std.testing.expect(t.nodes[outer].wait and t.nodes[inner].wait);
+    try std.testing.expectEqual(@as(u64, 10), t.nodes[inner].waited_ns);
+    // The outer wait is all wait (80), its nested wait already inside it, not added on top.
+    try std.testing.expectEqual(@as(u64, 80), t.nodes[outer].waited_ns);
+    try std.testing.expectEqual(@as(u64, 80), t.nodes[frame_at].waited_ns);
+    try std.testing.expectEqual(@as(u64, 20), t.nodes[frame_at].work());
+    try std.testing.expectEqual(@as(u64, 0), t.nodes[outer].work());
+    // No child does work, so the hottest path stops at the frame.
+    try std.testing.expectEqual(@as(?u16, null), t.hottest(&t.nodes[frame_at]));
+}
+
+test "devtools panel call tree nests a zone inside a zone of the same name as its own node" {
+    var t: Tree = .{};
+    // frame [0,100] > draw [10,90] > draw [20,60] > draw [30,40]; a second outer draw [92,98]
+    const events = [_]capture.Event{
+        zone(1, 0, 0, 100), zone(4, 1, 10, 90), zone(4, 2, 20, 60), zone(4, 3, 30, 40), zone(4, 1, 92, 98),
+    };
+    t.build(&events, 0, null);
+    try std.testing.expectEqual(@as(u16, 5), t.len);
+    const frame_at = find(&t, 0, 1).?;
+    const outer = find(&t, frame_at, 4).?;
+    const middle = find(&t, outer, 4).?;
+    const inner = find(&t, middle, 4).?;
+    // Merged by name under the same parent only: the two outer draws are one node, the nested ones their own.
+    try std.testing.expectEqual(@as(u32, 2), t.nodes[outer].calls);
+    try std.testing.expectEqual(@as(u64, 86), t.nodes[outer].total_ns);
+    try std.testing.expectEqual(@as(u64, 86 - 40), t.nodes[outer].self_ns);
+    try std.testing.expectEqual(@as(u64, 30), t.nodes[middle].self_ns);
+    try std.testing.expectEqual(@as(u64, 10), t.nodes[inner].self_ns);
+    try std.testing.expectEqual(@as(u16, 3), t.nodes[inner].depth);
+    // Each level has its own name path, so each keeps its own expansion.
+    try std.testing.expect(t.nodes[outer].path != t.nodes[middle].path and t.nodes[middle].path != t.nodes[inner].path);
+}

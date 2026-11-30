@@ -399,6 +399,11 @@ pub const Cache = struct {
     splices: u64 = 0,
     /// The current patch spliced: the list's length and later nodes' ranges moved.
     spliced: bool = false,
+    /// Splices in the current patch; past `max_splices` the pass rebuilds instead. Each splice moves the rest of the
+    /// list and every node's range: about 1/95 of a rebuild (measured on 4100 commands). A capped pass does 128 splices
+    /// (about 1.35 rebuilds) and then the full rebuild, so the worst pass costs about 2.3 rebuilds.
+    pass_splices: u32 = 0,
+    max_splices: u32 = 128,
 
     pub const Span = struct { begin: u32, end: u32 };
     pub const Frame = struct { list: draw.CommandList, changed: bool, patched: ?Span = null };
@@ -435,6 +440,7 @@ pub const Cache = struct {
         c.table_enabled = enabled;
         if (same_tree and !t.paint_full) {
             c.spliced = false;
+            c.pass_splices = 0;
             if (try c.patch(t)) |span| {
                 c.record(t);
                 if (c.spliced) {
@@ -753,7 +759,7 @@ pub const Cache = struct {
         if (c.scratch.items.len != count) {
             // Only plain lists splice: paint slots and masks refer to the walk's layout of the list. A node with no
             // commands has a range that may coincide with its neighbours' bounds, so shifting by position is ambiguous.
-            if (count == 0 or c.table_active or c.mask_active or mixed_root or slot != 0) {
+            if (count == 0 or c.table_active or c.mask_active or mixed_root or slot != 0 or c.pass_splices == c.max_splices) {
                 // The caller rebuilds and emits this node again: count its text effects once.
                 t.fx_stats = stats;
                 return false;
@@ -788,6 +794,7 @@ pub const Cache = struct {
             }
         }
         c.spliced = true;
+        c.pass_splices += 1;
     }
 };
 
