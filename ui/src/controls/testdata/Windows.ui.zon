@@ -1,4 +1,5 @@
-// Two floating windows for `window_test.zig`: one open, one hidden at a template rectangle the set must move it from.
+// Floating windows for `window_test.zig`: one open, one hidden at a template rectangle the set must move it from, and one
+// under a hidden parent.
 .{
     .kind = .screen,
     .name = "Windows",
@@ -8,6 +9,10 @@
         .children = .{
             .{ .name = "Open", .instance = "WinFrame", .overrides = .{ .x = 20, .y = 20 } },
             .{ .name = "Hidden", .instance = "WinFrame", .overrides = .{ .x = 100, .y = 80, .visible = false } },
+            // A frame under a hidden parent (a closed shell), for a skin read through hidden ancestors.
+            .{ .name = "Group", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .visible = false, .children = .{
+                .{ .name = "Nested", .instance = "WinFrame", .overrides = .{ .x = 40, .y = 60 } },
+            } },
             .{ .name = "Top", .size = .{ .w = 10, .h = 10 }, .offset = .{ 470, 0 } },
         },
     },

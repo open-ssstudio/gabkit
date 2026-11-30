@@ -52,6 +52,18 @@ const Zone = struct {
     total: u64 = 0,
     calls: u32 = 0,
 };
+/// What a `draw` depends on: while none of it changes, drawing again would write the same nodes.
+const View = struct {
+    newest: ?u64,
+    pinned: bool,
+    selected: u64,
+    hovered: ?[2]f32,
+    threshold_ms: f64,
+    pause_on_spike: bool,
+    gpu_sync: bool,
+    lane_offset: usize,
+    width: f32,
+};
 
 pub const Tab = if (profiler.enabled) struct {
     thread_nodes: [rows]Id = undefined,
@@ -78,6 +90,39 @@ pub const Tab = if (profiler.enabled) struct {
     /// Where the ProfileView sits in the shell canvas, and its width; set by the shell before `draw`.
     origin: [2]f32 = .{ 0, 0 },
     width: f32 = 328,
+    /// What the last drawn frame showed, for `due`; null draws next time.
+    shown: ?View = null,
+
+    /// Whether to `draw` now. A change of the pinned frame, the hover over the timeline, a control or the width draws at
+    /// once; a newer frame while following the latest waits for `beat` (the status bar's refresh), so the plots and the
+    /// labels are not rewritten every frame. A pinned frame with nothing else changing does no work.
+    pub fn due(tab: *Tab, beat: bool) bool {
+        const hovered: ?[2]f32 = if (tab.hovered) |p| (if (contains(tab.lanesRect(), p[0], p[1])) p else null) else null;
+        const now: View = .{
+            .newest = if (tab.pinned) null else if (profiler.global.recent(0)) |frame| frame.index else null,
+            .pinned = tab.pinned,
+            .selected = if (tab.pinned) tab.snapshot.frame.index else 0,
+            .hovered = hovered,
+            .threshold_ms = tab.threshold_ms,
+            .pause_on_spike = tab.pause_on_spike,
+            .gpu_sync = profiler.global.gpu_sync,
+            .lane_offset = tab.lane_offset,
+            .width = tab.width,
+        };
+        if (tab.shown) |last| {
+            if (std.meta.eql(now, last)) return false;
+            var only_newer = now;
+            only_newer.newest = last.newest;
+            if (!beat and std.meta.eql(only_newer, last)) return false;
+        }
+        tab.shown = now;
+        return true;
+    }
+
+    /// The next `due` draws (the window came back on screen).
+    pub fn invalidate(tab: *Tab) void {
+        tab.shown = null;
+    }
 
     fn graphRect(tab: *const Tab) Rect {
         return .{ .x = tab.origin[0], .y = tab.origin[1] + graph_top, .w = tab.width, .h = graph_height };

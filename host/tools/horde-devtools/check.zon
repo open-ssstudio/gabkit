@@ -80,7 +80,7 @@
         // The Profiler opens from hidden at its default rectangle, nodes included, above Tunables' search row.
         .{ .call = .{ .name = "dt1.window", .args = "profiler open" } },
         .{ .wait_frames = 3 },
-        .{ .call = .{ .name = "dt1.expect_rect", .args = "profiler 8 60 400 352" } },
+        .{ .call = .{ .name = "dt1.expect_rect", .args = "profiler 8 60 400 473" } },
         .{ .tap = .{ .x = 268, .y = 194 } }, // Pin a recorded frame
         .{ .call = .{ .name = "dt1.expect_profile" } },
         .{ .shot = "profiler.png" },

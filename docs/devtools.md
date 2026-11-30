@@ -89,10 +89,14 @@ title bar and unfolds it. The close button closes it; reopen it from the **View*
 raises it and marks it focused (a blue line on its title bar). The first-run layout puts Tunables at the right
 (340 px wide, the full height between the strips), the Console along the bottom (35% of the height, beside Tunables
 on a window at least 900 px wide, else under it) and leaves Profiler and World closed. Opened, the Profiler sits at the
-left above the Console, below Tunables' search row where it reaches under Tunables, and World sits beside it when both
-fit, else below the Profiler's button rows: at 960x640, 1920x1080, 540x1080 and 2560x1440 no window covers another's
-title bar or control row. The Console shown alone over the game is not opened in the layout. Until you move, resize or
-fold a window the layout follows the window size.
+left, below Tunables' search row where it reaches under Tunables, 473 px tall so its whole content shows (less only
+where the canvas is shorter); on a short canvas it reaches over the Console. World sits past the Profiler's right edge
+when there is room, else below the Profiler, or below the Console's filter row when the room above the Console is too
+short. Profiler and World start in front of Tunables and the Console. At 960x640, 1920x1080, 540x1080 and 2560x1440 no
+window covers another's title bar or control row whichever of Profiler and World is in front, except the Profiler over
+the Console's title bar where both do not fit (960x640). The Console shown alone over the game is not opened in the
+layout, and showing, raising or folding it there does not rewrite the layout file. Until you move, resize or fold a
+window the layout follows the window size.
 
 - The **menu bar** has File (save, reset all, close), View (a check per window, Fade idle windows, Window opacity,
   Reset layout), Tools (pause, step, speed, capture, clear log) and Help (hotkeys). **Window opacity** steps the
@@ -104,10 +108,13 @@ fold a window the layout follows the window size.
   and colour editors. **World** is an empty placeholder for the scene hierarchy. **Profiler** needs `-Dprofiler`; it
   does not open without it. Its frame-time graph and thread timeline are pooled sprites in its own body (one bar per
   history sample, one per timeline event up to the profiler's 512), so they clip to the window and a window in front
-  covers them like any other content.
+  covers them like any other content. Following the latest frame, they refresh with the status bar, four times a
+  second; a pin, a hover, a control or a resize redraws them at once, and a pinned frame costs nothing while nothing
+  changes.
 - The **status bar** shows frames per second, frame time, CPU and GPU milliseconds and allocations of the latest
   profiler frame (when built with `-Dprofiler`), the last panel message, and the hotkeys. It refreshes four times a
-  second.
+  second. With `-Dprofiler`, frames per second and frame time average the profiler's measured frame times since the
+  last refresh; without it they come from the host's frame `dt`, which under a fixed step is the tick.
 - The **Console** window holds the log and the prompt; see below.
 
 **Layout file.** Every window's rectangle, folded state, stacking order, visibility and opacity, the idle fade and
@@ -115,7 +122,9 @@ whether you arranged the layout persist in `devtools-windows.json`, next to the 
 itself stays tunables-only). The file is a version-2 JSON object, `{"version":2,"customized":true,"idle_fade":1,
 "windows":[{"name":"tunables","x":620,"y":52,"w":340,"h":566,"collapsed":false,"z":1,"visible":true,"opacity":1},...]}`;
 unknown windows and fields are skipped and out-of-range values clamp to the window. Up to 4 KiB is read; a file that is
-larger or not a version-2 layout leaves the defaults in place and logs one warning. Docking will bring version 3, which
+larger, not a version-2 layout or has more than 16 windows leaves the defaults in place and logs one warning, as does a
+read error other than a missing file. Such a file is kept: window changes do not overwrite it until you pick
+**View > Reset layout** or save (Ctrl+S). Docking will bring version 3, which
 must read version-2 files as all-floating layouts. It is written atomically when a
 drag or resize ends or a window opens, closes, folds or comes to the front, and read once at the first boundary. A saved
 Profiler that is open in a build without `-Dprofiler` opens closed. The previous dock's `devtools-layout.json` is
@@ -169,7 +178,8 @@ Lines from other threads go through a small lock-protected inbox that the host t
 `std.log` is captured by `host.agent.logFn`: a game opts in with
 `pub const std_options: std.Options = .{ .logFn = host.agent.logFn };`. Scopes `tune`, `agent` and `build` map to those
 categories, other scopes to `game` (default) or `engine`; `err` and `warn` levels map to error and warning. Agents read
-the same entries with the `log` action and query, see [agent control](formats/agent-control.md#dev-tools-log-action-and-query).
+the same entries with the `log` action and the `log.recent` query, see
+[agent control](formats/agent-control.md#dev-tools-log-action-and-logrecent-query).
 
 The host reserves override storage at attachment. It creates the UI surface, text atlas and capacity-sized buffers
 on the first open and reuses them on later opens, so opening, closing and drawing allocate nothing per frame (the

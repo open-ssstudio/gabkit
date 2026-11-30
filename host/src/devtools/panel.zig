@@ -235,11 +235,15 @@ pub const Panel = struct {
     strips_valid: bool = false,
     /// Height the property grid's row pool was made for: the display's, or a taller canvas.
     grid_pool: f32 = 0,
-    /// The saved layout was not a layout this version reads; the defaults are in use.
-    layout_rejected: bool = false,
+    /// Why the saved layout was not taken (not a layout this version reads, or too much to parse); the defaults are in use.
+    layout_error: ?kit.window.Set.ParseError = null,
     status_clock: f32 = 0,
     status_frames: u32 = 0,
     status_pending: bool = true,
+    /// The profiler frames since the last status refresh: the newest one counted and the sum of their frame times.
+    status_frame: ?u64 = null,
+    status_ns: u64 = 0,
+    status_samples: u32 = 0,
     build_shown: ?u32 = null,
 
     /// `saved` is the layout file's content (empty when there is none).
@@ -452,13 +456,14 @@ pub const Panel = struct {
         p.set = try .init(&p.set_items, &windows.configs);
         p.set.above = p.ids.menu_bar;
         p.set.setBounds(windows.bounds(canvas[0], canvas[1]));
-        for (p.set.items, windows.defaults(canvas[0], canvas[1]), 0..) |*w, state, i| {
+        for (p.set.items, windows.defaults(canvas[0], canvas[1])) |*w, state| {
             w.defaults = state;
             w.state = state;
-            w.state.z = @intCast(i + 1);
         }
         for (0..windows.count) |i| try p.set.bind(&p.screen, i, p.ids.win[i]);
-        p.layout_rejected = saved.len != 0 and !p.set.parse(saved);
+        if (saved.len != 0) p.set.parse(saved) catch |err| {
+            p.layout_error = err;
+        };
         // The Profiler window has nothing to show without `-Dprofiler`: a layout saved by a profiling build opens it closed.
         if (!host.profiler.enabled) p.set.items[profiler_at].state.visible = false;
         p.set.dirty = false;
@@ -813,6 +818,8 @@ pub const Panel = struct {
             else for (0..windows.count) |i|
                 p.set.setOpacity(i, nextOpacity(p.set.items[i].state.opacity)),
             .reset_layout => {
+                // The layout file kept after a failed read is overwritten from now on.
+                dev.layout_hold = false;
                 p.set.resetLayout(&windows.defaults(@floatFromInt(p.target.width), @floatFromInt(p.target.height)));
                 if (!host.profiler.enabled) p.set.items[profiler_at].state.visible = false;
             },
@@ -1008,6 +1015,17 @@ pub const Panel = struct {
     }
 
     pub fn consume(p: *Panel, dev: *Dev, ctx: *Context, e: host.app.Event) !bool {
+        const was_capturing = p.capturing();
+        const consumed = try p.consumeEvent(dev, ctx, e);
+        // A dropdown gets the focus back when its list closes (a pick, Esc, a click outside): blur it, so a key after a
+        // pick reaches the game instead of the closed dropdown.
+        if (was_capturing and !p.capturing()) if (p.controls.focused()) |id| if (p.controls.kindOf(id) == .dropdown) {
+            try p.controls.blur();
+        };
+        return consumed;
+    }
+
+    fn consumeEvent(p: *Panel, dev: *Dev, ctx: *Context, e: host.app.Event) !bool {
         switch (e) {
             .pointer_up, .pointer_cancel => if (p.held and !dev.visible()) {
                 p.held = false;
@@ -1179,7 +1197,8 @@ pub const Panel = struct {
     }
 
     /// Keys go to the dev UI only while a control (a text field, a list, a slider) holds the focus or a menu is open,
-    /// like ImGui: a focused window with nothing focused in it leaves the arrows, Space, Enter and Esc to the game.
+    /// like ImGui: a focused window with nothing focused in it leaves the arrows, Space, Enter and Esc to the game. A
+    /// dropdown whose list closed is blurred (`consume`), so it does not keep them.
     fn ownsKeyboard(p: *Panel) bool {
         return p.controls.focused() != null or p.focusedInput() != null or p.controls.isMenuOpen();
     }
@@ -1308,8 +1327,9 @@ pub const Panel = struct {
         p.menu.view[5].checked = p.set.idle_fade < 1;
     }
 
-    /// The toolbar and status bar: only the values that changed are written.
-    fn syncChrome(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !void {
+    /// The toolbar and status bar: only the values that changed are written. True when the status bar refreshed (every
+    /// `status_interval` of host time), the beat the Profiler window follows too, so both share one dev UI render.
+    fn syncChrome(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !bool {
         const ids = &p.ids;
         const s = &p.screen;
         const time = dev.timeFor(ctx);
@@ -1338,12 +1358,24 @@ pub const Panel = struct {
         }
         p.status_clock += dt;
         p.status_frames += 1;
-        if (p.status_clock < status_interval and !p.status_pending) return;
+        if (host.profiler.enabled) if (host.profiler.global.recent(0)) |frame| if (p.status_frame != frame.index) {
+            p.status_frame = frame.index;
+            p.status_ns +|= frame.frame_ns;
+            p.status_samples += 1;
+        };
+        if (p.status_clock < status_interval and !p.status_pending) return false;
         p.status_pending = false;
+        // Frames per second and frame time: the profiler's measured frame times when it is built in; else the host's
+        // `dt`, which under a fixed step is the tick, not the frame.
         const frames: f32 = @floatFromInt(p.status_frames);
-        const average = p.status_clock / @max(1, frames);
+        const average: f32 = if (p.status_samples != 0)
+            @floatCast(host.profiler.ms(p.status_ns) / 1000 / @as(f64, @floatFromInt(p.status_samples)))
+        else
+            p.status_clock / @max(1, frames);
         p.status_clock = 0;
         p.status_frames = 0;
+        p.status_ns = 0;
+        p.status_samples = 0;
         var text: [48]u8 = undefined;
         try s.node(ids.fps).set(.text, .{ .literal = std.fmt.bufPrint(&text, "{d:.0} fps", .{if (average > 0) 1 / average else 0}) catch "" });
         try s.node(ids.frame).set(.text, .{ .literal = std.fmt.bufPrint(&text, "{d:.2} ms", .{average * 1000}) catch "" });
@@ -1352,12 +1384,13 @@ pub const Panel = struct {
                 try s.node(ids.cpu).set(.text, .{ .literal = std.fmt.bufPrint(&text, "CPU {d:.2} ms", .{host.profiler.ms(frame.cpu_ns)}) catch "" });
                 try s.node(ids.gpu).set(.text, .{ .literal = std.fmt.bufPrint(&text, "GPU {d:.2} ms", .{host.profiler.ms(frame.gpu_ns)}) catch "" });
                 try s.node(ids.alloc).set(.text, .{ .literal = std.fmt.bufPrint(&text, "Allocs {d}", .{frame.allocs}) catch "" });
-                return;
+                return true;
             }
         }
         try s.node(ids.cpu).set(.text, .{ .literal = "CPU -" });
         try s.node(ids.gpu).set(.text, .{ .literal = "GPU -" });
         try s.node(ids.alloc).set(.text, .{ .literal = "Allocs -" });
+        return true;
     }
 
     fn resizeTarget(p: *Panel, ctx: *Context) !void {
@@ -1393,12 +1426,13 @@ pub const Panel = struct {
     fn syncWindows(p: *Panel, dev: *Dev, shell: bool, quick: bool) !void {
         const set = &p.set;
         // The console opened alone over the game starts unfolded and focused; it shows without opening in the saved layout.
+        // Transient first, so unfolding it is not a layout change and the file is not rewritten.
         if (quick != p.quick_prev) {
+            set.setTransient(console_at, quick);
             if (quick) {
                 set.setCollapsed(console_at, false);
                 p.focus_request = .prompt;
             }
-            set.setTransient(console_at, quick);
         }
         p.quick_prev = quick;
         if (dev.console_toggle) {
@@ -1409,6 +1443,8 @@ pub const Panel = struct {
         for (0..windows.count) |i| {
             const now = set.open(i) and !set.items[i].state.collapsed;
             if (p.shown_prev[i] and !now) try p.windowGone(dev, i);
+            // The Profiler's plots kept what they showed when it went away: draw them afresh when it comes back.
+            if (host.profiler.enabled and i == profiler_at and now and !p.shown_prev[i]) p.profile.invalidate();
             p.shown_prev[i] = now;
         }
     }
@@ -1449,7 +1485,7 @@ pub const Panel = struct {
             },
         }
         p.syncMenus();
-        try p.syncChrome(dev, ctx, dt);
+        const status_tick = try p.syncChrome(dev, ctx, dt);
         const tunables_shown = p.set.open(tunables_at) and p.set.bodyVisible(tunables_at);
         if (tunables_shown) {
             if (p.dirty or p.registered_count != dev.registry.count)
@@ -1460,6 +1496,11 @@ pub const Panel = struct {
         if (p.set.open(console_at) and p.set.bodyVisible(console_at)) try p.log_view.refresh(&p.screen, &dev.commands.ring);
         if (p.want_save) {
             p.want_save = false;
+            // Save also writes the layout over a file kept after a failed read.
+            if (dev.layout_hold) {
+                dev.layout_hold = false;
+                p.set.dirty = true;
+            }
             if (dev.save()) |_| {
                 try p.say("Overrides saved");
                 dev.logAs(.info, .tune, "overrides saved");
@@ -1476,10 +1517,12 @@ pub const Panel = struct {
         try p.drain(dev, ctx);
 
         // The plots are pooled sprites in the Profiler's body: under the windows in front of it, clipped by its body.
+        // Rewriting them re-lays out and re-renders the dev UI, so the tab draws only when what it shows changed, and a
+        // newer frame waits for the status bar's beat.
         if (host.profiler.enabled and p.set.open(profiler_at) and p.set.bodyVisible(profiler_at)) {
             var status: [max_text]u8 = undefined;
             if (p.profile.captureMessage(&status)) |message| try p.say(message);
-            try p.profile.draw(&p.screen);
+            if (p.profile.due(status_tick)) try p.profile.draw(&p.screen);
         }
         const display = try p.screen.collectPaint(false);
         if (!p.painted or display.changed) {

@@ -43,18 +43,44 @@ const Fixture = struct {
     }
 };
 
-test "window: the skin is read from the bound nodes" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.rig.deinit();
-    const s = f.set.items[0].skin;
+/// `WinFrame`'s geometry.
+fn expectSkin(s: window.Skin) !void {
     try near(30, s.bar_height);
     try near(2, s.border);
     try expectRect(.{ .x = -26, .y = 6, .w = 20, .h = 20 }, s.close);
     try expectRect(.{ .x = -48, .y = 6, .w = 20, .h = 20 }, s.collapse);
+}
+
+test "window: the skin is read from the bound nodes" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.rig.deinit();
+    try expectSkin(f.set.items[0].skin);
     // The hidden frame was shown for the read and hidden again.
     try t.expect(!(try f.rig.screen.read(f.rig.id("Hidden"))).visible);
     try expectRect(f.set.bodyRect(0), (try f.rig.screen.read(f.set.items[0].binding.?.body)).rect);
+}
+
+test "window: the skin reads under a hidden parent and from a folded window, and the hidden nodes hide again" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.rig.deinit();
+    const rt = &f.rig.screen.runtime;
+    var buffer: [1]window.Window = undefined;
+    var nested = try window.Set.init(&buffer, configs[0..1]);
+    try nested.bind(&f.rig.screen, 0, f.rig.id("Group/Nested"));
+    try expectSkin(nested.items[0].skin);
+    try t.expect(!rt.readNode(f.rig.id("Group")).?.p.visible);
+    try t.expect(rt.readNode(f.rig.id("Group/Nested")).?.p.visible);
+    // A folded window's body is hidden: binding it again reads the same skin and leaves the body hidden.
+    f.set.setCollapsed(0, true);
+    while (f.set.step(0.05)) {}
+    try f.set.apply(&f.rig.screen);
+    const body = f.set.items[0].binding.?.body;
+    try t.expect(!rt.readNode(body).?.p.visible);
+    try f.set.bind(&f.rig.screen, 0, f.rig.id("Open"));
+    try expectSkin(f.set.items[0].skin);
+    try t.expect(!rt.readNode(body).?.p.visible);
 }
 
 test "window: a window opened from hidden moves its nodes to its state rect, and its close button is where it hits" {

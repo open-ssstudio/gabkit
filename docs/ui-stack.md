@@ -884,7 +884,9 @@ configs outnumber the buffer or `max_windows`.
 
 - **Binding.** `bind(screen, i, frame)` ties a window to its frame node and reads the skin from the template: the bar
   height, the border (the body's inset) and the close and collapse buttons' offsets from the frame's top-right corner,
-  so a template with other sizes needs no code change (`error.InvalidSkin` for a template that does not lay out). A
+  so a template with other sizes needs no code change (`error.InvalidSkin` for a template that does not lay out). The
+  read shows a hidden body (a folded window) and every hidden ancestor of the frame (a closed shell) for its layout and
+  hides them again, an error included. A
   template that declares a `fold` state category with `expanded` and `collapsed` gets it set on folding, which is how
   `EkWindow` swaps its chevron; one without it simply has no folded look.
 - **Applying.** `apply(screen)` writes the frame rectangle, opacity, visibility, focus mark, fold state and body
@@ -903,10 +905,13 @@ configs outnumber the buffer or `max_windows`.
   `settling`); `setOpacity` and `setIdleFade` fade it.
 - **Transient windows.** `setTransient(i, true)` shows a window without opening it in the saved layout (a console
   shown alone over a game); `open(i)` is true for a visible or transient window, and the saved `visible` is untouched.
+  Raising or folding a transient window does not mark the layout dirty.
 - **Order and layout.** Z-order is the sibling order (`Tree.moveNode` and `Screen.moveNode` reorder authored
   siblings). `State{rect, collapsed, z, visible, opacity}` is the serialisable part: `write(w)` and `parse(bytes)` read
   and write a name-keyed JSON array (clamped, unknown windows skipped, version 2; a file is at most
-  `Set.max_file_bytes`, 4 KiB), and `resetLayout(defaults)` restores a layout. The control does no file I/O; the host
+  `Set.max_file_bytes`, 4 KiB, and lists at most `max_windows` windows). `parse` returns `error.NotALayout` for bytes it
+  does not take and `error.OutOfMemory` when its fixed scratch runs out, and changes nothing either way.
+  `resetLayout(defaults)` restores a layout; a default `State.z` above zero sets the stacking order. The control does no file I/O; the host
   writes the file atomically.
 - **Docking (planned).** Docking for the scene editor builds on this same control: a drop target splits or tabs a
   `Set` window into a splitter pane, and the saved `State` grows a dock slot. That is layout version 3, and `parse`

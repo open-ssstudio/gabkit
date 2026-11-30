@@ -63,6 +63,21 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expect(dev.panel.?.set.focused != null and dev.panel.?.controls.focused() == null);
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
+    // A dropdown picked with the keyboard (Down opens its list, Enter picks) does not keep the keyboard: Space reaches
+    // the game.
+    const down_key: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_DOWN, .key = sdl.SDLK_DOWN, .repeat = false } };
+    const enter_key: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_RETURN, .key = sdl.SDLK_RETURN, .repeat = false } };
+    const quality = dev.panel.?.ids.quality;
+    try std.testing.expect(try dev.panel.?.controls.focus(quality));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &down_key }));
+    try std.testing.expect(dev.panel.?.controls.isPopupOpen(dev.panel.?.ids.drop_quality));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &down_key }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &enter_key }));
+    try std.testing.expect(!dev.panel.?.controls.isPopupOpen(dev.panel.?.ids.drop_quality));
+    try std.testing.expectEqual(@as(?u32, 1), dev.panel.?.controls.dropdownSelected(quality));
+    try std.testing.expect(dev.panel.?.controls.focused() == null);
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
     _ = try dev.panel.?.controls.focus(dev.panel.?.search_id);
     try std.testing.expect(try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     const warm = counter.alloc_index;

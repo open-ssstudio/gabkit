@@ -437,7 +437,8 @@ pub const Set = struct {
         if (user_arranged) set.customized = true;
     }
 
-    /// Brings the window in front of the others. Not a layout change by itself, but z is saved: marks `dirty`.
+    /// Brings the window in front of the others. Not a layout change by itself, but z is saved: marks `dirty`, except for
+    /// a transient window, whose showing is not part of the layout.
     pub fn raise(set: *Set, i: usize) void {
         var top: u16 = 0;
         var above: usize = 0;
@@ -452,7 +453,7 @@ pub const Set = struct {
         }
         set.items[i].state.z = top + 1;
         set.order_dirty = true;
-        set.changed(false);
+        if (!set.items[i].transient) set.changed(false);
     }
 
     /// Ranks the z values 1..n in their current order (ties by position in the list).
@@ -541,13 +542,14 @@ pub const Set = struct {
         if (visible) set.show(i) else set.hide(i);
     }
 
+    /// Folds or unfolds the window. A transient window's fold is not a layout change: nothing is marked to save.
     pub fn setCollapsed(set: *Set, i: usize, collapsed: bool) void {
         const w = &set.items[i];
         if (w.state.collapsed == collapsed) return;
         w.state.collapsed = collapsed;
         // Opening it again can push it past the bounds.
         set.constrain(i);
-        set.changed(true);
+        if (!w.transient) set.changed(true);
     }
 
     pub fn toggleCollapse(set: *Set, i: usize) void {
@@ -564,13 +566,15 @@ pub const Set = struct {
         set.changed(false);
     }
 
-    /// Every window back to the state it was configured with (or `states`, one per window), none customised.
+    /// Every window back to the state it was configured with (or `states`, one per window), none customised. A state's
+    /// nonzero `z` gives the stacking order; with zero the list order does.
     pub fn resetLayout(set: *Set, states: ?[]const State) void {
         for (set.items, 0..) |*w, i| {
             if (states) |list| w.defaults = list[i];
             w.state = w.defaults;
-            w.state.z = @intCast(i + 1);
+            if (w.state.z == 0) w.state.z = @intCast(i + 1);
         }
+        set.normalizeZ();
         set.customized = false;
         set.drag = .none;
         set.order_dirty = true;
@@ -637,17 +641,38 @@ pub const Set = struct {
         try screen.node(b.title).set(.text, .{ .literal = w.title });
     }
 
+    /// Hidden nodes `readSkin` may show for its read: the body, the frame and the frame's ancestors.
+    const max_shown_for_skin = 32;
+
     /// The title bar height, the frame line and the button rectangles of a bound frame, from its laid-out nodes.
     fn readSkin(screen: *Screen, b: Binding) !Skin {
-        const hidden = !screen.runtime.readNode(b.frame).?.p.visible;
-        // Hidden nodes are not laid out: show the frame for the read.
-        if (hidden) try screen.node(b.frame).set(.visible, true);
-        errdefer if (hidden) screen.node(b.frame).set(.visible, false) catch {};
+        // Hidden nodes are not laid out: the body, the frame and every hidden ancestor (a closed shell, a folded window)
+        // show for the read and hide again after it, an error included.
+        const rt = &screen.runtime;
+        var unhidden: [max_shown_for_skin]Id = undefined;
+        var unhidden_len: usize = 0;
+        defer for (unhidden[0..unhidden_len]) |id| screen.node(id).set(.visible, false) catch {};
+        var next = rt.slot(b.body);
+        if (next) |body| {
+            if (!rt.nodes[body].p.visible) {
+                try screen.node(b.body).set(.visible, true);
+                unhidden[0] = b.body;
+                unhidden_len = 1;
+            }
+        }
+        next = rt.slot(b.frame);
+        while (next) |slot| : (next = rt.nodes[slot].parent) {
+            if (rt.nodes[slot].p.visible) continue;
+            if (unhidden_len == unhidden.len) return error.InvalidSkin;
+            const id = rt.publicId(slot);
+            try screen.node(id).set(.visible, true);
+            unhidden[unhidden_len] = id;
+            unhidden_len += 1;
+        }
         const f = (try screen.read(b.frame)).rect;
         const body = (try screen.read(b.body)).rect;
         const close = (try screen.read(b.close)).rect;
         const collapse = (try screen.read(b.collapse)).rect;
-        if (hidden) try screen.node(b.frame).set(.visible, false);
         const right = f.x + f.w;
         const skin: Skin = .{
             .bar_height = body.y - f.y,
@@ -753,27 +778,57 @@ pub const Set = struct {
         visible: ?bool = null,
         opacity: ?f64 = null,
     };
+    /// The `windows` array, parsed into a fixed list: more than `max_windows` entries is not a layout, so the parse
+    /// needs no room for the entries whatever the file holds.
+    const WireList = struct {
+        items: [max_windows]WireWindow = undefined,
+        len: usize = 0,
+
+        pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !WireList {
+            if (try source.next() != .array_begin) return error.UnexpectedToken;
+            var list: WireList = .{};
+            while (try source.peekNextTokenType() != .array_end) {
+                if (list.len == max_windows) return error.LengthMismatch;
+                list.items[list.len] = try std.json.innerParse(WireWindow, a, source, options);
+                list.len += 1;
+            }
+            _ = try source.next();
+            return list;
+        }
+    };
     const Wire = struct {
         version: u32 = 0,
         customized: ?bool = null,
         idle_fade: ?f64 = null,
-        windows: ?[]const WireWindow = null,
+        windows: ?WireList = null,
+    };
+
+    pub const ParseError = error{
+        /// Not a version-2 layout: not JSON, another version, a field of the wrong type or too many windows.
+        NotALayout,
+        /// The parse scratch ran out (deeply nested or heavily escaped input).
+        OutOfMemory,
     };
 
     /// Reads a layout over the current states, which stay the defaults for whatever the bytes lack: unknown windows
     /// are skipped, absent or out-of-range fields keep the default or clamp to the bounds, and bytes that are not a
-    /// layout of this version change nothing. True when the bytes were taken.
-    pub fn parse(set: *Set, bytes: []const u8) bool {
-        // Room for the wire array of a file of `max_file_bytes` (names point into `bytes`).
+    /// layout of this version change nothing.
+    pub fn parse(set: *Set, bytes: []const u8) ParseError!void {
+        // The entries go into `WireList`; the scratch holds the scanner's nesting stack and the strings that need
+        // unescaping (names without escapes point into `bytes`), which a file of `max_file_bytes` cannot outgrow.
         var scratch: [16 * 1024]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
-        const wire = std.json.parseFromSliceLeaky(Wire, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
-        if (wire.version != version) return false;
+        const wire = std.json.parseFromSliceLeaky(Wire, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.NotALayout,
+        };
+        if (wire.version != version) return error.NotALayout;
         if (wire.customized) |on| set.customized = on;
         if (wire.idle_fade) |f| if (std.math.isFinite(f)) {
             set.idle_fade = @floatCast(std.math.clamp(f, 0.1, 1));
         };
-        for (wire.windows orelse &.{}) |entry| {
+        const entries: []const WireWindow = if (wire.windows) |*list| list.items[0..list.len] else &.{};
+        for (entries) |entry| {
             const i = set.index(entry.name) orelse continue;
             const s = &set.items[i].state;
             if (entry.x) |v| s.rect.x = coordinate(v, s.rect.x);
@@ -789,7 +844,6 @@ pub const Set = struct {
         set.normalizeZ();
         set.fit();
         set.dirty = false;
-        return true;
     }
 
     fn coordinate(v: f64, fallback: f32) f32 {
@@ -1012,6 +1066,14 @@ test "window: a transient window shows and hits without opening in the saved lay
     set.setTransient(2, true);
     try testing.expect(set.open(2));
     try testing.expectEqual(@as(?usize, 2), set.focused);
+    // Raising and folding it are not layout changes: nothing is marked to save.
+    set.setCollapsed(2, true);
+    set.setCollapsed(2, false);
+    try testing.expect(!set.dirty and !set.customized);
+    set.raise(0);
+    set.dirty = false;
+    set.raise(2);
+    try testing.expect(set.items[2].state.z > set.items[0].state.z and !set.dirty);
     try testing.expectEqual(@as(usize, 2), set.at(650, 40 + bar_height).?.window);
     try testing.expect(!set.items[2].state.visible);
     set.setTransient(2, false);
@@ -1074,7 +1136,7 @@ test "window: a layout round-trips by name and unknown, missing or damaged input
     try set.write(&w);
     var other_buffer: [3]Window = undefined;
     var other = rig(&other_buffer);
-    try testing.expect(other.parse(w.buffered()));
+    try other.parse(w.buffered());
     for (set.items, other.items) |a, b| {
         try testing.expectEqualStrings(a.name, b.name);
         try near(a.state.rect.x, b.state.rect.x);
@@ -1098,10 +1160,29 @@ test "window: a layout round-trips by name and unknown, missing or damaged input
     for ([_][]const u8{ "", "not json", "{", "[]", "{\"version\":1,\"windows\":[]}", "{\"version\":2,\"windows\":3}", "{\"version\":2,\"windows\":[{\"name\":5}]}" }) |bad| {
         var fresh_buffer: [3]Window = undefined;
         var fresh = rig(&fresh_buffer);
-        try testing.expect(!fresh.parse(bad));
+        try testing.expectError(error.NotALayout, fresh.parse(bad));
         for (fresh.items, defaults) |item, d| try near(d.rect.x, item.state.rect.x);
         try testing.expect(!fresh.customized);
     }
+}
+
+test "window: a file of max_file_bytes with more entries than max_windows is not a layout, not a scratch overflow" {
+    var bytes: [Set.max_file_bytes]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&bytes);
+    try w.writeAll("{\"version\":2,\"windows\":[{}");
+    while (w.end + 4 < bytes.len) try w.writeAll(",{}");
+    try w.writeAll("]}");
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    try testing.expectError(error.NotALayout, set.parse(w.buffered()));
+    // Exactly `max_windows` entries still read.
+    var few: [512]u8 = undefined;
+    var f: std.Io.Writer = .fixed(&few);
+    try f.writeAll("{\"version\":2,\"windows\":[{\"name\":\"alpha\",\"x\":120}");
+    for (1..max_windows) |_| try f.writeAll(",{\"name\":\"nobody\"}");
+    try f.writeAll("]}");
+    try set.parse(f.buffered());
+    try near(120, set.items[0].state.rect.x);
 }
 
 test "window: odd values clamp, unknown names are skipped and missing fields keep their defaults" {
@@ -1114,7 +1195,7 @@ test "window: odd values clamp, unknown names are skipped and missing fields kee
         \\ {"name":"beta","collapsed":true}
         \\]}
     ;
-    try testing.expect(set.parse(odd));
+    try set.parse(odd);
     const a = set.items[0].state;
     try near(0, a.rect.x);
     try near(100, a.rect.w);
@@ -1143,4 +1224,11 @@ test "window: layout reset returns to the defaults and the draw order follows z"
     try near(100, set.items[0].state.rect.x);
     try testing.expect(!set.items[1].state.collapsed);
     try testing.expect(set.items[0].state.z < set.items[1].state.z);
+    // States with a z stack in that order instead of the list's.
+    var states = [_]State{ test_configs[0].state, test_configs[1].state, test_configs[2].state };
+    states[0].z = 3;
+    states[1].z = 1;
+    states[2].z = 2;
+    set.resetLayout(&states);
+    try testing.expect(set.items[1].state.z < set.items[2].state.z and set.items[2].state.z < set.items[0].state.z);
 }

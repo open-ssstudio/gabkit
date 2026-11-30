@@ -88,6 +88,9 @@ pub const Dev = if (enabled) struct {
     layout_bytes: [windows.max_read_bytes]u8 = undefined,
     layout_len: usize = 0,
     layout_loaded: bool = false,
+    /// The layout file could not be read or was not a layout: it is kept, not overwritten by the next window change,
+    /// until the user resets the layout (View > Reset layout) or saves (Ctrl+S), which write the current one.
+    layout_hold: bool = false,
     /// The toolbar's quality choice: 0 Auto, 1 Low, 2 Medium, 3 High (at most `quality_levels - 1`). The host applies it
     /// through `onQuality`. Change it with `setQuality`, which clamps and notifies.
     quality_tier: u8 = 0,
@@ -153,11 +156,20 @@ pub const Dev = if (enabled) struct {
         return std.fmt.bufPrint(buffer, "{s}{s}{s}", .{ folder, if (folder.len != 0) "/" else "", windows.file_name }) catch null;
     }
 
+    const layout_kept = ": using the default layout; the file is kept until View > Reset layout or Save (Ctrl+S)";
+
     fn loadLayout(dev: *Dev) void {
         dev.layout_loaded = true;
         var path: [std.fs.max_path_bytes]u8 = undefined;
         const name = dev.layoutPath(&path) orelse return;
-        const read = dir().readFile(io, name, &dev.layout_bytes) catch return;
+        const read = dir().readFile(io, name, &dev.layout_bytes) catch |err| {
+            // No file is the first run; any other failure is reported and the file left alone.
+            if (err == error.FileNotFound) return;
+            dev.layout_hold = true;
+            var line: [160]u8 = undefined;
+            dev.commands.logAs(.warn, .tune, std.fmt.bufPrint(&line, windows.file_name ++ ": {s}" ++ layout_kept, .{@errorName(err)}) catch windows.file_name);
+            return;
+        };
         dev.layout_len = read.len;
     }
 
@@ -417,16 +429,21 @@ pub const Dev = if (enabled) struct {
             if (dev.panel == null) {
                 const panel = try Panel.create(ctx, dev.registry.storage.len, dev.layout_bytes[0..dev.layout_len]);
                 dev.panel = panel;
-                if (panel.layout_rejected)
-                    dev.commands.logAs(.warn, .tune, windows.file_name ++ " is not a version-2 window layout (or is over 4 KiB): using the default layout");
+                if (panel.layout_error) |err| {
+                    dev.layout_hold = true;
+                    dev.commands.logAs(.warn, .tune, switch (err) {
+                        error.NotALayout => windows.file_name ++ " is not a version-2 window layout (or is over 4 KiB)" ++ layout_kept,
+                        error.OutOfMemory => windows.file_name ++ " is too deeply nested or escaped to read" ++ layout_kept,
+                    });
+                }
             }
             const panel = dev.panel.?;
             if (!dev.panel_was_open) panel.sampleMouse(ctx);
             try panel.update(dev, ctx, dt);
         } else if (dev.panel_was_open) try dev.panel.?.close(ctx);
         dev.panel_was_open = dev.visible();
-        // A drag or resize in progress holds the save back until it ends.
-        if (dev.panel) |panel| if (panel.set.dirty and !panel.dragging()) {
+        // A drag or resize in progress holds the save back until it ends; a kept layout file waits for a reset or a save.
+        if (dev.panel) |panel| if (panel.set.dirty and !panel.dragging() and !dev.layout_hold) {
             panel.set.dirty = false;
             dev.saveLayout(panel);
         };
