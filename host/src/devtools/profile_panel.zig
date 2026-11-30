@@ -22,8 +22,10 @@ const rows = 6;
 const top_count = 5;
 const lane_height = 16;
 const zone_height = 16;
-/// The shortest real time between two draws for a newer frame while following the latest: at most 10 redraws a second.
-const follow_interval_ns = 100 * std.time.ns_per_ms;
+/// The shortest real time between two draws for a newer frame while following the latest: 4 Hz, like the status bar.
+/// One redraw re-lays out about 640 pooled bars (about 2.8 ms in Debug), so a faster rate breaks the dev UI budget
+/// (0.5 ms per frame) on a slow-presenting window.
+const follow_interval_ns = 250 * std.time.ns_per_ms;
 
 // Sprite tints: the node keeps the slice, so these are static.
 const faint = "#2B2E37";

@@ -108,7 +108,7 @@ window the layout follows the window size.
   and colour editors. **World** is an empty placeholder for the scene hierarchy. **Profiler** needs `-Dprofiler`; it
   does not open without it. Its frame-time graph and thread timeline are pooled sprites in its own body (one bar per
   history sample, one per timeline event up to the profiler's 512), so they clip to the window and a window in front
-  covers them like any other content. Following the latest frame, they redraw for a newer frame at most ten times a
+  covers them like any other content. Following the latest frame, they redraw for a newer frame at most four times a
   second of real time; a pin, a hover, a control or a resize redraws them at once, and a pinned frame costs nothing
   while nothing changes.
 - The **status bar** shows frames per second, frame time, Work, Wait and GPU milliseconds and allocations of the latest

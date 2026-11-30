@@ -1521,7 +1521,7 @@ pub const Panel = struct {
 
         // The plots are pooled sprites in the Profiler's body: under the windows in front of it, clipped by its body.
         // Rewriting them re-lays out and re-renders the dev UI, so the tab draws only when what it shows changed, and a
-        // newer frame at most ten times a second of real time.
+        // newer frame at most four times a second of real time.
         if (host.profiler.enabled and p.set.open(profiler_at) and p.set.bodyVisible(profiler_at)) {
             var status: [max_text]u8 = undefined;
             if (p.profile.captureMessage(&status)) |message| try p.say(message);
