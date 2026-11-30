@@ -1657,7 +1657,12 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "profiler", profiler orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
-    if (live_control) {
+    // `host.shader_reload` exists only here (`materials.live`): Android and iOS Debug builds resolve no paths for it.
+    const live_shaders = live_control and switch (target.result.os.tag) {
+        .linux, .windows, .macos => true,
+        else => false,
+    };
+    if (live_shaders) {
         // `host.shader_reload` finds `scripts/shaders.sh` and the tools `addMaterialShader` built without environment variables.
         // The game runs from any directory, so the paths must be absolute, and a build's own paths are not: they are relative to
         // the invocation cwd, which the cached configure result does not key on. The host package root is resolved through its
@@ -1669,8 +1674,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }
     host.addOptions("host_options", options);
     {
-        // `shader_cache` (see above): empty without live control, so the import always exists.
-        const cache_file = if (live_control) cache: {
+        // `shader_cache` (see above): empty without live shaders, so the import always exists.
+        const cache_file = if (live_shaders) cache: {
             const tool = b.addExecutable(.{ .name = "cache-root", .root_module = b.createModule(.{
                 .root_source_file = b.path("tools/cache-root.zig"),
                 .target = b.graph.host,

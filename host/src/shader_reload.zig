@@ -18,7 +18,8 @@
 //! - Tools: `Options.glslang` / `spirv_cross`, else GABKIT_GLSLANG / GABKIT_SPIRV_CROSS (built executables), else the ones
 //!   `addMaterialShader` built under the build cache (`gabkit-shader-work`), else `host/artifacts/shader-build`.
 //! - One compile at a time, one overall deadline of `compile_timeout_s` (30 s) for the whole run, output included. A compile
-//!   that outlives it, or is abandoned by `deinit`, has its whole process group killed (the `sh` and its compiler children).
+//!   that outlives it, or is abandoned by `deinit`, has its whole process group killed (the `sh` and its compiler children;
+//!   on Windows only `sh`, best effort).
 //! - The GabKit host directory (`scripts/shaders.sh`, `shaders/material.glsl`) is `Options.host_dir`, else GABKIT_HOST_DIR, else
 //!   the package root the build recorded. When it has no `scripts/shaders.sh` the reloader logs one warning and does nothing.
 const std = @import("std");
@@ -40,8 +41,9 @@ pub const Options = struct {
     host_dir: ?[]const u8 = null,
     glslang: ?[]const u8 = null,
     spirv_cross: ?[]const u8 = null,
-    /// Where compiled artifacts land, one folder per material. Relative to the working directory.
-    work_dir: []const u8 = ".zig-cache/gk-live-shaders",
+    /// Where compiled artifacts land, one folder per material. Null: `gk-live-shaders` in the build cache the build recorded
+    /// (absolute, so the game runs from any directory), else `.zig-cache/gk-live-shaders` under the working directory.
+    work_dir: ?[]const u8 = null,
     /// Milliseconds between looks at the source files.
     poll_ms: u32 = 100,
 };
@@ -96,6 +98,8 @@ const Impl = struct {
     failures: u32 = 0,
     /// Orders the failures of different materials: the newest unresolved one is the reloader's diagnostic.
     failure_seq: u32 = 0,
+    /// The compile deadline. Tests shorten it.
+    timeout_ns: u64 = compile_timeout_s * std.time.ns_per_s,
 
     const Entry = struct {
         id: drawer_mod.MaterialId,
@@ -127,8 +131,13 @@ const Impl = struct {
         argv: []const []const u8 = &.{},
         glslang: ?[]u8 = null,
         spirv_cross: ?[]u8 = null,
+        timeout_ns: u64,
         /// 1 running, 2 finished (the game thread collects it), 3 abandoned by `deinit` (the worker frees it).
         state: std.atomic.Value(u8) = .init(1),
+        /// Held by the worker around "abandoned? else spawn and publish `pgid`" and around its final state change, and by
+        /// `deinit` around the abandon and its `pgid` load: an abandon either stops the spawn or sees the group, and the
+        /// worker never frees the job while `deinit` reads it.
+        lock: std.Io.Mutex = .init,
         thread: std.Thread = undefined,
         /// The compile's process group (its leader's pid, set once the child runs; 0 before and after). POSIX only.
         pgid: std.atomic.Value(i32) = .init(0),
@@ -147,7 +156,13 @@ const Impl = struct {
         var r: Impl = .{ .gpa = gpa, .opts = options, .io = io };
         errdefer r.deinit();
         r.host_dir = (try findHostDir(gpa, io, options.host_dir)) orelse return r;
-        r.work_dir = try gpa.dupe(u8, options.work_dir);
+        const cache = @import("shader_cache").path;
+        r.work_dir = if (options.work_dir) |dir|
+            try gpa.dupe(u8, dir)
+        else if (cache.len != 0)
+            try std.fmt.allocPrint(gpa, "{s}/gk-live-shaders", .{cache})
+        else
+            try gpa.dupe(u8, ".zig-cache/gk-live-shaders");
         r.script = try std.fmt.allocPrint(gpa, "{s}/scripts/shaders.sh", .{r.host_dir});
         r.prelude = try std.fmt.allocPrint(gpa, "{s}/shaders/material.glsl", .{r.host_dir});
         r.glslang = try r.tool(options.glslang, "GABKIT_GLSLANG", "/glslang/StandAlone/glslang");
@@ -183,10 +198,15 @@ const Impl = struct {
         if (driven == r) driven = null;
         if (r.job) |job| {
             const thread = job.thread;
-            if (job.state.cmpxchgStrong(1, 3, .acq_rel, .acquire) == null) {
-                // Kill the compile's whole process group now: the process may exit before the worker would. Before the child
-                // runs there is no group yet, and the worker sees the abandon flag right after the spawn.
-                killGroup(job.pgid.load(.acquire));
+            job.lock.lockUncancelable(r.io);
+            const abandoned = job.state.cmpxchgStrong(1, 3, .acq_rel, .acquire) == null;
+            const pgid = job.pgid.load(.acquire);
+            // From here an abandoned job is the worker's to free.
+            job.lock.unlock(r.io);
+            if (abandoned) {
+                // Kill the compile's whole process group now: the process may exit before the worker would. A worker that
+                // has not spawned yet sees the abandon under the lock and spawns nothing.
+                killGroup(pgid);
                 thread.detach();
             } else {
                 thread.join();
@@ -373,7 +393,7 @@ const Impl = struct {
         const smp = std.heap.smp_allocator;
         const e = &r.entries.items[index];
         const job = try smp.create(Job);
-        job.* = .{ .entry = index };
+        job.* = .{ .entry = index, .timeout_ns = r.timeout_ns };
         errdefer freeJob(job);
         const argv = try smp.alloc([]const u8, 6);
         @memset(argv, "");
@@ -405,8 +425,11 @@ const Impl = struct {
         const started = sdl.SDL_GetTicksNS();
         defer {
             job.elapsed_ms = @intCast((sdl.SDL_GetTicksNS() - started) / std.time.ns_per_ms);
+            job.lock.lockUncancelable(io);
+            const abandoned = job.state.cmpxchgStrong(1, 2, .acq_rel, .acquire) != null;
+            job.lock.unlock(io);
             // `deinit` abandoned the job while it ran: nobody collects it.
-            if (job.state.cmpxchgStrong(1, 2, .acq_rel, .acquire) != null) freeJob(job);
+            if (abandoned) freeJob(job);
         }
         var env = processEnviron().createMap(smp) catch {
             job.note = smp.dupe(u8, "out of memory") catch &.{};
@@ -415,7 +438,7 @@ const Impl = struct {
         defer env.deinit();
         if (job.glslang) |p| env.put("GABKIT_GLSLANG", p) catch {};
         if (job.spirv_cross) |p| env.put("GABKIT_SPIRV_CROSS", p) catch {};
-        const result = compile(job, smp, io, &env, started + compile_timeout_s * std.time.ns_per_s) catch |err| {
+        const result = compile(job, smp, io, &env, started + job.timeout_ns) catch |err| {
             job.note = switch (err) {
                 error.Timeout => std.fmt.allocPrint(smp, "shader compile timed out after {d} s", .{compile_timeout_s}),
                 error.Abandoned => smp.dupe(u8, "shader compile abandoned at quit"),
@@ -432,7 +455,12 @@ const Impl = struct {
     /// `std.process.run` with the compile in its own process group and one overall deadline (`deadline_ns` on the
     /// `SDL_GetTicksNS` clock), which `run`'s per-wait timeout cannot express. Any failure kills the whole group.
     fn compile(job: *Job, smp: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, deadline_ns: u64) !std.process.RunResult {
-        var child = try std.process.spawn(io, .{
+        job.lock.lockUncancelable(io);
+        if (job.state.load(.acquire) == 3) {
+            job.lock.unlock(io);
+            return error.Abandoned;
+        }
+        var child = std.process.spawn(io, .{
             .argv = job.argv,
             .environ_map = env,
             .stdin = .ignore,
@@ -440,7 +468,12 @@ const Impl = struct {
             .stderr = .pipe,
             // A group of its own (its pid): `sh` and the compilers it starts die together. Windows has no groups.
             .pgid = if (posix) 0 else null,
-        });
+        }) catch |err| {
+            job.lock.unlock(io);
+            return err;
+        };
+        if (posix) job.pgid.store(child.id.?, .release);
+        job.lock.unlock(io);
         // The group outlives `sh` while any compiler child does, so it is also killed after a failed read.
         var reaped = false;
         defer if (!reaped) {
@@ -448,7 +481,6 @@ const Impl = struct {
             child.kill(io);
             job.pgid.store(0, .release);
         };
-        if (posix) job.pgid.store(child.id.?, .release);
 
         var reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
         var reader: std.Io.File.MultiReader = undefined;
@@ -476,12 +508,15 @@ const Impl = struct {
         return .{ .term = term, .stdout = out, .stderr = try reader.toOwnedSlice(1) };
     }
 
-    /// TERM, a moment for the compilers to go, then KILL, to every process of the group `pgid` (<= 0 does nothing).
+    /// TERM, a moment for the compilers to go, then KILL, to every process of the group `pgid` (<= 0 does nothing) and to
+    /// its leader by pid, which is not in the group yet before the child's own `setpgid` ran.
     fn killGroup(pgid: i32) void {
         if (!posix or pgid <= 0) return;
         _ = std.c.kill(-pgid, .TERM);
+        _ = std.c.kill(pgid, .TERM);
         sdl.SDL_Delay(30);
         _ = std.c.kill(-pgid, .KILL);
+        _ = std.c.kill(pgid, .KILL);
     }
 
     fn finish(r: *Impl, job: *Job) void {
@@ -698,7 +733,10 @@ const Rig = struct {
     const io = std.testing.io;
     const dummy: [2][]const u8 = .{ "code", "code" };
 
-    fn setUp(rig: *Rig, with_script: bool) !void {
+    /// The `scripts/shaders.sh` the rig writes: none, a stand-in compiler, or one that hangs in a child (`sleep`).
+    const Script = enum { none, stub, hang };
+
+    fn setUp(rig: *Rig, script_kind: Script) !void {
         const a = std.testing.allocator;
         rig.temp = std.testing.tmpDir(.{});
         errdefer rig.temp.cleanup();
@@ -708,7 +746,11 @@ const Rig = struct {
         const len = try rig.temp.dir.realPathFile(io, ".", &buf);
         rig.root = try a.dupe(u8, buf[0..len]);
         errdefer a.free(rig.root);
-        if (with_script) {
+        if (script_kind == .hang) {
+            // `sleep` runs as a child of `sh`, in its group: killing `sh` alone would leave it behind.
+            try rig.temp.dir.writeFile(io, .{ .sub_path = "host/scripts/shaders.sh", .data = "sleep 30\nexit 1\n" });
+        }
+        if (script_kind == .stub) {
             const script = try std.fmt.allocPrint(a,
                 \\set -eu
                 \\src=$2
@@ -780,7 +822,7 @@ test "a worker's finished compile reaches the drawer, a failure keeps the old sh
     if (comptime !enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     var rig: Rig = undefined;
-    try rig.setUp(true);
+    try rig.setUp(.stub);
     defer rig.tearDown();
     rig.reload.driveFromHost();
 
@@ -838,7 +880,7 @@ test "watching refuses a missing source and an unregistered material, and a relo
     if (comptime !enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     var rig: Rig = undefined;
-    try rig.setUp(true);
+    try rig.setUp(.stub);
     defer rig.tearDown();
     const missing = try rig.sourcePath("nothing.frag");
     defer a.free(missing);
@@ -857,7 +899,7 @@ test "watching refuses a missing source and an unregistered material, and a relo
 test "without a host directory the reloader logs and does nothing, and init does not fail" {
     if (comptime !enabled) return error.SkipZigTest;
     var rig: Rig = undefined;
-    try rig.setUp(false);
+    try rig.setUp(.none);
     defer rig.tearDown();
     try std.testing.expect(!rig.reload.active());
     // Even a source that does not exist is not an error while inert; the game starts regardless.
@@ -865,4 +907,57 @@ test "without a host directory the reloader logs and does nothing, and init does
     rig.reload.tick();
     try std.testing.expectEqual(@as(usize, 0), rig.reload.entries.items.len);
     try std.testing.expect(rig.reload.diagnostic() == null);
+}
+
+/// Waits (up to three seconds) until no process is left in the group `pgid`; a killed process counts until it is reaped.
+fn expectGroupGone(pgid: i32) !void {
+    for (0..600) |_| {
+        if (std.c.errno(std.c.kill(-pgid, @enumFromInt(0))) == .SRCH) return;
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.GroupStillAlive;
+}
+
+/// Ticks until the running compile has published its process group, and returns it.
+fn runningGroup(rig: *Rig) !i32 {
+    for (0..600) |_| {
+        boundary();
+        if (rig.reload.job) |job| {
+            const pgid = job.pgid.load(.acquire);
+            if (pgid > 0) return pgid;
+        }
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.NoCompileRunning;
+}
+
+test "a compile past its deadline, or running at deinit, has its whole process group killed" {
+    if (comptime !enabled or @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.setUp(.hang);
+    defer rig.tearDown();
+    rig.reload.driveFromHost();
+    rig.reload.timeout_ns = 300 * std.time.ns_per_ms;
+    try rig.write("h.frag", "// hangs\n");
+    const path = try rig.sourcePath("h.frag");
+    defer a.free(path);
+    try rig.reload.watchMaterial(.{ .id = rig.id, .source = path, .compile_now = true });
+
+    // The deadline: the compile fails with the timeout note and leaves no process behind.
+    const timed_out = try runningGroup(&rig);
+    try rig.settle(0, 0);
+    try std.testing.expectEqual(@as(u32, 1), rig.reload.failures);
+    try std.testing.expect(std.mem.endsWith(u8, rig.reload.diagnostic().?, ":0: shader compile timed out after 30 s"));
+    try expectGroupGone(timed_out);
+
+    // `deinit` mid-compile: the group is killed at once, without waiting for the deadline.
+    rig.reload.timeout_ns = 60 * std.time.ns_per_s;
+    try rig.write("h.frag", "// hangs again\n");
+    const abandoned = try runningGroup(&rig);
+    const opts = rig.reload.opts;
+    rig.reload.deinit();
+    // An inert reloader for `tearDown`.
+    rig.reload = .{ .gpa = a, .opts = opts, .io = std.Io.Threaded.global_single_threaded.io() };
+    try expectGroupGone(abandoned);
 }
