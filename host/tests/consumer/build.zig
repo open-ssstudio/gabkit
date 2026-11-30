@@ -89,6 +89,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "title", .script = b.path("shots/title.zon") },
             .{ .name = "typing", .script = b.path("shots/typing.zon") },
         },
+        // The consumer reads fixture/message.txt through the host's asset root, which is beside the executable.
+        .assets = &.{.{ .source = b.path("assets/fixture/message.txt"), .dest = "fixture/message.txt" }},
     });
 
     const apk = host.addAndroidApk(b, dep, .{

@@ -439,11 +439,9 @@ pub fn build(b: *std.Build) void {
         },
         .tiers = &.{
             .{ .name = "post-off", .args = &.{ "--post", "off" } },
-            .{ .name = "post-low", .args = &.{ "--post", "low" } },
-            .{ .name = "post-medium", .args = &.{ "--post", "medium" } },
             .{ .name = "post-high", .args = &.{ "--post", "high" } },
         },
-        .downscale = 6,
+        .downscale = 3,
     });
     const horde_run = b.addRunArtifact(horde);
     horde_run.addPassthruArgs();
@@ -2126,6 +2124,13 @@ pub const ShotTier = struct {
     args: []const []const u8 = &.{},
 };
 
+/// A file the render reads at run time, copied beside the executable (the host resolves `asset_root` from the
+/// executable's directory) under `dest`. It is also a cache input of the render.
+pub const ShotAsset = struct {
+    source: std.Build.LazyPath,
+    dest: []const u8,
+};
+
 pub const ShotGateOptions = struct {
     exe: *std.Build.Step.Compile,
     scenes: []const ShotScene,
@@ -2135,14 +2140,22 @@ pub const ShotGateOptions = struct {
     shot_flag: []const u8 = "--shot",
     /// Box-filter reduction of every render before it is compared or approved: the approved PNGs stay small.
     downscale: u32 = 1,
-    /// Per-pixel Delta E above which a pixel counts as changed.
+    /// Per-pixel Delta E, in full-resolution terms, above which a pixel counts as changed. The comparison divides it by
+    /// `downscale` (floor 0.5), because a reduced shot keeps only a share of a thin change's contrast.
     threshold: f32 = 2.5,
-    /// Changed pixels a shot may have and still pass.
-    max_pixels: u64 = 16,
-    /// Run the renders on Mesa lavapipe (Linux), so approved shots are the same on every machine.
+    /// FULL-resolution pixels a shot may have changed and still pass (the comparison divides by `downscale` squared,
+    /// rounding down). Zero: renders on one renderer are byte-identical.
+    max_pixels: u64 = 0,
+    /// Run the renders on Mesa lavapipe (Linux only), so approved shots are the same with the same Mesa version. The
+    /// step fails with a message elsewhere or when lavapipe is missing, and a render fails when its device is not llvmpipe.
     software: bool = true,
     /// Working directory of the renders; the build root when null.
     cwd: ?std.Build.LazyPath = null,
+    /// Files the render reads at run time that are not reached through `cwd`, an absolute asset root or the executable
+    /// itself: each is a cache input, so a change re-renders. A render is cached by its arguments, executable and inputs only.
+    inputs: []const std.Build.LazyPath = &.{},
+    /// Run-time asset files placed beside the executable (a copy of it runs when this is non-empty). Cache inputs too.
+    assets: []const ShotAsset = &.{},
 };
 
 pub const ShotGate = struct {
@@ -2169,19 +2182,56 @@ fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: S
     const update = b.addUpdateSourceFiles();
     approve.dependOn(&update.step);
     const lavapipe: ?[]const u8 = if (options.software) findLavapipe(b) else null;
-    if (options.software and b.graph.host.result.os.tag == .linux and lavapipe == null) {
-        const missing = b.addFail("check-shots needs Mesa lavapipe (lvp_icd.<arch>.json in /usr/share/vulkan/icd.d) so shots match on every machine");
-        check.dependOn(&missing.step);
-        approve.dependOn(&missing.step);
-        return .{ .check = check, .approve = approve };
+    if (options.software) {
+        const message: ?[]const u8 = if (b.graph.host.result.os.tag != .linux)
+            "shot gate: software rendering (Mesa lavapipe) exists only on Linux, so approved shots are made and checked on Linux; set .software = false to approve on this platform"
+        else if (lavapipe == null)
+            "shot gate: needs Mesa lavapipe (lvp_icd.<arch>.json in /usr/share/vulkan/icd.d) so shots match the approved ones"
+        else
+            null;
+        if (message) |text| {
+            const missing = b.addFail(text);
+            check.dependOn(&missing.step);
+            approve.dependOn(&missing.step);
+            return .{ .check = check, .approve = approve };
+        }
+    }
+    // Stale images never survive a run: a crashed render or a missing approved shot leaves nothing that looks current.
+    const clean = b.addRunArtifact(diff_tool);
+    clean.has_side_effects = true;
+    clean.setCwd(b.path("."));
+    clean.addArg("clean");
+    for (options.tiers) |tier| for ([_][]const u8{ "current", "diff" }) |kind|
+        clean.addArg(b.pathJoin(&.{ "zig-out", "shots", kind, tier.name }));
+    // Assets beside the executable: run a copy of it from a staging directory.
+    var staged: ?std.Build.LazyPath = null;
+    if (options.assets.len != 0) {
+        const stage = b.addWriteFiles();
+        staged = stage.addCopyFile(options.exe.getEmittedBin(), options.exe.out_filename);
+        for (options.assets) |asset| _ = stage.addCopyFile(asset.source, asset.dest);
     }
     for (options.tiers) |tier| for (options.scenes) |scene| {
         const file = b.fmt("{s}.png", .{scene.name});
-        const render = b.addRunArtifact(options.exe);
+        const render = if (staged) |exe_copy| blk: {
+            const run = std.Build.Step.Run.create(b, b.fmt("run {s} ({s}/{s})", .{ options.exe.name, tier.name, file }));
+            run.addFileArg(exe_copy);
+            break :blk run;
+        } else b.addRunArtifact(options.exe);
+        render.step.dependOn(&clean.step);
+        // Quiet when it passes (Zig prints a passing step's stderr and its command line); a failure still reports the exit code.
+        render.expectExitCode(0);
+        render.expectStdErrMatch("");
         render.addArgs(scene.args);
         render.addArgs(tier.args);
-        if (lavapipe) |icd| render.setEnvironmentVariable("VK_DRIVER_FILES", icd);
+        if (lavapipe) |icd| {
+            // The Vulkan loader reads VK_DRIVER_FILES (1.3.234+) or the older VK_ICD_FILENAMES; set both.
+            render.setEnvironmentVariable("VK_DRIVER_FILES", icd);
+            render.setEnvironmentVariable("VK_ICD_FILENAMES", icd);
+            render.setEnvironmentVariable("GK_REQUIRE_SOFTWARE_GPU", "1");
+        }
         if (options.cwd) |cwd| render.setCwd(cwd);
+        for (options.inputs) |input| render.addFileInput(input);
+        for (options.assets) |asset| render.addFileInput(asset.source);
         var shot: std.Build.LazyPath = undefined;
         if (scene.script) |script| {
             render.addArg("--gk-script");
@@ -2205,11 +2255,17 @@ fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: S
         const compare = b.addRunArtifact(diff_tool);
         compare.setCwd(b.path("."));
         compare.has_side_effects = true;
+        compare.step.dependOn(&clean.step);
         compare.addArg("compare");
         compare.addArg(b.pathJoin(&.{ options.approved_dir, tier.name, file }));
         compare.addFileArg(shot);
         compare.addArgs(&.{ "--diff", b.pathJoin(&.{ "zig-out", "shots", "diff", tier.name, file }) });
-        compare.addArgs(&.{ "--threshold", b.fmt("{d}", .{options.threshold}), "--max-pixels", b.fmt("{d}", .{options.max_pixels}), "--name", label });
+        compare.addArgs(&.{
+            "--threshold",  b.fmt("{d}", .{options.threshold}),
+            "--max-pixels", b.fmt("{d}", .{options.max_pixels}),
+            "--downscale",  b.fmt("{d}", .{options.downscale}),
+            "--name",       label,
+        });
         check.dependOn(&compare.step);
         check.dependOn(&b.addInstallFileWithDir(shot, .prefix, b.pathJoin(&.{ "shots", "current", tier.name, file })).step);
         update.addCopyFileToSource(shot, b.pathJoin(&.{ options.approved_dir, tier.name, file }));

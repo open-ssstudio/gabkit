@@ -1,17 +1,41 @@
 //! Perceptual comparison of two screenshots: the pure part of `shot-diff` (the CLI is `shot-diff.zig`).
 //!
-//! A pixel counts as changed when its CIE76 colour difference (Delta E in CIELAB, D65, from sRGB) exceeds
-//! `Options.threshold`; a shot passes when at most `Options.max_pixels` pixels changed. Delta E 1 is roughly the
-//! smallest difference a viewer can see side by side, so rounding noise of a few 8-bit levels stays below the default.
+//! A pixel counts as changed when its CIE76 colour difference (Delta E in CIELAB, D65, from sRGB) exceeds the
+//! effective threshold; a shot passes when at most the effective budget of pixels changed. Delta E 1 is roughly the
+//! smallest difference a viewer can see side by side.
+//!
+//! `Options.threshold` and `Options.max_pixels` are stated for the FULL-RESOLUTION shot. When the shots were reduced
+//! by `Options.downscale` before comparing, a change keeps only a share of its contrast in the box average (a 1 px
+//! line keeps 1/downscale of it), so the threshold shrinks with the factor (floor `min_threshold`) and the pixel
+//! budget counts full-resolution pixels: it becomes `max_pixels / downscale^2` reduced pixels, rounded down.
 const std = @import("std");
 
 pub const Rgba = [4]u8;
 
+/// The effective threshold never drops below this (or below `Options.threshold` itself when that is lower): under it
+/// 8-bit rounding of the box averages starts to matter.
+pub const min_threshold: f32 = 0.5;
+
 pub const Options = struct {
-    /// Per-pixel Delta E above which a pixel counts as changed.
+    /// Per-pixel Delta E (full-resolution terms) above which a pixel counts as changed.
     threshold: f32 = 2.5,
-    /// Changed pixels a shot may have and still pass (a noise budget, not a tolerance for real change).
-    max_pixels: u64 = 16,
+    /// Full-resolution pixels a shot may have changed and still pass. Zero by default: unchanged renders on one
+    /// renderer are byte-identical, so noise needs no budget.
+    max_pixels: u64 = 0,
+    /// The factor both shots were reduced by before the comparison (1 when they were not).
+    downscale: u32 = 1,
+
+    /// The Delta E a reduced pixel must exceed: the threshold divided by the downscale factor, floored.
+    pub fn effectiveThreshold(options: Options) f32 {
+        const scaled = options.threshold / @as(f32, @floatFromInt(@max(options.downscale, 1)));
+        return @max(scaled, @min(options.threshold, min_threshold));
+    }
+
+    /// Changed (reduced) pixels allowed: `max_pixels` in full-resolution pixels over the area of one reduced pixel.
+    pub fn effectiveBudget(options: Options) u64 {
+        const d: u64 = @max(options.downscale, 1);
+        return options.max_pixels / (d * d);
+    }
 };
 
 pub const Result = struct {
@@ -24,7 +48,7 @@ pub const Result = struct {
     mean_delta: f32,
 
     pub fn passes(result: Result, options: Options) bool {
-        return result.changed <= options.max_pixels;
+        return result.changed <= options.effectiveBudget();
     }
 };
 
@@ -77,6 +101,7 @@ pub const highlight: Rgba = .{ 255, 40, 90, 255 };
 pub fn compare(approved: []const Rgba, current: []const Rgba, options: Options, diff: ?[]Rgba) Result {
     std.debug.assert(approved.len == current.len);
     if (diff) |d| std.debug.assert(d.len == current.len);
+    const limit = options.effectiveThreshold();
     var changed: u64 = 0;
     var different: u64 = 0;
     var max_delta: f32 = 0;
@@ -88,7 +113,7 @@ pub fn compare(approved: []const Rgba, current: []const Rgba, options: Options, 
             sum += d;
             max_delta = @max(max_delta, d);
         }
-        const over = d > options.threshold;
+        const over = d > limit;
         if (over) changed += 1;
         if (diff) |out| out[i] = if (over) highlight else .{ c[0] / 4, c[1] / 4, c[2] / 4, 255 };
     }
@@ -107,18 +132,22 @@ pub const Image = struct {
     pixels: []Rgba,
 };
 
+pub const ReduceError = error{ InvalidFactor, OutOfMemory };
+
 /// Box filter by `factor` per axis (partial boxes at the right and bottom edges average what they cover).
 /// Averaging happens on the stored sRGB bytes: a reduced shot only has to be stable, not photometrically exact.
-pub fn reduce(a: std.mem.Allocator, width: u32, height: u32, pixels: []const Rgba, factor: u32) !Image {
-    std.debug.assert(factor >= 1 and pixels.len == @as(usize, width) * height);
-    const out_w = (width + factor - 1) / factor;
-    const out_h = (height + factor - 1) / factor;
+/// A factor of zero or above the larger side is `InvalidFactor`.
+pub fn reduce(a: std.mem.Allocator, width: u32, height: u32, pixels: []const Rgba, factor: u32) ReduceError!Image {
+    if (factor == 0 or factor > @max(width, height)) return error.InvalidFactor;
+    std.debug.assert(pixels.len == @as(usize, width) * height);
+    const out_w: u32 = @intCast((@as(u64, width) + factor - 1) / factor);
+    const out_h: u32 = @intCast((@as(u64, height) + factor - 1) / factor);
     const out = try a.alloc(Rgba, @as(usize, out_w) * out_h);
     errdefer a.free(out);
     for (0..out_h) |oy| {
         for (0..out_w) |ox| {
-            var sum: [4]u32 = .{ 0, 0, 0, 0 };
-            var count: u32 = 0;
+            var sum: [4]u64 = .{ 0, 0, 0, 0 };
+            var count: u64 = 0;
             const y0: u32 = @intCast(oy * factor);
             const x0: u32 = @intCast(ox * factor);
             var y = y0;
@@ -222,4 +251,124 @@ test "reduce averages boxes and keeps partial edge boxes" {
     try testing.expectEqual(@as(u32, 1), out.height);
     try testing.expectEqual(Rgba{ 100, 0, 0, 255 }, out.pixels[0]);
     try testing.expectEqual(Rgba{ 255, 255, 255, 255 }, out.pixels[1]);
+}
+
+test "reduce rejects a factor above the larger side or zero" {
+    var px: [6]Rgba = @splat(.{ 1, 2, 3, 255 });
+    try testing.expectError(error.InvalidFactor, reduce(testing.allocator, 3, 2, &px, 4));
+    try testing.expectError(error.InvalidFactor, reduce(testing.allocator, 3, 2, &px, 0));
+    const whole = try reduce(testing.allocator, 3, 2, &px, 3);
+    defer testing.allocator.free(whole.pixels);
+    try testing.expectEqual(@as(usize, 1), whole.pixels.len);
+}
+
+test "the effective threshold and budget follow the downscale factor" {
+    const full: Options = .{};
+    try testing.expectEqual(@as(f32, 2.5), full.effectiveThreshold());
+    try testing.expectEqual(@as(u64, 0), full.effectiveBudget());
+    try testing.expectEqual(@as(f32, 2.5 / 3.0), (Options{ .downscale = 3 }).effectiveThreshold());
+    try testing.expectEqual(min_threshold, (Options{ .downscale = 6 }).effectiveThreshold());
+    // A threshold already under the floor is kept as given.
+    try testing.expectEqual(@as(f32, 0.2), (Options{ .threshold = 0.2, .downscale = 6 }).effectiveThreshold());
+    // The budget is in full-resolution pixels, rounded down to whole reduced pixels.
+    try testing.expectEqual(@as(u64, 2), (Options{ .max_pixels = 80, .downscale = 6 }).effectiveBudget());
+    try testing.expectEqual(@as(u64, 0), (Options{ .max_pixels = 35, .downscale = 6 }).effectiveBudget());
+    try testing.expectEqual(@as(u64, 9), (Options{ .max_pixels = 81, .downscale = 3 }).effectiveBudget());
+}
+
+const bg: Rgba = .{ 20, 20, 30, 255 };
+const side = 600;
+
+/// A dark `side` x `side` shot with a few bright elements, like a game screen.
+fn scene(a: std.mem.Allocator) ![]Rgba {
+    const px = try flat(a, side * side, bg);
+    for (100..140) |y| for (300..360) |x| {
+        px[y * side + x] = .{ 230, 200, 80, 255 };
+    };
+    return px;
+}
+
+/// Reduces both shots by `factor`, compares them with the defaults and reports whether the pair passes.
+fn passesReduced(approved: []const Rgba, current: []const Rgba, factor: u32) !bool {
+    const a = try reduce(testing.allocator, side, side, approved, factor);
+    defer testing.allocator.free(a.pixels);
+    const c = try reduce(testing.allocator, side, side, current, factor);
+    defer testing.allocator.free(c.pixels);
+    const options: Options = .{ .downscale = factor };
+    return compare(a.pixels, c.pixels, options, null).passes(options);
+}
+
+fn expectCaught(edit: *const fn ([]Rgba) void) !void {
+    const approved = try scene(testing.allocator);
+    defer testing.allocator.free(approved);
+    const current = try testing.allocator.dupe(Rgba, approved);
+    defer testing.allocator.free(current);
+    edit(current);
+    for ([_]u32{ 1, 3, 6 }) |factor| {
+        if (try passesReduced(approved, current, factor)) {
+            std.debug.print("edit slipped through at downscale {d}\n", .{factor});
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+fn line90(px: []Rgba) void {
+    for (200..290) |x| px[(251) * side + x] = .{ 200, 200, 200, 255 };
+}
+fn block24(px: []Rgba) void {
+    for (401..425) |y| for (211..235) |x| {
+        px[y * side + x] = .{ 200, 60, 60, 255 };
+    };
+}
+fn erase20(px: []Rgba) void {
+    for (110..130) |y| for (310..330) |x| {
+        px[y * side + x] = bg;
+    };
+}
+fn goldShiftLine(px: []Rgba) void {
+    for (300..390) |x| px[(401) * side + x] = .{ 230, 200, 80, 255 };
+}
+
+test "defaults catch a 1 px line, a 24 px block and an erased 20 px element at downscale 1, 3 and 6" {
+    try expectCaught(&line90);
+    try expectCaught(&block24);
+    try expectCaught(&erase20);
+}
+
+test "defaults catch a gold tint shift of delta E 12.5 on a 1 px line" {
+    const base: Rgba = .{ 230, 200, 80, 255 };
+    // Find the shifted gold: one blue step at a time until the Delta E is just over 12.5.
+    var shifted = base;
+    while (delta(base, shifted) < 12.5) shifted[2] -= 1;
+    try testing.expect(delta(base, shifted) < 13.5);
+    const approved = try scene(testing.allocator);
+    defer testing.allocator.free(approved);
+    for (300..390) |x| approved[401 * side + x] = base;
+    const current = try testing.allocator.dupe(Rgba, approved);
+    defer testing.allocator.free(current);
+    for (300..390) |x| current[401 * side + x] = shifted;
+    for ([_]u32{ 1, 3, 6 }) |factor| try testing.expect(!try passesReduced(approved, current, factor));
+}
+
+test "an unchanged shot passes at every downscale with the defaults" {
+    const approved = try scene(testing.allocator);
+    defer testing.allocator.free(approved);
+    for ([_]u32{ 1, 3, 6 }) |factor| try testing.expect(try passesReduced(approved, approved, factor));
+}
+
+test "a full-resolution budget lets a speck through only when it fits" {
+    const approved = try scene(testing.allocator);
+    defer testing.allocator.free(approved);
+    const current = try testing.allocator.dupe(Rgba, approved);
+    defer testing.allocator.free(current);
+    block24(current);
+    const a = try reduce(testing.allocator, side, side, approved, 6);
+    defer testing.allocator.free(a.pixels);
+    const c = try reduce(testing.allocator, side, side, current, 6);
+    defer testing.allocator.free(c.pixels);
+    // A 24 x 24 block touches 16 to 25 reduced pixels at factor 6 (576 full-resolution pixels over 36).
+    const changed = compare(a.pixels, c.pixels, .{ .downscale = 6 }, null).changed;
+    try testing.expect(changed >= 16 and changed <= 25);
+    try testing.expect(compare(a.pixels, c.pixels, .{ .downscale = 6, .max_pixels = 36 * 25 }, null).passes(.{ .downscale = 6, .max_pixels = 36 * 25 }));
+    try testing.expect(!compare(a.pixels, c.pixels, .{ .downscale = 6, .max_pixels = 36 * 8 }, null).passes(.{ .downscale = 6, .max_pixels = 36 * 8 }));
 }

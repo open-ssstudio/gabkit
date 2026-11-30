@@ -185,6 +185,16 @@ pub const Boundary = struct {
 pub const rgba = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 pub const coverage = sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM;
 
+/// Whether a Vulkan device name is Mesa's llvmpipe software rasteriser (lavapipe reports itself so).
+fn isLlvmpipe(gpu_name: []const u8) bool {
+    return std.ascii.findIgnoreCase(gpu_name, "llvmpipe") != null;
+}
+
+test "isLlvmpipe matches the lavapipe device name only" {
+    try std.testing.expect(isLlvmpipe("llvmpipe (LLVM 22.1.8, 256 bits)"));
+    try std.testing.expect(!isLlvmpipe("NVIDIA GeForce RTX 3060"));
+}
+
 pub const Device = struct {
     handle: *sdl.SDL_GPUDevice,
     metal: bool,
@@ -250,6 +260,15 @@ pub const Device = struct {
         {
             _ = sdl.SDL_SetError("GPU requires sampled R8 array textures and RGBA8 color targets");
             return error.GpuUnavailable;
+        }
+        // The visual regression gate sets this so a render on a real GPU (different pixels) fails instead of comparing.
+        if (sdl.SDL_getenv("GK_REQUIRE_SOFTWARE_GPU") != null) {
+            const gpu_name = std.mem.span(sdl.SDL_GetStringProperty(sdl.SDL_GetGPUDeviceProperties(handle), sdl.SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown"));
+            if (!isLlvmpipe(gpu_name)) {
+                _ = sdl.SDL_SetError("GK_REQUIRE_SOFTWARE_GPU is set but the GPU is \"%s\", not llvmpipe (Mesa lavapipe)", gpu_name.ptr);
+                sdl.SDL_Log("%s", sdl.SDL_GetError());
+                return error.GpuUnavailable;
+            }
         }
         var device: Device = .{ .handle = handle, .metal = metal, .max_array_layers = 2048, .max_compute_threads = if (metal) 1024 else 0, .clip_distance = clip_distance }; // Metal array texture limit.
         if (probe) |devices| {
