@@ -1,7 +1,7 @@
 //! Hitbox: a circle or box shape, offset from its owner's position, with layer and mask bits. Positions come from
 //! the owner's `Body`, so functions take them as arguments.
 
-const Vec2 = @import("vec2.zig").Vec2;
+const Vec2 = @import("gk_numeric").Vec2;
 
 pub const Shape = enum(u8) { circle, box };
 

@@ -1,6 +1,6 @@
-//! The 2D vector the parts share. Plain data; length uses `dmath.sqrt` so results do not depend on the platform libm.
+//! A plain 2D f32 vector for simulation code (gk_parts shares it). Plain data; length uses `dmath.sqrt` so results do not depend on the platform libm.
 
-const dmath = @import("gk_numeric").dmath;
+const dmath = @import("dmath.zig");
 
 pub const Vec2 = extern struct {
     x: f32 = 0,

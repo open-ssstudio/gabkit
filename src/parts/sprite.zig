@@ -24,19 +24,22 @@ pub fn rgba(r: u8, g: u8, b: u8, a: u8) u32 {
     return @as(u32, r) << 24 | @as(u32, g) << 16 | @as(u32, b) << 8 | a;
 }
 
-/// Advances `time` and sets `frame`. Looping time wraps, so it never grows without bound.
+/// Advances `time` and sets `frame`. Looping time wraps, so it never grows without bound. A non-looping sprite
+/// keeps counting time while `fps > 0`, so `finished` works for a single frame too.
 pub fn step(s: *Sprite, dt: f32) void {
-    if (s.fps <= 0 or s.frames <= 1) return;
+    if (s.fps <= 0) return;
     s.time += dt;
+    if (s.frames <= 1) {
+        if (s.looping) s.time = 0;
+        return;
+    }
     const count: f32 = @floatFromInt(s.frames);
-    const index: f32 = @floor(s.time * s.fps);
     if (s.looping) {
         const duration = count / s.fps;
         s.time -= @floor(s.time / duration) * duration;
-        s.frame = @intFromFloat(@min(@floor(s.time * s.fps), count - 1));
-    } else {
-        s.frame = @intFromFloat(@min(index, count - 1));
+        if (s.time < 0) s.time = 0;
     }
+    s.frame = @intFromFloat(@max(0, @min(@floor(s.time * s.fps), count - 1)));
 }
 
 /// Starts an animation from its first frame.
@@ -50,6 +53,6 @@ pub fn play(s: *Sprite, frames: u16, fps: f32, looping: bool) void {
 
 /// True when a non-looping animation has shown its last frame for its full length.
 pub fn finished(s: Sprite) bool {
-    if (s.looping or s.fps <= 0 or s.frames <= 1) return false;
-    return s.time * s.fps >= @as(f32, @floatFromInt(s.frames));
+    if (s.looping or s.fps <= 0) return false;
+    return s.time * s.fps >= @as(f32, @floatFromInt(@max(s.frames, 1)));
 }

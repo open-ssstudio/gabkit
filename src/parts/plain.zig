@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-/// True when `T` holds only scalars, enums, arrays, optionals and structs or unions of those.
+/// Plain except defaults: true when `T` holds only scalars, enums, arrays, optionals and structs or unions of those.
 pub fn isPlain(comptime T: type) bool {
     return comptime check(T);
 }

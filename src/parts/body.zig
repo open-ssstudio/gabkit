@@ -1,12 +1,12 @@
 //! Body: position, velocity and a collision radius, in world units and seconds.
 
-const Vec2 = @import("vec2.zig").Vec2;
+const Vec2 = @import("gk_numeric").Vec2;
 
 pub const Body = struct {
     pos: Vec2 = .{},
     vel: Vec2 = .{},
     radius: f32 = 0,
-    /// Fraction of velocity lost per second; 0 is none.
+    /// Linear rate per second: `vel *= 1 - drag * dt`; 0 is none.
     drag: f32 = 0,
 };
 

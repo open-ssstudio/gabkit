@@ -32,7 +32,7 @@ vendor or fork GabKit code into a game.
 
 - **Package:** depend on GabKit in `build.zig.zon` (`.gabkit = .{ .path = "../gabkit" }` locally, or a pinned URL and
   hash), then import the umbrella module `gabkit` (`gabkit.rng`, `.config`, `.save`, `.flow`, `.sequencing`,
-  `.anim`, `.particles`, `.loc`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
+  `.anim`, `.particles`, `.parts` (shared entity parts, docs/parts.md), `.loc`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
   `ui/` with modules `gk_ui` (format, bake, runtime) and `gk_ui_text` (text engine).
 - **Sprite animation:** bake sprite sets with `gabkit.addSpriteSet` (PNG frames, Caelus or Aseprite JSON sheets) and
   play them through the generated set module (typed `Clip`, 16-byte `Player`, `set.quad`, `sortByY`). The sim decides,

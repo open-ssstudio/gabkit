@@ -133,12 +133,16 @@ test "status ticks" {
     try expectEqual(@as(f32, 0), parts.status.step(&s));
 }
 
-test "status stacking keeps the stronger and longer" {
+test "status stacking compares whole effects" {
     var s: parts.Status = .{};
     parts.status.apply(&s, .burn, 5, 1);
     parts.status.apply(&s, .burn, 2, 3);
-    try expectEqual(@as(u16, 5), s.burn.ticks);
+    try expectEqual(@as(u16, 2), s.burn.ticks);
     try expectEqual(@as(f32, 3), s.burn.power);
+    parts.status.apply(&s, .burn, 9, 1);
+    try expectEqual(@as(u16, 2), s.burn.ticks);
+    parts.status.apply(&s, .burn, 4, 3);
+    try expectEqual(@as(u16, 4), s.burn.ticks);
     parts.status.apply(&s, .stun, 1, 0);
     try expectEqual(@as(f32, 0), parts.status.speedScale(s));
     parts.status.clear(&s);
@@ -176,9 +180,10 @@ test "steering separation" {
     const s: parts.Steering = .{ .separation_radius = 10, .max_force = 100 };
     const a: parts.Body = .{};
     const b: parts.Body = .{ .pos = .{ .x = 5 } };
-    try expectEqual(Vec2.init(-50, 0), parts.steering.separate(s, a, b));
-    try expectEqual(Vec2.zero, parts.steering.separate(s, a, .{ .pos = .{ .x = 10 } }));
-    try expectEqual(Vec2.init(100, 0), parts.steering.separate(s, a, a));
+    try expectEqual(Vec2.init(-50, 0), parts.steering.separate(s, a, b, 1));
+    try expectEqual(Vec2.zero, parts.steering.separate(s, a, .{ .pos = .{ .x = 10 } }, 1));
+    try expectEqual(Vec2.init(100, 0), parts.steering.separate(s, a, a, 1));
+    try expectEqual(Vec2.init(-100, 0), parts.steering.separate(s, a, a, -1));
 }
 
 test "hitbox overlap" {
@@ -216,6 +221,21 @@ const Unit = struct {
     hit: parts.Hitbox = .{},
 };
 
+// Wyhash of the final bits of `simulate`; changes only when the simulation maths change on purpose.
+const golden_hash: u64 = 6765333858774294813;
+
+fn hashBits(h: *std.hash.Wyhash, v: anytype) void {
+    switch (@typeInfo(@TypeOf(v))) {
+        .float => |f| h.update(std.mem.asBytes(&@as(@Int(.unsigned, f.bits), @bitCast(v)))),
+        .@"struct" => |s| inline for (s.field_names) |name| hashBits(h, @field(v, name)),
+        .array => for (v) |x| hashBits(h, x),
+        .@"enum" => hashBits(h, @backingInt(v)),
+        .bool => hashBits(h, @intFromBool(v)),
+        .int => h.update(std.mem.asBytes(&v)),
+        else => @compileError("unsupported"),
+    }
+}
+
 fn simulate(units: []Unit) void {
     for (0..200) |t| {
         for (units, 0..) |*u, i| {
@@ -223,7 +243,7 @@ fn simulate(units: []Unit) void {
             const target: Vec2 = .{ .x = 100, .y = @floatFromInt(i) };
             var force = parts.steering.arrive(u.steer, u.body, target);
             for (units, 0..) |o, j| {
-                if (i != j) force = force.add(parts.steering.separate(u.steer, u.body, o.body));
+                if (i != j) force = force.add(parts.steering.separate(u.steer, u.body, o.body, if (i < j) 1 else -1));
             }
             parts.steering.apply(u.steer, &u.body, force, 1.0 / 60.0);
             parts.body.step(&u.body, parts.status.speedScale(u.status) / 60.0);
@@ -241,6 +261,63 @@ test "determinism: the same inputs give the same bytes" {
     simulate(&a);
     simulate(&b);
     for (a, b) |x, y| try expect(bitsEqual(x, y));
+    var hasher = std.hash.Wyhash.init(0);
+    for (a) |u| hashBits(&hasher, u);
+    try expectEqual(golden_hash, hasher.final());
     try expect(a[0].body.pos.x > 0);
     try expect(a[0].health.hp < 100);
+}
+
+test "status: a long weak effect and a short strong one never combine" {
+    var s: parts.Status = .{};
+    parts.status.apply(&s, .burn, 100, 0.1);
+    parts.status.apply(&s, .burn, 1, 1000);
+    var total: f32 = 0;
+    while (parts.status.has(s, .burn)) total += parts.status.step(&s);
+    try expectEqual(@as(f32, 1000), total);
+}
+
+test "status slow power is clamped" {
+    var s: parts.Status = .{};
+    parts.status.apply(&s, .slow, 3, 5);
+    try expectEqual(@as(f32, 1), s.slow.power);
+    try expectEqual(@as(f32, 0), parts.status.speedScale(s));
+}
+
+test "sprite looping wrap never goes negative" {
+    var s: parts.Sprite = .{};
+    parts.sprite.play(&s, 2, 15, true);
+    parts.sprite.step(&s, 0.4);
+    try expect(s.time >= 0 and s.frame < 2);
+}
+
+test "sprite non-looping with negative dt" {
+    var s: parts.Sprite = .{};
+    parts.sprite.play(&s, 3, 10, false);
+    parts.sprite.step(&s, -0.1);
+    try expectEqual(@as(u16, 0), s.frame);
+}
+
+test "sprite non-looping single frame finishes" {
+    var s: parts.Sprite = .{};
+    parts.sprite.play(&s, 1, 10, false);
+    try expect(!parts.sprite.finished(s));
+    parts.sprite.step(&s, 0.05);
+    try expect(!parts.sprite.finished(s));
+    parts.sprite.step(&s, 0.06);
+    try expect(parts.sprite.finished(s));
+    try expectEqual(@as(u16, 0), s.frame);
+}
+
+test "health damage on dead or odd values" {
+    var h: parts.Health = .{ .hp = -3, .max = 10, .shield = -2 };
+    try expectEqual(@as(f32, 0), parts.health.damage(&h, 5));
+    try expectEqual(@as(f32, -3), h.hp);
+    var g: parts.Health = .{ .hp = 5, .max = 5, .shield = std.math.inf(f32) };
+    try expectEqual(@as(f32, 0), parts.health.damage(&g, std.math.inf(f32)));
+    try expectEqual(@as(f32, 0), g.shield);
+    try expectEqual(@as(f32, 5), g.hp);
+    try expectEqual(@as(f32, 5), parts.health.damage(&g, std.math.inf(f32)));
+    try expectEqual(@as(f32, 0), g.hp);
+    try expectEqual(@as(f32, 0), parts.health.damage(&g, std.math.nan(f32)));
 }

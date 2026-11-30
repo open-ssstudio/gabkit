@@ -6,14 +6,16 @@ pub const Health = struct {
     shield: f32 = 0,
 };
 
-/// Applies `amount` (ignored when not positive): the shield absorbs first, the rest lowers hp, never below 0.
-/// Returns the hp actually lost.
+/// Applies `amount` (ignored when not positive or NaN): the shield absorbs first, the rest lowers hp, never below 0.
+/// Returns the hp actually lost (never negative, even when hp already was). Infinite values do not make NaN.
 pub fn damage(h: *Health, amount: f32) f32 {
     if (!(amount > 0)) return 0;
-    const absorbed = @min(h.shield, amount);
-    h.shield -= absorbed;
-    const lost = @min(h.hp, amount - absorbed);
-    h.hp -= lost;
+    const shield = @max(h.shield, 0);
+    const absorbed = @min(shield, amount);
+    h.shield = if (absorbed >= shield) 0 else shield - absorbed;
+    const rest = if (absorbed >= amount) 0 else amount - absorbed;
+    const lost = @min(@max(h.hp, 0), rest);
+    if (lost > 0) h.hp = if (lost >= h.hp) 0 else h.hp - lost;
     return lost;
 }
 

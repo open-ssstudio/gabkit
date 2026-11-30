@@ -2,7 +2,7 @@
 //! on every field, and its functions work on one value; the game writes the loop. Headless, allocation-free,
 //! deterministic.
 
-pub const Vec2 = @import("vec2.zig").Vec2;
+pub const Vec2 = @import("gk_numeric").Vec2;
 pub const plain = @import("plain.zig");
 
 pub const body = @import("body.zig");

@@ -23,12 +23,18 @@ pub fn slot(s: *Status, kind: Kind) *Slot {
     };
 }
 
-/// Applies an effect. An active slot keeps the longer duration and the stronger power.
+/// Applies an effect to its slot as a whole: a stronger power replaces both ticks and power, an equal power keeps
+/// the longer ticks, a weaker one is ignored. Slow power is clamped to 0..1.
 pub fn apply(s: *Status, kind: Kind, ticks: u16, power: f32) void {
     const sl = slot(s, kind);
-    const active = sl.ticks > 0;
-    sl.ticks = @max(sl.ticks, ticks);
-    sl.power = if (active) @max(sl.power, power) else power;
+    if (ticks == 0 or power != power) return;
+    const p = if (kind == .slow) @min(@max(power, 0), 1) else power;
+    if (sl.ticks == 0 or p > sl.power) {
+        sl.ticks = ticks;
+        sl.power = p;
+    } else if (p == sl.power) {
+        sl.ticks = @max(sl.ticks, ticks);
+    }
 }
 
 pub fn has(s: Status, kind: Kind) bool {

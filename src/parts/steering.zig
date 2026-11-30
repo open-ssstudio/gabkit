@@ -1,7 +1,7 @@
 //! Steering: parameters and pure force functions. Each returns a force (acceleration) for one body; the game sums
 //! them, including `separate` over the neighbours it chooses, and passes the total to `apply`.
 
-const Vec2 = @import("vec2.zig").Vec2;
+const Vec2 = @import("gk_numeric").Vec2;
 const Body = @import("body.zig").Body;
 
 pub const Steering = struct {
@@ -37,13 +37,14 @@ pub fn flee(s: Steering, b: Body, threat: Vec2) Vec2 {
 }
 
 /// One neighbour's push away from `other`, zero outside `separation_radius`, growing to `max_force * weight` at
-/// contact. Bodies at the same point are pushed along +x so the result stays deterministic.
-pub fn separate(s: Steering, b: Body, other: Body) Vec2 {
+/// contact. At zero centre distance there is no direction, so the push is `tie * +x`: pass +1 for one body and -1
+/// for the other (from slot or id order) so coincident bodies split instead of moving together.
+pub fn separate(s: Steering, b: Body, other: Body, tie: f32) Vec2 {
     const r = s.separation_radius;
     const away = b.pos.sub(other.pos);
     const d = away.len();
     if (!(d < r)) return .{};
-    const dir: Vec2 = if (d > 0) away.scale(1 / d) else .{ .x = 1 };
+    const dir: Vec2 = if (d > 0) away.scale(1 / d) else .{ .x = tie };
     return dir.scale((1 - d / r) * s.max_force * s.separation_weight);
 }
 
