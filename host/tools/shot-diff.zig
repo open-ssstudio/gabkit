@@ -3,12 +3,17 @@
 //!   shot-diff compare APPROVED.png CURRENT.png [--diff OUT.png] [--threshold DELTA_E] [--max-pixels N] [--downscale F] [--name LABEL]
 //!   shot-diff reduce IN.png OUT.png FACTOR
 //!   shot-diff clean PATH...
+//!   shot-diff exec [--env KEY=VALUE]... -- EXE [ARG]...
 //!
 //! `--threshold` and `--max-pixels` are full-resolution values; `--downscale F` says both shots were reduced by F, and the
-//! comparison scales them (shot_diff.zig). `clean` deletes files and directory trees, missing ones included.
+//! comparison scales them (shot_diff.zig). `clean` deletes the gate's `shots/current` and `shots/diff` directory trees
+//! (missing ones included) and refuses any other path or one with a `..` component. `exec` runs EXE with the given
+//! variables added to the inherited environment, buffers its stderr and prints it only when EXE fails: the render steps
+//! use it so their cache key holds no environment, and a failing render still shows its message.
 //!
 //! Exit codes: 0 pass, 1 fail (the shots differ beyond the threshold and budget), 2 error (unreadable or missing file,
-//! bad arguments, a reduce factor above the image size).
+//! bad arguments, a reduce factor above the image size, a refused `clean` path). `exec` exits with the child's code (128
+//! plus the signal number when it was killed).
 const std = @import("std");
 const diff = @import("shot_diff.zig");
 
@@ -21,7 +26,7 @@ const exit_pass = 0;
 const exit_fail = 1;
 const exit_error = 2;
 
-const Failure = error{ Usage, ReadFailed, InvalidPng, WriteFailed, InvalidFactor, OutOfMemory };
+const Failure = error{ Usage, ReadFailed, InvalidPng, WriteFailed, InvalidFactor, OutOfMemory, SpawnFailed, RefusedPath, OpaqueRequired };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -36,7 +41,8 @@ fn usage() Failure {
     std.debug.print(
         "usage: shot-diff compare APPROVED.png CURRENT.png [--diff OUT.png] [--threshold DELTA_E] [--max-pixels N] [--downscale F] [--name LABEL]\n" ++
             "       shot-diff reduce IN.png OUT.png FACTOR\n" ++
-            "       shot-diff clean PATH...\n",
+            "       shot-diff clean PATH...\n" ++
+            "       shot-diff exec [--env KEY=VALUE]... -- EXE [ARG]...\n",
         .{},
     );
     return error.Usage;
@@ -47,12 +53,18 @@ fn run(init: std.process.Init, args: []const [:0]const u8) Failure!u8 {
     if (std.mem.eql(u8, args[0], "reduce")) return reduce(init, args[1..]);
     if (std.mem.eql(u8, args[0], "compare")) return compare(init, args[1..]);
     if (std.mem.eql(u8, args[0], "clean")) return clean(init, args[1..]);
+    if (std.mem.eql(u8, args[0], "exec")) return exec(init, args[1..]);
     return usage();
 }
 
-/// Removes stale outputs before a run, so a crash can never leave an old image that looks current.
+/// Removes stale outputs before a run, so a crash can never leave an old image that looks current. Only the gate's own
+/// `shots/current` and `shots/diff` trees may go.
 fn clean(init: std.process.Init, paths: []const [:0]const u8) Failure!u8 {
     if (paths.len == 0) return usage();
+    for (paths) |path| if (!diff.cleanPathAllowed(path)) {
+        std.debug.print("shot-diff: refusing to clean {s}: only paths ending in shots/current or shots/diff, with no '..' component, may be removed\n", .{path});
+        return error.RefusedPath;
+    };
     for (paths) |path| {
         std.Io.Dir.cwd().deleteTree(init.io, path) catch |failure| {
             std.debug.print("shot-diff: cannot remove {s}: {s}\n", .{ path, @errorName(failure) });
@@ -62,12 +74,64 @@ fn clean(init: std.process.Init, paths: []const [:0]const u8) Failure!u8 {
     return exit_pass;
 }
 
+/// Runs a child with `--env` variables set on top of the inherited environment (for the child only), buffers its stderr
+/// and replays it only when the child fails, so a passing render is quiet and a failing one is never silent.
+fn exec(init: std.process.Init, args: []const [:0]const u8) Failure!u8 {
+    var i: usize = 0;
+    while (i < args.len and !std.mem.eql(u8, args[i], "--")) : (i += 2) {
+        if (!std.mem.eql(u8, args[i], "--env") or i + 1 == args.len) return usage();
+        const pair = args[i + 1];
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return usage();
+        if (eq == 0) return usage();
+        init.environ_map.put(pair[0..eq], pair[eq + 1 ..]) catch return error.OutOfMemory;
+    }
+    if (i + 1 >= args.len) return usage();
+    const a = init.arena.allocator();
+    const argv = try a.alloc([]const u8, args.len - i - 1);
+    for (args[i + 1 ..], argv) |arg, *out| out.* = arg;
+
+    var child = std.process.spawn(init.io, .{ .argv = argv, .environ_map = init.environ_map, .stderr = .pipe }) catch |failure| {
+        std.debug.print("shot-diff: cannot run {s}: {s}\n", .{ argv[0], @errorName(failure) });
+        return error.SpawnFailed;
+    };
+    var buffer: [4096]u8 = undefined;
+    var reader = child.stderr.?.reader(init.io, &buffer);
+    const captured = reader.interface.allocRemaining(a, .limited(64 << 20)) catch |failure| {
+        child.kill(init.io);
+        std.debug.print("shot-diff: cannot read the stderr of {s}: {s}\n", .{ argv[0], @errorName(failure) });
+        return error.SpawnFailed;
+    };
+    const term = child.wait(init.io) catch |failure| {
+        std.debug.print("shot-diff: cannot wait for {s}: {s}\n", .{ argv[0], @errorName(failure) });
+        return error.SpawnFailed;
+    };
+    switch (term) {
+        .exited => |code| {
+            if (code != 0) std.debug.print("{s}", .{captured});
+            return code;
+        },
+        .signal => |sig| {
+            std.debug.print("{s}shot-diff: {s} was killed by signal {d}\n", .{ captured, argv[0], @intFromEnum(sig) });
+            return @intCast(128 + (@intFromEnum(sig) & 0x3f));
+        },
+        else => {
+            std.debug.print("{s}shot-diff: {s} ended abnormally\n", .{ captured, argv[0] });
+            return exit_error;
+        },
+    }
+}
+
 fn reduce(init: std.process.Init, args: []const [:0]const u8) Failure!u8 {
     if (args.len != 3) return usage();
     const factor = std.fmt.parseInt(u32, args[2], 10) catch return usage();
     if (factor == 0) return usage();
     const a = init.arena.allocator();
     const image = try load(init.io, a, args[0]);
+    // The reduced PNG is written as RGB (committed shots stay small), which would silently drop alpha.
+    for (image.pixels) |px| if (px[3] != 255) {
+        std.debug.print("shot-diff: {s} has transparent pixels; reduce writes opaque RGB, so a shot must be opaque\n", .{args[0]});
+        return error.OpaqueRequired;
+    };
     const small = diff.reduce(a, image.width, image.height, image.pixels, factor) catch |failure| switch (failure) {
         error.InvalidFactor => {
             std.debug.print("shot-diff: reduce factor {d} must be 1 to {d} for a {d}x{d} image\n", .{ factor, @max(image.width, image.height), image.width, image.height });

@@ -12,8 +12,10 @@ const std = @import("std");
 
 pub const Rgba = [4]u8;
 
-/// The effective threshold never drops below this (or below `Options.threshold` itself when that is lower): under it
-/// 8-bit rounding of the box averages starts to matter.
+/// The effective threshold never drops below this (or below `Options.threshold` itself when that is lower). It is not
+/// a noise guard: one 8-bit step of one channel can already be about Delta E 1.15, and a gate with budget 0 (the
+/// default; unchanged renders are byte-identical) has no noise to guard against. The floor only stops a large
+/// `downscale` from shrinking the threshold toward zero.
 pub const min_threshold: f32 = 0.5;
 
 pub const Options = struct {
@@ -173,6 +175,33 @@ fn flat(a: std.mem.Allocator, n: usize, px: Rgba) ![]Rgba {
     const out = try a.alloc(Rgba, n);
     @memset(out, px);
     return out;
+}
+
+/// Whether `shot-diff clean` may delete `path`: a relative or absolute path whose components never include `..` and whose
+/// last two components are `shots/current` or `shots/diff` (the gate's own directories under the install prefix).
+pub fn cleanPathAllowed(path: []const u8) bool {
+    if (path.len == 0) return false;
+    var last: [2][]const u8 = .{ "", "" };
+    var parts = std.mem.tokenizeAny(u8, path, "/\\");
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return false;
+        last = .{ last[1], part };
+    }
+    return std.mem.eql(u8, last[0], "shots") and (std.mem.eql(u8, last[1], "current") or std.mem.eql(u8, last[1], "diff"));
+}
+
+test "clean deletes only the gate's shots directories and refuses traversal" {
+    try testing.expect(cleanPathAllowed("zig-out/shots/current"));
+    try testing.expect(cleanPathAllowed("zig-out/shots/diff"));
+    try testing.expect(cleanPathAllowed("/home/me/proj/zig-out/shots/current"));
+    try testing.expect(!cleanPathAllowed("zig-out/shots/current/../../../keep"));
+    try testing.expect(!cleanPathAllowed("zig-out/shots/../.."));
+    try testing.expect(!cleanPathAllowed("../shots/current"));
+    try testing.expect(!cleanPathAllowed("zig-out/shots/current/post-low"));
+    try testing.expect(!cleanPathAllowed("zig-out/shots"));
+    try testing.expect(!cleanPathAllowed("zig-out/keep"));
+    try testing.expect(!cleanPathAllowed(""));
+    try testing.expect(!cleanPathAllowed("/"));
 }
 
 test "identical images pass with nothing different" {

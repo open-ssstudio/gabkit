@@ -261,20 +261,21 @@ pub const Device = struct {
             _ = sdl.SDL_SetError("GPU requires sampled R8 array textures and RGBA8 color targets");
             return error.GpuUnavailable;
         }
-        // The visual regression gate sets this so a render on a real GPU (different pixels) fails instead of comparing.
-        if (sdl.SDL_getenv("GK_REQUIRE_SOFTWARE_GPU") != null) {
-            const gpu_name = std.mem.span(sdl.SDL_GetStringProperty(sdl.SDL_GetGPUDeviceProperties(handle), sdl.SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown"));
-            if (!isLlvmpipe(gpu_name)) {
-                _ = sdl.SDL_SetError("GK_REQUIRE_SOFTWARE_GPU is set but the GPU is \"%s\", not llvmpipe (Mesa lavapipe)", gpu_name.ptr);
-                sdl.SDL_Log("%s", sdl.SDL_GetError());
-                return error.GpuUnavailable;
-            }
-        }
         var device: Device = .{ .handle = handle, .metal = metal, .max_array_layers = 2048, .max_compute_threads = if (metal) 1024 else 0, .clip_distance = clip_distance }; // Metal array texture limit.
         if (probe) |devices| {
             if (!gk_vulkan_atlas_limit(devices, device.name(), &device.max_array_layers)) return error.GpuUnavailable;
             device.max_compute_threads = gk_vulkan_compute_limit(devices, device.name());
         }
+        // The visual regression gate sets GK_REQUIRE_SOFTWARE_GPU=1 so a render on a real GPU (different pixels) fails
+        // instead of being compared. Only the exact value "1" turns it on (docs/shot-gate.md).
+        if (sdl.SDL_getenv("GK_REQUIRE_SOFTWARE_GPU")) |required| if (std.mem.eql(u8, std.mem.span(required), "1")) {
+            const gpu_name = std.mem.span(device.name());
+            if (!isLlvmpipe(gpu_name)) {
+                _ = sdl.SDL_SetError("GK_REQUIRE_SOFTWARE_GPU=1 but the GPU is \"%s\", not llvmpipe (Mesa lavapipe)", gpu_name.ptr);
+                sdl.SDL_Log("%s", sdl.SDL_GetError());
+                return error.GpuUnavailable;
+            }
+        };
         return device;
     }
 

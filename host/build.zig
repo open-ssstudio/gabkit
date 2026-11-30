@@ -2177,8 +2177,26 @@ pub fn addShotGate(b: *std.Build, gabkit_dep: *std.Build.Dependency, options: Sh
 }
 
 fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: ShotGateOptions) ShotGate {
+    // Names become path components under the install prefix, and `clean` deletes whole tier directories: a name that is
+    // not one component could point `clean` and the installs somewhere else.
+    for (options.tiers) |tier| if (!isPathComponent(tier.name)) std.debug.panic("shot gate: tier name \"{s}\" must be a single path component (no empty name, '/', '\\' or '..')", .{tier.name});
+    for (options.scenes) |scene| if (!isPathComponent(scene.name)) std.debug.panic("shot gate: scene name \"{s}\" must be a single path component (no empty name, '/', '\\' or '..')", .{scene.name});
+    if (options.downscale == 0) @panic("shot gate: .downscale must be 1 or more (1 keeps full resolution)");
     const check = b.step("check-shots", "Render the key scenes at every tier and compare them with the approved shots (docs/shot-gate.md)");
     const approve = b.step("approve-shots", "Copy the current renders over the approved shots (the owner runs this after looking at the diff)");
+    const exe_target = options.exe.rootModuleTarget();
+    if (exe_target.os.tag != b.graph.host.result.os.tag or exe_target.cpu.arch != b.graph.host.result.cpu.arch) {
+        const foreign = b.addFail(b.fmt("shot gate: {s} is built for {s}-{s}, which cannot run on this {s}-{s} machine; run the gate with a native target", .{
+            options.exe.name,
+            @tagName(exe_target.cpu.arch),
+            @tagName(exe_target.os.tag),
+            @tagName(b.graph.host.result.cpu.arch),
+            @tagName(b.graph.host.result.os.tag),
+        }));
+        check.dependOn(&foreign.step);
+        approve.dependOn(&foreign.step);
+        return .{ .check = check, .approve = approve };
+    }
     const update = b.addUpdateSourceFiles();
     approve.dependOn(&update.step);
     const lavapipe: ?[]const u8 = if (options.software) findLavapipe(b) else null;
@@ -2197,12 +2215,14 @@ fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: S
         }
     }
     // Stale images never survive a run: a crashed render or a missing approved shot leaves nothing that looks current.
+    // Whole `shots/current` and `shots/diff` under the install prefix go, so a dropped tier or scene leaves nothing either.
+    const current_dir: std.Build.LazyPath = .{ .relative = .{ .base = .install_prefix, .sub_path = "shots/current" } };
+    const diff_dir: std.Build.LazyPath = .{ .relative = .{ .base = .install_prefix, .sub_path = "shots/diff" } };
     const clean = b.addRunArtifact(diff_tool);
     clean.has_side_effects = true;
-    clean.setCwd(b.path("."));
     clean.addArg("clean");
-    for (options.tiers) |tier| for ([_][]const u8{ "current", "diff" }) |kind|
-        clean.addArg(b.pathJoin(&.{ "zig-out", "shots", kind, tier.name }));
+    clean.addDirectoryArg(current_dir);
+    clean.addDirectoryArg(diff_dir);
     // Assets beside the executable: run a copy of it from a staging directory.
     var staged: ?std.Build.LazyPath = null;
     if (options.assets.len != 0) {
@@ -2212,23 +2232,25 @@ fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: S
     }
     for (options.tiers) |tier| for (options.scenes) |scene| {
         const file = b.fmt("{s}.png", .{scene.name});
-        const render = if (staged) |exe_copy| blk: {
-            const run = std.Build.Step.Run.create(b, b.fmt("run {s} ({s}/{s})", .{ options.exe.name, tier.name, file }));
-            run.addFileArg(exe_copy);
-            break :blk run;
-        } else b.addRunArtifact(options.exe);
+        // `shot-diff exec` runs the game with the environment given as arguments (so the step's cache key has no
+        // inherited environment in it) and prints the game's stderr only when it fails.
+        const render = b.addRunArtifact(diff_tool);
+        render.step.name = b.fmt("render {s} ({s}/{s})", .{ options.exe.name, tier.name, file });
         render.step.dependOn(&clean.step);
-        // Quiet when it passes (Zig prints a passing step's stderr and its command line); a failure still reports the exit code.
         render.expectExitCode(0);
-        render.expectStdErrMatch("");
-        render.addArgs(scene.args);
-        render.addArgs(tier.args);
+        render.addArg("exec");
         if (lavapipe) |icd| {
             // The Vulkan loader reads VK_DRIVER_FILES (1.3.234+) or the older VK_ICD_FILENAMES; set both.
-            render.setEnvironmentVariable("VK_DRIVER_FILES", icd);
-            render.setEnvironmentVariable("VK_ICD_FILENAMES", icd);
-            render.setEnvironmentVariable("GK_REQUIRE_SOFTWARE_GPU", "1");
+            render.addArgs(&.{
+                "--env", b.fmt("VK_DRIVER_FILES={s}", .{icd}),
+                "--env", b.fmt("VK_ICD_FILENAMES={s}", .{icd}),
+                "--env", "GK_REQUIRE_SOFTWARE_GPU=1",
+            });
         }
+        render.addArg("--");
+        if (staged) |exe_copy| render.addFileArg(exe_copy) else render.addArtifactArg(options.exe);
+        render.addArgs(scene.args);
+        render.addArgs(tier.args);
         if (options.cwd) |cwd| render.setCwd(cwd);
         for (options.inputs) |input| render.addFileInput(input);
         for (options.assets) |asset| render.addFileInput(asset.source);
@@ -2259,7 +2281,8 @@ fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: S
         compare.addArg("compare");
         compare.addArg(b.pathJoin(&.{ options.approved_dir, tier.name, file }));
         compare.addFileArg(shot);
-        compare.addArgs(&.{ "--diff", b.pathJoin(&.{ "zig-out", "shots", "diff", tier.name, file }) });
+        compare.addArg("--diff");
+        compare.addFileArg(diff_dir.path(b, b.pathJoin(&.{ tier.name, file })));
         compare.addArgs(&.{
             "--threshold",  b.fmt("{d}", .{options.threshold}),
             "--max-pixels", b.fmt("{d}", .{options.max_pixels}),
@@ -2271,6 +2294,11 @@ fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: S
         update.addCopyFileToSource(shot, b.pathJoin(&.{ options.approved_dir, tier.name, file }));
     };
     return .{ .check = check, .approve = approve };
+}
+
+/// True for a name that is exactly one path component, so joining it under a directory cannot leave that directory.
+fn isPathComponent(name: []const u8) bool {
+    return name.len != 0 and std.mem.indexOfAny(u8, name, "/\\") == null and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
 }
 
 fn findLavapipe(b: *std.Build) ?[]const u8 {
