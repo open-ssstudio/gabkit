@@ -36,7 +36,7 @@ server again. Loading version 1 leaves the memory empty.
 Not stored, on purpose: orders with `origin` restore (the player can restore again; they are skipped on save), the receipt payload (the store returns it again at the next query), grants, account tokens, retry
 counters and timers (they restart at zero), and orders that have not reached the store yet. Nothing in the blob is a secret.
 
-`load` returns `Truncated`, `BadMagic`, `UnsupportedVersion` or `Corrupt` (bad CRC, bad lengths, unknown state or origin,
-trailing bytes) and is atomic: the coordinator is left exactly as it was (the whole blob is checked before anything is applied); the caller starts empty. Entries whose product id is not in the current
+`load` returns `CorruptData` (truncated, wrong magic, bad CRC, bad lengths, unknown state or origin,
+trailing bytes) or `VersionMismatch`, and is atomic: the coordinator is left exactly as it was (the whole blob is checked before anything is applied); the caller starts empty. Entries whose product id is not in the current
 catalog, or whose transaction is already tracked, are skipped. Loaded orders are `recovered` until the store redelivers
 their transaction. A layout change bumps `version` and this document.

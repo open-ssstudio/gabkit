@@ -140,7 +140,7 @@ pub fn build(b: *std.Build) void {
     agent_smoke.stdio = .inherit;
     b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
     // The store, ads and identity demo: fakes on desktop, the real glue on Android (tests/consumer `apk-sdk`).
-    const demo_options = storeDemoOptions(b, "dev.gabkit.storedemo");
+    const demo_options = examples.storeDemoOptions(b, "dev.gabkit.storedemo");
     const demo_exe = executable(b, debug, "host-store-demo", "example/store_demo.zig");
     demo_exe.root_module.addImport("store_demo_options", demo_options);
     b.step("store-demo", "Build the store, ads and identity demo (fake store, ads and identity on desktop)").dependOn(&b.addInstallArtifact(demo_exe, .{}).step);
@@ -1356,29 +1356,33 @@ pub const AndroidMaven = android_apk.Maven;
 pub const AndroidGlue = android_apk.Glue;
 pub const AndroidApp = android_gradle.App;
 
-/// The build options module `example/store_demo.zig` imports as `store_demo_options`. Every id and key comes from `-D`
-/// options of the calling build (never from source); call it once per build.
-pub fn storeDemoOptions(b: *std.Build, application_id: []const u8) *std.Build.Module {
-    const options = b.addOptions();
-    const text = struct {
-        fn get(builder: *std.Build, name: []const u8, description: []const u8, default: []const u8) []const u8 {
-            return builder.option([]const u8, name, description) orelse default;
-        }
-    }.get;
-    options.addOption([]const u8, "application_id", application_id);
-    options.addOption([]const u8, "consumable_id", text(b, "store-consumable-id", "Play Console / App Store product id of the consumable (default gems_100)", "gems_100"));
-    options.addOption([]const u8, "non_consumable_id", text(b, "store-non-consumable-id", "Product id of the non-consumable (default growth_fund)", "growth_fund"));
-    options.addOption(bool, "accept_any_platform", b.option(bool, "store-accept-any-platform", "Demo only: the local fake server grants real store receipts without verifying them") orelse false);
-    options.addOption([]const u8, "ads_sdk_key", text(b, "ads-sdk-key", "AppLovin SDK key (AppLovin dashboard > Account > Keys)", ""));
-    options.addOption([]const u8, "rewarded_unit", text(b, "ads-rewarded-unit", "MAX rewarded ad unit id", ""));
-    options.addOption([]const u8, "interstitial_unit", text(b, "ads-interstitial-unit", "MAX interstitial ad unit id", ""));
-    options.addOption([]const u8, "privacy_policy_url", text(b, "ads-privacy-url", "Privacy policy URL for MAX's consent flow", ""));
-    options.addOption([]const u8, "terms_url", text(b, "ads-terms-url", "Terms of service URL for MAX's consent flow (optional)", ""));
-    options.addOption([]const u8, "test_device_ids", text(b, "ads-test-device-ids", "Comma separated advertising ids of MAX test devices", ""));
-    options.addOption(bool, "ads_debug_gdpr", b.option(bool, "ads-debug-gdpr", "Force the GDPR consent flow geography (testing)") orelse false);
-    options.addOption([]const u8, "play_games_server_client_id", text(b, "play-games-server-client-id", "Web OAuth client id of the game server's Play Games project", ""));
-    return options.createModule();
-}
+/// Build helpers for GabKit's own examples and its consumer fixture. Not part of the consumer API: a game does not
+/// call these, and they change without a migration note.
+pub const examples = struct {
+    /// The build options module `example/store_demo.zig` imports as `store_demo_options`. Every id and key comes from
+    /// `-D` options of the calling build (never from source); call it once per build.
+    pub fn storeDemoOptions(b: *std.Build, application_id: []const u8) *std.Build.Module {
+        const options = b.addOptions();
+        const text = struct {
+            fn get(builder: *std.Build, name: []const u8, description: []const u8, default: []const u8) []const u8 {
+                return builder.option([]const u8, name, description) orelse default;
+            }
+        }.get;
+        options.addOption([]const u8, "application_id", application_id);
+        options.addOption([]const u8, "consumable_id", text(b, "store-consumable-id", "Play Console / App Store product id of the consumable (default gems_100)", "gems_100"));
+        options.addOption([]const u8, "non_consumable_id", text(b, "store-non-consumable-id", "Product id of the non-consumable (default growth_fund)", "growth_fund"));
+        options.addOption(bool, "accept_any_platform", b.option(bool, "store-accept-any-platform", "Demo only: the local fake server grants real store receipts without verifying them") orelse false);
+        options.addOption([]const u8, "ads_sdk_key", text(b, "ads-sdk-key", "AppLovin SDK key (AppLovin dashboard > Account > Keys)", ""));
+        options.addOption([]const u8, "rewarded_unit", text(b, "ads-rewarded-unit", "MAX rewarded ad unit id", ""));
+        options.addOption([]const u8, "interstitial_unit", text(b, "ads-interstitial-unit", "MAX interstitial ad unit id", ""));
+        options.addOption([]const u8, "privacy_policy_url", text(b, "ads-privacy-url", "Privacy policy URL for MAX's consent flow", ""));
+        options.addOption([]const u8, "terms_url", text(b, "ads-terms-url", "Terms of service URL for MAX's consent flow (optional)", ""));
+        options.addOption([]const u8, "test_device_ids", text(b, "ads-test-device-ids", "Comma separated advertising ids of MAX test devices", ""));
+        options.addOption(bool, "ads_debug_gdpr", b.option(bool, "ads-debug-gdpr", "Force the GDPR consent flow geography (testing)") orelse false);
+        options.addOption([]const u8, "play_games_server_client_id", text(b, "play-games-server-client-id", "Web OAuth client id of the game server's Play Games project", ""));
+        return options.createModule();
+    }
+};
 pub const AndroidSmokeOptions = android_apk.SmokeOptions;
 pub const addAndroidSmoke = android_apk.addSmoke;
 

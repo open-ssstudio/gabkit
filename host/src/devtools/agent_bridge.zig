@@ -17,7 +17,7 @@ pub const Binding = struct {
     spec: Agent.Spec,
 };
 
-pub fn binding(dev: *Dev, comptime command: Console.Command) Binding {
+pub fn binding(dev: *Dev, comptime command: Console.Command, context: ?*anyopaque) Binding {
     const args = comptime blk: {
         var entries: [command.args.len]Agent.Arg = undefined;
         for (&entries, command.args) |*entry, arg| {
@@ -26,7 +26,9 @@ pub fn binding(dev: *Dev, comptime command: Console.Command) Binding {
         const frozen = entries;
         break :blk &frozen;
     };
-    return .{ .dev = dev, .command = command, .spec = .{
+    var bound = command;
+    bound.context = context;
+    return .{ .dev = dev, .command = bound, .spec = .{
         .description = command.doc,
         .args = args,
         .example = command.example,
@@ -115,7 +117,7 @@ fn owner(ctx: ?*anyopaque) *Dev {
 
 fn runCommand(ctx: ?*anyopaque, args: []const u8) !void {
     const item: *Binding = @ptrCast(@alignCast(ctx.?));
-    try item.command.invoke(args);
+    try item.command.invoke(item.command.context, args);
     item.dev.touch();
 }
 
@@ -169,15 +171,16 @@ fn query(ctx: ?*anyopaque, writer: *std.Io.Writer) !void {
 
 test "devtools registers typed commands and tune operations with specs and stages live changes" {
     const Counter = struct {
-        var called: u32 = 0;
-        var touches: u32 = 0;
-        fn give(n: u32) void {
-            called = n;
+        called: u32 = 0,
+        touches: u32 = 0,
+        fn give(self: *@This(), n: u32) void {
+            self.called = n;
         }
-        fn mark() void {
-            touches += 1;
+        fn mark(self: *@This()) void {
+            self.touches += 1;
         }
     };
+    var counter: Counter = .{};
     var agent: Agent = .{};
     defer agent.deinit();
     var dev: Dev = .{};
@@ -189,14 +192,14 @@ test "devtools registers typed commands and tune operations with specs and stage
         pub const tune = .{ .density = .{ .max = 1 } };
     } = .{};
     try host.tune.register(&dev, "fog", &fog);
-    try dev.command("give_xp", Counter.give, .{ .doc = "Grant experience." });
-    dev.onTouch(Counter.mark);
+    try dev.command("give_xp", Counter.give, &counter, .{ .doc = "Grant experience." });
+    dev.onTouch(&counter, Counter.mark);
     try attach(&dev, &agent);
     const give = agent.findCommand("give_xp").?;
     try std.testing.expectEqualStrings("n", give.spec.?.args[0].name);
     try std.testing.expectEqualStrings("u32", give.spec.?.args[0].type);
     try give.run(give.userdata, "{\"n\":500}");
-    try std.testing.expectEqual(@as(u32, 500), Counter.called);
+    try std.testing.expectEqual(@as(u32, 500), counter.called);
     const tune_set = agent.findAction(set_name).?;
     try std.testing.expectEqual(@as(usize, 2), tune_set.spec.args.len);
     var scratch: [512]u8 = undefined;
@@ -206,7 +209,7 @@ test "devtools registers typed commands and tune operations with specs and stage
     try std.testing.expectEqual(@as(f32, 0.5), fog.density);
     dev.apply();
     try std.testing.expectEqual(@as(f32, 0.625), fog.density);
-    try std.testing.expectEqual(@as(u32, 2), Counter.touches);
+    try std.testing.expectEqual(@as(u32, 2), counter.touches);
 
     out.end = 0;
     try tune_set.run(tune_set.userdata, "fog.density 10", &out);
@@ -228,14 +231,15 @@ test "devtools registers typed commands and tune operations with specs and stage
 
 test "detach removes every tune and game binding so the agent can be reused" {
     const Counter = struct {
-        fn give(_: u32) void {}
+        fn give(_: *@This(), _: u32) void {}
     };
+    var counter: Counter = .{};
     var agent: Agent = .{};
     defer agent.deinit();
     var dev: Dev = .{};
     try dev.init(std.testing.allocator, .{});
     defer dev.deinit();
-    try dev.command("give_xp", Counter.give, .{});
+    try dev.command("give_xp", Counter.give, &counter, .{});
     try attach(&dev, &agent);
     try std.testing.expect(agent.findCommand(save_name) != null);
     detach(&dev, &agent);

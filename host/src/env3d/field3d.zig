@@ -997,16 +997,16 @@ pub const Field = struct {
         .draw = drawFn,
     };
 
-    fn reserveFn(_: *anyopaque) anyerror!void {}
+    fn reserveFn(_: *anyopaque) host.gpu.hook.Error!void {}
 
-    fn reserveFrame(owner: *anyopaque, drawer: *const host.gpu.Drawer, frame_slot: usize) anyerror!void {
+    fn reserveFrame(owner: *anyopaque, drawer: *const host.gpu.Drawer, frame_slot: usize) host.gpu.hook.Error!void {
         const f: *Field = @ptrCast(@alignCast(owner));
         f.crowd_staged = null;
-        if (drawer.device.handle != f.device.handle) return error.FieldWrongDrawer;
+        if (drawer.device.handle != f.device.handle) return error.EffectUnavailable;
         const g = if (f.crowd_gpu) |*g| g else return;
         if (!f.pending or f.core.crowd_count == 0 or f.core.step.dt <= 0) return;
         if (f.crowd_drawer) |bound| {
-            if (bound != drawer) return error.FieldWrongDrawer;
+            if (bound != drawer) return error.EffectUnavailable;
         }
         f.crowd_drawer = drawer;
         const upload = g.slots[frame_slot].upload;
@@ -1022,11 +1022,11 @@ pub const Field = struct {
         f.crowd_staged = frame_slot;
     }
 
-    fn drawFn(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: *sdl.SDL_GPURenderPass, _: u5, _: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+    fn drawFn(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: *sdl.SDL_GPURenderPass, _: u5, _: sdl.SDL_GPUTextureFormat) host.gpu.hook.Error!u32 {
         return 0;
     }
 
-    fn prepareFn(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, _: u32) anyerror!void {
+    fn prepareFn(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, _: u32) host.gpu.hook.Error!void {
         const f: *Field = @ptrCast(@alignCast(owner));
         if (!f.pending) return;
         const crowd_slot = if (f.crowd_staged) |slot| &f.crowd_gpu.?.slots[slot] else null;
@@ -1039,12 +1039,12 @@ pub const Field = struct {
                 // Pass 0 writes the other texture; pass 1 writes `state[cur]`, the committed one. A failure at pass 2 or later has
                 // therefore damaged it (a failure at pass 1 means only pass 0 ran), so the field starts from rest next time.
                 if (pass >= 2) f.core.force_reset = true;
-                return error.FieldPass;
+                return error.GpuCommand;
             }
             // The crowd lands on the pass's own output, with that pass's dt, before the next pass reads it.
             if (drawn and !f.crowdPass(cmd, f.state[next], crowd_slot.?.vertices)) {
                 if (pass + 1 >= 2) f.core.force_reset = true;
-                return error.FieldPass;
+                return error.GpuCommand;
             }
             at = next;
         }

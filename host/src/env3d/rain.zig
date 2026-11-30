@@ -447,9 +447,9 @@ pub const RainEffect = struct {
         r.listened_owner = null;
     }
 
-    fn notifyFormats(owner: *anyopaque, p: *const gpu.hook.FormatChange) anyerror!void {
+    fn notifyFormats(owner: *anyopaque, p: *const gpu.hook.FormatChange) gpu.hook.Error!void {
         const r: *RainEffect = @ptrCast(@alignCast(owner));
-        var first_error: ?anyerror = null;
+        var first_error: ?gpu.hook.Error = null;
         for (p.formats, 0..) |format, i| {
             if (!p.slotBuilt(i)) continue;
             r.ensureSlot(p.device, &r.sets[i], format) catch |err| {
@@ -481,7 +481,7 @@ pub const RainEffect = struct {
     const vtable: hooks.VTable = .{ .tag = hooks.typeTag(Rain3d), .accept = accept, .ensure = ensure, .draw = draw, .draw_in_pass = drawInPass };
 
     /// The settings sanitised and turned into the drops' vertex uniform; asks for the occlusion map and picks the two point lights that light the drops.
-    fn accept(owner: *anyopaque, settings: *const anyopaque, p: *const hooks.SceneParams, out: hooks.PayloadWriter) anyerror!?hooks.Needs {
+    fn accept(owner: *anyopaque, settings: *const anyopaque, p: *const hooks.SceneParams, out: hooks.PayloadWriter) gpu.hook.AcceptError!?hooks.Needs {
         const r: *RainEffect = @ptrCast(@alignCast(owner));
         const rain = sanitized(@as(*const Rain3d, @ptrCast(@alignCast(settings))).*);
         const drops = rain.drops;
@@ -571,7 +571,7 @@ pub const RainEffect = struct {
 
     /// Builds the streak and splash pipelines of every target format the renderer has built, for the variants some frame (or `prepare`) asked for.
     /// Frame boundary only.
-    fn ensure(owner: *anyopaque, p: *const hooks.EnsureParams) anyerror!void {
+    fn ensure(owner: *anyopaque, p: *const hooks.EnsureParams) gpu.hook.Error!void {
         const r: *RainEffect = @ptrCast(@alignCast(owner));
         const device = p.device;
         if (r.mask == 0) return;

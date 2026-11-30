@@ -846,13 +846,13 @@ pub const GroundFogEffect = struct {
         g.listened_owner = null;
     }
 
-    fn notifyFormats(owner: *anyopaque, p: *const gpu.hook.FormatChange) anyerror!void {
+    fn notifyFormats(owner: *anyopaque, p: *const gpu.hook.FormatChange) gpu.hook.Error!void {
         const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
-        var first_error: ?anyerror = null;
+        var first_error: ?gpu.hook.Error = null;
         for (p.formats, 0..) |format, i| {
             if (!p.slotBuilt(i)) continue;
             g.ensureSlot(p.device, &g.sets[i], format, true) catch |err| {
-                if (first_error == null) first_error = err;
+                if (first_error == null) first_error = gpu.hook.narrow(err);
             };
         }
         if (first_error) |err| return err;
@@ -883,7 +883,7 @@ pub const GroundFogEffect = struct {
     const vtable: hooks.VTable = .{ .tag = hooks.typeTag(GroundFog3d), .accept = accept, .ensure = ensure, .draw = draw };
 
     /// The settings sanitised and turned into the fog pass's uniform (the target's size and the lit fields are filled at draw).
-    fn accept(owner: *anyopaque, settings: *const anyopaque, p: *const hooks.SceneParams, out: hooks.PayloadWriter) anyerror!?hooks.Needs {
+    fn accept(owner: *anyopaque, settings: *const anyopaque, p: *const hooks.SceneParams, out: hooks.PayloadWriter) gpu.hook.AcceptError!?hooks.Needs {
         const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
         var f = @as(*const GroundFog3d, @ptrCast(@alignCast(settings))).sanitized();
         if (!(f.density > 0 and f.fog_height > 0)) return null;
@@ -1127,7 +1127,7 @@ pub const GroundFogEffect = struct {
 
     /// Builds what the ground fog draws with, for the scenes this frame added (and `prepare`): the textures once, the pipelines of the formats
     /// the renderer has built. Frame boundary only.
-    fn ensure(owner: *anyopaque, p: *const hooks.EnsureParams) anyerror!void {
+    fn ensure(owner: *anyopaque, p: *const hooks.EnsureParams) gpu.hook.Error!void {
         const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
         const device = p.device;
         if (g.mask == 0) return;
@@ -1153,7 +1153,7 @@ pub const GroundFogEffect = struct {
             g.detail = g.makeDetail(device) catch null;
             if (g.detail == null) g.counts.detail_prepare_failures +|= 1;
         }
-        for (&g.sets, p.formats) |*set, format| try g.ensureSlot(device, set, format, g.preparing);
+        for (&g.sets, p.formats) |*set, format| g.ensureSlot(device, set, format, g.preparing) catch |err| return gpu.hook.narrow(err);
         if (g.preparing) for (&g.wanted) |*res| {
             if (res.* == 0) continue;
             const wanted = res.*;

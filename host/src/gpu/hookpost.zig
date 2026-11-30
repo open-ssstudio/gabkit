@@ -36,6 +36,8 @@ pub const hdr_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_R16G1
 pub const shader = pipeline.shader;
 pub const typeTag = hook.typeTag;
 pub const PayloadWriter = hook.PayloadWriter;
+pub const Error = hook.Error;
+pub const AcceptError = hook.AcceptError;
 pub const payloadAs = hook.payloadAs;
 pub const EnsureParams = hook.EnsureParams;
 pub const EnsureFn = hook.EnsureFn;
@@ -130,7 +132,7 @@ pub const ResizeParams = struct {
     drawable: [2]u32,
 };
 
-pub const ResizeFn = *const fn (owner: *anyopaque, p: *const ResizeParams) anyerror!void;
+pub const ResizeFn = *const fn (owner: *anyopaque, p: *const ResizeParams) hook.Error!void;
 
 /// Snapshot slots a drawer keeps (`Drawer.prepareSnapshot`): the numbers `PassParams.snapshots` is indexed by.
 pub const snapshot_slots = 4;
@@ -175,7 +177,7 @@ pub const VTable = struct {
     /// `PayloadWriter.put`. Returns true to draw, false when the settings cannot show (an intensity of 0). `settings` is the pointer of
     /// `PostEffect.settings`, valid for this call only. The record is plain data: no pointers or handles (the digest hashes its bytes, and
     /// it is copied around), so the same inputs give the same digest.
-    accept: *const fn (owner: *anyopaque, settings: *const anyopaque, p: *const AcceptParams, out: PayloadWriter) anyerror!bool,
+    accept: *const fn (owner: *anyopaque, settings: *const anyopaque, p: *const AcceptParams, out: PayloadWriter) hook.AcceptError!bool,
     /// From `Drawer.preparePostEffect`, once per owner: create the GPU objects for `EnsureParams.formats`. Runs inside `Boundary`.
     ensure: EnsureFn,
     /// While encoding, outside any pass, with the record `accept` wrote.
@@ -464,7 +466,7 @@ pub const CompositeVTable = struct {
     /// While composing (CPU only; no GPU object may be created): the numbers in, the override's record written with `PayloadWriter.put` (plain
     /// data: no pointers or handles; the digest hashes its bytes). Returns false when the settings cannot show; the renderer then draws its own
     /// composite and counts it in `Stats.composite_overrides_skipped`.
-    accept: *const fn (owner: *anyopaque, settings: *const anyopaque, p: *const CompositeAccept, out: PayloadWriter) anyerror!bool,
+    accept: *const fn (owner: *anyopaque, settings: *const anyopaque, p: *const CompositeAccept, out: PayloadWriter) hook.AcceptError!bool,
     /// From `Drawer.prepareComposite`, and again at the frame boundary when a format changed: create the GPU objects for `EnsureParams.formats`
     /// (the `slot_rgba8` and `slot_swapchain` slots only: the composite is never drawn in the HDR slot). Runs inside `Boundary`.
     ensure: EnsureFn,

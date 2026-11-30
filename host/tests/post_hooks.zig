@@ -792,7 +792,7 @@ const Spy = struct {
     pub const Settings = struct {};
     pub const passthrough = true;
 
-    pub fn accept(self: *Spy, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *Spy, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
         _ = self;
         _ = s;
         _ = p;
@@ -800,14 +800,14 @@ const Spy = struct {
         return true;
     }
 
-    pub fn ensure(self: *Spy, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Spy, p: *const hp.EnsureParams) hp.Error!void {
         _ = self;
         _ = p;
     }
 
-    pub fn resize(self: *Spy, p: *const hp.ResizeParams) anyerror!void {
+    pub fn resize(self: *Spy, p: *const hp.ResizeParams) hp.Error!void {
         if (p.size[0] == 0) self.released += 1;
-        if (self.fail_resize) return error.SpyResizeFailed;
+        if (self.fail_resize) return error.EffectFailed;
     }
 
     pub fn draw(self: *Spy, payload: []align(16) const u8, p: *const hp.PassParams) bool {

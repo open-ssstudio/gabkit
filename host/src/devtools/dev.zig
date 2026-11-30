@@ -51,7 +51,7 @@ pub const Dev = if (enabled) struct {
     commands: console.State = .{},
     agent_bindings: [console.State.max_commands]agent_bridge.Binding = undefined,
     agent: ?*host.agent.Agent = null,
-    touch_callback: ?*const fn () void = null,
+    touch_callback: ?console.Touch = null,
     panel_was_open: bool = false,
     time: Time = .init(0),
 
@@ -146,26 +146,37 @@ pub const Dev = if (enabled) struct {
         dev.audio_dirty = false;
     }
 
-    pub fn command(dev: *Dev, comptime name: []const u8, comptime callback: anytype, comptime options: console.Options) !void {
+    /// Registers `callback(context, ...arguments)`. `context` is the pointer the handler declares as its first
+    /// parameter; it must stay valid until the game quits.
+    pub fn command(dev: *Dev, comptime name: []const u8, comptime callback: anytype, context: console.ContextOf(callback), comptime options: console.Options) !void {
         if (comptime std.mem.eql(u8, name, "tune.set") or std.mem.eql(u8, name, "tune.reset") or std.mem.eql(u8, name, "tune.save"))
             @compileError("the tune command names are reserved");
         inline for (console.builtins) |builtin| {
             if (comptime std.mem.eql(u8, name, builtin)) @compileError("the console built-in command names are reserved: " ++ builtin);
         }
-        const reflected = comptime console.reflect(name, callback, options);
+        const shape = comptime console.reflect(name, callback, options);
+        const erased: ?*anyopaque = @ptrCast(@constCast(context));
+        var reflected = shape;
+        reflected.context = erased;
         const at = dev.commands.command_count;
         try dev.commands.add(reflected);
         errdefer dev.commands.command_count = at;
-        dev.agent_bindings[at] = agent_bridge.binding(dev, reflected);
+        dev.agent_bindings[at] = agent_bridge.binding(dev, shape, erased);
         if (dev.agent) |agent| try agent_bridge.addCommand(&dev.agent_bindings[at], agent);
     }
 
-    pub fn onTouch(dev: *Dev, callback: *const fn () void) void {
-        dev.touch_callback = callback;
+    /// `callback(context)` runs after a successful game command or a batch of edits that changed live settings.
+    pub fn onTouch(dev: *Dev, context: anytype, comptime callback: fn (@TypeOf(context)) void) void {
+        const Wrap = struct {
+            fn run(erased: ?*anyopaque) void {
+                callback(@ptrCast(@alignCast(erased.?)));
+            }
+        };
+        dev.touch_callback = .{ .context = @ptrCast(@constCast(context)), .run = Wrap.run };
     }
 
     pub fn touch(dev: *Dev) void {
-        if (dev.touch_callback) |notify| notify();
+        if (dev.touch_callback) |notify| notify.run(notify.context);
     }
 
     pub fn submit(dev: *Dev, line: []const u8) !void {
@@ -356,8 +367,8 @@ pub const Dev = if (enabled) struct {
     pub fn addTunables(_: *Dev, comptime _: []const u8, _: anytype) !void {}
     pub inline fn attach(_: *Dev, _: *host.app.Context) !void {}
     pub inline fn detach(_: *Dev, _: *host.app.Context) void {}
-    pub inline fn command(_: *Dev, comptime _: []const u8, comptime _: anytype, comptime _: console.Options) !void {}
-    pub inline fn onTouch(_: *Dev, _: *const fn () void) void {}
+    pub inline fn command(_: *Dev, comptime _: []const u8, comptime callback: anytype, _: console.ContextOf(callback), comptime _: console.Options) !void {}
+    pub inline fn onTouch(_: *Dev, context: anytype, comptime _: fn (@TypeOf(context)) void) void {}
     pub inline fn log(_: *Dev, _: []const u8) void {}
     pub inline fn submit(_: *Dev, _: []const u8) !void {}
     pub inline fn save(_: *Dev) !void {}

@@ -915,7 +915,6 @@ fn Callbacks(comptime Window: type) type {
 
 pub fn register(comptime Window: type, w: *Window, ctx: *host.app.Context, scripted: bool) !void {
     const C = Callbacks(Window);
-    ctx.agent.structured_calls = true;
     inline for (std.enums.values(Name)) |name| try ctx.agent.registerAction(@tagName(name), w, schema(name), C.callback(name));
     try ctx.agent.registerQuery("scene", w, C.scene);
     try ctx.agent.registerQuery("selection", w, C.selection);

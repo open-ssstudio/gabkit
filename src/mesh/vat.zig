@@ -29,9 +29,8 @@ pub const min_max_size: u32 = 256;
 pub const default_max_size: u32 = 4096;
 
 pub const Error = error{
-    Truncated,
-    BadMagic,
-    UnsupportedVersion,
+    CorruptData,
+    VersionMismatch,
     BadSize,
     BadOffset,
     BadRange,
@@ -234,13 +233,13 @@ pub const Vat = struct {
     /// Validates the whole blob. `bytes` must outlive the `Vat`; no alignment is required (everything is decoded with byte
     /// reads), but the pack hands the payload out 16-byte aligned.
     pub fn parse(bytes: []const u8) Error!Vat {
-        if (bytes.len < header_size) return error.Truncated;
-        if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.BadMagic;
+        if (bytes.len < header_size) return error.CorruptData;
+        if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.CorruptData;
         // One arm per version; a version this reader does not know is an error, not a guess.
         const version = std.mem.readInt(u16, bytes[4..6], .little);
         switch (version) {
             format_version => return parseV1(bytes),
-            else => return error.UnsupportedVersion,
+            else => return error.VersionMismatch,
         }
     }
 
@@ -279,15 +278,15 @@ pub const Vat = struct {
         var at: u64 = header_size;
         if (v.prims_off != at) return error.BadOffset;
         at += @as(u64, v.prim_count) * prim_size;
-        if (at > size) return error.Truncated;
+        if (at > size) return error.CorruptData;
         if (v.clips_off != at) return error.BadOffset;
         at += @as(u64, v.clip_count) * clip_size;
-        if (at > size) return error.Truncated;
+        if (at > size) return error.CorruptData;
         if (v.strings_off != at) return error.BadOffset;
         at += v.strings_len;
-        if (at > size) return error.Truncated;
+        if (at > size) return error.CorruptData;
         if (v.data_off != alignUp(at)) return error.BadOffset;
-        if (v.data_off > size) return error.Truncated;
+        if (v.data_off > size) return error.CorruptData;
         if (size - v.data_off != area * texel_size) return error.BadSize;
 
         try v.validatePrims();

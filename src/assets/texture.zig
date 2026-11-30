@@ -24,7 +24,7 @@ pub const flag_mips: u8 = 1;
 pub const flag_premultiplied: u8 = 2;
 pub const flag_nearest: u8 = 4;
 
-pub const Error = error{ Truncated, BadMagic, UnsupportedVersion, BadFormat, BadFlags, BadReserved };
+pub const Error = error{ CorruptData, VersionMismatch, BadFlags, BadReserved };
 
 pub const Header = struct {
     format: Format,
@@ -53,10 +53,10 @@ pub const Texture = struct {
 };
 
 pub fn parse(payload: []const u8) Error!Texture {
-    if (payload.len < header_len) return error.Truncated;
-    if (!std.mem.eql(u8, payload[0..4], &magic)) return error.BadMagic;
-    if (payload[4] != version) return error.UnsupportedVersion;
-    const format = std.enums.fromInt(Format, payload[5]) orelse return error.BadFormat;
+    if (payload.len < header_len) return error.CorruptData;
+    if (!std.mem.eql(u8, payload[0..4], &magic)) return error.CorruptData;
+    if (payload[4] != version) return error.VersionMismatch;
+    const format = std.enums.fromInt(Format, payload[5]) orelse return error.CorruptData;
     if (payload[6] & ~(flag_mips | flag_premultiplied | flag_nearest) != 0) return error.BadFlags;
     if (payload[7] != 0 or std.mem.readInt(u32, payload[12..16], .little) != 0) return error.BadReserved;
     return .{
@@ -80,10 +80,10 @@ test "header round trip and corruption" {
     const t = try parse(&buf);
     try std.testing.expectEqualDeep(h, t.header);
     try std.testing.expectEqualStrings("abc", t.image);
-    try std.testing.expectError(error.Truncated, parse(buf[0 .. header_len - 1]));
+    try std.testing.expectError(error.CorruptData, parse(buf[0 .. header_len - 1]));
     var bad = buf;
     bad[5] = 9;
-    try std.testing.expectError(error.BadFormat, parse(&bad));
+    try std.testing.expectError(error.CorruptData, parse(&bad));
     bad = buf;
     bad[6] = 0x80;
     try std.testing.expectError(error.BadFlags, parse(&bad));

@@ -808,7 +808,7 @@ const Sized = struct {
 
     pub const Settings = struct {};
 
-    pub fn accept(self: *Sized, s: *const Settings, p: *const gpu.hookpost.AcceptParams, out: gpu.hookpost.PayloadWriter) !bool {
+    pub fn accept(self: *Sized, s: *const Settings, p: *const gpu.hookpost.AcceptParams, out: gpu.hookpost.PayloadWriter) gpu.hookpost.AcceptError!bool {
         _ = s;
         self.seen_slot = p.format_slot;
         self.seen_format = p.format;
@@ -816,7 +816,7 @@ const Sized = struct {
         return true;
     }
 
-    pub fn ensure(self: *Sized, p: *const gpu.hookpost.EnsureParams) !void {
+    pub fn ensure(self: *Sized, p: *const gpu.hookpost.EnsureParams) gpu.hookpost.Error!void {
         self.ensured += 1;
         try self.pipes.ensure(p, host.shaders.post_copy, 1, 0, &.{ gpu.hookpost.slot_rgba8, gpu.hookpost.slot_swapchain });
     }
@@ -826,11 +826,11 @@ const Sized = struct {
         return gpu.hookpost.drawFullscreen(p, &self.pipes, &.{});
     }
 
-    pub fn resize(self: *Sized, p: *const gpu.hookpost.ResizeParams) !void {
+    pub fn resize(self: *Sized, p: *const gpu.hookpost.ResizeParams) gpu.hookpost.Error!void {
         self.resized += 1;
         self.last = p.size;
         self.last_stage = p.stage;
-        if (self.fail) return error.Boom;
+        if (self.fail) return error.EffectFailed;
     }
 };
 
@@ -841,11 +841,11 @@ const Kept = struct {
     pub const Settings = Sized.Settings;
     pub const passthrough = true;
 
-    pub fn accept(self: *Kept, s: *const Settings, p: *const gpu.hookpost.AcceptParams, out: gpu.hookpost.PayloadWriter) !bool {
+    pub fn accept(self: *Kept, s: *const Settings, p: *const gpu.hookpost.AcceptParams, out: gpu.hookpost.PayloadWriter) gpu.hookpost.AcceptError!bool {
         return self.inner.accept(s, p, out);
     }
 
-    pub fn ensure(self: *Kept, p: *const gpu.hookpost.EnsureParams) !void {
+    pub fn ensure(self: *Kept, p: *const gpu.hookpost.EnsureParams) gpu.hookpost.Error!void {
         return self.inner.ensure(p);
     }
 

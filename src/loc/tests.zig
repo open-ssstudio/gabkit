@@ -229,14 +229,14 @@ test "load rejects damaged blobs without reading out of bounds" {
     defer arena.deinit();
     const a = arena.allocator();
     const good = try sample(a, "en", false);
-    try t.expectError(error.Truncated, loc.Catalog.load(good[0..10]));
-    try t.expectError(error.Truncated, loc.Catalog.load(good[0 .. good.len - 1]));
+    try t.expectError(error.CorruptData, loc.Catalog.load(good[0..10]));
+    try t.expectError(error.CorruptData, loc.Catalog.load(good[0 .. good.len - 1]));
     const bad = try a.dupe(u8, good);
     bad[0] = 'X';
-    try t.expectError(error.BadMagic, loc.Catalog.load(bad));
+    try t.expectError(error.CorruptData, loc.Catalog.load(bad));
     const future = try a.dupe(u8, good);
     loc.layout.wr16(future, loc.layout.h.version, 2);
-    try t.expectError(error.UnsupportedVersion, loc.Catalog.load(future));
+    try t.expectError(error.VersionMismatch, loc.Catalog.load(future));
     const variants = try a.dupe(u8, good);
     loc.layout.wr32(variants, loc.layout.h.variants_count, 1);
     try t.expectError(error.UnsupportedVariants, loc.Catalog.load(variants));
@@ -355,7 +355,7 @@ test "the number symbols are stored in the blob; the defaults take no space" {
     const damaged = try a.dupe(u8, blob);
     const at = loc.layout.rd32(damaged, loc.layout.h.pool_off) + loc.layout.rd32(damaged, loc.layout.h.numbers_off);
     damaged[at + 1] = 'x'; // the field separator after the decimal
-    try t.expectError(error.Corrupt, loc.Catalog.load(damaged));
+    try t.expectError(error.CorruptData, loc.Catalog.load(damaged));
 }
 
 test "the numbers header flag marks blobs an older reader cannot show correctly" {
@@ -387,7 +387,7 @@ test "the numbers header flag marks blobs an older reader cannot show correctly"
     // A bad number-symbol offset with no length is corrupt.
     const damaged = try a.dupe(u8, no_specs);
     loc.layout.wr32(damaged, loc.layout.h.numbers_off, 8);
-    try t.expectError(error.Corrupt, loc.Catalog.load(damaged));
+    try t.expectError(error.CorruptData, loc.Catalog.load(damaged));
 }
 
 test "textArgs refuses more than ten arguments" {
