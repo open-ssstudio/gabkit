@@ -561,6 +561,46 @@ test "engine headless: an image from a plain App restores into the engine with i
     try testing.expectEqual(plain.hash(), eng.hash());
 }
 
+const Bagged = struct {
+    pub const config: engine.Config = .{ .title = "bagged", .hz = 30 };
+    pub const World = struct {
+        steps: u32 = 0,
+        bag: engine.world.TableOf(struct { v: u32 = 0 }, .runtime, .{ .warn = false }) = .{},
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        world.steps += 1;
+        _ = world.bag.add(.{ .v = world.steps }) catch {};
+    }
+};
+
+test "engine headless: restoreWith over the budget changes nothing: ticks, seed and World stay" {
+    var eng = try engine.headless(Bagged, testing.allocator, .{ .seed = 7 });
+    defer eng.deinit();
+    try eng.loop.core.world.bag.start(testing.allocator, 64);
+    try eng.tick(5);
+    const image = try eng.writeSnapshotAlloc(testing.allocator);
+    defer testing.allocator.free(image);
+
+    var other = try engine.headless(Bagged, testing.allocator, .{ .seed = 9 });
+    defer other.deinit();
+    try other.tick(3);
+    const h0 = other.hash();
+    var report: engine.world.RestoreReport = .{};
+    try testing.expectError(error.RestoreBudgetExceeded, other.restoreWith(image, &report, .{ .max_container_bytes = 1 }));
+    try testing.expectError(error.BadImage, other.restoreWith(image, &report, .{ .max_type_bytes = 1 }));
+    try testing.expectEqual(h0, other.hash());
+    try testing.expectEqual(@as(u64, 3), other.ticks());
+    try testing.expectEqual(@as(u64, 3), other.loop.app.ticks);
+    try testing.expectEqual(@as(u64, 9), other.loop.core.seed);
+    try testing.expectEqual(@as(u64, 9), other.loop.app.seed);
+
+    try other.restoreWith(image, &report, .{});
+    try testing.expectEqual(eng.hash(), other.hash());
+    try testing.expectEqual(@as(u64, 5), other.loop.app.ticks);
+    try testing.expectEqual(@as(u64, 7), other.loop.app.seed);
+}
+
 test "engine headless: a snapshot is refused while a tick failure is held" {
     app_mod.quiet_in_tests = true;
     defer app_mod.quiet_in_tests = false;

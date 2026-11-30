@@ -26,11 +26,14 @@ pub fn quit(world: *World, ctx: *engine.Ctx) void { ... }                   // o
 pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 ```
 
-- `config` is `host.app.Config` itself and must be a `const` (the host reads it at comptime). The seed is `--gk-seed`
-  or the script's `.seed`; with neither it is `engine.default_seed` (0). Only a build without agent control (`-Dagent-control`, default off outside Debug) that nothing drives (no
-  seed, no script, no `--gk-record`) takes one from the OS: it logs it (`pass --gk-seed N to repeat this run`) and
-  reports it in `gk-ctl get engine` (`seed_source`). The seed in use is written back to the agent, so `--gk-record`
-  always saves `.seed`: `ctx.seed`.
+- `config` is `host.app.Config` itself and must be a `const` (the host reads it at comptime). The run seed, `ctx.seed`,
+  is `--gk-seed` or the script's `.seed`; with neither it is `engine.default_seed` (0), and `engine.headless` uses
+  `HeadlessOptions.seed`, also 0 by default. Only a build without agent control (`-Dagent-control`, default off outside
+  Debug) that nothing drives (no seed, no script, no `--gk-record`) takes 8 bytes from the OS instead: it logs them
+  (`pass --gk-seed N to repeat this run`) and reports them in `gk-ctl get engine` (`seed_source` is `entropy`). The
+  seed in use is written back to the agent, so `--gk-record` always saves `.seed`. The engine keeps no generator of
+  its own and never uses `std.Random`: the only randomness is the GabKit `Rng` each `ctx.rng(.name)` seeds from
+  `ctx.seed`, which the game keeps in the World (see Ctx).
 - `pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }` (optional) sizes the frame's lists; see Frame.
 - A mobile build exports the SDL callbacks with `comptime { engine.exportMobile(Game); }` (it exports nothing on desktop, so it needs no guard), so it never names
   `Callbacks`.
@@ -172,13 +175,19 @@ defer h.deinit();                                          // game quit, plugin 
 try h.tick(600);                                           // stops early when the game called engine.quit(ctx)
 h.hash(); h.world(); h.ticks();                            // gabkit.world.hash, *const World, ticks done
 const image = try h.writeSnapshotAlloc(gpa);               // World + ticks + seed (gk.app); h.restore(image, &report)
+try h.restoreWith(image, &report, .{ .max_container_bytes = 8 << 20 });   // the same under a restore budget
 ```
 
 That handle is the whole headless surface; the loop behind it is not public (`HeadlessOptions` is `.seed` and `.hz`: the
 tick rate, the game's `Config.hz` when null). Its World, seed, tick count, snapshot, restore and hash are
 `gabkit.world.App.headless`'s (the Loop holds one), so an image written here restores in a plain gk_world headless App
 of the same World and the other way round: there is one headless path. A restore replaces the World, the tick count and
-the seed; plugin state is not in the image. While a tick failure is held, `writeSnapshotAlloc` returns `error.TickHeld`:
+the seed; plugin state is not in the image. It builds the restored World on the side and swaps it in only on success,
+so any failure leaves the World, ticks and seed as they were. `restore` uses the default `gabkit.world.snapshot.RestoreOptions`;
+`restoreWith(image, &report, options)` sets them: `max_container_bytes`, the restore budget for the containers the image
+sizes (512 MiB by default; past it, `error.RestoreBudgetExceeded`, and the report names the container), and
+`max_type_bytes`, the largest type section accepted (1 MiB by default; past it, `error.BadImage`). A mobile game sets
+the budget near its real need (docs/world.md). While a tick failure is held, `writeSnapshotAlloc` returns `error.TickHeld`:
 the failed tick's partial effects (the plugins before the failing hook, and the game's own writes before its error) stay in
 the World until `resume` runs that tick again, so plugins before the failing hook tick twice for that tick. `hash` still
 answers and includes those partial effects. It is how `host/example/engine/game.zig` tests;

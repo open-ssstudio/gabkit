@@ -204,9 +204,15 @@ pub fn Loop(comptime Game: type) type {
             return self.core.writeSnapshotAlloc(gpa);
         }
 
-        /// Replaces the World, tick count and seed from an image; all or nothing. Plugin state is not in the image.
+        /// Replaces the World, tick count and seed from an image with the default restore options; all or nothing.
+        /// Plugin state is not in the image.
         pub fn restore(self: *Self, image: []const u8, report: *gk_world.RestoreReport) gk_world.snapshot.RestoreError!void {
-            try self.core.restore(image, report);
+            return self.restoreWith(image, report, .{});
+        }
+
+        /// `restore` under `options` (the restore budget and type-section limit); on any failure nothing changes.
+        pub fn restoreWith(self: *Self, image: []const u8, report: *gk_world.RestoreReport, options: gk_world.snapshot.RestoreOptions) gk_world.snapshot.RestoreError!void {
+            try self.core.restoreWith(image, report, options);
             self.app.ticks = self.core.tick_count;
             self.app.seed = self.core.seed;
         }

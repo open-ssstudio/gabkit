@@ -24,7 +24,7 @@ pub fn defaults(app: *App) !void {
     try app.add(profiler);
 }
 
-/// The audio mixer, opened by the game: `try ctx.get(engine.audio).open(.{ .clips = 8, .voices = 16 })`. A game that
+/// The audio mixer, opened by the game: `try ctx.get(engine.audio).?.open(.{ .clips = 8, .voices = 16 })`. A game that
 /// never opens it never touches the audio device. The mixer closes at shutdown (this plugin has no `start`, and its
 /// `deinit` still runs). Allocations go through a counting view tagged "audio".
 pub const audio = struct {
@@ -66,7 +66,7 @@ pub const assets = struct {
 };
 
 /// The dev tools (settings registry, overlay, console, overrides file). `start` makes the registry, so a game's
-/// `start` registers its settings (`host.tune.register(&ctx.get(engine.devtools).dev, ...)`) and `ready` attaches.
+/// `start` registers its settings (`host.tune.register(&ctx.get(engine.devtools).?.dev, ...)`) and `ready` attaches.
 /// Without `-Dagent-control` the plugin is empty.
 pub const devtools = struct {
     pub const name = "devtools";

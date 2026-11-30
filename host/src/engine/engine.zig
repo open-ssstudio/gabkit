@@ -106,6 +106,11 @@ pub fn Headless(comptime Game: type) type {
             return h.loop.restore(image, report);
         }
 
+        /// `restore` under `options`: `max_container_bytes` (past it, `RestoreBudgetExceeded`) and `max_type_bytes`.
+        pub fn restoreWith(h: *Self, image: []const u8, report: *world_mod.RestoreReport, options: world_mod.snapshot.RestoreOptions) world_mod.snapshot.RestoreError!void {
+            return h.loop.restoreWith(image, report, options);
+        }
+
         /// Ticks completed.
         pub fn ticks(h: *const Self) u64 {
             return h.loop.core.tick_count;
