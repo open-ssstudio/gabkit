@@ -21,7 +21,10 @@ const Fog = struct {
 
 // In the game's init, after initializing its fields at their final addresses.
 try game.dev.init(ctx.gpa, .{});
-errdefer if (ctx.dev == null) game.dev.deinit();
+// Until attach hands the Dev to the host, a failure frees it here. `ctx.dev` is `void` without agent control.
+errdefer if (comptime host.devtools.enabled) {
+    if (ctx.dev == null) game.dev.deinit();
+} else game.dev.deinit();
 game.dev.declareGroups(&.{"combat", "scene"});
 try gk.tune.register(&game.dev, "fog", &game.fog);
 try game.dev.command("give_xp", giveXp, &game, .{ .doc = "Grant experience.", .args = &.{"n"} });
