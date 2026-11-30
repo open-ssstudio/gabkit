@@ -93,9 +93,9 @@ const Phase = struct {
 /// not relaunch a running game. The binary's size and modification time cannot say: the incremental linker rewrites the output on
 /// every update and the install step copies it to a new file, whatever changed. `files` covers the other files a build installed
 /// below the binary's directory (`game.dev_bin`, see `Installed`): each one's path, size and modification time (the install step
-/// copies the source's), and the content of the small ones. XxHash64, not Wyhash: a review run reported two dev binaries that
-/// differ in one byte with the same Wyhash (not reproduced since). `complete` is false when a file could not be read: such an
-/// identity equals none.
+/// copies the source's), and the content of the small ones. XxHash64, not Wyhash: a Wyhash lane forgets everything before a
+/// block whose word equals one of Wyhash's secrets, and a binary that links Wyhash holds those secrets as immediates, so two dev
+/// binaries one byte apart can hash the same. `complete` is false when a file could not be read: such an identity equals none.
 const BinId = struct { size: u64, hash: u64, files: u64, complete: bool };
 /// Files beside the binary up to this size are hashed by content; larger ones by size and modification time.
 const small_file = 1 << 20;
@@ -915,8 +915,9 @@ fn scanInstalled(io: Io, gpa: Allocator, bin: []const u8, from: ?i96, now: i96, 
                 complete = false;
                 continue;
             };
-            const time = statTime(stat);
+            // The change time alone: the install step copies the source's modification time, which can be in the future.
             // File times come from a coarse kernel clock, up to `save_margin_ns` behind the wall clock.
+            const time: i96 = stat.ctime.nanoseconds;
             const by_build = if (from) |f| time >= f - save_margin_ns and time <= now + save_margin_ns else false;
             if (by_build) {
                 if (known) |k| {
@@ -1576,29 +1577,28 @@ test "the game's identity covers the binary and the files installed beside it" {
     try std.testing.expect(binId(io, bin, &files) == null);
 }
 
-test "a file hash tells apart one changed byte before and after a long zero run" {
+test "a file hash tells apart one changed byte that Wyhash forgets" {
     const io = std.testing.io;
-    const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const zeros = 1 << 20;
-    const data = try gpa.alloc(u8, zeros + 2);
-    defer gpa.free(data);
-    var hashes: [5]u64 = undefined;
-    // All zero; one byte before the run changed (twice); one byte after it changed (twice).
-    const variants = [_][2]u8{ .{ 0, 0 }, .{ 1, 0 }, .{ 2, 0 }, .{ 0, 1 }, .{ 0, 2 } };
-    for (variants, &hashes) |v, *h| {
-        @memset(data, 0);
-        data[0] = v[0];
-        data[zeros + 1] = v[1];
+    // Two inputs one byte apart (byte 32, lane 2 of the first 48-byte block); a later block holds Wyhash's secret[3] at
+    // offset 32, which wipes lane 2's state.
+    var a: [48 * 4]u8 = @splat(0);
+    std.mem.writeInt(u64, a[48 * 2 + 32 ..][0..8], 0x589965cc75374cc3, .little);
+    var b = a;
+    a[32] = 1;
+    b[32] = 2;
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, &a), std.hash.Wyhash.hash(0, &b));
+    var hashes: [2]u64 = undefined;
+    for ([_][]const u8{ &a, &b }, &hashes) |data, *h| {
         try tmp.dir.writeFile(io, .{ .sub_path = "bin", .data = data });
         var size: u64 = 0;
         h.* = hashFile(io, tmp.dir, "bin", &size).?;
-        try std.testing.expectEqual(@as(u64, zeros + 2), size);
+        try std.testing.expectEqual(@as(u64, data.len), size);
         // The streamed hash is the hash of the whole content.
         try std.testing.expectEqual(std.hash.XxHash64.hash(0, data), h.*);
     }
-    for (hashes, 0..) |x, i| for (hashes[i + 1 ..]) |y| try std.testing.expect(x != y);
+    try std.testing.expect(hashes[0] != hashes[1]);
 }
 
 test "only files a build wrote count as installed" {

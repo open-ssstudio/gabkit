@@ -90,8 +90,9 @@ watcher:
 3. On a successful build that changed the game, stops the running game (SIGTERM, then SIGKILL after 1.5 s) and starts the
    new binary in the build root with the game arguments. The game's identity is the installed binary's size and XxHash64 of its
    content, plus every other file the builds installed below the binary's directory (`game.dev_bin`): its path, size and
-   modification time, and the content of files up to 1 MiB. (Not Wyhash: a review run found two dev binaries that differ in
-   one byte with the same Wyhash; it did not reproduce here, and XxHash64 costs the same.) The watcher cannot ask the build
+   modification time, and the content of files up to 1 MiB. (Not Wyhash: a Wyhash lane forgets everything before a
+   48-byte block whose word equals one of its secrets, and a binary that links Wyhash holds those secrets, so dev builds one
+   byte apart hashed the same and 9 of 10 edits did not relaunch. XxHash64 costs the same.) The watcher cannot ask the build
    what it installed, so after every build summary it lists `game.dev_bin`: a file whose change time falls within the build
    (from its marker, or the spawn of the nested zig, to the summary) was installed by it; a file written while no build ran is
    not part of the game, and an installed file rewritten while no build ran stops being one. Dotfiles and the 16-hex-digit
@@ -298,7 +299,9 @@ game itself with `incremental = false`: a one-shot compile whose cache hit write
   marker (creating it does, in its parent). Reconfigure by editing `build.zig`, or restart the watcher.
 - An edit outside the roots, or in an excluded directory, that the build still reads (an `@embedFile` or a build step input
   from another checkout) fires no marker. Zig only lets a module import below its root source file's directory, so source
-  files stay inside the module trees; a build step reading a file outside them is the case.
+  files stay inside the module trees; a build step reading a file outside them is the case. If such a build reinstalls a
+  file beside the binary, the watcher has no build window for it and stops counting the file as installed: that build and
+  later edits of it do not relaunch the game.
 - A chmod alone moves a file's change time but starts no build: `wait` on it times out.
 - After a nested zig crashed twice in a row (see "`zig build dev`"), it is down for its back-off (up to 2 min): an edit made
   then is built when the back-off ends, so `wait` with a shorter `--timeout` times out.
