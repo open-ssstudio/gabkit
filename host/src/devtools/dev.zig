@@ -152,7 +152,7 @@ pub const Dev = if (enabled) struct {
         dev.explicit_path = ctx.tune_file != null;
         dev.commands.ring.clock = ticks;
         host.agent.control.setLogSink(sinkLine);
-        if (std.c.getenv(build_status.env_name)) |path| dev.build_poll.start(dir(), std.mem.span(path));
+        if (build_status.pathFromEnv()) |path| dev.build_poll.start(dir(), path);
     }
 
     /// Feeds the toolbar's build slot from the watcher's status file, at most four times a second, and logs a finished

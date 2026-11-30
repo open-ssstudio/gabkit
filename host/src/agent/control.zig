@@ -1178,6 +1178,10 @@ pub fn logSink() ?LogSink {
     return @atomicLoad(?LogSink, &log_sink, .monotonic);
 }
 
+/// While set, `logFn` hands the sink this severity instead of its own, on the calling thread only. A caller that logs at
+/// warn (an error log fails `zig test`) and wants the console entry to be an error sets it around the call.
+pub threadlocal var sink_level: ?std.log.Level = null;
+
 fn captureLog(_: ?*anyopaque, category: c_int, priority: sdl.SDL_LogPriority, message: [*c]const u8) callconv(.c) void {
     if (message != null) {
         logLine(std.mem.span(message));
@@ -1235,7 +1239,7 @@ pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comp
         var text: [ring.line_len]u8 = undefined;
         var tw: Writer = .fixed(&text);
         tw.print(format, args) catch {};
-        sink(level, @tagName(scope), tw.buffered());
+        sink(sink_level orelse level, @tagName(scope), tw.buffered());
     };
     std.log.defaultLog(level, scope, format, args);
 }
@@ -1499,6 +1503,24 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"logs\",\"n\":3}", &.{"from a client"});
     logFn(.info, .default, "from std.log {d}", .{7});
     try r.expectReply("{\"cmd\":\"logs\",\"n\":1}", &.{"info(default): from std.log 7"});
+}
+
+test "logFn gives the sink the severity a caller set for this thread" {
+    const Got = struct {
+        var level: ?std.log.Level = null;
+        fn sink(l: std.log.Level, _: []const u8, _: []const u8) void {
+            level = l;
+        }
+    };
+    const previous = logSink();
+    defer setLogSink(previous);
+    setLogSink(Got.sink);
+    logFn(.info, .default, "plain", .{});
+    try std.testing.expectEqual(std.log.Level.info, Got.level.?);
+    sink_level = .err;
+    defer sink_level = null;
+    logFn(.info, .default, "raised", .{});
+    try std.testing.expectEqual(std.log.Level.err, Got.level.?);
 }
 
 test "devtools registers a clear live error for oversized query replies" {
