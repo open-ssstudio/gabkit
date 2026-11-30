@@ -3797,9 +3797,19 @@ pub const Drawer = struct {
             switch (command.*) {
                 // Patched in place while it draws as many quads as before (the same items, or as many visible);
                 // otherwise the layer is rebuilt.
-                .rects => |*r| for (0..r.items.len) |k| if (r.solid(k)) |q| {
-                    const one: draw.Command = .{ .solid = q };
-                    if (!try drawer.patchCommand(&patch, display, &one, i)) return false;
+                .rects => |*r| {
+                    // Bail before writing when the drawn count changed. Each drawn rect is one quad of 4 vertices, and
+                    // none under an empty clip (`Batch.quad`); the checks after writing still catch the rest.
+                    const clip = position.clip;
+                    if (clip.left != clip.right and clip.top != clip.bottom) {
+                        var drawn: usize = 0;
+                        for (0..r.items.len) |k| drawn += @intFromBool(r.solid(k) != null);
+                        if (drawn * 4 != patch.end - patch.cursor) return false;
+                    }
+                    for (0..r.items.len) |k| if (r.solid(k)) |q| {
+                        const one: draw.Command = .{ .solid = q };
+                        if (!try drawer.patchCommand(&patch, display, &one, i)) return false;
+                    };
                 },
                 else => if (!try drawer.patchCommand(&patch, display, command, i)) return false,
             }

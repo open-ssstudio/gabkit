@@ -1730,6 +1730,61 @@ test "cached UI prefix patches a rect list that keeps its quad count in place, a
     try std.testing.expectEqual(4, cached.prefix_builds);
 }
 
+test "cached UI prefix leaves cached vertices untouched when a patched rect list draws a different number of quads" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    const opts: gpu.Options = .{ .max_quads = 32 };
+    var cached = try gpu.Drawer.init(std.testing.allocator, device, opts);
+    defer cached.deinit();
+    var reference = try gpu.Drawer.init(std.testing.allocator, device, opts);
+    defer reference.deinit();
+    var ct = try gpu.Offscreen.init(device, 32, 32);
+    defer ct.deinit();
+    var rt = try gpu.Offscreen.init(device, 32, 32);
+    defer rt.deinit();
+
+    var items: [6]ui.draw.RectFill = undefined;
+    for (&items, 0..) |*item, i| item.* = .{ .rect = .{ .x = @floatFromInt(i * 4), .y = 4, .w = 3, .h = 10 }, .tint = .{ .r = 200, .g = 40, .b = 40, .a = 255 } };
+    var commands = [_]ui.draw.Command{
+        .{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .tint = .{ .r = 20, .g = 20, .b = 60, .a = 255 } } },
+        .{ .rects = .{ .items = &items, .node = .{ .x = 2, .y = 2, .w = 26, .h = 26 }, .k = .{ 1, 1 }, .b = .{ 0, 0 } } },
+    };
+    var layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands, .revision = 1, .patched = .{ .begin = 1, .end = 2 } } }};
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects bail first frame");
+    try std.testing.expectEqual(1, cached.prefix_builds);
+
+    // Each round changes every tint and the drawn count (one item leaves the node, then comes back). The background
+    // solid, outside the patched span, takes a paint slot the layer lacks: the rebuild that follows the bail fails
+    // before it writes a vertex, so the batch still shows what the patch attempt left. It must be the cached prefix.
+    for ([_]f32{ 40, 20 }, 0..) |x, round| {
+        const used = cached.batch.used;
+        const saved = try std.testing.allocator.dupe(u8, std.mem.sliceAsBytes(cached.batch.vertices[0..used]));
+        defer std.testing.allocator.free(saved);
+        const builds = cached.prefix_builds;
+        const patches = cached.prefix_patches;
+        for (&items) |*item| item.tint = .{ .r = 40, .g = @intCast(100 + round * 100), .b = 40, .a = 255 };
+        items[5].rect.x = x;
+        commands[0].solid.paint_slot = 1;
+        layers[0].ui.revision.? += 1;
+        try std.testing.expectError(error.BadPaintSlot, cached.render(ct, .{ .layers = &layers }));
+        try std.testing.expect(cached.prefix == null);
+        try std.testing.expectEqual(builds, cached.prefix_builds);
+        try std.testing.expectEqual(patches, cached.prefix_patches);
+        try std.testing.expectEqualSlices(u8, saved, std.mem.sliceAsBytes(cached.batch.vertices[0..used]));
+
+        // Valid again: rebuilt, the same as an uncached frame.
+        commands[0].solid.paint_slot = 0;
+        layers[0].ui.revision.? += 1;
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects rebuilt after bail");
+        try std.testing.expectEqual(builds + 1, cached.prefix_builds);
+        try std.testing.expectEqual(patches, cached.prefix_patches);
+    }
+}
+
 fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     const rgba = [_]u8{
         0,   0,   255, 255,
