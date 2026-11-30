@@ -3656,7 +3656,7 @@ pub const Drawer = struct {
     fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
         const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
         const slot = switch (cmd.*) {
-            inline .quad, .solid, .glyph, .nine_slice, .view3d => |q| q.paint_slot,
+            inline .quad, .solid, .glyph, .nine_slice, .view3d, .rects => |q| q.paint_slot,
             .paint_scissor_push => |clip| clip.slot,
             else => 0,
         };
@@ -3664,7 +3664,7 @@ pub const Drawer = struct {
         geometry.paint_slot = if (slot == 0) 0 else @intCast(base + slot);
         // Refs are one-based into the layer's table; a run holds them one-based into the frame's.
         const refs: draw.MaskRefs = switch (cmd.*) {
-            inline .quad, .solid, .glyph, .nine_slice, .view3d => |q| q.mask,
+            inline .quad, .solid, .glyph, .nine_slice, .view3d, .rects => |q| q.mask,
             else => draw.no_masks,
         };
         geometry.mask = try frameMasks(display, refs, mask_base);
@@ -3677,6 +3677,12 @@ pub const Drawer = struct {
                 .tint = q.tint,
             }, sample, .{}, q.affine),
             .solid => |q| geometry.quad(.{
+                .texture = drawer.solid.?,
+                .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+                .dst = q.dst,
+                .tint = q.tint,
+            }, sample, .{}, q.affine),
+            .rects => |*r| for (0..r.items.len) |k| if (r.solid(k)) |q| geometry.quad(.{
                 .texture = drawer.solid.?,
                 .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
                 .dst = q.dst,
@@ -3732,6 +3738,8 @@ pub const Drawer = struct {
             const position = positions[i];
             const scissor: CommandPosition.Scissor = .from(command);
             if (!std.meta.eql(position.scissor, scissor)) return false;
+            // A rect list can outgrow the scratch, and its quad count changes with its items.
+            if (command.* == .rects) return false;
             if (scissor != .none) continue;
             const end = if (i + 1 == span.end) range.end else positions[i + 1].vertex;
             scratch.reset(0);
@@ -4070,6 +4078,7 @@ pub const Drawer = struct {
         for (display.commands) |*cmd| quads = try std.math.add(usize, quads, switch (cmd.*) {
             .quad, .glyph, .solid, .view3d => 1,
             .nine_slice => 9,
+            .rects => |r| r.items.len,
             .scissor_push, .paint_scissor_push, .scissor_pop => 0,
             // Its runs: one per listed batch, added below.
             .particles => 0,

@@ -3,41 +3,55 @@ const std = @import("std");
 const host = @import("../../root.zig");
 const timeline = @import("../profile_timeline.zig");
 const capture = @import("../profile_capture.zig");
+const call_tree = @import("call_tree.zig");
 const Time = @import("../dev_time.zig").Time;
 const profiler = host.profiler;
 const ui = host.ui;
 const Id = ui.host.Id;
 const Rect = ui.draw.Rect;
+const RectFill = ui.draw.RectFill;
+const Color = ui.draw.Color;
 
-// The plots are the `Graph` and `Lanes` nodes of the ProfileView component (`ui/ProfileView.ui.zon`), clipped boxes
-// whose bars are a fixed pool of `DtQuad` sprites made in `bind`: they draw in the window's own layer, under any window
-// in front of it and inside its body. The offsets below mirror those nodes, for the hit tests in canvas pixels; the
-// shell tells the tab where the view is.
+// The plots are the `Graph` and `Lanes` nodes of the ProfileView component (`ui/ProfileView.ui.zon`): clipped boxes
+// whose bars are rect lists (`setRects`), so they draw in the window's own layer, under any window in front of it and
+// inside its body, and a redraw re-emits two commands instead of laying out a node per bar. The call tree is a pool of
+// `ProfileZone` rows in `Tree`. The offsets below mirror those nodes, for the hit tests in canvas pixels; the shell
+// tells the tab where the view is and how tall it is.
 const graph_top = 72;
 const graph_height = 64;
-const lanes_top = 214;
+const lanes_top = 230;
 const lanes_left = 88;
+const tree_top = 372;
 const history_count = 120;
 const rows = 6;
-const top_count = 5;
 const lane_height = 16;
-const zone_height = 16;
+const row_height = 16;
+/// The call tree's row pool: as many rows as a tall window shows; the window's height picks how many are used.
+const tree_rows = 64;
+/// The indent per depth, and the deepest indent, so a deep row keeps room for its name.
+const indent = 10;
+const max_indent = 12;
 /// The shortest real time between two draws for a newer frame while following the latest: 4 Hz, like the status bar.
-/// One redraw re-lays out about 640 pooled bars (about 2.8 ms in Debug), so a faster rate breaks the dev UI budget
-/// (0.5 ms per frame) on a slow-presenting window.
+/// A redraw re-renders the whole dev UI (about 1 to 2 ms in Debug), so 10 Hz stays over the dev UI budget (0.5 ms per
+/// frame) on a fast-presenting window.
 const follow_interval_ns = 250 * std.time.ns_per_ms;
 
-// Sprite tints: the node keeps the slice, so these are static.
-const faint = "#2B2E37";
-const accent = "#3F88EA";
-const warm = "#E9B949";
-const white = "#FFFFFF";
-const threshold_line = "#A47243";
-const colors = [_][]const u8{ accent, "#5FC9A4", "#B68EF7", warm, "#62C2D9", "#E883A7" };
+const faint = rgb(0x2B2E37);
+const accent = rgb(0x3F88EA);
+const warm = rgb(0xE9B949);
+const white = rgb(0xFFFFFF);
+const threshold_line = rgb(0xA47243);
+const colors = [_]Color{ accent, rgb(0x5FC9A4), rgb(0xB68EF7), warm, rgb(0x62C2D9), rgb(0xE883A7) };
+// Label tints, all `#RRGGBB` so a rewrite reuses the node's tint string.
+const text_tint = "#D8DBE2";
+const dim_tint = "#8E94A3";
+const pick_tint = "#6AA5F2";
 /// One bar per history sample and the threshold line.
 const graph_pool = history_count + 1;
 /// The lane separators and one bar per timeline event: the whole worst case, nothing is dropped.
 const lanes_pool = rows + timeline.max_events;
+/// Expanded or collapsed rows the user toggled, by name path; the oldest toggle is forgotten past this.
+const expansion_slots = 256;
 
 const Snapshot = struct {
     frame: profiler.FrameStats = .{},
@@ -51,11 +65,8 @@ const Snapshot = struct {
         @memcpy(s.events[0..source.len], source);
     }
 };
-const Zone = struct {
-    self: u64 = 0,
-    total: u64 = 0,
-    calls: u32 = 0,
-};
+const Row = struct { indent: Id, arrow: Id, zone: Id, total: Id, self: Id, calls: Id };
+const Expansion = struct { path: u64, open: bool };
 /// What a `draw` depends on: while none of it changes, drawing again would write the same nodes.
 const View = struct {
     newest: ?u64,
@@ -68,12 +79,19 @@ const View = struct {
     pause_on_spike: bool,
     gpu_sync: bool,
     lane_offset: usize,
+    lane: u8,
+    hovered_row: ?usize,
+    tree_offset: usize,
+    tree_version: u32,
     width: f32,
+    height: f32,
 };
 
 pub const Tab = if (profiler.enabled) struct {
     thread_nodes: [rows]Id = undefined,
-    zones: [top_count][4]Id = undefined,
+    /// The lane shown on each timeline row by the last draw.
+    row_tracks: [rows]?u8 = @splat(null),
+    cells: [tree_rows]Row = undefined,
     graph_indices: [history_count]u64 = undefined,
     graph_count: usize = 0,
     snapshot: Snapshot = .{},
@@ -85,17 +103,32 @@ pub const Tab = if (profiler.enabled) struct {
     threshold_ms: f64 = 16.6,
     pending: ?profiler.CaptureRequest = null,
     handle: ?profiler.CaptureHandle = null,
-    graph_quads: [graph_pool]Id = undefined,
-    lane_quads: [lanes_pool]Id = undefined,
+    graph_node: Id = undefined,
+    lanes_node: Id = undefined,
+    /// The plots' bars, relative to their node; the nodes borrow them until the next `draw`.
+    graph_rects: [graph_pool]RectFill = undefined,
+    lane_rects: [lanes_pool]RectFill = undefined,
     graph_used: usize = 0,
     lanes_used: usize = 0,
-    /// Quads shown by the previous `draw`, so only the ones that went unused are hidden.
-    graph_shown: usize = 0,
-    lanes_shown: usize = 0,
     hovered: ?[2]f32 = null,
-    /// Where the ProfileView sits in the shell canvas, and its width; set by the shell before `draw`.
+    /// Where the ProfileView sits in the shell canvas, and its size; set by the shell before `draw`.
     origin: [2]f32 = .{ 0, 0 },
     width: f32 = 328,
+    height: f32 = 500,
+    /// The lane whose call tree is shown: the main thread until a thread label is clicked.
+    lane: u8 = 0,
+    tree: call_tree.Tree = .{},
+    /// The tree's shown rows, in order: the nodes whose ancestors are all expanded.
+    flat: [call_tree.capacity]u16 = undefined,
+    flat_len: usize = 0,
+    /// The hottest path (by work, wait left out): expanded by default.
+    hot: std.StaticBitSet(call_tree.capacity) = .empty,
+    expansions: [expansion_slots]Expansion = undefined,
+    expansions_len: usize = 0,
+    expansions_next: usize = 0,
+    tree_offset: usize = 0,
+    /// Bumped by a toggle, so `due` draws again.
+    tree_version: u32 = 0,
     /// What the last drawn frame showed, for `due`; null draws next time.
     shown: ?View = null,
     /// The host time (`profiler.nowNs`) of the last draw.
@@ -118,7 +151,12 @@ pub const Tab = if (profiler.enabled) struct {
             .pause_on_spike = tab.pause_on_spike,
             .gpu_sync = profiler.global.gpu_sync,
             .lane_offset = tab.lane_offset,
+            .lane = tab.lane,
+            .hovered_row = tab.hoveredRow(),
+            .tree_offset = tab.tree_offset,
+            .tree_version = tab.tree_version,
             .width = tab.width,
+            .height = tab.height,
         };
         if (tab.shown) |last| {
             if (std.meta.eql(now, last)) return false;
@@ -144,6 +182,26 @@ pub const Tab = if (profiler.enabled) struct {
         return .{ .x = tab.origin[0] + lanes_left, .y = tab.origin[1] + lanes_top, .w = tab.width - lanes_left, .h = rows * lane_height };
     }
 
+    fn threadsRect(tab: *const Tab) Rect {
+        return .{ .x = tab.origin[0], .y = tab.origin[1] + lanes_top, .w = lanes_left - 4, .h = rows * lane_height };
+    }
+
+    fn treeRect(tab: *const Tab) Rect {
+        return .{ .x = tab.origin[0], .y = tab.origin[1] + tree_top, .w = tab.width, .h = asFloat(tab.visibleRows()) * row_height };
+    }
+
+    /// The call tree rows the view's height shows.
+    fn visibleRows(tab: *const Tab) usize {
+        const room = @max(0, tab.height - tree_top);
+        return @min(tree_rows, @as(usize, @intFromFloat(room / row_height)));
+    }
+
+    /// The call tree row under the pointer.
+    fn hoveredRow(tab: *const Tab) ?usize {
+        const p = tab.hovered orelse return null;
+        return tab.rowAt(p[0], p[1]);
+    }
+
     /// The plotted rectangles in canvas pixels, for tests.
     pub fn plotRects(tab: *const Tab) [2]Rect {
         return .{ tab.graphRect(), tab.lanesRect() };
@@ -151,18 +209,11 @@ pub const Tab = if (profiler.enabled) struct {
 
     pub fn bind(tab: *Tab, screen: *ui.Screen) !void {
         const threads = find(screen, "Threads");
-        const top = find(screen, "Top");
+        const tree = find(screen, "Tree");
+        tab.graph_node = find(screen, "Graph");
+        tab.lanes_node = find(screen, "Lanes");
         try screen.reserve("DtLine", rows);
-        try screen.reserve("ProfileZone", top_count);
-        try screen.reserve("DtQuad", graph_pool + lanes_pool);
-        for ([_]struct { []Id, Id }{ .{ &tab.graph_quads, find(screen, "Graph") }, .{ &tab.lane_quads, find(screen, "Lanes") } }) |pool| {
-            for (pool[0]) |*id| {
-                id.* = try screen.addItem(pool[1], "DtQuad");
-                // A first write of a different tint sizes the node's tint string once; later `#RRGGBB` writes reuse it.
-                try screen.node(id.*).set(.tint, "#000000");
-                try screen.node(id.*).set(.visible, false);
-            }
-        }
+        try screen.reserve("ProfileZone", tree_rows);
         for (&tab.thread_nodes, 0..) |*id, i| {
             id.* = try screen.addItem(threads, "DtLine");
             const node = screen.node(id.*);
@@ -170,16 +221,29 @@ pub const Tab = if (profiler.enabled) struct {
             try node.set(.w, .{ .px = lanes_left - 4 });
             try node.set(.h, .{ .px = lane_height });
             try node.reserveText(64, null);
+            try sizeTint(node);
         }
-        for (&tab.zones, 0..) |*cells, i| {
-            const id = try screen.addItem(top, "ProfileZone");
-            try screen.node(id).setPositionOffset(.{ 0, zone_height * asFloat(i) });
-            for (cells, [_][]const u8{ "Zone", "Self", "Total", "Calls" }) |*cell, name| {
-                cell.* = screen.runtime.findFrom(id, name).?;
-                try screen.node(cell.*).reserveText(96, null);
-            }
+        for (&tab.cells, 0..) |*row, i| {
+            const id = try screen.addItem(tree, "ProfileZone");
+            try screen.node(id).setPositionOffset(.{ 0, row_height * asFloat(i) });
+            const at = struct {
+                fn cell(s: *ui.Screen, parent: Id, comptime name: []const u8) Id {
+                    return s.runtime.findFrom(parent, name).?;
+                }
+            };
+            row.* = .{
+                .indent = at.cell(screen, id, "Indent"),
+                .arrow = at.cell(screen, id, "Arrow"),
+                .zone = at.cell(screen, id, "Zone"),
+                .total = at.cell(screen, id, "Total"),
+                .self = at.cell(screen, id, "Self"),
+                .calls = at.cell(screen, id, "Calls"),
+            };
+            for ([_]Id{ row.zone, row.total, row.self, row.calls }) |cell| try screen.node(cell).reserveText(96, null);
+            try sizeTint(screen.node(row.zone));
+            try screen.node(row.arrow).set(.alpha, 0);
         }
-        inline for (.{ "Threshold", "Selected", "Counters", "Memory", "ZoneInfo" }) |name|
+        inline for (.{ "Threshold", "Selected", "Hw", "Counters", "Memory", "ZoneInfo", "TreeTitle/Zone" }) |name|
             try screen.node(find(screen, name)).reserveText(160, null);
         inline for (.{ "PauseSpike", "GpuSync" }) |name|
             try screen.node(find(screen, name ++ "/Label")).reserveText(40, null);
@@ -214,6 +278,7 @@ pub const Tab = if (profiler.enabled) struct {
         } else if (id == find(screen, "Latest")) {
             tab.pinned = false;
             tab.lane_offset = 0;
+            tab.tree_offset = 0;
         } else return false;
         return true;
     }
@@ -239,7 +304,22 @@ pub const Tab = if (profiler.enabled) struct {
         };
     }
 
-    pub fn clickGraph(tab: *Tab, x: f32, y: f32) bool {
+    /// A press in the view: on the graph it pins that frame, on a thread label it shows that lane's call tree, on a
+    /// call tree row with children it expands or collapses it. False when the press hit none of them.
+    pub fn click(tab: *Tab, x: f32, y: f32) bool {
+        if (contains(tab.threadsRect(), x, y)) {
+            const row: usize = @intFromFloat((y - tab.threadsRect().y) / lane_height);
+            if (tab.row_tracks[@min(row, rows - 1)]) |track| if (track != tab.lane) {
+                tab.lane = track;
+                tab.tree_offset = 0;
+            };
+            return true;
+        }
+        if (tab.rowAt(x, y)) |row| {
+            const at = tab.tree_offset + row;
+            if (at < tab.flat_len and tab.tree.nodes[tab.flat[at]].kids_len > 0) tab.toggle(tab.flat[at]);
+            return true;
+        }
         const graph = tab.graphRect();
         if (!contains(graph, x, y)) return false;
         if (tab.graph_count == 0) return true;
@@ -255,12 +335,50 @@ pub const Tab = if (profiler.enabled) struct {
     }
 
     pub fn wheel(tab: *Tab, x: f32, y: f32, dy: f32) bool {
+        if (contains(tab.treeRect(), x, y)) {
+            if (dy < 0) tab.tree_offset += 3 else tab.tree_offset -|= 3;
+            return true;
+        }
         if (!contains(tab.lanesRect(), x, y)) return false;
         if (dy < 0) tab.lane_offset += 1 else tab.lane_offset -|= 1;
         return true;
     }
 
-    /// Writes the labels and the plot quads. Nothing allocates: the quads are the pools made in `bind`.
+    /// The call tree row at a canvas point.
+    fn rowAt(tab: *const Tab, x: f32, y: f32) ?usize {
+        const box = tab.treeRect();
+        if (!contains(box, x, y)) return null;
+        return @intFromFloat((y - box.y) / row_height);
+    }
+
+    /// Whether `node` shows its children: the user's last toggle of its name path, else the first two depths and the
+    /// hottest path.
+    fn expanded(tab: *const Tab, node: u16) bool {
+        const n = tab.tree.nodes[node];
+        for (tab.expansions[0..tab.expansions_len]) |e| if (e.path == n.path) return e.open;
+        return n.depth < 2 or tab.hot.isSet(node);
+    }
+
+    fn toggle(tab: *Tab, node: u16) void {
+        const path = tab.tree.nodes[node].path;
+        const open = !tab.expanded(node);
+        tab.tree_version +%= 1;
+        for (tab.expansions[0..tab.expansions_len]) |*e| if (e.path == path) {
+            e.open = open;
+            return;
+        };
+        const slot = if (tab.expansions_len < expansion_slots) slot: {
+            tab.expansions_len += 1;
+            break :slot tab.expansions_len - 1;
+        } else slot: {
+            defer tab.expansions_next = (tab.expansions_next + 1) % expansion_slots;
+            break :slot tab.expansions_next;
+        };
+        tab.expansions[slot] = .{ .path = path, .open = open };
+    }
+
+    /// Writes the labels, the plots' rect lists and the call tree rows. Nothing allocates: the bars and the rows live
+    /// in the tab, the row nodes are the pool made in `bind`.
     pub fn draw(tab: *Tab, screen: *ui.Screen) !void {
         const latest = profiler.global.recent(0);
         if (!tab.pinned) {
@@ -269,14 +387,19 @@ pub const Tab = if (profiler.enabled) struct {
         }
         tab.graph_used = 0;
         tab.lanes_used = 0;
-        defer tab.hideUnused(screen) catch {};
-        try tab.makeGraph(screen);
+        defer {
+            screen.node(tab.graph_node).setRects(tab.graph_rects[0..tab.graph_used]) catch {};
+            screen.node(tab.lanes_node).setRects(tab.lane_rects[0..tab.lanes_used]) catch {};
+        }
+        try tab.makeGraph();
         try write(screen, find(screen, "Threshold"), "{d:.1} ms", .{tab.threshold_ms});
         try label(screen, find(screen, "PauseSpike/Label"), if (tab.pause_on_spike) "Spike pause: on" else "Spike pause: off");
         try label(screen, find(screen, "GpuSync/Label"), if (profiler.global.gpu_sync) "GPU sync: on" else "GPU sync: off");
         if (!tab.has_frame) {
             try label(screen, find(screen, "Selected"), "Waiting for completed frames");
             try label(screen, find(screen, "ZoneInfo"), "");
+            tab.flat_len = 0;
+            try tab.makeTree(screen);
             return;
         }
         const frame = &tab.snapshot.frame;
@@ -294,6 +417,7 @@ pub const Tab = if (profiler.enabled) struct {
             profiler.ms(frame.present_wait_ns),
             profiler.ms(frame.gpu_ns),
         });
+        try writeHw(screen, find(screen, "Hw"), frame.hw);
         try write(screen, find(screen, "Counters"), "{d} ticks  {d} draws  {d} quads  {d} KiB up  {d} dropped", .{
             frame.ticks, frame.draws, frame.quads, frame.upload_bytes / 1024, frame.zones_dropped,
         });
@@ -301,18 +425,80 @@ pub const Tab = if (profiler.enabled) struct {
             frame.allocs, frame.alloc_bytes, frame.free_bytes, @as(f64, @floatFromInt(frame.texture_bytes_resident)) / (1024 * 1024),
         });
         const events = tab.snapshot.events[0..tab.snapshot.count];
+        tab.tree.build(events, tab.lane, timeline.findName(profiler.present_wait_zone));
+        tab.hot = .empty;
+        var at: u16 = 0;
+        while (tab.tree.hottest(&tab.tree.nodes[at])) |k| : (at = k) tab.hot.set(k);
+        tab.flatten();
         try tab.makeTimeline(screen, events);
-        try tab.makeTop(screen, events);
+        try tab.makeTree(screen);
     }
 
-    fn hideUnused(tab: *Tab, screen: *ui.Screen) !void {
-        for (tab.graph_quads[tab.graph_used..@max(tab.graph_used, tab.graph_shown)]) |id| try screen.node(id).set(.visible, false);
-        for (tab.lane_quads[tab.lanes_used..@max(tab.lanes_used, tab.lanes_shown)]) |id| try screen.node(id).set(.visible, false);
-        tab.graph_shown = tab.graph_used;
-        tab.lanes_shown = tab.lanes_used;
+    /// Lists the shown rows: a depth-first walk of the tree that enters expanded nodes only.
+    fn flatten(tab: *Tab) void {
+        tab.flat_len = 0;
+        var stack: [call_tree.max_depth]struct { node: u16, next: u16 } = undefined;
+        stack[0] = .{ .node = 0, .next = 0 };
+        var depth: usize = 1;
+        while (depth > 0) {
+            const top = &stack[depth - 1];
+            const kids = tab.tree.children(&tab.tree.nodes[top.node]);
+            if (top.next == kids.len) {
+                depth -= 1;
+                continue;
+            }
+            const k = kids[top.next];
+            top.next += 1;
+            tab.flat[tab.flat_len] = k;
+            tab.flat_len += 1;
+            if (tab.tree.nodes[k].kids_len > 0 and tab.expanded(k)) {
+                stack[depth] = .{ .node = k, .next = 0 };
+                depth += 1;
+            }
+        }
+        tab.tree_offset = @min(tab.tree_offset, tab.flat_len -| tab.visibleRows());
     }
 
-    fn makeGraph(tab: *Tab, screen: *ui.Screen) !void {
+    fn makeTree(tab: *Tab, screen: *ui.Screen) !void {
+        try write(screen, find(screen, "TreeTitle/Zone"), "Call tree: {s}", .{prefix(timeline.threadName(tab.lane), 48)});
+        const visible = tab.visibleRows();
+        const hovered = tab.hoveredRow();
+        for (&tab.cells, 0..) |row, i| {
+            const at = tab.tree_offset + i;
+            if (i >= visible or at >= tab.flat_len) {
+                try screen.node(row.arrow).set(.alpha, 0);
+                const empty = i == 0 and visible > 0 and tab.has_frame;
+                try label(screen, row.zone, if (empty) "No zones on this thread in this frame" else "");
+                try screen.node(row.zone).set(.tint, dim_tint);
+                for ([_]Id{ row.total, row.self, row.calls }) |cell| try label(screen, cell, "");
+                continue;
+            }
+            const n = tab.tree.nodes[tab.flat[at]];
+            try screen.node(row.indent).set(.w, .{ .px = indent * asFloat(@min(n.depth, max_indent)) });
+            const arrow = screen.node(row.arrow);
+            if (n.kids_len == 0) {
+                try arrow.set(.alpha, 0);
+            } else {
+                try arrow.set(.alpha, 255);
+                try arrow.set(.region, if (tab.expanded(tab.flat[at])) .{ 112, 0, 16, 16 } else .{ 96, 0, 16, 16 });
+            }
+            const name = prefix(timeline.name(n.name), 90);
+            if (n.wait) try write(screen, row.zone, "{s} (wait)", .{name}) else try label(screen, row.zone, name);
+            try screen.node(row.zone).set(.tint, if (hovered == i) pick_tint else if (n.wait) dim_tint else text_tint);
+            try write(screen, row.total, "{d:.3}", .{profiler.ms(n.total_ns)});
+            try write(screen, row.self, "{d:.3}", .{profiler.ms(n.self_ns)});
+            try write(screen, row.calls, "{d}", .{n.calls});
+        }
+    }
+
+    /// The tree node of the hovered call tree row, whose bars the timeline highlights.
+    fn hoveredNode(tab: *const Tab) ?u16 {
+        const row = tab.hoveredRow() orelse return null;
+        const at = tab.tree_offset + row;
+        return if (at < tab.flat_len) tab.flat[at] else null;
+    }
+
+    fn makeGraph(tab: *Tab) !void {
         const graph = tab.graphRect();
         const count = @min(profiler.global.count(), history_count);
         tab.graph_count = count;
@@ -326,10 +512,10 @@ pub const Tab = if (profiler.enabled) struct {
             const ms = profiler.ms(profiler.global.deliveredNs(count - 1 - i));
             const h: f32 = @max(1, graph.h * @as(f32, @floatCast(ms / top)));
             const selected = tab.has_frame and tab.snapshot.frame.index == sample.index;
-            try tab.solid(screen, .graph, .{ .x = graph.x + step * asFloat(i), .y = graph.y + graph.h - h, .w = @max(1, step - 1), .h = h }, if (selected) white else if (ms > tab.threshold_ms) warm else accent);
+            try tab.solid(.graph, .{ .x = graph.x + step * asFloat(i), .y = graph.y + graph.h - h, .w = @max(1, step - 1), .h = h }, if (selected) white else if (ms > tab.threshold_ms) warm else accent);
         }
         const y = graph.y + graph.h * (1 - @as(f32, @floatCast(tab.threshold_ms / top)));
-        try tab.solid(screen, .graph, .{ .x = graph.x, .y = y, .w = graph.w, .h = 1 }, threshold_line);
+        try tab.solid(.graph, .{ .x = graph.x, .y = y, .w = graph.w, .h = 1 }, threshold_line);
     }
 
     fn makeTimeline(tab: *Tab, screen: *ui.Screen, events: []const capture.Event) !void {
@@ -349,15 +535,18 @@ pub const Tab = if (profiler.enabled) struct {
         var iter = tracks.iterator(.{});
         var indices: [timeline.max_tracks]?usize = @splat(null);
         for (0..tab.lane_offset) |_| _ = iter.next();
-        for (tab.thread_nodes, 0..) |id, i| {
+        for (tab.thread_nodes, &tab.row_tracks, 0..) |id, *shown, i| {
             const track = iter.next();
             const thread = if (track) |n| timeline.threadName(n) else "";
             try label(screen, id, thread);
+            try screen.node(id).set(.tint, if (track != null and track.? == tab.lane) pick_tint else text_tint);
+            shown.* = if (track) |n| @intCast(n) else null;
             if (track) |n| indices[n] = i;
-            try tab.solid(screen, .lanes, .{ .x = lanes.x, .y = lanes.y + lane_height * asFloat(i), .w = lanes.w, .h = 1 }, faint);
+            try tab.solid(.lanes, .{ .x = lanes.x, .y = lanes.y + lane_height * asFloat(i), .w = lanes.w, .h = 1 }, faint);
         }
+        const picked = tab.hoveredNode();
         var hover: ?capture.Event = null;
-        for (events) |e| {
+        for (events, 0..) |e, at| {
             if (e.kind == .live_bytes or e.end_ns < start) continue;
             const row = indices[e.thread] orelse continue;
             const low = lanes.w * asFloat(e.start_ns -| start) / asFloat(duration);
@@ -373,7 +562,8 @@ pub const Tab = if (profiler.enabled) struct {
             if (tab.hovered) |p| if (contains(bar, p[0], p[1])) {
                 hover = e;
             };
-            try tab.solid(screen, .lanes, bar, if (e.kind == .zone) colors[e.name % colors.len] else white);
+            const lit = picked != null and e.thread == tab.lane and tab.tree.event_node[at] == picked.?;
+            try tab.solid(.lanes, bar, if (lit or e.kind != .zone) white else colors[e.name % colors.len]);
         }
         if (hover) |e| {
             try write(screen, find(screen, "ZoneInfo"), "{s}  {d:.3} ms  {d} allocs", .{
@@ -387,57 +577,16 @@ pub const Tab = if (profiler.enabled) struct {
         }
     }
 
-    fn makeTop(tab: *Tab, screen: *ui.Screen, events: []const capture.Event) !void {
-        var totals: [timeline.max_names]Zone = @splat(.{});
-        var self_ns: [timeline.max_events]u64 = undefined;
-        var order: [timeline.max_events]usize = undefined;
-        capture.zoneSelfTimesInto(events, &self_ns, &order);
-        // The present wait is idle time until vsync, not cost: it stays out of the table (the Wait figure above shows it).
-        const wait_id = timeline.findName(profiler.present_wait_zone);
-        for (events, 0..) |event, i| {
-            if (event.kind != .zone) continue;
-            if (wait_id != null and event.name == wait_id.?) continue;
-            const total = &totals[event.name];
-            total.self +|= self_ns[i];
-            total.total +|= event.end_ns -| event.start_ns;
-            total.calls += 1;
-        }
-        for (tab.zones) |cells| {
-            const index = best: {
-                var best: ?usize = null;
-                for (&totals, 0..) |*zone, i| {
-                    if (zone.calls == 0) continue;
-                    if (best == null or zone.self > totals[best.?].self) best = i;
-                }
-                break :best best;
-            };
-            if (index) |i| {
-                const zone = totals[i];
-                totals[i].calls = 0;
-                try label(screen, cells[0], prefix(timeline.name(@intCast(i)), 96));
-                try write(screen, cells[1], "{d:.3}", .{profiler.ms(zone.self)});
-                try write(screen, cells[2], "{d:.3}", .{profiler.ms(zone.total)});
-                try write(screen, cells[3], "{d}", .{zone.calls});
-            } else for (cells) |cell| try label(screen, cell, "");
-        }
-    }
-
-    /// Places the next quad of a pool over a canvas rectangle, relative to the pool's box.
-    fn solid(tab: *Tab, screen: *ui.Screen, pool: enum { graph, lanes }, rect: Rect, tint: []const u8) !void {
-        const box = if (pool == .graph) tab.graphRect() else tab.lanesRect();
-        const used = if (pool == .graph) &tab.graph_used else &tab.lanes_used;
-        const quads: []const Id = if (pool == .graph) &tab.graph_quads else &tab.lane_quads;
-        // The pools hold the worst case (`graph_pool`, `lanes_pool`).
-        std.debug.assert(used.* < quads.len);
-        if (used.* >= quads.len) return;
-        const node = screen.node(quads[used.*]);
+    /// Adds a bar to a plot's rect list, from a canvas rectangle to the plot node's own pixels.
+    fn solid(tab: *Tab, plot: enum { graph, lanes }, rect: Rect, tint: Color) !void {
+        const box = if (plot == .graph) tab.graphRect() else tab.lanesRect();
+        const used = if (plot == .graph) &tab.graph_used else &tab.lanes_used;
+        const bars: []RectFill = if (plot == .graph) &tab.graph_rects else &tab.lane_rects;
+        // The lists hold the worst case (`graph_pool`, `lanes_pool`).
+        std.debug.assert(used.* < bars.len);
+        if (used.* >= bars.len) return;
+        bars[used.*] = .{ .rect = .{ .x = rect.x - box.x, .y = rect.y - box.y, .w = rect.w, .h = rect.h }, .tint = tint };
         used.* += 1;
-        try node.set(.x, rect.x - box.x);
-        try node.set(.y, rect.y - box.y);
-        try node.set(.w, .{ .px = rect.w });
-        try node.set(.h, .{ .px = rect.h });
-        try node.set(.tint, tint);
-        try node.set(.visible, true);
     }
 } else struct {};
 
@@ -446,6 +595,35 @@ fn exactAge(index: u64, latest: ?*const profiler.FrameStats) ?usize {
     const newest = latest orelse return null;
     const age = newest.index -| index;
     return if (age > 0 and age < profiler.global.count()) @intCast(age) else null;
+}
+
+/// A write of a tint that differs from the node's sizes its tint string once; later `#RRGGBB` writes reuse it.
+fn sizeTint(node: ui.host.NodeHandle) !void {
+    try node.set(.tint, "#000000");
+    try node.set(.tint, text_tint);
+}
+
+fn rgb(comptime hex: u24) Color {
+    return .{ .r = @truncate(hex >> 16), .g = @truncate(hex >> 8), .b = @truncate(hex), .a = 255 };
+}
+
+/// The selected frame's hardware counters; `~` marks estimates the kernel scaled from multiplexed counting.
+fn writeHw(screen: *ui.Screen, id: Id, hw: profiler.Hw) !void {
+    if (!hw.valid) return label(screen, id, "HW counters N/A");
+    const mark = if (hw.multiplexed) "~" else "";
+    var buffer: [160]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    const parts = [_]struct { []const u8, ?f64, []const u8 }{
+        .{ "IPC ", hw.ipc(), "" },
+        .{ "  BR miss ", hw.percent(.branch_misses, .branches), "%" },
+        .{ "  L1d miss ", hw.percent(.l1d_miss, .l1d_loads), "%" },
+        .{ "  LLC miss ", hw.percent(.llc_miss, .llc_ref), "%" },
+    };
+    for (parts) |part| {
+        out.writeAll(part[0]) catch break;
+        if (part[1]) |v| out.print("{s}{d:.2}{s}", .{ mark, v, part[2] }) catch break else out.writeAll("N/A") catch break;
+    }
+    try label(screen, id, out.buffered());
 }
 
 fn contains(rect: Rect, x: f32, y: f32) bool {

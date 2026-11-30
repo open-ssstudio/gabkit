@@ -106,11 +106,13 @@ window the layout follows the window size.
   High), profile capture, save, a button for the Console window, and the build slot at the right.
 - **Tunables** keeps search over paths and docs, `*` and a reset button on changed rows, per-group reset, exact entry
   and colour editors. **World** is an empty placeholder for the scene hierarchy. **Profiler** needs `-Dprofiler`; it
-  does not open without it. Its frame-time graph and thread timeline are pooled sprites in its own body (one bar per
-  history sample, one per timeline event up to the profiler's 512), so they clip to the window and a window in front
-  covers them like any other content. Following the latest frame, they redraw for a newer frame at most four times a
-  second of real time; a pin, a hover, a control or a resize redraws them at once, and a pinned frame costs nothing
-  while nothing changes.
+  does not open without it. Its frame-time graph and thread timeline are rect lists in its own body (`setRects` on two
+  nodes: one bar per history sample, one per timeline event up to the profiler's 512), so they clip to the window and a
+  window in front covers them like any other content, and a redraw re-emits two display commands without a layout
+  pass. Following the latest frame, the window redraws for a newer frame at most four times a second of real time; a
+  pin, a hover, a click, a scroll, a control or a resize redraws it at once, and a pinned frame costs nothing while
+  nothing changes. Its own cost shows as zones under `frame.devtools`: `devtools.update` (with `devtools.draw`, the
+  Profiler's redraw), `devtools.layout` (layout and display list) and `devtools.render` (the dev UI's draw).
 - The **status bar** shows frames per second, frame time, Work, Wait and GPU milliseconds and allocations of the latest
   profiler frame (when built with `-Dprofiler`; Work, Wait and `GPU~` as in the [Profiler window](#profiler-window)), the
   last panel message, and the hotkeys. It refreshes four times a second of host `dt`. With `-Dprofiler`, frames per second and frame time average the profiler's measured frame times since the
@@ -252,15 +254,27 @@ via the same `Agent.Spec` as the scene editor. `set` maps to `tune.set`, which a
 
 ## Profiler window
 
-Open the **Profiler** window (View menu) to view recent frame times. While another window covers the plotted graph or
-the thread timeline the plot is not drawn, because it draws above the UI layer. Click a column to pin its frame, or select **Follow latest** to
-resume following the newest one. The selected frame shows a per-thread timeline, a table ordered by exclusive zone
-time, render counters, memory allocation activity and the submit-to-fence GPU estimate (`GPU~`). The headline shows the frame's
+Open the **Profiler** window (View menu) to view recent frame times. Click a column of the graph to pin its frame, or
+select **Follow latest** to resume following the newest one. The selected frame shows its hardware counters, render
+counters, memory allocation activity, a per-thread timeline and a call tree, and the submit-to-fence GPU estimate
+(`GPU~`). The headline shows the frame's
 delivered time (the next frame's `frame_ns`; the newest frame shows its callback span, marked `(span)`), then, in milliseconds,
 **Work** (CPU time without the wait; it includes FENCE, the GPU-sync and slot-reuse fence waits) and **Wait** (time blocked in
-the swapchain acquire or the presenting submit: vsync, compositor or GPU back-pressure, zone `host.present.wait`); the wait is
-idle time, so the table leaves it out. Read `GPU~` next to Wait to tell a GPU-bound frame from an idle one. Hover a timeline zone for
-its name and duration. Scroll the timeline if there are more lanes than fit.
+the swapchain acquire or the presenting submit: vsync, compositor or GPU back-pressure, zone `host.present.wait`). Read `GPU~` next
+to Wait to tell a GPU-bound frame from an idle one. The line under it shows the frame's hardware counters (Linux `perf_event`, see
+[the frame profiler](host.md#frame-profiler)): instructions per cycle, then branch, L1 data and last-level cache misses as a
+percentage of branches, L1 data loads and last-level references. `~` marks counts the kernel scaled from multiplexed counting,
+`N/A` a counter or the whole line (`HW counters N/A`) the frame did not count. Hover a timeline zone for its name and duration.
+Scroll the timeline if there are more lanes than fit.
+
+The **call tree** shows one thread of the selected frame: the main thread until you click another thread's name left of
+the timeline. Each row is a zone, its children the zones it encloses, and zones of the same name under the same parent
+are merged into one row: **Total** is their summed time, **Self** the total minus the children's, **Calls** how many
+zones were merged. Children are ordered by total, largest first. The first two depths and the hottest path (the child
+with the most work at each level, wait left out) start expanded; click a row with an arrow to expand or collapse it. A
+toggle is kept by the row's name path, so it holds while frames change. The present wait (`host.present.wait`) is a
+row of its own marked `(wait)`: idle time, not work. Hover a row to highlight its zones on the timeline. The window's
+height sets how many rows show; scroll the wheel over the tree for the rest.
 
 The spike threshold controls the line on the chart, **Arm spike** and **Pause on spike**. **Capture 120** writes a
 120-frame capture, and **Arm spike** waits for a frame over the threshold and keeps its lead-up. Both use the
@@ -293,7 +307,7 @@ Profiler from hidden and checks that its frame is drawn at its state rectangle, 
 120-frame panel capture with `gk-prof summary`, and closes the Profiler with its visible close button. It writes `artifacts/dt1/panel.png`,
 `console.png`, `folded.png`, `translucent.png` and `profiler.png`, checks that keyboard focus leaves the Tunables search
 when you press on the game or close the window, and fails when the profiler's busiest-frame allocation count with the
-shell or the windows open (also during the drag and resize, and with the Profiler's pooled plots drawing) exceeds the closed one (measured after a 90-frame warm-up,
+shell or the windows open (also during the drag and resize, and with the Profiler's plots and call tree drawing) exceeds the closed one (measured after a 90-frame warm-up,
 where the game allocates nothing; a missing profiler fails the check).
 `zig build horde-devtools -- --check --devtools-shots 1920x1080` writes the shell and
 window screenshots at that window size to `artifacts/devui` and makes the same allocation check. `zig build horde-devtools-bin`

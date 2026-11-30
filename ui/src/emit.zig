@@ -25,7 +25,7 @@ fn own(t: *Tree, n: *Node, map: Paint, slot: u16, masks: draw.MaskRefs, a: Alloc
     try ownGeometry(t, n, map, a, commands);
     if (slot == 0 and masks[0] == 0 and schema.equal(map.tint, draw.Color.white)) return;
     for (commands.items[start..]) |*command| switch (command.*) {
-        inline .quad, .solid, .nine_slice, .glyph, .particles, .view3d => |*q, tag| {
+        inline .quad, .solid, .nine_slice, .glyph, .particles, .view3d, .rects => |*q, tag| {
             q.paint_slot = slot;
             q.mask = masks;
             if (slot == 0) {
@@ -59,12 +59,14 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
     // A mask's sprite is its shape, drawn only when asked.
     if (n.texture) |tex| if (!n.p.mask or n.p.mask_show_graphic) {
         const command = shape(t, n, map, affine, tex) orelse {
-            // An empty source draws no sprite, and (as before) no text; the effect still plays.
+            // An empty source draws no sprite, and (as before) no text; the effect and the rect list still draw.
+            if (n.rects.len != 0) try commands.append(a, rectsCommand(t, n, map, affine));
             if (n.p.particles != null) try commands.append(a, particlesCommand(t, n, map));
             return;
         };
         try commands.append(a, command);
     };
+    if (n.rects.len != 0) try commands.append(a, rectsCommand(t, n, map, affine));
     if (n.p.particles != null) try commands.append(a, particlesCommand(t, n, map));
     if (n.p.text) |style| {
         var block = n.text_block orelse return;
@@ -233,6 +235,22 @@ fn rotated(base: ?draw.Affine, dst: draw.Rect, angle: f32) draw.Affine {
     };
 }
 
+/// The command of a node's rect list: its items sit on the node's rect, in its paint transform (local when rotated).
+fn rectsCommand(t: *const Tree, n: *const Node, map: Paint, affine: ?draw.Affine) draw.Command {
+    const offset = layout.origin(t);
+    const local = map.rotated;
+    const scale: f64 = t.scale;
+    return .{ .rects = .{
+        .items = n.rects,
+        .node = if (local) .{ .x = 0, .y = 0, .w = n.rect.w, .h = n.rect.h } else n.rect,
+        .k = if (local) @splat(scale) else .{ map.sx * scale, map.sy * scale },
+        .b = if (local) @splat(0) else .{ map.dx * scale + offset[0], map.dy * scale + offset[1] },
+        .local = local,
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = n.p.alpha },
+        .affine = affine,
+    } };
+}
+
 /// The command of a UI particle node: instances live in canvas pixels from the node rectangle's centre.
 fn particlesCommand(t: *const Tree, n: *const Node, map: Paint) draw.Command {
     const at = layout.origin(t);
@@ -357,8 +375,7 @@ pub const Cache = struct {
 
     a: Allocator,
     table_enabled: bool = false,
-    /// The list holds a `view3d` command. A rebuild recounts; a patch keeps every node's command count, so it cannot
-    /// change it.
+    /// The list holds a `view3d` command. A rebuild recounts, and so does a patch that spliced a node's commands.
     has_view3d: bool = false,
     table_active: bool = false,
     table_saturated: bool = false,
@@ -378,6 +395,10 @@ pub const Cache = struct {
     valid: bool = false,
     rebuilds: u64 = 0,
     patches: u64 = 0,
+    /// Patches that changed a node's own command count (a label with more or fewer glyphs) in place.
+    splices: u64 = 0,
+    /// The current patch spliced: the list's length and later nodes' ranges moved.
+    spliced: bool = false,
 
     pub const Span = struct { begin: u32, end: u32 };
     pub const Frame = struct { list: draw.CommandList, changed: bool, patched: ?Span = null };
@@ -413,8 +434,15 @@ pub const Cache = struct {
         c.next_guard = null;
         c.table_enabled = enabled;
         if (same_tree and !t.paint_full) {
+            c.spliced = false;
             if (try c.patch(t)) |span| {
                 c.record(t);
+                if (c.spliced) {
+                    c.splices += 1;
+                    c.has_view3d = hasView3d(c.commands.items);
+                    // Every command after the splice moved: the list is new to its consumers, as after a rebuild.
+                    return c.frame(t, true, null);
+                }
                 if (span.begin == span.end) return c.frame(t, false, null);
                 c.patches += 1;
                 return c.frame(t, true, span);
@@ -439,11 +467,7 @@ pub const Cache = struct {
         }
         t.emit_epoch +%= 1;
         try c.walk(t, 0, .{}, 0, null);
-        c.has_view3d = false;
-        for (c.commands.items) |*cmd| if (cmd.* == .view3d) {
-            c.has_view3d = true;
-            break;
-        };
+        c.has_view3d = hasView3d(c.commands.items);
         c.rebuilds += 1;
         c.record(t);
         return c.frame(t, true, null);
@@ -725,13 +749,18 @@ pub const Cache = struct {
         if (n.mask_entry != 0) c.masks.items[n.mask_entry - 1] = maskEntry(t, n, p.map, slot);
         const stats = t.fx_stats;
         try own(t, n, p.map, slot, masks, c.a, &c.scratch);
-        if (c.scratch.items.len != n.cmd_self_end - n.cmd_begin) {
-            // The caller rebuilds and emits this node again: count its text effects once.
-            t.fx_stats = stats;
-            return false;
-        }
+        const count = n.cmd_self_end - n.cmd_begin;
+        if (c.scratch.items.len != count) {
+            // Only plain lists splice: paint slots and masks refer to the walk's layout of the list. A node with no
+            // commands has a range that may coincide with its neighbours' bounds, so shifting by position is ambiguous.
+            if (count == 0 or c.table_active or c.mask_active or mixed_root or slot != 0) {
+                // The caller rebuilds and emits this node again: count its text effects once.
+                t.fx_stats = stats;
+                return false;
+            }
+            try c.splice(t, n);
+        } else @memcpy(c.commands.items[n.cmd_begin..n.cmd_self_end], c.scratch.items);
         var end = n.cmd_self_end;
-        @memcpy(c.commands.items[n.cmd_begin..end], c.scratch.items);
         if (n.p.clip and !mixed_root) {
             c.commands.items[end] = scissor(p.bounds, slot);
             end += 1;
@@ -742,7 +771,30 @@ pub const Cache = struct {
         }
         return true;
     }
+
+    /// Replaces `n`'s own commands with `scratch`'s, then moves every range bound at or after their old end by the
+    /// difference. `n`'s own range is not empty, so the bounds at its old end are exactly those of `n` itself (its own
+    /// end, its subtree's end) and of the nodes after it in walk order (later siblings, descendants, ancestors' ends).
+    fn splice(c: *Cache, t: *Tree, n: *Node) Error!void {
+        const old_end = n.cmd_self_end;
+        const count: u32 = @intCast(c.scratch.items.len);
+        try c.commands.replaceRange(c.a, n.cmd_begin, old_end - n.cmd_begin, c.scratch.items);
+        const grow = count > old_end - n.cmd_begin;
+        const delta: u32 = if (grow) count - (old_end - n.cmd_begin) else (old_end - n.cmd_begin) - count;
+        for (t.nodes) |*m| {
+            inline for (.{ "cmd_begin", "cmd_self_end", "cmd_end" }) |field| {
+                const bound = &@field(m, field);
+                if (bound.* >= old_end) bound.* = if (grow) bound.* + delta else bound.* - delta;
+            }
+        }
+        c.spliced = true;
+    }
 };
+
+fn hasView3d(commands: []const draw.Command) bool {
+    for (commands) |*cmd| if (cmd.* == .view3d) return true;
+    return false;
+}
 
 fn isScrollContent(t: *const Tree, n: *const Node) bool {
     return if (n.parent) |parent| t.nodes[parent].p.clip else false;

@@ -33,9 +33,9 @@ pub fn bounds(w: f32, h: f32) Rect {
 /// How far from a window's top its title bar and the row of controls under it reach, canvas pixels: the part a default
 /// layout keeps uncovered (Tunables' search row, the Profiler's two button rows, the Console's filter row).
 pub const header = [count]f32{ 58, 78, 24, 50 };
-/// The Profiler's height that shows all of its content: the title bar, the ProfileView (436 px) with its padding above
+/// The Profiler's default height: the title bar, the ProfileView (500 px: eight call tree rows) with its padding above
 /// and below, and the frame line.
-pub const profiler_height: f32 = 24 + 6 + 436 + 6 + 1;
+pub const profiler_height: f32 = 24 + 6 + 500 + 6 + 1;
 const world_height: f32 = 220;
 const gap: f32 = 8;
 

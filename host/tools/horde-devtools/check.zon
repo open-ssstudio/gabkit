@@ -80,12 +80,12 @@
         // The Profiler opens from hidden at its default rectangle, nodes included, above Tunables' search row.
         .{ .call = .{ .name = "dt1.window", .args = "profiler open" } },
         .{ .wait_frames = 3 },
-        .{ .call = .{ .name = "dt1.expect_rect", .args = "profiler 8 60 400 473" } },
+        .{ .call = .{ .name = "dt1.expect_rect", .args = "profiler 8 60 400 537" } },
         .{ .tap = .{ .x = 268, .y = 194 } }, // Pin a recorded frame
         .{ .call = .{ .name = "dt1.expect_profile" } },
         .{ .shot = "profiler.png" },
         .{ .wait_frames = 30 },
-        .{ .call = .{ .name = "dt1.allocs", .args = "open" } }, // The plots are pooled quads: nothing allocates
+        .{ .call = .{ .name = "dt1.allocs", .args = "open" } }, // The plots are rect lists, the tree a row pool: nothing allocates
         .{ .tap = .{ .x = 59, .y = 101 } }, // Capture 120
         .{ .wait_frames = 122 },
         .{ .call = .{ .name = "dt1.expect_capture" } },
