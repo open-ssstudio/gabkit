@@ -30,6 +30,10 @@ pub fn build(b: *std.Build) void {
         // The desktop game builds in two fixed profiles (docs/dev-loop.md): `zig build dev` for the watcher, `zig build release`
         // (also the default step) for the LLVM ReleaseSafe binary. `-Doptimize` still sizes the checks and the Android builds below.
         const game = host.addGame(b, .{ .name = "consumer", .target = target, .create_game = mobileGame });
+        // An import added after `addGame` must still reach Zig's build graph (`addGame` never caches the module graph).
+        const dev_options = b.addOptions();
+        dev_options.addOption(bool, "consumer_dev", true);
+        game.dev.root_module.addOptions("consumer_dev_options", dev_options);
         const fixture = b.addInstallFileWithDir(b.path("assets/fixture/message.txt"), .bin, "fixture/message.txt");
         b.getInstallStep().dependOn(&fixture.step);
         // The dev binary lives in `game.dev_bin`, so its copy of the file sits beside it.

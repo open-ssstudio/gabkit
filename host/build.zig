@@ -1483,14 +1483,30 @@ fn collectWatchDirs(b: *std.Build, dir: []const u8, out: *std.StringArrayHashMap
     }
 }
 
+/// The modules `root` imports, directly or not, and `root` itself: what `Module.getGraph` returns, without its cache. `getGraph`
+/// keeps its first answer in the module (`cached_graph`) and Zig's own serialization reads that answer after `build()` returned,
+/// so calling it here would hide every import added after `addGame` (`game.dev.root_module.addOptions(...)`) from Zig, which
+/// then panics on the missing module.
+fn moduleGraph(b: *std.Build, root: *std.Build.Module) []const *std.Build.Module {
+    const arena = b.graph.arena;
+    var modules: std.AutoArrayHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    modules.put(arena, root, {}) catch @panic("out of memory");
+    var next: usize = 0;
+    while (next < modules.count()) : (next += 1) {
+        for (modules.keys()[next].import_table.values()) |other| modules.put(arena, other, {}) catch @panic("out of memory");
+    }
+    return modules.keys();
+}
+
 /// What Zig 0.17.1 adds to a Compile step only while it serializes the build graph, after `build()` returned
 /// (`std/Build/Serialize.zig` `createModuleDependenciesForStep`): the step that generates each file of the step's module graph
 /// (root sources, include directories, library paths, C sources, linked objects and libraries). It is done here, at configure time,
-/// on the real step: the edges are the ones Zig adds later (`dependOn` and `addStepDependencies` ignore a repeat), and the walk in
-/// `addBuildMarker` can then see them. Keep in step with that function when Zig changes.
-fn addModuleStepDependencies(step: *std.Build.Step) void {
+/// on the real step: the edges are the ones Zig adds later, and the walk in `addBuildMarker` can then see them. `dependOn` appends a
+/// repeat, so Zig's own pass adds each edge a second time; a repeated edge is harmless (Zig repeats one itself whenever two modules
+/// share a generated file). Keep in step with that function when Zig changes.
+fn addModuleStepDependencies(b: *std.Build, step: *std.Build.Step) void {
     const compile = step.cast(std.Build.Step.Compile) orelse return;
-    for (compile.root_module.getGraph().modules) |mod| {
+    for (moduleGraph(b, compile.root_module)) |mod| {
         if (mod.root_source_file) |lp| lp.addStepDependencies(step);
         for (mod.include_dirs.items) |include_dir| switch (include_dir) {
             .path, .path_system, .path_after, .framework_path, .framework_path_system, .embed_path => |lp| lp.addStepDependencies(step),
@@ -1530,7 +1546,7 @@ fn addModuleStepDependencies(step: *std.Build.Step) void {
 /// The walk covers the steps the game's graph has now, with the module-graph edges Zig would add later made explicit
 /// (`addModuleStepDependencies`). A step added afterwards (for example one installing a file beside the dev binary) is not in it:
 /// it must `dependOn` the returned step itself. Returns the marker.
-fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, final: *std.Build.Step, state_name: []const u8) *std.Build.Step {
+fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, game: *std.Build.Step.Compile, final: *std.Build.Step, state_name: []const u8) *std.Build.Step {
     const arena = b.graph.arena;
     // Every step that leads to the binary (the game's and the engine's), found before the marker's own steps exist: none may read a
     // source before the marker stamps.
@@ -1540,7 +1556,7 @@ fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, final: *std.Bui
     stack.append(arena, final) catch @panic("out of memory");
     while (stack.pop()) |step| {
         if ((seen_steps.getOrPut(arena, step) catch @panic("out of memory")).found_existing) continue;
-        addModuleStepDependencies(step);
+        addModuleStepDependencies(b, step);
         if (step.tag != .top_level) readers.append(arena, step) catch @panic("out of memory");
         for (step.dependencies.items) |dependency| stack.append(arena, dependency) catch @panic("out of memory");
     }
@@ -1554,7 +1570,7 @@ fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, final: *std.Bui
     if (std.fs.path.dirname(host_root)) |core_root| collectWatchDirs(b, core_root, &dirs, true);
     for (readers.items) |step| {
         const compile = step.cast(std.Build.Step.Compile) orelse continue;
-        for (compile.root_module.getGraph().modules) |module|
+        for (moduleGraph(b, compile.root_module)) |module|
             if (moduleRootDir(module)) |dir| collectWatchDirs(b, dir, &dirs, true);
     }
 
@@ -1575,6 +1591,14 @@ fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, final: *std.Bui
     marker.has_side_effects = true;
     marker.stdio = .inherit;
     for (readers.items) |step| step.dependOn(&marker.step);
+    // A rebuild that runs the marker re-makes every step that depends on it (Zig invalidates all dependants of a dirty step).
+    // Under the watcher's `-fincremental` a re-made compile is an update of its compiler server, which rewrites its output even
+    // when nothing changed, and the game's compile watches the libraries it links: each edit would start a second build, without
+    // a marker. Only the game compiles incrementally; every other compile is a one-shot compile whose cache hit writes nothing.
+    // Outside `--watch` every compile is one-shot anyway; the flag only adds `-fno-incremental` to these compiles' cache keys.
+    for (readers.items) |step| if (step.cast(std.Build.Step.Compile)) |compile| if (compile != game) {
+        compile.incremental = false;
+    };
     return &marker.step;
 }
 
@@ -1620,7 +1644,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     result.dev_build.dependOn(&dev_install.step);
     // Own state directory per prefix, so two games' caches, locks and statuses never mix.
     const state_name = if (options.step_prefix.len != 0) b.fmt(".gk-dev-{s}", .{std.mem.trimEnd(u8, options.step_prefix, "-")}) else ".gk-dev";
-    result.marker = addBuildMarker(b, dev_dep, &dev_install.step, state_name);
+    result.marker = addBuildMarker(b, dev_dep, built[0], &dev_install.step, state_name);
 
     const release_step = b.step(b.fmt("{s}release", .{options.step_prefix}), "Build and install the release profile (LLVM ReleaseSafe)");
     release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);

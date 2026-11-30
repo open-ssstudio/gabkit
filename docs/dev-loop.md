@@ -87,27 +87,78 @@ watcher:
    from the build-start marker, a line the build itself prints on the same pipe (see "The build-start marker").
 2. Writes `.gk-dev/status.zon` for each build, atomically (a temporary file, then a rename), after saving the build
    counter to `.gk-dev/build`.
-3. On a successful build that changed the installed game binary (inode, size or modification time), stops the running game
-   (SIGTERM, then SIGKILL after 1.5 s) and starts the new binary in the build root with the game arguments. The first
-   success only starts it. On a failed build, or a successful one that left the binary as it was, the game keeps running.
-   The restart runs on the watcher's main thread, within 10 ms of the build ending plus the compare of the binary (60 ms), so the next build is published while the
+3. On a successful build that changed the game, stops the running game (SIGTERM, then SIGKILL after 1.5 s) and starts the
+   new binary in the build root with the game arguments. The game's identity is the installed binary's size and Wyhash of its
+   content, plus every other file installed below the binary's directory (`game.dev_bin`): its path, size and modification
+   time, and the content of files up to 1 MiB. An edit of an asset that the dev build installs beside the binary therefore
+   relaunches the game too. The first success only starts it, and a successful build starts the game whenever none is running
+   (it exited or crashed), changed or not. On a failed build, or a successful one that left the game as it was, a running game
+   keeps running.
+   The restart runs on the watcher's main thread, within 10 ms of the build ending plus the compare of the game (60 ms), so the next build is published while the
    old game is still stopping. If the status cannot be written the failure is logged and the game is relaunched anyway.
    The whole checkout is watched (see "Watched roots"), so a write anywhere in it starts a build, which is cheap; only a
-   changed binary relaunches the game.
+   changed game relaunches a running one.
 4. Keeps one watcher per build root: a second `zig build dev` there exits with a message. The lock is released when the
    watcher dies, however it dies.
-5. Polls the mtimes of `build.zig` and `build.zig.zon` while the nested zig runs (every 200 ms). Zig's `--watch` does not
-   reconfigure when they change, so a change stops the nested zig (SIGTERM to its process group, SIGKILL after 3 s) and
-   starts it again, which reconfigures and builds with the new file; that build gets its own number. The watcher publishes
-   `.building = true` when it sees the change and stamps the restarted build's start just before it spawns the new nested zig,
-   after the old one and its reader are gone.
+5. Polls the change times of `build.zig` and `build.zig.zon` while the nested zig runs (every 200 ms). A change stops the
+   nested zig (SIGTERM to its process group, SIGKILL after 3 s) and starts it again, which reconfigures and builds with the new
+   file; that build gets its own number. The watcher publishes `.building = true` when it sees the change and stamps the
+   restarted build's start just before it spawns the new nested zig, after the old one and its reader are gone. See
+   "build.zig edits" for why this is not left to Zig's own reconfigure.
+6. Checks every build for a compiler process that died during it, and restarts the nested zig the same way (see "A compiler
+   that dies").
 
 The dev profile has its own cache (`.gk-dev/cache`), so a watcher never contends for cache locks with another
 `zig build` in the same tree. The first start compiles SDL, FreeType and HarfBuzz for Debug once, which takes a minute.
 
 If `build.zig` itself does not compile, `zig build` exits instead of watching. The watcher then writes a failed status
-with the error and waits for `build.zig` or `build.zig.zon` to change before trying again, or 15 s, whichever comes first.
+with the error and waits for `build.zig` or `build.zig.zon` to change before trying again, or until 15 s after it started the
+nested zig, whichever comes first. The same holds for a nested zig that crashes: Zig 0.17.1's build runner can panic
+(`attempt to use null value`) when a compiler process dies under it, and one that ran for 15 s is restarted at once.
 A retry that fails with the same message is not reported as a new build; a build that runs resets that memory.
+
+### `build.zig` edits
+
+The nested zig never reconfigures by itself. Zig 0.17.1's maker has code for it (`error.MustReconfigure` in
+`lib/compiler/Maker.zig`), but measured here it does not fire: two edits of the consumer's `build.zig` under a bare
+`zig build dev-build --watch` each ran one build with the old configuration (the build root is a watched directory, so the edit
+fires the marker) and no reconfigure followed. A likely reason is that the `zig build` driver configures and hands the maker a
+finished configuration, so the maker has no configure inputs to watch; this was not traced further. The watcher's restart
+would be needed even if Zig reconfigured:
+
+- The marker prints after the new configuration was read, so a `build.zig` saved during Zig's reconfigure would pair with a
+  build that read the old one. The watcher instead stamps the restarted build's start before it spawns the nested zig.
+- Zig's reconfigure discards the build runner's steps, and with them its compiler processes (`Maker.deinit` kills them), so
+  it would cost the same cold build as the restart: nothing would be saved.
+
+A build that ends after `build.zig` or `build.zig.zon` changed (since the nested zig was spawned) ran with the old file, maybe
+started by the very save the agent waits on. Its result is never published: `.building` stays on and the nested zig restarts,
+whether the poll or the summary sees the change first.
+
+### A compiler that dies
+
+Zig 0.17.1 reports a compiler process that dies in the middle of a watch-mode update without a word on stderr (SIGSEGV,
+SIGKILL, an OOM kill) as a step that succeeded and produced nothing, and the install step then copies whatever the linker left.
+This was seen for real: the incremental compiler segfaulted three times, and a relaunched game crashed in `ld-linux` on the half
+written binary. On Linux the watcher checks every build before publishing it: if a process of the nested zig's process group
+is a zombie when the `Build Summary:` line arrives (the dead compiler stays one until the runner reaps it at its next update,
+at least 50 ms of debounce later; every other child of the runner is reaped before the summary is printed), the build is
+published as failed (`"compiler process died during the build; restarting"`) with `.building` still on, the game is not
+relaunched, and the nested zig is restarted the same way as for a `build.zig` edit. `wait` therefore answers with the
+restarted build's result (a cold build). The runner itself prints `restart required: BrokenPipe` at the next update, when it
+finds the compiler dead; the watcher treats that line as a correction everywhere: an ok that is still the published result is
+replaced by a failure under a new build number (so a later `wait` does not take it), and a pending game relaunch is dropped.
+Elsewhere than Linux only the correction applies, and only once the next build begins. Depending on when the compiler dies,
+the runner may instead panic (`attempt to use null value`, seen in two of three live kills); the watcher then publishes
+`zig build terminated with signal ABRT` as failed and restarts the nested zig at once (see above), and the restarted build
+reports the real result.
+
+Upstream bug, for a report (not filed): in `lib/compiler/Maker/Step.zig`, `zigProcessUpdate` (around lines 619-627) breaks out
+of its message loop on `error.EndOfStream` with an empty buffer and returns `.{ .bin = null }`; with no error bundle and no
+`result_error_msgs`, `evalZigProcess` does not take its crash path (which needs stderr output) and the step succeeds with no
+output. The dead child is waited for only at the next update (`restart required: BrokenPipe`), which needs another file change.
+Expected: in watch mode an end of stream before `error_bundle` or `emit_digest` should wait for the child and fail the step
+with its termination, as the crash path does.
 
 ### Cleanup and orphans
 
@@ -211,8 +262,15 @@ restarts the nested zig, and stamps the new build's start when it spawns it.
 Zig 0.17.1 watches a directory non-recursively and has no custom steps, so the marker is a Run step whose inputs are one
 directory input per watched directory (an `Options` path-directory input each); any entry added, removed or changed in a
 watched directory re-runs it. The checkout is watched as a whole, so a write by anything (a scratch file in `tools/`, a game
-saving into the tree) starts a build, which is cheap, but only a changed game binary relaunches the game. Keep runtime files
+saving into the tree) starts a build, which is cheap, but only a changed game relaunches a running game. Keep runtime files
 (saves, logs) under `.gk-dev` or outside the roots anyway.
+
+**One build per edit.** A rebuild that runs the marker re-makes every step that depends on it: Zig 0.17.1 invalidates all
+dependants of a dirty step. Under `-fincremental` a re-made compile is an update of its compiler server, which rewrites its
+output even when nothing changed; the game's compile watches the libraries it links (SDL, `gk_ui_text_native`), so each edit
+used to start a second build with no marker. `addGame` therefore builds every compile on the way to the dev binary except the
+game itself with `incremental = false`: a one-shot compile whose cache hit writes nothing. Each edit now gives one build
+(three edits measured, one build each, the summary 0.25 to 0.36 s after the save on the consumer fixture).
 
 **Known gaps** (each leaves `.started` low, so the agent rule waits or times out; none makes it read a build that lacks the edit):
 
@@ -221,6 +279,15 @@ saving into the tree) starts a build, which is cheap, but only a changed game bi
 - An edit outside the roots, or in an excluded directory, that the build still reads (an `@embedFile` or a build step input
   from another checkout) fires no marker. Zig only lets a module import below its root source file's directory, so source
   files stay inside the module trees; a build step reading a file outside them is the case.
+- A chmod alone moves a file's change time but starts no build: `wait` on it times out.
+
+Other gaps, which do not leave `.started` low:
+
+- A compiler that dies is caught only on Linux (the watcher reads `/proc`); elsewhere a dead compiler's build can be published
+  as ok until the next build begins (see "A compiler that dies").
+- Zig 0.17.1's incremental compiler can be left in a bad state that a rebuild does not clear: with a 200-million-iteration
+  comptime loop it reported bogus errors in `std` that stayed after the source was restored, and its runner panicked. Smaller
+  loops (5 to 20 million iterations) behaved. Restart the watcher if errors make no sense.
 
 The marker costs nothing the build was not doing: see "Marker overhead" at the end of the Platforms section for the measurement.
 
@@ -232,15 +299,18 @@ Run one watcher per worktree (`zig build dev` in its own terminal or background 
 .gk-dev/gk-dev wait FILE...        # every file you wrote, created or deleted; --timeout SECONDS (default 120)
 ```
 
-The watcher links itself there. `wait` takes `save_time` = the newest modification time of the files plus 10 ms (a file that is
+The watcher links itself there. `wait` takes `save_time` = the newest change time (ctime) of the files plus 10 ms (a file that is
 gone counts by its directory), polls `.gk-dev/status.zon` until `.started > save_time and .building == false`, and prints
 `{"ok":true,"build":13,"errors":[],"started":...,"finished":...,"save_time":...}` (exit 0), the same with `"ok":false` and the
 compiler's errors (exit 1), or `{"timeout":true,"build":..,"building":..,"started":..,"save_time":..}` after the timeout (exit 2).
-The file times, not the clock of your next command, decide `save_time`: a later `date` would be after the build that has your
+The change time, not the modification time: a file moved into place (`mv`, `cp -p`, `rsync -a`, tar) keeps an old
+modification time, but its change time is the move's, and nothing can set a change time backwards. A chmod alone moves the
+change time without starting a build, so `wait` on it times out (the safe direction). The file times, not the clock of your next
+command, decide `save_time`: a later `date` would be after the build that has your
 edit and the rule would never be met. By hand, the same is
 
 ```sh
-save=$(( $(stat -c %.9Y FILE... | tr -d . | sort -n | tail -1) + 10000000 ))   # ns; or date -r FILE +%s%N
+save=$(( $(stat -c %.9Z FILE... | tr -d . | sort -n | tail -1) + 10000000 ))   # ns: the change time, not %.9Y
 # then wait for .started > $save and .building = false in .gk-dev/status.zon
 ```
 
