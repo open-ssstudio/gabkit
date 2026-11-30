@@ -1198,6 +1198,21 @@ pub fn build(b: *std.Build) void {
         cross.dependOn(&addMobileApp(b, audio_host.host, audio_fixture).step);
     }
     cross.dependOn(consumer);
+    // Windows desktop as a debug host, so live agent control and DevTools are compiled in. Compile and link only: it
+    // catches code that only Windows evaluates at runtime, such as a container-level `Dir.cwd()` (resss04, 2026-11-30).
+    const windows = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = "x86_64-windows-gnu" }) catch unreachable);
+    const windows_host = addHost(b, windows, .debug, false, true, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
+    const windows_check = b.step("windows-check", "Compile and link the example host for Windows with agent control and DevTools on");
+    const windows_example = executable(b, windows_host, "host-example-windows", "example/main.zig");
+    windows_example.root_module.addImport("scene", b.createModule(.{
+        .root_source_file = b.path("tools/scene.zig"),
+        .imports = &.{
+            .{ .name = "gk_host", .module = windows_host.host },
+            .{ .name = "gk_ui_font_assets", .module = windows_host.ui.module("gk_ui_font_assets") },
+        },
+    }));
+    windows_check.dependOn(&windows_example.step);
+    cross.dependOn(windows_check);
     const consumer_material_check = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "material-check" });
     consumer_material_check.setCwd(b.path("tests/consumer"));
     consumer_material_check.has_side_effects = true;

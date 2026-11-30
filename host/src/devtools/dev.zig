@@ -13,7 +13,10 @@ const overrides = @import("overrides.zig");
 
 pub const enabled = @import("host_options").agent_control;
 const io = std.Io.Threaded.global_single_threaded.io();
-const dir = std.Io.Dir.cwd();
+// Not a container-level const: on Windows `Dir.cwd()` reads the PEB at runtime.
+fn dir() std.Io.Dir {
+    return std.Io.Dir.cwd();
+}
 const OverrideStorage = struct {
     allocator: std.mem.Allocator,
     cache: overrides.Cache = .{},
@@ -100,7 +103,7 @@ pub const Dev = if (enabled) struct {
 
     fn reload(dev: *Dev) void {
         const storage = dev.override_storage.?;
-        storage.cache.loadFile(&dev.registry, dir, io, dev.path, .{}) catch |err| {
+        storage.cache.loadFile(&dev.registry, dir(), io, dev.path, .{}) catch |err| {
             if (err != error.FileNotFound or dev.explicit_path)
                 std.log.scoped(.tune).warn("{s}: {s}", .{ dev.path, @errorName(err) });
         };
@@ -257,7 +260,7 @@ pub const Dev = if (enabled) struct {
         if (dev.watch == null) {
             dev.reload_pending = false;
             // Take the signature before reading so a concurrent replacement is noticed on the next poll.
-            dev.watch = .initIn(io, dir, dev.path);
+            dev.watch = .initIn(io, dir(), dev.path);
             dev.reload();
         }
         dev.commands.drainWithSave(&dev.registry, dev.touch_callback, .{ .ctx = dev, .run = consoleSave });
@@ -330,7 +333,7 @@ pub const Dev = if (enabled) struct {
     pub fn save(dev: *Dev) !void {
         const storage = dev.override_storage orelse return error.DevtoolsNotAttached;
         dev.apply();
-        const stat = storage.cache.saveFile(&dev.registry, dir, io, dev.path, &storage.bytes) catch |err| {
+        const stat = storage.cache.saveFile(&dev.registry, dir(), io, dev.path, &storage.bytes) catch |err| {
             if (err == error.OverridesChanged) dev.reload_pending = true;
             return err;
         };
@@ -344,7 +347,7 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn exportDiff(dev: *const Dev, path: []const u8) !void {
-        try overrides.save(&dev.registry, dir, io, path, .{ .format = .diff });
+        try overrides.save(&dev.registry, dir(), io, path, .{ .format = .diff });
     }
 } else struct {
     pub inline fn init(_: *Dev, _: std.mem.Allocator, _: Options) !void {}
