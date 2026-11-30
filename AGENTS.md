@@ -73,8 +73,8 @@ zig build test-sprite-bake                   # sprite baker: import, pack, scale
 zig build test-asset-bake                    # asset baker: scan, cache, packs, incremental e2e, build helper
 cd ui && zig build test-assets               # asset bake with a UI bundle (ui-bake)
 cd host && zig build test-anim-edit            # animation editor: manifest model, project discovery, pivots, headless UI shot and sessions
-zig build test-package                      # release tarball (scripts/package.py) built from file:// in an empty cache: templates/minimal desktop and, with an Android SDK, the APK
-zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS
+zig build test-package                      # release tarball (scripts/package.py) built from file:// in an empty cache: templates/minimal desktop (release and `dev-build`) and, with an Android SDK, the APK
+zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS, plus a compile-only Debug host with agent control for Android and iOS
 cd gum && zig build test --summary all       # Gum runtime (test-core: no GL window)
 cd ui && zig build test --summary all        # GabKit UI: format, bake, runtime, importer
 cd ui && zig build test-text --summary all   # text engine and Unicode conformance

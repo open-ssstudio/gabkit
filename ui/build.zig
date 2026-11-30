@@ -201,6 +201,12 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
     const ui_build = dep.builder;
     const native = b.graph.host;
     const gabkit = gabkitDep(ui_build, native, .debug);
+    // The dependency's contract imports `gk_numfmt` for its own target. Natively built tools take a native copy: an aarch64
+    // numfmt inside the x86_64 Debug bake tool fails in the self-hosted backend (an Android arm64 Debug host bakes its devtools skin).
+    const contract = if (ui.resolved_target.?.query.eql(native.query)) dep.module("gk_ui_text_api") else ui_build.createModule(.{
+        .root_source_file = dep.path("src/text_api.zig"),
+        .imports = &.{.{ .name = "gk_numfmt", .module = gabkit.module("gk_numfmt") }},
+    });
     const tools_ui = ui_build.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = native,
@@ -208,7 +214,7 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
         .imports = &.{
             .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
             .{ .name = "gk_motion", .module = gabkit.module("gk_motion") },
-            .{ .name = "gk_ui_text_api", .module = dep.module("gk_ui_text_api") },
+            .{ .name = "gk_ui_text_api", .module = contract },
         },
     });
 

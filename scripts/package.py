@@ -153,6 +153,12 @@ def test(work: Path, zig: str, android: str) -> None:
     exe = game / "zig-out" / "bin" / "minimal"
     if not exe.exists() and not exe.with_suffix(".exe").exists():
         raise SystemExit("the template built no desktop executable")
+    # The dev profile the docs point new games at (`game.dev`, `dev_dependency`, the marker, `release_step`): a one-shot dev-build, not the
+    # `dev` watcher. It installs under dev/bin, so the release binary above stays.
+    run(zig, game, cache, glob, "dev-build")
+    dev_bin = game / "zig-out" / "dev" / "bin"
+    if not any((dev_bin / n).exists() for n in ("minimal", "minimal.exe")) or not (dev_bin / "hello.txt").exists():
+        raise SystemExit("the template's dev-build installed no dev binary or no hello.txt under zig-out/dev/bin")
     if android == "yes" or (android == "auto" and android_available()):
         run(zig, game, cache, glob, "apk")
         if not (game / "zig-out" / "minimal.apk").exists():
