@@ -738,6 +738,8 @@ pub const Field = struct {
     /// The crowd splat's GPU objects (`Config.crowd_capacity` > 0); all made in `init` if available.
     crowd_gpu: ?CrowdGpu = null,
     /// The drawer whose fences protect the crowd buffers.
+    /// Set by the first `reserveFrame` that stages a crowd step and kept until `deinit`: any other drawer fails with
+    /// `EffectUnavailable` for good. A Field has no unbind, so moving it to a new drawer means re-creating it.
     crowd_drawer: ?host.gpu.DrawerId = null,
     /// Set by `reserve` after staging the pending step, cleared by `finish`.
     crowd_staged: ?usize = null,
