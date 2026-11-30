@@ -3815,15 +3815,20 @@ pub const Drawer = struct {
         return base;
     }
 
-    /// Interns `m` in the frame's table and makes it the material of the next quad or run. Fails when the material is
-    /// not registered, lacks the variant the blend needs, or the frame uses more than `max_frame_materials`.
-    fn useMaterial(drawer: *Drawer, m: *const Material, blend: Blend, array: bool) !void {
+    /// The errors `useMaterial` gives for `m` under `blend`, from the registry alone (no pipeline needs to exist).
+    fn checkMaterial(drawer: *const Drawer, m: *const Material, blend: Blend, array: bool) !void {
         switch (blend) {
             .straight_alpha, .premultiplied_alpha, .additive, .additive_premultiplied => {},
             else => return error.UnsupportedMaterialBlend,
         }
         if (m.pad > materials.max_pad) return error.InvalidMaterial;
         if (!drawer.materials.supports(m.id, blend == .straight_alpha, array)) return error.UnknownMaterial;
+    }
+
+    /// Interns `m` in the frame's table and makes it the material of the next quad or run. Fails when the material is
+    /// not registered, lacks the variant the blend needs, or the frame uses more than `max_frame_materials`.
+    fn useMaterial(drawer: *Drawer, m: *const Material, blend: Blend, array: bool) !void {
+        try drawer.checkMaterial(m, blend, array);
         const index: u16 = blk: {
             if (drawer.last_material == m) break :blk drawer.last_material_index;
             const table = drawer.frame_materials.items;
@@ -3861,10 +3866,15 @@ pub const Drawer = struct {
 
     fn particleLayer(drawer: *Drawer, layer: ParticleLayer, sample: batch.Sample) !void {
         const base = try drawer.reserveInstances(layer, &drawer.particle_count) orelse return;
-        // After a failed lazy build (`ensureParticleMaterials`) the layer draws with the default particle shader.
-        if (layer.material.id != .default and !drawer.material_particles_failed) {
-            try drawer.useMaterial(&layer.material, layer.blend, true);
-            drawer.last_material = null;
+        // After a failed lazy build (`ensureParticleMaterials`) the layer draws with the default particle shader, but the
+        // material is still checked, so the same frame fails the same way on every device.
+        if (layer.material.id != .default) {
+            if (drawer.material_particles_failed) {
+                try drawer.checkMaterial(&layer.material, layer.blend, true);
+            } else {
+                try drawer.useMaterial(&layer.material, layer.blend, true);
+                drawer.last_material = null;
+            }
         }
         defer drawer.batch.material = 0;
         const index: u32 = @intCast(drawer.particle_draws.items.len);

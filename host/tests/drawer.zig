@@ -3896,6 +3896,9 @@ test "a refused lazy particle-material build is logged once, not retried, and th
     try drawMaterialParticles(&drawer, target, sheet, red);
     try std.testing.expectEqual(latched, gpu.gpu_counters.pipelines_created);
     try std.testing.expect(!drawer.material_particles_ready);
+    // The material is still checked: an unregistered id is an error, as when the pipelines exist.
+    const unknown = gpu.Material.custom(@enumFromInt(gpu.materials_first_custom + 5), extern struct { a: [4]f32 }{ .a = .{ 0, 0, 0, 0 } }, 0, null);
+    try std.testing.expectError(error.UnknownMaterial, drawMaterialParticles(&drawer, target, sheet, unknown));
 
     // An explicit prepare builds them and turns the materials back on.
     try drawer.prepareParticleMaterials();
