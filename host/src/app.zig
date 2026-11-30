@@ -2150,6 +2150,45 @@ test "devtools app reports save conflicts in the console and agent" {
     try std.testing.expectEqual(9, game.count);
 }
 
+test "devtools detaches after the game cleared ctx.dev and initializes again after deinit" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "tune.json", .data = "{\"g.count\":3}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "tune.json", &path);
+    const Rig = AgentRig(DevTestGame);
+    var rig: Rig = undefined;
+    host.agent.applyHeadless();
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    rig.state.ctx.tune_file = path[0..path_len];
+    const ctx = &rig.state.ctx;
+
+    const Game = struct {
+        fn give(_: u32) void {}
+    };
+    var dev: devtools.Dev = .{};
+    var game: struct { count: u32 = 0 } = .{};
+    for (0..2) |_| {
+        game.count = 0;
+        try dev.init(ctx.gpa, .{});
+        try dev.command("give", Game.give, .{});
+        try dev.addTunables("g", &game);
+        try dev.attach(ctx);
+        try Rig.C.advance(&rig.state);
+        try std.testing.expectEqual(3, game.count);
+        ctx.dev = null; // A game that clears the pointer by hand can still detach.
+        dev.detach(ctx);
+        try std.testing.expect(dev.agent == null);
+        try std.testing.expect(ctx.agent.findCommand("tune.save") == null);
+        try std.testing.expect(ctx.agent.findCommand("give") == null);
+        dev.deinit();
+    }
+}
+
 test "devtools app watcher sees an editor replacement that raced a save" {
     const Watch = @import("file_watch.zig").Watch;
     const io = std.testing.io;

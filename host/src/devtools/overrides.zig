@@ -127,9 +127,14 @@ pub const Cache = struct {
             doc.carryReports(&cache.documents[cache.active]);
         }
         cache.digest = digest;
+        const previous = &cache.documents[cache.active];
         cache.active ^= 1;
         for (registry.storage[0..registry.count]) |*row| {
             if (doc.get(row.meta.path)) |entry| {
+                // An unchanged value keeps whatever the panel or console staged since the last load.
+                if (previous.get(row.meta.path)) |old| {
+                    if (std.mem.eql(u8, old, entry)) continue;
+                }
                 stageFile(row, entry, diagnostics);
             } else if (row.from_file) {
                 row.stageReset();
@@ -179,10 +184,22 @@ pub const Cache = struct {
         if (!cache.report_pending) return;
         cache.report_pending = false;
         const members = &cache.documents[cache.active].members;
+        // One pass over the rows finds which of the first 64 declared groups have registered rows.
+        const tracked = @min(declared_groups.len, 64);
+        var populated: u64 = 0;
+        const all: u64 = if (tracked == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(tracked)) - 1;
+        for (registry.rows()) |*row| {
+            if (populated == all) break;
+            for (declared_groups[0..tracked], 0..) |group, i| {
+                if (tune.inGroup(row.meta.path, group)) populated |= @as(u64, 1) << @intCast(i);
+            }
+        }
         paths: for (members.keys(), members.values()) |path, *member| {
             if (member.reported or registry.indexOf(path) != null) continue;
-            for (declared_groups) |group| {
-                if (tune.inGroup(path, group) and !hasRowsInGroup(registry, group)) continue :paths;
+            for (declared_groups, 0..) |group, i| {
+                if (!tune.inGroup(path, group)) continue;
+                const has_rows = if (i < tracked) populated >> @intCast(i) & 1 != 0 else hasRowsInGroup(registry, group);
+                if (!has_rows) continue :paths;
             }
             diagnostics.report(diagnostics.ctx, path, .unknown_path);
             member.reported = true;
@@ -365,15 +382,27 @@ pub fn save(registry: *const tune.Registry, dir: std.Io.Dir, io: std.Io, path: [
 
 fn serialize(registry: *const tune.Registry, bytes: []u8, options: WriteOptions) ![]const u8 {
     var writer: std.Io.Writer = .fixed(bytes);
-    write(registry, &writer, options) catch {
-        if (options.format != .json) return error.OverridesTooLarge;
+    if (options.format != .json) {
+        write(registry, &writer, options) catch return error.OverridesTooLarge;
+        return writer.buffered();
+    }
+    // Try pretty, then compact. Only the pass that is kept may report, so each skipped path is reported once.
+    var attempt = options;
+    attempt.diagnostics = .{ .report = ignore };
+    write(registry, &writer, attempt) catch {
         writer = .fixed(bytes);
-        var compact = options;
-        compact.compact = true;
-        write(registry, &writer, compact) catch return error.OverridesTooLarge;
+        attempt.compact = true;
+        write(registry, &writer, attempt) catch return error.OverridesTooLarge;
     };
+    for (registry.rows()) |*row| {
+        const current = row.value();
+        if (row.changedValue(current) and !finite(row, current))
+            options.diagnostics.report(options.diagnostics.ctx, row.meta.path, .non_finite);
+    }
     return writer.buffered();
 }
+
+fn ignore(_: ?*anyopaque, _: []const u8, _: Problem) void {}
 
 const SaveSource = struct {
     source: []const u8,
@@ -434,4 +463,32 @@ test "devtools tune-file save detects an editor replacement after reading" {
         .unchanged = snapshot.stat,
     }));
     try std.testing.expectEqualStrings(editor, try temp.dir.readFile(io, path, &bytes));
+}
+
+test "the compact retry reports each non-finite path once" {
+    var settings: struct { gain: f32 = 0, count: u32 = 0 } = .{};
+    var rows: [2]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try registry.addTunables("g", &settings);
+    var doc: *Document = try std.testing.allocator.create(Document);
+    defer std.testing.allocator.destroy(doc);
+    doc.* = .{};
+    var writer: std.Io.Writer = .fixed(&doc.bytes);
+    try writer.writeAll("{\"g.count\":3");
+    for (0..3000) |i| try writer.print(",\"late.v{d}\":\"\\u0031\"", .{i});
+    try writer.writeByte('}');
+    try doc.parse(writer.buffered());
+    settings.gain = std.math.nan(f32);
+    settings.count = 4;
+
+    const Count = struct {
+        var n: usize = 0;
+        fn report(_: ?*anyopaque, p: []const u8, problem: Problem) void {
+            if (problem == .non_finite and std.mem.eql(u8, p, "g.gain")) n += 1;
+        }
+    };
+    var bytes: [max_file_bytes]u8 = undefined;
+    const out = try serialize(&registry, &bytes, .{ .format = .json, .document = doc, .diagnostics = .{ .report = Count.report } });
+    try std.testing.expect(std.mem.startsWith(u8, out, "{\"g.count\":4,"));
+    try std.testing.expectEqual(1, Count.n);
 }

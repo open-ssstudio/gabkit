@@ -60,7 +60,9 @@ The registry holds 1,024 leaves by default, including render and audio built-ins
 storage once. A registration that would exceed the limit returns `error.TooManyTunables` and logs the requested
 total and capacity. The override file limit stays at 64 KiB and the `get tune` reply limit stays at 56 KiB, including
 live-control framing. The number of rows that fit depends on the encoded paths and values. An oversized reply returns
-`reply_too_large`. Register up to 48 game commands within the agent's command capacity.
+`reply_too_large`. Register up to 48 game commands within the agent's command capacity. The console built-ins `set`,
+`get`, `reset`, `save` and `help` are reserved, as are `tune.set`, `tune.reset` and `tune.save`; registering one is a
+compile error.
 
 ## Panel and console
 
@@ -109,8 +111,8 @@ Invalid entries are logged when matched. Unresolved paths are logged at a frame 
 change in document content. Call `dev.declareGroups(&.{"combat", "scene"})` before the first frame to suppress
 unknown-path logs for settings you expect to register later. Prefixes match on a dot boundary, so `combat.damage`
 matches `combat` and `combat_ui.scale` still logs. When rows under a declared prefix register, their saved values apply
-and remaining unknown paths under that prefix, such as a misspelled `combat.dammage`, are reported once. Register a group
-in one call, or its not-yet-registered saved keys are reported while it is partly registered. The call replaces the declaration list.
+and remaining unknown paths under that prefix, such as a misspelled `combat.dammage`, are reported once. Register a declared group's rows
+before the next frame boundary, or its not-yet-registered saved keys are reported while it is partly registered. The call replaces the declaration list.
 Keep the slice and strings valid until replacement or shutdown.
 
 Saving updates the cache and skips changed fields with non-finite values, logging each skipped path.
@@ -163,6 +165,21 @@ The spike threshold controls the line on the chart, **Arm spike** and **Pause on
 120-frame capture, and **Arm spike** waits for a frame over the threshold and keeps its lead-up. Both use the
 [existing profiler capture format](host.md#frame-profiler) and write under `--gk-out` (default `artifacts`).
 **GPU sync** waits on the GPU fence and changes the timing it measures.
+
+## Migrating from 256-row tune
+
+- Call `dev.init(ctx.gpa, .{})` (or with `.tune_capacity`) before the first registration.
+- Register every page on one `Dev` and never swap pages. Save keeps keys it does not own, so one page no longer erases
+  another.
+- Use `dev.declareGroups` for groups that register later, and register a declared group's rows before the next frame
+  boundary.
+- Call `dev.detach(ctx)` before `dev.deinit()` instead of clearing `ctx.dev` by hand. It removes the agent bindings and
+  clears `ctx.dev` only if it still points at this instance, so a pointer you already cleared is fine. `deinit` asserts
+  that nothing is attached and resets the `Dev`, so `init` and `attach` work again afterwards.
+- `Registry.capacity` is now `Registry.default_capacity` (1,024); the running limit is `dev.registry.storage.len`.
+- `Cache.values` is gone, and `Cache.loadFile` takes no byte buffer. The cache keeps a parsed document of its own.
+  Read live values from the registry rows (`registry.find(path).?.value()`) and saved ones from the override file.
+- `save` and the other console built-ins are reserved command names.
 
 ## Checks
 

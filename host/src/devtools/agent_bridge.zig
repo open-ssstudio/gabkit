@@ -164,12 +164,7 @@ fn save(ctx: ?*anyopaque, raw: []const u8) !void {
 }
 
 fn query(ctx: ?*anyopaque, writer: *std.Io.Writer) !void {
-    // The control writer already contains the envelope prefix and needs room for its closing brace and newline.
-    const end = @min(writer.buffer.len, host.agent.control.reply_max) -| "}\n".len;
-    if (writer.end > end) return error.ReplyTooLarge;
-    var payload: std.Io.Writer = .fixed(writer.buffer[writer.end..end]);
-    overrides.write(&owner(ctx).registry, &payload, .{ .format = .all }) catch return error.ReplyTooLarge;
-    writer.end += payload.end;
+    try overrides.write(&owner(ctx).registry, writer, .{ .format = .all });
 }
 
 test "devtools registers typed commands and tune operations with specs and stages live changes" {

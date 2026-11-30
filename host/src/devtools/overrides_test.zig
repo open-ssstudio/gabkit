@@ -42,7 +42,8 @@ test "save and reload only non-default overrides and export their diff" {
     var other_rows: [tune.Registry.default_capacity]tune.Row = undefined;
     var other: tune.Registry = .init(&other_rows);
     try tune.register(&other, "fog", &copy);
-    try cache.loadFile(&other, dir.dir, io, path, .{});
+    var other_cache: overrides.Cache = .{};
+    try other_cache.loadFile(&other, dir.dir, io, path, .{});
     try std.testing.expect(other.apply());
     try std.testing.expectEqual(value, copy);
 
@@ -223,7 +224,8 @@ test "capacity supports saving, reloading and exporting 1000 edited tunables" {
     inline for (&copy, 0..) |*batch, i| {
         try other.addTunables(std.fmt.comptimePrint("group{d}", .{i}), batch);
     }
-    try cache.loadFile(&other, temp.dir, io, "settings.json", .{});
+    var other_cache: overrides.Cache = .{};
+    try other_cache.loadFile(&other, temp.dir, io, "settings.json", .{});
     try std.testing.expect(other.apply());
     try std.testing.expectEqualDeep(values, copy);
     try overrides.save(&other, temp.dir, io, "settings.diff", .{ .format = .diff });
@@ -413,4 +415,30 @@ test "declared prefixes report remaining unknown keys when their rows arrive" {
     try cache.load(&registry, source, diagnostics);
     cache.reportUnknown(&registry, declared, diagnostics);
     try std.testing.expectEqual(Reports{ .typos = 1, .unrelated = 1 }, reports);
+}
+
+test "reload keeps unsaved edits to rows whose file value did not change" {
+    var settings: struct { count: u32 = 0, speed: u32 = 0, v: u32 = 0 } = .{};
+    var rows: [3]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try registry.addTunables("g", &settings);
+    var cache: overrides.Cache = .{};
+    try cache.load(&registry, "{\"g.count\":3,\"g.speed\":1}", .{});
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(1, settings.speed);
+
+    try registry.set("g.speed", .{ .int = 2 });
+    try std.testing.expect(registry.apply());
+    // An editor adds g.v. The reload applies it and keeps the unsaved speed.
+    try cache.load(&registry, "{\"g.count\":3,\"g.speed\":1,\"g.v\":2}", .{});
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(3, settings.count);
+    try std.testing.expectEqual(2, settings.speed);
+    try std.testing.expectEqual(2, settings.v);
+
+    // A changed value still wins over the edit, and a removed key resets its row.
+    try cache.load(&registry, "{\"g.count\":3,\"g.speed\":5}", .{});
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(5, settings.speed);
+    try std.testing.expectEqual(0, settings.v);
 }

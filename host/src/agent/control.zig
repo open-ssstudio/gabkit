@@ -19,7 +19,7 @@ const Writer = std.Io.Writer;
 pub const enabled = @import("host_options").agent_control;
 
 /// A reply that is not a shot fits in this many bytes; a command only starts when the output buffer has this much room.
-pub const reply_max = 56 * 1024;
+const reply_max = 56 * 1024;
 const action_prefix_reserve = 64;
 const action_suffix_reserve = 32;
 const out_cap = 2 * reply_max;
@@ -746,16 +746,17 @@ pub const Control = struct {
         } else return c.fail("no query \"{s}\" is registered", .{name});
         var r = c.reply(true);
         r.raw(",\"value\":");
-        const before = r.w.end;
-        q.run(q.userdata, &r.w) catch |failure| {
-            if (failure == error.ReplyTooLarge) return c.failStructured(
-                "reply_too_large",
-                "query response exceeded the 56 KiB live-control reply limit",
-                "Reduce the number or size of values returned by the query.",
-            );
-            return c.fail("query \"{s}\" failed: {s}", .{ name, @errorName(failure) });
+        // Every query gets the same cap: the reply limit, with room for the closing brace and newline.
+        const limit = @min(r.w.buffer.len, reply_max) -| "}\n".len;
+        var body: Writer = .fixed(r.w.buffer[@min(r.w.end, limit)..limit]);
+        q.run(q.userdata, &body) catch |failure| {
+            if (failure != error.WriteFailed) return c.fail("query \"{s}\" failed: {s}", .{ name, @errorName(failure) });
+            r.failed = true;
+            r.overflow_hint = "The query response exceeded the 56 KiB live-control reply limit. Reduce the number or size of the values it returns.";
+            return r.end();
         };
-        if (r.w.end == before) return c.fail("query \"{s}\" wrote no value", .{name});
+        if (body.end == 0) return c.fail("query \"{s}\" wrote no value", .{name});
+        r.w.end += body.end;
         r.end();
     }
 
@@ -1488,6 +1489,45 @@ test "devtools registers a clear live error for oversized query replies" {
     try std.testing.expect(!fields.get("ok").?.bool);
     try std.testing.expectEqualStrings("reply_too_large", fields.get("code").?.string);
     try std.testing.expect(fields.get("value") == null);
+}
+
+test "get caps every query at the reply limit with a structured error" {
+    const Big = struct {
+        fn run(_: ?*anyopaque, w: *Writer) anyerror!void {
+            for (0..8 * 1024) |_| try w.writeAll("\"0123456789\",");
+        }
+        fn small(_: ?*anyopaque, w: *Writer) anyerror!void {
+            try w.writeAll("[1]");
+        }
+    };
+    var a: Agent = .{ .gpa = std.testing.allocator };
+    defer a.deinit();
+    try a.registerQuery("big", null, Big.run);
+    try a.registerQuery("small", null, Big.small);
+    var out: [out_cap]u8 = undefined;
+    var c: Control = .{
+        .gpa = std.testing.allocator,
+        .listener = net.invalid,
+        .client = 0,
+        .port = 0,
+        .token = undefined,
+        .block = &.{},
+        .in = &.{},
+        .cmd = &.{},
+        .scratch = &.{},
+        .out = &out,
+        .id = 3,
+    };
+    c.get(&a, &.{ .name = "big" });
+    var reply = c.out[0..c.out_len];
+    try std.testing.expect(reply.len < 512);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, reply, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("reply_too_large", parsed.value.object.get("code").?.string);
+    c.out_len = 0;
+    c.get(&a, &.{ .name = "small" });
+    reply = c.out[0..c.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, reply, "\"value\":[1]}") != null);
 }
 
 test "commands serializes specs and live call merges action envelopes" {

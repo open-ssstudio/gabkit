@@ -143,7 +143,7 @@ const Words = struct {
     }
 };
 
-const builtins = [_][]const u8{ "set", "get", "reset", "save", "help" };
+pub const builtins = [_][]const u8{ "set", "get", "reset", "save", "help" };
 
 pub const Save = struct {
     ctx: *anyopaque,

@@ -146,6 +146,9 @@ pub const Dev = if (enabled) struct {
     pub fn command(dev: *Dev, comptime name: []const u8, comptime callback: anytype, comptime options: console.Options) !void {
         if (comptime std.mem.eql(u8, name, "tune.set") or std.mem.eql(u8, name, "tune.reset") or std.mem.eql(u8, name, "tune.save"))
             @compileError("the tune command names are reserved");
+        inline for (console.builtins) |builtin| {
+            if (comptime std.mem.eql(u8, name, builtin)) @compileError("the console built-in command names are reserved: " ++ builtin);
+        }
         const reflected = comptime console.reflect(name, callback, options);
         const at = dev.commands.command_count;
         try dev.commands.add(reflected);
@@ -294,15 +297,16 @@ pub const Dev = if (enabled) struct {
         }
     }
 
-    /// Remove the context and agent references during host shutdown, before deinitializing.
+    /// Remove this instance's agent bindings and clear `dev.agent`. `ctx.dev` is cleared only while it points at this
+    /// instance, so a game that already cleared it can still call this. Safe to call more than once.
     pub fn detach(dev: *Dev, ctx: *host.app.Context) void {
-        std.debug.assert(ctx.dev == dev and dev.agent == &ctx.agent);
         agent_bridge.detach(dev, &ctx.agent);
-        ctx.dev = null;
+        if (ctx.dev == dev) ctx.dev = null;
         dev.agent = null;
     }
 
-    /// Release an unattached instance. The host detaches and releases attached instances at shutdown.
+    /// Release an unattached instance and reset it to its initial state, so `init` and `attach` work again. The host
+    /// detaches and releases attached instances at shutdown; a game that deinitializes earlier calls `detach` first.
     pub fn deinit(dev: *Dev) void {
         std.debug.assert(dev.agent == null);
         if (dev.override_storage) |storage| {
@@ -313,6 +317,7 @@ pub const Dev = if (enabled) struct {
         dev.panel = null;
         dev.builtin_settings = .{};
         dev.freeRegistry();
+        dev.* = .{};
     }
 
     fn freeRegistry(dev: *Dev) void {
