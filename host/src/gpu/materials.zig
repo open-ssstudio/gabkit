@@ -177,6 +177,9 @@ pub const Desc = struct {
 /// registers one pays nothing.
 pub const Registry = struct {
     builtin: bool = false,
+    /// A live reload's build of the built-in material shader (dev builds); null means the embedded one. Points into `builtin_owned`.
+    builtin_desc: ?Desc = null,
+    builtin_owned: []align(4) u8 = &.{},
     custom: [max_custom]?Desc = @splat(null),
     /// The drawer's own copy of each registered shader's bytes (`Desc`'s slices point into it): the game may free
     /// what it registered, and a rebuild for a new swapchain format still finds the code.

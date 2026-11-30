@@ -3696,6 +3696,60 @@ test "particle-material pipelines are opt-in: a game that never draws one builds
     try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
 }
 
+test "a live reload swaps a material's pipelines atomically, keeping its id, particles and every other material" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const violations = gpu.gpu_counters.violations;
+    var drawer = try particleMaterialRig(device);
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    const checker_desc: gpu.MaterialDesc = .{ .name = "checker", .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .fragment_straight = host.shaders.checker_straight, .fragment_straight_array = host.shaders.checker_straight_array, .abi = gpu.material_abi, .samplers = 1 };
+    const checker = try drawer.registerMaterial(checker_desc);
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    const params = CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } };
+    // A particle frame builds the particle pipelines, so the reload must carry them over.
+    var before: [target_pixels]u8 = undefined;
+    try drawMaterialParticles(&drawer, target, sheet, .custom(checker, params, 0, null));
+    try target.readRgba(&before);
+    const old_world = drawer.pipelines.materials[1].world[0][0].?;
+    const old_particles = drawer.pipelines.materials[1].particles[0].?;
+    const builtin_world = drawer.pipelines.materials[0].world[0][0].?;
+    const created = gpu.gpu_counters.pipelines_created;
+
+    try drawer.reloadMaterial(checker, checker_desc);
+    try std.testing.expect(gpu.gpu_counters.pipelines_created > created);
+    try std.testing.expect(drawer.pipelines.materials[1].world[0][0].? != old_world);
+    try std.testing.expect(drawer.pipelines.materials[1].particles[0].? != old_particles);
+    try std.testing.expectEqual(builtin_world, drawer.pipelines.materials[0].world[0][0].?);
+    var after: [target_pixels]u8 = undefined;
+    try drawMaterialParticles(&drawer, target, sheet, .custom(checker, params, 0, null));
+    try target.readRgba(&after);
+    try std.testing.expectEqualSlices(u8, &before, &after);
+
+    // Refusals change nothing.
+    const kept = drawer.pipelines.materials[1].world[0][0].?;
+    var stale = checker_desc;
+    stale.abi = gpu.material_abi + 1;
+    try std.testing.expectError(error.MaterialAbiMismatch, drawer.reloadMaterial(checker, stale));
+    var bad_samplers = checker_desc;
+    bad_samplers.samplers = 3;
+    try std.testing.expectError(error.InvalidMaterial, drawer.reloadMaterial(checker, bad_samplers));
+    try std.testing.expectError(error.UnknownMaterial, drawer.reloadMaterial(@enumFromInt(gpu.materials_first_custom + 7), checker_desc));
+    try std.testing.expectError(error.UnknownMaterial, drawer.reloadMaterial(.default, checker_desc));
+    try std.testing.expectEqual(kept, drawer.pipelines.materials[1].world[0][0].?);
+
+    // The built-in shader reloads through the same path and later sets would be built from the new code.
+    try drawer.reloadMaterial(.flash, .{ .name = "builtin", .abi = gpu.material_abi, .samplers = 2, .fragment = host.shaders.sprite_material, .fragment_array = host.shaders.sprite_material_array, .fragment_straight = host.shaders.sprite_material_straight, .fragment_straight_array = host.shaders.sprite_material_straight_array });
+    try std.testing.expect(drawer.pipelines.materials[0].world[0][0].? != builtin_world);
+    try std.testing.expect(drawer.materials.builtin_desc != null);
+    try drawMaterialParticles(&drawer, target, sheet, .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 1));
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+}
+
 test "particle-material pipelines follow the HDR and swapchain sets built after they were prepared" {
     var device = try materialDevice();
     defer sdl.SDL_Quit();

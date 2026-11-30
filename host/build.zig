@@ -127,6 +127,17 @@ pub fn build(b: *std.Build) void {
     agent_smoke.has_side_effects = true;
     agent_smoke.stdio = .inherit;
     b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
+    // Live shaders (docs/host.md "Live shaders"): the example draws through a custom material and watches
+    // example/shader_live/live.frag. The shader tools come from GABKIT_GLSLANG and GABKIT_SPIRV_CROSS.
+    if (agent_control orelse true) {
+        const live_shader_exe = executable(b, debug, "host-shader-live-example", "example/shader_live.zig");
+        b.step("shader-live-example-bin", "Install the live shader example into zig-out/bin").dependOn(&b.addInstallArtifact(live_shader_exe, .{}).step);
+        const live_shader_run = b.addRunArtifact(live_shader_exe);
+        live_shader_run.addPassthruArgs();
+        live_shader_run.setCwd(b.path("."));
+        live_shader_run.stdio = .inherit;
+        b.step("shader-live-example", "Run the live shader example: edit example/shader_live/live.frag and watch it follow").dependOn(&live_shader_run.step);
+    }
     // The store, ads and identity demo: fakes on desktop, the real glue on Android (tests/consumer `apk-sdk`).
     const demo_options = storeDemoOptions(b, "dev.gabkit.storedemo");
     const demo_exe = executable(b, debug, "host-store-demo", "example/store_demo.zig");

@@ -1313,6 +1313,33 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    leaves nothing registered. Prove your own material with a `--check` or test that draws it, as
    `host/tests/consumer/src/material_check.zig` does (`zig build consumer-material-check` in `host`).
 
+**Live shaders** (`host.shader_reload`, dev builds only). Edit the `.frag` of a registered material and the running game
+follows without a restart. It is compiled in with live control (`host.devtools.enabled`, the DevTools switch: Debug by
+default), so a release build contains none of it; guard the use with `if (comptime host.shader_reload.enabled)`.
+
+```zig
+game.shaders = try .init(gpa, .{ .drawer = &game.drawer });          // tick it from the game's `tick`
+try game.shaders.watchMaterial(.{ .id = id, .source = "materials/stripes.frag", .samplers = 1 });
+try game.shaders.watchBuiltin(false);                                  // optional: shaders/sprite-material.frag
+try game.shaders.attachAgent(&ctx.agent);                              // `gk-ctl get shaders`
+```
+
+- A poll (every `poll_ms`, default 100) stats the source, `material.glsl` and the source's direct `#include`s. A change
+  runs `scripts/shaders.sh --material` (the pinned glslang and SPIRV-Cross) as a child process on a worker thread, then
+  `Drawer.reloadMaterial` rebuilds that material's pipelines in every pipeline set at the next `tick`, outside the
+  compose window. Ids, parameter blocks and draws in flight are untouched; SDL frees the old pipelines when the GPU is done.
+- It covers sprite materials: the game's custom ones and the built-in one. Other built-in pipelines (post, 3D, UI) are not
+  reloadable yet.
+- A compile error, or pipelines that fail to build, change nothing: the old shader keeps drawing. The error (file, line,
+  message) is logged, returned by `diagnostic()` and by `gk-ctl get shaders` (`error`, and per material), and cleared by the
+  next successful reload. There is no on-screen banner yet (the DevTools panel has no notice area).
+- Nothing allocates per frame while nothing changes. A reload allocates at the boundary.
+- Tools: `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` name built executables (or `Options.glslang` / `spirv_cross`); else those
+  `shaders.sh` built under `host/artifacts/shader-build`. The host directory is `Options.host_dir`, else `GABKIT_HOST_DIR`,
+  else this source tree when the game runs from `host/` (the in-tree examples). A consumer sets one of the first two.
+- Linux/Vulkan (SPIR-V) is the verified target. The MSL variants are produced and handed over the same way, **unverified on Metal**.
+- Example: `zig build shader-live-example` in `host` runs `example/shader_live.zig`; edit `example/shader_live/live.frag`.
+
 **ABI.** `GABKIT_MATERIAL_ABI` in `material.glsl` is the contract between a compiled material and the host: the varying
 locations, the parameter block at set 3 binding 0, the sampler slots, the `region` semantics and the helper names. It is
 bumped on any change that would make an older compiled shader draw wrongly; the host compares it at registration.
