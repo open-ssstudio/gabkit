@@ -105,7 +105,7 @@ fn run(comptime n: u32) !void {
     const rows_of = measure(n, b, moveRowsOf, passes);
     std.debug.print("{d:>7} entities  array {d:6.2}  hand SoA {d:6.2}  col() {d:6.2}  rows() {d:6.2}  rowsOf(.body) {d:6.2}  (ns per entity)\n", .{ n, aos, soa, col, rows, rows_of });
     if (release) {
-        std.debug.print("          col/handSoA {d:.2}x (budget 1.10x: {s})   rows/col {d:.2}x (budget 2.5x: {s})\n", .{ col / soa, verdict(col / soa <= 1.10), rows / col, verdict(rows / col <= 2.5) });
+        std.debug.print("          col/handSoA {d:.2}x (budget 1.10x: {s})   rows() {d:.2} ns per entity (budget 1 ns: {s})\n", .{ col / soa, verdict(col / soa <= 1.10), rows, verdict(rows <= 1.0) });
     } else {
         std.debug.print("          dev budgets: rowsOf under 10 ns: {s}   rows under 20 ns: {s}\n", .{ verdict(rows_of < 10), verdict(rows < 20) });
     }
@@ -145,7 +145,7 @@ fn snapshotBench() !void {
         u.body.pos = .{ @floatFromInt(i), 1 };
         _ = try w1.units.add(u);
     }
-    const size = gk.snapshot.size(w1, .{});
+    const size = try gk.snapshot.size(w1, .{});
     const buf = try gpa.alloc(u8, size);
     defer gpa.free(buf);
     var samples: [9]f64 = undefined;
@@ -176,9 +176,13 @@ fn snapshotBench() !void {
         s.* = @as(f64, @floatFromInt(now() - t0)) / 1e6;
     }
     const mig_ms = medianMs(&samples);
-    const hash_t0 = now();
-    const h = gk.hash(w1);
-    const hash_ms = @as(f64, @floatFromInt(now() - hash_t0)) / 1e6;
+    var h: u64 = 0;
+    for (&samples) |*s| {
+        const t0 = now();
+        h = gk.hash(w1);
+        s.* = @as(f64, @floatFromInt(now() - t0)) / 1e6;
+    }
+    const hash_ms = medianMs(&samples);
     std.debug.print(
         "snapshot at {d} entities ({d} bytes): write {d:.2} ms (budget 5, release: {s})  restore {d:.2} ms  restore with migration {d:.2} ms (budget 10, release: {s})  hash {d:.2} ms ({x})\n",
         .{ SnapN, size, write_ms, snapVerdict(write_ms < 5), same_ms, mig_ms, snapVerdict(mig_ms < 10), hash_ms, h },

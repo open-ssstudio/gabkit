@@ -132,6 +132,20 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
                     it.i += 1;
                     return r;
                 }
+
+                /// Remove the row `next` returned last, by moving the last row into its place. The moved row is
+                /// visited next unless it was pushed after the iterator began. Invalidates that row's pointers.
+                pub fn removeCurrent(it: *It) void {
+                    comptime std.debug.assert(mutable);
+                    std.debug.assert(it.i > 0);
+                    const at = it.i - 1;
+                    const last = it.t.n - 1;
+                    it.t.swapRemove(at);
+                    if (last < it.end) {
+                        it.end -= 1;
+                        it.i = at; // an original row moved into `at`
+                    }
+                }
             };
         }
 
@@ -157,8 +171,19 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             const src_cap = try r.r32();
             const src_len = try r.r32();
             if (src_len > src_cap) return error.BadImage;
+            // The length must fit in what is left of the image (an empty row counts as one byte) before anything
+            // is allocated for it.
+            if (src_len > r.remaining() / @max(node.child.?.min_size, 1)) return error.BadImage;
             if (cap.runtime) {
-                if (self.capacity() == 0) self.start(ctx.gpa, @max(src_cap, 1)) catch return error.OutOfMemory;
+                // A scratch list started like the live one keeps its capacity; the image's capacity is never used.
+                if (src_len > self.capacity()) {
+                    if (self.capacity() == 0) {
+                        self.start(ctx.gpa, src_len) catch return error.OutOfMemory;
+                    } else self.resize(ctx.gpa, src_len) catch |e| switch (e) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.CapacityExceeded => unreachable,
+                    };
+                }
             }
             if (src_len > self.capacity()) return ctx.fail(path, error.CapacityExceeded);
             const row_path = path ++ "." ++ comptime registry.shortName(@typeName(T));

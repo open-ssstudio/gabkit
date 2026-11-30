@@ -84,14 +84,14 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
         store: St = .{},
         alive: Buf(u64, rt, words) = if (rt) &.{} else @splat(0),
         gen: Buf(u32, rt, cap.n) = store_mod.bufDefault(u32, rt, cap.n),
-        stamp: Buf(u32, rt, cap.n) = store_mod.bufDefault(u32, rt, cap.n),
+        stamp: Buf(u64, rt, cap.n) = store_mod.bufDefault(u64, rt, cap.n),
         next_free: Buf(u32, rt, cap.n) = store_mod.bufDefault(u32, rt, cap.n),
         /// Slots ever used: the high-water mark. Rows at or above it do not exist.
         len: u32 = 0,
         live: u32 = 0,
         free_head: u32 = none_index,
         /// Spawn counter: iterators skip rows stamped after they were created. Not part of snapshots or hashes.
-        counter: u32 = 0,
+        counter: u64 = 0,
         /// Bumped by every add and remove; iterators re-check their word when it moves.
         version: u32 = 0,
         warned: bool = false,
@@ -114,11 +114,11 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             return if (rt) self.gen else &self.gen;
         }
 
-        inline fn stamps(self: *const Self) []const u32 {
+        inline fn stamps(self: *const Self) []const u64 {
             return if (rt) self.stamp else &self.stamp;
         }
 
-        inline fn stampsMut(self: *Self) []u32 {
+        inline fn stampsMut(self: *Self) []u64 {
             return if (rt) self.stamp else &self.stamp;
         }
 
@@ -159,7 +159,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             errdefer gpa.free(alive);
             const g = try gpa.alloc(u32, n);
             errdefer gpa.free(g);
-            const s = try gpa.alloc(u32, n);
+            const s = try gpa.alloc(u64, n);
             errdefer gpa.free(s);
             const f = try gpa.alloc(u32, n);
             errdefer gpa.free(f);
@@ -180,7 +180,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             errdefer gpa.free(alive);
             const g = try gpa.alloc(u32, n);
             errdefer gpa.free(g);
-            const s = try gpa.alloc(u32, n);
+            const s = try gpa.alloc(u64, n);
             errdefer gpa.free(s);
             const f = try gpa.alloc(u32, n);
             errdefer gpa.free(f);
@@ -217,7 +217,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             const c: usize = self.capacity();
             return .{
                 .bytes = self.store.bytes(),
-                .meta_bytes = ((c + 63) / 64) * 8 + c * 12,
+                .meta_bytes = ((c + 63) / 64) * 8 + c * 16,
                 .live = self.live,
                 .capacity = self.capacity(),
             };
@@ -260,7 +260,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             };
             self.store.load(i, value);
             self.setAlive(i, true);
-            self.counter +%= 1;
+            self.counter += 1;
             self.stampsMut()[i] = self.counter;
             self.version +%= 1;
             self.live += 1;
@@ -337,7 +337,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                 done: bool = false,
                 /// The table's mutation count when `w` was last checked against the alive mask.
                 ver: u32,
-                counter: u32,
+                counter: u64,
                 req: FlagsInt = 0,
                 forbid: FlagsInt = 0,
 
@@ -392,7 +392,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                     while (m != 0) {
                         const bit: u6 = @intCast(@ctz(m));
                         m &= m - 1;
-                        if (@as(i32, @bitCast(it.t.stampAt(it.wi * 64 + bit) -% it.counter)) > 0) w &= ~(@as(u64, 1) << bit);
+                        if (it.t.stampAt(it.wi * 64 + bit) > it.counter) w &= ~(@as(u64, 1) << bit);
                     }
                     return w;
                 }
@@ -417,7 +417,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             };
         }
 
-        inline fn stampAt(self: *const Self, i: usize) u32 {
+        inline fn stampAt(self: *const Self, i: usize) u64 {
             return self.stamps()[i];
         }
 
@@ -490,8 +490,20 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             const src_len = try r.r32();
             const free_count = try r.r32();
             if (free_count > src_len or src_len > src_cap) return error.BadImage;
+            // The counts must fit in what is left of the image before anything is allocated for them.
+            if (@as(u64, src_len) * 4 + @as(u64, free_count) * 4 > r.remaining()) return error.BadImage;
+            try codec.fits(node.child.?, src_len - free_count, r);
             if (rt) {
-                if (self.capacity() == 0) self.start(ctx.gpa, @max(src_cap, 1)) catch return error.OutOfMemory;
+                // Runtime capacity: a scratch table started like the live one keeps its capacity; the image's own
+                // capacity is never allocated, only the slots it uses.
+                if (src_len > self.capacity()) {
+                    if (self.capacity() == 0) {
+                        self.start(ctx.gpa, src_len) catch return error.OutOfMemory;
+                    } else self.resize(ctx.gpa, src_len) catch |e| switch (e) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.CapacityExceeded => unreachable,
+                    };
+                }
             }
             const cap_now = self.capacity();
             const eff_len: u32 = @min(src_len, cap_now);
@@ -521,7 +533,10 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
 
             const gb = try r.bytes(@as(usize, src_len) * 4);
             const g = self.gens();
-            for (0..eff_len) |j| g[j] = std.mem.readInt(u32, gb[j * 4 ..][0..4], .little);
+            for (0..eff_len) |j| {
+                g[j] = std.mem.readInt(u32, gb[j * 4 ..][0..4], .little);
+                if (g[j] == 0) return error.BadImage; // generations start at 1 and never return to 0
+            }
 
             self.len = eff_len;
             const row_path = path ++ "." ++ comptime registry.shortName(@typeName(T));

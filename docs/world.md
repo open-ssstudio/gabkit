@@ -20,7 +20,8 @@ const World = struct {
 ```
 
 Allowed field types: integers of 1 to 64 bits, floats, bool, enums, `@Vector`, arrays, optionals, structs, tagged
-unions, `FixedString(n)`, packed-struct flags, table `Id`s, and containers (`Table`, `List`) anywhere above a row.
+unions (a variant may be `void`), `FixedString(n)`, packed-struct flags, table `Id`s, `gk.Rng` (its default is a valid
+unseeded state), and containers (`Table`, `List`) anywhere above a row.
 A table or list row may not hold a container; slices and pointers are rejected. Validation runs at comptime and names
 the field (`World.units.Unit.name: []const u8`).
 
@@ -64,8 +65,9 @@ reallocated behind your back. With `.warn`, a dev build logs once when a contain
 
 ## Type registry
 
-`registry.signature(T)` is the layout text; for container-free types it equals `gk_hash.signature`. `registry.describe(T)`
-and `registry.registry(World)` give field descriptors (name, tag, offset-free) and a layout hash per type, the data the
+`registry.signature(T)` is the layout text; for container-free types it equals `gk_hash.signature` except that integers
+keep their declared width (`u5`; gk_hash writes the one-byte wire width `u8`). `registry.describe(T)`
+and `registry.registry(World)` give field descriptors (name, tag, byte offset, size, default) and a layout hash per type, the data the
 agent paths and editors read.
 
 ## Snapshot, restore, hash
@@ -79,12 +81,17 @@ const h = gabkit.world.hash(&world);                                            
 
 The image holds live rows only, plus free-slot order and per-slot generations, so ids stay valid across a restore and
 the next spawns reuse the same slots. Restore builds a scratch World and swaps it in only on success: a failed restore
-leaves the World untouched and `report.failedPath()` names the field. Format: [formats/world-image.md](formats/world-image.md).
+leaves the World untouched and `report.failedPath()` names the field. Runtime-capacity containers keep the live
+container's capacity (grown when the image uses more slots; the image's own capacity is never allocated), including a
+container the image lacks. Format: [formats/world-image.md](formats/world-image.md).
 
 Migration, matched by field name: a field the image lacks takes its default (`report.added`); a field the image has and
 the World lacks is dropped (`report.dropped`); `pub const renamed = .{ .new_name = "old_name" }` in a struct maps an old
-name (`report.renamed`); integers and floats convert when the value fits (`error.OutOfRange` otherwise), enums map by
-variant name (`error.UnknownVariant`), fixed arrays and text may grow, and any other type change is `error.TypeChanged`.
+name (`report.renamed`); integers and floats convert when the value fits (`error.OutOfRange` otherwise, also for an f64 beyond the f32 range),
+enums map by variant name (`error.UnknownVariant`), fixed arrays and text may grow (shrinking one is
+`error.TypeChanged`), a field made optional (`X` to `?X`) keeps its value, and any other type change is
+`error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image) is `error.BadImage`; restore
+never panics or loops on one.
 Converted fields are listed in `report.converted`. The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 
@@ -92,25 +99,28 @@ every other field; it ignores capacity and layout.
 
 ```zig
 const Game = struct {
-    pub const World = MyWorld;
-    pub const Streams = enum { combat, loot };        // optional, default one stream `main`
-    pub const config = .{ .hz = 30 };                 // optional
-    pub fn start(world: *World, ctx: *gabkit.world.Ctx(Game)) !void {}  // once per new World
-    pub fn tick(world: *World, ctx: *gabkit.world.Ctx(Game)) !void {}
+    pub const World = MyWorld;                       // keep each Rng in the World: loot: gabkit.Rng = .{}
+    pub const config = .{ .hz = 30 };                // optional
+    pub fn start(world: *World, ctx: *gabkit.world.Ctx) !void { world.loot = ctx.rng(.loot); }  // once per new World
+    pub fn tick(world: *World, ctx: *gabkit.world.Ctx) !void {}
 };
 var app = try gabkit.world.App.headless(gpa, .{ .seed = 42 }, Game);
 defer app.deinit();
 try app.tick(600);
 ```
 
-`ctx.tick`, `ctx.hz`, `ctx.dt` and `ctx.rng(.stream)` (GabKit `Rng`, one seeded stream per name). The tick counter,
-seed and stream states are saved in the snapshot, so a restored run continues exactly: same seed and ticks give the
-same hash. `app.writeSnapshot`, `writeSnapshotAlloc`, `restore` and `hash` wrap the functions above.
+`gabkit.world.Ctx` is one non-generic struct: `seed`, `ticks` (completed before this tick), `hz`, `dt` (f32 seconds),
+`time` (f64 seconds, `ticks / hz`) and `rng(.name)`, which returns a fresh `Rng` by value seeded
+`seed ^ fnv64(@tagName(name))` for any enum literal. There is no stream declaration and the App keeps no random state:
+the game stores its `Rng`s in the World, so they are part of the snapshot and the hash. The App saves only `ticks` and
+`seed` (the `gk.app` state), so a restored run continues exactly: same seed and ticks give the same hash.
+`app.writeSnapshot`, `writeSnapshotAlloc`, `restore` and `hash` wrap the functions above. `app.restore` is all or none:
+an image without a well-formed `gk.app` state is `BadImage`, and any failure changes nothing.
 
 ## Performance
 
 Budgets, checked by the bench steps (the snapshot ones in ReleaseFast): `col()` within 10 percent of a hand-written SoA
-loop; `rows()` within 2.5x of the column loop; in Debug, `rowsOf` under 10 ns and `rows()` under 20 ns per entity; at
+loop; `rows()` at most 1 ns per entity in release (GKIT-D41); in Debug, `rowsOf` under 10 ns and `rows()` under 20 ns per entity; at
 10k entities a snapshot write under 5 ms and a restore with migration under 10 ms. Measured on a loaded 20-thread
 machine (a 248-byte entity, ns per entity): `col()` equals the hand SoA loop (0.2 to 0.4), `rows()` and `rowsOf` take
 0.7 to 0.9 in ReleaseFast (2.2 to 4x the vectorised column loop; the 1k case misses the 2.5x budget), and 9.5 and 19.6

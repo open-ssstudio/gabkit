@@ -2,9 +2,9 @@
 //! game's `start` and `tick` with no SDL, for tests and simulations. The host App (E2) builds on the same contract.
 //!
 //! A game module declares `pub const World`, and optionally `pub const config = .{ .hz = 30 }`,
-//! `pub const Streams = enum { ... }` (named rng streams, default one stream `main`),
 //! `pub fn start(world: *World, ctx: *Ctx) !void` (once per new World, not after a restore) and
-//! `pub fn tick(world: *World, ctx: *Ctx) !void`.
+//! `pub fn tick(world: *World, ctx: *Ctx) !void`. Random streams are not the App's: keep each `Rng` in the World
+//! (`world.loot = ctx.rng(.loot)` in `start`), so snapshots carry it.
 
 const std = @import("std");
 const gk_hash = @import("gk_hash");
@@ -21,61 +21,55 @@ pub const Options = struct {
 
 const default_hz: u32 = 30;
 
-pub fn streamsOf(comptime Game: type) type {
-    return if (@hasDecl(Game, "Streams")) Game.Streams else enum { main };
-}
-
 pub fn hzOf(comptime Game: type) u32 {
     if (@hasDecl(Game, "config") and @hasField(@TypeOf(Game.config), "hz")) return Game.config.hz;
     return default_hz;
 }
 
 /// What a hook sees besides the World.
-pub fn Ctx(comptime Game: type) type {
-    const Streams = streamsOf(Game);
-    const n = @typeInfo(Streams).@"enum".field_names.len;
-    return struct {
-        const Self = @This();
-        /// Ticks completed before this one.
-        tick: u64,
-        hz: u32,
-        dt: f32,
-        rngs: *[n]Rng,
+pub const Ctx = struct {
+    /// The run seed.
+    seed: u64,
+    /// Ticks completed before this one: inside a tick, the index of that tick.
+    ticks: u64 = 0,
+    /// Ticks per second.
+    hz: u32 = default_hz,
+    /// The fixed tick length in seconds.
+    dt: f32 = 1.0 / @as(f32, default_hz),
+    /// Simulated seconds: `ticks / hz`.
+    time: f64 = 0,
 
-        /// A seeded stream: `ctx.rng(.combat).below(10)`. Stream state is saved in the snapshot.
-        pub inline fn rng(self: *Self, comptime stream: Streams) *Rng {
-            return &self.rngs[@intFromEnum(stream)];
-        }
-    };
-}
+    /// A generator for the named stream, by value: `var r = ctx.rng(.loot)`. It is seeded `seed ^ fnv64(name)`, so
+    /// the same seed and name always give the same sequence and different names give independent ones. The state
+    /// is the caller's to keep, normally in a World field (`gk.Rng` is plain data).
+    pub fn rng(ctx: *const Ctx, comptime name: anytype) Rng {
+        return Rng.init(ctx.seed ^ comptime gk_hash.fnv64(@tagName(name)));
+    }
+};
 
 pub fn Headless(comptime Game: type) type {
     const World = Game.World;
-    const Streams = streamsOf(Game);
-    const n_streams = @typeInfo(Streams).@"enum".field_names.len;
     comptime registry.validate(World);
 
     return struct {
         const Self = @This();
-        pub const Context = Ctx(Game);
 
         gpa: std.mem.Allocator,
         world: *World,
         seed: u64,
         tick_count: u64 = 0,
-        rngs: [n_streams]Rng,
         gabkit_build: u64,
         game_build: u64,
 
-        fn context(self: *Self) Context {
+        fn context(self: *const Self) Ctx {
             const hz = comptime hzOf(Game);
-            return .{ .tick = self.tick_count, .hz = hz, .dt = 1.0 / @as(f32, @floatFromInt(hz)), .rngs = &self.rngs };
-        }
-
-        fn seedStreams(seed: u64) [n_streams]Rng {
-            var out: [n_streams]Rng = undefined;
-            inline for (@typeInfo(Streams).@"enum".field_names, 0..) |name, i| out[i] = Rng.init(seed +% gk_hash.fnv64(name));
-            return out;
+            return .{
+                .seed = self.seed,
+                .ticks = self.tick_count,
+                .hz = hz,
+                .dt = 1.0 / @as(f32, @floatFromInt(hz)),
+                .time = @as(f64, @floatFromInt(self.tick_count)) / @as(f64, @floatFromInt(hz)),
+            };
         }
 
         pub fn init(gpa: std.mem.Allocator, opts: Options) !Self {
@@ -86,7 +80,6 @@ pub fn Headless(comptime Game: type) type {
                 .gpa = gpa,
                 .world = world,
                 .seed = opts.seed,
-                .rngs = seedStreams(opts.seed),
                 .gabkit_build = opts.gabkit_build,
                 .game_build = opts.game_build,
             };
@@ -120,37 +113,36 @@ pub fn Headless(comptime Game: type) type {
         }
 
         const app_state = "gk.app";
-        const app_state_len = 8 + 8 + n_streams * 32;
+        const app_state_len = 8 + 8;
 
         fn encodeState(self: *const Self, out: *[app_state_len]u8) void {
             std.mem.writeInt(u64, out[0..8], self.tick_count, .little);
             std.mem.writeInt(u64, out[8..16], self.seed, .little);
-            for (self.rngs, 0..) |r, i| out[16 + i * 32 ..][0..32].* = r.save();
         }
 
-        /// The image of the World plus tick count and rng streams.
-        pub fn writeSnapshot(self: *const Self, out: []u8) error{BufferTooSmall}![]u8 {
+        /// The image of the World plus tick count and seed.
+        pub fn writeSnapshot(self: *const Self, out: []u8) snapshot.WriteError![]u8 {
             var st: [app_state_len]u8 = undefined;
             self.encodeState(&st);
             const states = [_]snapshot.State{.{ .name = app_state, .bytes = &st }};
             return snapshot.write(self.world, out, .{ .gabkit_build = self.gabkit_build, .game_build = self.game_build, .states = &states });
         }
 
-        pub fn writeSnapshotAlloc(self: *const Self, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        pub fn writeSnapshotAlloc(self: *const Self, gpa: std.mem.Allocator) (std.mem.Allocator.Error || error{ImageTooLarge})![]u8 {
             var st: [app_state_len]u8 = undefined;
             self.encodeState(&st);
             const states = [_]snapshot.State{.{ .name = app_state, .bytes = &st }};
             return snapshot.writeAlloc(gpa, self.world, .{ .gabkit_build = self.gabkit_build, .game_build = self.game_build, .states = &states });
         }
 
-        /// Replace the World, tick count and rng streams from an image. On failure nothing changes.
+        /// Replace the World, tick count and seed from an image. All or nothing: an image without a well-formed
+        /// `gk.app` state is `BadImage`, and on any failure nothing changes.
         pub fn restore(self: *Self, image: []const u8, report: *snapshot.Report) snapshot.RestoreError!void {
-            const info = try snapshot.restore(self.gpa, image, self.world, report);
-            const st = info.state(app_state) orelse return;
-            if (st.len != app_state_len) return;
+            const st = (try snapshot.inspect(image)).state(app_state) orelse return error.BadImage;
+            if (st.len != app_state_len) return error.BadImage;
+            _ = try snapshot.restore(self.gpa, image, self.world, report);
             self.tick_count = std.mem.readInt(u64, st[0..8], .little);
             self.seed = std.mem.readInt(u64, st[8..16], .little);
-            for (&self.rngs, 0..) |*r, i| r.* = Rng.load(st[16 + i * 32 ..][0..32].*);
         }
     };
 }

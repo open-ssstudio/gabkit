@@ -3,7 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { int, float, bool, @"enum", optional, array, vector, @"struct", @"union", text, table, list };
+pub const Kind = enum { int, float, bool, void, @"enum", optional, array, vector, @"struct", @"union", text, table, list };
 
 pub const no_slot: u16 = 0xffff;
 
@@ -29,6 +29,9 @@ pub const Node = struct {
     /// Element, payload or row type; for a union, its tag enum.
     child: ?*Node = null,
     members: []Member = &.{},
+    /// The fewest bytes one encoded value of this subtree can take (saturating). Zero means the value is always
+    /// empty, so counts of it can be skipped without a loop.
+    min_size: u64 = 0,
     resolved: bool = false,
     /// The subtree equals the target type exactly and holds no container: bytes are read without conversion.
     same: bool = false,
@@ -46,7 +49,35 @@ pub const Parser = struct {
         var p: Parser = .{ .text = text, .arena = arena };
         const n = try p.node();
         if (p.pos != text.len) return error.BadImage;
+        fillMin(n);
         return n;
+    }
+
+    /// Fill `min_size` bottom-up over a parsed tree (depth is bounded by the parser).
+    fn fillMin(n: *Node) void {
+        if (n.child) |c| fillMin(c);
+        for (n.members) |m| if (m.node) |c| fillMin(c);
+        n.min_size = switch (n.kind) {
+            .int, .float, .@"enum" => n.bits / 8,
+            .bool => 1,
+            .void => 0,
+            .optional => 1,
+            .array, .vector => n.len *| n.child.?.min_size,
+            .@"struct" => blk: {
+                var sum: u64 = 0;
+                for (n.members) |m| sum +|= m.node.?.min_size;
+                break :blk sum;
+            },
+            .@"union" => blk: {
+                var least: u64 = std.math.maxInt(u64);
+                for (n.members) |m| least = @min(least, m.node.?.min_size);
+                if (n.members.len == 0) least = 0;
+                break :blk @as(u64, n.child.?.bits / 8) +| least;
+            },
+            .text => 4,
+            .list => 8,
+            .table => 12,
+        };
     }
 
     fn peek(p: *Parser) u8 {
@@ -132,6 +163,7 @@ pub const Parser = struct {
         }
         const name = try p.ident();
         if (std.mem.eql(u8, name, "bool")) return p.make(.bool, start);
+        if (std.mem.eql(u8, name, "void")) return p.make(.void, start);
         if (std.mem.eql(u8, name, "f16") or std.mem.eql(u8, name, "f32") or std.mem.eql(u8, name, "f64")) {
             const n = try p.make(.float, start);
             n.bits = std.fmt.parseInt(u16, name[1..], 10) catch unreachable;

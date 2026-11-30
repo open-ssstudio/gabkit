@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const registry = @import("registry.zig");
 const schema = @import("schema.zig");
+const memory = @import("memory.zig");
 
 const Node = schema.Node;
 const Allocator = std.mem.Allocator;
@@ -32,8 +33,16 @@ pub const Sink = struct {
     buf: []u8 = &.{},
     pos: usize = 0,
     h: std.hash.XxHash3 = undefined,
+    /// Hash mode gathers small writes here so XxHash3 sees few, long updates (the result is the same).
+    hbuf: [hash_block]u8 = undefined,
+    hlen: usize = 0,
+    /// A section length did not fit the image's u32 length field.
+    too_large: bool = false,
 
-    pub const Mode = enum { count, buffer, hash };
+    const hash_block = 4096;
+
+    /// `hash_direct` feeds every write straight to the hasher; it exists to check `hash` against.
+    pub const Mode = enum { count, buffer, hash, hash_direct };
 
     pub fn counting() Sink {
         return .{ .mode = .count };
@@ -47,8 +56,48 @@ pub const Sink = struct {
         return .{ .mode = .hash, .h = std.hash.XxHash3.init(0) };
     }
 
+    pub fn hashingDirect() Sink {
+        return .{ .mode = .hash_direct, .h = std.hash.XxHash3.init(0) };
+    }
+
     pub fn finishHash(s: *Sink) u64 {
+        if (s.hlen != 0) {
+            s.h.update(s.hbuf[0..s.hlen]);
+            s.hlen = 0;
+        }
         return s.h.final();
+    }
+
+    fn hashBytes(s: *Sink, b: []const u8) void {
+        if (b.len >= hash_block) {
+            if (s.hlen != 0) {
+                s.h.update(s.hbuf[0..s.hlen]);
+                s.hlen = 0;
+            }
+            return s.h.update(b);
+        }
+        if (s.hlen + b.len > hash_block) {
+            s.h.update(s.hbuf[0..s.hlen]);
+            s.hlen = 0;
+        }
+        @memcpy(s.hbuf[s.hlen..][0..b.len], b);
+        s.hlen += b.len;
+    }
+
+    /// The u32 length of the bytes written since `start`; sets `too_large` when it does not fit.
+    pub fn lenSince(s: *Sink, start: usize) u32 {
+        return std.math.cast(u32, s.pos - start) orelse {
+            s.too_large = true;
+            return 0;
+        };
+    }
+
+    /// A length as u32; sets `too_large` when it does not fit.
+    pub fn len32(s: *Sink, n: usize) u32 {
+        return std.math.cast(u32, n) orelse {
+            s.too_large = true;
+            return 0;
+        };
     }
 
     pub fn overflowed(s: *const Sink) bool {
@@ -59,7 +108,8 @@ pub const Sink = struct {
         switch (s.mode) {
             .count => {},
             .buffer => if (s.pos + b.len <= s.buf.len) @memcpy(s.buf[s.pos..][0..b.len], b),
-            .hash => s.h.update(b),
+            .hash => s.hashBytes(b),
+            .hash_direct => s.h.update(b),
         }
         s.pos += b.len;
     }
@@ -83,7 +133,7 @@ pub const Sink = struct {
 
     /// A value that belongs to the snapshot but not to the world hash (container capacity).
     pub inline fn meta32(s: *Sink, x: u32) void {
-        if (s.mode != .hash) s.int(x);
+        if (s.mode != .hash and s.mode != .hash_direct) s.int(x);
     }
 
     pub fn float(s: *Sink, x: anytype) void {
@@ -169,6 +219,7 @@ fn useRaw(comptime T: type) bool {
 
 pub fn write(s: *Sink, comptime T: type, v: *const T) void {
     switch (@typeInfo(T)) {
+        .void => {},
         .bool => s.byte(@intFromBool(v.*)),
         .int => s.int(v.*),
         .float => s.float(v.*),
@@ -189,7 +240,7 @@ pub fn write(s: *Sink, comptime T: type, v: *const T) void {
             if (comptime registry.isContainer(T)) return v.writeImage(s);
             if (comptime registry.isText(T)) {
                 const sl = v.slice();
-                s.w32(@intCast(sl.len));
+                s.w32(s.len32(sl.len));
                 return s.bytes(sl);
             }
             if (comptime useRaw(T)) return s.bytes(std.mem.asBytes(v));
@@ -214,19 +265,20 @@ pub fn write(s: *Sink, comptime T: type, v: *const T) void {
 /// Read a value encoded by `write` for the same type. Containers cannot be read here (use `convertInto`).
 pub fn readInto(comptime T: type, r: *Reader, out: *T) error{BadImage}!void {
     switch (@typeInfo(T)) {
+        .void => {},
         .bool => out.* = switch (try r.int(u8)) {
             0 => false,
             1 => true,
             else => return error.BadImage,
         },
-        .int => out.* = @intCast(try r.int(Wide(T))),
+        .int => out.* = std.math.cast(T, try r.int(Wide(T))) orelse return error.BadImage,
         .float => |f| out.* = @bitCast(try r.int(@Int(.unsigned, f.bits))),
         .@"enum" => |e| {
-            const raw = try r.int(Wide(e.tag_type));
+            const raw = std.math.cast(e.tag_type, try r.int(Wide(e.tag_type))) orelse return error.BadImage;
             out.* = if (e.mode == .exhaustive)
-                std.enums.fromInt(T, @as(e.tag_type, @intCast(raw))) orelse return error.BadImage
+                std.enums.fromInt(T, raw) orelse return error.BadImage
             else
-                @enumFromInt(@as(e.tag_type, @intCast(raw)));
+                @enumFromInt(raw);
         },
         .vector => |vi| {
             var arr: [vi.len]vi.child = undefined;
@@ -274,8 +326,9 @@ pub fn readInto(comptime T: type, r: *Reader, out: *T) error{BadImage}!void {
         },
         .@"union" => |u| {
             const Tag = u.tag_type.?;
-            const raw = try r.int(Wide(@typeInfo(Tag).@"enum".tag_type));
-            const tag = std.enums.fromInt(Tag, @as(@typeInfo(Tag).@"enum".tag_type, @intCast(raw))) orelse return error.BadImage;
+            const TagInt = @typeInfo(Tag).@"enum".tag_type;
+            const raw = std.math.cast(TagInt, try r.int(Wide(TagInt))) orelse return error.BadImage;
+            const tag = std.enums.fromInt(Tag, raw) orelse return error.BadImage;
             inline for (u.field_names, u.field_types) |name, FT| {
                 if (tag == @field(Tag, name)) {
                     var p: FT = undefined;
@@ -309,6 +362,7 @@ pub const Ctx = struct {
 
 fn defaultOf(comptime T: type) T {
     return switch (@typeInfo(T)) {
+        .void => {},
         .@"struct" => .{},
         .int, .float => 0,
         .bool => false,
@@ -336,6 +390,11 @@ pub fn prepare(comptime T: type, node: *Node, ctx: *Ctx, comptime path: []const 
     node.same = (!comptime registry.hasContainer(T)) and std.mem.eql(u8, node.text, comptime registry.signature(T));
     if (node.same) return;
     const info = @typeInfo(T);
+    if (info == .optional and node.kind != .optional) {
+        // A field made optional: the image holds the plain payload, resolved against the payload type.
+        ctx.report.converted.add(path);
+        return prepare(info.optional.child, node, ctx, path ++ ".?");
+    }
     if (info != .@"struct" or comptime registry.isContainer(T) or registry.isText(T)) {
         if (comptime !registry.isContainer(T)) ctx.report.converted.add(path);
         return;
@@ -397,13 +456,27 @@ fn readSrcFloat(node: *const Node, r: *Reader) error{BadImage}!f64 {
     };
 }
 
-/// Skip one encoded value described by `node`.
+/// Fail unless `count` values of `node` can still fit in what is left of the image. A count of always-empty values
+/// fits trivially.
+pub fn fits(node: *const Node, count: u64, r: *const Reader) error{BadImage}!void {
+    const need = std.math.mul(u64, count, node.min_size) catch return error.BadImage;
+    if (need > r.remaining()) return error.BadImage;
+}
+
+/// Skip one encoded value described by `node`. Counts are checked against the remaining bytes first, so a damaged
+/// image fails fast and a count of empty values costs nothing.
 pub fn skip(node: *const Node, r: *Reader) error{BadImage}!void {
     switch (node.kind) {
+        .void => {},
         .int, .float, .@"enum" => _ = try r.bytes(node.bits / 8),
         .bool => _ = try r.bytes(1),
         .optional => if ((try r.int(u8)) == 1) try skip(node.child.?, r),
-        .array, .vector => for (0..node.len) |_| try skip(node.child.?, r),
+        .array, .vector => {
+            const child = node.child.?;
+            if (child.min_size == 0) return;
+            try fits(child, node.len, r);
+            for (0..node.len) |_| try skip(child, r);
+        },
         .@"struct" => for (node.members) |m| try skip(m.node.?, r),
         .@"union" => {
             const tag = try readSrcInt(node.child.?, r);
@@ -414,7 +487,10 @@ pub fn skip(node: *const Node, r: *Reader) error{BadImage}!void {
         .list => {
             _ = try r.r32();
             const len = try r.r32();
-            for (0..len) |_| try skip(node.child.?, r);
+            const child = node.child.?;
+            if (child.min_size == 0) return;
+            try fits(child, len, r);
+            for (0..len) |_| try skip(child, r);
         },
         .table => {
             _ = try r.r32();
@@ -422,7 +498,10 @@ pub fn skip(node: *const Node, r: *Reader) error{BadImage}!void {
             const free = try r.r32();
             if (free > len) return error.BadImage;
             _ = try r.bytes(@as(usize, free) * 4 + @as(usize, len) * 4);
-            for (0..len - free) |_| try skip(node.child.?, r);
+            const child = node.child.?;
+            if (child.min_size == 0) return;
+            try fits(child, len - free, r);
+            for (0..len - free) |_| try skip(child, r);
         },
     }
 }
@@ -435,11 +514,19 @@ fn kindOfContainer(comptime T: type) schema.Kind {
 /// `out` holds the field default on entry, which keeps whatever the image does not provide.
 pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T, comptime path: []const u8) Error!void {
     if (!node.resolved) prepare(T, node, ctx, path);
-    if (comptime !registry.hasContainer(T)) if (node.same) return readInto(T, r, out);
+    // A `?X` target over a plain `X` node is resolved against `X` (see `prepare`), so `same` says nothing about `?X`.
+    if (comptime !registry.hasContainer(T)) {
+        if (node.same and (@typeInfo(T) != .optional or node.kind == .optional)) return readInto(T, r, out);
+    }
     switch (@typeInfo(T)) {
+        .void => if (node.kind != .void) return ctx.fail(path, error.TypeChanged),
         .bool => {
             if (node.kind != .bool) return ctx.fail(path, error.TypeChanged);
-            out.* = (try r.int(u8)) != 0;
+            out.* = switch (try r.int(u8)) {
+                0 => false,
+                1 => true,
+                else => return error.BadImage,
+            };
         },
         .int => {
             const v: i128 = switch (node.kind) {
@@ -454,11 +541,13 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
             out.* = std.math.cast(T, v) orelse return ctx.fail(path, error.OutOfRange);
         },
         .float => {
-            out.* = switch (node.kind) {
-                .float => @floatCast(try readSrcFloat(node, r)),
+            const f: f64 = switch (node.kind) {
+                .float => try readSrcFloat(node, r),
                 .int => @floatFromInt(try readSrcInt(node, r)),
                 else => return ctx.fail(path, error.TypeChanged),
             };
+            if (std.math.isFinite(f) and @abs(f) > std.math.floatMax(T)) return ctx.fail(path, error.OutOfRange);
+            out.* = @floatCast(f);
         },
         .@"enum" => |e| {
             if (node.kind != .@"enum") return ctx.fail(path, error.TypeChanged);
@@ -478,7 +567,7 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
         },
         .array => |a| {
             if (node.kind != .array) return ctx.fail(path, error.TypeChanged);
-            if (node.len > a.len) return ctx.fail(path, error.OutOfRange);
+            if (node.len > a.len) return ctx.fail(path, error.TypeChanged);
             for (out[0..@min(node.len, a.len)]) |*e| try convertInto(a.child, node.child.?, r, ctx, e, path ++ "[]");
         },
         .optional => |o| {
@@ -494,6 +583,7 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
                 }
             }
             var p: o.child = out.* orelse defaultOf(o.child);
+            errdefer if (comptime registry.hasContainer(o.child)) memory.releaseRuntime(ctx.gpa, &p);
             try convertInto(o.child, payload_node, r, ctx, &p, path ++ ".?");
             out.* = p;
         },
@@ -503,10 +593,10 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
                 return out.readImage(ctx, r, node, path);
             }
             if (comptime registry.isText(T)) {
-                if (node.kind != .text) return ctx.fail(path, error.TypeChanged);
+                if (node.kind != .text or node.len > T.capacity) return ctx.fail(path, error.TypeChanged);
                 const len = try r.r32();
                 const b = try r.bytes(len);
-                out.set(b) catch return ctx.fail(path, error.CapacityExceeded);
+                out.set(b) catch return error.BadImage; // the image's own capacity bounds the text
                 return;
             }
             if (node.kind != .@"struct") return ctx.fail(path, error.TypeChanged);
@@ -535,6 +625,7 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
                 inline for (u.field_names, u.field_types) |name, FT| {
                     if (std.mem.eql(u8, name, m.name)) {
                         var p: FT = defaultOf(FT);
+                        errdefer if (comptime registry.hasContainer(FT)) memory.releaseRuntime(ctx.gpa, &p);
                         try convertInto(FT, m.node.?, r, ctx, &p, path ++ "." ++ name);
                         out.* = @unionInit(T, name, p);
                         return;

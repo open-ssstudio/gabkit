@@ -3,6 +3,7 @@ const testing = std.testing;
 const gk_world = @import("root.zig");
 const gk_hash = @import("gk_hash");
 const FixedString = @import("gk_collections").FixedString;
+const Rng = @import("gk_rng").Rng;
 
 const Table = gk_world.Table;
 const TableOf = gk_world.TableOf;
@@ -45,15 +46,18 @@ const SimWorld = struct {
     gold: u64 = 0,
     wave: u32 = 0,
     title: FixedString(16) = .{},
+    // The game's random streams live in the World, so snapshots carry them.
+    combat: Rng = .{},
+    loot: Rng = .{},
 };
 
 const Sim = struct {
     pub const World = SimWorld;
-    pub const Streams = enum { combat, loot };
     pub const config = .{ .hz = 30 };
 
-    pub fn start(world: *World, ctx: *gk_world.Ctx(Sim)) !void {
-        _ = ctx;
+    pub fn start(world: *World, ctx: *gk_world.Ctx) !void {
+        world.combat = ctx.rng(.combat);
+        world.loot = ctx.rng(.loot);
         _ = try world.heroes.add(.{ .hp = 50 });
         _ = try world.heroes.add(.{ .hp = 60, .level = 3 });
         try world.title.set("sim");
@@ -62,14 +66,14 @@ const Sim = struct {
         }
     }
 
-    pub fn tick(world: *World, ctx: *gk_world.Ctx(Sim)) !void {
+    pub fn tick(world: *World, ctx: *gk_world.Ctx) !void {
         const dt = ctx.dt;
         var it = world.units.rowsOf(.{ .pos, .vel });
         while (it.next()) |u| u.pos.* += u.vel.* * @as(@Vector(2, f32), @splat(dt));
         var burn = world.units.rowsOf(.{ .flags, .hp }).with(.{ .burning = true });
         while (burn.next()) |u| u.hp.* -= 1;
 
-        const r = ctx.rng(.combat);
+        const r = &world.combat;
         if (r.below(4) == 0) {
             _ = world.units.add(.{ .pos = .{ r.float01(), r.float01() }, .team = .cats }) catch {};
         }
@@ -79,15 +83,15 @@ const Sim = struct {
                 if (r.below(2) == 0) _ = world.units.remove(id) else world.units.get(id).?.flags.burning = true;
             }
         }
-        _ = world.bullets.push(.{ .pos = .{ @floatFromInt(ctx.tick), 0 } }) catch {};
+        _ = world.bullets.push(.{ .pos = .{ @floatFromInt(ctx.ticks), 0 } }) catch {};
         var i: u32 = 0;
         while (i < world.bullets.len()) {
             const b = world.bullets.get(i).?;
             b.life.* -|= 1;
             if (b.life.* == 0) world.bullets.swapRemove(i) else i += 1;
         }
-        world.gold += ctx.rng(.loot).below(10);
-        world.wave = @intCast(ctx.tick / 100);
+        world.gold += world.loot.below(10);
+        world.wave = @intCast(ctx.ticks / 100);
     }
 };
 
@@ -588,8 +592,20 @@ test "runtime capacity: start, resize, snapshot" {
     var report: gk_world.RestoreReport = .{};
     _ = try gk_world.snapshot.restore(gpa, img, w2, &report);
     try testing.expectEqual(h, gk_world.hash(w2));
-    try testing.expectEqual(@as(u32, 8), w2.units.capacity());
-    try testing.expectEqual(@as(u32, 5), w2.bullets.capacity());
+    // Into an unstarted World each container is sized to the slots the image uses, not to the image's capacity.
+    try testing.expectEqual(@as(u32, 5), w2.units.capacity());
+    try testing.expectEqual(@as(u32, 3), w2.bullets.capacity());
+    // Into a started World the live capacity stays.
+    const w3 = try gpa.create(W);
+    defer gpa.destroy(w3);
+    w3.* = .{};
+    defer gk_world.memory.releaseRuntime(gpa, w3);
+    try w3.units.start(gpa, 12);
+    try w3.bullets.start(gpa, 9);
+    _ = try gk_world.snapshot.restore(gpa, img, w3, &report);
+    try testing.expectEqual(h, gk_world.hash(w3));
+    try testing.expectEqual(@as(u32, 12), w3.units.capacity());
+    try testing.expectEqual(@as(u32, 9), w3.bullets.capacity());
     // Restoring over a started world frees the old storage (the leak checker verifies it).
     _ = try gk_world.snapshot.restore(gpa, img, w, &report);
     try testing.expectEqual(h, gk_world.hash(w));
@@ -612,4 +628,431 @@ test "clear removes every row and keeps ids stale" {
     try testing.expect(t.get(a) == null);
     const b = try t.add(.{});
     try testing.expect(!b.eql(a));
+}
+
+// -- review fixes (GKIT-13.5) --------------------------------------------------------------------------------
+// Damaged images, narrowing, optional migration, crafted counts, runtime capacity, iterators, void variants, hash.
+
+const codec = gk_world.codec;
+const snapshot = gk_world.snapshot;
+
+/// Offset of the world section's first byte in an image written without states.
+fn worldAt(img: []const u8) usize {
+    const sig_len = std.mem.readInt(u32, img[28..32], .little);
+    return 32 + sig_len + 4;
+}
+
+/// Offset just past the world section when the image carries an empty state section (length u32 + count u32).
+fn worldEnd(img: []const u8) usize {
+    return img.len - 8;
+}
+
+fn put(dst: []u8, at: *usize, bytes: []const u8) void {
+    @memcpy(dst[at.*..][0..bytes.len], bytes);
+    at.* += bytes.len;
+}
+
+fn put32(dst: []u8, at: *usize, x: u32) void {
+    std.mem.writeInt(u32, dst[at.*..][0..4], x, .little);
+    at.* += 4;
+}
+
+/// A hand-built image: header, `sig`, `world` bytes, empty states.
+fn craft(buf: []u8, sig: []const u8, world: []const u8) []const u8 {
+    var n: usize = 0;
+    put(buf, &n, "GKWI");
+    put32(buf, &n, 20);
+    put32(buf, &n, 1);
+    put(buf, &n, &@as([16]u8, @splat(0)));
+    put32(buf, &n, @intCast(sig.len));
+    put(buf, &n, sig);
+    put32(buf, &n, @intCast(world.len));
+    put(buf, &n, world);
+    put32(buf, &n, 4);
+    put32(buf, &n, 0);
+    return buf[0..n];
+}
+
+test "damaged sub-byte integers, enum tags, union tags and padding are BadImage" {
+    const gpa = testing.allocator;
+    const Tag2 = enum(u3) { a, b, c };
+    const U = union(enum) { a: u8, b: u8 };
+    const Row = struct { small: u5 = 3, flags: Flags = .{}, t: Tag2 = .b, u: U = .{ .a = 1 } };
+    const W = struct { t: Table(Row, 4) = .{} };
+    const w = try gpa.create(W);
+    defer gpa.destroy(w);
+    w.* = .{};
+    _ = try w.t.add(.{});
+    const img = try snapshot.writeAlloc(gpa, w, .{});
+    defer gpa.free(img);
+    const before = gk_world.hash(w);
+    // Row bytes: small(1), flags: three bool bytes then the u5 pad (4), t(1), u: tag(1) + payload(1).
+    const row_at = worldEnd(img) - 8;
+    const bad = try gpa.dupe(u8, img);
+    defer gpa.free(bad);
+    var report: gk_world.RestoreReport = .{};
+    for (0..8) |k| {
+        @memcpy(bad, img);
+        bad[row_at + k] = 0xff;
+        if (snapshot.restore(gpa, bad, w, &report)) |_| {
+            // Only a payload byte (the last one) may take any value.
+            try testing.expectEqual(@as(usize, 7), k);
+            _ = try snapshot.restore(gpa, img, w, &report);
+        } else |err| {
+            try testing.expectEqual(error.BadImage, err);
+            try testing.expectEqual(before, gk_world.hash(w));
+        }
+    }
+}
+
+test "narrowing u8 to u5 is OutOfRange and names the field" {
+    const V1 = struct { x: u8 = 200 };
+    const V2 = struct { x: u5 = 0 };
+    try testing.expect(!std.mem.eql(u8, gk_world.registry.signature(V1), gk_world.registry.signature(V2)));
+    try testing.expectEqualStrings("{x:u5}", gk_world.registry.signature(V2));
+    var v1: V1 = .{};
+    var v2: V2 = .{};
+    var report: gk_world.RestoreReport = .{};
+    try testing.expectError(error.OutOfRange, migrate(V1, V2, &v1, &v2, &report));
+    try testing.expectEqualStrings("V2.x", report.failedPath());
+    v1.x = 20;
+    try migrate(V1, V2, &v1, &v2, &report);
+    try testing.expectEqual(@as(u5, 20), v2.x);
+}
+
+test "migration: a struct made optional keeps its fields; shrinking is TypeChanged; f64 to f32 overflow" {
+    const S = struct { a: u32 = 0, b: u16 = 0 };
+    {
+        const V1 = struct { s: S = .{} };
+        const V2 = struct { s: ?S = null };
+        var v1: V1 = .{ .s = .{ .a = 7, .b = 9 } };
+        var v2: V2 = .{};
+        var report: gk_world.RestoreReport = .{};
+        try migrate(V1, V2, &v1, &v2, &report);
+        try testing.expectEqual(@as(u32, 7), v2.s.?.a);
+        try testing.expectEqual(@as(u16, 9), v2.s.?.b);
+        try testing.expect(report.converted.contains("V2.s"));
+    }
+    {
+        const V1 = struct { s: u8 = 4 };
+        const V2 = struct { s: ?u16 = null };
+        var v1: V1 = .{};
+        var v2: V2 = .{};
+        var report: gk_world.RestoreReport = .{};
+        try migrate(V1, V2, &v1, &v2, &report);
+        try testing.expectEqual(@as(?u16, 4), v2.s);
+    }
+    {
+        const V1 = struct { a: [4]u8 = @splat(1) };
+        const V2 = struct { a: [2]u8 = @splat(0) };
+        var v1: V1 = .{};
+        var v2: V2 = .{};
+        var report: gk_world.RestoreReport = .{};
+        try testing.expectError(error.TypeChanged, migrate(V1, V2, &v1, &v2, &report));
+    }
+    {
+        const V1 = struct { t: FixedString(8) = .{} };
+        const V2 = struct { t: FixedString(4) = .{} };
+        var v1: V1 = .{};
+        var v2: V2 = .{};
+        var report: gk_world.RestoreReport = .{};
+        try testing.expectError(error.TypeChanged, migrate(V1, V2, &v1, &v2, &report));
+    }
+    {
+        const V1 = struct { f: f64 = 1e300 };
+        const V2 = struct { f: f32 = 0 };
+        var v1: V1 = .{};
+        var v2: V2 = .{};
+        var report: gk_world.RestoreReport = .{};
+        try testing.expectError(error.OutOfRange, migrate(V1, V2, &v1, &v2, &report));
+        try testing.expectEqualStrings("V2.f", report.failedPath());
+        v1.f = 1.5;
+        try migrate(V1, V2, &v1, &v2, &report);
+        try testing.expectEqual(@as(f32, 1.5), v2.f);
+    }
+}
+
+test "crafted counts that cannot fit fail fast instead of looping" {
+    const V = struct { a: u8 = 0 };
+    var buf: [256]u8 = undefined;
+    var report: gk_world.RestoreReport = .{};
+    var v: V = .{};
+    // A dropped field of 2^32-1 by 2^32-1 empty structs costs nothing; of bytes it cannot fit.
+    const empty = craft(&buf, "{a:u8;z:[4294967295][4294967295]{}}", &.{5});
+    _ = try snapshot.restore(testing.allocator, empty, &v, &report);
+    try testing.expectEqual(@as(u8, 5), v.a);
+    const bytes = craft(&buf, "{a:u8;z:[4294967295]u8}", &.{5});
+    try testing.expectError(error.BadImage, snapshot.restore(testing.allocator, bytes, &v, &report));
+    const nested = craft(&buf, "{a:u8;z:[4294967295][4294967295]bool}", &.{5});
+    try testing.expectError(error.BadImage, snapshot.restore(testing.allocator, nested, &v, &report));
+    // A dropped list and table with absurd lengths.
+    var wb: [32]u8 = undefined;
+    var n: usize = 0;
+    put(&wb, &n, &.{5});
+    put32(&wb, &n, 1);
+    put32(&wb, &n, std.math.maxInt(u32));
+    const list = craft(&buf, "{a:u8;z:list{x:u32}}", wb[0..n]);
+    try testing.expectError(error.BadImage, snapshot.restore(testing.allocator, list, &v, &report));
+    n = 0;
+    put(&wb, &n, &.{5});
+    put32(&wb, &n, std.math.maxInt(u32));
+    put32(&wb, &n, std.math.maxInt(u32));
+    put32(&wb, &n, 0);
+    const tab = craft(&buf, "{a:u8;z:table{x:u32}}", wb[0..n]);
+    try testing.expectError(error.BadImage, snapshot.restore(testing.allocator, tab, &v, &report));
+    try testing.expectEqual(@as(u8, 5), v.a);
+}
+
+test "restore: a generation of 0 is BadImage" {
+    const gpa = testing.allocator;
+    const R = struct { v: u32 = 0 };
+    const W = struct { t: Table(R, 4) = .{} };
+    var w: W = .{};
+    _ = try w.t.add(.{ .v = 1 });
+    const img = try snapshot.writeAlloc(gpa, &w, .{});
+    defer gpa.free(img);
+    const bad = try gpa.dupe(u8, img);
+    defer gpa.free(bad);
+    // cap, slots used, free count, then the one generation.
+    std.mem.writeInt(u32, bad[worldAt(img) + 12 ..][0..4], 0, .little);
+    var report: gk_world.RestoreReport = .{};
+    try testing.expectError(error.BadImage, snapshot.restore(gpa, bad, &w, &report));
+    try testing.expectEqual(@as(u32, 1), w.t.count());
+}
+
+const PetRow = struct { v: u32 = 0 };
+const Pets = TableOf(PetRow, .runtime, .{ .warn = false });
+const PetList = gk_world.ListOf(PetRow, .runtime, .{ .warn = false });
+
+test "runtime capacity: kept for a container the image lacks, never taken from the image" {
+    const gpa = testing.allocator;
+    const V1 = struct { gold: u32 = 1 };
+    const V2 = struct { gold: u32 = 0, pets: Pets = .{}, bag: PetList = .{} };
+    var v1: V1 = .{};
+    const img = try snapshot.writeAlloc(gpa, &v1, .{});
+    defer gpa.free(img);
+    const v2 = try gpa.create(V2);
+    defer gpa.destroy(v2);
+    v2.* = .{};
+    defer gk_world.memory.releaseRuntime(gpa, v2);
+    try v2.pets.start(gpa, 16);
+    try v2.bag.start(gpa, 8);
+    var report: gk_world.RestoreReport = .{};
+    _ = try snapshot.restore(gpa, img, v2, &report);
+    try testing.expectEqual(@as(u32, 16), v2.pets.capacity());
+    try testing.expectEqual(@as(u32, 8), v2.bag.capacity());
+    _ = try v2.pets.add(.{});
+    _ = try v2.bag.push(.{});
+
+    // An image that claims a huge capacity does not make the restore allocate it.
+    const V = struct { pets: Pets = .{} };
+    const v = try gpa.create(V);
+    defer gpa.destroy(v);
+    v.* = .{};
+    defer gk_world.memory.releaseRuntime(gpa, v);
+    try v.pets.start(gpa, 4);
+    const img2 = try snapshot.writeAlloc(gpa, v, .{});
+    defer gpa.free(img2);
+    std.mem.writeInt(u32, img2[worldAt(img2)..][0..4], 1 << 24, .little);
+    _ = try snapshot.restore(gpa, img2, v, &report);
+    try testing.expectEqual(@as(u32, 4), v.pets.capacity());
+
+    // A live container smaller than the image's slots grows to them.
+    const big = try gpa.create(V);
+    defer gpa.destroy(big);
+    big.* = .{};
+    defer gk_world.memory.releaseRuntime(gpa, big);
+    try big.pets.start(gpa, 32);
+    for (0..20) |i| _ = try big.pets.add(.{ .v = @intCast(i) });
+    const img3 = try snapshot.writeAlloc(gpa, big, .{});
+    defer gpa.free(img3);
+    const small = try gpa.create(V);
+    defer gpa.destroy(small);
+    small.* = .{};
+    defer gk_world.memory.releaseRuntime(gpa, small);
+    try small.pets.start(gpa, 4);
+    _ = try snapshot.restore(gpa, img3, small, &report);
+    try testing.expectEqual(@as(u32, 20), small.pets.count());
+    try testing.expect(small.pets.capacity() >= 20);
+    try testing.expectEqual(gk_world.hash(big), gk_world.hash(small));
+}
+
+test "restore failure frees runtime containers inside optionals and unions" {
+    // testing.allocator reports a leak if the temporaries are not released.
+    const gpa = testing.allocator;
+    const R1 = struct { v: u16 = 1000 };
+    const R2 = struct { v: u8 = 0 };
+    const V1 = struct {
+        o: ?TableOf(R1, .runtime, .{ .warn = false }) = null,
+        u: union(enum) { none, t: TableOf(R1, .runtime, .{ .warn = false }) } = .none,
+    };
+    const V2 = struct {
+        o: ?TableOf(R2, .runtime, .{ .warn = false }) = null,
+        u: union(enum) { none, t: TableOf(R2, .runtime, .{ .warn = false }) } = .none,
+    };
+    const v1 = try gpa.create(V1);
+    defer gpa.destroy(v1);
+    v1.* = .{ .o = .{} };
+    defer gk_world.memory.releaseRuntime(gpa, v1);
+    try v1.o.?.start(gpa, 4);
+    _ = try v1.o.?.add(.{});
+    const v2 = try gpa.create(V2);
+    defer gpa.destroy(v2);
+    v2.* = .{};
+    const img = try snapshot.writeAlloc(gpa, v1, .{});
+    defer gpa.free(img);
+    var report: gk_world.RestoreReport = .{};
+    try testing.expectError(error.OutOfRange, snapshot.restore(gpa, img, v2, &report));
+
+    v1.u = .{ .t = .{} };
+    try v1.u.t.start(gpa, 4);
+    v1.o.?.release(gpa);
+    v1.o = null;
+    _ = try v1.u.t.add(.{});
+    const img2 = try snapshot.writeAlloc(gpa, v1, .{});
+    defer gpa.free(img2);
+    try testing.expectError(error.OutOfRange, snapshot.restore(gpa, img2, v2, &report));
+}
+
+test "iterator: spawn counter survives 2^31 spawns" {
+    const R = struct { v: u32 = 0 };
+    var t: Table(R, 128) = .{};
+    for (0..70) |i| _ = try t.add(.{ .v = @intCast(i) });
+    t.counter += (1 << 31) + 10;
+    var n: u32 = 0;
+    var spawned = false;
+    var it = t.rows();
+    while (it.next()) |_| {
+        n += 1;
+        if (!spawned) {
+            spawned = true;
+            _ = try t.add(.{});
+        }
+    }
+    try testing.expectEqual(@as(u32, 70), n);
+    t.counter += 1 << 32;
+    n = 0;
+    spawned = false;
+    var it2 = t.rows();
+    while (it2.next()) |_| {
+        n += 1;
+        if (!spawned) {
+            spawned = true;
+            _ = try t.add(.{});
+        }
+    }
+    try testing.expectEqual(@as(u32, 71), n);
+}
+
+test "void union variants round trip in a table" {
+    const gpa = testing.allocator;
+    const Mode = union(enum) { idle, chase: u32, sleep };
+    const R = struct { mode: Mode = .idle, n: u8 = 0 };
+    const W = struct { t: Table(R, 8) = .{} };
+    try testing.expectEqualStrings("{t:table{mode:union(enum(u2){idle=0,chase=1,sleep=2}){idle:void;chase:u32;sleep:void};n:u8}}", gk_world.registry.signature(W));
+    var w: W = .{};
+    _ = try w.t.add(.{ .mode = .{ .chase = 9 }, .n = 1 });
+    _ = try w.t.add(.{ .mode = .sleep, .n = 2 });
+    _ = try w.t.add(.{ .n = 3 });
+    const img = try snapshot.writeAlloc(gpa, &w, .{});
+    defer gpa.free(img);
+    var w2: W = .{};
+    var report: gk_world.RestoreReport = .{};
+    _ = try snapshot.restore(gpa, img, &w2, &report);
+    try testing.expect(report.isClean());
+    try testing.expectEqual(gk_world.hash(&w), gk_world.hash(&w2));
+    try testing.expectEqual(@as(u32, 9), w2.t.read(w.t.idAt(0).?).?.mode.chase);
+    try testing.expect(w2.t.read(w.t.idAt(1).?).?.mode == .sleep);
+    try testing.expect(w2.t.read(w.t.idAt(2).?).?.mode == .idle);
+    // A void variant migrates to a void variant only.
+    const V1 = struct { m: Mode = .sleep };
+    const V2 = struct { m: union(enum) { idle, chase: u16, sleep, wake: f32 } = .idle };
+    var v1: V1 = .{};
+    var v2: V2 = .{};
+    try migrate(V1, V2, &v1, &v2, &report);
+    try testing.expect(v2.m == .sleep);
+    v1.m = .{ .chase = 70000 };
+    try testing.expectError(error.OutOfRange, migrate(V1, V2, &v1, &v2, &report));
+}
+
+test "App: restore is all or none, and ctx.rng is a by-value stream" {
+    const gpa = testing.allocator;
+    var a = try App.headless(gpa, .{ .seed = 5 }, Sim);
+    defer a.deinit();
+    try a.tick(40);
+    const img = try a.writeSnapshotAlloc(gpa);
+    defer gpa.free(img);
+    // The same image without a gk.app state is refused whole.
+    const world_only = try snapshot.writeAlloc(gpa, a.world, .{});
+    defer gpa.free(world_only);
+    var b = try App.headless(gpa, .{ .seed = 9 }, Sim);
+    defer b.deinit();
+    try b.tick(3);
+    const before = b.hash();
+    var report: gk_world.RestoreReport = .{};
+    try testing.expectError(error.BadImage, b.restore(world_only, &report));
+    try testing.expectEqual(before, b.hash());
+    try testing.expectEqual(@as(u64, 3), b.tick_count);
+    try testing.expectEqual(@as(u64, 9), b.seed);
+    try b.restore(img, &report);
+    try testing.expectEqual(@as(u64, 40), b.tick_count);
+    try testing.expectEqual(@as(u64, 5), b.seed);
+    try testing.expectEqual(a.hash(), b.hash());
+    // Streams: same seed and name, same sequence; names differ; the context fields follow the tick.
+    const ctx: gk_world.Ctx = .{ .seed = 5, .ticks = 60, .hz = 30, .dt = 1.0 / 30.0, .time = 2.0 };
+    var r1 = ctx.rng(.loot);
+    var r2 = ctx.rng(.loot);
+    var r3 = ctx.rng(.combat);
+    try testing.expectEqual(r1.next(), r2.next());
+    try testing.expect(r1.next() != r3.next());
+}
+
+test "world hash: the buffered hasher equals the unbuffered one" {
+    var a = try App.headless(testing.allocator, .{ .seed = 11 }, Sim);
+    defer a.deinit();
+    try a.tick(200);
+    var direct = codec.Sink.hashingDirect();
+    codec.write(&direct, SimWorld, a.world);
+    try testing.expectEqual(direct.finishHash(), a.hash());
+    const Big = struct { t: Table(Hero, 3000) = .{}, gold: u64 = 0 };
+    const big = try testing.allocator.create(Big);
+    defer testing.allocator.destroy(big);
+    big.* = .{ .gold = 77 };
+    for (0..3000) |i| _ = try big.t.add(.{ .hp = @floatFromInt(i), .level = @intCast(i % 7) });
+    var d3 = codec.Sink.hashingDirect();
+    codec.write(&d3, Big, big);
+    try testing.expect(d3.pos > 4096 * 3); // crosses the 4 KB block several times
+    try testing.expectEqual(d3.finishHash(), gk_world.hash(big));
+    const empty: SimWorld = .{};
+    var d2 = codec.Sink.hashingDirect();
+    codec.write(&d2, SimWorld, &empty);
+    try testing.expectEqual(d2.finishHash(), gk_world.hash(&empty));
+}
+
+test "list: removeCurrent drops a bullet and still visits the row moved in" {
+    var l: List(Bullet, 64) = .{};
+    for (0..20) |i| _ = try l.push(.{ .life = @intCast(1 + i % 3) });
+    var visits: u32 = 0;
+    var it = l.rows();
+    while (it.next()) |b| {
+        visits += 1;
+        b.life.* -= 1;
+        if (b.life.* == 0) it.removeCurrent();
+    }
+    // Every bullet is visited once; those that had life 1 are gone (7 of 20: i % 3 == 0 gives 7 rows).
+    try testing.expectEqual(@as(u32, 20), visits);
+    try testing.expectEqual(@as(u32, 13), l.len());
+    for (0..l.len()) |i| try testing.expect(l.get(@intCast(i)).?.life.* > 0);
+    // A bullet pushed while iterating is skipped, including when it is moved into a removed slot.
+    var again = l.rows();
+    var seen: u32 = 0;
+    while (again.next()) |b| {
+        seen += 1;
+        if (seen == 1) _ = try l.push(.{ .life = 1 });
+        b.life.* = 0;
+        again.removeCurrent();
+    }
+    try testing.expectEqual(@as(u32, 13), seen);
+    try testing.expectEqual(@as(u32, 1), l.len());
+    try testing.expectEqual(@as(u16, 1), l.get(0).?.life.*);
 }

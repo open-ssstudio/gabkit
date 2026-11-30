@@ -101,3 +101,29 @@ pub fn releaseRuntime(gpa: std.mem.Allocator, world: anytype) void {
     var r: Release = .{ .gpa = gpa };
     walk(World, world, "", &r);
 }
+
+/// Start every runtime-capacity container of `dst` (a fresh World) like the matching started container of `src`, so a
+/// restore keeps the capacities the live World was given. Containers inside optionals and unions are not paired:
+/// their presence differs between the two Worlds.
+pub fn startLike(gpa: std.mem.Allocator, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
+    const World = @typeInfo(@TypeOf(dst)).pointer.child;
+    try startLikeOf(World, gpa, dst, src);
+}
+
+fn startLikeOf(comptime T: type, gpa: std.mem.Allocator, dst: *T, src: *const T) std.mem.Allocator.Error!void {
+    if (comptime !registry.hasContainer(T)) return;
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            if (comptime registry.isContainer(T)) {
+                if (comptime T.runtime_capacity) if (src.capacity() > 0) try dst.start(gpa, src.capacity());
+                return;
+            }
+            inline for (s.field_names, s.field_types, s.field_attrs) |name, FT, attr| {
+                if (comptime attr.@"comptime") continue;
+                if (comptime registry.hasContainer(FT)) try startLikeOf(FT, gpa, &@field(dst.*, name), &@field(src.*, name));
+            }
+        },
+        .array => |a| for (0..a.len) |i| try startLikeOf(a.child, gpa, &dst[i], &src[i]),
+        else => {},
+    }
+}

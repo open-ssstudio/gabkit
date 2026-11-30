@@ -1,15 +1,16 @@
 //! Type registry: the compile-time walk over a World type. It validates the plain-data contract, tags every field,
 //! builds the layout signature and the type descriptors that snapshot, migration and the agent paths read.
 //!
-//! The signature is `gk_hash.signature` for every container-free type (so it is the same text the save module and the
-//! hash profiles use) with three additions: `text(N)` for `FixedString`, and `table{row}` / `list{row}` for the
-//! containers. Capacity and layout are not part of it.
+//! The signature is `gk_hash.signature` for every container-free type (the same text the save module and the hash
+//! profiles use) with these differences: integers keep their declared width (`u5`, where gk_hash writes the wire width
+//! `u8`; the parser rounds it up again), and there are `text(N)` for `FixedString` and `table{row}` / `list{row}` for
+//! the containers. Capacity and layout are not part of it.
 
 const std = @import("std");
 const gk_hash = @import("gk_hash");
 const FixedString = @import("gk_collections").FixedString;
 
-pub const Tag = enum { int, float, bool, @"enum", flags, vector, array, optional, @"struct", @"union", id, text, table, list };
+pub const Tag = enum { void, int, float, bool, @"enum", flags, vector, array, optional, @"struct", @"union", id, text, table, list };
 
 pub fn isContainer(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "gk_world_container");
@@ -43,6 +44,7 @@ pub fn isFlags(comptime T: type) bool {
 
 pub fn tagOf(comptime T: type) Tag {
     return switch (@typeInfo(T)) {
+        .void => .void,
         .int => .int,
         .float => .float,
         .bool => .bool,
@@ -99,7 +101,10 @@ fn check(comptime T: type, comptime path: []const u8, comptime in_row: bool) voi
         .bool => {},
         .int => |i| if (i.bits == 0 or i.bits > 64) @compileError(path ++ ": integers must be 1 to 64 bits, found " ++ @typeName(T)),
         .float => if (T != f16 and T != f32 and T != f64) @compileError(path ++ ": unsupported float " ++ @typeName(T)),
-        .@"enum" => |e| if (@typeInfo(e.tag_type).int.bits > 64) @compileError(path ++ ": enum tag wider than 64 bits"),
+        .@"enum" => |e| {
+            if (@typeInfo(e.tag_type).int.bits > 64) @compileError(path ++ ": enum tag wider than 64 bits");
+            for (e.field_names) |name| if (!validName(name)) @compileError(path ++ "." ++ name ++ ": variant names must be letters, digits and underscores");
+        },
         .vector => |v| switch (@typeInfo(v.child)) {
             .int, .float, .bool => check(v.child, path ++ "[]", in_row),
             else => @compileError(path ++ ": unsupported vector element " ++ @typeName(v.child)),
@@ -122,7 +127,10 @@ fn check(comptime T: type, comptime path: []const u8, comptime in_row: bool) voi
         },
         .@"union" => |u| {
             if (u.tag_type == null) @compileError(path ++ ": untagged union " ++ @typeName(T));
-            for (u.field_names, u.field_types) |name, FT| check(FT, path ++ "." ++ name, in_row);
+            for (u.field_names, u.field_types) |name, FT| {
+                if (!validName(name)) @compileError(path ++ "." ++ name ++ ": variant names must be letters, digits and underscores");
+                if (FT != void) check(FT, path ++ "." ++ name, in_row); // a void variant carries no payload
+            }
         },
         else => @compileError(path ++ ": " ++ @typeName(T) ++ " is not plain data"),
     }
@@ -159,10 +167,23 @@ fn sig(comptime T: type) []const u8 {
             }
             return out ++ "}";
         },
+        .int => return switch (T) {
+            usize => "u64",
+            isize => "i64",
+            else => @typeName(T), // the declared width; the parser rounds it to the wire width
+        },
+        .@"enum" => |e| {
+            comptime var out: []const u8 = "enum(" ++ sig(e.tag_type) ++ "){";
+            inline for (e.field_names, e.field_values, 0..) |name, value, i| {
+                out = out ++ (if (i > 0) "," else "") ++ name ++ std.fmt.comptimePrint("={d}", .{value});
+            }
+            return out ++ "}";
+        },
+        .vector => |v| return std.fmt.comptimePrint("@Vector({d},", .{v.len}) ++ sig(v.child) ++ ")",
         .optional => |o| return "?" ++ sig(o.child),
         .array => |a| return std.fmt.comptimePrint("[{d}]", .{a.len}) ++ sig(a.child),
         .@"union" => |u| {
-            comptime var out: []const u8 = "union(" ++ gk_hash.signature(u.tag_type.?) ++ "){";
+            comptime var out: []const u8 = "union(" ++ sig(u.tag_type.?) ++ "){";
             inline for (u.field_names, u.field_types, 0..) |name, FT, i| {
                 out = out ++ (if (i > 0) ";" else "") ++ name ++ ":" ++ sig(FT);
             }

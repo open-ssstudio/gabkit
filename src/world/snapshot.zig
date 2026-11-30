@@ -58,6 +58,8 @@ pub fn hash(world: anytype) u64 {
     return s.finishHash();
 }
 
+pub const WriteError = error{ BufferTooSmall, ImageTooLarge };
+
 fn writeInto(s: *codec.Sink, world: anytype, opts: Options) void {
     const World = worldType(@TypeOf(world));
     comptime registry.validate(World);
@@ -67,63 +69,63 @@ fn writeInto(s: *codec.Sink, world: anytype, opts: Options) void {
     s.w32(format_version);
     s.int(opts.gabkit_build);
     s.int(opts.game_build);
-    s.patch32(at, @intCast(s.pos - start));
+    s.patch32(at, s.lenSince(start));
 
     at = s.reserve32();
     start = s.pos;
     s.bytes(comptime registry.signature(World));
-    s.patch32(at, @intCast(s.pos - start));
+    s.patch32(at, s.lenSince(start));
 
     at = s.reserve32();
     start = s.pos;
     codec.write(s, World, world);
-    s.patch32(at, @intCast(s.pos - start));
+    s.patch32(at, s.lenSince(start));
 
     at = s.reserve32();
     start = s.pos;
-    s.w32(@intCast(opts.states.len));
+    s.w32(s.len32(opts.states.len));
     for (opts.states) |st| {
-        s.w32(@intCast(st.name.len));
+        s.w32(s.len32(st.name.len));
         s.bytes(st.name);
-        s.w32(@intCast(st.bytes.len));
+        s.w32(s.len32(st.bytes.len));
         s.bytes(st.bytes);
     }
-    s.patch32(at, @intCast(s.pos - start));
+    s.patch32(at, s.lenSince(start));
 }
 
-/// Bytes `write` needs.
-pub fn size(world: anytype, opts: Options) usize {
+/// Bytes `write` needs. `ImageTooLarge` when a section would pass the u32 length field (4 GiB).
+pub fn size(world: anytype, opts: Options) error{ImageTooLarge}!usize {
     var s = codec.Sink.counting();
     writeInto(&s, world, opts);
+    if (s.too_large) return error.ImageTooLarge;
     return s.pos;
 }
 
 /// Write the image of `world` into `out` and return the used prefix. Live rows only; no allocation.
-pub fn write(world: anytype, out: []u8, opts: Options) error{BufferTooSmall}![]u8 {
+pub fn write(world: anytype, out: []u8, opts: Options) WriteError![]u8 {
     var s = codec.Sink.toBuffer(out);
     writeInto(&s, world, opts);
+    if (s.too_large) return error.ImageTooLarge;
     if (s.overflowed()) return error.BufferTooSmall;
     return out[0..s.pos];
 }
 
-pub fn writeAlloc(gpa: std.mem.Allocator, world: anytype, opts: Options) std.mem.Allocator.Error![]u8 {
-    const buf = try gpa.alloc(u8, size(world, opts));
+pub fn writeAlloc(gpa: std.mem.Allocator, world: anytype, opts: Options) (std.mem.Allocator.Error || error{ImageTooLarge})![]u8 {
+    const buf = try gpa.alloc(u8, try size(world, opts));
     errdefer gpa.free(buf);
-    return write(world, buf, opts) catch unreachable;
+    return write(world, buf, opts) catch |e| switch (e) {
+        error.ImageTooLarge => error.ImageTooLarge,
+        error.BufferTooSmall => unreachable,
+    };
 }
 
 fn section(r: *codec.Reader) error{BadImage}![]const u8 {
     return r.bytes(try r.r32());
 }
 
-/// Restore `image` into `world`. A fresh World is built on the side and swapped in only on success, so a failed
-/// restore leaves `world` untouched; `report` lists what migration changed, and names the field that failed.
-/// Containers with runtime capacity are allocated from `gpa` (the old ones are released on success).
-pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report: *Report) RestoreError!Info {
-    const World = worldType(@TypeOf(world));
-    comptime registry.validate(World);
-    report.* = .{};
+const Sections = struct { info: Info, type_text: []const u8, world_bytes: []const u8 };
 
+fn parseSections(image: []const u8) RestoreError!Sections {
     var r: codec.Reader = .{ .data = image };
     if (!std.mem.eql(u8, try r.bytes(4), &magic)) return error.BadImage;
     var hr: codec.Reader = .{ .data = try section(&r) };
@@ -132,24 +134,44 @@ pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report
     const type_text = try section(&r);
     const world_bytes = try section(&r);
     info.states = try section(&r);
+    return .{ .info = info, .type_text = type_text, .world_bytes = world_bytes };
+}
+
+/// Read only the header and plugin states of an image (no World needed), to validate them before a restore swaps
+/// anything in.
+pub fn inspect(image: []const u8) RestoreError!Info {
+    return (try parseSections(image)).info;
+}
+
+/// Restore `image` into `world`. A fresh World is built on the side and swapped in only on success, so a failed
+/// restore leaves `world` untouched; `report` lists what migration changed, and names the field that failed.
+/// Runtime-capacity containers are allocated from `gpa`: each keeps the capacity of the live container (grown when
+/// the image uses more slots), and the old storage is released on success.
+pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report: *Report) RestoreError!Info {
+    const World = worldType(@TypeOf(world));
+    comptime registry.validate(World);
+    report.* = .{};
+
+    const sec = try parseSections(image);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const root = try schema.Parser.parse(arena.allocator(), type_text);
+    const root = try schema.Parser.parse(arena.allocator(), sec.type_text);
 
     const scratch = try gpa.create(World);
     defer gpa.destroy(scratch);
     scratch.* = .{};
     var ok = false;
     defer if (!ok) memory.releaseRuntime(gpa, scratch);
+    try memory.startLike(gpa, scratch, world);
 
     var ctx: codec.Ctx = .{ .gpa = gpa, .report = report };
-    var wr: codec.Reader = .{ .data = world_bytes };
+    var wr: codec.Reader = .{ .data = sec.world_bytes };
     try codec.convertInto(World, root, &wr, &ctx, scratch, comptime registry.shortName(@typeName(World)));
     if (wr.remaining() != 0) return error.BadImage;
 
     memory.releaseRuntime(gpa, world);
     world.* = scratch.*;
     ok = true;
-    return info;
+    return sec.info;
 }
