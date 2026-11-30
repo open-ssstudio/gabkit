@@ -1,343 +1,31 @@
 # Recipes
 
-Read this when you need copy-ready code for a common job. Every snippet here was compiled against GabKit (main, or main
-plus the pending branches for the fenced ones) and run where a run makes sense. The full scratch games they come from
-follow `templates/minimal` (main) and `host/example/engine/game.zig` (engine App).
+Read this when you need copy-ready code for a common job. Every complete snippet here was compiled against GabKit main
+in a scratch consumer copied from `templates/minimal`, and run where a run makes sense. Recipes 1 to 5 are the engine
+App shape every new game uses ([game-loop.md](game-loop.md)); recipes 6 to 11 are written for a `host.app.Callbacks`
+game, and their GabKit calls are the same under the engine App (recipe 7, the zone, is shape-independent).
+
+Build lines in recipes 6 to 11 go in `createGame` (recipe 2), which `addGame` calls once per profile: there `game` is
+the module being built, `dep` that profile's host dependency, and `target` / `optimize` its arguments. `b.option` and
+`b.step` stay in `build()` (read an option into a file-level `var` before `addGame`), and a bake called per profile
+needs its own cache name per profile (recipe 8).
 
 Names like `mygame`, `Combat`, `stripes` are examples; keep the GabKit calls as they are.
 
-## 1. New game from the template (main)
+## 1. New game from the template
 
 ```sh
 cp -r ~/ws/gabkit/templates/minimal mygame && cd mygame
 # build.zig.zon: rename .name; the first build rejects the old .fingerprint and prints the value to use
 zig fetch --save=gabkit_host <url of the GabKit release tarball>   # or .path = "../gabkit/host" for a checkout
-zig build && zig-out/bin/minimal
+zig build dev            # in the background: the dev watcher builds, launches and relaunches the game
 ```
 
-Proof: the window shows "Hello from GabKit". Then split rules from the client (recipe 2).
+Proof: `.gk-dev/gk-dev wait build.zig` prints `"ok":true` and the window shows "Hello from GabKit". `zig build release`
+builds the release profile into `zig-out/bin`. Add an `AGENTS.md` and a `CLAUDE.md` (`@AGENTS.md`) to the repo, then
+split rules from the client (recipe 2).
 
-## 2. Build file: rules apart from the client (main)
-
-```zig
-const std = @import("std");
-const host = @import("gabkit_host");
-
-pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimization mode") orelse .debug;
-    const dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
-    // The core package from the host's builder with the host's arguments: one copy of every core module.
-    const core_dep = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const gabkit = core_dep.module("gabkit");
-
-    // Rules: GabKit core and std only. `zig build test` runs them with no SDL.
-    const rules = b.createModule(.{
-        .root_source_file = b.path("src/rules.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "gabkit", .module = gabkit }},
-    });
-    b.step("test", "Run the headless rules tests").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rules })).step);
-
-    const game = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "gk_host", .module = dep.module("gk_host") },
-            .{ .name = "gk_devtools", .module = dep.module("gk_devtools") },
-            .{ .name = "rules", .module = rules },
-        },
-    });
-    const exe = b.addExecutable(.{ .name = "mygame", .root_module = game });
-    if (target.result.os.tag == .linux) {
-        exe.use_lld = true;
-        exe.use_llvm = true;
-    }
-    b.installArtifact(exe);
-}
-```
-
-`src/main.zig` keeps the template's `main`, `panic` and `comptime` export blocks; the `Game` struct below grows with
-the recipes.
-
-## 3. Headless test of game logic (main)
-
-```zig
-//! src/rules.zig: GabKit core and std only.
-const std = @import("std");
-const gabkit = @import("gabkit");
-
-pub const Battle = struct {
-    rng: gabkit.Rng,
-    hp: [8]i32 = @splat(100),
-
-    pub fn init(seed: u64) Battle {
-        return .{ .rng = gabkit.Rng.init(seed) };
-    }
-
-    pub fn step(battle: *Battle) void {
-        const target = battle.rng.below(battle.hp.len);
-        battle.hp[target] -= @intCast(1 + battle.rng.below(10));
-    }
-};
-
-test "same seed, same battle" {
-    var a: Battle = .init(42);
-    var b: Battle = .init(42);
-    for (0..600) |_| {
-        a.step();
-        b.step();
-    }
-    try std.testing.expectEqualSlices(i32, &a.hp, &b.hp);
-}
-```
-
-Run: `zig build test`. Proof: the test summary, exit 0. The client seeds it with
-`rules.Battle.init(ctx.agent_seed orelse <entropy>)` for a new run (a loaded save restores its own RNG state).
-
-## 4. Add a tunable (main)
-
-```zig
-const gk = @import("gk_devtools");
-
-const Combat = struct {
-    damage_scale: f32 = 1.0,
-    crit_chance: f32 = 0.05,
-
-    pub const tune = .{
-        .damage_scale = .{ .min = 0, .max = 4, .step = 0.05, .doc = "Multiplier on every hit." },
-        .crit_chance = .{ .min = 0, .max = 1, .step = 0.01 },
-    };
-};
-
-const Game = struct {
-    combat: Combat = .{},
-    dev: gk.Dev = .{},
-    // ...
-
-    pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
-        // ... fields at their final address first
-        try game.dev.init(ctx.gpa, .{});
-        errdefer if (ctx.dev == null) game.dev.deinit();
-        try gk.tune.register(&game.dev, "combat", &game.combat);
-        try game.dev.attach(ctx);
-    }
-
-    pub fn frame(game: *Game, ctx: *host.app.Context, _: f32) !void {
-        // ... after the game's own layers (game.layer[0..count]):
-        if (game.dev.frame(ctx)) |overlay| {
-            game.layer[count] = overlay;
-            count += 1;
-        }
-    }
-};
-```
-
-Proof: F1 shows `combat.damage_scale`; `gk-ctl set combat.damage_scale 1.5` replies with the staged value;
-`gk-ctl get tune` lists it. With agent control off, every call is a no-op and `frame` returns null.
-
-## 5. Add a profiler zone (main)
-
-```zig
-pub fn tick(game: *Game, _: *host.app.Context, _: f32) !void {
-    const zone = host.profiler.zone("game.battle");
-    defer zone.end();
-    game.battle.step();
-}
-```
-
-Proof: `gk-ctl profile top` lists `game.battle`; a script budget on `zone:game.battle` passes.
-
-## 6. Add an asset (main)
-
-`build.zig`:
-
-```zig
-const assets = host.gabkit_build.addAssets(b, core_dep, .{ .source = b.path("assets") });
-game.addImport("assets", assets.zig_module); // typed ids
-b.getInstallStep().dependOn(&b.addInstallBinFile(assets.pack(b, "main"), "main.gkpack").step);
-```
-
-Put `assets/hero.png` in the asset root. In the game:
-
-```zig
-const assets = @import("assets");
-var pack = try host.asset_pack.Pack.open(ctx.gpa, "main.gkpack"); // beside the binary, or in the APK
-defer pack.close();
-const hero = try pack.loadTexture(&game.drawer, assets.Texture.hero.id()); // hero.texture, .filter, .width, ...
-// raw bytes instead: try pack.payload(assets.Texture.hero.id(), .texture)
-// release at quit: game.drawer.releaseTexture(hero.texture)
-```
-
-Ids are generated from file names (`assets.Texture.hero`); never edit the generated module. Kinds, sidecars and packs:
-`docs/assets.md`.
-
-## 7. Add a UI screen (main)
-
-`ui/Main.ui.zon`:
-
-```zig
-.{
-    .kind = .screen,
-    .name = "Main",
-    .canvas = .{ 360, 640 },
-    .root = .{
-        .name = "Main",
-        .children = .{
-            .{
-                .name = "Title",
-                .offset = .{ 20, 40 },
-                .size = .{ .w = 320, .h = 40 },
-                .text = .{ .style = "ui", .str = "Hello", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
-            },
-        },
-    },
-}
-```
-
-`build.zig`:
-
-```zig
-// The UI package from the host's builder with the host's own arguments.
-const ui_dep = dep.builder.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
-const screens = host.gabkit_ui_build.addUiBake(b, ui_dep, .{ .project = b.path("ui"), .out_name = "game.uib" });
-game.addImport("ui_bindings", screens.bindings); // typed node handles
-game.addAnonymousImport("game.uib", .{ .root_source_file = screens.uib });
-```
-
-Game fields and code:
-
-```zig
-text: host.text.Engine,
-project: ui.Project,
-screen: ui.Screen,
-layer: [2]gpu.Layer = undefined,
-
-// init: the bytes, project and text engine outlive the screen.
-game.text = try host.text.Engine.init(ctx.gpa, .failing, .{});
-errdefer game.text.deinit();
-_ = try game.text.addStyle(.{ .name = "ui", .fonts = host.text.bundled_fonts[0..1], .size = 28 });
-game.project = try ui.Project.load(ctx.gpa, @embedFile("game.uib"));
-errdefer game.project.deinit();
-game.screen = try game.project.create(ctx.gpa, "Main", .{ .pixels = ctx.metrics.pixels, .engine = game.text.apiEngine() });
-errdefer game.screen.deinit();
-try ctx.agent.addScreen(null, &game.screen);
-const title = game.screen.node(game.screen.runtime.find("Title").?);
-try title.reserveText(32, null); // capacity at load, so later sets do not allocate
-try title.set(.text, .{ .literal = "Battle" });
-
-// frame:
-game.screen.view = ctx.metrics.apply(&game.screen.runtime);
-const ui_frame = try game.screen.collectPaint(true);
-game.layer[0] = .{ .ui = .{
-    .commands = ui_frame.list.commands,
-    .paint_table = ui_frame.list.paint_table,
-    .mask_table = ui_frame.list.mask_table,
-    .textures = &.{}, // a screen with textures fills a table: host/tools/tooltip-demo.zig
-    .canvas_scale = ui_frame.canvas_scale,
-} };
-var count: usize = 1;
-if (game.dev.frame(ctx)) |overlay| { // the dev overlay from recipe 4; drop these lines without it
-    game.layer[count] = overlay;
-    count += 1;
-}
-const display: gpu.Frame = .{ .layers = game.layer[0..count], .text = .capture(game.text.apiEngine()) };
-_ = game.drawer.present(ctx.window, display) catch |failure| switch (failure) {
-    error.SwapchainUnavailable => return,
-    else => return failure,
-};
-host.agent.captureFrame(ctx, &game.drawer, display);
-
-// quit: screen, then project, then text.
-game.screen.deinit();
-game.project.deinit();
-game.text.deinit();
-```
-
-Proof: a script `shot` shows "Battle" at the top left; `gk-ctl tree` lists `Main/Title`. For live editing, load
-the screen through `host.ui_reload.Reload` instead ([ui.md](ui.md)). With the engine App, attach the screen to the
-`engine.ui` plugin instead of drawing it yourself ([game-loop.md](game-loop.md)).
-
-## 8. Material shader with live reload (main)
-
-Copy `host/tests/consumer/materials/stripes.frag` as a start. Compile it into `materials/compiled` with the build option
-below (`-Dregenerate-materials=true`) or `host/scripts/shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material stripes.frag
---out materials/compiled`, and commit the output: a normal build needs no shader tools.
-
-```zig
-// build.zig
-const stripes = host.addMaterialShader(b, dep, .{
-    .name = "stripes",
-    .compiled = "materials/compiled",
-    .source = b.path("materials/stripes.frag"),
-    .samplers = 1,
-    .regenerate = b.option(bool, "regenerate-materials", "Recompile materials/*.frag") orelse false,
-});
-game.addImport("stripes_material", stripes);
-```
-
-```zig
-// game
-const stripes = @import("stripes_material");
-material: gpu.MaterialId,
-shaders: if (host.shader_reload.enabled) host.shader_reload.Reload else void = undefined,
-
-// init
-try game.drawer.enableMaterials();
-game.material = try game.drawer.registerMaterial(stripes.desc(gpu.MaterialDesc));
-if (comptime host.shader_reload.enabled) {
-    game.shaders = try .init(ctx.gpa, .{ .drawer = &game.drawer });
-    try game.shaders.watchMaterial(.{ .id = game.material, .source = "materials/stripes.frag" });
-    try game.shaders.attachAgent(&ctx.agent);
-    game.shaders.driveFromHost();
-}
-
-// quit
-if (comptime host.shader_reload.enabled) game.shaders.deinit();
-```
-
-Draw with a material value on a sprite or layer (`Params` is an `extern struct` of at most 64 bytes matching the
-shader's uniform block):
-
-```zig
-const Params = extern struct { tint: [4]f32 };
-const m = gpu.Material.custom(game.material, Params{ .tint = .{ 1, 0, 0, 1 } }, 0, null);
-```
-
-Proof: edit the `.frag`, save, the frame changes; `gk-ctl get shaders` reports no error.
-
-## 9. Add a shot to the gate (main)
-
-`shots/title.zon`:
-
-```zig
-.{
-    .seed = 7,
-    .steps = .{
-        .{ .wait_frames = 30 },
-        .{ .shot = "title.png" }, // must be <scene name>.png
-        .quit,
-    },
-}
-```
-
-`build.zig`, after the executable:
-
-```zig
-_ = host.addShotGate(b, dep, .{
-    .exe = exe,
-    .scenes = &.{.{ .name = "title", .script = b.path("shots/title.zon") }},
-    .assets = &.{.{ .source = assets.pack(b, "main"), .dest = "main.gkpack" }}, // files the game reads at run time
-});
-```
-
-Run `zig build check-shots`. The first run fails with `no approved shot shots/approved/default/title.png` (exit 2) and
-leaves the render in `zig-out/shots/current/default/title.png`: read it, then ask the owner to approve.
-
-<!-- pending: d0-dev-profile -->
-## 10. New game with `addGame` and the engine App
+## 2. Build file: rules apart from the client (`addGame`)
 
 `build.zig`:
 
@@ -385,12 +73,11 @@ fn createGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
 }
 ```
 
-Steps: `zig build dev` (watcher), `zig build dev-build`, `zig build release`, `zig build test`, `zig build test-engine`.
-Add `.gk-dev*/` to `.gitignore`.
-<!-- /pending -->
+Steps: `zig build dev` (watcher), `zig build dev-build`, `zig build release`, `zig build test` (rules, no SDL),
+`zig build test-engine`, `zig build gk-ctl -- ARGS`, `zig build gk-ctl-bin`. Keep the template's `.gitignore` (`.gk-dev*/`).
+Install files the game reads beside its binary as `templates/minimal/build.zig` does (release and dev copies).
 
-<!-- pending: e1-world -->
-## 11. Add a World table and a system
+## 3. A World table and a system (rules)
 
 `src/rules.zig`:
 
@@ -462,7 +149,7 @@ fn resolve(w: *World) void {
 }
 ```
 
-## 12. Save and restore, replay hash
+## 4. Save and restore, replay hash (rules tests)
 
 In the same file (it is its own headless game: `World`, `start`, `tick` are its declarations):
 
@@ -498,14 +185,15 @@ test "snapshot and restore continue the same run" {
 }
 ```
 
+Run: `zig build test`. Proof: the test summary, exit 0.
+
 For a save file, write `world.snapshot.writeAlloc(gpa, &w, .{ .game_build = N })` to disk with an atomic write (off the
-tick), and restore with `world.snapshot.restoreWith(gpa, bytes, &w, &report, .{ .max_container_bytes = limit })`.
-<!-- /pending -->
+tick), and restore with `world.snapshot.restoreWith(gpa, bytes, &w, &report, .{ .max_container_bytes = limit })`;
+`report.isClean()` says whether any field was added, dropped, renamed or converted.
 
-<!-- pending: e2-app -->
-## 13. Engine game with a tunable plugin and a zone
+## 5. Engine game: `main.zig` with a tunable plugin and a zone
 
-Add to `src/rules.zig` (rules still import only `gabkit`):
+Add to `src/rules.zig`, replacing its `tick` (rules still import only `gabkit`):
 
 ```zig
 /// Tuned values: plain data with `tune` hints. The engine holds them as a plugin's state; rules read them through
@@ -550,9 +238,8 @@ pub fn plugins(app: *engine.App) !void {
 
 pub fn start(world: *World, ctx: *engine.Ctx) !void {
     try rules.start(world, ctx);
-    // Dev tools exist only with a window and agent control; register before `ready` attaches them.
-    if (engine.host(ctx) != null)
-        try host.tune.register(&ctx.get(engine.devtools).?.dev, "combat", ctx.get(rules.Tuning).?);
+    // Register before `ready` attaches the dev tools. Headless the plugin is inert, so no guard is needed.
+    try host.tune.register(&ctx.get(engine.devtools).?.dev, "combat", ctx.get(rules.Tuning).?);
 }
 
 pub fn draw(world: *const World, f: *engine.Frame) !void {
@@ -584,5 +271,266 @@ test "the game ticks headless through the engine" {
 ```
 
 Proof: `zig build test` (rules, no SDL) and `zig build test-engine` pass; in the dev build F1 shows
-`combat.speed_scale`.
-<!-- /pending -->
+`combat.speed_scale`. `draw` interpolates with `f.alpha` and the fixed `f.ctx.dt`; cosmetic animation that is not
+tied to ticks uses `f.dt` (real seconds since the last frame).
+
+## 6. Add a tunable (host callbacks)
+
+`createGame`: `game.addImport("gk_devtools", dep.module("gk_devtools"));`
+
+```zig
+const gk = @import("gk_devtools");
+
+const Combat = struct {
+    damage_scale: f32 = 1.0,
+    crit_chance: f32 = 0.05,
+
+    pub const tune = .{
+        .damage_scale = .{ .min = 0, .max = 4, .step = 0.05, .doc = "Multiplier on every hit." },
+        .crit_chance = .{ .min = 0, .max = 1, .step = 0.01 },
+    };
+};
+
+const Game = struct {
+    combat: Combat = .{},
+    dev: gk.Dev = .{},
+    // ...
+
+    pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
+        // ... fields at their final address first
+        try game.dev.init(ctx.gpa, .{});
+        errdefer if (ctx.dev == null) game.dev.deinit();
+        try gk.tune.register(&game.dev, "combat", &game.combat);
+        try game.dev.attach(ctx);
+    }
+
+    pub fn frame(game: *Game, ctx: *host.app.Context, _: f32) !void {
+        // ... after the game's own layers (game.layer[0..count]):
+        if (game.dev.frame(ctx)) |overlay| {
+            game.layer[count] = overlay;
+            count += 1;
+        }
+    }
+};
+```
+
+With the engine App, register on the devtools plugin's `Dev` instead (recipe 5).
+
+Proof: F1 shows `combat.damage_scale`; `gk-ctl set combat.damage_scale 1.5` replies with the staged value;
+`gk-ctl get tune` lists it. With agent control off, every call is a no-op and `frame` returns null.
+
+## 7. Add a profiler zone
+
+```zig
+pub fn tick(game: *Game, _: *host.app.Context, _: f32) !void {
+    const zone = host.profiler.zone("game.battle");
+    defer zone.end();
+    game.battle.step();
+}
+```
+
+Proof: `gk-ctl profile top` lists `game.battle`; a script budget on `zone:game.battle` passes.
+
+## 8. Add an asset
+
+`build.zig`:
+
+```zig
+// File level: each profile's bake, for install steps and the shot gate (recipe 11).
+var dev_assets: ?host.gabkit_build.BakedAssets = null;
+var release_assets: ?host.gabkit_build.BakedAssets = null;
+
+// In createGame. The typed-id module imports this profile's core, so each profile bakes; a repeated cache name panics.
+const core_dep = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
+const assets = host.gabkit_build.addAssets(b, core_dep, .{ .source = b.path("assets"), .cache_name = b.fmt("assets-{t}", .{optimize}) });
+game.addImport("assets", assets.zig_module); // typed ids
+if (optimize == .debug) dev_assets = assets else release_assets = assets;
+
+// In build(), after addGame: one copy beside each profile's binary.
+const pack = b.addInstallBinFile(release_assets.?.pack(b, "main"), "main.gkpack");
+b.getInstallStep().dependOn(&pack.step);
+game.release_step.dependOn(&pack.step);
+const dev_pack = b.addInstallFileWithDir(dev_assets.?.pack(b, "main"), game.dev_bin, "main.gkpack");
+dev_pack.step.dependOn(game.marker); // built from files the edits change: the marker stamps first
+game.dev_build.dependOn(&dev_pack.step);
+```
+
+Put `assets/hero.png` in the asset root. In the game:
+
+```zig
+const assets = @import("assets");
+var pack = try host.asset_pack.Pack.open(ctx.gpa, "main.gkpack"); // beside the binary, or in the APK
+defer pack.close();
+const hero = try pack.loadTexture(&game.drawer, assets.Texture.hero.id()); // hero.texture, .filter, .width, ...
+// raw bytes instead: try pack.payload(assets.Texture.hero.id(), .texture)
+// release at quit: game.drawer.releaseTexture(hero.texture)
+```
+
+Ids are generated from file names (`assets.Texture.hero`); never edit the generated module. Kinds, sidecars and packs:
+`docs/assets.md`.
+
+## 9. Add a UI screen (host callbacks)
+
+`ui/Main.ui.zon`:
+
+```zig
+.{
+    .kind = .screen,
+    .name = "Main",
+    .canvas = .{ 360, 640 },
+    .root = .{
+        .name = "Main",
+        .children = .{
+            .{
+                .name = "Title",
+                .offset = .{ 20, 40 },
+                .size = .{ .w = 320, .h = 40 },
+                .text = .{ .style = "ui", .str = "Hello", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+}
+```
+
+`build.zig` (`createGame`):
+
+```zig
+// The UI package from the host's builder with the host's own arguments.
+const ui_dep = dep.builder.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
+const screens = host.gabkit_ui_build.addUiBake(b, ui_dep, .{ .project = b.path("ui"), .out_name = "game.uib" });
+game.addImport("ui_bindings", screens.bindings); // typed node handles
+game.addAnonymousImport("game.uib", .{ .root_source_file = screens.uib });
+```
+
+Game fields and code:
+
+```zig
+text: host.text.Engine,
+project: ui.Project,
+screen: ui.Screen,
+layer: [2]gpu.Layer = undefined,
+
+// init: the bytes, project and text engine outlive the screen.
+game.text = try host.text.Engine.init(ctx.gpa, .failing, .{});
+errdefer game.text.deinit();
+_ = try game.text.addStyle(.{ .name = "ui", .fonts = host.text.bundled_fonts[0..1], .size = 28 });
+game.project = try ui.Project.load(ctx.gpa, @embedFile("game.uib"));
+errdefer game.project.deinit();
+game.screen = try game.project.create(ctx.gpa, "Main", .{ .pixels = ctx.metrics.pixels, .engine = game.text.apiEngine() });
+errdefer game.screen.deinit();
+try ctx.agent.addScreen(null, &game.screen);
+const title = game.screen.node(game.screen.runtime.find("Title").?);
+try title.reserveText(32, null); // capacity at load, so later sets do not allocate
+try title.set(.text, .{ .literal = "Battle" });
+
+// frame:
+game.screen.view = ctx.metrics.apply(&game.screen.runtime);
+const ui_frame = try game.screen.collectPaint(true);
+game.layer[0] = .{ .ui = .{
+    .commands = ui_frame.list.commands,
+    .paint_table = ui_frame.list.paint_table,
+    .mask_table = ui_frame.list.mask_table,
+    .textures = &.{}, // a screen with textures fills a table: host/tools/tooltip-demo.zig
+    .canvas_scale = ui_frame.canvas_scale,
+} };
+var count: usize = 1;
+if (game.dev.frame(ctx)) |overlay| { // the dev overlay from recipe 6; drop these lines without it
+    game.layer[count] = overlay;
+    count += 1;
+}
+const display: gpu.Frame = .{ .layers = game.layer[0..count], .text = .capture(game.text.apiEngine()) };
+_ = game.drawer.present(ctx.window, display) catch |failure| switch (failure) {
+    error.SwapchainUnavailable => return,
+    else => return failure,
+};
+host.agent.captureFrame(ctx, &game.drawer, display);
+
+// quit: screen, then project, then text.
+game.screen.deinit();
+game.project.deinit();
+game.text.deinit();
+```
+
+Proof: a script `shot` shows "Battle" at the top left; `gk-ctl tree` lists `Main/Title`. For live editing, load
+the screen through `host.ui_reload.Reload` instead ([ui.md](ui.md)). With the engine App, attach the screen to the
+`engine.ui` plugin instead of drawing it yourself ([game-loop.md](game-loop.md)).
+
+## 10. Material shader with live reload
+
+Copy `host/tests/consumer/materials/stripes.frag` as a start. Compile it into `materials/compiled` with the build option
+below (`-Dregenerate-materials=true`) or `host/scripts/shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material stripes.frag
+--out materials/compiled`, and commit the output: a normal build needs no shader tools.
+
+```zig
+// build.zig, file level, set in build() before addGame:
+var regenerate_materials = false;
+//   regenerate_materials = b.option(bool, "regenerate-materials", "Recompile materials/*.frag") orelse false;
+
+// createGame:
+const stripes = host.addMaterialShader(b, dep, .{
+    .name = "stripes",
+    .compiled = "materials/compiled",
+    .source = b.path("materials/stripes.frag"),
+    .samplers = 1,
+    .regenerate = regenerate_materials,
+});
+game.addImport("stripes_material", stripes);
+```
+
+```zig
+// game
+const stripes = @import("stripes_material");
+material: gpu.MaterialId,
+shaders: if (host.shader_reload.enabled) host.shader_reload.Reload else void = undefined,
+
+// init
+try game.drawer.enableMaterials();
+game.material = try game.drawer.registerMaterial(stripes.desc(gpu.MaterialDesc));
+if (comptime host.shader_reload.enabled) {
+    game.shaders = try .init(ctx.gpa, .{ .drawer = &game.drawer });
+    try game.shaders.watchMaterial(.{ .id = game.material, .source = "materials/stripes.frag" });
+    try game.shaders.attachAgent(&ctx.agent);
+    game.shaders.driveFromHost();
+}
+
+// quit
+if (comptime host.shader_reload.enabled) game.shaders.deinit();
+```
+
+Draw with a material value on a sprite or layer (`Params` is an `extern struct` of at most 64 bytes matching the
+shader's uniform block):
+
+```zig
+const Params = extern struct { tint: [4]f32 };
+const m = gpu.Material.custom(game.material, Params{ .tint = .{ 1, 0, 0, 1 } }, 0, null);
+```
+
+Proof: edit the `.frag`, save, the frame changes; `gk-ctl get shaders` reports no error.
+
+## 11. Add a shot to the gate
+
+`shots/title.zon`:
+
+```zig
+.{
+    .seed = 7,
+    .steps = .{
+        .{ .wait_frames = 30 },
+        .{ .shot = "title.png" }, // must be <scene name>.png
+        .quit,
+    },
+}
+```
+
+`build.zig`, in `build()` after `addGame`:
+
+```zig
+_ = host.addShotGate(b, game.release_dependency, .{
+    .exe = game.release,
+    .scenes = &.{.{ .name = "title", .script = b.path("shots/title.zon") }},
+    .assets = &.{.{ .source = release_assets.?.pack(b, "main"), .dest = "main.gkpack" }}, // files the game reads at run time
+});
+```
+
+Run `zig build check-shots`. The first run fails: `shot-diff` prints `no approved shot shots/approved/default/title.png`
+and exits 2, and leaves the render in `zig-out/shots/current/default/title.png`. Read it, then ask the owner to approve.

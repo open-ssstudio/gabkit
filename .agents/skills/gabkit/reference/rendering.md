@@ -31,8 +31,16 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
 - Gameplay particles are `gabkit.particles`: effects in `.zon` (imported with the `particles.Effect` type),
   `System.play/step/emit`, drawn through `host.particles`. Preview: `cd host && zig build fx-preview -- <effect.zon> --watch`.
   Doc: `docs/particles.md`, including how to write an effect from a description.
+- A particle layer can take a material (`docs/host.md` "Particle layer materials"). If the GPU refuses those pipelines
+  the drawer logs once and draws them with the default shader: check `drawer.materialParticlesFailed()` at a loading
+  screen (`Stats.particle_material_fallbacks` counts fallback layers per frame) and call
+  `drawer.retryParticleMaterials()` to try again at the next frame boundary.
 - Effekseer showpieces: build the host with `.effekseer = true`, use `host.efk`, put `gpu.Layer.external`
   (`manager.externalLayer(n)`) between sprite layers, check `effect.unsupported()` at load. Doc: `docs/effects.md`.
+- A game-owned `gpu.ExternalLayer` that stages per-frame contents sets `vtable.reserve_frame(owner, frame:
+  gpu.ExternalLayer.ReserveFrame)`: `frame.device`, `frame.drawer_id` (compare with the `Drawer.id` you bound to; never
+  store `*const Drawer`) and `frame.slot`. Hook vtables return the closed sets `hook.Error` / `hook.AcceptError`; narrow
+  other errors with `hook.narrow(err)` (`docs/migrations/0.1.0.md` sections 3 and 5).
 
 ## Materials (`docs/host.md` "Sprite materials")
 
@@ -40,7 +48,7 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
   `grayscale` on a `Sprite`, a `SpriteLayer` or a `ParticleLayer`.
 - Custom: a `.frag` in the game repo that includes `material.glsl`, compiled outputs committed, a module from
   `host.addMaterialShader`, `drawer.registerMaterial(module.desc(gpu.MaterialDesc))`, then
-  `gpu.Material.custom(id, params, pad, aux)`. Recipe 8 in [recipes.md](recipes.md); worked example `host/tests/consumer`.
+  `gpu.Material.custom(id, params, pad, aux)`. Recipe 10 in [recipes.md](recipes.md); worked example `host/tests/consumer`.
 - Live reload in Debug desktop builds: `host.shader_reload` ([workflow.md](workflow.md)).
 - Never commit hand-compiled `.spv`/`.msl` made outside `addMaterialShader`; the module checks the ABI at registration
   (`error.MaterialAbiMismatch`).
@@ -50,6 +58,12 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
 - Post (`enablePost`): bloom, exposure, tonemap, grade, vignette, flash, grain, posterize in one composite pass. HDR with
   `Config.hdr = true` (check `drawer.hdrActive()`); `Config.pixel_height` for pixel-art upscaling. Recipe:
   `host/tools/hdr-demo.zig`.
+- Game post effects (`gpu.PostEffect`, `drawer.preparePostEffect(effect, ...)` once at a frame boundary, again after a
+  resize) may declare `pub fn warm(self, hookpost.WarmParams) hookpost.Error!void`; `Drawer.warm` then binds their
+  pipelines with the built-ins'. **Before freeing a post effect you prepared, call `drawer.forgetEffect(owner)`**; a
+  frame effect is released with `releaseFrameEffect`, which forgets it too. At most
+  `Drawer.effect_registry_capacity` (32) effects with `warm`; the 33rd prepare fails `error.EffectRegistryFull`.
+  Reference: `docs/host.md` "Post-processing hooks" ("Warm").
 - 2D lighting (`enableLighting`): ambient, point and sprite lights, normal-mapped materials at `high`; light
   contributors (`drawer.prepareLightContributor`) and point shadows (`gpu.shadow2d.Shadow2d`). Recipe:
   `host/tools/lighting-demo.zig` with `--shadows`.
@@ -62,6 +76,12 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
   `drawer.loadMesh(bytes, resolver)` at a frame boundary. A UI node can show a scene (`view3d`).
 - Skinned meshes (`Instance3d.skin`), VAT crowds (`drawer.loadVat`, `Scene3d.vat_instances`), lights and shadows, fog,
   AO, depth of field: see `docs/3d.md`. Demos: `cd host && zig build scene3d-demo`, `crowd-demo`.
+- Depth of field: `Scene3d.dof` is the built-in sugar. To retune or replace it, leave `dof` null, set
+  `Scene3d.keep_depth = true` on the bracket's scene (inside a `post_world` bracket; one depth-keeping scene per frame),
+  and list your own effect that reads `PassParams.depth`, or a game-owned `gpu.dof_effect.Dof` whose
+  `settings.uniform = gpu.dof_effect.uniformFor(camera, dof3d, drawer.worldPixels(w, h), .{ .target =
+  drawer.worldLayerPixels(w, h) })` is **recomputed every frame** from that frame's camera and size (a kept uniform blurs
+  by the old camera). `docs/host.md` "Retune or replace".
 - Instance and billboard lists are fixed capacity: check capacity before adding, like any per-frame list.
 - Environment effects (interaction field, ground fog, rain streaks) are the optional module `gk_env3d`
   (`dep.module("gk_env3d")`); the renderer keeps only hooks.

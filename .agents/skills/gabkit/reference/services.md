@@ -18,10 +18,8 @@ sign-in.
   changes, and a slot `Store`. Saves run through `std.Io` off the tick; writes are atomic (temp file, then rename).
 - Save on lifecycle `.background` events before returning (the OS may stop the app right after).
 - The sim never receives an `Io`: the client snapshots state and hands bytes to the save code.
-
-<!-- pending: e1-world -->
 - World state saves as a snapshot image (`gabkit.world.snapshot`, [world.md](world.md)) with migration by field name.
-<!-- /pending -->
+  Restore a save with `restoreWith` and a `max_container_bytes` budget near the game's real need.
 
 ## Audio (`docs/host.md` "Audio")
 

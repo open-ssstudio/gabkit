@@ -1,82 +1,86 @@
-# Code conventions on GabKit
+# Code conventions for games on GabKit
 
-Read this before you design a module, add state, write a system, handle an error, add a file format or decide where a
-piece of code goes. The rules come from `docs/architecture.md` and from the review history of GabKit and its games.
+Read this before you write or review game code on GabKit: state, systems, randomness, time, allocation, errors, build
+files, or deciding where a piece of code goes. Each rule is one line, then why, then where it comes from. "GabKit
+`AGENTS.md`" is the GabKit repo's own rule file; the others are under its `docs/`. Mistakes that broke these rules in
+real games are in [pitfalls.md](pitfalls.md).
+
+## The rules
+
+| # | Rule | Why | Source |
+|---|---|---|---|
+| 1 | **World types are plain data**: no pointers, slices or allocators; a default on every field | Snapshot, restore, rewind, the hash and migration walk the bytes; a pointer cannot be saved or compared, and `.{}` must be a valid empty World | `world.md` "A World"; `gk_foundation.plain.walk` (`src/foundation/plain.zig`) rejects them at comptime |
+| 2 | **Refer by id, never by pointer**: rows by table `Id`, config (stages, items) by its id, looked up when needed | A pointer into the World or into config dangles after a restore and is not plain data; a stale `Id` returns null instead | `world.md` "Table" (`get(id) ?Row`, generations) |
+| 3 | **Randomness is `gabkit.Rng` seeded by the engine**: `ctx.rng(.name)` in `start`, stored in the World. Never `std.Random`, OS entropy or the time | Draw order is part of the replay and server-verification contract; a seed from `--gk-seed` or the script makes scripts, shots and bug reports repeat | `architecture.md` §4; GabKit `AGENTS.md` "Rules"; `engine.md` "The game module" (seed rules) |
+| 4 | **Rules use `ctx.dt`; presentation uses `ctx.frame_dt` / `Frame.dt`.** Never `SDL_GetTicksNS` or a wall clock in logic | `dt` is the fixed step, so replays and rewinds stay deterministic; `frame_dt` respects pause, fixed step and suspend, an SDL clock does not | `engine.md` "Frame" (`f.dt`); `world.md` "Headless App" (`Ctx`); `architecture.md` §4 |
+| 5 | **Meta code that needs real time takes `now` as an argument** from the client | The sim never reads a clock, the filesystem or an `Io`, so headless tests and the server can run it | `architecture.md` §4 and §5 |
+| 6 | **Zero allocations per tick and per frame** once warm: allocate at load or on a state change, reserve capacity then, use fixed lists for per-tick events | Allocation in a frame is a stall on a phone and hides growth bugs; the profiler flags it (`alloc_violation`) | GabKit `AGENTS.md` "Rules"; `host.md` "Frame profiler" (Memory); `engine.md` "Default plugins" (`allocs == 0`) |
+| 7 | **Prove zero allocation**: a script budget `.metric = "allocs", .op = .eq, .value = 0`, a `--check` run (as `cd host && zig build horde -- --check` does), or a rules test on a failing allocator | A claim without a counter is a guess; exceptions (third-party code, zero that costs a lot of CPU) are listed with their reason | GabKit `AGENTS.md` "Rules"; `host.md` "Frame profiler" (budgets) |
+| 8 | **Allocate through `ctx.gpa`** (or an `Allocator` parameter); never `std.heap.page_allocator` or `process.gpa` in game logic | `ctx.gpa` is the profiler's counting allocator, so budgets see the allocation; global allocators hide it | `host.md` "Frame profiler": "Use `ctx.gpa` for game-owned allocations" |
+| 9 | **Expected outcomes are error unions and optionals**, not panics or `catch unreachable`; assertions check internal invariants only | Data, files, tunables and players can make any of them fail; a panic kills a phone session and release correctness cannot depend on asserts | GabKit `AGENTS.md` "Rules" ("Expected failures are error returns") |
+| 10 | **Rules modules import only `std` and `gabkit`**, never `gk_host`, SDL or a platform SDK; client code owns presentation | Keeps `zig build test` headless and lets the server link the same rules | `architecture.md` §2 and §4 ("The same code verifies on the server") |
+| 11 | **`zig build test` proves the headless closure only** | It runs no GPU, driver, device or frame-rate path; those need a script with `--gk-headless`, shots and a device run | `architecture.md` §8 and §10 |
+| 12 | **No local copies of GabKit features**: change GabKit (in a GabKit worktree, per its `AGENTS.md`) and consume it | A copy forks the engine, misses fixes and splits types; GabKit is plugin-first, so customise through plugins, replaced defaults, materials and hooks | GabKit `AGENTS.md` "Rules" ("Game rules never live here", the reverse holds too); `engine.md` "Plugins" (`app.replace`) |
+| 13 | **Build settings live in `build.zig`**: `host.addGame` gives the dev and release profiles; never vary `-Doptimize`, `-D` options or env per command | Agents and the reviewer share one build cache; a changed setting rebuilds every dependency | `dev-loop.md` "Profiles"; GabKit `AGENTS.md` "Build and verify" |
+| 14 | **Run every `zig build` of a GabKit consumer through the project's build gate**, if it has one; the `zig build dev` watcher is the exception (long-running, never gated) | Parallel agents building GabKit's C dependencies can exhaust memory; the gate caps each build | GabKit `AGENTS.md` "Build and verify" (dev loop: "never through the build gate") |
+| 15 | **Compile-check with `.gk-dev/gk-dev wait FILE...`**, never a status older than your edit | Only a build that started after your save read it | `dev-loop.md` "The agent rule" |
+| 16 | **When bumping GabKit, read `docs/migrations/0.1.0.md`** and run each section's `grep` over the game | Breaking changes ship without compatibility adapters: an unmigrated call stops compiling or fails at run time | `migrations/0.1.0.md` (intro) |
+| 17 | **Data lives in files**: content in `.zon`, screens in `.ui.zon`, strings through `gk_loc`, art through the bake; never edit generated output | Agents read and diff text; generated files are rebuilt from their source | `architecture.md` §10 ("Data is text; art stays art") |
+| 18 | **Every persisted format carries a version**; a layout change bumps it with a migration | Saves outlive builds | GabKit `AGENTS.md` "Rules" ("Formats are versioned") |
+| 19 | **A passing build or test is not a visual check**: render and read the PNG | Most visual regressions compile | `architecture.md` §10 ("Every visual feature has a shot command") |
 
 ## Layering
 
 ```text
 client  ->  sessions  ->  meta  ->  logic  ->  GabKit core (gabkit)
   |
-  +-> gk_host (SDL, GPU, UI, audio, agent, dev tools)
+  +-> gk_host (SDL, GPU, UI, audio, agent, dev tools, engine)
 ```
 
-- `logic` (the simulation), `meta` (progression, economy) and `sessions` (runs, attempts) import `std` and `gabkit`
-  only. Never `gk_host`, `gk_ui`, SDL or a platform SDK.
-- `client` owns presentation: drawing, UI screens, audio, input mapping, dev tools.
+- `logic` (the simulation), `meta` (progression, economy) and `sessions` (runs, attempts), or the game's names for
+  them, import `std` and `gabkit` only.
 - Rules never call presentation. Presentation reads rules state and drains rules events (a fixed-size list the rules
   write each tick).
-- The test step contains rules modules only, so `zig build test` builds no SDL and runs anywhere. Put client tests (a
-  headless engine run, shader checks) in their own step.
-- A module that projects rules state for drawing (camera maths, screen positions) belongs to the client. If it imports
+- The test step contains rules modules only. Client tests (an `engine.headless` run, shader checks) get their own step.
+- A module that projects rules state for drawing (camera maths, screen positions) belongs to the client; if it imports
   `gk_host` (even for `host.scene3d`), it is not a rules module.
 
-## Determinism
+## Determinism details
 
-- Randomness: `gabkit.Rng` only. Store each stream in the state (`world.rng`, `battle.rng`), so saves, snapshots and the
-  hash carry it. Derive streams by name (`ctx.rng(.loot)` with the engine) or with `rng.fork()`.
-- Seeds: a new run takes the seed from, in order, the game's own replay or save, `ctx.agent_seed` (`--gk-seed`, the
-  script `.seed`), then entropy. Never ignore `ctx.agent_seed`: scripts and shots stop repeating.
-- Time: rules read `dt` and the tick count only. No wall clock, no filesystem, no `std.Io` in the sim. Meta code that
-  needs real time (offline earnings, daily resets) takes `now` as an argument from the client.
-- Iteration order: no unordered hash map iteration in rules. Use `std.ArrayHashMap` (insertion-ordered) or sorted
-  keys.
+- Derive independent streams by name (`ctx.rng(.loot)`, `ctx.rng(.combat)`) or with `rng.fork()`. A loaded save or
+  replay keeps its stored RNG state.
+- No unordered hash map iteration in rules: `std.ArrayHashMap` (insertion-ordered) or sorted keys.
 - Floats stay strict: never `@setFloatMode(.optimized)` in sim code. Use `gabkit.dmath` for sin, cos and pow in
   anything a replay or the server checks.
 - Cosmetic randomness on the client (debris, sparks) may use its own `gabkit.Rng` seeded from the tick and an entity
   id. It never feeds back into rules.
 
-## State is plain data
+## Allocation details
 
-- No pointers, slices or allocator-owned memory in saved, hashed or snapshotted state. Store ids, indices and
-  `FixedString(n)`.
-- Config (content tables) is read-only data looked up by id. A battle keeps the stage id, not `*const Stage`.
-- A borrowed pointer that lives only inside one tick is a function argument, not a field.
-- Prefer World tables (pending `e1-world`) over hand-written arrays for entity sets: ids with generations, snapshot,
-  hash and migration come with them.
-
-## Allocation
-
-- Zero allocations per tick and per frame once warm. Allocate at load, at run start and on state changes (opening a
-  screen, entering a stage), and reserve capacity then: `reserveText`, `ensureTotalCapacity`, fixed lists.
-- Event lists that a tick fills (damage numbers, hits, sounds) are fixed-capacity rings or `List(T, cap)`. An
-  `ArrayList` that grows inside a tick is an allocation per tick.
-- Allocate through `ctx.gpa`, the allocator the host gives. It is the profiler's counting allocator, so the per-frame
-  `allocs` budget sees it. `process.gpa`, `page_allocator` and `c_allocator` hide allocations from the profiler.
+- Per-tick event lists (damage numbers, hits, sounds) are `world.List(T, cap)` or fixed rings. An `ArrayList` that
+  grows inside a tick allocates per tick, and grows without bound if nothing drains it.
+- UI text and lists: `reserveText` / `reserve` at load, then sets do not allocate.
 - Rules functions that allocate take an `Allocator` parameter; they never pick a global one.
-- Exceptions are third-party code and cases where zero costs a lot of CPU; list each with its reason in a comment.
-- Prove it: a script step `.{ .expect = .{ .budget = .{ .metric = "allocs", .op = .eq, .value = 0, .frames = 60 } } }`,
-  `gk-ctl expect allocs '<=' 0`, or a rules test that runs warm ticks with `std.testing.failing_allocator`.
+- Exceptions (third-party code, zero that costs a lot of CPU) get a comment with the reason.
 
-## Errors and assertions
+## Errors
 
-- Expected outcomes are error unions and optionals: a stale id is `null`, a full table is `error.CapacityExceeded`.
+- A stale id is `null`; a full table is `error.CapacityExceeded`. Decide per call site: drop the event, or fail.
 - External failures (file, network, input, a bad tunable value) are errors; catch them where you can recover or add
   context, otherwise return them.
-- `std.debug.assert` checks internal invariants and preconditions. Release correctness must not depend on it.
 - No `catch unreachable` on calls whose failure depends on data: audio voices with tuned volume, `bufPrint` into a
-  short buffer, table adds. Clamp the value, drop the event and log once, or return the error.
-- Hook errors in the engine App pause the run under `--gk-listen`; that is a debugging aid, not error handling.
+  short buffer, table adds. Clamp, drop and log once, or return the error.
+- Engine hook errors pause the run under `--gk-listen`; that is a debugging aid, not error handling.
 
 ## Naming and file layout
 
-- Zig style: `snake_case` file names (a file that is one struct is `TitleCase.zig`), `camelCase` functions
-  (`fn applyDamage`), `TitleCase` types, `snake_case` fields, variables and constants.
+- Zig style: `snake_case` file names (a file that is one struct is `TitleCase.zig`), `camelCase` functions,
+  `TitleCase` types, `snake_case` fields, variables and constants.
 - One module per directory: `src/logic/root.zig` exposes the module's public names; files beside it are internal.
-- Name tick systems after what they do (`move`, `resolveHits`), and call them in a fixed, visible order from `tick`.
-- Keep a value in one place: the tick rate is the rules' `hz`, and the client reads it from there.
-- Generated files (UI bindings, asset ids, packs, compiled shaders, baked content) are build outputs in the cache, not
-  committed sources. If a generator must write into the tree, mark the file generated in its header and never edit it.
+- Name tick systems after what they do (`move`, `resolveHits`) and call them in a fixed, visible order from `tick`.
+- Keep a value in one place: the tick rate is the rules' `hz`, and the client's `config.hz` reads it from there.
+- Generated files (UI bindings, asset ids, packs, compiled shaders) are build outputs in the cache, not committed
+  sources. Compiled material shaders are the one exception (`-Dregenerate-materials=true`).
 
 ## Data formats
 
@@ -89,9 +93,7 @@ client  ->  sessions  ->  meta  ->  logic  ->  GabKit core (gabkit)
 | Sprite animation | PNG frames or sheets, `.anim.zon` | `host.gabkit_build.addSpriteSet` | the set module |
 | Particles | `.zon` effects | `@import` with `particles.Effect` | `gabkit.particles` |
 | Custom shaders | `.frag` | `host.addMaterialShader` | `gpu.Drawer.registerMaterial` |
-| Saves | game state | `gabkit.save`, World snapshots | rules |
-
-Every persisted format carries a version. Changing a format is a versioned change with a migration.
+| Saves | World state | `gabkit.world.snapshot`, `gabkit.save` | rules |
 
 ## GabKit or game
 
@@ -101,11 +103,7 @@ Every persisted format carries a version. Changing a format is a versioned chang
 | Reusable by a second game: a container, a format, a UI feature, a host piece, a fix | GabKit, changed in the GabKit repo |
 | Rendering, audio, input, platform SDK glue | the GabKit host |
 
-- Need something GabKit lacks? Make the change in GabKit (a worktree of the GabKit repo, per its `AGENTS.md`), then
-  consume it. Never vendor, copy or fork GabKit code into the game, and never reach into its internal files from the
-  game's build (`host.path("src/...")`).
-- GabKit is plugin-first: the core offers extension APIs and defaults, and a game customises through them (a plugin, a
-  replaced default, a material, a hook). A game-side module that proves useful is promoted to GabKit later.
-- A GabKit gap you work around in the game is a GabKit task: note it where the workaround is and report it.
-- Never touch GabKit's private state (`gpu.Guard` flags, module-level globals) from the game. If you need it, the API is
-  missing.
+- Never vendor, copy or fork GabKit code into the game, and never reach into its internal files from the game's build
+  (`dep.path("src/...")`). A GabKit gap you work around in the game is a GabKit task: note it at the workaround.
+- Never touch GabKit's private state (`gpu.Guard` flags, module-level globals). If you need it, the API is missing.
+- A game-side module that proves useful is promoted to GabKit later.

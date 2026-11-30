@@ -14,7 +14,7 @@ defer zone.end();
 ```
 
 - `host.profiler.zone(name)` records a nested timeline zone. `host.profiler.scope(name)` also keeps per-frame totals
-  (24 distinct names per frame) for `scope:NAME` budgets. End a zone on the thread that began it, in reverse order.
+  (24 distinct names per frame) and hardware counters for `scope:NAME` budgets. End a zone on the thread that began it, in reverse order.
 - Name zones `game.<system>` so they sort apart from the host's (`frame.tick`, `frame.draw`, `host.drawer.*`,
   `gpu.split.*`).
 - Worker threads: `host.profiler.registerThread("ai-worker")` before recording, `defer host.profiler.unregisterThread()`,
@@ -63,27 +63,40 @@ gk-ctl expect frame_ms '<' 16.6
 gk-ctl expect draws '<=' 100 --frames 120 --agg max
 ```
 
-Metrics are the frame fields (`frame_ms`, `cpu_ms`, `gpu_ms`, `draws`, `uploads`, `textures_created`, `allocs`, ...),
+Metrics are the frame fields (`frame_ms`, `cpu_ms`, `present_wait_ms`, `gpu_ms`, `draws`, `uploads`, `textures_created`, `allocs`, ...), the hardware metrics,
 `zone:NAME`, `scope:NAME` and `plot:NAME`. A scripted run at a fixed step still measures wall time: gate times on
 `max` or `p95` with headroom, and gate exactly on counters (`draws`, `allocs`, `textures_created`).
 
 ## Reading the numbers
 
-- `gpu_ms` is approximate (SDL GPU has no timestamp queries). `fence_wait_ms` is exact: large means GPU-bound.
-- Until the `vsync-wait` branch merges, the zone `host.drawer.submit` and `cpu_ms` include the wait for vsync, so an
-  idle frame looks expensive there. Compare zone times, not `cpu_ms`, for work.
-- `frame_ms` is the delivered frame time from the previous frame's start.
+- `cpu_ms` is **Work**: the frame's callbacks minus `present_wait_ms`, so idle time until vsync never counts as cost.
+  **Wait** (`present_wait_ms`, zone `host.present.wait`) is time blocked in the swapchain acquire or the presenting
+  submit: vsync, the compositor or GPU back-pressure. `fence_wait_ms` (FENCE) stays inside Work.
+- `gpu_ms` (`GPU~`) is approximate (SDL GPU has no timestamp queries). A large Wait with a small `GPU~` is idle time; a
+  large Wait or FENCE with a large `GPU~` means the GPU is the limit.
+- `frame_ms` of frame N+1 is frame N's delivered time (the newest frame reports its callback span).
+- `gk-ctl profile top` sorts zones by `work_ms` (inclusive time minus the waits inside) and flags the wait zone with
+  `"wait":true`; `gk-prof summary` adds `work_total_ns`.
 
-<!-- pending: vsync-wait -->
-With `vsync-wait` merged, the wait moves to its own zone `host.present.wait` and the frame field `present_wait_ns`;
-`cpu_ms` becomes work only.
-<!-- /pending -->
+## Hardware counters
 
-<!-- pending: hw-counters -->
-With `hw-counters` merged, each frame also carries CPU hardware counters for the frame thread (cycles, instructions,
-branch and cache misses) on Linux and Android. Desktop Linux needs `kernel.perf_event_paranoid <= 2`; other platforms
-report them unavailable.
-<!-- /pending -->
+With the profiler on, each frame carries the frame thread's CPU counters (cycles, instructions, branch, L1d, last-level
+cache and dTLB misses) on Linux and Android; Windows and macOS report them unavailable. Desktop Linux needs
+`kernel.perf_event_paranoid <= 2`; a failure logs one `gk_hw` line and the game runs on.
+
+- Metrics for budgets and `gk-ctl expect`: `ipc`, `cycles`, `instructions`, `l1d_miss_pct`, `llc_miss`, `llc_miss_pct`,
+  `dtlb_miss`, `branch_miss_pct` and the rest in `docs/host.md` "Hardware counters". An unavailable counter is
+  unavailable, never 0, and the budget says why.
+- A `host.profiler.scope` on the frame thread also sums counters per call. Declare the items it processed for per-item
+  ratios: `var s = host.profiler.scope("game.ai"); s.items(units.len); defer s.end();`.
+- `host.profiler.memoryRegion("units", bytes)` (frame thread, up to 32) shows which cache level a table fits in.
+
+## Profiler window
+
+In the dev UI (View > Profiler, needs `-Dprofiler`): a frame-time graph (click to pin a frame), Work, Wait and `GPU~`,
+the hardware counter line, a per-thread timeline and a **call tree** of the selected thread (Total, Self and Calls per
+zone path; the present wait is a separate `(wait)` row). Capture 120 and Arm spike write the same `.gkprof` captures
+as `gk-ctl`. The dev tools' own cost shows under `frame.devtools`.
 
 ## The combat bench (GabKit's gate)
 

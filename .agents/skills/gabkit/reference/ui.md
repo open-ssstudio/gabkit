@@ -2,7 +2,7 @@
 
 Read this when you build or change a screen: `.ui.zon` sources, the bake, loading and drawing a screen, text, controls,
 motion, UI particles, tooltips, hot reload or the UI editor. The contract is `docs/ui-stack.md` (section 10 lists what
-is built); text is `docs/text.md`. A worked screen is recipe 7 in [recipes.md](recipes.md).
+is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](recipes.md).
 
 ## Pipeline
 
@@ -55,7 +55,13 @@ is built); text is `docs/text.md`. A worked screen is recipe 7 in [recipes.md](r
   need `.hover_and_wheel = true` in `host.app.Config`.
 - Text input is `gk_ui_controls.TextInput` (editing model, IME preedit, caret, password mask); single-line or
   `Config.multiline`.
-- Editor widgets: `tree_view`, `property_grid`, `menu_bar`, `splitter`, `color_picker`.
+- Editor widgets: `tree_view`, `property_grid`, `menu_bar`, `splitter`, `color_picker`, and floating windows
+  (`gk_ui_controls.window.Set`: up to 16 named windows with drag, resize, fold, close, opacity and a JSON layout; the
+  dev UI is built on it). `docs/ui-stack.md` "Window: floating windows".
+- Plots: `node.setRects(items)` draws a list of solid `draw.RectFill` rectangles (canvas pixels from the node's
+  top-left) as one command, clipped to the node, without a node per bar. The node **borrows** the slice: keep it alive,
+  and after changing the items call `setRects` again (it re-emits only that node's commands, no layout). Hot reload
+  does not carry a rect list.
 - Recipes: `host/tools/controls-demo.zig` (`cd host && zig build controls-demo -- --check`), `host/tools/dataviews-demo.zig`,
   `host/tools/editkit-demo.zig`.
 
