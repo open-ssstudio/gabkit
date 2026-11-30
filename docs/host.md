@@ -2491,7 +2491,8 @@ A drained ring's storage is reused for the next registration.
 | Field | Meaning |
 |---|---|
 | `frame_ns` | wall time from the previous frame's start: the delivered frame time |
-| `cpu_ns`, `ticks` | host and game work during the profiled frame (including the drawer's blocking waits) and how many ticks ran |
+| `cpu_ns`, `ticks` | CPU **work** of the profiled frame: the host and game callbacks minus `present_wait_ns`, so idle time until vsync never counts as cost (the panel and overlay call it Work); and how many ticks ran |
+| `present_wait_ns` | time the drawer blocked in the swapchain acquire (`SDL_WaitAndAcquireGPUSwapchainTexture`) and the presenting submit (`device.submitFenced`) until the display released a frame: idle time under vsync, in timeline zone `host.present.wait`. See below |
 | `setup_ns`, `prepare_ns`, `staging_ns`, `acquire_ns`, `encode_ns`, `submit_ns` | the drawer's stage times of the frame's last present (what `Frame.profile` gives, always on while the profiler is) |
 | `fence_wait_ns` | time the CPU blocked on a frame fence: large means GPU-bound. Exact |
 | `gpu_ns` | **approximate** GPU time, see below |
@@ -2511,6 +2512,19 @@ A drained ring's storage is reused for the next registration.
 
 `Stats` gained `instances`, `uploads`, `upload_bytes`, `texture_bytes_resident` and `atlas_pages` (defaults keep
 existing code compiling); `Drawer.residentBytes()` and `atlasPages()` read the last two.
+
+**The present wait.** With vsync on (SDL's default present mode, which the host does not change) a frame that finishes early
+blocks until the next refresh. Where it blocks depends on the driver and compositor: in the swapchain acquire (observed
+on Wayland, NVIDIA) or inside the submit that presents (observed on X11). The drawer wraps both calls in the zone
+`host.present.wait` and adds their time to `present_wait_ns`; `cpu_ns` is the frame's callback span minus that wait, and
+`frame_ns` is about `cpu_ns + present_wait_ns` plus the host loop outside the callbacks. SDL's submit cannot be split
+into command submission and presentation, so the submit-side wait zone includes SDL's command submission (normally tens
+of microseconds) as well as the present; the stage times `acquire_ns` and `submit_ns` still include the whole stage, wait
+included. `host.drawer.acquire` and `host.drawer.submit` stay around the wait, so their inclusive time contains it while
+their self time does not. `fence_wait_ns` is unrelated: it is the `gpu_sync` or slot-reuse fence wait. The Profiler tab
+shows `Work` and `Wait` and leaves the wait zone out of its top-zones table; `gk-ctl profile top` sorts by `work_ms` (a
+zone's inclusive time minus the present wait inside it) and flags the wait zone with `"wait":true`; `gk-prof summary`
+lists the zone last with `"wait":true`. A headless run, which presents to an offscreen swapchain, reports a wait near zero.
 
 **GPU time is approximate.** SDL's GPU API has no timestamp queries. The profiler arms a timestamp at each submit and
 takes it when it sees the fence signalled: either a non-blocking query at the start of the next present or the wait the
@@ -2593,21 +2607,21 @@ a key it did not ask to give up; horde sets `SDLK_F3`; the key is consumed while
 .p95, frames)` reduces a metric over the newest frames; `writeJson` is what `gk-ctl profile` prints.
 
 **`gk-ctl profile [N]`** (live control) returns `{"ok":true,"overlay":false,"gpu_sync":false,"total":N,"kept":N,
-"frames":[...oldest first, each with frame_ms, cpu_ms, gpu_ms, fence_wait_ms, ticks, stages_ms{...}, draws,
+"frames":[...oldest first, each with frame_ms, cpu_ms (work), gpu_ms, fence_wait_ms, present_wait_ms, ticks, stages_ms{...}, draws,
 vertices, quads, instances, material_switches, post_passes, light_passes, lights, lights_dropped, shadow_occluders_dropped,
 shadow_segments_dropped, light_contributors_skipped, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
-atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|gpu_ms:{avg,p95,
+atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|present_wait_ms|gpu_ms:{avg,p95,
 max}}}` for the newest `N` frames (default 30, at most 64). `profile show|hide|toggle|gpu-sync-on|gpu-sync-off`
 changes the overlay or the sync mode and returns the same reply. A build without the profiler replies `the profiler is
 not compiled in`. `profile top --frames N`, `profile zones` and `profile spikes` query the most expensive
-zones, timelines in the latest frame and delivered frames over 16.6 ms. See [agent-control.md](formats/agent-control.md).
+zones (each row has `total_ms`, `work_ms` without the present waits inside it, `calls`, and `wait` for the wait zone; rows are ordered by `work_ms`), timelines in the latest frame and delivered frames over 16.6 ms. See [agent-control.md](formats/agent-control.md).
 
 **Budgets in scripts.** `expect` takes a performance budget as well as node conditions:
 `.{ .expect = .{ .budget = .{ .metric = "frame_ms", .op = .lt, .value = 16.6 } } }`, `gk-ctl expect frame_ms '<' 16.6`,
 `gk-ctl expect draws '<=' 100 --frames 120 --agg max`. It reduces `metric` over the newest `frames` (default 60,
 at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`); a failure says
 `budget broken: draws avg over 2 frames is 6.500, expected < 6`. Metrics are the field names above in milliseconds
-or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
+or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms present_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
 draws material_switches post_passes light_passes lights lights_dropped shadow_occluders_dropped shadow_segments_dropped
 light_contributors_skipped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
 atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`). Use `scope:NAME` for a

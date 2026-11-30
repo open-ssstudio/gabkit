@@ -1,4 +1,4 @@
-# gk-prof capture format v2
+# gk-prof capture format v3
 
 `host/src/profile_capture.zig` defines the std-only capture codec and `host/tools/gk-prof.zig` reads it offline. The
 capture is a compact, little-endian binary stream. Integers marked `varint` use unsigned LEB128 (at most ten bytes for
@@ -10,7 +10,7 @@ have been finalized, followed by frames in capture order.
 | Offset | Size | Field |
 |---|---:|---|
 | 0 | 4 | magic `GKPF` |
-| 4 | 2 | format version, `2` |
+| 4 | 2 | format version, `3` (version `2` files still decode) |
 | 6 | 2 | flags, bit 0 indicates truncation |
 | 8 | 2 | thread-name count |
 | 10 | 2 | event-name count |
@@ -31,7 +31,7 @@ Exactly `frame_count` frames follow the tables:
 ```text
 varint frame_index
 varint frame_start_ns
-41 × varint counters, in the order below
+42 × varint counters (41 in a version 2 file), in the order below
 varint event_count
 event_count × Event
 ```
@@ -61,10 +61,13 @@ The ordered counters are:
 | 17 | `textures_created` | 36 | `gpu_sync` |
 | 18 | `texture_bytes_created` | 37 | `gpu_split` |
 | 38 | `shadow_occluders_dropped` | 39 | `shadow_segments_dropped` |
-| 40 | `light_contributors_skipped` | | |
+| 40 | `light_contributors_skipped` | 41 | `present_wait_ns` |
 
 `gpu_sync` and `gpu_split` are numeric status counters. Experimental per-pass measurements use ordinary zone names.
-The format starts at version 2. Readers reject all other versions.
+Version 3 added `present_wait_ns` (index 41), the time blocked in the swapchain acquire and the presenting submit
+(zone `host.present.wait`), and made `cpu_ns` exclude it. Readers accept versions 2 and 3 and reject others. A version 2
+file decodes with `present_wait_ns` zero, and its `cpu_ns` still includes the wait. `gk-prof summary` lists the wait
+zone after every cost zone in `zones_by_total` and `zones_by_self` and flags it with `"wait":true`.
 
 ## Events
 

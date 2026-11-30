@@ -176,11 +176,12 @@ pub const Tab = if (profiler.enabled) struct {
             return tab.plot[0..tab.plot_count];
         }
         const frame = &tab.snapshot.frame;
-        try write(screen, find(screen, "Selected"), "Frame {d}{s}   {d:.2} ms   CPU {d:.2} ms   GPU {d:.2} ms (est.)", .{
+        try write(screen, find(screen, "Selected"), "Frame {d}{s}   {d:.2} ms   Work {d:.2}   Wait {d:.2}   GPU~ {d:.2}", .{
             frame.index,
             if (tab.pinned) " pinned" else "",
             profiler.ms(frame.frame_ns),
             profiler.ms(frame.cpu_ns),
+            profiler.ms(frame.present_wait_ns),
             profiler.ms(frame.gpu_ns),
         });
         try write(screen, find(screen, "Counters"), "{d} ticks    {d} draws    {d} quads    {d} KiB uploaded    {d} zones dropped", .{
@@ -218,7 +219,8 @@ pub const Tab = if (profiler.enabled) struct {
     fn makeTimeline(tab: *Tab, screen: *ui.Screen, events: []const capture.Event) !void {
         tab.solid(lanes, background);
         var tracks: std.StaticBitSet(timeline.max_tracks) = .empty;
-        var end = tab.snapshot.frame.start_ns +| tab.snapshot.frame.cpu_ns;
+        // The callbacks' span: work plus the present wait.
+        var end = tab.snapshot.frame.start_ns +| tab.snapshot.frame.cpu_ns +| tab.snapshot.frame.present_wait_ns;
         const start = tab.snapshot.frame.start_ns;
         for (events) |e| {
             if (e.kind == .live_bytes or e.end_ns < start) continue;
@@ -274,8 +276,11 @@ pub const Tab = if (profiler.enabled) struct {
         var self_ns: [timeline.max_events]u64 = undefined;
         var order: [timeline.max_events]usize = undefined;
         capture.zoneSelfTimesInto(events, &self_ns, &order);
+        // The present wait is idle time until vsync, not cost: it stays out of the table (the Wait figure above shows it).
+        const wait_id = timeline.findName(profiler.present_wait_zone);
         for (events, 0..) |event, i| {
             if (event.kind != .zone) continue;
+            if (wait_id != null and event.name == wait_id.?) continue;
             const total = &totals[event.name];
             total.self +|= self_ns[i];
             total.total +|= event.end_ns -| event.start_ns;

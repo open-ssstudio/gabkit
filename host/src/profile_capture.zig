@@ -6,7 +6,15 @@ pub const counter_names = [_][]const u8{
     "atlas_pages",                "material_switches", "post_passes", "light_passes",  "lights",          "lights_dropped", "command_buffers", "submits",          "violations",               "presents",
     "allocs",                     "alloc_bytes",       "frees",       "free_bytes",    "alloc_violation", "zones_dropped",  "gpu_sync",        "gpu_split",        "shadow_occluders_dropped", "shadow_segments_dropped",
     "light_contributors_skipped",
+    "present_wait_ns",
 };
+
+/// Counters in a version 2 capture: the names before `present_wait_ns`. A v2 file reads with the later counters at zero.
+const v2_counter_count = counter_names.len - 1;
+
+/// The timeline zone around a blocking present call (swapchain acquire, presenting submit). Summaries list it last and
+/// flag it as a wait: it is idle time until the display releases a frame, not cost.
+pub const present_wait_zone = "host.present.wait";
 
 pub const max_file_bytes = 64 * 1024 * 1024;
 pub const max_tables_bytes = 16 + 256 * (2 + 64) + 512 * (2 + 240);
@@ -65,7 +73,9 @@ pub const Profile = struct {
 pub const FrameRange = struct { first: u64, last: u64 };
 
 const magic = "GKPF";
-const version: u16 = 2;
+/// Version 3 added the `present_wait_ns` counter and made `cpu_ns` exclude it. Version 2 files still decode.
+const version: u16 = 3;
+const min_version: u16 = 2;
 const fixed_header_len = 16;
 const min_event_len = 19; // kind/thread/depth, name, timestamps, value, and four counters
 
@@ -113,7 +123,9 @@ pub fn writeFrame(w: *std.Io.Writer, frame: Frame) std.Io.Writer.Error!void {
 pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     if (bytes.len < fixed_header_len or !std.mem.eql(u8, bytes[0..4], magic)) return error.CorruptData;
     var r: Reader = .{ .bytes = bytes, .pos = 4 };
-    if (try r.fixedInt(u16) != version) return error.VersionMismatch;
+    const file_version = try r.fixedInt(u16);
+    if (file_version < min_version or file_version > version) return error.VersionMismatch;
+    const file_counters: usize = if (file_version == 2) v2_counter_count else counter_names.len;
     const flags = try r.fixedInt(u16);
     if (flags & ~truncated_flag != 0) return error.CorruptData;
     const thread_count = try r.fixedInt(u16);
@@ -140,7 +152,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     }
 
     // Index, start, counters and event count each take at least one byte.
-    if (frame_count > r.remaining() / (3 + counter_names.len)) return error.CorruptData;
+    if (frame_count > r.remaining() / (3 + file_counters)) return error.CorruptData;
     const frames = try a.alloc(Frame, frame_count);
     errdefer a.free(frames);
     var parsed_frames: usize = 0;
@@ -148,7 +160,8 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     for (frames) |*frame| {
         frame.index = try r.varint();
         frame.start_ns = try r.varint();
-        for (&frame.counters) |*counter| counter.* = try r.varint();
+        frame.counters = @splat(0);
+        for (frame.counters[0..file_counters]) |*counter| counter.* = try r.varint();
         const event_count_u64 = try r.varint();
         const event_count = std.math.cast(usize, event_count_u64) orelse return error.CorruptData;
         if (event_count > r.remaining() / min_event_len) return error.CorruptData;
@@ -564,6 +577,8 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     const zones_by_self = try a.dupe(ZoneStat, zones.items);
     std.mem.sort(ZoneStat, zones_by_total, {}, zoneTotalLess);
     std.mem.sort(ZoneStat, zones_by_self, {}, zoneSelfLess);
+    waitLast(profile, zones_by_total);
+    waitLast(profile, zones_by_self);
 
     try w.writeAll("{\"ok\":true,\"command\":\"summary\",\"frame_count\":");
     try w.print("{d},\"truncated\":{},\"frame_range\":", .{ selected.items.len, profile.truncated });
@@ -611,6 +626,15 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     try w.writeAll("}\n");
 }
 
+/// Moves the present wait zone behind every cost zone, keeping the rest in order.
+fn waitLast(profile: *const Profile, zones: []ZoneStat) void {
+    for (zones, 0..) |zone, i| {
+        if (!std.mem.eql(u8, profile.names[zone.name], present_wait_zone)) continue;
+        std.mem.rotate(ZoneStat, zones[i..], 1);
+        return;
+    }
+}
+
 fn occurrenceLess(_: void, left: Occurrence, right: Occurrence) bool {
     if (left.name != right.name) return left.name < right.name;
     return left.frame < right.frame;
@@ -634,6 +658,7 @@ fn writeZoneRows(a: std.mem.Allocator, profile: *const Profile, samples: []const
         if (i != 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
         try writeJsonString(w, profile.names[zone.name]);
+        if (std.mem.eql(u8, profile.names[zone.name], present_wait_zone)) try w.writeAll(",\"wait\":true");
         try w.print(",\"inclusive_total_ns\":{d},\"self_total_ns\":{d},\"inclusive_p50_ns\":{d},\"inclusive_p95_ns\":{d},\"inclusive_max_ns\":{d},\"self_p50_ns\":{d},\"self_p95_ns\":{d},\"self_max_ns\":{d}}}", .{
             zone.total,
             zone.self,
@@ -978,9 +1003,62 @@ fn testProfile(allocator: std.mem.Allocator, duration: u64, uploads: u64, frame_
     return decode(allocator, encoded.written());
 }
 
-test "the capture format starts at version 2" {
-    var v1_header: [fixed_header_len]u8 = @splat(0);
-    @memcpy(v1_header[0..4], magic);
-    v1_header[4] = 1;
-    try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &v1_header));
+test "the capture format is version 3 and still reads version 2" {
+    var header: [fixed_header_len]u8 = @splat(0);
+    @memcpy(header[0..4], magic);
+    header[4] = 1;
+    try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
+    header[4] = version + 1;
+    try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
+
+    // A version 2 file: no tables, one frame of 41 counters (each its index + 1) and no events.
+    var v2: [fixed_header_len + 2 + v2_counter_count + 1]u8 = @splat(0);
+    @memcpy(v2[0..4], magic);
+    v2[4] = 2;
+    v2[12] = 1; // frame count
+    v2[fixed_header_len + 1] = 5; // start_ns, after the index byte
+    for (0..v2_counter_count) |i| v2[fixed_header_len + 2 + i] = @intCast(i + 1);
+    var old = try decode(std.testing.allocator, &v2);
+    defer old.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 2), old.frames[0].counters[counterIndex("cpu_ns")]);
+    try std.testing.expectEqual(@as(u64, v2_counter_count), old.frames[0].counters[counterIndex("light_contributors_skipped")]);
+    try std.testing.expectEqual(@as(u64, 0), old.frames[0].counters[counterIndex("present_wait_ns")]);
+
+    // A version 3 file round trips the new counter.
+    var counters: [counter_names.len]u64 = @splat(0);
+    counters[counterIndex("present_wait_ns")] = 14_500_000;
+    var encoded: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer encoded.deinit();
+    try writeHeader(&encoded.writer, &.{}, &.{}, 1);
+    try writeFrame(&encoded.writer, .{ .index = 0, .start_ns = 0, .counters = counters, .events = &.{} });
+    var current = try decode(std.testing.allocator, encoded.written());
+    defer current.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 14_500_000), current.frames[0].counters[counterIndex("present_wait_ns")]);
+}
+
+test "a summary lists the present wait zone last and flags it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{ present_wait_zone, "work" };
+    const counters: [counter_names.len]u64 = @splat(0);
+    const events = [_]Event{
+        .{ .start_ns = 1_000, .end_ns = 9_000, .name = 0 },
+        .{ .start_ns = 9_000, .end_ns = 9_500, .name = 1 },
+    };
+    var encoded: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&encoded.writer, &threads, &names, 1);
+    try writeFrame(&encoded.writer, .{ .index = 0, .start_ns = 1_000, .counters = counters, .events = &events });
+    const profile = try decode(a, encoded.written());
+    var out: std.Io.Writer.Allocating = .init(a);
+    try writeSummary(a, &profile, null, &out.writer);
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    for ([_][]const u8{ "zones_by_total", "zones_by_self" }) |key| {
+        const rows = json.object.get(key).?.array.items;
+        try std.testing.expectEqualStrings("work", rows[0].object.get("name").?.string);
+        try std.testing.expect(rows[0].object.get("wait") == null);
+        try std.testing.expectEqualStrings(present_wait_zone, rows[1].object.get("name").?.string);
+        try std.testing.expect(rows[1].object.get("wait").?.bool);
+    }
 }
