@@ -10,6 +10,8 @@ const lighting = @import("light.zig");
 pub const Device = dev.Device;
 pub const EnsureParams = hook.EnsureParams;
 pub const PayloadWriter = hook.PayloadWriter;
+pub const Error = hook.Error;
+pub const AcceptError = hook.AcceptError;
 pub const Payload = []align(16) const u8;
 pub const payloadAs = hook.payloadAs;
 pub const slot_count = hook.slot_count;
@@ -142,10 +144,10 @@ pub const PassParams = struct {
 pub const VTable = struct {
     tag: usize,
     /// CPU only. False is an intentional no-op. An error declines and counts as skipped.
-    accept: *const fn (*anyopaque, *const anyopaque, *const AcceptParams, PayloadWriter) anyerror!bool,
+    accept: *const fn (*anyopaque, *const anyopaque, *const AcceptParams, PayloadWriter) hook.AcceptError!bool,
     ensure: hook.EnsureFn,
     /// At a boundary, for each accepted entry. Cache resources by size and format.
-    resize: ?*const fn (*anyopaque, *const ResizeParams) anyerror!void = null,
+    resize: ?*const fn (*anyopaque, *const ResizeParams) hook.Error!void = null,
     /// May record copy/compute/render passes on auxiliary targets. Return null on failure.
     preLight: ?*const fn (*anyopaque, *const anyopaque, Payload, *const PreLightParams) ?PreLightResult = null,
     /// Encode in the provided pass with the module pipeline's blend. Return the draw count,

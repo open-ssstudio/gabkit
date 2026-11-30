@@ -158,16 +158,16 @@ pub const Mesh = struct {
     /// Validates the whole blob. `bytes` must outlive the `Mesh`; no alignment is required (everything is decoded
     /// with byte reads), but the pack hands the payload out 16-byte aligned.
     pub fn parse(bytes: []const u8) Error!Mesh {
-        if (bytes.len < f.header_size) return error.Truncated;
-        if (!std.mem.eql(u8, bytes[0..4], &f.magic)) return error.BadMagic;
+        if (bytes.len < f.header_size) return error.CorruptData;
+        if (!std.mem.eql(u8, bytes[0..4], &f.magic)) return error.CorruptData;
         // One arm per version; a version this reader does not know is an error, not a guess.
         const version = std.mem.readInt(u16, bytes[4..6], .little);
         const header_len: u32 = switch (version) {
             f.format_version => f.header_size,
             f.format_version_skin => f.header_size_v2,
-            else => return error.UnsupportedVersion,
+            else => return error.VersionMismatch,
         };
-        if (bytes.len < header_len) return error.Truncated;
+        if (bytes.len < header_len) return error.CorruptData;
         if (std.mem.readInt(u16, bytes[6..8], .little) != 0) return error.BadFlags;
         if (u32At(bytes, 8) != bytes.len or bytes.len > std.math.maxInt(u32)) return error.BadSize;
         var m: Mesh = .{
@@ -211,13 +211,13 @@ pub const Mesh = struct {
         for (sections[0 .. if (version == f.format_version) 5 else sections.len]) |s| {
             if (s.off != at) return error.BadOffset;
             at += @as(u64, s.count) * s.entry;
-            if (at > size) return error.Truncated;
+            if (at > size) return error.CorruptData;
         }
         if (m.strings_off != at) return error.BadOffset;
         at += m.strings_len;
-        if (at > size) return error.Truncated;
+        if (at > size) return error.CorruptData;
         if (m.data_off != f.alignUp(at)) return error.BadOffset;
-        if (m.data_off > size) return error.Truncated;
+        if (m.data_off > size) return error.CorruptData;
 
         try m.validateNodes();
         try m.validateMeshes();

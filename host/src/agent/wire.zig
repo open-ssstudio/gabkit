@@ -85,10 +85,10 @@ pub fn writeDiscovery(w: *std.Io.Writer, d: Discovery) std.Io.Writer.Error!void 
 }
 
 /// Results live in `arena`. An unsupported `.version` is an error too.
-pub fn parseDiscovery(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8) error{ OutOfMemory, ParseZon, UnsupportedVersion }!Discovery {
+pub fn parseDiscovery(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8) error{ OutOfMemory, ParseZon, VersionMismatch }!Discovery {
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const d = try std.zon.parse.fromSlice(Discovery, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = &diagnostics, .ignore_unknown_fields = true });
-    if (d.version != version) return error.UnsupportedVersion;
+    if (d.version != version) return error.VersionMismatch;
     return d;
 }
 
@@ -136,7 +136,7 @@ test "a discovery file round-trips and a future version is refused" {
     try std.testing.expectEqual(@as(u32, 77), d.pid);
     try std.testing.expectEqualStrings("GabKit example", d.name);
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", d.token);
-    try std.testing.expectError(error.UnsupportedVersion, parseDiscovery(std.testing.allocator, arena.allocator(), ".{ .version = 2, .port = 1, .token = \"x\", .pid = 1, .name = \"n\" }"));
+    try std.testing.expectError(error.VersionMismatch, parseDiscovery(std.testing.allocator, arena.allocator(), ".{ .version = 2, .port = 1, .token = \"x\", .pid = 1, .name = \"n\" }"));
     try std.testing.expectError(error.ParseZon, parseDiscovery(std.testing.allocator, arena.allocator(), ".{ .port = 1 }"));
 }
 

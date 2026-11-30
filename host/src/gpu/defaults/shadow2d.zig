@@ -58,7 +58,7 @@ pub const Shadow2d = struct {
         return hl.contributor(Shadow2d, self, settings, 0);
     }
 
-    pub fn ensure(self: *Shadow2d, p: *const hl.EnsureParams) !void {
+    pub fn ensure(self: *Shadow2d, p: *const hl.EnsureParams) hl.Error!void {
         if (self.atlas != null) return;
         self.atlas = try p.device.image(columns, max_lights, 1, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
     }
@@ -70,7 +70,7 @@ pub const Shadow2d = struct {
         self.dirty_rows = 0;
     }
 
-    pub fn accept(self: *Shadow2d, settings: *const Settings, p: *const hl.AcceptParams, out: hl.PayloadWriter) !bool {
+    pub fn accept(self: *Shadow2d, settings: *const Settings, p: *const hl.AcceptParams, out: hl.PayloadWriter) hl.AcceptError!bool {
         // Geometry and rasterization run in prepareCpu, before swapchain acquire.
         std.debug.assert(!Guard.frame_recording);
         if (p.point_count == 0 or settings.occluders.len == 0 or p.geometry.quality == .off) return false;
@@ -130,7 +130,11 @@ pub const Shadow2d = struct {
         };
         var points = p.points();
         for (self.pixels[0..self.rows], 0..) |*row, i| {
-            const point = points.next() orelse return error.ShadowPointOrder;
+            // The iterator yields `point_count` points and `rows` is at most that; a short one trims the rows rather than reading past it.
+            const point = points.next() orelse {
+                self.rows = @intCast(i);
+                break;
+            };
             var row_hash = hash;
             row_hash.update(std.mem.asBytes(&point.pos));
             row_hash.update(std.mem.asBytes(&point.radius));

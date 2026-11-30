@@ -71,10 +71,8 @@ pub const Filter = enum(u8) { linear = 0, nearest = 1 };
 pub const slot_srgb: u8 = 1 << 0;
 
 pub const Error = error{
-    Truncated,
-    BadMagic,
-    UnsupportedVersion,
-    BadHeader,
+    CorruptData,
+    VersionMismatch,
     BadSize,
     BadOffset,
     BadRange,

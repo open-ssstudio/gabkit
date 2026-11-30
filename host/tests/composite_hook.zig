@@ -82,19 +82,19 @@ const Spy = struct {
 
     pub const Settings = struct { id: u32 = 0 };
 
-    pub fn accept(self: *Spy, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *Spy, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) hp.AcceptError!bool {
         self.accepted += 1;
         self.seen_accept_look = p.look;
-        if (self.accept_error) return error.Injected;
+        if (self.accept_error) return error.OutOfMemory;
         if (!self.accept_ok) return false;
         try out.put(s.id);
         return true;
     }
 
-    pub fn ensure(self: *Spy, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Spy, p: *const hp.EnsureParams) hp.Error!void {
         self.ensured += 1;
         self.formats = p.formats;
-        if (self.fail_ensure) return error.Injected;
+        if (self.fail_ensure) return error.EffectFailed;
     }
 
     pub fn draw(self: *Spy, payload: []align(16) const u8, p: *const hp.CompositeParams) bool {
@@ -119,14 +119,14 @@ var other_ensured: u32 = 0;
 const Other = struct {
     pub const Settings = struct { id: u32 = 0 };
 
-    pub fn accept(self: *Other, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *Other, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) hp.AcceptError!bool {
         _ = self;
         _ = p;
         try out.put(s.id);
         return true;
     }
 
-    pub fn ensure(self: *Other, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Other, p: *const hp.EnsureParams) hp.Error!void {
         _ = self;
         _ = p;
         other_ensured += 1;
@@ -147,11 +147,11 @@ const Dirty = struct {
 
     pub const Settings = Reinhard.Settings;
 
-    pub fn accept(self: *Dirty, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *Dirty, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) hp.AcceptError!bool {
         return self.inner.accept(s, p, out);
     }
 
-    pub fn ensure(self: *Dirty, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Dirty, p: *const hp.EnsureParams) hp.Error!void {
         return self.inner.ensure(p);
     }
 
@@ -630,7 +630,7 @@ test "a failing ensure never fails a frame: the frame falls back and is counted"
     const settings: Spy.Settings = .{};
     var params = plain_params;
     params.composite = spy.composite(&settings);
-    try std.testing.expectError(error.Injected, rig.prepare(params.composite.?));
+    try std.testing.expectError(error.EffectFailed, rig.prepare(params.composite.?));
     try std.testing.expectEqual(@as(u32, 1), spy.ensured);
     const stats = try rig.frame(scene, params, rig.pixels);
     try std.testing.expectEqualSlices(u8, baseline, rig.pixels);

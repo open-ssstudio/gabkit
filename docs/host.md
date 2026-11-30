@@ -1812,6 +1812,8 @@ pixel-art upscale (G3-1 did this: [3D scenes](#3d-scenes)).
 
 ### Post-processing hooks
 
+Hook functions fail with two closed error sets, never `anyerror`: `accept` with `hook.AcceptError` (`error{OutOfMemory}`, the payload write) and `ensure`, `resize`, format `notify` and an external layer's `reserve`, `prepare`, `draw` with `hook.Error` (the GPU creation and submission names, `EffectUnavailable`, `EffectFailed`; `hook.narrow(err)` maps any other name onto `EffectFailed` and logs it once). The names are listed in `host/src/gpu/hook.zig`.
+
 A game or a module (like `gk_env3d`) adds fullscreen passes to the post chain without the renderer importing it: `PostParams.effects` lists
 `gpu.PostEffect`s (`{ owner, settings, tag, vtable, stage, order }`). Nothing is added to the renderer for an effect; an empty list (the default) adds no pass, no
 target, no digest value, and the frame is byte for byte what it was. The renderer's own bloom and depth of field are effects of this API too (below), and a game

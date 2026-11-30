@@ -941,7 +941,7 @@ const Reblend = struct {
     var inner: gpu.ExternalLayer = undefined;
     var blend: u32 = 0;
 
-    fn prepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, mask: u32) anyerror!void {
+    fn prepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, mask: u32) gpu.hook.Error!void {
         const state: *efk.render.State = @ptrCast(@alignCast(owner));
         // Record, patch, then upload: `Manager.prepare` would create the pipelines of the original blends.
         var frame: c.gk_efk_frame = undefined;
@@ -950,13 +950,13 @@ const Reblend = struct {
         try state.upload(state.manager.?, cmd, &frame, true);
     }
 
-    fn draw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+    fn draw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, format: sdl.SDL_GPUTextureFormat) gpu.hook.Error!u32 {
         return inner.vtable.draw(owner, cmd, pass, layer, format);
     }
 
     fn finish(_: *anyopaque, _: bool) void {}
 
-    fn reserve(_: *anyopaque) anyerror!void {}
+    fn reserve(_: *anyopaque) gpu.hook.Error!void {}
 
     const vtable: gpu.ExternalLayer.VTable = .{ .reserve = reserve, .prepare = prepare, .finish = finish, .draw = draw };
 };
@@ -994,14 +994,14 @@ const Failing = struct {
     var token: u8 = 0;
     var fail = true;
 
-    fn prepare(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: u32) anyerror!void {
-        if (fail) return error.Injected;
+    fn prepare(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: u32) gpu.hook.Error!void {
+        if (fail) return error.EffectFailed;
     }
     fn finish(_: *anyopaque, _: bool) void {}
-    fn draw(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: *sdl.SDL_GPURenderPass, _: u5, _: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+    fn draw(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: *sdl.SDL_GPURenderPass, _: u5, _: sdl.SDL_GPUTextureFormat) gpu.hook.Error!u32 {
         return 0;
     }
-    fn reserve(_: *anyopaque) anyerror!void {}
+    fn reserve(_: *anyopaque) gpu.hook.Error!void {}
     const vtable: gpu.ExternalLayer.VTable = .{ .reserve = reserve, .prepare = prepare, .finish = finish, .draw = draw };
     fn layer() gpu.ExternalLayer {
         return .{ .owner = &token, .vtable = &vtable };
@@ -1021,7 +1021,7 @@ fn litModelFrame(failing_first: bool, pixels: *[size * size * 4]u8) !void {
     if (failing_first) {
         // The frame fails after the effects recorded their model buffer and texture uploads: that command buffer is cancelled.
         Failing.fail = true;
-        try std.testing.expectError(error.Injected, rig.render(&.{ fx, .{ .external = Failing.layer() } }, dark));
+        try std.testing.expectError(error.EffectFailed, rig.render(&.{ fx, .{ .external = Failing.layer() } }, dark));
         Failing.fail = false;
     }
     try rig.render(&.{fx}, dark);

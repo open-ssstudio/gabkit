@@ -28,7 +28,62 @@ pub const EnsureParams = struct {
     formats: [slot_count]sdl.SDL_GPUTextureFormat,
 };
 
-pub const EnsureFn = *const fn (owner: *anyopaque, p: *const EnsureParams) anyerror!void;
+/// What a hook function that builds or records GPU work (`ensure`, `resize`, a format `notify`, an external layer's `reserve`, `prepare`,
+/// `draw`) may fail with: the names the device and pipeline helpers raise, and the two a module uses for its own refusals. A module whose
+/// helpers raise other names narrows them with `narrow` at its vtable function, so the renderer sees one closed vocabulary.
+pub const Error = error{
+    OutOfMemory,
+    DeviceLost,
+    GpuUnavailable,
+    GpuProperties,
+    GpuCommand,
+    GpuSubmit,
+    GpuWait,
+    BufferCreation,
+    TextureCreation,
+    SamplerCreation,
+    ShaderCreation,
+    PipelineCreation,
+    TransferCreation,
+    TransferMap,
+    /// The effect cannot run on this drawer or device (wrong drawer, headless, a missing device feature, called at the wrong time).
+    EffectUnavailable,
+    /// The effect's own GPU work or state failed in a way the names above do not cover.
+    EffectFailed,
+};
+
+/// What `accept` may fail with: its only fallible step is `PayloadWriter.put`, which grows the frame's record.
+pub const AcceptError = error{OutOfMemory};
+
+fn inError(comptime name: []const u8) bool {
+    inline for (@typeInfo(Error).error_set.error_names.?) |n| {
+        if (comptime std.mem.eql(u8, n, name)) return true;
+    }
+    return false;
+}
+
+/// `err` as a hook `Error`: a name `Error` has stays itself; any other becomes `EffectFailed`, and the name is logged the first time so the
+/// detail is not lost. Takes a value of any error set but `anyerror`.
+pub fn narrow(err: anytype) Error {
+    const E = @TypeOf(err);
+    const names = comptime @typeInfo(E).error_set.error_names orelse @compileError("narrow needs a known error set, not anyerror");
+    inline for (names) |n| {
+        if (err == @field(E, n)) {
+            if (comptime inError(n)) return @field(Error, n);
+            const Once = struct {
+                var logged: bool = false;
+            };
+            if (!Once.logged) {
+                Once.logged = true;
+                std.log.warn("hook: error.{s} reported as EffectFailed", .{n});
+            }
+            return error.EffectFailed;
+        }
+    }
+    unreachable;
+}
+
+pub const EnsureFn = *const fn (owner: *anyopaque, p: *const EnsureParams) Error!void;
 
 /// What a `FormatListener` is told when the renderer's format slots change (`Drawer.addFormatListener`).
 ///
@@ -71,7 +126,7 @@ pub const FormatChange = struct {
 /// truth, and nothing depends on a listener to be correct; it only moves the pipeline creation out of the first frame that needs it.
 /// A `notify` that returns an error is logged once per owner and format set; the listener's `previous` stays what it was, so the next change reports
 /// the slots of the failed one again (`changed` includes them). A `notify` may remove itself or another listener (not called again); adding is refused.
-pub const FormatNotifyFn = *const fn (owner: *anyopaque, p: *const FormatChange) anyerror!void;
+pub const FormatNotifyFn = *const fn (owner: *anyopaque, p: *const FormatChange) Error!void;
 
 pub const FormatListener = struct {
     owner: *anyopaque,
@@ -100,7 +155,7 @@ pub const PayloadWriter = struct {
     }
 
     /// Appends `value` (any type of alignment up to 16).
-    pub fn put(w: PayloadWriter, value: anytype) !void {
+    pub fn put(w: PayloadWriter, value: anytype) AcceptError!void {
         const T = @TypeOf(value);
         comptime std.debug.assert(@alignOf(T) <= 16);
         const padded = std.mem.alignForward(usize, @sizeOf(T), 16);
@@ -169,7 +224,7 @@ fn thunk(comptime M: type, comptime Fn: type, comptime f: anytype) *const Fn {
         if (Adapted(M, want.?) != have.?)
             @compileError(@typeName(M) ++ ": a parameter is " ++ @typeName(have.?) ++ ", the hook wants " ++ @typeName(Adapted(M, want.?)));
     }
-    // An error union with the hook's payload is accepted whatever its error set (`!bool` for `anyerror!bool`: it coerces).
+    // An error union with the hook's payload is accepted whatever its error set: the thunk's own set coerces a narrower one and a wider one is a compile error.
     const same_return = given.return_type.? == R or (@typeInfo(R) == .error_union and @typeInfo(given.return_type.?) == .error_union and
         @typeInfo(R).error_union.payload == @typeInfo(given.return_type.?).error_union.payload);
     if (!same_return) @compileError(@typeName(M) ++ ": the return type is " ++ @typeName(given.return_type.?) ++ ", the hook wants " ++ @typeName(R));
@@ -252,13 +307,13 @@ test "sorted by stage, then order, then position" {
 test "vtableOf adapts the owner and the settings, and checks the declarations" {
     const V = struct {
         tag: usize,
-        run: *const fn (owner: *anyopaque, settings: *const anyopaque, n: u32) anyerror!bool,
+        run: *const fn (owner: *anyopaque, settings: *const anyopaque, n: u32) Error!bool,
         extra: ?*const fn (owner: *anyopaque) void = null,
     };
     const M = struct {
         calls: u32 = 0,
         pub const Settings = struct { k: u32 };
-        pub fn run(m: *@This(), s: *const Settings, n: u32) anyerror!bool {
+        pub fn run(m: *@This(), s: *const Settings, n: u32) Error!bool {
             m.calls += n + s.k;
             return true;
         }

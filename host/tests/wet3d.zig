@@ -343,7 +343,7 @@ const Probe = struct {
 
     const Settings = struct { depth: bool = false, ask: bool = true };
 
-    fn accept(_: *anyopaque, settings: *const anyopaque, _: *const hooks.SceneParams, out: hooks.PayloadWriter) anyerror!?hooks.Needs {
+    fn accept(_: *anyopaque, settings: *const anyopaque, _: *const hooks.SceneParams, out: hooks.PayloadWriter) gpu.hook.AcceptError!?hooks.Needs {
         const s: *const Settings = @ptrCast(@alignCast(settings));
         try out.put(@as(u32, 7));
         return .{
@@ -352,7 +352,7 @@ const Probe = struct {
         };
     }
 
-    fn ensure(_: *anyopaque, _: *const hooks.EnsureParams) anyerror!void {}
+    fn ensure(_: *anyopaque, _: *const hooks.EnsureParams) gpu.hook.Error!void {}
 
     fn draw(owner: *anyopaque, _: []align(16) const u8, p: *const hooks.PassParams) void {
         const pr: *Probe = @ptrCast(@alignCast(owner));
@@ -460,12 +460,12 @@ const PhasePaint = struct {
     const Settings = struct {};
     const settings_tag = hooks.typeTag(Settings);
 
-    fn accept(_: *anyopaque, _: *const anyopaque, _: *const hooks.SceneParams, out: hooks.PayloadWriter) anyerror!?hooks.Needs {
+    fn accept(_: *anyopaque, _: *const anyopaque, _: *const hooks.SceneParams, out: hooks.PayloadWriter) gpu.hook.AcceptError!?hooks.Needs {
         try out.put(@as(u32, 1));
         return .{};
     }
 
-    fn ensure(owner: *anyopaque, p: *const hooks.EnsureParams) anyerror!void {
+    fn ensure(owner: *anyopaque, p: *const hooks.EnsureParams) gpu.hook.Error!void {
         const paint: *PhasePaint = @ptrCast(@alignCast(owner));
         var vs: ?*sdl.SDL_GPUShader = null;
         var fs: ?*sdl.SDL_GPUShader = null;

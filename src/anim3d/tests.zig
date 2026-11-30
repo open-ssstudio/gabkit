@@ -544,7 +544,7 @@ test "bad layers and bad containers are errors" {
     try std.testing.expectError(error.BadArgument, anim3d.Instance.init(a, &rig, 3, .{}));
     try std.testing.expectError(error.BadArgument, anim3d.Instance.init(a, &rig, 0, .{ .max_layers = 0 }));
 
-    try std.testing.expectError(error.Truncated, anim3d.Rig.load(a, bytes[0..10]));
+    try std.testing.expectError(error.CorruptData, anim3d.Rig.load(a, bytes[0..10]));
     // A well-formed container whose skeleton payload is not an ozz archive.
     const junk = try gkan.build(a, .{ .skeletons = &.{.{
         .skin = 0,
