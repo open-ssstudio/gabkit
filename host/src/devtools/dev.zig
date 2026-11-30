@@ -11,6 +11,7 @@ pub const console = @import("console.zig");
 pub const logs = @import("log.zig");
 pub const windows = @import("windows.zig");
 pub const tune = @import("tune.zig");
+const build_status = @import("build_status.zig");
 const overrides = @import("overrides.zig");
 
 pub const enabled = @import("host_options").agent_control;
@@ -102,6 +103,8 @@ pub const Dev = if (enabled) struct {
     build_detail_len: u8 = 0,
     /// Bumped by every `setBuildStatus`, so the toolbar knows to rewrite its label.
     build_revision: u32 = 0,
+    /// Reads the watcher's `.gk-dev/status.zon` (`GK_DEV_STATUS`) into the build slot; idle when the game runs without it.
+    build_poll: build_status.Poller = .{},
 
     /// Call before the first game registration. An attach without game rows initializes the default capacity.
     pub fn init(dev: *Dev, allocator: std.mem.Allocator, options: Options) !void {
@@ -149,6 +152,35 @@ pub const Dev = if (enabled) struct {
         dev.explicit_path = ctx.tune_file != null;
         dev.commands.ring.clock = ticks;
         host.agent.control.setLogSink(sinkLine);
+        if (std.c.getenv(build_status.env_name)) |path| dev.build_poll.start(dir(), std.mem.span(path));
+    }
+
+    /// Feeds the toolbar's build slot from the watcher's status file, at most four times a second, and logs a finished
+    /// build's result (a failure at error level, under `build`). A file that is missing or unreadable changes nothing.
+    fn pollBuildStatus(dev: *Dev, now_ns: u64) void {
+        switch (dev.build_poll.poll(io, now_ns)) {
+            .idle => {},
+            .malformed => |why| {
+                var line: [160]u8 = undefined;
+                dev.commands.logAs(.warn, .build, std.fmt.bufPrint(&line, "{s}: {s}; the build slot keeps its last value", .{ build_status.env_name, why }) catch build_status.env_name);
+            },
+            .update => |u| {
+                const state: BuildState = switch (u.state) {
+                    .building => .building,
+                    .ok => .ok,
+                    .failed => .failed,
+                };
+                const changed = dev.build_number != u.number or dev.build_state != state;
+                dev.setBuildStatus(u.number, state, u.text);
+                if (!changed or state == .building) return;
+                var line: [build_status.text_bytes + 32]u8 = undefined;
+                if (state == .ok) {
+                    dev.commands.logAs(.info, .build, std.fmt.bufPrint(&line, "build {d} ok", .{u.number}) catch "build ok");
+                } else {
+                    dev.commands.logAs(.@"error", .build, std.fmt.bufPrint(&line, "build {d} failed: {s}", .{ u.number, u.text }) catch "build failed");
+                }
+            },
+        }
     }
 
     fn layoutPath(dev: *const Dev, buffer: []u8) ?[]const u8 {
@@ -412,6 +444,7 @@ pub const Dev = if (enabled) struct {
     pub fn boundary(dev: *Dev, ctx: *host.app.Context, dt: f32) !void {
         dev.skip_grave_text = false;
         sink_inbox.drain(&dev.commands.ring);
+        dev.pollBuildStatus(sdl.SDL_GetTicksNS());
         if (!dev.layout_loaded) dev.loadLayout();
         dev.discoverAudio(ctx);
         if (dev.watch == null) {
@@ -567,4 +600,61 @@ test "devtools app quality callback fires on a real change only and the tier sta
     dev.setQuality(200);
     try std.testing.expectEqual(@as(u8, quality_levels - 1), dev.quality_tier);
     try std.testing.expectEqual(@as(u32, 2), probe.calls);
+}
+
+test "devtools app build slot follows the watcher's status file and logs a failure once" {
+    if (!enabled) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tio = std.testing.io;
+    var dev: Dev = .{};
+    dev.build_poll.start(tmp.dir, "status.zon");
+    var now: u64 = 0;
+    const step = build_status.poll_interval_ns;
+    dev.pollBuildStatus(now); // no file yet
+    try std.testing.expectEqual(BuildState.none, dev.build_state);
+    try std.testing.expectEqual(@as(usize, 0), dev.commands.ring.len());
+
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = 4, .ok = false, .errors = .{ .{ .file = \"src/a.zig\", .line = 7, .column = 1, .message = \"boom\" } }, .building = false }\n" });
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(@as(u32, 4), dev.build_number);
+    try std.testing.expectEqual(BuildState.failed, dev.build_state);
+    try std.testing.expectEqualStrings("src/a.zig:7: boom", dev.build_detail[0..dev.build_detail_len]);
+    try std.testing.expectEqual(@as(usize, 1), dev.commands.ring.len());
+    const entry = dev.commands.ring.newest(0).?;
+    try std.testing.expectEqual(logs.Severity.@"error", entry.severity);
+    try std.testing.expectEqual(logs.Category.build, entry.category);
+    try std.testing.expectEqualStrings("build 4 failed: src/a.zig:7: boom", entry.text());
+
+    // A rebuild in flight shows the next number and logs nothing.
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = 4, .ok = false, .errors = .{ .{ .file = \"src/a.zig\", .line = 7, .column = 1, .message = \"boom\" } }, .building = true }\n" });
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(@as(u32, 5), dev.build_number);
+    try std.testing.expectEqual(BuildState.building, dev.build_state);
+    try std.testing.expectEqual(@as(usize, 1), dev.commands.ring.len());
+
+    // A malformed file leaves the slot as it was and warns once.
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = " });
+    dev.pollBuildStatus(now);
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = 99999" });
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(@as(u32, 5), dev.build_number);
+    try std.testing.expectEqual(BuildState.building, dev.build_state);
+    try std.testing.expectEqual(@as(usize, 2), dev.commands.ring.len());
+    try std.testing.expectEqual(logs.Severity.warn, dev.commands.ring.newest(0).?.severity);
+
+    // The next good file is read again; a removed one changes nothing.
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = 5, .ok = true, .errors = .{}, .building = false }\n" });
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(BuildState.ok, dev.build_state);
+    try std.testing.expectEqualStrings("build 5 ok", dev.commands.ring.newest(0).?.text());
+    now += step;
+    try tmp.dir.deleteFile(tio, "status.zon");
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(BuildState.ok, dev.build_state);
 }
