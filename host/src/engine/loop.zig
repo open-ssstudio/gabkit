@@ -28,8 +28,8 @@ const Frame = frame_mod.Frame;
 const Hasher = @import("gk_hash").Fnv64;
 const hashValue = @import("gk_hash").hashValue;
 
-/// What `Ctx.seed` is for a headless run that gives none. A windowed run with no `--gk-seed` and no script takes a
-/// fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
+/// What `Ctx.seed` is for a run that gives none. Only a release build that nothing drives (no `--gk-seed`, no script, no
+/// `--gk-record`) takes a fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
 pub const default_seed: u64 = 0;
 
 pub const SetupOptions = struct {
@@ -85,8 +85,6 @@ pub fn Loop(comptime Game: type) type {
             ctx.host = hc;
             ctx.args = args;
             self.app.seed_entropy = options.entropy;
-            // Somebody is there to look and resume only under live control that no script drives.
-            if (hc) |h| self.app.pause_on_error = h.agent.listening() and !h.agent.has_script;
             if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
             errdefer self.teardownPlugins();
             for (self.app.plugins()) |*entry| {
@@ -132,6 +130,8 @@ pub fn Loop(comptime Game: type) type {
         fn syncHold(self: *Self, hc: ?*host.app.Context) void {
             if (self.app.failure == null) return;
             const h = hc orelse return;
+            // A live `run` started while a failure is held cannot pass across it.
+            _ = h.agent.failLiveScript(self.app.failureText());
             const time = h.agent.liveTime() orelse return;
             if (!time.paused) self.app.resumeRun();
         }
@@ -143,7 +143,7 @@ pub fn Loop(comptime Game: type) type {
             const ctx = &app.ctx;
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.tick orelse continue;
-                try app.check(.tick, entry.name, hook(app, entry.state));
+                try app.checkAs(.tick, entry.name, entry.id, hook(app, entry.state));
                 if (app.failure != null) return;
             }
             {
@@ -171,10 +171,11 @@ pub fn Loop(comptime Game: type) type {
             return hasher.final();
         }
 
-        /// The hook that failed, when it is `hook` of `who`: a held failure is not retried every frame.
-        fn failedHere(app: *const App, hook: Hook, who: []const u8) bool {
+        /// The hook that failed, when it is `hook` of plugin `id` (null: the game): a held failure is not retried every
+        /// frame.
+        fn failedHere(app: *const App, hook: Hook, id: ?*const anyopaque) bool {
             const failure = app.failure orelse return false;
-            return failure.hook == hook and std.mem.eql(u8, failure.who, who);
+            return failure.hook == hook and failure.id == id;
         }
 
         /// One frame. While a failure is held the `frame` hooks and the game's `frame` are skipped, but `draw`
@@ -187,7 +188,7 @@ pub fn Loop(comptime Game: type) type {
             if (app.failure == null) {
                 for (app.plugins()) |*entry| {
                     const hook = entry.hooks.frame orelse continue;
-                    try app.check(.frame, entry.name, hook(app, entry.state));
+                    try app.checkAs(.frame, entry.name, entry.id, hook(app, entry.state));
                     if (app.failure != null) break;
                 }
             }
@@ -199,22 +200,25 @@ pub fn Loop(comptime Game: type) type {
             var f = self.storage.frame(ctx, alpha, size);
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.draw orelse continue;
-                if (failedHere(app, .draw, entry.name)) continue;
+                if (failedHere(app, .draw, entry.id)) continue;
                 const mark = f.mark();
-                try app.check(.draw, entry.name, hook(&f, entry.state));
-                if (failedHere(app, .draw, entry.name)) f.rewind(mark);
+                const r = hook(&f, entry.state);
+                // A draw hook that failed leaves out whatever it pushed, whichever failure is held.
+                if (r) |_| {} else |_| f.rewind(mark);
+                try app.checkAs(.draw, entry.name, entry.id, r);
             }
-            if (@hasDecl(Game, "draw") and !failedHere(app, .draw, "game")) {
+            if (@hasDecl(Game, "draw") and !failedHere(app, .draw, null)) {
                 const zone = host.profiler.zone("engine.draw.game");
                 defer zone.end();
                 const mark = f.mark();
-                try app.check(.draw, "game", Game.draw(&self.world, &f));
-                if (failedHere(app, .draw, "game")) f.rewind(mark);
+                const r = Game.draw(&self.world, &f);
+                if (r) |_| {} else |_| f.rewind(mark);
+                try app.check(.draw, "game", r);
             }
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
-                if (failedHere(app, .present, entry.name)) continue;
-                try app.check(.present, entry.name, hook(&f, entry.state));
+                if (failedHere(app, .present, entry.id)) continue;
+                try app.checkAs(.present, entry.name, entry.id, hook(&f, entry.state));
             }
         }
 
@@ -223,7 +227,7 @@ pub fn Loop(comptime Game: type) type {
             if (app.failure != null and !isLifecycle(ev)) return;
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.event orelse continue;
-                try app.check(.event, entry.name, hook(app, entry.state, ev));
+                try app.checkAs(.event, entry.name, entry.id, hook(app, entry.state, ev));
             }
             if (@hasDecl(Game, "event")) {
                 const zone = host.profiler.zone("engine.event.game");
@@ -236,9 +240,14 @@ pub fn Loop(comptime Game: type) type {
 
         pub fn init(self: *Self, hc: *host.app.Context, args: [][*c]u8) !void {
             const dt = 1 / @as(f32, @floatFromInt(hc.agent.fixed_hz orelse config.hz));
-            const entropy = hc.agent_seed == null;
-            const seed = hc.agent_seed orelse entropySeed();
-            if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed=%llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
+            // The OS seed is for a release build nobody drives; anything driven (a script, a recording, a given seed) or
+            // any dev build is reproducible by default.
+            const driven = hc.agent.has_script or hc.agent.recorder != null;
+            const entropy = hc.agent_seed == null and !host.devtools.enabled and !driven;
+            const seed = hc.agent_seed orelse if (entropy) entropySeed() else default_seed;
+            // `--gk-record` saves the seed it ran with.
+            hc.agent.seed = seed;
+            if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
             try self.setup(hc.gpa, hc, args, .{ .seed = seed, .dt = dt, .entropy = entropy });
         }
 

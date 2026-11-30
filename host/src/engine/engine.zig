@@ -1,5 +1,6 @@
 //! `host.engine`: the App and plugin contract. See docs/engine.md.
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("../../root.zig");
 const app_mod = @import("app.zig");
 const defaults_mod = @import("defaults.zig");
@@ -45,8 +46,9 @@ pub fn main(comptime Game: type, init: std.process.Init) !void {
 }
 
 /// Exports the SDL callbacks for a mobile build (the analogue of `host.app.Callbacks(Game).exportMobile`):
-/// `comptime { engine.exportMobile(Game); }` in the game's root file.
+/// `comptime { engine.exportMobile(Game); }` in the game's root file; it exports nothing on desktop, so it needs no guard.
 pub fn exportMobile(comptime Game: type) void {
+    if (!(builtin.abi.isAndroid() or builtin.os.tag == .ios)) return;
     host.app.Callbacks(Loop(Game)).exportMobile();
 }
 

@@ -378,6 +378,15 @@ pub const Agent = struct {
         a.push_sink = sink;
     }
 
+    /// A hook of the game failed while a live `run` script was running: the script fails with `text` as its reason, so
+    /// the client's reply is `ok:false`. False when no live script is running (nothing changes then).
+    pub fn failLiveScript(a: *Agent, text: []const u8) bool {
+        if (!a.script_live or !a.has_script or a.status != .running) return false;
+        a.kind = "hook";
+        a.fail("{s}", .{text});
+        return true;
+    }
+
     pub fn exitCode(a: *const Agent) u8 {
         return if (a.exit_failed) exit_script_failed else 0;
     }

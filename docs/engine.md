@@ -26,26 +26,28 @@ pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 ```
 
 - `config` is `host.app.Config` itself and must be a `const` (the host reads it at comptime). The seed is `--gk-seed`
-  or the script's `.seed`; with neither, the engine takes one from the OS, logs it (`pass --gk-seed=N to repeat`) and
-  reports it in `gk-ctl get engine` (`seed_source`): `ctx.seed`. Headless runs default to `engine.default_seed` (0).
+  or the script's `.seed`; with neither it is `engine.default_seed` (0). Only a release build that nothing drives (no
+  seed, no script, no `--gk-record`) takes one from the OS: it logs it (`pass --gk-seed N to repeat this run`) and
+  reports it in `gk-ctl get engine` (`seed_source`). The seed in use is written back to the agent, so `--gk-record`
+  always saves `.seed`: `ctx.seed`.
 - `pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }` (optional) sizes the frame's lists; see Frame.
-- A mobile build exports the SDL callbacks with `comptime { engine.exportMobile(Game); }`, so it never names
+- A mobile build exports the SDL callbacks with `comptime { engine.exportMobile(Game); }` (it exports nothing on desktop, so it needs no guard), so it never names
   `Callbacks`.
-- The World is any struct with a default for every field. `Loop(Game)` holds it, in memory the host's state owns;
+- The World is any struct with a default for every field. The engine's loop holds it, in memory the host's state owns;
   `start` runs on the freshly defaulted World.
 - `tick` runs `Config.hz` times a second with the host's catch-up, pause and time-scale rules (`host/src/app.zig`
   `advance` is unchanged and drives `Loop` through its `Callbacks` contract). Nothing is scheduled: the game calls
   its own functions in the order it writes them.
-- `engine.main(Game, init)` is `Callbacks(Loop(Game)).run`, with the exit code handled as in `example/agent.zig`.
+- `engine.main(Game, init)` runs the host's `Callbacks` over the engine's loop, with the exit code handled as in `example/agent.zig`.
 
 ## Ctx
 
 `ctx.seed`, `ctx.dt` (fixed tick seconds), `ctx.ticks` (completed; inside a tick, its index), `ctx.time` (`ticks * dt`),
 `ctx.alpha` (valid in `frame`), `ctx.args` (argv after the host's `--gk-*` flags), `ctx.host` (`?*host.app.Context`,
 null when stepping without a window), `ctx.get(Plugin)` (a plugin's `State`; a plugin that was not added panics),
-`ctx.quit()`, and `ctx.rng(.stream)`: a `gk.Rng` seeded from the run seed and the stream name (FNV-1a of the seed
-over the seed bytes and the name together). It returns a fresh generator; keep it in the World, where its state
-belongs.
+`ctx.quit()`, and `ctx.rng(.stream)`: a `gk.Rng` seeded `ctx.seed ^ fnv64(@tagName(stream))` (GabKit's FNV-1a 64, GKIT-D42), so
+the same seed and name give the same sequence and different names are independent. It returns a fresh generator; keep
+it in the World, where its state belongs.
 
 ## Plugins
 
@@ -88,7 +90,7 @@ the App owns and is freed after the plugin's `deinit`. Without a `State`, hooks 
 A hook returns `!void`. Failures of `start` and `ready` fail the launch. For the running hooks (`tick`, `frame`, `draw`,
 `present`, `event`) the run depends on who is watching:
 
-- **Under live agent control without a script** (`--gk-listen`): the first failure is held in `app.failure` and the
+- **Under live agent control without a script** (`--gk-listen`; decided when the failure happens): the first failure is held in `app.failure` and the
   agent's own pause state is set, so ticking stops and `gk-ctl hello` says `paused` and names the failure.
   `gk-ctl resume` clears the failure and runs on with the World as it is; there is no separate resume command. `gk-ctl
   get engine` reports `paused` and the failure (`docs/formats/agent-control.md`). `gk-ctl step n` does not count a tick
@@ -100,9 +102,12 @@ A hook returns `!void`. Failures of `start` and `ready` fail the launch. For the
 - **Anywhere else** (`--gk-script`, no live control, headless, release): the error ends the run. It is logged first
   with the hook, the plugin and the error name (`engine: tick hook of game failed: Boom`) and the host exits with a
   failure code. A script run therefore fails on a failing hook even when it has no step that notices.
+- **A live `gk-ctl run` script** (started under `--gk-listen`) fails with the failure text, `step N (hook): tick hook of
+  game failed: Boom`, and the reply is `ok:false`; the game keeps running. A failure that is already held when the
+  script starts fails it the same way.
 
-`App.pause_on_error` (set by the Loop from the rule above) and `app.resumeRun()` are what the rules use; tests can
-set the first and call the second. Every failure line keeps the hook, the plugin and the error, whatever the name length.
+With a host window the rule is read from the agent at failure time. `App.pause_on_error` is the same choice for runs
+without a host (tests set it) and `app.resumeRun()` clears a held failure. Every failure line keeps the hook, the plugin and the error, whatever the name length.
 
 ## Default plugins
 
@@ -111,7 +116,7 @@ set the first and call the second. Every failure line keeps the hook, the plugin
 | Plugin | State and behaviour |
 |---|---|
 | `engine.render` | The `gpu.Drawer`. `present` calls `Drawer.present` on `f.display()` and then `agent.captureFrame`. A swapchain that is gone skips the frame; atlas exhaustion quits. Replaceable (`app.replace`) |
-| `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before, up to 8, and registers it with agent control (the top first); `detach(ctx, &screen)` |
+| `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before, up to 8, and registers it with agent control (the top first); `detach(ctx, &screen)`. The texture table and the screen must outlive their attachment (detach before freeing them) |
 | `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
 | `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).dev, ..)`); `ready` attaches. Empty without `-Dagent-control` |
@@ -155,7 +160,7 @@ try h.tick(600);                                           // stops early when t
 h.hash(); h.world(); h.ticks();                            // World hash (gk_hash.hashValue), *const World, ticks done
 ```
 
-That handle is the whole headless surface; the loop behind it is not public, and the `gk_world` machinery will sit
+That handle is the whole headless surface; the loop behind it is not public (`HeadlessOptions` is `.seed` and `.hz`: the tick rate, the game's `Config.hz` when null), and the `gk_world` machinery will sit
 behind the same handle. It is how `host/example/engine/game.zig` tests; `src/engine/headless_test.zig` reaches the
 loop for lifecycle, failure and frame tests.
 

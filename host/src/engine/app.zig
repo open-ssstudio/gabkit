@@ -8,7 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../../root.zig");
 const Rng = @import("gk_rng").Rng;
-const Fnv64 = @import("gk_hash").Fnv64;
+const fnv64 = @import("gk_hash").fnv64;
 const Frame = @import("frame.zig").Frame;
 
 pub const Event = host.app.Event;
@@ -22,7 +22,8 @@ pub const max_plugins = 32;
 pub const Hook = enum { start, ready, tick, frame, draw, present, event, deinit };
 
 /// Why the run is held: the hook that failed, the plugin or game that owned it, and the error.
-pub const Failure = struct { hook: Hook, who: [:0]const u8, err: anyerror };
+/// `id` is the plugin entry's id, null for the game.
+pub const Failure = struct { hook: Hook, who: [:0]const u8, err: anyerror, id: ?*const anyopaque = null };
 
 /// The state type of plugin `P`: its `State`, or `void`.
 pub fn StateOf(comptime P: type) type {
@@ -55,14 +56,11 @@ pub const Ctx = struct {
         return ctx.app.get(P) orelse @panic("engine: plugin not added: " ++ comptime pluginName(P));
     }
 
-    /// A generator for the named stream, seeded from the run seed: the same seed and name always give the same
-    /// sequence, and different names give independent sequences (FNV-1a over the seed bytes and the name). Keep the
-    /// result in the World, which is where its state belongs.
+    /// A generator for the named stream (GKIT-D42): seeded `ctx.seed ^ fnv64(@tagName(stream))`, so the same seed and
+    /// name always give the same sequence and different names give independent sequences. Keep the result in the
+    /// World, which is where its state belongs.
     pub fn rng(ctx: *const Ctx, comptime stream: anytype) Rng {
-        var h: Fnv64 = .{};
-        h.int(ctx.seed);
-        h.bytesFramed(@tagName(stream));
-        return Rng.init(h.final());
+        return Rng.init(ctx.seed ^ comptime fnv64(@tagName(stream)));
     }
 
     /// Ends the run at the next frame boundary.
@@ -105,8 +103,8 @@ pub const App = struct {
     count: usize = 0,
     /// Set while a hook failure holds the run; see `check`.
     failure: ?Failure = null,
-    /// Hold the run on a hook failure instead of ending it. The Loop sets it only under live agent control
-    /// (`gk-ctl`, not a script): somebody is there to look and resume. Everywhere else a failure ends the run.
+    /// Hold the run on a hook failure when there is no host (tests set it). With a host the rule is `shouldHold`,
+    /// decided at failure time: live agent control (`gk-ctl`) and no script.
     pause_on_error: bool = false,
     quit_requested: bool = false,
     /// The seed came from the OS, because neither `--gk-seed` nor a script gave one.
@@ -210,18 +208,38 @@ pub const App = struct {
         host.sdl.SDL_Log("%.*s", @as(c_int, @intCast(text.len)), text.ptr);
     }
 
+    /// Whether a failure now is held rather than ending the run: somebody is there to look and resume, which is live
+    /// agent control with no script driving the run. Decided at failure time, because a live `run` starts a script
+    /// after the launch.
+    fn shouldHold(app: *const App) bool {
+        const hc = app.ctx.host orelse return app.pause_on_error;
+        return hc.agent.listening() and !hc.agent.has_script;
+    }
+
     /// The error rule for the running hooks (`tick`, `frame`, `draw`, `present`, `event`). A failure is logged with
-    /// its hook name. With `pause_on_error` (live agent control) the first one is kept in `failure`, the run is held
-    /// and the agent's pause state is set, so `gk-ctl resume` clears it; any other time the error ends the run.
+    /// its hook name. Under live agent control with no script the first one is kept in `failure`, the run is held
+    /// and the agent's pause state is set, so `gk-ctl resume` clears it. A live `gk-ctl run` script fails with the
+    /// failure text instead (the reply is `ok:false`) and the game goes on. Any other time the error ends the run.
     pub fn check(app: *App, hook: Hook, who: [:0]const u8, result: anyerror!void) !void {
+        return app.checkAs(hook, who, null, result);
+    }
+
+    /// `check` for plugin `id` (an `Entry.id`; null for the game).
+    pub fn checkAs(app: *App, hook: Hook, who: [:0]const u8, id: ?*const anyopaque, result: anyerror!void) !void {
         result catch |err| {
-            if (!app.pause_on_error) {
+            if (app.shouldHold()) {
+                if (app.failure != null) return;
                 app.report(hook, who, err);
-                return err;
+                app.hold(hook, who, id, err);
+                return;
             }
-            if (app.failure != null) return;
             app.report(hook, who, err);
-            app.hold(hook, who, err);
+            if (app.ctx.host) |hc| if (hc.agent.script_live) {
+                var buf: [note_capacity]u8 = undefined;
+                _ = hc.agent.failLiveScript(failureLine(&buf, hook, who, err));
+                return;
+            };
+            return err;
         };
     }
 
@@ -233,8 +251,8 @@ pub const App = struct {
         };
     }
 
-    fn hold(app: *App, hook: Hook, who: [:0]const u8, err: anyerror) void {
-        app.failure = .{ .hook = hook, .who = who, .err = err };
+    fn hold(app: *App, hook: Hook, who: [:0]const u8, id: ?*const anyopaque, err: anyerror) void {
+        app.failure = .{ .hook = hook, .who = who, .err = err, .id = id };
         app.note_len = failureLine(&app.note, hook, who, err).len;
         const hc = app.ctx.host orelse return;
         hc.agent.holdRun(app.failureText());

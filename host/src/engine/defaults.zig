@@ -118,7 +118,8 @@ pub const agent = struct {
             live_paused or app.failure != null,
         });
         if (app.failure) |failure| {
-            try w.print(",\"failure\":{{\"hook\":\"{s}\",\"plugin\":\"{s}\",\"error\":\"{s}\"}}", .{ @tagName(failure.hook), failure.who, @errorName(failure.err) });
+            const Json = host.agent.protocol.Json;
+            try w.print(",\"failure\":{{\"hook\":\"{s}\",\"plugin\":{f},\"error\":\"{s}\"}}", .{ @tagName(failure.hook), Json{ .s = failure.who }, @errorName(failure.err) });
         }
         try w.writeAll("}");
     }

@@ -400,3 +400,31 @@ test "engine headless: a failed game draw presents without the game's commands a
     loop.app.resumeRun();
     try testing.expectError(error.DrawBoom, loop.frameOnce(.{ 100, 100 }, 0));
 }
+
+test "engine headless: a draw that fails while another failure is held still leaves out its commands" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    const loop = try drawingLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    loop.app.pause_on_error = true;
+    Drawing.fail_tick = true;
+    try loop.tickN(1);
+    try testing.expectEqual(engine.Hook.tick, loop.app.failure.?.hook);
+    Drawing.fail_draw = true;
+    try loop.frameOnce(.{ 100, 100 }, 0);
+    const spy = loop.app.ctx.get(Spy);
+    try testing.expectEqual(engine.Hook.tick, loop.app.failure.?.hook);
+    try testing.expectEqual(@as(u32, 1), Drawing.draws);
+    try testing.expectEqual(@as(usize, 0), spy.below);
+}
+
+test "engine headless: ctx.rng seeds a stream with the run seed xor fnv64 of its name (GKIT-D42)" {
+    var h1 = try engine.headless(Probe, testing.allocator, .{});
+    defer h1.deinit();
+    const seed = h1.loop.app.ctx.seed;
+    try testing.expectEqual(engine.default_seed, seed);
+    var r = h1.loop.app.ctx.rng(.combat);
+    var want = engine.Rng.init(seed ^ engine.hash.fnv64("combat"));
+    try testing.expectEqual(want.next(), r.next());
+}
