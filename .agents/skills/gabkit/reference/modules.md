@@ -1,0 +1,79 @@
+# Module map
+
+Read this to find which GabKit module does a job, and which package and import name it lives under. The API itself is
+in the module's source and its doc; the "Doc" column names the file under `docs/`.
+
+## Core package (`gabkit`, no SDL)
+
+Import the umbrella `gabkit` (`core.module("gabkit")`) and reach modules as `gabkit.<name>`. Rules code may use all of
+these. Each is also a module of its own, `gk_<name>`.
+
+| `gabkit.` | Does | Doc |
+|---|---|---|
+| `Rng` (`rng`) | The deterministic RNG: `init`, `below`, `range`, `float01`, `chance`, `shuffle`, `fork`, `save`/`load` | `architecture.md` |
+| `foundation` | Status codes, error detail, bit and integer helpers | `architecture.md` |
+| `hash` | Fixed hash algorithms for fingerprints (`Fnv64`, `fnv64`, `hashValue`) | |
+| `collections` | Generational handle pools, `LeasePool`, `FixedString` (std covers lists and maps) | |
+| `numeric`, `dmath` | Stat and resource stores, big-number display, deterministic `Vec2`; fixed IEEE-754 maths for replay | `numeric-dmath.md` |
+| `numfmt` | Locale-aware number formatting, no allocation | `loc.md` |
+| `io` | The runtime's `std.Io`, I/O tickets, atomic file writes (never in the sim) | |
+| `config` | Config blobs (content baked from `.zon`) | `formats/config-blob.md` |
+| `save` | Versioned save files | `formats/save.md` |
+| `flow` | Tick-driven state machines, stage events, badges, time scale | |
+| `sequencing` | Column storage, recordings, clip scheduling, speed-up governor | `formats/recording.md` |
+| `motion` | Easing, paths, the `Motions` tween bank | `motion.md` |
+| `parts` | Shared entity parts | `parts.md` |
+| `ui_policy` | Presentation policy shared by hosts: input, buttons, tooltip, safe area, navigation | |
+| `anim` | Frame-by-frame sprite players and sets | `anim.md` |
+| `particles` | Gameplay particle effects (`.zon`), simulation | `particles.md` |
+| `assets` | Baked asset packs (`Pack`, typed ids) | `assets.md` |
+| `loc` | Localization catalogs | `loc.md` |
+| `mesh`, `scene3d`, `gkan` | 3D mesh blobs, 3D maths and scene table, skeleton clips | `3d.md` |
+| `store` | IAP order coordinator (no I/O) | `store.md` |
+| `auth` | Auth protocol core (no I/O) | `auth.md` |
+
+<!-- pending: e1-world -->
+| `world` | World tables and lists, snapshot images, world hash, `App.headless` | `world.md` |
+<!-- /pending -->
+
+## Host package (`gk_host`, SDL 3.4)
+
+Import `@import("gk_host")`. Only client code imports it, never rules.
+
+| `host.` | Does | Doc |
+|---|---|---|
+| `app` | `Callbacks(Game)`, `Context`, `Config`, `Event`; the SDL main loop with a fixed tick | `host.md` "App callbacks" |
+| `gpu` | `Drawer`, `Frame`, `Layer`, materials, post, lighting, `Layer.scene3d` | `host.md` |
+| `ui`, `text` | GabKit UI runtime (`gk_ui`) and the shaped text engine | `ui-stack.md`, `text.md` |
+| `assets`, `asset_pack` | Files beside the binary or in the APK; opening `.gkpack` files | `host.md`, `assets.md` |
+| `agent` | Scripts, `--gk-*` flags, live control, `captureFrame`, queries | `host.md` "Agent control" |
+| `devtools`, `tune`, `console` | Dev panel, tunables, commands, console | `devtools.md` |
+| `profiler` | CPU zones, counters, overlay, captures | `host.md` "Profiler" |
+| `audio` | Mixer, clips, voices, buses | `host.md` |
+| `particles` | Draws `gabkit.particles` systems | `particles.md` |
+| `efk` | Effekseer (only with `.effekseer = true`) | `effects.md` |
+| `ui_reload`, `asset_reload`, `shader_reload` | Hot reload of `.ui.zon`, assets, material shaders (Debug) | `host.md` |
+| `store`, `ads`, `credentials`, `identity`, `share`, `keyboard`, `safe_area`, `input` | Platform glue | `host.md`, `store.md`, `ads.md`, `auth.md` |
+| `crash` | `crash.panic` for `pub const panic` | `host.md` |
+| `scene3d`, `mesh` | The same modules the core has, shared with the host | `3d.md` |
+
+<!-- pending: e2-app -->
+| `engine` | The engine App: plugins, `Frame`, `engine.headless`, defaults (render, ui, audio, assets, devtools, agent, profiler) | `engine.md` |
+<!-- /pending -->
+
+Other modules of the host package: `gk_devtools` (`dep.module("gk_devtools")`: the dev tools API, `Dev`, `tune`) and
+`gk_env3d` (`dep.module("gk_env3d")`: optional 3D environment effects such as the interaction field, ground fog, rain).
+
+## UI package (`gabkit_ui`)
+
+| Module | Does | Doc |
+|---|---|---|
+| `gk_ui` | `.ui.zon` format, bake, runtime tree, layout, emit, hit testing (`host.ui` is this module) | `ui-stack.md` |
+| `gk_ui_text` | The text engine (`host.text`) | `text.md` |
+| `gk_ui_controls` | Buttons, toggles, lists, text input, tooltips over a `Screen` | `ui-stack.md` |
+| `gk_ui_fx` | UI particles | `ui-stack.md` "UI particles" |
+
+## Not in GabKit
+
+A system in a game's design that is not in the tables above is "GabKit: to port". Check `docs/port-catalog.md`: its
+verdict column says whether the module is built, planned, optional or dropped. iOS glue for ads is still to port.
