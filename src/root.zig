@@ -7,6 +7,7 @@ pub const dmath = @import("gk_dmath");
 pub const hash = @import("gk_hash");
 pub const rng = @import("gk_rng");
 pub const collections = @import("gk_collections");
+pub const world = @import("gk_world");
 pub const numeric = @import("gk_numeric");
 pub const io = @import("gk_io");
 pub const config = @import("gk_config");
