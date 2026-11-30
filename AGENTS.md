@@ -104,7 +104,7 @@ refuses a tree with uncommitted or untracked changes under the shipped paths and
 - **Dev loop (agent rule).** Run one watcher per worktree: `zig build dev` in the game or fixture's build root (for the
   consumer fixture, `host/tests/consumer`), in a background process, never through the build gate. Your compile check, after
   a batch of edits: `.gk-dev/gk-dev wait FILE...` (every file you wrote; `--timeout SECONDS`, default 120). It takes `save_time`
-  = the newest modification time of those files + 10 ms (never a later `date`: that is after the build that has your edit),
+  = the newest of those files' modification and status-change times + 10 ms (never a later `date`: that is after the build that has your edit),
   waits for `.started > save_time` and `.building == false` in `.gk-dev/status.zon`, and prints `{"ok","build","errors"}`
   (exit 0 ok, 1 build failed, 2 timeout). A build running when you saved never qualifies. On a timeout the edit was outside the
   watched roots or the watcher is down or busy (`docs/dev-loop.md`): never trust an older status. There is no

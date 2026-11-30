@@ -488,6 +488,7 @@ test "twin matches full layout and draw lists over random writes" {
         if (count == 0) std.debug.print("twin never applied operation {d}\n", .{op});
         try testing.expect(count > 0);
     }
+    try testing.expect(applied[twin.rects_op] > 0);
 }
 
 test "main stretch shares spare space and cross stretch fixes the other axis" {
@@ -2398,4 +2399,107 @@ test "mirrored clipping and picking follow scroll and both scale signs" {
     _ = try layout.ensure(&t, view);
     try testing.expect((try cpu.get(&t)).list.commands.len < 5);
     try testing.expect(hit.hitTest(&t, 20, 24, null) != 3);
+}
+
+const splice_text_size: schema.Size = px(90, 12);
+const splice_nodes: []const uib.Node = &.{
+    .{ .end = 14, .component = null, .local = .{ .name = "Root" } },
+    .{ .end = 10, .component = null, .local = .{ .name = "Panel", .size = px(150, 150), .offset = .{ 5, 5 }, .clip = true } },
+    .{ .end = 6, .component = null, .local = .{ .name = "Row", .size = .{ .w = .{ .fit = 0 }, .h = .{ .fit = 0 } }, .layout = .{ .row = .{ .gap = 2 } } } },
+    .{ .end = 4, .component = null, .local = .{ .name = "L1", .size = splice_text_size, .text = .{ .style = "test", .str = .{ .literal = "abc" } } } },
+    .{ .end = 5, .component = null, .local = .{ .name = "Plot", .size = px(60, 20) } },
+    .{ .end = 6, .component = null, .local = .{ .name = "L2", .size = splice_text_size, .text = .{ .style = "test", .str = .{ .literal = "xy" } } } },
+    .{ .end = 10, .component = null, .local = .{ .name = "Inner", .size = px(80, 60), .offset = .{ 10, 60 }, .clip = true, .sprite = .{ .tex = "art.png" } } },
+    .{ .end = 8, .component = null, .local = .{ .name = "Tile", .size = px(30, 30), .offset = .{ 0.19, 0.75 }, .sprite = .{ .tex = "art.png" } } },
+    .{ .end = 9, .component = null, .local = .{ .name = "L3", .size = splice_text_size, .offset = .{ 3, 33 }, .text = .{ .style = "test", .str = .{ .literal = "hello" } } } },
+    .{ .end = 10, .component = null, .local = .{ .name = "Bars", .size = px(70, 40), .offset = .{ 4, 4 }, .sprite = .{ .tex = "art.png" } } },
+    .{ .end = 11, .component = null, .local = .{ .name = "L4", .size = splice_text_size, .offset = .{ 0, 160 }, .text = .{ .style = "test", .str = .{ .literal = "tail" } } } },
+    .{ .end = 12, .component = null, .local = .{ .name = "Frame", .size = px(20, 20), .offset = .{ 120, 170 }, .nine = .{ .tex = "art.png", .border = 8, .border_scale = 0.5 } } },
+    .{ .end = 14, .component = null, .local = .{ .name = "Plot2", .size = px(50, 50), .offset = .{ 140, 100 }, .clip = true } },
+    .{ .end = 14, .component = null, .local = .{ .name = "L5", .size = splice_text_size, .text = .{ .style = "test", .str = .{ .literal = "q" } } } },
+};
+
+test "twin: splices match a full rebuild over random rect lists and labels under clips, rotations and hidden nodes" {
+    const model: uib.Model = .{ .documents = &.{doc("Screen", .screen, 0)}, .textures = textures, .nodes = splice_nodes };
+    const letters = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const text_names = [_][]const u8{ "Panel/Row/L1", "Panel/Row/L2", "Panel/Inner/L3", "L4", "Plot2/L5" };
+    var total_splices: u64 = 0;
+    var bufs: [splice_nodes.len][12]@import("draw.zig").RectFill = undefined;
+    for ([_]u64{ 1, 7, 42, 1234 }) |seed| {
+        var probe: TextProbe = .{};
+        var pair = try twin.Twin.init(a, model, "Screen", probe.engine(), view.pixels);
+        defer pair.deinit();
+        // Several writes per frame, checked once per frame.
+        pair.batch = std.math.maxInt(usize);
+        // One seed caps the splices per pass at one, so a second splice in a frame rebuilds it instead.
+        if (seed == 7) pair.cache.max_splices = 1;
+        var capped: usize = 0;
+        var random = std.Random.DefaultPrng.init(seed);
+        const rng = random.random();
+        var texts: [text_names.len]tree.Id = undefined;
+        for (&texts, text_names) |*id, name| id.* = pair.incremental.find(name).?;
+        var step: usize = 0;
+        errdefer std.debug.print("splice twin seed {d}, step {d}, op {d}, node {d}\n", .{ seed, step, pair.last_operation, pair.last_node });
+        try pair.check();
+        while (step < 2000) : (step += 1) {
+            for (0..1 + rng.uintLessThan(usize, 6)) |_| {
+                const kind = rng.uintLessThan(u8, 14);
+                if (kind < 3) {
+                    const index = rng.uintLessThan(usize, splice_nodes.len);
+                    const id = pair.incremental.publicId(@intCast(index));
+                    const len = if (rng.uintLessThan(u8, 4) == 0) 0 else rng.uintLessThan(usize, 13);
+                    for (bufs[index][0..len]) |*item| {
+                        const nan = rng.uintLessThan(u8, 40) == 0;
+                        item.* = .{
+                            .rect = .{
+                                .x = if (nan) std.math.nan(f32) else @as(f32, @floatFromInt(rng.intRangeAtMost(i16, -20, 120))) / 3,
+                                .y = @as(f32, @floatFromInt(rng.intRangeAtMost(i16, -20, 120))) / 3,
+                                .w = @as(f32, @floatFromInt(rng.intRangeAtMost(i16, -5, 80))) / 2,
+                                .h = @as(f32, @floatFromInt(rng.intRangeAtMost(i16, -5, 80))) / 2,
+                            },
+                            .tint = .{ .r = rng.int(u8), .g = rng.int(u8), .b = rng.int(u8), .a = rng.int(u8) },
+                        };
+                    }
+                    try pair.incremental.setRects(id, bufs[index][0..len]);
+                    try pair.reference.setRects(id, bufs[index][0..len]);
+                } else if (kind < 10) {
+                    const id = texts[rng.uintLessThan(usize, texts.len)];
+                    const start = rng.uintLessThan(usize, letters.len);
+                    const value = letters[start..][0..rng.uintLessThan(usize, @min(20, letters.len - start + 1))];
+                    try pair.incremental.set(id, .text, .{ .literal = value });
+                    try pair.reference.set(id, .text, .{ .literal = value });
+                } else if (kind < 13) {
+                    // Move, hide, clip, fade, rotate, scale or tint a node: splices under rotated paint, nested clips
+                    // and culled subtrees.
+                    const curated = [_]u8{ 0, 1, 2, 3, 5, 13, 22, 41, 42, 42 };
+                    const id = pair.incremental.publicId(@intCast(rng.uintLessThan(usize, splice_nodes.len)));
+                    try pair.apply(id, curated[rng.uintLessThan(usize, curated.len)], rng);
+                } else if (rng.uintLessThan(u8, 4) == 0) {
+                    // Any twin operation but the soft masks (which turn splicing off for good) and, mostly, view changes.
+                    var op = rng.uintLessThan(u8, twin.mask_op);
+                    if (op >= 23 and op <= 25 and rng.uintLessThan(u8, 16) != 0) op = 0;
+                    const index = rng.uintLessThan(usize, pair.incremental.nodes.len);
+                    try pair.apply(pair.incremental.publicId(@intCast(index)), op, rng);
+                }
+            }
+            _ = try layout.ensure(&pair.incremental, pair.view);
+            const splices = pair.cache.splices;
+            const rebuilds = pair.cache.rebuilds;
+            const frame = try pair.cache.get(&pair.incremental);
+            if (pair.cache.splices != splices) {
+                // A splice moves every later command: the list is new to its consumers, with no rebuild.
+                try testing.expect(frame.changed);
+                try testing.expect(frame.patched == null);
+                try testing.expectEqual(rebuilds, pair.cache.rebuilds);
+                var any = false;
+                for (frame.list.commands) |c| any = any or c == .view3d;
+                try testing.expectEqual(any, frame.list.has_view3d);
+            } else if (pair.cache.rebuilds != rebuilds and pair.cache.pass_splices == pair.cache.max_splices) capped += 1;
+            try pair.check();
+        }
+        try testing.expect(!pair.cache.mask_active);
+        if (seed == 7) try testing.expect(capped > 0);
+        total_splices += pair.cache.splices;
+    }
+    try testing.expect(total_splices > 1000);
 }

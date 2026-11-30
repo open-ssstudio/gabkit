@@ -292,7 +292,11 @@ rect and multiplied by its alpha, as one display-list command (`draw.Command.rec
 a timeline of hundreds of bars without a node per bar. The node borrows the slice until the next `setRects` or its
 removal; to change it, write the items and call `setRects` again. That re-emits the node's own commands only, whatever
 the list's length (an empty list draws no command, so a change to or from empty splices or rebuilds, as below), and
-runs no layout. Hot reload does not carry a rect list.
+runs no layout. Hot reload does not carry a rect list. In the SDL drawer, a patched list that still draws the same
+number of rects (empty, non-finite and outside items draw none) writes its quads into the cached UI layer in place; a
+changed count prepares the whole cached layer again. Measured in Debug with 3000 quads and one 64-item list changing
+every frame, the whole prepare took 1324 us per frame when the layer was prepared again and 731 us when the list was
+patched in place.
 
 Use `Screen.replaceTexture(id, width, height, region)` or `replaceTextureNamed` to update a
 registered runtime texture in place. The tree keeps the ID and bindings, validates live sprite
@@ -845,7 +849,9 @@ One engine for all text, every script, English included. The U3 [text implementa
   The draw list patches in place while the culled subtrees stay the same. A node whose own command count changes (a
   label with more or fewer glyphs) is spliced into the list and the later nodes' ranges move, when the list uses no paint
   table and no soft masks and the node had commands before; the frame then reports a change with no patched span
-  (`Cache.splices` counts them). Otherwise, as for a node that had none, the list is rebuilt.
+  (`Cache.splices` counts them). Each splice moves the rest of the list, so a pass that would splice more than
+  `Cache.max_splices` nodes (128, about 1.3 rebuilds of a 4100-command list) rebuilds instead. Otherwise, as for a
+  node that had none, the list is rebuilt.
 - **Transitions:** a state category can declare a default tween, and each state can override it, in `.ui.zon`
   (`.transitions`, see [the format](formats/ui-bin.md#source)). Entering a state with a non-zero transition starts a
   tween for every numeric property the selection changes, from the value on screen, so retargeting a tween halfway

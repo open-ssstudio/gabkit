@@ -182,8 +182,9 @@ fn compare(init: std.process.Init, args: []const [:0]const u8) Failure!u8 {
 
     const a = init.arena.allocator();
     const approved = load(init.io, a, files[0]) catch |failure| {
-        if (failure == error.ReadFailed) std.debug.print("shot-diff: no approved shot {s} (the owner approves new shots with approve-shots)\n", .{files[0]});
-        return failure;
+        if (failure != error.ReadFailed) return failure;
+        std.debug.print("shot-diff: no approved shot {s} (the owner approves new shots with approve-shots)\n", .{files[0]});
+        return exit_error;
     };
     const current = try load(init.io, a, files[1]);
     if (approved.width != current.width or approved.height != current.height) {

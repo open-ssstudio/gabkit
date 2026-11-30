@@ -1660,6 +1660,76 @@ test "cached UI prefix matches uncached frames through atlas growth and recovery
     try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "patch with filter swap");
 }
 
+test "cached UI prefix patches a rect list that keeps its quad count in place, and rebuilds when the count changes" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    const opts: gpu.Options = .{ .max_quads = 32 };
+    var cached = try gpu.Drawer.init(std.testing.allocator, device, opts);
+    defer cached.deinit();
+    var reference = try gpu.Drawer.init(std.testing.allocator, device, opts);
+    defer reference.deinit();
+    var ct = try gpu.Offscreen.init(device, 32, 32);
+    defer ct.deinit();
+    var rt = try gpu.Offscreen.init(device, 32, 32);
+    defer rt.deinit();
+
+    var items: [6]ui.draw.RectFill = undefined;
+    const Plot = struct {
+        fn fill(out: []ui.draw.RectFill, frame: usize) void {
+            for (out, 0..) |*item, i| {
+                const v: u8 = @intCast((frame * 37 + i * 41) % 256);
+                const x: f32 = @floatFromInt(i * 4);
+                const h: f32 = @floatFromInt(4 + (frame + i) % 12);
+                item.* = .{ .rect = .{ .x = x, .y = 24 - h, .w = 3, .h = h }, .tint = .{ .r = v, .g = 255 - v, .b = @intCast(i * 40), .a = 255 } };
+            }
+        }
+    };
+    Plot.fill(&items, 0);
+    var commands = [_]ui.draw.Command{
+        .{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .tint = .{ .r = 20, .g = 20, .b = 60, .a = 255 } } },
+        .{ .rects = .{ .items = &items, .node = .{ .x = 2, .y = 2, .w = 26, .h = 26 }, .k = .{ 1, 1 }, .b = .{ 0, 0 }, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 200 } } },
+        .{ .solid = .{ .dst = .{ .x = 24, .y = 24, .w = 6, .h = 6 }, .tint = .{ .r = 255, .g = 255, .b = 0, .a = 255 } } },
+    };
+    var layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands, .revision = 1 } }};
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects first frame");
+    try std.testing.expectEqual(1, cached.prefix_builds);
+
+    // New colours and positions, the same length: patched in place, the same pixels as a rebuild.
+    for (1..6) |frame| {
+        Plot.fill(&items, frame);
+        layers[0].ui.revision.? += 1;
+        layers[0].ui.patched = .{ .begin = 1, .end = 2 };
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects patched");
+        try std.testing.expectEqual(1, cached.prefix_builds);
+        try std.testing.expectEqual(frame, cached.prefix_patches);
+    }
+    // A shorter list draws fewer quads: rebuilt.
+    commands[1].rects.items = items[0..5];
+    layers[0].ui.revision.? += 1;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects shorter");
+    try std.testing.expectEqual(2, cached.prefix_builds);
+    // The same length with an item moved out of the node also draws fewer quads: rebuilt.
+    items[2].rect.x = 40;
+    layers[0].ui.revision.? += 1;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects item outside");
+    try std.testing.expectEqual(3, cached.prefix_builds);
+    // Back inside: one more quad, rebuilt; the next colour or position change patches again.
+    items[2].rect.x = 9;
+    items[2].tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    layers[0].ui.revision.? += 1;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects item back");
+    try std.testing.expectEqual(4, cached.prefix_builds);
+    items[2].tint = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    items[3].rect.y -= 3;
+    layers[0].ui.revision.? += 1;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "rects patched after rebuild");
+    try std.testing.expectEqual(4, cached.prefix_builds);
+}
+
 fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     const rgba = [_]u8{
         0,   0,   255, 255,
@@ -4984,4 +5054,176 @@ test "UI particles, plain and under a soft mask, draw inside an HDR post bracket
         worst = @max(worst, if (a > b) a - b else b - a);
     };
     try std.testing.expect(worst <= 3);
+}
+
+const RectsFuzzCounting = struct {
+    child: std.mem.Allocator,
+    allocs: usize = 0,
+
+    fn allocator(c: *RectsFuzzCounting) std.mem.Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(p: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const c: *RectsFuzzCounting = @ptrCast(@alignCast(p));
+        c.allocs += 1;
+        return c.child.rawAlloc(len, al, ra);
+    }
+    fn resize(p: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        const c: *RectsFuzzCounting = @ptrCast(@alignCast(p));
+        if (n > m.len) c.allocs += 1;
+        return c.child.rawResize(m, al, n, ra);
+    }
+    fn remap(p: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const c: *RectsFuzzCounting = @ptrCast(@alignCast(p));
+        if (n > m.len) c.allocs += 1;
+        return c.child.rawRemap(m, al, n, ra);
+    }
+    fn free(p: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const c: *RectsFuzzCounting = @ptrCast(@alignCast(p));
+        c.child.rawFree(m, al, ra);
+    }
+};
+
+test "fuzz: patched rect lists match a rebuild vertex for vertex" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    // Small chunks: lists straddle chunk boundaries, so one list spans several cached runs.
+    const opts: gpu.Options = .{ .max_quads = 8 };
+    var counting: RectsFuzzCounting = .{ .child = std.testing.allocator };
+    var cached = try gpu.Drawer.init(counting.allocator(), device, opts);
+    defer cached.deinit();
+    var reference = try gpu.Drawer.init(std.testing.allocator, device, opts);
+    defer reference.deinit();
+    var ct = try gpu.Offscreen.init(device, 64, 64);
+    defer ct.deinit();
+    var rt = try gpu.Offscreen.init(device, 64, 64);
+    defer rt.deinit();
+
+    const N = 4;
+    var bufs: [N][24]ui.draw.RectFill = undefined;
+    var lens = [N]usize{ 24, 20, 12, 16 };
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rng = prng.random();
+    for (&bufs) |*b| for (b) |*item| {
+        item.* = .{ .rect = .{ .x = @floatFromInt(rng.uintLessThan(u8, 30)), .y = @floatFromInt(rng.uintLessThan(u8, 30)), .w = 3, .h = 4 }, .tint = .{ .r = rng.int(u8), .g = rng.int(u8), .b = rng.int(u8), .a = 255 } };
+    };
+    const cos: f32 = @cos(@as(f32, 0.4));
+    const sin: f32 = @sin(@as(f32, 0.4));
+    var commands = [_]ui.draw.Command{
+        .{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .tint = .{ .r = 20, .g = 20, .b = 60, .a = 255 } } },
+        .{ .rects = .{ .items = bufs[0][0..lens[0]], .node = .{ .x = 2, .y = 2, .w = 40, .h = 30 }, .k = .{ 1, 1 }, .b = .{ 0, 0 }, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 200 } } },
+        .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 6, .h = 6 }, .tint = .{ .r = 255, .g = 255, .b = 0, .a = 255 } } },
+        .{ .scissor_push = .{ .x = 10, .y = 10, .w = 30, .h = 30 } },
+        .{ .rects = .{ .items = bufs[1][0..lens[1]], .node = .{ .x = 5, .y = 20, .w = 50, .h = 40 }, .k = .{ 1, 1 }, .b = .{ 0.3, 0 } } },
+        .{ .scissor_pop = {} },
+        .{ .rects = .{ .items = bufs[2][0..lens[2]], .node = .{ .x = 0, .y = 0, .w = 20, .h = 20 }, .k = .{ 1.5, 1 }, .b = .{ 0, 0 }, .local = true, .affine = .{ .xx = cos, .xy = -sin, .yx = sin, .yy = cos, .dx = 30, .dy = 20 } } },
+        .{ .rects = .{ .items = bufs[3][0..lens[3]], .node = .{ .x = 4, .y = 34, .w = 30, .h = 24 }, .k = .{ -1, 1 }, .b = .{ 64, 0 }, .affine = .{ .xx = -1, .xy = 0, .yx = 0, .yy = 1, .dx = 0, .dy = 0, .snapped = true } } },
+        .{ .solid = .{ .dst = .{ .x = 50, .y = 2, .w = 10, .h = 10 }, .tint = .{ .r = 0, .g = 255, .b = 0, .a = 128 } } },
+    };
+    const list_cmd = [N]usize{ 1, 4, 6, 7 };
+    var layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands, .revision = 1 } }};
+
+    var patched_frames: usize = 0;
+    var swap_patches: usize = 0;
+    var warm_allocs: ?usize = null;
+    var patch_upload: usize = 0;
+    var build_upload: usize = 0;
+    var builds_seen: usize = 0;
+    var frame: usize = 0;
+    errdefer std.debug.print("review fuzz frame {d}\n", .{frame});
+    while (frame < 3000) : (frame += 1) {
+        var lo: usize = commands.len;
+        var hi: usize = 0;
+        var swapped = false;
+        const changes = 1 + rng.uintLessThan(usize, 2);
+        for (0..changes) |_| {
+            const l = rng.uintLessThan(usize, N);
+            const items = bufs[l][0..lens[l]];
+            const mode = rng.uintLessThan(u8, 20);
+            if (mode < 12) {
+                // Jitter positions and tints (may cross the node edge or a scissor).
+                for (items) |*item| {
+                    if (!std.math.isFinite(item.rect.x)) continue;
+                    if (item.rect.x > 500) continue;
+                    item.rect.x = @max(-2, @min(45, item.rect.x + @as(f32, @floatFromInt(rng.intRangeAtMost(i8, -2, 2))) * 0.5));
+                    item.rect.y = @max(-2, @min(45, item.rect.y + @as(f32, @floatFromInt(rng.intRangeAtMost(i8, -2, 2))) * 0.5));
+                    item.rect.h = @floatFromInt(1 + rng.uintLessThan(u8, 8));
+                    item.tint = .{ .r = rng.int(u8), .g = rng.int(u8), .b = rng.int(u8), .a = if (rng.uintLessThan(u8, 10) == 0) 0 else rng.int(u8) };
+                }
+            } else if (mode < 17) {
+                // Swap: one drawn item leaves the node, one hidden item comes in (same drawn count).
+                if (items.len >= 2) {
+                    const i = rng.uintLessThan(usize, items.len);
+                    var j = rng.uintLessThan(usize, items.len);
+                    if (j == i) j = (i + 1) % items.len;
+                    const out_kind = rng.uintLessThan(u8, 3);
+                    const saved = items[i].rect;
+                    switch (out_kind) {
+                        0 => items[i].rect.x = 1000,
+                        1 => items[i].rect.x = std.math.nan(f32),
+                        else => items[i].rect.w = 0,
+                    }
+                    items[j].rect = .{ .x = saved.x, .y = saved.y, .w = 3, .h = saved.h };
+                    if (!std.math.isFinite(items[j].rect.x) or items[j].rect.x > 500) items[j].rect.x = 7;
+                    if (!(items[j].rect.h > 0)) items[j].rect.h = 3;
+                    swapped = true;
+                }
+            } else if (mode < 19) {
+                for (items) |*item| if (rng.uintLessThan(u8, 6) == 0) {
+                    item.rect = .{ .x = @floatFromInt(rng.uintLessThan(u8, 30)), .y = @floatFromInt(rng.uintLessThan(u8, 30)), .w = @floatFromInt(rng.uintLessThan(u8, 5)), .h = 3 };
+                };
+            } else {
+                lens[l] = 1 + rng.uintLessThan(usize, 24);
+                commands[list_cmd[l]].rects.items = bufs[l][0..lens[l]];
+            }
+            lo = @min(lo, list_cmd[l]);
+            hi = @max(hi, list_cmd[l] + 1);
+        }
+        layers[0].ui.revision.? += 1;
+        // The emitter's span is a node's commands; widen it now and then over neighbours, scissors included.
+        if (rng.uintLessThan(u8, 5) == 0) {
+            lo -|= rng.uintLessThan(usize, 2);
+            hi = @min(commands.len, hi + rng.uintLessThan(usize, 2));
+        }
+        layers[0].ui.patched = if (rng.uintLessThan(u8, 40) == 0) null else .{ .begin = @intCast(lo), .end = @intCast(hi) };
+        const before_patches = cached.prefix_patches;
+        const before_builds = cached.prefix_builds;
+        var ref_layers = layers;
+        ref_layers[0].ui.revision = null;
+        const allocs_before = counting.allocs;
+        const sa = try cached.render(ct, .{ .layers = &layers });
+        const allocs_after = counting.allocs;
+        const sb = try reference.render(rt, .{ .layers = &ref_layers });
+        try std.testing.expectEqual(sb.quads, sa.quads);
+        try std.testing.expectEqual(sb.draws, sa.draws);
+        try std.testing.expectEqual(reference.batch.used, cached.batch.used);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(reference.batch.vertices[0..reference.batch.used]), std.mem.sliceAsBytes(cached.batch.vertices[0..cached.batch.used]));
+        var pa: [64 * 64 * 4]u8 = undefined;
+        var pb: [64 * 64 * 4]u8 = undefined;
+        try ct.readRgba(&pa);
+        try rt.readRgba(&pb);
+        try std.testing.expectEqualSlices(u8, &pb, &pa);
+        if (cached.prefix_patches != before_patches) {
+            patched_frames += 1;
+            if (swapped) swap_patches += 1;
+            patch_upload += sa.vertex_upload_bytes;
+            if (frame > 50) {
+                if (warm_allocs == null) warm_allocs = 0;
+                warm_allocs.? += allocs_after - allocs_before;
+            }
+        } else if (cached.prefix_builds != before_builds) {
+            builds_seen += 1;
+            build_upload += sa.vertex_upload_bytes;
+        }
+    }
+    std.debug.print("review fuzz: patched {d} (swap {d}), builds {d}, avg upload patch {d} B build {d} B, allocs on warm patched frames {?d}\n", .{
+        patched_frames, swap_patches, builds_seen, patch_upload / @max(1, patched_frames), build_upload / @max(1, builds_seen), warm_allocs,
+    });
+    try std.testing.expect(patched_frames > 300);
+    try std.testing.expect(swap_patches > 20);
+    try std.testing.expectEqual(@as(?usize, 0), warm_allocs);
 }
