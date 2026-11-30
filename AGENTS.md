@@ -90,7 +90,7 @@ scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixel
 - **Dev loop (agent rule).** Run one watcher per worktree: `zig build dev` in the game or fixture's build root (for the
   consumer fixture, `host/tests/consumer`), in a background process, never through the build gate. Its compile check is a
   build in `.gk-dev/status.zon` whose `.finished` is later than your last save and whose `.build` then stays unchanged for
-  about a second (a build in flight when you saved may have missed the edit; then read `.ok`, `.errors`); do not run
+  about a second (a build in flight when you saved may have missed the edit; this is a heuristic, since the watcher cannot see a build start: for a large change wait longer or confirm with the game; then read `.ok`, `.errors`); do not run
   one-shot dev-profile builds. The watcher also relaunches the game. Stop it by PID when done. `zig build release` is the clean LLVM build (`docs/dev-loop.md`).
 - **Combat bench.** Run `cd tools/combat-bench && zig build check` and `zig build bench` (RTX 3060; cite the numbers
   against `baselines/`) only for changes to per-frame code (host rendering, UI layout, draw and text, anim, sequencing

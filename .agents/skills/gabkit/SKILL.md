@@ -184,7 +184,7 @@ vendor or fork GabKit code into a game.
   `.{ .build, .ok, .errors = .{ .{ .file, .line, .column, .message } }, .bin, .finished }` (`.finished` is wall-clock ns).
 - **Your compile check is a build finished after your last save:** the watcher cannot see a build start, so after a batch of
   edits wait for `.finished` later than the last save, then until `.build` stays unchanged for about a second (a build in
-  flight when you saved may have missed the edit and Zig rebuilds right after), then read `.ok` and `.errors`. Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from nothing when an
+  flight when you saved may have missed the edit and Zig rebuilds right after; a heuristic, as the watcher cannot see a build start, so for a large change wait longer), then read `.ok` and `.errors`. Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from nothing when an
   incremental build looks wrong; arguments after a second `--` go to the game. Stop the watcher by PID when you finish.
   Details: `docs/dev-loop.md`.
 

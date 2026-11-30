@@ -1360,9 +1360,11 @@ pub const GameOptions = struct {
     name: []const u8,
     /// A desktop target: the dev profile is for the machine you edit on.
     target: std.Build.ResolvedTarget,
-    /// Called once per profile with that profile's own host dependency, target and optimize mode, like `addAndroidApk`'s
-    /// `create_game`. It returns the game's root module with its own imports. `addGame` adds `gk_host` from `dep` afterwards, so
-    /// the game must not take it from another dependency.
+    /// Called once per profile (so twice) with that profile's own host dependency, target and optimize mode, like
+    /// `addAndroidApk`'s `create_game`. It returns the game's root module with its own imports. `addGame` adds `gk_host` from
+    /// `dep` afterwards, then panics if any module reachable from the game imports a `gk_host` that is not `dep`'s. The callback
+    /// must not declare `b.option` or `b.step` (the second call would collide); read options before calling `addGame` and
+    /// capture them.
     create_game: *const fn (*std.Build, *std.Build.Dependency, std.Build.ResolvedTarget, std.builtin.OptimizeMode) *std.Build.Module,
     /// The caller's name for GabKit's host package in its `build.zig.zon`.
     dependency: []const u8 = "gabkit_host",
@@ -1387,6 +1389,23 @@ pub const Game = struct {
     dev_bin: std.Build.InstallDir = .{ .custom = "dev/bin" },
 };
 
+/// Panics when a module reachable from `root` imports a `gk_host` other than `host`: two host modules in one binary would split
+/// every global of the host (the same check the scene editor makes for the text API).
+fn requireSingleHost(b: *std.Build, root: *std.Build.Module, host: *std.Build.Module) void {
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    var stack: std.ArrayList(*std.Build.Module) = .empty;
+    stack.append(b.allocator, root) catch @panic("out of memory");
+    while (stack.pop()) |module| {
+        if (module == host) continue;
+        if ((seen.getOrPut(b.allocator, module) catch @panic("out of memory")).found_existing) continue;
+        for (module.import_table.keys(), module.import_table.values()) |name, dependency| {
+            if (std.mem.eql(u8, name, "gk_host") and dependency != host)
+                @panic("addGame: a module of the game imports a gk_host that is not this profile's host dependency; create_game must not import gk_host from another dependency");
+            stack.append(b.allocator, dependency) catch @panic("out of memory");
+        }
+    }
+}
+
 /// Adds the dev and release profiles of a desktop game and the steps `dev` (the watcher: rebuilds on save, relaunches the game,
 /// writes `.gk-dev/status.zon`), `dev-build` (what the watcher rebuilds) and `release` (installs the release binary), each with
 /// `GameOptions.step_prefix`. The caller decides what the default install step builds. Add `.gk-dev*/` to the game's `.gitignore`.
@@ -1407,6 +1426,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
         };
         const game = options.create_game(b, dep, target, optimize);
         game.addImport("gk_host", dep.module("gk_host"));
+        requireSingleHost(b, game, dep.module("gk_host"));
         game.omit_frame_pointer = false;
         const exe = b.addExecutable(.{ .name = options.name, .root_module = game });
         if (target.result.os.tag == .linux) {

@@ -15,24 +15,26 @@ const windows = builtin.os.tag == .windows;
 const usage = "usage: gk-dev ZIG ROOT STEP BIN [--state NAME] [--no-incremental] [--clean] [-- GAME_ARGS...]\n";
 const max_errors = 64;
 const max_message = 1024;
-/// A running game that ignores SIGTERM is killed after this long.
+/// A running game that ignores SIGTERM is killed after this long when a rebuild replaces it.
 const stop_grace_ms = 1500;
+/// The same on an orderly shutdown of the watcher, for the game and for the nested zig.
+const shutdown_grace_ms = 3000;
 const poll_ms = 200;
 
 pub const Error = struct { file: []const u8, line: u32, column: u32, message: []const u8 };
 /// `finished` is the wall clock (nanoseconds since the Unix epoch) at the moment the watcher saw the build end.
 pub const Status = struct { build: u64, ok: bool, errors: []const Error, bin: []const u8, finished: i64 };
 
-/// Process group ids (each child leads its own group, so the pid is the id) the signal handler must reach; 0 when none.
+/// Process group ids (each child leads its own group, so the pid is the id); 0 when none.
 var zig_pid: std.atomic.Value(i32) = .init(0);
 var game_pid: std.atomic.Value(i32) = .init(0);
+/// SIGINT, SIGTERM or SIGHUP arrived (or the parent died). The handler only sets this: the main loop sees it within `poll_ms`
+/// and runs the orderly shutdown. The signals are not blocked around spawns: a child inherits the signal mask through exec,
+/// so it would ignore SIGTERM. `Watcher.mutex` covers each spawn and its record instead, and the shutdown takes it.
+var shutdown_requested: std.atomic.Value(bool) = .init(false);
 
 fn onSignal(_: posix.SIG) callconv(.c) void {
-    inline for (.{ &game_pid, &zig_pid }) |pid| {
-        const p = pid.load(.monotonic);
-        if (p > 0) posix.kill(-p, .TERM) catch {};
-    }
-    std.process.exit(0);
+    shutdown_requested.store(true, .release);
 }
 
 /// A child the watcher started. The lock file lists them so that a later watcher can find what a killed one left.
@@ -71,9 +73,15 @@ const Watcher = struct {
     status_tmp: []const u8,
     lock_file: Io.File = undefined,
     game_args: []const []const u8,
+    /// Guards the game, the build counter and the status; held across a game spawn and its record.
     mutex: Io.Mutex = .init,
+    /// Guards `zig_rec`, `game_rec` and the lock file's content. Never held while waiting for a process, so the game's waiter
+    /// thread can take it while a stop joins that thread.
+    rec_mutex: Io.Mutex = .init,
     build: u64 = 0,
     game: ?*Game = null,
+    /// Set by the shutdown (mutex held): no game starts after it.
+    closing: bool = false,
     zig_rec: ?Record = null,
     game_rec: ?Record = null,
     /// First message of the last failure of a stopped nested zig, so a retry that fails the same way is not a new build.
@@ -131,7 +139,7 @@ const Watcher = struct {
 
     /// Mutex held. Counts the build, persists the counter, then writes the status.
     fn publish(w: *Watcher, errors: []const Error, ok: bool) void {
-        w.build += 1;
+        w.build +|= 1;
         storeBuild(w.io, w.state_dir, w.build) catch |err| w.log("build counter not saved: {t}", .{err});
         w.writeStatus(errors, ok) catch |err| w.log("status not written: {t}", .{err});
     }
@@ -147,7 +155,28 @@ const Watcher = struct {
         try cwd.rename(w.status_tmp, cwd, w.status_path, w.io);
     }
 
-    /// Mutex held. Rewrites the lock file's content with the live children.
+    /// Sets (or with null clears) one child's record and rewrites the lock file.
+    fn setRecord(w: *Watcher, comptime kind: @FieldType(Record, "kind"), rec: ?Record) void {
+        w.rec_mutex.lockUncancelable(w.io);
+        defer w.rec_mutex.unlock(w.io);
+        switch (kind) {
+            .zig => w.zig_rec = rec,
+            .game => w.game_rec = rec,
+        }
+        w.writeRecords();
+    }
+
+    /// The game with this pid is gone: forget it, unless a newer game already replaced the record.
+    fn forgetGame(w: *Watcher, pid: i32) void {
+        w.rec_mutex.lockUncancelable(w.io);
+        defer w.rec_mutex.unlock(w.io);
+        const r = w.game_rec orelse return;
+        if (r.pid != pid) return;
+        w.game_rec = null;
+        w.writeRecords();
+    }
+
+    /// `rec_mutex` held. Rewrites the lock file's content with the live children.
     fn writeRecords(w: *Watcher) void {
         var aw: Io.Writer.Allocating = .init(w.gpa);
         defer aw.deinit();
@@ -156,16 +185,19 @@ const Watcher = struct {
             aw.writer.print("boot {s}\n", .{bootId(w.io, w.gpa, &boot_buf)}) catch return;
         for ([_]?Record{ w.zig_rec, w.game_rec }) |maybe| if (maybe) |r|
             aw.writer.print("{t} {d} {d} {s}\n", .{ r.kind, r.pid, r.start, r.exe }) catch return;
-        w.lock_file.setLength(w.io, 0) catch return;
+        // Content first, then the length: a crash in between leaves the new records (and maybe a stale tail line that cannot
+        // parse), never an empty file with children running.
         w.lock_file.writePositionalAll(w.io, aw.written(), 0) catch return;
+        w.lock_file.setLength(w.io, aw.written().len) catch return;
     }
 
     // The game ------------------------------------------------------------------------------------------------------
 
     /// Mutex held.
     fn restartGame(w: *Watcher) void {
+        if (w.closing) return;
         const restore = w.prepareRestore();
-        w.stopGame();
+        w.stopGame(stop_grace_ms);
         w.launchGame(restore);
     }
 
@@ -175,15 +207,14 @@ const Watcher = struct {
         return .{};
     }
 
-    fn stopGame(w: *Watcher) void {
+    fn stopGame(w: *Watcher, grace_ms: u32) void {
         const game = w.game orelse return;
         w.game = null;
         defer {
             game.thread.join();
             if (game.copy) |c| w.gpa.free(c);
             w.gpa.destroy(game);
-            w.game_rec = null;
-            w.writeRecords();
+            w.setRecord(.game, null);
         }
         if (!game.alive.load(.acquire)) return;
         game.stopping.store(true, .release);
@@ -196,7 +227,7 @@ const Watcher = struct {
             if (pid > 0) posix.kill(-pid, .TERM) catch {};
             var waited: u32 = 0;
             while (game.alive.load(.acquire)) : (waited += 5) {
-                if (waited == stop_grace_ms and pid > 0) posix.kill(-pid, .KILL) catch {};
+                if (waited == grace_ms and pid > 0) posix.kill(-pid, .KILL) catch {};
                 w.io.sleep(.fromMilliseconds(5), .awake) catch {};
             }
         }
@@ -237,12 +268,19 @@ const Watcher = struct {
         };
         if (!windows) if (game.child.id) |id| {
             game_pid.store(id, .monotonic);
-            w.game_rec = .{ .kind = .game, .pid = id, .start = procStart(w.io, w.gpa, id), .exe = exe };
-            w.writeRecords();
+            w.setRecord(.game, .{ .kind = .game, .pid = id, .start = procStart(w.io, w.gpa, id), .exe = exe });
         };
-        game.thread = std.Thread.spawn(.{}, waitGame, .{ w, game }) catch {
+        game.thread = std.Thread.spawn(.{}, waitGame, .{ w, game }) catch |err| {
+            w.log("cannot watch the game: {t}; stopping it", .{err});
             if (!windows) if (game.child.id) |id| posix.kill(-id, .KILL) catch {};
             terminate(game.child.id);
+            _ = game.child.wait(w.io) catch {};
+            game_pid.store(0, .monotonic);
+            w.setRecord(.game, null);
+            if (copy) |c| {
+                Io.Dir.cwd().deleteFile(w.io, c) catch {};
+                w.gpa.free(c);
+            }
             w.gpa.destroy(game);
             return;
         };
@@ -269,6 +307,7 @@ const Watcher = struct {
         const pid: i32 = if (windows) 0 else game.child.id orelse 0;
         const term = game.child.wait(w.io) catch std.process.Child.Term{ .unknown = 0 };
         _ = game_pid.cmpxchgStrong(pid, 0, .monotonic, .monotonic);
+        if (pid > 0) w.forgetGame(pid);
         if (game.copy) |c| Io.Dir.cwd().deleteFile(w.io, c) catch {};
         game.alive.store(false, .release);
         if (!game.stopping.load(.acquire)) w.log("game {f}", .{term});
@@ -305,13 +344,18 @@ fn generic(message: []const u8) ?Error {
 
 // Build counter ---------------------------------------------------------------------------------------------------
 
-/// The counter lives in `.gk-dev/build` so it only goes up across watcher runs; an older status file is the fallback.
+/// A counter above this is a corrupt file, not a count of builds.
+const max_build = 1_000_000_000;
+
+/// The counter lives in `.gk-dev/build` so it only goes up across watcher runs; an older status file is the fallback. A value
+/// above `max_build` in either file is ignored.
 fn loadBuild(io: Io, arena: Allocator, state_dir: []const u8) u64 {
     const cwd = Io.Dir.cwd();
     var best: u64 = 0;
     const counter = std.fs.path.join(arena, &.{ state_dir, "build" }) catch return 0;
     if (cwd.readFileAlloc(io, counter, arena, .limited(64))) |text| {
         best = std.fmt.parseInt(u64, std.mem.trim(u8, text, " \r\n"), 10) catch 0;
+        if (best > max_build) best = 0;
     } else |_| {}
     const status = std.fs.path.join(arena, &.{ state_dir, "status.zon" }) catch return best;
     if (cwd.readFileAlloc(io, status, arena, .limited(1 << 20))) |old| {
@@ -319,7 +363,8 @@ fn loadBuild(io: Io, arena: Allocator, state_dir: []const u8) u64 {
         if (std.mem.indexOf(u8, old, key)) |at| {
             var end = at + key.len;
             while (end < old.len and std.ascii.isDigit(old[end])) end += 1;
-            best = @max(best, std.fmt.parseInt(u64, old[at + key.len .. end], 10) catch 0);
+            const from_status = std.fmt.parseInt(u64, old[at + key.len .. end], 10) catch 0;
+            if (from_status <= max_build) best = @max(best, from_status);
         }
     } else |_| {}
     return best;
@@ -388,10 +433,11 @@ fn bootId(io: Io, gpa: Allocator, out: *[64]u8) []const u8 {
     return out[0..id.len];
 }
 
-/// Kills the process groups a killed watcher left behind (`text` is the old lock file). A group is ours when its leader is
-/// still the recorded process (same pid and start time within the same boot: a reused pid has another start time; the
-/// command line cannot be compared, because `zig build` re-executes itself as the cached maker), or when it has no leader any
-/// more: the kernel does not reuse a pid while a group of that id has members. Returns the number of groups killed. Linux only.
+/// Kills the process groups a killed watcher left behind (`text` is the old lock file). A group is ours only when its leader is
+/// still the recorded process: the same pid with the same start time within the same boot, and leading its own group (a reused
+/// pid has another start time; the command line cannot be compared, because `zig build` re-executes itself as the cached maker
+/// binary). A group whose leader is gone is left alone, since nothing proves its id still means ours. Returns the number of
+/// groups killed. Linux only.
 fn killLeftovers(io: Io, gpa: Allocator, text: []const u8) u32 {
     if (builtin.os.tag != .linux) return 0;
     var boot_buf: [64]u8 = undefined;
@@ -407,25 +453,13 @@ fn killLeftovers(io: Io, gpa: Allocator, text: []const u8) u32 {
         }
         if (!same_boot) continue;
         const r = parseRecord(line) orelse continue;
-        if (procStat(io, gpa, r.pid)) |leader| {
-            if (leader.start != r.start) continue;
-        } else if (!groupHasMembers(io, gpa, r.pid)) continue;
+        const leader = procStat(io, gpa, r.pid) orelse continue;
+        if (leader.start != r.start or leader.pgrp != r.pid) continue;
         posix.kill(-r.pid, .KILL) catch continue;
         killed += 1;
-        std.debug.print("[gk-dev] killed a leftover {t} (process group {d}) of an earlier watcher\n", .{ r.kind, r.pid });
+        if (!builtin.is_test) std.debug.print("[gk-dev] killed a leftover {t} (process group {d}) of an earlier watcher\n", .{ r.kind, r.pid });
     }
     return killed;
-}
-
-fn groupHasMembers(io: Io, gpa: Allocator, pgid: i32) bool {
-    var dir = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return false;
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (it.next(io) catch return false) |entry| {
-        const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
-        if (procStat(io, gpa, pid)) |s| if (s.pgrp == pgid) return true;
-    }
-    return false;
 }
 
 // The nested zig ---------------------------------------------------------------------------------------------------
@@ -466,13 +500,27 @@ fn stopZig(w: *Watcher, run: *ZigRun) void {
         terminate(run.child.id);
     } else {
         const pid = zig_pid.load(.monotonic);
-        if (pid > 0) posix.kill(-pid, .TERM) catch {};
+        if (pid > 0 and !run.exited.load(.acquire)) posix.kill(-pid, .TERM) catch {};
         var waited: u32 = 0;
         while (!run.exited.load(.acquire)) : (waited += 10) {
-            if (waited == 3000 and pid > 0) posix.kill(-pid, .KILL) catch {};
+            if (waited == shutdown_grace_ms and pid > 0) posix.kill(-pid, .KILL) catch {};
             w.io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
     }
+}
+
+/// The orderly end after SIGINT, SIGTERM or SIGHUP: stops the game, then the nested zig (each SIGTERM, then SIGKILL after
+/// `shutdown_grace_ms`), empties the lock file's records and exits. Taking `mutex` waits out a game spawn in progress; once
+/// `closing` is set no game starts.
+fn shutdown(w: *Watcher, run: ?*ZigRun) noreturn {
+    w.log("shutting down", .{});
+    w.mutex.lockUncancelable(w.io);
+    w.closing = true;
+    w.stopGame(shutdown_grace_ms);
+    if (run) |r| stopZig(w, r);
+    w.setRecord(.zig, null);
+    w.setRecord(.game, null);
+    std.process.exit(0);
 }
 
 fn mtime(w: *Watcher, cwd: Io.Dir, path: []const u8) i96 {
@@ -570,7 +618,7 @@ pub fn main(init: std.process.Init) !void {
         // `zig build dev` (our parent) killed without a signal to us must not leave a watcher and a game behind.
         if (builtin.os.tag == .linux) {
             _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_PDEATHSIG), @backingInt(posix.SIG.TERM), 0, 0, 0);
-            if (posix.getppid() != parent) std.process.exit(0);
+            if (posix.getppid() != parent) shutdown_requested.store(true, .release);
         }
     }
 
@@ -593,6 +641,7 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         var before: [build_files.len]i96 = undefined;
         for (build_files, &before) |f, *t| t.* = mtime(&w, cwd, f);
+        if (shutdown_requested.load(.acquire)) shutdown(&w, null);
         var run: ZigRun = .{ .child = try std.process.spawn(io, .{
             .argv = &nested,
             .cwd = .{ .path = root },
@@ -602,16 +651,14 @@ pub fn main(init: std.process.Init) !void {
         }) };
         if (!windows) if (run.child.id) |id| {
             zig_pid.store(id, .monotonic);
-            w.mutex.lockUncancelable(io);
-            w.zig_rec = .{ .kind = .zig, .pid = id, .start = procStart(io, gpa, id), .exe = w.zig };
-            w.writeRecords();
-            w.mutex.unlock(io);
+            w.setRecord(.zig, .{ .kind = .zig, .pid = id, .start = procStart(io, gpa, id), .exe = w.zig });
         };
         const pump_thread = try std.Thread.spawn(.{}, pump, .{ &w, run.child.stderr.? });
         const wait_thread = try std.Thread.spawn(.{}, waitZig, .{ &w, &run });
         var restart = false;
         while (!run.exited.load(.acquire)) {
             w.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
+            if (shutdown_requested.load(.acquire)) shutdown(&w, &run);
             if (!restart and changed(&w, cwd, &build_files, &before)) {
                 w.log("build.zig or build.zig.zon changed; restarting the nested build", .{});
                 restart = true;
@@ -621,10 +668,7 @@ pub fn main(init: std.process.Init) !void {
         wait_thread.join();
         pump_thread.join();
         zig_pid.store(0, .monotonic);
-        w.mutex.lockUncancelable(io);
-        w.zig_rec = null;
-        w.writeRecords();
-        w.mutex.unlock(io);
+        w.setRecord(.zig, null);
         if (restart) {
             w.clearPending();
             continue;
@@ -645,8 +689,10 @@ pub fn main(init: std.process.Init) !void {
         w.mutex.unlock(io);
         w.clearPending();
         var waited: u32 = 0;
-        while (waited < 15000 and !changed(&w, cwd, &build_files, &before)) : (waited += poll_ms)
+        while (waited < 15000 and !changed(&w, cwd, &build_files, &before)) : (waited += poll_ms) {
             w.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
+            if (shutdown_requested.load(.acquire)) shutdown(&w, null);
+        }
     }
 }
 
@@ -679,6 +725,9 @@ test "the build counter survives a restart and never drops below the old status"
     try std.testing.expectEqual(@as(u64, 42), loadBuild(io, arena, dir));
     // A status file ahead of the counter (an older watcher's) is the floor.
     try tmp.dir.writeFile(io, .{ .sub_path = "status.zon", .data = ".{ .build = 50, .ok = true }\n" });
+    try std.testing.expectEqual(@as(u64, 50), loadBuild(io, arena, dir));
+    // An absurd counter is ignored; the status is the floor again.
+    try tmp.dir.writeFile(io, .{ .sub_path = "build", .data = "99999999999999\n" });
     try std.testing.expectEqual(@as(u64, 50), loadBuild(io, arena, dir));
 }
 
@@ -729,4 +778,25 @@ test "leftover groups of a killed watcher are killed, reused pids are not" {
     try std.testing.expectEqual(@as(u32, 1), killLeftovers(io, gpa, text));
     const term = try sleeper.wait(io);
     try std.testing.expect(term == .signal and term.signal == .KILL);
+    // A group whose leader is gone is never killed, even with members left; a process that does not lead its group neither.
+    var shell = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "sleep 60 & exit 0" },
+        .pgid = 0,
+        .stdin = .ignore,
+    });
+    const shell_pid = shell.id.?;
+    const shell_start = procStart(io, gpa, shell_pid);
+    _ = try shell.wait(io);
+    defer posix.kill(-shell_pid, .KILL) catch {};
+    const orphaned = try std.fmt.allocPrint(gpa, "boot {s}\ngame {d} {d} sleep\n", .{ boot, shell_pid, shell_start });
+    defer gpa.free(orphaned);
+    try std.testing.expectEqual(@as(u32, 0), killLeftovers(io, gpa, orphaned));
+
+    var member = try std.process.spawn(io, .{ .argv = &.{ "sleep", "60" }, .stdin = .ignore });
+    defer if (member.id != null) member.kill(io);
+    const member_pid = member.id.?;
+    const not_leader = try std.fmt.allocPrint(gpa, "boot {s}\ngame {d} {d} sleep\n", .{ boot, member_pid, procStart(io, gpa, member_pid) });
+    defer gpa.free(not_leader);
+    try std.testing.expectEqual(@as(u32, 0), killLeftovers(io, gpa, not_leader));
+    try std.testing.expect(procStat(io, gpa, member_pid) != null);
 }

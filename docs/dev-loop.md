@@ -49,6 +49,9 @@ fn createGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
 `create_game` has the shape of `addAndroidApk`'s: it returns the game's root module with the game's own imports, and takes
 anything else it needs from the `dep` it is given, which is that profile's own host dependency (`dev` builds it with
 agent control on). `addGame` then adds `gk_host` from the same dependency, so the game never mixes two builds of the host.
+`addGame` calls `create_game` once per profile, so twice: the callback must not declare `b.option` or `b.step` (the second call
+would collide) and should use options read before `addGame` and captured. After the callback `addGame` walks the game
+module's import graph and panics if any module imports a `gk_host` that is not that profile's.
 `game.dev_dependency` and `game.release_dependency` give `module("gk_devtools")` and the like. Add `.gk-dev*/` to the game's
 `.gitignore`. Android and iOS builds do not use `addGame` (it panics for them): they stay on `addMobileApp` and
 `addAndroidApk` with their own `-Doptimize`, which still works for every existing caller.
@@ -101,15 +104,22 @@ A retry that fails with the same message is not reported as a new build; a build
 ### Cleanup and orphans
 
 The nested zig and the game each run in their own process group, and `gk-dev` stops groups, so a compile server or a
-helper the game forked goes with them. When `gk-dev` gets SIGINT, SIGTERM or SIGHUP, or its parent `zig build` goes away
-(Linux), it stops both groups and exits. When it is killed without a chance to do that (SIGKILL, a panic, a scope
-stopped), the two groups are still running. After the watcher takes the lock it records the groups' pids and their start
-times from `/proc`, with the boot id, in `.gk-dev/watcher.lock`; the next `zig build dev` in that root reads the record
-first and kills every recorded group whose leader still has the recorded start time, or that has no leader left but still
-has members. A reused pid has another start time, so it is never killed, and a record from an earlier boot is ignored.
-(The command line is not compared: `zig build` re-executes itself as a cached maker binary.) It does this before it
-starts its own. This needs no wrapper: it works when `gk-dev` is started directly. Linux only; elsewhere an orphan has to
-be stopped by hand.
+helper the game forked goes with them. SIGINT, SIGTERM and SIGHUP (and, on Linux, the death of the parent `zig build`)
+only set a flag; the main loop sees it within 200 ms and shuts down in order: SIGTERM to the game's group (SIGKILL after
+3 s, so a game that ignores SIGTERM does not survive), then to the nested zig's group (SIGKILL after 3 s), then the
+lock-file records are emptied and `gk-dev` exits. The shutdown waits for a game spawn in progress, so no child is ever
+left unrecorded, and no game starts after it. (The signals are not blocked around spawns: a child inherits the signal
+mask through exec and would then ignore SIGTERM.)
+
+When `gk-dev` is killed without a chance to do that (SIGKILL, a panic, a scope stopped), the two groups are still
+running. After the watcher takes the lock it records the groups' pids and their start times from `/proc`, with the boot
+id, in `.gk-dev/watcher.lock` (a game that exits on its own is removed from the record); the next `zig build dev` in that
+root reads the record first and kills every recorded group whose leader is still the recorded process: same pid, same
+start time, same boot, and leading a group of that id. A group whose leader is gone is not killed, since nothing proves
+its id still means ours (its members may linger until they exit on their own). A reused pid has another start time, so it
+is never killed, and a record from an earlier boot is ignored. (The command line is not compared: `zig build`
+re-executes itself as a cached maker binary.) It does this before it starts its own. This needs no wrapper: it works when
+`gk-dev` is started directly. Linux only; elsewhere an orphan has to be stopped by hand.
 
 ### `--clean`
 
@@ -146,8 +156,11 @@ first new one finishes, so `.finished` (not the file's existence) says how fresh
 ## The agent rule
 
 Run one watcher per worktree (`zig build dev` in its own terminal or background process) and treat a new build in
-`.gk-dev/status.zon` as the compile check. The watcher cannot see a build begin, so a build that was already running when
-you saved may have missed the edit, and Zig rebuilds right after it. After a batch of edits:
+`.gk-dev/status.zon` as the compile check. The watcher cannot see a build begin (Zig 0.17.1's `zig build --watch` gives no
+start signal: its progress pipe is not passed through, and `--watch` excludes the build-server protocol), so a build that
+was already running when you saved may have missed the edit, and Zig rebuilds right after it. The steps below are a
+heuristic, not a guarantee: if the rebuild for your edit takes longer than that second to finish, the earlier build is
+read as the answer. After a batch of edits (for a large change, wait longer, or confirm with the game):
 
 1. Note the time of your last save, then wait for a status whose `.finished` is later than it.
 2. Wait until `.build` stays unchanged for about a second, since the rebuild for your edit can follow at once.
