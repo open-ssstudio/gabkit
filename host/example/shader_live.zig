@@ -1,7 +1,8 @@
 //! Live shaders: a checker sprite drawn through a custom material whose GLSL is watched. Edit `example/shader_live/live.frag`
 //! while it runs and the checker follows within a second; a syntax error keeps the old look and `gk-ctl get shaders` says
 //! where it is. `zig build shader-live-example -- [--gk-listen] [SOURCE.frag]`; see docs/host.md "Live shaders".
-//! The shader tools come from GABKIT_GLSLANG and GABKIT_SPIRV_CROSS (built glslang and SPIRV-Cross).
+//! The shader tools come from GABKIT_GLSLANG and GABKIT_SPIRV_CROSS (built glslang and SPIRV-Cross), or from the build cache
+//! `addMaterialShader` builds them in.
 const std = @import("std");
 const host = @import("gk_host");
 const gpu = host.gpu;
@@ -51,17 +52,17 @@ const Game = struct {
         game.material = .custom(id, Params{ .a = .{ 0.9, 0.2, 0.2, 1 }, .b = .{ 0.2, 0.3, 0.9, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null);
         game.shaders = try .init(a, .{ .drawer = &game.drawer });
         errdefer game.shaders.deinit();
-        try game.shaders.watchMaterial(.{ .id = id, .source = source, .samplers = 1 });
+        try game.shaders.watchMaterial(.{ .id = id, .source = source });
         try game.shaders.attachAgent(&ctx.agent);
+        // The host calls the reloader at every frame boundary, so an edit also applies while the game is paused.
+        game.shaders.driveFromHost();
     }
 
     pub fn event(_: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
         if (e == .back) ctx.stop = true;
     }
 
-    pub fn tick(game: *Game, _: *host.app.Context, _: f32) !void {
-        game.shaders.tick();
-    }
+    pub fn tick(_: *Game, _: *host.app.Context, _: f32) !void {}
 
     pub fn frame(game: *Game, ctx: *host.app.Context, _: f32) !void {
         const sprite: gpu.Sprite = .{

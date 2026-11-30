@@ -740,6 +740,8 @@ pub fn Callbacks(comptime Game: type) type {
                 defer if (host.profiler.enabled) host.profiler.global.endFrame();
                 const frame_zone = host.profiler.zone("frame");
                 defer frame_zone.end();
+                // Live shader reload applies at this boundary even while the game is paused.
+                if (comptime host.shader_reload.enabled) host.shader_reload.boundary();
                 if (dev) |d| {
                     const dev_zone = host.profiler.zone("frame.devtools");
                     defer dev_zone.end();

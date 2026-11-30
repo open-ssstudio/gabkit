@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const device_api = @import("device.zig");
@@ -30,9 +31,13 @@ pub const MaterialPipes = struct {
     particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
 };
 
+/// Tests only: `Set.addMaterial` fails for this format, to prove a reload that fails in a later set restores the earlier ones.
+pub var test_fail_format: if (builtin.is_test) ?sdl.SDL_GPUTextureFormat else void = if (builtin.is_test) null else {};
+
 /// The built-in material shader of `registry`: its embedded build, or the one a live reload swapped in.
 pub fn builtinFor(registry: *const materials.Registry) materials.Desc {
-    return registry.builtin_desc orelse builtinMaterial();
+    if (comptime materials.live) return registry.builtin_desc orelse builtinMaterial();
+    return builtinMaterial();
 }
 
 pub fn builtinMaterial() materials.Desc {
@@ -168,6 +173,7 @@ pub const Set = struct {
     pub fn addMaterial(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, slot: usize, desc: materials.Desc) !void {
         device_api.Guard.pipelineCreation();
         std.debug.assert(set.materials[slot].world[0][0] == null);
+        if (comptime builtin.is_test) if (test_fail_format == format) return error.InjectedPipelineFailure;
         // Atomic: a failure halfway releases what this call built.
         errdefer set.removeMaterial(device, slot);
         // Material pipelines have their own vertex variants (GABKIT_MATERIAL): they carry the region bounds and the

@@ -1626,6 +1626,19 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "profiler", profiler orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
+    if (live_control) {
+        // `host.shader_reload` finds `scripts/shaders.sh` and the tools `addMaterialShader` built without environment variables.
+        // The game runs from any directory, so the paths must be absolute. The maker prints a root package's paths relative to
+        // the build's cwd (its build root), so a root build spells them out from the cwd; a dependency's package path is absolute.
+        if (b.isRoot()) {
+            const cwd = std.process.currentPathAlloc(b.graph.io, b.graph.arena) catch @panic("cwd");
+            options.addOption([]const u8, "host_dir", cwd);
+            options.addOption([]const u8, "shader_cache", b.fmt("{s}/.zig-cache", .{cwd}));
+        } else {
+            options.addOptionPathUntracked("host_dir", b.path("."));
+            options.addOptionPathUntracked("shader_cache", .cache_root);
+        }
+    }
     host.addOptions("host_options", options);
     if (live_control) {
         host.addImport("gk_ui_controls", ui.module("gk_ui_controls"));

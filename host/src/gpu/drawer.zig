@@ -1699,7 +1699,7 @@ pub const Drawer = struct {
         drawer.ffx_order.deinit(drawer.allocator);
         drawer.frame_materials.deinit(drawer.allocator);
         for (drawer.materials.owned) |bytes| drawer.allocator.free(bytes);
-        drawer.allocator.free(drawer.materials.builtin_owned);
+        if (comptime materials.live) drawer.allocator.free(drawer.materials.builtin_owned);
         drawer.command_positions.deinit(drawer.allocator);
     }
 
@@ -4523,6 +4523,7 @@ pub const Drawer = struct {
     /// any error the old shader keeps drawing and the error is returned and logged. Materials made with `Material.custom`
     /// keep working: ids and parameter blocks do not change, only the code behind them.
     pub fn reloadMaterial(drawer: *Drawer, id: MaterialId, desc: MaterialDesc) !void {
+        if (comptime !materials.live) @compileError("Drawer.reloadMaterial needs live control on a desktop target");
         if (desc.abi != materials.abi) {
             materialFailure("material '{s}' was compiled against material ABI {d}, this host is ABI {d}", .{ desc.name, desc.abi, materials.abi });
             return error.MaterialAbiMismatch;
@@ -4536,6 +4537,11 @@ pub const Drawer = struct {
         if (slot == 0) {
             if (!drawer.materials.builtin) return error.UnknownMaterial;
         } else if (drawer.materials.custom[slot - 1] == null) return error.UnknownMaterial;
+        const registered = drawer.materialSamplers(id).?;
+        if (registered != desc.samplers) {
+            materialFailure("material '{s}': it was registered with {d} samplers, the reloaded shader declares {d}", .{ desc.name, registered, desc.samplers });
+            return error.InvalidMaterial;
+        }
         const owned = try copyMaterialDesc(drawer.allocator, desc);
         errdefer drawer.allocator.free(owned.bytes);
         drawer.swapMaterialPipelines(slot, owned.desc) catch |err| {
@@ -4551,6 +4557,17 @@ pub const Drawer = struct {
             drawer.materials.custom[slot - 1] = owned.desc;
             drawer.materials.owned[slot - 1] = owned.bytes;
         }
+    }
+
+    /// The samplers the registered shader of `id` reads (1 or 2), or null when `id` has no shader here (`.default`, an
+    /// unregistered slot, or the built-ins before `enableMaterials`).
+    pub fn materialSamplers(drawer: *const Drawer, id: MaterialId) ?u8 {
+        const slot = materials.shaderSlot(id) orelse return null;
+        if (slot == 0) {
+            if (!drawer.materials.builtin) return null;
+            return (if (comptime materials.live) drawer.materials.builtin_desc orelse pipeline.builtinMaterial() else pipeline.builtinMaterial()).samplers;
+        }
+        return (drawer.materials.custom[slot - 1] orelse return null).samplers;
     }
 
     /// Replaces one material shader's pipelines in every set that has them, all or none.

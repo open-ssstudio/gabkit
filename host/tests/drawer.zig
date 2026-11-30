@@ -5,6 +5,7 @@ const ui = host.ui;
 const sdl = host.sdl;
 const api = ui.text_api;
 const devmod = @import("../src/gpu/device.zig");
+const pipeline = @import("../src/gpu/pipeline.zig");
 
 const Memory = struct {
     var calls: std.atomic.Value(usize) = .init(0);
@@ -3697,6 +3698,7 @@ test "particle-material pipelines are opt-in: a game that never draws one builds
 }
 
 test "a live reload swaps a material's pipelines atomically, keeping its id, particles and every other material" {
+    if (comptime !host.shader_reload.enabled) return error.SkipZigTest;
     var device = try materialDevice();
     defer sdl.SDL_Quit();
     defer device.deinit();
@@ -3748,6 +3750,44 @@ test "a live reload swaps a material's pipelines atomically, keeping its id, par
     try std.testing.expect(drawer.materials.builtin_desc != null);
     try drawMaterialParticles(&drawer, target, sheet, .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 1));
     try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+}
+
+test "a reload that fails in a later pipeline set leaves every set on the old shader" {
+    if (comptime !host.shader_reload.enabled) return error.SkipZigTest;
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try particleMaterialRig(device);
+    defer drawer.deinit();
+    const desc: gpu.MaterialDesc = .{ .name = "checker", .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .fragment_straight = host.shaders.checker_straight, .fragment_straight_array = host.shaders.checker_straight_array, .abi = gpu.material_abi, .samplers = 1 };
+    const checker = try drawer.registerMaterial(desc);
+    try drawer.prepareParticleMaterials();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    try std.testing.expect(drawer.hdr_ready);
+    const slot = 1;
+    const rgba_world = drawer.pipelines.materials[slot].world[0][0].?;
+    const rgba_particles = drawer.pipelines.materials[slot].particles[0].?;
+    const hdr_world = drawer.hdr_pipelines.materials[slot].world[0][0].?;
+    const hdr_particles = drawer.hdr_pipelines.materials[slot].particles[0].?;
+    const old_bytes = drawer.materials.owned[slot - 1].ptr;
+
+    // The RGBA8 set is rebuilt first and succeeds; the HDR set then fails: the first set must be put back, and the failed
+    // reload must not keep the new shader bytes (the allocator's leak check covers them).
+    pipeline.test_fail_format = sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    defer pipeline.test_fail_format = null;
+    try std.testing.expectError(error.InjectedPipelineFailure, drawer.reloadMaterial(checker, desc));
+    try std.testing.expectEqual(rgba_world, drawer.pipelines.materials[slot].world[0][0].?);
+    try std.testing.expectEqual(rgba_particles, drawer.pipelines.materials[slot].particles[0].?);
+    try std.testing.expectEqual(hdr_world, drawer.hdr_pipelines.materials[slot].world[0][0].?);
+    try std.testing.expectEqual(hdr_particles, drawer.hdr_pipelines.materials[slot].particles[0].?);
+    try std.testing.expectEqual(old_bytes, drawer.materials.owned[slot - 1].ptr);
+
+    // The same reload goes through once the failure is gone, and swaps every set.
+    pipeline.test_fail_format = null;
+    try drawer.reloadMaterial(checker, desc);
+    try std.testing.expect(rgba_world != drawer.pipelines.materials[slot].world[0][0].?);
+    try std.testing.expect(hdr_world != drawer.hdr_pipelines.materials[slot].world[0][0].?);
+    try std.testing.expect(old_bytes != drawer.materials.owned[slot - 1].ptr);
 }
 
 test "particle-material pipelines follow the HDR and swapchain sets built after they were prepared" {

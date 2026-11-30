@@ -1315,28 +1315,46 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
 
 **Live shaders** (`host.shader_reload`, dev builds only). Edit the `.frag` of a registered material and the running game
 follows without a restart. It is compiled in with live control (`host.devtools.enabled`, the DevTools switch: Debug by
-default), so a release build contains none of it; guard the use with `if (comptime host.shader_reload.enabled)`.
+default) on a desktop target (Linux, Windows, macOS), so a release build and the Android and iOS hosts contain none of it
+and never spawn a process. Guard the use with `if (comptime host.shader_reload.enabled)`.
 
 ```zig
-game.shaders = try .init(gpa, .{ .drawer = &game.drawer });          // tick it from the game's `tick`
-try game.shaders.watchMaterial(.{ .id = id, .source = "materials/stripes.frag", .samplers = 1 });
+shaders: if (host.shader_reload.enabled) host.shader_reload.Reload else void,   // a field of the game
+// in init, inside `if (comptime host.shader_reload.enabled) { ... }`:
+game.shaders = try .init(gpa, .{ .drawer = &game.drawer });
+try game.shaders.watchMaterial(.{ .id = id, .source = "materials/stripes.frag" });   // error.FileNotFound for a wrong path
 try game.shaders.watchBuiltin(false);                                  // optional: shaders/sprite-material.frag
 try game.shaders.attachAgent(&ctx.agent);                              // `gk-ctl get shaders`
+game.shaders.driveFromHost();                                          // the host ticks it, also while paused
+// in quit: game.shaders.deinit()
 ```
 
-- A poll (every `poll_ms`, default 100) stats the source, `material.glsl` and the source's direct `#include`s. A change
-  runs `scripts/shaders.sh --material` (the pinned glslang and SPIRV-Cross) as a child process on a worker thread, then
-  `Drawer.reloadMaterial` rebuilds that material's pipelines in every pipeline set at the next `tick`, outside the
-  compose window. Ids, parameter blocks and draws in flight are untouched; SDL frees the old pipelines when the GPU is done.
+- A poll (every `poll_ms`, default 100) stats the source, `material.glsl` and the source's direct `#include`s (looked up
+  beside the source, then in `host/shaders`, as the compiler does; a new include is watched after the next successful
+  compile). A change runs `scripts/shaders.sh --material` (the pinned glslang and SPIRV-Cross) as a child process on a
+  worker thread, then `Drawer.reloadMaterial` rebuilds that material's pipelines in every pipeline set at the next frame
+  boundary, outside the compose window. Ids, parameter blocks and draws in flight are untouched; SDL frees the old
+  pipelines when the GPU is done. The sampler count is the registered material's.
+- `driveFromHost()` makes the host call the reloader at every frame boundary, before the game's `tick`. Live control freezes
+  the game's `tick` while paused, so without it a paused frame would wait for the resume; look development on a paused
+  frame needs it. Without it, call `tick()` from the game's `tick`.
 - It covers sprite materials: the game's custom ones and the built-in one. Other built-in pipelines (post, 3D, UI) are not
   reloadable yet.
 - A compile error, or pipelines that fail to build, change nothing: the old shader keeps drawing. The error (file, line,
-  message) is logged, returned by `diagnostic()` and by `gk-ctl get shaders` (`error`, and per material), and cleared by the
-  next successful reload. There is no on-screen banner yet (the DevTools panel has no notice area).
+  message; for a failure of `shaders.sh` or SPIRV-Cross the tool's first stderr line) is logged, returned by `diagnostic()`
+  (the newest failure no later reload has resolved) and by `gk-ctl get shaders` (`error`, and per material), and cleared by
+  the next successful reload of that material. It is shown in the console once the dev UI log lands (GKIT-24.3); there is no
+  on-screen banner yet. A compile that runs longer than 30 s is killed and reported, and the compiler's output is capped at
+  64 KiB per stream.
 - Nothing allocates per frame while nothing changes. A reload allocates at the boundary.
-- Tools: `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` name built executables (or `Options.glslang` / `spirv_cross`); else those
-  `shaders.sh` built under `host/artifacts/shader-build`. The host directory is `Options.host_dir`, else `GABKIT_HOST_DIR`,
-  else this source tree when the game runs from `host/` (the in-tree examples). A consumer sets one of the first two.
+- Tools: `Options.glslang` / `spirv_cross`, else `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` (built executables), else the tools
+  `addMaterialShader` built under the build cache (`gabkit-shader-work`), else those under `host/artifacts/shader-build`.
+  The host directory is `Options.host_dir`, else `GABKIT_HOST_DIR`, else the package root the build recorded, so a consumer
+  needs no environment variable. With no `scripts/shaders.sh` there the reloader logs one warning and does nothing; `init`
+  never fails for it, so a Debug game always starts.
+- Run `shaders.sh` before committing a live-edited source whose compiled files are committed (the host's own
+  `shaders/sprite-material.frag`, or a game's `addMaterialShader` output): the live reload compiles into a scratch folder
+  only, and the shader digest test flags stale committed artifacts.
 - Linux/Vulkan (SPIR-V) is the verified target. The MSL variants are produced and handed over the same way, **unverified on Metal**.
 - Example: `zig build shader-live-example` in `host` runs `example/shader_live.zig`; edit `example/shader_live/live.frag`.
 

@@ -173,13 +173,20 @@ pub const Desc = struct {
     samplers: u8 = 2,
 };
 
+/// Live shader reload exists: live control on a desktop target (`host.shader_reload`). Everything it adds to the drawer is
+/// compiled out otherwise.
+pub const live = @import("host_options").agent_control and switch (@import("builtin").os.tag) {
+    .linux, .windows, .macos => true,
+    else => false,
+};
+
 /// The materials a drawer has pipelines for. Opt in before the first frame (or any warm): a game that never
 /// registers one pays nothing.
 pub const Registry = struct {
     builtin: bool = false,
     /// A live reload's build of the built-in material shader (dev builds); null means the embedded one. Points into `builtin_owned`.
-    builtin_desc: ?Desc = null,
-    builtin_owned: []align(4) u8 = &.{},
+    builtin_desc: if (live) ?Desc else void = if (live) null else {},
+    builtin_owned: if (live) []align(4) u8 else void = if (live) &.{} else {},
     custom: [max_custom]?Desc = @splat(null),
     /// The drawer's own copy of each registered shader's bytes (`Desc`'s slices point into it): the game may free
     /// what it registered, and a rebuild for a new swapchain format still finds the code.
