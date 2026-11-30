@@ -41,11 +41,7 @@ pub fn build(b: *std.Build) void {
     b.modules.put(b.allocator, "gk_env3d", addEnv3d(b, native)) catch @panic("out of memory");
     if (!b.isRoot()) return;
 
-    const gk_prof_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/profile_capture.zig"),
-        .target = b.graph.host,
-        .optimize = .debug,
-    }) });
+    const gk_prof_tests = b.addTest(.{ .root_module = profileCapture(b, b.graph.host, .debug) });
     const run_gk_prof_tests = b.addRunArtifact(gk_prof_tests);
     const test_gk_prof_step = b.step("test-gk-prof", "Test the gk-prof capture codec, reports and file safety");
     test_gk_prof_step.dependOn(&run_gk_prof_tests.step);
@@ -54,7 +50,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tools/gk-prof.zig"),
         .target = b.graph.host,
         .optimize = .debug,
-        .imports = &.{.{ .name = "profile_capture", .module = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = b.graph.host, .optimize = .debug }) }},
+        .imports = &.{.{ .name = "profile_capture", .module = profileCapture(b, b.graph.host, .debug) }},
     }) });
     gk_prof_tool_tests.root_module.addAnonymousImport("horde.gkprof", .{
         .root_source_file = b.path("tests/data/profiler/horde.gkprof"),
@@ -201,7 +197,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-gk-ctl", "Test gk-ctl request validation and help mapping").dependOn(&run_gk_ctl_tests.step);
     test_step.dependOn(&run_gk_ctl_tests.step);
 
-    const gk_prof_capture = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = target, .optimize = optimize });
+    const gk_prof_capture = profileCapture(b, target, optimize);
     const gk_prof = b.addExecutable(.{
         .name = "gk-prof",
         .root_module = b.createModule(.{
@@ -1591,6 +1587,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     host.addIncludePath(imageHeaders(b, stb));
     host.addCSourceFile(.{ .file = b.path("src/gpu/image.c") });
     host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c") });
+    host.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
     if (ios) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
         host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
@@ -2094,4 +2091,11 @@ fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *st
         .imports = &.{.{ .name = "gk_host", .module = m.host }},
     });
     return b.addExecutable(.{ .name = name, .root_module = app });
+}
+
+/// The capture format module. It imports hw_counters.zig, whose x86-64 Linux rseq guard is the C source `src/hw_rseq.c`.
+fn profileCapture(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const mod = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = target, .optimize = optimize });
+    mod.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
+    return mod;
 }

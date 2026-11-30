@@ -2511,6 +2511,16 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   thread counts only on the PMU of the core it runs on, so one event set is opened per PMU (the PMU type goes in the high
   config bits) and the deltas are summed. A non-hybrid machine has the single `cpu` PMU and plain types. On Arm each
   `armv8_*`/`armv9_*` entry under `/sys/bus/event_source/devices` that has a `cpus` file is one cluster's PMU, up to 8.
+  The core types have different counter sets (the i5-13600KF has 8 general counters on a P-core and 6 on an E-core), and
+  the page's `index` is read on one core and executed with `rdpmc` a few instructions later. A thread that moves to
+  the other core type in between would run an index its new core lacks, which raises a general protection fault
+  (SIGSEGV; it crashed a test within seconds). On a hybrid CPU every `rdpmc` therefore runs inside an **rseq critical
+  section** (`src/hw_rseq.c`): the section reads the page's index and capability and executes `rdpmc`, and the kernel
+  aborts it when the thread is preempted or migrated inside it, so the sample retries instead of faulting. The
+  thread's rseq area is glibc's (`__rseq_offset`) or, when libc has none, one the profiler registers itself; if the
+  thread has neither (no rseq, or the kernel refuses), a hybrid CPU reads frames with `read` and scopes show time
+  only. A single-PMU CPU cannot change core type and reads the page directly. A migration is caught by the page's
+  seqlock too, so a counter read on another core is never kept.
   If the kernel rejects every extended type the profiler retries with the generic types (one PMU): then a thread counts
   only while it runs on the cluster the kernel assigns to them, so on a big.LITTLE chip frames that ran on the other clusters have
   no hardware data (`N/A`), and a frame or scope that spans clusters counts only the part on the chosen one (it under-counts).
@@ -2518,16 +2528,24 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   counters; last-level cache and dTLB; L1d) so a group reads in one syscall. A PMU with too few counters (E-cores have 6)
   makes the kernel rotate the unpinned groups. Each sample carries every group's `time_running` (the group `read` returns it
   with `time_enabled`; with `rdpmc` it comes from the leader's mmap page, extended to now with the TSC through
-  `time_offset`/`time_mult`/`time_shift` when the page sets `cap_user_time` and the leader holds a counter). For every counted interval the profiler
-  takes each group's running time in that interval, and scales the group's counts by (the pinned group 0's running
-  time) / (the group's running time), so a count is the count over the time the PMU was counting for the thread (the
-  frame's count on that PMU). A group that did not run in the interval at all, group 0 included (a pinned group in
-  error state), is unavailable, never a 0, and so is a group that ran only part of the interval and counted nothing in it (a group that ran the whole interval can read a real 0). Without `cap_user_time` the page times lag to the last kernel scheduling
-  event: the scale is then the 30-frame running-time average, and a group whose leader holds no counter (`index == 0`)
-  at both ends with an unchanged `time_running` is unavailable. The 30-frame average is kept for the multiplex display:
-  the overlay prefixes the cache line with `~`, `FrameStats.hw.multiplexed` is set, `gk-ctl profile` shows
-  `"multiplexed":true`, and one log line says when it first scales. Scaled counts are estimates, noisier the less a
-  group ran in the interval (the scale is capped at 64x).
+  `time_offset`/`time_mult`/`time_shift` when the page sets `cap_user_time` and the leader holds a counter). All groups
+  of a sample are extended with the same single `rdtsc`, taken in the same seqlock pass as the counts: every page's lock,
+  then every counter and time field, one `rdtsc`, then every lock again (any change restarts the pass). Extending each
+  group with its own `rdtsc` gave the groups different times for one interval, and a group looked up to 1.5x too long (and
+  an E-core one 64x). For every counted interval the profiler takes each group's running time in that interval, and
+  scales the group's counts by (the pinned group 0's running time) / (the group's running time), so a count is the count
+  over the time the PMU was counting for the thread (the frame's count on that PMU). A value that was not measured is
+  unavailable, never a 0 or a guess: a group that did not run in the interval at all (group 0 included, a pinned group in
+  error state), one whose running time went backwards between the samples (a torn or stale page), one that ran under 1/64
+  of group 0's time (too far to scale), and, in a group that ran only part of the interval, every event that counted
+  nothing in it (a group that ran the whole interval can read a real 0). Exactness is a property of the interval: both
+  samples must have read their times exactly (a group `read`, or a page whose `cap_user_time` was set when it was read;
+  the kernel can clear it later). Without it the page times lag to the last kernel scheduling event, so nothing is
+  scaled: a group whose leader holds no counter (`index == 0`) at either end, or that the 30-frame running-time average
+  says is multiplexed, is unavailable, and the others report their raw counts. The 30-frame average is kept for the
+  multiplex display: the overlay prefixes the cache line with `~`, `FrameStats.hw.multiplexed` is set, `gk-ctl profile`
+  shows `"multiplexed":true`, and one log line says when it first scales. Scaled counts are estimates, noisier the less a
+  group ran in the interval.
 - **Partial events.** An event a PMU does not support is skipped there and listed in `partial`. A count is complete
   for a frame or scope only when every PMU that ran in it has the event and (for a multiplexed group) the group ran. An
   event that is not complete is unavailable (`null` in JSON, `N/A` in the overlay, the metric and budget are
@@ -2537,13 +2555,17 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   (`HW_PROOF_CPU=12 zig build hw-proof`) shows `N/A`. `gk-ctl profile` `frame` averages cover the frames that have the
   value. A scope's value must be complete in every one of its counted calls.
 - **Cost.** With `rdpmc` (x86 with user counter access, the usual case) frames and scopes read the counters through the
-  event's mmap page with no syscall: about 0.1 us per frame plus about 0.07 us per scope on the reference machine
-  (`zig build hw-proof` measures it). Without `rdpmc` frames read each group with `read` (about 6 syscalls per frame
-  on a hybrid CPU) and scopes show time only; a failed or short `read` marks that group's events stale, and any interval with a stale end reads `N/A` for them. Each `rdpmc`
-  read re-checks the mmap page's user-access flag, index and width inside the kernel's seqlock and skips the instruction
-  when access was withdrawn. Writing 0 to `/sys/devices/cpu*/rdpmc` while counters are open can still fault a read that
-  is already past the check (SIGSEGV); that is accepted for a development profiler. Per-scope counters need x86-64
-  `rdpmc`: other CPUs and OSes read frames only.
+  event's mmap page with no syscall. On the i5-13600KF (`zig build hw-proof`, `taskset -c 0` and `taskset -c 12`): a P-core
+  frame costs about 0.2 us and each scope about 0.18 us (24 scopes add 4.6 us); on an E-core about 0.3 us and 0.25 us
+  (24 scopes add 6.4 us). That is one pass over every page of every PMU per sample, one `rdtsc`, and on a hybrid CPU one
+  rseq-guarded call per live counter; a pass restarts only when a page changes under it, and the guard aborts a read
+  only when the thread is preempted or moved inside it (none in a pinned run; 33 thousand in 877 million back-to-back samples while another thread moved the thread between core types every few microseconds).
+  Without `rdpmc` frames read each group with `read` (about 6 syscalls per frame on a hybrid CPU) and scopes show time
+  only; a failed or short `read` marks that group's events stale, and any interval with a stale end reads `N/A` for
+  them. Each `rdpmc` read re-checks the page's user-access flag, index and width inside the kernel's seqlock and skips
+  the instruction when access was withdrawn. Writing 0 to `/sys/devices/cpu*/rdpmc` while counters are open can still
+  fault a read that is already past the check (SIGSEGV); that is accepted for a development profiler. Per-scope counters
+  need x86-64 `rdpmc`: other CPUs and OSes read frames only.
 - **Per frame.** `FrameStats.hw.counts` holds the deltas for the game callbacks of the frame. Budgets and scripts use the
   metrics `ipc`, `cycles`, `instructions`, `l1d_loads`, `l1d_miss`, `l1d_miss_pct`, `llc_ref`, `llc_miss`, `llc_miss_pct`,
   `dtlb_miss`, `branches`, `branch_miss`, `branch_miss_pct` (`gk-ctl expect llc_miss '<' 50000`). They are unavailable

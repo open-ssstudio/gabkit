@@ -4,7 +4,9 @@
 //! (no syscall), else frames read the event groups with one `read` per group.
 //!
 //! A hybrid CPU has one PMU per core type and a thread counts only on the PMU of the core it runs on, so one event set is
-//! opened per PMU and the deltas are summed. A group that the PMU cannot keep scheduled (E-cores have fewer counters) is
+//! opened per PMU and the deltas are summed. The cores have different counter sets, so on a hybrid CPU every `rdpmc` runs
+//! inside an rseq critical section (`hw_rseq.c`): a thread that moves to another core type cannot execute
+//! an index the new core lacks, which would fault. A group that the PMU cannot keep scheduled (E-cores have fewer counters) is
 //! multiplexed by the kernel; its deltas are scaled by the time the pinned group ran over the time that group ran.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -29,6 +31,8 @@ pub fn bit(e: Event) u16 {
 const group_count = 3;
 const max_pmus = 8;
 const max_depth = 64;
+const no_lead: u8 = 0xff;
+const all_groups: u8 = (1 << group_count) - 1;
 const refresh_frames = 30;
 const unity: u32 = 1 << 16;
 const max_scale: u32 = 64 * unity;
@@ -141,12 +145,11 @@ const Pmu = struct {
     fd: [event_count]i32 = @splat(-1),
     leader: [group_count]i32 = @splat(-1),
     page: [event_count]?*volatile Page = @splat(null),
-    /// The leader's mmap page of each group: the source of its running time in rdpmc mode.
-    lead: [group_count]?*volatile Page = @splat(null),
-    /// Per group: the sampled times are exact (a group `read`, or a page with `user_time`), so a delta is scaled by its
-    /// own running time. Otherwise the page times lag and the 30-frame `scale` average stands in.
-    exact: [group_count]bool = @splat(false),
-    /// The 30-frame multiplex average per event: for display, and the fallback scale without exact times.
+    /// The event that leads each group (its mmap page is the source of the group's running time in rdpmc mode); `no_lead`
+    /// when the PMU opened none of the group.
+    lead_e: [group_count]u8 = @splat(no_lead),
+    /// The 30-frame multiplex average per event: for the `~` marker and `multiplexed`, and in a sample without exact
+    /// times (`Sample.exact`) to tell a multiplexed group, whose events are then unavailable.
     scale: [event_count]u32 = @splat(unity),
     run: [group_count]u64 = @splat(0),
     prev_run: [group_count]u64 = @splat(0),
@@ -156,11 +159,14 @@ const Pmu = struct {
 };
 
 /// A counter sample. `running` is each group's running time in ns; `off` has bit g set when group g's leader was not
-/// on a counter; `stale` holds the events whose group `read` failed, so their `v` is not a reading.
+/// on a counter; `exact` has bit g set when that time is exact (a group `read`, or a page whose `cap_user_time` was set
+/// when it was read: the kernel can clear it later); `stale` holds the events whose group `read` failed, so their `v` is
+/// not a reading.
 pub const Sample = struct {
     v: [max_pmus][event_count]u64 = undefined,
     running: [max_pmus][group_count]u64 = @splat(@splat(0)),
     off: [max_pmus]u8 = @splat(0),
+    exact: [max_pmus]u8 = @splat(0),
     stale: [max_pmus]u16 = @splat(0),
 };
 
@@ -175,6 +181,8 @@ var state: State = .closed;
 var pmus: [max_pmus]Pmu = undefined;
 var n_pmu: usize = 0;
 var rdpmc_ok = false;
+/// Every `rdpmc` goes through the rseq guard: more than one PMU, so a thread can move between core types.
+var guarded = false;
 var partial_mask: u16 = 0;
 var avail_mask: u16 = 0;
 var reason_buf: [320]u8 = undefined;
@@ -244,9 +252,11 @@ pub fn close() void {
             _ = linux.close(fd);
         };
     }
+    rseqTeardown();
     state = .closed;
     n_pmu = 0;
     rdpmc_ok = false;
+    guarded = false;
     avail_mask = 0;
     partial_mask = 0;
     reason_len = 0;
@@ -382,11 +392,20 @@ fn openLinux() void {
         if (!pg.capabilities.user_rdpmc) user_rdpmc = false;
     };
     rdpmc_ok = user_rdpmc;
+    guarded = false;
+    var no_rseq = false;
+    if (rdpmc_ok and n_pmu > 1) {
+        // A hybrid CPU: the thread can move to a core type that lacks the counter index it just read.
+        guarded = rseqSetup();
+        if (!guarded) {
+            rdpmc_ok = false;
+            no_rseq = true;
+        }
+    }
     for (pmus[0..n_pmu]) |*p| {
         for (p.fd, 0..) |fd, e| if (fd >= 0 and fd == p.leader[specs[e].group]) {
-            p.lead[specs[e].group] = p.page[e];
+            p.lead_e[specs[e].group] = @intCast(e);
         };
-        for (0..group_count) |g| p.exact[g] = !rdpmc_ok or (if (p.lead[g]) |pg| pg.capabilities.user_time else false);
     }
 
     for (pmus[0..n_pmu]) |p| for (p.leader) |leader| if (leader >= 0) {
@@ -399,7 +418,7 @@ fn openLinux() void {
     // Prime the times (and the last readings) so the first frame scales from a real window.
     var scratch: Sample = .{};
     sampleRead(&scratch);
-    log.info("hardware counters: {d} PMU{s}, {s}", .{ n_pmu, if (n_pmu == 1) "" else "s (hybrid CPU)", if (rdpmc_ok) "rdpmc" else "read() per frame, no per-scope counters" });
+    log.info("hardware counters: {d} PMU{s}, {s}", .{ n_pmu, if (n_pmu == 1) "" else "s (hybrid CPU)", if (rdpmc_ok) (if (guarded) "rdpmc (rseq guarded)" else "rdpmc") else if (no_rseq) "read() per frame, no per-scope counters (hybrid CPU without rseq)" else "read() per frame, no per-scope counters" });
 }
 
 fn failOpen(err: linux.E) void {
@@ -415,57 +434,6 @@ fn failOpen(err: linux.E) void {
         }),
         .NOENT, .NODEV, .OPNOTSUPP, .NOSYS, .INVAL => fail("no hardware PMU for this thread ({s}); a virtual machine needs vPMU enabled", .{@tagName(err)}),
         else => fail("perf_event_open failed ({s})", .{@tagName(err)}),
-    }
-}
-
-/// Reads counter `pg`: the kernel's offset plus the live counter when the event is scheduled on this core. The
-/// capability, index and width are re-read inside the seqlock on every read, and `rdpmc` is skipped when the kernel
-/// withdrew user access. A runtime write of 0 to `/sys/devices/cpu*/rdpmc` while counters are open can still make a
-/// `rdpmc` already past the check fault with SIGSEGV; that is accepted for a development profiler.
-inline fn readPage(pg: *volatile Page) u64 {
-    if (comptime !rdpmc_possible) return 0;
-    while (true) {
-        const seq = @atomicLoad(u32, &pg.lock, .acquire);
-        asm volatile ("" ::: .{ .memory = true });
-        const user_rdpmc = pg.capabilities.user_rdpmc;
-        const index = pg.index;
-        const width = pg.pcm_width;
-        var count: i64 = pg.offset;
-        if (user_rdpmc and index != 0 and width != 0 and width <= 64) {
-            const shift: u6 = @intCast(64 - width);
-            var pmc: i64 = @bitCast(rdpmc(index - 1));
-            pmc = (pmc << shift) >> shift;
-            count +%= pmc;
-        }
-        asm volatile ("" ::: .{ .memory = true });
-        if (@atomicLoad(u32, &pg.lock, .acquire) == seq) return @bitCast(count);
-    }
-}
-
-const Times = struct { running: u64, off: bool };
-
-/// The leader's running time in ns. With `user_time` the page's snapshot is extended to now by the TSC
-/// (perf_event_mmap_page: the delta is added to running only while the leader holds a counter, so a group that is off
-/// its counter needs no TSC read); otherwise the page time lags to the kernel's last scheduling event and is not exact.
-inline fn readTimes(pg: *volatile Page) Times {
-    if (comptime !rdpmc_possible) return .{ .running = 0, .off = true };
-    while (true) {
-        const seq = @atomicLoad(u32, &pg.lock, .acquire);
-        asm volatile ("" ::: .{ .memory = true });
-        const index = pg.index;
-        var running = pg.time_running;
-        if (index != 0 and pg.capabilities.user_time) {
-            const cyc = rdtsc();
-            const shift: u6 = @intCast(pg.time_shift & 63);
-            const mult: u64 = pg.time_mult;
-            const quot = cyc >> shift;
-            const rem = cyc & ((@as(u64, 1) << shift) - 1);
-            // The kernel's offset anchors the product modulo 2^64, so the sum wraps on purpose.
-            const dt = pg.time_offset +% quot *% mult +% ((rem *% mult) >> shift);
-            running +%= dt;
-        }
-        asm volatile ("" ::: .{ .memory = true });
-        if (@atomicLoad(u32, &pg.lock, .acquire) == seq) return .{ .running = running, .off = index == 0 };
     }
 }
 
@@ -492,24 +460,193 @@ inline fn rdpmc(counter: u32) u64 {
     return (@as(u64, hi) << 32) | lo;
 }
 
+// rseq guard. A hybrid CPU's core types have different counter sets (this machine: 8 general counters on a P-core, 6 on an
+// E-core), so `rdpmc` of an index that the page showed on one core type raises #GP (SIGSEGV) when the thread has moved to the
+// other type in between. The read of the page's index and the `rdpmc` run inside one rseq critical section: the kernel
+// aborts the section when the thread is preempted or migrated in it, so the instruction never runs on another core than
+// the one whose index was read. The only instruction in the section that can fault is that `rdpmc`.
+//
+// A preemption between arming `rseq_cs` and the first instruction of the section clears the arming without an abort, so
+// the first instruction compares `cpu_id_start` (which the kernel rewrites on a migration) with the value read before arming.
+// The section has no stores, so an abort needs no cleanup. Status: 0 read, 1 nothing to read (no counter or no user access
+// now: the page changed, the caller's lock check retries), 2 aborted or moved.
+const rseq_sig: u32 = 0x53053053;
+const RseqCs = extern struct { version: u32 = 0, flags: u32 = 0, start_ip: u64 = 0, post_commit_offset: u64 = 0, abort_ip: u64 = 0 };
+const RseqArea = extern struct { cpu_id_start: u32 = 0, cpu_id: u32 = 0, rseq_cs: u64 = 0, flags: u32 = 0, node_id: u32 = 0, mm_cid: u32 = 0, pad: u32 = 0 };
+comptime {
+    std.debug.assert(@sizeOf(RseqArea) == 32 and @offsetOf(RseqArea, "rseq_cs") == 8);
+}
+
+// The assembly is in src/hw_rseq.c (see there); these are the page layout facts it hard-codes.
+comptime {
+    if (rdpmc_possible) {
+        const Caps = @FieldType(linux.perf_event_mmap_page, "capabilities");
+        var caps = std.mem.zeroes(Caps);
+        caps.user_rdpmc = true;
+        std.debug.assert(@offsetOf(linux.perf_event_mmap_page, "index") == 12);
+        std.debug.assert(@offsetOf(linux.perf_event_mmap_page, "capabilities") == 40);
+        std.debug.assert(@as(u64, @bitCast(caps)) == 4);
+    }
+}
+// Defined in src/hw_rseq.c: every module that compiles this file on x86-64 Linux needs that C source (the host module has it).
+extern fn gk_hw_rdpmc_guarded(page: *const anyopaque, slot: *volatile u64, cs: *const RseqCs, out: *u64) callconv(.c) u32;
+extern fn gk_hw_rseq_start() void;
+extern fn gk_hw_rseq_end() void;
+extern fn gk_hw_rseq_abort() void;
+extern fn gk_hw_thread_pointer() usize;
+
+var rseq_cs: RseqCs align(32) = .{};
+/// The opening thread's `rseq_cs` field (its rseq area + 8), once the guard is set up.
+var rseq_slot: ?*volatile u64 = null;
+var rseq_own: RseqArea align(32) = .{};
+var rseq_own_registered = false;
+/// Critical sections that were aborted or moved (a thread migration or preemption inside a read).
+var rseq_aborts: u64 = 0;
+
+pub fn rseqAborts() u64 {
+    return rseq_aborts;
+}
+
+// glibc 2.35+ registers an rseq area for every thread and exports where it is.
+const libc_rseq_offset = if (builtin.link_libc and rdpmc_possible and !builtin.abi.isAndroid()) @extern(?*const isize, .{ .name = "__rseq_offset", .linkage = .weak }) else null;
+const libc_rseq_size = if (builtin.link_libc and rdpmc_possible and !builtin.abi.isAndroid()) @extern(?*const u32, .{ .name = "__rseq_size", .linkage = .weak }) else null;
+
+fn currentCpu() ?u32 {
+    var cpu: u32 = 0;
+    if (linux.errno(linux.syscall3(.getcpu, @intFromPtr(&cpu), 0, 0)) != .SUCCESS) return null;
+    return cpu;
+}
+
+/// Finds or registers the calling thread's rseq area and arms the guard. False when the thread has none.
+fn rseqSetup() bool {
+    if (comptime !rdpmc_possible) return false;
+    var area: usize = 0;
+    if (rseq_own_registered) {
+        area = @intFromPtr(&rseq_own);
+    } else if (libc_rseq_offset != null and libc_rseq_size != null and libc_rseq_size.?.* >= @sizeOf(RseqArea) and libc_rseq_offset.?.* != 0) {
+        area = @bitCast(@as(isize, @bitCast(gk_hw_thread_pointer())) +% libc_rseq_offset.?.*);
+    } else {
+        rseq_own = .{ .cpu_id = std.math.maxInt(u32) };
+        const rc = linux.syscall4(.rseq, @intFromPtr(&rseq_own), @sizeOf(RseqArea), 0, rseq_sig);
+        if (linux.errno(rc) != .SUCCESS) return false;
+        rseq_own_registered = true;
+        area = @intFromPtr(&rseq_own);
+    }
+    if (area == 0 or area % 32 != 0) return false;
+    // The area must be live for this thread: the kernel has written the CPU it runs on.
+    const cpu_id: *volatile u32 = @ptrFromInt(area + @offsetOf(RseqArea, "cpu_id"));
+    var live = false;
+    for (0..4) |_| {
+        const now = currentCpu() orelse break;
+        if (cpu_id.* == now) {
+            live = true;
+            break;
+        }
+    }
+    if (!live) return false;
+    rseq_cs = .{
+        .start_ip = @intFromPtr(&gk_hw_rseq_start),
+        .post_commit_offset = @intFromPtr(&gk_hw_rseq_end) - @intFromPtr(&gk_hw_rseq_start),
+        .abort_ip = @intFromPtr(&gk_hw_rseq_abort),
+    };
+    rseq_slot = @ptrFromInt(area + @offsetOf(RseqArea, "rseq_cs"));
+    return true;
+}
+
+fn rseqTeardown() void {
+    rseq_slot = null;
+    if (comptime !rdpmc_possible) return;
+    if (rseq_own_registered) {
+        // Only the registering thread can unregister; from another thread this fails and the area stays registered.
+        _ = linux.syscall4(.rseq, @intFromPtr(&rseq_own), @sizeOf(RseqArea), 1, rseq_sig);
+        rseq_own_registered = false;
+    }
+}
+
+/// What one pass of `sampleRdpmc` learned about a group's leader page.
+const Leader = struct { present: bool = false, on: bool = false, user_time: bool = false, running: u64 = 0, offset: u64 = 0, mult: u32 = 0, shift: u6 = 0 };
+
+/// One sample of every counter and every group's running time, taken in a single pass: every page's lock first, then every
+/// counter (and the leaders' time fields), then ONE `rdtsc` that extends all the groups' running times to the same instant,
+/// then every lock again; a changed lock or an aborted guard restarts the pass. With `user_time` a group's running time
+/// is the leader's page time extended to now by the TSC (perf_event_mmap_page: the delta is added to running only while
+/// the leader holds a counter); otherwise the page time lags the kernel's last scheduling event and the sample is not
+/// exact. A user read of a counter takes the kernel's offset plus the live counter when the event is scheduled on this core.
 fn sampleRdpmc(s: *Sample) void {
     if (comptime !rdpmc_possible) return;
-    for (pmus[0..n_pmu], 0..) |*p, i| {
-        inline for (0..event_count) |e| {
-            s.v[i][e] = if (p.page[e]) |pg| readPage(pg) else 0;
-        }
-        s.stale[i] = 0;
-        s.off[i] = 0;
-        inline for (0..group_count) |g| {
-            if (p.lead[g]) |pg| {
-                const t = readTimes(pg);
-                s.running[i][g] = t.running;
-                s.off[i] |= @as(u8, @intFromBool(t.off)) << g;
-            } else {
-                s.running[i][g] = 0;
-                s.off[i] |= 1 << g;
+    pass: while (true) {
+        var seq: [max_pmus][event_count]u32 = undefined;
+        for (pmus[0..n_pmu], 0..) |*p, i| for (0..event_count) |e| {
+            seq[i][e] = if (p.page[e]) |pg| @atomicLoad(u32, &pg.lock, .acquire) else 0;
+        };
+        asm volatile ("" ::: .{ .memory = true });
+        var lead: [max_pmus][group_count]Leader = @splat(@splat(.{}));
+        var need_tsc = false;
+        for (pmus[0..n_pmu], 0..) |*p, i| for (0..event_count) |e| {
+            const pg = p.page[e] orelse {
+                s.v[i][e] = 0;
+                continue;
+            };
+            const index = pg.index;
+            const width = pg.pcm_width;
+            const caps = pg.capabilities;
+            var count: i64 = pg.offset;
+            if (caps.user_rdpmc and index != 0 and width != 0 and width <= 64) {
+                var raw: u64 = 0;
+                if (guarded) {
+                    switch (gk_hw_rdpmc_guarded(@volatileCast(pg), rseq_slot.?, &rseq_cs, &raw)) {
+                        0 => {},
+                        1 => continue :pass,
+                        else => {
+                            rseq_aborts +%= 1;
+                            continue :pass;
+                        },
+                    }
+                } else raw = rdpmc(index - 1);
+                const shift: u6 = @intCast(64 - width);
+                var pmc: i64 = @bitCast(raw);
+                pmc = (pmc << shift) >> shift;
+                count +%= pmc;
+            }
+            s.v[i][e] = @bitCast(count);
+            const g = specs[e].group;
+            if (p.lead_e[g] == e) {
+                lead[i][g] = .{
+                    .present = true,
+                    .on = index != 0,
+                    .user_time = caps.user_time,
+                    .running = pg.time_running,
+                    .offset = pg.time_offset,
+                    .mult = pg.time_mult,
+                    .shift = @intCast(pg.time_shift & 63),
+                };
+                need_tsc = need_tsc or (index != 0 and caps.user_time);
+            }
+        };
+        const cyc = if (need_tsc) rdtsc() else 0;
+        for (0..n_pmu) |i| {
+            s.stale[i] = 0;
+            s.off[i] = 0;
+            s.exact[i] = 0;
+            for (0..group_count) |g| {
+                const l = lead[i][g];
+                var running = l.running;
+                if (l.on and l.user_time) {
+                    const quot = cyc >> l.shift;
+                    const rem = cyc & ((@as(u64, 1) << l.shift) - 1);
+                    // The kernel's offset anchors the product modulo 2^64, so the sum wraps on purpose.
+                    running +%= l.offset +% quot *% l.mult +% ((rem *% l.mult) >> l.shift);
+                }
+                s.running[i][g] = if (l.present) running else 0;
+                s.off[i] |= @as(u8, @intFromBool(!l.present or !l.on)) << @intCast(g);
+                s.exact[i] |= @as(u8, @intFromBool(l.present and l.user_time)) << @intCast(g);
             }
         }
+        asm volatile ("" ::: .{ .memory = true });
+        for (pmus[0..n_pmu], 0..) |*p, i| for (0..event_count) |e| {
+            if (p.page[e]) |pg| if (@atomicLoad(u32, &pg.lock, .acquire) != seq[i][e]) continue :pass;
+        };
+        return;
     }
 }
 
@@ -521,6 +658,7 @@ fn sampleRead(s: *Sample) void {
         s.v[i] = p.last;
         s.stale[i] = 0;
         s.off[i] = 0;
+        s.exact[i] = all_groups;
         s.running[i] = @splat(0);
         for (0..group_count) |g| {
             const leader = p.leader[g];
@@ -589,54 +727,64 @@ pub const Delta = struct {
 
 const all_events: u16 = (1 << event_count) - 1;
 
-/// Per-event deltas from `a` to `b`, summed over the PMUs that ran. A group's count is scaled to the time the PMU's
-/// pinned group 0 ran in the interval (its multiplex ratio over the interval itself, not a running average), which
-/// is the frame's count on that PMU. A group that did not run at all in the interval is cleared, group 0 included.
+/// Per-event deltas from `a` to `b`, summed over the PMUs that ran. With exact times (both samples) a group's count is
+/// scaled to the time the PMU's pinned group 0 ran in the interval (its multiplex ratio over the interval itself, not a
+/// running average), which is the frame's count on that PMU. An unmeasured value is cleared from `mask`, never guessed:
+/// a group that did not run in the interval at all (group 0 included, a pinned group in error state), one whose running
+/// time went backwards, one that ran under 1/64 of group 0's time, and, in a group that ran only part of the interval,
+/// every event that counted nothing (a group that ran the whole interval can read a real 0). Without exact times the
+/// page times lag, so nothing is scaled: a group that is off its counter at either end, or that the 30-frame average
+/// says is multiplexed, is cleared.
 pub fn delta(a: *const Sample, b: *const Sample) Delta {
     var out: Delta = .{ .mask = all_events };
     var ran_any = false;
     for (pmus[0..n_pmu], 0..) |*p, i| {
         const stale = a.stale[i] | b.stale[i];
+        const exact = a.exact[i] & b.exact[i];
+        var ok = p.opened & ~stale;
         var run: [group_count]u64 = undefined;
         var ran = false;
         for (0..group_count) |g| {
-            run[g] = if (group_bits[g] & stale == 0) b.running[i][g] -% a.running[i][g] else 0;
-            ran = ran or run[g] != 0;
+            run[g] = 0;
+            if (group_bits[g] & stale != 0) continue;
+            const d = b.running[i][g] -% a.running[i][g];
+            ran = ran or d != 0;
+            // A negative running time is a torn or stale page, not a measurement.
+            if (@as(i64, @bitCast(d)) < 0) ok &= ~group_bits[g] else run[g] = d;
         }
         inline for (0..event_count) |e| ran = ran or (stale >> e) & 1 == 0 and b.v[i][e] != a.v[i][e];
         if (!ran) continue;
         ran_any = true;
-        var ok = p.opened & ~stale;
         var factor: [group_count]u32 = @splat(unity);
         for (0..group_count) |g| {
-            if (p.exact[g]) {
+            if ((exact >> @intCast(g)) & 1 != 0) {
                 if (run[g] == 0) {
                     ok &= ~group_bits[g];
                 } else if (g != 0) {
+                    // Group 0 is the reference: with no time on it there is nothing to scale to. A group that ran under
+                    // 1/64 of it is too far from a measurement to scale.
+                    if (run[0] == 0 or run[0] > 64 * @as(u128, run[g])) {
+                        ok &= ~group_bits[g];
+                        continue;
+                    }
                     factor[g] = scaleFactor(run[0], run[g]);
-                    // Group 0 is the reference: with no time on it there is nothing to scale to.
-                    if (run[0] == 0) ok &= ~group_bits[g];
-                    // A group that ran only part of the interval and saw nothing in it says nothing about the rest:
-                    // its zeros are unmeasured, not 0 (a group that ran the whole interval can read a real 0).
                     if (isScaled(factor[g])) {
-                        var seen = false;
+                        // A partly-run group that saw nothing of an event says nothing about the rest of the interval.
                         inline for (0..event_count) |e| {
-                            if (specs[e].group == g and b.v[i][e] != a.v[i][e]) seen = true;
+                            if (specs[e].group == g and b.v[i][e] == a.v[i][e]) ok &= ~(@as(u16, 1) << e);
                         }
-                        if (!seen) ok &= ~group_bits[g];
                     }
                 }
-            } else if (run[g] == 0 and (a.off[i] & b.off[i]) & (@as(u8, 1) << @intCast(g)) != 0) {
-                // No exact times: a leader off its counter at both ends with an unchanged running time was not counting.
-                ok &= ~group_bits[g];
+            } else {
+                if ((a.off[i] | b.off[i]) >> @intCast(g) & 1 != 0) ok &= ~group_bits[g];
+                inline for (0..event_count) |e| {
+                    if (specs[e].group == g and isScaled(p.scale[e])) ok &= ~(@as(u16, 1) << e);
+                }
             }
         }
         inline for (0..event_count) |e| {
-            const g = specs[e].group;
-            const f = if (p.exact[g]) factor[g] else p.scale[e];
-            if (f == 0) ok &= ~(@as(u16, 1) << e);
             const d = b.v[i][e] -% a.v[i][e];
-            if (d != 0 and ok & (@as(u16, 1) << e) != 0) out.counts[e] +|= applyScale(d, f);
+            if (d != 0 and ok & (@as(u16, 1) << e) != 0) out.counts[e] +|= applyScale(d, factor[specs[e].group]);
         }
         out.mask &= ok;
     }
@@ -826,11 +974,14 @@ const test_loads = @intFromEnum(Event.l1d_loads);
 const test_cycles = @intFromEnum(Event.cycles);
 const test_ref = @intFromEnum(Event.llc_ref);
 
-/// One PMU with every event, exact times; the sample times are set per test.
+/// One PMU with every event; the samples carry exact times (`exactSample`) unless a test clears `Sample.exact`.
 fn testPmu() void {
     n_pmu = 1;
     pmus[0] = .{ .opened = all_events };
-    pmus[0].exact = @splat(true);
+}
+
+fn exactSample() Sample {
+    return .{ .v = @splat(@splat(0)), .exact = @splat(all_groups) };
 }
 
 test "an exact group that did not run in the interval is unavailable, one that ran part of it is scaled by its own time" {
@@ -841,7 +992,7 @@ test "an exact group that did not run in the interval is unavailable, one that r
         pmus = saved;
     }
     testPmu();
-    var a: Sample = .{ .v = @splat(@splat(0)) };
+    var a = exactSample();
     var b = a;
     // Group 0 ran 1000 ns, the LLC group 500 ns, the L1d group none.
     b.running[0] = .{ 1000, 500, 0 };
@@ -875,7 +1026,10 @@ test "an exact group that did not run in the interval is unavailable, one that r
     b.running[0] = .{ 1500, 700, 100 };
     b.v[0][test_cycles] = 3000;
     b.v[0][test_ref] = 50;
+    b.v[0][@intFromEnum(Event.llc_miss)] = 7;
+    b.v[0][@intFromEnum(Event.dtlb_miss)] = 9;
     b.v[0][test_loads] = 5;
+    b.v[0][@intFromEnum(Event.l1d_miss)] = 2;
     d = delta(&a, &b);
     try std.testing.expectEqual(all_events, d.mask);
     try std.testing.expectEqual(@as(u64, 1000), d.counts[test_cycles]);
@@ -891,7 +1045,7 @@ test "a pinned group 0 that did not run clears its events, and the groups that c
         pmus = saved;
     }
     testPmu();
-    var a: Sample = .{ .v = @splat(@splat(0)) };
+    var a = exactSample();
     var b = a;
     // Group 0 in error state: no running time, counters frozen at 0. Group 1 ran.
     b.running[0] = .{ 0, 400, 0 };
@@ -914,7 +1068,7 @@ test "a group whose read failed at either end of the interval is unavailable" {
         pmus = saved;
     }
     testPmu();
-    var a: Sample = .{ .v = @splat(@splat(0)) };
+    var a = exactSample();
     var b = a;
     b.running[0] = .{ 1000, 1000, 1000 };
     b.v[0][test_cycles] = 500;
@@ -936,7 +1090,7 @@ test "a group whose read failed at either end of the interval is unavailable" {
     try std.testing.expectEqual(all_events & ~l1d, d.mask);
 }
 
-test "without exact times a leader off its counter at both ends with an unchanged running time is unavailable" {
+test "without exact times nothing is scaled and a rotated-out group is unavailable, never 0 or scaled" {
     const saved_n = n_pmu;
     const saved = pmus;
     defer {
@@ -944,18 +1098,133 @@ test "without exact times a leader off its counter at both ends with an unchange
         pmus = saved;
     }
     testPmu();
-    pmus[0].exact = @splat(false);
     var a: Sample = .{ .v = @splat(@splat(0)) };
     var b = a;
     b.v[0][test_cycles] = 100;
-    b.off[0] = 0b100;
-    a.off[0] = 0b100;
+    b.v[0][test_ref] = 30;
+    // Every leader on a counter and no multiplexing: raw counts, nothing scaled.
     var d = delta(&a, &b);
+    try std.testing.expectEqual(all_events, d.mask);
+    try std.testing.expectEqual(@as(u64, 30), d.counts[test_ref]);
+
+    // A leader off its counter at either end: unavailable (the page times lag, so a rotation cannot be measured).
+    b.off[0] = 0b100;
+    d = delta(&a, &b);
     try std.testing.expectEqual(all_events & ~group_bits[2], d.mask);
-    // On a counter at one end: the group counted.
+    try std.testing.expectEqual(@as(u64, 0), d.counts[test_loads]);
+    b.off[0] = 0;
+    a.off[0] = 0b010;
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~group_bits[1], d.mask);
+    try std.testing.expectEqual(@as(u64, 0), d.counts[test_ref]);
     a.off[0] = 0;
+
+    // The 30-frame average says the group is multiplexed: its events are unavailable, not scaled by it (nor 0).
+    for (specs, 0..) |sp, e| if (sp.group == 1) {
+        pmus[0].scale[e] = 2 * unity;
+    };
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~group_bits[1], d.mask);
+    try std.testing.expectEqual(@as(u64, 0), d.counts[test_ref]);
+    try std.testing.expectEqual(@as(u64, 100), d.counts[test_cycles]);
+    // A group that never ran (scale 0) is unavailable too.
+    for (specs, 0..) |sp, e| if (sp.group == 1) {
+        pmus[0].scale[e] = 0;
+    };
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~group_bits[1], d.mask);
+}
+
+test "exactness is per interval: a sample whose page had no user_time makes the whole interval inexact" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    testPmu();
+    var a = exactSample();
+    var b = exactSample();
+    // Group 1 ran half of group 0's time: scaled while both ends are exact.
+    b.running[0] = .{ 1000, 500, 1000 };
+    b.v[0][test_cycles] = 100;
+    b.v[0][test_ref] = 30;
+    b.v[0][@intFromEnum(Event.llc_miss)] = 3;
+    b.v[0][@intFromEnum(Event.dtlb_miss)] = 3;
+    b.v[0][test_loads] = 4;
+    b.v[0][@intFromEnum(Event.l1d_miss)] = 4;
+    var d = delta(&a, &b);
+    try std.testing.expectEqual(all_events, d.mask);
+    try std.testing.expectEqual(@as(u64, 60), d.counts[test_ref]);
+    // The kernel cleared cap_user_time before the second sample: the times lag, so nothing is scaled.
+    b.exact[0] = 0b101;
     d = delta(&a, &b);
     try std.testing.expectEqual(all_events, d.mask);
+    try std.testing.expectEqual(@as(u64, 30), d.counts[test_ref]);
+    b.off[0] = 0b010;
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~group_bits[1], d.mask);
+}
+
+test "a running time that went backwards or under 1/64 of group 0 is unavailable" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    testPmu();
+    var a = exactSample();
+    var b = exactSample();
+    a.running[0] = .{ 1000, 1000, 1000 };
+    b.running[0] = .{ 2000, 1999, 2000 };
+    b.v[0][test_cycles] = 10;
+    b.v[0][test_loads] = 10;
+    for ([_]Event{ .llc_ref, .llc_miss, .dtlb_miss }) |e| b.v[0][@intFromEnum(e)] = 5;
+    var d = delta(&a, &b);
+    try std.testing.expectEqual(all_events, d.mask);
+
+    // Group 1 ran 15 ns of group 0's 1000 ns (a ratio above 64): unavailable, not capped and scaled.
+    b.running[0] = .{ 2000, 1015, 2000 };
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~group_bits[1], d.mask);
+    // Exactly 64x is still a measurement.
+    b.running[0] = .{ 1000 + 640, 1010, 1000 + 640 };
+    d = delta(&a, &b);
+    try std.testing.expect(d.mask & group_bits[1] == group_bits[1]);
+
+    // Group 1's time went backwards: unavailable.
+    b.running[0] = .{ 2000, 900, 2000 };
+    d = delta(&a, &b);
+    try std.testing.expectEqual(@as(u16, 0), d.mask & group_bits[1]);
+    try std.testing.expect(d.mask & bit(.cycles) != 0);
+    // Group 0's went backwards: every group that scales to it goes with it.
+    b.running[0] = .{ 900, 2000, 2000 };
+    d = delta(&a, &b);
+    try std.testing.expectEqual(@as(u16, 0), d.mask & (group_bits[0] | group_bits[1]));
+}
+
+test "in a partly-run group every event with a zero delta is unavailable" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    testPmu();
+    const a = exactSample();
+    var b = exactSample();
+    // Group 1 ran half the interval: llc_ref counted, llc_miss and dtlb_miss did not, so those two are unmeasured.
+    b.running[0] = .{ 1000, 500, 1000 };
+    b.v[0][test_cycles] = 100;
+    b.v[0][test_ref] = 30;
+    const d = delta(&a, &b);
+    try std.testing.expect(d.mask & bit(.llc_ref) != 0);
+    try std.testing.expectEqual(@as(u64, 60), d.counts[test_ref]);
+    try std.testing.expect(d.mask & bit(.llc_miss) == 0);
+    try std.testing.expect(d.mask & bit(.dtlb_miss) == 0);
+    // The fully-run group 2 still reads a real 0.
+    try std.testing.expect(d.mask & bit(.l1d_loads) != 0);
 }
 
 test "Arm core PMU names" {
