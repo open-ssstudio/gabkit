@@ -408,6 +408,9 @@ const Signals = struct {
     var stack_low: usize = 0;
     var stack_high: usize = 0;
     var stack_thread: linux.pid_t = 0;
+    /// How many 1 ms polls a handler waits for another thread's handoff or write before it chains anyway. A test lowers it
+    /// so a handler that never gets its owner's release costs a few polls, not seconds that a loaded machine stretches.
+    var owner_wait_polls: u32 = 2000;
 
     extern "c" fn pthread_getattr_np(std.c.pthread_t, *std.c.pthread_attr_t) c_int;
     extern "c" fn pthread_attr_getstack(*const std.c.pthread_attr_t, *?*anyopaque, *usize) c_int;
@@ -495,7 +498,7 @@ const Signals = struct {
 
     fn waitForOwner(owner: *const std.atomic.Value(i32), thread: i32) void {
         const pause: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-        for (0..2000) |_| {
+        for (0..owner_wait_polls) |_| {
             const tid = owner.load(.acquire);
             if (tid <= 0 or tid == thread) break;
             _ = std.c.nanosleep(&pause, null);
@@ -588,7 +591,12 @@ test "fatal signal chains when another thread holds the handoff or writer" {
         Signals.handoff_thread.store(0, .release);
         writer.store(0, .release);
     }
-    _ = std.c.alarm(10);
+    // The owners here never release, so each handler gives up after the poll bound. A short bound keeps the test's duration
+    // independent of how long a loaded machine takes to wake a 1 ms sleep; the alarm only guards against a hang.
+    const saved_polls = Signals.owner_wait_polls;
+    Signals.owner_wait_polls = 20;
+    defer Signals.owner_wait_polls = saved_polls;
+    _ = std.c.alarm(60);
     defer _ = std.c.alarm(0);
 
     const other_thread = linux.gettid() + 1;
