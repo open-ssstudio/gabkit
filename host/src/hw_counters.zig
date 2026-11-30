@@ -141,15 +141,35 @@ const Pmu = struct {
     fd: [event_count]i32 = @splat(-1),
     leader: [group_count]i32 = @splat(-1),
     page: [event_count]?*volatile Page = @splat(null),
+    /// The leader's mmap page of each group: the source of its running time in rdpmc mode.
+    lead: [group_count]?*volatile Page = @splat(null),
+    /// Per group: the sampled times are exact (a group `read`, or a page with `user_time`), so a delta is scaled by its
+    /// own running time. Otherwise the page times lag and the 30-frame `scale` average stands in.
+    exact: [group_count]bool = @splat(false),
+    /// The 30-frame multiplex average per event: for display, and the fallback scale without exact times.
     scale: [event_count]u32 = @splat(unity),
     run: [group_count]u64 = @splat(0),
     prev_run: [group_count]u64 = @splat(0),
-    /// The last good group reading, reused when a `read` fails so a delta never wraps.
+    /// The last good group reading, kept so a failed `read` leaves the counts finite (its events are marked stale).
     last: [event_count]u64 = @splat(0),
     opened: u16 = 0,
 };
 
-pub const Sample = struct { v: [max_pmus][event_count]u64 = undefined };
+/// A counter sample. `running` is each group's running time in ns; `off` has bit g set when group g's leader was not
+/// on a counter; `stale` holds the events whose group `read` failed, so their `v` is not a reading.
+pub const Sample = struct {
+    v: [max_pmus][event_count]u64 = undefined,
+    running: [max_pmus][group_count]u64 = @splat(@splat(0)),
+    off: [max_pmus]u8 = @splat(0),
+    stale: [max_pmus]u16 = @splat(0),
+};
+
+/// The events of each group.
+const group_bits = blk: {
+    var out: [group_count]u16 = @splat(0);
+    for (specs, 0..) |spec, e| out[spec.group] |= 1 << e;
+    break :blk out;
+};
 
 var state: State = .closed;
 var pmus: [max_pmus]Pmu = undefined;
@@ -362,6 +382,12 @@ fn openLinux() void {
         if (!pg.capabilities.user_rdpmc) user_rdpmc = false;
     };
     rdpmc_ok = user_rdpmc;
+    for (pmus[0..n_pmu]) |*p| {
+        for (p.fd, 0..) |fd, e| if (fd >= 0 and fd == p.leader[specs[e].group]) {
+            p.lead[specs[e].group] = p.page[e];
+        };
+        for (0..group_count) |g| p.exact[g] = !rdpmc_ok or (if (p.lead[g]) |pg| pg.capabilities.user_time else false);
+    }
 
     for (pmus[0..n_pmu]) |p| for (p.leader) |leader| if (leader >= 0) {
         _ = linux.ioctl(leader, PERF.EVENT_IOC.RESET, PERF.IOC_FLAG_GROUP);
@@ -416,6 +442,44 @@ inline fn readPage(pg: *volatile Page) u64 {
     }
 }
 
+const Times = struct { running: u64, off: bool };
+
+/// The leader's running time in ns. With `user_time` the page's snapshot is extended to now by the TSC
+/// (perf_event_mmap_page: the delta is added to running only while the leader holds a counter, so a group that is off
+/// its counter needs no TSC read); otherwise the page time lags to the kernel's last scheduling event and is not exact.
+inline fn readTimes(pg: *volatile Page) Times {
+    if (comptime !rdpmc_possible) return .{ .running = 0, .off = true };
+    while (true) {
+        const seq = @atomicLoad(u32, &pg.lock, .acquire);
+        asm volatile ("" ::: .{ .memory = true });
+        const index = pg.index;
+        var running = pg.time_running;
+        if (index != 0 and pg.capabilities.user_time) {
+            const cyc = rdtsc();
+            const shift: u6 = @intCast(pg.time_shift & 63);
+            const mult: u64 = pg.time_mult;
+            const quot = cyc >> shift;
+            const rem = cyc & ((@as(u64, 1) << shift) - 1);
+            // The kernel's offset anchors the product modulo 2^64, so the sum wraps on purpose.
+            const dt = pg.time_offset +% quot *% mult +% ((rem *% mult) >> shift);
+            running +%= dt;
+        }
+        asm volatile ("" ::: .{ .memory = true });
+        if (@atomicLoad(u32, &pg.lock, .acquire) == seq) return .{ .running = running, .off = index == 0 };
+    }
+}
+
+inline fn rdtsc() u64 {
+    if (comptime builtin.cpu.arch != .x86_64) unreachable;
+    var lo: u32 = undefined;
+    var hi: u32 = undefined;
+    asm volatile ("rdtsc"
+        : [lo] "={eax}" (lo),
+          [hi] "={edx}" (hi),
+    );
+    return (@as(u64, hi) << 32) | lo;
+}
+
 inline fn rdpmc(counter: u32) u64 {
     if (comptime builtin.cpu.arch != .x86_64) unreachable;
     var lo: u32 = undefined;
@@ -434,26 +498,44 @@ fn sampleRdpmc(s: *Sample) void {
         inline for (0..event_count) |e| {
             s.v[i][e] = if (p.page[e]) |pg| readPage(pg) else 0;
         }
+        s.stale[i] = 0;
+        s.off[i] = 0;
+        inline for (0..group_count) |g| {
+            if (p.lead[g]) |pg| {
+                const t = readTimes(pg);
+                s.running[i][g] = t.running;
+                s.off[i] |= @as(u8, @intFromBool(t.off)) << g;
+            } else {
+                s.running[i][g] = 0;
+                s.off[i] |= 1 << g;
+            }
+        }
     }
 }
 
-/// One `read` per group: fills the counts and refreshes the multiplex scales from the same reading. A group whose
-/// `read` fails keeps its last good counts, so the delta over it is zero instead of a wrapped value.
+/// One `read` per group: fills the counts and times and refreshes the multiplex scales from the same reading. A group
+/// whose `read` fails or comes back short is marked stale, so no delta over it is reported.
 fn sampleRead(s: *Sample) void {
     if (comptime !is_linux) return;
     for (pmus[0..n_pmu], 0..) |*p, i| {
         s.v[i] = p.last;
+        s.stale[i] = 0;
+        s.off[i] = 0;
+        s.running[i] = @splat(0);
         for (0..group_count) |g| {
             const leader = p.leader[g];
             if (leader < 0) continue;
             var buf: [3 + event_count]u64 = undefined;
             const got = linux.read(leader, @ptrCast(&buf), @sizeOf(@TypeOf(buf)));
-            if (linux.errno(got) != .SUCCESS or got < 3 * 8) continue;
-            const nr: usize = @intCast(@min(buf[0], event_count));
             var members: usize = 0;
             for (specs, 0..) |spec, e| members += @intFromBool(spec.group == g and p.fd[e] >= 0);
-            if (nr != members or got < (3 + nr) * 8) continue;
+            const nr: usize = if (linux.errno(got) == .SUCCESS and got >= 3 * 8) @intCast(@min(buf[0], event_count)) else 0;
+            if (nr != members or got < (3 + nr) * 8) {
+                s.stale[i] |= group_bits[g];
+                continue;
+            }
             p.run[g] = buf[2];
+            s.running[i][g] = buf[2];
             var member: usize = 0;
             for (specs, 0..) |spec, e| {
                 if (spec.group != g or p.fd[e] < 0) continue;
@@ -492,8 +574,9 @@ fn sampleFrame(s: *Sample) void {
     if (rdpmc_ok) sampleRdpmc(s) else sampleRead(s);
 }
 
-/// What a counted interval measured. `mask` holds the events whose `counts` are complete: an event a PMU lacks, or
-/// whose group never ran, is cleared for any interval in which that PMU ran, so it reads as unavailable, never as 0.
+/// What a counted interval measured. `mask` holds the events whose `counts` are complete: an event a PMU lacks, a
+/// group that was not counting for any of the interval, or one whose reading failed, is cleared for any interval in
+/// which that PMU ran, so it reads as unavailable, never as 0.
 pub const Delta = struct {
     counts: Counts = no_counts,
     mask: u16 = 0,
@@ -506,20 +589,54 @@ pub const Delta = struct {
 
 const all_events: u16 = (1 << event_count) - 1;
 
-/// Per-event deltas from `a` to `b`, summed over the PMUs that ran and scaled for multiplexing.
+/// Per-event deltas from `a` to `b`, summed over the PMUs that ran. A group's count is scaled to the time the PMU's
+/// pinned group 0 ran in the interval (its multiplex ratio over the interval itself, not a running average), which
+/// is the frame's count on that PMU. A group that did not run at all in the interval is cleared, group 0 included.
 pub fn delta(a: *const Sample, b: *const Sample) Delta {
     var out: Delta = .{ .mask = all_events };
     var ran_any = false;
     for (pmus[0..n_pmu], 0..) |*p, i| {
+        const stale = a.stale[i] | b.stale[i];
+        var run: [group_count]u64 = undefined;
         var ran = false;
-        inline for (0..event_count) |e| ran = ran or b.v[i][e] != a.v[i][e];
+        for (0..group_count) |g| {
+            run[g] = if (group_bits[g] & stale == 0) b.running[i][g] -% a.running[i][g] else 0;
+            ran = ran or run[g] != 0;
+        }
+        inline for (0..event_count) |e| ran = ran or (stale >> e) & 1 == 0 and b.v[i][e] != a.v[i][e];
         if (!ran) continue;
         ran_any = true;
-        var ok = p.opened;
+        var ok = p.opened & ~stale;
+        var factor: [group_count]u32 = @splat(unity);
+        for (0..group_count) |g| {
+            if (p.exact[g]) {
+                if (run[g] == 0) {
+                    ok &= ~group_bits[g];
+                } else if (g != 0) {
+                    factor[g] = scaleFactor(run[0], run[g]);
+                    // Group 0 is the reference: with no time on it there is nothing to scale to.
+                    if (run[0] == 0) ok &= ~group_bits[g];
+                    // A group that ran only part of the interval and saw nothing in it says nothing about the rest:
+                    // its zeros are unmeasured, not 0 (a group that ran the whole interval can read a real 0).
+                    if (isScaled(factor[g])) {
+                        var seen = false;
+                        inline for (0..event_count) |e| {
+                            if (specs[e].group == g and b.v[i][e] != a.v[i][e]) seen = true;
+                        }
+                        if (!seen) ok &= ~group_bits[g];
+                    }
+                }
+            } else if (run[g] == 0 and (a.off[i] & b.off[i]) & (@as(u8, 1) << @intCast(g)) != 0) {
+                // No exact times: a leader off its counter at both ends with an unchanged running time was not counting.
+                ok &= ~group_bits[g];
+            }
+        }
         inline for (0..event_count) |e| {
-            if (p.scale[e] == 0) ok &= ~(@as(u16, 1) << @as(u4, @intCast(e)));
+            const g = specs[e].group;
+            const f = if (p.exact[g]) factor[g] else p.scale[e];
+            if (f == 0) ok &= ~(@as(u16, 1) << e);
             const d = b.v[i][e] -% a.v[i][e];
-            if (d != 0 and ok & (@as(u16, 1) << @as(u4, @intCast(e))) != 0) out.counts[e] +|= applyScale(d, p.scale[e]);
+            if (d != 0 and ok & (@as(u16, 1) << e) != 0) out.counts[e] +|= applyScale(d, f);
         }
         out.mask &= ok;
     }
@@ -703,6 +820,142 @@ test "a PMU that ran without an event, or a group that never ran, clears it from
     // No PMU ran: nothing is complete.
     d = delta(&a, &a);
     try std.testing.expectEqual(@as(u16, 0), d.mask);
+}
+
+const test_loads = @intFromEnum(Event.l1d_loads);
+const test_cycles = @intFromEnum(Event.cycles);
+const test_ref = @intFromEnum(Event.llc_ref);
+
+/// One PMU with every event, exact times; the sample times are set per test.
+fn testPmu() void {
+    n_pmu = 1;
+    pmus[0] = .{ .opened = all_events };
+    pmus[0].exact = @splat(true);
+}
+
+test "an exact group that did not run in the interval is unavailable, one that ran part of it is scaled by its own time" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    testPmu();
+    var a: Sample = .{ .v = @splat(@splat(0)) };
+    var b = a;
+    // Group 0 ran 1000 ns, the LLC group 500 ns, the L1d group none.
+    b.running[0] = .{ 1000, 500, 0 };
+    b.v[0][test_cycles] = 2000;
+    b.v[0][test_ref] = 30;
+    b.v[0][test_loads] = 0;
+    var d = delta(&a, &b);
+    try std.testing.expectEqual(@as(u64, 2000), d.counts[test_cycles]);
+    // Partial running: 30 counted in 500 ns of 1000 ns.
+    try std.testing.expectEqual(@as(u64, 60), d.counts[test_ref]);
+    try std.testing.expect(d.mask & bit(.llc_ref) != 0);
+    // No running time: the zero is not a measurement.
+    try std.testing.expect(d.mask & bit(.l1d_loads) == 0);
+    try std.testing.expect(d.mask & bit(.l1d_miss) == 0);
+    try std.testing.expect(d.mask & bit(.cycles) != 0);
+
+    // A group that ran half the interval and counted nothing is unmeasured; one that ran all of it counted a real 0.
+    a = b;
+    b.running[0] = .{ 1100, 550, 100 };
+    b.v[0][test_cycles] = 2100;
+    d = delta(&a, &b);
+    try std.testing.expect(d.mask & bit(.llc_ref) == 0);
+    try std.testing.expect(d.mask & bit(.llc_miss) == 0);
+    try std.testing.expect(d.mask & bit(.cycles) != 0);
+    try std.testing.expect(d.mask & bit(.l1d_loads) != 0);
+    try std.testing.expectEqual(@as(u64, 0), d.counts[test_loads]);
+    b = a;
+
+    // The interval is the difference of the two samples, not their totals.
+    a = b;
+    b.running[0] = .{ 1500, 700, 100 };
+    b.v[0][test_cycles] = 3000;
+    b.v[0][test_ref] = 50;
+    b.v[0][test_loads] = 5;
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events, d.mask);
+    try std.testing.expectEqual(@as(u64, 1000), d.counts[test_cycles]);
+    try std.testing.expectEqual(@as(u64, 50), d.counts[test_ref]);
+    try std.testing.expectEqual(@as(u64, 25), d.counts[test_loads]);
+}
+
+test "a pinned group 0 that did not run clears its events, and the groups that cannot scale to it" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    testPmu();
+    var a: Sample = .{ .v = @splat(@splat(0)) };
+    var b = a;
+    // Group 0 in error state: no running time, counters frozen at 0. Group 1 ran.
+    b.running[0] = .{ 0, 400, 0 };
+    b.v[0][test_ref] = 10;
+    var d = delta(&a, &b);
+    try std.testing.expectEqual(@as(u16, 0), d.mask);
+
+    // Nothing ran anywhere (the PMU of another core): no data.
+    b.running[0] = .{ 0, 0, 0 };
+    b.v[0][test_ref] = 0;
+    d = delta(&a, &b);
+    try std.testing.expectEqual(@as(u16, 0), d.mask);
+}
+
+test "a group whose read failed at either end of the interval is unavailable" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    testPmu();
+    var a: Sample = .{ .v = @splat(@splat(0)) };
+    var b = a;
+    b.running[0] = .{ 1000, 1000, 1000 };
+    b.v[0][test_cycles] = 500;
+    b.v[0][test_loads] = 70;
+    const l1d = group_bits[2];
+    var d = delta(&a, &b);
+    try std.testing.expectEqual(all_events, d.mask);
+    try std.testing.expectEqual(@as(u64, 70), d.counts[test_loads]);
+
+    b.stale[0] = l1d;
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~l1d, d.mask);
+    try std.testing.expectEqual(@as(u64, 0), d.counts[test_loads]);
+    try std.testing.expectEqual(@as(u64, 500), d.counts[test_cycles]);
+
+    b.stale[0] = 0;
+    a.stale[0] = l1d;
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~l1d, d.mask);
+}
+
+test "without exact times a leader off its counter at both ends with an unchanged running time is unavailable" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    testPmu();
+    pmus[0].exact = @splat(false);
+    var a: Sample = .{ .v = @splat(@splat(0)) };
+    var b = a;
+    b.v[0][test_cycles] = 100;
+    b.off[0] = 0b100;
+    a.off[0] = 0b100;
+    var d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~group_bits[2], d.mask);
+    // On a counter at one end: the group counted.
+    a.off[0] = 0;
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events, d.mask);
 }
 
 test "Arm core PMU names" {

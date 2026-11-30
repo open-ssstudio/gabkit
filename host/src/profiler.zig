@@ -27,24 +27,26 @@ pub fn nowNs() u64 {
 }
 
 /// Per-scope totals for a frame. `hw` sums the hardware counter deltas of the `hw_calls` calls that were counted, and
-/// `hw_mask` holds the events complete in every one of those calls; `items` is what the counted calls declared with
-/// `Scoped.items`.
+/// `hw_mask` holds the events complete in every one of those calls; `items` is what all the scope's calls declared with
+/// `Scoped.items` and `hw_items` what the counted calls declared, the denominator of the per-item hardware ratios.
 pub const ScopeTime = struct {
     name: []const u8 = "",
     ns: u64 = 0,
     calls: u32 = 0,
     hw_calls: u32 = 0,
     items: u64 = 0,
+    hw_items: u64 = 0,
     hw: hwc.Counts = hwc.no_counts,
     hw_mask: u16 = 0,
 
     inline fn add(s: *ScopeTime, ns: u64, counted: ?hwc.Delta, item_count: u64) void {
         s.ns +|= ns;
         s.calls +|= 1;
+        s.items +|= item_count;
         if (counted) |c| {
             s.hw_mask = if (s.hw_calls == 0) c.mask else s.hw_mask & c.mask;
             s.hw_calls +|= 1;
-            s.items +|= item_count;
+            s.hw_items +|= item_count;
             for (&s.hw, c.counts) |*total, v| total.* +|= v;
         }
     }
@@ -1269,6 +1271,7 @@ fn writeScopeRows(w: *std.Io.Writer, p: *const Profiler, n: usize) std.Io.Writer
         slot.ns +|= s.ns;
         slot.calls +|= s.calls;
         slot.items +|= s.items;
+        slot.hw_items +|= s.hw_items;
         if (s.hw_calls != 0) {
             slot.hw_mask = if (slot.hw_calls == 0) s.hw_mask else slot.hw_mask & s.hw_mask;
             slot.hw_calls +|= s.hw_calls;
@@ -1290,9 +1293,9 @@ fn writeScopeRows(w: *std.Io.Writer, p: *const Profiler, n: usize) std.Io.Writer
             row.llc_miss = h.count(.llc_miss);
             row.dtlb_miss = h.count(.dtlb_miss);
             row.branch_miss = h.count(.branch_misses);
-            if (a.items != 0) {
-                if (row.llc_miss) |v| row.llc_miss_per_item = hwc.ratio(v, a.items);
-                if (row.l1d_miss) |v| row.l1d_miss_per_item = hwc.ratio(v, a.items);
+            if (a.hw_items != 0) {
+                if (row.llc_miss) |v| row.llc_miss_per_item = hwc.ratio(v, a.hw_items);
+                if (row.l1d_miss) |v| row.l1d_miss_per_item = hwc.ratio(v, a.hw_items);
             }
         }
         var storage: [1024]u8 = undefined;
@@ -1858,7 +1861,9 @@ test "a counter the PMU lacked is unavailable in frames, scopes and ratios, neve
     try std.testing.expectEqual(hwc.bit(.cycles), scope_time.hw_mask);
     try std.testing.expectEqual(@as(u64, 8), scope_time.items);
     scope_time.add(10, null, 100);
-    try std.testing.expectEqual(@as(u64, 8), scope_time.items);
+    // `items` counts every call; the per-item hardware ratios use only the counted ones.
+    try std.testing.expectEqual(@as(u64, 108), scope_time.items);
+    try std.testing.expectEqual(@as(u64, 8), scope_time.hw_items);
     try std.testing.expectEqual(@as(u32, 3), scope_time.calls);
 }
 
