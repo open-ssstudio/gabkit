@@ -82,38 +82,10 @@ const max_output = 64 << 10;
 const suffixes = [_][]const u8{ ".frag.spv", ".frag.msl", "-array.frag.spv", "-array.frag.msl", "-straight.frag.spv", "-straight.frag.msl", "-straight-array.frag.spv", "-straight-array.frag.msl" };
 const log = std.log.scoped(.shader_reload);
 
-/// The dev console log keeps 192 bytes a line; a longer report is cut here, with a marker, rather than silently.
-const console_line_bytes = 192;
-const cut_marker = "...";
-
-/// `fmt` printed into `buf`; a line that does not fit ends in `...` at a character boundary.
-fn lineText(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-    var w: std.Io.Writer = .fixed(buf);
-    w.print(fmt, args) catch {
-        var len = @min(w.buffered().len, buf.len - cut_marker.len);
-        while (len != 0 and !std.unicode.utf8ValidateSlice(buf[0..len])) len -= 1;
-        @memcpy(buf[len..][0..cut_marker.len], cut_marker);
-        return buf[0 .. len + cut_marker.len];
-    };
-    return w.buffered();
-}
-
-/// One line for stderr and, while the dev tools listen, for their console log (the game window's Console), at `level`
-/// there: a failed reload is an error entry. Stderr gets warn for an error, which `zig test` would count as a failed test.
-/// With the dev tools listening the sink is called directly, so a game that routes `std.log` through `host.agent.logFn`
-/// gets one line, not two. Nothing allocates.
+/// One line for stderr (the game's `std.log`), `gk-ctl logs` and, while the dev tools listen, their console log (the game
+/// window's Console), at `level` there: a failed reload is an error entry (stderr gets warn). See `control.report`.
 fn report(comptime level: std.log.Level, comptime fmt: []const u8, args: anytype) void {
-    const std_level: std.log.Level = if (level == .err) .warn else level;
-    const sink = host.agent.control.logSink() orelse return switch (std_level) {
-        .warn => log.warn(fmt, args),
-        else => log.info(fmt, args),
-    };
-    var buf: [console_line_bytes]u8 = undefined;
-    const text = lineText(&buf, fmt, args);
-    var logged: [console_line_bytes + 32]u8 = undefined;
-    host.agent.logLine(lineText(&logged, "{s}(shader_reload): {s}", .{ std_level.asText(), text }));
-    sink(level, "shader_reload", text);
-    std.log.defaultLog(std_level, .shader_reload, fmt, args);
+    host.agent.control.report(level, .shader_reload, fmt, args);
 }
 
 const Impl = struct {
@@ -915,7 +887,7 @@ test "a worker's finished compile reaches the drawer, a failure keeps the old sh
 const Console = struct {
     var severity: [8]std.log.Level = undefined;
     var scope: [8][32]u8 = undefined;
-    var text: [8][console_line_bytes]u8 = undefined;
+    var text: [8][host.agent.control.log_line_bytes]u8 = undefined;
     var len: [8]usize = undefined;
     var count: usize = 0;
 
@@ -965,17 +937,6 @@ test "a failed reload puts one error line in the dev console log and a later goo
     try rig.settle(1, 1);
     try std.testing.expectEqual(@as(usize, 3), Console.count);
     try std.testing.expectEqual(std.log.Level.info, Console.severity[2]);
-}
-
-test "a long shader error is cut with a marker at a character boundary" {
-    var buf: [console_line_bytes]u8 = undefined;
-    var long: [400]u8 = undefined;
-    for (0..200) |i| @memcpy(long[i * 2 ..][0..2], "\xc3\xa9");
-    const text = lineText(&buf, "x: {s}", .{@as([]const u8, &long)});
-    try std.testing.expectEqual(console_line_bytes, text.len);
-    try std.testing.expect(std.mem.endsWith(u8, text, cut_marker));
-    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
-    try std.testing.expectEqualStrings("short 3", lineText(&buf, "short {d}", .{3}));
 }
 
 test "watching refuses a missing source and an unregistered material, and a reload cannot change the sampler count" {

@@ -1225,19 +1225,70 @@ pub fn logLine(line: []const u8) void {
     if (enabled) ring.push(line);
 }
 
+/// The bytes a log line keeps, for the ring and the sink alike.
+pub const log_line_bytes = ring.line_len;
+
+/// `fmt` printed into `buf`; a line that does not fit ends in `...` at a character boundary, so a cut is visible.
+fn fixedLine(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    const marker = "...";
+    var w: Writer = .fixed(buf);
+    w.print(fmt, args) catch {
+        const kept = wire.trimUtf8(w.buffered()[0..@min(w.buffered().len, buf.len - marker.len)]);
+        @memcpy(buf[kept.len..][0..marker.len], marker);
+        return buf[0 .. kept.len + marker.len];
+    };
+    return w.buffered();
+}
+
+/// What `report` and `logFn` tell each other on this thread while a report is in flight (`level` is set): the severity the
+/// sink should get, and whether `logFn` already fed the ring and the sink.
+const ReportState = struct { level: ?std.log.Level = null, fed: bool = false };
+threadlocal var report_state: ReportState = .{};
+
 /// A `std.Options.logFn` that also keeps the line for `logs`: `pub const std_options: std.Options = .{ .logFn = host.agent.logFn };`
 pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
     var buf: [ring.line_len]u8 = undefined;
-    var w: Writer = .fixed(&buf);
-    w.print("{s}({t}): " ++ format, .{ level.asText(), scope } ++ args) catch {};
-    logLine(w.buffered());
+    logLine(fixedLine(&buf, "{s}({t}): " ++ format, .{ level.asText(), scope } ++ args));
     if (enabled) if (logSink()) |sink| {
         var text: [ring.line_len]u8 = undefined;
-        var tw: Writer = .fixed(&text);
-        tw.print(format, args) catch {};
-        sink(level, @tagName(scope), tw.buffered());
+        sink(report_state.level orelse level, @tagName(scope), fixedLine(&text, format, args));
     };
+    if (report_state.level != null) report_state.fed = true;
     std.log.defaultLog(level, scope, format, args);
+}
+
+/// A line the host reports about itself: it goes to the game's `std.log` (stderr, at the game's `log_level`; `.err` is
+/// logged as warn there, since an error log fails `zig test`), and always to `gk-ctl logs` and, while the dev tools
+/// listen, to their console at `level`. The game's `logFn` may already feed those (`logFn`, or a wrapper that calls it);
+/// then they are left alone, so there is one of each, and when the filter or a custom `logFn` drops the line they are fed
+/// here. Nothing allocates.
+pub fn report(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
+    reportThrough(logStd, level, scope, fmt, args);
+}
+
+fn logStd(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
+    const scoped = std.log.scoped(scope);
+    switch (level) {
+        .warn => scoped.warn(fmt, args),
+        .debug => scoped.debug(fmt, args),
+        else => scoped.info(fmt, args),
+    }
+}
+
+/// `report` with the game's `std.log` given, so a test can stand in for the `logFn` and filter the test root lacks.
+fn reportThrough(comptime emit: anytype, comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
+    const std_level: std.log.Level = if (level == .err) .warn else level;
+    const saved = report_state;
+    report_state = .{ .level = level, .fed = false };
+    defer report_state = saved;
+    emit(std_level, scope, fmt, args);
+    if (report_state.fed) return;
+    var buf: [ring.line_len]u8 = undefined;
+    logLine(fixedLine(&buf, "{s}({t}): " ++ fmt, .{ std_level.asText(), scope } ++ args));
+    if (enabled) if (logSink()) |sink| {
+        var text: [ring.line_len]u8 = undefined;
+        sink(level, @tagName(scope), fixedLine(&text, fmt, args));
+    };
 }
 
 // Tests
@@ -1499,6 +1550,112 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"logs\",\"n\":3}", &.{"from a client"});
     logFn(.info, .default, "from std.log {d}", .{7});
     try r.expectReply("{\"cmd\":\"logs\",\"n\":1}", &.{"info(default): from std.log 7"});
+}
+
+const ReportTest = struct {
+    var level: [8]std.log.Level = undefined;
+    var text: [8][log_line_bytes]u8 = undefined;
+    var len: [8]usize = undefined;
+    var count: usize = 0;
+
+    fn sink(l: std.log.Level, _: []const u8, line: []const u8) void {
+        if (count == level.len) return;
+        level[count] = l;
+        @memcpy(text[count][0..line.len], line);
+        len[count] = line.len;
+        count += 1;
+    }
+
+    fn entry(i: usize) []const u8 {
+        return text[i][0..len[i]];
+    }
+
+    fn lastLog() []const u8 {
+        const slot = (ring.next + max_logs - 1) % max_logs;
+        return ring.lines[slot][0..ring.lens[slot]];
+    }
+
+    /// A game whose `logFn` is `host.agent.logFn` and whose `log_level` lets the line through.
+    fn agentLogFn(comptime l: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
+        logFn(l, scope, fmt, args);
+    }
+
+    /// A `logFn` that wraps the agent's and does its own logging too.
+    fn wrapped(comptime l: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
+        logFn(l, scope, fmt, args);
+        std.log.defaultLog(l, scope, "wrapper: " ++ fmt, args);
+    }
+
+    /// A `log_level` that drops the line before any `logFn` runs.
+    fn filtered(comptime _: std.log.Level, comptime _: @EnumLiteral(), comptime _: []const u8, _: anytype) void {}
+
+    fn begin() ?LogSink {
+        const previous = logSink();
+        setLogSink(sink);
+        count = 0;
+        return previous;
+    }
+};
+
+test "a long log line ends in a marker at a character boundary in the ring and the sink" {
+    if (!enabled) return error.SkipZigTest;
+    const previous = ReportTest.begin();
+    defer setLogSink(previous);
+    var long: [400]u8 = undefined;
+    for (0..200) |i| @memcpy(long[i * 2 ..][0..2], "\xc3\xa9");
+    logFn(.warn, .shader_reload, "x: {s}", .{@as([]const u8, &long)});
+    try std.testing.expectEqual(@as(usize, 1), ReportTest.count);
+    for ([_][]const u8{ ReportTest.entry(0), ReportTest.lastLog() }) |line| {
+        try std.testing.expect(std.mem.endsWith(u8, line, "..."));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+        try std.testing.expect(line.len <= log_line_bytes and line.len >= log_line_bytes - 3 - 1);
+    }
+    // A line that fits is untouched.
+    logFn(.info, .default, "short {d}", .{3});
+    try std.testing.expectEqualStrings("info(default): short 3", ReportTest.lastLog());
+    try std.testing.expectEqualStrings("short 3", ReportTest.entry(1));
+}
+
+test "a host report reaches the console and the logs once, whatever the game's logFn and log level" {
+    if (!enabled) return error.SkipZigTest;
+    const previous = ReportTest.begin();
+    defer setLogSink(previous);
+    // The test root logs through `defaultLog`, so nothing feeds the sink but `report`.
+    report(.err, .shader_reload, "{s}: failed", .{"a"});
+    try std.testing.expectEqual(@as(usize, 1), ReportTest.count);
+    try std.testing.expectEqual(std.log.Level.err, ReportTest.level[0]);
+    try std.testing.expectEqualStrings("a: failed", ReportTest.entry(0));
+    try std.testing.expectEqualStrings("warning(shader_reload): a: failed", ReportTest.lastLog());
+    try std.testing.expectEqual(ReportState{}, report_state);
+    // The agent's `logFn`, and one that wraps it, feed both themselves: still one of each, at the reported severity.
+    for ([_]std.log.Level{ .info, .err }) |l| {
+        inline for (.{ ReportTest.agentLogFn, ReportTest.wrapped }) |emit| {
+            ReportTest.count = 0;
+            const logs_before = ring.count;
+            const next_before = ring.next;
+            switch (l) {
+                .err => reportThrough(emit, .err, .shader_reload, "{s}: failed", .{"a"}),
+                else => reportThrough(emit, .info, .shader_reload, "{s}: failed", .{"a"}),
+            }
+            try std.testing.expectEqual(@as(usize, 1), ReportTest.count);
+            try std.testing.expectEqual(l, ReportTest.level[0]);
+            try std.testing.expectEqual((next_before + 1) % max_logs, ring.next);
+            try std.testing.expect(ring.count == @min(logs_before + 1, max_logs));
+            try std.testing.expectEqual(ReportState{}, report_state);
+        }
+    }
+    // A `log_level` that drops the line before `logFn` still leaves the console and the logs their entry.
+    ReportTest.count = 0;
+    reportThrough(ReportTest.filtered, .err, .shader_reload, "{s}: failed", .{"a"});
+    try std.testing.expectEqual(@as(usize, 1), ReportTest.count);
+    try std.testing.expectEqual(std.log.Level.err, ReportTest.level[0]);
+    try std.testing.expectEqualStrings("warning(shader_reload): a: failed", ReportTest.lastLog());
+    // With no sink (agent control without the dev tools) the logs line is still written.
+    setLogSink(null);
+    ReportTest.count = 0;
+    reportThrough(ReportTest.filtered, .info, .shader_reload, "{s}: reloaded", .{"b"});
+    try std.testing.expectEqual(@as(usize, 0), ReportTest.count);
+    try std.testing.expectEqualStrings("info(shader_reload): b: reloaded", ReportTest.lastLog());
 }
 
 test "devtools registers a clear live error for oversized query replies" {

@@ -152,10 +152,7 @@ pub const Dev = if (enabled) struct {
         dev.explicit_path = ctx.tune_file != null;
         dev.commands.ring.clock = ticks;
         host.agent.control.setLogSink(sinkLine);
-        // libc's table, which the watcher's spawn fills. `SDL_getenv` also sees a variable the parent set (checked against
-        // SDL 3.4.20 before and after `SDL_Init`), but it reads SDL's own copy of the environment, taken at first use and
-        // freed by `SDL_Quit`, and the poller borrows this slice for the whole run. Not a workaround for a missed variable.
-        if (std.c.getenv(build_status.env_name)) |path| dev.build_poll.start(dir(), std.mem.span(path));
+        if (build_status.pathFromEnv()) |path| dev.build_poll.start(dir(), path);
     }
 
     /// Feeds the toolbar's build slot from the watcher's status file, at most four times a second, and logs a finished

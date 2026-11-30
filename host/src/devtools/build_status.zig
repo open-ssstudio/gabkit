@@ -4,9 +4,30 @@
 //! parse (a long error list cannot overflow it, and a file this reader cannot make sense of is left alone).
 const std = @import("std");
 const Watch = @import("../file_watch.zig").Watch;
+const wire = @import("../agent/wire.zig");
 
 /// The environment variable the watcher sets for the game: the absolute path of `status.zon`.
 pub const env_name = "GK_DEV_STATUS";
+
+/// Windows: the variable converted to WTF-8, kept here so the slice stays valid. 3 bytes a UTF-16 unit, 32767 units at most.
+var windows_path: [if (@import("builtin").os.tag == .windows) 3 * 32767 else 0]u8 = undefined;
+
+/// The status file path from the environment, or null when the variable is unset or empty. The slice is static or
+/// environment storage that outlives `SDL_Quit` (`SDL_getenv` does see the parent's variables, but `std.c.getenv` is
+/// kept because its slice stays valid after SDL is shut down). On Windows the C runtime's copy is in the ANSI code
+/// page, which garbles a non-ASCII project path, so the wide variable is read and converted to WTF-8, which `Dir` opens.
+pub fn pathFromEnv() ?[]const u8 {
+    if (comptime @import("builtin").os.tag == .windows) {
+        const environ: std.process.Environ = .{ .block = .global };
+        const wide = environ.getWindows(std.unicode.utf8ToUtf16LeStringLiteral(env_name)) orelse return null;
+        // A custom CreateProcess block can exceed the documented 32767-unit limit the buffer is sized for.
+        if (wide.len == 0 or wide.len > 32767) return null;
+        return windows_path[0..std.unicode.wtf16LeToWtf8(&windows_path, wide)];
+    }
+    const path = std.mem.span(std.c.getenv(env_name) orelse return null);
+    return if (path.len == 0) null else path;
+}
+
 /// The head of the file holds `.build`, `.ok` and the first errors; the tail holds `.building`, the last field.
 pub const head_bytes = 16 << 10;
 const tail_bytes = 128;
@@ -98,12 +119,20 @@ pub const Poller = struct {
         const file = string(rest, ".file = ");
         const line = number(rest, ".line = ") orelse 0;
         const message = string(rest, ".message = ");
-        if (file.len != 0) w.print("{s}:{d}: ", .{ file.slice(), line }) catch {};
-        w.print("{s}", .{message.slice()}) catch {};
-        var len = w.buffered().len;
-        // A cut inside a UTF-8 sequence would make the log line and the toolbar label invalid.
-        while (len != 0 and !std.unicode.utf8ValidateSlice(p.text[0..len])) len -= 1;
-        return p.text[0..len];
+        // A fixed writer keeps what fitted when a print fails, so `cut` says whether the text was cut.
+        var cut = false;
+        if (file.len != 0) w.print("{s}:{d}: ", .{ file.slice(), line }) catch {
+            cut = true;
+        };
+        w.print("{s}", .{message.slice()}) catch {
+            cut = true;
+        };
+        const kept = if (cut) wire.trimUtf8(w.buffered()) else w.buffered();
+        // The label and the console line are one line: a control byte (a decoded newline or tab) becomes a space.
+        for (p.text[0..kept.len]) |*c| {
+            if (c.* < 0x20 or c.* == 0x7f) c.* = ' ';
+        }
+        return p.text[0..kept.len];
     }
 };
 
@@ -111,9 +140,12 @@ pub const Poller = struct {
 const Str = struct {
     bytes: [text_bytes]u8 = undefined,
     len: usize = 0,
+    /// The literal did not fit or did not parse to its end, so the last character may be partial.
+    cut: bool = false,
 
     fn slice(s: *const Str) []const u8 {
-        return s.bytes[0..s.len];
+        const text = s.bytes[0..s.len];
+        return if (s.cut) wire.trimUtf8(text) else text;
     }
 };
 
@@ -145,12 +177,15 @@ fn string(text: []const u8, key: []const u8) Str {
     var w: std.Io.Writer = .fixed(&out.bytes);
     // An unterminated literal (a cut file) or a bad escape keeps what was read.
     if (end < rest.len) {
-        _ = std.zig.string_literal.parseWrite(&w, rest[0 .. end + 1]) catch {};
+        _ = std.zig.string_literal.parseWrite(&w, rest[0 .. end + 1]) catch {
+            out.cut = true;
+        };
         out.len = w.buffered().len;
     } else {
         const raw = rest[1..@min(rest.len, 1 + text_bytes)];
         @memcpy(out.bytes[0..raw.len], raw);
         out.len = raw.len;
+        out.cut = true;
     }
     return out;
 }
@@ -222,6 +257,27 @@ test "devtools build status cuts a long error at a character boundary and reads 
     try std.testing.expect(std.mem.startsWith(u8, result.text, "a.zig:9: "));
     try std.testing.expect(std.unicode.utf8ValidateSlice(result.text));
     try std.testing.expect(result.text.len <= text_bytes);
+}
+
+test "devtools build status keeps a message with an invalid byte whole and drops control bytes" {
+    var p: Poller = .{};
+    // A Latin-1 path: the invalid byte is in the middle and nothing is cut, so nothing is lost.
+    try expectParse(&p, ".{ .build = 2, .ok = false, .errors = .{ .{ .file = \"caf\\xe9/a.zig\", .line = 3, .column = 1, .message = \"bad name\" } }, .building = false }", 2, .failed, "caf\xe9/a.zig:3: bad name");
+    // A decoded newline, tab and carriage return are blanks in the one-line label.
+    try expectParse(&p, ".{ .build = 3, .ok = false, .errors = .{ .{ .file = \"a.zig\", .line = 1, .column = 1, .message = \"one\\ntwo\\tthree\\r\\x01end\" } }, .building = false }", 3, .failed, "a.zig:1: one two three  end");
+    // A cut message with an invalid byte early on still loses only the partial character at the cut.
+    var big: [400]u8 = undefined;
+    @memset(&big, 'x');
+    big[3] = 0xe9;
+    big[big.len - 1] = 0xc3;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(std.testing.allocator);
+    try doc.appendSlice(std.testing.allocator, ".{ .build = 4, .ok = false, .errors = .{ .{ .file = \"\", .line = 0, .column = 0, .message = \"");
+    try doc.appendSlice(std.testing.allocator, &big);
+    try doc.appendSlice(std.testing.allocator, "\" } }, .building = false }");
+    const update = p.parse(doc.items, doc.items).?;
+    try std.testing.expectEqual(@as(usize, text_bytes), update.text.len);
+    try std.testing.expectEqual(@as(u8, 0xe9), update.text[3]);
 }
 
 test "devtools build status polls the file, reports a bad one once and treats a missing one as nothing" {
