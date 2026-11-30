@@ -33,6 +33,7 @@ const mods = [_]Mod{
     .{ .name = "gk_gkan", .path = "src/anim3d/gkan.zig", .deps = &.{} },
     .{ .name = "gk_auth", .path = "src/auth/root.zig", .deps = &.{} },
     .{ .name = "gk_store", .path = "src/store/root.zig", .deps = &.{} },
+    .{ .name = "gk_world", .path = "src/world/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
     .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },
 };
 
@@ -212,6 +213,30 @@ pub fn build(b: *std.Build) void {
         });
         const ease_bench_run = b.addRunArtifact(ease_bench);
         b.step("ease-bench", "Time the easing functions: ns per call, deterministic maths against the platform's").dependOn(&ease_bench_run.step);
+    }
+
+    // Not part of `test`: times the World containers (`zig build world-bench` in ReleaseFast, `world-bench-debug` in Debug).
+    for ([_]struct { step: []const u8, mode: std.builtin.OptimizeMode }{
+        .{ .step = "world-bench", .mode = .ReleaseFast },
+        .{ .step = "world-bench-debug", .mode = .Debug },
+    }) |cfg| {
+        var chain: [mods.len]*std.Build.Module = undefined;
+        for (mods, 0..) |m, i| {
+            const mod = b.createModule(.{ .root_source_file = b.path(m.path), .target = target, .optimize = cfg.mode });
+            for (m.deps) |d| mod.addImport(d, chain[indexOf(d)]);
+            chain[i] = mod;
+        }
+        const exe = b.addExecutable(.{
+            .name = cfg.step,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/world/bench.zig"),
+                .target = target,
+                .optimize = cfg.mode,
+                .imports = &.{.{ .name = "gk_world", .module = chain[indexOf("gk_world")] }},
+            }),
+        });
+        const run_bench = b.addRunArtifact(exe);
+        b.step(cfg.step, "Time Table, List and snapshot: ns per entity per loop").dependOn(&run_bench.step);
     }
 
     const stb = b.dependency("stb", .{});

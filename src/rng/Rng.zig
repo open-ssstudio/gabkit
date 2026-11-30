@@ -11,13 +11,19 @@ const std = @import("std");
 
 const Rng = @This();
 
-s: [4]u64,
+/// The generator state. The default is the state `init(0)` gives (never the all-zero state, which xoshiro cannot
+/// leave), so an `Rng` can be a field of a struct with a default value, e.g. a World, before it is seeded.
+s: [4]u64 = stateOf(0),
+
+fn stateOf(seed: u64) [4]u64 {
+    var sm = seed;
+    var out: [4]u64 = undefined;
+    for (&out) |*w| w.* = splitMix64(&sm);
+    return out;
+}
 
 pub fn init(seed: u64) Rng {
-    var sm = seed;
-    var r: Rng = undefined;
-    for (&r.s) |*w| w.* = splitMix64(&sm);
-    return r;
+    return .{ .s = stateOf(seed) };
 }
 
 pub fn splitMix64(x: *u64) u64 {

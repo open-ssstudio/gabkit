@@ -1,0 +1,206 @@
+//! `List(T, capacity)`: a packed mass of rows with no ids. Rows stay in push order, changed only by `swapRemove`.
+//! Same storage options as `Table`: columns or whole structs, comptime or runtime capacity.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const registry = @import("registry.zig");
+const store_mod = @import("store.zig");
+const codec = @import("codec.zig");
+const schema = @import("schema.zig");
+const table = @import("table.zig");
+
+const Cap = store_mod.Cap;
+
+pub const Options = table.Options;
+pub const Stats = table.Stats;
+
+pub fn List(comptime T: type, comptime cap_spec: anytype) type {
+    return ListOf(T, cap_spec, .{});
+}
+
+pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Options) type {
+    comptime registry.validateRow(T);
+    const cap = Cap.of(cap_spec);
+    const St = store_mod.Store(T, cap, opts.layout);
+    const all_names = St.field_names;
+
+    return struct {
+        const Self = @This();
+
+        pub const Item = T;
+        pub const gk_world_container = .list;
+        pub const layout = opts.layout;
+        pub const runtime_capacity = cap.runtime;
+
+        pub const Row = store_mod.RowOf(T, all_names, false);
+        pub const ConstRow = store_mod.RowOf(T, all_names, true);
+
+        store: St = .{},
+        n: u32 = 0,
+        warned: bool = false,
+
+        pub inline fn capacity(self: *const Self) u32 {
+            return self.store.capacity();
+        }
+
+        pub inline fn len(self: *const Self) u32 {
+            return self.n;
+        }
+
+        pub fn start(self: *Self, gpa: std.mem.Allocator, n: u32) std.mem.Allocator.Error!void {
+            comptime std.debug.assert(cap.runtime);
+            try self.store.start(gpa, n);
+        }
+
+        /// Change the capacity between ticks. Fails when live rows would not fit.
+        pub fn resize(self: *Self, gpa: std.mem.Allocator, n: u32) (std.mem.Allocator.Error || error{CapacityExceeded})!void {
+            comptime std.debug.assert(cap.runtime);
+            if (n < self.n) return error.CapacityExceeded;
+            try self.store.regrow(gpa, n, self.n);
+        }
+
+        pub fn release(self: *Self, gpa: std.mem.Allocator) void {
+            comptime std.debug.assert(cap.runtime);
+            if (self.capacity() == 0) return;
+            self.store.release(gpa);
+            self.* = .{};
+        }
+
+        pub fn stats(self: *const Self) Stats {
+            return .{ .bytes = self.store.bytes(), .meta_bytes = 0, .live = self.n, .capacity = self.capacity() };
+        }
+
+        /// Append a row; returns its index.
+        pub fn push(self: *Self, value: T) error{CapacityExceeded}!u32 {
+            if (self.n >= self.capacity()) return error.CapacityExceeded;
+            const i = self.n;
+            self.store.load(i, value);
+            self.n += 1;
+            if (opts.warn and !self.warned and @as(u64, self.n) * 5 >= @as(u64, self.capacity()) * 4) {
+                self.warned = true;
+                std.log.scoped(.gk_world).warn("List({s}) at {d} of {d} rows (80% of capacity)", .{ @typeName(T), self.n, self.capacity() });
+            }
+            return i;
+        }
+
+        /// Remove row `i` by moving the last row into its place. A loop that removes the row it is on must not
+        /// advance its index.
+        pub fn swapRemove(self: *Self, i: u32) void {
+            std.debug.assert(i < self.n);
+            self.n -= 1;
+            if (i != self.n) self.store.copyRow(i, self.n);
+        }
+
+        pub fn clear(self: *Self) void {
+            self.n = 0;
+        }
+
+        pub inline fn rowAt(self: anytype, comptime names: []const [:0]const u8, i: usize) store_mod.RowOf(T, names, store_mod.constOf(@TypeOf(self))) {
+            @setRuntimeSafety(false);
+            var r: store_mod.RowOf(T, names, store_mod.constOf(@TypeOf(self))) = undefined;
+            inline for (names) |nm| @field(r, nm) = self.store.ptr(nm, i);
+            return r;
+        }
+
+        pub fn get(self: anytype, i: u32) ?store_mod.RowOf(T, all_names, store_mod.constOf(@TypeOf(self))) {
+            if (i >= self.n) return null;
+            return self.rowAt(all_names, i);
+        }
+
+        pub fn read(self: *const Self, i: u32) ?T {
+            if (i >= self.n) return null;
+            return self.store.read(i);
+        }
+
+        /// The column slice of the live rows. Column layout only.
+        pub inline fn col(self: anytype, comptime field: anytype) store_mod.SliceOf(@TypeOf(self), @FieldType(T, @tagName(field))) {
+            return self.store.col(@tagName(field), self.n);
+        }
+
+        pub fn Iterator(comptime names: []const [:0]const u8, comptime mutable: bool) type {
+            return struct {
+                const It = @This();
+                pub const Row = store_mod.RowOf(T, names, !mutable);
+                t: if (mutable) *Self else *const Self,
+                i: u32 = 0,
+                end: u32,
+
+                /// Rows in index order up to the length at creation; pushes made since are skipped.
+                pub inline fn next(it: *It) ?It.Row {
+                    if (it.i >= it.end or it.i >= it.t.n) return null;
+                    const r = it.t.rowAt(names, it.i);
+                    it.i += 1;
+                    return r;
+                }
+
+                /// Remove the row `next` returned last, by moving the last row into its place. The moved row is
+                /// visited next unless it was pushed after the iterator began. Invalidates that row's pointers.
+                pub fn removeCurrent(it: *It) void {
+                    comptime std.debug.assert(mutable);
+                    std.debug.assert(it.i > 0);
+                    const at = it.i - 1;
+                    const last = it.t.n - 1;
+                    it.t.swapRemove(at);
+                    if (last < it.end) {
+                        it.end -= 1;
+                        it.i = at; // an original row moved into `at`
+                    }
+                }
+            };
+        }
+
+        pub fn rows(self: anytype) Iterator(all_names, !store_mod.constOf(@TypeOf(self))) {
+            return .{ .t = self, .end = self.n };
+        }
+
+        pub fn rowsOf(self: anytype, comptime pick: anytype) Iterator(store_mod.pickNames(T, pick), !store_mod.constOf(@TypeOf(self))) {
+            return .{ .t = self, .end = self.n };
+        }
+
+        /// Stream: capacity (snapshot only), length, then the rows in order.
+        pub fn writeImage(self: *const Self, s: *codec.Sink) void {
+            s.meta32(self.capacity());
+            s.w32(self.n);
+            for (0..self.n) |i| switch (opts.layout) {
+                .columns => inline for (all_names) |nm| codec.write(s, @FieldType(T, nm), &@field(self.store.data, nm)[i]),
+                .rows => codec.write(s, T, &self.store.data[i]),
+            };
+        }
+
+        pub fn readImage(self: *Self, ctx: *codec.Ctx, r: *codec.Reader, node: *schema.Node, comptime path: []const u8) codec.Error!void {
+            const src_cap = try r.r32();
+            const src_len = try r.r32();
+            if (src_len > src_cap) return error.BadImage;
+            // The length must fit in what is left of the image (an empty row counts as one byte) before anything
+            // is allocated for it.
+            if (src_len > r.remaining() / @max(node.child.?.min_size, 1)) return error.BadImage;
+            if (cap.runtime) {
+                // A scratch list started like the live one keeps its capacity; the image's capacity is never used.
+                if (src_len > self.capacity()) {
+                    if (self.capacity() == 0) {
+                        self.start(ctx.gpa, src_len) catch return error.OutOfMemory;
+                    } else self.resize(ctx.gpa, src_len) catch |e| switch (e) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.CapacityExceeded => unreachable,
+                    };
+                }
+            }
+            if (src_len > self.capacity()) return ctx.fail(path, error.CapacityExceeded);
+            const row_path = path ++ "." ++ comptime registry.shortName(@typeName(T));
+            const same = codec.isSame(T, node.child.?, ctx, row_path);
+            var i: u32 = 0;
+            while (i < src_len) : (i += 1) {
+                if (same) {
+                    var row: T = undefined;
+                    try codec.readInto(T, r, &row);
+                    self.store.load(i, row);
+                } else {
+                    var row: T = .{};
+                    try codec.convertInto(T, node.child.?, r, ctx, &row, row_path);
+                    self.store.load(i, row);
+                }
+            }
+            self.n = src_len;
+        }
+    };
+}
