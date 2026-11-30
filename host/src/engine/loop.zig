@@ -1,0 +1,206 @@
+//! `Loop(Game)`: the engine side of one game. It owns the App and the World, runs the plugin hooks and the game's
+//! functions in order, and plugs into the host's SDL callbacks (`host.app.Callbacks`), which keep the fixed-step
+//! clock, input routing, agent control, dev tools and profiler frames. `engine.main(Game)` is `Callbacks(Loop(Game))`.
+//!
+//! The game module declares (everything marked optional may be left out):
+//!
+//!     pub const config: engine.Config = .{ .title = "...", .hz = 30 };
+//!     pub const World = struct { ... };                                    // plain data, every field defaulted
+//!     pub fn plugins(app: *engine.App) !void { try app.add(engine.defaults); }   // optional; defaults to that
+//!     pub fn start(world: *World, ctx: *engine.Ctx) !void                  // once, on the new World
+//!     pub fn tick(world: *World, ctx: *engine.Ctx) !void                  // fixed rate
+//!     pub fn frame(world: *World, ctx: *engine.Ctx) !void                 // optional, once per frame
+//!     pub fn draw(world: *const World, f: *engine.Frame) !void            // optional
+//!     pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void   // optional
+//!     pub fn quit(world: *World, ctx: *engine.Ctx) void                    // optional, before plugins deinit
+const std = @import("std");
+const builtin = @import("builtin");
+const host = @import("../../root.zig");
+const sdl = host.sdl;
+const app_mod = @import("app.zig");
+const App = app_mod.App;
+const Ctx = app_mod.Ctx;
+const Hook = app_mod.Hook;
+const Event = app_mod.Event;
+const Frame = @import("frame.zig").Frame;
+const Hasher = @import("gk_hash").Fnv64;
+const hashValue = @import("gk_hash").hashValue;
+
+/// What `Ctx.seed` is when neither `--gk-seed` nor a script gives one.
+pub const default_seed: u64 = 0;
+
+pub fn Loop(comptime Game: type) type {
+    comptime {
+        for ([_][]const u8{ "config", "World", "start", "tick" }) |decl| {
+            if (!@hasDecl(Game, decl)) @compileError("engine: the game module needs `pub " ++ decl ++ "`");
+        }
+        if (@typeInfo(Game.World) != .@"struct") @compileError("engine: World must be a struct");
+    }
+    return struct {
+        const Self = @This();
+        pub const World = Game.World;
+        /// The host reads this at comptime, so it is a `const`.
+        pub const config: host.app.Config = Game.config;
+
+        app: App,
+        world: World,
+        started: bool = false,
+
+        /// Prepares the App and runs `start` hooks, then the game's `start`, then `ready` hooks. `hc` is null when
+        /// stepping without a window. The Loop must not move afterwards.
+        pub fn setup(self: *Self, gpa: std.mem.Allocator, hc: ?*host.app.Context, args: []const [*c]u8, seed: u64, dt: f32) !void {
+            self.app.init(gpa, seed, dt);
+            errdefer self.app.deinit();
+            self.world = .{};
+            self.started = false;
+            const ctx = &self.app.ctx;
+            ctx.host = hc;
+            ctx.args = args;
+            if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
+            errdefer self.teardownPlugins();
+            for (self.app.plugins()) |*entry| {
+                const start = entry.hooks.start orelse continue;
+                try self.app.require(.start, entry.name, start(&self.app, entry.state));
+                entry.started = true;
+            }
+            {
+                const zone = host.profiler.zone("engine.start.game");
+                defer zone.end();
+                try self.app.require(.start, "game", Game.start(&self.world, ctx));
+            }
+            for (self.app.plugins()) |*entry| {
+                const ready = entry.hooks.ready orelse continue;
+                try self.app.require(.ready, entry.name, ready(&self.app, entry.state));
+            }
+            self.started = true;
+        }
+
+        /// Game `quit`, then plugin `deinit` hooks in reverse order, then the plugin state.
+        pub fn teardown(self: *Self) void {
+            if (self.started and @hasDecl(Game, "quit")) Game.quit(&self.world, &self.app.ctx);
+            self.teardownPlugins();
+            self.app.deinit();
+            self.started = false;
+        }
+
+        fn teardownPlugins(self: *Self) void {
+            var i = self.app.count;
+            while (i > 0) {
+                i -= 1;
+                const entry = &self.app.entries[i];
+                if (!entry.started) continue;
+                entry.started = false;
+                const hook = entry.hooks.deinit orelse continue;
+                hook(&self.app, entry.state) catch |err| self.app.report(.deinit, entry.name, err);
+            }
+        }
+
+        /// One fixed tick: plugin `tick` hooks in order, then the game's. Paused while a failure is held.
+        pub fn tickOnce(self: *Self) !void {
+            const app = &self.app;
+            if (app.failure != null) return;
+            const ctx = &app.ctx;
+            for (app.plugins()) |*entry| {
+                const hook = entry.hooks.tick orelse continue;
+                try app.check(.tick, entry.name, hook(app, entry.state));
+                if (app.failure != null) return;
+            }
+            {
+                const zone = host.profiler.zone("engine.tick.game");
+                defer zone.end();
+                try app.check(.tick, "game", Game.tick(&self.world, ctx));
+            }
+            if (app.failure != null) return;
+            ctx.ticks += 1;
+            ctx.time = @as(f64, @floatFromInt(ctx.ticks)) * ctx.dt;
+        }
+
+        /// Runs `n` ticks without a window.
+        pub fn tickN(self: *Self, n: usize) !void {
+            for (0..n) |_| try self.tickOnce();
+        }
+
+        /// A hash of the whole World, for determinism tests, goldens and agent checks.
+        pub fn hash(self: *const Self) u64 {
+            var hasher: Hasher = .{};
+            hashValue(&hasher, self.world);
+            return hasher.final();
+        }
+
+        fn frameOnce(self: *Self, hc: *host.app.Context, alpha: f32) !void {
+            const app = &self.app;
+            if (app.failure != null) return;
+            const ctx = &app.ctx;
+            ctx.alpha = alpha;
+            for (app.plugins()) |*entry| {
+                const hook = entry.hooks.frame orelse continue;
+                try app.check(.frame, entry.name, hook(app, entry.state));
+                if (app.failure != null) return;
+            }
+            if (@hasDecl(Game, "frame")) {
+                const zone = host.profiler.zone("engine.frame.game");
+                defer zone.end();
+                try app.check(.frame, "game", Game.frame(&self.world, ctx));
+                if (app.failure != null) return;
+            }
+            var f: Frame = .{ .ctx = ctx, .alpha = alpha };
+            f.size = hc.metrics.pixels;
+            for (app.plugins()) |*entry| {
+                const hook = entry.hooks.draw orelse continue;
+                try app.check(.draw, entry.name, hook(&f, entry.state));
+                if (app.failure != null) return;
+            }
+            if (@hasDecl(Game, "draw")) {
+                const zone = host.profiler.zone("engine.draw.game");
+                defer zone.end();
+                try app.check(.draw, "game", Game.draw(&self.world, &f));
+                if (app.failure != null) return;
+            }
+            for (app.plugins()) |*entry| {
+                const hook = entry.hooks.present orelse continue;
+                try app.check(.present, entry.name, hook(&f, entry.state));
+                if (app.failure != null) return;
+            }
+        }
+
+        fn deliver(self: *Self, ev: Event) !void {
+            const app = &self.app;
+            for (app.plugins()) |*entry| {
+                const hook = entry.hooks.event orelse continue;
+                try app.check(.event, entry.name, hook(app, entry.state, ev));
+            }
+            if (@hasDecl(Game, "event")) {
+                const zone = host.profiler.zone("engine.event.game");
+                defer zone.end();
+                try app.check(.event, "game", Game.event(&self.world, &app.ctx, ev));
+            }
+        }
+
+        // The `host.app.Callbacks` game contract.
+
+        pub fn init(self: *Self, hc: *host.app.Context, args: [][*c]u8) !void {
+            const dt = 1 / @as(f32, @floatFromInt(hc.agent.fixed_hz orelse config.hz));
+            try self.setup(hc.gpa, hc, args, hc.agent_seed orelse default_seed, dt);
+        }
+
+        pub fn tick(self: *Self, hc: *host.app.Context, dt: f32) !void {
+            _ = hc;
+            self.app.ctx.dt = dt;
+            try self.tickOnce();
+        }
+
+        pub fn frame(self: *Self, hc: *host.app.Context, alpha: f32) !void {
+            try self.frameOnce(hc, alpha);
+        }
+
+        pub fn event(self: *Self, hc: *host.app.Context, ev: Event) !void {
+            _ = hc;
+            try self.deliver(ev);
+        }
+
+        pub fn quit(self: *Self, hc: *host.app.Context) void {
+            _ = hc;
+            self.teardown();
+        }
+    };
+}
