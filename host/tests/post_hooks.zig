@@ -1376,6 +1376,47 @@ test "warm calls each registered effect's warm hook once per warm pass, skips ef
     try std.testing.expect(hdr_passes > 0);
 }
 
+test "a game-owned Dof and Bloom take a warm entry from preparePostEffect, and Drawer.warm warms them and drops them on forgetEffect" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var dof: gpu.dof_effect.Dof = .{};
+    var bloom: BloomEffect = .{};
+    defer {
+        drawer.forgetEffect(&dof);
+        drawer.forgetEffect(&bloom);
+        dof.deinit(device);
+        bloom.deinit(device);
+    }
+    const dof_settings: gpu.dof_effect.Dof.Settings = .{ .uniform = null };
+    const bloom_settings = ownedBloomSettings(look_params, 3);
+    const hint: gpu.PostHint = .{ .drawable = .{ picture, picture } };
+    try drawer.preparePostEffect(dof.effect(&dof_settings), hint);
+    try drawer.preparePostEffect(bloom.effect(&bloom_settings), hint);
+    try std.testing.expectEqual(@as(usize, 2), drawer.warm_effect_count);
+    for (drawer.warm_effects[0..drawer.warm_effect_count]) |e| try std.testing.expect(e.vtable.warm != null);
+    // Preparing again is still one entry per owner and vtable.
+    try drawer.preparePostEffect(dof.effect(&dof_settings), hint);
+    try std.testing.expectEqual(@as(usize, 2), drawer.warm_effect_count);
+    // Both pipelines exist for the HDR slot that warm's pass uses, and the warm hooks run without error in every slot's pass.
+    try std.testing.expect(dof.pipes.pipeline(hp.slot_hdr) != null);
+    const list = [_]gpu.PostEffect{ dof.effect(&dof_settings), bloom.effect(&bloom_settings) };
+    var params = look_params;
+    params.effects = &list;
+    var storage: [3]gpu.Layer = undefined;
+    try drawer.warm(.{ .target = target, .frame = .{ .clear = clear, .layers = bracket(scene, params, &storage) } });
+    drawer.forgetEffect(&dof);
+    try std.testing.expectEqual(@as(usize, 1), drawer.warm_effect_count);
+    try drawer.warm(.{ .target = target });
+}
+
 test "keep_depth follows the one-kept-depth rule and the post-off drop the same way headless and on the GPU: same digest and stats" {
     const base = @import("scene3d.zig");
     const g3 = host.scene3d;

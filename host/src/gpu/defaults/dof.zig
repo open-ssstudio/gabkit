@@ -86,6 +86,13 @@ pub const Dof = struct {
         self.pipes.bindAll(pass, slot);
     }
 
+    /// `VTable.warm`: `Drawer.warm` binds this effect's pipelines of the pass's format slot, so a game-owned `Dof` (prepared with
+    /// `preparePostEffect`) is warmed like the built-in one. The pipelines are the ones `ensure` built; after a swapchain format change
+    /// prepare the effect again before `Drawer.warm` (`hookpost.WarmParams`).
+    pub fn warm(self: *Dof, p: hp.WarmParams) hp.Error!void {
+        self.bindAll(p.pass, p.format_slot);
+    }
+
     pub fn deinit(self: *Dof, device: hp.Device) void {
         self.pipes.deinit(device);
     }

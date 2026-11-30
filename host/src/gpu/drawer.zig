@@ -1238,6 +1238,9 @@ pub const Stats = struct {
     atlas_pages: usize = 0,
     /// Draws whose material differs from the previous draw's (the default material counts); each is a run break.
     material_switches: usize = 0,
+    /// Particle layers with a non-default material that drew with the default shader because the particle-material pipelines
+    /// failed to build (`Drawer.materialParticlesFailed`). 0 when the pipelines exist or no layer uses a material.
+    particle_material_fallbacks: usize = 0,
     /// Passes of the post chain: the bloom levels and the composite (0 with post off). The world pass is not counted.
     post_passes: usize = 0,
     /// Light render passes, including any pre-light passes, and lights drawn and dropped over the tier's cap.
@@ -1499,6 +1502,8 @@ pub const Drawer = struct {
     logged_external: bool = false,
     instance_count: u32 = 0,
     particle_count: u32 = 0,
+    /// Particle layers with a non-default material drawn with the default shader this frame (`Stats.particle_material_fallbacks`).
+    particle_fallbacks: u32 = 0,
     paint_revision: u64 = 0,
     passes: std.ArrayList(RenderPass),
     arrays: [2]atlas.Array,
@@ -1543,7 +1548,8 @@ pub const Drawer = struct {
     /// format gets them at creation.
     material_particles_ready: bool = false,
     /// The lazy build of the particle-layer material pipelines failed (logged once): later frames do not retry it and draw
-    /// particle layers with the default shader. A successful `prepareParticleMaterials` clears it.
+    /// particle layers with the default shader. A successful `prepareParticleMaterials` clears it, and so does `retryParticleMaterials`
+    /// (read it with `materialParticlesFailed`).
     material_particles_failed: bool = false,
     /// The 3D state: meshes, pipelines (built when a `scene3d` layer first appears), depth targets, the frame's scenes.
     scene: s3.State = undefined,
@@ -2751,6 +2757,7 @@ pub const Drawer = struct {
         drawer.batch.material_pad = 0;
         drawer.instance_count = 0;
         drawer.particle_count = 0;
+        drawer.particle_fallbacks = 0;
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
         var post_open = false;
@@ -3917,6 +3924,7 @@ pub const Drawer = struct {
         if (layer.material.id != .default) {
             if (drawer.material_particles_failed) {
                 try drawer.checkMaterial(&layer.material, layer.blend, true);
+                drawer.particle_fallbacks += 1;
             } else {
                 try drawer.useMaterial(&layer.material, layer.blend, true);
                 drawer.last_material = null;
@@ -4765,6 +4773,20 @@ pub const Drawer = struct {
         if (dev.Guard.composing()) return error.ParticleMaterialsPreparedWhileComposing;
         if (drawer.headless or drawer.material_particles_ready) return;
         try drawer.buildParticleMaterials();
+    }
+
+    /// True while the lazy build of the particle-layer material pipelines is latched as failed: particle layers with a material
+    /// draw with the default shader (`Stats.particle_material_fallbacks` counts them per frame). A game can check it at a
+    /// loading screen, after a frame or `prepareParticleMaterials`, and call `retryParticleMaterials`.
+    pub fn materialParticlesFailed(drawer: *const Drawer) bool {
+        return drawer.material_particles_failed;
+    }
+
+    /// Clears the failed latch so the next frame boundary with a material particle layer tries the build again (once more,
+    /// then it latches again if the GPU still refuses). No-op while nothing failed. `prepareParticleMaterials` retries at once
+    /// and returns the error instead.
+    pub fn retryParticleMaterials(drawer: *Drawer) void {
+        drawer.material_particles_failed = false;
     }
 
     fn buildParticleMaterials(drawer: *Drawer) !void {
@@ -6367,6 +6389,7 @@ pub const Drawer = struct {
             .texture_bytes_resident = drawer.residentBytes(),
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(visible_prefix),
+            .particle_material_fallbacks = drawer.particle_fallbacks,
             .post_passes = drawer.countPostPasses() - drawer.fx_surplus,
             .light_passes = drawer.countLightPasses() + drawer.light_hooks.frame.passes,
             .lights = drawer.lightsDrawn(),
@@ -7311,6 +7334,7 @@ pub const HeadlessDrawer = struct {
             .instances = @as(usize, drawer.instance_count) + drawer.particle_count,
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(cpu.visible_prefix),
+            .particle_material_fallbacks = drawer.particle_fallbacks,
             .post_passes = drawer.countPostPasses(),
             .light_passes = drawer.countLightPasses(),
             .lights = drawer.lightsDrawn(),

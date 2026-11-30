@@ -1524,6 +1524,10 @@ artifacts did not change.
   material or format. If the GPU refuses them at that first frame boundary, the drawer logs once, stops retrying and draws
   particle layers with the default shader (like the RGBA8 fallback of a refused HDR set); a later successful
   `prepareParticleMaterials` builds them and turns the materials back on. `prepareParticleMaterials` itself returns the error.
+  A game sees the fallback instead of only the log: `Drawer.materialParticlesFailed()` is true while the latch is set (check
+  it at a loading screen, after the first frame or `prepareParticleMaterials`), `Stats.particle_material_fallbacks` counts the
+  particle layers that drew with the default shader that frame, and `Drawer.retryParticleMaterials()` clears the latch so the
+  next frame boundary with a material particle layer tries the build again (it latches again if the GPU still refuses).
   `gpu_counters.pipelines_created` counts the pipelines the drawer's sets create, which is what the tests
   use to show that an unused feature builds nothing.
 - **Errors and limits.** Alpha-family blends only: another blend fails with `error.UnsupportedSpriteBlend`, as for any
