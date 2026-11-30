@@ -96,6 +96,17 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_env3d_tests.step);
     b.step("test-env3d", "Run the optional environment module checks").dependOn(&run_env3d_tests.step);
 
+    // Release guard: every committed compiled shader matches its sources. It reads the shader files at run time, which the
+    // build cache cannot see, so the step always runs (std only; milliseconds).
+    const shader_digests = b.addRunArtifact(b.addTest(.{ .name = "shader-digests", .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/shader_digests.zig"),
+        .target = b.graph.host,
+    }) }));
+    shader_digests.setCwd(b.path("."));
+    shader_digests.has_side_effects = true;
+    test_step.dependOn(&shader_digests.step);
+    b.step("test-shaders", "Check every committed compiled shader against its sources and SHA256SUMS").dependOn(&shader_digests.step);
+
     // Pure checks of the build-time glue helpers (android_gradle.zig).
     const gradle_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_gradle.zig"), .target = b.graph.host }) });
     test_step.dependOn(&b.addRunArtifact(gradle_tests).step);

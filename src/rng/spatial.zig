@@ -1,12 +1,11 @@
 //! Poisson-disc sampling and a small spatial grid.
 //!
-//! NOT bit-exact across platforms: candidate points use `sin`/`cos`, whose results may differ in the last bit
-//! between targets and libm versions. Keep this out of sim-critical paths (anything verified by replay); use it
-//! for presentation such as scatter, decor placement and spawn layouts, or snapshot the generated points.
+//! Candidate points use `gk_dmath` sine and cosine, so the points are bit-identical across targets and libm versions.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Rng = @import("Rng.zig");
+const dmath = @import("gk_dmath");
 
 pub const Point = struct { x: f32, y: f32 };
 
@@ -205,7 +204,7 @@ pub fn uniformPoints(
         for (0..rejection) |_| {
             const angle = rng.float01() * tau;
             const dist = radius + rng.float01() * radius;
-            const cand: Point = .{ .x = centre.x + @sin(angle) * dist, .y = centre.y + @cos(angle) * dist };
+            const cand: Point = .{ .x = centre.x + dmath.sin(angle) * dist, .y = centre.y + dmath.cos(angle) * dist };
             if (!(cand.x >= 0 and cand.x < width and cand.y >= 0 and cand.y < height)) continue;
             const cx: usize = @min(@as(usize, @intFromFloat(cand.x / cell)), gx - 1);
             const cy: usize = @min(@as(usize, @intFromFloat(cand.y / cell)), gy - 1);
@@ -269,7 +268,7 @@ pub fn variablePoints(
             const radius = radiusAt(ctx, parent, centre.x, centre.y);
             const dist = rng.float01() * radius + radius;
             const angle = rng.float01() * tau;
-            const cand: Point = .{ .x = centre.x + @cos(angle) * dist, .y = centre.y + @sin(angle) * dist };
+            const cand: Point = .{ .x = centre.x + dmath.cos(angle) * dist, .y = centre.y + dmath.sin(angle) * dist };
             const id: u32 = @intCast(points.items.len);
             if (!try grid.addIfOpen(id, cand.x, cand.y, radius)) continue;
             try points.append(gpa, cand);
@@ -364,4 +363,17 @@ test "variable poisson points" {
     const ramp = try variablePoints(testing.allocator, &r, 4, 3, 0.4, 0.6, 8, @as(f32, 4), rampRadius);
     defer testing.allocator.free(ramp);
     try testing.expect(ramp.len > 8);
+}
+
+test "uniform poisson golden points use deterministic sin and cos" {
+    var r = Rng.init(42);
+    const pts = try uniformPoints(testing.allocator, &r, 0.7, 4, 3, 8);
+    defer testing.allocator.free(pts);
+    try testing.expectEqual(@as(usize, 15), pts.len);
+    const golden = [_][2]u32{
+        .{ 0x4033dfa3, 0x3f25dbe6 }, .{ 0x402fcadc, 0x3ff149b5 }, .{ 0x3fdfe952, 0x4027077c }, .{ 0x3ff63331, 0x3fc1aad0 },
+    };
+    for (golden, pts[0..golden.len]) |bits, p| {
+        try testing.expectEqual(bits, [2]u32{ @bitCast(p.x), @bitCast(p.y) });
+    }
 }

@@ -259,7 +259,7 @@ commands, agent control and frame profiling.
 
 | GabKit API | Status | Consumers |
 |---|---|---|
-| [`numeric.dmath`](numeric-dmath.md) | Implemented with fixed algorithms and cross-target bit vectors | deterministic simulation (snkrx, resss02) |
+| [`numeric.dmath`](numeric-dmath.md) | Implemented with fixed algorithms and committed bit vectors (checked on x86_64; aarch64 on devices) | deterministic simulation (snkrx, resss02) |
 
 ### B1. Stats — Port (M / L)
 
@@ -320,8 +320,8 @@ commands, agent control and frame profiling.
     matrix.
   - One `UnstableWeightPool(comptime Key)`.
   - The cyclic amount function.
-  - Poisson sampling and the grid move into a separate `rng.spatial` module, because transcendental results are
-    not bit-exact across hosts.
+  - Poisson sampling and the grid move into a separate `rng.spatial` module. Its candidate points use `gk_dmath` sine and
+    cosine, so they are bit-identical across hosts.
   - Only GabKit's RNG backend exists. `UnityEngine.Random` cannot be reproduced, and the sim must never have
     used it.
 - **Fix, don't port:** `StageEventUnstableWeightSystem.ChangeWeight` looks up the same key on every iteration,

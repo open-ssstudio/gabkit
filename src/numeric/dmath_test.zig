@@ -1,5 +1,5 @@
 const std = @import("std");
-const dm = @import("dmath.zig");
+const dm = @import("gk_dmath");
 const vectors = @import("dmath_vectors.zig");
 const Rng = @import("gk_rng").Rng;
 const golden = @embedFile("dmath_vectors.txt");

@@ -3,6 +3,7 @@
 
 pub const anim = @import("gk_anim");
 pub const foundation = @import("gk_foundation");
+pub const dmath = @import("gk_dmath");
 pub const hash = @import("gk_hash");
 pub const rng = @import("gk_rng");
 pub const collections = @import("gk_collections");

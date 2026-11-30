@@ -1,6 +1,6 @@
 # Deterministic float math
 
-`gabkit.numeric.dmath` defines result bits for deterministic Zig simulation math. For
+`gk_dmath` (also `gabkit.dmath` and `gabkit.numeric.dmath`) defines result bits for deterministic Zig simulation math. For
 the same input bits, the contract is identical results on x86_64 and aarch64 (including
 Android and iOS), in every build mode, at comptime and runtime, and across Zig upgrades.
 Each call is pure and allocation-free. The transcendental algorithms use only IEEE-754
@@ -33,12 +33,12 @@ measured a maximum of 7 ulp against the wider reference.
 
 ## Algorithms
 
-The [Zig source](../src/numeric/dmath.zig) is normative for coefficients, bit constants,
+The [Zig source](../src/dmath/root.zig) is normative for coefficients, bit constants,
 evaluation order and branches. All coefficients are binary64 hexadecimal literals.
 Horner evaluation starts at the highest degree and performs one multiplication and
 one addition for each subsequent coefficient.
 
-- **Sine and cosine.** Reduce the input magnitude with [`reduce`](../src/numeric/dmath.zig#L49).
+- **Sine and cosine.** Reduce the input magnitude with [`reduce`](../src/dmath/root.zig#L49).
   Through π/4, use the input directly. Through `0x1p20`, use Cody–Waite with the nearest
   integer to the binary64 product with `2/π` and subtract two multiples of the split π/2.
   The high multiple fits in 53 significand bits and its subtraction from the input is
@@ -50,12 +50,12 @@ one addition for each subsequent coefficient.
   a power of two, then multiply by the binary64 π/2. Evaluate the sine and cosine Taylor
   polynomials through degrees 13 and 14 in the reduced interval near [−π/4, π/4].
   The quadrant determines the swap and signs. The original input sign applies to sine.
-- **Arctangent.** [`atanUnit`](../src/numeric/dmath.zig#L117) uses the tangent subtraction
+- **Arctangent.** [`atanUnit`](../src/dmath/root.zig#L117) uses the tangent subtraction
   identity to center the ratio at 0, 1/2, or 1. The degree-23 odd Taylor polynomial
   approximates the residual angle for a reduced argument of magnitude at most 1/4.
   `atan` uses a reciprocal for magnitudes above one. `atan2` forms the ratio of the
   smaller magnitude to the larger one and reconstructs the angle in its quadrant.
-- **Power.** [`logPositive` and `expSplit`](../src/numeric/dmath.zig#L198) are internal.
+- **Power.** [`logPositive` and `expSplit`](../src/dmath/root.zig#L198) are internal.
   Decompose the positive magnitude into `m * 2^e` with `m` near one, normalizing
   subnormals by `2^52`. With `z = (m - 1) / (m + 1)`, compute `log(m)` from
   `2 * atanh(z)` through degree 23. Correct the rounded quotient using the division
@@ -67,7 +67,7 @@ one addition for each subsequent coefficient.
   after the special-value checks. For other valid finite inputs with `|x| ≠ 1`,
   `|y| < 0x1p-65` rounds the magnitude to one and `|y| >= 0x1p64` forces overflow
   or underflow. Subnormal f64 outputs can incur an additional rounding on scaling.
-- **Helpers.** [The helpers](../src/numeric/dmath.zig#L299) use truncating
+- **Helpers.** [The helpers](../src/dmath/root.zig#L299) use truncating
   casts only inside their defined range. Rounding to an integral f32 uses the magnitude
   below `2^23`, tests the fractional part and restores the sign. Finite f32 magnitudes
   at or above `2^23` are already integral. `lerp` uses separate binary32 subtraction,
@@ -129,6 +129,6 @@ samples through ±2π, fixed-seed GabKit RNG samples, game-like power inputs and
 saturation boundaries. Run `zig build dmath-vectors` to update the file deliberately.
 
 The vectors ran on x86_64 in Debug, ReleaseSafe, and ReleaseFast, and on the
-`x86_64_v3` CPU baseline. Aarch64 verification so far consists of assembly inspection,
-which found no FMA instructions or libm calls in dmath. A run on a device or under
-QEMU is pending. With QEMU installed, run `zig build test-numeric -Dtarget=aarch64-linux -fqemu`.
+`x86_64_v3` CPU baseline. No aarch64 run has been done in CI or under QEMU. The only
+aarch64 verification so far is assembly inspection, which found no FMA instructions or libm calls in dmath. Aarch64
+determinism is checked by running the vectors test on an Android device (the committed vectors are the expected values).

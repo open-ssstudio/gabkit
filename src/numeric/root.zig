@@ -1,6 +1,6 @@
 //! gk_numeric: stat store, resource store, big-number display, small formatters, struct merge.
 
-pub const dmath = @import("dmath.zig");
+pub const dmath = @import("gk_dmath");
 pub const stats = @import("stats.zig");
 pub const StatStore = stats.StatStore;
 pub const resources = @import("resources.zig");
@@ -16,6 +16,7 @@ pub const MergeStrategy = merge_mod.Strategy;
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("dmath_test.zig");
     _ = stats;
     _ = resources;
     _ = bignum;

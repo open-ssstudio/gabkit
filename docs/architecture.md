@@ -133,8 +133,8 @@ Battle results are verified by the server and replayed by clients. GabKit theref
 - **The sim never reads a wall clock, the filesystem, or unordered iteration.** Time is `step(ticks)`. Iteration
   over hash maps uses insertion-ordered maps (`std.ArrayHashMap`) or sorted keys.
 - **Floats stay strict.** Zig's default float mode is strict IEEE; sim code never uses
-  `@setFloatMode(.optimized)` and calls `@mulAdd` only where both client and verifier do. CI runs the golden
-  tests on x86_64 and aarch64.
+  `@setFloatMode(.optimized)` and calls `@mulAdd` only where both client and verifier do. The golden tests run on
+  x86_64 in CI; aarch64 behaviour is checked in Android device runs, not by an emulator in CI (see below).
 - **RNG is GabKit's own seeded generator**, with its state serialisable and restorable mid-run. Draw order is
   part of the contract; changing it is a versioned format change.
 - **Hashes are fixed algorithms:** `std.hash.Fnv1a_32`/`Fnv1a_64` and `std.hash.XxHash3` for content and state
@@ -196,8 +196,9 @@ carry over. The catalog lists the cost of that option for each module.
   resources, badges, state machine, governor, card hand, host policies). They hold IEEE bit patterns and exact
   draw sequences. Each GabKit module either passes the matching golden (compatibility mode) or replaces it with
   its own golden, which then becomes the contract.
-- `zig build test` runs every module's tests headless. CI adds an `aarch64` run (QEMU or a device) for the float
-  and RNG goldens.
+- `zig build test` runs every module's tests headless. There is no aarch64 golden run in CI (no emulator is installed).
+  `gk_dmath` avoids platform libm, FMA and `@mulAdd` by construction, and its vectors are checked on x86_64 in every build
+  mode; the aarch64 results are checked by running the float and RNG goldens on an Android device.
 - **Boundary tests** call the built library through the generated C# bindings from a small .NET test project, so
   layout drift between `extern struct` and C# struct is caught.
 
@@ -211,6 +212,7 @@ src/
   hash/                 fnv, xxhash3, schema ids, struct hashing and signatures
   rng/                  GabKit PRNG, weighted pick, unstable weights, cyclic, spatial sampling
   collections/          generational handle pools, leases, fixed strings (std covers lists, maps, bit sets)
+  dmath/                deterministic float math (sin, cos, pow, ...); below rng so rng never touches the platform libm
   numeric/              stats store, resource store, big numbers, number formatting
   io/                   std.Io runtime, I/O tickets, atomic file helpers
   config/               blob format, Table(Schema), string pool, baker, registry, constants, LiveApply

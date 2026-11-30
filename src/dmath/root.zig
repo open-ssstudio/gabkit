@@ -397,7 +397,3 @@ pub fn lerp(a: f32, b: f32, t: f32) f32 {
     const result = a + (b - a) * t;
     return if (result != result) nan32 else result;
 }
-
-test {
-    _ = @import("dmath_test.zig");
-}
