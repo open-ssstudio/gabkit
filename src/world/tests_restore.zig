@@ -1108,3 +1108,221 @@ test "a dropped table repeating a free slot is BadImage" {
     try testing.expectEqual(@as(?anyerror, null), restoreErr(V, gpa, &v, image(&ib, "{z:table{v:u8};k:u8}", wb.slice())));
     try testing.expectEqual(@as(u8, 1), v.k);
 }
+
+// -- restore peak memory (GKIT-13.19) ----------------------------------------------------------------------------
+
+/// Counts the bytes held through it: `now` and the most held since `mark`.
+const Peak = struct {
+    child: std.mem.Allocator,
+    now: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(p: *Peak) std.mem.Allocator {
+        return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn mark(p: *Peak) void {
+        p.peak = p.now;
+    }
+    fn grew(p: *Peak, old: usize, new: usize) void {
+        p.now = p.now - old + new;
+        p.peak = @max(p.peak, p.now);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const r = p.child.rawAlloc(len, a, ra) orelse return null;
+        p.grew(0, len);
+        return r;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        if (!p.child.rawResize(m, a, n, ra)) return false;
+        p.grew(m.len, n);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const r = p.child.rawRemap(m, a, n, ra) orelse return null;
+        p.grew(m.len, n);
+        return r;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        p.child.rawFree(m, a, ra);
+        p.now -= m.len;
+    }
+};
+
+const Wide64 = struct { v: u32 = 0, pad: [15]u32 = @splat(0) }; // 64 bytes
+const PeakWorld = struct {
+    t: TableOf(Wide64, .runtime, .{ .warn = false }) = .{},
+    l: gk_world.ListOf(Wide64, .runtime, .{ .warn = false }) = .{},
+    gold: u32 = 0,
+};
+
+test "a rewind holds the live World plus the saved containers at its peak, not twice the live World" {
+    var pk: Peak = .{ .child = testing.allocator };
+    const gpa = pk.allocator();
+    const saved_cap = 8192;
+    const live_cap = 8 * saved_cap;
+    const x = try gpa.create(PeakWorld);
+    x.* = .{};
+    defer destroyWorld(gpa, x);
+    try x.t.start(gpa, saved_cap);
+    try x.l.start(gpa, saved_cap);
+    for (0..1000) |i| {
+        _ = try x.t.add(.{ .v = @intCast(i) });
+        _ = try x.l.push(.{ .v = @intCast(i) });
+    }
+    const img = try snapshot.writeAlloc(testing.allocator, x, .{});
+    defer testing.allocator.free(img);
+    const h = gk_world.hash(x);
+    const at_save = pk.now;
+
+    // The run grows its containers, then rewinds.
+    try x.t.resize(gpa, live_cap);
+    try x.l.resize(gpa, live_cap);
+    const live = pk.now;
+    pk.mark();
+    var report: Report = .{};
+    _ = try snapshot.restore(gpa, img, x, &report);
+    try testing.expectEqual(h, gk_world.hash(x));
+    try testing.expectEqual(@as(u32, saved_cap), x.t.capacity());
+    try testing.expectEqual(@as(u32, saved_cap), x.l.capacity());
+    try testing.expectEqual(at_save, pk.now);
+    const saved = pk.now - @sizeOf(PeakWorld);
+    // The bound: the live World, the saved containers and 64 KiB for the scratch World struct and the parsed type
+    // section. Measured: live 9224 KiB, saved 1153 KiB, peak 1156 KiB over the live World. Before GKIT-13.19 the
+    // scratch World first took every container at the live capacity: 9227 KiB over it, twice the live World.
+    try testing.expect(pk.peak <= live + saved + (64 << 10));
+}
+
+const MigInner1 = struct { turn: u32 = 0, bullets: Tab = .{} };
+const MigInner2 = struct { turn: u32 = 0, bullets: Tab = .{}, more: Tab = .{} };
+/// The saved World. `MigNew` adds containers the image lacks: a field (`extra`), one in a nested struct (`s.t`), an
+/// array element (`arr[1]`), and one inside the optional and the union payload (`more`).
+const MigOld = struct {
+    t: Tab = .{},
+    arr: [1]Lst = @splat(.{}),
+    s: struct { a: u32 = 0 } = .{},
+    o: ?MigInner1 = null,
+    u: union(enum) { none, t: Tab, i: MigInner1 } = .none,
+    gold: u32 = 0,
+};
+const MigNew = struct {
+    t: Tab = .{},
+    arr: [2]Lst = @splat(.{}),
+    s: struct { a: u32 = 0, t: Tab = .{} } = .{},
+    o: ?MigInner2 = null,
+    u: union(enum) { none, t: Tab, i: MigInner2 } = .none,
+    extra: Tab = .{},
+    gold: u32 = 0,
+};
+
+fn migImage(gpa: std.mem.Allocator) ![]u8 {
+    const x = try gpa.create(MigOld);
+    x.* = .{ .s = .{ .a = 3 }, .gold = 11 };
+    defer destroyWorld(gpa, x);
+    try x.t.start(gpa, 6);
+    _ = try x.t.add(.{ .v = 1 });
+    _ = try x.t.add(.{ .v = 2 });
+    try x.arr[0].start(gpa, 5);
+    _ = try x.arr[0].push(.{ .v = 4 });
+    x.o = .{ .turn = 7 };
+    try x.o.?.bullets.start(gpa, 4);
+    _ = try x.o.?.bullets.add(.{ .v = 5 });
+    x.u = .{ .i = .{ .turn = 8 } };
+    try x.u.i.bullets.start(gpa, 3);
+    return snapshot.writeAlloc(gpa, x, .{});
+}
+
+fn migLive(gpa: std.mem.Allocator) !*MigNew {
+    const y = try gpa.create(MigNew);
+    y.* = .{ .gold = 5 };
+    errdefer destroyWorld(gpa, y);
+    try y.t.start(gpa, 100);
+    _ = try y.t.add(.{ .v = 9 });
+    try y.arr[0].start(gpa, 9);
+    try y.arr[1].start(gpa, 7);
+    try y.s.t.start(gpa, 12);
+    y.u = .{ .t = .{} };
+    try y.u.t.start(gpa, 8);
+    try y.extra.start(gpa, 20);
+    _ = try y.extra.add(.{ .v = 1 });
+    return y;
+}
+
+test "a migrating restore is atomic at every allocation, budget and late BadImage; lacked containers start like live" {
+    const ta = testing.allocator;
+    const img = try migImage(ta);
+    defer ta.free(img);
+    var report: Report = .{};
+
+    // Every allocation fails once: the live World (hash, capacities, storage pointers: all of its bytes) is unchanged.
+    const live = try migLive(ta);
+    defer destroyWorld(ta, live);
+    const h0 = gk_world.hash(live);
+    const before = try ta.dupe(u8, std.mem.asBytes(live));
+    defer ta.free(before);
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(ta, .{ .fail_index = i });
+        if (snapshot.restore(fa.allocator(), img, live, &report)) |_| {
+            try testing.expect(!fa.has_induced_failure);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(h0, gk_world.hash(live));
+            try testing.expectEqualSlices(u8, before, std.mem.asBytes(live));
+        }
+    }
+    try testing.expect(i > 6);
+    // Image containers take the saved capacity, lacked ones the live World's (unstarted inside the optional and union).
+    try testing.expectEqual(@as(u32, 6), live.t.capacity());
+    try testing.expectEqual(@as(u32, 2), live.t.count());
+    try testing.expectEqual(@as(u32, 5), live.arr[0].capacity());
+    try testing.expectEqual(@as(u32, 1), live.arr[0].len());
+    try testing.expectEqual(@as(u32, 7), live.arr[1].capacity());
+    try testing.expectEqual(@as(u32, 3), live.s.a);
+    try testing.expectEqual(@as(u32, 12), live.s.t.capacity());
+    try testing.expectEqual(@as(u32, 7), live.o.?.turn);
+    try testing.expectEqual(@as(u32, 4), live.o.?.bullets.capacity());
+    try testing.expectEqual(@as(u32, 0), live.o.?.more.capacity());
+    try testing.expectEqual(@as(u32, 8), live.u.i.turn);
+    try testing.expectEqual(@as(u32, 3), live.u.i.bullets.capacity());
+    try testing.expectEqual(@as(u32, 0), live.u.i.more.capacity());
+    try testing.expectEqual(@as(u32, 20), live.extra.capacity());
+    try testing.expectEqual(@as(u32, 0), live.extra.count());
+    try testing.expectEqual(@as(u32, 11), live.gold);
+
+    // Every budget short of the image's containers fails at one of them and changes nothing.
+    const b = try migLive(ta);
+    defer destroyWorld(ta, b);
+    const bb = try ta.dupe(u8, std.mem.asBytes(b));
+    defer ta.free(bb);
+    var budget: usize = 0;
+    while (true) : (budget += 1) {
+        if (snapshot.restoreWith(ta, img, b, &report, .{ .max_container_bytes = budget })) |_| break else |err| {
+            try testing.expectEqual(error.RestoreBudgetExceeded, err);
+            try testing.expectEqualSlices(u8, bb, std.mem.asBytes(b));
+        }
+    }
+    // t (6 slots of 4-byte rows, 20 bytes a slot plus a mask word), arr[0] (5 x 4), o.bullets (4), u.i.bullets (3).
+    try testing.expectEqual(@as(usize, 128 + 20 + 88 + 68), budget);
+    try testing.expectEqual(@as(u32, 20), b.extra.capacity());
+
+    // A byte past the World: BadImage after every image container was allocated, and nothing changes.
+    const c = try migLive(ta);
+    defer destroyWorld(ta, c);
+    const cb = try ta.dupe(u8, std.mem.asBytes(c));
+    defer ta.free(cb);
+    const at = 32 + std.mem.readInt(u32, img[28..32], .little); // the world section's length
+    const wl = std.mem.readInt(u32, img[at..][0..4], .little);
+    const long = try ta.alloc(u8, img.len + 1);
+    defer ta.free(long);
+    @memcpy(long[0 .. at + 4 + wl], img[0 .. at + 4 + wl]);
+    std.mem.writeInt(u32, long[at..][0..4], wl + 1, .little);
+    long[at + 4 + wl] = 0;
+    @memcpy(long[at + 5 + wl ..], img[at + 4 + wl ..]);
+    try testing.expectError(error.BadImage, snapshot.restore(ta, long, c, &report));
+    try testing.expectEqualSlices(u8, cb, std.mem.asBytes(c));
+}

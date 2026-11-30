@@ -180,7 +180,8 @@ pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report
 /// field that failed. Runtime-capacity containers in the image are allocated from `gpa` at exactly the capacity the
 /// image saved, so a restored or rewound run replays the saved one (call `resize` afterwards for more room); those
 /// the image lacks are started like the live World's. The image's containers are bounded by
-/// `opts.max_container_bytes`, its type section by `opts.max_type_bytes`. The old storage is released on success.
+/// `opts.max_container_bytes`, its type section by `opts.max_type_bytes`. Each container is allocated once, so the
+/// peak is the live World plus the restored one. The old storage is released on success.
 pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, report: *Report, opts: RestoreOptions) RestoreError!Info {
     const World = worldType(@TypeOf(world));
     comptime registry.validate(World);
@@ -198,12 +199,15 @@ pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, re
     scratch.* = .{};
     var ok = false;
     defer if (!ok) memory.releaseRuntime(gpa, scratch);
-    try memory.startLike(gpa, scratch, world);
 
+    // The scratch World starts unstarted: each container the image holds is allocated once, at its saved capacity, as
+    // it is read; only those it lacks are then started like the live World's. So a restore holds at most the live
+    // World plus the restored one, not a second copy at the live capacities.
     var ctx: codec.Ctx = .{ .gpa = gpa, .report = report, .budget = opts.max_container_bytes };
     var wr: codec.Reader = .{ .data = sec.world_bytes };
     try codec.convertInto(World, root, &wr, &ctx, scratch, comptime registry.shortName(@typeName(World)));
     if (wr.remaining() != 0) return error.BadImage;
+    try memory.startLacking(gpa, root, scratch, world);
 
     memory.releaseRuntime(gpa, world);
     // A byte copy, not `world.* = scratch.*`: a Debug build copies an aggregate through a World-sized stack temporary.
