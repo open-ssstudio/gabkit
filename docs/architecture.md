@@ -218,6 +218,7 @@ src/
   flow/                 tick-driven state machines, badges, stage events, time scale
   sequencing/           SoA columns, recording, clip scheduler, speed-up governor
   motion/               easing table, Catmull-Rom paths, projectile points, the `Motions` bank (tween, punch, shake, sequences; see motion.md); also used by gk_ui
+  parts/                shared entity parts as plain structs with functions on one value: Body, Sprite, Health, Status, Lifetime, Steering, Hitbox (see parts.md)
   ui_policy/            input, button timing, layout and safe-area math, tweens, navigation, resources
   anim/                 baked sprite sets, frame players, pivoted quads, stable Y sorting
   particles/            .zon particle effects, CPU simulation, draw instances (see particles.md)

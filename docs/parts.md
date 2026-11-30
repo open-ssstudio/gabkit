@@ -1,0 +1,57 @@
+# Shared parts (`gk_parts`)
+
+Reusable entity behaviour that works with any entity model. Headless: no SDL, no allocation, no container types.
+
+Each part is a plain struct with a default on every field (no pointers, slices or allocators, so it can be hashed,
+snapshotted and migrated). Its functions work on one value, take other parts as arguments, and never walk a container:
+the game writes the loop, so every call stays visible. `gk.parts.plain.assertPlain(T)` fails to compile with the
+offending field path when a type breaks the rule; the module's own tests apply it to every part.
+
+Maths use `Vec2` (an `extern struct { x, y: f32 }` with `add`, `sub`, `scale`, `dot`, `len`, `dist`, `normalized`,
+`clampLen`). `len` goes through `dmath.sqrt`, so results do not depend on the platform libm. Parts use no randomness.
+
+| Part | Fields | Functions |
+|---|---|---|
+| `Body` | `pos`, `vel`, `radius`, `drag` | `body.step(*Body, dt)` (drag, then `pos += vel * dt`), `accelerate(*Body, accel, dt)`, `gap(a, b)` (edge distance) |
+| `Sprite` | `id`, `tint` (0xRRGGBBAA), `layer`, `flip_x`, `flip_y`, `frame`, `frames`, `fps`, `time`, `looping` | `sprite.step(*Sprite, dt)` advances the frame animation, `play(*Sprite, frames, fps, looping)`, `finished(s)`, `rgba(r, g, b, a)` |
+| `Health` | `hp`, `max`, `shield` | `health.damage(*Health, amount) f32` (shield first; returns hp lost), `heal(*Health, amount) f32`, `isDead`, `fraction` |
+| `Status` | slots `burn`, `slow`, `stun`, each `{ ticks, power }` | `status.step(*Status) f32` (one tick; returns damage over time), `apply(*Status, kind, ticks, power)`, `has`, `clear`, `speedScale(s)` |
+| `Lifetime` | `age`, `life` | `lifetime.step(*Lifetime, dt) bool` (expired), `remaining`, `progress` |
+| `Steering` | `max_speed`, `max_force`, `arrive_radius`, `separation_radius`, `separation_weight` | `steering.seek/arrive/flee(s, body, target) Vec2`, `separate(s, body, other) Vec2` (one neighbour), `apply(s, *Body, force, dt)` |
+| `Hitbox` | `shape` (`circle`, `box`), `radius`, `half`, `offset`, `layer`, `mask` | `hitbox.overlaps(a, a_pos, b, b_pos)`, `canHit(a, b)`, `contains(h, pos, point)` |
+
+Notes:
+- **Status counts ticks, not seconds.** `status.step` takes no dt: durations are in simulation ticks, and a burn's `power` is damage per tick. Applying an effect to an active slot keeps the longer duration and the stronger power.
+- **Sprite has no `draw`.** Drawing needs the host frame, and parts are headless. The host or the game reads `id`, `frame`, `tint`, `layer` and the flip flags next to `Body.pos` and calls its own draw.
+- **Hitbox positions come from the owner.** `overlaps` takes the two owners' positions (`body.pos`) and applies each box's `offset`. It tests shape only; `canHit` tests layers.
+- **Separation is per neighbour.** `steering.separate` returns one neighbour's push; the game sums it over the neighbours it picks (for example from a spatial grid), then calls `steering.apply`.
+- **Slowed or stunned units** pass `status.speedScale(s) * dt` to `body.step`.
+
+## Example: a giant-struct unit
+
+```zig
+const Unit = struct {
+    body: gk.parts.Body = .{ .radius = 8 },
+    sprite: gk.parts.Sprite = .{},
+    health: gk.parts.Health = .{ .hp = 50, .max = 50 },
+    status: gk.parts.Status = .{},
+    life: gk.parts.Lifetime = .{ .life = 30 },
+    steer: gk.parts.Steering = .{},
+    team: Team = .dogs, // game-only field
+};
+
+fn tickUnit(u: *Unit, target: gk.parts.Vec2, neighbour: gk.parts.Body, dt: f32) bool {
+    var force = gk.parts.steering.arrive(u.steer, u.body, target);
+    force = force.add(gk.parts.steering.separate(u.steer, u.body, neighbour));
+    gk.parts.steering.apply(u.steer, &u.body, force, dt);
+    gk.parts.body.step(&u.body, dt * gk.parts.status.speedScale(u.status));
+    _ = gk.parts.health.damage(&u.health, gk.parts.status.step(&u.status));
+    gk.parts.sprite.step(&u.sprite, dt);
+    return gk.parts.lifetime.step(&u.life, dt) or gk.parts.health.isDead(u.health); // true: despawn
+}
+```
+
+With `gk_world` the same functions take the row's part pointer (`gk.parts.body.step(u.body, dt)`), and a column of
+parts works the same way (`for (world.bullets.col(.body)) |*b| gk.parts.body.step(b, dt)`).
+
+Test: `zig build test-parts`.
