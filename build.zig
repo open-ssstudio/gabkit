@@ -69,6 +69,16 @@ pub fn build(b: *std.Build) void {
         } else |err| {
             if (err != error.FileNotFound) std.debug.panic("could not check host/build.zig: {s}", .{@errorName(err)});
         }
+        // Packs the release tarball (scripts/package.py: host at the root, core in gabkit/, UI in ui/) and builds templates/minimal against
+        // it from file:// in an empty cache. The inner builds run the toolchain directly: this step already holds a build-gate slot.
+        const Android = enum { auto, yes, no };
+        const package_android = b.option(Android, "package-android", "test-package: also build the template APK (auto: when an Android SDK is installed)") orelse .auto;
+        const test_package = b.addSystemCommand(&.{ "python3", "-I" });
+        test_package.addFileArg(b.path("scripts/package.py"));
+        test_package.addArgs(&.{ "test", b.root.joinString(b.allocator, "zig-out/test-package") catch @panic("out of memory"), "--zig", b.graph.zig_exe, "--android", @tagName(package_android) });
+        test_package.stdio = .inherit;
+        test_package.has_side_effects = true;
+        b.step("test-package", "Pack GabKit as a release tarball and build templates/minimal from it in an empty cache (needs network)").dependOn(&test_package.step);
         // The published core package omits the separate UI package.
         b.dependOnDirectoryMetadata(b.path("."));
         if (b.root.access(b.graph.io, "ui/build.zig", .{})) |_| {

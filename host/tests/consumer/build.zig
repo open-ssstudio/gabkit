@@ -60,8 +60,9 @@ pub fn build(b: *std.Build) void {
         material_check.use_lld = true;
         material_check.use_llvm = true;
     }
-    // `gk_env3d` is an optional module of the host package: one file that imports it through the dependency proves a consumer that pulls the package
-    // by URL or git (only `.paths` of build.zig.zon arrive) still gets it. Built with the consumer, never run.
+    // `gk_env3d` is an optional module of the host package: one file that imports it through the dependency proves a consumer gets it
+    // from the package's `.paths`. This fixture uses a checkout path; the fetched-tarball route is `zig build test-package` in the
+    // GabKit root (scripts/package.py, templates/minimal). Built with the consumer, never run.
     if (!target.result.abi.isAndroid()) {
         const env3d_check = b.addExecutable(.{ .name = "env3d-check", .root_module = b.createModule(.{
             .root_source_file = b.path("src/env3d_check.zig"),

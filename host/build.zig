@@ -1,7 +1,8 @@
 const std = @import("std");
 const sdl_vulkan_patch = @import("third_party/sdl-vulkan/patch.zig");
-const gabkit_build = @import("gabkit");
-const gabkit_ui_build = @import("gabkit_ui");
+// Public so a game that fetched the release tarball reaches the core and UI build helpers through `@import("gabkit_host")`.
+pub const gabkit_build = @import("gabkit");
+pub const gabkit_ui_build = @import("gabkit_ui");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
