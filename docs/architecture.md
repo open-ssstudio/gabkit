@@ -211,7 +211,7 @@ src/
   hash/                 fnv, xxhash3, schema ids, struct hashing and signatures
   rng/                  GabKit PRNG, weighted pick, unstable weights, cyclic, spatial sampling
   collections/          generational handle pools, leases, fixed strings (std covers lists, maps, bit sets)
-  numeric/              stats store, resource store, big numbers, number formatting
+  numeric/              stats store, resource store, big numbers, number formatting, Vec2 (deterministic 2D vector)
   io/                   std.Io runtime, I/O tickets, atomic file helpers
   config/               blob format, Table(Schema), string pool, baker, registry, constants, LiveApply
   save/                 envelope, migrations, shape lock, slot store

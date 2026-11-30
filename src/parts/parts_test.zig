@@ -149,6 +149,15 @@ test "status stacking compares whole effects" {
     try expectEqual(@as(f32, 1), parts.status.speedScale(s));
 }
 
+test "status: stun power is ignored, only ticks compare" {
+    var s: parts.Status = .{};
+    parts.status.apply(&s, .stun, 50, 0);
+    parts.status.apply(&s, .stun, 5, 1);
+    try expectEqual(@as(u16, 50), s.stun.ticks);
+    parts.status.apply(&s, .stun, 80, 7);
+    try expectEqual(@as(u16, 80), s.stun.ticks);
+}
+
 test "lifetime" {
     var l: parts.Lifetime = .{ .life = 1 };
     try expect(!parts.lifetime.step(&l, 0.5));
@@ -230,7 +239,7 @@ fn hashBits(h: *std.hash.Wyhash, v: anytype) void {
         .@"struct" => |s| inline for (s.field_names) |name| hashBits(h, @field(v, name)),
         .array => for (v) |x| hashBits(h, x),
         .@"enum" => hashBits(h, @backingInt(v)),
-        .bool => hashBits(h, @intFromBool(v)),
+        .bool => hashBits(h, @as(u8, @intFromBool(v))),
         .int => h.update(std.mem.asBytes(&v)),
         else => @compileError("unsupported"),
     }

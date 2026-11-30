@@ -4,8 +4,9 @@ Reusable entity behaviour that works with any entity model. Headless: no SDL, no
 
 Each part is a plain struct with a default on every field (no pointers, slices or allocators, so it can be hashed,
 snapshotted and migrated). Its functions work on one value, take other parts as arguments, and never walk a container:
-the game writes the loop, so every call stays visible. `gk.parts.plain.assertPlain(T)` (and `isPlain(T)`, which checks the shape but not the defaults) fails to compile with the
-offending field path when a type breaks the rule; the module's own tests apply it to every part.
+the game writes the loop, so every call stays visible. `gk.parts.plain.assertPlain(T)` fails to compile with the
+offending field path when a type breaks the rule; the module's own tests apply it to every part. `isPlain(T)` returns
+the same check as a bool, on the shape only (it does not require defaults).
 
 Maths use `Vec2` (`gk.numeric.Vec2`, re-exported as `gk.parts.Vec2`: an `extern struct { x, y: f32 }` with `add`, `sub`, `scale`, `dot`, `len`, `dist`, `normalized`,
 `clampLen`). `len` goes through `dmath.sqrt`, so results do not depend on the platform libm. Parts use no randomness.
@@ -17,7 +18,7 @@ Maths use `Vec2` (`gk.numeric.Vec2`, re-exported as `gk.parts.Vec2`: an `extern 
 | `Health` | `hp`, `max`, `shield` | `health.damage(*Health, amount) f32` (shield first; returns hp lost), `heal(*Health, amount) f32`, `isDead`, `fraction` |
 | `Status` | slots `burn`, `slow`, `stun`, each `{ ticks, power }` | `status.step(*Status) f32` (one tick; returns damage over time), `apply(*Status, kind, ticks, power)`, `has`, `clear`, `speedScale(s)` |
 | `Lifetime` | `age`, `life` | `lifetime.step(*Lifetime, dt) bool` (expired), `remaining`, `progress` |
-| `Steering` | `max_speed`, `max_force`, `arrive_radius`, `separation_radius`, `separation_weight` | `steering.seek/arrive/flee(s, body, target) Vec2`, `separate(s, body, other) Vec2` (one neighbour), `apply(s, *Body, force, dt)` |
+| `Steering` | `max_speed`, `max_force`, `arrive_radius`, `separation_radius`, `separation_weight` | `steering.seek/arrive/flee(s, body, target) Vec2`, `separate(s, body, other, tie) Vec2` (one neighbour; `tie` is +1 or -1 and must differ between the two bodies), `apply(s, *Body, force, dt)` |
 | `Hitbox` | `shape` (`circle`, `box`), `radius`, `half`, `offset`, `layer`, `mask` | `hitbox.overlaps(a, a_pos, b, b_pos)`, `canHit(a, b)`, `contains(h, pos, point)` |
 
 Notes:
@@ -40,9 +41,11 @@ const Unit = struct {
     team: Team = .dogs, // game-only field
 };
 
-fn tickUnit(u: *Unit, target: gk.parts.Vec2, neighbour: gk.parts.Body, dt: f32) bool {
+// `tie` breaks the push direction for bodies at the same point: the caller passes opposite signs for the pair,
+// e.g. `if (i < j) 1 else -1` from slot order.
+fn tickUnit(u: *Unit, target: gk.parts.Vec2, neighbour: gk.parts.Body, tie: f32, dt: f32) bool {
     var force = gk.parts.steering.arrive(u.steer, u.body, target);
-    force = force.add(gk.parts.steering.separate(u.steer, u.body, neighbour, 1));
+    force = force.add(gk.parts.steering.separate(u.steer, u.body, neighbour, tie));
     gk.parts.steering.apply(u.steer, &u.body, force, dt);
     gk.parts.body.step(&u.body, dt * gk.parts.status.speedScale(u.status));
     _ = gk.parts.health.damage(&u.health, gk.parts.status.step(&u.status));
