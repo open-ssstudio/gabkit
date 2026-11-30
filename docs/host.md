@@ -1344,13 +1344,20 @@ game.shaders.driveFromHost();                                          // the ho
   message; for a failure of `shaders.sh` or SPIRV-Cross the tool's first stderr line) is logged, returned by `diagnostic()`
   (the newest failure no later reload has resolved) and by `gk-ctl get shaders` (`error`, and per material), and cleared by
   the next successful reload of that material. It is shown in the console once the dev UI log lands (GKIT-24.3); there is no
-  on-screen banner yet. A compile that runs longer than 30 s is killed and reported, and the compiler's output is capped at
-  64 KiB per stream.
+  on-screen banner yet. One overall deadline of 30 s covers the whole compile, reading its output included (printing does not
+  extend it): on expiry the compile's process group is killed and `shader compile timed out after 30 s` is reported. The
+  compiler's output is capped at 64 KiB per stream.
+- The compile runs in a process group of its own on Linux and macOS. Quitting while it runs (or the timeout) kills the whole
+  group, TERM then KILL, so neither `sh` nor glslang or SPIRV-Cross outlive the game. A host killed by a signal cannot do that
+  (no `PR_SET_PDEATHSIG`: `std.process` has no pre-exec hook, and it fires on the death of the spawning thread, not the
+  process). On Windows only the compile's own process (`sh`) is killed, within 50 ms, by the worker thread. One reloader
+  per process (`driveFromHost` asserts it). The wait after the output pipes close is not bounded separately.
 - Nothing allocates per frame while nothing changes. A reload allocates at the boundary.
 - Tools: `Options.glslang` / `spirv_cross`, else `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` (built executables), else the tools
   `addMaterialShader` built under the build cache (`gabkit-shader-work`), else those under `host/artifacts/shader-build`.
-  The host directory is `Options.host_dir`, else `GABKIT_HOST_DIR`, else the package root the build recorded, so a consumer
-  needs no environment variable. With no `scripts/shaders.sh` there the reloader logs one warning and does nothing; `init`
+  The host directory is `Options.host_dir`, else `GABKIT_HOST_DIR`, else the package root the build recorded (an absolute path, resolved at configure time, so the game
+  runs from any directory; the build cache's path, where `addMaterialShader` leaves the tools, is resolved by the build's
+  `cache-root` step), so a consumer needs no environment variable. With no `scripts/shaders.sh` there the reloader logs one warning and does nothing; `init`
   never fails for it, so a Debug game always starts.
 - Run `shaders.sh` before committing a live-edited source whose compiled files are committed (the host's own
   `shaders/sprite-material.frag`, or a game's `addMaterialShader` output): the live reload compiles into a scratch folder
