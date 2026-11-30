@@ -2516,6 +2516,8 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   over the time that group ran, refreshed every 30 frames; it logs one line when it first scales, the overlay prefixes
   the cache line with `~`, `FrameStats.hw.multiplexed` is set and `gk-ctl profile` shows `"multiplexed":true`. Scaled
   counts are estimates; a group that never ran counts as zero.
+- **Partial events.** An event a PMU does not support is skipped there and listed in `partial`. On the i5-13600KF the
+  E-core PMU has no L1d miss event, so `l1d_miss` and `l1d_miss_pct` count only the time on P-cores.
 - **Cost.** With `rdpmc` (x86 with user counter access, the usual case) frames and scopes read the counters through the
   event's mmap page with no syscall: about 0.1 us per frame plus about 0.07 us per scope on the reference machine
   (`zig build hw-proof` measures it). Without `rdpmc` frames read each group with `read` (about 6 syscalls per frame
