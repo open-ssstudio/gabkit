@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const device_api = @import("device.zig");
@@ -29,6 +30,15 @@ pub const MaterialPipes = struct {
     instanced: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
 };
+
+/// Tests only: `Set.addMaterial` fails for this format, to prove a reload that fails in a later set restores the earlier ones.
+pub var test_fail_format: if (builtin.is_test) ?sdl.SDL_GPUTextureFormat else void = if (builtin.is_test) null else {};
+
+/// The built-in material shader of `registry`: its embedded build, or the one a live reload swapped in.
+pub fn builtinFor(registry: *const materials.Registry) materials.Desc {
+    if (comptime materials.live) return registry.builtin_desc orelse builtinMaterial();
+    return builtinMaterial();
+}
 
 pub fn builtinMaterial() materials.Desc {
     return .{
@@ -96,7 +106,7 @@ pub const Set = struct {
             }
         }
         set.glyph = try create(device, vs, glyph, format, straight, true);
-        if (registry.builtin) try set.addMaterial(device, format, 0, builtinMaterial());
+        if (registry.builtin) try set.addMaterial(device, format, 0, builtinFor(registry));
         for (registry.custom, 1..) |desc, slot| {
             if (desc) |d| try set.addMaterial(device, format, slot, d);
         }
@@ -163,6 +173,7 @@ pub const Set = struct {
     pub fn addMaterial(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, slot: usize, desc: materials.Desc) !void {
         device_api.Guard.pipelineCreation();
         std.debug.assert(set.materials[slot].world[0][0] == null);
+        if (comptime builtin.is_test) if (test_fail_format == format) return error.InjectedPipelineFailure;
         // Atomic: a failure halfway releases what this call built.
         errdefer set.removeMaterial(device, slot);
         // Material pipelines have their own vertex variants (GABKIT_MATERIAL): they carry the region bounds and the
@@ -214,7 +225,7 @@ pub const Set = struct {
     /// `addMaterialParticles` for every material shader the registry holds (the built-ins and the custom ones). Slots that have it are kept.
     pub fn initMaterialParticles(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, registry: *const materials.Registry) !void {
         errdefer set.releaseMaterialParticles(device);
-        if (registry.builtin) try set.addMaterialParticles(device, format, 0, builtinMaterial());
+        if (registry.builtin) try set.addMaterialParticles(device, format, 0, builtinFor(registry));
         for (registry.custom, 1..) |desc, slot| {
             if (desc) |d| try set.addMaterialParticles(device, format, slot, d);
         }
@@ -233,16 +244,39 @@ pub const Set = struct {
 
     /// Releases a slot built by `addMaterial` (also after it failed halfway).
     pub fn removeMaterial(set: *Set, device: device_api.Device, slot: usize) void {
-        const pipes = &set.materials[slot];
-        for (&pipes.world) |*row| for (row) |*p| {
-            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
-            p.* = null;
+        releaseMaterialPipes(device, set.materials[slot]);
+        set.materials[slot] = .{};
+    }
+
+    /// Releases every pipeline of one material shader. SDL defers the destruction until the commands that use it finish.
+    pub fn releaseMaterialPipes(device: device_api.Device, pipes: MaterialPipes) void {
+        for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        for (pipes.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        for (pipes.particles) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+    }
+
+    /// Live reload: builds material `slot` again from `desc` (and its particle pipelines when it had them) and returns the
+    /// pipelines it replaced, which stay alive until the caller commits (`releaseMaterialPipes`) or rolls back
+    /// (`restoreMaterial`). Atomic: on failure the old pipelines are still the slot's.
+    pub fn stageMaterial(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, slot: usize, desc: materials.Desc) !MaterialPipes {
+        const old = set.materials[slot];
+        set.materials[slot] = .{};
+        set.addMaterial(device, format, slot, desc) catch |err| {
+            set.materials[slot] = old;
+            return err;
         };
-        for (&pipes.instanced) |*p| {
-            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
-            p.* = null;
-        }
-        set.removeMaterialParticles(device, slot);
+        if (old.particles[0] != null) set.addMaterialParticles(device, format, slot, desc) catch |err| {
+            set.removeMaterial(device, slot);
+            set.materials[slot] = old;
+            return err;
+        };
+        return old;
+    }
+
+    /// Undoes `stageMaterial`: drops the new pipelines and makes `old` the slot's again.
+    pub fn restoreMaterial(set: *Set, device: device_api.Device, slot: usize, old: MaterialPipes) void {
+        set.removeMaterial(device, slot);
+        set.materials[slot] = old;
     }
 
     /// Builds the post-processing pipelines of this set's format: the composite and the pixel-art upscale. (The bloom's are the built-in effect's,

@@ -36,6 +36,9 @@ pub const ui_reload = @import("src/ui_reload.zig");
 /// Hot reload of baked assets while a game runs (textures, sprite sheets, audio, config, loc) from a source watcher or a
 /// `gk-ctl push` (docs/assets.md "Hot reload (A3)"); needs `-Dasset-hot-reload`, on for Debug.
 pub const asset_reload = @import("src/asset_reload.zig");
+/// Live shaders: edit a sprite material's GLSL and the running game follows within a second (docs/host.md "Live shaders");
+/// compiled in with live control (`host.devtools.enabled`), so Debug builds only by default.
+pub const shader_reload = @import("src/shader_reload.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
 /// Built-in cube, sphere and plane meshes as GKMS blobs (placeholders, tests, demos).
@@ -183,6 +186,7 @@ test {
     _ = @import("tests/identity.zig");
     _ = ui_reload;
     _ = asset_reload;
+    _ = shader_reload;
     _ = gpu;
     _ = shapes;
     _ = profiler;

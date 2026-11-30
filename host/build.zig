@@ -141,6 +141,17 @@ pub fn build(b: *std.Build) void {
     agent_smoke.has_side_effects = true;
     agent_smoke.stdio = .inherit;
     b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
+    // Live shaders (docs/host.md "Live shaders"): the example draws through a custom material and watches
+    // example/shader_live/live.frag. The shader tools come from GABKIT_GLSLANG and GABKIT_SPIRV_CROSS.
+    if (agent_control orelse true) {
+        const live_shader_exe = executable(b, debug, "host-shader-live-example", "example/shader_live.zig");
+        b.step("shader-live-example-bin", "Install the live shader example into zig-out/bin").dependOn(&b.addInstallArtifact(live_shader_exe, .{}).step);
+        const live_shader_run = b.addRunArtifact(live_shader_exe);
+        live_shader_run.addPassthruArgs();
+        live_shader_run.setCwd(b.path("."));
+        live_shader_run.stdio = .inherit;
+        b.step("shader-live-example", "Run the live shader example: edit example/shader_live/live.frag and watch it follow").dependOn(&live_shader_run.step);
+    }
     // The store, ads and identity demo: fakes on desktop, the real glue on Android (tests/consumer `apk-sdk`).
     const demo_options = examples.storeDemoOptions(b, "dev.gabkit.storedemo");
     const demo_exe = executable(b, debug, "host-store-demo", "example/store_demo.zig");
@@ -1646,7 +1657,37 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "profiler", profiler orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
+    // `host.shader_reload` exists only here (`materials.live`): Android and iOS Debug builds resolve no paths for it.
+    const live_shaders = live_control and switch (target.result.os.tag) {
+        .linux, .windows, .macos => true,
+        else => false,
+    };
+    if (live_shaders) {
+        // `host.shader_reload` finds `scripts/shaders.sh` and the tools `addMaterialShader` built without environment variables.
+        // The game runs from any directory, so the paths must be absolute, and a build's own paths are not: they are relative to
+        // the invocation cwd, which the cached configure result does not key on. The host package root is resolved through its
+        // directory handle; the cache root has no handle until make time, so `cache-root` realpaths it there.
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = b.root.root_dir.handle.realPathFile(b.graph.io, if (b.root.sub_path.len == 0) "." else b.root.sub_path, &buf) catch |err|
+            std.debug.panic("cannot resolve the host directory: {t}", .{err});
+        options.addOption([]const u8, "host_dir", b.dupe(buf[0..n]));
+    }
     host.addOptions("host_options", options);
+    {
+        // `shader_cache` (see above): empty without live shaders, so the import always exists.
+        const cache_file = if (live_shaders) cache: {
+            const tool = b.addExecutable(.{ .name = "cache-root", .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/cache-root.zig"),
+                .target = b.graph.host,
+                .optimize = .debug,
+            }) });
+            const run = b.addRunArtifact(tool);
+            run.addDirectoryArg(std.Build.LazyPath.cache_root);
+            run.has_side_effects = true;
+            break :cache run.addOutputFileArg("shader_cache.zig");
+        } else b.addWriteFiles().add("shader_cache.zig", "pub const path = \"\";\n");
+        host.addAnonymousImport("shader_cache", .{ .root_source_file = cache_file });
+    }
     if (live_control) {
         host.addImport("gk_ui_controls", ui.module("gk_ui_controls"));
         const skin = addDevPanelSkin(b, ui);

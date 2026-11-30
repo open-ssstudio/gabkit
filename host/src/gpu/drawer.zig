@@ -1699,6 +1699,7 @@ pub const Drawer = struct {
         drawer.ffx_order.deinit(drawer.allocator);
         drawer.frame_materials.deinit(drawer.allocator);
         for (drawer.materials.owned) |bytes| drawer.allocator.free(bytes);
+        if (comptime materials.live) drawer.allocator.free(drawer.materials.builtin_owned);
         drawer.command_positions.deinit(drawer.allocator);
     }
 
@@ -4514,6 +4515,84 @@ pub const Drawer = struct {
         drawer.materials.custom[slot - 1] = owned.desc;
         drawer.materials.owned[slot - 1] = owned.bytes;
         return @fromBackingInt(@intCast(materials.first_custom + slot - 1));
+    }
+
+    /// Dev builds: swaps the shader of a material that is already registered (`id` from `registerMaterial`, or any built-in
+    /// id for the shared built-in shader, once `enableMaterials` ran) for `desc`, with the new pipelines built in every set
+    /// the drawer has. Call it between frames (never inside the compose window), as `host.shader_reload` does. Atomic: on
+    /// any error the old shader keeps drawing and the error is returned and logged. Materials made with `Material.custom`
+    /// keep working: ids and parameter blocks do not change, only the code behind them.
+    pub fn reloadMaterial(drawer: *Drawer, id: MaterialId, desc: MaterialDesc) !void {
+        if (comptime !materials.live) @compileError("Drawer.reloadMaterial needs live control on a desktop target");
+        if (desc.abi != materials.abi) {
+            materialFailure("material '{s}' was compiled against material ABI {d}, this host is ABI {d}", .{ desc.name, desc.abi, materials.abi });
+            return error.MaterialAbiMismatch;
+        }
+        if (desc.samplers == 0 or desc.samplers > 2) {
+            materialFailure("material '{s}': samplers must be 1 or 2, not {d}", .{ desc.name, desc.samplers });
+            return error.InvalidMaterial;
+        }
+        if (dev.Guard.composing()) return error.MaterialRegisteredWhileComposing;
+        const slot = materials.shaderSlot(id) orelse return error.UnknownMaterial;
+        if (slot == 0) {
+            if (!drawer.materials.builtin) return error.UnknownMaterial;
+        } else if (drawer.materials.custom[slot - 1] == null) return error.UnknownMaterial;
+        const registered = drawer.materialSamplers(id).?;
+        if (registered != desc.samplers) {
+            materialFailure("material '{s}': it was registered with {d} samplers, the reloaded shader declares {d}", .{ desc.name, registered, desc.samplers });
+            return error.InvalidMaterial;
+        }
+        const owned = try copyMaterialDesc(drawer.allocator, desc);
+        errdefer drawer.allocator.free(owned.bytes);
+        drawer.swapMaterialPipelines(slot, owned.desc) catch |err| {
+            materialFailure("material '{s}': rebuilding its pipelines failed: {s}", .{ desc.name, @errorName(err) });
+            return err;
+        };
+        if (slot == 0) {
+            drawer.allocator.free(drawer.materials.builtin_owned);
+            drawer.materials.builtin_desc = owned.desc;
+            drawer.materials.builtin_owned = owned.bytes;
+        } else {
+            drawer.allocator.free(drawer.materials.owned[slot - 1]);
+            drawer.materials.custom[slot - 1] = owned.desc;
+            drawer.materials.owned[slot - 1] = owned.bytes;
+        }
+    }
+
+    /// The samplers the registered shader of `id` reads (1 or 2), or null when `id` has no shader here (`.default`, an
+    /// unregistered slot, or the built-ins before `enableMaterials`).
+    pub fn materialSamplers(drawer: *const Drawer, id: MaterialId) ?u8 {
+        const slot = materials.shaderSlot(id) orelse return null;
+        if (slot == 0) {
+            if (!drawer.materials.builtin) return null;
+            return (if (comptime materials.live) drawer.materials.builtin_desc orelse pipeline.builtinMaterial() else pipeline.builtinMaterial()).samplers;
+        }
+        return (drawer.materials.custom[slot - 1] orelse return null).samplers;
+    }
+
+    /// Replaces one material shader's pipelines in every set that has them, all or none.
+    fn swapMaterialPipelines(drawer: *Drawer, slot: usize, desc: MaterialDesc) !void {
+        if (drawer.headless) return;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        const Swap = struct { set: *pipeline.Set, format: sdl.SDL_GPUTextureFormat, on: bool };
+        const targets = [_]Swap{
+            .{ .set = &drawer.pipelines, .format = dev.rgba, .on = true },
+            .{ .set = &drawer.hdr_pipelines, .format = postfx.hdr_format, .on = drawer.hdr_ready },
+            .{ .set = &drawer.swapchain_pipelines, .format = drawer.swapchain_format, .on = drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID },
+        };
+        var old: [targets.len]pipeline.MaterialPipes = undefined;
+        var done: usize = 0;
+        errdefer for (targets[0..done], old[0..done]) |t, previous| {
+            if (t.on) t.set.restoreMaterial(drawer.device, slot, previous);
+        };
+        for (targets, &old) |t, *previous| {
+            if (t.on) previous.* = try t.set.stageMaterial(drawer.device, t.format, slot, desc);
+            done += 1;
+        }
+        for (targets, old) |t, previous| {
+            if (t.on) pipeline.Set.releaseMaterialPipes(drawer.device, previous);
+        }
     }
 
     /// Registration errors are logged with the material's name; a test run downgrades them (the test runner fails on
