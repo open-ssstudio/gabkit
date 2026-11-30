@@ -3,3 +3,5 @@ zig-out/
 artifacts/
 /zig-pkg/
 .specs/
+.gk-dev/
+.gk-dev-*/

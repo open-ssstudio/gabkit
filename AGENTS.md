@@ -30,6 +30,7 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | In-app purchase order coordinator (`gk_store`): wire contract, what the server must verify, fake store | `docs/store.md` |
 | Account auth protocol core (`gk_auth`): session machine, PKCE, identity linking, wire contract | `docs/auth.md` |
 | Motion: tween, punch, shake, sequences, UI binding (`gk_motion.Motions`, `Screen.applyMotions`) | `docs/motion.md` |
+| Dev loop: build profiles (dev, release), `zig build dev` watcher, `.gk-dev/status.zon`, `--clean`, platform notes | `docs/dev-loop.md` |
 | Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox | `docs/parts.md` |
 | Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets` | `docs/assets.md` |
 | On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack) | `docs/formats/*.md` |
@@ -99,6 +100,15 @@ refuses a tree with uncommitted or untracked changes under the shipped paths and
 - Visual changes end with renders (`zig build shot`, the text demo, or conformance) that a person looks at. A passing
   test is not a visual check.
 - Performance claims cite `zig build bench` / `text-bench` medians (ReleaseFast) and bytes per frame.
+- **Dev loop (agent rule).** Run one watcher per worktree: `zig build dev` in the game or fixture's build root (for the
+  consumer fixture, `host/tests/consumer`), in a background process, never through the build gate. Your compile check, after
+  a batch of edits: `.gk-dev/gk-dev wait FILE...` (every file you wrote; `--timeout SECONDS`, default 120). It takes `save_time`
+  = the newest modification time of those files + 10 ms (never a later `date`: that is after the build that has your edit),
+  waits for `.started > save_time` and `.building == false` in `.gk-dev/status.zon`, and prints `{"ok","build","errors"}`
+  (exit 0 ok, 1 build failed, 2 timeout). A build running when you saved never qualifies. On a timeout the edit was outside the
+  watched roots or the watcher is down or busy (`docs/dev-loop.md`): never trust an older status. There is no
+  touch-`build.zig` fallback. Do not run one-shot dev-profile builds. The watcher also relaunches the game when its binary
+  changed. Stop it by PID when done. `zig build release` is the clean LLVM build (`docs/dev-loop.md`).
 - **Combat bench.** Run `cd tools/combat-bench && zig build check` and `zig build bench` (RTX 3060; cite the numbers
   against `baselines/`) only for changes to per-frame code (host rendering, UI layout, draw and text, anim, sequencing
   and similar hot paths) or when asked. Other changes skip it; it is in no default or root test step. A change that
