@@ -66,6 +66,8 @@ pub const Node = struct {
     base_record: u32 = 0,
     base_id: Index = 0,
     texture: ?draw.TextureId = null,
+    /// The rect list `Tree.setRects` gave the node, borrowed from the caller.
+    rects: []const draw.RectFill = &.{},
     rect: draw.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     own_ink: paint.Ink = .{},
     subtree_ink: paint.Ink = .{},
@@ -1964,6 +1966,17 @@ pub const Tree = struct {
         t.queuePaint(id);
         t.nodes[id].paint_subtree = true;
         if (t.nodes[id].parent) |parent| t.markInk(parent);
+    }
+
+    /// Draws `items` (canvas pixels from the node's top-left, cut to its rect) over the node's sprite and under its text,
+    /// as one display-list command: the bars of a plot without a node per bar. The node borrows `items` until the next
+    /// `setRects` or its removal. To show new contents, write them and call `setRects` again: only this node is emitted
+    /// again, and no layout runs. Not carried over a hot reload.
+    pub fn setRects(t: *Tree, node_id: Id, items: []const draw.RectFill) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        t.nodes[id].rects = items;
+        t.revision +%= 1;
+        t.markPaint(id);
     }
 
     pub fn markSubtreePaint(t: *Tree, id: Index) void {

@@ -286,6 +286,14 @@ for texture names or handles. The display cache uses its usual warm buffers. Unr
 nodes, then retire any frame that used the old ID before releasing its host texture or replacing
 the table entry. Discard the old ID when unregistering.
 
+A node can also draw a **rect list**: `node.setRects(items)` takes solid rectangles (`draw.RectFill`, canvas pixels
+from the node's top-left, each with a tint) and draws them over the node's sprite and under its text, cut to the node's
+rect and multiplied by its alpha, as one display-list command (`draw.Command.rects`). It is for plots: a bar chart or
+a timeline of hundreds of bars without a node per bar. The node borrows the slice until the next `setRects` or its
+removal; to change it, write the items and call `setRects` again. That re-emits the node's own commands only, whatever
+the list's length (an empty list draws no command, so a change to or from empty splices or rebuilds, as below), and
+runs no layout. Hot reload does not carry a rect list.
+
 Use `Screen.replaceTexture(id, width, height, region)` or `replaceTextureNamed` to update a
 registered runtime texture in place. The tree keeps the ID and bindings, validates live sprite
 regions and nine-slice borders against the new extent, and marks affected nodes for paint.
@@ -834,7 +842,10 @@ One engine for all text, every script, English included. The U3 [text implementa
   Layout prepares text even outside the viewport. Drawing and hit testing skip a subtree when its transformed
   axis-aligned ink bounds lie outside the active ancestor clip. The bounds include the node rectangle, glyphs and their effects,
   and descendant ink within any child clips. Paint reuses composed ancestor scopes across a patch pass.
-  The draw list patches in place while the culled subtrees and per-node command counts stay the same.
+  The draw list patches in place while the culled subtrees stay the same. A node whose own command count changes (a
+  label with more or fewer glyphs) is spliced into the list and the later nodes' ranges move, when the list uses no paint
+  table and no soft masks and the node had commands before; the frame then reports a change with no patched span
+  (`Cache.splices` counts them). Otherwise, as for a node that had none, the list is rebuilt.
 - **Transitions:** a state category can declare a default tween, and each state can override it, in `.ui.zon`
   (`.transitions`, see [the format](formats/ui-bin.md#source)). Entering a state with a non-zero transition starts a
   tween for every numeric property the selection changes, from the value on screen, so retargeting a tween halfway

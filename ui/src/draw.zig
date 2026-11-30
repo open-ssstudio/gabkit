@@ -129,12 +129,66 @@ pub const Glyph = struct {
 /// A 3D view: the host draws the scene registered under `id` as a quad over `dst`, tinted and masked like a sprite.
 pub const View3d = struct { id: u16, dst: Rect, tint: Color = Color.white, affine: ?Affine = null, paint_slot: u16 = 0, mask: MaskRefs = no_masks };
 
+/// One rectangle of a node's rect list (`Tree.setRects`): canvas pixels relative to the node's top-left.
+pub const RectFill = struct { rect: Rect, tint: Color = Color.white };
+
+/// The rect list of one node: many solid rectangles (the bars of a plot) as one command, so a new list re-emits one
+/// command and runs no layout. `solid` places item `i` the way the node's own sprite is placed.
+pub const Rects = struct {
+    /// Borrowed from the caller (`Tree.setRects`).
+    items: []const RectFill,
+    /// The node's rect in canvas pixels (at the origin when `local`); items are cut to it.
+    node: Rect,
+    /// Canvas to device pixels: `edge * k + b`, snapped to whole pixels, unless `local`.
+    k: [2]f64,
+    b: [2]f64,
+    /// A rotated node: items are scaled by `k` and placed by `affine`, unsnapped.
+    local: bool = false,
+    tint: Color = Color.white,
+    affine: ?Affine = null,
+    paint_slot: u16 = 0,
+    mask: MaskRefs = no_masks,
+
+    /// Item `i` as a solid in device pixels, or null when nothing of it lies inside the node.
+    pub fn solid(r: *const Rects, i: usize) ?Solid {
+        const item = r.items[i];
+        for ([_]f32{ item.rect.x, item.rect.y, item.rect.w, item.rect.h }) |v| if (!std.math.isFinite(v)) return null;
+        const x0 = @max(0, item.rect.x);
+        const y0 = @max(0, item.rect.y);
+        const x1 = @min(r.node.w, item.rect.x + item.rect.w);
+        const y1 = @min(r.node.h, item.rect.y + item.rect.h);
+        if (!(x1 > x0 and y1 > y0)) return null;
+        var dst: Rect = undefined;
+        if (r.local) {
+            dst = .{ .x = @floatCast(x0 * r.k[0]), .y = @floatCast(y0 * r.k[1]), .w = @floatCast((x1 - x0) * r.k[0]), .h = @floatCast((y1 - y0) * r.k[1]) };
+        } else {
+            const edges = [2][2]f32{ .{ r.node.x + x0, r.node.x + x1 }, .{ r.node.y + y0, r.node.y + y1 } };
+            var out: [2][2]f32 = undefined;
+            for (edges, &out, 0..) |edge, *axis, i_axis| {
+                const near = snap(edge[0] * r.k[i_axis] + r.b[i_axis]);
+                const far = snap(edge[1] * r.k[i_axis] + r.b[i_axis]);
+                // A mirroring map keeps a positive extent; its affine reflects it back, as for a node's sprite.
+                const extent = @abs(far - near);
+                axis.* = .{ if (r.k[i_axis] < 0) -far - extent else near, extent };
+            }
+            dst = .{ .x = out[0][0], .y = out[1][0], .w = out[0][1], .h = out[1][1] };
+        }
+        return .{ .dst = dst, .tint = item.tint.multiply(r.tint), .affine = r.affine, .paint_slot = r.paint_slot, .mask = r.mask };
+    }
+
+    fn snap(value: f64) f32 {
+        return @floatCast(@floor(value + 0.5));
+    }
+};
+
 pub const Command = union(enum) {
     quad: Quad,
     solid: Solid,
     nine_slice: NineSlice,
     glyph: Glyph,
     particles: Particles,
+    /// A node's rect list (`Rects`): one command, any number of solids.
+    rects: Rects,
     scissor_push: Rect,
     /// Reference bounds translated by the slot’s whole-device-pixel offset.
     paint_scissor_push: struct { bounds: Rect, slot: u16 },

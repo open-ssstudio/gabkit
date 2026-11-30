@@ -455,6 +455,11 @@ pub const Renderer = struct {
                     const white: rl.Texture2D = .{ .id = rl.rlGetTextureIdDefault(), .width = 1, .height = 1 };
                     drawSprite(white, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, rect(q.dst), tint(q.tint), .{ 0, 0 }, q.affine);
                 },
+                .rects => |*fills| {
+                    const white: rl.Texture2D = .{ .id = rl.rlGetTextureIdDefault(), .width = 1, .height = 1 };
+                    for (0..fills.items.len) |i| if (fills.solid(i)) |q|
+                        drawSprite(white, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, rect(q.dst), tint(q.tint), .{ 0, 0 }, q.affine);
+                },
                 .nine_slice => |q| {
                     if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
                     nineSlice(r.textures[q.texture], q);
