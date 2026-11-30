@@ -108,8 +108,6 @@ pub const Agent = struct {
     on: bool = false,
     /// The game's name, for live control's discovery file and `hello`.
     name: []const u8 = "",
-    /// Use structured errors for unknown live action calls; legacy games keep the protocol's string error by default.
-    structured_calls: bool = false,
     headless: bool = false,
     /// Live control (control.zig); null unless `--gk-listen`, and then the only cost of it per frame is this check.
     /// Without the build option it is `void` and nothing that uses it is compiled.
@@ -357,14 +355,19 @@ pub const Agent = struct {
     }
 
     /// Validates the envelope an action callback writes and returns its success flag. A failure must carry the
-    /// one failure shape, `error`, `code` and `hint` strings, otherwise the envelope is invalid (null).
+    /// one failure shape, non-empty `error`, `code` and `hint` strings, otherwise the envelope is invalid (null).
     pub fn actionReplyOk(bytes: []const u8) ?bool {
         const Envelope = struct { ok: ?bool = null, @"error": ?[]const u8 = null, code: ?[]const u8 = null, hint: ?[]const u8 = null };
         var scratch: [4096]u8 = undefined;
         var fba: std.heap.FixedBufferAllocator = .init(&scratch);
         const envelope = std.json.parseFromSliceLeaky(Envelope, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return null;
         const ok = envelope.ok orelse return null;
-        if (!ok and (envelope.@"error" == null or envelope.code == null or envelope.hint == null)) return null;
+        if (!ok) {
+            const text = envelope.@"error" orelse return null;
+            const code = envelope.code orelse return null;
+            const hint = envelope.hint orelse return null;
+            if (text.len == 0 or code.len == 0 or hint.len == 0) return null;
+        }
         return ok;
     }
 
@@ -1193,6 +1196,8 @@ test "an action failure must carry error, code and hint" {
     try std.testing.expectEqual(@as(?bool, true), Agent.actionReplyOk("{\"ok\":true,\"result\":1}"));
     try std.testing.expectEqual(@as(?bool, false), Agent.actionReplyOk("{\"ok\":false,\"error\":\"e\",\"code\":\"c\",\"hint\":\"h\"}"));
     try std.testing.expectEqual(@as(?bool, null), Agent.actionReplyOk("{\"ok\":false,\"error\":\"e\",\"code\":\"c\"}"));
+    try std.testing.expectEqual(@as(?bool, null), Agent.actionReplyOk("{\"ok\":false,\"error\":\"e\",\"code\":\"\",\"hint\":\"h\"}"));
+    try std.testing.expectEqual(@as(?bool, null), Agent.actionReplyOk("{\"ok\":false,\"error\":\"e\",\"code\":\"c\",\"hint\":\"\"}"));
     try std.testing.expectEqual(@as(?bool, null), Agent.actionReplyOk("{\"ok\":false,\"error\":{\"reason\":1},\"code\":\"c\",\"hint\":\"h\"}"));
     var buffer: [128]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);

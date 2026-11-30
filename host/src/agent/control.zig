@@ -441,10 +441,7 @@ pub const Control = struct {
                 .step => switch (a.runLive()) {
                     .running => return,
                     .failed => {
-                        if (c.kind == .expect and c.req.budget != null)
-                            c.failStructured(.expect_failed, wire.trimUtf8(a.reasonText()), "Check the metric, recent profiler frames and budget threshold.")
-                        else
-                            c.fail(.step_failed, "{s}", .{a.reasonText()});
+                        c.failStep(a);
                         a.endLive();
                         c.state = .idle;
                     },
@@ -469,6 +466,7 @@ pub const Control = struct {
             switch (c.takeLine() orelse break) {
                 .text => |line| c.begin(a, line),
                 .oversize => {
+                    c.id = null;
                     c.fail(.line_too_long, "line too long (the limit is {d} bytes)", .{wire.max_line});
                     c.dropUnauthed();
                 },
@@ -551,7 +549,7 @@ pub const Control = struct {
                 const name = r.name orelse return c.fail(.invalid_arg, "call needs a name", .{});
                 if (a.findAction(name)) |action| {
                     c.callAction(action, r.args);
-                } else if (a.structured_calls and a.findCommand(name) == null) {
+                } else if (a.findCommand(name) == null) {
                     var message: [512]u8 = undefined;
                     const text = std.fmt.bufPrint(&message, "no action \"{s}\" is registered", .{name}) catch "no action is registered";
                     c.failStructured(.not_found, text, "Use `gk-ctl help` to list registered actions.");
@@ -732,6 +730,28 @@ pub const Control = struct {
         @memcpy(room[0..fallback.len], fallback);
         c.out_len += fallback.len;
         c.replied +%= 1;
+    }
+
+    /// The running live step failed: an `expect` (a plain one or a budget) is `expect_failed`, any other step `step_failed`.
+    fn failStep(c: *Control, a: *Agent) void {
+        if (c.kind != .expect) return c.fail(.step_failed, "{s}", .{a.reasonText()});
+        const hint = if (c.req.budget != null)
+            "Check the metric, recent profiler frames and budget threshold."
+        else
+            "Query the node or take a shot to see the state the expectation saw.";
+        c.failStructured(.expect_failed, wire.trimUtf8(a.reasonText()), hint);
+    }
+
+    fn failShotTooLarge(c: *Control, size: usize) void {
+        var buf: [160]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "the shot is {d} bytes and a reply takes at most {d}", .{ size, max_shot_png }) catch "the shot is too large for a reply";
+        c.failStructured(.reply_too_large, text, "Give a path.");
+    }
+
+    fn failNodeMissing(c: *Control, path: []const u8) void {
+        var buf: [512]u8 = undefined;
+        const text = wire.trimUtf8(std.fmt.bufPrint(&buf, "node \"{s}\" does not exist", .{path}) catch buf[0..]);
+        c.failStructured(.not_found, text, "Use `gk-ctl tree` to list node paths.");
     }
 
     fn failStructured(c: *Control, code: Code, message: []const u8, hint: []const u8) void {
@@ -974,7 +994,7 @@ pub const Control = struct {
 
     fn query(c: *Control, a: *Agent, req: *const protocol.Request) void {
         const path = req.path orelse return c.fail(.invalid_arg, "query needs a path", .{});
-        const found = a.find(path) orelse return c.fail(.not_found, "node \"{s}\" does not exist", .{path});
+        const found = a.find(path) orelse return c.failNodeMissing(path);
         var r = c.reply(true);
         r.raw(",");
         nodeFields(&r.w, found, path) catch {
@@ -995,7 +1015,7 @@ pub const Control = struct {
         var first = true;
         var truncated = false;
         if (req.path) |path| {
-            const found = a.find(path) orelse return c.fail(.not_found, "node \"{s}\" does not exist", .{path});
+            const found = a.find(path) orelse return c.failNodeMissing(path);
             truncated = writeTree(&r.w, found, path, depth, &first) catch blk: {
                 r.failed = true;
                 break :blk true;
@@ -1096,7 +1116,7 @@ pub const Control = struct {
     fn settle(c: *Control, a: *Agent) void {
         c.state = .idle;
         defer a.endLive();
-        if (a.step_failed) return c.fail(.step_failed, "{s}", .{a.reasonText()});
+        if (a.step_failed) return c.failStep(a);
         if (c.kind == .shot) return c.finishShot(a);
         c.ok();
     }
@@ -1112,7 +1132,7 @@ pub const Control = struct {
         const raw = sdl.SDL_LoadFile(path.ptr, &size) orelse return c.fail(.io_failed, "cannot read the shot: {s}", .{std.mem.span(sdl.SDL_GetError())});
         defer sdl.SDL_free(raw);
         defer _ = sdl.SDL_RemovePath(path.ptr);
-        if (size > max_shot_png) return c.fail(.reply_too_large, "the shot is {d} bytes and a reply takes at most {d}; give a path", .{ size, max_shot_png });
+        if (size > max_shot_png) return c.failShotTooLarge(size);
         // Allocated on the first shot returned in a reply and kept: the one allocation live control makes after start.
         if (c.big.len == 0) c.big = c.gpa.alloc(u8, big_cap) catch return c.fail(.internal, "out of memory", .{});
         if (c.client == net.invalid or c.cmd_gen != c.conn_gen) return;
@@ -1434,7 +1454,7 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"tap\",\"target\":{\"x\":1}}", &.{"a target needs a path, or both x and y"});
 
     try r.expectReply("{\"cmd\":\"expect\",\"text_equals\":{\"path\":\"Label\",\"equals\":\"3\"}}", &.{"\"ok\":true"});
-    try r.expectReply("{\"cmd\":\"expect\",\"text_equals\":{\"path\":\"Label\",\"equals\":\"4\"}}", &.{"text of \\\"Label\\\" is \\\"3\\\", expected \\\"4\\\""});
+    try r.expectReply("{\"cmd\":\"expect\",\"text_equals\":{\"path\":\"Label\",\"equals\":\"4\"}}", &.{ "text of \\\"Label\\\" is \\\"3\\\", expected \\\"4\\\"", "\"code\":\"expect_failed\"", "\"hint\":\"Query" });
     try r.expectReply("{\"cmd\":\"wait_until\",\"hidden\":\"Gone\"}", &.{"\"ok\":true"});
     try r.expectReply("{\"cmd\":\"wait_until\",\"visible\":\"Gone\",\"timeout_frames\":2}", &.{"timed out after 2 frames"});
     const start = r.agent.frame;
@@ -1443,7 +1463,7 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"call\",\"name\":\"mark\",\"args\":\"x\"}", &.{"\"ok\":true"});
     try std.testing.expectEqual(@as(u32, 1), r.marks);
     try r.expectReply("{\"cmd\":\"call\",\"name\":\"mark\",\"args\":\"boom\"}", &.{"command \\\"mark\\\" failed: Boom"});
-    try r.expectReply("{\"cmd\":\"call\",\"name\":\"zzz\"}", &.{"no command \\\"zzz\\\" is registered"});
+    try r.expectReply("{\"cmd\":\"call\",\"name\":\"zzz\"}", &.{ "no action \\\"zzz\\\" is registered", "\"code\":\"not_found\"" });
     try r.expectReply("{\"cmd\":\"text\",\"text\":\"hi\"}", &.{"text input is not active"});
     try r.expectReply("{\"cmd\":\"key\",\"key\":\"backspace\",\"shift\":true}", &.{"\"ok\":true"});
     try r.expectReply("{\"cmd\":\"log\",\"text\":\"from a client\"}", &.{"\"ok\":true"});
@@ -1601,7 +1621,6 @@ test "commands serializes specs and live call merges action envelopes" {
     try std.testing.expect(std.mem.indexOf(u8, large, "gk-scene") != null);
 
     c.out_len = 0;
-    a.structured_calls = true;
     c.begin(&a, "{\"id\":10,\"cmd\":\"call\",\"name\":\"missing\"}");
     const missing = c.out[0..c.out_len];
     try std.testing.expect(std.mem.indexOf(u8, missing, "\"id\":10") != null);

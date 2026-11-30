@@ -218,7 +218,7 @@ pub fn main(init: std.process.Init) !void {
     // The game's own command, then a script through the same executor.
     try h.expect(&.{ "call", "reset" }, 0, &.{"\"ok\":true"});
     try h.expect(&.{ "query", "Counter" }, 0, &.{"\"text\":\"0\""});
-    try h.expect(&.{ "call", "nothing" }, 2, &.{"no command"});
+    try h.expect(&.{ "call", "nothing" }, 2, &.{"not_found"});
     const flow = try std.fmt.allocPrint(a, "{s}/flow.zon", .{out});
     try cwd.writeFile(io, .{ .sub_path = flow, .data = ".{ .steps = .{ .{ .tap = .{ .path = \"Button\" } }, .{ .expect = .{ .text = .{ .path = \"Counter\", .equals = \"1\" } } } } }" });
     try h.expect(&.{ "run", flow }, 0, &.{ "\"ok\":true", "\"steps\":2" });

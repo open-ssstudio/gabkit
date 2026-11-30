@@ -945,9 +945,9 @@ const Reblend = struct {
         const state: *efk.render.State = @ptrCast(@alignCast(owner));
         // Record, patch, then upload: `Manager.prepare` would create the pipelines of the original blends.
         var frame: c.gk_efk_frame = undefined;
-        if (c.gk_efk_record(state.manager.?, mask, c.GK_EFK_INVALID_HANDLE, &frame) != c.GK_EFK_OK) return error.Record;
+        if (c.gk_efk_record(state.manager.?, mask, c.GK_EFK_INVALID_HANDLE, &frame) != c.GK_EFK_OK) return error.EffectFailed;
         for (@constCast(frame.draws)[0..frame.draw_count]) |*d| d.blend = blend;
-        try state.upload(state.manager.?, cmd, &frame, true);
+        state.upload(state.manager.?, cmd, &frame, true) catch |e| return gpu.hook.narrow(e);
     }
 
     fn draw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, format: sdl.SDL_GPUTextureFormat) gpu.hook.Error!u32 {

@@ -368,7 +368,7 @@ pub const Dev = if (enabled) struct {
     pub inline fn attach(_: *Dev, _: *host.app.Context) !void {}
     pub inline fn detach(_: *Dev, _: *host.app.Context) void {}
     pub inline fn command(_: *Dev, comptime _: []const u8, comptime callback: anytype, _: console.ContextOf(callback), comptime _: console.Options) !void {}
-    pub inline fn onTouch(_: *Dev, _: anytype, comptime _: anytype) void {}
+    pub inline fn onTouch(_: *Dev, context: anytype, comptime _: fn (@TypeOf(context)) void) void {}
     pub inline fn log(_: *Dev, _: []const u8) void {}
     pub inline fn submit(_: *Dev, _: []const u8) !void {}
     pub inline fn save(_: *Dev) !void {}

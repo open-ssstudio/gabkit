@@ -65,7 +65,7 @@ the access list the folder gives it.
 {"id":7,"token":"5b0f2d3c4a9e18776655aabbccddeeff","cmd":"tap","target":{"path":"Shop/Claim"}}
 {"id":7,"ok":true,"frame":412}
 {"id":8,"cmd":"tap","target":{"path":"Shop/Nope"}}
-{"id":8,"ok":false,"frame":413,"error":"node \"Shop/Nope\" does not exist","code":"not_found","hint":"Use gk-ctl help or commands to list what is registered."}
+{"id":8,"ok":false,"frame":413,"error":"node \"Shop/Nope\" does not exist","code":"not_found","hint":"Use `gk-ctl tree` to list node paths."}
 ```
 
 | Field | Meaning |
@@ -88,15 +88,15 @@ text a failing scripted step prints; `code`, one of the names below for a client
 |---|---|
 | `unauthorized` | Missing or wrong token. |
 | `busy` | Another client holds the connection. |
-| `invalid_request` | The line is not a request: not JSON, a wrong field type, an unknown field. |
+| `invalid_request` | The line is not a request envelope: not JSON, or a bad `id`, `token` or `cmd` field. |
 | `line_too_long` | The line is over 65536 bytes. |
 | `unknown_command` | `cmd` is not a command this build knows. |
-| `invalid_arg` | A missing, malformed or out-of-range argument, or a script that does not parse. |
+| `invalid_arg` | A missing, malformed or out-of-range argument: a wrong field type, an unknown enum value, or a script that does not parse. |
 | `not_found` | A node, query, action or command name that is not registered. |
 | `wrong_state` | Valid command, wrong game state (`step` while running, `record start` while recording ...). |
 | `unsupported` | The build or game lacks what the command needs (profiler, asset reloader). |
 | `step_failed` | A step or script failed. |
-| `expect_failed` | An `expect` or budget did not hold. |
+| `expect_failed` | A live `expect` (a plain one or a budget) did not hold. Inside a `run` script it is a `step_failed` for that step. |
 | `action_failed` | A game callback (action, query, push sink) returned an error or an invalid reply. |
 | `rejected` | A game action refused the request. |
 | `reply_too_large` | The reply did not fit; ask for less. |
@@ -110,7 +110,7 @@ the game defines. An action reply with `"ok":false` that lacks `error`, `code` o
 becomes an `action_failed` failure. Once the connection is
 authenticated, errors never close it. Before the first valid token any failure (a bad or missing token, a line that is
 not JSON, one that is too long) gets one error reply and the host closes the connection; a bad token closes it after
-authentication too. Malformed JSON, a wrong field type, an unknown field value (a key name that does not exist), an
+authentication too. Malformed JSON (`invalid_request`), a wrong field type or an unknown enum value (`invalid_arg`; unknown keys are ignored), an
 unknown command and an oversized line are all error replies.
 
 Strings in requests are JSON strings and may contain any escape. Numbers are plain JSON numbers. Strings in replies
@@ -165,7 +165,7 @@ string. Put `--json` immediately after `NAME`. Elsewhere it is part of the legac
 
 When an action exceeds the 56 KiB reply buffer, live control returns `code: "reply_too_large"` and recommends
 `limit`/`offset` paging or the local `gk-scene` CLI. The scripted runner reports `reply_too_large` for the failed step.
-Games opt into a `not_found` code for unknown live `call` names by setting `Agent.structured_calls`.
+A live `call` of a name that is neither a registered action nor a registered command fails with `not_found`.
 
 `shot` without `path` renders to a temporary `<out>/gk-ctl/shot-<pid>.png` (removed again) and returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
 for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in

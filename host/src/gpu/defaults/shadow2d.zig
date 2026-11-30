@@ -53,6 +53,7 @@ pub const Shadow2d = struct {
     filter_radius: u8 = 0,
     logged_occluder_limit: bool = false,
     logged_segment_limit: bool = false,
+    logged_point_mismatch: bool = false,
 
     pub fn contributor(self: *Shadow2d, settings: *const Settings) hl.LightContributor {
         return hl.contributor(Shadow2d, self, settings, 0);
@@ -121,6 +122,19 @@ pub const Shadow2d = struct {
             sdl.SDL_Log("GabKit Shadow2d segment cap (%u): dropped polygons totalling %zu edges", @as(c_uint, max_segments), segments_dropped);
         }
         if (self.polygon_count == 0) return false;
+        // The iterator yields exactly `point_count` points (hooklight.Points). A drawer that breaks that is a defect: assert it, and in a release
+        // build decline this frame's contribution instead of drawing rows for lights that are not there.
+        var counted = p.points();
+        var yielded: u32 = 0;
+        while (counted.next()) |_| yielded += 1;
+        std.debug.assert(yielded == p.point_count);
+        if (yielded != p.point_count) {
+            if (!self.logged_point_mismatch) {
+                self.logged_point_mismatch = true;
+                sdl.SDL_Log("GabKit Shadow2d declined: the light iterator yielded %u points, the drawer counted %u", @as(c_uint, yielded), @as(c_uint, p.point_count));
+            }
+            return false;
+        }
         try out.put(@as([2]u64, .{ hash.final(), @backingInt(p.geometry.quality) }));
         self.rows = @intCast(@min(max_lights, p.point_count));
         self.filter_radius = switch (p.geometry.quality) {
@@ -130,11 +144,7 @@ pub const Shadow2d = struct {
         };
         var points = p.points();
         for (self.pixels[0..self.rows], 0..) |*row, i| {
-            // The iterator yields `point_count` points and `rows` is at most that; a short one trims the rows rather than reading past it.
-            const point = points.next() orelse {
-                self.rows = @intCast(i);
-                break;
-            };
+            const point = points.next().?; // checked above: `rows` is at most `point_count`
             var row_hash = hash;
             row_hash.update(std.mem.asBytes(&point.pos));
             row_hash.update(std.mem.asBytes(&point.radius));

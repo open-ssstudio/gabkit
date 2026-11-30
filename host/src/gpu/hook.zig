@@ -62,7 +62,20 @@ fn inError(comptime name: []const u8) bool {
     return false;
 }
 
-/// `err` as a hook `Error`: a name `Error` has stays itself; any other becomes `EffectFailed`, and the name is logged the first time so the
+/// Logs `error.<name> reported as EffectFailed` the first time it is asked for that error, and says whether it did. Each name has its own flag
+/// (the struct is a type per name), and the swap makes the claim race-free: hooks may be narrowed from more than one thread.
+fn logNarrowedOnce(comptime err: anyerror) bool {
+    // Keyed by the error value, which is one per name; a type per name, because a comptime slice parameter would not be.
+    const Once = struct {
+        const name = @errorName(err);
+        var logged: std.atomic.Value(bool) = .init(false);
+    };
+    if (Once.logged.swap(true, .monotonic)) return false;
+    sdl.SDL_Log("GabKit hook: error.%s reported as EffectFailed", Once.name.ptr);
+    return true;
+}
+
+/// `err` as a hook `Error`: a name `Error` has stays itself; any other becomes `EffectFailed`, and each such name is logged the first time so the
 /// detail is not lost. Takes a value of any error set but `anyerror`.
 pub fn narrow(err: anytype) Error {
     const E = @TypeOf(err);
@@ -70,13 +83,7 @@ pub fn narrow(err: anytype) Error {
     inline for (names) |n| {
         if (err == @field(E, n)) {
             if (comptime inError(n)) return @field(Error, n);
-            const Once = struct {
-                var logged: bool = false;
-            };
-            if (!Once.logged) {
-                Once.logged = true;
-                std.log.warn("hook: error.{s} reported as EffectFailed", .{n});
-            }
+            _ = logNarrowedOnce(@field(E, n));
             return error.EffectFailed;
         }
     }
@@ -280,6 +287,18 @@ pub fn vtableOf(comptime V: type, comptime M: type) *const V {
         break :blk t;
     };
     return &table;
+}
+
+test "narrow keeps a hook name, folds another to EffectFailed and logs each name once" {
+    try std.testing.expectEqual(error.OutOfMemory, narrow(@as(error{OutOfMemory}, error.OutOfMemory)));
+    const Foreign = error{ NarrowTestA, NarrowTestB };
+    try std.testing.expectEqual(error.EffectFailed, narrow(@as(Foreign, error.NarrowTestA)));
+    try std.testing.expectEqual(error.EffectFailed, narrow(@as(Foreign, error.NarrowTestB)));
+    // Both names were claimed by the calls above; a name logs on its first claim only, and one name's claim does not use up the other's.
+    try std.testing.expect(!logNarrowedOnce(error.NarrowTestA));
+    try std.testing.expect(!logNarrowedOnce(error.NarrowTestB));
+    try std.testing.expect(logNarrowedOnce(error.NarrowTestC));
+    try std.testing.expect(!logNarrowedOnce(error.NarrowTestC));
 }
 
 test "sorted by stage, then order, then position" {
