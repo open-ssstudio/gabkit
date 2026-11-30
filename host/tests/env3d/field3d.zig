@@ -422,10 +422,10 @@ test "warm crowd frames in flight allocate no memory or GPU buffers and never re
     grid(&pts);
     for (pts, &prev) |p2, *q| q.* = .{ p2[0] - dt, p2[1] };
     const CheckSlot = struct {
-        fn reserve(owner: *anyopaque, drawer: *const gpu.Drawer, frame_slot: usize) anyerror!void {
+        fn reserve(owner: *anyopaque, drawer: *const gpu.Drawer, frame_slot: usize) gpu.hook.Error!void {
             const f_check: *field.Field = @ptrCast(@alignCast(owner));
             try f_check.layer().external.vtable.reserve_frame.?(owner, drawer, frame_slot);
-            try testing.expectEqual(@as(?usize, frame_slot), f_check.crowd_staged);
+            testing.expectEqual(@as(?usize, frame_slot), f_check.crowd_staged) catch @panic("crowd not staged for the frame slot");
         }
     };
     var layer = f.layer();
@@ -461,7 +461,7 @@ test "warm crowd frames in flight allocate no memory or GPU buffers and never re
     defer other.deinit();
     f.begin(.{ 0, 0 }, dt);
     f.crowdMoving(&pts, &prev, 0.35, 1);
-    try testing.expectError(error.FieldWrongDrawer, other.render(l.target, .{ .layers = &layers }));
+    try testing.expectError(error.EffectUnavailable, other.render(l.target, .{ .layers = &layers }));
 }
 
 test "no crowd capacity creates nothing and leaves the field exactly as it was" {

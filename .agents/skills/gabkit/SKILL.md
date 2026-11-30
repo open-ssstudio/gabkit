@@ -30,9 +30,15 @@ vendor or fork GabKit code into a game.
 
 ## Zig games (resss02 and new games)
 
-- **Package:** depend on GabKit in `build.zig.zon` (`.gabkit = .{ .path = "../gabkit" }` locally, or a pinned URL and
-  hash), then import the umbrella module `gabkit` (`gabkit.rng`, `.config`, `.save`, `.flow`, `.sequencing`,
-  `.anim`, `.particles`, `.loc`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
+- **Package:** the repository is not itself fetchable by URL: Zig rejects `..` paths inside a fetched package, and the host
+  and UI packages depend on the core that way. A game fetches the **release tarball** (`scripts/package.py pack`: rooted
+  at `host/`, the core in `gabkit/`, the UI in `ui/`) as one package, `.gabkit_host = .{ .url = ..., .hash = ... }`
+  (`zig fetch --save=gabkit_host <url>`); `templates/minimal` is a game that does exactly that. In a checkout, point
+  `.gabkit_host` at `host/`, `.gabkit` at the repository root and `.gabkit_ui` at `ui/` with `.path`. The build script
+  imports the host helpers with `@import("gabkit_host")`; its `gabkit_build` and `gabkit_ui_build` declarations are the
+  core's (`addAssets`, `addSpriteSet`, ...) and the UI's (`addUiBake`) build helpers, and the packages themselves come
+  from `dep.builder.dependency("gabkit", ...)` and `dep.builder.dependency("gabkit_ui", ...)`. Then import the umbrella module `gabkit` (`gabkit.rng`, `.config`, `.save`, `.flow`, `.sequencing`,
+  `.anim`, `.particles`, `.parts` (shared entity parts, docs/parts.md), `.loc`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
   `ui/` with modules `gk_ui` (format, bake, runtime) and `gk_ui_text` (text engine).
 - **Sprite animation:** bake sprite sets with `gabkit.addSpriteSet` (PNG frames, Caelus or Aseprite JSON sheets) and
   play them through the generated set module (typed `Clip`, 16-byte `Player`, `set.quad`, `sortByY`). The sim decides,
@@ -60,6 +66,7 @@ vendor or fork GabKit code into a game.
     (switch between them, create a starter manifest for a PNG folder).
   - `sprite-bake --astc 4x4|5x5|6x6|8x8` / `addSpriteSet(.astc = ...)` writes block-aligned `.astc` pages beside the PNGs;
     pick with `drawer.supportsAstc(Set.astc_block)` and fall back to PNG. ASTC only (no ETC2).
+- **Visual regression gate:** `host.addShotGate(b, dep, .{ .exe, .scenes, .tiers, .approved_dir })` adds `check-shots` (render each key scene per quality tier headless, diff against the committed approved shots with a perceptual threshold) and `approve-shots`. Run `zig build check-shots` after visual work and read any diff image in `zig-out/shots/diff/`; never run `approve-shots` (the owner approves a new look). See `docs/shot-gate.md`.
 - **Localization:** bake Lokate's GabKit output with `gabkit.addLocCatalog` (`gk_loc` catalog, typed key enums, `Catalog.text/format`,
   `--pseudo`; `{n:SPEC}` number specifiers with per-locale symbols); connect to UI through `gk_ui.LocBridge(...)` (`attach` screens, `switchTo` another catalog). Rules emit string ids, never text. See `docs/loc.md`.
 - **3D (headless, G3-1):** `gabkit.scene3d` (Vec3/Quat/Mat4/Trs, `Camera` perspective and ortho with reversed-Z depth and `ClipSpace` vulkan or metal, `project`/`unproject`, `Frustum` culling, ray tests, `Scene` node table with fixed capacity) and `gabkit.mesh` (`Mesh.parse` of a baked `GKMS` blob). glTF files in the asset root bake to the `mesh` kind. Conventions (right-handed Y up, column-major, CCW front faces): `docs/3d.md`. **Drawing it:** `host.gpu` `Layer.scene3d` (camera, viewport, clear, sun plus flat or hemispheric ambient, `Instance3d` list, `Billboard3d` list) after `drawer.loadMesh(bytes, resolver)` at a frame boundary; metal-rough PBR, CPU culling and instancing, 3D inside `post_world` or an offscreen target, and a UI node property `view3d` for a scene in a panel (`drawer.setView3d`); `drawer.prepare3d()` on a loading screen. 2D frames are unchanged. API and limits: `docs/3d.md#renderer`; demo `zig build scene3d-demo` in `host/`. **Animated meshes (G3-2 phase 2):** `Instance3d.skin = rig_instance.skinMatrices()` draws a GKMS v2 skinned model on the GPU (per-frame palette, margin-inflated bind bounds, `drawer.setSkinMargin`), and a baked `GKVT` (`vat = true` in the mesh's `.import.zon`) through `drawer.loadVat(mesh, bytes)` plus `Scene3d.vat_instances` draws a crowd of 1000+ units in a handful of draws (clip, time, optional blend clip per unit). API, limits, bench numbers and gaps: `docs/3d.md#gpu-skinning-and-vat-crowds`; demo and bench `zig build crowd-demo` / `crowd-bench` in `host/`.

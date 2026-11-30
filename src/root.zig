@@ -3,6 +3,7 @@
 
 pub const anim = @import("gk_anim");
 pub const foundation = @import("gk_foundation");
+pub const dmath = @import("gk_dmath");
 pub const hash = @import("gk_hash");
 pub const rng = @import("gk_rng");
 pub const collections = @import("gk_collections");
@@ -13,6 +14,7 @@ pub const save = @import("gk_save");
 pub const flow = @import("gk_flow");
 pub const sequencing = @import("gk_sequencing");
 pub const motion = @import("gk_motion");
+pub const parts = @import("gk_parts");
 pub const ui_policy = @import("gk_ui_policy");
 pub const particles = @import("gk_particles");
 pub const assets = @import("gk_assets");

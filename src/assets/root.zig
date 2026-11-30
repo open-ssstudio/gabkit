@@ -47,10 +47,8 @@ pub const flag_stream: u8 = 1; // audio: stream from the pack instead of decodin
 pub const flag_astc: u8 = 1; // sprite_page: the page is an `.astc` file, not a PNG
 
 pub const Error = error{
-    Truncated,
-    BadMagic,
-    UnsupportedVersion,
-    BadHeader,
+    CorruptData,
+    VersionMismatch,
     Misaligned,
     BadSize,
     TableHashMismatch,
@@ -123,16 +121,16 @@ pub const Pack = struct {
 
     /// Validates the whole pack. `bytes` must start at a 16-byte-aligned address and outlive the `Pack`.
     pub fn parse(bytes: []const u8) Error!Pack {
-        if (bytes.len < header_size) return error.Truncated;
-        if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.BadMagic;
-        if (std.mem.readInt(u16, bytes[4..6], .little) != format_version) return error.UnsupportedVersion;
-        if (std.mem.readInt(u16, bytes[6..8], .little) != header_size) return error.BadHeader;
+        if (bytes.len < header_size) return error.CorruptData;
+        if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.CorruptData;
+        if (std.mem.readInt(u16, bytes[4..6], .little) != format_version) return error.VersionMismatch;
+        if (std.mem.readInt(u16, bytes[6..8], .little) != header_size) return error.CorruptData;
         const count = std.mem.readInt(u32, bytes[8..12], .little);
-        if (std.mem.readInt(u32, bytes[12..16], .little) != entry_size) return error.BadHeader;
+        if (std.mem.readInt(u32, bytes[12..16], .little) != entry_size) return error.CorruptData;
         if (@intFromPtr(bytes.ptr) % alignment != 0) return error.Misaligned;
         if (std.mem.readInt(u64, bytes[16..24], .little) != bytes.len) return error.BadSize;
         const table_end = @as(u64, header_size) + @as(u64, count) * entry_size;
-        if (table_end > bytes.len) return error.Truncated;
+        if (table_end > bytes.len) return error.CorruptData;
         const table = bytes[header_size..@intCast(table_end)];
         if (std.mem.readInt(u64, bytes[24..32], .little) != hash.XxHash3.hash(0, table)) return error.TableHashMismatch;
 

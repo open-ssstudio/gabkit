@@ -1249,7 +1249,6 @@ fn runVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
 var window_init: std.process.Init = undefined;
 var window_opts: Options = .{};
 
-var active_window: ?*Window = null;
 var check_capture_path: ?[]const u8 = null;
 
 const Window = struct {
@@ -1268,61 +1267,59 @@ const Window = struct {
             try w.dev.init(ctx.gpa, .{});
             errdefer if (ctx.dev == null) w.dev.deinit();
             try host.tune.register(&w.dev, "horde", &w.tuning);
-            try w.dev.command("set_enemy_count", setEnemyCount, .{ .doc = "Set the number of enemies in the demo.", .example = "gk-ctl call set_enemy_count --json '{\"n\":300}'" });
+            try w.dev.command("set_enemy_count", setEnemyCount, w, .{ .doc = "Set the number of enemies in the demo.", .example = "gk-ctl call set_enemy_count --json '{\"n\":300}'" });
             if (window_opts.devtools_check) {
-                try w.dev.command("dt1.expect_speed", expectSpeed, .{});
-                try w.dev.command("dt1.expect_count", expectCount, .{});
-                try w.dev.command("dt1.expect_surface", expectSurface, .{});
-                try w.dev.command("dt1.replace_overrides", replaceOverrides, .{});
+                try w.dev.command("dt1.expect_speed", expectSpeed, w, .{});
+                try w.dev.command("dt1.expect_count", expectCount, w, .{});
+                try w.dev.command("dt1.expect_surface", expectSurface, w, .{});
+                try w.dev.command("dt1.replace_overrides", replaceOverrides, w, .{});
                 if (host.profiler.enabled) {
-                    try w.dev.command("dt1.expect_profile", expectProfile, .{});
-                    try w.dev.command("dt1.expect_capture", expectCapture, .{});
+                    try w.dev.command("dt1.expect_profile", expectProfile, w, .{});
+                    try w.dev.command("dt1.expect_capture", expectCapture, w, .{});
                 }
             }
             try w.dev.attach(ctx);
-            w.dev.onTouch(markTouched);
-            active_window = w;
+            w.dev.onTouch(w, markTouched);
         }
     }
 
-    fn markTouched() void {
-        active_window.?.touched = true;
+    fn markTouched(w: *Window) void {
+        w.touched = true;
     }
 
-    fn setEnemyCount(n: usize) !void {
+    fn setEnemyCount(w: *Window, n: usize) !void {
         if (n < 1 or n > max_count) return error.InvalidEnemyCount;
-        active_window.?.demo.setCount(n);
+        w.demo.setCount(n);
     }
 
-    fn expectSpeed(n: f32) !void {
-        if (active_window.?.tuning.speed != n) return error.UnexpectedSpeed;
+    fn expectSpeed(w: *Window, n: f32) !void {
+        if (w.tuning.speed != n) return error.UnexpectedSpeed;
     }
 
-    fn expectCount(n: usize) !void {
-        const w = active_window.?;
+    fn expectCount(w: *Window, n: usize) !void {
         if (w.demo.count != n or !w.touched) return error.UnexpectedCountOrTouch;
     }
 
-    fn expectSurface(panel: bool, console: bool) !void {
-        const dev = &active_window.?.dev;
+    fn expectSurface(w: *Window, panel: bool, console: bool) !void {
+        const dev = &w.dev;
         if (dev.panel_open != panel or dev.console_open != console or dev.visible() != (panel or console))
             return error.UnexpectedSurface;
     }
 
-    fn expectProfile() !void {
-        const panel = active_window.?.dev.panel orelse return error.MissingPanel;
+    fn expectProfile(w: *Window) !void {
+        const panel = w.dev.panel orelse return error.MissingPanel;
         if (!panel.profile.pinned or panel.profile.snapshot.count == 0) return error.MissingProfileSelection;
     }
 
-    fn expectCapture() !void {
-        const panel = active_window.?.dev.panel orelse return error.MissingPanel;
+    fn expectCapture(w: *Window) !void {
+        const panel = w.dev.panel orelse return error.MissingPanel;
         const capture = panel.profile.handle orelse return error.MissingCapture;
         if (!capture.submitted()) return error.CaptureStillRecording;
         check_capture_path = try window_init.arena.allocator().dupe(u8, capture.path);
     }
 
-    fn replaceOverrides() !void {
-        const dev = &active_window.?.dev;
+    fn replaceOverrides(w: *Window) !void {
+        const dev = &w.dev;
         const io = window_init.io;
         const dir = std.Io.Dir.cwd();
         var bytes: [1024]u8 = undefined;
@@ -1390,7 +1387,6 @@ const Window = struct {
     }
 
     pub fn quit(w: *Window, _: *host.app.Context) void {
-        if (host.devtools.enabled) active_window = null;
         w.demo.deinit();
     }
 };

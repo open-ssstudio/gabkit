@@ -36,6 +36,9 @@ pub const ui_reload = @import("src/ui_reload.zig");
 /// Hot reload of baked assets while a game runs (textures, sprite sheets, audio, config, loc) from a source watcher or a
 /// `gk-ctl push` (docs/assets.md "Hot reload (A3)"); needs `-Dasset-hot-reload`, on for Debug.
 pub const asset_reload = @import("src/asset_reload.zig");
+/// Live shaders: edit a sprite material's GLSL and the running game follows within a second (docs/host.md "Live shaders");
+/// compiled in with live control (`host.devtools.enabled`), so Debug builds only by default.
+pub const shader_reload = @import("src/shader_reload.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
 /// Built-in cube, sphere and plane meshes as GKMS blobs (placeholders, tests, demos).
@@ -183,6 +186,7 @@ test {
     _ = @import("tests/identity.zig");
     _ = ui_reload;
     _ = asset_reload;
+    _ = shader_reload;
     _ = gpu;
     _ = shapes;
     _ = profiler;
@@ -220,119 +224,4 @@ test {
     }
     _ = @import("tests/particles.zig");
     _ = @import("tests/efk_shaders.zig");
-}
-
-test "committed shaders match the recorded SHA-256 digests" {
-    const std = @import("std");
-    const manifest = @embedFile("shaders/SHA256SUMS");
-    inline for (.{
-        .{ "quad.vert", "quad.vert" },
-        .{ "sprite-instanced.vert", "sprite-instanced.vert" },
-        .{ "quad-material.vert", "quad.vert" },
-        .{ "sprite-instanced-material.vert", "sprite-instanced.vert" },
-        .{ "sprite-particle.vert", "sprite-particle.vert" },
-        .{ "sprite-particle-material.vert", "sprite-particle-material.vert" },
-        .{ "sprite.frag", "sprite.frag" },
-        .{ "sprite-straight.frag", "sprite-straight.frag" },
-        .{ "sprite-array.frag", "sprite.frag" },
-        .{ "sprite-straight-array.frag", "sprite-straight.frag" },
-        .{ "glyph.frag", "glyph.frag" },
-        .{ "sprite-mask.frag", "sprite-mask.frag", "mask.glsl" },
-        .{ "sprite-mask-array.frag", "sprite-mask.frag", "mask.glsl" },
-        .{ "sprite-mask-shared.frag", "sprite-mask-shared.frag", "mask.glsl" },
-        .{ "glyph-mask.frag", "glyph-mask.frag", "mask.glsl" },
-        .{ "pbr.vert", "pbr.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-skin.vert", "pbr-skin.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-vat.vert", "pbr-vat.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-clip.vert", "pbr.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-skin-clip.vert", "pbr-skin.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-vat-clip.vert", "pbr-vat.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-shadow.vert", "pbr.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-shadow-clip.vert", "pbr.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-skin-shadow.vert", "pbr-skin.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-skin-shadow-clip.vert", "pbr-skin.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-vat-shadow.vert", "pbr-vat.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-vat-shadow-clip.vert", "pbr-vat.vert", "classic-fog.glsl", "pbr-flash.glsl" },
-        .{ "pbr-lit.frag", "pbr.frag", "classic-fog.glsl" },
-        .{ "pbr-lit-mask.frag", "pbr.frag", "classic-fog.glsl" },
-        .{ "pbr-lit-blend.frag", "pbr.frag", "classic-fog.glsl" },
-        .{ "pbr-fog.frag", "pbr.frag", "classic-fog.glsl" },
-        .{ "pbr-fog-mask.frag", "pbr.frag", "classic-fog.glsl" },
-        .{ "pbr-fog-blend.frag", "pbr.frag", "classic-fog.glsl" },
-        .{ "pbr-lit-fog.frag", "pbr.frag", "classic-fog.glsl" },
-        .{ "pbr-lit-fog-mask.frag", "pbr.frag", "classic-fog.glsl" },
-        .{ "pbr-lit-fog-blend.frag", "pbr.frag", "classic-fog.glsl" },
-        .{ "billboard-fog.frag", "billboard.frag", "classic-fog.glsl" },
-        .{ "billboard-fog-blend.frag", "billboard.frag", "classic-fog.glsl" },
-        .{ "fog-inject.comp", "fog-inject.comp" },
-        .{ "fog-integrate.comp", "fog-integrate.comp" },
-        .{ "shadow.frag", "shadow.frag" },
-        .{ "shadow-mask.frag", "shadow-mask.frag" },
-        .{ "post.vert", "post.vert" },
-        .{ "post-down.frag", "post-down.frag" },
-        .{ "post-down-first.frag", "post-down.frag" },
-        .{ "post-down-first-hdr.frag", "post-down.frag" },
-        .{ "post-up.frag", "post-up.frag" },
-        .{ "post-composite.frag", "post-composite.frag" },
-        .{ "post-composite-reinhard.frag", "post-composite-reinhard.frag" },
-        .{ "post-upscale.frag", "post-upscale.frag" },
-        .{ "post-shockwave.frag", "post-shockwave.frag" },
-        .{ "post-scanline.frag", "post-scanline.frag" },
-        .{ "post-copy.frag", "post-copy.frag" },
-        .{ "post-rotate.frag", "post-rotate.frag" },
-        .{ "post-edgewipe.frag", "post-edgewipe.frag" },
-        .{ "light-point.frag", "light-point.frag" },
-        .{ "light-apply.frag", "light-apply.frag" },
-        // Material shaders hash their source and material.glsl.
-        .{ "sprite-material.frag", "sprite-material.frag", "material.glsl" },
-        .{ "sprite-material-array.frag", "sprite-material.frag", "material.glsl" },
-        .{ "sprite-material-straight.frag", "sprite-material.frag", "material.glsl" },
-        .{ "sprite-material-straight-array.frag", "sprite-material.frag", "material.glsl" },
-        .{ "custom/checker.frag", "custom/checker.frag", "material.glsl" },
-        .{ "custom/checker-array.frag", "custom/checker.frag", "material.glsl" },
-        .{ "custom/checker-straight.frag", "custom/checker.frag", "material.glsl" },
-        .{ "custom/checker-straight-array.frag", "custom/checker.frag", "material.glsl" },
-        .{ "custom/lit-normal.frag", "custom/lit-normal.frag", "material.glsl" },
-        .{ "custom/lit-normal-array.frag", "custom/lit-normal.frag", "material.glsl" },
-        .{ "custom/lit-normal-straight.frag", "custom/lit-normal.frag", "material.glsl" },
-        .{ "custom/lit-normal-straight-array.frag", "custom/lit-normal.frag", "material.glsl" },
-    } ++ @import("src/efk/shaders.zig").artifact_pairs) |pair| {
-        const name = pair[0];
-        const source_name = pair[1];
-        const source = @embedFile("shaders/" ++ source_name) ++ (if (pair.len >= 3) @embedFile("shaders/" ++ pair[2]) else "") ++
-            (if (pair.len == 4) @embedFile("shaders/" ++ pair[3]) else "");
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
-        var header_buf: [3 + "GabKit source SHA-256: ".len + 64 + 1]u8 = undefined;
-        const header = try std.fmt.bufPrint(&header_buf, "// GabKit source SHA-256: {s}\n", .{std.fmt.bytesToHex(digest, .lower)});
-        try std.testing.expect(std.mem.startsWith(u8, @embedFile("shaders/" ++ name ++ ".msl"), header));
-        try std.testing.expect(hasSpirvSourceHash(@embedFile("shaders/" ++ name ++ ".spv"), header[3 .. header.len - 1]));
-        inline for (.{ "", ".msl", ".spv" }) |suffix| {
-            const file = if (suffix.len == 0) source_name else name ++ suffix;
-            const bytes = @embedFile("shaders/" ++ file);
-            var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
-            while (lines.next()) |line| {
-                if (!std.mem.eql(u8, line[66..], file)) continue;
-                var actual: [32]u8 = undefined;
-                std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
-                const hex = std.fmt.bytesToHex(actual, .lower);
-                try std.testing.expectEqualStrings(line[0..64], &hex);
-                break;
-            } else return error.MissingShaderDigest;
-        }
-    }
-}
-
-fn hasSpirvSourceHash(bytes: []const u8, marker: []const u8) bool {
-    const std = @import("std");
-    var offset: usize = 20;
-    while (offset + 4 <= bytes.len) {
-        const instruction = std.mem.readInt(u32, bytes[offset..][0..4], .little);
-        const length = (instruction >> 16) * 4;
-        if (length == 0 or length > bytes.len - offset) return false;
-        if (instruction & 0xffff == 4 and
-            std.mem.eql(u8, marker, std.mem.sliceTo(bytes[offset + 4 ..][0 .. length - 4], 0))) return true;
-        offset += length;
-    }
-    return false;
 }

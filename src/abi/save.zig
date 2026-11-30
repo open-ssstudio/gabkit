@@ -45,7 +45,7 @@ fn slotOf(rt: ?*gk_runtime, slot: ?[*]const u8, len: usize) ?[]const u8 {
     };
 }
 
-fn failErr(rt: ?*gk_runtime, what: []const u8, e: anyerror) gk_status {
+fn failErr(rt: ?*gk_runtime, what: []const u8, e: anytype) gk_status {
     return core.fail(rt, foundation.fromError(e), "{s} failed: {s}", .{ what, @errorName(e) });
 }
 

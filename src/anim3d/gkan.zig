@@ -23,10 +23,8 @@ pub const max_skeletons = 256;
 pub const anim_additive: u32 = 1 << 0;
 
 pub const Error = error{
-    Truncated,
-    BadMagic,
-    UnsupportedVersion,
-    BadHeader,
+    CorruptData,
+    VersionMismatch,
     BadSize,
     BadOffset,
     BadRange,
@@ -225,9 +223,9 @@ pub const Gkan = struct {
     /// Validates the whole blob. `bytes` must outlive the `Gkan`. No alignment is required of the bytes, but the ozz
     /// archives inside start 16-aligned relative to them.
     pub fn parse(bytes: []const u8) Error!Gkan {
-        if (bytes.len < header_size) return error.Truncated;
-        if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.BadMagic;
-        if (std.mem.readInt(u16, bytes[4..6], .little) != format_version) return error.UnsupportedVersion;
+        if (bytes.len < header_size) return error.CorruptData;
+        if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.CorruptData;
+        if (std.mem.readInt(u16, bytes[4..6], .little) != format_version) return error.VersionMismatch;
         if (std.mem.readInt(u16, bytes[6..8], .little) != 0) return error.BadFlags;
         if (u32At(bytes, 8) != bytes.len or bytes.len > std.math.maxInt(u32)) return error.BadSize;
         if (!allZero(bytes[48..64])) return error.BadReserved;
@@ -241,7 +239,7 @@ pub const Gkan = struct {
             .strings_len = u32At(bytes, 32),
             .data_off = u32At(bytes, 36),
         };
-        if (g.skeleton_count > max_skeletons) return error.BadHeader;
+        if (g.skeleton_count > max_skeletons) return error.CorruptData;
         const size: u64 = bytes.len;
         var at: u64 = header_size;
         if (g.skeletons_off != at) return error.BadOffset;
@@ -250,9 +248,9 @@ pub const Gkan = struct {
         at += @as(u64, g.animation_count) * animation_size;
         if (g.strings_off != at) return error.BadOffset;
         at += g.strings_len;
-        if (at > size) return error.Truncated;
+        if (at > size) return error.CorruptData;
         if (g.data_off != alignUp(at)) return error.BadOffset;
-        if (g.data_off > size) return error.Truncated;
+        if (g.data_off > size) return error.CorruptData;
         if (std.mem.readInt(u64, bytes[40..48], .little) != std.hash.XxHash3.hash(0, bytes[header_size..])) return error.BadHash;
         try g.validateSkeletons();
         try g.validateAnimations();
@@ -461,14 +459,14 @@ test "bad headers and entries name their error" {
     const blob = try sample(a);
     defer a.free(blob);
     const g = try Gkan.parse(blob);
-    try expectParseError(a, blob, 0, u32, 0, false, error.BadMagic);
-    try expectParseError(a, blob, 4, u16, 2, false, error.UnsupportedVersion);
+    try expectParseError(a, blob, 0, u32, 0, false, error.CorruptData);
+    try expectParseError(a, blob, 4, u16, 2, false, error.VersionMismatch);
     try expectParseError(a, blob, 6, u16, 1, false, error.BadFlags);
     try expectParseError(a, blob, 8, u32, @intCast(blob.len + 16), false, error.BadSize);
     try expectParseError(a, blob, 48, u32, 1, false, error.BadReserved);
     try expectParseError(a, blob, 40, u64, 1, false, error.BadHash);
     try expectParseError(a, blob, 20, u32, 80, false, error.BadOffset);
-    try expectParseError(a, blob, 12, u32, 1000, false, error.BadHeader);
+    try expectParseError(a, blob, 12, u32, 1000, false, error.CorruptData);
     // The hash is recomputed for the entry cases, so the entry checks themselves are what answers.
     const s0 = g.skeletons_off;
     try expectParseError(a, blob, s0 + 4, u32, 9999, true, error.BadRange);

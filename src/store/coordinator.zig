@@ -29,7 +29,7 @@ pub const Error = error{
     QueueFull,
 };
 
-pub const LoadError = error{ Truncated, BadMagic, UnsupportedVersion, Corrupt, OrderTableFull };
+pub const LoadError = error{ CorruptData, VersionMismatch, OrderTableFull };
 
 pub const Stats = struct {
     /// Store callbacks for a transaction already past validation (ignored).
@@ -706,18 +706,18 @@ pub fn Coordinator(comptime opts: types.Options) type {
         const Entry = struct { coarse: u8, origin: types.Origin, product: []const u8, txn: []const u8 };
 
         fn parseEntry(body: []const u8, pos: *usize) LoadError!Entry {
-            if (pos.* + 4 > body.len) return error.Corrupt;
+            if (pos.* + 4 > body.len) return error.CorruptData;
             const coarse = body[pos.*];
             const origin_raw = body[pos.* + 1];
             const plen = body[pos.* + 2];
             const tlen = body[pos.* + 3];
             pos.* += 4;
-            if (pos.* + plen + tlen > body.len) return error.Corrupt;
+            if (pos.* + plen + tlen > body.len) return error.CorruptData;
             const product = body[pos.*..][0..plen];
             const txn = body[pos.* + plen ..][0..tlen];
             pos.* += plen + tlen;
             if ((coarse != 1 and coarse != 2) or origin_raw > @backingInt(types.Origin.store_update) or
-                plen > types.max_product_id or tlen > types.max_transaction_id or plen == 0) return error.Corrupt;
+                plen > types.max_product_id or tlen > types.max_transaction_id or plen == 0) return error.CorruptData;
             return .{ .coarse = coarse, .origin = @fromBackingInt(@intCast(origin_raw)), .product = product, .txn = txn };
         }
 
@@ -725,12 +725,12 @@ pub fn Coordinator(comptime opts: types.Options) type {
         /// product the catalog no longer lists, or whose transaction is already tracked, are skipped. All or nothing:
         /// on any error the coordinator is left as it was.
         pub fn load(self: *Self, bytes: []const u8) LoadError!void {
-            if (bytes.len < 12) return error.Truncated;
-            if (!std.mem.eql(u8, bytes[0..4], save_magic)) return error.BadMagic;
+            if (bytes.len < 12) return error.CorruptData;
+            if (!std.mem.eql(u8, bytes[0..4], save_magic)) return error.CorruptData;
             const version = std.mem.readInt(u16, bytes[4..6], .little);
-            if (version != 1 and version != 2) return error.UnsupportedVersion;
+            if (version != 1 and version != 2) return error.VersionMismatch;
             const body = bytes[0 .. bytes.len - 4];
-            if (std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little) != std.hash.Crc32.hash(body)) return error.Corrupt;
+            if (std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little) != std.hash.Crc32.hash(body)) return error.CorruptData;
             const count = std.mem.readInt(u16, bytes[6..8], .little);
 
             // Pass 1: validate everything and count the slots needed. Nothing is changed.
@@ -745,18 +745,18 @@ pub fn Coordinator(comptime opts: types.Options) type {
             const rejected_pos = pos;
             var rejected_count: u16 = 0;
             if (version == 2) {
-                if (pos + 2 > body.len) return error.Corrupt;
+                if (pos + 2 > body.len) return error.CorruptData;
                 rejected_count = std.mem.readInt(u16, body[pos..][0..2], .little);
                 pos += 2;
                 for (0..rejected_count) |_| {
-                    if (pos >= body.len) return error.Corrupt;
+                    if (pos >= body.len) return error.CorruptData;
                     const len = body[pos];
                     pos += 1;
-                    if (len == 0 or len > types.max_transaction_id or pos + len > body.len) return error.Corrupt;
+                    if (len == 0 or len > types.max_transaction_id or pos + len > body.len) return error.CorruptData;
                     pos += len;
                 }
             }
-            if (pos != body.len) return error.Corrupt;
+            if (pos != body.len) return error.CorruptData;
             var free: usize = 0;
             for (&self.orders) |*o| {
                 if (o.state == .free) free += 1;

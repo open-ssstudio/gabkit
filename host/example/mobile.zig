@@ -152,15 +152,18 @@ const Game = struct {
             .dst = .{ .x = f.x, .y = f.y, .w = @min(f.w, 8 * @as(f32, @floatFromInt(game.typed))), .h = f.h },
             .tint = .{ .r = 240, .g = 200, .b = 90, .a = 255 },
         } };
-        _ = game.drawer.present(ctx.window, .{
-            .below_ui = &.{ rect, bar, typed },
+        const below = [_]gpu.World{ rect, bar, typed };
+        const drawn: gpu.Frame = .{
+            .below_ui = &below,
             .ui_commands = display.list.commands,
             .ui_mask_table = display.list.mask_table,
             .text = .{ .engine = game.text.apiEngine(), .uploads = game.text.takeUploads() },
-        }) catch |failure| switch (failure) {
+        };
+        _ = game.drawer.present(ctx.window, drawn) catch |failure| switch (failure) {
             error.SwapchainUnavailable => return,
             else => return failure,
         };
+        host.agent.captureFrame(ctx, &game.drawer, drawn);
         if (builtin.abi.isAndroid()) {
             if (!game.logged_first_frame) {
                 host.sdl.SDL_Log("GabKit first frame submitted");

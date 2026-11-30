@@ -740,6 +740,8 @@ pub fn Callbacks(comptime Game: type) type {
                 defer if (host.profiler.enabled) host.profiler.global.endFrame();
                 const frame_zone = host.profiler.zone("frame");
                 defer frame_zone.end();
+                // Live shader reload applies at this boundary even while the game is paused.
+                if (comptime host.shader_reload.enabled) host.shader_reload.boundary();
                 if (dev) |d| {
                     const dev_zone = host.profiler.zone("frame.devtools");
                     defer dev_zone.end();
@@ -2168,14 +2170,15 @@ test "devtools detaches after the game cleared ctx.dev and initializes again aft
     const ctx = &rig.state.ctx;
 
     const Game = struct {
-        fn give(_: u32) void {}
+        fn give(_: *@This(), _: u32) void {}
     };
+    var give_context: Game = .{};
     var dev: devtools.Dev = .{};
     var game: struct { count: u32 = 0 } = .{};
     for (0..2) |_| {
         game.count = 0;
         try dev.init(ctx.gpa, .{});
-        try dev.command("give", Game.give, .{});
+        try dev.command("give", Game.give, &give_context, .{});
         try dev.addTunables("g", &game);
         try dev.attach(ctx);
         try Rig.C.advance(&rig.state);
@@ -2219,7 +2222,7 @@ test "devtools app disables a failing panel once and profiles boundary allocatio
         var counted: usize = 0;
         var disable_logs: usize = 0;
 
-        fn touch() void {
+        fn touch(_: *@This()) void {
             const bytes = allocator.alloc(u8, 73) catch return;
             defer allocator.free(bytes);
             counted += 1;
@@ -2241,6 +2244,7 @@ test "devtools app disables a failing panel once and profiles boundary allocatio
     Probe.disable_logs = 0;
     Probe.counted = 0;
 
+    var probe: Probe = .{};
     var dev: devtools.Dev = .{};
     var settings: struct { count: u32 = 0 } = .{};
     try dev.init(rig.state.ctx.gpa, .{});
@@ -2253,7 +2257,7 @@ test "devtools app disables a failing panel once and profiles boundary allocatio
         try host.profiler.init(.{});
         rig.state.counting_gpa = .{ .backing = std.testing.allocator };
         Probe.allocator = rig.state.counting_gpa.allocator();
-        dev.onTouch(Probe.touch);
+        dev.onTouch(&probe, Probe.touch);
     }
     defer if (host.profiler.enabled) host.profiler.deinit();
     try Rig.C.advance(&rig.state);

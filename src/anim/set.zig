@@ -69,19 +69,19 @@ pub const SpriteSet = struct {
     event_names: []const Name,
     strings: []const u8,
 
-    pub const LoadError = error{ InvalidBlob, VersionMismatch, UnsupportedEndian };
+    pub const LoadError = error{ CorruptData, VersionMismatch, UnsupportedEndian };
 
     /// The immutable bytes must remain alive for the lifetime of the view.
     pub fn load(bytes: []const u8) LoadError!SpriteSet {
         if (builtin.target.cpu.arch.endian() != .little) return error.UnsupportedEndian;
-        if (@intFromPtr(bytes.ptr) % 4 != 0 or bytes.len < @sizeOf(Header)) return error.InvalidBlob;
+        if (@intFromPtr(bytes.ptr) % 4 != 0 or bytes.len < @sizeOf(Header)) return error.CorruptData;
         const header = std.mem.bytesAsValue(Header, bytes[0..@sizeOf(Header)]);
-        if (!std.mem.eql(u8, &header.magic, Header.signature)) return error.InvalidBlob;
+        if (!std.mem.eql(u8, &header.magic, Header.signature)) return error.CorruptData;
         if (header.version != Header.current_version) return error.VersionMismatch;
-        if (header.header_size != @sizeOf(Header) or header.total_size != bytes.len) return error.InvalidBlob;
+        if (header.header_size != @sizeOf(Header) or header.total_size != bytes.len) return error.CorruptData;
         const id_limit = std.math.maxInt(u16) + 1;
         if (header.pages == 0 or header.pages > id_limit or header.regions == 0 or header.regions > id_limit or
-            header.clips == 0 or header.clips > id_limit or header.event_names > id_limit) return error.InvalidBlob;
+            header.clips == 0 or header.clips > id_limit or header.event_names > id_limit) return error.CorruptData;
 
         var tail = bytes[@sizeOf(Header)..];
         const set: SpriteSet = .{
@@ -94,30 +94,30 @@ pub const SpriteSet = struct {
             .event_names = try take(Name, &tail, header.event_names),
             .strings = tail,
         };
-        if (set.strings.len != header.strings) return error.InvalidBlob;
+        if (set.strings.len != header.strings) return error.CorruptData;
         for (set.pages) |page| {
-            if (page.width == 0 or page.height == 0 or page.alpha > @backingInt(Alpha.straight)) return error.InvalidBlob;
+            if (page.width == 0 or page.height == 0 or page.alpha > @backingInt(Alpha.straight)) return error.CorruptData;
         }
         for (set.regions) |region| {
             if (region.page >= set.pages.len or region.w == 0 or region.h == 0 or region.reserved != 0 or
-                !std.math.isFinite(region.pivot_x) or !std.math.isFinite(region.pivot_y)) return error.InvalidBlob;
+                !std.math.isFinite(region.pivot_x) or !std.math.isFinite(region.pivot_y)) return error.CorruptData;
             const page = set.pages[region.page];
             if (@as(u32, region.x) + region.w > page.width or @as(u32, region.y) + region.h > page.height or
                 @as(u32, region.trim_x) + region.w > region.source_w or
-                @as(u32, region.trim_y) + region.h > region.source_h) return error.InvalidBlob;
+                @as(u32, region.trim_y) + region.h > region.source_h) return error.CorruptData;
         }
         var next_frame: usize = 0;
         var next_event: usize = 0;
         for (set.clips, 0..) |clip, id| {
             if (clip.id != id or clip.loop_mode > @backingInt(Loop.ping_pong) or clip.frame_count == 0 or
-                clip.first_frame != next_frame or clip.frame_count > set.frames.len - next_frame) return error.InvalidBlob;
+                clip.first_frame != next_frame or clip.frame_count > set.frames.len - next_frame) return error.CorruptData;
             var total: u64 = 0;
             var cycle_events: u64 = 0;
             for (set.frames[next_frame..][0..clip.frame_count], 0..) |frame, index| {
                 if (frame.duration_ms == 0 or frame.region >= set.regions.len or frame.first_event != next_event or
-                    frame.event_count > set.events.len - next_event) return error.InvalidBlob;
+                    frame.event_count > set.events.len - next_event) return error.CorruptData;
                 for (set.events[next_event..][0..frame.event_count]) |event| {
-                    if (event.frame != index or event.id >= set.event_names.len) return error.InvalidBlob;
+                    if (event.frame != index or event.id >= set.event_names.len) return error.CorruptData;
                 }
                 total += frame.duration_ms;
                 cycle_events += frame.event_count;
@@ -125,24 +125,24 @@ pub const SpriteSet = struct {
                     cycle_events += frame.event_count;
                 next_event += frame.event_count;
             }
-            if (total != clip.total_ms or cycle_events != clip.cycle_events) return error.InvalidBlob;
+            if (total != clip.total_ms or cycle_events != clip.cycle_events) return error.CorruptData;
             next_frame += clip.frame_count;
         }
-        if (next_frame != set.frames.len or next_event != set.events.len) return error.InvalidBlob;
+        if (next_frame != set.frames.len or next_event != set.events.len) return error.CorruptData;
         var next_name: usize = 0;
         for ([_][]const Name{ set.clip_names, set.event_names }) |names| {
             for (names) |name| {
                 if (name.offset != next_name or name.len == 0 or name.len > set.strings.len - next_name or
-                    !std.unicode.utf8ValidateSlice(set.strings[next_name..][0..name.len])) return error.InvalidBlob;
+                    !std.unicode.utf8ValidateSlice(set.strings[next_name..][0..name.len])) return error.CorruptData;
                 next_name += name.len;
             }
         }
-        if (next_name != set.strings.len) return error.InvalidBlob;
+        if (next_name != set.strings.len) return error.CorruptData;
         return set;
     }
 
     fn take(comptime T: type, tail: *[]const u8, count: u32) LoadError![]const T {
-        if (count > tail.len / @sizeOf(T)) return error.InvalidBlob;
+        if (count > tail.len / @sizeOf(T)) return error.CorruptData;
         const len = @as(usize, count) * @sizeOf(T);
         const rows = std.mem.bytesAsSlice(T, @as([]align(@alignOf(T)) const u8, @alignCast(tail.*[0..len])));
         tail.* = tail.*[len..];

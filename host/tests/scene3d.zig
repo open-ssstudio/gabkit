@@ -311,7 +311,7 @@ test "a mesh whose texture cannot be found draws with the default texture" {
         try testing.expect(red(rig.px(64, 64)));
     }
     // Garbage is an error, not a crash.
-    try testing.expectError(error.Truncated, rig.drawer.loadMesh("not a mesh", null));
+    try testing.expectError(error.CorruptData, rig.drawer.loadMesh("not a mesh", null));
 }
 
 test "a frame without a scene3d layer builds no 3D pipeline and no depth target" {

@@ -193,6 +193,8 @@ pub const EnsureFn = hook.EnsureFn;
 
 /// A scene's per-effect record `accept` writes and `draw` reads back: the renderer keeps the bytes for the frame (16-byte aligned, a multiple of 16).
 pub const PayloadWriter = hook.PayloadWriter;
+pub const Error = hook.Error;
+pub const AcceptError = hook.AcceptError;
 
 /// The first record of `bytes` as a `T` (what one `PayloadWriter.put` of a `T` wrote).
 pub const payloadAs = hook.payloadAs;
@@ -203,7 +205,7 @@ pub const VTable = struct {
     /// `settings` is the pointer of `SceneEffect.settings`, valid for this call only.
     /// A debug-only check compares `tag` with `SceneEffect.tag` (`typeTag` of the settings type) before the call.
     tag: usize,
-    accept: *const fn (owner: *anyopaque, settings: *const anyopaque, scene: *const SceneParams, out: PayloadWriter) anyerror!?Needs,
+    accept: *const fn (owner: *anyopaque, settings: *const anyopaque, scene: *const SceneParams, out: PayloadWriter) hook.AcceptError!?Needs,
     /// At the frame boundary, once per owner for each frame that has an accepted effect of it (and from `Drawer.prepareSceneEffect`):
     /// create the GPU objects for `EnsureParams.formats`. Runs inside `Boundary`, so creation is allowed.
     ensure: EnsureFn,

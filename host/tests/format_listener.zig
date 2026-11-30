@@ -42,7 +42,7 @@ const Spy = struct {
     add_other: ?*Spy = null,
     add_error: ?anyerror = null,
 
-    fn notify(owner: *anyopaque, p: *const hook.FormatChange) anyerror!void {
+    fn notify(owner: *anyopaque, p: *const hook.FormatChange) hook.Error!void {
         const self: *Spy = @ptrCast(@alignCast(owner));
         if (self.calls < self.log.len) self.log[self.calls] = p.*;
         self.calls += 1;
@@ -58,7 +58,7 @@ const Spy = struct {
             };
             if (self.remove_self) drawer.removeFormatListener(self);
         }
-        if (self.fail) return error.Injected;
+        if (self.fail) return error.EffectFailed;
     }
 
     fn listener(self: *Spy) hook.FormatListener {
@@ -416,10 +416,10 @@ test "a post config set from a draw callback (the frame records) is not told ins
         calls_at_set: u32 = 0,
         recording: bool = false,
 
-        fn reserve(owner: *anyopaque) anyerror!void {
+        fn reserve(owner: *anyopaque) hook.Error!void {
             _ = owner;
         }
-        fn prepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, mask: u32) anyerror!void {
+        fn prepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, mask: u32) hook.Error!void {
             _ = owner;
             _ = cmd;
             _ = mask;
@@ -428,7 +428,7 @@ test "a post config set from a draw callback (the frame records) is not told ins
             _ = owner;
             _ = submitted;
         }
-        fn draw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+        fn draw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) hook.Error!u32 {
             _ = cmd;
             _ = pass;
             _ = layer;
@@ -437,7 +437,7 @@ test "a post config set from a draw callback (the frame records) is not told ins
             if (!self.fire) return 0;
             self.fire = false;
             self.recording = gpu.Guard.frame_recording;
-            try self.drawer.setPostConfig(.{ .quality = .medium, .hdr = true });
+            self.drawer.setPostConfig(.{ .quality = .medium, .hdr = true }) catch |err| return hook.narrow(err);
             self.calls_at_set = self.spy.calls;
             return 0;
         }
