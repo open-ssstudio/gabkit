@@ -2561,6 +2561,10 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
 (`-Dprofiler` off) have none of this.
 
 - **Opening.** `profiler.init` (or the first frame) opens the calling thread's events, so it must be the frame thread.
+  **One sampling thread:** the thread that opened the counters is the only one that samples them (`frameBegin`,
+  `frameEnd`, `scopeBegin`, `scopeEnd` in `src/hw_counters.zig`; a signal handler on that thread is fine). The events
+  count that thread, the rseq guard uses that thread's rseq area, and the frame and scope state is unsynchronised, so a
+  call from any other thread gets no data (`N/A`) and asserts in Debug.
   A failure (EACCES, a VM with no PMU, `perf_event_paranoid` above 2) logs one `gk_hw` line with the reason and the fix and
   the app runs on. Desktop Linux needs `kernel.perf_event_paranoid <= 2` (`sudo sysctl kernel.perf_event_paranoid=2`).
   Android release phones deny `perf_event_open` to apps; a development phone may need `setprop security.perf_harden 0` as
@@ -2575,10 +2579,15 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   the other core type in between would run an index its new core lacks, which raises a general protection fault
   (SIGSEGV; it crashed a test within seconds). On a hybrid CPU every `rdpmc` therefore runs inside an **rseq critical
   section** (`src/hw_rseq.c`): the section reads the page's index and capability and executes `rdpmc`, and the kernel
-  aborts it when the thread is preempted or migrated inside it, so the sample retries instead of faulting. The
-  thread's rseq area is glibc's (`__rseq_offset`) or, when libc has none, one the profiler registers itself; if the
-  thread has neither (no rseq, or the kernel refuses), a hybrid CPU reads frames with `read` and scopes show time
-  only. A single-PMU CPU cannot change core type and reads the page directly. A migration is caught by the page's
+  aborts it when the thread is preempted, migrated or receives a signal inside it, so the sample retries instead of
+  faulting. The guard is used whenever the machine lists more than one core PMU, even when only one of them opened. The
+  thread's rseq area is glibc's (`__rseq_offset`, used whenever `__rseq_size` is at least 16: since glibc 2.40 that is
+  the kernel's feature size, 20, 28 or 33, not the 32-byte struct, and the guard touches only the first 16 bytes) or,
+  when libc registered none, one the profiler registers itself. That own area is unregistered by `close` on the
+  opening thread; a `close` on another thread cannot unregister it, and it is then never registered again, so two
+  threads never share it. If the thread has no usable area (no rseq, the kernel refuses, or the own area is still held),
+  a hybrid CPU reads frames with `read` and scopes show time only. The `gk_hw` log line says which area is in use. A
+  single-PMU CPU cannot change core type and reads the page directly. A migration is caught by the page's
   seqlock too, so a counter read on another core is never kept.
   If the kernel rejects every extended type the profiler retries with the generic types (one PMU): then a thread counts
   only while it runs on the cluster the kernel assigns to them, so on a big.LITTLE chip frames that ran on the other clusters have
@@ -2618,10 +2627,11 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   frame costs about 0.2 us and each scope about 0.18 us (24 scopes add 4.6 us); on an E-core about 0.3 us and 0.25 us
   (24 scopes add 6.4 us). That is one pass over every page of every PMU per sample, one `rdtsc`, and on a hybrid CPU one
   rseq-guarded call per live counter; a pass restarts only when a page changes under it, and the guard aborts a read
-  only when the thread is preempted or moved inside it (none in a pinned run; 33 thousand in 877 million back-to-back samples while another thread moved the thread between core types every few microseconds).
+  only when the thread is preempted, moved or signalled inside it (none in a pinned run; 33 thousand in 877 million back-to-back samples while another thread moved the thread between core types every few microseconds).
   Without `rdpmc` frames read each group with `read` (about 6 syscalls per frame on a hybrid CPU) and scopes show time
   only; a failed or short `read` marks that group's events stale, and any interval with a stale end reads `N/A` for
-  them. Each `rdpmc` read re-checks the page's user-access flag, index and width inside the kernel's seqlock and skips
+  them, on every PMU (a PMU whose reads all failed cannot show whether the thread ran on it). A PMU whose group 0 time
+  is not exact at either end is inexact as a whole: no group of it is scaled. Each `rdpmc` read re-checks the page's user-access flag, index and width inside the kernel's seqlock and skips
   the instruction when access was withdrawn. Writing 0 to `/sys/devices/cpu*/rdpmc` while counters are open can still
   fault a read that is already past the check (SIGSEGV); that is accepted for a development profiler. Per-scope counters
   need x86-64 `rdpmc`: other CPUs and OSes read frames only.

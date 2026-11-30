@@ -6,7 +6,10 @@
 
 // perf_event_mmap_page: index at 12, capabilities at 40 with cap_user_rdpmc as bit 2 (hw_counters.zig asserts all three).
 // uint32_t gk_hw_rdpmc_guarded(page rdi, rseq_cs slot rsi, rseq_cs descriptor rdx, out rcx):
-// 0 read into *out, 1 nothing to read, 2 aborted or moved to another CPU.
+// 0 read into *out, 1 nothing to read, 2 aborted (preempted, migrated or signalled inside the section).
+// The arming store is the last instruction before gk_hw_rseq_start: an event right after it has the instruction pointer
+// inside the section and aborts it, and one before it finds rseq_cs unarmed (the whole section then runs on one CPU).
+// So there is no cpu_id_start compare.
 __asm__(
     ".pushsection .text.gk_hw_rseq,\"ax\",@progbits\n"
     ".globl gk_hw_rdpmc_guarded\n"
@@ -20,11 +23,8 @@ __asm__(
     ".hidden gk_hw_rseq_abort\n"
     "gk_hw_rdpmc_guarded:\n"
     "    movq %rcx, %r8\n"
-    "    movl -8(%rsi), %r9d\n"          // cpu_id_start before arming
     "    movq %rdx, (%rsi)\n"            // arm: rseq->rseq_cs = descriptor
     "gk_hw_rseq_start:\n"
-    "    cmpl %r9d, -8(%rsi)\n"          // a preemption before here cleared the arming without an abort: a moved CPU shows
-    "    jne .Lgk_hw_moved\n"
     "    movl 12(%rdi), %ecx\n"          // page->index
     "    testl %ecx, %ecx\n"
     "    jz .Lgk_hw_none\n"
@@ -43,7 +43,6 @@ __asm__(
     "    ret\n"
     "    .long 0x53053053\n"             // the rseq signature must precede the abort address
     "gk_hw_rseq_abort:\n"
-    ".Lgk_hw_moved:\n"
     "    movq $0, (%rsi)\n"
     "    movl $2, %eax\n"
     "    ret\n"

@@ -8,6 +8,11 @@
 //! inside an rseq critical section (`hw_rseq.c`): a thread that moves to another core type cannot execute
 //! an index the new core lacks, which would fault. A group that the PMU cannot keep scheduled (E-cores have fewer counters) is
 //! multiplexed by the kernel; its deltas are scaled by the time the pinned group ran over the time that group ran.
+//!
+//! One sampling thread: the thread that calls `open` is the only one that may call `frameBegin`, `frameEnd`,
+//! `scopeBegin` and `scopeEnd` (a signal handler on it included). The events count that thread, the rseq guard uses
+//! that thread's rseq area, and the frame and scope state is unsynchronised. A call from another thread gets no data
+//! (N/A) and trips a debug assert.
 const std = @import("std");
 const builtin = @import("builtin");
 const topology = @import("cache_topology.zig");
@@ -181,8 +186,25 @@ var state: State = .closed;
 var pmus: [max_pmus]Pmu = undefined;
 var n_pmu: usize = 0;
 var rdpmc_ok = false;
-/// Every `rdpmc` goes through the rseq guard: more than one PMU, so a thread can move between core types.
+/// Every `rdpmc` goes through the rseq guard: the machine has more than one core PMU, so a thread can move between core types.
 var guarded = false;
+/// Which rseq area the guard uses (for the log line).
+const RseqSource = enum { libc, own };
+/// The thread pointer of the thread that called `open`: the address of a thread-local, unique among live threads.
+var owner_thread: usize = 0;
+threadlocal var thread_anchor: u8 = 0;
+
+fn currentThread() usize {
+    return @intFromPtr(&thread_anchor);
+}
+
+/// True on the thread that opened the counters. Any other thread gets no data; in Debug that is a caller bug and asserts
+/// (tests call from another thread on purpose). Release keeps the check: correctness never rests on the assert.
+inline fn onOwnerThread() bool {
+    const ok = owner_thread == currentThread();
+    if (comptime builtin.mode == .debug and !builtin.is_test) std.debug.assert(ok);
+    return ok;
+}
 var partial_mask: u16 = 0;
 var avail_mask: u16 = 0;
 var reason_buf: [320]u8 = undefined;
@@ -235,6 +257,7 @@ fn fail(comptime fmt: []const u8, args: anytype) void {
 /// Opens the calling thread's counters once; the thread that calls it is the one that is counted. Never fails the app.
 pub fn open() void {
     if (state != .closed) return;
+    owner_thread = currentThread();
     if (comptime !is_linux) return fail("not implemented on this OS (Linux and Android only)", .{});
     openLinux();
 }
@@ -394,10 +417,14 @@ fn openLinux() void {
     rdpmc_ok = user_rdpmc;
     guarded = false;
     var no_rseq = false;
-    if (rdpmc_ok and n_pmu > 1) {
-        // A hybrid CPU: the thread can move to a core type that lacks the counter index it just read.
-        guarded = rseqSetup();
-        if (!guarded) {
+    var rseq_source: RseqSource = .libc;
+    // More than one core PMU on the machine (`found`, not how many opened: with one PMU opened, or the generic types,
+    // the thread still runs on both core types) can move the thread to a core type that lacks the index it just read.
+    if (rdpmc_ok and found > 1) {
+        if (rseqSetup(true)) |src| {
+            guarded = true;
+            rseq_source = src;
+        } else {
             rdpmc_ok = false;
             no_rseq = true;
         }
@@ -418,7 +445,7 @@ fn openLinux() void {
     // Prime the times (and the last readings) so the first frame scales from a real window.
     var scratch: Sample = .{};
     sampleRead(&scratch);
-    log.info("hardware counters: {d} PMU{s}, {s}", .{ n_pmu, if (n_pmu == 1) "" else "s (hybrid CPU)", if (rdpmc_ok) (if (guarded) "rdpmc (rseq guarded)" else "rdpmc") else if (no_rseq) "read() per frame, no per-scope counters (hybrid CPU without rseq)" else "read() per frame, no per-scope counters" });
+    log.info("hardware counters: {d} PMU{s}, {s}", .{ n_pmu, if (n_pmu == 1) "" else "s (hybrid CPU)", if (rdpmc_ok) (if (!guarded) "rdpmc" else if (rseq_source == .libc) "rdpmc (rseq guarded, glibc rseq area)" else "rdpmc (rseq guarded, own rseq area)") else if (no_rseq) "read() per frame, no per-scope counters (hybrid CPU without rseq)" else "read() per frame, no per-scope counters" });
 }
 
 fn failOpen(err: linux.E) void {
@@ -463,13 +490,14 @@ inline fn rdpmc(counter: u32) u64 {
 // rseq guard. A hybrid CPU's core types have different counter sets (this machine: 8 general counters on a P-core, 6 on an
 // E-core), so `rdpmc` of an index that the page showed on one core type raises #GP (SIGSEGV) when the thread has moved to the
 // other type in between. The read of the page's index and the `rdpmc` run inside one rseq critical section: the kernel
-// aborts the section when the thread is preempted or migrated in it, so the instruction never runs on another core than
+// aborts the section when the thread is preempted, migrated or signalled in it, so the instruction never runs on another core than
 // the one whose index was read. The only instruction in the section that can fault is that `rdpmc`.
 //
-// A preemption between arming `rseq_cs` and the first instruction of the section clears the arming without an abort, so
-// the first instruction compares `cpu_id_start` (which the kernel rewrites on a migration) with the value read before arming.
+// The arming store is the last instruction before the section's start address, so a preemption, migration or signal
+// right after it finds the instruction pointer inside the section and aborts it; one before it finds `rseq_cs` unarmed and
+// the index is then read on whatever CPU the section runs on. No `cpu_id_start` check is needed, and there is none.
 // The section has no stores, so an abort needs no cleanup. Status: 0 read, 1 nothing to read (no counter or no user access
-// now: the page changed, the caller's lock check retries), 2 aborted or moved.
+// now: the page changed, the caller's lock check retries), 2 aborted.
 const rseq_sig: u32 = 0x53053053;
 const RseqCs = extern struct { version: u32 = 0, flags: u32 = 0, start_ip: u64 = 0, post_commit_offset: u64 = 0, abort_ip: u64 = 0 };
 const RseqArea = extern struct { cpu_id_start: u32 = 0, cpu_id: u32 = 0, rseq_cs: u64 = 0, flags: u32 = 0, node_id: u32 = 0, mm_cid: u32 = 0, pad: u32 = 0 };
@@ -499,8 +527,10 @@ var rseq_cs: RseqCs align(32) = .{};
 /// The opening thread's `rseq_cs` field (its rseq area + 8), once the guard is set up.
 var rseq_slot: ?*volatile u64 = null;
 var rseq_own: RseqArea align(32) = .{};
+/// The kernel may still write `rseq_own` for the thread that registered it. Stays true when the unregister failed (a
+/// `close` on another thread), and then the area is never registered again: two threads must never share one area.
 var rseq_own_registered = false;
-/// Critical sections that were aborted or moved (a thread migration or preemption inside a read).
+/// Critical sections that were aborted (a preemption, migration or signal inside a read).
 var rseq_aborts: u64 = 0;
 
 pub fn rseqAborts() u64 {
@@ -508,6 +538,14 @@ pub fn rseqAborts() u64 {
 }
 
 // glibc 2.35+ registers an rseq area for every thread and exports where it is.
+/// Whether glibc's exported rseq area can carry the guard. `__rseq_size` is 0 when glibc did not register one. Since
+/// glibc 2.40 it is the kernel's rseq feature size, not the 32-byte struct: 20 on the original ABI, 28 or 33 on newer
+/// kernels (33 here), while 2.35-2.39 export 32. The guard uses only `cpu_id_start`, `cpu_id` and `rseq_cs` (bytes
+/// 0-16), so any registered size from 16 up works.
+fn libcRseqUsable(size: u32, offset: isize) bool {
+    return size >= @offsetOf(RseqArea, "rseq_cs") + @sizeOf(u64) and offset != 0;
+}
+
 const libc_rseq_offset = if (builtin.link_libc and rdpmc_possible and !builtin.abi.isAndroid()) @extern(?*const isize, .{ .name = "__rseq_offset", .linkage = .weak }) else null;
 const libc_rseq_size = if (builtin.link_libc and rdpmc_possible and !builtin.abi.isAndroid()) @extern(?*const u32, .{ .name = "__rseq_size", .linkage = .weak }) else null;
 
@@ -517,22 +555,26 @@ fn currentCpu() ?u32 {
     return cpu;
 }
 
-/// Finds or registers the calling thread's rseq area and arms the guard. False when the thread has none.
-fn rseqSetup() bool {
-    if (comptime !rdpmc_possible) return false;
+/// Finds glibc's rseq area for the calling thread (when `use_libc`) or registers its own, and arms the guard. Null when
+/// the thread has none, or when the own area is still registered to another thread.
+fn rseqSetup(use_libc: bool) ?RseqSource {
+    if (comptime !rdpmc_possible) return null;
     var area: usize = 0;
-    if (rseq_own_registered) {
-        area = @intFromPtr(&rseq_own);
-    } else if (libc_rseq_offset != null and libc_rseq_size != null and libc_rseq_size.?.* >= @sizeOf(RseqArea) and libc_rseq_offset.?.* != 0) {
+    var source: RseqSource = .libc;
+    if (use_libc and libc_rseq_offset != null and libc_rseq_size != null and libcRseqUsable(libc_rseq_size.?.*, libc_rseq_offset.?.*)) {
         area = @bitCast(@as(isize, @bitCast(gk_hw_thread_pointer())) +% libc_rseq_offset.?.*);
+    } else if (rseq_own_registered) {
+        // A registration that could not be undone (`close` ran on another thread): never reuse or re-register it.
+        return null;
     } else {
         rseq_own = .{ .cpu_id = std.math.maxInt(u32) };
         const rc = linux.syscall4(.rseq, @intFromPtr(&rseq_own), @sizeOf(RseqArea), 0, rseq_sig);
-        if (linux.errno(rc) != .SUCCESS) return false;
+        if (linux.errno(rc) != .SUCCESS) return null;
         rseq_own_registered = true;
         area = @intFromPtr(&rseq_own);
+        source = .own;
     }
-    if (area == 0 or area % 32 != 0) return false;
+    if (area == 0 or area % 32 != 0) return null;
     // The area must be live for this thread: the kernel has written the CPU it runs on.
     const cpu_id: *volatile u32 = @ptrFromInt(area + @offsetOf(RseqArea, "cpu_id"));
     var live = false;
@@ -543,23 +585,24 @@ fn rseqSetup() bool {
             break;
         }
     }
-    if (!live) return false;
+    if (!live) return null;
     rseq_cs = .{
         .start_ip = @intFromPtr(&gk_hw_rseq_start),
         .post_commit_offset = @intFromPtr(&gk_hw_rseq_end) - @intFromPtr(&gk_hw_rseq_start),
         .abort_ip = @intFromPtr(&gk_hw_rseq_abort),
     };
     rseq_slot = @ptrFromInt(area + @offsetOf(RseqArea, "rseq_cs"));
-    return true;
+    return source;
 }
 
 fn rseqTeardown() void {
     rseq_slot = null;
     if (comptime !rdpmc_possible) return;
     if (rseq_own_registered) {
-        // Only the registering thread can unregister; from another thread this fails and the area stays registered.
-        _ = linux.syscall4(.rseq, @intFromPtr(&rseq_own), @sizeOf(RseqArea), 1, rseq_sig);
-        rseq_own_registered = false;
+        // Only the registering thread can unregister; from another thread this fails, the area stays registered to that
+        // thread, and `rseq_own_registered` stays true so `rseqSetup` never hands the area to a second thread.
+        const rc = linux.syscall4(.rseq, @intFromPtr(&rseq_own), @sizeOf(RseqArea), 1, rseq_sig);
+        if (linux.errno(rc) == .SUCCESS) rseq_own_registered = false;
     }
 }
 
@@ -740,7 +783,11 @@ pub fn delta(a: *const Sample, b: *const Sample) Delta {
     var ran_any = false;
     for (pmus[0..n_pmu], 0..) |*p, i| {
         const stale = a.stale[i] | b.stale[i];
-        const exact = a.exact[i] & b.exact[i];
+        // A failed read hides whether the PMU ran, so its events are incomplete whether or not anything else moved.
+        out.mask &= ~stale;
+        // Group 0's time is the scale reference: when it is not exact, no group of the PMU can be scaled.
+        const both_exact = a.exact[i] & b.exact[i];
+        const exact: u8 = if (both_exact & 1 != 0) both_exact else 0;
         var ok = p.opened & ~stale;
         var run: [group_count]u64 = undefined;
         var ran = false;
@@ -794,7 +841,7 @@ pub fn delta(a: *const Sample, b: *const Sample) Delta {
 
 /// Start of a frame on the frame thread: resets the scope stack and takes the baseline.
 pub fn frameBegin() void {
-    if (state != .open) return;
+    if (state != .open or !onOwnerThread()) return;
     stack_depth = 0;
     frame_gen +%= 1;
     sampleFrame(&frame_base);
@@ -802,7 +849,7 @@ pub fn frameBegin() void {
 
 /// End of the frame: the counts since `frameBegin`, or null when nothing was counted.
 pub fn frameEnd() ?Delta {
-    if (state != .open) return null;
+    if (state != .open or !onOwnerThread()) return null;
     var now: Sample = undefined;
     sampleFrame(&now);
     const d = delta(&frame_base, &now);
@@ -822,7 +869,7 @@ pub const Slot = struct { index: u8 = 0, gen: u16 = 0 };
 /// Per-scope counting needs rdpmc: a `read` syscall per scope would cost more than the scope.
 pub inline fn scopeBegin() Slot {
     if (comptime !rdpmc_possible) return .{};
-    if (state != .open or !rdpmc_ok or stack_depth == max_depth) return .{};
+    if (state != .open or !rdpmc_ok or stack_depth == max_depth or !onOwnerThread()) return .{};
     sampleRdpmc(&stack[stack_depth]);
     stack_depth += 1;
     return .{ .index = @intCast(stack_depth), .gen = frame_gen };
@@ -830,7 +877,7 @@ pub inline fn scopeBegin() Slot {
 
 pub inline fn scopeEnd(slot: Slot) ?Delta {
     if (comptime !rdpmc_possible) return null;
-    if (slot.index == 0 or slot.gen != frame_gen or slot.index > stack_depth) return null;
+    if (slot.index == 0 or slot.gen != frame_gen or slot.index > stack_depth or !onOwnerThread()) return null;
     var now: Sample = undefined;
     sampleRdpmc(&now);
     stack_depth = slot.index - 1;
@@ -1232,4 +1279,125 @@ test "Arm core PMU names" {
     try std.testing.expect(isArmPmuName("armv9_cortex_a720"));
     try std.testing.expect(!isArmPmuName("cpu_core"));
     try std.testing.expect(!isArmPmuName("breakpoint"));
+}
+
+test "glibc's rseq area is accepted at every registered size the guard can use" {
+    // glibc 2.40+ exports the kernel feature size: 20 (original ABI), 28, 33 (this machine); 2.35-2.39 export 32.
+    for ([_]u32{ 16, 20, 28, 32, 33 }) |size| try std.testing.expect(libcRseqUsable(size, -160));
+    // 0: glibc registered nothing. Below 16 the `rseq_cs` field is not covered.
+    try std.testing.expect(!libcRseqUsable(0, -160));
+    try std.testing.expect(!libcRseqUsable(12, -160));
+    try std.testing.expect(!libcRseqUsable(32, 0));
+}
+
+test "a PMU whose every group read failed clears its events even when it looks idle" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    testPmu();
+    pmus[1] = pmus[0];
+    n_pmu = 2;
+    var a = exactSample();
+    var b = a;
+    // The thread ran 1000 ns on PMU 0 (500 cycles) and 1000 ns on PMU 1 (700 cycles), but PMU 1's group reads failed at
+    // the end. Reporting 500 as complete would be wrong (the true total is 1200): unavailable.
+    b.running[0] = .{ 1000, 1000, 1000 };
+    b.v[0][test_cycles] = 500;
+    b.running[1] = .{ 1000, 1000, 1000 };
+    b.v[1][test_cycles] = 700;
+    b.stale[1] = all_events;
+    var d = delta(&a, &b);
+    try std.testing.expectEqual(@as(u16, 0), d.mask);
+    // The same when the failed sample repeats the last good reading, so PMU 1 looks as if it never ran.
+    b.running[1] = @splat(0);
+    b.v[1] = @splat(0);
+    d = delta(&a, &b);
+    try std.testing.expectEqual(@as(u16, 0), d.mask);
+    // Only group 2 of PMU 1 failed: the other groups still add up.
+    b.stale[1] = group_bits[2];
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~group_bits[2], d.mask);
+    try std.testing.expectEqual(@as(u64, 500), d.counts[test_cycles]);
+}
+
+test "a group 0 time that is not exact makes the whole PMU inexact, so nothing is scaled to it" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    testPmu();
+    var a = exactSample();
+    var b = exactSample();
+    // Group 1 ran half of group 0's page time, but group 0's page had no cap_user_time at the first sample.
+    a.exact[0] = all_groups & ~@as(u8, 1);
+    b.running[0] = .{ 1000, 500, 1000 };
+    b.v[0][test_cycles] = 100;
+    b.v[0][test_ref] = 30;
+    var d = delta(&a, &b);
+    try std.testing.expectEqual(all_events, d.mask);
+    try std.testing.expectEqual(@as(u64, 30), d.counts[test_ref]);
+    // A leader off its counter is then unavailable, as in any inexact interval.
+    b.off[0] = 0b010;
+    d = delta(&a, &b);
+    try std.testing.expectEqual(all_events & ~group_bits[1], d.mask);
+}
+
+test "a thread other than the one that opened the counters gets no data and leaves the frame alone" {
+    if (!is_linux) return error.SkipZigTest;
+    open();
+    defer close();
+    if (status() != .open) return error.SkipZigTest;
+    frameBegin();
+    const owner_slot = scopeBegin();
+    const gen = frame_gen;
+    const depth = stack_depth;
+    const Other = struct {
+        fn run(slot: Slot, frame: *?Delta, scope: *?Delta, begun: *Slot) void {
+            scope.* = scopeEnd(slot);
+            begun.* = scopeBegin();
+            frameBegin();
+            frame.* = frameEnd();
+        }
+    };
+    var frame: ?Delta = .{};
+    var scope: ?Delta = .{};
+    var begun: Slot = .{ .index = 99 };
+    const t = try std.Thread.spawn(.{}, Other.run, .{ owner_slot, &frame, &scope, &begun });
+    t.join();
+    try std.testing.expect(frame == null);
+    try std.testing.expect(scope == null);
+    try std.testing.expectEqual(@as(u8, 0), begun.index);
+    try std.testing.expectEqual(gen, frame_gen);
+    try std.testing.expectEqual(depth, stack_depth);
+    // The opening thread still counts its frame.
+    var x: u64 = 1;
+    for (0..2_000_000) |i| x = x *% 6364136223846793005 +% i;
+    std.mem.doNotOptimizeAway(x);
+    if (owner_slot.index != 0) _ = scopeEnd(owner_slot);
+    const own = frameEnd() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(own.has(.cycles, .instructions));
+}
+
+test "an own rseq area that another thread failed to unregister is never registered again" {
+    if (comptime !rdpmc_possible) return error.SkipZigTest;
+    defer {
+        rseq_own_registered = false;
+        rseq_slot = null;
+    }
+    // The area is registered to some other thread (the opener); `close` runs on this test's helper thread, whose
+    // unregister the kernel refuses because the area is not its own.
+    rseq_own_registered = true;
+    const t = try std.Thread.spawn(.{}, rseqTeardown, .{});
+    t.join();
+    try std.testing.expect(rseq_own_registered);
+    // The next setup returns before registering (a registration would first reset `rseq_own`) and arms no slot.
+    rseq_own.cpu_id = 1234;
+    try std.testing.expectEqual(@as(?RseqSource, null), rseqSetup(false));
+    try std.testing.expectEqual(@as(u32, 1234), rseq_own.cpu_id);
+    try std.testing.expect(rseq_slot == null);
 }
