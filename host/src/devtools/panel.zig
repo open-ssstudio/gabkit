@@ -1050,7 +1050,7 @@ pub const Panel = struct {
                         p.held = true;
                         switch (hit.part) {
                             .title, .edge => return true,
-                            .body => if (host.profiler.enabled and hit.window == profiler_at and p.profile.clickGraph(v.x, v.y)) {
+                            .body => if (host.profiler.enabled and hit.window == profiler_at and p.profile.click(v.x, v.y)) {
                                 p.graph_held = true;
                                 return true;
                             },
@@ -1307,9 +1307,11 @@ pub const Panel = struct {
                 },
                 .profiler => {
                     const inner = @max(80, r.w - 2 * pad);
-                    if (resized) try p.setRect(ids.profile, pad, pad, inner, null);
+                    const tall = @max(0, r.h - 2 * pad);
+                    if (resized) try p.setRect(ids.profile, pad, pad, inner, tall);
                     p.profile.origin = .{ r.x + pad, r.y + pad };
                     p.profile.width = inner;
+                    p.profile.height = tall;
                 },
                 .world => {},
                 .console => if (resized) {
@@ -1466,6 +1468,9 @@ pub const Panel = struct {
     }
 
     pub fn update(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !void {
+        const update_zone = host.profiler.zone("devtools.update");
+        var update_open = true;
+        errdefer if (update_open) update_zone.end();
         try p.resizeTarget(ctx);
         const shell = dev.panel_open and !dev.panel_disabled;
         const quick = dev.console_open and !shell and !dev.panel_disabled;
@@ -1519,16 +1524,25 @@ pub const Panel = struct {
         try p.log_search.step(dt);
         try p.drain(dev, ctx);
 
-        // The plots are pooled sprites in the Profiler's body: under the windows in front of it, clipped by its body.
-        // Rewriting them re-lays out and re-renders the dev UI, so the tab draws only when what it shows changed, and a
-        // newer frame at most four times a second of real time.
+        // A Profiler draw rewrites its labels and plots, and the dev UI renders again: the tab draws only when what it
+        // shows changed, and a newer frame at most every `follow_interval_ns` of real time.
         if (host.profiler.enabled and p.set.open(profiler_at) and p.set.bodyVisible(profiler_at)) {
             var status: [max_text]u8 = undefined;
             if (p.profile.captureMessage(&status)) |message| try p.say(message);
-            if (p.profile.due(host.profiler.nowNs())) try p.profile.draw(&p.screen);
+            if (p.profile.due(host.profiler.nowNs())) {
+                const draw_zone = host.profiler.zone("devtools.draw");
+                defer draw_zone.end();
+                try p.profile.draw(&p.screen);
+            }
         }
+        update_zone.end();
+        update_open = false;
+        const layout_zone = host.profiler.zone("devtools.layout");
         const display = try p.screen.collectPaint(false);
+        layout_zone.end();
         if (!p.painted or display.changed) {
+            const render_zone = host.profiler.zone("devtools.render");
+            defer render_zone.end();
             const layers = [_]gpu.Layer{.{ .ui = .{ .commands = display.list.commands, .paint_table = display.list.paint_table, .textures = p.textures } }};
             _ = try p.drawer.render(p.target, .{
                 .clear = transparent,

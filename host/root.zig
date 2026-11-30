@@ -167,6 +167,7 @@ test {
     _ = agent;
     if (devtools.enabled) {
         _ = @import("src/devtools/panel_test.zig");
+        _ = @import("src/devtools/call_tree.zig");
         _ = @import("src/devtools/agent_bridge.zig");
         _ = devtools.builtins;
     }
