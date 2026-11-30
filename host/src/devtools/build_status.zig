@@ -20,7 +20,8 @@ pub fn pathFromEnv() ?[]const u8 {
     if (comptime @import("builtin").os.tag == .windows) {
         const environ: std.process.Environ = .{ .block = .global };
         const wide = environ.getWindows(std.unicode.utf8ToUtf16LeStringLiteral(env_name)) orelse return null;
-        if (wide.len == 0) return null;
+        // A custom CreateProcess block can exceed the documented 32767-unit limit the buffer is sized for.
+        if (wide.len == 0 or wide.len > 32767) return null;
         return windows_path[0..std.unicode.wtf16LeToWtf8(&windows_path, wide)];
     }
     const path = std.mem.span(std.c.getenv(env_name) orelse return null);

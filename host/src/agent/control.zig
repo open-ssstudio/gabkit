@@ -1270,6 +1270,7 @@ fn logStd(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptim
     const scoped = std.log.scoped(scope);
     switch (level) {
         .warn => scoped.warn(fmt, args),
+        .debug => scoped.debug(fmt, args),
         else => scoped.info(fmt, args),
     }
 }
