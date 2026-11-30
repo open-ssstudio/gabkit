@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "DtExp",
+    .root = .{
+        .name = "DtExp",
+        .size = .{ .w = 16, .h = 22 },
+        .children = .{
+            .{ .name = "Right", .size = .{ .w = 16, .h = 16 }, .offset = .{ 0, 3 }, .sprite = .{ .tex = "icons.png", .region = .{ 96, 0, 16, 16 }, .tint = "dim" } },
+            .{ .name = "Down", .size = .{ .w = 16, .h = 16 }, .offset = .{ 0, 3 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 112, 0, 16, 16 }, .tint = "text" } },
+        },
+    },
+    .states = .{
+        .expander = .{
+            .collapsed = .{ .{ "Right", .visible, true }, .{ "Down", .visible, false } },
+            .expanded = .{ .{ "Right", .visible, false }, .{ "Down", .visible, true } },
+            .leaf = .{ .{ "Right", .visible, false }, .{ "Down", .visible, false } },
+        },
+    },
+}

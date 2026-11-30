@@ -21,12 +21,12 @@
         .{ .key_raw = .{ .code = 1073741882 } }, // F1
         .{ .call = .{ .name = "dt1.expect_surface", .args = "true false" } },
         .{ .shot = "panel.png" },
-        .{ .tap = .{ .x = 840, .y = 20 } }, // Profiler tab
+        .{ .tap = .{ .x = 758, .y = 64 } }, // Profiler tab
         .{ .wait_frames = 3 },
         .{ .tap = .{ .x = 880, .y = 190 } }, // Pin a recorded frame
         .{ .call = .{ .name = "dt1.expect_profile" } },
         .{ .shot = "profiler.png" },
-        .{ .tap = .{ .x = 500, .y = 96 } }, // Capture 120
+        .{ .tap = .{ .x = 670, .y = 93 } }, // Capture 120
         .{ .wait_frames = 122 },
         .{ .call = .{ .name = "dt1.expect_capture" } },
         .{ .key_raw = .{ .code = 1073741882 } },

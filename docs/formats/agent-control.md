@@ -141,6 +141,30 @@ Games opt into a `not_found` code for unknown live `call` names by setting `Agen
 for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
 `--gk-out`, parent directories are created) and replies `{"ok":true,"path":"<resolved path>"}`.
 
+### Dev tools `log` action and query
+
+A game with dev tools attached also registers the action `log` and the query `log` (`gk-ctl get log`). They read the
+structured console log the in-game drawer shows, so an agent and a person see the same entries. The query returns the
+newest 50 entries. The action takes optional JSON `args`:
+
+| Field | Meaning |
+|---|---|
+| `severity` | minimum severity: `info`, `warn` or `error` |
+| `category` | one of `tune`, `cmd`, `agent`, `game`, `engine`, `build` |
+| `search` | case-insensitive substring of the text or of the category name |
+| `after` | only entries with a larger `seq` (poll with the last `seq` seen) |
+| `limit` | newest matching entries to return, default 100, at most 256 |
+
+```sh
+gk-ctl call log --json '{"severity":"warn","limit":2}'
+```
+
+The reply is `{"ok":true,"log":{"total":N,"seen":{"info":N,"warn":N,"error":N},"entries":[...],"truncated":false}}`.
+Entries are oldest first: `{"seq":N,"t":ms,"severity":"warn","category":"tune","count":N,"text":"..."}`. `t` is
+milliseconds since SDL started (`SDL_GetTicks`), and `count` is greater than one when identical consecutive lines collapsed.
+`total` and `seen` count every line ever added, including ones the fixed-size ring (256 entries) dropped. `truncated` is true when the
+reply buffer held fewer entries than matched.
+
 ### Live commands
 
 | `cmd` | Request fields | Reply fields |

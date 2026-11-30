@@ -1,0 +1,24 @@
+// One console line: time, severity icon, category, text and a repeat count. The drawer sets the severity colours.
+.{
+    .kind = .component,
+    .name = "LogRow",
+    .root = .{
+        .name = "LogRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 16 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "input" } },
+            .{ .name = "Time", .size = .{ .w = 62, .h = 16 }, .offset = .{ 6, 0 }, .text = .{ .style = "small", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "faint" } },
+            .{ .name = "Icon", .size = .{ .w = 14, .h = 14 }, .offset = .{ 68, 1 }, .sprite = .{ .tex = "icons.png", .region = .{ 0, 0, 16, 16 }, .tint = "info" } },
+            .{ .name = "Cat", .size = .{ .w = 44, .h = 16 }, .offset = .{ 86, 0 }, .text = .{ .style = "small", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "dim" } },
+            .{ .name = "Msg", .size = .{ .w = .{ .parent = -184 }, .h = 16 }, .offset = .{ 132, 0 }, .clip = true, .text = .{ .style = "small", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "text" } },
+            .{ .name = "Count", .size = .{ .w = 42, .h = 16 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -10, 0 }, .text = .{ .style = "small", .str = "", .halign = .end, .valign = .center, .wrap = .none, .tint = "warn" } },
+        },
+    },
+    .states = .{
+        .severity = .{
+            .info = .{ .{ "Icon", .region, .{ 0, 48, 16, 16 } }, .{ "Icon", .tint, "info" }, .{ "Bg", .tint, "input" }, .{ "Msg", .tint, "text" } },
+            .warn = .{ .{ "Icon", .region, .{ 16, 48, 16, 16 } }, .{ "Icon", .tint, "warn" }, .{ "Bg", .tint, "warn_bg" }, .{ "Msg", .tint, "warn" } },
+            .fail = .{ .{ "Icon", .region, .{ 32, 48, 16, 16 } }, .{ "Icon", .tint, "err" }, .{ "Bg", .tint, "err_bg" }, .{ "Msg", .tint, "err" } },
+        },
+    },
+}

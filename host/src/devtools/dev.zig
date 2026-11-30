@@ -8,6 +8,8 @@ const Time = @import("../dev_time.zig").Time;
 const sdl = host.sdl;
 const Watch = @import("../file_watch.zig").Watch;
 pub const console = @import("console.zig");
+pub const logs = @import("log.zig");
+pub const dock_layout = @import("dock_layout.zig");
 pub const tune = @import("tune.zig");
 const overrides = @import("overrides.zig");
 
@@ -17,11 +19,31 @@ const io = std.Io.Threaded.global_single_threaded.io();
 fn dir() std.Io.Dir {
     return std.Io.Dir.cwd();
 }
+fn ticks() u64 {
+    return sdl.SDL_GetTicks();
+}
+
+/// Lines from `std.log` and SDL's log output reach the ring through here, from whatever thread logs them.
+var sink_inbox: logs.Inbox = .{};
+
+fn sinkLine(level: std.log.Level, scope: []const u8, text: []const u8) void {
+    const category: logs.Category = if (std.mem.eql(u8, scope, "tune")) .tune else if (std.mem.eql(u8, scope, "agent")) .agent else if (std.mem.eql(u8, scope, "build")) .build else if (std.mem.eql(u8, scope, "default") or std.mem.eql(u8, scope, "game")) .game else .engine;
+    const severity: logs.Severity = switch (level) {
+        .err => .@"error",
+        .warn => .warn,
+        else => .info,
+    };
+    sink_inbox.push(ticks(), severity, category, text);
+}
+
 const OverrideStorage = struct {
     allocator: std.mem.Allocator,
     cache: overrides.Cache = .{},
     bytes: [overrides.max_file_bytes]u8 = undefined,
 };
+
+/// What the toolbar's build slot shows. The host sets it with `Dev.setBuildStatus`.
+pub const BuildState = enum { none, building, ok, failed };
 
 pub const Options = struct {
     /// Includes built-ins. Override files stay limited to 64 KiB and live query replies to 56 KiB.
@@ -54,6 +76,19 @@ pub const Dev = if (enabled) struct {
     touch_callback: ?*const fn () void = null,
     panel_was_open: bool = false,
     time: Time = .init(0),
+    /// The shell's saved layout. Loaded from `devtools-layout.json` beside the overrides file on first use.
+    layout: dock_layout.Layout = .{},
+    layout_loaded: bool = false,
+    layout_dirty: bool = false,
+    /// The toolbar's quality choice: 0 Auto, 1 Low, 2 Medium, 3 High. The host applies it through `onQuality`.
+    quality_tier: u8 = 0,
+    quality_callback: ?*const fn (tier: u8) void = null,
+    build_number: u32 = 0,
+    build_state: BuildState = .none,
+    build_detail: [48]u8 = undefined,
+    build_detail_len: u8 = 0,
+    /// Bumped by every `setBuildStatus`, so the toolbar knows to rewrite its label.
+    build_revision: u32 = 0,
 
     /// Call before the first game registration. An attach without game rows initializes the default capacity.
     pub fn init(dev: *Dev, allocator: std.mem.Allocator, options: Options) !void {
@@ -99,6 +134,33 @@ pub const Dev = if (enabled) struct {
         dev.time = .init(ctx.origin);
         dev.path = ctx.tune_file orelse overrides.default_path;
         dev.explicit_path = ctx.tune_file != null;
+        dev.commands.ring.clock = ticks;
+        host.agent.control.log_sink = sinkLine;
+    }
+
+    fn layoutPath(dev: *const Dev, buffer: []u8) ?[]const u8 {
+        const folder = std.fs.path.dirname(dev.path) orelse "";
+        return std.fmt.bufPrint(buffer, "{s}{s}{s}", .{ folder, if (folder.len != 0) "/" else "", dock_layout.file_name }) catch null;
+    }
+
+    fn loadLayout(dev: *Dev) void {
+        dev.layout_loaded = true;
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const name = dev.layoutPath(&path) orelse return;
+        var bytes: [dock_layout.max_file_bytes]u8 = undefined;
+        const read = dir().readFile(io, name, &bytes) catch return;
+        dev.layout = dock_layout.Layout.parse(read);
+    }
+
+    fn saveLayout(dev: *Dev) void {
+        dev.layout_dirty = false;
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const name = dev.layoutPath(&path) orelse return;
+        var bytes: [dock_layout.max_file_bytes]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&bytes);
+        dev.layout.write(&w) catch return;
+        dir().writeFile(io, .{ .sub_path = name, .data = w.buffered() }) catch |err|
+            dev.commands.logAs(.warn, .tune, @errorName(err));
     }
 
     fn reload(dev: *Dev) void {
@@ -176,8 +238,49 @@ pub const Dev = if (enabled) struct {
         dev.commands.log(line);
     }
 
+    /// Writes to the console log with a severity and category. Host thread only.
+    pub fn logAs(dev: *Dev, severity: logs.Severity, category: logs.Category, line: []const u8) void {
+        dev.commands.logAs(severity, category, line);
+    }
+
+    /// Sets the toolbar's build slot: "build N ok", "build N running", or, for `.failed`, "build N failed: detail" in
+    /// red. `detail` (a `file:line`, cut to 48 bytes) is shown only for a failure. `.none` shows "no dev build".
+    /// Host thread only.
+    pub fn setBuildStatus(dev: *Dev, number: u32, state: BuildState, detail: []const u8) void {
+        dev.build_number = number;
+        dev.build_state = state;
+        var n = @min(detail.len, dev.build_detail.len);
+        if (n < detail.len) while (n != 0 and detail[n] & 0xc0 == 0x80) {
+            n -= 1;
+        };
+        @memcpy(dev.build_detail[0..n], detail[0..n]);
+        dev.build_detail_len = @intCast(n);
+        dev.build_revision +%= 1;
+    }
+
+    /// The pixel rectangle (x, y, w, h) the game should draw into while the dev shell is open, so the chrome never
+    /// covers it: right of or left of the dock, below the toolbar, above the console drawer and status bar. Null when
+    /// the shell is closed (the console drawer alone overlays the full-window game). It follows the drawer's slide.
+    pub fn viewport(dev: *const Dev) ?[4]f32 {
+        if (!dev.panel_open or dev.panel_disabled) return null;
+        const panel = dev.panel orelse return null;
+        return panel.viewport();
+    }
+
+    /// Called on the host thread when the toolbar's quality dropdown changes: 0 Auto, 1 Low, 2 Medium, 3 High.
+    pub fn onQuality(dev: *Dev, callback: *const fn (tier: u8) void) void {
+        dev.quality_callback = callback;
+    }
+
     pub fn visible(dev: *const Dev) bool {
         return !dev.panel_disabled and (dev.panel_open or dev.console_open);
+    }
+
+    /// The overlay still draws while the console drawer slides out.
+    pub fn rendering(dev: *const Dev) bool {
+        if (dev.visible()) return true;
+        const panel = dev.panel orelse return false;
+        return !dev.panel_disabled and panel.settling();
     }
 
     pub fn timeFor(dev: *Dev, ctx: *host.app.Context) *Time {
@@ -256,6 +359,8 @@ pub const Dev = if (enabled) struct {
 
     pub fn boundary(dev: *Dev, ctx: *host.app.Context, dt: f32) !void {
         dev.skip_grave_text = false;
+        sink_inbox.drain(&dev.commands.ring);
+        if (!dev.layout_loaded) dev.loadLayout();
         dev.discoverAudio(ctx);
         if (dev.watch == null) {
             dev.reload_pending = false;
@@ -273,15 +378,17 @@ pub const Dev = if (enabled) struct {
             const panel = dev.panel.?;
             if (!dev.panel_was_open) panel.sampleMouse(ctx);
             try panel.update(dev, ctx, dt);
-        } else if (dev.panel_was_open) {
-            try dev.panel.?.close(ctx);
+        } else {
+            if (dev.panel_was_open) try dev.panel.?.close(ctx);
+            if (dev.rendering()) try dev.panel.?.update(dev, ctx, dt);
         }
         dev.panel_was_open = dev.visible();
+        if (dev.layout_dirty and !(dev.panel != null and dev.panel.?.dragging())) dev.saveLayout();
     }
 
     /// Append the layer after the game's UI. The host prepared its contents before entering the game callbacks.
     pub fn frame(dev: *Dev, ctx: *const host.app.Context) ?host.gpu.Layer {
-        if (!dev.visible()) return null;
+        if (!dev.rendering()) return null;
         if (dev.panel) |p| if (p.painted) return p.layer(ctx);
         return null;
     }
@@ -304,6 +411,7 @@ pub const Dev = if (enabled) struct {
     /// instance, so a game that already cleared it can still call this. Safe to call more than once.
     pub fn detach(dev: *Dev, ctx: *host.app.Context) void {
         agent_bridge.detach(dev, &ctx.agent);
+        if (host.agent.control.log_sink == sinkLine) host.agent.control.log_sink = null;
         if (ctx.dev == dev) ctx.dev = null;
         dev.agent = null;
     }
@@ -359,6 +467,12 @@ pub const Dev = if (enabled) struct {
     pub inline fn command(_: *Dev, comptime _: []const u8, comptime _: anytype, comptime _: console.Options) !void {}
     pub inline fn onTouch(_: *Dev, _: *const fn () void) void {}
     pub inline fn log(_: *Dev, _: []const u8) void {}
+    pub inline fn logAs(_: *Dev, _: logs.Severity, _: logs.Category, _: []const u8) void {}
+    pub inline fn setBuildStatus(_: *Dev, _: u32, _: BuildState, _: []const u8) void {}
+    pub inline fn viewport(_: *const Dev) ?[4]f32 {
+        return null;
+    }
+    pub inline fn onQuality(_: *Dev, _: *const fn (tier: u8) void) void {}
     pub inline fn submit(_: *Dev, _: []const u8) !void {}
     pub inline fn save(_: *Dev) !void {}
     pub inline fn exportDiff(_: *const Dev, _: []const u8) !void {}

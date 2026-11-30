@@ -2,6 +2,7 @@
 const std = @import("std");
 const tune = @import("tune.zig");
 const overrides = @import("overrides.zig");
+const log_ring = @import("log.zig");
 
 pub const line_bytes = 192;
 const whitespace = " \t\r\n";
@@ -171,14 +172,12 @@ const Line = struct {
 pub const State = struct {
     pub const max_commands = 48;
     pub const max_queue = 8;
-    pub const max_log = 40;
     pub const max_history = 24;
     commands: [max_commands]Command = undefined,
     command_count: usize = 0,
     queue: [max_queue]Line = @splat(.{}),
     queue_len: usize = 0,
-    logs: [max_log]Line = @splat(.{}),
-    log_sequence: usize = 0,
+    ring: log_ring.Ring = .{},
     history: [max_history]Line = @splat(.{}),
     history_count: usize = 0,
     history_position: usize = 0,
@@ -218,17 +217,18 @@ pub const State = struct {
         return state.history[(state.history_count - state.history_position) % max_history].get();
     }
 
+    /// A game's line (`Dev.log`): info severity, category game.
     pub fn log(state: *State, line: []const u8) void {
-        var lines = std.mem.splitScalar(u8, line, '\n');
-        while (lines.next()) |part| {
-            state.logs[state.log_sequence % max_log].set(std.mem.trimEnd(u8, part, "\r"));
-            state.log_sequence += 1;
-        }
+        state.ring.push(.info, .game, line);
     }
 
+    pub fn logAs(state: *State, severity: log_ring.Severity, category: log_ring.Category, line: []const u8) void {
+        state.ring.push(severity, category, line);
+    }
+
+    /// Entry `i` counted from the newest, as text.
     pub fn recent(state: *const State, i: usize) []const u8 {
-        if (i >= @min(state.log_sequence, max_log)) return "";
-        return state.logs[(state.log_sequence - 1 - i) % max_log].get();
+        return if (state.ring.newest(i)) |entry| entry.text() else "";
     }
 
     pub fn drain(state: *State, registry: *tune.Registry, touch: ?*const fn () void) void {
@@ -239,13 +239,13 @@ pub const State = struct {
         for (state.queue[0..state.queue_len]) |*entry| {
             var buffer: [line_bytes]u8 = undefined;
             const line = entry.get();
-            state.log(std.fmt.bufPrint(&buffer, "> {s}", .{line}) catch line);
+            state.logAs(.info, .cmd, std.fmt.bufPrint(&buffer, "> {s}", .{line}) catch line);
             var out: std.Io.Writer = .fixed(&buffer);
             const touched = state.execute(registry, line, &out, save) catch |err| {
-                state.log(if (err == error.OverridesChanged) "OverridesChanged: file edited on disk. Wait for reload before saving again." else @errorName(err));
+                state.logAs(.@"error", .cmd, if (err == error.OverridesChanged) "OverridesChanged: file edited on disk. Wait for reload before saving again." else @errorName(err));
                 continue;
             };
-            if (out.end != 0) state.log(out.buffered());
+            if (out.end != 0) state.logAs(.info, .cmd, out.buffered());
             if (touched) if (touch) |notify| notify();
         }
         state.queue_len = 0;
@@ -270,7 +270,7 @@ pub const State = struct {
         if (std.mem.eql(u8, name, "help")) {
             const requested = (try words.next()) orelse {
                 try writer.writeAll("set PATH VALUE   get PATH   reset PATH   save   help COMMAND");
-                for (state.commands[0..state.command_count]) |cmd| state.log(cmd.name);
+                for (state.commands[0..state.command_count]) |cmd| state.logAs(.info, .cmd, cmd.name);
                 return false;
             };
             const cmd = state.find(requested) orelse return error.UnknownCommand;
@@ -336,7 +336,7 @@ pub const State = struct {
         const matched = result.common orelse return null;
         const suffix = if (result.matches == 1) " " else "";
         if (matched.len == result.prefix.len and result.matches > 1) {
-            for (result.examples[0..@min(result.matches, result.examples.len)]) |example| state.log(example);
+            for (result.examples[0..@min(result.matches, result.examples.len)]) |example| state.logAs(.info, .cmd, example);
             return null;
         }
         return std.fmt.bufPrint(output, "{s}{s}{s}", .{ line[0..start], matched, suffix }) catch null;

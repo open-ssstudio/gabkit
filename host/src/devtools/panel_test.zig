@@ -47,6 +47,8 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     dev.panel_open = true;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) != null);
+    // A dummy video driver can report a mouse position; put the pointer over the game, away from every shell strip.
+    dev.panel.?.mouse_position = .{ .x = 300, .y = 300 };
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
@@ -55,17 +57,20 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     const warm = counter.alloc_index;
     const resized = counter.resize_index;
     counter.fail_index = warm;
+    const panel_surface = dev.panel.?;
     // The bool is the second leaf under the fog section (row three).
-    const y = 119 + 28 * 2 + 14;
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 440 + 192, .y = y } }));
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 440 + 192, .y = y } } }));
+    const toggle_row = panel_surface.controls.propRowNode(panel_surface.grid, 2).?;
+    const toggle = panel_surface.screen.runtime.findFrom(toggle_row, "Check").?;
+    const toggle_rect = (try panel_surface.screen.read(toggle)).rect;
+    const toggle_point: host.input.Vec2 = .{ .x = toggle_rect.x + toggle_rect.w / 2, .y = toggle_rect.y + toggle_rect.h / 2 };
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = toggle_point }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = toggle_point } }));
     try std.testing.expect(!settings.enabled);
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(settings.enabled);
     try dev.submit("set fog.count 1000");
     try dev.submit("set fog.large 1e200");
     try dev.boundary(&ctx, 1.0 / 60.0);
-    const panel_surface = dev.panel.?;
     const expected = [_][]const u8{ "1000", "1e200" };
     for (expected, 3..) |want, i| {
         const row = panel_surface.controls.propRowNode(panel_surface.grid, @intCast(i)).?;
@@ -74,7 +79,7 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
         try std.testing.expectEqualStrings(want, panel_surface.screen.runtime.readNode(value).?.p.text.?.str.literal);
         if (i == 4) {
             const rect = (try panel_surface.screen.read(field)).rect;
-            const point: host.input.Vec2 = .{ .x = 440 + rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+            const point: host.input.Vec2 = .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
             try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = point }));
             try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = point } }));
             try std.testing.expectEqualStrings(want, panel_surface.edit.value());
@@ -107,14 +112,15 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(std.mem.indexOf(u8, try temp.dir.readFile(io, "overrides.json", &saved), "fog.density") == null);
     try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
-    try dev.boundary(&ctx, 1.0 / 60.0);
+    // The drawer slides out over about nine frames before the overlay stops drawing.
+    for (0..12) |_| try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) == null);
     if (host.profiler.enabled) {
         try host.profiler.init(.{});
         defer host.profiler.deinit();
         dev.panel_open = true;
         const panel = dev.panel.?;
-        panel.profile_selected = true;
+        dev.layout.active = .profiler;
         host.profiler.global.beginFrame();
         host.profiler.global.cur.frame_ns = 20 * std.time.ns_per_ms;
         const zone = host.profiler.zone("devtools test zone");
@@ -140,7 +146,7 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
 
     dev.panel_open = true;
     try dev.boundary(&ctx, 1.0 / 60.0);
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 180 } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 700, .y = 180 } }));
     dev.console_open = true;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(sdl.SDL_TextInputActive(ctx.window) and ctx.edit_keys);
@@ -160,8 +166,8 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     dev.disablePanel(&ctx);
     try std.testing.expect(Probe.logged);
     try std.testing.expect(!sdl.SDL_TextInputActive(ctx.window) and !ctx.edit_keys);
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_move = .{ .position = .{ .x = 610, .y = 180 } } }));
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 610, .y = 180 } } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_move = .{ .position = .{ .x = 710, .y = 180 } } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 710, .y = 180 } } }));
     try std.testing.expect(!try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 180 } }));
 }
 
@@ -240,7 +246,7 @@ test "devtools panel searches, collapses and scrolls 600 rows without warm alloc
     const section = panel.controls.propRowNode(panel.grid, 0).?;
     const expander = panel.screen.runtime.findFrom(section, "Expander").?;
     const rect = (try panel.screen.read(expander)).rect;
-    const point: host.input.Vec2 = .{ .x = 440 + rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+    const point: host.input.Vec2 = .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
     try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = point }));
     try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = point } }));
     try dev.boundary(&ctx, dt);

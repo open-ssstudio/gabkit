@@ -1,0 +1,16 @@
+.{
+    .kind = .component,
+    .name = "DtPropBox",
+    .root = .{
+        .name = "DtPropBox",
+        .size = .{ .w = 328, .h = 400 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "input" } },
+            .{ .name = "Clip", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .clip = true, .children = .{
+                .{ .name = "Inner", .size = .{ .w = .{ .percent = 100 }, .h = 100 } },
+            } },
+            .{ .name = "Divider", .instance = "DtDiv" },
+        },
+    },
+    .behaviors = .{"property_grid"},
+}

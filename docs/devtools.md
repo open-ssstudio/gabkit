@@ -64,36 +64,93 @@ live-control framing. The number of rows that fit depends on the encoded paths a
 `get`, `reset`, `save` and `help` are reserved, as are `tune.set`, `tune.reset` and `tune.save`; registering one is a
 compile error.
 
-## Panel and console
+## Shell and console drawer
 
-- **F1** toggles the docked panel. Search matches dotted paths and field docs. An asterisk marks a changed field.
-  **R** resets a row or its group. Use **Reset all** for the entire registry. Hover shows the field's documentation.
-  Tab moves through controls, number fields support keyboard steps and mouse scrubbing, and clicking a value opens
-  exact text entry. The colour swatch opens a numeric RGB or RGBA editor. Keyboard navigation goes to the panel
-  while a panel control has focus or the mouse is over the panel.
-- **Pause**, **Step tick** and **Speed** use the same clock as live agent control. The panel continues receiving
-  input with simulation paused. **Pause** interrupts an active live `step N` and leaves the game paused.
-  The live reply reports the ticks completed before the interruption.
-- **Backtick** opens the console. Use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`.
-  Use `save` to write the override file. Compound values use JSON arrays, colours use channels in 0–1, and enum
-  names can be bare or quoted.
-  **Tab** completes command names, tunable paths and enum values. **Up/Down** recalls command history. Scroll the log
-  to see earlier output. Games can add a line with `dev.log(bytes)` from the host thread.
+The dev tools draw as an editor shell and a separate console drawer. Both render into one window-sized transparent
+target that the host composites over the game, so the game's own text engine and UI are unaffected.
+
+| Key | Action |
+|---|---|
+| **F1** | Show or hide the shell: menu bar, toolbar, dock, status bar |
+| **`** (backtick) | Open or close the console drawer, with or without the shell |
+| **Ctrl+S** | Save overrides (while the shell or drawer is visible) |
+| **Ctrl+F** | Focus the Tunables search field |
+| **Esc** | Leave a text field; in the console prompt it closes the drawer |
+| **Up/Down**, **Tab** | Console command history and completion |
+| **PageUp/PageDown**, wheel | Scroll the console log |
+
+**Layout** (row height 22 px, UI font 12 px and 11 px, one dark skin with a single blue accent):
+
+- The **menu bar** has File (save, reset all, close), View (tab, dock visibility, dock side, console), Tools (pause,
+  step, speed, capture, clear log) and Help (hotkeys).
+- The **toolbar** has play or pause, step one frame, speed, the quality tier dropdown (Auto, Low, Medium, High), profile
+  capture, save, the console and dock buttons, and the build slot at the right.
+- The **dock** holds the tabs **Tunables**, **Profiler** and **World** (an empty placeholder for the scene hierarchy).
+  Drag a tab to reorder it. The button next to the close button moves the dock to the other side, and its edge is a
+  grip: drag it to resize (300 to 720 px, default 340). Tunables keeps the previous behaviour: search over paths and
+  docs, `*` and a reset button on changed rows, per-group reset, exact entry, colour editors.
+- The **status bar** shows frames per second, frame time, CPU and GPU milliseconds and allocations of the latest
+  profiler frame (when built with `-Dprofiler`), the last panel message, and the hotkeys. It refreshes four times a
+  second.
+- The **console drawer** slides up from the bottom of the window (or of the free area when the shell is open) and
+  resizes by dragging its top edge (120 to 900 px, default 260).
+
+The dock side, dock width, open state, active tab, tab order and drawer height persist in `devtools-layout.json`, next to
+the overrides file (the overrides file itself stays tunables-only). It is written when you stop dragging or change a
+setting, and read once at the first boundary.
+
+**The game's rectangle.** While the shell is open, `dev.viewport()` returns `?[4]f32` (x, y, w, h in pixels): the area
+left of or right of the dock, below the toolbar and above the status bar and the drawer. A game that wants the chrome
+never to cover it letterboxes into it and maps pointer coordinates through it. It returns null when the shell is closed,
+and then the drawer is an overlay on the full-window game. The horde demo does this in `renderWindow`.
+
+**Quality and build slots.** `dev.onQuality(fn (tier: u8) void)` is called on the host thread when the toolbar's
+dropdown changes (0 Auto, 1 Low, 2 Medium, 3 High); `dev.quality_tier` holds the current value, and a game that
+changes the tier itself can set it. `dev.setBuildStatus(number, state, detail)` fills the build slot at the right of
+the toolbar: `.none` shows "no dev build" (dim), `.building` "build N running", `.ok` "build N ok", `.failed`
+"build N failed: detail" in red, where `detail` (at most 48 bytes, for example `file:line`) is shown only for a failure.
+
+- **Pause**, **Step** and **Speed** use the same clock as live agent control. The panel keeps receiving input with
+  the simulation paused. **Pause** interrupts an active live `step N` and leaves the game paused. The live reply reports
+  the ticks completed before the interruption.
+- In the console, use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`. Use `save` to write the
+  override file. Compound values use JSON arrays, colours use channels in 0-1, and enum names can be bare or quoted.
 - Typed commands accept positional arguments, for example `give_xp 500`, or a JSON object. Zig reflects parameter
   types. Use `.args` for names in JSON and help. The default name for a single parameter is `n`, and multiple
   parameters use `arg1`, `arg2` and so on. The only pointer type accepted in an argument is `[]const u8`. Its bytes are valid only during the
   callback. Copy the bytes if the game needs to retain them. Arguments containing whitespace use JSON quotes.
   A returned error is shown in the console or in the agent reply.
 
-The host reserves override storage at attachment. It creates the editkit surface, text atlas and capacity-sized
-panel buffers on the first open and reuses them on later opens. The grid recycles the visible widgets. Value changes
-update the affected properties, and a search or new registration rebuilds the list. The composite layer can go over
-a game that uses its own UI text engine.
-If creating or updating the surface fails, the host logs the error once and disables the overlay for the rest of the run.
+### Console log
+
+The log is a fixed ring of 256 entries (`logs.Ring`, no allocation after attachment). Each entry has a time (SDL ticks,
+shown as `mm:ss.mmm`), a severity (`info`, `warn`, `error`), a category (`tune`, `cmd`, `agent`, `game`, `engine`,
+`build`) and up to 192 bytes of text. An identical line (same severity, category and text) right after the newest entry
+raises its count (`x3`) instead of adding a row. The drawer's header has severity toggles with counts, a category
+dropdown and a search field (it matches the text and the category name); errors are red and warnings amber.
+
+```zig
+dev.log("loaded level 3");                       // info, category game
+dev.logAs(.warn, .engine, "texture atlas 87% full");
+dev.setBuildStatus(41, .failed, "src/waves.zig:42");
+```
+
+`dev.log` and `dev.logAs` run on the host thread. The built-ins log their own results under `tune`, `cmd` and `agent`.
+Lines from other threads go through a small lock-protected inbox that the host thread drains at the frame boundary.
+`std.log` is captured by `host.agent.logFn`: a game opts in with
+`pub const std_options: std.Options = .{ .logFn = host.agent.logFn };`. Scopes `tune`, `agent` and `build` map to those
+categories, other scopes to `game` (default) or `engine`; `err` and `warn` levels map to error and warning. Agents read
+the same entries with the `log` action and query, see [agent control](formats/agent-control.md#dev-tools-log-action-and-query).
+
+The host reserves override storage at attachment. It creates the UI surface, text atlas and capacity-sized buffers
+on the first open and reuses them on later opens, so opening, closing and drawing allocate nothing per frame (the
+profiler's allocation counter stays at zero with the shell and the drawer open). The grid recycles the visible
+widgets. If creating or updating the surface fails, the host logs the error once and disables the overlay for the rest
+of the run.
 
 ## Overrides
 
-**Ctrl+S** or **Save** atomically writes a flat JSON object (format v1) to `tune/overrides.json`. For registered
+**Ctrl+S** or **Save** (toolbar, Tunables tab or File menu) atomically writes a flat JSON object (format v1) to `tune/overrides.json`. For registered
 paths it writes current non-default values and removes paths at their defaults. It carries forward every unregistered
 member from the existing file, preserving the spelling of its key, its value, and the order among those members.
 Save uses compact JSON if the pretty form would exceed 64 KiB. A malformed file returns `InvalidOverrides`. An
@@ -156,7 +213,7 @@ via the same `Agent.Spec` as the scene editor. `set` maps to `tune.set`, which a
 
 ## Profiler tab
 
-Open **Profiler** to view recent frame times. Click a column to pin its frame, or select **Follow latest** to
+Open the **Profiler** tab to view recent frame times. Click a column to pin its frame, or select **Follow latest** to
 resume following the newest one. The selected frame shows a per-thread timeline, a table ordered by exclusive zone
 time, render counters, memory allocation activity and the submit-to-fence GPU estimate. Hover a timeline zone for
 its name and duration. Scroll the timeline if there are more lanes than fit.
@@ -187,5 +244,6 @@ From `host/`, use `zig build test-devtools` for reflection, overrides, typed com
 the warm allocation check. `zig build horde-devtools -- --check` drives the real app callbacks using a startup file,
 console input and agent commands. It checks saving and hot reload, opens and closes both surfaces, pins a profiler
 frame, and verifies a 120-frame panel capture with `gk-prof summary`. It writes `artifacts/dt1/panel.png`,
-`console.png` and `profiler.png`. `zig build horde-devtools-bin`
+`console.png` and `profiler.png`. `zig build horde-devtools -- --check --devtools-shots 1920x1080` writes the shell and
+drawer screenshots at that window size to `artifacts/devui` and checks that the open UI allocates nothing per frame. `zig build horde-devtools-bin`
 installs the Debug executable for `--gk-listen` sessions.

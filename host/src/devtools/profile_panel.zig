@@ -10,17 +10,22 @@ const ui = host.ui;
 const Id = ui.host.Id;
 const Rect = ui.draw.Rect;
 
-const graph: Rect = .{ .x = 12, .y = 161, .w = 495, .h = 73 };
-const lanes: Rect = .{ .x = 113, .y = 339, .w = 394, .h = 108 };
+// The plotted rectangles sit at fixed offsets inside the ProfileView component (`ui/ProfileView.ui.zon` places the
+// labels around them); the shell tells the tab where the view is.
+const graph_top = 72;
+const graph_height = 64;
+const lanes_top = 214;
+const lanes_left = 88;
 const history_count = 120;
 const rows = 6;
 const top_count = 5;
-const lane_height = 18;
+const lane_height = 16;
+const zone_height = 16;
 
-const background = rgb(15, 17, 22);
-const faint = rgb(35, 39, 48);
-const accent = rgb(87, 157, 255);
-const warm = rgb(251, 169, 95);
+const background = rgb(19, 20, 26);
+const faint = rgb(43, 46, 55);
+const accent = rgb(63, 136, 234);
+const warm = rgb(233, 185, 73);
 const colors = [_]ui.draw.Color{ accent, rgb(95, 201, 164), rgb(182, 142, 247), warm, rgb(98, 194, 217), rgb(232, 131, 167) };
 
 const Snapshot = struct {
@@ -58,23 +63,34 @@ pub const Tab = if (profiler.enabled) struct {
     plot: [history_count + timeline.max_events + rows + 32]gpu.World = undefined,
     plot_count: usize = 0,
     hovered: ?[2]f32 = null,
+    /// Where the ProfileView sits in the shell canvas, and its width; set by the shell before `draw`.
+    origin: [2]f32 = .{ 0, 0 },
+    width: f32 = 328,
+
+    fn graphRect(tab: *const Tab) Rect {
+        return .{ .x = tab.origin[0], .y = tab.origin[1] + graph_top, .w = tab.width, .h = graph_height };
+    }
+
+    fn lanesRect(tab: *const Tab) Rect {
+        return .{ .x = tab.origin[0] + lanes_left, .y = tab.origin[1] + lanes_top, .w = tab.width - lanes_left, .h = rows * lane_height };
+    }
 
     pub fn bind(tab: *Tab, screen: *ui.Screen) !void {
         const threads = find(screen, "Threads");
         const top = find(screen, "Top");
-        try screen.reserve("ConsoleLine", rows);
+        try screen.reserve("DtLine", rows);
         try screen.reserve("ProfileZone", top_count);
         for (&tab.thread_nodes, 0..) |*id, i| {
-            id.* = try screen.addItem(threads, "ConsoleLine");
+            id.* = try screen.addItem(threads, "DtLine");
             const node = screen.node(id.*);
             try node.setPositionOffset(.{ 0, lane_height * asFloat(i) });
-            try node.set(.w, .{ .px = 99 });
+            try node.set(.w, .{ .px = lanes_left - 4 });
             try node.set(.h, .{ .px = lane_height });
             try node.reserveText(64, null);
         }
         for (&tab.zones, 0..) |*cells, i| {
             const id = try screen.addItem(top, "ProfileZone");
-            try screen.node(id).setPositionOffset(.{ 0, 19 * asFloat(i) });
+            try screen.node(id).setPositionOffset(.{ 0, zone_height * asFloat(i) });
             for (cells, [_][]const u8{ "Zone", "Self", "Total", "Calls" }) |*cell, name| {
                 cell.* = screen.runtime.findFrom(id, name).?;
                 try screen.node(cell.*).reserveText(96, null);
@@ -141,6 +157,7 @@ pub const Tab = if (profiler.enabled) struct {
     }
 
     pub fn clickGraph(tab: *Tab, x: f32, y: f32) bool {
+        const graph = tab.graphRect();
         if (!contains(graph, x, y)) return false;
         if (tab.graph_count == 0) return true;
         const index: usize = @min(tab.graph_count - 1, @as(usize, @intFromFloat((x - graph.x) * asFloat(tab.graph_count) / graph.w)));
@@ -155,7 +172,7 @@ pub const Tab = if (profiler.enabled) struct {
     }
 
     pub fn wheel(tab: *Tab, x: f32, y: f32, dy: f32) bool {
-        if (!contains(lanes, x, y)) return false;
+        if (!contains(tab.lanesRect(), x, y)) return false;
         if (dy < 0) tab.lane_offset += 1 else tab.lane_offset -|= 1;
         return true;
     }
@@ -169,24 +186,24 @@ pub const Tab = if (profiler.enabled) struct {
         tab.plot_count = 0;
         tab.makeGraph();
         try write(screen, find(screen, "Threshold"), "{d:.1} ms", .{tab.threshold_ms});
-        try label(screen, find(screen, "PauseSpike/Label"), if (tab.pause_on_spike) "Pause on spike: on" else "Pause on spike: off");
+        try label(screen, find(screen, "PauseSpike/Label"), if (tab.pause_on_spike) "Spike pause: on" else "Spike pause: off");
         try label(screen, find(screen, "GpuSync/Label"), if (profiler.global.gpu_sync) "GPU sync: on" else "GPU sync: off");
         if (!tab.has_frame) {
             try label(screen, find(screen, "Selected"), "Waiting for completed frames");
             return tab.plot[0..tab.plot_count];
         }
         const frame = &tab.snapshot.frame;
-        try write(screen, find(screen, "Selected"), "Frame {d}{s}   {d:.2} ms   CPU {d:.2} ms   GPU {d:.2} ms (est.)", .{
+        try write(screen, find(screen, "Selected"), "Frame {d}{s}  {d:.2} ms  CPU {d:.2}  GPU {d:.2} est.", .{
             frame.index,
             if (tab.pinned) " pinned" else "",
             profiler.ms(frame.frame_ns),
             profiler.ms(frame.cpu_ns),
             profiler.ms(frame.gpu_ns),
         });
-        try write(screen, find(screen, "Counters"), "{d} ticks    {d} draws    {d} quads    {d} KiB uploaded    {d} zones dropped", .{
+        try write(screen, find(screen, "Counters"), "{d} ticks  {d} draws  {d} quads  {d} KiB up  {d} dropped", .{
             frame.ticks, frame.draws, frame.quads, frame.upload_bytes / 1024, frame.zones_dropped,
         });
-        try write(screen, find(screen, "Memory"), "Alloc {d} / {d} B    freed {d} B    GPU textures {d:.1} MiB", .{
+        try write(screen, find(screen, "Memory"), "Alloc {d} / {d} B  freed {d} B  tex {d:.1} MiB", .{
             frame.allocs, frame.alloc_bytes, frame.free_bytes, @as(f64, @floatFromInt(frame.texture_bytes_resident)) / (1024 * 1024),
         });
         const events = tab.snapshot.events[0..tab.snapshot.count];
@@ -196,6 +213,7 @@ pub const Tab = if (profiler.enabled) struct {
     }
 
     fn makeGraph(tab: *Tab) void {
+        const graph = tab.graphRect();
         tab.solid(graph, background);
         const count = @min(profiler.global.count(), history_count);
         tab.graph_count = count;
@@ -216,6 +234,7 @@ pub const Tab = if (profiler.enabled) struct {
     }
 
     fn makeTimeline(tab: *Tab, screen: *ui.Screen, events: []const capture.Event) !void {
+        const lanes = tab.lanesRect();
         tab.solid(lanes, background);
         var tracks: std.StaticBitSet(timeline.max_tracks) = .empty;
         var end = tab.snapshot.frame.start_ns +| tab.snapshot.frame.cpu_ns;
@@ -258,13 +277,13 @@ pub const Tab = if (profiler.enabled) struct {
             tab.solid(bar, if (e.kind == .zone) colors[e.name % colors.len] else ui.draw.Color.white);
         }
         if (hover) |e| {
-            try write(screen, find(screen, "ZoneInfo"), "{s}  ·  {d:.3} ms  ·  {d} allocs", .{
-                prefix(timeline.name(e.name), 108), profiler.ms(e.end_ns -| e.start_ns), e.allocs,
+            try write(screen, find(screen, "ZoneInfo"), "{s}  {d:.3} ms  {d} allocs", .{
+                prefix(timeline.name(e.name), 60), profiler.ms(e.end_ns -| e.start_ns), e.allocs,
             });
         } else {
-            try write(screen, find(screen, "ZoneInfo"), "{d:.2} ms span   ·   {d} thread{s}{s}", .{
+            try write(screen, find(screen, "ZoneInfo"), "{d:.2} ms span  {d} thread{s}{s}", .{
                 profiler.ms(duration), count, if (count == 1) "" else "s",
-                if (count > rows) "   ·   Scroll for more" else "",
+                if (count > rows) "  scroll for more" else "",
             });
         }
     }
@@ -320,7 +339,7 @@ fn asFloat(n: anytype) f32 {
 }
 
 fn find(screen: *const ui.Screen, comptime name: []const u8) Id {
-    return screen.runtime.find("Profile/" ++ name).?;
+    return screen.runtime.find("Dock/Profile/" ++ name).?;
 }
 
 fn prefix(text: []const u8, max: usize) []const u8 {

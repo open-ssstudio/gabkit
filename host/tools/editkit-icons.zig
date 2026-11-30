@@ -1,5 +1,5 @@
-//! Build-time generator of the editor skin's icon atlas: `editkit-icons OUT_DIR` writes `OUT_DIR/icons.png`, 16 icons of
-//! 16 x 16 pixels in two rows of eight, white with an alpha mask (the skin tints them). Drawn here from lines, polygons and
+//! Build-time generator of the editor skin's icon atlas: `editkit-icons OUT_DIR` writes `OUT_DIR/icons.png`, 34 icons of
+//! 16 x 16 pixels in rows of eight, white with an alpha mask (the skin tints them). Drawn here from lines, polygons and
 //! circles with 4 x 4 supersampling, so no third-party art is involved. The cell order is `Icon`; `skin` regions in
 //! `tools/editkit/*.ui.zon` use `cell * 16`.
 const std = @import("std");
@@ -21,6 +21,24 @@ pub const Icon = enum(u8) {
     radio_dot,
     arrow_right,
     more,
+    play,
+    pause,
+    step,
+    capture,
+    save,
+    terminal,
+    trash,
+    search,
+    info,
+    warn,
+    @"error",
+    dock_left,
+    dock_right,
+    world,
+    reset,
+    dot,
+    sliders,
+    chart,
 };
 
 const cell = 16;
@@ -85,6 +103,19 @@ fn covers(shape: Shape, p: Pt) bool {
 const eye_outline = [_]Pt{ .{ 1.5, 8 }, .{ 3.5, 5.6 }, .{ 6, 4.3 }, .{ 8, 4 }, .{ 10, 4.3 }, .{ 12.5, 5.6 }, .{ 14.5, 8 }, .{ 12.5, 10.4 }, .{ 10, 11.7 }, .{ 8, 12 }, .{ 6, 11.7 }, .{ 3.5, 10.4 } };
 const shackle = [_]Pt{ .{ 4.8, 7 }, .{ 4.7, 5.6 }, .{ 5.3, 4.2 }, .{ 6.5, 3.2 }, .{ 8, 2.9 }, .{ 9.5, 3.2 }, .{ 10.7, 4.2 }, .{ 11.3, 5.6 }, .{ 11.2, 7 } };
 
+fn arc(comptime n: usize, comptime cx: f32, comptime cy: f32, comptime r: f32, comptime from_deg: f32, comptime to_deg: f32) [n]Pt {
+    var pts: [n]Pt = undefined;
+    for (&pts, 0..) |*pt, i| {
+        const a = (from_deg + (to_deg - from_deg) * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n - 1))) * std.math.pi / 180.0;
+        pt.* = .{ cx + r * @cos(a), cy + r * @sin(a) };
+    }
+    return pts;
+}
+
+const reset_arc = arc(9, 8, 8, 4.8, -40, 250);
+const meridian_a = arc(7, 8, 8, 5.8, 110, 250);
+const meridian_b = arc(7, 8, 8, 5.8, -70, 70);
+
 fn shapesFor(icon: Icon) []const Shape {
     return switch (icon) {
         .folder => &.{.{ .fill = &.{ .{ 1.5, 3.5 }, .{ 6.3, 3.5 }, .{ 7.8, 5 }, .{ 14.5, 5 }, .{ 14.5, 13 }, .{ 1.5, 13 } } }},
@@ -102,6 +133,79 @@ fn shapesFor(icon: Icon) []const Shape {
         .radio_ring => &.{.{ .ring = .{ .c = .{ 8, 8 }, .r = 5.6, .w = 1.3 } }},
         .radio_dot => &.{.{ .disc = .{ .c = .{ 8, 8 }, .r = 2.7 } }},
         .arrow_right => &.{.{ .fill = &.{ .{ 6, 3.5 }, .{ 11, 8 }, .{ 6, 12.5 } } }},
+        .play => &.{.{ .fill = &.{ .{ 4.5, 2.8 }, .{ 12.8, 8 }, .{ 4.5, 13.2 } } }},
+        .pause => &.{ .{ .round = .{ .r = .{ 3.8, 3, 7, 13 }, .radius = 0.5 } }, .{ .round = .{ .r = .{ 9, 3, 12.2, 13 }, .radius = 0.5 } } },
+        .step => &.{ .{ .fill = &.{ .{ 3, 3.2 }, .{ 9.6, 8 }, .{ 3, 12.8 } } }, .{ .round = .{ .r = .{ 10.6, 3.2, 13, 12.8 }, .radius = 0.5 } } },
+        .capture => &.{
+            .{ .outline = .{ .pts = &.{ .{ 2, 5.2 }, .{ 14, 5.2 }, .{ 14, 13 }, .{ 2, 13 } }, .w = 1.3 } },
+            .{ .disc = .{ .c = .{ 8, 9.1 }, .r = 2.2 } },
+            .{ .fill = &.{ .{ 5.2, 5.2 }, .{ 6.2, 3.2 }, .{ 9.8, 3.2 }, .{ 10.8, 5.2 } } },
+        },
+        .save => &.{
+            .{ .outline = .{ .pts = &.{ .{ 2.6, 2.6 }, .{ 11.6, 2.6 }, .{ 13.4, 4.4 }, .{ 13.4, 13.4 }, .{ 2.6, 13.4 } }, .w = 1.3 } },
+            .{ .fill = &.{ .{ 5, 2.6 }, .{ 10.4, 2.6 }, .{ 10.4, 6.2 }, .{ 5, 6.2 } } },
+            .{ .fill = &.{ .{ 4.8, 9.2 }, .{ 11.2, 9.2 }, .{ 11.2, 13.4 }, .{ 4.8, 13.4 } } },
+        },
+        .terminal => &.{
+            .{ .stroke = .{ .pts = &.{ .{ 2.8, 4.6 }, .{ 7, 8 }, .{ 2.8, 11.4 } }, .w = 1.6 } },
+            .{ .stroke = .{ .pts = &.{ .{ 8.6, 12 }, .{ 13.2, 12 } }, .w = 1.6 } },
+        },
+        .trash => &.{
+            .{ .stroke = .{ .pts = &.{ .{ 2.8, 4.6 }, .{ 13.2, 4.6 } }, .w = 1.5 } },
+            .{ .stroke = .{ .pts = &.{ .{ 6.2, 3 }, .{ 9.8, 3 } }, .w = 1.4 } },
+            .{ .outline = .{ .pts = &.{ .{ 4.2, 6.2 }, .{ 11.8, 6.2 }, .{ 11, 13.6 }, .{ 5, 13.6 } }, .w = 1.3 } },
+        },
+        .search => &.{
+            .{ .ring = .{ .c = .{ 6.8, 6.8 }, .r = 4.2, .w = 1.5 } },
+            .{ .stroke = .{ .pts = &.{ .{ 10, 10 }, .{ 13.6, 13.6 } }, .w = 1.9 } },
+        },
+        .info => &.{
+            .{ .ring = .{ .c = .{ 8, 8 }, .r = 6, .w = 1.3 } },
+            .{ .disc = .{ .c = .{ 8, 5.2 }, .r = 0.95 } },
+            .{ .stroke = .{ .pts = &.{ .{ 8, 7.6 }, .{ 8, 11.4 } }, .w = 1.6 } },
+        },
+        .warn => &.{
+            .{ .outline = .{ .pts = &.{ .{ 8, 2.4 }, .{ 14.4, 13.6 }, .{ 1.6, 13.6 } }, .w = 1.3 } },
+            .{ .stroke = .{ .pts = &.{ .{ 8, 6.4 }, .{ 8, 9.6 } }, .w = 1.5 } },
+            .{ .disc = .{ .c = .{ 8, 11.6 }, .r = 0.8 } },
+        },
+        .@"error" => &.{
+            .{ .ring = .{ .c = .{ 8, 8 }, .r = 6, .w = 1.3 } },
+            .{ .stroke = .{ .pts = &.{ .{ 5.8, 5.8 }, .{ 10.2, 10.2 } }, .w = 1.6 } },
+            .{ .stroke = .{ .pts = &.{ .{ 10.2, 5.8 }, .{ 5.8, 10.2 } }, .w = 1.6 } },
+        },
+        .dock_left => &.{
+            .{ .outline = .{ .pts = &.{ .{ 2, 3 }, .{ 14, 3 }, .{ 14, 13 }, .{ 2, 13 } }, .w = 1.3 } },
+            .{ .fill = &.{ .{ 2, 3 }, .{ 6.4, 3 }, .{ 6.4, 13 }, .{ 2, 13 } } },
+        },
+        .dock_right => &.{
+            .{ .outline = .{ .pts = &.{ .{ 2, 3 }, .{ 14, 3 }, .{ 14, 13 }, .{ 2, 13 } }, .w = 1.3 } },
+            .{ .fill = &.{ .{ 9.6, 3 }, .{ 14, 3 }, .{ 14, 13 }, .{ 9.6, 13 } } },
+        },
+        .world => &.{
+            .{ .ring = .{ .c = .{ 8, 8 }, .r = 5.8, .w = 1.2 } },
+            .{ .stroke = .{ .pts = &.{ .{ 2.4, 8 }, .{ 13.6, 8 } }, .w = 1.1 } },
+            .{ .stroke = .{ .pts = &meridian_a, .w = 1.1 } },
+            .{ .stroke = .{ .pts = &meridian_b, .w = 1.1 } },
+        },
+        .reset => &.{
+            .{ .stroke = .{ .pts = &reset_arc, .w = 1.5 } },
+            .{ .fill = &.{ .{ 11.3, 2.2 }, .{ 12.6, 7 }, .{ 7.8, 5.6 } } },
+        },
+        .dot => &.{.{ .disc = .{ .c = .{ 8, 8 }, .r = 3.2 } }},
+        .sliders => &.{
+            .{ .stroke = .{ .pts = &.{ .{ 2.5, 4.5 }, .{ 13.5, 4.5 } }, .w = 1.2 } },
+            .{ .stroke = .{ .pts = &.{ .{ 2.5, 8 }, .{ 13.5, 8 } }, .w = 1.2 } },
+            .{ .stroke = .{ .pts = &.{ .{ 2.5, 11.5 }, .{ 13.5, 11.5 } }, .w = 1.2 } },
+            .{ .disc = .{ .c = .{ 10, 4.5 }, .r = 1.9 } },
+            .{ .disc = .{ .c = .{ 5.5, 8 }, .r = 1.9 } },
+            .{ .disc = .{ .c = .{ 9, 11.5 }, .r = 1.9 } },
+        },
+        .chart => &.{
+            .{ .round = .{ .r = .{ 2.5, 8.5, 5.5, 13.5 }, .radius = 0.6 } },
+            .{ .round = .{ .r = .{ 6.5, 3.5, 9.5, 13.5 }, .radius = 0.6 } },
+            .{ .round = .{ .r = .{ 10.5, 6.5, 13.5, 13.5 }, .radius = 0.6 } },
+        },
         .more => &.{ .{ .disc = .{ .c = .{ 8, 3.5 }, .r = 1.3 } }, .{ .disc = .{ .c = .{ 8, 8 }, .r = 1.3 } }, .{ .disc = .{ .c = .{ 8, 12.5 }, .r = 1.3 } } },
     };
 }

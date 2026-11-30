@@ -1,0 +1,25 @@
+.{
+    .max_frames = 400,
+    .steps = .{
+        .{ .wait_frames = 30 },
+        .{ .call = .{ .name = "dt1.allocs", .args = "closed" } },
+        .{ .call = .{ .name = "dt1.fill_log" } },
+        .{ .call = .{ .name = "tune.set", .args = "bloom.intensity 0.875" } },
+        .{ .call = .{ .name = "tune.set", .args = "horde.speed 1.25" } },
+        .{ .key_raw = .{ .code = 1073741882 } }, // F1: the shell with Tunables
+        .{ .wait_frames = 40 },
+        .{ .shot = "shell-tunables-@SIZE@.png" },
+        .{ .call = .{ .name = "dt1.tab", .args = "profiler" } },
+        .{ .wait_frames = 40 },
+        .{ .shot = "shell-profiler-@SIZE@.png" },
+        .{ .call = .{ .name = "dt1.tab", .args = "tunables" } },
+        .{ .key_raw = .{ .code = 96 } }, // Backtick: the drawer over the game, beside the shell
+        .{ .wait_frames = 40 },
+        .{ .shot = "console-shell-@SIZE@.png" },
+        .{ .call = .{ .name = "dt1.allocs", .args = "open" } },
+        .{ .key_raw = .{ .code = 1073741882 } }, // F1: the drawer alone
+        .{ .wait_frames = 40 },
+        .{ .shot = "console-only-@SIZE@.png" },
+        .{ .call = .{ .name = "dt1.allocs", .args = "open" } },
+    },
+}

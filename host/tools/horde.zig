@@ -15,6 +15,9 @@ const cpuTime = common.cpuTime;
 const ensureParent = common.ensureParent;
 const finishEncoder = common.finishEncoder;
 
+/// Engine and game `std.log` lines also reach the dev tools console.
+pub const std_options: std.Options = .{ .logFn = host.agent.logFn };
+
 // The pack is baked by `gk-asset-bake` from the `horde.sprites` folder; its blob and pages are slices of this copy.
 const pack_file = @embedFile("horde_pack");
 const pack_bytes: [pack_file.len]u8 align(gk_assets.alignment) = pack_file.*;
@@ -144,6 +147,8 @@ const Options = struct {
     seconds: f32 = 10,
     seconds_explicit: bool = false,
     devtools_check: bool = false,
+    /// `--devtools-shots WxH`: the dev tools screenshot script at that window size, into `artifacts/devui`.
+    devtools_shots: ?[2]c_int = null,
     devtools_prof: if (host.devtools.enabled) []const u8 else void = if (host.devtools.enabled) "zig-out/bin/gk-prof" else {},
     tune_file: if (host.devtools.enabled) ?[]const u8 else void = if (host.devtools.enabled) null else {},
 
@@ -156,6 +161,13 @@ const Options = struct {
                 o.action = .check;
             } else if (std.mem.eql(u8, arg, "--devtools")) {
                 o.devtools_check = true;
+            } else if (std.mem.eql(u8, arg, "--devtools-shots")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                const size = std.mem.span(args[i]);
+                const x = std.mem.indexOfScalar(u8, size, 'x') orelse return error.InvalidArguments;
+                o.devtools_check = true;
+                o.devtools_shots = .{ try std.fmt.parseInt(c_int, size[0..x], 10), try std.fmt.parseInt(c_int, size[x + 1 ..], 10) };
             } else if (host.devtools.enabled and std.mem.eql(u8, arg, "--devtools-prof")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
@@ -872,14 +884,20 @@ const Demo = struct {
 
     fn renderWindow(d: *Demo, ctx: *host.app.Context, dev: *host.devtools.Dev) !gpu.Stats {
         var play_metrics = ctx.metrics;
-        if (host.devtools.enabled and window_opts.devtools_check)
-            play_metrics.pixels[0] -= @min(520, play_metrics.pixels[0] * 0.75);
         const pixels = play_metrics.pixels;
-        const scale = @min(pixels[0] / arena_w, pixels[1] / arena_h);
+        // With the dev shell open the game plays in the free rectangle between its panes.
+        const free: [4]f32 = dev.viewport() orelse .{ 0, 0, pixels[0], pixels[1] };
+        const scale = @min(free[2] / arena_w, free[3] / arena_h);
         const view: View = .{
             .scale = scale,
-            .ox = (pixels[0] - arena_w * scale) * 0.5,
-            .oy = (pixels[1] - arena_h * scale) * 0.5,
+            .ox = free[0] + (free[2] - arena_w * scale) * 0.5,
+            .oy = free[1] + (free[3] - arena_h * scale) * 0.5,
+        };
+        play_metrics.safe = .{
+            play_metrics.safe[0] + free[0],
+            play_metrics.safe[1] + free[1],
+            play_metrics.safe[2] + pixels[0] - free[0] - free[2],
+            play_metrics.safe[3] + pixels[1] - free[1] - free[3],
         };
         var layers: [11]gpu.Layer = undefined;
         const build_scope = host.profiler.scope("build");
@@ -1264,7 +1282,10 @@ const Window = struct {
         w.demo = try Demo.init(ctx.gpa, window_init.io, ctx.device, window_opts.count, window_opts.mode, true, true);
         errdefer w.demo.deinit();
         if (host.devtools.enabled) {
-            if (window_opts.devtools_check and !sdl.SDL_SetWindowSize(ctx.window, 960, 640)) return error.DevtoolsWindowSize;
+            if (window_opts.devtools_check) {
+                const size = window_opts.devtools_shots orelse .{ 960, 640 };
+                if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) return error.DevtoolsWindowSize;
+            }
             try w.dev.init(ctx.gpa, .{});
             errdefer if (ctx.dev == null) w.dev.deinit();
             try host.tune.register(&w.dev, "horde", &w.tuning);
@@ -1273,6 +1294,9 @@ const Window = struct {
                 try w.dev.command("dt1.expect_speed", expectSpeed, .{});
                 try w.dev.command("dt1.expect_count", expectCount, .{});
                 try w.dev.command("dt1.expect_surface", expectSurface, .{});
+                try w.dev.command("dt1.tab", showTab, .{});
+                try w.dev.command("dt1.fill_log", fillLog, .{});
+                try w.dev.command("dt1.allocs", measureAllocs, .{});
                 try w.dev.command("dt1.replace_overrides", replaceOverrides, .{});
                 if (host.profiler.enabled) {
                     try w.dev.command("dt1.expect_profile", expectProfile, .{});
@@ -1307,6 +1331,53 @@ const Window = struct {
         const dev = &active_window.?.dev;
         if (dev.panel_open != panel or dev.console_open != console or dev.visible() != (panel or console))
             return error.UnexpectedSurface;
+    }
+
+    fn showTab(name: []const u8) !void {
+        const dev = &active_window.?.dev;
+        dev.layout.active = std.meta.stringToEnum(host.devtools.dock_layout.Tab, name) orelse return error.UnknownTab;
+        dev.layout_dirty = true;
+    }
+
+    /// Mixed severities and categories over a few seconds, for the console screenshots.
+    fn fillLog() !void {
+        const ring = &active_window.?.dev.commands.ring;
+        const Line = struct { ms: u64, severity: host.devtools.logs.Severity, category: host.devtools.logs.Category, text: []const u8 };
+        const lines = [_]Line{
+            .{ .ms = 1204, .severity = .info, .category = .engine, .text = "Pipeline cache warmed in 38 ms" },
+            .{ .ms = 1390, .severity = .info, .category = .game, .text = "Level 3 loaded: 240 enemies" },
+            .{ .ms = 2875, .severity = .info, .category = .agent, .text = "gk-ctl connected from 127.0.0.1" },
+            .{ .ms = 3410, .severity = .warn, .category = .tune, .text = "horde.speed: clamped to 2" },
+            .{ .ms = 4960, .severity = .info, .category = .build, .text = "build 41 ok in 2.3 s" },
+            .{ .ms = 5122, .severity = .warn, .category = .engine, .text = "texture atlas 87% full" },
+            .{ .ms = 6031, .severity = .warn, .category = .game, .text = "enemy spawn delayed: arena full" },
+            .{ .ms = 6200, .severity = .warn, .category = .game, .text = "enemy spawn delayed: arena full" },
+            .{ .ms = 6407, .severity = .warn, .category = .game, .text = "enemy spawn delayed: arena full" },
+            .{ .ms = 7340, .severity = .@"error", .category = .engine, .text = "audio device lost, retrying" },
+            .{ .ms = 7345, .severity = .@"error", .category = .build, .text = "src/waves.zig:42:13: error: expected type 'u32', found 'f32'" },
+            .{ .ms = 8812, .severity = .info, .category = .cmd, .text = "> give_xp 500" },
+            .{ .ms = 9650, .severity = .info, .category = .tune, .text = "bloom.intensity = 0.875" },
+        };
+        for (lines) |line| ring.pushAt(line.ms, line.severity, line.category, line.text);
+    }
+
+    var alloc_baseline: u64 = 0;
+
+    /// `closed` records the busiest frame's allocation count of the last 30 frames; `open` requires the same.
+    fn measureAllocs(mode: []const u8) !void {
+        if (!host.profiler.enabled) return;
+        var most: u64 = 0;
+        for (0..30) |i| {
+            const sample = host.profiler.global.recent(@intCast(i)) orelse break;
+            most = @max(most, sample.allocs);
+        }
+        if (std.mem.eql(u8, mode, "closed")) {
+            alloc_baseline = most;
+        } else if (most > alloc_baseline) {
+            std.debug.print("allocs per frame with the UI open: {d}, closed: {d}\n", .{ most, alloc_baseline });
+            return error.UiAllocates;
+        }
+        std.debug.print("allocs per frame ({s}): {d}\n", .{ mode, most });
     }
 
     fn expectProfile() !void {
@@ -1395,6 +1466,33 @@ const Window = struct {
     }
 };
 
+/// `--devtools-shots WxH`: the shell and the console drawer at one window size, into `artifacts/devui`.
+fn devtoolsShots(init: std.process.Init, opts: Options, size: [2]c_int) !void {
+    const folder = "artifacts/devui";
+    const path = folder ++ "/overrides.json";
+    const script = folder ++ "/horde-shots.zon";
+    const dir = std.Io.Dir.cwd();
+    try dir.createDirPath(init.io, folder);
+    try dir.writeFile(init.io, .{ .sub_path = path, .data = "{}\n" });
+    var label: [24]u8 = undefined;
+    const text = try std.fmt.bufPrint(&label, "{d}x{d}", .{ size[0], size[1] });
+    const source = try std.mem.replaceOwned(u8, init.arena.allocator(), @embedFile("horde-devtools/shots.zon"), "@SIZE@", text);
+    try dir.writeFile(init.io, .{ .sub_path = script, .data = source });
+    const args = [_][:0]const u8{ "horde", "--tune-file", path, "--gk-script", script, "--gk-headless", "--gk-out", folder };
+    var pointers: [args.len:null][*c]u8 = undefined;
+    pointers[args.len] = null;
+    for (args, pointers[0..]) |arg, *ptr| ptr.* = @constCast(arg.ptr);
+    window_init = init;
+    window_opts = opts;
+    window_opts.count = 240;
+    window_opts.mode.post = true;
+    window_opts.mode.post_tier = .low;
+    window_opts.mode.lights = true;
+    window_opts.mode.lights_tier = .low;
+    if (host.app.Callbacks(Window).run(args.len, &pointers) != 0) return error.DevtoolsShotsFailed;
+    std.debug.print("horde devtools: shots written to {s}\n", .{folder});
+}
+
 fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
     if (!host.devtools.enabled) return error.DevtoolsDisabled;
     if (!host.profiler.enabled) return error.ProfilerDisabled;
@@ -1405,6 +1503,7 @@ fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
     try dir.createDirPath(init.io, folder);
     try dir.writeFile(init.io, .{ .sub_path = path, .data = "{\"horde.speed\":0.5}\n" });
     try dir.writeFile(init.io, .{ .sub_path = script, .data = @embedFile("horde-devtools/check.zon") });
+    if (opts.devtools_shots) |size| return devtoolsShots(init, opts, size);
     const args = [_][:0]const u8{ "horde", "--tune-file", path, "--gk-script", script, "--gk-headless", "--gk-out", folder };
     var pointers: [args.len:null][*c]u8 = undefined;
     pointers[args.len] = null;

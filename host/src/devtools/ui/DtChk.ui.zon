@@ -1,0 +1,35 @@
+.{
+    .kind = .component,
+    .name = "DtChk",
+    .root = .{
+        .name = "DtChk",
+        .size = .{ .w = 20, .h = 20 },
+        .children = .{
+            .{ .name = "Ring", .size = .{ .w = 16, .h = 16 }, .offset = .{ 2, 2 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "accent_hi" } },
+            .{ .name = "Edge", .size = .{ .w = 14, .h = 14 }, .offset = .{ 3, 3 }, .sprite = .{ .tex = "white.png", .tint = "line" } },
+            .{ .name = "Box", .size = .{ .w = 12, .h = 12 }, .offset = .{ 4, 4 }, .sprite = .{ .tex = "white.png", .tint = "input" } },
+            .{ .name = "Mark", .size = .{ .w = 14, .h = 14 }, .offset = .{ 3, 3 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 48, 16, 16, 16 }, .tint = "accent_hi" } },
+            .{ .name = "Dash", .size = .{ .w = 6, .h = 2 }, .offset = .{ 7, 9 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "dim" } },
+        },
+    },
+    .behaviors = .{"check_box"},
+    .states = .{
+        .check_box = .{
+            .enabled_off = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "input" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, false } },
+            .enabled_on = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "input" }, .{ "Mark", .visible, true }, .{ "Dash", .visible, false } },
+            .enabled_indeterminate = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "input" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, true } },
+            .highlighted_off = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "raised" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, false } },
+            .highlighted_on = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "raised" }, .{ "Mark", .visible, true }, .{ "Dash", .visible, false } },
+            .highlighted_indeterminate = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "raised" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, true } },
+            .pushed_off = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "press" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, false } },
+            .pushed_on = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "press" }, .{ "Mark", .visible, true }, .{ "Dash", .visible, false } },
+            .pushed_indeterminate = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "press" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, true } },
+            .disabled_off = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "bg" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, false } },
+            .disabled_on = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "bg" }, .{ "Mark", .visible, true }, .{ "Dash", .visible, false } },
+            .disabled_indeterminate = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "bg" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, true } },
+            .focused_off = .{ .{ "Ring", .visible, true }, .{ "Box", .tint, "input" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, false } },
+            .focused_on = .{ .{ "Ring", .visible, true }, .{ "Box", .tint, "input" }, .{ "Mark", .visible, true }, .{ "Dash", .visible, false } },
+            .focused_indeterminate = .{ .{ "Ring", .visible, true }, .{ "Box", .tint, "input" }, .{ "Mark", .visible, false }, .{ "Dash", .visible, true } },
+        },
+    },
+}

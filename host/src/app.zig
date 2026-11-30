@@ -1528,6 +1528,12 @@ fn AgentRig(comptime Game: type) type {
             for (0..n) |_| _ = C.iterate(&rig.state);
         }
 
+        /// Clicks the centre of a dev tools node, so the test does not depend on the shell's layout.
+        fn clickNode(rig: *@This(), panel: anytype, path: []const u8) !void {
+            const rect = (try panel.screen.read(panel.screen.runtime.find(path).?)).rect;
+            try rig.click(rect.x + rect.w / 2, rect.y + rect.h / 2);
+        }
+
         fn click(rig: *@This(), x: f32, y: f32) !void {
             var raw: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = x, .y = y } };
             try C.handleEvent(&rig.state, &raw, true);
@@ -2325,15 +2331,15 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     try std.testing.expectEqual(@as(usize, 1), rig.state.game.mapped_keys);
     try std.testing.expectEqual(@as(usize, 5), rig.state.game.raw_keys);
 
-    var hover: sdl.SDL_Event = .{ .motion = .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .which = 1, .x = 600, .y = 300 } };
+    var hover: sdl.SDL_Event = .{ .motion = .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .which = 1, .x = 700, .y = 300 } };
     try Rig.C.handleEvent(&rig.state, &hover, true);
-    try std.testing.expectEqual(input.Vec2{ .x = 600, .y = 300 }, panel.mouse_position.?);
+    try std.testing.expectEqual(input.Vec2{ .x = 700, .y = 300 }, panel.mouse_position.?);
     try Test.key(&rig.state, sdl.SDLK_RIGHT, sdl.SDL_SCANCODE_RIGHT);
     try Test.keyWithMods(&rig.state, sdl.SDLK_C, sdl.SDL_SCANCODE_C, sdl.SDL_KMOD_CTRL);
     try Test.keyWithMods(&rig.state, sdl.SDLK_X, sdl.SDL_SCANCODE_X, sdl.SDL_KMOD_CTRL);
     try Test.keyWithMods(&rig.state, sdl.SDLK_V, sdl.SDL_SCANCODE_V, sdl.SDL_KMOD_CTRL);
     try std.testing.expectEqual(@as(usize, 3), rig.state.game.clipboard_keys);
-    var wheel: sdl.SDL_Event = .{ .wheel = .{ .type = sdl.SDL_EVENT_MOUSE_WHEEL, .which = 1, .y = -1, .mouse_x = 600, .mouse_y = 300 } };
+    var wheel: sdl.SDL_Event = .{ .wheel = .{ .type = sdl.SDL_EVENT_MOUSE_WHEEL, .which = 1, .y = -1, .mouse_x = 700, .mouse_y = 300 } };
     try Rig.C.handleEvent(&rig.state, &wheel, true);
     try std.testing.expectEqual(@as(usize, 0), rig.state.game.raw_wheel);
     wheel.wheel.mouse_x = 20;
@@ -2351,7 +2357,7 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     try std.testing.expectEqual(@as(usize, 1), rig.state.game.hover_leave);
     try std.testing.expectEqual(@as(usize, 1), rig.state.game.raw_leave);
 
-    try rig.click(500, 97);
+    try rig.clickNode(panel, "Dock/Tunables/Search");
     try std.testing.expect(panel.search.isFocused());
     hover.motion.x = 20;
     try Rig.C.handleEvent(&rig.state, &hover, true);
@@ -2422,10 +2428,10 @@ test "devtools panel Pause interrupts a live step and reports completed ticks" {
         try DevAppRig.C.advance(&rig.state);
     }
     try std.testing.expectEqual(@as(u32, 9), control.time.step_left);
-    try rig.click(570, 56); // Step tick leaves the live request in place.
+    try rig.clickNode(dev.panel.?, "Toolbar/Step"); // Step tick leaves the live request in place.
     try std.testing.expectEqual(@as(u32, 9), control.time.step_left);
     try DevAppRig.C.advance(&rig.state);
-    try rig.click(480, 56); // Pause ends it after two ticks.
+    try rig.clickNode(dev.panel.?, "Toolbar/Play"); // Pause ends it after two ticks.
     const reply = try waitForDevReply(&rig, client, before_reply);
     const decoded = try std.json.parseFromSlice(struct { ok: bool, ticks: u32 }, std.testing.allocator, reply, .{ .ignore_unknown_fields = true });
     defer decoded.deinit();
@@ -2433,7 +2439,7 @@ test "devtools panel Pause interrupts a live step and reports completed ticks" {
     try std.testing.expectEqual(@as(u32, 2), decoded.value.ticks);
     try std.testing.expectEqual(before_ticks + 2, rig.state.game.ticks);
     try std.testing.expect(control.time.paused and control.time.step_left == 0);
-    try rig.click(480, 56); // Resume still works after the request ends.
+    try rig.clickNode(dev.panel.?, "Toolbar/Play"); // Resume still works after the request ends.
     try DevAppRig.C.advance(&rig.state);
     try std.testing.expectEqual(before_ticks + 3, rig.state.game.ticks);
 }
@@ -2520,10 +2526,10 @@ test "devtools app captures from script, live control and profiler buttons" {
 
     dev.panel_open = true;
     try DevAppRig.C.advance(&rig.state);
-    try rig.click(840, 20);
+    try rig.clickNode(dev.panel.?, "Dock/Tabs/Tab1");
     try DevAppRig.C.advance(&rig.state);
 
-    try rig.click(500, 96);
+    try rig.clickNode(dev.panel.?, "Dock/Profile/Capture");
     try DevAppRig.C.advance(&rig.state);
     const panel_capture = dev.panel.?.profile.handle orelse return error.MissingPanelCapture;
     const first_panel_frame = profiler.global.recent(0).?.index + 1;
@@ -2535,7 +2541,7 @@ test "devtools app captures from script, live control and profiler buttons" {
     try std.testing.expectEqual(.ready, panel_capture.status());
     try Check.file(temp.dir, std.fs.path.basename(panel_capture.path), first_panel_frame, 120);
 
-    try rig.click(600, 96); // Arm spike
+    try rig.clickNode(dev.panel.?, "Dock/Profile/ArmSpike"); // Arm spike
     try DevAppRig.C.advance(&rig.state);
     const panel_spike = dev.panel.?.profile.handle orelse return error.MissingPanelCapture;
     try std.testing.expectEqual(.pending, panel_spike.status());
@@ -2559,11 +2565,11 @@ test "devtools app captures from script, live control and profiler buttons" {
         sdl.SDL_Delay(1);
     }
     try std.testing.expectEqual(.ready, uncollected.status());
-    try rig.click(500, 96);
+    try rig.clickNode(dev.panel.?, "Dock/Profile/Capture");
     try dev.boundary(ctx, 1.0 / 60.0);
     const panel = dev.panel.?;
     try std.testing.expect(panel.profile.handle == null);
-    const status = panel.screen.runtime.readNode(panel.status).?.p.text.?.str.literal;
+    const status = panel.screen.runtime.readNode(panel.ids.message).?.p.text.?.str.literal;
     try std.testing.expectEqualStrings("CapturePending", status);
     const kept_reply = try waitForDevReply(&rig, client, uncollected_reply);
     try std.testing.expect(std.mem.indexOf(u8, kept_reply, "\"ok\":true") != null);

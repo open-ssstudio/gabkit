@@ -1,0 +1,30 @@
+// A dock tab. The `button` states draw hover and press; the shell sets the `sel` state to mark the open tab.
+.{
+    .kind = .component,
+    .name = "DtTab",
+    .root = .{
+        .name = "DtTab",
+        .size = .{ .w = 92, .h = 24 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "bg" } },
+            .{ .name = "Hl", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .alpha = 0, .sprite = .{ .tex = "white.png", .tint = "hover" } },
+            .{ .name = "Mark", .size = .{ .w = .{ .percent = 100 }, .h = 2 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "accent" } },
+            .{ .name = "Icon", .size = .{ .w = 16, .h = 16 }, .offset = .{ 7, 4 }, .sprite = .{ .tex = "icons.png", .region = .{ 0, 0, 16, 16 }, .tint = "dim" } },
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -28 }, .h = .{ .percent = 100 } }, .offset = .{ 26, 0 }, .text = .{ .style = "ui", .str = "Tab", .halign = .start, .valign = .center, .wrap = .none, .tint = "dim" } },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "Hl", .alpha, 0 }},
+            .highlighted = .{.{ "Hl", .alpha, 150 }},
+            .pushed = .{.{ "Hl", .alpha, 255 }},
+            .disabled = .{.{ "Hl", .alpha, 0 }},
+            .focused = .{.{ "Hl", .alpha, 150 }},
+        },
+        .sel = .{
+            .off = .{ .{ "Bg", .tint, "bg" }, .{ "Mark", .visible, false }, .{ "Label", .tint, "dim" }, .{ "Icon", .tint, "dim" } },
+            .on = .{ .{ "Bg", .tint, "panel" }, .{ "Mark", .visible, true }, .{ "Label", .tint, "text" }, .{ "Icon", .tint, "accent_hi" } },
+        },
+    },
+}
