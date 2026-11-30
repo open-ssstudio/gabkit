@@ -31,7 +31,7 @@ pub const MaterialPipes = struct {
     particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
 };
 
-/// Tests only: `Set.addMaterial` fails for this format, to prove a reload that fails in a later set restores the earlier ones.
+/// Tests only: `Set.addMaterial` and `Set.addMaterialParticles` fail for this format, to prove a reload that fails in a later set restores the earlier ones.
 pub var test_fail_format: if (builtin.is_test) ?sdl.SDL_GPUTextureFormat else void = if (builtin.is_test) null else {};
 
 /// The built-in material shader of `registry`: its embedded build, or the one a live reload swapped in.
@@ -210,6 +210,7 @@ pub const Set = struct {
         std.debug.assert(set.materials[slot].world[0][0] != null);
         const pipes = &set.materials[slot];
         if (pipes.particles[0] != null) return;
+        if (comptime builtin.is_test) if (test_fail_format == format) return error.InjectedPipelineFailure;
         errdefer set.removeMaterialParticles(device, slot);
         const particle_vs = try shader(device, host.shaders.sprite_particle_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);

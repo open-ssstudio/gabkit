@@ -1288,6 +1288,49 @@ test "shadow atlas skips empty and cached rows, and updates just the changed row
     try std.testing.expectEqual(@as(usize, 0), inactive.light_contributors_skipped);
 }
 
+test "shadow atlas uploads separated dirty rows as one span and keeps the clean row between them" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var shadows: Shadow2d = .{};
+    defer shadows.deinit(device);
+    const walls = [_]gpu.Occluder2d{.{ .shape = .{ .box = .{ .min = .{ 25, 12 }, .max = .{ 29, 52 } } } }};
+    const item = shadows.contributor(&.{ .occluders = &walls });
+    try drawer.prepareLightContributor(item, Shadow2d.hint);
+    defer drawer.releaseLightContributor(&shadows);
+    // All three lights reach the wall from the right, so every row holds blockers.
+    var points = [_]gpu.PointLight{
+        .{ .pos = .{ 40.5, 20.5 }, .radius = 30, .falloff = 0 },
+        .{ .pos = .{ 58.5, 32.5 }, .radius = 40, .falloff = 0 },
+        .{ .pos = .{ 40.5, 44.5 }, .radius = 30, .falloff = 0 },
+    };
+    const layer: gpu.LightLayer = .{ .ambient = black, .point = &points, .contributors = &.{item} };
+    var pixels: [size * size * 4]u8 = undefined;
+    const row_bytes = Shadow2d.columns * 4;
+    const first = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 1), first.uploads);
+    try std.testing.expectEqual(@as(u64, 3 * row_bytes), first.upload_bytes - first.vertex_upload_bytes);
+    try std.testing.expect(redAt(&pixels, 35, 32) > 100);
+    try std.testing.expectEqual(@as(u8, 0), redAt(&pixels, 20, 32));
+
+    // Rows 0 and 2 change and row 1 stays cached: one copy covers rows 0..2, and row 1's
+    // CPU mirror still matches the GPU, so the middle light stays blocked by the wall.
+    points[0].radius = 28;
+    points[2].radius = 28;
+    const split = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 1), split.uploads);
+    try std.testing.expectEqual(@as(u64, 3 * row_bytes), split.upload_bytes - split.vertex_upload_bytes);
+    try std.testing.expect(redAt(&pixels, 35, 32) > 100);
+    try std.testing.expectEqual(@as(u8, 0), redAt(&pixels, 20, 32));
+
+    const cached = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 0), cached.uploads);
+}
+
 const AngularBinProbe = struct {
     pub const Settings = struct {};
     const texels = blk: {

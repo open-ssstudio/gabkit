@@ -1413,9 +1413,9 @@ is not the default, so frames without materials keep their digests (the combat-b
 move). `FrameStats.material_switches` (`Stats.material_switches`, `gk-ctl profile`, budget metric
 `material_switches`) counts draws whose material differs from the previous draw's, the default included.
 
-**Not done (follow-ups).** Hot reload of custom shaders (a recompile through `shaders.sh` and a restart for now); a
-particle-layer material (`Layer.particles` still has its own shader); a noise texture for dissolve (the hash is blocky
-by design); per-instance colour. The MSL outputs are generated and unverified.
+**Not done (follow-ups).** A noise texture for dissolve (the hash is blocky by design); per-instance colour. The MSL
+outputs are generated and unverified. Custom shaders reload live in dev builds ("Live shaders" above), and a particle
+layer takes a material ([below](#particle-layer-materials)).
 
 ### UI particles
 
@@ -1516,7 +1516,10 @@ artifacts did not change.
   loading screen (a frame boundary, outside `Game.frame`; it fails with `error.ParticleMaterialsPreparedWhileComposing`
   inside the compose window; idempotent; a no-op on a headless drawer) so the first such frame compiles nothing. Once
   they are built, every later `registerMaterial`, `pipelinesForFormat` and `warm` keeps building them for the new
-  material or format. `gpu_counters.pipelines_created` counts the pipelines the drawer's sets create, which is what the tests
+  material or format. If the GPU refuses them at that first frame boundary, the drawer logs once, stops retrying and draws
+  particle layers with the default shader (like the RGBA8 fallback of a refused HDR set); a later successful
+  `prepareParticleMaterials` builds them and turns the materials back on. `prepareParticleMaterials` itself returns the error.
+  `gpu_counters.pipelines_created` counts the pipelines the drawer's sets create, which is what the tests
   use to show that an unused feature builds nothing.
 - **Errors and limits.** Alpha-family blends only: another blend fails with `error.UnsupportedSpriteBlend`, as for any
   particle layer; an unregistered id, or a straight blend on a custom material without a straight variant, fails with
@@ -1682,7 +1685,7 @@ frame is drawn after the composite, so it cannot be the cached head-UI prefix an
 
 **HDR, tonemap, posterize, pixel-art mode and grain (G3-0)** are in [HDR post](#hdr-post) below.
 
-**Not done.** A depth-of-field or distortion pass; automatic tier switching; MSL outputs are
+**Not done.** Automatic tier switching; MSL outputs are
 generated and **unverified on Metal**; no Mali device measurement (the tiers, the default pick and the budget are
 provisional); the head-UI prefix after the composite.
 
@@ -1944,8 +1947,8 @@ built-ins' pipelines; a game's effects are warmed by the frame it passes (a `VTa
 
 **Retune or replace.** To retune, keep `PostParams.bloom.intensity` at 0 and put a `gpu.bloom_effect.Bloom` of your own in `effects` with your `Settings` (a game-owned
 `Bloom` is the sugar, byte for byte: the identity test). To replace, leave the intensity at 0 and put your own effect in `effects` that publishes the bloom slot:
-`gpu.post_examples.QuickBloom` is a one-level bloom with a texture of its own made in `resize`, a prefilter pass and `publishBloom`. Replacing depth of field is the same
-with an effect that reads `PassParams.depth`. Keeping `PostParams.bloom.intensity` above 0 as well changes nothing: the built-in bloom stands down for the effect that published first. A game-owned `Bloom` is
+`gpu.post_examples.QuickBloom` is a one-level bloom with a texture of its own made in `resize`, a prefilter pass and `publishBloom`. Depth of field cannot be
+replaced yet: `PassParams.depth` is kept only for a scene with `Scene3d.dof` (whose built-in effect then runs too) or soft particles. Keeping `PostParams.bloom.intensity` above 0 as well changes nothing: the built-in bloom stands down for the effect that published first. A game-owned `Bloom` is
 **not tier-gated**: it matches the sugar only when its `Settings.levels` is the tier's count (`postfx.mipCount`), and the stats count its declared passes as given.
 
 **Prepare.** `try drawer.preparePostEffect(effect, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing) builds the
@@ -2344,9 +2347,10 @@ simple polygons. Sprite lights would need their own shader and row mapping. Norm
 three-light approximation.
 
 Each row is keyed by the accepted occluder geometry and material flags plus that point's world position and
-radius. `accept` rasterizes changed rows before swapchain acquire, and `preLight` uploads only contiguous runs of
-dirty, populated rows with the fenced scratch transfer. A static scene uploads **0 B/frame** once warm. The atlas
-uses 65,536 GPU bytes, with up to 2,048 transfer bytes per changed, populated row and 196,608 B reserved across
+radius. `accept` rasterizes changed rows before swapchain acquire, and `preLight` uploads the span from the lowest
+to the highest dirty, populated row in one copy with the fenced scratch transfer; clean rows inside the span are
+rewritten from their CPU copy. A static scene uploads **0 B/frame** once warm. The atlas uses 65,536 GPU bytes, with
+2,048 transfer bytes per row in the span (at most 65,536 B and one copy pass per frame) and 196,608 B reserved across
 three transfer slots. The module adds zero render passes and at most one draw when a batch spans the row budget.
 
 Lavapipe (llvmpipe, LLVM 22.1.8), `lighting-demo` at 640 × 384 with five boxes and a 320 × 192 medium light

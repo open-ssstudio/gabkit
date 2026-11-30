@@ -1819,8 +1819,8 @@ const Reenter = struct {
         _ = b;
         const self: *Reenter = @ptrCast(@alignCast(owner));
         self.saw_flag = self.sys.in_hook;
-        // A debug build panics on these calls, so only a release build exercises them.
-        if (builtin.mode == .debug) return;
+        // A debug build panics on these calls unless the test asks for the release path.
+        if (builtin.mode == .debug and !System.test_release_reentry) return;
         var buf: [4]Instance = undefined;
         self.play_result = self.sys.play(&nasty_effect, .{ 0, 0 }, .{});
         self.emit_result = self.sys.emit(&buf);
@@ -1836,16 +1836,17 @@ test "the system is marked while a hook runs, and a hook that calls back is igno
     var re: Reenter = .{ .sys = &s };
     try s.registerModifier("re", .{ .owner = &re, .vtable = &Reenter.vtable });
     const fx_re: Effect = .{ .lifetime = .{ .constant = 5 }, .speed = .{ .constant = 0 }, .emission = .{ .bursts = &.{.{ .count = 3 }} }, .over_lifetime = .{ .custom = "re" } };
+    // The debug suite takes the release path too, so CI covers it.
+    System.test_release_reentry = true;
+    defer System.test_release_reentry = false;
     _ = s.play(&fx_re, .{ 0, 0 }, .{});
     s.step(1.0 / 64.0);
     try testing.expect(re.saw_flag);
     try testing.expect(!s.in_hook);
     try testing.expectEqual(@as(usize, 3), s.count());
-    if (builtin.mode != .debug) {
-        try testing.expect(re.play_result.?.isNone());
-        try testing.expectEqual(@as(usize, 0), re.emit_result.?);
-        try testing.expectEqual(@as(u32, 1), s.emitterCount());
-    }
+    try testing.expect(re.play_result.?.isNone());
+    try testing.expectEqual(@as(usize, 0), re.emit_result.?);
+    try testing.expectEqual(@as(u32, 1), s.emitterCount());
 }
 
 test "a custom shape may use an arc beyond 360 degrees, and validate only asks for finite fields" {

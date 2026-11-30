@@ -81,9 +81,9 @@ float motionFill(float carved) {
 
 #ifdef MOTION_NORMAL
 vec2 fieldFillSlope(vec2 uv, float carved) {
-    // Span the field texels in world space so the derivative cannot show the edges of bilinear cells.
-    // Call only inside the field, so each forward tap can leave the window on just one axis.
-    const float step_m = 0.10;
+    // Span at least one field texel per axis (10 cm, or a coarse field's texel) so the derivative cannot show the edges
+    // of bilinear cells. Call only inside the field, so each forward tap can leave the window on just one axis.
+    vec2 step_m = max(vec2(0.10), 1.0 / (vec2(textureSize(t_disturb, 0)) * field.zw));
     vec2 next = uv + step_m * field.zw;
     vec2 forward = vec2(next.x <= 1.0 ? textureLod(t_disturb, vec2(next.x, uv.y), 0.0).r : 0.0,
                         next.y <= 1.0 ? textureLod(t_disturb, vec2(uv.x, next.y), 0.0).r : 0.0);
