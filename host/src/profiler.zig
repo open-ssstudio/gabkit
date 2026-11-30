@@ -26,8 +26,9 @@ pub fn nowNs() u64 {
     return sdl.SDL_GetTicksNS();
 }
 
-/// Per-scope totals for a frame. `hw` sums the hardware counter deltas of the `hw_calls` calls that were counted;
-/// `items` is what the scope's calls declared with `Scoped.items`.
+/// Per-scope totals for a frame. `hw` sums the hardware counter deltas of the `hw_calls` calls that were counted, and
+/// `hw_mask` holds the events complete in every one of those calls; `items` is what the counted calls declared with
+/// `Scoped.items`.
 pub const ScopeTime = struct {
     name: []const u8 = "",
     ns: u64 = 0,
@@ -35,14 +36,16 @@ pub const ScopeTime = struct {
     hw_calls: u32 = 0,
     items: u64 = 0,
     hw: hwc.Counts = hwc.no_counts,
+    hw_mask: u16 = 0,
 
-    inline fn add(s: *ScopeTime, ns: u64, counted: ?hwc.Counts, item_count: u64) void {
+    inline fn add(s: *ScopeTime, ns: u64, counted: ?hwc.Delta, item_count: u64) void {
         s.ns +|= ns;
         s.calls +|= 1;
-        s.items +|= item_count;
         if (counted) |c| {
+            s.hw_mask = if (s.hw_calls == 0) c.mask else s.hw_mask & c.mask;
             s.hw_calls +|= 1;
-            for (&s.hw, c) |*total, v| total.* +|= v;
+            s.items +|= item_count;
+            for (&s.hw, c.counts) |*total, v| total.* +|= v;
         }
     }
 };
@@ -55,6 +58,24 @@ pub const Hw = struct {
     /// `hw_counters.Event` bits that were counted.
     mask: u16 = 0,
     counts: hwc.Counts = hwc.no_counts,
+
+    /// The count of `e`, or null when it was not counted completely.
+    pub fn count(h: Hw, e: hwc.Event) ?u64 {
+        return if (h.valid and h.mask & hwc.bit(e) != 0) h.counts[@intFromEnum(e)] else null;
+    }
+
+    pub fn ipc(h: Hw) ?f64 {
+        return if (h.has(.instructions, .cycles)) hwc.ipc(&h.counts) else null;
+    }
+
+    /// `miss` over `total` in percent, from the same PMUs, or null.
+    pub fn percent(h: Hw, miss: hwc.Event, total: hwc.Event) ?f64 {
+        return if (h.has(miss, total)) hwc.percent(&h.counts, miss, total) else null;
+    }
+
+    fn has(h: Hw, a: hwc.Event, b: hwc.Event) bool {
+        return h.valid and h.mask & (hwc.bit(a) | hwc.bit(b)) == hwc.bit(a) | hwc.bit(b);
+    }
 };
 
 /// What one frame cost. Times are nanoseconds. `gpu_ns` is an approximation, see `Profiler.gpu_sync`.
@@ -282,10 +303,14 @@ pub fn hardwareReason() []const u8 {
 var regions: if (enabled) cache.Regions else void = if (enabled) .{} else {};
 
 /// Reports the size of a named memory region (a table, a pool, a texture set) so the overlay and `gk-ctl profile` can
-/// say which CPU cache level it fits in. Call from the frame thread, each frame or when the size changes; `name` must
-/// live for the process. Up to 32 regions; further new names are ignored. No allocation.
+/// say which CPU cache level it fits in. Frame thread only, each frame or when the size changes (a call from another
+/// thread is ignored, and asserts in Debug); `name` must live for the process. Up to 32 regions; further new names are
+/// ignored. No allocation.
 pub inline fn memoryRegion(name: []const u8, bytes: u64) void {
-    if (enabled) _ = regions.set(name, bytes);
+    if (!enabled) return;
+    const main = timeline.mainThread();
+    std.debug.assert(main);
+    if (main) _ = regions.set(name, bytes);
 }
 
 pub const Metric = enum {
@@ -623,10 +648,7 @@ pub const Profiler = struct {
         const samples = now.gpu_samples - p.base.gpu_samples;
         if (samples != 0) f.gpu_ns = (now.gpu_latency_ns - p.base.gpu_latency_ns) / samples;
         if (p == &global) {
-            if (hwc.frameEnd()) |counts| {
-                const info = hwc.info();
-                f.hw = .{ .valid = true, .multiplexed = info.multiplexed, .mask = info.avail, .counts = counts };
-            }
+            if (hwc.frameEnd()) |d| f.hw = .{ .valid = true, .multiplexed = hwc.info().multiplexed, .mask = d.mask, .counts = d.counts };
             timeline.endMain();
             const frame = timeline.collect(p.frame_start, end_ns);
             f.allocs = frame.memory.allocs;
@@ -644,7 +666,7 @@ pub const Profiler = struct {
         if (p == &global) capture.armReserved(config);
     }
 
-    inline fn addScope(p: *Profiler, name: []const u8, id: ?u16, ns: u64, counted: ?hwc.Counts, items: u64) void {
+    inline fn addScope(p: *Profiler, name: []const u8, id: ?u16, ns: u64, counted: ?hwc.Delta, items: u64) void {
         const f = &p.cur;
         if (id) |interned| {
             const slot = &p.scope_slots[interned];
@@ -768,7 +790,10 @@ pub const Profiler = struct {
             });
             if (f.hw.valid) {
                 try w.writeAll(",\"hw\":[");
-                for (f.hw.counts, 0..) |v, k| try w.print("{s}{d}", .{ if (k == 0) "" else ",", v });
+                for (f.hw.counts, 0..) |v, k| {
+                    if (k != 0) try w.writeByte(',');
+                    if (f.hw.mask & (@as(u16, 1) << @as(u4, @intCast(k))) != 0) try w.print("{d}", .{v}) else try w.writeAll("null");
+                }
                 try w.writeByte(']');
             }
             if (f.scope_count != 0) {
@@ -805,7 +830,7 @@ pub const Profiler = struct {
             }
         };
         try w.writeAll("},\"hw\":");
-        try writeHw(w, @min(take, 30));
+        try writeHw(w, p, @min(take, 30));
     }
 };
 
@@ -929,12 +954,16 @@ pub const Overlay = struct {
             o.printLine(&ty, x + pad, scale, dim, "HW COUNTERS WAITING");
             o.printLine(&ty, x + pad, scale, dim, "");
         } else {
-            const c = &last.hw.counts;
             const approx: []const u8 = if (last.hw.multiplexed) "~" else "";
             var n1: [12]u8 = undefined;
             var n2: [12]u8 = undefined;
-            o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "{s}IPC {d:.2}  L1D MISS {d:.1}%  LLC {d:.1}%", .{ approx, hwc.ipc(c), hwc.percent(c, .l1d_miss, .l1d_loads), hwc.percent(c, .llc_miss, .llc_ref) }) catch "");
-            o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "LLC MISS {s}  DTLB {s}  BR {d:.1}%", .{ eventCount(&n1, c[@intFromEnum(hwc.Event.llc_miss)]), eventCount(&n2, c[@intFromEnum(hwc.Event.dtlb_miss)]), hwc.percent(c, .branch_misses, .branches) }) catch "");
+            var p1: [12]u8 = undefined;
+            var p2: [12]u8 = undefined;
+            var p3: [12]u8 = undefined;
+            var ipc_buf: [12]u8 = undefined;
+            const ipc_text = if (last.hw.ipc()) |v| std.fmt.bufPrint(&ipc_buf, "{d:.2}", .{v}) catch "" else "N/A";
+            o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "{s}IPC {s}  L1D MISS {s}  LLC {s}", .{ approx, ipc_text, optPercent(&p1, last.hw.percent(.l1d_miss, .l1d_loads)), optPercent(&p2, last.hw.percent(.llc_miss, .llc_ref)) }) catch "");
+            o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "LLC MISS {s}  DTLB {s}  BR {s}", .{ optEvents(&n1, last.hw.count(.llc_miss)), optEvents(&n2, last.hw.count(.dtlb_miss)), optPercent(&p3, last.hw.percent(.branch_misses, .branches)) }) catch "");
         }
         const topo = cache.get();
         for (regions.slice()[0..region_lines]) |region| {
@@ -951,6 +980,15 @@ pub const Overlay = struct {
         y.* += 6 * scale;
     }
 };
+
+/// A percentage or "N/A" for a value the counters could not provide.
+fn optPercent(buf: []u8, v: ?f64) []const u8 {
+    return if (v) |x| std.fmt.bufPrint(buf, "{d:.1}%", .{x}) catch "" else "N/A";
+}
+
+fn optEvents(buf: []u8, n: ?u64) []const u8 {
+    return if (n) |x| eventCount(buf, x) else "N/A";
+}
 
 /// "812", "56K" or "4.2M" for an event count.
 fn eventCount(buf: []u8, n: u64) []const u8 {
@@ -1078,8 +1116,8 @@ fn capturedFrame(frame: *const FrameStats, events: []const data.Event) data.Fram
         value.* = if (@TypeOf(field) == bool) @intFromBool(field) else field;
     }
     const hw_base = data.base_counter_count;
-    counters[hw_base..][0..hwc.event_count].* = frame.hw.counts;
-    counters[hw_base + hwc.event_count] = @as(u64, @intFromBool(frame.hw.valid)) | @as(u64, @intFromBool(frame.hw.multiplexed)) << 1;
+    for (0..hwc.event_count) |e| counters[hw_base + e] = if (frame.hw.valid and frame.hw.mask & (@as(u16, 1) << @as(u4, @intCast(e))) != 0) frame.hw.counts[e] else 0;
+    counters[hw_base + hwc.event_count] = if (frame.hw.valid) data.hw_flag_valid | (if (frame.hw.multiplexed) data.hw_flag_multiplexed else 0) | @as(u64, frame.hw.mask) << data.hw_flag_mask_shift else 0;
     return .{ .index = frame.index, .start_ns = frame.start_ns, .counters = counters, .events = events };
 }
 
@@ -1136,9 +1174,9 @@ pub fn writeQuery(w: *std.Io.Writer, query: Query, frames: usize, spike_ms: f64)
                 count += 1;
             }
             try w.print("],\"truncated\":{},", .{truncated});
-            try writeScopeRows(w, @min(1, n));
+            try writeScopeRows(w, &global, @min(1, n));
             try w.writeAll(",\"hw\":");
-            try writeHw(w, 1);
+            try writeHw(w, &global, 1);
         },
         .spikes => {
             try w.print("\"threshold_ms\":{d},\"spikes\":[", .{spike_ms});
@@ -1191,9 +1229,9 @@ fn writeTop(w: *std.Io.Writer, n: usize) std.Io.Writer.Error!void {
     }
     try w.print("],\"truncated\":{}", .{truncated});
     try w.writeAll(",");
-    try writeScopeRows(w, n);
+    try writeScopeRows(w, &global, n);
     try w.writeAll(",\"hw\":");
-    try writeHw(w, n);
+    try writeHw(w, &global, n);
 }
 
 const ScopeRow = struct {
@@ -1215,11 +1253,12 @@ const ScopeRow = struct {
 };
 
 /// `"scopes":[...]`: the legacy `profiler.scope` totals over the newest `n` frames, with hardware counter sums and
-/// misses per declared item. Counter fields are null when the scope was not counted (no rdpmc, or counters unavailable).
-fn writeScopeRows(w: *std.Io.Writer, n: usize) std.Io.Writer.Error!void {
+/// misses per declared item, then `"scopes_truncated"`. Counter fields are null when the scope was not counted (no
+/// rdpmc, or counters unavailable) or the event was not counted completely in every call.
+fn writeScopeRows(w: *std.Io.Writer, p: *const Profiler, n: usize) std.Io.Writer.Error!void {
     var acc: [2 * max_scopes]ScopeTime = undefined;
     var len: usize = 0;
-    for (0..n) |i| for (global.recent(i).?.scopes[0..global.recent(i).?.scope_count]) |s| {
+    for (0..n) |i| for (p.recent(i).?.scopes[0..p.recent(i).?.scope_count]) |s| {
         const slot = for (acc[0..len]) |*a| {
             if (std.mem.eql(u8, a.name, s.name)) break a;
         } else if (len < acc.len) blk: {
@@ -1230,43 +1269,65 @@ fn writeScopeRows(w: *std.Io.Writer, n: usize) std.Io.Writer.Error!void {
         slot.ns +|= s.ns;
         slot.calls +|= s.calls;
         slot.items +|= s.items;
-        slot.hw_calls +|= s.hw_calls;
-        for (&slot.hw, s.hw) |*total, v| total.* +|= v;
+        if (s.hw_calls != 0) {
+            slot.hw_mask = if (slot.hw_calls == 0) s.hw_mask else slot.hw_mask & s.hw_mask;
+            slot.hw_calls +|= s.hw_calls;
+            for (&slot.hw, s.hw) |*total, v| total.* +|= v;
+        }
     };
     try w.writeAll("\"scopes\":[");
     var written: usize = 0;
+    var truncated = false;
     for (acc[0..len]) |a| {
         var row: ScopeRow = .{ .name = a.name, .total_ms = ms(a.ns), .calls = a.calls, .items = a.items, .hw_calls = a.hw_calls };
         if (a.hw_calls != 0) {
-            const E = hwc.Event;
-            const c = &a.hw;
-            row.cycles = c[@intFromEnum(E.cycles)];
-            row.instructions = c[@intFromEnum(E.instructions)];
-            row.ipc = hwc.ipc(c);
-            row.l1d_miss = c[@intFromEnum(E.l1d_miss)];
-            row.llc_ref = c[@intFromEnum(E.llc_ref)];
-            row.llc_miss = c[@intFromEnum(E.llc_miss)];
-            row.dtlb_miss = c[@intFromEnum(E.dtlb_miss)];
-            row.branch_miss = c[@intFromEnum(E.branch_misses)];
+            const h: Hw = .{ .valid = true, .mask = a.hw_mask, .counts = a.hw };
+            row.cycles = h.count(.cycles);
+            row.instructions = h.count(.instructions);
+            row.ipc = h.ipc();
+            row.l1d_miss = h.count(.l1d_miss);
+            row.llc_ref = h.count(.llc_ref);
+            row.llc_miss = h.count(.llc_miss);
+            row.dtlb_miss = h.count(.dtlb_miss);
+            row.branch_miss = h.count(.branch_misses);
             if (a.items != 0) {
-                row.llc_miss_per_item = hwc.ratio(row.llc_miss.?, a.items);
-                row.l1d_miss_per_item = hwc.ratio(row.l1d_miss.?, a.items);
+                if (row.llc_miss) |v| row.llc_miss_per_item = hwc.ratio(v, a.items);
+                if (row.l1d_miss) |v| row.l1d_miss_per_item = hwc.ratio(v, a.items);
             }
         }
         var storage: [1024]u8 = undefined;
         var json: std.Io.Writer = .fixed(&storage);
-        std.json.Stringify.value(row, .{}, &json) catch continue;
+        std.json.Stringify.value(row, .{}, &json) catch {
+            truncated = true;
+            continue;
+        };
         const bytes = json.buffered();
-        if (written + bytes.len + 1 > 8 * 1024) break;
+        if (written + bytes.len + 1 > 8 * 1024) {
+            truncated = true;
+            break;
+        }
         if (written != 0) try w.writeByte(',');
         try w.writeAll(bytes);
         written += bytes.len + 1;
     }
-    try w.writeByte(']');
+    try w.print("],\"scopes_truncated\":{}", .{truncated});
+}
+
+/// Average of a hardware metric over the newest `n` frames that have it, or null when none does.
+fn hwAverage(p: *const Profiler, name: []const u8, n: usize) ?f64 {
+    var sum: f64 = 0;
+    var got: usize = 0;
+    for (0..@min(n, p.count())) |i| {
+        if (metricValue(p.recent(i).?, name)) |v| {
+            sum += v;
+            got += 1;
+        }
+    }
+    return if (got == 0) null else sum / @as(f64, @floatFromInt(got));
 }
 
 /// The hardware counter object of the profile replies: status, PMUs, newest-frame averages, cache sizes and regions.
-fn writeHw(w: *std.Io.Writer, n: usize) std.Io.Writer.Error!void {
+fn writeHw(w: *std.Io.Writer, p: *const Profiler, n: usize) std.Io.Writer.Error!void {
     const info = hwc.info();
     try w.print("{{\"state\":\"{s}\",\"rdpmc\":{},\"per_scope\":{},\"multiplexed\":{},\"reason\":", .{ @tagName(info.state), info.rdpmc, info.rdpmc and info.state == .open, info.multiplexed });
     try std.json.Stringify.encodeJsonString(hwc.reason(), .{}, w);
@@ -1289,12 +1350,12 @@ fn writeHw(w: *std.Io.Writer, n: usize) std.Io.Writer.Error!void {
         first = false;
     };
     try w.writeAll("],\"frame\":");
-    if (global.recent(0)) |newest| if (info.state == .open and newest.hw.valid) {
+    if (p.recent(0)) |newest| if (info.state == .open and newest.hw.valid) {
         const frames = @max(n, 1);
-        try w.print("{{\"frames\":{d}", .{@min(frames, global.count())});
+        try w.print("{{\"frames\":{d}", .{@min(frames, p.count())});
         inline for (.{ "cycles", "instructions", "ipc", "l1d_miss", "l1d_miss_pct", "llc_ref", "llc_miss", "llc_miss_pct", "dtlb_miss", "branch_miss_pct" }) |name| {
             try w.print(",\"{s}\":", .{name});
-            if (global.aggregate(name, .avg, frames)) |v| try w.print("{d:.3}", .{v}) else try w.writeAll("null");
+            if (hwAverage(p, name, frames)) |v| try w.print("{d:.3}", .{v}) else try w.writeAll("null");
         }
         try w.writeByte('}');
     } else try w.writeAll("null") else try w.writeAll("null");
@@ -1774,13 +1835,43 @@ test "hardware counter metric names are known and gate on availability" {
     try std.testing.expectEqual(@as(?f64, null), metricValue(&f, "l1d_miss_pct"));
 }
 
+test "a counter the PMU lacked is unavailable in frames, scopes and ratios, never zero" {
+    var h: Hw = .{ .valid = true, .mask = hwc.bit(.l1d_loads) | hwc.bit(.cycles) | hwc.bit(.instructions) };
+    h.counts[@intFromEnum(hwc.Event.l1d_loads)] = 1000;
+    h.counts[@intFromEnum(hwc.Event.cycles)] = 100;
+    h.counts[@intFromEnum(hwc.Event.instructions)] = 150;
+    try std.testing.expectEqual(@as(?u64, 1000), h.count(.l1d_loads));
+    try std.testing.expectEqual(@as(?u64, null), h.count(.l1d_miss));
+    try std.testing.expectEqual(@as(?f64, null), h.percent(.l1d_miss, .l1d_loads));
+    try std.testing.expectEqual(@as(?f64, 1.5), h.ipc());
+    var f: FrameStats = .{ .hw = h };
+    try std.testing.expectEqual(@as(?f64, null), metricValue(&f, "l1d_miss"));
+    try std.testing.expectEqual(@as(?f64, null), metricValue(&f, "l1d_miss_pct"));
+    try std.testing.expectEqual(@as(?f64, 1000), metricValue(&f, "l1d_loads"));
+    // A scope sums its calls and keeps only the events complete in every call.
+    var scope_time: ScopeTime = .{};
+    var call: hwc.Delta = .{ .mask = hwc.bit(.cycles) | hwc.bit(.l1d_miss) };
+    call.counts[@intFromEnum(hwc.Event.l1d_miss)] = 5;
+    scope_time.add(10, call, 4);
+    call.mask = hwc.bit(.cycles);
+    scope_time.add(10, call, 4);
+    try std.testing.expectEqual(hwc.bit(.cycles), scope_time.hw_mask);
+    try std.testing.expectEqual(@as(u64, 8), scope_time.items);
+    scope_time.add(10, null, 100);
+    try std.testing.expectEqual(@as(u64, 8), scope_time.items);
+    try std.testing.expectEqual(@as(u32, 3), scope_time.calls);
+}
+
 test "memory regions are listed by the profile reply" {
     if (!enabled) return error.SkipZigTest;
+    deinit();
+    try init(.{});
+    defer deinit();
     memoryRegion("units", 2_400_000);
     memoryRegion("units", 2_500_000);
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeHw(&w, 1);
+    try writeHw(&w, &global, 1);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"name\":\"units\",\"bytes\":2500000,\"fits\":\"") != null);
 }
 

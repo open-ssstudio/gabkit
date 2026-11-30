@@ -2506,22 +2506,36 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   the app runs on. Desktop Linux needs `kernel.perf_event_paranoid <= 2` (`sudo sysctl kernel.perf_event_paranoid=2`).
   Android release phones deny `perf_event_open` to apps; a development phone may need `setprop security.perf_harden 0` as
   root (or a debuggable build and a lowered `perf_event_paranoid`). The Arm path is written from the kernel interface
-  and has not been run on a device.
+  and has not been run on a device. Events are opened close-on-exec.
 - **Hybrid CPUs.** A hybrid CPU has one PMU per core type (`/sys/bus/event_source/devices/cpu_core`, `cpu_atom`) and a
   thread counts only on the PMU of the core it runs on, so one event set is opened per PMU (the PMU type goes in the high
-  config bits) and the deltas are summed. A non-hybrid machine has the single `cpu` PMU and plain types.
+  config bits) and the deltas are summed. A non-hybrid machine has the single `cpu` PMU and plain types. On Arm each
+  `armv8_*`/`armv9_*` entry under `/sys/bus/event_source/devices` that has a `cpus` file is one cluster's PMU, up to 8.
+  If the kernel rejects every extended type the profiler retries with the generic types (one PMU): then a thread counts
+  only while it runs on the cluster the kernel assigns to them, so on a big.LITTLE chip frames on the other clusters read
+  zero cycles and the figures cover that cluster only.
 - **Groups and multiplexing.** Events are three groups (cycles, instructions and branches, pinned and on the fixed
   counters; last-level cache and dTLB; L1d) so a group reads in one syscall. A PMU with too few counters (E-cores have 6)
   makes the kernel rotate the unpinned groups. The profiler scales such a group's counts by the time the pinned group ran
   over the time that group ran, refreshed every 30 frames; it logs one line when it first scales, the overlay prefixes
   the cache line with `~`, `FrameStats.hw.multiplexed` is set and `gk-ctl profile` shows `"multiplexed":true`. Scaled
-  counts are estimates; a group that never ran counts as zero.
-- **Partial events.** An event a PMU does not support is skipped there and listed in `partial`. On the i5-13600KF the
-  E-core PMU has no L1d miss event, so `l1d_miss` and `l1d_miss_pct` count only the time on P-cores.
+  counts are estimates; a group that never ran while its PMU did is unavailable (see the next item).
+- **Partial events.** An event a PMU does not support is skipped there and listed in `partial`. A count is complete
+  for a frame or scope only when every PMU that ran in it has the event and (for a multiplexed group) the group ran. An
+  event that is not complete is unavailable (`null` in JSON, `N/A` in the overlay, the metric and budget are
+  unavailable, the capture mask bit is clear), never 0, and a ratio is available only when both its events are, so it
+  never divides one PMU's misses by another's loads. On the i5-13600KF the E-core PMU has no L1d miss event: a frame that
+  ran only on P-cores has `l1d_miss`, a frame that touched an E-core does not, and a run pinned to an E-core
+  (`HW_PROOF_CPU=12 zig build hw-proof`) shows `N/A`. `gk-ctl profile` `frame` averages cover the frames that have the
+  value. A scope's value must be complete in every one of its counted calls.
 - **Cost.** With `rdpmc` (x86 with user counter access, the usual case) frames and scopes read the counters through the
   event's mmap page with no syscall: about 0.1 us per frame plus about 0.07 us per scope on the reference machine
   (`zig build hw-proof` measures it). Without `rdpmc` frames read each group with `read` (about 6 syscalls per frame
-  on a hybrid CPU) and scopes show time only.
+  on a hybrid CPU) and scopes show time only; a failed `read` keeps the group's last counts (a zero delta). Each `rdpmc`
+  read re-checks the mmap page's user-access flag, index and width inside the kernel's seqlock and skips the instruction
+  when access was withdrawn. Writing 0 to `/sys/devices/cpu*/rdpmc` while counters are open can still fault a read that
+  is already past the check (SIGSEGV); that is accepted for a development profiler. Per-scope counters need x86-64
+  `rdpmc`: other CPUs and OSes read frames only.
 - **Per frame.** `FrameStats.hw.counts` holds the deltas for the game callbacks of the frame. Budgets and scripts use the
   metrics `ipc`, `cycles`, `instructions`, `l1d_loads`, `l1d_miss`, `l1d_miss_pct`, `llc_ref`, `llc_miss`, `llc_miss_pct`,
   `dtlb_miss`, `branches`, `branch_miss`, `branch_miss_pct` (`gk-ctl expect llc_miss '<' 50000`). They are unavailable
@@ -2534,7 +2548,8 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
 - **Cache topology and memory regions.** The host reads cpu0's cache sizes from
   `/sys/devices/system/cpu/cpu0/cache/index*` once (`profiler.caches.get()`; on a hybrid CPU these are the P-core's, and
   L2 and L3 sizes are per cluster or shared). `profiler.memoryRegion("units", bytes)` registers a named size from the frame
-  thread (a table, a pool); up to 32, no allocation, call it each frame or on change. The overlay and `gk-ctl profile`
+  thread (a table, a pool; a call from another thread is ignored and asserts in Debug); up to 32, no allocation, call it
+  each frame or on change. The overlay and `gk-ctl profile`
   list each with the smallest level that holds it (`UNITS 2.4M L3`; `RAM` past the last level; JSON `fits` and the largest
   level it `exceeds`). A region that fits L2 will still miss L1d when it is scanned.
 - **Overlay.** Two lines: `IPC`, `L1D MISS %`, `LLC %` of references, then `LLC MISS`, `DTLB` and `BR` miss rate per frame;
@@ -2543,7 +2558,8 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   dtlb_miss l1d_loads l1d_miss`). The reply, `top` and `zones` end with a `"hw"` object: `state`, `reason`, `rdpmc`,
   `per_scope`, `multiplexed`, `pmus`, `events`, `partial` (events not counted on every PMU), `frame` (averages), `caches`
   and `regions`. `top` and `zones` also list `"scopes"` rows with the summed counters and misses per item (null when a
-  scope was not counted).
+  scope was not counted or the event was not complete in every call; `"scopes_truncated"` is true when rows were left out
+  of the 8 KiB budget).
 
 **Memory.** Use `ctx.gpa` for game-owned allocations. `app.Config.gpa` selects the backing allocator. The
 default is a checked allocator in Debug and the C allocator in other builds. The profiler counts successful

@@ -16,9 +16,10 @@ fn print(comptime fmt: []const u8, args: anytype) void {
     std.debug.print(fmt, args);
 }
 
-fn cell(f: *const profiler.FrameStats, s: profiler.ScopeTime, e: hw.Event) f64 {
-    _ = f;
-    return @as(f64, @floatFromInt(s.hw[@intFromEnum(e)])) / @as(f64, @floatFromInt(s.items));
+/// One event per item, or NaN when the scope did not count it completely.
+fn cell(h: profiler.Hw, items: u64, e: hw.Event) f64 {
+    const count = h.count(e) orelse return std.math.nan(f64);
+    return @as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(items));
 }
 
 pub fn main() !void {
@@ -63,7 +64,7 @@ pub fn main() !void {
 
     print("\n{d} entities, {d} passes per frame; per entity per pass, median of 30 frames\n", .{ n, passes });
     print("{s:<22}{s:>10}{s:>10}{s:>10}{s:>10}{s:>10}{s:>10}{s:>10}\n", .{ "scope", "cycles", "instr", "IPC", "L1d miss", "LLC ref", "LLC miss", "dTLB miss" });
-    var samples: [2][8][30]f64 = undefined;
+    var samples: [2][7][30]f64 = undefined;
     for (0..30) |frame| {
         profiler.global.beginFrame();
         var s = profiler.scope("aos_move");
@@ -82,14 +83,13 @@ pub fn main() !void {
         profiler.global.endFrame();
         const f = profiler.global.recent(0).?;
         for (f.scopes[0..2], 0..) |sc, k| {
-            const E = hw.Event;
-            const per = [8]f64{
-                cell(f, sc, .cycles), cell(f, sc, .instructions),
-                hw.ipc(&sc.hw),       cell(f, sc, .l1d_miss),
-                cell(f, sc, .llc_ref), cell(f, sc, .llc_miss),
-                cell(f, sc, .dtlb_miss), 0,
+            const h: profiler.Hw = .{ .valid = sc.hw_calls != 0, .mask = sc.hw_mask, .counts = sc.hw };
+            const per = [7]f64{
+                cell(h, sc.items, .cycles),   cell(h, sc.items, .instructions),
+                h.ipc() orelse std.math.nan(f64), cell(h, sc.items, .l1d_miss),
+                cell(h, sc.items, .llc_ref),  cell(h, sc.items, .llc_miss),
+                cell(h, sc.items, .dtlb_miss),
             };
-            _ = E;
             for (per, 0..) |v, c| samples[k][c][frame] = v;
         }
     }
@@ -97,8 +97,19 @@ pub fn main() !void {
     for (0..2) |k| {
         print("{s:<22}", .{names[k]});
         for (0..7) |c| {
-            std.mem.sort(f64, &samples[k][c], {}, std.sort.asc(f64));
-            print("{d:>10.3}", .{samples[k][c][15]});
+            // Median of the frames that counted the event; N/A when none did (the PMU lacks it).
+            var kept: usize = 0;
+            for (samples[k][c]) |v| {
+                if (std.math.isNan(v)) continue;
+                samples[k][c][kept] = v;
+                kept += 1;
+            }
+            if (kept == 0) {
+                print("{s:>10}", .{"N/A"});
+                continue;
+            }
+            std.mem.sort(f64, samples[k][c][0..kept], {}, std.sort.asc(f64));
+            print("{d:>10.3}", .{samples[k][c][kept / 2]});
         }
         print("\n", .{});
     }
@@ -113,7 +124,7 @@ pub fn main() !void {
     try overhead();
 }
 
-fn frameCost(scopes: usize, hw_on: bool) f64 {
+fn frameCost(scopes: usize) f64 {
     const frames = 2000;
     var best: f64 = std.math.inf(f64);
     for (0..5) |_| {
@@ -130,17 +141,16 @@ fn frameCost(scopes: usize, hw_on: bool) f64 {
         }
         best = @min(best, @as(f64, @floatFromInt(profiler.nowNs() - start)) / frames);
     }
-    _ = hw_on;
     return best;
 }
 
 fn overhead() !void {
     print("\ncounter overhead per frame (best of 5 x 2000 frames, {s})\n", .{@tagName(builtin.mode)});
-    const with0 = frameCost(0, true);
-    const with24 = frameCost(24, true);
+    const with0 = frameCost(0);
+    const with24 = frameCost(24);
     hw.disable();
-    const without0 = frameCost(0, false);
-    const without24 = frameCost(24, false);
+    const without0 = frameCost(0);
+    const without24 = frameCost(24);
     print("  frame with 0 scopes:  {d:.2} us with counters, {d:.2} us without -> {d:.2} us\n", .{ with0 / 1000, without0 / 1000, (with0 - without0) / 1000 });
     print("  frame with 24 scopes: {d:.2} us with counters, {d:.2} us without -> {d:.2} us\n", .{ with24 / 1000, without24 / 1000, (with24 - without24) / 1000 });
 }

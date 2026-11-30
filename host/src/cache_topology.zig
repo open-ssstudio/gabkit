@@ -139,14 +139,16 @@ pub fn load() Topology {
     return t;
 }
 
-var loaded: bool = false;
+var load_state: u8 = 0; // 0 not read, 1 reading, 2 read
 var cached: Topology = .{};
 
-/// Read on first use; call from the frame thread.
+/// Read on first use, from any thread: a racing second caller waits for the first one's reading.
 pub fn get() *const Topology {
-    if (!loaded) {
-        cached = load();
-        loaded = true;
+    if (@atomicLoad(u8, &load_state, .acquire) != 2) {
+        if (@cmpxchgStrong(u8, &load_state, 0, 1, .acquire, .monotonic) == null) {
+            cached = load();
+            @atomicStore(u8, &load_state, 2, .release);
+        } else while (@atomicLoad(u8, &load_state, .acquire) != 2) std.atomic.spinLoopHint();
     }
     return &cached;
 }

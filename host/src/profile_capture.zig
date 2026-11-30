@@ -1,4 +1,5 @@
 const std = @import("std");
+const hwc = @import("hw_counters.zig");
 
 const base_counter_names = [_][]const u8{
     "frame_ns",                   "cpu_ns",            "gpu_ns",      "fence_wait_ns", "setup_ns",        "prepare_ns",     "staging_ns",      "acquire_ns",       "encode_ns",                "submit_ns",
@@ -8,13 +9,31 @@ const base_counter_names = [_][]const u8{
     "light_contributors_skipped",
 };
 
-/// Added in version 3: the frame's hardware counter deltas in `hw_counters.Event` order, then a flags word
-/// (bit 0: counters were read, bit 1: a group was multiplexed and scaled).
-pub const hw_counter_names = [_][]const u8{
-    "hw_cycles", "hw_instructions", "hw_branches", "hw_branch_misses", "hw_llc_ref", "hw_llc_miss", "hw_dtlb_miss", "hw_l1d_loads", "hw_l1d_miss", "hw_flags",
+/// Added in version 3: the frame's hardware counter deltas in `hw_counters.Event` order (`hw_` plus the event name),
+/// then a flags word: bit 0 counters were read, bit 1 a group was multiplexed and scaled, bits 2.. the events that
+/// were counted completely (bit 2 + the `Event` index). An event outside the mask is stored as 0 and means
+/// "unavailable", not zero; a version 2 file has none.
+pub const hw_counter_names = blk: {
+    var names: [hwc.event_count + 1][]const u8 = undefined;
+    for (std.enums.values(hwc.Event), 0..) |e, i| names[i] = "hw_" ++ @tagName(e);
+    names[hwc.event_count] = "hw_flags";
+    break :blk names;
 };
 pub const base_counter_count = base_counter_names.len;
 pub const counter_names = base_counter_names ++ hw_counter_names;
+pub const hw_flags_index = base_counter_count + hwc.event_count;
+pub const hw_flag_valid: u64 = 1;
+pub const hw_flag_multiplexed: u64 = 2;
+pub const hw_flag_mask_shift = 2;
+
+/// True when counter `i` carries a real value in `frame`: always for the base counters, for a hardware event only
+/// when the frame counted it completely. `hw_flags` is not a value and never aggregates.
+pub fn counterApplies(frame: *const Frame, i: usize) bool {
+    if (i < base_counter_count) return true;
+    if (i >= hw_flags_index) return false;
+    const flags = frame.counters[hw_flags_index];
+    return flags & hw_flag_valid != 0 and (flags >> hw_flag_mask_shift) & (@as(u64, 1) << @intCast(i - base_counter_count)) != 0;
+}
 
 pub const max_file_bytes = 64 * 1024 * 1024;
 pub const max_tables_bytes = 16 + 256 * (2 + 64) + 512 * (2 + 240);
@@ -357,12 +376,19 @@ pub fn compare(a: std.mem.Allocator, baseline: *const Profile, candidate: *const
 
     const old_counters = sumCounters(baseline);
     const new_counters = sumCounters(candidate);
-    const counters = try a.alloc(DiffEntry, counter_names.len);
-    for (counter_names, 0..) |name, i| counters[i] = makeDiff(name, perFrame(old_counters[i], baseline.frames.len), perFrame(new_counters[i], candidate.frames.len));
-    std.mem.sort(DiffEntry, counters, {}, diffImpactLess);
+    var counters: std.ArrayList(DiffEntry) = .empty;
+    for (counter_names, 0..) |name, i| {
+        // A hardware event is compared per frame that counted it, and only when both captures have such frames (a
+        // version 2 capture has none), so a missing counter never shows up as a regression.
+        const old_frames = if (i < base_counter_count) baseline.frames.len else countFrames(baseline, i);
+        const new_frames = if (i < base_counter_count) candidate.frames.len else countFrames(candidate, i);
+        if (i >= hw_flags_index or (i >= base_counter_count and (old_frames == 0 or new_frames == 0))) continue;
+        try counters.append(a, makeDiff(name, perFrame(old_counters[i], old_frames), perFrame(new_counters[i], new_frames)));
+    }
+    std.mem.sort(DiffEntry, counters.items, {}, diffImpactLess);
     return .{
         .zones = try zones.toOwnedSlice(a),
-        .counters = counters,
+        .counters = try counters.toOwnedSlice(a),
         .plots = try namedDiffs(a, baseline, candidate, .plot),
         .live_bytes = try namedDiffs(a, baseline, candidate, .live_bytes),
     };
@@ -379,8 +405,10 @@ fn addZoneTotals(map: *std.StringHashMap(u128), profile: *const Profile) !void {
 
 fn sumCounters(profile: *const Profile) [counter_names.len]u128 {
     var totals: [counter_names.len]u128 = @splat(0);
-    for (profile.frames) |frame| {
-        for (frame.counters, 0..) |value, i| totals[i] += value;
+    for (profile.frames) |*frame| {
+        for (frame.counters, 0..) |value, i| {
+            if (counterApplies(frame, i)) totals[i] += value;
+        }
     }
     return totals;
 }
@@ -454,6 +482,13 @@ fn namedDiffs(a: std.mem.Allocator, baseline: *const Profile, candidate: *const 
     }
     std.mem.sort(DiffEntry, rows.items, {}, diffImpactLess);
     return rows.toOwnedSlice(a);
+}
+
+/// Frames of `profile` that carry a real value for counter `i`.
+fn countFrames(profile: *const Profile, i: usize) usize {
+    var n: usize = 0;
+    for (profile.frames) |*frame| n += @intFromBool(counterApplies(frame, i));
+    return n;
 }
 
 fn perFrame(total: u128, frame_count: usize) f64 {
@@ -600,19 +635,32 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
         totals[counterIndex("allocs")],     totals[counterIndex("alloc_bytes")],     totals[counterIndex("frees")],
         totals[counterIndex("free_bytes")], totals[counterIndex("alloc_violation")],
     });
+    var first_counter = true;
     for (counter_names, 0..) |name, counter_index| {
+        if (counter_index == hw_flags_index) continue;
         var maximum: u64 = 0;
         var last: u64 = 0;
+        var counted: usize = 0;
         for (selected.items) |frame_pos| {
-            const value = profile.frames[frame_pos].counters[counter_index];
+            const frame = &profile.frames[frame_pos];
+            if (!counterApplies(frame, counter_index)) continue;
+            const value = frame.counters[counter_index];
             maximum = @max(maximum, value);
             last = value;
+            counted += 1;
         }
-        if (counter_index != 0) try w.writeByte(',');
+        if (!first_counter) try w.writeByte(',');
+        first_counter = false;
         try w.writeAll("{\"name\":");
         try writeJsonString(w, name);
-        try w.print(",\"sum\":{d},\"max\":{d},\"last\":{d},\"avg\":", .{ totals[counter_index], maximum, last });
-        if (selected.items.len == 0) try w.writeAll("null") else try w.print("{d}", .{perFrame(totals[counter_index], selected.items.len)});
+        // A hardware event no selected frame counted has no value at all: null, never zero.
+        if (counted == 0 and counter_index >= base_counter_count) {
+            try w.writeAll(",\"sum\":null,\"max\":null,\"last\":null,\"avg\":null");
+        } else {
+            try w.print(",\"sum\":{d},\"max\":{d},\"last\":{d},\"avg\":", .{ totals[counter_index], maximum, last });
+            if (counted == 0) try w.writeAll("null") else try w.print("{d}", .{perFrame(totals[counter_index], counted)});
+        }
+        if (counter_index >= base_counter_count) try w.print(",\"frames\":{d}", .{counted});
         try w.writeByte('}');
     }
     const plots = try namedSamples(a, profile, selected.items, .plot);
@@ -774,7 +822,10 @@ fn spikeLess(profile: *const Profile, left: usize, right: usize) bool {
 fn sumSelectedCounters(profile: *const Profile, selected: []const usize) [counter_names.len]u128 {
     var totals: [counter_names.len]u128 = @splat(0);
     for (selected) |frame_pos| {
-        for (profile.frames[frame_pos].counters, 0..) |value, counter_index| totals[counter_index] += value;
+        const frame = &profile.frames[frame_pos];
+        for (frame.counters, 0..) |value, counter_index| {
+            if (counterApplies(frame, counter_index)) totals[counter_index] += value;
+        }
     }
     return totals;
 }
@@ -996,4 +1047,98 @@ test "the capture format starts at version 2" {
     @memcpy(v1_header[0..4], magic);
     v1_header[4] = 1;
     try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &v1_header));
+}
+
+fn hwTestFrame(index: u64, flags: u64, counts: [hwc.event_count]u64) Frame {
+    var counters: [counter_names.len]u64 = @splat(0);
+    counters[0] = 16_000_000;
+    counters[base_counter_count..][0..hwc.event_count].* = counts;
+    counters[hw_flags_index] = flags;
+    return .{ .index = index, .start_ns = index * 1_000, .counters = counters, .events = &.{} };
+}
+
+const all_hw_mask: u64 = ((1 << hwc.event_count) - 1) << hw_flag_mask_shift;
+
+test "version 3 hardware counters and flags round trip unchanged" {
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{"x"};
+    const full: [hwc.event_count]u64 = .{ 1_000_000, 2_500_000, 300_000, 3_000, 40_000, 5_000, 600, 700_000, 7_000 };
+    const flags_full = hw_flag_valid | hw_flag_multiplexed | all_hw_mask;
+    var encoded: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer encoded.deinit();
+    try writeHeader(&encoded.writer, &threads, &names, 1);
+    try writeFrame(&encoded.writer, hwTestFrame(7, flags_full, full));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const profile = try decode(arena.allocator(), encoded.written());
+    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, encoded.written()[4..6], .little));
+    try std.testing.expectEqual(@as(usize, 1), profile.frames.len);
+    const got = profile.frames[0].counters;
+    try std.testing.expectEqualSlices(u64, &full, got[base_counter_count..][0..hwc.event_count]);
+    try std.testing.expectEqual(flags_full, got[hw_flags_index]);
+    try std.testing.expectEqual(@as(u64, 3), got[hw_flags_index] & 3);
+    for (base_counter_count..hw_flags_index) |i| try std.testing.expect(counterApplies(&profile.frames[0], i));
+    try std.testing.expect(!counterApplies(&profile.frames[0], hw_flags_index));
+}
+
+test "summary and diff aggregate hardware counters only over frames that have them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{"x"};
+    const l1d_miss = @intFromEnum(hwc.Event.l1d_miss);
+    const cycles = @intFromEnum(hwc.Event.cycles);
+    const mask_without_l1d_miss = all_hw_mask & ~(@as(u64, 1) << @intCast(hw_flag_mask_shift + l1d_miss));
+    var with_all: [hwc.event_count]u64 = @splat(10);
+    with_all[cycles] = 400;
+    with_all[l1d_miss] = 8;
+    var without_miss = with_all;
+    without_miss[cycles] = 200;
+    without_miss[l1d_miss] = 0;
+
+    var v3: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&v3.writer, &threads, &names, 3);
+    try writeFrame(&v3.writer, hwTestFrame(1, hw_flag_valid | all_hw_mask, with_all));
+    try writeFrame(&v3.writer, hwTestFrame(2, hw_flag_valid | mask_without_l1d_miss, without_miss));
+    try writeFrame(&v3.writer, hwTestFrame(3, 0, @splat(0)));
+    const candidate = try decode(a, v3.written());
+
+    // A capture without hardware counters, as every version 2 file decodes.
+    var v2: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&v2.writer, &threads, &names, 1);
+    try writeFrame(&v2.writer, hwTestFrame(1, 0, @splat(0)));
+    const baseline = try decode(a, v2.written());
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    try writeSummary(a, &candidate, .{ .first = 1, .last = 3 }, &out.writer);
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    var seen_miss = false;
+    var seen_cycles = false;
+    for (json.object.get("counters").?.array.items) |counter| {
+        const name = counter.object.get("name").?.string;
+        try std.testing.expect(!std.mem.eql(u8, name, "hw_flags"));
+        if (std.mem.eql(u8, name, "hw_l1d_miss")) {
+            seen_miss = true;
+            try std.testing.expectEqual(@as(f64, 1), jsonNumber(counter.object.get("frames").?));
+            try std.testing.expectEqual(@as(f64, 8), jsonNumber(counter.object.get("avg").?));
+        }
+        if (std.mem.eql(u8, name, "hw_cycles")) {
+            seen_cycles = true;
+            try std.testing.expectEqual(@as(f64, 2), jsonNumber(counter.object.get("frames").?));
+            try std.testing.expectEqual(@as(f64, 300), jsonNumber(counter.object.get("avg").?));
+        }
+    }
+    try std.testing.expect(seen_miss and seen_cycles);
+
+    // Version 2 against version 3: no hardware counter appears in the diff.
+    const report = try compare(a, &baseline, &candidate);
+    for (report.counters) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, "hw_"));
+    // Version 3 against version 3: per counted frame, so the 400 and 200 cycle frames average 300.
+    const same = try compare(a, &candidate, &candidate);
+    const found = for (same.counters) |entry| {
+        if (std.mem.eql(u8, entry.name, "hw_cycles")) break entry;
+    } else return error.MissingCycles;
+    try std.testing.expectEqual(@as(f64, 300), found.baseline);
+    for (same.counters) |entry| try std.testing.expect(!std.mem.eql(u8, entry.name, "hw_flags"));
 }

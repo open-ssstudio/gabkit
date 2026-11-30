@@ -12,6 +12,9 @@ const topology = @import("cache_topology.zig");
 
 const is_linux = builtin.os.tag == .linux;
 const linux = std.os.linux;
+const PERF = linux.PERF;
+/// Reading a counter in user space needs the x86 `rdpmc` instruction and the perf mmap page layout.
+const rdpmc_possible = is_linux and builtin.cpu.arch == .x86_64;
 const log = std.log.scoped(.gk_hw);
 
 pub const Event = enum(u8) { cycles, instructions, branches, branch_misses, llc_ref, llc_miss, dtlb_miss, l1d_loads, l1d_miss };
@@ -24,7 +27,7 @@ pub fn bit(e: Event) u16 {
 }
 
 const group_count = 3;
-const max_pmus = 4;
+const max_pmus = 8;
 const max_depth = 64;
 const refresh_frames = 30;
 const unity: u32 = 1 << 16;
@@ -32,23 +35,31 @@ const max_scale: u32 = 64 * unity;
 const min_window_ns = 2_000_000;
 
 const Spec = struct { kind: u32, config: u64, group: u8 };
-const hw_type = 0;
-const cache_type = 3;
-fn cacheConfig(id: u64, result: u64) u64 {
-    return id | (result << 16);
+const hw_type: u32 = @intFromEnum(PERF.TYPE.HARDWARE);
+const cache_type: u32 = @intFromEnum(PERF.TYPE.HW_CACHE);
+// A cache event's config is the cache id, the operation (read) in bits 8.. and the result in bits 16...
+fn cacheConfig(id: PERF.COUNT.HW.CACHE, result: PERF.COUNT.HW.CACHE.RESULT) u64 {
+    return @intFromEnum(id) | (@as(u64, @intFromEnum(PERF.COUNT.HW.CACHE.OP.READ)) << 8) | (@as(u64, @intFromEnum(result)) << 16);
 }
+fn hwConfig(c: PERF.COUNT.HW) u64 {
+    return @intFromEnum(c);
+}
+// std has no PERF_FORMAT_* constants: group read with the enabled and running times.
+const format_total_time_enabled = 1 << 0;
+const format_total_time_running = 1 << 1;
+const format_group = 1 << 3;
 // Group 0 is pinned (it holds the fixed counters, so it always fits and is the time reference); groups 1 and 2 may
 // be multiplexed on a PMU with few counters.
 const specs = [event_count]Spec{
-    .{ .kind = hw_type, .config = 0, .group = 0 }, // cycles
-    .{ .kind = hw_type, .config = 1, .group = 0 }, // instructions
-    .{ .kind = hw_type, .config = 4, .group = 0 }, // branches
-    .{ .kind = hw_type, .config = 5, .group = 0 }, // branch misses
-    .{ .kind = hw_type, .config = 2, .group = 1 }, // cache references (last level)
-    .{ .kind = hw_type, .config = 3, .group = 1 }, // cache misses (last level)
-    .{ .kind = cache_type, .config = cacheConfig(3, 1), .group = 1 }, // dTLB read misses
-    .{ .kind = cache_type, .config = cacheConfig(0, 0), .group = 2 }, // L1d read accesses
-    .{ .kind = cache_type, .config = cacheConfig(0, 1), .group = 2 }, // L1d read misses
+    .{ .kind = hw_type, .config = hwConfig(.CPU_CYCLES), .group = 0 }, // cycles
+    .{ .kind = hw_type, .config = hwConfig(.INSTRUCTIONS), .group = 0 }, // instructions
+    .{ .kind = hw_type, .config = hwConfig(.BRANCH_INSTRUCTIONS), .group = 0 }, // branches
+    .{ .kind = hw_type, .config = hwConfig(.BRANCH_MISSES), .group = 0 }, // branch misses
+    .{ .kind = hw_type, .config = hwConfig(.CACHE_REFERENCES), .group = 1 }, // cache references (last level)
+    .{ .kind = hw_type, .config = hwConfig(.CACHE_MISSES), .group = 1 }, // cache misses (last level)
+    .{ .kind = cache_type, .config = cacheConfig(.DTLB, .MISS), .group = 1 }, // dTLB read misses
+    .{ .kind = cache_type, .config = cacheConfig(.L1D, .ACCESS), .group = 2 }, // L1d read accesses
+    .{ .kind = cache_type, .config = cacheConfig(.L1D, .MISS), .group = 2 }, // L1d read misses
 };
 
 /// A CPU list such as "0-11" or "0,2-3": how many CPUs and the first one.
@@ -93,8 +104,13 @@ pub fn describePmu(name: []const u8, type_text: []const u8, cpus_text: ?[]const 
 }
 
 // PMUs that count core events. A hybrid x86 CPU has cpu_core and cpu_atom (and cpu_lowpower); other x86 CPUs have cpu;
-// Arm has armv8_pmuv3 or one numbered PMU per cluster.
-const pmu_names = [_][]const u8{ "cpu", "cpu_core", "cpu_atom", "cpu_lowpower", "armv8_pmuv3", "armv8_pmuv3_0", "armv8_pmuv3_1", "armv8_pmuv3_2", "armv8_pmuv3_3" };
+// Arm has armv8_pmuv3 or one PMU per cluster (armv8_pmuv3_N, armv9_*), which `scanArmPmus` finds by name.
+const pmu_names = [_][]const u8{ "cpu", "cpu_core", "cpu_atom", "cpu_lowpower", "armv8_pmuv3" };
+
+/// True for the sysfs names of Arm core PMUs.
+pub fn isArmPmuName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "armv8_") or std.mem.startsWith(u8, name, "armv9_");
+}
 
 /// Q16.16 factor that scales a multiplexed group's counts to the time the pinned reference group ran. 0 means the
 /// group never ran while the reference did, so its counts are unknown.
@@ -128,6 +144,8 @@ const Pmu = struct {
     scale: [event_count]u32 = @splat(unity),
     run: [group_count]u64 = @splat(0),
     prev_run: [group_count]u64 = @splat(0),
+    /// The last good group reading, reused when a `read` fails so a delta never wraps.
+    last: [event_count]u64 = @splat(0),
     opened: u16 = 0,
 };
 
@@ -224,6 +242,73 @@ pub fn disable() void {
     reason_len = 0;
 }
 
+/// Appends the sysfs Arm core PMUs (armv8_*, armv9_*) that list their CPUs, one per cluster on a heterogeneous chip.
+fn scanArmPmus(descs: []PmuDesc, found: *usize) void {
+    const dir = "/sys/bus/event_source/devices";
+    const rc = linux.open(dir, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [2048]u8 align(8) = undefined;
+    while (found.* < descs.len) {
+        const got = linux.getdents64(fd, &buf, buf.len);
+        if (linux.errno(got) != .SUCCESS or got == 0) return;
+        var at: usize = 0;
+        while (at < got and found.* < descs.len) {
+            const start = at;
+            const entry: *const linux.dirent64 = @ptrCast(@alignCast(&buf[start]));
+            at += entry.reclen;
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[start + @offsetOf(linux.dirent64, "name")])), 0);
+            if (!isArmPmuName(name)) continue;
+            var known = false;
+            for (descs[0..found.*]) |d| known = known or std.mem.eql(u8, d.nameSlice(), name);
+            if (known) continue;
+            var path: [96]u8 = undefined;
+            var type_buf: [32]u8 = undefined;
+            var cpus_buf: [64]u8 = undefined;
+            const cpus_text = topology.readFile(std.fmt.bufPrint(&path, dir ++ "/{s}/cpus", .{name}) catch continue, &cpus_buf) orelse continue;
+            const type_text = topology.readFile(std.fmt.bufPrint(&path, dir ++ "/{s}/type", .{name}) catch continue, &type_buf) orelse continue;
+            descs[found.*] = describePmu(name, type_text, cpus_text) orelse continue;
+            found.* += 1;
+        }
+    }
+}
+
+/// Opens every event of every listed PMU for this thread. Fills `pmus`; returns how many PMUs opened something.
+fn openPmus(descs: []const PmuDesc, extended: bool, first_err: *linux.E) usize {
+    var n: usize = 0;
+    for (descs) |d| {
+        var p: Pmu = .{ .desc = d, .ext = if (extended) d.type_id else 0 };
+        for (specs, 0..) |spec, e| {
+            const group = spec.group;
+            var attr: linux.perf_event_attr = .{
+                .type = @enumFromInt(spec.kind),
+                .config = spec.config | (p.ext << 32),
+                .read_format = format_group | format_total_time_enabled | format_total_time_running,
+            };
+            attr.flags = .{
+                .disabled = p.leader[group] < 0,
+                .pinned = group == 0 and p.leader[group] < 0,
+                .exclude_kernel = true,
+                .exclude_hv = true,
+            };
+            const rc = linux.perf_event_open(&attr, 0, -1, p.leader[group], PERF.FLAG.FD_CLOEXEC);
+            if (linux.errno(rc) != .SUCCESS) {
+                if (first_err.* == .SUCCESS) first_err.* = linux.errno(rc);
+                continue;
+            }
+            const fd: i32 = @intCast(rc);
+            p.fd[e] = fd;
+            p.opened |= @as(u16, 1) << @intCast(e);
+            if (p.leader[group] < 0) p.leader[group] = fd;
+        }
+        if (p.opened == 0) continue;
+        pmus[n] = p;
+        n += 1;
+    }
+    return n;
+}
+
 fn openLinux() void {
     var descs: [max_pmus]PmuDesc = undefined;
     var found: usize = 0;
@@ -237,6 +322,7 @@ fn openLinux() void {
         descs[found] = describePmu(name, type_text, cpus_text) orelse continue;
         found += 1;
     }
+    scanArmPmus(&descs, &found);
     // No sysfs listing (some Android builds): one plain core PMU.
     if (found == 0) {
         descs[0] = describePmu("cpu", "0", null).?;
@@ -245,35 +331,13 @@ fn openLinux() void {
     const extended = found > 1;
 
     var first_err: linux.E = .SUCCESS;
-    n_pmu = 0;
-    for (descs[0..found]) |d| {
-        var p: Pmu = .{ .desc = d, .ext = if (extended) d.type_id else 0 };
-        for (specs, 0..) |spec, e| {
-            const group = spec.group;
-            var attr: linux.perf_event_attr = .{
-                .type = @enumFromInt(spec.kind),
-                .config = spec.config | (p.ext << 32),
-                .read_format = 0b1011, // group, time enabled, time running
-            };
-            attr.flags = .{
-                .disabled = p.leader[group] < 0,
-                .pinned = group == 0 and p.leader[group] < 0,
-                .exclude_kernel = true,
-                .exclude_hv = true,
-            };
-            const rc = linux.perf_event_open(&attr, 0, -1, p.leader[group], 0);
-            if (linux.errno(rc) != .SUCCESS) {
-                if (first_err == .SUCCESS) first_err = linux.errno(rc);
-                continue;
-            }
-            const fd: i32 = @intCast(rc);
-            p.fd[e] = fd;
-            p.opened |= @as(u16, 1) << @intCast(e);
-            if (p.leader[group] < 0) p.leader[group] = fd;
-        }
-        if (p.opened == 0) continue;
-        pmus[n_pmu] = p;
-        n_pmu += 1;
+    n_pmu = openPmus(descs[0..found], extended, &first_err);
+    if (n_pmu == 0 and extended) {
+        // The kernel rejected the extended PMU types: count with the plain generic types. On a heterogeneous Arm chip
+        // that counts only while the thread runs on the cluster the kernel picks for them.
+        const plain = [1]PmuDesc{describePmu("cpu", "0", null).?};
+        n_pmu = openPmus(&plain, false, &first_err);
+        if (n_pmu != 0) log.info("hardware counters: PMU types not accepted, counting with the generic types (one cluster only)", .{});
     }
     if (n_pmu == 0) return failOpen(first_err);
 
@@ -285,7 +349,7 @@ fn openLinux() void {
     }
     partial_mask = avail_mask & ~all;
 
-    var user_rdpmc = builtin.cpu.arch == .x86_64;
+    var user_rdpmc = rdpmc_possible;
     for (pmus[0..n_pmu]) |*p| for (p.fd, 0..) |fd, e| {
         if (fd < 0) continue;
         const addr = linux.mmap(null, 4096, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
@@ -300,17 +364,15 @@ fn openLinux() void {
     rdpmc_ok = user_rdpmc;
 
     for (pmus[0..n_pmu]) |p| for (p.leader) |leader| if (leader >= 0) {
-        _ = linux.ioctl(leader, 0x2403, 1); // PERF_EVENT_IOC_RESET, whole group
-        _ = linux.ioctl(leader, 0x2400, 1); // PERF_EVENT_IOC_ENABLE, whole group
+        _ = linux.ioctl(leader, PERF.EVENT_IOC.RESET, PERF.IOC_FLAG_GROUP);
+        _ = linux.ioctl(leader, PERF.EVENT_IOC.ENABLE, PERF.IOC_FLAG_GROUP);
     };
     state = .open;
     reason_len = 0;
     frame_gen = 0;
-    if (!rdpmc_ok) {
-        // Prime the times so the first frame scales from a real window.
-        var scratch: Sample = .{};
-        sampleRead(&scratch);
-    }
+    // Prime the times (and the last readings) so the first frame scales from a real window.
+    var scratch: Sample = .{};
+    sampleRead(&scratch);
     log.info("hardware counters: {d} PMU{s}, {s}", .{ n_pmu, if (n_pmu == 1) "" else "s (hybrid CPU)", if (rdpmc_ok) "rdpmc" else "read() per frame, no per-scope counters" });
 }
 
@@ -330,16 +392,23 @@ fn failOpen(err: linux.E) void {
     }
 }
 
-/// Reads counter `pg`: the kernel's offset plus the live counter when the event is scheduled on this core.
+/// Reads counter `pg`: the kernel's offset plus the live counter when the event is scheduled on this core. The
+/// capability, index and width are re-read inside the seqlock on every read, and `rdpmc` is skipped when the kernel
+/// withdrew user access. A runtime write of 0 to `/sys/devices/cpu*/rdpmc` while counters are open can still make a
+/// `rdpmc` already past the check fault with SIGSEGV; that is accepted for a development profiler.
 inline fn readPage(pg: *volatile Page) u64 {
+    if (comptime !rdpmc_possible) return 0;
     while (true) {
         const seq = @atomicLoad(u32, &pg.lock, .acquire);
+        asm volatile ("" ::: .{ .memory = true });
+        const user_rdpmc = pg.capabilities.user_rdpmc;
         const index = pg.index;
+        const width = pg.pcm_width;
         var count: i64 = pg.offset;
-        if (index != 0) {
-            const width: u6 = @intCast(64 - @as(u7, @intCast(pg.pcm_width)));
+        if (user_rdpmc and index != 0 and width != 0 and width <= 64) {
+            const shift: u6 = @intCast(64 - width);
             var pmc: i64 = @bitCast(rdpmc(index - 1));
-            pmc = (pmc << width) >> width;
+            pmc = (pmc << shift) >> shift;
             count +%= pmc;
         }
         asm volatile ("" ::: .{ .memory = true });
@@ -360,6 +429,7 @@ inline fn rdpmc(counter: u32) u64 {
 }
 
 fn sampleRdpmc(s: *Sample) void {
+    if (comptime !rdpmc_possible) return;
     for (pmus[0..n_pmu], 0..) |*p, i| {
         inline for (0..event_count) |e| {
             s.v[i][e] = if (p.page[e]) |pg| readPage(pg) else 0;
@@ -367,10 +437,12 @@ fn sampleRdpmc(s: *Sample) void {
     }
 }
 
-/// One `read` per group: fills the counts and refreshes the multiplex scales from the same reading.
+/// One `read` per group: fills the counts and refreshes the multiplex scales from the same reading. A group whose
+/// `read` fails keeps its last good counts, so the delta over it is zero instead of a wrapped value.
 fn sampleRead(s: *Sample) void {
+    if (comptime !is_linux) return;
     for (pmus[0..n_pmu], 0..) |*p, i| {
-        s.v[i] = @splat(0);
+        s.v[i] = p.last;
         for (0..group_count) |g| {
             const leader = p.leader[g];
             if (leader < 0) continue;
@@ -378,11 +450,15 @@ fn sampleRead(s: *Sample) void {
             const got = linux.read(leader, @ptrCast(&buf), @sizeOf(@TypeOf(buf)));
             if (linux.errno(got) != .SUCCESS or got < 3 * 8) continue;
             const nr: usize = @intCast(@min(buf[0], event_count));
+            var members: usize = 0;
+            for (specs, 0..) |spec, e| members += @intFromBool(spec.group == g and p.fd[e] >= 0);
+            if (nr != members or got < (3 + nr) * 8) continue;
             p.run[g] = buf[2];
             var member: usize = 0;
             for (specs, 0..) |spec, e| {
                 if (spec.group != g or p.fd[e] < 0) continue;
-                if (member < nr) s.v[i][e] = buf[3 + member];
+                s.v[i][e] = buf[3 + member];
+                p.last[e] = buf[3 + member];
                 member += 1;
             }
         }
@@ -416,15 +492,38 @@ fn sampleFrame(s: *Sample) void {
     if (rdpmc_ok) sampleRdpmc(s) else sampleRead(s);
 }
 
-/// Per-event deltas from `a` to `b`, summed over the PMUs and scaled for multiplexing.
-pub fn delta(a: *const Sample, b: *const Sample) Counts {
-    var out: Counts = no_counts;
-    for (pmus[0..n_pmu], 0..) |*p, i| {
-        inline for (0..event_count) |e| {
-            const d = b.v[i][e] -% a.v[i][e];
-            if (d != 0) out[e] +|= applyScale(d, p.scale[e]);
-        }
+/// What a counted interval measured. `mask` holds the events whose `counts` are complete: an event a PMU lacks, or
+/// whose group never ran, is cleared for any interval in which that PMU ran, so it reads as unavailable, never as 0.
+pub const Delta = struct {
+    counts: Counts = no_counts,
+    mask: u16 = 0,
+
+    /// Both events complete, so a ratio of them is over the same PMUs.
+    pub fn has(d: Delta, a: Event, b: Event) bool {
+        return d.mask & (bit(a) | bit(b)) == bit(a) | bit(b);
     }
+};
+
+const all_events: u16 = (1 << event_count) - 1;
+
+/// Per-event deltas from `a` to `b`, summed over the PMUs that ran and scaled for multiplexing.
+pub fn delta(a: *const Sample, b: *const Sample) Delta {
+    var out: Delta = .{ .mask = all_events };
+    var ran_any = false;
+    for (pmus[0..n_pmu], 0..) |*p, i| {
+        var ran = false;
+        inline for (0..event_count) |e| ran = ran or b.v[i][e] != a.v[i][e];
+        if (!ran) continue;
+        ran_any = true;
+        var ok = p.opened;
+        inline for (0..event_count) |e| {
+            if (p.scale[e] == 0) ok &= ~(@as(u16, 1) << @as(u4, @intCast(e)));
+            const d = b.v[i][e] -% a.v[i][e];
+            if (d != 0 and ok & (@as(u16, 1) << @as(u4, @intCast(e))) != 0) out.counts[e] +|= applyScale(d, p.scale[e]);
+        }
+        out.mask &= ok;
+    }
+    if (!ran_any) out.mask = 0;
     return out;
 }
 
@@ -437,11 +536,11 @@ pub fn frameBegin() void {
 }
 
 /// End of the frame: the counts since `frameBegin`, or null when nothing was counted.
-pub fn frameEnd() ?Counts {
+pub fn frameEnd() ?Delta {
     if (state != .open) return null;
     var now: Sample = undefined;
     sampleFrame(&now);
-    const counts = delta(&frame_base, &now);
+    const d = delta(&frame_base, &now);
     if (rdpmc_ok) {
         since_refresh += 1;
         if (since_refresh >= refresh_frames) {
@@ -450,26 +549,28 @@ pub fn frameEnd() ?Counts {
             sampleRead(&scratch);
         }
     }
-    for (counts) |c| if (c != 0) return counts;
-    return null;
+    return if (d.mask != 0) d else null;
 }
 
 pub const Slot = struct { index: u8 = 0, gen: u16 = 0 };
 
 /// Per-scope counting needs rdpmc: a `read` syscall per scope would cost more than the scope.
 pub inline fn scopeBegin() Slot {
+    if (comptime !rdpmc_possible) return .{};
     if (state != .open or !rdpmc_ok or stack_depth == max_depth) return .{};
     sampleRdpmc(&stack[stack_depth]);
     stack_depth += 1;
     return .{ .index = @intCast(stack_depth), .gen = frame_gen };
 }
 
-pub inline fn scopeEnd(slot: Slot) ?Counts {
+pub inline fn scopeEnd(slot: Slot) ?Delta {
+    if (comptime !rdpmc_possible) return null;
     if (slot.index == 0 or slot.gen != frame_gen or slot.index > stack_depth) return null;
     var now: Sample = undefined;
     sampleRdpmc(&now);
     stack_depth = slot.index - 1;
-    return delta(&stack[stack_depth], &now);
+    const d = delta(&stack[stack_depth], &now);
+    return if (d.mask != 0) d else null;
 }
 
 // Derived values, shared by the profiler's metrics, overlay and queries.
@@ -550,7 +651,63 @@ test "the counters open on this machine or say why not, and a busy loop counts c
     var x: u64 = 1;
     for (0..2_000_000) |i| x = x *% 6364136223846793005 +% i;
     std.mem.doNotOptimizeAway(x);
-    const c = frameEnd() orelse return error.TestUnexpectedResult;
-    try std.testing.expect(c[@intFromEnum(Event.cycles)] > 1_000_000);
-    try std.testing.expect(c[@intFromEnum(Event.instructions)] > 1_000_000);
+    const d = frameEnd() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(d.has(.cycles, .instructions));
+    try std.testing.expect(d.counts[@intFromEnum(Event.cycles)] > 1_000_000);
+    try std.testing.expect(d.counts[@intFromEnum(Event.instructions)] > 1_000_000);
+}
+
+test "a PMU that ran without an event, or a group that never ran, clears it from the delta mask" {
+    const saved_n = n_pmu;
+    const saved = pmus;
+    defer {
+        n_pmu = saved_n;
+        pmus = saved;
+    }
+    n_pmu = 2;
+    pmus[0] = .{ .opened = all_events };
+    pmus[1] = .{ .opened = all_events & ~bit(.l1d_miss) };
+    var a: Sample = .{ .v = @splat(@splat(0)) };
+    var b = a;
+    const cycles = @intFromEnum(Event.cycles);
+    const loads = @intFromEnum(Event.l1d_loads);
+    const miss = @intFromEnum(Event.l1d_miss);
+    b.v[0][cycles] = 100;
+    b.v[0][loads] = 1000;
+    b.v[0][miss] = 40;
+
+    // Only the PMU that has every event ran: everything is complete.
+    var d = delta(&a, &b);
+    try std.testing.expectEqual(all_events, d.mask);
+    try std.testing.expectEqual(@as(u64, 40), d.counts[miss]);
+
+    // The second PMU ran too and cannot count L1d misses: the misses are unavailable, the loads still add up.
+    b.v[1][cycles] = 50;
+    b.v[1][loads] = 500;
+    d = delta(&a, &b);
+    try std.testing.expect(d.mask & bit(.l1d_miss) == 0);
+    try std.testing.expect(d.mask & bit(.l1d_loads) != 0);
+    try std.testing.expect(!d.has(.l1d_miss, .l1d_loads));
+    try std.testing.expect(d.has(.instructions, .cycles));
+    try std.testing.expectEqual(@as(u64, 1500), d.counts[loads]);
+
+    // A multiplexed group that never ran while its PMU did is unavailable.
+    b.v[1] = @splat(0);
+    pmus[0].scale[@intFromEnum(Event.llc_miss)] = 0;
+    pmus[0].scale[@intFromEnum(Event.llc_ref)] = 0;
+    d = delta(&a, &b);
+    try std.testing.expect(d.mask & bit(.llc_miss) == 0);
+    try std.testing.expect(d.mask & bit(.llc_ref) == 0);
+    try std.testing.expect(d.mask & bit(.cycles) != 0);
+
+    // No PMU ran: nothing is complete.
+    d = delta(&a, &a);
+    try std.testing.expectEqual(@as(u16, 0), d.mask);
+}
+
+test "Arm core PMU names" {
+    try std.testing.expect(isArmPmuName("armv8_pmuv3_0"));
+    try std.testing.expect(isArmPmuName("armv9_cortex_a720"));
+    try std.testing.expect(!isArmPmuName("cpu_core"));
+    try std.testing.expect(!isArmPmuName("breakpoint"));
 }

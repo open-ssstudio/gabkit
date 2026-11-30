@@ -159,6 +159,11 @@ test "decode the version 2 horde capture fixture" {
     try std.testing.expect(!profile.truncated);
     try std.testing.expectEqualStrings("main", profile.threads[0]);
     try std.testing.expect(eventCount(&profile) > profile.frames.len);
+    // A version 2 capture has no hardware counters: they decode as zero and no frame carries the flag.
+    for (profile.frames) |*frame| {
+        for (capture.base_counter_count..capture.counter_names.len) |i| try std.testing.expectEqual(@as(u64, 0), frame.counters[i]);
+        try std.testing.expect(frame.counters[capture.hw_flags_index] & capture.hw_flag_valid == 0);
+    }
 }
 
 test "diff compares version 2 horde capture counters" {

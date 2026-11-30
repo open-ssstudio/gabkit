@@ -71,10 +71,16 @@ The ordered counters are:
 `gpu_sync` and `gpu_split` are numeric status counters. Experimental per-pass measurements use ordinary zone names.
 Counters 41 to 50 arrived in version 3: the frame thread's hardware counter deltas for the frame (cycles, instructions,
 branches, branch misses, last-level cache references and misses, dTLB misses, L1d loads and misses; see
-[host.md](../host.md), "Hardware counters"). `hw_flags` bit 0 says the counters were read (all ten are zero when they were
-not, for example on Windows, macOS or a VM without a PMU) and bit 1 says a counter group was multiplexed and its counts are
-scaled estimates. A version 2 file has no hardware counters: they decode as zero. Readers reject versions other than 2 and
-3. Per-scope counters and misses per item are live data (overlay, `gk-ctl profile`) and are not in captures.
+[host.md](../host.md), "Hardware counters"). `hw_flags` is a bit set, not a value: bit 0 says the counters were read (the nine counts are zero when they were not, for
+example on Windows, macOS or a VM without a PMU), bit 1 says a counter group was multiplexed and its counts are scaled
+estimates, and bits 2 and up say which events were counted completely (bit 2 plus the event's index, in the order of
+counters 41 to 49). An event outside the mask is stored as 0 and means "unavailable": on a hybrid CPU a frame that ran
+on an E-core has no `hw_l1d_miss`. Readers must test the mask before using a value. A version 2 file has no hardware
+counters: they decode as zero with no flag. `gk-prof summary` averages, sums and takes the maximum of a hardware counter
+only over the selected frames that have it (the counter's `frames` field counts them, and everything is `null` when no
+frame has it) and never reports `hw_flags`; `gk-prof diff` compares a hardware counter per frame that has it, and leaves
+it out when either capture has no such frame, so a version 2 against a version 3 capture shows no hardware change. Readers
+reject versions other than 2 and 3. Per-scope counters and misses per item are live data (overlay, `gk-ctl profile`) and are not in captures.
 
 ## Events
 
