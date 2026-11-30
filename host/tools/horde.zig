@@ -1367,7 +1367,7 @@ const Window = struct {
         if (set.items[i].state.collapsed != on) return error.UnexpectedWindowCollapse;
     }
 
-    /// The window's stored rectangle, within a pixel and a half.
+    /// The window's stored rectangle, within a pixel and a half; an open window's frame node must be drawn there too.
     fn expectRect(w: *Window, name: []const u8, x: f32, y: f32, width: f32, height: f32) !void {
         const set, const i = try windowIndex(w, name);
         const r = set.items[i].state.rect;
@@ -1375,6 +1375,14 @@ const Window = struct {
         if (@abs(r.x - x) > tolerance or @abs(r.y - y) > tolerance or @abs(r.w - width) > tolerance or @abs(r.h - height) > tolerance) {
             std.debug.print("window {s} is at {d} {d} {d} {d}, expected {d} {d} {d} {d}\n", .{ name, r.x, r.y, r.w, r.h, x, y, width, height });
             return error.UnexpectedWindowRect;
+        }
+        if (!set.open(i)) return;
+        const panel = w.dev.panel.?;
+        const shown = set.shown(i);
+        const node = (try panel.screen.read(set.items[i].binding.?.frame)).rect;
+        if (@abs(node.x - shown.x) > tolerance or @abs(node.y - shown.y) > tolerance or @abs(node.w - shown.w) > tolerance or @abs(node.h - shown.h) > tolerance) {
+            std.debug.print("window {s} is drawn at {d} {d} {d} {d}, its state is {d} {d} {d} {d}\n", .{ name, node.x, node.y, node.w, node.h, shown.x, shown.y, shown.w, shown.h });
+            return error.UnexpectedWindowNodeRect;
         }
     }
 

@@ -74,8 +74,8 @@ composites over the game, so the game's own text engine and UI are unaffected.
 
 | Key | Action |
 |---|---|
-| **F1** | Show or hide everything: the strips and every open window |
-| **`** (backtick) | Open or close the Console window; with the shell closed it opens the Console alone over the game |
+| **F1** | Show or hide everything: the strips and every open window; over the Console shown alone, close it |
+| **`** (backtick) | Open or close the Console window (a folded Console unfolds); with the shell closed it opens the Console alone over the game |
 | **Ctrl+S** | Save overrides (while the shell or the Console is visible) |
 | **Ctrl+F** | Open and raise the Tunables window and focus its search field |
 | **Esc** | Leave a text field; a Console opened alone over the game closes |
@@ -86,11 +86,13 @@ composites over the game, so the game's own text engine and UI are unaffected.
 it from any edge or corner (a few pixels each side of the frame line); it keeps a minimum size and stays inside the area
 between the menu bar and the status bar. The collapse button, or a double click on the title bar, folds a window to its
 title bar and unfolds it. The close button closes it; reopen it from the **View** menu. A press anywhere on a window
-raises it and gives it the keyboard focus (a blue line on its title bar). The first-run layout puts Tunables at the right
+raises it and marks it focused (a blue line on its title bar). The first-run layout puts Tunables at the right
 (340 px wide, the full height between the strips), the Console along the bottom (35% of the height, beside Tunables
-on a window at least 900 px wide, else under it) and leaves Profiler and World closed. On a narrow or portrait window
-the defaults fit and the windows overlap, the Console in front. Until you move, resize or fold a window the layout
-follows the window size.
+on a window at least 900 px wide, else under it) and leaves Profiler and World closed. Opened, the Profiler sits at the
+left above the Console, below Tunables' search row where it reaches under Tunables, and World sits beside it when both
+fit, else below the Profiler's button rows: at 960x640, 1920x1080, 540x1080 and 2560x1440 no window covers another's
+title bar or control row. The Console shown alone over the game is not opened in the layout. Until you move, resize or
+fold a window the layout follows the window size.
 
 - The **menu bar** has File (save, reset all, close), View (a check per window, Fade idle windows, Window opacity,
   Reset layout), Tools (pause, step, speed, capture, clear log) and Help (hotkeys). **Window opacity** steps the
@@ -100,7 +102,9 @@ follows the window size.
   High), profile capture, save, a button for the Console window, and the build slot at the right.
 - **Tunables** keeps search over paths and docs, `*` and a reset button on changed rows, per-group reset, exact entry
   and colour editors. **World** is an empty placeholder for the scene hierarchy. **Profiler** needs `-Dprofiler`; it
-  does not open without it.
+  does not open without it. Its frame-time graph and thread timeline are pooled sprites in its own body (one bar per
+  history sample, one per timeline event up to the profiler's 512), so they clip to the window and a window in front
+  covers them like any other content.
 - The **status bar** shows frames per second, frame time, CPU and GPU milliseconds and allocations of the latest
   profiler frame (when built with `-Dprofiler`), the last panel message, and the hotkeys. It refreshes four times a
   second.
@@ -110,16 +114,20 @@ follows the window size.
 whether you arranged the layout persist in `devtools-windows.json`, next to the overrides file (the overrides file
 itself stays tunables-only). The file is a version-2 JSON object, `{"version":2,"customized":true,"idle_fade":1,
 "windows":[{"name":"tunables","x":620,"y":52,"w":340,"h":566,"collapsed":false,"z":1,"visible":true,"opacity":1},...]}`;
-unknown windows and fields are skipped and out-of-range values clamp to the window. It is written atomically when a
+unknown windows and fields are skipped and out-of-range values clamp to the window. Up to 4 KiB is read; a file that is
+larger or not a version-2 layout leaves the defaults in place and logs one warning. Docking will bring version 3, which
+must read version-2 files as all-floating layouts. It is written atomically when a
 drag or resize ends or a window opens, closes, folds or comes to the front, and read once at the first boundary. A saved
 Profiler that is open in a build without `-Dprofiler` opens closed. The previous dock's `devtools-layout.json` is
 ignored; delete it.
 
 **Input rules.** The shell draws over the game, and the game is always fullscreen: it never resizes or letterboxes for
 the strips or the windows. A press goes to the topmost window under the pointer (the whole rectangle, however
-transparent the window is), else to a strip, else to the game. A press on the game blurs the windows and the shell's
-fields. Keyboard events go to the dev UI only while a window holds the focus (or a menu is open); with none focused the
-game keeps its keys, whatever the pointer hovers. The wheel and hover follow the same rectangles. F1, the backtick and
+transparent the window is: at 30% opacity a press inside still goes to the window, and only presses outside every window
+rectangle reach the game), else to a strip, else to the game. A press on the game blurs the windows and the shell's
+fields. Keyboard events go to the dev UI only while a control has the keyboard focus (a text field, a list, a slider)
+or a menu is open, like ImGui: a focused window with no focused field leaves the arrows, Space, Enter and Esc to the
+game, whatever the pointer hovers. The wheel and hover follow the same rectangles. F1, the backtick and
 F3 stay editor keys whatever has focus.
 
 **Quality and build slots.** `dev.onQuality(context, callback)` (the context pointer first, then `fn (@TypeOf(context), u8) void`)
@@ -266,11 +274,12 @@ From `host/`, use `zig build test-devtools` for reflection, overrides, typed com
 the warm allocation check. `zig build horde-devtools -- --check` drives the real app callbacks using a startup file,
 console input and agent commands. It checks saving and hot reload, opens and closes both surfaces, drags a window by its
 title bar and resizes it from an edge, folds and unfolds one, closes one with its button and reopens it with Ctrl+F,
-checks that a press inside a semi-transparent window never reaches the game while one beside it does, pins a profiler
-frame, and verifies a 120-frame panel capture with `gk-prof summary`. It writes `artifacts/dt1/panel.png`,
+checks that a press inside a semi-transparent window never reaches the game while one beside it does, opens the
+Profiler from hidden and checks that its frame is drawn at its state rectangle, pins a profiler frame, verifies a
+120-frame panel capture with `gk-prof summary`, and closes the Profiler with its visible close button. It writes `artifacts/dt1/panel.png`,
 `console.png`, `folded.png`, `translucent.png` and `profiler.png`, checks that keyboard focus leaves the Tunables search
 when you press on the game or close the window, and fails when the profiler's busiest-frame allocation count with the
-shell or the windows open (also during the drag and resize) exceeds the closed one (measured after a 90-frame warm-up,
+shell or the windows open (also during the drag and resize, and with the Profiler's pooled plots drawing) exceeds the closed one (measured after a 90-frame warm-up,
 where the game allocates nothing; a missing profiler fails the check).
 `zig build horde-devtools -- --check --devtools-shots 1920x1080` writes the shell and
 window screenshots at that window size to `artifacts/devui` and makes the same allocation check. `zig build horde-devtools-bin`

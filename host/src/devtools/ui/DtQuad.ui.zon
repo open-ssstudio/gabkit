@@ -1,0 +1,10 @@
+// One solid bar of the Profiler's plots (`profile_panel.zig` pools them under `Graph` and `Lanes`).
+.{
+    .kind = .component,
+    .name = "DtQuad",
+    .root = .{
+        .name = "DtQuad",
+        .size = .{ .w = 1, .h = 1 },
+        .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" },
+    },
+}

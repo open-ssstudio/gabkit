@@ -109,7 +109,7 @@ const MenuData = struct {
             check(.toggle_tunables, "Tunables", "Ctrl+F"),
             check(.toggle_profiler, "Profiler", ""),
             check(.toggle_world, "World", ""),
-            check(.console, "Console", "`"),
+            check(.console, "Console", "Backtick"),
             sep,
             check(.fade_idle, "Fade idle windows", ""),
             item(.cycle_opacity, "Window opacity", ""),
@@ -233,8 +233,10 @@ pub const Panel = struct {
     focus_request: FocusRequest = .none,
     strips_shown: bool = false,
     strips_valid: bool = false,
-    /// Height of the tallest canvas the property grid's row pool was made for.
+    /// Height the property grid's row pool was made for: the display's, or a taller canvas.
     grid_pool: f32 = 0,
+    /// The saved layout was not a layout this version reads; the defaults are in use.
+    layout_rejected: bool = false,
     status_clock: f32 = 0,
     status_frames: u32 = 0,
     status_pending: bool = true,
@@ -315,7 +317,7 @@ pub const Panel = struct {
         }
         p.controls = try kit.Controls.init(a, &p.screen, .{ .device = .mouse, .auto_device = true });
         errdefer p.controls.deinit();
-        p.grid_pool = @max(canvas[1], 480);
+        p.grid_pool = poolHeight(ctx, canvas[1]);
         try p.controls.setRows(p.grid, "DtPropRow", .{ .viewport = p.grid_pool });
         try p.controls.setRows(p.screen.runtime.findFrom(p.ids.drop_grid, "List").?, "EkListRowPlain", .{ .viewport = 132, .label_bytes = 128 });
         try p.controls.setRows(p.screen.runtime.findFrom(p.ids.drop_category, "List").?, "EkListRowPlain", .{ .viewport = 156 });
@@ -380,6 +382,17 @@ pub const Panel = struct {
         a.destroy(p);
     }
 
+    /// The property grid's row pool height: the display's height in pixels (so a window resized up to it never regrows
+    /// the pool), or the canvas when that is taller or the display is unknown.
+    fn poolHeight(ctx: *const Context, canvas_h: f32) f32 {
+        var h = @max(canvas_h, 480);
+        const display = sdl.SDL_GetDisplayForWindow(ctx.window);
+        if (display != 0) if (sdl.SDL_GetCurrentDisplayMode(display)) |mode| {
+            h = @max(h, @as(f32, @floatFromInt(mode.*.h)) * @max(1, mode.*.pixel_density));
+        };
+        return @ceil(h);
+    }
+
     fn pixelSize(ctx: *const Context) struct { u32, u32 } {
         return .{ @intFromFloat(@max(64, ctx.metrics.pixels[0])), @intFromFloat(@max(64, ctx.metrics.pixels[1])) };
     }
@@ -436,7 +449,7 @@ pub const Panel = struct {
 
     /// Binds the window frames, gives them the first-run layout for this canvas and then the saved one.
     fn setupWindows(p: *Panel, canvas: [2]f32, saved: []const u8) !void {
-        p.set = .init(&p.set_items, &windows.configs);
+        p.set = try .init(&p.set_items, &windows.configs);
         p.set.above = p.ids.menu_bar;
         p.set.setBounds(windows.bounds(canvas[0], canvas[1]));
         for (p.set.items, windows.defaults(canvas[0], canvas[1]), 0..) |*w, state, i| {
@@ -445,7 +458,7 @@ pub const Panel = struct {
             w.state.z = @intCast(i + 1);
         }
         for (0..windows.count) |i| try p.set.bind(&p.screen, i, p.ids.win[i]);
-        if (saved.len != 0) _ = p.set.parse(saved);
+        p.layout_rejected = saved.len != 0 and !p.set.parse(saved);
         // The Profiler window has nothing to show without `-Dprofiler`: a layout saved by a profiling build opens it closed.
         if (!host.profiler.enabled) p.set.items[profiler_at].state.visible = false;
         p.set.dirty = false;
@@ -761,13 +774,18 @@ pub const Panel = struct {
         return p.set.dragging();
     }
 
-    /// Opens the window in front, or closes it. The Profiler has nothing to show without `-Dprofiler`.
+    /// Opens the window in front, or closes it. The Profiler has nothing to show without `-Dprofiler`. A folded Console
+    /// unfolds instead of closing, so the prompt it focuses is on screen.
     fn toggleWindow(p: *Panel, win: Win) !void {
         const i = @intFromEnum(win);
-        if (p.set.open(i)) return p.set.hide(i);
+        const folded = p.set.items[i].state.collapsed;
+        if (p.set.open(i) and !(win == .console and folded)) return p.set.hide(i);
         if (win == .profiler and !host.profiler.enabled) return p.say("Build with -Dprofiler for the profiler");
+        if (win == .console) {
+            p.set.setCollapsed(i, false);
+            p.focus_request = .prompt;
+        }
         p.set.show(i);
-        if (win == .console) p.focus_request = .prompt;
     }
 
     fn nextOpacity(current: f32) f32 {
@@ -887,10 +905,10 @@ pub const Panel = struct {
         if (p.set.partOfNode(node)) |hit| {
             switch (hit.part) {
                 .collapse => p.set.toggleCollapse(hit.window),
-                .close => {
-                    p.set.hide(hit.window);
-                    if (hit.window == console_at and !dev.panel_open) dev.console_open = false;
-                },
+                // The Console shown alone over the game is not open in the layout: closing it ends the quick console.
+                .close => if (hit.window == console_at and !dev.panel_open) {
+                    dev.console_open = false;
+                } else p.set.hide(hit.window),
                 else => {},
             }
             return;
@@ -1160,9 +1178,10 @@ pub const Panel = struct {
         if (p.controls.focused() != null) try p.controls.blur();
     }
 
-    /// Keys go to the dev UI while a window holds the focus or a control (a menu) does; a press on the game blurs both.
-    fn ownsKeyboard(p: *const Panel) bool {
-        return p.set.focused != null or p.controls.focused() != null;
+    /// Keys go to the dev UI only while a control (a text field, a list, a slider) holds the focus or a menu is open,
+    /// like ImGui: a focused window with nothing focused in it leaves the arrows, Space, Enter and Esc to the game.
+    fn ownsKeyboard(p: *Panel) bool {
+        return p.controls.focused() != null or p.focusedInput() != null or p.controls.isMenuOpen();
     }
 
     fn clipboard(ctx: *Context, input: *kit.TextInput, key_code: host.app.Key) !void {
@@ -1358,9 +1377,9 @@ pub const Panel = struct {
             if (!p.set.customized) w.state.rect = state.rect;
         }
         p.set.fit();
-        // A taller canvas needs more pooled rows in the property grid.
+        // A canvas taller than the display (or than the display seen at creation) needs more pooled rows.
         if (canvas[1] > p.grid_pool) {
-            p.grid_pool = canvas[1];
+            p.grid_pool = poolHeight(ctx, canvas[1]);
             try p.controls.setRows(p.grid, "DtPropRow", .{ .viewport = p.grid_pool });
             p.dirty = true;
         }
@@ -1373,10 +1392,13 @@ pub const Panel = struct {
     /// requests, and the cleanup when a window goes away or folds.
     fn syncWindows(p: *Panel, dev: *Dev, shell: bool, quick: bool) !void {
         const set = &p.set;
-        // The console opened alone over the game starts open and focused.
-        if (quick and !p.quick_prev) {
-            set.show(console_at);
-            p.focus_request = .prompt;
+        // The console opened alone over the game starts unfolded and focused; it shows without opening in the saved layout.
+        if (quick != p.quick_prev) {
+            if (quick) {
+                set.setCollapsed(console_at, false);
+                p.focus_request = .prompt;
+            }
+            set.setTransient(console_at, quick);
         }
         p.quick_prev = quick;
         if (dev.console_toggle) {
@@ -1402,20 +1424,6 @@ pub const Panel = struct {
             console_at => try p.blurConsole(),
             else => {},
         }
-    }
-
-    /// Whether a window with the plotted Profiler rectangles under it is covered by a window in front of it: the
-    /// graph is drawn above the whole UI layer, so it would show through.
-    fn plotCovered(p: *const Panel) bool {
-        const z = p.set.items[profiler_at].state.z;
-        for (p.set.items, 0..) |w, i| {
-            if (i == profiler_at or !p.set.open(i) or w.state.z < z) continue;
-            const r = p.set.shown(i);
-            for (p.profile.plotRects()) |g| {
-                if (r.x < g.x + g.w and g.x < r.x + r.w and r.y < g.y + g.h and g.y < r.y + r.h) return true;
-            }
-        }
-        return false;
     }
 
     pub fn update(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !void {
@@ -1467,18 +1475,18 @@ pub const Panel = struct {
         try p.log_search.step(dt);
         try p.drain(dev, ctx);
 
-        const plot = host.profiler.enabled and p.set.open(profiler_at) and p.set.bodyVisible(profiler_at) and !p.capturing() and !p.plotCovered();
-        const graph = if (plot) blk: {
+        // The plots are pooled sprites in the Profiler's body: under the windows in front of it, clipped by its body.
+        if (host.profiler.enabled and p.set.open(profiler_at) and p.set.bodyVisible(profiler_at)) {
             var status: [max_text]u8 = undefined;
             if (p.profile.captureMessage(&status)) |message| try p.say(message);
-            break :blk try p.profile.draw(&p.screen);
-        } else &.{};
+            try p.profile.draw(&p.screen);
+        }
         const display = try p.screen.collectPaint(false);
-        if (!p.painted or display.changed or graph.len != 0) {
-            const layers = [_]gpu.Layer{ .{ .ui = .{ .commands = display.list.commands, .paint_table = display.list.paint_table, .textures = p.textures } }, .{ .world = graph } };
+        if (!p.painted or display.changed) {
+            const layers = [_]gpu.Layer{.{ .ui = .{ .commands = display.list.commands, .paint_table = display.list.paint_table, .textures = p.textures } }};
             _ = try p.drawer.render(p.target, .{
                 .clear = transparent,
-                .layers = layers[0..if (graph.len == 0) 1 else 2],
+                .layers = &layers,
                 .text = .capture(p.engine.apiEngine()),
             });
             p.painted = true;

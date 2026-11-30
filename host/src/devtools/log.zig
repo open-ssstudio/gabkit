@@ -242,15 +242,23 @@ pub const Inbox = struct {
         b.count += 1;
     }
 
-    /// Moves everything into `ring`. Host thread only.
+    /// Moves what was waiting on entry into `ring`; lines pushed meanwhile wait for the next call, so a producer that
+    /// never stops cannot keep the host thread here. Host thread only.
     pub fn drain(b: *Inbox, ring: *Ring) void {
         var local: Slot = undefined;
-        while (b.pop(&local)) ring.pushAt(local.time_ms, local.severity, local.category, local.bytes[0..local.len]);
+        var left = b.pending();
+        while (left != 0 and b.pop(&local)) : (left -= 1) ring.pushAt(local.time_ms, local.severity, local.category, local.bytes[0..local.len]);
         const dropped = b.takeDropped();
         if (dropped != 0) {
             var buffer: [48]u8 = undefined;
             ring.push(.warn, .engine, std.fmt.bufPrint(&buffer, "{d} log lines dropped", .{dropped}) catch "log lines dropped");
         }
+    }
+
+    fn pending(b: *Inbox) usize {
+        while (!b.lock.tryLock()) std.atomic.spinLoopHint();
+        defer b.lock.unlock();
+        return b.count;
     }
 
     fn pop(b: *Inbox, out: *Slot) bool {

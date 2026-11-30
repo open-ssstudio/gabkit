@@ -85,7 +85,7 @@ pub const Dev = if (enabled) struct {
     time: Time = .init(0),
     /// The saved window layout: `devtools-windows.json` beside the overrides file, read on first use and handed to the
     /// panel when it is created. The panel owns the live state and the file is rewritten when it changes.
-    layout_bytes: [windows.max_file_bytes]u8 = undefined,
+    layout_bytes: [windows.max_read_bytes]u8 = undefined,
     layout_len: usize = 0,
     layout_loaded: bool = false,
     /// The toolbar's quality choice: 0 Auto, 1 Low, 2 Medium, 3 High (at most `quality_levels - 1`). The host applies it
@@ -145,7 +145,7 @@ pub const Dev = if (enabled) struct {
         dev.path = ctx.tune_file orelse overrides.default_path;
         dev.explicit_path = ctx.tune_file != null;
         dev.commands.ring.clock = ticks;
-        host.agent.control.log_sink = sinkLine;
+        host.agent.control.setLogSink(sinkLine);
     }
 
     fn layoutPath(dev: *const Dev, buffer: []u8) ?[]const u8 {
@@ -361,8 +361,13 @@ pub const Dev = if (enabled) struct {
             .sdl => |raw| if (raw.type == sdl.SDL_EVENT_KEY_DOWN or raw.type == sdl.SDL_EVENT_KEY_UP) {
                 if (raw.key.key == sdl.SDLK_F1) {
                     if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) {
-                        dev.panel_open = !dev.panel_open;
-                        dev.console_open = false;
+                        // F1 over the console shown alone closes it; otherwise it shows or hides the whole shell.
+                        if (dev.console_open and !dev.panel_open) {
+                            dev.console_open = false;
+                        } else {
+                            dev.panel_open = !dev.panel_open;
+                            dev.console_open = false;
+                        }
                     }
                     return true;
                 }
@@ -409,7 +414,12 @@ pub const Dev = if (enabled) struct {
         dev.override_storage.?.cache.reportUnknown(&dev.registry, dev.declared_groups, .{});
         if (dev.panel) |panel| try panel.beforeFrame(dev, ctx);
         if (dev.visible()) {
-            if (dev.panel == null) dev.panel = try Panel.create(ctx, dev.registry.storage.len, dev.layout_bytes[0..dev.layout_len]);
+            if (dev.panel == null) {
+                const panel = try Panel.create(ctx, dev.registry.storage.len, dev.layout_bytes[0..dev.layout_len]);
+                dev.panel = panel;
+                if (panel.layout_rejected)
+                    dev.commands.logAs(.warn, .tune, windows.file_name ++ " is not a version-2 window layout (or is over 4 KiB): using the default layout");
+            }
             const panel = dev.panel.?;
             if (!dev.panel_was_open) panel.sampleMouse(ctx);
             try panel.update(dev, ctx, dt);
@@ -448,7 +458,7 @@ pub const Dev = if (enabled) struct {
     /// instance, so a game that already cleared it can still call this. Safe to call more than once.
     pub fn detach(dev: *Dev, ctx: *host.app.Context) void {
         agent_bridge.detach(dev, &ctx.agent);
-        if (host.agent.control.log_sink == sinkLine) host.agent.control.log_sink = null;
+        if (host.agent.control.logSink() == sinkLine) host.agent.control.setLogSink(null);
         if (ctx.dev == dev) ctx.dev = null;
         dev.agent = null;
     }

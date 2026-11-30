@@ -1263,10 +1263,11 @@ test "moveNode reorders authored siblings for paint and hit testing, and refuses
         .textures = textures,
         .documents = &.{doc("Screen", .screen, 0)},
         .nodes = &.{
-            .{ .end = 4, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Root" } },
             .{ .end = 2, .component = null, .local = .{ .name = "A", .size = px(60, 60), .sprite = .{ .tex = "art.png" } } },
             .{ .end = 3, .component = null, .local = .{ .name = "B", .size = px(60, 60), .offset = .{ 20, 20 }, .sprite = .{ .tex = "art.png" } } },
-            .{ .end = 4, .component = null, .local = .{ .name = "C", .size = px(10, 10), .offset = .{ 100, 100 } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "C", .size = px(10, 10), .offset = .{ 100, 100 } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "D", .size = px(4, 4) } },
         },
     };
     var pair = try twin.Twin.init(a, model, "Screen", null, view.pixels);
@@ -1284,6 +1285,14 @@ test "moveNode reorders authored siblings for paint and hit testing, and refuses
     try pair.check();
     try testing.expectEqual(@as(?tree.Id, second), hit.hitTest(t, 30, 30, null));
     try testing.expectError(error.UnknownNode, t.moveNode(0, null));
+    // Before a node of another parent is refused; before itself, or before the sibling it already precedes, is a no-op.
+    try testing.expectError(error.InvalidValue, t.moveNode(first, t.find("C/D").?));
+    const revision = t.revision;
+    try pair.moveNode(first, first);
+    try pair.moveNode(first, second);
+    try testing.expectEqual(revision, t.revision);
+    try pair.check();
+    try testing.expectEqual(@as(?tree.Id, second), hit.hitTest(t, 30, 30, null));
 }
 
 test "non-wrapping text aligns signed overflow and reuses intrinsic layout" {

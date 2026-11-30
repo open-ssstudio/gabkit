@@ -11,6 +11,8 @@ const reset_name = "tune.reset";
 const save_name = "tune.save";
 const query_name = "tune";
 const log_name = "log";
+/// The query has its own name: an action and a query sharing one name are ambiguous in `help`.
+const log_query_name = "log.recent";
 const whitespace = " \t\r\n";
 
 pub const Binding = struct {
@@ -48,10 +50,11 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
         agent.query_count + 2 > Agent.max_queries) return error.TooManyCommands;
     try checkName(agent, set_name);
     try checkName(agent, log_name);
+    try checkName(agent, log_query_name);
     try checkName(agent, reset_name);
     try checkName(agent, save_name);
     for (agent.queries[0..agent.query_count]) |entry| {
-        if (std.mem.eql(u8, entry.name, query_name) or std.mem.eql(u8, entry.name, log_name)) return error.DuplicateCommand;
+        if (std.mem.eql(u8, entry.name, query_name) or std.mem.eql(u8, entry.name, log_query_name)) return error.DuplicateCommand;
     }
     const registered = dev.agent_bindings[0..dev.commands.command_count];
     for (registered) |item| try checkName(agent, item.command.name);
@@ -74,9 +77,9 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
         },
         .example = "gk-ctl call log '{\"severity\":\"warn\",\"category\":\"cmd\"}'",
     }, logAction);
-    try agent.registerQueryWithSpec(log_name, dev, logQuery, .{
+    try agent.registerQueryWithSpec(log_query_name, dev, logQuery, .{
         .description = "The newest 50 dev tools log entries, oldest first. Use the log action to filter.",
-        .example = "gk-ctl get log",
+        .example = "gk-ctl get log.recent",
     });
     try agent.registerWithSpec(reset_name, dev, reset, .{
         .description = "Stage a reset of a field, group or every tunable.",
@@ -321,7 +324,8 @@ test "the log action and query return filtered entries" {
     try std.testing.expectError(error.InvalidSeverity, action.run(action.userdata, "{\"severity\":\"loud\"}", &out));
     out.end = 0;
     var found = false;
-    for (agent.queries) |q| if (std.mem.eql(u8, q.name, "log")) {
+    for (agent.queries[0..agent.query_count]) |q| try std.testing.expect(!std.mem.eql(u8, q.name, "log"));
+    for (agent.queries) |q| if (std.mem.eql(u8, q.name, "log.recent")) {
         try q.run(q.userdata, &out);
         found = true;
     };

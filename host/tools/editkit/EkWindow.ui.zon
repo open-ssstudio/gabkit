@@ -1,14 +1,15 @@
 // A floating window frame for `gk_ui_controls.window` (ui/src/controls/window.zig): a frame line, a 23 px title bar with
 // a focus mark, the title and the collapse and close buttons, and a clipped `Body` that an instance fills with
-// `.mount = "Body"`. The window control writes the frame's position, size, alpha and visibility, the collapse icon and
-// the focus mark; the sizes below mirror its constants (`bar_height` 24, `border` 1, `button_size` 18, `button_gap` 2,
-// `button_inset` 3), and the title bar's buttons are the pieces it hit-tests.
+// `.mount = "Body"`. The window control writes the frame's position, size and visibility, the subtree's paint tint
+// (opacity, hence `.dynamic`), the focus mark and the `fold` state, and reads the title bar height, the frame line and
+// the buttons' rectangles from these nodes when it binds, so this file is the only place they are defined.
 .{
     .kind = .component,
     .name = "EkWindow",
     .root = .{
         .name = "EkWindow",
         .size = .{ .w = 320, .h = 240 },
+        .dynamic = .{ .color = true },
         .children = .{
             .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#3A3E4A" } },
             .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#1F2127" } },
@@ -25,6 +26,12 @@
                     .{ .name = "Close", .instance = "EkIconButton", .overrides = .{ .w = 18, .h = 18, .@"Icon.x" = 1, .@"Icon.y" = 1, .@"Icon.region" = .{ 32, 16, 16, 16 } } },
                 } },
             } },
+        },
+    },
+    .states = .{
+        .fold = .{
+            .expanded = .{.{ "Bar/CollapseSlot/Collapse/Icon", .region, .{ 112, 0, 16, 16 } }},
+            .collapsed = .{.{ "Bar/CollapseSlot/Collapse/Icon", .region, .{ 96, 0, 16, 16 } }},
         },
     },
 }

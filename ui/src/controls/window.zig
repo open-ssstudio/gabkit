@@ -6,9 +6,12 @@
 //!
 //! A window is a `EkWindow` instance (`host/tools/editkit/EkWindow.ui.zon`): `Bar` (with `Title`, `CollapseSlot/Collapse`,
 //! `CloseSlot/Close` and `Focus`) over a clipped `Body` that the screen fills through `.mount = "Body"`. The set writes the frame's
-//! position, size, visibility and alpha, the body's content stays with the owner, which reads `bodyRect`. The
-//! title bar buttons are ordinary `Controls` buttons: `press` reports them as parts and the owner forwards the press, then
-//! maps the click back with `partOfNode`.
+//! position, size and visibility, the subtree's tint alpha (its opacity, through the paint transform, so every sprite
+//! and glyph under it fades), the focus mark and the template's `fold` state (`expanded` or `collapsed`, which switches
+//! the collapse icon); the body's content stays with the owner, which reads `bodyRect`. The title bar height, the frame
+//! line and the buttons' rectangles are read from the bound nodes (`Skin`), so the control holds no copy of the skin.
+//! The title bar buttons are ordinary `Controls` buttons: `press` reports them as parts and the owner forwards the
+//! press, then maps the click back with `partOfNode`.
 //!
 //! Input is the owner's to route: `at` is a rect-limited hit test that returns the topmost window under a point;
 //! `press` raises and focuses it and starts a drag or a resize; `move` and `release` follow it; `cancel` ends it. A
@@ -24,12 +27,6 @@ pub const Id = ui.host.Id;
 pub const Rect = ui.draw.Rect;
 const Screen = ui.Screen;
 
-/// Canvas pixels of the title bar, the frame line around the window and the button squares; they match the template.
-pub const bar_height: f32 = 24;
-pub const border: f32 = 1;
-pub const button_size: f32 = 18;
-pub const button_gap: f32 = 2;
-pub const button_inset: f32 = 3;
 /// The resize band straddles each edge: this much outside the window and this much inside.
 pub const grip_out: f32 = 3;
 pub const grip_in: f32 = 2;
@@ -41,6 +38,20 @@ pub const fold_seconds: f32 = 0.14;
 pub const max_windows = 16;
 pub const version = 2;
 const z_limit: u16 = 60000;
+/// The template's state category for the fold: `expanded` and `collapsed`. A template without it keeps its icon.
+pub const fold_category = "fold";
+
+/// The frame's geometry in canvas pixels, read from the bound template by `Set.bind`; the defaults are `EkWindow`'s, for
+/// a set used without nodes (tests, a headless owner).
+pub const Skin = struct {
+    /// From the frame's top to the body's top.
+    bar_height: f32 = 24,
+    /// The frame line: from the frame's left edge to the body's, and below the body.
+    border: f32 = 1,
+    /// The buttons: x from the frame's right edge (negative), y from its top, and the size.
+    close: Rect = .{ .x = -22, .y = 3, .w = 18, .h = 18 },
+    collapse: Rect = .{ .x = -42, .y = 3, .w = 18, .h = 18 },
+};
 
 /// What a layout file keeps of one window.
 pub const State = struct {
@@ -71,7 +82,6 @@ pub const Binding = struct {
     frame: Id,
     title: Id,
     collapse: Id,
-    collapse_icon: Id,
     close: Id,
     focus: Id,
     body: Id,
@@ -82,17 +92,12 @@ pub const Binding = struct {
             .frame = frame,
             .title = rt.findFrom(frame, "Bar/Title") orelse return null,
             .collapse = rt.findFrom(frame, "Bar/CollapseSlot/Collapse") orelse return null,
-            .collapse_icon = rt.findFrom(frame, "Bar/CollapseSlot/Collapse/Icon") orelse return null,
             .close = rt.findFrom(frame, "Bar/CloseSlot/Close") orelse return null,
             .focus = rt.findFrom(frame, "Bar/Focus") orelse return null,
             .body = rt.findFrom(frame, "Body") orelse return null,
         };
     }
 };
-
-/// Icon-atlas cells of the collapse button: a chevron down while the window is open, right while it is folded.
-const chevron_down: [4]u32 = .{ 112, 0, 16, 16 };
-const chevron_right: [4]u32 = .{ 96, 0, 16, 16 };
 
 const Applied = struct {
     rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
@@ -116,6 +121,11 @@ pub const Window = struct {
     fold: f32 = 0,
     /// The owner keeps the window out of sight without closing it (its shell is hidden): not persisted.
     suppressed: bool = false,
+    /// The owner shows the window without opening it in the layout (a console shown alone): not persisted.
+    transient: bool = false,
+    skin: Skin = .{},
+    /// The template has the `fold` states.
+    fold_states: bool = false,
     binding: ?Binding = null,
     applied: Applied = .{},
     applied_valid: bool = false,
@@ -176,13 +186,15 @@ pub const Set = struct {
     /// The frames sit just below this node (a popup layer, say); null puts them at the end of their parent.
     above: ?Id = null,
 
-    pub fn init(buffer: []Window, configs: []const Config) Set {
-        std.debug.assert(configs.len <= buffer.len and configs.len <= max_windows);
+    /// The only constructor: the fixed-size scratch arrays below rely on its bound check.
+    pub fn init(buffer: []Window, configs: []const Config) error{TooManyWindows}!Set {
+        if (configs.len > buffer.len or configs.len > max_windows) return error.TooManyWindows;
         for (configs, buffer[0..configs.len], 0..) |c, *w, i| {
             for (c.name) |ch| std.debug.assert(std.ascii.isAlphanumeric(ch) or ch == '_');
             var state = c.state;
             state.z = @intCast(i + 1);
-            w.* = .{ .name = c.name, .title = c.title, .min_w = c.min_w, .min_h = @max(c.min_h, bar_height + 1), .resizable = c.resizable, .fade = c.fade, .state = state, .defaults = state };
+            const skin: Skin = .{};
+            w.* = .{ .name = c.name, .title = c.title, .min_w = c.min_w, .min_h = @max(c.min_h, skin.bar_height + 1), .resizable = c.resizable, .fade = c.fade, .state = state, .defaults = state };
         }
         return .{ .items = buffer[0..configs.len] };
     }
@@ -197,25 +209,24 @@ pub const Set = struct {
     /// The rectangle on screen: the stored one, its height following the fold.
     pub fn shown(set: *const Set, i: usize) Rect {
         const w = &set.items[i];
+        const bar = w.skin.bar_height;
         var r = w.state.rect;
-        r.h = bar_height + (r.h - bar_height) * (1 - ease(w.fold));
+        r.h = bar + (r.h - bar) * (1 - ease(w.fold));
         return r;
     }
 
     /// Where the body's content goes, canvas pixels (the frame line and the title bar excluded), for the expanded
     /// window: a fold clips the body instead of re-laying it out.
     pub fn bodyRect(set: *const Set, i: usize) Rect {
-        const r = set.items[i].state.rect;
-        return .{ .x = r.x + border, .y = r.y + bar_height, .w = r.w - 2 * border, .h = @max(0, r.h - bar_height - border) };
+        const w = &set.items[i];
+        const r = w.state.rect;
+        const s = w.skin;
+        return .{ .x = r.x + s.border, .y = r.y + s.bar_height, .w = r.w - 2 * s.border, .h = @max(0, r.h - s.bar_height - s.border) };
     }
 
     /// The stored size is expanded; the body is hidden while a window is folded or folding.
     pub fn bodyVisible(set: *const Set, i: usize) bool {
         return set.items[i].fold < 1;
-    }
-
-    fn height(w: *const Window) f32 {
-        return if (w.state.collapsed) bar_height else w.state.rect.h;
     }
 
     /// Size and position within the bounds: at least the minimum size, no larger than the bounds, wholly inside them
@@ -234,7 +245,7 @@ pub const Set = struct {
 
     fn constrain(set: *Set, i: usize) void {
         const w = &set.items[i];
-        w.state.rect = set.clampRect(w, w.state.rect, if (w.state.collapsed) bar_height else null);
+        w.state.rect = set.clampRect(w, w.state.rect, if (w.state.collapsed) w.skin.bar_height else null);
     }
 
     pub fn setBounds(set: *Set, bounds: Rect) void {
@@ -267,14 +278,16 @@ pub const Set = struct {
             };
             if (edge.any()) return .{ .window = i, .part = .edge, .edge = edge };
         }
-        if (y >= r.y + bar_height) return .{ .window = i, .part = .body };
-        const right = r.x + r.w - border - button_inset;
-        const top = r.y + button_inset;
-        const close: Rect = .{ .x = right - button_size, .y = top, .w = button_size, .h = button_size };
-        if (inside(close, x, y)) return .{ .window = i, .part = .close };
-        const collapse: Rect = .{ .x = close.x - button_gap - button_size, .y = top, .w = button_size, .h = button_size };
-        if (inside(collapse, x, y)) return .{ .window = i, .part = .collapse };
+        const s = w.skin;
+        if (y >= r.y + s.bar_height) return .{ .window = i, .part = .body };
+        if (inside(button(r, s.close), x, y)) return .{ .window = i, .part = .close };
+        if (inside(button(r, s.collapse), x, y)) return .{ .window = i, .part = .collapse };
         return .{ .window = i, .part = .title };
+    }
+
+    /// A title bar button's rectangle on screen, from its skin offset off the window's top-right corner.
+    pub fn button(r: Rect, offset: Rect) Rect {
+        return .{ .x = r.x + r.w + offset.x, .y = r.y + offset.y, .w = offset.w, .h = offset.h };
     }
 
     /// The topmost visible window under the point, and the part of it.
@@ -282,7 +295,7 @@ pub const Set = struct {
         var best: ?Hit = null;
         var best_z: u32 = 0;
         for (set.items, 0..) |w, i| {
-            if (!w.state.visible or w.suppressed) continue;
+            if (!set.open(i)) continue;
             const hit = set.partAt(i, x, y) orelse continue;
             if (best == null or w.state.z > best_z) {
                 best = hit;
@@ -492,9 +505,22 @@ pub const Set = struct {
         if (suppressed) set.letGo(i);
     }
 
+    /// Shows the window (in front and focused) without opening it in the saved layout, or stops doing so.
+    pub fn setTransient(set: *Set, i: usize, on: bool) void {
+        const w = &set.items[i];
+        if (w.transient == on) return;
+        w.transient = on;
+        if (on) {
+            set.constrain(i);
+            set.raise(i);
+            set.focus(i);
+        } else if (!w.state.visible) set.letGo(i);
+    }
+
     /// Whether the window can be seen and hit.
     pub fn open(set: *const Set, i: usize) bool {
-        return set.items[i].state.visible and !set.items[i].suppressed;
+        const w = &set.items[i];
+        return (w.state.visible or w.transient) and !w.suppressed;
     }
 
     fn letGo(set: *Set, i: usize) void {
@@ -592,13 +618,45 @@ pub const Set = struct {
         };
     }
 
-    /// Binds a window to its frame node (an `EkWindow` instance) and writes the title.
+    /// Binds a window to its frame node (an `EkWindow` instance), reads the skin's geometry from it and writes the
+    /// title. Setup only: it lays the screen out.
     pub fn bind(set: *Set, screen: *Screen, i: usize, frame: Id) !void {
         const b = Binding.find(screen, frame) orelse return error.MissingParts;
-        set.items[i].binding = b;
-        set.items[i].applied_valid = false;
-        try screen.node(b.title).reserveText(set.items[i].title.len + 8, null);
-        try screen.node(b.title).set(.text, .{ .literal = set.items[i].title });
+        const w = &set.items[i];
+        w.binding = b;
+        w.applied_valid = false;
+        w.skin = try readSkin(screen, b);
+        w.min_h = @max(w.min_h, w.skin.bar_height + 1);
+        // Selecting a state grows scratch buffers the first time: warm them here, not on the first fold.
+        w.fold_states = true;
+        for ([_][]const u8{ "expanded", "collapsed" }) |state| screen.runtime.checkState(frame, fold_category, state) catch |err| switch (err) {
+            error.UnknownState => w.fold_states = false,
+            else => return err,
+        };
+        try screen.node(b.title).reserveText(w.title.len + 8, null);
+        try screen.node(b.title).set(.text, .{ .literal = w.title });
+    }
+
+    /// The title bar height, the frame line and the button rectangles of a bound frame, from its laid-out nodes.
+    fn readSkin(screen: *Screen, b: Binding) !Skin {
+        const hidden = !screen.runtime.readNode(b.frame).?.p.visible;
+        // Hidden nodes are not laid out: show the frame for the read.
+        if (hidden) try screen.node(b.frame).set(.visible, true);
+        errdefer if (hidden) screen.node(b.frame).set(.visible, false) catch {};
+        const f = (try screen.read(b.frame)).rect;
+        const body = (try screen.read(b.body)).rect;
+        const close = (try screen.read(b.close)).rect;
+        const collapse = (try screen.read(b.collapse)).rect;
+        if (hidden) try screen.node(b.frame).set(.visible, false);
+        const right = f.x + f.w;
+        const skin: Skin = .{
+            .bar_height = body.y - f.y,
+            .border = body.x - f.x,
+            .close = .{ .x = close.x - right, .y = close.y - f.y, .w = close.w, .h = close.h },
+            .collapse = .{ .x = collapse.x - right, .y = collapse.y - f.y, .w = collapse.w, .h = collapse.h },
+        };
+        if (!(skin.bar_height > 0 and skin.border >= 0 and close.w > 0 and collapse.w > 0)) return error.InvalidSkin;
+        return skin;
     }
 
     /// Writes the frames' draw order (z ascending) when a raise changed it, then each frame's changes.
@@ -623,32 +681,41 @@ pub const Set = struct {
     fn applyOne(set: *Set, screen: *Screen, i: usize) !void {
         const w = &set.items[i];
         const b = w.binding orelse return;
+        const frame = screen.node(b.frame);
+        if (!set.open(i)) {
+            // Only the visibility is written while hidden; the next show writes everything, so a rectangle, fold or
+            // opacity changed meanwhile (a reset, a canvas resize) reaches the nodes.
+            if (!w.applied_valid or w.applied.visible) try frame.set(.visible, false);
+            w.applied = .{ .visible = false };
+            w.applied_valid = true;
+            return;
+        }
         const want: Applied = .{
             .rect = set.shown(i),
             .alpha = set.alphaByte(i),
-            .visible = w.state.visible and !w.suppressed,
+            .visible = true,
             .focused = set.focused == i,
             .collapsed = w.state.collapsed,
             .body = w.fold < 1,
         };
         const have = w.applied;
-        const fresh = !w.applied_valid;
+        const fresh = !w.applied_valid or !have.visible;
         if (!fresh and std.meta.eql(want, have)) return;
         w.applied = want;
         w.applied_valid = true;
-        const frame = screen.node(b.frame);
-        if (fresh or want.visible != have.visible) try frame.set(.visible, want.visible);
-        if (!want.visible) return;
+        if (fresh) try frame.set(.visible, true);
         if (fresh or !std.meta.eql(want.rect, have.rect)) {
             try frame.set(.x, want.rect.x);
             try frame.set(.y, want.rect.y);
             try frame.set(.w, .{ .px = want.rect.w });
             try frame.set(.h, .{ .px = want.rect.h });
         }
-        if (fresh or want.alpha != have.alpha) try frame.set(.alpha, want.alpha);
+        // A node's own alpha covers only its own sprite or text; the paint tint multiplies the whole subtree.
+        if (fresh or want.alpha != have.alpha)
+            try frame.setPaintChannels(.{ .tint = true }, .{ .tint = .{ .r = 255, .g = 255, .b = 255, .a = want.alpha } });
         if (fresh or want.focused != have.focused) try screen.node(b.focus).set(.visible, want.focused);
-        if (fresh or want.collapsed != have.collapsed)
-            try screen.node(b.collapse_icon).set(.region, if (want.collapsed) chevron_right else chevron_down);
+        if (w.fold_states and (fresh or want.collapsed != have.collapsed))
+            try frame.setState(fold_category, if (want.collapsed) "collapsed" else "expanded");
         if (fresh or want.body != have.body) try screen.node(b.body).set(.visible, want.body);
     }
 
@@ -672,6 +739,9 @@ pub const Set = struct {
         return 96 + count * 192;
     }
 
+    /// The most a layout file may hold for `parse`: a hand-edited file can be larger than `write`'s output.
+    pub const max_file_bytes = 4096;
+
     const WireWindow = struct {
         name: []const u8 = "",
         x: ?f64 = null,
@@ -694,7 +764,8 @@ pub const Set = struct {
     /// are skipped, absent or out-of-range fields keep the default or clamp to the bounds, and bytes that are not a
     /// layout of this version change nothing. True when the bytes were taken.
     pub fn parse(set: *Set, bytes: []const u8) bool {
-        var scratch: [max_windows * 192 + 512]u8 = undefined;
+        // Room for the wire array of a file of `max_file_bytes` (names point into `bytes`).
+        var scratch: [16 * 1024]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
         const wire = std.json.parseFromSliceLeaky(Wire, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
         if (wire.version != version) return false;
@@ -741,8 +812,12 @@ const test_configs = [_]Config{
     .{ .name = "gamma", .title = "Gamma", .min_w = 100, .min_h = 60, .state = .{ .rect = .{ .x = 600, .y = 20, .w = 150, .h = 100 }, .visible = false } },
 };
 
+const test_skin: Skin = .{};
+const bar_height = test_skin.bar_height;
+const border = test_skin.border;
+
 fn rig(buffer: *[3]Window) Set {
-    var set = Set.init(buffer, &test_configs);
+    var set = Set.init(buffer, &test_configs) catch unreachable;
     set.setBounds(.{ .x = 0, .y = 50, .w = 800, .h = 500 });
     return set;
 }
@@ -908,18 +983,40 @@ test "window: title bar buttons are parts and the buttons' nodes map back to the
     var buffer: [3]Window = undefined;
     var set = rig(&buffer);
     // Alpha spans x 100..300, y 100..250; the close button is at its top right.
-    const close = set.at(300 - border - button_inset - 5, 100 + button_inset + 5).?;
+    const close = set.at(300 + test_skin.close.x + 5, 100 + test_skin.close.y + 5).?;
     try testing.expectEqual(Part.close, close.part);
-    const collapse = set.at(300 - border - button_inset - button_size - button_gap - 5, 100 + button_inset + 5).?;
+    const collapse = set.at(300 + test_skin.collapse.x + 5, 100 + test_skin.collapse.y + 5).?;
     try testing.expectEqual(Part.collapse, collapse.part);
     try testing.expectEqual(Part.title, set.at(120, 110).?.part);
-    set.items[0].binding = .{ .frame = 1, .title = 2, .collapse = 3, .collapse_icon = 4, .close = 5, .focus = 6, .body = 7 };
+    set.items[0].binding = .{ .frame = 1, .title = 2, .collapse = 3, .close = 5, .focus = 6, .body = 7 };
     try testing.expectEqual(Part.close, set.partOfNode(5).?.part);
     try testing.expectEqual(@as(usize, 0), set.partOfNode(3).?.window);
     try testing.expect(set.partOfNode(99) == null);
     // A press on a button raises and focuses but starts no drag.
-    _ = set.press(300 - border - button_inset - 5, 100 + button_inset + 5);
+    _ = set.press(300 + test_skin.close.x + 5, 100 + test_skin.close.y + 5);
     try testing.expect(!set.move(500, 400));
+}
+
+test "window: init refuses more windows than the set or the buffer holds" {
+    var small: [2]Window = undefined;
+    try testing.expectError(error.TooManyWindows, Set.init(&small, &test_configs));
+    var many: [max_windows + 1]Config = @splat(.{ .name = "w", .title = "W" });
+    var big: [max_windows + 1]Window = undefined;
+    try testing.expectError(error.TooManyWindows, Set.init(&big, &many));
+}
+
+test "window: a transient window shows and hits without opening in the saved layout" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    set.dirty = false;
+    set.setTransient(2, true);
+    try testing.expect(set.open(2));
+    try testing.expectEqual(@as(?usize, 2), set.focused);
+    try testing.expectEqual(@as(usize, 2), set.at(650, 40 + bar_height).?.window);
+    try testing.expect(!set.items[2].state.visible);
+    set.setTransient(2, false);
+    try testing.expect(!set.open(2));
+    try testing.expectEqual(@as(?usize, null), set.focused);
 }
 
 test "window: hiding the focused window blurs it and ends its drag; show brings it back in front and focused" {

@@ -1,4 +1,5 @@
-// The Profiler tab. The y offsets here are mirrored by `profile_panel.zig` (graph, lanes) for the plotted rectangles.
+// The Profiler tab. `Graph` and `Lanes` are clipped boxes the tab fills with pooled `DtQuad` bars; their offsets are
+// mirrored by `profile_panel.zig` (graph_top, lanes_top, lanes_left) for its hit tests.
 .{
     .kind = .component,
     .name = "ProfileView",
@@ -15,11 +16,13 @@
             .{ .name = "PauseSpike", .instance = "EkButton", .overrides = .{ .x = 118, .y = 26, .w = 116, .@"Label.text" = "Spike pause: off" } },
             .{ .name = "GpuSync", .instance = "EkButton", .overrides = .{ .x = 238, .y = 26, .w = 90, .@"Label.text" = "GPU sync: off" } },
             .{ .name = "GraphTitle", .size = .{ .w = .{ .percent = 100 }, .h = 16 }, .offset = .{ 0, 54 }, .text = .{ .style = "small", .str = "Frame time", .valign = .center, .tint = "dim" } },
+            .{ .name = "Graph", .size = .{ .w = .{ .percent = 100 }, .h = 64 }, .offset = .{ 0, 72 }, .clip = true, .sprite = .{ .tex = "white.png", .tint = "#13141A" } },
             .{ .name = "Selected", .instance = "DtLine", .overrides = .{ .y = 142 } },
             .{ .name = "Counters", .instance = "DtLine", .overrides = .{ .y = 158 } },
             .{ .name = "Memory", .instance = "DtLine", .overrides = .{ .y = 174 } },
             .{ .name = "TimelineTitle", .size = .{ .w = .{ .percent = 100 }, .h = 16 }, .offset = .{ 0, 196 }, .text = .{ .style = "small", .str = "Thread timeline", .valign = .center, .tint = "dim" } },
             .{ .name = "Threads", .size = .{ .w = 84, .h = 96 }, .offset = .{ 0, 214 }, .clip = true },
+            .{ .name = "Lanes", .size = .{ .w = .{ .parent = -88 }, .h = 96 }, .offset = .{ 88, 214 }, .clip = true, .sprite = .{ .tex = "white.png", .tint = "#13141A" } },
             .{ .name = "ZoneInfo", .instance = "DtLine", .overrides = .{ .y = 314 } },
             .{ .name = "TopTitle", .size = .{ .w = .{ .percent = 100 }, .h = 18 }, .offset = .{ 0, 336 }, .layout = .{ .row = .{ .gap = 0, .align_cross = .center } }, .children = .{
                 .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "raised" } },

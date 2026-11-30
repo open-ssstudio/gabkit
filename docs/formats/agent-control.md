@@ -171,9 +171,10 @@ A live `call` of a name that is neither a registered action nor a registered com
 for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
 `--gk-out`, parent directories are created) and replies `{"ok":true,"path":"<resolved path>"}`.
 
-### Dev tools `log` action and query
+### Dev tools `log` action and `log.recent` query
 
-A game with dev tools attached also registers the action `log` and the query `log` (`gk-ctl get log`). They read the
+A game with dev tools attached also registers the action `log` and the query `log.recent` (`gk-ctl get log.recent`; an
+action and a query never share a name, so `help` lists each once). They read the
 structured console log the in-game drawer shows, so an agent and a person see the same entries. The query returns the
 newest 50 entries. The action takes optional JSON `args`:
 

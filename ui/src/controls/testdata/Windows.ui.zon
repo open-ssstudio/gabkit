@@ -1,0 +1,14 @@
+// Two floating windows for `window_test.zig`: one open, one hidden at a template rectangle the set must move it from.
+.{
+    .kind = .screen,
+    .name = "Windows",
+    .canvas = .{ 480, 360 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{ .name = "Open", .instance = "WinFrame", .overrides = .{ .x = 20, .y = 20 } },
+            .{ .name = "Hidden", .instance = "WinFrame", .overrides = .{ .x = 100, .y = 80, .visible = false } },
+            .{ .name = "Top", .size = .{ .w = 10, .h = 10 }, .offset = .{ 470, 0 } },
+        },
+    },
+}

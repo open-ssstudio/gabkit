@@ -1,5 +1,5 @@
 .{
-    .max_frames = 600,
+    .max_frames = 700,
     .steps = .{
         .{ .wait_frames = 90 }, // Past the startup allocations, so the closed count is the steady state
         .{ .call = .{ .name = "dt1.allocs", .args = "closed" } },
@@ -77,14 +77,22 @@
         .{ .call = .{ .name = "dt1.expect_presses", .args = "3" } },
         .{ .shot = "translucent.png" },
         .{ .call = .{ .name = "dt1.opacity", .args = "tunables 1" } },
+        // The Profiler opens from hidden at its default rectangle, nodes included, above Tunables' search row.
         .{ .call = .{ .name = "dt1.window", .args = "profiler open" } },
         .{ .wait_frames = 3 },
-        .{ .tap = .{ .x = 300, .y = 226 } }, // Pin a recorded frame
+        .{ .call = .{ .name = "dt1.expect_rect", .args = "profiler 8 60 400 352" } },
+        .{ .tap = .{ .x = 268, .y = 194 } }, // Pin a recorded frame
         .{ .call = .{ .name = "dt1.expect_profile" } },
         .{ .shot = "profiler.png" },
-        .{ .tap = .{ .x = 150, .y = 121 } }, // Capture 120
+        .{ .wait_frames = 30 },
+        .{ .call = .{ .name = "dt1.allocs", .args = "open" } }, // The plots are pooled quads: nothing allocates
+        .{ .tap = .{ .x = 59, .y = 101 } }, // Capture 120
         .{ .wait_frames = 122 },
         .{ .call = .{ .name = "dt1.expect_capture" } },
+        // Its visible close button, where the window is drawn, closes it.
+        .{ .tap = .{ .x = 395, .y = 72 } },
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "dt1.expect_open", .args = "profiler false" } },
         .{ .key_raw = .{ .code = 1073741882 } },
         .{ .call = .{ .name = "dt1.expect_surface", .args = "false false" } },
     },

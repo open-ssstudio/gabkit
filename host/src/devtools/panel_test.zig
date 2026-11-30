@@ -53,11 +53,17 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
     try std.testing.expect(try dev.consume(&ctx, .{ .hover = .{ .x = 900, .y = 600 } }));
-    // Hovering a window gives it no keyboard; a press in it focuses it, and then it owns the keys.
+    // Hovering a window gives it no keyboard, and neither does focusing it with a press (ImGui: the game keeps its keys
+    // until a field has the focus); a focused field owns them.
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 900, .y = 600 } }));
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 900, .y = 600 } } }));
+    // The press is on the Tunables title bar: the property grid below would take the focus itself, as a list does.
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 700, .y = 64 } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 700, .y = 64 } } }));
+    try std.testing.expect(dev.panel.?.set.focused != null and dev.panel.?.controls.focused() == null);
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
+    _ = try dev.panel.?.controls.focus(dev.panel.?.search_id);
     try std.testing.expect(try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     const warm = counter.alloc_index;
     const resized = counter.resize_index;
@@ -149,6 +155,37 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expect(!counter.has_induced_failure);
     try std.testing.expectEqual(warm, counter.alloc_index);
     try std.testing.expectEqual(resized, counter.resize_index);
+
+    // The Console shown alone over the game does not open it in the layout, and F1 over it closes it.
+    const console_at = @intFromEnum(host.devtools.windows.Win.console);
+    const f1: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_F1, .repeat = false } };
+    dev.panel_open = true;
+    dev.console_open = false;
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    dev.panel.?.set.hide(console_at);
+    dev.panel_open = false;
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.console_open and dev.panel.?.set.open(console_at));
+    try std.testing.expect(!dev.panel.?.set.items[console_at].state.visible);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &f1 }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(!dev.console_open and !dev.panel_open);
+    try std.testing.expect(dev.frame(&ctx) == null);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &f1 }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.panel_open and !dev.panel.?.set.open(console_at));
+    // With the shell open the backtick on a folded Console unfolds it instead of closing it.
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.panel.?.set.open(console_at));
+    dev.panel.?.set.setCollapsed(console_at, true);
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.panel.?.set.open(console_at) and !dev.panel.?.set.items[console_at].state.collapsed);
+    try std.testing.expect(dev.panel.?.prompt.isFocused());
 
     dev.panel_open = true;
     try dev.boundary(&ctx, 1.0 / 60.0);

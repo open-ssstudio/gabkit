@@ -5,13 +5,14 @@ const timeline = @import("../profile_timeline.zig");
 const capture = @import("../profile_capture.zig");
 const Time = @import("../dev_time.zig").Time;
 const profiler = host.profiler;
-const gpu = host.gpu;
 const ui = host.ui;
 const Id = ui.host.Id;
 const Rect = ui.draw.Rect;
 
-// The plotted rectangles sit at fixed offsets inside the ProfileView component (`ui/ProfileView.ui.zon` places the
-// labels around them); the shell tells the tab where the view is.
+// The plots are the `Graph` and `Lanes` nodes of the ProfileView component (`ui/ProfileView.ui.zon`), clipped boxes
+// whose bars are a fixed pool of `DtQuad` sprites made in `bind`: they draw in the window's own layer, under any window
+// in front of it and inside its body. The offsets below mirror those nodes, for the hit tests in canvas pixels; the
+// shell tells the tab where the view is.
 const graph_top = 72;
 const graph_height = 64;
 const lanes_top = 214;
@@ -22,11 +23,17 @@ const top_count = 5;
 const lane_height = 16;
 const zone_height = 16;
 
-const background = rgb(19, 20, 26);
-const faint = rgb(43, 46, 55);
-const accent = rgb(63, 136, 234);
-const warm = rgb(233, 185, 73);
-const colors = [_]ui.draw.Color{ accent, rgb(95, 201, 164), rgb(182, 142, 247), warm, rgb(98, 194, 217), rgb(232, 131, 167) };
+// Sprite tints: the node keeps the slice, so these are static.
+const faint = "#2B2E37";
+const accent = "#3F88EA";
+const warm = "#E9B949";
+const white = "#FFFFFF";
+const threshold_line = "#A47243";
+const colors = [_][]const u8{ accent, "#5FC9A4", "#B68EF7", warm, "#62C2D9", "#E883A7" };
+/// One bar per history sample and the threshold line.
+const graph_pool = history_count + 1;
+/// The lane separators and one bar per timeline event: the whole worst case, nothing is dropped.
+const lanes_pool = rows + timeline.max_events;
 
 const Snapshot = struct {
     frame: profiler.FrameStats = .{},
@@ -60,8 +67,13 @@ pub const Tab = if (profiler.enabled) struct {
     threshold_ms: f64 = 16.6,
     pending: ?profiler.CaptureRequest = null,
     handle: ?profiler.CaptureHandle = null,
-    plot: [history_count + timeline.max_events + rows + 32]gpu.World = undefined,
-    plot_count: usize = 0,
+    graph_quads: [graph_pool]Id = undefined,
+    lane_quads: [lanes_pool]Id = undefined,
+    graph_used: usize = 0,
+    lanes_used: usize = 0,
+    /// Quads shown by the previous `draw`, so only the ones that went unused are hidden.
+    graph_shown: usize = 0,
+    lanes_shown: usize = 0,
     hovered: ?[2]f32 = null,
     /// Where the ProfileView sits in the shell canvas, and its width; set by the shell before `draw`.
     origin: [2]f32 = .{ 0, 0 },
@@ -75,7 +87,7 @@ pub const Tab = if (profiler.enabled) struct {
         return .{ .x = tab.origin[0] + lanes_left, .y = tab.origin[1] + lanes_top, .w = tab.width - lanes_left, .h = rows * lane_height };
     }
 
-    /// The plotted rectangles, for the shell's overlap check.
+    /// The plotted rectangles in canvas pixels, for tests.
     pub fn plotRects(tab: *const Tab) [2]Rect {
         return .{ tab.graphRect(), tab.lanesRect() };
     }
@@ -85,6 +97,15 @@ pub const Tab = if (profiler.enabled) struct {
         const top = find(screen, "Top");
         try screen.reserve("DtLine", rows);
         try screen.reserve("ProfileZone", top_count);
+        try screen.reserve("DtQuad", graph_pool + lanes_pool);
+        for ([_]struct { []Id, Id }{ .{ &tab.graph_quads, find(screen, "Graph") }, .{ &tab.lane_quads, find(screen, "Lanes") } }) |pool| {
+            for (pool[0]) |*id| {
+                id.* = try screen.addItem(pool[1], "DtQuad");
+                // A first write of a different tint sizes the node's tint string once; later `#RRGGBB` writes reuse it.
+                try screen.node(id.*).set(.tint, "#000000");
+                try screen.node(id.*).set(.visible, false);
+            }
+        }
         for (&tab.thread_nodes, 0..) |*id, i| {
             id.* = try screen.addItem(threads, "DtLine");
             const node = screen.node(id.*);
@@ -182,20 +203,24 @@ pub const Tab = if (profiler.enabled) struct {
         return true;
     }
 
-    pub fn draw(tab: *Tab, screen: *ui.Screen) ![]const gpu.World {
+    /// Writes the labels and the plot quads. Nothing allocates: the quads are the pools made in `bind`.
+    pub fn draw(tab: *Tab, screen: *ui.Screen) !void {
         const latest = profiler.global.recent(0);
         if (!tab.pinned) {
             tab.has_frame = latest != null;
             if (latest) |frame| tab.snapshot.take(frame);
         }
-        tab.plot_count = 0;
-        tab.makeGraph();
+        tab.graph_used = 0;
+        tab.lanes_used = 0;
+        defer tab.hideUnused(screen) catch {};
+        try tab.makeGraph(screen);
         try write(screen, find(screen, "Threshold"), "{d:.1} ms", .{tab.threshold_ms});
         try label(screen, find(screen, "PauseSpike/Label"), if (tab.pause_on_spike) "Spike pause: on" else "Spike pause: off");
         try label(screen, find(screen, "GpuSync/Label"), if (profiler.global.gpu_sync) "GPU sync: on" else "GPU sync: off");
         if (!tab.has_frame) {
             try label(screen, find(screen, "Selected"), "Waiting for completed frames");
-            return tab.plot[0..tab.plot_count];
+            try label(screen, find(screen, "ZoneInfo"), "");
+            return;
         }
         const frame = &tab.snapshot.frame;
         try write(screen, find(screen, "Selected"), "Frame {d}{s}  {d:.2} ms  CPU {d:.2}  GPU {d:.2} est.", .{
@@ -214,12 +239,17 @@ pub const Tab = if (profiler.enabled) struct {
         const events = tab.snapshot.events[0..tab.snapshot.count];
         try tab.makeTimeline(screen, events);
         try tab.makeTop(screen, events);
-        return tab.plot[0..tab.plot_count];
     }
 
-    fn makeGraph(tab: *Tab) void {
+    fn hideUnused(tab: *Tab, screen: *ui.Screen) !void {
+        for (tab.graph_quads[tab.graph_used..@max(tab.graph_used, tab.graph_shown)]) |id| try screen.node(id).set(.visible, false);
+        for (tab.lane_quads[tab.lanes_used..@max(tab.lanes_used, tab.lanes_shown)]) |id| try screen.node(id).set(.visible, false);
+        tab.graph_shown = tab.graph_used;
+        tab.lanes_shown = tab.lanes_used;
+    }
+
+    fn makeGraph(tab: *Tab, screen: *ui.Screen) !void {
         const graph = tab.graphRect();
-        tab.solid(graph, background);
         const count = @min(profiler.global.count(), history_count);
         tab.graph_count = count;
         if (count == 0) return;
@@ -232,15 +262,14 @@ pub const Tab = if (profiler.enabled) struct {
             const ms = profiler.ms(sample.frame_ns);
             const h: f32 = @max(1, graph.h * @as(f32, @floatCast(ms / top)));
             const selected = tab.has_frame and tab.snapshot.frame.index == sample.index;
-            tab.solid(.{ .x = graph.x + step * asFloat(i), .y = graph.y + graph.h - h, .w = @max(1, step - 1), .h = h }, if (selected) ui.draw.Color.white else if (ms > tab.threshold_ms) warm else accent);
+            try tab.solid(screen, .graph, .{ .x = graph.x + step * asFloat(i), .y = graph.y + graph.h - h, .w = @max(1, step - 1), .h = h }, if (selected) white else if (ms > tab.threshold_ms) warm else accent);
         }
         const y = graph.y + graph.h * (1 - @as(f32, @floatCast(tab.threshold_ms / top)));
-        tab.solid(.{ .x = graph.x, .y = y, .w = graph.w, .h = 1 }, rgb(164, 114, 67));
+        try tab.solid(screen, .graph, .{ .x = graph.x, .y = y, .w = graph.w, .h = 1 }, threshold_line);
     }
 
     fn makeTimeline(tab: *Tab, screen: *ui.Screen, events: []const capture.Event) !void {
         const lanes = tab.lanesRect();
-        tab.solid(lanes, background);
         var tracks: std.StaticBitSet(timeline.max_tracks) = .empty;
         var end = tab.snapshot.frame.start_ns +| tab.snapshot.frame.cpu_ns;
         const start = tab.snapshot.frame.start_ns;
@@ -260,7 +289,7 @@ pub const Tab = if (profiler.enabled) struct {
             const thread = if (track) |n| timeline.threadName(n) else "";
             try label(screen, id, thread);
             if (track) |n| indices[n] = i;
-            tab.solid(.{ .x = lanes.x, .y = lanes.y + lane_height * asFloat(i), .w = lanes.w, .h = 1 }, faint);
+            try tab.solid(screen, .lanes, .{ .x = lanes.x, .y = lanes.y + lane_height * asFloat(i), .w = lanes.w, .h = 1 }, faint);
         }
         var hover: ?capture.Event = null;
         for (events) |e| {
@@ -279,7 +308,7 @@ pub const Tab = if (profiler.enabled) struct {
             if (tab.hovered) |p| if (contains(bar, p[0], p[1])) {
                 hover = e;
             };
-            tab.solid(bar, if (e.kind == .zone) colors[e.name % colors.len] else ui.draw.Color.white);
+            try tab.solid(screen, .lanes, bar, if (e.kind == .zone) colors[e.name % colors.len] else white);
         }
         if (hover) |e| {
             try write(screen, find(screen, "ZoneInfo"), "{s}  {d:.3} ms  {d} allocs", .{
@@ -325,15 +354,24 @@ pub const Tab = if (profiler.enabled) struct {
         }
     }
 
-    fn solid(tab: *Tab, rect: Rect, color: ui.draw.Color) void {
-        tab.plot[tab.plot_count] = .{ .solid = .{ .dst = rect, .tint = color } };
-        tab.plot_count += 1;
+    /// Places the next quad of a pool over a canvas rectangle, relative to the pool's box.
+    fn solid(tab: *Tab, screen: *ui.Screen, pool: enum { graph, lanes }, rect: Rect, tint: []const u8) !void {
+        const box = if (pool == .graph) tab.graphRect() else tab.lanesRect();
+        const used = if (pool == .graph) &tab.graph_used else &tab.lanes_used;
+        const quads: []const Id = if (pool == .graph) &tab.graph_quads else &tab.lane_quads;
+        // The pools hold the worst case (`graph_pool`, `lanes_pool`).
+        std.debug.assert(used.* < quads.len);
+        if (used.* >= quads.len) return;
+        const node = screen.node(quads[used.*]);
+        used.* += 1;
+        try node.set(.x, rect.x - box.x);
+        try node.set(.y, rect.y - box.y);
+        try node.set(.w, .{ .px = rect.w });
+        try node.set(.h, .{ .px = rect.h });
+        try node.set(.tint, tint);
+        try node.set(.visible, true);
     }
 } else struct {};
-
-fn rgb(r: u8, g: u8, b: u8) ui.draw.Color {
-    return .{ .r = r, .g = g, .b = b, .a = 255 };
-}
 
 fn contains(rect: Rect, x: f32, y: f32) bool {
     return x >= rect.x and x < rect.x + rect.w and y >= rect.y and y < rect.y + rect.h;
