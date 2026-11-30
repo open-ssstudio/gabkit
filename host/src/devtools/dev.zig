@@ -21,6 +21,7 @@ const OverrideStorage = struct {
 };
 
 pub const Options = struct {
+    /// Includes built-ins. Override files stay limited to 64 KiB and live query replies to 56 KiB.
     tune_capacity: usize = tune.Registry.default_capacity,
 };
 
@@ -32,6 +33,7 @@ pub const Dev = if (enabled) struct {
     audio_dirty: bool = true,
     audio_generation: u64 = 0,
     watch: ?Watch = null,
+    reload_pending: bool = false,
     override_storage: ?*OverrideStorage = null,
     path: []const u8 = overrides.default_path,
     explicit_path: bool = false,
@@ -62,6 +64,7 @@ pub const Dev = if (enabled) struct {
     /// Borrow the list and its strings until replaced or the dev tools shut down.
     pub fn declareGroups(dev: *Dev, groups: []const []const u8) void {
         dev.declared_groups = groups;
+        if (dev.override_storage) |storage| storage.cache.report_pending = true;
     }
 
     pub fn addTunables(dev: *Dev, comptime group: []const u8, settings: anytype) !void {
@@ -106,6 +109,13 @@ pub const Dev = if (enabled) struct {
     pub fn pollOverrides(dev: *Dev, now: u64) void {
         dev.registry.publishObservedDefaults();
         if (dev.watch) |*watch| {
+            if (dev.reload_pending) {
+                dev.reload_pending = false;
+                // Sample before reading so a racing edit can still trigger the watcher.
+                watch.refresh(io);
+                dev.reload();
+                return;
+            }
             if (watch.poll(io, now)) dev.reload();
         }
     }
@@ -134,7 +144,7 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn command(dev: *Dev, comptime name: []const u8, comptime callback: anytype, comptime options: console.Options) !void {
-        if (comptime std.mem.eql(u8, name, "tune.set") or std.mem.eql(u8, name, "tune.reset"))
+        if (comptime std.mem.eql(u8, name, "tune.set") or std.mem.eql(u8, name, "tune.reset") or std.mem.eql(u8, name, "tune.save"))
             @compileError("the tune command names are reserved");
         const reflected = comptime console.reflect(name, callback, options);
         const at = dev.commands.command_count;
@@ -242,11 +252,12 @@ pub const Dev = if (enabled) struct {
         dev.skip_grave_text = false;
         dev.discoverAudio(ctx);
         if (dev.watch == null) {
+            dev.reload_pending = false;
             // Take the signature before reading so a concurrent replacement is noticed on the next poll.
             dev.watch = .initIn(io, dir, dev.path);
             dev.reload();
         }
-        dev.commands.drain(&dev.registry, dev.touch_callback);
+        dev.commands.drainWithSave(&dev.registry, dev.touch_callback, .{ .ctx = dev, .run = consoleSave });
         dev.apply();
         dev.publishAudio(ctx);
         dev.override_storage.?.cache.reportUnknown(&dev.registry, dev.declared_groups, .{});
@@ -283,7 +294,17 @@ pub const Dev = if (enabled) struct {
         }
     }
 
+    /// Remove the context and agent references during host shutdown, before deinitializing.
+    pub fn detach(dev: *Dev, ctx: *host.app.Context) void {
+        std.debug.assert(ctx.dev == dev and dev.agent == &ctx.agent);
+        agent_bridge.detach(dev, &ctx.agent);
+        ctx.dev = null;
+        dev.agent = null;
+    }
+
+    /// Release an unattached instance. The host detaches and releases attached instances at shutdown.
     pub fn deinit(dev: *Dev) void {
+        std.debug.assert(dev.agent == null);
         if (dev.override_storage) |storage| {
             storage.allocator.destroy(storage);
             dev.override_storage = null;
@@ -303,8 +324,18 @@ pub const Dev = if (enabled) struct {
 
     pub fn save(dev: *Dev) !void {
         const storage = dev.override_storage orelse return error.DevtoolsNotAttached;
-        const stat = try storage.cache.saveFile(&dev.registry, dir, io, dev.path, &storage.bytes);
+        dev.apply();
+        const stat = storage.cache.saveFile(&dev.registry, dir, io, dev.path, &storage.bytes) catch |err| {
+            if (err == error.OverridesChanged) dev.reload_pending = true;
+            return err;
+        };
+        dev.reload_pending = false;
         if (dev.watch) |*watch| watch.acknowledgeWrite(stat);
+    }
+
+    fn consoleSave(ctx: *anyopaque) !void {
+        const dev: *Dev = @ptrCast(@alignCast(ctx));
+        try dev.save();
     }
 
     pub fn exportDiff(dev: *const Dev, path: []const u8) !void {
@@ -316,6 +347,7 @@ pub const Dev = if (enabled) struct {
     pub inline fn deinit(_: *Dev) void {}
     pub fn addTunables(_: *Dev, comptime _: []const u8, _: anytype) !void {}
     pub inline fn attach(_: *Dev, _: *host.app.Context) !void {}
+    pub inline fn detach(_: *Dev, _: *host.app.Context) void {}
     pub inline fn command(_: *Dev, comptime _: []const u8, comptime _: anytype, comptime _: console.Options) !void {}
     pub inline fn onTouch(_: *Dev, _: *const fn () void) void {}
     pub inline fn log(_: *Dev, _: []const u8) void {}

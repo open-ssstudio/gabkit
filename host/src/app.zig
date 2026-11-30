@@ -630,7 +630,10 @@ pub fn Callbacks(comptime Game: type) type {
                 state.ctx.agent_active = true;
             }
             errdefer if (devtools.enabled) {
-                if (state.ctx.dev) |dev| dev.deinit();
+                if (state.ctx.dev) |dev| {
+                    dev.detach(&state.ctx);
+                    dev.deinit();
+                }
                 state.ctx.dev_mixers.detachAll();
             };
             const dev_scope = devtools.builtins.enter(&state.ctx);
@@ -1129,6 +1132,7 @@ pub fn Callbacks(comptime Game: type) type {
                 };
                 if (devtools.enabled) {
                     if (ctx.dev) |dev| {
+                        dev.detach(ctx);
                         dev.deinit();
                     } else if (ctx.tune_file != null) {
                         sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit ignored --tune-file because the game never attached dev tools");
@@ -2067,6 +2071,7 @@ test "devtools app loads the flagged file after late attach and applies it to la
     dev.declareGroups(&.{"late"});
     try dev.addTunables("initial", &initial);
     try dev.attach(&rig.state.ctx);
+    defer dev.detach(&rig.state.ctx);
 
     try std.testing.expectEqual(@as(u32, 100), initial.count);
     try Rig.C.advance(&rig.state);
@@ -2102,6 +2107,47 @@ test "devtools app loads the flagged file after late attach and applies it to la
     try std.testing.expectApproxEqAbs(@as(f64, -3), master.default.float, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.25118864), @as(f32, @bitCast(mixer.core.master.dev_gain.load(.monotonic))), 0.00001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5011872), @as(f32, @bitCast(mixer.core.buses[1].dev_gain.load(.monotonic))), 0.00001);
+}
+
+test "devtools app reports save conflicts in the console and agent" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "tune.json", .data = "{\"g.count\":3}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "tune.json", &path);
+    const Rig = AgentRig(DevTestGame);
+    var rig: Rig = undefined;
+    host.agent.applyHeadless();
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    rig.state.ctx.tune_file = path[0..path_len];
+
+    var dev: devtools.Dev = .{};
+    var game: struct { count: u32 = 0 } = .{};
+    try dev.init(rig.state.ctx.gpa, .{});
+    defer dev.deinit();
+    try dev.addTunables("g", &game);
+    try dev.attach(&rig.state.ctx);
+    defer dev.detach(&rig.state.ctx);
+    try Rig.C.advance(&rig.state);
+    try std.testing.expectEqual(3, game.count);
+    dev.watch.?.next_ns = std.math.maxInt(u64);
+    const editor = "{\"g.count\":9,\"g.v\":2}";
+    try temp.dir.writeFile(io, .{ .sub_path = "tune.json", .data = editor });
+
+    try dev.submit("save");
+    try Rig.C.advance(&rig.state);
+    try std.testing.expect(std.mem.indexOf(u8, dev.commands.recent(0), "OverridesChanged") != null);
+    const save = rig.state.ctx.agent.findCommand("tune.save").?;
+    try std.testing.expectError(error.OverridesChanged, save.run(save.userdata, ""));
+    var bytes: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(editor, try temp.dir.readFile(io, "tune.json", &bytes));
+
+    try Rig.C.advance(&rig.state);
+    try std.testing.expectEqual(9, game.count);
 }
 
 test "devtools app watcher sees an editor replacement that raced a save" {
@@ -2162,6 +2208,7 @@ test "devtools app disables a failing panel once and profiles boundary allocatio
     defer dev.deinit();
     try dev.addTunables("game", &settings);
     try dev.attach(&rig.state.ctx);
+    defer dev.detach(&rig.state.ctx);
     if (host.profiler.enabled) {
         host.profiler.deinit();
         try host.profiler.init(.{});
@@ -2226,6 +2273,7 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     var dev: devtools.Dev = .{};
     try dev.attach(ctx);
     defer dev.deinit();
+    defer dev.detach(ctx);
 
     try ctx.startTextWith(.{});
     try Test.key(&rig.state, sdl.SDLK_F1, sdl.SDL_SCANCODE_F1);
@@ -2321,6 +2369,7 @@ test "devtools panel Pause interrupts a live step and reports completed ticks" {
     var dev: devtools.Dev = .{};
     try dev.attach(ctx);
     defer dev.deinit();
+    defer dev.detach(ctx);
     dev.panel_open = true;
     var request: [128]u8 = undefined;
     try client.sendLine(try std.fmt.bufPrint(&request, "{{\"token\":\"{s}\",\"cmd\":\"pause\"}}", .{control.token}));
@@ -2374,6 +2423,7 @@ test "devtools app captures from script, live control and profiler buttons" {
     var dev: devtools.Dev = .{};
     try dev.attach(ctx);
     defer dev.deinit();
+    defer dev.detach(ctx);
 
     const Check = struct {
         fn liveCapture(app: *DevAppRig, control: *host.agent.control.Control, previous_reply: u32) !u64 {

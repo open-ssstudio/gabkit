@@ -27,12 +27,14 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
         .gpa = counter.allocator(),
         .tune_file = path[0..path_len],
     };
+    defer ctx.agent.deinit();
     var dev: Dev = .{};
     try dev.init(ctx.gpa, .{});
     defer dev.deinit();
     var settings: struct { density: f32 = 0.5, enabled: bool = false, count: u32 = 100, large: f64 = 1 } = .{};
     try host.tune.register(&dev, "fog", &settings);
     try dev.attach(&ctx);
+    defer dev.detach(&ctx);
     const attached = counter.alloc_index;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.panel == null);
@@ -187,10 +189,12 @@ test "devtools panel searches, collapses and scrolls 600 rows without warm alloc
         .gpa = counter.allocator(),
         .tune_file = path[0..path_len],
     };
+    defer ctx.agent.deinit();
     var dev: Dev = .{};
     try dev.init(ctx.gpa, .{ .tune_capacity = 1200 });
     defer dev.deinit();
     try dev.attach(&ctx);
+    defer dev.detach(&ctx);
     try std.testing.expectEqual(1200, dev.registry.storage.len);
 
     var small: ScaleRows = .{};

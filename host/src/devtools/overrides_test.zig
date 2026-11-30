@@ -262,10 +262,12 @@ test "saving preserves the existing file's unowned members verbatim and in order
     var cache: overrides.Cache = .{};
     var buffer: [overrides.max_file_bytes + 1]u8 = undefined;
     const path = "settings.json";
-    try cache.load(&registry, "{\"late.count\":3}", .{});
     try temp.dir.writeFile(io, .{ .sub_path = path, .data =
         \\{"fog.count":99,"late.\u0063ount"  :  7,"typo.data": { "inner": ["\u0061", 1.00e+02] },"later.count":8}
     });
+    try cache.loadFile(&registry, temp.dir, io, path, .{});
+    try std.testing.expect(registry.apply());
+    settings.count = 0;
     _ = try cache.saveFile(&registry, temp.dir, io, path, &buffer);
     const want =
         \\{
@@ -311,7 +313,104 @@ test "overrides count only top-level members when reserving the document index" 
     @memcpy(bytes[size..][0..2], "\"}");
     const path = "settings.json";
     try temp.dir.writeFile(io, .{ .sub_path = path, .data = bytes[0 .. size + 2] });
+    try cache.loadFile(&registry, temp.dir, io, path, .{});
     _ = try cache.saveFile(&registry, temp.dir, io, path, &bytes);
     const saved = try temp.dir.readFile(io, path, &bytes);
     try std.testing.expectEqual(size - prefix.len + 1, std.mem.count(u8, saved, ":"));
+}
+
+test "save refuses an editor change to a registered override before reload" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = "overrides.json";
+    var settings: struct { count: u32 = 0 } = .{};
+    var rows: [1]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try registry.addTunables("g", &settings);
+    var cache: overrides.Cache = .{};
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data = "{\"g.count\":3}" });
+    try cache.loadFile(&registry, temp.dir, io, path, .{});
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(3, settings.count);
+
+    const editor = "{\"g.count\":9,\"g.v\":2}";
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data = editor });
+    var bytes: [128]u8 = undefined;
+    try std.testing.expectError(error.OverridesChanged, cache.saveFile(&registry, temp.dir, io, path, &bytes));
+    try std.testing.expectEqualStrings(editor, try temp.dir.readFile(io, path, &bytes));
+    try std.testing.expectEqual(3, settings.count);
+    try cache.loadFile(&registry, temp.dir, io, path, .{});
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(9, settings.count);
+    _ = try cache.saveFile(&registry, temp.dir, io, path, &bytes);
+    try std.testing.expect(std.mem.indexOf(u8, try temp.dir.readFile(io, path, &bytes), "\"g.v\":2") != null);
+}
+
+test "save fits a near-limit minified file with preserved members" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = "overrides.json";
+    var settings: struct { count: u32 = 0 } = .{};
+    var rows: [1]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try registry.addTunables("g", &settings);
+    var cache: overrides.Cache = .{};
+    var input: [overrides.max_file_bytes]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&input);
+    try writer.writeAll("{\"g.count\":3");
+    for (0..3000) |i| try writer.print(",\"late.v{d}\":\"\\u0031\"", .{i});
+    try writer.writeByte('}');
+    const original = writer.buffered();
+    try temp.dir.writeFile(io, .{ .sub_path = path, .data = original });
+    try cache.loadFile(&registry, temp.dir, io, path, .{});
+    try std.testing.expect(registry.apply());
+    settings.count = 9;
+
+    var bytes: [overrides.max_file_bytes + 1]u8 = undefined;
+    _ = try cache.saveFile(&registry, temp.dir, io, path, &bytes);
+    const saved = try temp.dir.readFile(io, path, &bytes);
+    try std.testing.expect(std.mem.startsWith(u8, saved, "{\"g.count\":9,"));
+    try std.testing.expectEqualStrings(original[12..], saved[12..]);
+}
+
+test "declared prefixes report remaining unknown keys when their rows arrive" {
+    const Reports = struct {
+        typos: usize = 0,
+        unrelated: usize = 0,
+
+        fn notify(ctx: ?*anyopaque, path: []const u8, problem: overrides.Problem) void {
+            if (problem != .unknown_path) return;
+            const reports: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, path, "combat.dammage")) reports.typos += 1;
+            if (std.mem.eql(u8, path, "combat_ui.scale")) reports.unrelated += 1;
+        }
+    };
+    var reports: Reports = .{};
+    const diagnostics: overrides.Diagnostics = .{ .ctx = &reports, .report = Reports.notify };
+    const declared = &.{"combat"};
+    var cache: overrides.Cache = .{};
+    var rows: [2]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    const source = "{\"combat.damage\":7,\"combat.dammage\":9,\"combat_ui.scale\":2}";
+    try cache.load(&registry, source, diagnostics);
+    cache.reportUnknown(&registry, declared, diagnostics);
+    try std.testing.expectEqual(Reports{ .unrelated = 1 }, reports);
+
+    var combat: struct { damage: u32 = 0 } = .{};
+    try registry.addTunables("combat", &combat);
+    cache.stageNewRows(registry.storage[0..registry.count], diagnostics);
+    cache.reportUnknown(&registry, declared, diagnostics);
+    try std.testing.expectEqual(Reports{ .typos = 1, .unrelated = 1 }, reports);
+    try std.testing.expect(registry.apply());
+    try std.testing.expectEqual(7, combat.damage);
+
+    var more: struct { speed: u32 = 0 } = .{};
+    try registry.addTunables("combat", &more);
+    cache.stageNewRows(registry.storage[1..registry.count], diagnostics);
+    cache.reportUnknown(&registry, declared, diagnostics);
+    try cache.load(&registry, source, diagnostics);
+    cache.reportUnknown(&registry, declared, diagnostics);
+    try std.testing.expectEqual(Reports{ .typos = 1, .unrelated = 1 }, reports);
 }

@@ -143,7 +143,12 @@ const Words = struct {
     }
 };
 
-const builtins = [_][]const u8{ "set", "get", "reset", "help" };
+const builtins = [_][]const u8{ "set", "get", "reset", "save", "help" };
+
+pub const Save = struct {
+    ctx: *anyopaque,
+    run: *const fn (*anyopaque) anyerror!void,
+};
 
 const Line = struct {
     bytes: [line_bytes]u8 = undefined,
@@ -227,13 +232,17 @@ pub const State = struct {
     }
 
     pub fn drain(state: *State, registry: *tune.Registry, touch: ?*const fn () void) void {
+        state.drainWithSave(registry, touch, null);
+    }
+
+    pub fn drainWithSave(state: *State, registry: *tune.Registry, touch: ?*const fn () void, save: ?Save) void {
         for (state.queue[0..state.queue_len]) |*entry| {
             var buffer: [line_bytes]u8 = undefined;
             const line = entry.get();
             state.log(std.fmt.bufPrint(&buffer, "> {s}", .{line}) catch line);
             var out: std.Io.Writer = .fixed(&buffer);
-            const touched = state.execute(registry, line, &out) catch |err| {
-                state.log(@errorName(err));
+            const touched = state.execute(registry, line, &out, save) catch |err| {
+                state.log(if (err == error.OverridesChanged) "OverridesChanged: file edited on disk. Wait for reload before saving again." else @errorName(err));
                 continue;
             };
             if (out.end != 0) state.log(out.buffered());
@@ -243,7 +252,7 @@ pub const State = struct {
     }
 
     /// Runs one already queued command on the host thread. True means a game command ran.
-    fn execute(state: *State, registry: *tune.Registry, line: []const u8, writer: *std.Io.Writer) !bool {
+    fn execute(state: *State, registry: *tune.Registry, line: []const u8, writer: *std.Io.Writer, save: ?Save) !bool {
         var words: Words = .{ .rest = line };
         const name = (try words.next()) orelse return false;
         if (state.find(name)) |command| {
@@ -251,9 +260,16 @@ pub const State = struct {
             try writer.writeAll("OK");
             return true;
         }
+        if (std.mem.eql(u8, name, "save")) {
+            if (try words.next() != null) return error.TooManyArguments;
+            const command = save orelse return error.DevtoolsNotAttached;
+            try command.run(command.ctx);
+            try writer.writeAll("Overrides saved");
+            return false;
+        }
         if (std.mem.eql(u8, name, "help")) {
             const requested = (try words.next()) orelse {
-                try writer.writeAll("set PATH VALUE   get PATH   reset PATH   help COMMAND");
+                try writer.writeAll("set PATH VALUE   get PATH   reset PATH   save   help COMMAND");
                 for (state.commands[0..state.command_count]) |cmd| state.log(cmd.name);
                 return false;
             };

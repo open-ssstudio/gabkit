@@ -1178,11 +1178,13 @@ fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
         errdefer offline_ctx.agent.deinit();
         try host.tune.register(&offline_dev, "horde", &offline_tuning);
         try offline_dev.attach(&offline_ctx);
+        errdefer offline_dev.detach(&offline_ctx);
         try offline_dev.boundary(&offline_ctx, dt);
         break :blk host.devtools.builtins.enter(&offline_ctx);
     } else null;
     defer if (scope) |active| {
         active.leave();
+        offline_dev.detach(&offline_ctx);
         offline_dev.deinit();
         offline_ctx.agent.deinit();
     };

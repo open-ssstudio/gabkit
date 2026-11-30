@@ -21,7 +21,7 @@ const Fog = struct {
 
 // In the game's init, after initializing its fields at their final addresses.
 try game.dev.init(ctx.gpa, .{});
-errdefer game.dev.deinit();
+errdefer if (ctx.dev == null) game.dev.deinit();
 game.dev.declareGroups(&.{"combat", "scene"});
 try gk.tune.register(&game.dev, "fog", &game.fog);
 try game.dev.command("give_xp", giveXp, .{ .doc = "Grant experience.", .args = &.{"n"} });
@@ -37,7 +37,9 @@ if (game.dev.frame(ctx)) |overlay| {
 
 Initialize the `Dev` field with `.{}` and call `dev.init(ctx.gpa, .{})` before registering game settings. A game
 that only uses the built-ins can call `attach` directly. SDL app teardown releases the attached dev tools. If
-initialization fails before attachment, release the dev tools with `dev.deinit()`.
+initialization fails before attachment, release the dev tools with `dev.deinit()`. After attachment, `dev.deinit()`
+asserts: call `dev.detach(ctx)` first (the host does both at shutdown), because `ctx.dev` and the agent bindings point at the
+instance.
 
 The game reads its own settings directly. The host applies edits at the boundary before ticks. The registered
 pointers and callbacks must remain valid until the game quits. `onTouch` takes a `fn () void` and runs after a
@@ -56,7 +58,9 @@ normalized values from 0 to 1. A clamp is reported.
 The registry holds 1,024 leaves by default, including render and audio built-ins. Set
 `dev.init(ctx.gpa, .{ .tune_capacity = 2048 })` to change that limit for the session. The registry allocates its row
 storage once. A registration that would exceed the limit returns `error.TooManyTunables` and logs the requested
-total and capacity. Register up to 48 game commands within the agent's command capacity.
+total and capacity. The override file limit stays at 64 KiB and the `get tune` reply limit stays at 56 KiB, including
+live-control framing. The number of rows that fit depends on the encoded paths and values. An oversized reply returns
+`reply_too_large`. Register up to 48 game commands within the agent's command capacity.
 
 ## Panel and console
 
@@ -69,7 +73,8 @@ total and capacity. Register up to 48 game commands within the agent's command c
   input with simulation paused. **Pause** interrupts an active live `step N` and leaves the game paused.
   The live reply reports the ticks completed before the interruption.
 - **Backtick** opens the console. Use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`.
-  Compound values use JSON arrays, colours use channels in 0–1, and enum names can be bare or quoted.
+  Use `save` to write the override file. Compound values use JSON arrays, colours use channels in 0–1, and enum
+  names can be bare or quoted.
   **Tab** completes command names, tunable paths and enum values. **Up/Down** recalls command history. Scroll the log
   to see earlier output. Games can add a line with `dev.log(bytes)` from the host thread.
 - Typed commands accept positional arguments, for example `give_xp 500`, or a JSON object. Zig reflects parameter
@@ -89,8 +94,9 @@ If creating or updating the surface fails, the host logs the error once and disa
 **Ctrl+S** or **Save** atomically writes a flat JSON object (format v1) to `tune/overrides.json`. For registered
 paths it writes current non-default values and removes paths at their defaults. It carries forward every unregistered
 member from the existing file, preserving the spelling of its key, its value, and the order among those members.
-Save returns an error if the existing file is malformed or the host detects an edit during the save. Documents are
-limited to 64 KiB.
+Save uses compact JSON if the pretty form would exceed 64 KiB. A malformed file returns `InvalidOverrides`. An
+unloaded edit or a detected editor race returns `OverridesChanged` and leaves the file in place. The host reloads it
+at the next frame boundary.
 
 Pass `--tune-file PATH` or `--tune-file=PATH` to use another file. Loading happens at the first frame boundary
 after attachment, before the game's tick and draw. The host uses the same path for saving. If the game never
@@ -102,8 +108,10 @@ cached document. Invalid entries leave their fields in place, and malformed docu
 Invalid entries are logged when matched. Unresolved paths are logged at a frame boundary, once per path for each
 change in document content. Call `dev.declareGroups(&.{"combat", "scene"})` before the first frame to suppress
 unknown-path logs for settings you expect to register later. Prefixes match on a dot boundary, so `combat.damage`
-matches `combat` and `combat_ui.scale` still logs. The call replaces the declaration list. Keep the slice and strings
-valid until replacement or shutdown. A declared path's saved value applies when its row registers.
+matches `combat` and `combat_ui.scale` still logs. When rows under a declared prefix register, their saved values apply
+and remaining unknown paths under that prefix, such as a misspelled `combat.dammage`, are reported once. Register a group
+in one call, or its not-yet-registered saved keys are reported while it is partly registered. The call replaces the declaration list.
+Keep the slice and strings valid until replacement or shutdown.
 
 Saving updates the cache and skips changed fields with non-finite values, logging each skipped path.
 `try dev.exportDiff(path)` writes `path: default -> value` for changed rows.
@@ -131,6 +139,7 @@ gk-ctl call give_xp --json '{"n":500}'
 gk-ctl set fog.density 0.6
 gk-ctl get tune
 gk-ctl call tune.reset fog
+gk-ctl call tune.save
 gk-ctl help tune.set
 ```
 

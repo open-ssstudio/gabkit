@@ -7,6 +7,7 @@ const Agent = host.agent.Agent;
 
 const set_name = "tune.set";
 const reset_name = "tune.reset";
+const save_name = "tune.save";
 const query_name = "tune";
 const whitespace = " \t\r\n";
 
@@ -38,11 +39,12 @@ pub fn addCommand(item: *Binding, agent: *Agent) !void {
 }
 
 pub fn attach(dev: *Dev, agent: *Agent) !void {
-    if (1 + dev.commands.command_count > Agent.max_commands - agent.command_count or
+    if (2 + dev.commands.command_count > Agent.max_commands - agent.command_count or
         agent.action_count == Agent.max_commands or
         agent.query_count == Agent.max_queries) return error.TooManyCommands;
     try checkName(agent, set_name);
     try checkName(agent, reset_name);
+    try checkName(agent, save_name);
     for (agent.queries[0..agent.query_count]) |entry| {
         if (std.mem.eql(u8, entry.name, query_name)) return error.DuplicateCommand;
     }
@@ -61,11 +63,46 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
         .args = &.{.{ .name = "path", .type = "string", .required = true, .doc = "A dotted path, or * for all." }},
         .example = "gk-ctl call tune.reset fog",
     });
+    try agent.registerWithSpec(save_name, dev, save, .{
+        .description = "Save the current overrides. OverridesChanged means the file changed on disk and must reload first.",
+        .example = "gk-ctl call tune.save",
+    });
     try agent.registerQueryWithSpec(query_name, dev, query, .{
         .description = "Read current tunable values keyed by dotted path.",
         .example = "gk-ctl get tune",
     });
     for (registered) |*item| try addCommand(item, agent);
+}
+
+pub fn detach(dev: *Dev, agent: *Agent) void {
+    const userdata: ?*anyopaque = dev;
+    var commands: u8 = 0;
+    for (agent.commands[0..agent.command_count]) |entry| {
+        if ((entry.run == reset or entry.run == save) and entry.userdata == userdata) continue;
+        if (entry.run == runCommand) {
+            const item: *const Binding = @ptrCast(@alignCast(entry.userdata.?));
+            if (item.dev == dev) continue;
+        }
+        agent.commands[commands] = entry;
+        commands += 1;
+    }
+    agent.command_count = commands;
+
+    var actions: u8 = 0;
+    for (agent.actions[0..agent.action_count]) |entry| {
+        if (entry.run == set and entry.userdata == userdata) continue;
+        agent.actions[actions] = entry;
+        actions += 1;
+    }
+    agent.action_count = actions;
+
+    var queries: u8 = 0;
+    for (agent.queries[0..agent.query_count]) |entry| {
+        if (entry.run == query and entry.userdata == userdata) continue;
+        agent.queries[queries] = entry;
+        queries += 1;
+    }
+    agent.query_count = queries;
 }
 
 fn checkName(agent: *const Agent, name: []const u8) !void {
@@ -120,8 +157,19 @@ fn reset(ctx: ?*anyopaque, raw: []const u8) !void {
     _ = dev.registry.reset(target);
 }
 
+fn save(ctx: ?*anyopaque, raw: []const u8) !void {
+    const args = std.mem.trim(u8, raw, whitespace);
+    if (args.len != 0 and !std.mem.eql(u8, args, "{}")) return error.TooManyArguments;
+    try owner(ctx).save();
+}
+
 fn query(ctx: ?*anyopaque, writer: *std.Io.Writer) !void {
-    try overrides.write(&owner(ctx).registry, writer, .{ .format = .all });
+    // The control writer already contains the envelope prefix and needs room for its closing brace and newline.
+    const end = @min(writer.buffer.len, host.agent.control.reply_max) -| "}\n".len;
+    if (writer.end > end) return error.ReplyTooLarge;
+    var payload: std.Io.Writer = .fixed(writer.buffer[writer.end..end]);
+    overrides.write(&owner(ctx).registry, &payload, .{ .format = .all }) catch return error.ReplyTooLarge;
+    writer.end += payload.end;
 }
 
 test "devtools registers typed commands and tune operations with specs and stages live changes" {
@@ -181,4 +229,24 @@ test "devtools registers typed commands and tune operations with specs and stage
     try get.run(get.userdata, &out);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"fog.density\"") != null);
     try std.testing.expect(std.mem.indexOfScalar(u8, out.buffered(), '\n') == null);
+}
+
+test "detach removes every tune and game binding so the agent can be reused" {
+    const Counter = struct {
+        fn give(_: u32) void {}
+    };
+    var agent: Agent = .{};
+    defer agent.deinit();
+    var dev: Dev = .{};
+    try dev.init(std.testing.allocator, .{});
+    defer dev.deinit();
+    try dev.command("give_xp", Counter.give, .{});
+    try attach(&dev, &agent);
+    try std.testing.expect(agent.findCommand(save_name) != null);
+    detach(&dev, &agent);
+    try std.testing.expectEqual(0, agent.command_count);
+    try std.testing.expectEqual(0, agent.action_count);
+    try std.testing.expectEqual(0, agent.query_count);
+    try attach(&dev, &agent);
+    try std.testing.expect(agent.findCommand("give_xp") != null);
 }

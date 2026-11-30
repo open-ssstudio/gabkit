@@ -19,7 +19,7 @@ const Writer = std.Io.Writer;
 pub const enabled = @import("host_options").agent_control;
 
 /// A reply that is not a shot fits in this many bytes; a command only starts when the output buffer has this much room.
-const reply_max = 56 * 1024;
+pub const reply_max = 56 * 1024;
 const action_prefix_reserve = 64;
 const action_suffix_reserve = 32;
 const out_cap = 2 * reply_max;
@@ -747,7 +747,14 @@ pub const Control = struct {
         var r = c.reply(true);
         r.raw(",\"value\":");
         const before = r.w.end;
-        q.run(q.userdata, &r.w) catch |failure| return c.fail("query \"{s}\" failed: {s}", .{ name, @errorName(failure) });
+        q.run(q.userdata, &r.w) catch |failure| {
+            if (failure == error.ReplyTooLarge) return c.failStructured(
+                "reply_too_large",
+                "query response exceeded the 56 KiB live-control reply limit",
+                "Reduce the number or size of values returned by the query.",
+            );
+            return c.fail("query \"{s}\" failed: {s}", .{ name, @errorName(failure) });
+        };
         if (r.w.end == before) return c.fail("query \"{s}\" wrote no value", .{name});
         r.end();
     }
@@ -1441,6 +1448,46 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"logs\",\"n\":3}", &.{"from a client"});
     logFn(.info, .default, "from std.log {d}", .{7});
     try r.expectReply("{\"cmd\":\"logs\",\"n\":1}", &.{"info(default): from std.log 7"});
+}
+
+test "devtools registers a clear live error for oversized query replies" {
+    if (!host.devtools.enabled) return error.SkipZigTest;
+    @setEvalBranchQuota(100_000);
+    var dev: host.devtools.Dev = .{};
+    try dev.init(std.testing.allocator, .{});
+    defer dev.deinit();
+    var settings: struct { value: u32 = 0 } = .{};
+    const long_prefix: [1024]u8 = @splat('x');
+    inline for (0..64) |i| {
+        try dev.addTunables("long_group_" ++ long_prefix ++ std.fmt.comptimePrint("{d}", .{i}), &settings);
+    }
+    var a: Agent = .{ .gpa = std.testing.allocator };
+    defer a.deinit();
+    try @import("../devtools/agent_bridge.zig").attach(&dev, &a);
+    var out: [out_cap]u8 = undefined;
+    var c: Control = .{
+        .gpa = std.testing.allocator,
+        .listener = net.invalid,
+        .client = 0,
+        .port = 0,
+        .token = undefined,
+        .block = &.{},
+        .in = &.{},
+        .cmd = &.{},
+        .scratch = &.{},
+        .out = &out,
+        .id = 12,
+    };
+    c.get(&a, &.{ .name = "tune" });
+    const reply = c.out[0..c.out_len];
+    try std.testing.expect(reply.len < 512);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, reply, .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try std.testing.expectEqual(12, fields.get("id").?.integer);
+    try std.testing.expect(!fields.get("ok").?.bool);
+    try std.testing.expectEqualStrings("reply_too_large", fields.get("code").?.string);
+    try std.testing.expect(fields.get("value") == null);
 }
 
 test "commands serializes specs and live call merges action envelopes" {

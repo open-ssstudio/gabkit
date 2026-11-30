@@ -21,6 +21,7 @@ const Member = struct {
     start: u16,
     value: u16,
     end: u16,
+    reported: bool = false,
 };
 
 fn memberCount(scanner: *std.json.Scanner) !usize {
@@ -83,6 +84,12 @@ const Document = struct {
         const member = doc.members.get(path) orelse return null;
         return doc.bytes[member.value..member.end];
     }
+
+    fn carryReports(doc: *Document, previous: *const Document) void {
+        for (doc.members.keys(), doc.members.values()) |path, *member| {
+            if (previous.members.get(path)) |old| member.reported = old.reported;
+        }
+    }
 };
 
 fn digestOf(source: []const u8) [std.crypto.hash.sha2.Sha256.digest_length]u8 {
@@ -114,7 +121,11 @@ pub const Cache = struct {
     fn loadDocument(cache: *Cache, doc: *Document, registry: *tune.Registry, source: []const u8, diagnostics: Diagnostics) !void {
         try doc.parse(source);
         const digest = digestOf(source);
-        if (cache.changed(digest)) cache.report_pending = true;
+        if (cache.changed(digest)) {
+            cache.report_pending = true;
+        } else {
+            doc.carryReports(&cache.documents[cache.active]);
+        }
         cache.digest = digest;
         cache.active ^= 1;
         for (registry.storage[0..registry.count]) |*row| {
@@ -134,10 +145,10 @@ pub const Cache = struct {
     pub fn saveFile(cache: *Cache, registry: *tune.Registry, dir: std.Io.Dir, io: std.Io, path: []const u8, bytes: []u8) !?std.Io.File.Stat {
         const doc = &cache.documents[cache.active ^ 1];
         const existing = try readForSave(dir, io, path, &doc.bytes);
-        const external_change = if (existing) |file| blk: {
+        if (existing) |file| {
             try doc.parse(file.source);
-            break :blk cache.changed(digestOf(file.source));
-        } else false;
+            if (cache.changed(digestOf(file.source))) return error.OverridesChanged;
+        }
         const source = try serialize(registry, bytes[0..@min(bytes.len, max_file_bytes)], .{
             .format = .json,
             .document = if (existing != null) doc else null,
@@ -145,36 +156,44 @@ pub const Cache = struct {
         // Validate the merged document before replacing the file or changing ownership.
         @memcpy(doc.bytes[0..source.len], source);
         try doc.parse(doc.bytes[0..source.len]);
+        doc.carryReports(&cache.documents[cache.active]);
         const stat = try replaceFile(dir, io, path, source, .{
             .unchanged = if (existing) |file| file.stat else null,
         });
         cache.digest = digestOf(source);
         cache.active ^= 1;
-        cache.report_pending = cache.report_pending or external_change;
         for (registry.storage[0..registry.count]) |*row|
             row.from_file = doc.members.contains(row.meta.path);
         return stat;
     }
 
-    pub fn stageNewRows(cache: *const Cache, rows: []tune.Row, diagnostics: Diagnostics) void {
+    pub fn stageNewRows(cache: *Cache, rows: []tune.Row, diagnostics: Diagnostics) void {
         const doc = &cache.documents[cache.active];
         for (rows) |*row| {
             if (doc.get(row.meta.path)) |entry| stageFile(row, entry, diagnostics);
         }
+        if (rows.len != 0) cache.report_pending = true;
     }
 
     pub fn reportUnknown(cache: *Cache, registry: *const tune.Registry, declared_groups: []const []const u8, diagnostics: Diagnostics) void {
         if (!cache.report_pending) return;
         cache.report_pending = false;
-        paths: for (cache.documents[cache.active].members.keys()) |path| {
-            if (registry.indexOf(path) != null) continue;
+        const members = &cache.documents[cache.active].members;
+        paths: for (members.keys(), members.values()) |path, *member| {
+            if (member.reported or registry.indexOf(path) != null) continue;
             for (declared_groups) |group| {
-                if (tune.inGroup(path, group)) continue :paths;
+                if (tune.inGroup(path, group) and !hasRowsInGroup(registry, group)) continue :paths;
             }
             diagnostics.report(diagnostics.ctx, path, .unknown_path);
+            member.reported = true;
         }
     }
 };
+
+fn hasRowsInGroup(registry: *const tune.Registry, group: []const u8) bool {
+    for (registry.rows()) |*row| if (tune.inGroup(row.meta.path, group)) return true;
+    return false;
+}
 
 fn stageFile(row: *tune.Row, source: []const u8, diagnostics: Diagnostics) void {
     var scratch: [max_file_bytes + 1024]u8 = undefined;
@@ -286,10 +305,12 @@ pub const WriteOptions = struct {
     format: Format,
     diagnostics: Diagnostics = .{},
     document: ?*const Document = null,
+    compact: bool = false,
 };
 
 pub fn write(registry: *const tune.Registry, writer: *std.Io.Writer, options: WriteOptions) std.Io.Writer.Error!void {
     const format = options.format;
+    const pretty = format == .json and !options.compact;
     const diagnostics = options.diagnostics;
     var first = true;
     if (format != .diff) try writer.writeByte('{');
@@ -311,24 +332,26 @@ pub fn write(registry: *const tune.Registry, writer: *std.Io.Writer, options: Wr
             try writer.writeByte('\n');
             continue;
         }
-        if (format == .json) {
+        if (pretty) {
             try writer.writeAll(if (first) "\n  " else ",\n  ");
         } else if (!first) try writer.writeByte(',');
         first = false;
         try std.json.Stringify.value(row.meta.path, .{}, writer);
-        try writer.writeAll(": ");
+        try writer.writeAll(if (options.compact) ":" else ": ");
         try writeValue(row, current, writer);
     }
     if (format == .json) if (options.document) |doc| {
         for (doc.members.keys(), doc.members.values()) |path, member| {
             if (registry.indexOf(path) != null) continue;
-            try writer.writeAll(if (first) "\n  " else ",\n  ");
+            if (pretty) {
+                try writer.writeAll(if (first) "\n  " else ",\n  ");
+            } else if (!first) try writer.writeByte(',');
             first = false;
             try writer.writeAll(doc.bytes[member.start..member.end]);
         }
     };
     switch (format) {
-        .json => try writer.writeAll(if (first) "}\n" else "\n}\n"),
+        .json => try writer.writeAll(if (!pretty) "}" else if (first) "}\n" else "\n}\n"),
         // Live control frames replies by newline.
         .all => try writer.writeByte('}'),
         .diff => {},
@@ -342,7 +365,13 @@ pub fn save(registry: *const tune.Registry, dir: std.Io.Dir, io: std.Io, path: [
 
 fn serialize(registry: *const tune.Registry, bytes: []u8, options: WriteOptions) ![]const u8 {
     var writer: std.Io.Writer = .fixed(bytes);
-    write(registry, &writer, options) catch return error.OverridesTooLarge;
+    write(registry, &writer, options) catch {
+        if (options.format != .json) return error.OverridesTooLarge;
+        writer = .fixed(bytes);
+        var compact = options;
+        compact.compact = true;
+        write(registry, &writer, compact) catch return error.OverridesTooLarge;
+    };
     return writer.buffered();
 }
 
