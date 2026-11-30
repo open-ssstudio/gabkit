@@ -174,8 +174,8 @@ pub const Desc = struct {
 };
 
 /// Live shader reload exists: live control on a desktop target (`host.shader_reload`). Everything it adds to the drawer is
-/// compiled out otherwise.
-pub const live = @import("host_options").agent_control and switch (@import("builtin").os.tag) {
+/// compiled out otherwise. Android has an os tag of .linux, so it is excluded by its abi (as `live_shaders` in host/build.zig).
+pub const live = @import("host_options").agent_control and !@import("builtin").abi.isAndroid() and switch (@import("builtin").os.tag) {
     .linux, .windows, .macos => true,
     else => false,
 };

@@ -209,7 +209,7 @@ carry over. The catalog lists the cost of that option for each module.
 build.zig, build.zig.zon   one named module per src/ directory; `zig build test-<name>` per module
 src/
   root.zig              umbrella module `gabkit`, re-exports the modules below
-  foundation/           status codes, error detail, bits, rounding
+  foundation/           status codes, error detail, bits, rounding, the plain-data walk (`plain`)
   hash/                 fnv, xxhash3, schema ids, struct hashing and signatures
   rng/                  GabKit PRNG, weighted pick, unstable weights, cyclic, spatial sampling
   collections/          generational handle pools, leases, fixed strings (std covers lists, maps, bit sets)

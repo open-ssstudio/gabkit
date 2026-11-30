@@ -53,6 +53,7 @@ agent control on). `addGame` then adds `gk_host` from the same dependency, so th
 `addGame` calls `create_game` once per profile, so twice: the callback must not declare `b.option` or `b.step` (the second call
 would collide) and should use options read before `addGame` and captured. After the callback `addGame` walks the game
 module's import graph and panics if any module imports a `gk_host` that is not that profile's.
+`templates/minimal/build.zig` is a complete working caller: copy it (desktop through `addGame`, Android through `addMobileApp`).
 `game.dev_dependency` and `game.release_dependency` give `module("gk_devtools")` and the like. Add `.gk-dev*/` to the game's
 `.gitignore`. Android and iOS builds do not use `addGame` (it panics for them): they stay on `addMobileApp` and
 `addAndroidApk` with their own `-Doptimize`, which still works for every existing caller.

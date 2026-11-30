@@ -1033,6 +1033,17 @@ fn runningGroup(rig: *Rig) !i32 {
     return error.NoCompileRunning;
 }
 
+test "a job abandoned before its spawn spawns nothing and publishes no group" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try processEnviron().createMap(a);
+    defer env.deinit();
+    // `deinit` abandons under the lock the worker takes around "abandoned? else spawn and publish": state 3 is what it leaves.
+    var job: Impl.Job = .{ .entry = 0, .timeout_ns = std.time.ns_per_s, .state = .init(3) };
+    try std.testing.expectError(error.Abandoned, Impl.compile(&job, a, std.testing.io, &env, std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(i32, 0), job.pgid.load(.acquire));
+}
+
 test "a compile past its deadline, or running at deinit, has its whole process group killed" {
     if (comptime !enabled or @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
