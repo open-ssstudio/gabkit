@@ -134,7 +134,7 @@ Battle results are verified by the server and replayed by clients. GabKit theref
   over hash maps uses insertion-ordered maps (`std.ArrayHashMap`) or sorted keys.
 - **Floats stay strict.** Zig's default float mode is strict IEEE; sim code never uses
   `@setFloatMode(.optimized)` and calls `@mulAdd` only where both client and verifier do. The golden tests run on
-  x86_64 in CI; aarch64 behaviour is checked in Android device runs, not by an emulator in CI (see below).
+  x86_64 in CI; aarch64 verification is pending (no device or QEMU run yet, see below).
 - **RNG is GabKit's own seeded generator**, with its state serialisable and restorable mid-run. Draw order is
   part of the contract; changing it is a versioned format change.
 - **Hashes are fixed algorithms:** `std.hash.Fnv1a_32`/`Fnv1a_64` and `std.hash.XxHash3` for content and state
@@ -198,7 +198,8 @@ carry over. The catalog lists the cost of that option for each module.
   its own golden, which then becomes the contract.
 - `zig build test` runs every module's tests headless. There is no aarch64 golden run in CI (no emulator is installed).
   `gk_dmath` avoids platform libm, FMA and `@mulAdd` by construction, and its vectors are checked on x86_64 in every build
-  mode; the aarch64 results are checked by running the float and RNG goldens on an Android device.
+  mode. aarch64 verification is pending: no device or QEMU run exists yet, and assembly inspection is the only check so
+  far. Future work: run the dmath vectors and the RNG goldens on an aarch64 device.
 - **Boundary tests** call the built library through the generated C# bindings from a small .NET test project, so
   layout drift between `extern struct` and C# struct is caught.
 

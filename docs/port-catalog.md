@@ -259,7 +259,7 @@ commands, agent control and frame profiling.
 
 | GabKit API | Status | Consumers |
 |---|---|---|
-| [`numeric.dmath`](numeric-dmath.md) | Implemented with fixed algorithms and committed bit vectors (checked on x86_64; aarch64 on devices) | deterministic simulation (snkrx, resss02) |
+| [`numeric.dmath`](numeric-dmath.md) | Implemented with fixed algorithms and committed bit vectors (checked on x86_64; aarch64 verification pending: no device or QEMU run yet) | deterministic simulation (snkrx, resss02) |
 
 ### B1. Stats — Port (M / L)
 

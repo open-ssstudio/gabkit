@@ -131,4 +131,5 @@ saturation boundaries. Run `zig build dmath-vectors` to update the file delibera
 The vectors ran on x86_64 in Debug, ReleaseSafe, and ReleaseFast, and on the
 `x86_64_v3` CPU baseline. No aarch64 run has been done in CI or under QEMU. The only
 aarch64 verification so far is assembly inspection, which found no FMA instructions or libm calls in dmath. Aarch64
-determinism is checked by running the vectors test on an Android device (the committed vectors are the expected values).
+determinism is not verified yet. Future work: run the vectors test and the RNG goldens on an aarch64 device (the
+committed vectors are the expected values).

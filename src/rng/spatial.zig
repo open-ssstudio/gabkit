@@ -377,3 +377,17 @@ test "uniform poisson golden points use deterministic sin and cos" {
         try testing.expectEqual(bits, [2]u32{ @bitCast(p.x), @bitCast(p.y) });
     }
 }
+
+test "variable poisson golden points use deterministic sin and cos" {
+    var r = Rng.init(42);
+    const pts = try variablePoints(testing.allocator, &r, 4, 3, 0.5, 0.5, 8, {}, constRadius);
+    defer testing.allocator.free(pts);
+    try testing.expectEqual(@as(usize, 29), pts.len);
+    // The first point is the region centre; the rest grow from it through dmath.sin and dmath.cos.
+    const golden = [_][2]u32{
+        .{ 0x40000000, 0x3fc00000 }, .{ 0x3fda71da, 0x3f6044dc }, .{ 0x400d8fff, 0x3e38f538 }, .{ 0x403b2bfc, 0x3f26ab89 },
+    };
+    for (golden, pts[0..golden.len]) |bits, p| {
+        try testing.expectEqual(bits, [2]u32{ @bitCast(p.x), @bitCast(p.y) });
+    }
+}
