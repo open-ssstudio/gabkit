@@ -110,6 +110,7 @@ pub const Storage = struct {
         return .{
             .ctx = ctx,
             .alpha = alpha,
+            .dt = ctx.frame_dt,
             .size = size,
             .below = .{ .buf = s.below, .note = &s.notes[0] },
             .above = .{ .buf = s.above, .note = &s.notes[1] },
@@ -125,6 +126,13 @@ pub const Frame = struct {
     ctx: *Ctx,
     /// How far the frame is into the next tick, 0 to 1, for interpolating drawn positions.
     alpha: f32,
+    /// Real seconds since the previous drawn frame, for UI animation and other presentation work; never for game rules
+    /// (those use `ctx.dt`, the fixed step, so replays and rewinds stay deterministic). The same value as `ctx.frame_dt`,
+    /// which the `frame` hooks see (0 in `tick`, like `alpha`). 0 on the first frame, capped at `host.app.max_frame_dt`
+    /// after a pause or a stall, and the fixed step under a fixed-step agent run (`--gk-fixed-step`, `--gk-script`,
+    /// `--gk-record`; the first frame too), so such a run is the same on any machine. It is not scaled by `gk-ctl` time
+    /// controls and keeps running while the game is paused. 0 when a frame is built without a host (tests).
+    dt: f32 = 0,
     /// Drawable size in pixels.
     size: [2]f32 = .{ 0, 0 },
     clear: Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 },

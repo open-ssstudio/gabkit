@@ -618,6 +618,10 @@ they disconnect; the 5 second token limit bounds it).
 ### `gk-ctl`
 
 `zig build gk-ctl` (in `host/`) installs `zig-out/bin/gk-ctl`, a std-only client that shares only `wire.zig` with the host.
+A game built with `host.addGame` runs it in its own repo as `zig build gk-ctl -- COMMAND [ARGS]` (the step is built from the
+GabKit dependency and runs from the build root, where `zig build dev` runs the game, so `artifacts` resolves without
+`--dir`; [dev-loop.md](dev-loop.md)). That step reports every failure as exit 1; an agent or script that branches on exit
+codes runs the binary `zig build gk-ctl-bin` installs (`zig-out/bin/gk-ctl`) from the build root.
 `zig build cross` also compile-checks it and the socket shim `net.c` for Windows (`x86_64-windows-gnu`) and macOS
 (`aarch64-macos`), compile only: nothing runs there.
 
@@ -704,7 +708,7 @@ temporary `gk-ctl/shot-<pid>.png`. `logs` reads a 48 KiB static ring.
 
 1. Start it: `game --gk-listen --gk-headless --gk-fixed-step 60 --gk-out artifacts &` (without `--gk-headless` a
    window opens; either works).
-2. `gk-ctl wait-ready` (exit 3 means it never came up; read the game's stderr).
+2. `gk-ctl wait-ready` (exit 3 means it never came up; read the game's stderr). In a game repo run the installed `zig-out/bin/gk-ctl` (`zig build gk-ctl-bin`) when you branch on exit codes: `zig build gk-ctl -- ...` maps every failure to 1.
 3. Explore: `gk-ctl tree --depth 3`, then `gk-ctl query <path>` for rects and text, `gk-ctl commands` for what the
    game registered and `gk-ctl get <name>` for its values.
 4. Drive: `tap`, `text`, `key`, `call`, and check with `expect` or `query` / `get`. An error reply names why

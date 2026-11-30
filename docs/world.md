@@ -139,7 +139,7 @@ try app.tick(600);
 
 `gabkit.world.Ctx` is one non-generic struct: `seed`, `ticks` (completed before this tick), `hz`, `dt` (f32 seconds),
 `time` (f64 seconds, `ticks / hz`), `alpha` (f32, the interpolation factor a host App sets before `frame`; 0 in headless,
-`start` and `tick`), `ext` and `get(T)`, and `rng(.name)`, which returns a fresh `Rng` by value seeded
+`start` and `tick`), `frame_dt` (f32, real seconds since the previous drawn frame, set with `alpha` and 0 elsewhere; presentation only, never for rules), `ext` and `get(T)`, and `rng(.name)`, which returns a fresh `Rng` by value seeded
 `seed ^ fnv64(@tagName(name))` for any enum literal. There is no stream declaration and the App keeps no random state:
 the game stores its `Rng`s in the World, so they are part of the snapshot and the hash. The App saves only `ticks` and
 `seed` (the `gk.app` state), so a restored run continues exactly: same seed and ticks give the same hash.
