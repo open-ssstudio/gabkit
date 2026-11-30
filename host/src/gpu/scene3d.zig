@@ -1523,6 +1523,9 @@ pub const State = struct {
     soft_frame: ?u32 = null,
     /// That scene's pass has run and cleared and stored its depth this frame (a scene that could not draw leaves it false).
     soft_written: bool = false,
+    /// The scene that asked for soft particles first this frame (`soft_frame` on the GPU; also set headless, where soft particles are not
+    /// drawn): what the one-kept-depth rule checks.
+    soft_claim: ?u32 = null,
     /// The frame's one scene with `Scene3d.keep_depth`, and whether its pass has stored its depth this frame.
     keep_frame: ?u32 = null,
     keep_written: bool = false,
@@ -1646,6 +1649,7 @@ pub const State = struct {
         s.dof_frame = null;
         s.soft_frame = null;
         s.soft_written = false;
+        s.soft_claim = null;
         s.keep_frame = null;
         s.keep_written = false;
         s.stats = .{ .frame = s.frame };
@@ -3345,11 +3349,14 @@ pub const State = struct {
     }
 
     fn acceptSoft(s: *State, on: bool, draws: bool, index: u32) bool {
-        if (!on or !draws or s.headless) return false;
-        if (s.soft_frame != null or s.keptElsewhere(index)) {
-            s.stats.soft_refused += 1;
+        if (!on or !draws) return false;
+        if (s.soft_claim != null or s.keptElsewhere(index)) {
+            if (!s.headless) s.stats.soft_refused += 1;
             return false;
         }
+        // Headless claims the kept depth too, for the sharing rule only, so `dof` and `keep_depth` are refused as on the GPU.
+        s.soft_claim = index;
+        if (s.headless) return false;
         s.soft_frame = index;
         s.stats.soft_scenes += 1;
         return true;
@@ -3368,7 +3375,7 @@ pub const State = struct {
 
     /// A scene other than `index` holds the frame's one kept depth texture.
     fn keptElsewhere(s: *const State, index: u32) bool {
-        for ([_]?u32{ s.dof_frame, s.soft_frame, s.keep_frame }) |frame| {
+        for ([_]?u32{ s.dof_frame, s.soft_claim, s.keep_frame }) |frame| {
             if (frame) |other| if (other != index) return true;
         }
         return false;
@@ -3843,8 +3850,6 @@ pub const State = struct {
         return out;
     }
 
-    /// The coefficients of `clip z = a * d + b` and `clip w = c * d + e` for a point at view depth `d` on the view axis: z and w
-    /// depend on the depth only, for an orthographic and a perspective camera alike. Two samples give both lines.
     /// The camera a scene draws with: the drawer's clip space and the viewport's aspect.
     fn drawCamera(camera: Camera, vp: g3.Viewport) Camera {
         var cam = camera;
@@ -3853,6 +3858,8 @@ pub const State = struct {
         return cam;
     }
 
+    /// The coefficients of `clip z = a * d + b` and `clip w = c * d + e` for a point at view depth `d` on the view axis: z and w
+    /// depend on the depth only, for an orthographic and a perspective camera alike. Two samples give both lines.
     fn clipMap(vproj: Mat4, view: Mat4) [4]f32 {
         const fwd = Vec3.init(-view.m[2], -view.m[6], -view.m[10]);
         var z: [2]f32 = undefined;

@@ -173,7 +173,8 @@ pub const PassParams = struct {
 /// What `VTable.warm` is given: a render pass open on a 1 x 1 target of `format` (format slot `format_slot`), on one of the command buffers
 /// `Drawer.warm` encodes. Bind the effect's pipelines of that slot (`FullscreenPipes.bindAll`) and its own textures with `sampler`
 /// (`SDL_BindGPUFragmentSamplers`) so SDL tracks them on that command buffer, as the drawer does for its built-in effects; draw nothing, create
-/// nothing, leave the pass open.
+/// nothing, leave the pass open. `bindAll(p.pass, p.format_slot)` does not check the pipelines' built format against `format`: after a
+/// swapchain format change, re-`ensure` the effect (prepare it again) before `Drawer.warm`.
 pub const WarmParams = struct {
     pass: *sdl.SDL_GPURenderPass,
     format: sdl.SDL_GPUTextureFormat,

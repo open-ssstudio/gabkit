@@ -750,7 +750,7 @@ const WarmTracking = struct {
         }, 1, null) orelse error.GpuRenderPass;
     }
 
-    fn encode(tracking: WarmTracking, drawer: *const Drawer, cmd: *sdl.SDL_GPUCommandBuffer, target: Target) !void {
+    fn encode(tracking: WarmTracking, drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, target: Target) !void {
         {
             const pass = try loadPass(cmd, target.texture.?);
             defer sdl.SDL_EndGPURenderPass(pass);
@@ -1458,6 +1458,8 @@ pub const Drawer = struct {
     /// The effects `Drawer.warm` warms (the first `warm_effect_count` entries; fixed capacity, never allocated).
     warm_effects: [effect_registry_slots]WarmEffect = undefined,
     warm_effect_count: usize = 0,
+    /// `warm` is calling the registered effects' `warm` (the registry must not change under it).
+    effects_warming: bool = false,
     ffx_refreshing: bool = false,
     logged_ffx_resize: bool = false,
     /// Effects drawn and skipped by the last encoded frame (`Stats.post_effects`, `post_effects_skipped`).
@@ -2896,8 +2898,8 @@ pub const Drawer = struct {
             added.dof = null;
             drawer.scene.stats.dof_ignored += 1;
         }
-        // Only a post bracket's effects read a kept depth.
-        if (active.post != .world) added.keep_depth = false;
+        // Only a post bracket's effects read a kept depth (a lights-only bracket with post off has none).
+        if (active.post != .world or !drawer.post.on()) added.keep_depth = false;
         const index = try drawer.scene.addScene(added, w, h);
         if (drawer.scene.dof_frame) |dof_index| if (dof_index == index) {
             drawer.frame_dof = true;
@@ -5007,7 +5009,8 @@ pub const Drawer = struct {
             if (e.owner == effect.owner) break e;
         } else null;
         if (known == null and drawer.ffx_prepared_count == frame_effect_capacity) return error.FrameEffectRegistryFull;
-        try drawer.registerWarm(effect.owner, effect.vtable);
+        const warm_added = try drawer.registerWarm(effect.owner, effect.vtable);
+        errdefer if (warm_added) drawer.dropWarm(effect.owner, effect.vtable);
         const entry = known orelse blk: {
             drawer.ffx_prepared_count += 1;
             break :blk &drawer.ffx_prepared[drawer.ffx_prepared_count - 1];
@@ -5031,20 +5034,34 @@ pub const Drawer = struct {
     /// The most effects with a `VTable.warm` that `preparePostEffect` and `prepareFrameEffect` keep for `warm` at once.
     pub const effect_registry_capacity = effect_registry_slots;
 
-    /// Remembers an effect with a `VTable.warm` for `warm` (once per owner and vtable).
-    fn registerWarm(drawer: *Drawer, owner: *anyopaque, vtable: *const hookpost.VTable) !void {
-        if (vtable.warm == null) return;
+    /// Remembers an effect with a `VTable.warm` for `warm` (once per owner and vtable); true when the pair is new, so a prepare that fails
+    /// after it can drop it again (`dropWarm`).
+    fn registerWarm(drawer: *Drawer, owner: *anyopaque, vtable: *const hookpost.VTable) !bool {
+        std.debug.assert(!drawer.effects_warming);
+        if (vtable.warm == null) return false;
         for (drawer.warm_effects[0..drawer.warm_effect_count]) |e| {
-            if (e.owner == owner and e.vtable == vtable) return;
+            if (e.owner == owner and e.vtable == vtable) return false;
         }
         if (drawer.warm_effect_count == effect_registry_capacity) return error.EffectRegistryFull;
         drawer.warm_effects[drawer.warm_effect_count] = .{ .owner = owner, .vtable = vtable };
         drawer.warm_effect_count += 1;
+        return true;
+    }
+
+    fn dropWarm(drawer: *Drawer, owner: *anyopaque, vtable: *const hookpost.VTable) void {
+        for (drawer.warm_effects[0..drawer.warm_effect_count], 0..) |e, i| {
+            if (e.owner != owner or e.vtable != vtable) continue;
+            drawer.warm_effect_count -= 1;
+            drawer.warm_effects[i] = drawer.warm_effects[drawer.warm_effect_count];
+            return;
+        }
     }
 
     /// Forgets every effect of `owner` that `preparePostEffect` or `prepareFrameEffect` registered for `warm`. **A game calls it before it frees
-    /// an effect it prepared** (the drawer keeps the pointer to call `VTable.warm`). Safe for an owner never prepared; `deinit` needs nothing.
+    /// a post effect it prepared** (the drawer keeps the pointer to call `VTable.warm`; `releaseFrameEffect` does it for a frame effect). Safe for
+    /// an owner never prepared; `deinit` needs nothing. Not from inside a `warm` hook.
     pub fn forgetEffect(drawer: *Drawer, owner: *anyopaque) void {
+        std.debug.assert(!drawer.effects_warming);
         var i: usize = 0;
         while (i < drawer.warm_effect_count) {
             if (drawer.warm_effects[i].owner == owner) {
@@ -5055,15 +5072,20 @@ pub const Drawer = struct {
     }
 
     /// Calls `VTable.warm` of every registered effect on a warm pass of format slot `slot`.
-    fn warmEffects(drawer: *const Drawer, pass: *sdl.SDL_GPURenderPass, format: sdl.SDL_GPUTextureFormat, slot: usize) hook.Error!void {
+    fn warmEffects(drawer: *Drawer, pass: *sdl.SDL_GPURenderPass, format: sdl.SDL_GPUTextureFormat, slot: usize) hook.Error!void {
+        std.debug.assert(!drawer.effects_warming);
+        drawer.effects_warming = true;
+        defer drawer.effects_warming = false;
         const params: hookpost.WarmParams = .{ .pass = pass, .format = format, .format_slot = slot, .sampler = drawer.samplers[0].? };
         for (drawer.warm_effects[0..drawer.warm_effect_count]) |e| try e.vtable.warm.?(e.owner, params);
     }
 
-    /// Forgets a frame effect's owner (`prepareFrameEffect`): the drawer stops calling its `ensure` at frame boundaries. Call it before the owner
-    /// is freed (and before its `deinit`). Safe for an owner that was never prepared; not from inside an `ensure` the drawer calls at a boundary.
+    /// Forgets a frame effect's owner (`prepareFrameEffect`): the drawer stops calling its `ensure` at frame boundaries and its `warm`
+    /// (`forgetEffect` of the owner). Call it before the owner is freed (and before its `deinit`). Safe for an owner that was never prepared;
+    /// not from inside an `ensure` the drawer calls at a boundary.
     pub fn releaseFrameEffect(drawer: *Drawer, owner: *anyopaque) void {
         std.debug.assert(!drawer.ffx_refreshing);
+        drawer.forgetEffect(owner);
         for (drawer.ffx_prepared[0..drawer.ffx_prepared_count], 0..) |e, i| {
             if (e.owner != owner) continue;
             drawer.ffx_prepared_count -= 1;
@@ -5364,7 +5386,8 @@ pub const Drawer = struct {
         if (!drawer.post.enabled) return error.PostNotEnabled;
         if (effect.vtable.passthrough and !effect.stage.onWorld()) return error.PassthroughOffWorld;
         if (effect.stage == .frame) return error.FrameStageEffect;
-        try drawer.registerWarm(effect.owner, effect.vtable);
+        const warm_added = try drawer.registerWarm(effect.owner, effect.vtable);
+        errdefer if (warm_added) drawer.dropWarm(effect.owner, effect.vtable);
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         drawer.prepareHdr();

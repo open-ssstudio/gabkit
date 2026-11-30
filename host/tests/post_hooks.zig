@@ -1375,3 +1375,124 @@ test "warm calls each registered effect's warm hook once per warm pass, skips ef
     }
     try std.testing.expect(hdr_passes > 0);
 }
+
+test "keep_depth follows the one-kept-depth rule and the post-off drop the same way headless and on the GPU: same digest and stats" {
+    const base = @import("scene3d.zig");
+    const g3 = host.scene3d;
+    const Vec3 = g3.Vec3;
+    const Mat4 = g3.Mat4;
+    const rig = try base.Rig.init(std.testing.allocator);
+    defer rig.deinit(std.testing.allocator);
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer headless.deinit();
+    {
+        const bytes = try host.shapes.cube(std.testing.allocator, 1, .{ .metallic = 0, .roughness = 1 }, &.{});
+        defer std.testing.allocator.free(bytes);
+        try std.testing.expectEqual(rig.cube, try headless.loadMesh(bytes, null));
+    }
+    const list = [_]gpu.Instance3d{
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(-0.9, 0, 0), .scale = Vec3.init(0.3, 6, 0.1) }) },
+    };
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 0, 6), Vec3.zero, Vec3.unit_y);
+    var soft = dofScene(cam, &list);
+    soft.soft_particles = true;
+    var kept = dofScene(cam, &list);
+    kept.keep_depth = true;
+    const Pair = struct {
+        fn check(r: *base.Rig, h: *gpu.HeadlessDrawer, layers: []const gpu.Layer, scenes: u32, refused: u32) !void {
+            try r.render(.{ .clear = clear, .layers = layers });
+            _ = try h.prepare(base.size, base.size, .{ .clear = clear, .layers = layers });
+            try std.testing.expectEqual(r.drawer.frameDigest(), h.digest());
+            const g = r.drawer.scene3dStats();
+            const d = h.scene3dStats();
+            try std.testing.expectEqual(scenes, g.keep_depth_scenes);
+            try std.testing.expectEqual(refused, g.keep_depth_refused);
+            try std.testing.expectEqual(g.keep_depth_scenes, d.keep_depth_scenes);
+            try std.testing.expectEqual(g.keep_depth_refused, d.keep_depth_refused);
+            try std.testing.expectEqual(g.dof_scenes, d.dof_scenes);
+            try std.testing.expectEqual(g.dof_refused, d.dof_refused);
+        }
+    };
+    // Post on: a soft-particle scene holds the kept depth, so the keep_depth scene after it is refused on both drawers.
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    try headless.enablePost(.{ .quality = .medium, .hdr = true });
+    const soft_then_keep = [_]gpu.Layer{ .post_world, .{ .scene3d = soft }, .{ .scene3d = kept }, .{ .post = look_params } };
+    try Pair.check(rig, &headless, &soft_then_keep, 0, 1);
+    const keep_alone = [_]gpu.Layer{ .post_world, .{ .scene3d = kept }, .{ .post = look_params } };
+    try Pair.check(rig, &headless, &keep_alone, 1, 0);
+    // Post off (a lit bracket only): keep_depth is dropped, nothing kept, counted or digested.
+    try rig.drawer.setPostConfig(.{ .quality = .off });
+    try headless.setPostConfig(.{ .quality = .off });
+    try rig.drawer.enableLighting(.{});
+    try headless.enableLighting(.{});
+    const lit_keep = [_]gpu.Layer{ .post_world, .{ .scene3d = kept }, .{ .lights = .{} }, .{ .post = .{} } };
+    try Pair.check(rig, &headless, &lit_keep, 0, 0);
+    const lit_plain = [_]gpu.Layer{ .post_world, .{ .scene3d = dofScene(cam, &list) }, .{ .lights = .{} }, .{ .post = .{} } };
+    _ = try headless.prepare(base.size, base.size, .{ .clear = clear, .layers = &lit_plain });
+    const plain_digest = headless.digest();
+    _ = try headless.prepare(base.size, base.size, .{ .clear = clear, .layers = &lit_keep });
+    try std.testing.expectEqual(plain_digest, headless.digest());
+}
+
+/// A WarmSpy whose `ensure` fails on demand.
+const FailingWarm = struct {
+    spy: WarmSpy,
+    fail: bool = true,
+
+    pub const Settings = WarmSpy.Settings;
+
+    pub fn accept(self: *FailingWarm, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
+        return self.spy.accept(s, p, out);
+    }
+
+    pub fn ensure(self: *FailingWarm, p: *const hp.EnsureParams) hp.Error!void {
+        if (self.fail) return error.EffectFailed;
+        return self.spy.ensure(p);
+    }
+
+    pub fn draw(self: *FailingWarm, payload: []align(16) const u8, p: *const hp.PassParams) bool {
+        return self.spy.draw(payload, p);
+    }
+
+    pub fn warm(self: *FailingWarm, p: hp.WarmParams) hp.Error!void {
+        return self.spy.warm(p);
+    }
+};
+
+test "releaseFrameEffect drops the warm entry, and a failed prepare leaves none it added" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 32 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var log: WarmLog = .{};
+    var spy: WarmSpy = .{ .log = &log };
+    defer spy.pipes.deinit(device);
+    try drawer.prepareFrameEffect(spy.frameEffect(), .{});
+    try std.testing.expectEqual(@as(usize, 1), drawer.warm_effect_count);
+    drawer.releaseFrameEffect(&spy);
+    try std.testing.expectEqual(@as(usize, 0), drawer.warm_effect_count);
+
+    var failing: FailingWarm = .{ .spy = .{ .log = &log } };
+    defer {
+        drawer.releaseFrameEffect(&failing);
+        failing.spy.pipes.deinit(device);
+    }
+    const settings: *const FailingWarm.Settings = &.{};
+    const hint: gpu.PostHint = .{ .drawable = .{ picture, picture } };
+    try std.testing.expectError(error.EffectFailed, drawer.preparePostEffect(hp.effect(FailingWarm, &failing, settings, .hdr_scene, 0), hint));
+    try std.testing.expectEqual(@as(usize, 0), drawer.warm_effect_count);
+    try std.testing.expectError(error.EffectFailed, drawer.prepareFrameEffect(hp.frameEffect(FailingWarm, &failing, settings, 0), .{}));
+    try std.testing.expectEqual(@as(usize, 0), drawer.warm_effect_count);
+    // Once it prepares, a later failing re-prepare keeps the entry it did not add.
+    failing.fail = false;
+    try drawer.preparePostEffect(hp.effect(FailingWarm, &failing, settings, .hdr_scene, 0), hint);
+    try std.testing.expectEqual(@as(usize, 1), drawer.warm_effect_count);
+    failing.fail = true;
+    try std.testing.expectError(error.EffectFailed, drawer.preparePostEffect(hp.effect(FailingWarm, &failing, settings, .hdr_scene, 0), hint));
+    try std.testing.expectEqual(@as(usize, 1), drawer.warm_effect_count);
+    drawer.forgetEffect(&failing);
+    try std.testing.expectEqual(@as(usize, 0), drawer.warm_effect_count);
+}

@@ -1964,11 +1964,18 @@ in. It is the function the sugar uses, so the picture is the sugar's byte for by
 
 ```zig
 var dof: gpu.dof_effect.Dof = .{};                       // the game owns it: dof.deinit(device) at shutdown
-const settings: gpu.dof_effect.Dof.Settings = .{ .uniform = gpu.dof_effect.uniformFor(camera, my_dof, drawer.worldPixels(w, h), .{ .target = drawer.worldLayerPixels(w, h) }) };
+var settings: gpu.dof_effect.Dof.Settings = .{};          // stable address: the effect reads it when the frame composes
 const fx = [_]gpu.PostEffect{dof.effect(&settings)};
-try drawer.preparePostEffect(fx[0], .{ .drawable = .{ w, h } }); // once, at a frame boundary
-// each frame: .post_world, .{ .scene3d = .{ .camera = camera, ..., .keep_depth = true } }, .{ .post = .{ .effects = &fx } }
+try drawer.preparePostEffect(fx[0], .{ .drawable = .{ w, h } }); // once, at a frame boundary (again after a resize)
+
+// every frame, before composing: the uniform follows this frame's camera and drawable size
+settings.uniform = gpu.dof_effect.uniformFor(camera, my_dof, drawer.worldPixels(w, h), .{ .target = drawer.worldLayerPixels(w, h) });
+// layers: .post_world, .{ .scene3d = .{ .camera = camera, ..., .keep_depth = true } }, .{ .post = .{ .effects = &fx } }
 ```
+
+`uniformFor` depends on the camera and the drawable size, so compute it each frame from that frame's `camera`, `w` and `h`; a uniform kept from
+an earlier frame blurs by the old camera. `keep_depth` is dropped outside a `post_world` bracket and when post-processing is off (a lights-only
+bracket), so the effect then gets no depth.
 
 **Prepare.** `try drawer.preparePostEffect(effect, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing) builds the
 HDR pipelines when the config asks for HDR, runs `ensure` and makes the stage's targets for a drawable of that size (`.{}`: they are made at the first
@@ -1981,8 +1988,12 @@ of `Drawer.effect_registry_capacity` (32) entries, allocated with the drawer and
 where it binds the built-in effects' pipelines: one per format slot (RGBA8, the swapchain's when it is not RGBA8, the HDR world's once HDR is on) of every command buffer
 it warms, so SDL tracks the effect's resources on each pooled buffer as it does the built-ins'. `WarmParams` is that open pass on a 1 x 1 target, its `format` and
 `format_slot`, and a nearest clamped `sampler`: bind the slot's pipelines (`FullscreenPipes.bindAll(p.pass, p.format_slot)`) and sample your own textures; draw nothing,
-create nothing, leave the pass open. An error from `warm` fails `Drawer.warm`. **The game calls `drawer.forgetEffect(owner)` before it frees an effect it prepared**
-(it removes every entry of that owner; a no-op for an owner never registered; `Drawer.deinit` needs nothing). A frame effect also needs its `releaseFrameEffect`.
+create nothing, leave the pass open. An error from `warm` fails `Drawer.warm`. **The game calls `drawer.forgetEffect(owner)` before it frees a post effect it prepared**
+(it removes every entry of that owner; a no-op for an owner never registered; `Drawer.deinit` needs nothing). For a frame effect `releaseFrameEffect` is enough: it
+forgets the owner's warm entries too. A prepare that fails (`ensure`, a reserve, `resize`) leaves no warm entry it added, so an effect whose prepare failed may be
+freed at once (a frame effect still needs its `releaseFrameEffect`, since the drawer remembers it to retry `ensure`). Neither `forgetEffect` nor a prepare may run
+inside a `warm` hook (a debug assertion). `FullscreenPipes.bindAll(p.pass, p.format_slot)` binds what the slot was built for and does not check it against
+`p.format`: after a swapchain format change, `ensure` the effect for the new format (prepare it again) before `warm`.
 
 **Errors and limits.** `error.EffectRegistryFull`: `preparePostEffect` or `prepareFrameEffect` of a 33rd distinct (owner, vtable) with a `warm` hook. Nothing of the
 call is done (no `ensure`, no frame-effect entry); `forgetEffect` an owner you no longer use. A pair already registered always prepares.

@@ -30,7 +30,8 @@ pub const SceneView = struct {
 /// The blur's numbers for a scene drawn with `camera` (`Scene3d.camera`) and `settings` (sanitised as `Scene3d.dof` is), for a world target of
 /// `size` physical pixels (`AcceptParams.size`, `Drawer.worldPixels`): what `Settings.uniform` takes. The same function `Scene3d.dof` uses, so a
 /// game-owned `Dof` with this uniform draws what the sugar draws. Null when the settings blur nothing (`max_radius` below 0.5) or the viewport
-/// misses the target. The depth it reads is the bracket's kept depth: give the scene `keep_depth` (or `dof`).
+/// misses the target. The depth it reads is the bracket's kept depth: give the scene `keep_depth` (or `dof`). It depends on the camera and the
+/// drawable size: compute it every frame, before composing, from that frame's camera and size.
 pub fn uniformFor(camera: host.scene3d.Camera, settings: host.gpu.Dof3d, size: [2]u32, view: SceneView) ?Uniform {
     return settings.uniform(camera, size, view.target, view.viewport);
 }
