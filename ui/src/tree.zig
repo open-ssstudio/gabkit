@@ -620,8 +620,15 @@ pub const Tree = struct {
     pub fn moveItem(t: *Tree, item: Id, before: ?Id) Error!void {
         const root = t.slot(item) orelse return error.UnknownNode;
         if (t.nodes[root].component == null) return error.UnknownNode;
-        const parent = t.nodes[root].parent.?;
-        const target = if (before) |id| t.slot(id) orelse return error.UnknownNode else null;
+        return t.moveNode(item, before);
+    }
+
+    /// Move any node but the root before a sibling, or to the end when before is null: sibling order is draw order,
+    /// and the last sibling is topmost for hit testing. The next rebuild repaints everything.
+    pub fn moveNode(t: *Tree, node: Id, before: ?Id) Error!void {
+        const root = t.slot(node) orelse return error.UnknownNode;
+        const parent = t.nodes[root].parent orelse return error.UnknownNode;
+        const target = if (before) |sibling| t.slot(sibling) orelse return error.UnknownNode else null;
         if (target) |index| {
             if (t.nodes[index].parent != parent) return error.InvalidValue;
             if (index == root) return;

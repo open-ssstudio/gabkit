@@ -3,8 +3,8 @@
 //!
 //! The signature is `gk_hash.signature` for every container-free type (the same text the save module and the hash
 //! profiles use) with these differences: integers keep their declared width (`u5`, where gk_hash writes the wire width
-//! `u8`; the parser rounds it up again), and there are `text(N)` for `FixedString` and `table{row}` / `list{row}` for
-//! the containers. Capacity and layout are not part of it.
+//! `u8`; the parser rounds it up again), a non-exhaustive enum ends in `_` (`enum(u16){_}`), and there are `text(N)`
+//! for `FixedString` and `table{row}` / `list{row}` for the containers. Capacity and layout are not part of it.
 
 const std = @import("std");
 const gk_hash = @import("gk_hash");
@@ -127,6 +127,8 @@ fn check(comptime T: type, comptime path: []const u8, comptime in_row: bool) voi
         },
         .@"union" => |u| {
             if (u.tag_type == null) @compileError(path ++ ": untagged union " ++ @typeName(T));
+            // An unnamed tag value would select no variant: the tag must name exactly the variants.
+            if (@typeInfo(u.tag_type.?).@"enum".mode != .exhaustive) @compileError(path ++ ": union tag must be exhaustive, found non-exhaustive " ++ @typeName(u.tag_type.?));
             for (u.field_names, u.field_types) |name, FT| {
                 if (!validName(name)) @compileError(path ++ "." ++ name ++ ": variant names must be letters, digits and underscores");
                 if (FT != void) check(FT, path ++ "." ++ name, in_row); // a void variant carries no payload
@@ -177,6 +179,8 @@ fn sig(comptime T: type) []const u8 {
             inline for (e.field_names, e.field_values, 0..) |name, value, i| {
                 out = out ++ (if (i > 0) "," else "") ++ name ++ std.fmt.comptimePrint("={d}", .{value});
             }
+            // A non-exhaustive enum ends in `_`: every value of its width is valid, named or not.
+            if (e.mode != .exhaustive) out = out ++ (if (e.field_names.len > 0) "," else "") ++ "_";
             return out ++ "}";
         },
         .vector => |v| return std.fmt.comptimePrint("@Vector({d},", .{v.len}) ++ sig(v.child) ++ ")",

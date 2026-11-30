@@ -16,7 +16,7 @@ changing what an existing command or field means, or removing one, bumps the ver
 
 - TCP on `127.0.0.1` only, one connection at a time. The host listens when started with `--gk-listen[=port]` (port 0
   or no port picks a free one) and is built with live control (below). Without the flag nothing listens.
-- A second connection receives `{"ok":false,"error":"busy: another client is connected"}` and is closed. The slot
+- A second connection receives a `busy` failure (`{"ok":false,"error":"busy: another client is connected","code":"busy","hint":"..."}`) and is closed. The slot
   frees when the first client disconnects, and a command still running for it is cancelled (a held press is cancelled,
   never released). A client that only shuts down its sending side keeps being served: every line it sent is answered
   and the replies are sent before the host closes the connection. While it waits for a long command, another
@@ -24,7 +24,7 @@ changing what an existing command or field means, or removing one, bumps the ver
   one that has gone. (Any local process can take the slot first: loopback TCP has no way to prevent it. Without the
   token it can do nothing else.)
 - One JSON object per line: UTF-8, ended by `\n` (`\r\n` is accepted; blank lines are ignored). A line longer than
-  65536 bytes (`wire.max_line`) is refused with `{"ok":false,"error":"line too long ..."}`; the rest of that line is
+  65536 bytes (`wire.max_line`) is refused with a `line_too_long` failure; the rest of that line is
   dropped and, once the connection is authenticated, it stays usable (before that, see the next rules).
 - Requests are answered in order, one reply line per request line. A client may send several requests without waiting;
   the host runs them one at a time.
@@ -64,8 +64,8 @@ the access list the folder gives it.
 ```json
 {"id":7,"token":"5b0f2d3c4a9e18776655aabbccddeeff","cmd":"tap","target":{"path":"Shop/Claim"}}
 {"id":7,"ok":true,"frame":412}
-{"id":8,"cmd":"tap","target":{"path":"Shop/Nope"}}
-{"id":8,"ok":false,"frame":413,"error":"node \"Shop/Nope\" does not exist"}
+{"id":8,"cmd":"query","path":"Shop/Nope"}
+{"id":8,"ok":false,"frame":413,"error":"node \"Shop/Nope\" does not exist","code":"not_found","hint":"Use `gk-ctl tree` to list node paths."}
 ```
 
 | Field | Meaning |
@@ -75,10 +75,42 @@ the access list the folder gives it.
 | `cmd` | The command name (below). Unknown names are an error reply. |
 
 Every reply has `ok` and `frame` (the host's frame counter when the reply was made), except the busy refusal and
-`reply too large`; failures have `error`, a human-readable message that is the same text a failing scripted step prints. Once the connection is
+`reply too large`.
+
+### Failures
+
+Every failure has one shape, with all three fields always present: `error`, a human-readable message that is the same
+text a failing scripted step prints; `code`, one of the names below for a client to branch on; `hint`, what to try next.
+`code` and `hint` are never empty. The names are `wire.Code` in `host/src/agent/wire.zig`, the same list the host and
+`gk-ctl` use.
+
+| `code` | Meaning |
+|---|---|
+| `unauthorized` | Missing or wrong token. |
+| `busy` | Another client holds the connection. |
+| `invalid_request` | The line is not a request envelope: not JSON, or a wrong-typed `id`, `token` or `cmd`. A missing `cmd` is `unknown_command` with an empty name. |
+| `line_too_long` | The line is over 65536 bytes. |
+| `unknown_command` | `cmd` is not a command this build knows. |
+| `invalid_arg` | A missing, malformed or out-of-range argument: a wrong field type, an unknown enum value, or a script that does not parse. |
+| `not_found` | A node, query, action or command name that is not registered. |
+| `wrong_state` | Valid command, wrong game state (`step` while running, `record start` while recording ...). |
+| `unsupported` | The build or game lacks what the command needs (profiler, asset reloader). |
+| `step_failed` | A step or script failed. |
+| `expect_failed` | A live `expect` (a plain one or a budget) did not hold. Inside a `run` script it is a `step_failed` for that step. |
+| `action_failed` | A game callback (action, query, push sink) returned an error or an invalid reply. |
+| `rejected` | A game action refused the request. |
+| `reply_too_large` | The reply did not fit; ask for less. |
+| `cancelled` | The command was cancelled. |
+| `capture_pending`, `capture_failed`, `capture_stopped` | Profiler capture failures. |
+| `io_failed` | A file could not be read or written. |
+| `internal` | A host failure; report it. |
+
+A game's action writes the same shape (`host.agent.Agent.writeFailure`); its `code` is one of the names above or a name
+the game defines. An action reply with `"ok":false` that lacks `error`, `code` or `hint` is an invalid reply and
+becomes an `action_failed` failure. Once the connection is
 authenticated, errors never close it. Before the first valid token any failure (a bad or missing token, a line that is
 not JSON, one that is too long) gets one error reply and the host closes the connection; a bad token closes it after
-authentication too. Malformed JSON, a wrong field type, an unknown field value (a key name that does not exist), an
+authentication too. Malformed JSON (`invalid_request`), a wrong field type or an unknown enum value (`invalid_arg`; unknown keys are ignored), an
 unknown command and an oversized line are all error replies.
 
 Strings in requests are JSON strings and may contain any escape. Numbers are plain JSON numbers. Strings in replies
@@ -116,18 +148,16 @@ A `target` is `{"path":"A/B"}` or `{"x":10,"y":20}` (drawable pixels). The same 
 (`frames` of 0, a target with both forms, `text` over 1023 bytes ...): a reply of `ok:false` with the validator's message.
 A step that fails does not end the run; it is the reply to that command only.
 
-Performance budgets accept the frame metrics (including `allocs`, `alloc_bytes`, `frees` and `free_bytes`), `scope:NAME`
+Performance budgets accept the frame metrics (including `allocs`, `alloc_bytes`, `frees` and `free_bytes`, and the hardware counters `ipc`, `llc_miss`, `l1d_miss_pct`, ... listed in host.md), `scope:NAME`
 for a named profiler scope in milliseconds, `zone:NAME` for named zone time in milliseconds, and `plot:NAME` for the
 latest plotted value. Budgets use the newest finished frames. A name never interned in the timeline fails with
 `unknown metric name`. A known name absent from a frame contributes zero unless the frame reported drops for that
 metric type, in which case the budget fails with `data dropped`. A sample present in a frame with drops can under-report.
-Live budget failures include a `code` and a `hint` alongside the v1 `error` string.
 
 Games may register editor actions alongside legacy commands. A live `call` runs an action synchronously at the frame
 boundary and returns the action's complete JSON envelope with the protocol `id` and `frame` fields added. An action
 receives `args` as JSON text and writes either `{"ok":true,"result":...}` or
-`{"ok":false,"error":"<message>","code":"<code>","hint":"<hint>"}`. The optional `code` and `hint`
-fields are siblings of the v1 `error` string. In scripts and `--check` runs, the same callback runs and its reply
+`{"ok":false,"error":"<message>","code":"<code>","hint":"<hint>"}` (see Failures). In scripts and `--check` runs, the same callback runs and its reply
 must contain a boolean `ok`. A false flag, malformed JSON, or a callback error fails that step.
 
 `gk-ctl call NAME --json '{...}'` validates that the supplied JSON is an object and sends its text in the `args`
@@ -135,11 +165,37 @@ string. Put `--json` immediately after `NAME`. Elsewhere it is part of the legac
 
 When an action exceeds the 56 KiB reply buffer, live control returns `code: "reply_too_large"` and recommends
 `limit`/`offset` paging or the local `gk-scene` CLI. The scripted runner reports `reply_too_large` for the failed step.
-Games opt into a `not_found` code for unknown live `call` names by setting `Agent.structured_calls`.
+A live `call` of a name that is neither a registered action nor a registered command fails with `not_found`.
 
 `shot` without `path` renders to a temporary `<out>/gk-ctl/shot-<pid>.png` (removed again) and returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
 for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
 `--gk-out`, parent directories are created) and replies `{"ok":true,"path":"<resolved path>"}`.
+
+### Dev tools `log` action and `log.recent` query
+
+A game with dev tools attached also registers the action `log` and the query `log.recent` (`gk-ctl get log.recent`; an
+action and a query never share a name, so `help` lists each once). They read the
+structured console log the in-game drawer shows, so an agent and a person see the same entries. The query returns the
+newest 50 entries. The action takes optional JSON `args`:
+
+| Field | Meaning |
+|---|---|
+| `severity` | minimum severity: `info`, `warn` or `error` |
+| `category` | one of `tune`, `cmd`, `agent`, `game`, `engine`, `build` |
+| `search` | case-insensitive substring of the text or of the category name |
+| `after` | only entries with a larger `seq` (poll with the last `seq` seen) |
+| `limit` | newest matching entries to return, default 100, at most 256 |
+
+```sh
+gk-ctl call log --json '{"severity":"warn","limit":2}'
+```
+
+The reply is `{"ok":true,"log":{"total":N,"seen":{"info":N,"warn":N,"error":N},"entries":[...],"truncated":false}}`.
+Entries are oldest first: `{"seq":N,"t":ms,"severity":"warn","category":"tune","count":N,"text":"..."}`. `t` is
+milliseconds since SDL started (`SDL_GetTicks`), and `count` is greater than one when identical consecutive lines collapsed.
+`total` is the `seq` of the newest entry ever created: it counts every entry, including ones the fixed-size ring (256 entries) dropped, and
+the console's Clear never resets it, so polling with `after` keeps working. `seen` counts the lines written per severity (repeats included) since the last Clear. A collapsed repeat keeps its `seq` (only `count` and `t` change). `limit` 0 returns no entries. `truncated` is true when the
+reply buffer held fewer entries than matched.
 
 ### Live commands
 
@@ -152,7 +208,7 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 | `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran (a tick that failed or was skipped for a held failure is not counted, so a step can report fewer than `n`); an error unless paused |
 | `speed` | `speed` (0.1 to 8) | `speed` |
 | `logs` | `n` (default 50, at most 256) | `lines`: the last `n` log lines, oldest first, each at most 192 bytes |
-| `profile` | optional `n` or read `frames` (default 30, at most 64); other actions have their own frame fields below; optional `action`: `read`, `top`, `zones`, `spikes`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off`, `gpu_split_on`, `gpu_split_off`, `capture` | default/read returns the newest profiler frames, oldest first, and a summary including `live_bytes` (latest bytes by allocation tag). The `overlay`, `gpu_sync`, and `gpu_split` fields report the current switches. `top` returns the busiest zones over `frames` (default 60, up to 240); `zones` returns up to 128 zone events from the latest frame; `spikes` returns frames over `ms` (positive and finite, default 16.6 ms) in the newest `frames` (default 60, up to 240). `capture` accepts exactly one of `frames` (1 to 4096) or `ms` (positive finite spike threshold), optional `before` (0 to 240, default 60, only with `ms`) and optional `out` (a `.gkprof` basename with no path separators). It waits until the capture file is complete and replies with its `path`; files are written under `--gk-out` (`artifacts` by default). `gpu_split_on` enables split timing and GPU sync; `gpu_split_off` disables split timing. Existing `show`, `hide`, `toggle`, `gpu_sync_on` and `gpu_sync_off` actions are unchanged. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
+| `profile` | optional `n` or read `frames` (default 30, at most 64); other actions have their own frame fields below; optional `action`: `read`, `top`, `zones`, `spikes`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off`, `gpu_split_on`, `gpu_split_off`, `capture` | default/read returns the newest profiler frames, oldest first, and a summary including `live_bytes` (latest bytes by allocation tag). The `overlay`, `gpu_sync`, and `gpu_split` fields report the current switches. `top` returns the busiest zones over `frames` (default 60, up to 240) with `total_ms`, `work_ms` (total minus the present waits inside the zone) and `wait` (true for `host.present.wait`, whose `work_ms` is always 0), ordered by `work_ms`; `zones` returns up to 128 zone events from the latest frame; `spikes` returns frames over `ms` (positive and finite, default 16.6 ms) in the newest `frames` (default 60, up to 240). `capture` accepts exactly one of `frames` (1 to 4096) or `ms` (positive finite spike threshold), optional `before` (0 to 240, default 60, only with `ms`) and optional `out` (a `.gkprof` basename with no path separators). It waits until the capture file is complete and replies with its `path`; files are written under `--gk-out` (`artifacts` by default). `gpu_split_on` enables split timing and GPU sync; `gpu_split_off` disables split timing. Existing `show`, `hide`, `toggle`, `gpu_sync_on` and `gpu_sync_off` actions are unchanged. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
 | `commands` | optional `name` | `commands`, `queries`, and `specs`: the registered names and their optional help metadata; when `name` is present only that name is returned |
 | `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
 | `push` | `action` `begin` (`name`, `size`), `chunk` (`offset`, `data`), `end` (`hash`, optional) or `abort` | see [Push](#push); an error unless the game installed an asset reloader |
@@ -174,8 +230,7 @@ For these commands, `--timeout SECONDS`
 is a hard reply deadline; without it, fixed captures add their expected frame time and spike captures wait up to ten
 minutes.
 
-Live `profile` errors keep the v1 `error` string and add a `code` and a `hint`. Capture failures include the cause
-in the error string when available.
+Capture failures include the cause in the `error` string when available.
 
 `query` and `tree` use the screens the game registered with `ctx.agent.addScreen`; paths are the scripts' paths, and
 the rect is where a `tap` would press. Current UI states are not readable from the runtime and are not reported.
@@ -215,7 +270,7 @@ the reply to `end`. Adding the command keeps protocol version 1.
 | What | Limit |
 |---|---|
 | Request line | 65536 bytes |
-| Reply (except a returned shot) | 56 KiB; a larger one becomes `{"ok":false,"error":"reply too large"}` |
+| Reply (except a returned shot) | 56 KiB; a larger one becomes a `reply_too_large` failure |
 | Returned shot | 1 MiB of PNG |
 | `text` step | 1023 bytes |
 | Registered commands and actions | 64 each |

@@ -142,9 +142,9 @@ test "bad headers and entries name their error" {
     const blob = try sample(a);
     defer a.free(blob);
     const m = try Mesh.parse(blob);
-    try expectParseError(blob, 0, u32, 0, error.BadMagic);
-    try expectParseError(blob, 4, u16, 3, error.UnsupportedVersion);
-    try expectParseError(blob, 4, u16, 0, error.UnsupportedVersion);
+    try expectParseError(blob, 0, u32, 0, error.CorruptData);
+    try expectParseError(blob, 4, u16, 3, error.VersionMismatch);
+    try expectParseError(blob, 4, u16, 0, error.VersionMismatch);
     try expectParseError(blob, 6, u16, 1, error.BadFlags);
     try expectParseError(blob, 8, u32, @intCast(blob.len + 16), error.BadSize);
     try expectParseError(blob, 12, u32, 3, error.BadOffset); // node count no longer fits the section table

@@ -26,7 +26,7 @@ pub const Arg = union(enum) { int: i64, float: f64, bool: bool, string: []const 
 pub const TextArgs = [10]?[]const u8;
 
 pub const FormatError = error{ NoSpaceLeft, MissingArgument };
-pub const LoadError = error{ Truncated, BadMagic, UnsupportedVersion, UnsupportedVariants, Corrupt, SchemaMismatch };
+pub const LoadError = error{ CorruptData, VersionMismatch, UnsupportedVariants, SchemaMismatch };
 
 const log = std.log.scoped(.gk_loc);
 
@@ -105,11 +105,11 @@ pub const Catalog = struct {
 
     pub fn load(blob: []const u8) LoadError!Catalog {
         const f = layout;
-        if (blob.len < f.header_size) return error.Truncated;
-        if (!std.mem.eql(u8, blob[0..4], &f.magic)) return error.BadMagic;
-        if (f.rd16(blob, f.h.version) != f.version) return error.UnsupportedVersion;
+        if (blob.len < f.header_size) return error.CorruptData;
+        if (!std.mem.eql(u8, blob[0..4], &f.magic)) return error.CorruptData;
+        if (f.rd16(blob, f.h.version) != f.version) return error.VersionMismatch;
         const flags = f.rd16(blob, f.h.flags);
-        if (flags & ~f.HeaderFlags.known != 0) return error.Corrupt;
+        if (flags & ~f.HeaderFlags.known != 0) return error.CorruptData;
         if (f.rd32(blob, f.h.variants_count) != 0 or f.rd32(blob, f.h.variants_off) != 0) return error.UnsupportedVariants;
 
         const entry_count = f.rd32(blob, f.h.entry_count);
@@ -132,40 +132,40 @@ pub const Catalog = struct {
             .pool_off = pool_off,
             .flags = flags,
         };
-        if (pool_off + @as(u64, pool_len) != blob.len) return error.Truncated;
+        if (pool_off + @as(u64, pool_len) != blob.len) return error.CorruptData;
         if (!inBounds(blob, c.tables_off, @as(u64, table_count) * f.table_size) or
             !inBounds(blob, c.entries_off, @as(u64, entry_count) * f.entry_size) or
             !inBounds(blob, c.index_off, @as(u64, slots) * 4) or
-            !inBounds(blob, links_off, links_len)) return error.Corrupt;
-        if (slots < 2 or !std.math.isPowerOfTwo(slots) or slots / 2 < entry_count) return error.Corrupt;
+            !inBounds(blob, links_off, links_len)) return error.CorruptData;
+        if (slots < 2 or !std.math.isPowerOfTwo(slots) or slots / 2 < entry_count) return error.CorruptData;
         if (c.pool(f.rd32(blob, f.h.locale_off), f.rd32(blob, f.h.locale_len)) == null or
-            c.pool(f.rd32(blob, f.h.source_off), f.rd32(blob, f.h.source_len)) == null) return error.Corrupt;
+            c.pool(f.rd32(blob, f.h.source_off), f.rd32(blob, f.h.source_len)) == null) return error.CorruptData;
 
         const numbers_off = f.rd32(blob, f.h.numbers_off);
         const numbers_len = f.rd32(blob, f.h.numbers_len);
-        if (numbers_len == 0 and numbers_off != 0) return error.Corrupt;
-        const number_bytes = c.pool(numbers_off, numbers_len) orelse return error.Corrupt;
-        c.numbers = numfmt.Symbols.decode(number_bytes) orelse return error.Corrupt;
+        if (numbers_len == 0 and numbers_off != 0) return error.CorruptData;
+        const number_bytes = c.pool(numbers_off, numbers_len) orelse return error.CorruptData;
+        c.numbers = numfmt.Symbols.decode(number_bytes) orelse return error.CorruptData;
 
         var covered: u32 = 0;
         for (0..table_count) |t| {
             const row = blob[c.tables_off + t * f.table_size ..];
-            if (c.pool(f.rd32(row, 0), f.rd32(row, 4)) == null) return error.Corrupt;
+            if (c.pool(f.rd32(row, 0), f.rd32(row, 4)) == null) return error.CorruptData;
             const first = f.rd32(row, 8);
             const count = f.rd32(row, 12);
-            if (first != covered or @as(u64, first) + count > entry_count) return error.Corrupt;
+            if (first != covered or @as(u64, first) + count > entry_count) return error.CorruptData;
             covered += count;
         }
-        if (covered != entry_count) return error.Corrupt;
+        if (covered != entry_count) return error.CorruptData;
         for (0..entry_count) |i| {
             const row = blob[c.entries_off + i * f.entry_size ..];
             if (c.pool(f.rd32(row, f.e.name_off), f.rd32(row, f.e.name_len)) == null or
                 c.pool(f.rd32(row, f.e.markup_off), f.rd32(row, f.e.markup_len)) == null or
-                c.pool(f.rd32(row, f.e.plain_off), f.rd32(row, f.e.plain_len)) == null) return error.Corrupt;
+                c.pool(f.rd32(row, f.e.plain_off), f.rd32(row, f.e.plain_len)) == null) return error.CorruptData;
             if (f.rd16(row, f.e.flags) & ~f.EntryFlags.known != 0 or f.rd16(row, f.e.arg_mask) >= 1 << 10 or
-                f.rd32(row, f.e.variants) != 0) return error.Corrupt;
+                f.rd32(row, f.e.variants) != 0) return error.CorruptData;
         }
-        for (0..slots) |i| if (f.rd32(blob, c.index_off + i * 4) > entry_count) return error.Corrupt;
+        for (0..slots) |i| if (f.rd32(blob, c.index_off + i * 4) > entry_count) return error.CorruptData;
         try c.checkLinks();
         return c;
     }
@@ -177,22 +177,22 @@ pub const Catalog = struct {
     fn checkLinks(c: *const Catalog) LoadError!void {
         const f = layout;
         if (c.links_len == 0) return;
-        if (c.links_len < f.links_prefix_size) return error.Corrupt;
+        if (c.links_len < f.links_prefix_size) return error.CorruptData;
         const sources = f.rd32(c.blob, c.links_off);
         const targets = f.rd32(c.blob, c.links_off + 4);
         const need = f.links_prefix_size + @as(u64, sources) * f.link_source_size + @as(u64, targets) * f.link_target_size;
-        if (need != c.links_len) return error.Corrupt;
+        if (need != c.links_len) return error.CorruptData;
         for (0..sources) |i| {
             const row = c.blob[c.links_off + f.links_prefix_size + i * f.link_source_size ..];
             if (f.rd32(row, 0) >= c.table_count or c.pool(f.rd32(row, 4), f.rd32(row, 8)) == null or
                 c.pool(f.rd32(row, 12), f.rd32(row, 16)) == null or
-                @as(u64, f.rd32(row, 20)) + f.rd32(row, 24) > targets) return error.Corrupt;
+                @as(u64, f.rd32(row, 20)) + f.rd32(row, 24) > targets) return error.CorruptData;
         }
         const base = c.links_off + f.links_prefix_size + sources * f.link_source_size;
         for (0..targets) |i| {
             const row = c.blob[base + i * f.link_target_size ..];
             if (c.pool(f.rd32(row, 0), f.rd32(row, 4)) == null or c.pool(f.rd32(row, 8), f.rd32(row, 12)) == null)
-                return error.Corrupt;
+                return error.CorruptData;
         }
     }
 

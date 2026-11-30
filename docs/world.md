@@ -19,8 +19,9 @@ const World = struct {
 };
 ```
 
-Allowed field types: integers of 1 to 64 bits, floats, bool, enums, `@Vector`, arrays, optionals, structs, tagged
-unions (a variant may be `void`), `FixedString(n)`, packed-struct flags, table `Id`s, `gk.Rng` (its default is a valid
+Allowed field types: integers of 1 to 64 bits, floats, bool, enums (non-exhaustive ones too, such as a typed id
+`enum(u16) { _ }`), `@Vector`, arrays, optionals, structs, tagged
+unions (a variant may be `void`; the tag enum must be exhaustive), `FixedString(n)`, packed-struct flags, table `Id`s, `gk.Rng` (its default is a valid
 unseeded state), and containers (`Table`, `List`) anywhere above a row.
 A table or list row may not hold a container; slices and pointers are rejected. Validation runs at comptime and names
 the field (`World.units.Unit.name: []const u8`).
@@ -56,7 +57,8 @@ during an iteration is not visited by that iterator (it sees only rows that exis
 Comptime capacity lives inside the World. `.runtime` capacity is allocated from the caller's allocator with
 `start(gpa, n)`, grown by `resize(gpa, n)` (shrinking below the live slots fails) and released by
 `gabkit.world.memory.releaseRuntime(gpa, &world)`. A full container returns `error.CapacityExceeded`; nothing is
-reallocated behind your back. With `.warn`, a dev build logs once when a container passes 80 percent.
+reallocated behind your back, except that a restore sets each container to its saved capacity (below). With `.warn`,
+a dev build logs once when a container passes 80 percent.
 
 ## Memory report
 
@@ -66,7 +68,8 @@ reallocated behind your back. With `.warn`, a dev build logs once when a contain
 ## Type registry
 
 `registry.signature(T)` is the layout text; for container-free types it equals `gk_hash.signature` except that integers
-keep their declared width (`u5`; gk_hash writes the one-byte wire width `u8`). `registry.describe(T)`
+keep their declared width (`u5`; gk_hash writes the one-byte wire width `u8`) and a non-exhaustive enum ends in `_`
+(`enum(u16){_}`). `registry.describe(T)`
 and `registry.registry(World)` give field descriptors (name, tag, byte offset, size, default) and a layout hash per type, the data the
 agent paths and editors read.
 
@@ -81,17 +84,40 @@ const h = gabkit.world.hash(&world);                                            
 
 The image holds live rows only, plus free-slot order and per-slot generations, so ids stay valid across a restore and
 the next spawns reuse the same slots. Restore builds a scratch World and swaps it in only on success: a failed restore
-leaves the World untouched and `report.failedPath()` names the field. Runtime-capacity containers keep the live
-container's capacity (grown when the image uses more slots; the image's own capacity is never allocated), including a
-container the image lacks. Format: [formats/world-image.md](formats/world-image.md).
+leaves the World untouched (also on `OutOfMemory`) and `report.failedPath()` names the field.
+
+Capacity is image state. Every runtime-capacity container in the image restores to exactly the capacity it was saved
+with, whatever the live World holds: top-level or nested, in a fresh World or in a live one being rewound (tick,
+snapshot, tick, restore). A container saved unstarted is unstarted after the restore, and `start` works on it again.
+So a restored or rewound run fails `CapacityExceeded` exactly where the saved run did, and replays it with the same
+hash. A game that wants more room calls `resize` after the restore. A container the image lacks (a field added since
+the save) is started like the live World's, except inside an optional or a union: there it comes out unstarted, and
+the game calls `start` on it.
+
+`snapshot.restoreWith(gpa, bytes, &world, &report, opts)` (and `app.restoreWith(bytes, &report, opts)`) takes
+`RestoreOptions`; `restore` uses the defaults:
+
+- `max_container_bytes`, the restore budget (default 512 MiB): the bytes the runtime containers read from the image
+  may hold, rows plus per-slot bookkeeping at their saved capacities. Each is charged before it is allocated; past the
+  budget the restore fails with `error.RestoreBudgetExceeded` and changes nothing. Storage started like the live World
+  for a container the image lacks is not charged. The budget is checked container by container with no pre-pass, so
+  a tiny damaged image (575 bytes in the review harness) can make a restore allocate close to the budget, up to
+  504 MiB of the default, before it is refused; most of those pages are never touched, but the address space is
+  taken. Mobile games should pass a budget near their real need (a few times their largest legitimate World).
+- `max_type_bytes` (default 1 MiB): the largest type section accepted. Parsing it allocates outside the budget, about
+  50 times its size, so a larger one is `error.BadImage` before parsing. Real signatures are kilobytes.
+
+Format: [formats/world-image.md](formats/world-image.md).
 
 Migration, matched by field name: a field the image lacks takes its default (`report.added`); a field the image has and
 the World lacks is dropped (`report.dropped`); `pub const renamed = .{ .new_name = "old_name" }` in a struct maps an old
 name (`report.renamed`); integers and floats convert when the value fits (`error.OutOfRange` otherwise, also for an f64 beyond the f32 range),
-enums map by variant name (`error.UnknownVariant`), fixed arrays and text may grow (shrinking one is
+enums map by variant name (`error.UnknownVariant`); an unnamed value of a non-exhaustive enum maps by raw value (a
+value outside the target enum's tag type is `error.OutOfRange`, exhaustive target or not; into a non-exhaustive enum
+any other value maps; into an exhaustive one only when a member has that value, `error.UnknownVariant` otherwise), fixed arrays and text may grow (shrinking one is
 `error.TypeChanged`), a field made optional (`X` to `?X`) keeps its value, and any other type change is
-`error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image) is `error.BadImage`; restore
-never panics or loops on one.
+`error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image, also in a dropped field) is
+`error.BadImage`; restore never panics or loops on one.
 Converted fields are listed in `report.converted`. The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 
@@ -115,7 +141,7 @@ try app.tick(600);
 `seed ^ fnv64(@tagName(name))` for any enum literal. There is no stream declaration and the App keeps no random state:
 the game stores its `Rng`s in the World, so they are part of the snapshot and the hash. The App saves only `ticks` and
 `seed` (the `gk.app` state), so a restored run continues exactly: same seed and ticks give the same hash.
-`app.writeSnapshot`, `writeSnapshotAlloc`, `restore` and `hash` wrap the functions above. `app.restore` is all or none:
+`app.writeSnapshot`, `writeSnapshotAlloc`, `restore`, `restoreWith` and `hash` wrap the functions above. `app.restore` is all or none:
 an image without a well-formed `gk.app` state is `BadImage`, and any failure changes nothing.
 
 `ext: ?*const Ext` is how a host App lets a hook reach what the core cannot name, without the core naming host types:

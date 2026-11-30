@@ -182,12 +182,18 @@ pub fn Headless(comptime Game: type) type {
             return snapshot.writeAlloc(gpa, self.world, .{ .gabkit_build = self.gabkit_build, .game_build = self.game_build, .states = &states });
         }
 
-        /// Replace the World, tick count and seed from an image. All or nothing: an image without a well-formed
-        /// `gk.app` state is `BadImage`, and on any failure nothing changes.
+        /// Replace the World, tick count and seed from an image with the default restore options (see `restoreWith`).
         pub fn restore(self: *Self, image: []const u8, report: *snapshot.Report) snapshot.RestoreError!void {
+            return self.restoreWith(image, report, .{});
+        }
+
+        /// Replace the World, tick count and seed from an image, under `opts` (the restore budget and type-section
+        /// limit). All or nothing: an image without a well-formed `gk.app` state is `BadImage`, and on any failure
+        /// nothing changes.
+        pub fn restoreWith(self: *Self, image: []const u8, report: *snapshot.Report, opts: snapshot.RestoreOptions) snapshot.RestoreError!void {
             const st = (try snapshot.inspect(image)).state(app_state) orelse return error.BadImage;
             if (st.len != app_state_len) return error.BadImage;
-            _ = try snapshot.restore(self.gpa, image, self.world, report);
+            _ = try snapshot.restoreWith(self.gpa, image, self.world, report, opts);
             self.tick_count = std.mem.readInt(u64, st[0..8], .little);
             self.seed = std.mem.readInt(u64, st[8..16], .little);
         }

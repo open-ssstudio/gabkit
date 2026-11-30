@@ -48,10 +48,10 @@ test "registering env3d prewarms late-built slots immediately and registers each
             drops: *rain.RainEffect,
             checked: bool = false,
 
-            fn notify(owner: *anyopaque, _: *const gpu.hook.FormatChange) anyerror!void {
+            fn notify(owner: *anyopaque, _: *const gpu.hook.FormatChange) gpu.hook.Error!void {
                 const self: *@This() = @ptrCast(@alignCast(owner));
-                try testing.expectError(error.FormatListenerWhileNotifying, self.fog.listenFormats());
-                try testing.expectError(error.FormatListenerWhileNotifying, self.drops.listenFormats());
+                testing.expectError(error.FormatListenerWhileNotifying, self.fog.listenFormats()) catch @panic("fog listened while notifying");
+                testing.expectError(error.FormatListenerWhileNotifying, self.drops.listenFormats()) catch @panic("rain listened while notifying");
                 self.checked = true;
             }
         };

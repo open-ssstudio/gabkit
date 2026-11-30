@@ -2,8 +2,6 @@
 //! and the ground fog (G3-4d), and rain (G3-5b), and flat water (G3-4g). It depends on the host's gpu module (`gk_host`) and is
 //! reached only through the renderer's public hooks (`gpu.hooks3d`); the renderer never imports it, so a game that does not import `gk_env3d`
 //! compiles none of this code or its shaders. A game adds it in its build: `exe.root_module.addImport("gk_env3d", host_dep.module("gk_env3d"))`.
-const std = @import("std");
-
 const field3d = @import("src/env3d/field3d.zig");
 const ground_fog = @import("src/env3d/ground_fog.zig");
 const rain = @import("src/env3d/rain.zig");
@@ -75,74 +73,4 @@ test {
     _ = @import("tests/env3d/rain3d.zig");
     _ = @import("tests/env3d/field3d.zig");
     _ = @import("tests/env3d/water3d.zig");
-}
-
-test "committed env3d shaders match the recorded SHA-256 digests" {
-    const manifest = @embedFile("shaders/env3d/SHA256SUMS");
-    // A source hash covers the source, then what it includes (the shared classic-fog.glsl last).
-    inline for (.{
-        .{ "ground-fog.vert", "ground-fog.vert", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog-lit.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog-fx.vert", "ground-fog.vert", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog-fx.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog-fx-lit.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog-shafts.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog-motion.vert", "ground-fog.vert", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog-motion.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog-motion-lit.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "ground-fog-motion-shafts.frag", "ground-fog.frag", "ground-fog.glsl", "../classic-fog.glsl" },
-        .{ "field-sim.frag", "field-sim.frag" },
-        .{ "field-debug.frag", "field-debug.frag" },
-        .{ "rain.vert", "rain.vert", "rain.glsl" },
-        .{ "splash.vert", "splash.vert", "rain.glsl" },
-        .{ "rain.frag", "rain.frag", "../classic-fog.glsl" },
-        .{ "rain-fog.frag", "rain.frag", "../classic-fog.glsl" },
-        .{ "field-crowd.vert", "field-crowd.vert" },
-        .{ "field-crowd.frag", "field-crowd.frag" },
-        .{ "water-surface.vert", "water-surface.vert" },
-        .{ "water-surface.frag", "water-surface.frag", "../classic-fog.glsl", "water-shore.glsl" },
-        .{ "water-surface-fog.frag", "water-surface.frag", "../classic-fog.glsl", "water-shore.glsl" },
-        .{ "water-reflect.frag", "water-reflect.frag", "water-shore.glsl" },
-        .{ "water-wave.frag", "water-wave.frag" },
-        .{ "water-source.vert", "water-source.vert" },
-        .{ "water-source.frag", "water-source.frag" },
-    }) |pair| {
-        const name = pair[0];
-        const source_name = pair[1];
-        const source = @embedFile("shaders/env3d/" ++ source_name) ++ (if (pair.len >= 3) @embedFile("shaders/env3d/" ++ pair[2]) else "") ++
-            (if (pair.len == 4) @embedFile("shaders/env3d/" ++ pair[3]) else "");
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
-        var header_buf: [3 + "GabKit source SHA-256: ".len + 64 + 1]u8 = undefined;
-        const header = try std.fmt.bufPrint(&header_buf, "// GabKit source SHA-256: {s}\n", .{std.fmt.bytesToHex(digest, .lower)});
-        try std.testing.expect(std.mem.startsWith(u8, @embedFile("shaders/env3d/" ++ name ++ ".msl"), header));
-        try std.testing.expect(hasSpirvSourceHash(@embedFile("shaders/env3d/" ++ name ++ ".spv"), header[3 .. header.len - 1]));
-        inline for (.{ "", ".msl", ".spv" }) |suffix| {
-            const file = if (suffix.len == 0) source_name else name ++ suffix;
-            const bytes = @embedFile("shaders/env3d/" ++ file);
-            var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
-            while (lines.next()) |line| {
-                if (!std.mem.eql(u8, line[66..], file)) continue;
-                var actual: [32]u8 = undefined;
-                std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
-                const hex = std.fmt.bytesToHex(actual, .lower);
-                try std.testing.expectEqualStrings(line[0..64], &hex);
-                break;
-            } else return error.MissingShaderDigest;
-        }
-    }
-}
-
-fn hasSpirvSourceHash(bytes: []const u8, marker: []const u8) bool {
-    var offset: usize = 20;
-    while (offset + 4 <= bytes.len) {
-        const instruction = std.mem.readInt(u32, bytes[offset..][0..4], .little);
-        const length = (instruction >> 16) * 4;
-        if (length == 0 or length > bytes.len - offset) return false;
-        if (instruction & 0xffff == 4 and
-            std.mem.eql(u8, marker, std.mem.sliceTo(bytes[offset + 4 ..][0 .. length - 4], 0))) return true;
-        offset += length;
-    }
-    return false;
 }

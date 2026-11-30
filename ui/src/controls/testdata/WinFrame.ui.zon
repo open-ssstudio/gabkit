@@ -1,0 +1,33 @@
+// A window frame for `window.Set` (`window_test.zig`): its geometry differs from `EkWindow` (a 30 px title bar, a 2 px
+// frame line, 20 px buttons), so the tests prove the control reads the skin from the nodes.
+.{
+    .kind = .component,
+    .name = "WinFrame",
+    .root = .{
+        .name = "WinFrame",
+        .size = .{ .w = 200, .h = 150 },
+        .dynamic = .{ .color = true },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "px.png" } },
+            .{ .name = "Body", .size = .{ .w = .{ .parent = -4 }, .h = .{ .parent = -32 } }, .offset = .{ 2, 30 }, .clip = true, .children = .{
+                .{ .name = "Fill", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "px.png" } },
+            } },
+            .{ .name = "Bar", .size = .{ .w = .{ .parent = -4 }, .h = 28 }, .offset = .{ 2, 2 }, .children = .{
+                .{ .name = "Focus", .size = .{ .w = .{ .percent = 100 }, .h = 2 }, .visible = false, .sprite = .{ .tex = "px.png" } },
+                .{ .name = "Title", .size = .{ .w = .{ .parent = -60 }, .h = .{ .percent = 100 } }, .offset = .{ 8, 0 }, .text = .{ .style = "body", .wrap = .none } },
+                .{ .name = "CollapseSlot", .size = .{ .w = 20, .h = 20 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -26, 4 }, .children = .{
+                    .{ .name = "Collapse", .instance = "WinBtn" },
+                } },
+                .{ .name = "CloseSlot", .size = .{ .w = 20, .h = 20 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -4, 4 }, .children = .{
+                    .{ .name = "Close", .instance = "WinBtn" },
+                } },
+            } },
+        },
+    },
+    .states = .{
+        .fold = .{
+            .expanded = .{.{ "Bar/CollapseSlot/Collapse/Icon", .region, .{ 0, 0, 1, 1 } }},
+            .collapsed = .{.{ "Bar/CollapseSlot/Collapse/Icon", .region, .{ 1, 1, 1, 1 } }},
+        },
+    },
+}

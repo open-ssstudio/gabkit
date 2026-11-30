@@ -1,6 +1,6 @@
 const std = @import("std");
 const Rng = @import("gk_rng").Rng;
-const dm = @import("dmath.zig");
+const dm = @import("gk_dmath");
 
 pub const edge32 = [_]u32{
     0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x007fffff, 0x807fffff,

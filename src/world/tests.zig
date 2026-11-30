@@ -325,6 +325,8 @@ test "restore rejects damaged images and leaves the world alone" {
     bad[0] = 'G';
     bad[8] = 77; // format version
     try testing.expectError(error.UnsupportedVersion, a.restore(bad, &report));
+    bad[8] = 1; // v1, which could not mark non-exhaustive enums: not read
+    try testing.expectError(error.BadImage, a.restore(bad, &report));
     try testing.expectEqual(before, a.hash());
 }
 
@@ -592,10 +594,10 @@ test "runtime capacity: start, resize, snapshot" {
     var report: gk_world.RestoreReport = .{};
     _ = try gk_world.snapshot.restore(gpa, img, w2, &report);
     try testing.expectEqual(h, gk_world.hash(w2));
-    // Into an unstarted World each container is sized to the slots the image uses, not to the image's capacity.
-    try testing.expectEqual(@as(u32, 5), w2.units.capacity());
-    try testing.expectEqual(@as(u32, 3), w2.bullets.capacity());
-    // Into a started World the live capacity stays.
+    // Into an unstarted World each container takes the image's capacity.
+    try testing.expectEqual(@as(u32, 8), w2.units.capacity());
+    try testing.expectEqual(@as(u32, 5), w2.bullets.capacity());
+    // Into a started World with larger containers: still exactly the saved capacity.
     const w3 = try gpa.create(W);
     defer gpa.destroy(w3);
     w3.* = .{};
@@ -604,8 +606,8 @@ test "runtime capacity: start, resize, snapshot" {
     try w3.bullets.start(gpa, 9);
     _ = try gk_world.snapshot.restore(gpa, img, w3, &report);
     try testing.expectEqual(h, gk_world.hash(w3));
-    try testing.expectEqual(@as(u32, 12), w3.units.capacity());
-    try testing.expectEqual(@as(u32, 9), w3.bullets.capacity());
+    try testing.expectEqual(@as(u32, 8), w3.units.capacity());
+    try testing.expectEqual(@as(u32, 5), w3.bullets.capacity());
     // Restoring over a started world frees the old storage (the leak checker verifies it).
     _ = try gk_world.snapshot.restore(gpa, img, w, &report);
     try testing.expectEqual(h, gk_world.hash(w));
@@ -662,7 +664,7 @@ fn craft(buf: []u8, sig: []const u8, world: []const u8) []const u8 {
     var n: usize = 0;
     put(buf, &n, "GKWI");
     put32(buf, &n, 20);
-    put32(buf, &n, 1);
+    put32(buf, &n, gk_world.snapshot.format_version);
     put(buf, &n, &@as([16]u8, @splat(0)));
     put32(buf, &n, @intCast(sig.len));
     put(buf, &n, sig);
@@ -824,7 +826,7 @@ const PetRow = struct { v: u32 = 0 };
 const Pets = TableOf(PetRow, .runtime, .{ .warn = false });
 const PetList = gk_world.ListOf(PetRow, .runtime, .{ .warn = false });
 
-test "runtime capacity: kept for a container the image lacks, never taken from the image" {
+test "runtime capacity: kept for a container the image lacks, taken from the image within the budget" {
     const gpa = testing.allocator;
     const V1 = struct { gold: u32 = 1 };
     const V2 = struct { gold: u32 = 0, pets: Pets = .{}, bag: PetList = .{} };
@@ -844,7 +846,7 @@ test "runtime capacity: kept for a container the image lacks, never taken from t
     _ = try v2.pets.add(.{});
     _ = try v2.bag.push(.{});
 
-    // An image that claims a huge capacity does not make the restore allocate it.
+    // An image that claims a huge capacity fails on the restore budget before allocating it, and changes nothing.
     const V = struct { pets: Pets = .{} };
     const v = try gpa.create(V);
     defer gpa.destroy(v);
@@ -853,11 +855,12 @@ test "runtime capacity: kept for a container the image lacks, never taken from t
     try v.pets.start(gpa, 4);
     const img2 = try snapshot.writeAlloc(gpa, v, .{});
     defer gpa.free(img2);
-    std.mem.writeInt(u32, img2[worldAt(img2)..][0..4], 1 << 24, .little);
-    _ = try snapshot.restore(gpa, img2, v, &report);
+    std.mem.writeInt(u32, img2[worldAt(img2)..][0..4], 1 << 30, .little);
+    try testing.expectError(error.RestoreBudgetExceeded, snapshot.restore(gpa, img2, v, &report));
+    try testing.expectEqualStrings("V.pets", report.failedPath());
     try testing.expectEqual(@as(u32, 4), v.pets.capacity());
 
-    // A live container smaller than the image's slots grows to them.
+    // A live container smaller than the image's capacity grows to it.
     const big = try gpa.create(V);
     defer gpa.destroy(big);
     big.* = .{};
@@ -873,7 +876,7 @@ test "runtime capacity: kept for a container the image lacks, never taken from t
     try small.pets.start(gpa, 4);
     _ = try snapshot.restore(gpa, img3, small, &report);
     try testing.expectEqual(@as(u32, 20), small.pets.count());
-    try testing.expect(small.pets.capacity() >= 20);
+    try testing.expectEqual(@as(u32, 32), small.pets.capacity());
     try testing.expectEqual(gk_world.hash(big), gk_world.hash(small));
 }
 

@@ -157,10 +157,17 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             return .{ .t = self, .end = self.n };
         }
 
+        /// Bytes a runtime list of capacity `n` is charged: what it allocates, and at least one byte a slot, so the
+        /// budget also bounds the length of a zero-size row type (every later hash, size and `rows` pass loops over it).
+        fn restoreBytes(n: u32) u64 {
+            return @as(u64, n) * @max(@sizeOf(T), 1);
+        }
+
         /// Stream: capacity (snapshot only), length, then the rows in order.
         pub fn writeImage(self: *const Self, s: *codec.Sink) void {
             s.meta32(self.capacity());
             s.w32(self.n);
+            if (comptime (codec.rawSize(T) orelse 1) == 0) return; // rows that write nothing
             for (0..self.n) |i| switch (opts.layout) {
                 .columns => inline for (all_names) |nm| codec.write(s, @FieldType(T, nm), &@field(self.store.data, nm)[i]),
                 .rows => codec.write(s, T, &self.store.data[i]),
@@ -171,33 +178,42 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             const src_cap = try r.r32();
             const src_len = try r.r32();
             if (src_len > src_cap) return error.BadImage;
-            // The length must fit in what is left of the image (an empty row counts as one byte) before anything
-            // is allocated for it.
-            if (src_len > r.remaining() / @max(node.child.?.min_size, 1)) return error.BadImage;
+            const child = node.child.?;
+            // Rows that take image bytes must fit in what is left of the image before anything is allocated or looped
+            // over for them. Rows that take none are bounded by the capacity below.
+            try codec.fits(child, src_len, r);
             if (cap.runtime) {
-                // A scratch list started like the live one keeps its capacity; the image's capacity is never used.
-                if (src_len > self.capacity()) {
-                    if (self.capacity() == 0) {
-                        self.start(ctx.gpa, src_len) catch return error.OutOfMemory;
-                    } else self.resize(ctx.gpa, src_len) catch |e| switch (e) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.CapacityExceeded => unreachable,
-                    };
+                // Capacity is image state: exactly the saved one (0 leaves the list unstarted), so a rewind replays
+                // the saved run. Charged to the restore budget before it is allocated.
+                try ctx.charge(path, restoreBytes(src_cap));
+                if (src_cap != self.capacity()) {
+                    self.release(ctx.gpa);
+                    if (src_cap > 0) self.start(ctx.gpa, src_cap) catch return error.OutOfMemory;
                 }
             }
             if (src_len > self.capacity()) return ctx.fail(path, error.CapacityExceeded);
             const row_path = path ++ "." ++ comptime registry.shortName(@typeName(T));
-            const same = codec.isSame(T, node.child.?, ctx, row_path);
-            var i: u32 = 0;
-            while (i < src_len) : (i += 1) {
-                if (same) {
-                    var row: T = undefined;
-                    try codec.readInto(T, r, &row);
-                    self.store.load(i, row);
-                } else {
+            const same = codec.isSame(T, child, ctx, row_path);
+            if (child.min_size == 0) {
+                // Image rows of no bytes all read the same value: convert one and copy it. The copies are bounded by
+                // the capacity (charged, or comptime); rows of a zero-size type need none.
+                if (src_len > 0) {
                     var row: T = .{};
-                    try codec.convertInto(T, node.child.?, r, ctx, &row, row_path);
-                    self.store.load(i, row);
+                    if (same) try codec.readInto(T, r, &row) else try codec.convertInto(T, child, r, ctx, &row, row_path);
+                    if (@sizeOf(T) != 0) for (0..src_len) |i| self.store.load(i, row);
+                }
+            } else {
+                var i: u32 = 0;
+                while (i < src_len) : (i += 1) {
+                    if (same) {
+                        var row: T = undefined;
+                        try codec.readInto(T, r, &row);
+                        self.store.load(i, row);
+                    } else {
+                        var row: T = .{};
+                        try codec.convertInto(T, child, r, ctx, &row, row_path);
+                        self.store.load(i, row);
+                    }
                 }
             }
             self.n = src_len;

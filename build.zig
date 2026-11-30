@@ -13,16 +13,19 @@ const Mod = struct {
 const mods = [_]Mod{
     .{ .name = "gk_anim", .path = "src/anim/root.zig", .deps = &.{} },
     .{ .name = "gk_foundation", .path = "src/foundation/root.zig", .deps = &.{} },
+    // Deterministic math (sin, cos, pow, ...): below gk_rng, so presentation randomness never reaches the platform libm.
+    .{ .name = "gk_dmath", .path = "src/dmath/root.zig", .deps = &.{} },
     .{ .name = "gk_hash", .path = "src/hash/root.zig", .deps = &.{"gk_foundation"} },
-    .{ .name = "gk_rng", .path = "src/rng/root.zig", .deps = &.{ "gk_foundation", "gk_hash" } },
+    .{ .name = "gk_rng", .path = "src/rng/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_dmath" } },
     .{ .name = "gk_collections", .path = "src/collections/root.zig", .deps = &.{ "gk_foundation", "gk_hash" } },
-    .{ .name = "gk_numeric", .path = "src/numeric/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
+    .{ .name = "gk_numeric", .path = "src/numeric/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng", "gk_dmath" } },
     .{ .name = "gk_io", .path = "src/io/root.zig", .deps = &.{"gk_foundation"} },
     .{ .name = "gk_config", .path = "src/config/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io" } },
     .{ .name = "gk_save", .path = "src/save/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io" } },
     .{ .name = "gk_flow", .path = "src/flow/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
     .{ .name = "gk_sequencing", .path = "src/sequencing/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections" } },
     .{ .name = "gk_motion", .path = "src/motion/root.zig", .deps = &.{ "gk_rng", "gk_numeric" } },
+    .{ .name = "gk_parts", .path = "src/parts/root.zig", .deps = &.{"gk_numeric"} },
     .{ .name = "gk_ui_policy", .path = "src/ui_policy/root.zig", .deps = &.{ "gk_foundation", "gk_collections", "gk_rng", "gk_motion" } },
     .{ .name = "gk_numfmt", .path = "src/numfmt/root.zig", .deps = &.{} },
     .{ .name = "gk_loc", .path = "src/loc/root.zig", .deps = &.{ "gk_hash", "gk_numfmt" } },
@@ -69,6 +72,16 @@ pub fn build(b: *std.Build) void {
         } else |err| {
             if (err != error.FileNotFound) std.debug.panic("could not check host/build.zig: {s}", .{@errorName(err)});
         }
+        // Packs the release tarball (scripts/package.py: host at the root, core in gabkit/, UI in ui/) and builds templates/minimal against
+        // it from file:// in an empty cache. The inner builds run the toolchain directly: this step already holds a build-gate slot.
+        const Android = enum { auto, yes, no };
+        const package_android = b.option(Android, "package-android", "test-package: also build the template APK (auto: when an Android SDK is installed)") orelse .auto;
+        const test_package = b.addSystemCommand(&.{ "python3", "-I" });
+        test_package.addFileArg(b.path("scripts/package.py"));
+        test_package.addArgs(&.{ "test", b.root.joinString(b.allocator, "zig-out/test-package") catch @panic("out of memory"), "--zig", b.graph.zig_exe, "--android", @tagName(package_android) });
+        test_package.stdio = .inherit;
+        test_package.has_side_effects = true;
+        b.step("test-package", "Pack GabKit as a release tarball and build templates/minimal from it in an empty cache (needs network)").dependOn(&test_package.step);
         // The published core package omits the separate UI package.
         b.dependOnDirectoryMetadata(b.path("."));
         if (b.root.access(b.graph.io, "ui/build.zig", .{})) |_| {
@@ -182,7 +195,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/numeric/dmath_vectors.zig"),
             .target = host,
             .optimize = .Debug,
-            .imports = &.{.{ .name = "gk_rng", .module = host_gabkit.import_table.get("gk_rng").? }},
+            .imports = &.{
+                .{ .name = "gk_rng", .module = host_gabkit.import_table.get("gk_rng").? },
+                .{ .name = "gk_dmath", .module = host_gabkit.import_table.get("gk_dmath").? },
+            },
         }),
     });
     const dmath_vectors_run = b.addRunArtifact(dmath_vectors);

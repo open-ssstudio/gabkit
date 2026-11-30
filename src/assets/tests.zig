@@ -99,7 +99,7 @@ fn parseCopy(bytes: []const u8) anyerror!void {
 test "every truncation is an error" {
     var n: usize = 0;
     while (n < fixture.len) : (n += 1) {
-        try std.testing.expectError(if (n < assets.header_size) error.Truncated else error.BadSize, parseCopy(fixture[0..n]));
+        try std.testing.expectError(if (n < assets.header_size) error.CorruptData else error.BadSize, parseCopy(fixture[0..n]));
     }
 }
 
@@ -168,7 +168,7 @@ test "hostile tables: huge offsets and sizes, overlap, misalignment, unknown kin
     // Absurd count.
     @memcpy(base, fixture);
     std.mem.writeInt(u32, base[8..12], std.math.maxInt(u32), .little);
-    try std.testing.expectError(error.Truncated, Pack.parse(base));
+    try std.testing.expectError(error.CorruptData, Pack.parse(base));
     // Misaligned base.
     const shifted = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(assets.alignment), fixture.len + 16);
     defer std.testing.allocator.free(shifted);
@@ -177,10 +177,10 @@ test "hostile tables: huge offsets and sizes, overlap, misalignment, unknown kin
     // Wrong magic, wrong version.
     @memcpy(base, fixture);
     base[0] = 'X';
-    try std.testing.expectError(error.BadMagic, Pack.parse(base));
+    try std.testing.expectError(error.CorruptData, Pack.parse(base));
     @memcpy(base, fixture);
     base[4] = 2;
-    try std.testing.expectError(error.UnsupportedVersion, Pack.parse(base));
+    try std.testing.expectError(error.VersionMismatch, Pack.parse(base));
 }
 
 test "kinds are stable" {

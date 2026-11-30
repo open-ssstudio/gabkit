@@ -5,23 +5,39 @@ const timeline = @import("../profile_timeline.zig");
 const capture = @import("../profile_capture.zig");
 const Time = @import("../dev_time.zig").Time;
 const profiler = host.profiler;
-const gpu = host.gpu;
 const ui = host.ui;
 const Id = ui.host.Id;
 const Rect = ui.draw.Rect;
 
-const graph: Rect = .{ .x = 12, .y = 161, .w = 495, .h = 73 };
-const lanes: Rect = .{ .x = 113, .y = 339, .w = 394, .h = 108 };
+// The plots are the `Graph` and `Lanes` nodes of the ProfileView component (`ui/ProfileView.ui.zon`), clipped boxes
+// whose bars are a fixed pool of `DtQuad` sprites made in `bind`: they draw in the window's own layer, under any window
+// in front of it and inside its body. The offsets below mirror those nodes, for the hit tests in canvas pixels; the
+// shell tells the tab where the view is.
+const graph_top = 72;
+const graph_height = 64;
+const lanes_top = 214;
+const lanes_left = 88;
 const history_count = 120;
 const rows = 6;
 const top_count = 5;
-const lane_height = 18;
+const lane_height = 16;
+const zone_height = 16;
+/// The shortest real time between two draws for a newer frame while following the latest: 4 Hz, like the status bar.
+/// One redraw re-lays out about 640 pooled bars (about 2.8 ms in Debug), so a faster rate breaks the dev UI budget
+/// (0.5 ms per frame) on a slow-presenting window.
+const follow_interval_ns = 250 * std.time.ns_per_ms;
 
-const background = rgb(15, 17, 22);
-const faint = rgb(35, 39, 48);
-const accent = rgb(87, 157, 255);
-const warm = rgb(251, 169, 95);
-const colors = [_]ui.draw.Color{ accent, rgb(95, 201, 164), rgb(182, 142, 247), warm, rgb(98, 194, 217), rgb(232, 131, 167) };
+// Sprite tints: the node keeps the slice, so these are static.
+const faint = "#2B2E37";
+const accent = "#3F88EA";
+const warm = "#E9B949";
+const white = "#FFFFFF";
+const threshold_line = "#A47243";
+const colors = [_][]const u8{ accent, "#5FC9A4", "#B68EF7", warm, "#62C2D9", "#E883A7" };
+/// One bar per history sample and the threshold line.
+const graph_pool = history_count + 1;
+/// The lane separators and one bar per timeline event: the whole worst case, nothing is dropped.
+const lanes_pool = rows + timeline.max_events;
 
 const Snapshot = struct {
     frame: profiler.FrameStats = .{},
@@ -40,6 +56,20 @@ const Zone = struct {
     total: u64 = 0,
     calls: u32 = 0,
 };
+/// What a `draw` depends on: while none of it changes, drawing again would write the same nodes.
+const View = struct {
+    newest: ?u64,
+    pinned: bool,
+    /// Whether the selected frame's delivered time is exact (a newer frame follows it in the history) or its span.
+    exact: bool,
+    selected: u64,
+    hovered: ?[2]f32,
+    threshold_ms: f64,
+    pause_on_spike: bool,
+    gpu_sync: bool,
+    lane_offset: usize,
+    width: f32,
+};
 
 pub const Tab = if (profiler.enabled) struct {
     thread_nodes: [rows]Id = undefined,
@@ -55,26 +85,95 @@ pub const Tab = if (profiler.enabled) struct {
     threshold_ms: f64 = 16.6,
     pending: ?profiler.CaptureRequest = null,
     handle: ?profiler.CaptureHandle = null,
-    plot: [history_count + timeline.max_events + rows + 32]gpu.World = undefined,
-    plot_count: usize = 0,
+    graph_quads: [graph_pool]Id = undefined,
+    lane_quads: [lanes_pool]Id = undefined,
+    graph_used: usize = 0,
+    lanes_used: usize = 0,
+    /// Quads shown by the previous `draw`, so only the ones that went unused are hidden.
+    graph_shown: usize = 0,
+    lanes_shown: usize = 0,
     hovered: ?[2]f32 = null,
+    /// Where the ProfileView sits in the shell canvas, and its width; set by the shell before `draw`.
+    origin: [2]f32 = .{ 0, 0 },
+    width: f32 = 328,
+    /// What the last drawn frame showed, for `due`; null draws next time.
+    shown: ?View = null,
+    /// The host time (`profiler.nowNs`) of the last draw.
+    drawn_ns: u64 = 0,
+
+    /// Whether to `draw` now, given the host time `now_ns` (`profiler.nowNs()`). A change of the pinned frame, the hover
+    /// over the timeline, a control or the width draws at once; a newer frame while following the latest draws at most
+    /// every `follow_interval_ns` of real time, so the plots and the labels are not rewritten every frame. A pinned frame
+    /// with nothing else changing does no work.
+    pub fn due(tab: *Tab, now_ns: u64) bool {
+        const hovered: ?[2]f32 = if (tab.hovered) |p| (if (contains(tab.lanesRect(), p[0], p[1])) p else null) else null;
+        const latest = profiler.global.recent(0);
+        const now: View = .{
+            .newest = if (tab.pinned) null else if (latest) |frame| frame.index else null,
+            .pinned = tab.pinned,
+            .exact = if (tab.pinned) exactAge(tab.snapshot.frame.index, latest) != null else false,
+            .selected = if (tab.pinned) tab.snapshot.frame.index else 0,
+            .hovered = hovered,
+            .threshold_ms = tab.threshold_ms,
+            .pause_on_spike = tab.pause_on_spike,
+            .gpu_sync = profiler.global.gpu_sync,
+            .lane_offset = tab.lane_offset,
+            .width = tab.width,
+        };
+        if (tab.shown) |last| {
+            if (std.meta.eql(now, last)) return false;
+            var only_newer = now;
+            only_newer.newest = last.newest;
+            if (now_ns -| tab.drawn_ns < follow_interval_ns and std.meta.eql(only_newer, last)) return false;
+        }
+        tab.shown = now;
+        tab.drawn_ns = now_ns;
+        return true;
+    }
+
+    /// The next `due` draws (the window came back on screen).
+    pub fn invalidate(tab: *Tab) void {
+        tab.shown = null;
+    }
+
+    fn graphRect(tab: *const Tab) Rect {
+        return .{ .x = tab.origin[0], .y = tab.origin[1] + graph_top, .w = tab.width, .h = graph_height };
+    }
+
+    fn lanesRect(tab: *const Tab) Rect {
+        return .{ .x = tab.origin[0] + lanes_left, .y = tab.origin[1] + lanes_top, .w = tab.width - lanes_left, .h = rows * lane_height };
+    }
+
+    /// The plotted rectangles in canvas pixels, for tests.
+    pub fn plotRects(tab: *const Tab) [2]Rect {
+        return .{ tab.graphRect(), tab.lanesRect() };
+    }
 
     pub fn bind(tab: *Tab, screen: *ui.Screen) !void {
         const threads = find(screen, "Threads");
         const top = find(screen, "Top");
-        try screen.reserve("ConsoleLine", rows);
+        try screen.reserve("DtLine", rows);
         try screen.reserve("ProfileZone", top_count);
+        try screen.reserve("DtQuad", graph_pool + lanes_pool);
+        for ([_]struct { []Id, Id }{ .{ &tab.graph_quads, find(screen, "Graph") }, .{ &tab.lane_quads, find(screen, "Lanes") } }) |pool| {
+            for (pool[0]) |*id| {
+                id.* = try screen.addItem(pool[1], "DtQuad");
+                // A first write of a different tint sizes the node's tint string once; later `#RRGGBB` writes reuse it.
+                try screen.node(id.*).set(.tint, "#000000");
+                try screen.node(id.*).set(.visible, false);
+            }
+        }
         for (&tab.thread_nodes, 0..) |*id, i| {
-            id.* = try screen.addItem(threads, "ConsoleLine");
+            id.* = try screen.addItem(threads, "DtLine");
             const node = screen.node(id.*);
             try node.setPositionOffset(.{ 0, lane_height * asFloat(i) });
-            try node.set(.w, .{ .px = 99 });
+            try node.set(.w, .{ .px = lanes_left - 4 });
             try node.set(.h, .{ .px = lane_height });
             try node.reserveText(64, null);
         }
         for (&tab.zones, 0..) |*cells, i| {
             const id = try screen.addItem(top, "ProfileZone");
-            try screen.node(id).setPositionOffset(.{ 0, 19 * asFloat(i) });
+            try screen.node(id).setPositionOffset(.{ 0, zone_height * asFloat(i) });
             for (cells, [_][]const u8{ "Zone", "Self", "Total", "Calls" }) |*cell, name| {
                 cell.* = screen.runtime.findFrom(id, name).?;
                 try screen.node(cell.*).reserveText(96, null);
@@ -141,6 +240,7 @@ pub const Tab = if (profiler.enabled) struct {
     }
 
     pub fn clickGraph(tab: *Tab, x: f32, y: f32) bool {
+        const graph = tab.graphRect();
         if (!contains(graph, x, y)) return false;
         if (tab.graph_count == 0) return true;
         const index: usize = @min(tab.graph_count - 1, @as(usize, @intFromFloat((x - graph.x) * asFloat(tab.graph_count) / graph.w)));
@@ -155,70 +255,88 @@ pub const Tab = if (profiler.enabled) struct {
     }
 
     pub fn wheel(tab: *Tab, x: f32, y: f32, dy: f32) bool {
-        if (!contains(lanes, x, y)) return false;
+        if (!contains(tab.lanesRect(), x, y)) return false;
         if (dy < 0) tab.lane_offset += 1 else tab.lane_offset -|= 1;
         return true;
     }
 
-    pub fn draw(tab: *Tab, screen: *ui.Screen) ![]const gpu.World {
+    /// Writes the labels and the plot quads. Nothing allocates: the quads are the pools made in `bind`.
+    pub fn draw(tab: *Tab, screen: *ui.Screen) !void {
         const latest = profiler.global.recent(0);
         if (!tab.pinned) {
             tab.has_frame = latest != null;
             if (latest) |frame| tab.snapshot.take(frame);
         }
-        tab.plot_count = 0;
-        tab.makeGraph();
+        tab.graph_used = 0;
+        tab.lanes_used = 0;
+        defer tab.hideUnused(screen) catch {};
+        try tab.makeGraph(screen);
         try write(screen, find(screen, "Threshold"), "{d:.1} ms", .{tab.threshold_ms});
-        try label(screen, find(screen, "PauseSpike/Label"), if (tab.pause_on_spike) "Pause on spike: on" else "Pause on spike: off");
+        try label(screen, find(screen, "PauseSpike/Label"), if (tab.pause_on_spike) "Spike pause: on" else "Spike pause: off");
         try label(screen, find(screen, "GpuSync/Label"), if (profiler.global.gpu_sync) "GPU sync: on" else "GPU sync: off");
         if (!tab.has_frame) {
             try label(screen, find(screen, "Selected"), "Waiting for completed frames");
-            return tab.plot[0..tab.plot_count];
+            try label(screen, find(screen, "ZoneInfo"), "");
+            return;
         }
         const frame = &tab.snapshot.frame;
-        try write(screen, find(screen, "Selected"), "Frame {d}{s}   {d:.2} ms   CPU {d:.2} ms   GPU {d:.2} ms (est.)", .{
+        // `frame_ns` times the frame before, so this frame's delivered time is the next frame's. The newest one has no next
+        // frame yet (and an old pinned one may have left the history): show its callback span instead.
+        const age = exactAge(frame.index, latest);
+        const exact = age != null;
+        const delivered = if (age) |i| profiler.global.deliveredNs(i) else frame.cpu_ns +| frame.present_wait_ns;
+        try write(screen, find(screen, "Selected"), "Frame {d}{s}  {d:.2} ms{s}  Work {d:.2}  Wait {d:.2}  GPU~ {d:.2}", .{
             frame.index,
             if (tab.pinned) " pinned" else "",
-            profiler.ms(frame.frame_ns),
+            profiler.ms(delivered),
+            if (exact) "" else " (span)",
             profiler.ms(frame.cpu_ns),
+            profiler.ms(frame.present_wait_ns),
             profiler.ms(frame.gpu_ns),
         });
-        try write(screen, find(screen, "Counters"), "{d} ticks    {d} draws    {d} quads    {d} KiB uploaded    {d} zones dropped", .{
+        try write(screen, find(screen, "Counters"), "{d} ticks  {d} draws  {d} quads  {d} KiB up  {d} dropped", .{
             frame.ticks, frame.draws, frame.quads, frame.upload_bytes / 1024, frame.zones_dropped,
         });
-        try write(screen, find(screen, "Memory"), "Alloc {d} / {d} B    freed {d} B    GPU textures {d:.1} MiB", .{
+        try write(screen, find(screen, "Memory"), "Alloc {d} / {d} B  freed {d} B  tex {d:.1} MiB", .{
             frame.allocs, frame.alloc_bytes, frame.free_bytes, @as(f64, @floatFromInt(frame.texture_bytes_resident)) / (1024 * 1024),
         });
         const events = tab.snapshot.events[0..tab.snapshot.count];
         try tab.makeTimeline(screen, events);
         try tab.makeTop(screen, events);
-        return tab.plot[0..tab.plot_count];
     }
 
-    fn makeGraph(tab: *Tab) void {
-        tab.solid(graph, background);
+    fn hideUnused(tab: *Tab, screen: *ui.Screen) !void {
+        for (tab.graph_quads[tab.graph_used..@max(tab.graph_used, tab.graph_shown)]) |id| try screen.node(id).set(.visible, false);
+        for (tab.lane_quads[tab.lanes_used..@max(tab.lanes_used, tab.lanes_shown)]) |id| try screen.node(id).set(.visible, false);
+        tab.graph_shown = tab.graph_used;
+        tab.lanes_shown = tab.lanes_used;
+    }
+
+    fn makeGraph(tab: *Tab, screen: *ui.Screen) !void {
+        const graph = tab.graphRect();
         const count = @min(profiler.global.count(), history_count);
         tab.graph_count = count;
         if (count == 0) return;
         var top = tab.threshold_ms * 1.2;
-        for (0..count) |i| top = @max(top, profiler.ms(profiler.global.recent(i).?.frame_ns));
+        for (0..count) |i| top = @max(top, profiler.ms(profiler.global.deliveredNs(i)));
         const step = graph.w / asFloat(count);
         for (0..count) |i| {
             const sample = profiler.global.recent(count - 1 - i).?;
             tab.graph_indices[i] = sample.index;
-            const ms = profiler.ms(sample.frame_ns);
+            const ms = profiler.ms(profiler.global.deliveredNs(count - 1 - i));
             const h: f32 = @max(1, graph.h * @as(f32, @floatCast(ms / top)));
             const selected = tab.has_frame and tab.snapshot.frame.index == sample.index;
-            tab.solid(.{ .x = graph.x + step * asFloat(i), .y = graph.y + graph.h - h, .w = @max(1, step - 1), .h = h }, if (selected) ui.draw.Color.white else if (ms > tab.threshold_ms) warm else accent);
+            try tab.solid(screen, .graph, .{ .x = graph.x + step * asFloat(i), .y = graph.y + graph.h - h, .w = @max(1, step - 1), .h = h }, if (selected) white else if (ms > tab.threshold_ms) warm else accent);
         }
         const y = graph.y + graph.h * (1 - @as(f32, @floatCast(tab.threshold_ms / top)));
-        tab.solid(.{ .x = graph.x, .y = y, .w = graph.w, .h = 1 }, rgb(164, 114, 67));
+        try tab.solid(screen, .graph, .{ .x = graph.x, .y = y, .w = graph.w, .h = 1 }, threshold_line);
     }
 
     fn makeTimeline(tab: *Tab, screen: *ui.Screen, events: []const capture.Event) !void {
-        tab.solid(lanes, background);
+        const lanes = tab.lanesRect();
         var tracks: std.StaticBitSet(timeline.max_tracks) = .empty;
-        var end = tab.snapshot.frame.start_ns +| tab.snapshot.frame.cpu_ns;
+        // The callbacks' span: work plus the present wait.
+        var end = tab.snapshot.frame.start_ns +| tab.snapshot.frame.cpu_ns +| tab.snapshot.frame.present_wait_ns;
         const start = tab.snapshot.frame.start_ns;
         for (events) |e| {
             if (e.kind == .live_bytes or e.end_ns < start) continue;
@@ -236,7 +354,7 @@ pub const Tab = if (profiler.enabled) struct {
             const thread = if (track) |n| timeline.threadName(n) else "";
             try label(screen, id, thread);
             if (track) |n| indices[n] = i;
-            tab.solid(.{ .x = lanes.x, .y = lanes.y + lane_height * asFloat(i), .w = lanes.w, .h = 1 }, faint);
+            try tab.solid(screen, .lanes, .{ .x = lanes.x, .y = lanes.y + lane_height * asFloat(i), .w = lanes.w, .h = 1 }, faint);
         }
         var hover: ?capture.Event = null;
         for (events) |e| {
@@ -255,16 +373,16 @@ pub const Tab = if (profiler.enabled) struct {
             if (tab.hovered) |p| if (contains(bar, p[0], p[1])) {
                 hover = e;
             };
-            tab.solid(bar, if (e.kind == .zone) colors[e.name % colors.len] else ui.draw.Color.white);
+            try tab.solid(screen, .lanes, bar, if (e.kind == .zone) colors[e.name % colors.len] else white);
         }
         if (hover) |e| {
-            try write(screen, find(screen, "ZoneInfo"), "{s}  ·  {d:.3} ms  ·  {d} allocs", .{
-                prefix(timeline.name(e.name), 108), profiler.ms(e.end_ns -| e.start_ns), e.allocs,
+            try write(screen, find(screen, "ZoneInfo"), "{s}  {d:.3} ms  {d} allocs", .{
+                prefix(timeline.name(e.name), 60), profiler.ms(e.end_ns -| e.start_ns), e.allocs,
             });
         } else {
-            try write(screen, find(screen, "ZoneInfo"), "{d:.2} ms span   ·   {d} thread{s}{s}", .{
+            try write(screen, find(screen, "ZoneInfo"), "{d:.2} ms span  {d} thread{s}{s}", .{
                 profiler.ms(duration), count, if (count == 1) "" else "s",
-                if (count > rows) "   ·   Scroll for more" else "",
+                if (count > rows) "  scroll for more" else "",
             });
         }
     }
@@ -274,8 +392,11 @@ pub const Tab = if (profiler.enabled) struct {
         var self_ns: [timeline.max_events]u64 = undefined;
         var order: [timeline.max_events]usize = undefined;
         capture.zoneSelfTimesInto(events, &self_ns, &order);
+        // The present wait is idle time until vsync, not cost: it stays out of the table (the Wait figure above shows it).
+        const wait_id = timeline.findName(profiler.present_wait_zone);
         for (events, 0..) |event, i| {
             if (event.kind != .zone) continue;
+            if (wait_id != null and event.name == wait_id.?) continue;
             const total = &totals[event.name];
             total.self +|= self_ns[i];
             total.total +|= event.end_ns -| event.start_ns;
@@ -301,14 +422,30 @@ pub const Tab = if (profiler.enabled) struct {
         }
     }
 
-    fn solid(tab: *Tab, rect: Rect, color: ui.draw.Color) void {
-        tab.plot[tab.plot_count] = .{ .solid = .{ .dst = rect, .tint = color } };
-        tab.plot_count += 1;
+    /// Places the next quad of a pool over a canvas rectangle, relative to the pool's box.
+    fn solid(tab: *Tab, screen: *ui.Screen, pool: enum { graph, lanes }, rect: Rect, tint: []const u8) !void {
+        const box = if (pool == .graph) tab.graphRect() else tab.lanesRect();
+        const used = if (pool == .graph) &tab.graph_used else &tab.lanes_used;
+        const quads: []const Id = if (pool == .graph) &tab.graph_quads else &tab.lane_quads;
+        // The pools hold the worst case (`graph_pool`, `lanes_pool`).
+        std.debug.assert(used.* < quads.len);
+        if (used.* >= quads.len) return;
+        const node = screen.node(quads[used.*]);
+        used.* += 1;
+        try node.set(.x, rect.x - box.x);
+        try node.set(.y, rect.y - box.y);
+        try node.set(.w, .{ .px = rect.w });
+        try node.set(.h, .{ .px = rect.h });
+        try node.set(.tint, tint);
+        try node.set(.visible, true);
     }
 } else struct {};
 
-fn rgb(r: u8, g: u8, b: u8) ui.draw.Color {
-    return .{ .r = r, .g = g, .b = b, .a = 255 };
+/// The history position of frame `index` when a newer frame follows it there, so its delivered time is exact.
+fn exactAge(index: u64, latest: ?*const profiler.FrameStats) ?usize {
+    const newest = latest orelse return null;
+    const age = newest.index -| index;
+    return if (age > 0 and age < profiler.global.count()) @intCast(age) else null;
 }
 
 fn contains(rect: Rect, x: f32, y: f32) bool {
@@ -320,7 +457,7 @@ fn asFloat(n: anytype) f32 {
 }
 
 fn find(screen: *const ui.Screen, comptime name: []const u8) Id {
-    return screen.runtime.find("Profile/" ++ name).?;
+    return screen.runtime.find("WinProfiler/Body/Profile/" ++ name).?;
 }
 
 fn prefix(text: []const u8, max: usize) []const u8 {

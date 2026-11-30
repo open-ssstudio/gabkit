@@ -2,6 +2,7 @@ const std = @import("std");
 const host = @import("../../root.zig");
 const Dev = @import("dev.zig").Dev;
 const Console = @import("console.zig");
+const log_ring = @import("log.zig");
 const overrides = @import("overrides.zig");
 const Agent = host.agent.Agent;
 
@@ -9,6 +10,9 @@ const set_name = "tune.set";
 const reset_name = "tune.reset";
 const save_name = "tune.save";
 const query_name = "tune";
+const log_name = "log";
+/// The query has its own name: an action and a query sharing one name are ambiguous in `help`.
+const log_query_name = "log.recent";
 const whitespace = " \t\r\n";
 
 pub const Binding = struct {
@@ -17,7 +21,7 @@ pub const Binding = struct {
     spec: Agent.Spec,
 };
 
-pub fn binding(dev: *Dev, comptime command: Console.Command) Binding {
+pub fn binding(dev: *Dev, comptime command: Console.Command, context: ?*anyopaque) Binding {
     const args = comptime blk: {
         var entries: [command.args.len]Agent.Arg = undefined;
         for (&entries, command.args) |*entry, arg| {
@@ -26,7 +30,9 @@ pub fn binding(dev: *Dev, comptime command: Console.Command) Binding {
         const frozen = entries;
         break :blk &frozen;
     };
-    return .{ .dev = dev, .command = command, .spec = .{
+    var bound = command;
+    bound.context = context;
+    return .{ .dev = dev, .command = bound, .spec = .{
         .description = command.doc,
         .args = args,
         .example = command.example,
@@ -40,13 +46,15 @@ pub fn addCommand(item: *Binding, agent: *Agent) !void {
 
 pub fn attach(dev: *Dev, agent: *Agent) !void {
     if (2 + dev.commands.command_count > Agent.max_commands - agent.command_count or
-        agent.action_count == Agent.max_commands or
-        agent.query_count == Agent.max_queries) return error.TooManyCommands;
+        agent.action_count + 2 > Agent.max_commands or
+        agent.query_count + 2 > Agent.max_queries) return error.TooManyCommands;
     try checkName(agent, set_name);
+    try checkName(agent, log_name);
+    try checkName(agent, log_query_name);
     try checkName(agent, reset_name);
     try checkName(agent, save_name);
     for (agent.queries[0..agent.query_count]) |entry| {
-        if (std.mem.eql(u8, entry.name, query_name)) return error.DuplicateCommand;
+        if (std.mem.eql(u8, entry.name, query_name) or std.mem.eql(u8, entry.name, log_query_name)) return error.DuplicateCommand;
     }
     const registered = dev.agent_bindings[0..dev.commands.command_count];
     for (registered) |item| try checkName(agent, item.command.name);
@@ -58,6 +66,21 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
         },
         .example = "gk-ctl set fog.density 0.6",
     }, set);
+    try agent.registerAction(log_name, dev, .{
+        .description = "Read the dev tools log (the console drawer's entries) with filters. Entries are oldest first; pass the last seq back as after to read only newer ones.",
+        .args = &.{
+            .{ .name = "severity", .type = "string", .required = false, .doc = "Minimum severity: info, warn or error. Default info." },
+            .{ .name = "category", .type = "string", .required = false, .doc = "One of tune, cmd, agent, game, engine, build." },
+            .{ .name = "search", .type = "string", .required = false, .doc = "Case-insensitive text in the line or its category." },
+            .{ .name = "after", .type = "number", .required = false, .doc = "Only entries with a greater seq." },
+            .{ .name = "limit", .type = "number", .required = false, .doc = "The newest N matches. Default 100, at most 256." },
+        },
+        .example = "gk-ctl call log '{\"severity\":\"warn\",\"category\":\"cmd\"}'",
+    }, logAction);
+    try agent.registerQueryWithSpec(log_query_name, dev, logQuery, .{
+        .description = "The newest 50 dev tools log entries, oldest first. Use the log action to filter.",
+        .example = "gk-ctl get log.recent",
+    });
     try agent.registerWithSpec(reset_name, dev, reset, .{
         .description = "Stage a reset of a field, group or every tunable.",
         .args = &.{.{ .name = "path", .type = "string", .required = true, .doc = "A dotted path, or * for all." }},
@@ -90,7 +113,7 @@ pub fn detach(dev: *Dev, agent: *Agent) void {
 
     var actions: u8 = 0;
     for (agent.actions[0..agent.action_count]) |entry| {
-        if (entry.run == set and entry.userdata == userdata) continue;
+        if ((entry.run == set or entry.run == logAction) and entry.userdata == userdata) continue;
         agent.actions[actions] = entry;
         actions += 1;
     }
@@ -98,7 +121,7 @@ pub fn detach(dev: *Dev, agent: *Agent) void {
 
     var queries: u8 = 0;
     for (agent.queries[0..agent.query_count]) |entry| {
-        if (entry.run == query and entry.userdata == userdata) continue;
+        if ((entry.run == query or entry.run == logQuery) and entry.userdata == userdata) continue;
         agent.queries[queries] = entry;
         queries += 1;
     }
@@ -115,7 +138,7 @@ fn owner(ctx: ?*anyopaque) *Dev {
 
 fn runCommand(ctx: ?*anyopaque, args: []const u8) !void {
     const item: *Binding = @ptrCast(@alignCast(ctx.?));
-    try item.command.invoke(args);
+    try item.command.invoke(item.command.context, args);
     item.dev.touch();
 }
 
@@ -167,17 +190,46 @@ fn query(ctx: ?*anyopaque, writer: *std.Io.Writer) !void {
     try overrides.write(&owner(ctx).registry, writer, .{ .format = .all });
 }
 
+const LogArgs = struct {
+    severity: ?[]const u8 = null,
+    category: ?[]const u8 = null,
+    search: ?[]const u8 = null,
+    after: ?u64 = null,
+    limit: ?u32 = null,
+};
+
+fn logAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !void {
+    const args = std.mem.trim(u8, raw, whitespace);
+    var scratch: [2048]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+    const parsed: LogArgs = if (args.len == 0) .{} else try std.json.parseFromSliceLeaky(LogArgs, fixed.allocator(), args, .{});
+    var filter: log_ring.Filter = .{ .search = parsed.search orelse "" };
+    if (parsed.severity) |name| {
+        const minimum = std.meta.stringToEnum(log_ring.Severity, name) orelse return error.InvalidSeverity;
+        filter.severities = log_ring.severity_all & ~((@as(u3, 1) << @intCast(@intFromEnum(minimum))) -% 1);
+    }
+    if (parsed.category) |name| filter.category = std.meta.stringToEnum(log_ring.Category, name) orelse return error.InvalidCategory;
+    try writer.writeAll("{\"ok\":true,\"log\":");
+    try owner(ctx).commands.ring.writeJson(filter, parsed.after orelse 0, @min(parsed.limit orelse 100, log_ring.capacity), writer);
+    try writer.writeAll("}");
+}
+
+fn logQuery(ctx: ?*anyopaque, writer: *std.Io.Writer) !void {
+    try owner(ctx).commands.ring.writeJson(.{}, 0, 50, writer);
+}
+
 test "devtools registers typed commands and tune operations with specs and stages live changes" {
     const Counter = struct {
-        var called: u32 = 0;
-        var touches: u32 = 0;
-        fn give(n: u32) void {
-            called = n;
+        called: u32 = 0,
+        touches: u32 = 0,
+        fn give(self: *@This(), n: u32) void {
+            self.called = n;
         }
-        fn mark() void {
-            touches += 1;
+        fn mark(self: *@This()) void {
+            self.touches += 1;
         }
     };
+    var counter: Counter = .{};
     var agent: Agent = .{};
     defer agent.deinit();
     var dev: Dev = .{};
@@ -189,14 +241,14 @@ test "devtools registers typed commands and tune operations with specs and stage
         pub const tune = .{ .density = .{ .max = 1 } };
     } = .{};
     try host.tune.register(&dev, "fog", &fog);
-    try dev.command("give_xp", Counter.give, .{ .doc = "Grant experience." });
-    dev.onTouch(Counter.mark);
+    try dev.command("give_xp", Counter.give, &counter, .{ .doc = "Grant experience." });
+    dev.onTouch(&counter, Counter.mark);
     try attach(&dev, &agent);
     const give = agent.findCommand("give_xp").?;
     try std.testing.expectEqualStrings("n", give.spec.?.args[0].name);
     try std.testing.expectEqualStrings("u32", give.spec.?.args[0].type);
     try give.run(give.userdata, "{\"n\":500}");
-    try std.testing.expectEqual(@as(u32, 500), Counter.called);
+    try std.testing.expectEqual(@as(u32, 500), counter.called);
     const tune_set = agent.findAction(set_name).?;
     try std.testing.expectEqual(@as(usize, 2), tune_set.spec.args.len);
     var scratch: [512]u8 = undefined;
@@ -206,7 +258,7 @@ test "devtools registers typed commands and tune operations with specs and stage
     try std.testing.expectEqual(@as(f32, 0.5), fog.density);
     dev.apply();
     try std.testing.expectEqual(@as(f32, 0.625), fog.density);
-    try std.testing.expectEqual(@as(u32, 2), Counter.touches);
+    try std.testing.expectEqual(@as(u32, 2), counter.touches);
 
     out.end = 0;
     try tune_set.run(tune_set.userdata, "fog.density 10", &out);
@@ -219,7 +271,7 @@ test "devtools registers typed commands and tune operations with specs and stage
     try std.testing.expectEqual(@as(u32, 1000), fog.count);
 
     out.end = 0;
-    const get = agent.queries[0];
+    const get = agent.queries[1];
     try std.testing.expect(get.spec != null);
     try get.run(get.userdata, &out);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"fog.density\"") != null);
@@ -228,14 +280,15 @@ test "devtools registers typed commands and tune operations with specs and stage
 
 test "detach removes every tune and game binding so the agent can be reused" {
     const Counter = struct {
-        fn give(_: u32) void {}
+        fn give(_: *@This(), _: u32) void {}
     };
+    var counter: Counter = .{};
     var agent: Agent = .{};
     defer agent.deinit();
     var dev: Dev = .{};
     try dev.init(std.testing.allocator, .{});
     defer dev.deinit();
-    try dev.command("give_xp", Counter.give, .{});
+    try dev.command("give_xp", Counter.give, &counter, .{});
     try attach(&dev, &agent);
     try std.testing.expect(agent.findCommand(save_name) != null);
     detach(&dev, &agent);
@@ -244,4 +297,38 @@ test "detach removes every tune and game binding so the agent can be reused" {
     try std.testing.expectEqual(0, agent.query_count);
     try attach(&dev, &agent);
     try std.testing.expect(agent.findCommand("give_xp") != null);
+}
+
+test "the log action and query return filtered entries" {
+    var agent: Agent = .{};
+    defer agent.deinit();
+    var dev: Dev = .{};
+    try dev.init(std.testing.allocator, .{});
+    defer dev.deinit();
+    try attach(&dev, &agent);
+    dev.logAs(.info, .game, "started");
+    dev.logAs(.warn, .tune, "clamped fog.density");
+    dev.logAs(.@"error", .cmd, "bad command");
+    const action = agent.findAction("log").?;
+    var scratch: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&scratch);
+    try action.run(action.userdata, "{\"severity\":\"warn\"}", &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"clamped fog.density\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"bad command\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"started\"") == null);
+    out.end = 0;
+    try action.run(action.userdata, "{\"category\":\"game\",\"search\":\"star\"}", &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"started\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "bad command") == null);
+    out.end = 0;
+    try std.testing.expectError(error.InvalidSeverity, action.run(action.userdata, "{\"severity\":\"loud\"}", &out));
+    out.end = 0;
+    var found = false;
+    for (agent.queries[0..agent.query_count]) |q| try std.testing.expect(!std.mem.eql(u8, q.name, "log"));
+    for (agent.queries) |q| if (std.mem.eql(u8, q.name, "log.recent")) {
+        try q.run(q.userdata, &out);
+        found = true;
+    };
+    try std.testing.expect(found);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"entries\"") != null);
 }

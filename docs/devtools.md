@@ -24,8 +24,8 @@ try game.dev.init(ctx.gpa, .{});
 errdefer if (ctx.dev == null) game.dev.deinit();
 game.dev.declareGroups(&.{"combat", "scene"});
 try gk.tune.register(&game.dev, "fog", &game.fog);
-try game.dev.command("give_xp", giveXp, .{ .doc = "Grant experience.", .args = &.{"n"} });
-game.dev.onTouch(markRunNonReplayable);
+try game.dev.command("give_xp", giveXp, &game, .{ .doc = "Grant experience.", .args = &.{"n"} });
+game.dev.onTouch(&game, markRunNonReplayable);
 try game.dev.attach(ctx);
 
 // In frame(), append the optional layer after the game's UI and post brackets.
@@ -42,7 +42,7 @@ asserts: call `dev.detach(ctx)` first (the host does both at shutdown), because 
 instance.
 
 The game reads its own settings directly. The host applies edits at the boundary before ticks. The registered
-pointers and callbacks must remain valid until the game quits. `onTouch` takes a `fn () void` and runs after a
+pointers and callbacks must remain valid until the game quits. `onTouch` takes a context pointer and a `fn (*T) void` and runs after a
 successful game command or a batch of edits that changed live settings. With agent control off, setup calls are
 no-ops and `frame` returns null.
 
@@ -64,36 +64,132 @@ live-control framing. The number of rows that fit depends on the encoded paths a
 `get`, `reset`, `save` and `help` are reserved, as are `tune.set`, `tune.reset` and `tune.save`; registering one is a
 compile error.
 
-## Panel and console
+## Shell and floating windows
 
-- **F1** toggles the docked panel. Search matches dotted paths and field docs. An asterisk marks a changed field.
-  **R** resets a row or its group. Use **Reset all** for the entire registry. Hover shows the field's documentation.
-  Tab moves through controls, number fields support keyboard steps and mouse scrubbing, and clicking a value opens
-  exact text entry. The colour swatch opens a numeric RGB or RGBA editor. Keyboard navigation goes to the panel
-  while a panel control has focus or the mouse is over the panel.
-- **Pause**, **Step tick** and **Speed** use the same clock as live agent control. The panel continues receiving
-  input with simulation paused. **Pause** interrupts an active live `step N` and leaves the game paused.
-  The live reply reports the ticks completed before the interruption.
-- **Backtick** opens the console. Use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`.
-  Use `save` to write the override file. Compound values use JSON arrays, colours use channels in 0–1, and enum
-  names can be bare or quoted.
-  **Tab** completes command names, tunable paths and enum values. **Up/Down** recalls command history. Scroll the log
-  to see earlier output. Games can add a line with `dev.log(bytes)` from the host thread.
+The dev tools draw as a thin shell (menu bar, toolbar, status bar) and four floating windows: **Tunables**,
+**Profiler**, **World** and **Console**. Each window is an instance of GabKit UI's `Window` control (see
+[ui-stack.md](ui-stack.md#window-floating-windows)): a title bar with the title, a collapse button and a close
+button, and a body the dev tools fill. Everything renders into one window-sized transparent target that the host
+composites over the game, so the game's own text engine and UI are unaffected.
+
+| Key | Action |
+|---|---|
+| **F1** | Show or hide everything: the strips and every open window; over the Console shown alone, close it |
+| **`** (backtick) | Open or close the Console window (a folded Console unfolds); with the shell closed it opens the Console alone over the game |
+| **Ctrl+S** | Save overrides (while the shell or the Console is visible) |
+| **Ctrl+F** | Open and raise the Tunables window and focus its search field |
+| **Esc** | Leave a text field; a Console opened alone over the game closes |
+| **Up/Down**, **Tab** | Console command history and completion |
+| **PageUp/PageDown**, wheel | Scroll the console log |
+
+**Windows.** Drag a window by its title bar (it starts after 5 px of movement, so a click does not move it). Resize
+it from any edge or corner (a few pixels each side of the frame line); it keeps a minimum size and stays inside the area
+between the menu bar and the status bar. The collapse button, or a double click on the title bar, folds a window to its
+title bar and unfolds it. The close button closes it; reopen it from the **View** menu. A press anywhere on a window
+raises it and marks it focused (a blue line on its title bar). The first-run layout puts Tunables at the right
+(340 px wide, the full height between the strips), the Console along the bottom (35% of the height, beside Tunables
+on a window at least 900 px wide, else under it) and leaves Profiler and World closed. Opened, the Profiler sits at the
+left, below Tunables' search row where it reaches under Tunables, 473 px tall so its whole content shows (less only
+where the canvas is shorter); on a short canvas it reaches over the Console. World sits past the Profiler's right edge
+when there is room, else below the Profiler, or below the Console's filter row when the room above the Console is too
+short. Profiler and World start in front of Tunables and the Console. At 960x640, 1920x1080, 540x1080 and 2560x1440 no
+window covers another's title bar or control row whichever of Profiler and World is in front, except the Profiler over
+the Console's title bar where both do not fit (960x640). The Console shown alone over the game is not opened in the
+layout, and showing, raising or folding it there does not rewrite the layout file. Until you move, resize or fold a
+window the layout follows the window size.
+
+- The **menu bar** has File (save, reset all, close), View (a check per window, Fade idle windows, Window opacity,
+  Reset layout), Tools (pause, step, speed, capture, clear log) and Help (hotkeys). **Window opacity** steps the
+  focused window (every window when none has the focus) through 100, 85, 70 and 55%; **Fade idle windows** dims every
+  window the pointer is not over to 55% of its opacity.
+- The **toolbar** stays a strip: play or pause, step one frame, speed, the quality tier dropdown (Auto, Low, Medium,
+  High), profile capture, save, a button for the Console window, and the build slot at the right.
+- **Tunables** keeps search over paths and docs, `*` and a reset button on changed rows, per-group reset, exact entry
+  and colour editors. **World** is an empty placeholder for the scene hierarchy. **Profiler** needs `-Dprofiler`; it
+  does not open without it. Its frame-time graph and thread timeline are pooled sprites in its own body (one bar per
+  history sample, one per timeline event up to the profiler's 512), so they clip to the window and a window in front
+  covers them like any other content. Following the latest frame, they redraw for a newer frame at most four times a
+  second of real time; a pin, a hover, a control or a resize redraws them at once, and a pinned frame costs nothing
+  while nothing changes.
+- The **status bar** shows frames per second, frame time, Work, Wait and GPU milliseconds and allocations of the latest
+  profiler frame (when built with `-Dprofiler`; Work, Wait and `GPU~` as in the [Profiler window](#profiler-window)), the
+  last panel message, and the hotkeys. It refreshes four times a second of host `dt`. With `-Dprofiler`, frames per second and frame time average the profiler's measured frame times since the
+  last refresh; without it they come from the host's frame `dt`, which under a fixed step is the tick.
+- The **Console** window holds the log and the prompt; see below.
+
+**Layout file.** Every window's rectangle, folded state, stacking order, visibility and opacity, the idle fade and
+whether you arranged the layout persist in `devtools-windows.json`, next to the overrides file (the overrides file
+itself stays tunables-only). The file is a version-2 JSON object, `{"version":2,"customized":true,"idle_fade":1,
+"windows":[{"name":"tunables","x":620,"y":52,"w":340,"h":566,"collapsed":false,"z":1,"visible":true,"opacity":1},...]}`;
+unknown windows and fields are skipped and out-of-range values clamp to the window. Up to 4 KiB is read; a file that is
+larger, not a version-2 layout or has more than 16 windows leaves the defaults in place and logs one warning, as does a
+read error other than a missing file. Such a file is kept: window changes do not overwrite it until you pick
+**View > Reset layout** or save (Ctrl+S). Docking will bring version 3, which
+must read version-2 files as all-floating layouts. It is written atomically when a
+drag or resize ends or a window opens, closes, folds or comes to the front, and read once at the first boundary. A saved
+Profiler that is open in a build without `-Dprofiler` opens closed. The previous dock's `devtools-layout.json` is
+ignored; delete it.
+
+**Input rules.** The shell draws over the game, and the game is always fullscreen: it never resizes or letterboxes for
+the strips or the windows. A press goes to the topmost window under the pointer (the whole rectangle, however
+transparent the window is: at 30% opacity a press inside still goes to the window, and only presses outside every window
+rectangle reach the game), else to a strip, else to the game. A press on the game blurs the windows and the shell's
+fields. Keyboard events go to the dev UI only while a control has the keyboard focus (a text field, a list, a slider)
+or a menu is open, like ImGui: a focused window with no focused field leaves the arrows, Space, Enter and Esc to the
+game, whatever the pointer hovers. The wheel and hover follow the same rectangles. F1, the backtick and
+F3 stay editor keys whatever has focus.
+
+**Quality and build slots.** `dev.onQuality(context, callback)` (the context pointer first, then `fn (@TypeOf(context), u8) void`)
+is called on the host thread when the toolbar's dropdown changes to a different tier (0 Auto, 1 Low, 2 Medium, 3 High);
+`dev.quality_tier` holds the current value, and a game that changes the tier itself calls `dev.setQuality(tier)`, which
+clamps it to that range and notifies the callback only for a real change. `dev.setBuildStatus(number, state, detail)` fills the build slot at the right of
+the toolbar: `.none` shows "no dev build" (dim), `.building` "build N running", `.ok` "build N ok", `.failed`
+"build N failed: detail" in red, where `detail` (at most 48 bytes, for example `file:line`) is shown only for a failure.
+
+- **Pause**, **Step** and **Speed** use the same clock as live agent control. The panel keeps receiving input with
+  the simulation paused. **Pause** interrupts an active live `step N` and leaves the game paused. The live reply reports
+  the ticks completed before the interruption.
+- In the console, use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`. Use `save` to write the
+  override file. Compound values use JSON arrays, colours use channels in 0-1, and enum names can be bare or quoted.
 - Typed commands accept positional arguments, for example `give_xp 500`, or a JSON object. Zig reflects parameter
   types. Use `.args` for names in JSON and help. The default name for a single parameter is `n`, and multiple
   parameters use `arg1`, `arg2` and so on. The only pointer type accepted in an argument is `[]const u8`. Its bytes are valid only during the
   callback. Copy the bytes if the game needs to retain them. Arguments containing whitespace use JSON quotes.
   A returned error is shown in the console or in the agent reply.
 
-The host reserves override storage at attachment. It creates the editkit surface, text atlas and capacity-sized
-panel buffers on the first open and reuses them on later opens. The grid recycles the visible widgets. Value changes
-update the affected properties, and a search or new registration rebuilds the list. The composite layer can go over
-a game that uses its own UI text engine.
-If creating or updating the surface fails, the host logs the error once and disables the overlay for the rest of the run.
+### Console log
+
+The log is a fixed ring of 256 entries (`logs.Ring`, no allocation after attachment). Each entry has a time (SDL ticks,
+shown as `mm:ss.mmm`), a severity (`info`, `warn`, `error`), a category (`tune`, `cmd`, `agent`, `game`, `engine`,
+`build`) and up to 192 bytes of text. An identical line (same severity, category and text) right after the newest entry
+raises its count (`x3`) instead of adding a row. The Console's header has severity toggles with counts, a category
+dropdown and a search field (it matches the text and the category name); errors are red and warnings amber. The
+Console window's close button, the backtick or the **Console** entry in the View menu hides it, and Esc in the prompt
+leaves the prompt.
+
+```zig
+dev.log("loaded level 3");                       // info, category game
+dev.logAs(.warn, .engine, "texture atlas 87% full");
+dev.setBuildStatus(41, .failed, "src/waves.zig:42");
+```
+
+`dev.log` and `dev.logAs` run on the host thread. The built-ins log their own results under `tune`, `cmd` and `agent`.
+Lines from other threads go through a small lock-protected inbox that the host thread drains at the frame boundary.
+`std.log` is captured by `host.agent.logFn`: a game opts in with
+`pub const std_options: std.Options = .{ .logFn = host.agent.logFn };`. Scopes `tune`, `agent` and `build` map to those
+categories, other scopes to `game` (default) or `engine`; `err` and `warn` levels map to error and warning. Agents read
+the same entries with the `log` action and the `log.recent` query, see
+[agent control](formats/agent-control.md#dev-tools-log-action-and-logrecent-query).
+
+The host reserves override storage at attachment. It creates the UI surface, text atlas and capacity-sized buffers
+on the first open and reuses them on later opens, so opening, closing and drawing allocate nothing per frame (the
+profiler's allocation counter stays at zero with the shell and the windows open). The grid recycles the visible
+widgets. If creating or updating the surface fails, the host logs the error once and disables the overlay for the rest
+of the run.
 
 ## Overrides
 
-**Ctrl+S** or **Save** atomically writes a flat JSON object (format v1) to `tune/overrides.json`. For registered
+**Ctrl+S** or **Save** (toolbar, Tunables tab or File menu) atomically writes a flat JSON object (format v1) to `tune/overrides.json`. For registered
 paths it writes current non-default values and removes paths at their defaults. It carries forward every unregistered
 member from the existing file, preserving the spelling of its key, its value, and the order among those members.
 Save uses compact JSON if the pretty form would exceed 64 KiB. A malformed file returns `InvalidOverrides`. An
@@ -154,11 +250,16 @@ via the same `Agent.Spec` as the scene editor. `set` maps to `tune.set`, which a
 .{ .call = .{ .name = "tune.set", .args = "fog.density 0.6" } }
 ```
 
-## Profiler tab
+## Profiler window
 
-Open **Profiler** to view recent frame times. Click a column to pin its frame, or select **Follow latest** to
+Open the **Profiler** window (View menu) to view recent frame times. While another window covers the plotted graph or
+the thread timeline the plot is not drawn, because it draws above the UI layer. Click a column to pin its frame, or select **Follow latest** to
 resume following the newest one. The selected frame shows a per-thread timeline, a table ordered by exclusive zone
-time, render counters, memory allocation activity and the submit-to-fence GPU estimate. Hover a timeline zone for
+time, render counters, memory allocation activity and the submit-to-fence GPU estimate (`GPU~`). The headline shows the frame's
+delivered time (the next frame's `frame_ns`; the newest frame shows its callback span, marked `(span)`), then, in milliseconds,
+**Work** (CPU time without the wait; it includes FENCE, the GPU-sync and slot-reuse fence waits) and **Wait** (time blocked in
+the swapchain acquire or the presenting submit: vsync, compositor or GPU back-pressure, zone `host.present.wait`); the wait is
+idle time, so the table leaves it out. Read `GPU~` next to Wait to tell a GPU-bound frame from an idle one. Hover a timeline zone for
 its name and duration. Scroll the timeline if there are more lanes than fit.
 
 The spike threshold controls the line on the chart, **Arm spike** and **Pause on spike**. **Capture 120** writes a
@@ -185,7 +286,15 @@ The spike threshold controls the line on the chart, **Arm spike** and **Pause on
 
 From `host/`, use `zig build test-devtools` for reflection, overrides, typed commands, registry specs, built-ins and
 the warm allocation check. `zig build horde-devtools -- --check` drives the real app callbacks using a startup file,
-console input and agent commands. It checks saving and hot reload, opens and closes both surfaces, pins a profiler
-frame, and verifies a 120-frame panel capture with `gk-prof summary`. It writes `artifacts/dt1/panel.png`,
-`console.png` and `profiler.png`. `zig build horde-devtools-bin`
+console input and agent commands. It checks saving and hot reload, opens and closes both surfaces, drags a window by its
+title bar and resizes it from an edge, folds and unfolds one, closes one with its button and reopens it with Ctrl+F,
+checks that a press inside a semi-transparent window never reaches the game while one beside it does, opens the
+Profiler from hidden and checks that its frame is drawn at its state rectangle, pins a profiler frame, verifies a
+120-frame panel capture with `gk-prof summary`, and closes the Profiler with its visible close button. It writes `artifacts/dt1/panel.png`,
+`console.png`, `folded.png`, `translucent.png` and `profiler.png`, checks that keyboard focus leaves the Tunables search
+when you press on the game or close the window, and fails when the profiler's busiest-frame allocation count with the
+shell or the windows open (also during the drag and resize, and with the Profiler's pooled plots drawing) exceeds the closed one (measured after a 90-frame warm-up,
+where the game allocates nothing; a missing profiler fails the check).
+`zig build horde-devtools -- --check --devtools-shots 1920x1080` writes the shell and
+window screenshots at that window size to `artifacts/devui` and makes the same allocation check. `zig build horde-devtools-bin`
 installs the Debug executable for `--gk-listen` sessions.

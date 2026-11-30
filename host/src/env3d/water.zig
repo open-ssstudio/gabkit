@@ -355,7 +355,7 @@ pub const WaterEffect = struct {
         w.listened_owner = null;
     }
 
-    fn notifyFormats(owner: *anyopaque, p: *const gpu.hook.FormatChange) anyerror!void {
+    fn notifyFormats(owner: *anyopaque, p: *const gpu.hook.FormatChange) gpu.hook.Error!void {
         try ensure(owner, &.{ .device = p.device, .formats = p.formats });
     }
 
@@ -373,21 +373,21 @@ pub const WaterEffect = struct {
         return count;
     }
 
-    fn ensure(owner: *anyopaque, p: *const scene.EnsureParams) anyerror!void {
+    fn ensure(owner: *anyopaque, p: *const scene.EnsureParams) gpu.hook.Error!void {
         const w: *WaterEffect = @ptrCast(@alignCast(owner));
         if (w.drawer == null) return;
         const device = p.device;
-        if (w.drawer.?.device.handle != device.handle) return error.WaterWrongDrawer;
-        if (w.map == null) try w.prepareState(device);
+        if (w.drawer.?.device.handle != device.handle) return error.EffectUnavailable;
+        if (w.map == null) w.prepareState(device) catch |err| return gpu.hook.narrow(err);
         for (&w.surfaces, p.formats) |*set, format| {
             if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or set.format == format) continue;
-            const plain = try buildSurface(device, format, false);
+            const plain = buildSurface(device, format, false) catch |err| return gpu.hook.narrow(err);
             errdefer sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, plain);
-            const fogged = try buildSurface(device, format, true);
+            const fogged = buildSurface(device, format, true) catch |err| return gpu.hook.narrow(err);
             set.release(device);
             set.* = .{ .format = format, .pipes = .{ plain, fogged } };
         }
-        try w.reflections.ensure(p, shaders.water_reflect, 5, 1, &.{ gpu.hook.slot_rgba8, gpu.hook.slot_swapchain, gpu.hook.slot_hdr });
+        w.reflections.ensure(p, shaders.water_reflect, 5, 1, &.{ gpu.hook.slot_rgba8, gpu.hook.slot_swapchain, gpu.hook.slot_hdr }) catch |err| return gpu.hook.narrow(err);
     }
 
     fn prepareState(w: *WaterEffect, device: scene.Device) !void {
@@ -417,20 +417,20 @@ pub const WaterEffect = struct {
         return .{ .external = .{ .owner = w, .vtable = &layer_vtable } };
     }
 
-    fn reserveUnused(_: *anyopaque) anyerror!void {}
-    fn externalDraw(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: *sdl.SDL_GPURenderPass, _: u5, _: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+    fn reserveUnused(_: *anyopaque) gpu.hook.Error!void {}
+    fn externalDraw(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: *sdl.SDL_GPURenderPass, _: u5, _: sdl.SDL_GPUTextureFormat) gpu.hook.Error!u32 {
         return 0;
     }
 
-    fn reserveFrame(owner: *anyopaque, drawer: *const gpu.Drawer, slot: usize) anyerror!void {
+    fn reserveFrame(owner: *anyopaque, drawer: *const gpu.Drawer, slot: usize) gpu.hook.Error!void {
         const w: *WaterEffect = @ptrCast(@alignCast(owner));
         w.encoded = .{};
-        if (w.drawer != drawer) return error.WaterWrongDrawer;
+        if (w.drawer != drawer) return error.EffectUnavailable;
         if (!w.mapped or w.map == null) return;
         w.frame_slot = slot;
         if (w.dirty) {
             const upload = w.uploads[slot];
-            const raw = sdl.SDL_MapGPUTransferBuffer(drawer.device.handle, upload, false) orelse return error.WaterMapTransfer;
+            const raw = sdl.SDL_MapGPUTransferBuffer(drawer.device.handle, upload, false) orelse return error.TransferMap;
             @memcpy(@as([*]u8, @ptrCast(raw))[0..map_bytes], std.mem.sliceAsBytes(w.pixels));
             sdl.SDL_UnmapGPUTransferBuffer(drawer.device.handle, upload);
         }
@@ -441,17 +441,17 @@ pub const WaterEffect = struct {
             const r = &w.ripples.?;
             r.begin(w.frame_steps);
             w.addRain(r);
-            try r.stage(slot);
+            r.stage(slot) catch |err| return gpu.hook.narrow(err);
         }
     }
 
-    fn encodeStep(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, _: u32) anyerror!void {
+    fn encodeStep(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, _: u32) gpu.hook.Error!void {
         const w: *WaterEffect = @ptrCast(@alignCast(owner));
         w.encoded = .{ .has_layer = true };
         const map = w.map orelse return;
         if (!w.mapped) return;
         if (w.dirty) {
-            const copy = sdl.SDL_BeginGPUCopyPass(cmd) orelse return error.WaterMapCopy;
+            const copy = sdl.SDL_BeginGPUCopyPass(cmd) orelse return error.GpuCommand;
             sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = w.uploads[w.frame_slot] }, &.{
                 .texture = map,
                 .w = map_side,
@@ -461,7 +461,7 @@ pub const WaterEffect = struct {
             sdl.SDL_EndGPUCopyPass(copy);
         }
         w.encoded.map = w.dirty or w.uploaded;
-        if (w.frame_steps != 0) try w.ripples.?.record(cmd, w.frame_slot, map, w.rect);
+        if (w.frame_steps != 0) w.ripples.?.record(cmd, w.frame_slot, map, w.rect) catch |err| return gpu.hook.narrow(err);
     }
 
     fn finishFrame(owner: *anyopaque, submitted: bool) void {
@@ -498,7 +498,7 @@ pub const WaterEffect = struct {
         return .{ .owner = w, .settings = settings, .tag = surface_vtable.tag, .vtable = &surface_vtable };
     }
 
-    fn acceptSurface(owner: *anyopaque, settings: *const anyopaque, p: *const scene.SceneParams, out: scene.PayloadWriter) anyerror!?scene.Needs {
+    fn acceptSurface(owner: *anyopaque, settings: *const anyopaque, p: *const scene.SceneParams, out: scene.PayloadWriter) gpu.hook.AcceptError!?scene.Needs {
         const w: *WaterEffect = @ptrCast(@alignCast(owner));
         const drawer = w.drawer orelse return null;
         if (!w.mapped or drawer.postConfig().quality == .off) return null;
@@ -577,7 +577,7 @@ pub const WaterEffect = struct {
         return .{ .owner = w, .settings = settings, .tag = reflection_vtable.tag, .vtable = &reflection_vtable, .stage = .hdr_scene };
     }
 
-    fn acceptReflection(owner: *anyopaque, settings: *const anyopaque, p: *const post.AcceptParams, out: post.PayloadWriter) anyerror!bool {
+    fn acceptReflection(owner: *anyopaque, settings: *const anyopaque, p: *const post.AcceptParams, out: post.PayloadWriter) gpu.hook.AcceptError!bool {
         const w: *WaterEffect = @ptrCast(@alignCast(owner));
         const drawer = w.drawer orelse return false;
         if (!w.mapped) return false;

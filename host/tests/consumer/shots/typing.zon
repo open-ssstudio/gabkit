@@ -1,0 +1,9 @@
+.{
+    .steps = .{
+        .{ .wait_frames = 30 },
+        .{ .tap = .{ .x = 270, .y = 950 } },
+        .{ .wait_frames = 5 },
+        .{ .shot = "typing.png" },
+        .quit,
+    },
+}

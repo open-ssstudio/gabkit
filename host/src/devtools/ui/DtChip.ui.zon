@@ -1,0 +1,30 @@
+// A severity filter: an icon and a count, on while the severity is shown.
+.{
+    .kind = .component,
+    .name = "DtChip",
+    .root = .{
+        .name = "DtChip",
+        .size = .{ .w = 54, .h = 20 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "line" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "raised" } },
+            .{ .name = "Icon", .size = .{ .w = 16, .h = 16 }, .offset = .{ 4, 2 }, .sprite = .{ .tex = "icons.png", .region = .{ 0, 0, 16, 16 }, .tint = "info" } },
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -24 }, .h = .{ .percent = 100 } }, .offset = .{ 22, 0 }, .text = .{ .style = "small", .str = "0", .halign = .center, .valign = .center, .wrap = .none, .tint = "text" } },
+        },
+    },
+    .behaviors = .{"toggle"},
+    .states = .{
+        .toggle = .{
+            .enabled_off = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "bg" }, .{ "Icon", .alpha, 90 }, .{ "Label", .tint, "faint" } },
+            .enabled_on = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "raised" }, .{ "Icon", .alpha, 255 }, .{ "Label", .tint, "text" } },
+            .highlighted_off = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "hover" }, .{ "Icon", .alpha, 160 }, .{ "Label", .tint, "dim" } },
+            .highlighted_on = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "hover" }, .{ "Icon", .alpha, 255 }, .{ "Label", .tint, "text" } },
+            .pushed_off = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "press" }, .{ "Icon", .alpha, 160 }, .{ "Label", .tint, "dim" } },
+            .pushed_on = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "press" }, .{ "Icon", .alpha, 255 }, .{ "Label", .tint, "text" } },
+            .disabled_off = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "bg" }, .{ "Icon", .alpha, 60 }, .{ "Label", .tint, "faint" } },
+            .disabled_on = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "bg" }, .{ "Icon", .alpha, 100 }, .{ "Label", .tint, "faint" } },
+            .focused_off = .{ .{ "Frame", .tint, "accent" }, .{ "Bg", .tint, "bg" }, .{ "Icon", .alpha, 90 }, .{ "Label", .tint, "faint" } },
+            .focused_on = .{ .{ "Frame", .tint, "accent" }, .{ "Bg", .tint, "raised" }, .{ "Icon", .alpha, 255 }, .{ "Label", .tint, "text" } },
+        },
+    },
+}

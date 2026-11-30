@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) void {
     if (ui.import_table.get("gk_ui_text_api").? != text.import_table.get("gk_ui_text_api").?)
         @panic("gk_ui and gk_ui_text must share the consumer's text API module");
     const game = mobileGame(b, dep, target, optimize);
+    var desktop_exe: ?*std.Build.Step.Compile = null;
     if (target.result.abi.isAndroid()) {
         const lib = host.addMobileApp(b, host_module, game);
         lib.root_module.strip = b.option(bool, "cross-strip", "Strip the Android library") orelse lib.root_module.strip;
@@ -37,6 +38,7 @@ pub fn build(b: *std.Build) void {
             exe.use_llvm = true;
         }
         b.installArtifact(exe);
+        desktop_exe = exe;
     }
 
     // A consumer-owned sprite material (docs/host.md "Custom materials"): `materials/stripes.frag` is compiled by
@@ -60,8 +62,9 @@ pub fn build(b: *std.Build) void {
         material_check.use_lld = true;
         material_check.use_llvm = true;
     }
-    // `gk_env3d` is an optional module of the host package: one file that imports it through the dependency proves a consumer that pulls the package
-    // by URL or git (only `.paths` of build.zig.zon arrive) still gets it. Built with the consumer, never run.
+    // `gk_env3d` is an optional module of the host package: one file that imports it through the dependency proves a consumer gets it
+    // from the package's `.paths`. This fixture uses a checkout path; the fetched-tarball route is `zig build test-package` in the
+    // GabKit root (scripts/package.py, templates/minimal). Built with the consumer, never run.
     if (!target.result.abi.isAndroid()) {
         const env3d_check = b.addExecutable(.{ .name = "env3d-check", .root_module = b.createModule(.{
             .root_source_file = b.path("src/env3d_check.zig"),
@@ -79,6 +82,17 @@ pub fn build(b: *std.Build) void {
         const run_check = b.addRunArtifact(material_check);
         b.step("material-check", "Register and draw the consumer's own custom sprite material (needs a GPU; skips without one)").dependOn(&run_check.step);
     }
+
+    // Visual regression gate (docs/shot-gate.md): `check-shots` renders the scenes headless and compares them with `shots/approved`.
+    if (desktop_exe) |exe| _ = host.addShotGate(b, dep, .{
+        .exe = exe,
+        .scenes = &.{
+            .{ .name = "title", .script = b.path("shots/title.zon") },
+            .{ .name = "typing", .script = b.path("shots/typing.zon") },
+        },
+        // The consumer reads fixture/message.txt through the host's asset root, which is beside the executable.
+        .assets = &.{.{ .source = b.path("assets/fixture/message.txt"), .dest = "fixture/message.txt" }},
+    });
 
     const apk = host.addAndroidApk(b, dep, .{
         .optimize = optimize,
@@ -117,7 +131,7 @@ pub fn build(b: *std.Build) void {
         .lock_dir = "sdk/lock",
     };
     // Test ids, keys and the license-tester account setup are in docs/host.md "Owner steps"; nothing real lives in the repo.
-    const demo_options = host.storeDemoOptions(b, sdk_id);
+    const demo_options = host.examples.storeDemoOptions(b, sdk_id);
     sdk_game_options = demo_options;
     const sdk_app = host.addAndroidApp(b, dep, .{
         .optimize = optimize,
@@ -253,7 +267,7 @@ fn apkGame(
 
 var sdk_game_options: ?*std.Build.Module = null;
 
-/// The SDK variant's game: the store, ads and identity demo with the build's ids (`host.storeDemoOptions`).
+/// The SDK variant's game: the store, ads and identity demo with the build's ids (`host.examples.storeDemoOptions`).
 fn sdkGame(
     b: *std.Build,
     dep: *std.Build.Dependency,

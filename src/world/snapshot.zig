@@ -7,7 +7,9 @@ const schema = @import("schema.zig");
 const memory = @import("memory.zig");
 
 pub const Report = schema.Report;
-pub const format_version: u32 = 1;
+/// v2 marks non-exhaustive enums in the type signature (`_`). No v1 saves shipped, so v1 is not migrated: a v1
+/// image is `BadImage`.
+pub const format_version: u32 = 2;
 pub const magic: [4]u8 = "GKWI".*;
 
 pub const State = struct {
@@ -21,6 +23,21 @@ pub const Options = struct {
     /// Plugin states stored in the image beside the World (E2); an engine plugin's state is one entry.
     states: []const State = &.{},
 };
+
+pub const RestoreOptions = struct {
+    /// The restore budget: the most bytes the runtime-capacity containers read from the image may hold, summed over
+    /// all of them (rows plus per-slot bookkeeping, at the saved capacity each is restored to). Each is charged before
+    /// it is allocated; storage started like the live World for a container the image lacks is not charged. Capacity
+    /// is image state, so a damaged image could otherwise ask for any size; past the budget a restore fails with
+    /// `RestoreBudgetExceeded` and changes nothing. The default is 512 MiB; a mobile game should set one near its
+    /// real need, since a tiny damaged image can make a restore allocate close to the budget before it is refused.
+    max_container_bytes: usize = codec.default_max_container_bytes,
+    /// The largest type section (layout signature text) accepted. Parsing allocates outside the restore budget, about
+    /// 50 times the text, so a larger section is `BadImage` before it is parsed. Real signatures are kilobytes.
+    max_type_bytes: usize = default_max_type_bytes,
+};
+
+pub const default_max_type_bytes: usize = 1 << 20;
 
 pub const Info = struct {
     gabkit_build: u64,
@@ -129,11 +146,21 @@ fn parseSections(image: []const u8) RestoreError!Sections {
     var r: codec.Reader = .{ .data = image };
     if (!std.mem.eql(u8, try r.bytes(4), &magic)) return error.BadImage;
     var hr: codec.Reader = .{ .data = try section(&r) };
-    if (try hr.r32() != format_version) return error.UnsupportedVersion;
+    const version = try hr.r32();
+    if (version == 1) return error.BadImage; // the v1 signature cannot mark non-exhaustive enums
+    if (version != format_version) return error.UnsupportedVersion;
     var info: Info = .{ .gabkit_build = try hr.int(u64), .game_build = try hr.int(u64), .states = &.{} };
     const type_text = try section(&r);
     const world_bytes = try section(&r);
     info.states = try section(&r);
+    if (r.remaining() != 0) return error.BadImage;
+    // The state section must be exactly its entries: a count that runs short or long is damage.
+    var sr: codec.Reader = .{ .data = info.states };
+    for (0..try sr.r32()) |_| {
+        _ = try sr.bytes(try sr.r32());
+        _ = try sr.bytes(try sr.r32());
+    }
+    if (sr.remaining() != 0) return error.BadImage;
     return .{ .info = info, .type_text = type_text, .world_bytes = world_bytes };
 }
 
@@ -143,16 +170,24 @@ pub fn inspect(image: []const u8) RestoreError!Info {
     return (try parseSections(image)).info;
 }
 
-/// Restore `image` into `world`. A fresh World is built on the side and swapped in only on success, so a failed
-/// restore leaves `world` untouched; `report` lists what migration changed, and names the field that failed.
-/// Runtime-capacity containers are allocated from `gpa`: each keeps the capacity of the live container (grown when
-/// the image uses more slots), and the old storage is released on success.
+/// Restore `image` into `world` with the default options (see `restoreWith`).
 pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report: *Report) RestoreError!Info {
+    return restoreWith(gpa, image, world, report, .{});
+}
+
+/// Restore `image` into `world`. A fresh World is built on the side and swapped in only on success, so a failed
+/// restore (including `OutOfMemory`) leaves `world` untouched; `report` lists what migration changed, and names the
+/// field that failed. Runtime-capacity containers in the image are allocated from `gpa` at exactly the capacity the
+/// image saved, so a restored or rewound run replays the saved one (call `resize` afterwards for more room); those
+/// the image lacks are started like the live World's. The image's containers are bounded by
+/// `opts.max_container_bytes`, its type section by `opts.max_type_bytes`. The old storage is released on success.
+pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, report: *Report, opts: RestoreOptions) RestoreError!Info {
     const World = worldType(@TypeOf(world));
     comptime registry.validate(World);
     report.* = .{};
 
     const sec = try parseSections(image);
+    if (sec.type_text.len > opts.max_type_bytes) return error.BadImage;
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -165,13 +200,14 @@ pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report
     defer if (!ok) memory.releaseRuntime(gpa, scratch);
     try memory.startLike(gpa, scratch, world);
 
-    var ctx: codec.Ctx = .{ .gpa = gpa, .report = report };
+    var ctx: codec.Ctx = .{ .gpa = gpa, .report = report, .budget = opts.max_container_bytes };
     var wr: codec.Reader = .{ .data = sec.world_bytes };
     try codec.convertInto(World, root, &wr, &ctx, scratch, comptime registry.shortName(@typeName(World)));
     if (wr.remaining() != 0) return error.BadImage;
 
     memory.releaseRuntime(gpa, world);
-    world.* = scratch.*;
+    // A byte copy, not `world.* = scratch.*`: a Debug build copies an aggregate through a World-sized stack temporary.
+    @memcpy(std.mem.asBytes(world), std.mem.asBytes(scratch));
     ok = true;
     return sec.info;
 }

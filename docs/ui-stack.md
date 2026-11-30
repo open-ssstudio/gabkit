@@ -79,14 +79,20 @@ for snkrx's C# parity reference and are removed when snkrx deletes its C# game. 
 
 ### Bake from a dependent build
 
-Declare the GabKit `ui/` package in `build.zig.zon` as `gabkit_ui`. In the game's `build.zig`, pass the
-target-configured dependency to the build helper. The tools run for the build machine, and the
-bindings module imports the game's target-configured `gk_ui`.
+A game that fetched the release tarball (`scripts/package.py`) has one dependency, `gabkit_host`, and reaches the UI
+package through it: `@import("gabkit_host").gabkit_ui_build` is the build helper module and
+`dep.builder.dependency("gabkit_ui", ...)` is the target-configured package (a checkout consumer may instead declare
+`gabkit_ui` as a path dependency and `@import("gabkit_ui")`). In the game's `build.zig`, pass the target-configured
+dependency to the build helper. The tools run for the build machine, and the bindings module imports the game's
+target-configured `gk_ui`. `addAssets` with a `.ui_bake` input is not available to a tarball consumer until the
+prebuilt tools exist (R8 of the 0.1.0 plan): `ui/build.zig` builds `ui-bake` only when it is the root package.
 
 ```zig
-const ui_build = @import("gabkit_ui");
+const host = @import("gabkit_host");
+const ui_build = host.gabkit_ui_build;
 // Inside build(), with the game's target, optimize, and module.
-const dep = b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize });
+const gk = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
+const dep = gk.builder.dependency("gabkit_ui", .{ .target = target, .optimize = optimize });
 const baked = ui_build.addUiBake(b, dep, .{
     .project = b.path("art"),
     .out_name = "game.uib",
@@ -775,7 +781,8 @@ One engine for all text, every script, English included. The U3 [text implementa
   collapses the first pane (the second for a fixed second pane) and brings it back, and `split_changed` reports the
   first pane's size. Minimum sizes that together exceed the space are scaled down in proportion, so the panes never
   overflow. A mirrored (RTL) row drags and steps the right way round. Splitters nest by putting one into a pane;
-  `rebind` keeps the ratio. No docking (panes cannot be dragged out, tabbed or floated). **Colour picker** (`color.zig`): a `color_picker` node with a saturation and value
+  `rebind` keeps the ratio. No docking in splitters (panes cannot be dragged out or tabbed; floating panes are the Window control, see [Window: floating windows](#window-floating-windows)).
+ **Colour picker** (`color.zig`): a `color_picker` node with a saturation and value
   square (`Sv`), a hue strip, an optional alpha strip, number fields `R`, `G`, `B`, `A`, swatches `New` and `Old`, a
   hex field (the caller's `TextInput`, fed with `colorHex` and `setColorHex`) and a palette row (`setPalette`, the
   colours come from the caller). The square is two static gradients over a tinted base (white to transparent
@@ -867,6 +874,48 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Effects:** drive paint transforms, including runtime rotation, with the P7 pooled spring bank and
   screen offsets with shake.
   See [presentation policy](port-catalog.md#d2d7-core-runtime-services-policy-cores-only).
+
+### Window: floating windows
+
+**Window** (`ui/src/controls/window.zig`, kit part `EkWindow.ui.zon`) is a floating, ImGui-style window, one control
+for every tool panel. `window.Set` holds the logic for up to 16 windows by name (`Config{name, title, min_w, min_h,
+resizable, fade, state}`), separate from the nodes. `Set.init(buffer, configs)` returns `error.TooManyWindows` when the
+configs outnumber the buffer or `max_windows`.
+
+- **Binding.** `bind(screen, i, frame)` ties a window to its frame node and reads the skin from the template: the bar
+  height, the border (the body's inset) and the close and collapse buttons' offsets from the frame's top-right corner,
+  so a template with other sizes needs no code change (`error.InvalidSkin` for a template that does not lay out). The
+  read shows a hidden body (a folded window) and every hidden ancestor of the frame (a closed shell) for its layout and
+  hides them again, an error included. A
+  template that declares a `fold` state category with `expanded` and `collapsed` gets it set on folding, which is how
+  `EkWindow` swaps its chevron; one without it simply has no folded look.
+- **Applying.** `apply(screen)` writes the frame rectangle, opacity, visibility, focus mark, fold state and body
+  visibility, only what changed, so nothing allocates per frame. A hidden window writes only its visibility; showing it
+  writes everything, so a window opened from hidden lands at its state rectangle. Opacity and the idle fade are the
+  frame's paint tint alpha (the template's root is `.dynamic = .{ .color = true }`), which multiplies every sprite and
+  glyph in the window.
+- **Input.** Title-bar buttons are ordinary `Controls` buttons (`partOfNode` maps their nodes back). The body is a
+  `.mount = "Body"` slot the caller fills. `press`, `move`, `release` and `cancel` take pointer events: a title-bar drag
+  starts after a 5 px slop (a click does not move the window) and `pointerCancel` ends it, all eight edges and corners
+  resize down to the minimum size, and the rectangle is clamped to `setBounds(...)`. `at(x, y)` is the rect-limited
+  hit test and returns the topmost open window under the point, whatever its opacity, as `Hit{window, part, edge}`
+  (`Part`: body, title, collapse, close, edge): a window at 30% opacity still takes the presses inside its rectangle,
+  and only presses outside every window rectangle go through. A press raises and focuses the window (`raise`, `focus`,
+  `blur`); a title double click or `toggleCollapse` folds it to the title bar with a short ease (`step(dt)`,
+  `settling`); `setOpacity` and `setIdleFade` fade it.
+- **Transient windows.** `setTransient(i, true)` shows a window without opening it in the saved layout (a console
+  shown alone over a game); `open(i)` is true for a visible or transient window, and the saved `visible` is untouched.
+  Raising or folding a transient window does not mark the layout dirty.
+- **Order and layout.** Z-order is the sibling order (`Tree.moveNode` and `Screen.moveNode` reorder authored
+  siblings). `State{rect, collapsed, z, visible, opacity}` is the serialisable part: `write(w)` and `parse(bytes)` read
+  and write a name-keyed JSON array (clamped, unknown windows skipped, version 2; a file is at most
+  `Set.max_file_bytes`, 4 KiB, and lists at most `max_windows` windows). `parse` returns `error.NotALayout` for bytes it
+  does not take and `error.OutOfMemory` when its fixed scratch runs out, and changes nothing either way.
+  `resetLayout(defaults)` restores a layout; a default `State.z` above zero sets the stacking order. The control does no file I/O; the host
+  writes the file atomically.
+- **Docking (planned).** Docking for the scene editor builds on this same control: a drop target splits or tabs a
+  `Set` window into a splitter pane, and the saved `State` grows a dock slot. That is layout version 3, and `parse`
+  must then migrate version-2 files (every window floating) instead of rejecting them, so saved layouts survive.
 
 ### Paint tables
 

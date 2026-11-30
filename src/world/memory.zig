@@ -102,9 +102,22 @@ pub fn releaseRuntime(gpa: std.mem.Allocator, world: anytype) void {
     walk(World, world, "", &r);
 }
 
+const AssertUnstarted = struct {
+    fn container(_: *AssertUnstarted, comptime _: []const u8, c: anytype) void {
+        if (comptime @TypeOf(c.*).runtime_capacity) std.debug.assert(c.capacity() == 0);
+    }
+};
+
+/// Assert that no runtime-capacity container reachable from `v` (a pointer) holds storage.
+pub fn assertUnstarted(v: anytype) void {
+    if (!std.debug.runtime_safety) return;
+    var a: AssertUnstarted = .{};
+    walk(@typeInfo(@TypeOf(v)).pointer.child, v, "", &a);
+}
+
 /// Start every runtime-capacity container of `dst` (a fresh World) like the matching started container of `src`, so a
-/// restore keeps the capacities the live World was given. Containers inside optionals and unions are not paired:
-/// their presence differs between the two Worlds.
+/// container the image lacks keeps the capacity the live World gave it (one the image has takes the saved capacity).
+/// Containers inside optionals and unions are not paired: their presence differs between the two Worlds.
 pub fn startLike(gpa: std.mem.Allocator, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
     const World = @typeInfo(@TypeOf(dst)).pointer.child;
     try startLikeOf(World, gpa, dst, src);
