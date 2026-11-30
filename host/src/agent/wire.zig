@@ -9,6 +9,67 @@ pub const max_line = 64 * 1024;
 /// A token is 128 random bits as lower-case hex.
 pub const token_len = 32;
 
+/// Every failed reply is `{"ok":false,"frame":N,"error":"<message>","code":"<code>","hint":"<hint>"}`: `error` says what
+/// went wrong for this request, `code` is one of these names for a client to branch on, `hint` says what to do next.
+pub const Code = enum {
+    /// Missing or wrong token.
+    unauthorized,
+    /// Another client holds the connection.
+    busy,
+    /// The line is not a request: not JSON, a wrong field type or an unknown field.
+    invalid_request,
+    line_too_long,
+    unknown_command,
+    /// A missing, malformed or out-of-range argument, or a script that does not parse.
+    invalid_arg,
+    /// A node, query, action or command name that is not registered.
+    not_found,
+    /// The command is valid but the game is in the wrong state for it (not paused, already recording ...).
+    wrong_state,
+    /// The build or the game does not have what the command needs (profiler, asset reloader).
+    unsupported,
+    /// A step or script failed.
+    step_failed,
+    expect_failed,
+    /// A game callback (action, query, push sink) returned an error or an invalid reply.
+    action_failed,
+    /// A game action refused the request; the game's own reply carries the details.
+    rejected,
+    reply_too_large,
+    cancelled,
+    capture_pending,
+    capture_failed,
+    capture_stopped,
+    io_failed,
+    internal,
+
+    /// The default hint for this code, for a failure that has nothing more specific to say.
+    pub fn hint(code: Code) []const u8 {
+        return switch (code) {
+            .unauthorized => "Pass the token from the discovery file; gk-ctl does this itself.",
+            .busy => "Disconnect the other client, or wait for it to finish.",
+            .invalid_request => "Send one JSON object per line with a cmd field.",
+            .line_too_long => "Send a shorter request; for a script give its path instead of its source.",
+            .unknown_command => "Send hello or commands to list what this game accepts.",
+            .invalid_arg => "Check the command's arguments with gk-ctl help NAME.",
+            .not_found => "Use gk-ctl help or commands to list what is registered.",
+            .wrong_state => "Change the game's state first (for example pause before step), then retry.",
+            .unsupported => "Build the game with the option that provides this command.",
+            .step_failed => "Query the node or take a shot to see the state at the failed step.",
+            .expect_failed => "Check the metric, recent profiler frames and budget threshold.",
+            .action_failed => "Check the arguments and the game's log (gk-ctl logs).",
+            .rejected => "Change the request; the game refused it.",
+            .reply_too_large => "Ask for less: page with limit/offset or fewer frames.",
+            .cancelled => "Send the command again when ready.",
+            .capture_pending => "Wait for the current capture to finish.",
+            .capture_failed => "Check the capture settings and output directory.",
+            .capture_stopped => "Start another capture.",
+            .io_failed => "Check the path and permissions.",
+            .internal => "Report this with the request and the game's log.",
+        };
+    }
+};
+
 /// `<out>/gk-ctl/<name>-<pid>.zon`: how a client finds a running game.
 pub const Discovery = struct {
     version: u32 = version,
