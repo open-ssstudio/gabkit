@@ -2445,7 +2445,8 @@ A drained ring's storage is reused for the next registration.
 | `textures_created`, `texture_bytes_created` | GPU textures created in the frame |
 | `texture_bytes_resident`, `atlas_pages` | GPU memory of the drawer's textures and atlas arrays now; atlas pages in use |
 | `command_buffers`, `submits`, `violations` | from `gpu.gpu_counters`; violations are always 0 in a correct game |
-| `scopes` | up to 24 named main-thread scopes with total time and call count |
+| `scopes` | up to 24 named main-thread scopes with total time, call count, declared items and hardware counter sums |
+| `hw` | the frame thread's [hardware counter](#hardware-counters) deltas (`valid` false when unavailable) |
 | `allocs`, `alloc_bytes`, `frees`, `free_bytes` | successful operations and requested byte deltas through the counting allocator |
 | `alloc_violation` | a frame after the first completed frame made a counted allocation |
 | `zones_dropped` | lost recorder entries or overflowed lane, name or nesting capacity |
@@ -2493,6 +2494,54 @@ discards the full unfinished stack and begins at depth zero. Each audio callback
 stack before recording the callback. Long worker zones can span frames and are assigned to the frame boundary
 that drains them. `profiler.mark("boss_spawn")` records an instant event and `profiler.plot("enemies", enemy_count)`
 records a finite numeric sample on that thread's counter track.
+
+**Hardware counters.** With the profiler on, the host counts the frame thread's CPU cache and pipeline events with no game
+code: cycles and instructions (IPC), branches and branch misses, L1d loads and misses, last-level cache references and
+misses, dTLB misses. Linux and Android use `perf_event_open` in user space (`exclude_kernel`); **Windows and macOS report
+unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and captures carry zeros). Release builds
+(`-Dprofiler` off) have none of this.
+
+- **Opening.** `profiler.init` (or the first frame) opens the calling thread's events, so it must be the frame thread.
+  A failure (EACCES, a VM with no PMU, `perf_event_paranoid` above 2) logs one `gk_hw` line with the reason and the fix and
+  the app runs on. Desktop Linux needs `kernel.perf_event_paranoid <= 2` (`sudo sysctl kernel.perf_event_paranoid=2`).
+  Android release phones deny `perf_event_open` to apps; a development phone may need `setprop security.perf_harden 0` as
+  root (or a debuggable build and a lowered `perf_event_paranoid`). The Arm path is written from the kernel interface
+  and has not been run on a device.
+- **Hybrid CPUs.** A hybrid CPU has one PMU per core type (`/sys/bus/event_source/devices/cpu_core`, `cpu_atom`) and a
+  thread counts only on the PMU of the core it runs on, so one event set is opened per PMU (the PMU type goes in the high
+  config bits) and the deltas are summed. A non-hybrid machine has the single `cpu` PMU and plain types.
+- **Groups and multiplexing.** Events are three groups (cycles, instructions and branches, pinned and on the fixed
+  counters; last-level cache and dTLB; L1d) so a group reads in one syscall. A PMU with too few counters (E-cores have 6)
+  makes the kernel rotate the unpinned groups. The profiler scales such a group's counts by the time the pinned group ran
+  over the time that group ran, refreshed every 30 frames; it logs one line when it first scales, the overlay prefixes
+  the cache line with `~`, `FrameStats.hw.multiplexed` is set and `gk-ctl profile` shows `"multiplexed":true`. Scaled
+  counts are estimates; a group that never ran counts as zero.
+- **Cost.** With `rdpmc` (x86 with user counter access, the usual case) frames and scopes read the counters through the
+  event's mmap page with no syscall: about 0.1 us per frame plus about 0.07 us per scope on the reference machine
+  (`zig build hw-proof` measures it). Without `rdpmc` frames read each group with `read` (about 6 syscalls per frame
+  on a hybrid CPU) and scopes show time only.
+- **Per frame.** `FrameStats.hw.counts` holds the deltas for the game callbacks of the frame. Budgets and scripts use the
+  metrics `ipc`, `cycles`, `instructions`, `l1d_loads`, `l1d_miss`, `l1d_miss_pct`, `llc_ref`, `llc_miss`, `llc_miss_pct`,
+  `dtlb_miss`, `branches`, `branch_miss`, `branch_miss_pct` (`gk-ctl expect llc_miss '<' 50000`). They are unavailable
+  rather than zero when the counters or the needed events are, and the budget says why. `.gkprof` captures carry them as
+  counters ([gkprof.md](formats/gkprof.md)).
+- **Per scope.** A `profiler.scope` on the frame thread also gets the counter deltas of its calls (inclusive of nested
+  scopes), summed in `ScopeTime.hw`. `var s = profiler.scope("ai"); s.items(units.len); defer s.end();` declares the
+  items processed, and `gk-ctl profile top` reports `llc_miss_per_item` and `l1d_miss_per_item`. `zone` and worker-thread
+  scopes carry time only.
+- **Cache topology and memory regions.** The host reads cpu0's cache sizes from
+  `/sys/devices/system/cpu/cpu0/cache/index*` once (`profiler.caches.get()`; on a hybrid CPU these are the P-core's, and
+  L2 and L3 sizes are per cluster or shared). `profiler.memoryRegion("units", bytes)` registers a named size from the frame
+  thread (a table, a pool); up to 32, no allocation, call it each frame or on change. The overlay and `gk-ctl profile`
+  list each with the smallest level that holds it (`UNITS 2.4M L3`; `RAM` past the last level; JSON `fits` and the largest
+  level it `exceeds`). A region that fits L2 will still miss L1d when it is scanned.
+- **Overlay.** Two lines: `IPC`, `L1D MISS %`, `LLC %` of references, then `LLC MISS`, `DTLB` and `BR` miss rate per frame;
+  then up to three regions.
+- **`gk-ctl profile`.** Frames carry `"hw":[...]` (event order `cycles instructions branches branch_misses llc_ref llc_miss
+  dtlb_miss l1d_loads l1d_miss`). The reply, `top` and `zones` end with a `"hw"` object: `state`, `reason`, `rdpmc`,
+  `per_scope`, `multiplexed`, `pmus`, `events`, `partial` (events not counted on every PMU), `frame` (averages), `caches`
+  and `regions`. `top` and `zones` also list `"scopes"` rows with the summed counters and misses per item (null when a
+  scope was not counted).
 
 **Memory.** Use `ctx.gpa` for game-owned allocations. `app.Config.gpa` selects the backing allocator. The
 default is a checked allocator in Debug and the C allocator in other builds. The profiler counts successful
@@ -2551,7 +2600,7 @@ at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`
 or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
 draws material_switches post_passes light_passes lights lights_dropped shadow_occluders_dropped shadow_segments_dropped
 light_contributors_skipped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
-atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`). Use `scope:NAME` for a
+atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`, and the hardware metrics above). Use `scope:NAME` for a
 legacy scope, `zone:NAME` for inclusive timeline milliseconds summed across threads, or `plot:NAME` for the
 latest sample in a frame. Budgets report `unknown metric name` for a name never interned in the timeline. A known name
 absent from a frame contributes zero when the frame retained all relevant data. Budgets report `data dropped` when an

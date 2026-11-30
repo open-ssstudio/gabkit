@@ -116,7 +116,7 @@ A `target` is `{"path":"A/B"}` or `{"x":10,"y":20}` (drawable pixels). The same 
 (`frames` of 0, a target with both forms, `text` over 1023 bytes ...): a reply of `ok:false` with the validator's message.
 A step that fails does not end the run; it is the reply to that command only.
 
-Performance budgets accept the frame metrics (including `allocs`, `alloc_bytes`, `frees` and `free_bytes`), `scope:NAME`
+Performance budgets accept the frame metrics (including `allocs`, `alloc_bytes`, `frees` and `free_bytes`, and the hardware counters `ipc`, `llc_miss`, `l1d_miss_pct`, ... listed in host.md), `scope:NAME`
 for a named profiler scope in milliseconds, `zone:NAME` for named zone time in milliseconds, and `plot:NAME` for the
 latest plotted value. Budgets use the newest finished frames. A name never interned in the timeline fails with
 `unknown metric name`. A known name absent from a frame contributes zero unless the frame reported drops for that

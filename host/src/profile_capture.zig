@@ -1,12 +1,20 @@
 const std = @import("std");
 
-pub const counter_names = [_][]const u8{
+const base_counter_names = [_][]const u8{
     "frame_ns",                   "cpu_ns",            "gpu_ns",      "fence_wait_ns", "setup_ns",        "prepare_ns",     "staging_ns",      "acquire_ns",       "encode_ns",                "submit_ns",
     "ticks",                      "draws",             "vertices",    "quads",         "instances",       "uploads",        "upload_bytes",    "textures_created", "texture_bytes_created",    "texture_bytes_resident",
     "atlas_pages",                "material_switches", "post_passes", "light_passes",  "lights",          "lights_dropped", "command_buffers", "submits",          "violations",               "presents",
     "allocs",                     "alloc_bytes",       "frees",       "free_bytes",    "alloc_violation", "zones_dropped",  "gpu_sync",        "gpu_split",        "shadow_occluders_dropped", "shadow_segments_dropped",
     "light_contributors_skipped",
 };
+
+/// Added in version 3: the frame's hardware counter deltas in `hw_counters.Event` order, then a flags word
+/// (bit 0: counters were read, bit 1: a group was multiplexed and scaled).
+pub const hw_counter_names = [_][]const u8{
+    "hw_cycles", "hw_instructions", "hw_branches", "hw_branch_misses", "hw_llc_ref", "hw_llc_miss", "hw_dtlb_miss", "hw_l1d_loads", "hw_l1d_miss", "hw_flags",
+};
+pub const base_counter_count = base_counter_names.len;
+pub const counter_names = base_counter_names ++ hw_counter_names;
 
 pub const max_file_bytes = 64 * 1024 * 1024;
 pub const max_tables_bytes = 16 + 256 * (2 + 64) + 512 * (2 + 240);
@@ -65,7 +73,8 @@ pub const Profile = struct {
 pub const FrameRange = struct { first: u64, last: u64 };
 
 const magic = "GKPF";
-const version: u16 = 2;
+const version: u16 = 3;
+const min_version: u16 = 2;
 const fixed_header_len = 16;
 const min_event_len = 19; // kind/thread/depth, name, timestamps, value, and four counters
 
@@ -113,7 +122,10 @@ pub fn writeFrame(w: *std.Io.Writer, frame: Frame) std.Io.Writer.Error!void {
 pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     if (bytes.len < fixed_header_len or !std.mem.eql(u8, bytes[0..4], magic)) return error.CorruptData;
     var r: Reader = .{ .bytes = bytes, .pos = 4 };
-    if (try r.fixedInt(u16) != version) return error.VersionMismatch;
+    const file_version = try r.fixedInt(u16);
+    if (file_version < min_version or file_version > version) return error.VersionMismatch;
+    // Version 2 captures stop after the base counters; the hardware counters read as zero.
+    const stored_counters = if (file_version == 2) base_counter_count else counter_names.len;
     const flags = try r.fixedInt(u16);
     if (flags & ~truncated_flag != 0) return error.CorruptData;
     const thread_count = try r.fixedInt(u16);
@@ -140,7 +152,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     }
 
     // Index, start, counters and event count each take at least one byte.
-    if (frame_count > r.remaining() / (3 + counter_names.len)) return error.CorruptData;
+    if (frame_count > r.remaining() / (3 + stored_counters)) return error.CorruptData;
     const frames = try a.alloc(Frame, frame_count);
     errdefer a.free(frames);
     var parsed_frames: usize = 0;
@@ -148,7 +160,8 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     for (frames) |*frame| {
         frame.index = try r.varint();
         frame.start_ns = try r.varint();
-        for (&frame.counters) |*counter| counter.* = try r.varint();
+        frame.counters = @splat(0);
+        for (frame.counters[0..stored_counters]) |*counter| counter.* = try r.varint();
         const event_count_u64 = try r.varint();
         const event_count = std.math.cast(usize, event_count_u64) orelse return error.CorruptData;
         if (event_count > r.remaining() / min_event_len) return error.CorruptData;

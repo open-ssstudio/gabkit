@@ -874,6 +874,7 @@ pub const Agent = struct {
             error.NoFrames => a.note("no frame has been measured for {s} yet; wait a few frames first", .{b.metric}),
             error.UnknownMetric => a.note("unknown metric name: {s}", .{b.metric}),
             error.DataDropped => a.note("budget unavailable for {s}: data dropped", .{b.metric}),
+            error.Unavailable => a.note("budget unavailable for {s}: hardware counters are not available ({s})", .{ b.metric, profiler.hardwareReason() }),
         };
         if (b.op.holds(got, b.value)) return null;
         const frames = if (b.agg == .last) 1 else @min(b.frames, profiler.global.count());

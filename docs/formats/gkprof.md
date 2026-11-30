@@ -1,4 +1,4 @@
-# gk-prof capture format v2
+# gk-prof capture format v3
 
 `host/src/profile_capture.zig` defines the std-only capture codec and `host/tools/gk-prof.zig` reads it offline. The
 capture is a compact, little-endian binary stream. Integers marked `varint` use unsigned LEB128 (at most ten bytes for
@@ -10,7 +10,7 @@ have been finalized, followed by frames in capture order.
 | Offset | Size | Field |
 |---|---:|---|
 | 0 | 4 | magic `GKPF` |
-| 4 | 2 | format version, `2` |
+| 4 | 2 | format version, `3` (version `2` files are still read) |
 | 6 | 2 | flags, bit 0 indicates truncation |
 | 8 | 2 | thread-name count |
 | 10 | 2 | event-name count |
@@ -31,7 +31,7 @@ Exactly `frame_count` frames follow the tables:
 ```text
 varint frame_index
 varint frame_start_ns
-41 × varint counters, in the order below
+51 × varint counters, in the order below (41 in a version 2 file)
 varint event_count
 event_count × Event
 ```
@@ -61,10 +61,20 @@ The ordered counters are:
 | 17 | `textures_created` | 36 | `gpu_sync` |
 | 18 | `texture_bytes_created` | 37 | `gpu_split` |
 | 38 | `shadow_occluders_dropped` | 39 | `shadow_segments_dropped` |
-| 40 | `light_contributors_skipped` | | |
+| 40 | `light_contributors_skipped` | 41 | `hw_cycles` |
+| 42 | `hw_instructions` | 43 | `hw_branches` |
+| 44 | `hw_branch_misses` | 45 | `hw_llc_ref` |
+| 46 | `hw_llc_miss` | 47 | `hw_dtlb_miss` |
+| 48 | `hw_l1d_loads` | 49 | `hw_l1d_miss` |
+| 50 | `hw_flags` | | |
 
 `gpu_sync` and `gpu_split` are numeric status counters. Experimental per-pass measurements use ordinary zone names.
-The format starts at version 2. Readers reject all other versions.
+Counters 41 to 50 arrived in version 3: the frame thread's hardware counter deltas for the frame (cycles, instructions,
+branches, branch misses, last-level cache references and misses, dTLB misses, L1d loads and misses; see
+[host.md](../host.md), "Hardware counters"). `hw_flags` bit 0 says the counters were read (all ten are zero when they were
+not, for example on Windows, macOS or a VM without a PMU) and bit 1 says a counter group was multiplexed and its counts are
+scaled estimates. A version 2 file has no hardware counters: they decode as zero. Readers reject versions other than 2 and
+3. Per-scope counters and misses per item are live data (overlay, `gk-ctl profile`) and are not in captures.
 
 ## Events
 

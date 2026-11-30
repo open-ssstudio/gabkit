@@ -80,7 +80,7 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
-    const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "allocations in an event handler", "profiler budget fails" } });
+    const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "hw_counters.test", "cache_topology.test", "allocations in an event handler", "profiler budget fails" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
     const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, false) orelse return;
     const profiler_bench = b.step("profiler-bench", "Measure the CPU time to record zones and scopes in Debug and ReleaseFast");
@@ -90,6 +90,10 @@ pub fn build(b: *std.Build) void {
         run.stdio = .inherit;
         profiler_bench.dependOn(&run.step);
     }
+    const hw_proof = b.step("hw-proof", "Run the hardware counter proof (array of structs against struct of arrays) and measure the counter overhead");
+    const hw_proof_run = b.addRunArtifact(executable(b, bench_host, "hw-proof", "tools/hw-proof.zig"));
+    hw_proof_run.stdio = .inherit;
+    hw_proof.dependOn(&hw_proof_run.step);
     // The environment module's own tests (its shader digests, the field's core and the ground fog's CPU and GPU checks) run on the debug host.
     const env3d_tests = b.addTest(.{ .root_module = addEnv3d(b, debug) });
     const run_env3d_tests = b.addRunArtifact(env3d_tests);
