@@ -13,10 +13,12 @@ const Mod = struct {
 const mods = [_]Mod{
     .{ .name = "gk_anim", .path = "src/anim/root.zig", .deps = &.{} },
     .{ .name = "gk_foundation", .path = "src/foundation/root.zig", .deps = &.{} },
+    // Deterministic math (sin, cos, pow, ...): below gk_rng, so presentation randomness never reaches the platform libm.
+    .{ .name = "gk_dmath", .path = "src/dmath/root.zig", .deps = &.{} },
     .{ .name = "gk_hash", .path = "src/hash/root.zig", .deps = &.{"gk_foundation"} },
-    .{ .name = "gk_rng", .path = "src/rng/root.zig", .deps = &.{ "gk_foundation", "gk_hash" } },
+    .{ .name = "gk_rng", .path = "src/rng/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_dmath" } },
     .{ .name = "gk_collections", .path = "src/collections/root.zig", .deps = &.{ "gk_foundation", "gk_hash" } },
-    .{ .name = "gk_numeric", .path = "src/numeric/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
+    .{ .name = "gk_numeric", .path = "src/numeric/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng", "gk_dmath" } },
     .{ .name = "gk_io", .path = "src/io/root.zig", .deps = &.{"gk_foundation"} },
     .{ .name = "gk_config", .path = "src/config/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io" } },
     .{ .name = "gk_save", .path = "src/save/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io" } },
@@ -192,7 +194,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/numeric/dmath_vectors.zig"),
             .target = host,
             .optimize = .Debug,
-            .imports = &.{.{ .name = "gk_rng", .module = host_gabkit.import_table.get("gk_rng").? }},
+            .imports = &.{
+                .{ .name = "gk_rng", .module = host_gabkit.import_table.get("gk_rng").? },
+                .{ .name = "gk_dmath", .module = host_gabkit.import_table.get("gk_dmath").? },
+            },
         }),
     });
     const dmath_vectors_run = b.addRunArtifact(dmath_vectors);
