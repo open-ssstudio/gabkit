@@ -1345,8 +1345,9 @@ game.shaders.driveFromHost();                                          // the ho
 - A compile error, or pipelines that fail to build, change nothing: the old shader keeps drawing. The error (file, line,
   message; for a failure of `shaders.sh` or SPIRV-Cross the tool's first stderr line) is logged, returned by `diagnostic()`
   (the newest failure no later reload has resolved) and by `gk-ctl get shaders` (`error`, and per material), and cleared by
-  the next successful reload of that material. It is shown in the console once the dev UI log lands (GKIT-24.3); there is no
-  on-screen banner yet. One overall deadline of 30 s covers the whole compile, reading its output included (printing does not
+  the next successful reload of that material. While the dev tools are attached the failure is also an error line in the
+  dev console log (category `engine`, cut to 192 bytes with a `...` marker), and a reload that lands again an info line
+  (`name: reloaded in N ms`), so a broken shader shows in the game window; there is no on-screen banner. One overall deadline of 30 s covers the whole compile, reading its output included (printing does not
   extend it): on expiry the compile's process group is killed and `shader compile timed out after 30 s` is reported. The
   compiler's output is capped at 64 KiB per stream.
 - The compile runs in a process group of its own on Linux and macOS. Quitting while it runs (or the timeout) kills the whole

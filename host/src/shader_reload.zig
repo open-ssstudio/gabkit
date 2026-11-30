@@ -11,7 +11,9 @@
 //!   the host's built-in material shader (`watchBuiltin`, `shaders/sprite-material.frag`). Other built-in pipelines (post,
 //!   3D, UI) are not reloadable yet.
 //! - A compile error, or a pipeline that fails to build, changes nothing: the old shader keeps drawing and `diagnostic()`,
-//!   `get shaders` (agent control) and the log carry file, line and message.
+//!   `get shaders` (agent control) and the log carry file, line and message. While the dev tools listen, the same line
+//!   (an error for a failure, an info line when a shader reloads again) also lands in their console log in the game window,
+//!   cut to the log's 192 bytes with a `...` marker.
 //! - Nothing allocates per frame while nothing changes: `tick` only stats a few files every `poll_ms`.
 //! - `driveFromHost` makes the host call `tick` at every frame boundary, paused or not, so look development on a paused frame
 //!   works; without it the game calls `tick` itself.
@@ -79,6 +81,40 @@ const posix = @import("builtin").os.tag != .windows;
 const max_output = 64 << 10;
 const suffixes = [_][]const u8{ ".frag.spv", ".frag.msl", "-array.frag.spv", "-array.frag.msl", "-straight.frag.spv", "-straight.frag.msl", "-straight-array.frag.spv", "-straight-array.frag.msl" };
 const log = std.log.scoped(.shader_reload);
+
+/// The dev console log keeps 192 bytes a line; a longer report is cut here, with a marker, rather than silently.
+const console_line_bytes = 192;
+const cut_marker = "...";
+
+/// `fmt` printed into `buf`; a line that does not fit ends in `...` at a character boundary.
+fn lineText(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    w.print(fmt, args) catch {
+        var len = @min(w.buffered().len, buf.len - cut_marker.len);
+        while (len != 0 and !std.unicode.utf8ValidateSlice(buf[0..len])) len -= 1;
+        @memcpy(buf[len..][0..cut_marker.len], cut_marker);
+        return buf[0 .. len + cut_marker.len];
+    };
+    return w.buffered();
+}
+
+/// One line for stderr and, while the dev tools listen, for their console log (the game window's Console), at `level`
+/// there: a failed reload is an error entry. Stderr gets warn for an error, which `zig test` would count as a failed test.
+/// With the dev tools listening the sink is called directly, so a game that routes `std.log` through `host.agent.logFn`
+/// gets one line, not two. Nothing allocates.
+fn report(comptime level: std.log.Level, comptime fmt: []const u8, args: anytype) void {
+    const std_level: std.log.Level = if (level == .err) .warn else level;
+    const sink = host.agent.control.logSink() orelse return switch (std_level) {
+        .warn => log.warn(fmt, args),
+        else => log.info(fmt, args),
+    };
+    var buf: [console_line_bytes]u8 = undefined;
+    const text = lineText(&buf, fmt, args);
+    var logged: [console_line_bytes + 32]u8 = undefined;
+    host.agent.logLine(lineText(&logged, "{s}(shader_reload): {s}", .{ std_level.asText(), text }));
+    sink(level, "shader_reload", text);
+    std.log.defaultLog(std_level, .shader_reload, fmt, args);
+}
 
 const Impl = struct {
     gpa: std.mem.Allocator,
@@ -538,7 +574,7 @@ const Impl = struct {
         r.clearFailure(e);
         // A new `#include` of the edit is watched from now on.
         r.scanWatches(e) catch |err| log.warn("{s}: includes are not all watched: {s}", .{ e.name, @errorName(err) });
-        log.info("{s}: reloaded in {d} ms", .{ e.name, job.elapsed_ms });
+        report(.info, "{s}: reloaded in {d} ms", .{ e.name, job.elapsed_ms });
     }
 
     /// Reads the compiled variants and swaps them in. Allocates at the frame boundary only.
@@ -580,6 +616,7 @@ const Impl = struct {
             .line = 0,
             .message = firstLine(stderr, e.source) orelse firstLine(stdout, e.source) orelse note,
         };
+        report(.err, "{s}: the previous shader keeps running: {s}:{d}: {s}", .{ e.name, diag.file, diag.line, diag.message });
         const file = r.gpa.dupe(u8, diag.file) catch return;
         const message = r.gpa.dupe(u8, diag.message) catch {
             r.gpa.free(file);
@@ -592,7 +629,6 @@ const Impl = struct {
         };
         r.failure_seq += 1;
         e.failure = .{ .file = file, .line = diag.line, .message = message, .text = text, .seq = r.failure_seq };
-        log.warn("{s}: the previous shader keeps running: {s}", .{ e.name, text });
     }
 
     fn clearFailure(r: *Impl, e: *Entry) void {
@@ -874,6 +910,72 @@ test "a worker's finished compile reaches the drawer, a failure keeps the old sh
     try rig.settle(3, 2);
     try std.testing.expectEqualStrings("// fixed\n", rig.code(rig.id));
     try std.testing.expect(rig.reload.diagnostic() == null);
+}
+
+const Console = struct {
+    var severity: [8]std.log.Level = undefined;
+    var scope: [8][32]u8 = undefined;
+    var text: [8][console_line_bytes]u8 = undefined;
+    var len: [8]usize = undefined;
+    var count: usize = 0;
+
+    fn sink(level: std.log.Level, scope_name: []const u8, entry: []const u8) void {
+        if (count == severity.len) return;
+        severity[count] = level;
+        @memcpy(scope[count][0..scope_name.len], scope_name);
+        @memcpy(text[count][0..entry.len], entry);
+        len[count] = entry.len;
+        count += 1;
+    }
+
+    fn line(i: usize) []const u8 {
+        return text[i][0..len[i]];
+    }
+};
+
+test "a failed reload puts one error line in the dev console log and a later good one an info line" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.setUp(.stub);
+    defer rig.tearDown();
+    rig.reload.driveFromHost();
+    const previous = host.agent.control.logSink();
+    defer host.agent.control.setLogSink(previous);
+    Console.count = 0;
+    host.agent.control.setLogSink(Console.sink);
+
+    try rig.write("a.frag", "// first\n");
+    const path = try rig.sourcePath("a.frag");
+    defer std.testing.allocator.free(path);
+    try rig.reload.watchMaterial(.{ .id = rig.id, .source = path, .compile_now = true });
+    try rig.settle(0, 0);
+    try std.testing.expectEqual(@as(usize, 1), Console.count);
+    try std.testing.expectEqual(std.log.Level.info, Console.severity[0]);
+    try std.testing.expect(std.mem.startsWith(u8, Console.line(0), "a: reloaded in "));
+
+    try rig.write("a.frag", "BROKEN\n");
+    try rig.settle(1, 0);
+    try std.testing.expectEqual(@as(usize, 2), Console.count);
+    try std.testing.expectEqual(std.log.Level.err, Console.severity[1]);
+    try std.testing.expectEqualStrings("shader_reload", Console.scope[1][0.."shader_reload".len]);
+    try std.testing.expect(std.mem.startsWith(u8, Console.line(1), "a: the previous shader keeps running: "));
+    try std.testing.expect(std.mem.endsWith(u8, Console.line(1), ":3: 'boom' : syntax error"));
+
+    try rig.write("a.frag", "// fixed\n");
+    try rig.settle(1, 1);
+    try std.testing.expectEqual(@as(usize, 3), Console.count);
+    try std.testing.expectEqual(std.log.Level.info, Console.severity[2]);
+}
+
+test "a long shader error is cut with a marker at a character boundary" {
+    var buf: [console_line_bytes]u8 = undefined;
+    var long: [400]u8 = undefined;
+    for (0..200) |i| @memcpy(long[i * 2 ..][0..2], "\xc3\xa9");
+    const text = lineText(&buf, "x: {s}", .{@as([]const u8, &long)});
+    try std.testing.expectEqual(console_line_bytes, text.len);
+    try std.testing.expect(std.mem.endsWith(u8, text, cut_marker));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    try std.testing.expectEqualStrings("short 3", lineText(&buf, "short {d}", .{3}));
 }
 
 test "watching refuses a missing source and an unregistered material, and a reload cannot change the sampler count" {

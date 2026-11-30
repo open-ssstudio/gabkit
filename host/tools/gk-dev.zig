@@ -188,6 +188,8 @@ const Watcher = struct {
     bin: []const u8,
     status_path: []const u8,
     status_tmp: []const u8,
+    /// The game's environment: ours plus `GK_DEV_STATUS`, the absolute path of `status.zon` (the game's toolbar reads it).
+    game_env: ?*const std.process.Environ.Map = null,
     lock_file: Io.File = undefined,
     game_args: []const []const u8,
     /// Guards the build counter, the phase, the last result and the status file. Held briefly: never across a game spawn or stop,
@@ -618,6 +620,7 @@ const Watcher = struct {
             .copy = copy,
             .child = std.process.spawn(w.io, .{
                 .argv = argv.items,
+                .environ_map = w.game_env,
                 .cwd = .{ .path = w.root },
                 // Its own group, so a stop reaches everything it started and a terminal Ctrl-C reaches only the watcher.
                 .pgid = if (comptime windows) null else 0,
@@ -1301,6 +1304,10 @@ pub fn main(init: std.process.Init) !void {
     // marker, stays silent.
     var env = try init.environ_map.clone(arena);
     try env.put("GK_DEV_MARK", state_dir);
+    // The game finds the status file by this variable (host/src/devtools/build_status.zig); the marker key stays with the build.
+    var game_env = try init.environ_map.clone(arena);
+    try game_env.put("GK_DEV_STATUS", w.status_path);
+    w.game_env = &game_env;
 
     const cache = try std.fs.path.join(arena, &.{ state_dir, "cache" });
     const nested = [_][]const u8{

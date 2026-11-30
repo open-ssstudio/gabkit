@@ -145,6 +145,10 @@ is called on the host thread when the toolbar's dropdown changes to a different 
 clamps it to that range and notifies the callback only for a real change. `dev.setBuildStatus(number, state, detail)` fills the build slot at the right of
 the toolbar: `.none` shows "no dev build" (dim), `.building` "build N running", `.ok` "build N ok", `.failed`
 "build N failed: detail" in red, where `detail` (at most 48 bytes, for example `file:line`) is shown only for a failure.
+Under the `zig build dev` watcher the host fills the slot itself from `.gk-dev/status.zon` (the watcher passes its path in
+`GK_DEV_STATUS`; see [dev loop](dev-loop.md#what-the-game-shows)): `building` while a build runs, `failed` with the first
+error as `file:line: message`, and a failed or finished build also writes one `build` line to the console log. A game that
+runs without the watcher can still call `setBuildStatus` itself.
 
 - **Pause**, **Step** and **Speed** use the same clock as live agent control. The panel keeps receiving input with
   the simulation paused. **Pause** interrupts an active live `step N` and leaves the game paused. The live reply reports
@@ -175,6 +179,9 @@ dev.setBuildStatus(41, .failed, "src/waves.zig:42");
 
 `dev.log` and `dev.logAs` run on the host thread. The built-ins log their own results under `tune`, `cmd` and `agent`.
 Lines from other threads go through a small lock-protected inbox that the host thread drains at the frame boundary.
+Other sources write to it too: live shader reload (`host/src/shader_reload.zig`, category `engine`) adds an error line when
+a shader fails to compile or build (file, line and message; the old shader keeps drawing) and an info line when it reloads again,
+whether or not the game routes `std.log` through `host.agent.logFn`, and the watcher's build results arrive under `build` (above).
 `std.log` is captured by `host.agent.logFn`: a game opts in with
 `pub const std_options: std.Options = .{ .logFn = host.agent.logFn };`. Scopes `tune`, `agent` and `build` map to those
 categories, other scopes to `game` (default) or `engine`; `err` and `warn` levels map to error and warning. Agents read

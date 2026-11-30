@@ -235,6 +235,24 @@ Written by the watcher; next to it the watcher keeps `.gk-dev/gk-dev`, a link to
 The file is local only. A watcher does not delete it at startup: after a restart it shows `.building = true` until the
 first build finishes, so `.started` and `.building` (not the file's existence) say how fresh it is.
 
+### What the game shows
+
+The watcher starts the game with `GK_DEV_STATUS` set to the absolute path of `.gk-dev/status.zon` (the game's other
+environment is the watcher's own). A game built with the dev tools (the dev profile) polls that file about four times a second
+on the host thread (`host/src/devtools/build_status.zig`: a stat of the file, a read only when it changed, fixed buffers, no
+allocation) and fills the toolbar's build slot with `dev.setBuildStatus`:
+
+| Status file | Toolbar slot | Console log (category `build`) |
+|---|---|---|
+| `.building = true` | `build N running`, N the build in flight (`.build + 1`) | nothing |
+| `.ok = true` | `build N ok` | `build N ok` (info) |
+| `.ok = false` | `build N failed: file:line: message`, cut to 48 bytes | `build N failed: file:line: message` (error, up to 192 bytes) |
+
+A successful build relaunches the game, so the running game mostly sees `running` and `failed`: a failed build keeps the old
+game on screen and now says why, with the first error in the toolbar and the console. A missing file changes nothing; a file the
+reader cannot make sense of logs one warning under `build` and
+leaves the slot alone until the next good file. A game run outside the watcher has no `GK_DEV_STATUS` and shows `no dev build`.
+
 ## The build-start marker
 
 `zig build --watch` prints nothing when a rebuild begins (Zig 0.17.1: its progress pipe is not passed through, and `--watch`
