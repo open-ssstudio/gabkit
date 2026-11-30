@@ -1099,3 +1099,279 @@ test "a game-owned bloom releases its levels when post goes off, and a game effe
     try std.testing.expectEqual(@as(u8, 0), owner.mip_count);
     try std.testing.expect(spy.released >= 1);
 }
+
+// ---- replaceable depth of field: Scene3d.keep_depth and dof_effect.uniformFor -----------------------------------------------------
+
+fn dofScene(cam: host.scene3d.Camera, list: []const gpu.Instance3d) gpu.Scene3d {
+    return .{
+        .camera = cam,
+        .clear = .{ .color_depth = clear },
+        .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 0.8, 0.8, 0.8 } } },
+        .instances = list,
+    };
+}
+
+test "a game-owned Dof under keep_depth is the Scene3d.dof sugar, byte for byte, in every mode and focus" {
+    const base = @import("scene3d.zig");
+    const g3 = host.scene3d;
+    const Vec3 = g3.Vec3;
+    const Mat4 = g3.Mat4;
+    const focuses = [_]gpu.DofFocus3d{
+        .{ .lens = .{ .focus_distance = 6, .focal_length = 0.1, .f_number = 0.7, .sensor_height = 0.024 } },
+        .{ .band = .{ .center = 0.45, .half_width = 0.05, .falloff = 0.2 } },
+        .{ .plane = .{ .point = .{ 0, 0, 0 }, .normal = .{ 0, 0.3, -1 }, .half_width = 0.5, .falloff = 2 } },
+    };
+    for (modes) |mode| {
+        const rig = try base.Rig.init(std.testing.allocator);
+        defer rig.deinit(std.testing.allocator);
+        try rig.drawer.enablePost(mode.config);
+        const list = [_]gpu.Instance3d{
+            .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(-0.9, 0, 0), .scale = Vec3.init(0.3, 6, 0.1) }) },
+            .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(2.4, 0, -10), .scale = Vec3.init(0.15, 12, 0.1) }) },
+        };
+        var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+        cam.lookAt(Vec3.init(0, 1, 6), Vec3.zero, Vec3.unit_y);
+        var owner: gpu.dof_effect.Dof = .{};
+        defer owner.deinit(rig.device);
+        for (focuses) |focus| {
+            const dof: gpu.Dof3d = .{ .focus = focus, .max_radius = 8 };
+            var sugar = dofScene(cam, &list);
+            sugar.dof = dof;
+            var params = look_params;
+            params.tonemap = .none;
+            var layers: [3]gpu.Layer = .{ .post_world, .{ .scene3d = sugar }, .{ .post = params } };
+            try rig.render(.{ .layers = &layers });
+            try std.testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().dof_scenes);
+            const baseline = rig.pixels;
+
+            const settings: gpu.dof_effect.Dof.Settings = .{ .uniform = gpu.dof_effect.uniformFor(cam, dof, rig.drawer.worldPixels(base.size, base.size), .{
+                .target = rig.drawer.worldLayerPixels(base.size, base.size),
+            }) };
+            try std.testing.expect(settings.uniform != null);
+            const fx = [_]gpu.PostEffect{owner.effect(&settings)};
+            try rig.drawer.preparePostEffect(fx[0], .{ .drawable = .{ base.size, base.size } });
+            var kept = dofScene(cam, &list);
+            kept.keep_depth = true;
+            params.effects = &fx;
+            layers = .{ .post_world, .{ .scene3d = kept }, .{ .post = params } };
+            try rig.render(.{ .layers = &layers });
+            const stats = rig.drawer.scene3dStats();
+            try std.testing.expectEqual(@as(u32, 0), stats.dof_scenes);
+            try std.testing.expectEqual(@as(u32, 1), stats.keep_depth_scenes);
+            std.testing.expectEqualSlices(u8, &baseline, &rig.pixels) catch |err| {
+                std.debug.print("{s}, {s}: the game-owned depth of field differs from the sugar\n", .{ mode.name, @tagName(focus) });
+                return err;
+            };
+        }
+    }
+}
+
+test "keep_depth gives a depth-reading effect the scene depth with no built-in depth of field, once per frame and only in a post bracket" {
+    const base = @import("scene3d.zig");
+    const g3 = host.scene3d;
+    const Vec3 = g3.Vec3;
+    const Mat4 = g3.Mat4;
+    const rig = try base.Rig.init(std.testing.allocator);
+    defer rig.deinit(std.testing.allocator);
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    const list = [_]gpu.Instance3d{
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(-0.9, 0, 0), .scale = Vec3.init(0.3, 6, 0.1) }) },
+    };
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 0, 6), Vec3.zero, Vec3.unit_y);
+    var spy: Spy = .{};
+    const fx = [_]gpu.PostEffect{spy.effect(.hdr_scene, 0)};
+    try rig.drawer.preparePostEffect(fx[0], .{ .drawable = .{ base.size, base.size } });
+    var params = look_params;
+    params.effects = &fx;
+    const plain = dofScene(cam, &list);
+    var kept = plain;
+    kept.keep_depth = true;
+
+    var layers: [3]gpu.Layer = .{ .post_world, .{ .scene3d = plain }, .{ .post = params } };
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expectEqual(@as(?bool, false), spy.depth);
+    const plain_digest = rig.drawer.frameDigest();
+
+    layers[1] = .{ .scene3d = kept };
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expectEqual(@as(?bool, true), spy.depth);
+    var stats = rig.drawer.scene3dStats();
+    try std.testing.expectEqual(@as(u32, 0), stats.dof_scenes);
+    try std.testing.expectEqual(@as(u32, 0), stats.dof_passes);
+    try std.testing.expectEqual(@as(u32, 1), stats.keep_depth_scenes);
+    try std.testing.expect(rig.drawer.frameDigest() != plain_digest);
+
+    // A second scene that asks for it is refused (one kept depth per frame), and so is a depth of field on another scene.
+    var with_dof = plain;
+    with_dof.dof = .{ .focus = .{ .band = .{} }, .max_radius = 4 };
+    var two: [5]gpu.Layer = .{ .post_world, .{ .scene3d = kept }, .{ .scene3d = kept }, .{ .scene3d = with_dof }, .{ .post = params } };
+    try rig.render(.{ .layers = &two });
+    stats = rig.drawer.scene3dStats();
+    try std.testing.expectEqual(@as(u32, 1), stats.keep_depth_scenes);
+    try std.testing.expectEqual(@as(u32, 1), stats.keep_depth_refused);
+    try std.testing.expectEqual(@as(u32, 1), stats.dof_refused);
+
+    // Outside a post bracket it does nothing.
+    const bare = [_]gpu.Layer{.{ .scene3d = kept }};
+    try rig.render(.{ .layers = &bare });
+    try std.testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().keep_depth_scenes);
+}
+
+// ---- the warm hook and the drawer's registry of prepared effects -------------------------------------------------------------------
+
+/// A post and frame effect with a `warm` hook that logs each call (owner and pass) into a shared log.
+const WarmSpy = struct {
+    log: *WarmLog,
+    pipes: hp.FullscreenPipes = .{},
+
+    pub const Settings = struct {};
+
+    pub fn accept(self: *WarmSpy, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
+        _ = self;
+        _ = s;
+        _ = p;
+        try out.put(@as(u32, 0));
+        return true;
+    }
+
+    pub fn ensure(self: *WarmSpy, p: *const hp.EnsureParams) hp.Error!void {
+        try self.pipes.ensure(p, host.shaders.post_copy, 1, 0, &.{ hp.slot_rgba8, hp.slot_swapchain, hp.slot_hdr });
+    }
+
+    pub fn draw(self: *WarmSpy, payload: []align(16) const u8, p: *const hp.PassParams) bool {
+        _ = payload;
+        return hp.drawFullscreen(p, &self.pipes, &.{});
+    }
+
+    pub fn warm(self: *WarmSpy, p: hp.WarmParams) hp.Error!void {
+        self.pipes.bindAll(p.pass, p.format_slot);
+        self.log.add(self, p);
+    }
+
+    pub fn effect(self: *WarmSpy, stage: hp.Stage) hp.PostEffect {
+        const settings: *const Settings = &.{};
+        return hp.effect(WarmSpy, self, settings, stage, 0);
+    }
+
+    pub fn frameEffect(self: *WarmSpy) hp.FrameEffect {
+        const settings: *const Settings = &.{};
+        return hp.frameEffect(WarmSpy, self, settings, 0);
+    }
+};
+
+const WarmLog = struct {
+    calls: [512]struct { owner: *anyopaque, pass: *sdl.SDL_GPURenderPass, slot: usize } = undefined,
+    len: usize = 0,
+
+    fn add(log: *WarmLog, owner: *anyopaque, p: hp.WarmParams) void {
+        log.calls[log.len] = .{ .owner = owner, .pass = p.pass, .slot = p.format_slot };
+        log.len += 1;
+    }
+
+    fn count(log: *const WarmLog, owner: *anyopaque) usize {
+        var n: usize = 0;
+        for (log.calls[0..log.len]) |c| n += @intFromBool(c.owner == owner);
+        return n;
+    }
+};
+
+test "prepare registers effects with a warm hook once per owner and vtable, refuses the 33rd, and forgetEffect drops an owner" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    var other = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+    defer other.deinit();
+    try std.testing.expect(drawer.id != other.id);
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var log: WarmLog = .{};
+    var spies: [gpu.Drawer.effect_registry_capacity + 1]WarmSpy = @splat(.{ .log = undefined });
+    for (&spies) |*s| s.log = &log;
+    defer for (&spies) |*s| {
+        drawer.forgetEffect(s);
+        drawer.releaseFrameEffect(s);
+        s.pipes.deinit(device);
+    };
+    const hint: gpu.PostHint = .{ .drawable = .{ picture, picture } };
+    // The same pair again, and the same owner and vtable as a frame effect, is one entry.
+    try drawer.preparePostEffect(spies[0].effect(.hdr_scene), hint);
+    try drawer.preparePostEffect(spies[0].effect(.ldr), hint);
+    try drawer.prepareFrameEffect(spies[0].frameEffect(), .{});
+    try std.testing.expectEqual(@as(usize, 1), drawer.warm_effect_count);
+    // An effect without a warm hook takes no entry.
+    var copy: modkit.Copy = .{};
+    defer copy.deinit(device);
+    try drawer.preparePostEffect(copy.effect(.hdr_scene, 0), hint);
+    try std.testing.expectEqual(@as(usize, 1), drawer.warm_effect_count);
+    for (spies[1..gpu.Drawer.effect_registry_capacity]) |*s| try drawer.preparePostEffect(s.effect(.hdr_scene), hint);
+    try std.testing.expectEqual(@as(usize, gpu.Drawer.effect_registry_capacity), drawer.warm_effect_count);
+    const last = &spies[gpu.Drawer.effect_registry_capacity];
+    try std.testing.expectError(error.EffectRegistryFull, drawer.preparePostEffect(last.effect(.hdr_scene), hint));
+    // A refused frame effect is not half-registered either.
+    const frame_before = drawer.ffx_prepared_count;
+    try std.testing.expectError(error.EffectRegistryFull, drawer.prepareFrameEffect(last.frameEffect(), .{}));
+    try std.testing.expectEqual(frame_before, drawer.ffx_prepared_count);
+    // A known pair still prepares when the registry is full.
+    try drawer.preparePostEffect(spies[3].effect(.hdr_pre_composite), hint);
+    drawer.forgetEffect(&spies[0]);
+    drawer.forgetEffect(&spies[0]); // idempotent
+    try std.testing.expectEqual(@as(usize, gpu.Drawer.effect_registry_capacity - 1), drawer.warm_effect_count);
+    for (drawer.warm_effects[0..drawer.warm_effect_count]) |e| try std.testing.expect(e.owner != @as(*anyopaque, &spies[0]));
+    try drawer.preparePostEffect(last.effect(.hdr_scene), hint);
+    try std.testing.expectEqual(@as(usize, gpu.Drawer.effect_registry_capacity), drawer.warm_effect_count);
+}
+
+test "warm calls each registered effect's warm hook once per warm pass, skips effects without one and forgotten ones" {
+    var device = try modkit.gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const scene = try cells(std.testing.allocator);
+    defer std.testing.allocator.free(scene);
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 128 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    var log: WarmLog = .{};
+    var post_spy: WarmSpy = .{ .log = &log };
+    var frame_spy: WarmSpy = .{ .log = &log };
+    var gone: WarmSpy = .{ .log = &log };
+    var copy: modkit.Copy = .{};
+    defer {
+        for ([_]*WarmSpy{ &post_spy, &frame_spy, &gone }) |s| {
+            drawer.forgetEffect(s);
+            drawer.releaseFrameEffect(s);
+            s.pipes.deinit(device);
+        }
+        copy.deinit(device);
+    }
+    const hint: gpu.PostHint = .{ .drawable = .{ picture, picture } };
+    try drawer.preparePostEffect(post_spy.effect(.hdr_scene), hint);
+    try drawer.preparePostEffect(copy.effect(.hdr_scene, 0), hint);
+    try drawer.preparePostEffect(gone.effect(.hdr_scene), hint);
+    try drawer.prepareFrameEffect(frame_spy.frameEffect(), .{ .drawable = .{ picture, picture }, .offscreen = true });
+    drawer.forgetEffect(&gone);
+    const list = [_]gpu.PostEffect{ post_spy.effect(.hdr_scene), copy.effect(.hdr_scene, 0) };
+    var params = look_params;
+    params.effects = &list;
+    var storage: [3]gpu.Layer = undefined;
+    try drawer.warm(.{ .target = target, .frame = .{ .clear = clear, .layers = bracket(scene, params, &storage) } });
+
+    try std.testing.expect(log.count(&post_spy) > 0);
+    try std.testing.expectEqual(log.count(&post_spy), log.count(&frame_spy));
+    try std.testing.expectEqual(@as(usize, 0), log.count(&gone));
+    // Each warm pass calls every registered effect once, in a row: the log is pairs of one pass and slot, one call of each.
+    try std.testing.expectEqual(@as(usize, 0), log.len % 2);
+    var hdr_passes: usize = 0;
+    var i: usize = 0;
+    while (i < log.len) : (i += 2) {
+        const a = log.calls[i];
+        const b = log.calls[i + 1];
+        try std.testing.expect(a.pass == b.pass and a.slot == b.slot);
+        try std.testing.expect(a.owner != b.owner);
+        hdr_passes += @intFromBool(a.slot == hp.slot_hdr);
+    }
+    try std.testing.expect(hdr_passes > 0);
+}

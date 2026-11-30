@@ -2,7 +2,7 @@
 //! against the public hook files only: what `Scene3d.dof` appends. It runs at `hdr_scene` before every other effect there (`order`), reads the
 //! chain's picture and the bracket's scene depth (`PassParams.depth`) and writes the blurred picture to the chain's other world-format target,
 //! so the bloom and the composite read it. The numbers of the blur (a circle of confusion per pixel from the lens, band or plane) are the
-//! scene's: the renderer computes the `Uniform` from the scene's camera while composing, because only it knows the camera.
+//! scene's: `uniformFor` computes the `Uniform` from the scene's camera, for the sugar while composing and for a game that owns a `Dof`.
 const std = @import("std");
 const host = @import("../../../root.zig");
 const sdl = host.sdl;
@@ -20,11 +20,26 @@ pub const Uniform = extern struct {
     view: [4]f32,
 };
 
+/// Where the scene sits: `target` is the size the `scene3d` layer draws in, in layer units (a post bracket's logical size: the drawable's, plus
+/// the overscan texel in pixel-art mode: `Drawer.worldLayerPixels`), `viewport` its `Scene3d.viewport` (null: the whole target).
+pub const SceneView = struct {
+    target: [2]u32,
+    viewport: ?host.scene3d.Viewport = null,
+};
+
+/// The blur's numbers for a scene drawn with `camera` (`Scene3d.camera`) and `settings` (sanitised as `Scene3d.dof` is), for a world target of
+/// `size` physical pixels (`AcceptParams.size`, `Drawer.worldPixels`): what `Settings.uniform` takes. The same function `Scene3d.dof` uses, so a
+/// game-owned `Dof` with this uniform draws what the sugar draws. Null when the settings blur nothing (`max_radius` below 0.5) or the viewport
+/// misses the target. The depth it reads is the bracket's kept depth: give the scene `keep_depth` (or `dof`).
+pub fn uniformFor(camera: host.scene3d.Camera, settings: host.gpu.Dof3d, size: [2]u32, view: SceneView) ?Uniform {
+    return settings.uniform(camera, size, view.target, view.viewport);
+}
+
 pub const Dof = struct {
     pipes: hp.FullscreenPipes = .{},
 
     pub const Settings = struct {
-        /// The blur's numbers for the frame (`State.dofUniform`); null when the scene's viewport misses the target: the effect is listed and
+        /// The blur's numbers for the frame (`uniformFor`); null when the scene's viewport misses the target: the effect is listed and
         /// counted as a pass (as the fixed chain counted it) and draws nothing.
         uniform: ?Uniform,
     };

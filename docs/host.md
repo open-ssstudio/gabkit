@@ -1874,6 +1874,12 @@ pixel-art upscale (G3-1 did this: [3D scenes](#3d-scenes)).
 
 Hook functions fail with two closed error sets, never `anyerror`: `accept` with `hook.AcceptError` (`error{OutOfMemory}`, the payload write) and `ensure`, `resize`, format `notify` and an external layer's `reserve`, `prepare`, `draw` with `hook.Error` (the GPU creation and submission names, `EffectUnavailable`, `EffectFailed`; `hook.narrow(err)` maps any other name onto `EffectFailed` and logs it once). The names are listed in `host/src/gpu/hook.zig`.
 
+**External layers** (`gpu.ExternalLayer`, docs/effects.md): the optional `VTable.reserve_frame(owner, ExternalLayer.ReserveFrame)` runs in place of `reserve`
+after the frame slot's fence was waited. `ReserveFrame` is `{ device, drawer_id, slot }`: the drawer's SDL device, its identity (`gpu.DrawerId`, the
+`Drawer.id` that `Drawer.init` hands out from a process-wide counter, never reused within a run; compare it with the one the owner was bound to) and the
+frame slot. **Breaking:** it took `(owner, *const Drawer, frame_slot)`. Migrate `drawer.device.handle` to `frame.device`, a stored `*const Drawer` to its
+`Drawer.id` compared with `frame.drawer_id`, and `frame_slot` to `frame.slot` (docs/migrations/0.1.0.md, section 5).
+
 A game or a module (like `gk_env3d`) adds fullscreen passes to the post chain without the renderer importing it: `PostParams.effects` lists
 `gpu.PostEffect`s (`{ owner, settings, tag, vtable, stage, order }`). Nothing is added to the renderer for an effect; an empty list (the default) adds no pass, no
 target, no digest value, and the frame is byte for byte what it was. The renderer's own bloom and depth of field are effects of this API too (below), and a game
@@ -1930,7 +1936,7 @@ and builds the vtable (`hookpost.effect(M, owner, settings, stage, order)` is th
 **Passes, depth, the bloom slot.** `hookpost.beginOn(p, texture, load)` opens a pass on a texture of the effect's own (`Load` is `.dont_care`, `.load` or
 `.{ .clear = rgba }`; `begin(p)` is `beginOn(p, p.target, .dont_care)`) and counts it in `PassParams.ctx.passes`; one effect records as many as it declared. A `load` pass
 on a level it wrote before blends onto it (`FullscreenPipes.blend`, `hookpost.additive_blend`). `PassParams.depth` is the scene depth of a `hdr_*` effect at the world
-target's size when **the effect's own bracket's** 3D scene kept it, for depth of field or soft particles (read-only; null in another bracket of the frame and otherwise: check it). `hookpost.publishBloom(p, texture, intensity)` fills the **bloom
+target's size when **the effect's own bracket's** 3D scene kept it, for depth of field, soft particles or `Scene3d.keep_depth` (read-only; null in another bracket of the frame and otherwise: check it). `hookpost.publishBloom(p, texture, intensity)` fills the **bloom
 slot**: the composite adds that texture, once, at that intensity, as it adds the built-in bloom's level 0 (the last effect to publish wins, and publishing is for the `hdr_*`
 stages). The built-in bloom comes last in `hdr_scene`, so it stands down (draws nothing, records no pass) when an effect before it has published; the GPU stats count what was
 recorded (a headless drawer's counts are predictions: it cannot see the bloom stand down). An effect that wrote no slot leaves the composite without a bloom.
@@ -1943,18 +1949,43 @@ numbers and give the same picture byte for byte, and are not counted in `Stats.p
 Their pipelines and targets follow the same rules: the bloom's with `enablePost`, the depth of field's with `prepareDof` or its first frame; `resize` follows the
 drawable, `Config.scale`, `Config.pixel_height` and HDR at the boundary. The bloom's levels are sized from the tier (`Config.bloom_mips`) whenever post is on, so a bloom
 that fades in later finds them made (and `warm` covers it); they are freed when the tier, `Config.effects.bloom` or the off tier drops the bloom. `Drawer.warm` binds the
-built-ins' pipelines; a game's effects are warmed by the frame it passes (a `VTable.warm` hook and a registry of prepared effects are not built).
+built-ins' pipelines, then calls the `warm` hook of every registered game effect (below, "Warm").
 
 **Retune or replace.** To retune, keep `PostParams.bloom.intensity` at 0 and put a `gpu.bloom_effect.Bloom` of your own in `effects` with your `Settings` (a game-owned
 `Bloom` is the sugar, byte for byte: the identity test). To replace, leave the intensity at 0 and put your own effect in `effects` that publishes the bloom slot:
-`gpu.post_examples.QuickBloom` is a one-level bloom with a texture of its own made in `resize`, a prefilter pass and `publishBloom`. Depth of field cannot be
-replaced yet: `PassParams.depth` is kept only for a scene with `Scene3d.dof` (whose built-in effect then runs too) or soft particles. Keeping `PostParams.bloom.intensity` above 0 as well changes nothing: the built-in bloom stands down for the effect that published first. A game-owned `Bloom` is
+`gpu.post_examples.QuickBloom` is a one-level bloom with a texture of its own made in `resize`, a prefilter pass and `publishBloom`. Keeping `PostParams.bloom.intensity` above 0 as well changes nothing: the built-in bloom stands down for the effect that published first. A game-owned `Bloom` is
 **not tier-gated**: it matches the sugar only when its `Settings.levels` is the tier's count (`postfx.mipCount`), and the stats count its declared passes as given.
+
+The depth of field is retuned or replaced the same way. Leave `Scene3d.dof` null and set **`Scene3d.keep_depth`** on the bracket's scene: the scene keeps its depth for
+the bracket's `hdr_*` effects (`PassParams.depth`) and no built-in effect is added (docs/3d.md "Depth of field"). To retune, list a game-owned `gpu.dof_effect.Dof` whose
+`Settings.uniform` is **`gpu.dof_effect.uniformFor(camera, settings, size, .{ .target = drawer.worldLayerPixels(w, h), .viewport = scene.viewport })`**: the scene's
+`camera`, a `Dof3d`, the world target's physical size (`drawer.worldPixels(w, h)`, what `AcceptParams.size` will be) and where the scene sits in the layer units it draws
+in. It is the function the sugar uses, so the picture is the sugar's byte for byte (the identity test). To replace, list your own effect that reads `PassParams.depth`.
+
+```zig
+var dof: gpu.dof_effect.Dof = .{};                       // the game owns it: dof.deinit(device) at shutdown
+const settings: gpu.dof_effect.Dof.Settings = .{ .uniform = gpu.dof_effect.uniformFor(camera, my_dof, drawer.worldPixels(w, h), .{ .target = drawer.worldLayerPixels(w, h) }) };
+const fx = [_]gpu.PostEffect{dof.effect(&settings)};
+try drawer.preparePostEffect(fx[0], .{ .drawable = .{ w, h } }); // once, at a frame boundary
+// each frame: .post_world, .{ .scene3d = .{ .camera = camera, ..., .keep_depth = true } }, .{ .post = .{ .effects = &fx } }
+```
 
 **Prepare.** `try drawer.preparePostEffect(effect, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing) builds the
 HDR pipelines when the config asks for HDR, runs `ensure` and makes the stage's targets for a drawable of that size (`.{}`: they are made at the first
 frame that draws the effect, at its boundary). Call it again after the swapchain format is known if the first call ran before the window's first frame. An
 effect that was not prepared is skipped and counted (`Stats.post_effects`, `Stats.post_effects_skipped`), never created while a frame records.
+
+**Warm.** An effect module may declare `pub fn warm(self, hookpost.WarmParams) hookpost.Error!void` (`VTable.warm`, optional). `preparePostEffect` and
+`prepareFrameEffect` register an effect that has one, by owner and vtable (the same pair again is a no-op; an effect without `warm` takes no entry), in a fixed registry
+of `Drawer.effect_registry_capacity` (32) entries, allocated with the drawer and never grown. `Drawer.warm` then calls each registered effect's `warm` once in every pass
+where it binds the built-in effects' pipelines: one per format slot (RGBA8, the swapchain's when it is not RGBA8, the HDR world's once HDR is on) of every command buffer
+it warms, so SDL tracks the effect's resources on each pooled buffer as it does the built-ins'. `WarmParams` is that open pass on a 1 x 1 target, its `format` and
+`format_slot`, and a nearest clamped `sampler`: bind the slot's pipelines (`FullscreenPipes.bindAll(p.pass, p.format_slot)`) and sample your own textures; draw nothing,
+create nothing, leave the pass open. An error from `warm` fails `Drawer.warm`. **The game calls `drawer.forgetEffect(owner)` before it frees an effect it prepared**
+(it removes every entry of that owner; a no-op for an owner never registered; `Drawer.deinit` needs nothing). A frame effect also needs its `releaseFrameEffect`.
+
+**Errors and limits.** `error.EffectRegistryFull`: `preparePostEffect` or `prepareFrameEffect` of a 33rd distinct (owner, vtable) with a `warm` hook. Nothing of the
+call is done (no `ensure`, no frame-effect entry); `forgetEffect` an owner you no longer use. A pair already registered always prepares.
 
 ```zig
 const gpu = host.gpu;
@@ -1975,7 +2006,9 @@ effect: keep a chain short, and fold what can be folded into one shader. The dig
 and `--shockwave --check` asserts them. `host/tests/post_hooks.zig` (with `host/tests/modkit.zig`, the kit for module-hook tests) covers the empty list
 against none (including `post.created` and `post.bytes()`), stage and order sorting, the pass count by stage, the digest, prepare (`ensure`, idempotence,
 the HDR format slot, targets by mode), the skip stat, zero allocation over 64 warm frames, sanitized settings, the Metal bindings of the effect shaders, and a
-copy-only effect that must read back byte for byte as the frame without it in every stage, for a plain, an RGBA8, a pixel-art and a `scale = 0.5` post, and with depth of field.
+copy-only effect that must read back byte for byte as the frame without it in every stage, for a plain, an RGBA8, a pixel-art and a `scale = 0.5` post, and with depth of field. The replaceable depth of field: a game-owned `Dof` under `keep_depth` against the `Scene3d.dof` sugar (lens, band and plane, in every mode), and a depth-reading effect
+under `keep_depth` with no built-in (the depth offered, the one-per-frame refusal, nothing outside a bracket, the digest). The warm hook: the registry (dedup by owner and
+vtable, no entry without `warm`, the 33rd refused with nothing done, `forgetEffect`) and `Drawer.warm` calling each registered effect once per warm pass.
 It also holds the built-in effects: a game-owned `Bloom` against the sugar in every mode, the `QuickBloom` replacement and its skip when unprepared, the levels following the
 drawable, `Config.scale` and HDR with zero allocation over 64 warm frames, the up passes' accumulation on a flat field, and the import check of `defaults/`.
 
@@ -2017,7 +2050,7 @@ is dropped and counted (`Stats.frame_captures_skipped`). The game decides what a
 or whose snapshot was released, is likewise skipped and counted, never created while recording.
 
 **Prepared effects and the swapchain's format.** `prepareFrameEffect` registers the owner (`Drawer.frame_effect_capacity`, 16, at once; `error.FrameEffectRegistryFull` beyond; the same address again
-replaces the entry), and at every later boundary (`present`, `warm`) the drawer calls the owner's `ensure` again when the **swapchain's format** changed (and only then: turning HDR on or off does not, since the frame stage is never drawn in the HDR slot), as it does for composite overrides: a wipe prepared before
+replaces the entry; an effect with a `warm` hook also takes an entry of the warm registry, "Warm" above, and `error.EffectRegistryFull` when it is full), and at every later boundary (`present`, `warm`) the drawer calls the owner's `ensure` again when the **swapchain's format** changed (and only then: turning HDR on or off does not, since the frame stage is never drawn in the HDR slot), as it does for composite overrides: a wipe prepared before
 the first present (the format is not known yet) or after a format change is built at that boundary, never while recording. A failing `ensure` is logged once per owner and format set and the effect is skipped
 and counted. `EdgeWipe.draw` also gives up (skipped and counted) when its pipeline was built for another format than the target's. **The owner calls `drawer.releaseFrameEffect(owner)` before it is freed**
 (its `deinit` cannot reach the drawer; a no-op for an owner never prepared).

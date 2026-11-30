@@ -738,7 +738,7 @@ pub const Field = struct {
     /// The crowd splat's GPU objects (`Config.crowd_capacity` > 0); all made in `init` if available.
     crowd_gpu: ?CrowdGpu = null,
     /// The drawer whose fences protect the crowd buffers.
-    crowd_drawer: ?*const host.gpu.Drawer = null,
+    crowd_drawer: ?host.gpu.DrawerId = null,
     /// Set by `reserve` after staging the pending step, cleared by `finish`.
     crowd_staged: ?usize = null,
     allocator: std.mem.Allocator,
@@ -999,16 +999,17 @@ pub const Field = struct {
 
     fn reserveFn(_: *anyopaque) host.gpu.hook.Error!void {}
 
-    fn reserveFrame(owner: *anyopaque, drawer: *const host.gpu.Drawer, frame_slot: usize) host.gpu.hook.Error!void {
+    fn reserveFrame(owner: *anyopaque, frame: host.gpu.ExternalLayer.ReserveFrame) host.gpu.hook.Error!void {
         const f: *Field = @ptrCast(@alignCast(owner));
+        const frame_slot = frame.slot;
         f.crowd_staged = null;
-        if (drawer.device.handle != f.device.handle) return error.EffectUnavailable;
+        if (frame.device != f.device.handle) return error.EffectUnavailable;
         const g = if (f.crowd_gpu) |*g| g else return;
         if (!f.pending or f.core.crowd_count == 0 or f.core.step.dt <= 0) return;
         if (f.crowd_drawer) |bound| {
-            if (bound != drawer) return error.EffectUnavailable;
+            if (bound != frame.drawer_id) return error.EffectUnavailable;
         }
-        f.crowd_drawer = drawer;
+        f.crowd_drawer = frame.drawer_id;
         const upload = g.slots[frame_slot].upload;
         const h = f.device.handle;
         // The slot's fence has been waited. Stage once even if warm-up records this step several times.

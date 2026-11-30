@@ -83,7 +83,10 @@ _ = try drawer.present(window, .{ .layers = &.{
   themselves (`draw` takes the command buffer of the pass) and tell the manager whether the command buffer was submitted
   with `Manager.finish(submitted)`; see their doc comments. The drawer also calls `ExternalLayer.vtable.reserve` (for
   Effekseer, `Manager.reserve`) before it acquires the frame's command buffer: GPU particle data textures are created
-  there, never while a command buffer is recording (host.md "No GPU work mid-frame"). A game that drives `compute`
+  there, never while a command buffer is recording (host.md "No GPU work mid-frame"). A layer whose owner stages per-frame
+  contents sets `vtable.reserve_frame(owner, ExternalLayer.ReserveFrame)` instead (`{ device, drawer_id, slot }`, after the
+  slot's fence; host.md "Post-processing hooks"). **Breaking:** it took `(owner, *const Drawer, frame_slot)`; see
+  docs/migrations/0.1.0.md, section 5. A game that drives `compute`
   itself should call `Manager.reserve` before acquiring its own command buffer; `compute` creates them itself otherwise, while
   its command buffer is already recording.
 - **Textures and the compose window:** an effect loaded inside `Game.frame` gets deferred drawer textures. Effekseer
