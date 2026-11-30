@@ -26,7 +26,11 @@ pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 ```
 
 - `config` is `host.app.Config` itself and must be a `const` (the host reads it at comptime). The seed is `--gk-seed`
-  or the script's `.seed`, else `engine.default_seed` (0): `ctx.seed`.
+  or the script's `.seed`; with neither, the engine takes one from the OS, logs it (`pass --gk-seed=N to repeat`) and
+  reports it in `gk-ctl get engine` (`seed_source`): `ctx.seed`. Headless runs default to `engine.default_seed` (0).
+- `pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }` (optional) sizes the frame's lists; see Frame.
+- A mobile build exports the SDL callbacks with `comptime { engine.exportMobile(Game); }`, so it never names
+  `Callbacks`.
 - The World is any struct with a default for every field. `Loop(Game)` holds it, in memory the host's state owns;
   `start` runs on the freshly defaulted World.
 - `tick` runs `Config.hz` times a second with the host's catch-up, pause and time-scale rules (`host/src/app.zig`
@@ -39,14 +43,25 @@ pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 `ctx.seed`, `ctx.dt` (fixed tick seconds), `ctx.ticks` (completed; inside a tick, its index), `ctx.time` (`ticks * dt`),
 `ctx.alpha` (valid in `frame`), `ctx.args` (argv after the host's `--gk-*` flags), `ctx.host` (`?*host.app.Context`,
 null when stepping without a window), `ctx.get(Plugin)` (a plugin's `State`; a plugin that was not added panics),
-`ctx.quit()`, and `ctx.rng(.stream)`: a `gk.Rng` seeded from the run seed and the stream name (FNV-1a of the name
-xor the seed). It returns a fresh generator; keep it in the World, where its state belongs.
+`ctx.quit()`, and `ctx.rng(.stream)`: a `gk.Rng` seeded from the run seed and the stream name (FNV-1a of the seed
+over the seed bytes and the name together). It returns a fresh generator; keep it in the World, where its state
+belongs.
 
 ## Plugins
 
 A plugin is either a struct type or a function `fn (app: *engine.App) !void` that adds others (`engine.defaults`).
 `app.add(plugin)` runs at every start; the call order is the hook order, always the plugins first and the game last.
-There is no scheduler and no query injection (GKIT-D22).
+There is no scheduler and no query injection (GKIT-D22). A game swaps one plugin for its own with
+`app.replace(Old, New)` (the new one takes the old one's place, before the plugins start):
+
+```zig
+pub fn plugins(app: *engine.App) !void {
+    try app.add(engine.defaults);
+    try app.replace(engine.render, MyRender);   // MyRender.present reads f.display() and draws it
+}
+```
+
+`add` refuses a plugin twice (`error.PluginAlreadyAdded`), and `replace` refuses an absent `Old` (`PluginNotAdded`).
 
 A plugin struct has an optional `pub const name` (zone and log name; default `@typeName`), an optional
 `pub const State` and optional hooks. State is created with `.{}`, so every field needs a default; it lives in memory
@@ -62,7 +77,7 @@ the App owns and is freed after the plugin's `deinit`. Without a `State`, hooks 
 | `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw` |
 | `present` | `(*State, *Frame) !void` | After the game's `draw` |
 | `event` | `(*State, *Ctx, Event) !void` | Every host event |
-| `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for started plugins only |
+| `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for every plugin whose `start` passed or that has none (so a plugin with only a `deinit` is torn down); after a failed launch, for the plugins that had started |
 
 `ready` and `present`, and the game's `quit`, are additions to the spec's hook list; see `Hook` in `app.zig`.
 `Hook` ordering and the plugin table are in `host/src/engine/app.zig`; each hook runs inside a profiler zone named
@@ -71,11 +86,23 @@ the App owns and is freed after the plugin's `deinit`. Without a `State`, hooks 
 ## Errors
 
 A hook returns `!void`. Failures of `start` and `ready` fail the launch. For the running hooks (`tick`, `frame`, `draw`,
-`present`, `event`) `App.pause_on_error` decides: release builds end the app (the error goes to the host's crash path);
-dev builds (`-Dagent-control`, the default for Debug) keep the error in `app.failure` and stop ticking, frames and
-drawing, with the World kept. `gk-ctl call resume` (the agent plugin) or `app.resumeRun()` clears it. Every failure is
-logged with the hook and plugin name in the console and in the crash report's log lines. `gk-ctl get engine` answers
-`{"ticks":N,"seed":N,"paused":bool,"failure":{"hook","plugin","error"}}`. The dev overlay does not show the error yet.
+`present`, `event`) the run depends on who is watching:
+
+- **Under live agent control without a script** (`--gk-listen`): the first failure is held in `app.failure` and the
+  agent's own pause state is set, so ticking stops and `gk-ctl hello` says `paused` and names the failure.
+  `gk-ctl resume` clears the failure and runs on with the World as it is; there is no separate resume command. `gk-ctl
+  get engine` reports `paused` and the failure (`docs/formats/agent-control.md`). `gk-ctl step n` does not count a tick
+  that failed or was skipped. While held, `tick`, the `frame` hooks and the game's `frame` are skipped and the game's
+  events are not delivered (lifecycle events still are; agent and dev-tool events never pass through the game), but
+  `draw` (on the const World), `present` and the overlays keep running, so the window, shots and the profiler work.
+  A `draw` hook that failed is left out of the frame and is not retried until the failure is cleared. With the
+  profiler built in, one line along the bottom of the window names the hook, the plugin and the error.
+- **Anywhere else** (`--gk-script`, no live control, headless, release): the error ends the run. It is logged first
+  with the hook, the plugin and the error name (`engine: tick hook of game failed: Boom`) and the host exits with a
+  failure code. A script run therefore fails on a failing hook even when it has no step that notices.
+
+`App.pause_on_error` (set by the Loop from the rule above) and `app.resumeRun()` are what the rules use; tests can
+set the first and call the second. Every failure line keeps the hook, the plugin and the error, whatever the name length.
 
 ## Default plugins
 
@@ -83,29 +110,54 @@ logged with the hook and plugin name in the console and in the crash report's lo
 
 | Plugin | State and behaviour |
 |---|---|
-| `engine.render` | The `gpu.Drawer` (libc allocator) and fixed buffers for `Frame` (4096 world commands, 2560 over the UI). First `draw` hook binds them; `present` calls `Drawer.present` and `agent.captureFrame`. A swapchain that is gone skips the frame; atlas exhaustion quits |
-| `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the attached screen: `try ctx.get(engine.ui).attach(ctx, &screen)` paints it each frame and registers it with agent control; `detach` |
+| `engine.render` | The `gpu.Drawer`. `present` calls `Drawer.present` on `f.display()` and then `agent.captureFrame`. A swapchain that is gone skips the frame; atlas exhaustion quits. Replaceable (`app.replace`) |
+| `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before, up to 8, and registers it with agent control (the top first); `detach(ctx, &screen)` |
 | `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
 | `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).dev, ..)`); `ready` attaches. Empty without `-Dagent-control` |
-| `engine.agent` | Registers the `resume` command and the `engine` query |
+| `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) |
 | `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over everything |
+
+Render, the text engine and the audio mixer allocate through `host.profiler.CountingAllocator` views tagged `render`,
+`text` and `audio`, so a script's `allocs` budget and `gk-ctl profile` see their growth (steady-state frames allocate
+nothing: `engine-smoke` checks `allocs == 0`).
 
 The host keeps what it did before: lifecycle, the pointer and key routing, the fixed-step clock, agent scripts and live
 control, dev tools time controls and the profiler frames all stay in `app.zig`; plugins do not duplicate them.
 
 ## Frame
 
-`Frame` is what `draw` fills: `f.ctx`, `f.alpha`, `f.size` (drawable pixels), `f.clear`, and fixed-capacity lists under
-and over the UI: `f.world(gpu.World)`, `f.over(gpu.World)`, `f.solid(x, y, w, h, color)`, all failing with
-`error.CapacityExceeded` when the plugin's buffer is full. `f.get(Plugin)` is `ctx.get`. The UI paint is set by the
-ui plugin (`f.ui`). Using `draw` for anything but filling the frame is a mistake: the World is const.
+`Frame` is what `draw` fills, in storage the Loop allocates at setup (never in a frame) and binds before any `draw`
+hook, so plugin order does not matter and `render` can be replaced. Fields: `f.ctx`, `f.alpha`, `f.size` (drawable
+pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExceeded` when full and log one warning at
+80%:
+
+| List | What | Default capacity |
+|---|---|---|
+| `f.below`, `f.world(w)`, `f.solid(..)` | World commands under everything | 4096 |
+| `f.layers`, `f.layer(gpu.Layer)` | Explicit layers in push order: several world layers, sprites, particles, offscreen, post brackets, 3D scenes | 16 |
+| `f.screens` | UI screens (`gpu.UiLayer`: commands, paint table, texture table), bottom to top; the ui plugin fills it, a game with its own UI pushes here | 8 |
+| `f.above`, `f.over(w)` | World commands over the UI and the layers (the profiler overlay, the failure line) | 4096 |
+| `f.effects` | Frame effects (screen wipes), after the last layer | 4 |
+
+On screen the order is `below`, `layers`, `screens`, `above`; `f.display()` composes it into the `gpu.Frame` the drawer
+takes (always as `layers`, so it carries the paint table, textures and effects), and `f.text` is the shared glyph atlas.
+`f.get(Plugin)` is `ctx.get`. Capacities are the game's: `pub const frame_capacity: engine.FrameCapacity = .{ .world =
+8192, .overlay = 4096, .layers = 16, .screens = 8, .effects = 4 }`. Using `draw` for anything but filling the frame is
+a mistake: the World is const.
 
 ## Stepping without a window
 
-`Loop(Game).setup(gpa, null, &.{}, seed, dt)` runs `start` with no host; `tickN(n)`, `hash()` (`gk_hash.hashValue` over
-the World), `teardown()`. It is how `host/example/engine/game.zig` and `src/engine/headless_test.zig` test. The logic-only
-headless App of `gk_world` replaces this for builds without SDL.
+```zig
+var h = try engine.headless(Game, gpa, .{ .seed = 7 });   // start has run; plugins that need a window stand down
+defer h.deinit();                                          // game quit, plugin deinit, free
+try h.tick(600);                                           // stops early when the game called ctx.quit()
+h.hash(); h.world(); h.ticks();                            // World hash (gk_hash.hashValue), *const World, ticks done
+```
+
+That handle is the whole headless surface; the loop behind it is not public, and the `gk_world` machinery will sit
+behind the same handle. It is how `host/example/engine/game.zig` tests; `src/engine/headless_test.zig` reaches the
+loop for lifecycle, failure and frame tests.
 
 ## Not yet
 
@@ -113,7 +165,8 @@ headless App of `gk_world` replaces this for builds without SDL.
   and `ctx.rng` as registered streams. Waiting on E1 (`e1-world`).
 - E2b: porting the examples and horde, deleting `Callbacks(Game)`, moving the hidden globals (drawer guard flags,
   profiler `global`, assets root, crash state) into plugin state.
-- The failure view in the dev overlay.
+- The failure line is drawn by the profiler overlay path (profiler builds); the dev tools console drawer takes it over
+  when it lands.
 
 ## Check
 

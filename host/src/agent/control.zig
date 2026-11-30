@@ -622,6 +622,7 @@ pub const Control = struct {
         var r = c.reply(true);
         r.print(",\"version\":{d},\"name\":{f},\"pid\":{d},\"paused\":{},\"speed\":{d},\"hz\":{d},\"headless\":{}", .{ wire.version, Json{ .s = a.name }, net.pid(), c.time.paused, c.time.speed, a.hz, a.headless });
         if (a.fixed_hz) |hz| r.print(",\"fixed_hz\":{d}", .{hz}) else r.raw(",\"fixed_hz\":null");
+        if (a.heldText().len != 0) r.print(",\"failure\":{f}", .{Json{ .s = a.heldText() }});
         r.end();
     }
 

@@ -141,7 +141,7 @@ pub fn build(b: *std.Build) void {
     b.step("engine-smoke", "Drive the engine example headless with its script; a failed step exits with code 2").dependOn(&engine_smoke.step);
     b.step("engine-example", "Build the engine example").dependOn(&b.addInstallArtifact(engine_exe, .{}).step);
     const engine_tests = b.step("test-engine", "Test the engine App, its plugin contract and the example World headless");
-    const engine_unit = b.addRunArtifact(b.addTest(.{ .root_module = debug.host, .filters = &.{ "engine plugins", "engine ctx", "engine check", "engine headless" } }));
+    const engine_unit = b.addRunArtifact(b.addTest(.{ .root_module = debug.host, .filters = &.{ "engine plugins", "engine ctx", "engine check", "engine headless", "engine frame" } }));
     const engine_example = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("example/engine/game.zig"),
         .target = debug.host.resolved_target.?,

@@ -5,19 +5,23 @@
 //! other plugins. Hooks run in the order plugins were added, then the game's. There is no scheduler and no query
 //! injection: every call is visible in the order it was registered.
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("../../root.zig");
 const Rng = @import("gk_rng").Rng;
-const fnv64 = @import("gk_hash").fnv64;
+const Fnv64 = @import("gk_hash").Fnv64;
 const Frame = @import("frame.zig").Frame;
 
 pub const Event = host.app.Event;
+
+/// Tests that expect a failure set this so a passing run prints nothing (`zig build` shows stderr as a failed command).
+pub var quiet_in_tests = false;
 pub const max_plugins = 32;
 
 /// The hook names, in the order one run reaches them: `start`, `ready` once; `tick`, `frame`, `draw`, `present` and
 /// `event` while running; `deinit` once.
 pub const Hook = enum { start, ready, tick, frame, draw, present, event, deinit };
 
-/// Why ticking is paused: the hook that failed, the plugin or game that owned it, and the error.
+/// Why the run is held: the hook that failed, the plugin or game that owned it, and the error.
 pub const Failure = struct { hook: Hook, who: [:0]const u8, err: anyerror };
 
 /// The state type of plugin `P`: its `State`, or `void`.
@@ -52,10 +56,13 @@ pub const Ctx = struct {
     }
 
     /// A generator for the named stream, seeded from the run seed: the same seed and name always give the same
-    /// sequence, and different names give independent sequences. Keep the result in the World, which is where
-    /// its state belongs.
+    /// sequence, and different names give independent sequences (FNV-1a over the seed bytes and the name). Keep the
+    /// result in the World, which is where its state belongs.
     pub fn rng(ctx: *const Ctx, comptime stream: anytype) Rng {
-        return Rng.init(ctx.seed ^ comptime fnv64(@tagName(stream)));
+        var h: Fnv64 = .{};
+        h.int(ctx.seed);
+        h.bytesFramed(@tagName(stream));
+        return Rng.init(h.final());
     }
 
     /// Ends the run at the next frame boundary.
@@ -96,11 +103,16 @@ pub const App = struct {
     ctx: Ctx,
     entries: [max_plugins]Entry = undefined,
     count: usize = 0,
-    /// Set while a hook failure pauses the run (dev builds); see `check`.
+    /// Set while a hook failure holds the run; see `check`.
     failure: ?Failure = null,
-    /// Pause on a hook failure instead of ending the run. Dev builds pause; release builds end.
-    pause_on_error: bool = host.devtools.enabled,
+    /// Hold the run on a hook failure instead of ending it. The Loop sets it only under live agent control
+    /// (`gk-ctl`, not a script): somebody is there to look and resume. Everywhere else a failure ends the run.
+    pause_on_error: bool = false,
     quit_requested: bool = false,
+    /// The seed came from the OS, because neither `--gk-seed` nor a script gave one.
+    seed_entropy: bool = false,
+    note: [note_capacity]u8 = undefined,
+    note_len: usize = 0,
 
     /// Initialises in place: `ctx.app` points back at the App, so it must not move afterwards.
     pub fn init(app: *App, gpa: std.mem.Allocator, seed: u64, dt: f32) void {
@@ -117,6 +129,11 @@ pub const App = struct {
         return app.entries[0..app.count];
     }
 
+    /// One line naming the held failure: `tick hook of game failed: Boom`. Empty when nothing is held.
+    pub fn failureText(app: *const App) []const u8 {
+        return app.note[0..app.note_len];
+    }
+
     /// Adds a plugin: a struct type, or a function `fn (*App) !void` that adds others. Order is the call order.
     pub fn add(app: *App, comptime plugin: anytype) !void {
         const T = @TypeOf(plugin);
@@ -126,9 +143,28 @@ pub const App = struct {
     }
 
     fn addPlugin(app: *App, comptime P: type) !void {
-        const id = typeId(P);
-        for (app.plugins()) |entry| if (entry.id == id) return error.PluginAlreadyAdded;
+        for (app.plugins()) |entry| if (entry.id == typeId(P)) return error.PluginAlreadyAdded;
         if (app.count == max_plugins) return error.TooManyPlugins;
+        app.entries[app.count] = try app.makeEntry(P);
+        app.count += 1;
+    }
+
+    /// Puts plugin `New` where `Old` is, keeping the hook order: a game swaps one default (`engine.render`) for its own.
+    /// Only before the plugins start, so it belongs in the game's `plugins` function.
+    pub fn replace(app: *App, comptime Old: type, comptime New: type) !void {
+        for (app.plugins()) |entry| if (entry.id == typeId(New)) return error.PluginAlreadyAdded;
+        for (app.plugins()) |*entry| {
+            if (entry.id != typeId(Old)) continue;
+            if (entry.started) return error.PluginStarted;
+            const made = try app.makeEntry(New);
+            if (entry.bytes.len != 0) app.gpa.rawFree(entry.bytes, entry.alignment, @returnAddress());
+            entry.* = made;
+            return;
+        }
+        return error.PluginNotAdded;
+    }
+
+    fn makeEntry(app: *App, comptime P: type) !Entry {
         const S = StateOf(P);
         var bytes: []u8 = &.{};
         var state: ?*anyopaque = null;
@@ -142,8 +178,8 @@ pub const App = struct {
             typed.* = .{};
             state = typed;
         }
-        app.entries[app.count] = .{
-            .id = id,
+        return .{
+            .id = typeId(P),
             .name = pluginName(P),
             .state = state,
             .bytes = bytes,
@@ -151,7 +187,6 @@ pub const App = struct {
             .transient = @hasDecl(P, "transient") and P.transient,
             .hooks = hooksOf(P),
         };
-        app.count += 1;
     }
 
     /// The state of plugin `P`, or null when it was not added.
@@ -163,22 +198,30 @@ pub const App = struct {
         return null;
     }
 
-    /// Logs a failed hook with its name, in the console and in the crash report's log lines.
+    /// Logs a failed hook with its name, in the console and in the crash report's log lines. Long names are cut so
+    /// the hook, the plugin and the error always print.
     pub fn report(app: *App, hook: Hook, who: [:0]const u8, err: anyerror) void {
         _ = app;
-        var line: [160]u8 = undefined;
-        const text = std.fmt.bufPrint(&line, "engine: {s} hook of {s} failed: {s}", .{ @tagName(hook), who, @errorName(err) }) catch "engine: hook failed";
+        if (builtin.is_test and quiet_in_tests) return;
+        var inner: [note_capacity]u8 = undefined;
+        var line: [note_capacity + 16]u8 = undefined;
+        const text = std.fmt.bufPrint(&line, "engine: {s}", .{failureLine(&inner, hook, who, err)}) catch "engine: hook failed";
         host.crash.log(text);
         host.sdl.SDL_Log("%.*s", @as(c_int, @intCast(text.len)), text.ptr);
     }
 
-    /// The error rule for the running hooks (`tick`, `frame`, `draw`, `present`, `event`). A failure is logged with its
-    /// hook name. With `pause_on_error` it is kept in `failure` and ticking pauses; otherwise the error ends the app.
+    /// The error rule for the running hooks (`tick`, `frame`, `draw`, `present`, `event`). A failure is logged with
+    /// its hook name. With `pause_on_error` (live agent control) the first one is kept in `failure`, the run is held
+    /// and the agent's pause state is set, so `gk-ctl resume` clears it; any other time the error ends the run.
     pub fn check(app: *App, hook: Hook, who: [:0]const u8, result: anyerror!void) !void {
         result catch |err| {
+            if (!app.pause_on_error) {
+                app.report(hook, who, err);
+                return err;
+            }
+            if (app.failure != null) return;
             app.report(hook, who, err);
-            if (!app.pause_on_error) return err;
-            if (app.failure == null) app.failure = .{ .hook = hook, .who = who, .err = err };
+            app.hold(hook, who, err);
         };
     }
 
@@ -190,11 +233,34 @@ pub const App = struct {
         };
     }
 
-    /// Clears a pause so ticking resumes with the state as it is (`gk-ctl call resume`).
+    fn hold(app: *App, hook: Hook, who: [:0]const u8, err: anyerror) void {
+        app.failure = .{ .hook = hook, .who = who, .err = err };
+        app.note_len = failureLine(&app.note, hook, who, err).len;
+        const hc = app.ctx.host orelse return;
+        hc.agent.holdRun(app.failureText());
+        // The agent's own pause state: ticks stop, `hello` says paused, `gk-ctl resume` resumes.
+        const time = hc.agent.liveTime() orelse return;
+        if (time.paused) {
+            // A failure inside a stepped tick: that tick did not complete, and the step ends.
+            if (hook == .tick) time.stepped_ticks -%= 1;
+            time.interruptStep();
+        } else time.setPaused(true);
+    }
+
+    /// Clears a held failure so ticking resumes with the state as it is. The Loop calls it when `gk-ctl resume` has
+    /// cleared the agent's pause; tests call it directly.
     pub fn resumeRun(app: *App) void {
         app.failure = null;
+        app.note_len = 0;
+        if (app.ctx.host) |hc| hc.agent.unhold();
     }
 };
+
+const note_capacity = 192;
+
+fn failureLine(buf: []u8, hook: Hook, who: []const u8, err: anyerror) []const u8 {
+    return std.fmt.bufPrint(buf, "{s} hook of {s:.64} failed: {s:.64}", .{ @tagName(hook), who, @errorName(err) }) catch buf[0..0];
+}
 
 fn typeId(comptime T: type) *const anyopaque {
     return &struct {
@@ -312,6 +378,8 @@ test "engine ctx: streams are seeded by name and run seed" {
 }
 
 test "engine check: pauses in dev mode and returns the error otherwise" {
+    quiet_in_tests = true;
+    defer quiet_in_tests = false;
     var app: App = undefined;
     app.init(testing.allocator, 0, 0.1);
     defer app.deinit();
@@ -324,3 +392,39 @@ test "engine check: pauses in dev mode and returns the error otherwise" {
     try testing.expectError(error.Boom, app.check(.tick, "game", error.Boom));
     try testing.expect(app.failure == null);
 }
+
+test "engine check: a long name is cut and the hook and the error still print" {
+    quiet_in_tests = true;
+    defer quiet_in_tests = false;
+    var app: App = undefined;
+    app.init(testing.allocator, 0, 0.1);
+    defer app.deinit();
+    app.pause_on_error = true;
+    const who: [:0]const u8 = "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp";
+    try app.check(.draw, who, error.OutOfMemory);
+    const text = app.failureText();
+    try testing.expect(std.mem.startsWith(u8, text, "draw hook of "));
+    try testing.expect(std.mem.endsWith(u8, text, "failed: OutOfMemory"));
+}
+
+test "engine plugins: replace keeps the position and refuses a missing or duplicate plugin" {
+    var app: App = undefined;
+    app.init(testing.allocator, 1, 0.1);
+    defer app.deinit();
+    try app.add(Stateless);
+    try app.add(Counter);
+    try app.replace(Stateless, Replacement);
+    try testing.expectEqualStrings("replacement", app.entries[0].name);
+    try testing.expectEqualStrings("counter", app.entries[1].name);
+    try testing.expectError(error.PluginNotAdded, app.replace(Stateless, Third));
+    try testing.expectError(error.PluginAlreadyAdded, app.replace(Counter, Replacement));
+}
+
+const Third = struct {
+    pub const name = "third";
+};
+
+const Replacement = struct {
+    pub const name = "replacement";
+    pub const State = struct { n: u32 = 0 };
+};

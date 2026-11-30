@@ -145,11 +145,11 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 
 | `cmd` | Request fields | Reply fields |
 |---|---|---|
-| `hello` | none | `version`, `name`, `pid`, `paused`, `speed`, `hz`, `headless`, `fixed_hz` (number or null) |
+| `hello` | none | `version`, `name`, `pid`, `paused`, `speed`, `hz`, `headless`, `fixed_hz` (number or null), and `failure` (one line, `tick hook of game failed: Boom`) only while a game holds a failure |
 | `query` | `path` | `path`, `visible`, `rect` `{x,y,w,h}` in drawable pixels (or null), `text` (string or null), `children` |
 | `tree` | `path` (optional subtree root), `depth` (default 3, at most 32) | `nodes`: list of `{path, visible, rect, text, depth}`, parents before children; `truncated` when the reply limit (about 54 KiB) or a path longer than 512 bytes cut it short |
-| `pause` / `resume` | none | `paused` |
-| `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran; an error unless paused |
+| `pause` / `resume` | none | `paused`. A failed hook of a [`host.engine`](../engine.md#errors) game pauses the run through this same state; `resume` clears the failure and runs on |
+| `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran (a tick that failed or was skipped for a held failure is not counted, so a step can report fewer than `n`); an error unless paused |
 | `speed` | `speed` (0.1 to 8) | `speed` |
 | `logs` | `n` (default 50, at most 256) | `lines`: the last `n` log lines, oldest first, each at most 192 bytes |
 | `profile` | optional `n` or read `frames` (default 30, at most 64); other actions have their own frame fields below; optional `action`: `read`, `top`, `zones`, `spikes`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off`, `gpu_split_on`, `gpu_split_off`, `capture` | default/read returns the newest profiler frames, oldest first, and a summary including `live_bytes` (latest bytes by allocation tag). The `overlay`, `gpu_sync`, and `gpu_split` fields report the current switches. `top` returns the busiest zones over `frames` (default 60, up to 240); `zones` returns up to 128 zone events from the latest frame; `spikes` returns frames over `ms` (positive and finite, default 16.6 ms) in the newest `frames` (default 60, up to 240). `capture` accepts exactly one of `frames` (1 to 4096) or `ms` (positive finite spike threshold), optional `before` (0 to 240, default 60, only with `ms`) and optional `out` (a `.gkprof` basename with no path separators). It waits until the capture file is complete and replies with its `path`; files are written under `--gk-out` (`artifacts` by default). `gpu_split_on` enables split timing and GPU sync; `gpu_split_off` disables split timing. Existing `show`, `hide`, `toggle`, `gpu_sync_on` and `gpu_sync_off` actions are unchanged. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
@@ -181,6 +181,13 @@ in the error string when available.
 the rect is where a `tap` would press. Current UI states are not readable from the runtime and are not reported.
 `logs` returns what SDL's log output carried while listening, lines the game passed to `host.agent.logLine`, and
 `log` steps; a game can also route `std.log` through `host.agent.logFn`.
+
+`get engine` is registered by the `engine.agent` plugin of a `host.engine` game: `{"ticks":N,"seed":N,"seed_source":"given"|"entropy","paused":bool}`
+and, while a hook failure is held, `"failure":{"hook":"tick","plugin":"game","error":"Boom"}`. `paused` is true while
+the agent's pause is on or a failure is held; `seed_source` is `entropy` when neither `--gk-seed` nor a script gave a
+seed and the engine took one from the OS (it logs it, so the run can repeat with `--gk-seed`). A hook failure is held
+only under live control that no script drives; with `--gk-script`, or with no live control, it ends the run with a
+failure exit that names the hook, the plugin and the error.
 
 `specs` is a JSON object keyed by registered command, action or query name. Each value has `description`,
 `args` (an array of `name`, `type`, `required`, `default` and `doc`), and `example`. A non-null `default`

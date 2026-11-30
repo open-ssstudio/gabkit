@@ -1,9 +1,13 @@
 //! The engine loop with no window: the default plugins stand down, the game's start and tick run, and the World hashes
-//! the same for the same seed and ticks.
+//! the same for the same seed and ticks. Also the plugin lifecycle, the failure rules and what the frame hands to
+//! `present`. Tests that need loop internals use `Loop` directly; the public face is `engine.headless`.
 const std = @import("std");
 const testing = std.testing;
 const host = @import("../../root.zig");
+const gpu = host.gpu;
 const engine = @import("engine.zig");
+const Loop = @import("loop.zig").Loop;
+const app_mod = @import("app.zig");
 
 const Probe = struct {
     pub const config: engine.Config = .{ .title = "probe", .hz = 30 };
@@ -17,6 +21,7 @@ const Probe = struct {
     var started: u32 = 0;
     var quit_seen: u32 = 0;
     var fail_at: ?u32 = null;
+    var quit_at: ?u32 = null;
 
     pub fn start(world: *World, ctx: *engine.Ctx) !void {
         world.rng = ctx.rng(.probe);
@@ -27,7 +32,7 @@ const Probe = struct {
         if (fail_at == world.steps) return error.Probe;
         world.total +%= world.rng.next() >> 40;
         world.steps += 1;
-        _ = ctx;
+        if (quit_at == world.steps) ctx.quit();
     }
 
     pub fn quit(_: *World, _: *engine.Ctx) void {
@@ -80,13 +85,10 @@ const Ordered = struct {
 };
 
 fn run(gpa: std.mem.Allocator, seed: u64, ticks: usize) !u64 {
-    const L = engine.Loop(Probe);
-    const loop = try gpa.create(L);
-    defer gpa.destroy(loop);
-    try loop.setup(gpa, null, &.{}, seed, 1.0 / 30.0);
-    defer loop.teardown();
-    try loop.tickN(ticks);
-    return loop.hash();
+    var h = try engine.headless(Probe, gpa, .{ .seed = seed });
+    defer h.deinit();
+    try h.tick(ticks);
+    return h.hash();
 }
 
 test "engine headless: the same seed and ticks give the same hash, another seed differs" {
@@ -101,54 +103,300 @@ test "engine headless: the same seed and ticks give the same hash, another seed 
 
 test "engine headless: default plugins run without a window and ticking does not allocate" {
     var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
-    const gpa = counting.allocator();
-    const L = engine.Loop(Probe);
-    const loop = try testing.allocator.create(L);
-    defer testing.allocator.destroy(loop);
     Probe.quit_seen = 0;
-    try loop.setup(gpa, null, &.{}, 1, 1.0 / 30.0);
-    try testing.expect(loop.app.count == 7);
-    try loop.tickN(8);
+    var h = try engine.headless(Probe, counting.allocator(), .{ .seed = 1 });
+    try testing.expect(h.loop.app.count == 7);
+    try h.tick(8);
     const before = counting.allocations;
-    try loop.tickN(1000);
+    try h.tick(1000);
     try testing.expectEqual(before, counting.allocations);
-    try testing.expectEqual(@as(u64, 1008), loop.app.ctx.ticks);
-    loop.teardown();
+    try testing.expectEqual(@as(u64, 1008), h.ticks());
+    h.deinit();
     try testing.expectEqual(@as(u32, 1), Probe.quit_seen);
 }
 
 test "engine headless: plugin hooks run in the order they were added, then the game's" {
-    const L = engine.Loop(Ordered);
-    const loop = try testing.allocator.create(L);
-    defer testing.allocator.destroy(loop);
     Order.n = 0;
-    try loop.setup(testing.allocator, null, &.{}, 0, 0.1);
-    defer loop.teardown();
-    try loop.tickN(2);
+    var h = try engine.headless(Ordered, testing.allocator, .{});
+    defer h.deinit();
+    try h.tick(2);
     try testing.expectEqualStrings("abgABGABG", Order.seen[0..Order.n]);
 }
 
-test "engine headless: a failing tick pauses with state kept and resumes, or ends the app" {
-    const L = engine.Loop(Probe);
+test "engine headless: quit stops tick" {
+    Probe.quit_at = 3;
+    defer Probe.quit_at = null;
+    var h = try engine.headless(Probe, testing.allocator, .{});
+    defer h.deinit();
+    try h.tick(10);
+    try testing.expectEqual(@as(u32, 3), h.world().steps);
+}
+
+test "engine headless: a failing tick ends the run by default, or holds with state kept and resumes" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    const L = Loop(Probe);
     const loop = try testing.allocator.create(L);
     defer testing.allocator.destroy(loop);
-    try loop.setup(testing.allocator, null, &.{}, 3, 0.1);
+    try loop.setup(testing.allocator, null, &.{}, .{ .seed = 3, .dt = 0.1 });
     defer loop.teardown();
     Probe.fail_at = 5;
     defer Probe.fail_at = null;
+    try testing.expectError(error.Probe, loop.tickN(20));
+    try testing.expectEqual(@as(u32, 5), loop.world.steps);
+    try testing.expect(loop.app.failure == null);
+
     loop.app.pause_on_error = true;
     try loop.tickN(20);
     try testing.expectEqual(@as(u32, 5), loop.world.steps);
     try testing.expectEqualStrings("game", loop.app.failure.?.who);
-    try testing.expectEqual(Hookv.tick, loop.app.failure.?.hook);
+    try testing.expectEqual(engine.Hook.tick, loop.app.failure.?.hook);
+    try testing.expectEqualStrings("tick hook of game failed: Probe", loop.app.failureText());
     Probe.fail_at = null;
     loop.app.resumeRun();
     try loop.tickN(3);
     try testing.expectEqual(@as(u32, 8), loop.world.steps);
-
-    Probe.fail_at = 8;
-    loop.app.pause_on_error = false;
-    try testing.expectError(error.Probe, loop.tickOnce());
 }
 
-const Hookv = engine.Hook;
+const Lives = struct {
+    var deinits: [3]u32 = @splat(0);
+    var fail_start: bool = false;
+
+    const Only = struct {
+        pub const name = "only";
+        pub fn deinit(_: *engine.Ctx) void {
+            deinits[0] += 1;
+        }
+    };
+    const WithStart = struct {
+        pub const name = "with-start";
+        pub const State = struct { open: bool = false };
+        pub fn start(s: *State, _: *engine.Ctx) !void {
+            s.open = true;
+        }
+        pub fn deinit(s: *State, _: *engine.Ctx) void {
+            if (s.open) deinits[1] += 1;
+        }
+    };
+    const Failing = struct {
+        pub const name = "failing";
+        pub fn start(_: *engine.Ctx) !void {
+            if (fail_start) return error.NoStart;
+        }
+        pub fn deinit(_: *engine.Ctx) void {
+            deinits[2] += 1;
+        }
+    };
+
+    pub const config = Probe.config;
+    pub const World = Probe.World;
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(Only);
+        try app.add(WithStart);
+        try app.add(Failing);
+    }
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+};
+
+test "engine headless: a plugin with only deinit is torn down, in reverse order" {
+    Lives.deinits = @splat(0);
+    Lives.fail_start = false;
+    var h = try engine.headless(Lives, testing.allocator, .{});
+    h.deinit();
+    try testing.expectEqual([3]u32{ 1, 1, 1 }, Lives.deinits);
+}
+
+test "engine headless: teardown after a failed start runs the deinit of the plugins that started" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    Lives.deinits = @splat(0);
+    Lives.fail_start = true;
+    defer Lives.fail_start = false;
+    try testing.expectError(error.NoStart, engine.headless(Lives, testing.allocator, .{}));
+    try testing.expectEqual([3]u32{ 1, 1, 0 }, Lives.deinits);
+}
+
+test "engine headless: adding the defaults twice is refused" {
+    var app: engine.App = undefined;
+    app.init(testing.allocator, 0, 0.1);
+    defer app.deinit();
+    try app.add(engine.defaults);
+    try testing.expectError(error.PluginAlreadyAdded, app.add(engine.defaults));
+    try testing.expectEqual(@as(usize, 7), app.count);
+}
+
+/// Records what reaches `present`, and counts the hooks a held failure must and must not skip.
+const Spy = struct {
+    pub const name = "spy";
+    pub const State = struct {
+        frames: u32 = 0,
+        draws: u32 = 0,
+        presents: u32 = 0,
+        below: usize = 0,
+        above: usize = 0,
+        kinds: [8]u8 = @splat(0),
+        kind_count: usize = 0,
+        ui_textures: usize = 0,
+        ui_paints: usize = 0,
+        effects: usize = 0,
+        has_text: bool = false,
+    };
+    pub fn frame(s: *State, _: *engine.Ctx) !void {
+        s.frames += 1;
+    }
+    pub fn draw(s: *State, _: *engine.Frame) !void {
+        s.draws += 1;
+    }
+    pub fn present(s: *State, f: *engine.Frame) !void {
+        s.presents += 1;
+        s.below = f.below.len;
+        s.above = f.above.len;
+        const display = f.display();
+        s.kind_count = display.layers.len;
+        for (display.layers, 0..) |layer, i| {
+            s.kinds[i] = switch (layer) {
+                .world => 'w',
+                .ui => 'u',
+                else => '?',
+            };
+            if (layer == .ui) {
+                s.ui_textures = layer.ui.textures.len;
+                s.ui_paints = layer.ui.paint_table.len;
+            }
+        }
+        s.effects = display.frame_effects.len;
+        s.has_text = display.text != null;
+    }
+};
+
+const Drawing = struct {
+    pub const config = Probe.config;
+    pub const World = Probe.World;
+    pub const frame_capacity: engine.FrameCapacity = .{ .world = 8, .overlay = 4096, .layers = 4, .screens = 2, .effects = 1 };
+    var draws: u32 = 0;
+    var fail_draw = false;
+    var fail_tick = false;
+    var layered = false;
+
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+        try app.replace(engine.render, Spy);
+    }
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {
+        if (fail_tick) return error.TickBoom;
+    }
+    pub fn draw(_: *const World, f: *engine.Frame) !void {
+        draws += 1;
+        try f.solid(0, 0, 4, 4, .{ .r = 1, .g = 2, .b = 3, .a = 255 });
+        if (layered) {
+            const quad: host.ui.draw.Command = .{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .dst = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 } } };
+            const worlds = [_]gpu.World{.{ .solid = .{ .dst = .{ .x = 1, .y = 1, .w = 2, .h = 2 }, .tint = .{ .r = 9, .g = 9, .b = 9, .a = 255 } } }};
+            try f.layer(.{ .world = &worlds });
+            try f.layer(.{ .world = &worlds });
+            const paints = [_]host.ui.draw.PaintEntry{.{}};
+            const textures = [_]?gpu.Texture{null};
+            try f.screens.push(.{ .commands = &.{quad}, .paint_table = &paints, .textures = &textures });
+            try f.over(.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .tint = .{ .r = 5, .g = 5, .b = 5, .a = 255 } } });
+        }
+        if (fail_draw) return error.DrawBoom;
+    }
+};
+
+fn drawingLoop() !*Loop(Drawing) {
+    const loop = try testing.allocator.create(Loop(Drawing));
+    errdefer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .dt = 0.1 });
+    Drawing.draws = 0;
+    Drawing.fail_draw = false;
+    Drawing.fail_tick = false;
+    Drawing.layered = false;
+    return loop;
+}
+
+test "engine headless: a replaced render still gets the frame, and the profiler overlay fits" {
+    const loop = try drawingLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    try testing.expectEqualStrings("spy", loop.app.entries[0].name);
+    try testing.expectEqual(@as(usize, 7), loop.app.count);
+    try loop.frameOnce(.{ 100, 100 }, 0);
+    const spy = loop.app.ctx.get(Spy);
+    try testing.expectEqual(@as(u32, 1), spy.presents);
+    try testing.expectEqual(@as(usize, 1), spy.below);
+    try testing.expectEqualStrings("w", spy.kinds[0..spy.kind_count]);
+    try testing.expectError(error.PluginAlreadyAdded, loop.app.replace(engine.render, Spy));
+    try testing.expectError(error.PluginNotAdded, loop.app.replace(engine.render, Lives.Only));
+}
+
+test "engine frame: layers, a textured UI screen, effects and the over list reach present in order" {
+    const loop = try drawingLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    Drawing.layered = true;
+    try loop.frameOnce(.{ 100, 100 }, 0.5);
+    const spy = loop.app.ctx.get(Spy);
+    try testing.expectEqualStrings("wwwuw", spy.kinds[0..spy.kind_count]);
+    try testing.expectEqual(@as(usize, 1), spy.ui_textures);
+    try testing.expectEqual(@as(usize, 1), spy.ui_paints);
+}
+
+test "engine frame: a full list fails the push, and the capacity is the game's" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    const loop = try drawingLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    var f = loop.storage.frame(&loop.app.ctx, 0, .{ 1, 1 });
+    for (0..8) |_| try f.solid(0, 0, 1, 1, .{ .r = 0, .g = 0, .b = 0, .a = 255 });
+    try testing.expectError(error.CapacityExceeded, f.solid(0, 0, 1, 1, .{ .r = 0, .g = 0, .b = 0, .a = 255 }));
+    try testing.expect(loop.storage.notes[0].warned);
+}
+
+test "engine headless: a held failure skips tick and frame hooks but still draws and presents" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    const loop = try drawingLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    loop.app.pause_on_error = true;
+    try loop.frameOnce(.{ 100, 100 }, 0);
+    const spy = loop.app.ctx.get(Spy);
+    try testing.expectEqual(@as(u32, 1), spy.frames);
+    Drawing.fail_tick = true;
+    try loop.tickN(1);
+    try testing.expect(loop.app.failure != null);
+    try loop.frameOnce(.{ 100, 100 }, 0);
+    try loop.frameOnce(.{ 100, 100 }, 0);
+    try testing.expectEqual(@as(u32, 1), spy.frames);
+    try testing.expectEqual(@as(u32, 3), spy.draws);
+    try testing.expectEqual(@as(u32, 3), spy.presents);
+    try testing.expectEqual(@as(u32, 3), Drawing.draws);
+    try testing.expectEqual(@as(usize, 1), spy.below);
+    loop.app.resumeRun();
+    try loop.frameOnce(.{ 100, 100 }, 0);
+    try testing.expectEqual(@as(u32, 2), spy.frames);
+}
+
+test "engine headless: a failed game draw presents without the game's commands and is not retried" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    const loop = try drawingLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    loop.app.pause_on_error = true;
+    Drawing.fail_draw = true;
+    try loop.frameOnce(.{ 100, 100 }, 0);
+    const spy = loop.app.ctx.get(Spy);
+    try testing.expectEqual(engine.Hook.draw, loop.app.failure.?.hook);
+    try testing.expectEqual(@as(u32, 1), spy.presents);
+    try testing.expectEqual(@as(usize, 0), spy.below);
+    try loop.frameOnce(.{ 100, 100 }, 0);
+    try testing.expectEqual(@as(u32, 1), Drawing.draws);
+    try testing.expectEqual(@as(u32, 2), spy.presents);
+
+    loop.app.pause_on_error = false;
+    loop.app.resumeRun();
+    try testing.expectError(error.DrawBoom, loop.frameOnce(.{ 100, 100 }, 0));
+}

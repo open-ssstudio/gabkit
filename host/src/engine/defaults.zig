@@ -10,8 +10,8 @@ const Frame = @import("frame.zig").Frame;
 pub const render = @import("render.zig");
 pub const ui = @import("ui.zig");
 
-/// Adds every default plugin in the order they depend on each other: render binds the frame buffers first, ui and
-/// the profiler overlay add to them, and the agent registers its commands once the others exist.
+/// Adds every default plugin. The order is the hook order; the Loop binds the frame's storage before any `draw`, so
+/// nothing depends on `render` coming first. A game swaps one with `app.replace(engine.render, Mine)` after this.
 pub fn defaults(app: *App) !void {
     try app.add(render);
     try app.add(ui);
@@ -23,16 +23,18 @@ pub fn defaults(app: *App) !void {
 }
 
 /// The audio mixer, opened by the game: `try ctx.get(engine.audio).open(.{ .clips = 8, .voices = 16 })`. A game that
-/// never opens it never touches the audio device. The mixer closes at shutdown.
+/// never opens it never touches the audio device. The mixer closes at shutdown (this plugin has no `start`, and its
+/// `deinit` still runs). Allocations go through a counting view tagged "audio".
 pub const audio = struct {
     pub const name = "audio";
     pub const transient = true;
     pub const State = struct {
+        counting: host.profiler.CountingAllocator = .{ .backing = std.heap.c_allocator, .tag = "audio" },
         mixer: ?*host.audio.Mixer = null,
 
         pub fn open(s: *State, options: host.audio.Options) !*host.audio.Mixer {
             std.debug.assert(s.mixer == null);
-            s.mixer = try host.audio.Mixer.init(std.heap.c_allocator, options);
+            s.mixer = try host.audio.Mixer.init(s.counting.allocator(), options);
             return s.mixer.?;
         }
     };
@@ -94,26 +96,27 @@ pub const devtools = struct {
     }
 };
 
-/// Agent control: registers `resume` (clears a paused failure) and the `engine` query (ticks, seed, failure) next
-/// to the game's own commands.
+/// Agent control: registers the `engine` query (ticks, seed, pause state and the held failure) next to the game's own
+/// commands. A failed hook pauses through the agent's own pause state, so `gk-ctl resume` is the way out.
 pub const agent = struct {
     pub const name = "agent";
     pub const State = struct {};
 
     pub fn start(_: *State, ctx: *Ctx) !void {
         const hc = ctx.host orelse return;
-        try hc.agent.register("resume", ctx.app, resumeRun);
         try hc.agent.registerQuery("engine", ctx.app, query);
-    }
-
-    fn resumeRun(userdata: ?*anyopaque, _: []const u8) !void {
-        const app: *App = @ptrCast(@alignCast(userdata));
-        app.resumeRun();
     }
 
     fn query(userdata: ?*anyopaque, w: *std.Io.Writer) !void {
         const app: *App = @ptrCast(@alignCast(userdata));
-        try w.print("{{\"ticks\":{d},\"seed\":{d},\"paused\":{}", .{ app.ctx.ticks, app.ctx.seed, app.failure != null });
+        const hc = app.ctx.host;
+        const live_paused = if (hc) |h| if (h.agent.liveTime()) |t| t.paused else false else false;
+        try w.print("{{\"ticks\":{d},\"seed\":{d},\"seed_source\":\"{s}\",\"paused\":{}", .{
+            app.ctx.ticks,
+            app.ctx.seed,
+            if (app.seed_entropy) "entropy" else "given",
+            live_paused or app.failure != null,
+        });
         if (app.failure) |failure| {
             try w.print(",\"failure\":{{\"hook\":\"{s}\",\"plugin\":\"{s}\",\"error\":\"{s}\"}}", .{ @tagName(failure.hook), failure.who, @errorName(failure.err) });
         }
@@ -122,16 +125,30 @@ pub const agent = struct {
 };
 
 /// The profiler: the per-hook zones are the App's own (`engine.<hook>.<plugin>`); this plugin plots tick count and
-/// draws the overlay (`Config.profiler_key`, `gk-ctl profile show`) over everything else.
+/// draws the overlay (`Config.profiler_key`, `gk-ctl profile show`) over everything else. While a hook failure is held
+/// it also draws one line along the bottom naming the hook, the plugin and the error (profiler builds only).
 pub const profiler = struct {
     pub const name = "profiler";
-    pub const State = struct {};
+    pub const State = struct {
+        note: host.profiler.Overlay = .{},
+    };
 
     pub fn frame(_: *State, ctx: *Ctx) !void {
         host.profiler.plot("engine.ticks", ctx.ticks);
     }
 
-    pub fn draw(_: *State, f: *Frame) !void {
+    pub fn draw(s: *State, f: *Frame) !void {
         try f.above.pushAll(host.profiler.overlay(8, 8, 2));
+        if (!host.profiler.enabled or f.ctx.app.failure == null) return;
+        const scale = 2;
+        const fit: usize = @intFromFloat(@max(0, (f.size[0] - 24) / (4 * scale)));
+        const text = f.ctx.app.failureText();
+        const shown = text[0..@min(text.len, fit)];
+        const y = f.size[1] - 8 - (6 * scale + 4);
+        s.note.len = 0;
+        _ = s.note.text(12, y + 2, scale, shown, .{ .r = 255, .g = 255, .b = 255, .a = 255 });
+        const w = @as(f32, @floatFromInt(shown.len)) * 4 * scale + 8;
+        try f.above.push(.{ .solid = .{ .dst = .{ .x = 8, .y = y, .w = w, .h = 6 * scale + 4 }, .tint = .{ .r = 170, .g = 30, .b = 30, .a = 230 } } });
+        try f.above.pushAll(s.note.quads[0..s.note.len]);
     }
 };

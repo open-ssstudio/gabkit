@@ -1,6 +1,6 @@
 //! A game on the engine App: a few units bounce around an arena. The World is plain data, `tick` is a plain function
 //! that calls the rest in order, and `draw` reads a const World. `zig build engine-smoke` runs it headless under a
-//! script; `zig build test-engine-example` ticks it without a window and checks the hash. See docs/engine.md.
+//! script; `zig build test-engine` ticks it without a window (`engine.headless`) and checks the hash. See docs/engine.md.
 const std = @import("std");
 const engine = @import("gk_host").engine;
 
@@ -19,10 +19,16 @@ pub const Unit = struct {
 pub const World = struct {
     rng: engine.Rng = .{ .s = @splat(0) },
     units: [unit_count]Unit = @splat(.{}),
+    /// `--fail-tick=N` makes tick N fail once, to see what a failing hook does under a script or live control.
+    fail_tick: u64 = std.math.maxInt(u64),
 };
 
 pub fn start(world: *World, ctx: *engine.Ctx) !void {
     world.rng = ctx.rng(.units);
+    for (ctx.args) |arg| {
+        const text = std.mem.span(arg);
+        if (std.mem.startsWith(u8, text, "--fail-tick=")) world.fail_tick = try std.fmt.parseInt(u64, text["--fail-tick=".len..], 10);
+    }
     for (&world.units) |*u| {
         u.pos = .{ radius + world.rng.float01() * (arena[0] - 2 * radius), radius + world.rng.float01() * (arena[1] - 2 * radius) };
         u.vel = .{ (world.rng.float01() - 0.5) * 240, (world.rng.float01() - 0.5) * 240 };
@@ -32,6 +38,10 @@ pub fn start(world: *World, ctx: *engine.Ctx) !void {
 }
 
 pub fn tick(world: *World, ctx: *engine.Ctx) !void {
+    if (ctx.ticks == world.fail_tick) {
+        world.fail_tick = std.math.maxInt(u64);
+        return error.RequestedFailure;
+    }
     for (&world.units) |*u| step(u, ctx.dt);
 }
 
@@ -64,11 +74,6 @@ pub fn event(_: *World, ctx: *engine.Ctx, ev: engine.Event) !void {
     }
 }
 
-/// What a run left behind, for tests that cannot see the screen.
-pub fn quit(world: *World, ctx: *engine.Ctx) void {
-    std.debug.print("engine example: ticks {d} hash {x:0>16}\n", .{ ctx.ticks, worldHash(world) });
-}
-
 pub fn worldHash(world: *const World) u64 {
     var hasher: engine.hash.Fnv64 = .{};
     engine.hash.hashValue(&hasher, world.*);
@@ -83,12 +88,10 @@ fn hashQuery(userdata: ?*anyopaque, w: *std.Io.Writer) !void {
 const testing = std.testing;
 
 fn simulate(gpa: std.mem.Allocator, seed: u64, ticks: usize) !u64 {
-    const loop = try gpa.create(engine.Loop(@This()));
-    defer gpa.destroy(loop);
-    try loop.setup(gpa, null, &.{}, seed, 1.0 / @as(f32, @floatFromInt(config.hz)));
-    defer loop.teardown();
-    try loop.tickN(ticks);
-    return loop.hash();
+    var h = try engine.headless(@This(), gpa, .{ .seed = seed });
+    defer h.deinit();
+    try h.tick(ticks);
+    return h.hash();
 }
 
 test "engine example: the same seed and ticks give the same hash" {
@@ -99,13 +102,11 @@ test "engine example: the same seed and ticks give the same hash" {
 }
 
 test "engine example: units stay in the arena and bounce" {
-    const loop = try testing.allocator.create(engine.Loop(@This()));
-    defer testing.allocator.destroy(loop);
-    try loop.setup(testing.allocator, null, &.{}, 1, 1.0 / @as(f32, @floatFromInt(config.hz)));
-    defer loop.teardown();
-    try loop.tickN(900);
+    var h = try engine.headless(@This(), testing.allocator, .{ .seed = 1 });
+    defer h.deinit();
+    try h.tick(900);
     var bounces: u32 = 0;
-    for (loop.world.units) |u| {
+    for (h.world().units) |u| {
         for (0..2) |axis| try testing.expect(u.pos[axis] >= radius and u.pos[axis] <= arena[axis] - radius);
         bounces += u.bounces;
     }

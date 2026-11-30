@@ -13,6 +13,7 @@
 //!     pub fn draw(world: *const World, f: *engine.Frame) !void            // optional
 //!     pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void   // optional
 //!     pub fn quit(world: *World, ctx: *engine.Ctx) void                    // optional, before plugins deinit
+//!     pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }; // optional, see frame.zig
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../../root.zig");
@@ -22,12 +23,35 @@ const App = app_mod.App;
 const Ctx = app_mod.Ctx;
 const Hook = app_mod.Hook;
 const Event = app_mod.Event;
-const Frame = @import("frame.zig").Frame;
+const frame_mod = @import("frame.zig");
+const Frame = frame_mod.Frame;
 const Hasher = @import("gk_hash").Fnv64;
 const hashValue = @import("gk_hash").hashValue;
 
-/// What `Ctx.seed` is when neither `--gk-seed` nor a script gives one.
+/// What `Ctx.seed` is for a headless run that gives none. A windowed run with no `--gk-seed` and no script takes a
+/// fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
 pub const default_seed: u64 = 0;
+
+pub const SetupOptions = struct {
+    seed: u64 = default_seed,
+    dt: f32,
+    /// The seed came from the OS (`get engine` says so).
+    entropy: bool = false,
+};
+
+fn entropySeed() u64 {
+    var seed: u64 = undefined;
+    std.Io.Threaded.global_single_threaded.io().random(std.mem.asBytes(&seed));
+    return seed;
+}
+
+/// Lifecycle events still reach the game while a failure is held; input and the rest do not.
+fn isLifecycle(ev: Event) bool {
+    return switch (ev) {
+        .resized, .background, .foreground, .low_memory, .terminating => true,
+        else => false,
+    };
+}
 
 pub fn Loop(comptime Game: type) type {
     comptime {
@@ -41,26 +65,33 @@ pub fn Loop(comptime Game: type) type {
         pub const World = Game.World;
         /// The host reads this at comptime, so it is a `const`.
         pub const config: host.app.Config = Game.config;
+        pub const capacity: frame_mod.Capacity = if (@hasDecl(Game, "frame_capacity")) Game.frame_capacity else .{};
 
         app: App,
         world: World,
+        storage: frame_mod.Storage = .{},
         started: bool = false,
 
         /// Prepares the App and runs `start` hooks, then the game's `start`, then `ready` hooks. `hc` is null when
         /// stepping without a window. The Loop must not move afterwards.
-        pub fn setup(self: *Self, gpa: std.mem.Allocator, hc: ?*host.app.Context, args: []const [*c]u8, seed: u64, dt: f32) !void {
-            self.app.init(gpa, seed, dt);
+        pub fn setup(self: *Self, gpa: std.mem.Allocator, hc: ?*host.app.Context, args: []const [*c]u8, options: SetupOptions) !void {
+            self.app.init(gpa, options.seed, options.dt);
             errdefer self.app.deinit();
             self.world = .{};
             self.started = false;
+            self.storage = try frame_mod.Storage.init(gpa, capacity);
+            errdefer self.storage.deinit(gpa);
             const ctx = &self.app.ctx;
             ctx.host = hc;
             ctx.args = args;
+            self.app.seed_entropy = options.entropy;
+            // Somebody is there to look and resume only under live control that no script drives.
+            if (hc) |h| self.app.pause_on_error = h.agent.listening() and !h.agent.has_script;
             if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
             errdefer self.teardownPlugins();
             for (self.app.plugins()) |*entry| {
-                const start = entry.hooks.start orelse continue;
-                try self.app.require(.start, entry.name, start(&self.app, entry.state));
+                if (entry.hooks.start) |start| try self.app.require(.start, entry.name, start(&self.app, entry.state));
+                // Every plugin whose start passed (or that has none) gets its `deinit`.
                 entry.started = true;
             }
             {
@@ -75,10 +106,12 @@ pub fn Loop(comptime Game: type) type {
             self.started = true;
         }
 
-        /// Game `quit`, then plugin `deinit` hooks in reverse order, then the plugin state.
+        /// Game `quit`, then plugin `deinit` hooks in reverse order, then the plugin state and the frame storage.
         pub fn teardown(self: *Self) void {
             if (self.started and @hasDecl(Game, "quit")) Game.quit(&self.world, &self.app.ctx);
             self.teardownPlugins();
+            self.app.resumeRun();
+            self.storage.deinit(self.app.gpa);
             self.app.deinit();
             self.started = false;
         }
@@ -95,7 +128,15 @@ pub fn Loop(comptime Game: type) type {
             }
         }
 
-        /// One fixed tick: plugin `tick` hooks in order, then the game's. Paused while a failure is held.
+        /// The host's agent pause was cleared (`gk-ctl resume`): drop the held failure and go on.
+        fn syncHold(self: *Self, hc: ?*host.app.Context) void {
+            if (self.app.failure == null) return;
+            const h = hc orelse return;
+            const time = h.agent.liveTime() orelse return;
+            if (!time.paused) self.app.resumeRun();
+        }
+
+        /// One fixed tick: plugin `tick` hooks in order, then the game's. Does nothing while a failure is held.
         pub fn tickOnce(self: *Self) !void {
             const app = &self.app;
             if (app.failure != null) return;
@@ -115,9 +156,12 @@ pub fn Loop(comptime Game: type) type {
             ctx.time = @as(f64, @floatFromInt(ctx.ticks)) * ctx.dt;
         }
 
-        /// Runs `n` ticks without a window.
+        /// Runs `n` ticks without a window; stops early when the game asked to quit.
         pub fn tickN(self: *Self, n: usize) !void {
-            for (0..n) |_| try self.tickOnce();
+            for (0..n) |_| {
+                if (self.app.quit_requested) return;
+                try self.tickOnce();
+            }
         }
 
         /// A hash of the whole World, for determinism tests, goldens and agent checks.
@@ -127,44 +171,56 @@ pub fn Loop(comptime Game: type) type {
             return hasher.final();
         }
 
-        fn frameOnce(self: *Self, hc: *host.app.Context, alpha: f32) !void {
+        /// The hook that failed, when it is `hook` of `who`: a held failure is not retried every frame.
+        fn failedHere(app: *const App, hook: Hook, who: []const u8) bool {
+            const failure = app.failure orelse return false;
+            return failure.hook == hook and std.mem.eql(u8, failure.who, who);
+        }
+
+        /// One frame. While a failure is held the `frame` hooks and the game's `frame` are skipped, but `draw`
+        /// (on the const World), `present` and the overlays still run, so the window, shots and the profiler work.
+        /// A draw hook that fails leaves out whatever it pushed.
+        pub fn frameOnce(self: *Self, size: [2]f32, alpha: f32) !void {
             const app = &self.app;
-            if (app.failure != null) return;
             const ctx = &app.ctx;
             ctx.alpha = alpha;
-            for (app.plugins()) |*entry| {
-                const hook = entry.hooks.frame orelse continue;
-                try app.check(.frame, entry.name, hook(app, entry.state));
-                if (app.failure != null) return;
+            if (app.failure == null) {
+                for (app.plugins()) |*entry| {
+                    const hook = entry.hooks.frame orelse continue;
+                    try app.check(.frame, entry.name, hook(app, entry.state));
+                    if (app.failure != null) break;
+                }
             }
-            if (@hasDecl(Game, "frame")) {
+            if (app.failure == null and @hasDecl(Game, "frame")) {
                 const zone = host.profiler.zone("engine.frame.game");
                 defer zone.end();
                 try app.check(.frame, "game", Game.frame(&self.world, ctx));
-                if (app.failure != null) return;
             }
-            var f: Frame = .{ .ctx = ctx, .alpha = alpha };
-            f.size = hc.metrics.pixels;
+            var f = self.storage.frame(ctx, alpha, size);
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.draw orelse continue;
+                if (failedHere(app, .draw, entry.name)) continue;
+                const mark = f.mark();
                 try app.check(.draw, entry.name, hook(&f, entry.state));
-                if (app.failure != null) return;
+                if (failedHere(app, .draw, entry.name)) f.rewind(mark);
             }
-            if (@hasDecl(Game, "draw")) {
+            if (@hasDecl(Game, "draw") and !failedHere(app, .draw, "game")) {
                 const zone = host.profiler.zone("engine.draw.game");
                 defer zone.end();
+                const mark = f.mark();
                 try app.check(.draw, "game", Game.draw(&self.world, &f));
-                if (app.failure != null) return;
+                if (failedHere(app, .draw, "game")) f.rewind(mark);
             }
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
+                if (failedHere(app, .present, entry.name)) continue;
                 try app.check(.present, entry.name, hook(&f, entry.state));
-                if (app.failure != null) return;
             }
         }
 
         fn deliver(self: *Self, ev: Event) !void {
             const app = &self.app;
+            if (app.failure != null and !isLifecycle(ev)) return;
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.event orelse continue;
                 try app.check(.event, entry.name, hook(app, entry.state, ev));
@@ -180,21 +236,33 @@ pub fn Loop(comptime Game: type) type {
 
         pub fn init(self: *Self, hc: *host.app.Context, args: [][*c]u8) !void {
             const dt = 1 / @as(f32, @floatFromInt(hc.agent.fixed_hz orelse config.hz));
-            try self.setup(hc.gpa, hc, args, hc.agent_seed orelse default_seed, dt);
+            const entropy = hc.agent_seed == null;
+            const seed = hc.agent_seed orelse entropySeed();
+            if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed=%llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
+            try self.setup(hc.gpa, hc, args, .{ .seed = seed, .dt = dt, .entropy = entropy });
         }
 
         pub fn tick(self: *Self, hc: *host.app.Context, dt: f32) !void {
-            _ = hc;
+            self.syncHold(hc);
             self.app.ctx.dt = dt;
+            if (self.app.failure != null) {
+                // `gk-ctl step` reached a held failure: no tick ran, so the step must not count it.
+                if (hc.agent.liveTime()) |time| {
+                    time.stepped_ticks -%= 1;
+                    time.interruptStep();
+                }
+                return;
+            }
             try self.tickOnce();
         }
 
         pub fn frame(self: *Self, hc: *host.app.Context, alpha: f32) !void {
-            try self.frameOnce(hc, alpha);
+            self.syncHold(hc);
+            try self.frameOnce(hc.metrics.pixels, alpha);
         }
 
         pub fn event(self: *Self, hc: *host.app.Context, ev: Event) !void {
-            _ = hc;
+            self.syncHold(hc);
             try self.deliver(ev);
         }
 

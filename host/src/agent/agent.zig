@@ -136,6 +136,9 @@ pub const Agent = struct {
     status: Status = .running,
 
     has_script: bool = false,
+    /// Why the run is held (a failed hook the engine paused on), shown by live control's `hello`; empty when nothing is.
+    held: [held_capacity]u8 = undefined,
+    held_len: u8 = 0,
     script_name: []const u8 = "",
     steps: []const Step = &.{},
     max_frames: u32 = 36000,
@@ -383,6 +386,23 @@ pub const Agent = struct {
     /// the game running after a script ends.
     pub fn finished(a: *const Agent) bool {
         return a.stop_requested or (a.has_script and a.status != .running and !a.listening());
+    }
+
+    pub const held_capacity = 200;
+
+    /// Records why the run is held, for `hello`. The text is copied (and cut to `held_capacity`).
+    pub fn holdRun(a: *Agent, text: []const u8) void {
+        const n = @min(text.len, held_capacity);
+        @memcpy(a.held[0..n], text[0..n]);
+        a.held_len = @intCast(n);
+    }
+
+    pub fn unhold(a: *Agent) void {
+        a.held_len = 0;
+    }
+
+    pub fn heldText(a: *const Agent) []const u8 {
+        return a.held[0..a.held_len];
     }
 
     /// Live control is on.

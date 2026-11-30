@@ -12,7 +12,9 @@ pub const Failure = app_mod.Failure;
 pub const StateOf = app_mod.StateOf;
 pub const max_plugins = app_mod.max_plugins;
 pub const Frame = @import("frame.zig").Frame;
-pub const Loop = loop_mod.Loop;
+/// Frame list capacities: `pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 };` in the game module.
+pub const FrameCapacity = @import("frame.zig").Capacity;
+const Loop = loop_mod.Loop;
 pub const default_seed = loop_mod.default_seed;
 
 /// `host.app.Config` field for field.
@@ -40,6 +42,63 @@ pub fn main(comptime Game: type, init: std.process.Init) !void {
     for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
     const result = host.app.Callbacks(Loop(Game)).run(@intCast(argv.len), argv.ptr);
     if (result != 0) std.process.exit(@intCast(result));
+}
+
+/// Exports the SDL callbacks for a mobile build (the analogue of `host.app.Callbacks(Game).exportMobile`):
+/// `comptime { engine.exportMobile(Game); }` in the game's root file.
+pub fn exportMobile(comptime Game: type) void {
+    host.app.Callbacks(Loop(Game)).exportMobile();
+}
+
+pub const HeadlessOptions = struct {
+    seed: u64 = default_seed,
+    /// Tick rate; the game's `Config.hz` when null.
+    hz: ?u16 = null,
+};
+
+/// A game stepped without a window, the SDL host or any plugin that needs them (the default plugins stand down).
+/// This is the only way tests and simulations touch a running game; the loop behind it is not public, and the
+/// `gk_world` machinery will sit behind the same handle.
+pub fn Headless(comptime Game: type) type {
+    return struct {
+        const Self = @This();
+        gpa: std.mem.Allocator,
+        loop: *Loop(Game),
+
+        /// Runs `n` fixed ticks; stops early when the game quit (`ctx.quit()`).
+        pub fn tick(h: *Self, n: usize) !void {
+            try h.loop.tickN(n);
+        }
+
+        /// A hash of the whole World (`hash.hashValue`): the same seed and ticks give the same value.
+        pub fn hash(h: *const Self) u64 {
+            return h.loop.hash();
+        }
+
+        pub fn world(h: *const Self) *const Game.World {
+            return &h.loop.world;
+        }
+
+        /// Ticks completed.
+        pub fn ticks(h: *const Self) u64 {
+            return h.loop.app.ctx.ticks;
+        }
+
+        /// Runs the game's `quit` and the plugins' `deinit`, then frees everything.
+        pub fn deinit(h: *Self) void {
+            h.loop.teardown();
+            h.gpa.destroy(h.loop);
+        }
+    };
+}
+
+/// Starts `Game` headless: its `start` has run and the World is on tick 0. Pair it with `deinit`.
+pub fn headless(comptime Game: type, gpa: std.mem.Allocator, options: HeadlessOptions) !Headless(Game) {
+    const loop = try gpa.create(Loop(Game));
+    errdefer gpa.destroy(loop);
+    const hz = options.hz orelse Game.config.hz;
+    try loop.setup(gpa, null, &.{}, .{ .seed = options.seed, .dt = 1 / @as(f32, @floatFromInt(hz)) });
+    return .{ .gpa = gpa, .loop = loop };
 }
 
 test {
