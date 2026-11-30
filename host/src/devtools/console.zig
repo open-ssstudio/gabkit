@@ -399,7 +399,7 @@ test "devtools console stages settings and completes commands, paths and enums" 
     try std.testing.expectEqualStrings("get fog.density", state.recall(false));
 }
 
-test "console reports applied clamps and truncates long successful echoes" {
+test "devtools console reports applied clamps and truncates long successful echoes" {
     const name: [163]u8 = @splat('g');
     const group: []const u8 = &name;
     const Settings = struct {
@@ -428,7 +428,7 @@ test "console reports applied clamps and truncates long successful echoes" {
     try std.testing.expect(std.mem.endsWith(u8, state.recent(0), "... (clamped)"));
 }
 
-test "typed console arguments permit only const string references" {
+test "devtools console typed arguments permit only const string references" {
     try std.testing.expect(argumentUsesSafePointers([]const u8));
     try std.testing.expect(argumentUsesSafePointers(struct { names: [2]?[]const u8 }));
     try std.testing.expect(!argumentUsesSafePointers([]u8));

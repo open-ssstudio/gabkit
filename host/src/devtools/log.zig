@@ -1,6 +1,8 @@
 //! The dev tools' structured log: a fixed ring of entries (time, severity, category, text) and a small cross-thread
 //! inbox. Nothing here allocates. The console drawer and the agent's `log` command read the same ring.
 const std = @import("std");
+const wire = @import("../agent/wire.zig");
+const protocol = @import("../agent/protocol.zig");
 
 pub const text_bytes = 192;
 pub const capacity = 256;
@@ -34,7 +36,8 @@ pub const Category = enum(u8) {
 pub const Entry = struct {
     /// Milliseconds on the ring's clock when the entry was last written (a collapsed repeat updates it).
     time_ms: u64 = 0,
-    /// Numbers the entry from 1, in creation order. A collapsed repeat keeps the number.
+    /// Numbers the entry from 1, in creation order, and a `clear` never restarts the numbering. A collapsed repeat keeps its
+    /// number (its `count` and `time_ms` change), so an `after` cursor does not see a repeat of a line it already read.
     sequence: u64 = 0,
     count: u32 = 1,
     severity: Severity = .info,
@@ -76,8 +79,10 @@ pub const Filter = struct {
 
 pub const Ring = struct {
     entries: [capacity]Entry = undefined,
-    /// Entries created so far; the newest is `entries[(total - 1) % capacity]`.
+    /// Entries created so far, never reset: it is the sequence of the newest entry, which is `entries[(total - 1) % capacity]`.
     total: u64 = 0,
+    /// The value of `total` at the last `clear`; only entries numbered above it are shown.
+    first: u64 = 0,
     /// Lines written per severity, repeats included, since the last `clear`.
     seen: [3]u64 = @splat(0),
     /// Changes whenever anything is written or cleared, so a view can tell it is stale.
@@ -89,7 +94,7 @@ pub const Ring = struct {
     }
 
     pub fn len(r: *const Ring) usize {
-        return @intCast(@min(r.total, capacity));
+        return @intCast(@min(r.total - r.first, capacity));
     }
 
     /// Entry `i` counted from the newest.
@@ -110,14 +115,10 @@ pub const Ring = struct {
     }
 
     fn pushLine(r: *Ring, time_ms: u64, severity: Severity, category: Category, line: []const u8) void {
-        var n = @min(line.len, text_bytes);
-        if (n < line.len) while (n != 0 and line[n] & 0xc0 == 0x80) {
-            n -= 1;
-        };
-        const kept = line[0..n];
+        const kept = wire.trimUtf8(line[0..@min(line.len, text_bytes)]);
         r.seen[@intFromEnum(severity)] += 1;
         r.revision +%= 1;
-        if (r.total != 0) {
+        if (r.total != r.first) {
             const last = &r.entries[@intCast((r.total - 1) % capacity)];
             if (last.severity == severity and last.category == category and std.mem.eql(u8, last.text(), kept)) {
                 last.count +|= 1;
@@ -136,8 +137,9 @@ pub const Ring = struct {
         r.total += 1;
     }
 
+    /// Empties the view. The sequence goes on from where it was, so a client polling with `after` still sees new lines.
     pub fn clear(r: *Ring) void {
-        r.total = 0;
+        r.first = r.total;
         r.seen = @splat(0);
         r.revision +%= 1;
     }
@@ -169,37 +171,41 @@ pub const Ring = struct {
         return n;
     }
 
-    /// `{"total":N,"entries":[...]}` with the newest `limit` matching entries, oldest first, whose sequence is above
-    /// `after`. Stops early when the writer has no room, and says so with `"truncated":true`.
+    /// `{"total":N,"seen":{...},"entries":[...]}` with the newest `limit` matching entries, oldest first, whose sequence is
+    /// above `after`; `total` is the sequence of the newest entry ever, so it survives a `clear`. Stops early when the writer
+    /// has no room for another entry's worst case, and says so with `"truncated":true`.
     pub fn writeJson(r: *const Ring, f: Filter, after: u64, limit: usize, w: *std.Io.Writer) std.Io.Writer.Error!void {
         var picked: usize = 0;
-        var first: usize = r.len();
+        var first: usize = 0;
         // Walk from the newest; the entries the limit keeps are the last `limit` matches.
-        for (0..r.len()) |i| {
+        if (limit != 0) for (0..r.len()) |i| {
             const e = r.newest(i).?;
             if (e.sequence <= after) break;
             if (!f.matches(e)) continue;
-            if (picked == limit) break;
             picked += 1;
             first = i;
-        }
+            if (picked == limit) break;
+        };
         try w.print("{{\"total\":{d},\"seen\":{{\"info\":{d},\"warn\":{d},\"error\":{d}}},\"entries\":[", .{ r.total, r.seen[0], r.seen[1], r.seen[2] });
         var written: usize = 0;
-        var i: usize = first + 1;
+        var i: usize = if (picked == 0) 0 else first + 1;
         while (i > 0) {
             i -= 1;
             const e = r.newest(i) orelse continue;
             if (e.sequence <= after or !f.matches(e)) continue;
-            if (w.buffer.len - w.end < 2 * text_bytes + 160) break;
+            if (w.buffer.len - w.end < entry_reserve) break;
             if (written != 0) try w.writeAll(",");
             try w.print("{{\"seq\":{d},\"t\":{d},\"severity\":\"{s}\",\"category\":\"{s}\",\"count\":{d},\"text\":{f}}}", .{
-                e.sequence, e.time_ms, e.severity.label(), @tagName(e.category), e.count, std.json.fmt(e.text(), .{}),
+                e.sequence, e.time_ms, e.severity.label(), @tagName(e.category), e.count, protocol.Json{ .s = e.text() },
             });
             written += 1;
         }
         try w.print("],\"truncated\":{s}}}", .{if (written < picked) "true" else "false"});
     }
 };
+
+/// The most one entry can take in a reply: every text byte escaped as `\u00XX`, plus the fixed fields.
+const entry_reserve = 6 * text_bytes + 160;
 
 /// Lines from any thread (`std.log`, a worker) wait here until the host thread moves them into the ring.
 pub const Inbox = struct {
@@ -224,13 +230,10 @@ pub const Inbox = struct {
             b.dropped += 1;
             return;
         }
-        var n = @min(text.len, text_bytes);
-        if (n < text.len) while (n != 0 and text[n] & 0xc0 == 0x80) {
-            n -= 1;
-        };
+        const kept = wire.trimUtf8(text[0..@min(text.len, text_bytes)]);
         const slot = &b.slots[(b.head + b.count) % inbox_capacity];
-        slot.* = .{ .time_ms = time_ms, .severity = severity, .category = category, .len = @intCast(n) };
-        @memcpy(slot.bytes[0..n], text[0..n]);
+        slot.* = .{ .time_ms = time_ms, .severity = severity, .category = category, .len = @intCast(kept.len) };
+        @memcpy(slot.bytes[0..kept.len], kept);
         b.count += 1;
     }
 
@@ -252,14 +255,14 @@ pub const Inbox = struct {
     }
 };
 
-test "times format as minutes, seconds and milliseconds" {
+test "devtools log times format as minutes, seconds and milliseconds" {
     var buffer: [16]u8 = undefined;
     try std.testing.expectEqualStrings("00:00.000", formatTime(&buffer, 0));
     try std.testing.expectEqualStrings("01:02.345", formatTime(&buffer, 62_345));
     try std.testing.expectEqualStrings("00:01.000", formatTime(&buffer, 6_000_000 + 1000));
 }
 
-test "the ring keeps the newest entries and collapses identical repeats" {
+test "devtools log the ring keeps the newest entries and collapses identical repeats" {
     var ring: Ring = .{};
     ring.pushAt(5, .info, .cmd, "> set a 1");
     ring.pushAt(6, .info, .cmd, "> set a 1");
@@ -275,7 +278,7 @@ test "the ring keeps the newest entries and collapses identical repeats" {
     try std.testing.expectEqual(@as(u64, 3), ring.newest(0).?.sequence);
 }
 
-test "the ring overwrites its oldest entry at capacity and never moves the rest" {
+test "devtools log the ring overwrites its oldest entry at capacity and never moves the rest" {
     var ring: Ring = .{};
     var buffer: [24]u8 = undefined;
     for (0..capacity + 10) |i| ring.push(.info, .game, std.fmt.bufPrint(&buffer, "line {d}", .{i}) catch unreachable);
@@ -286,7 +289,7 @@ test "the ring overwrites its oldest entry at capacity and never moves the rest"
     try std.testing.expectEqual(@as(u64, capacity + 10), ring.newest(0).?.sequence);
 }
 
-test "filters combine severity, category and search" {
+test "devtools log filters combine severity, category and search" {
     var ring: Ring = .{};
     ring.push(.info, .tune, "horde.speed = 1");
     ring.push(.warn, .engine, "texture atlas full");
@@ -305,7 +308,7 @@ test "filters combine severity, category and search" {
     try std.testing.expectEqualStrings("texture atlas full", out[0].text());
 }
 
-test "multi-line text becomes one entry per line and long lines keep valid utf8" {
+test "devtools log multi-line text becomes one entry per line and long lines keep valid utf8" {
     var ring: Ring = .{};
     ring.push(.info, .cmd, "a\nb\r\nc");
     try std.testing.expectEqual(@as(usize, 3), ring.len());
@@ -317,7 +320,7 @@ test "multi-line text becomes one entry per line and long lines keep valid utf8"
     try std.testing.expectEqual(@as(usize, text_bytes - 1), ring.newest(0).?.text().len);
 }
 
-test "json reply honours filters, the sequence cursor and the limit" {
+test "devtools log json reply honours filters, the sequence cursor and the limit" {
     var ring: Ring = .{};
     for (0..5) |i| {
         var buffer: [8]u8 = undefined;
@@ -338,7 +341,7 @@ test "json reply honours filters, the sequence cursor and the limit" {
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"seq\":4") == null);
 }
 
-test "the inbox moves lines from another thread into the ring and counts overflow" {
+test "devtools log the inbox moves lines from another thread into the ring and counts overflow" {
     var inbox: Inbox = .{};
     var ring: Ring = .{};
     for (0..inbox_capacity + 3) |_| inbox.push(1, .warn, .engine, "from a worker");
@@ -346,4 +349,81 @@ test "the inbox moves lines from another thread into the ring and counts overflo
     try std.testing.expectEqual(@as(u64, inbox_capacity), ring.newest(1).?.count);
     try std.testing.expectEqualStrings("3 log lines dropped", ring.newest(0).?.text());
     try std.testing.expectEqual(@as(usize, 0), inbox.count);
+}
+
+test "devtools log text is always a JSON string, even when a cut or bad bytes would break it" {
+    var ring: Ring = .{};
+    var key: [text_bytes + 1]u8 = undefined;
+    @memset(key[0..191], 'k');
+    @memcpy(key[191..], "é");
+    ring.push(.warn, .cmd, &key);
+    ring.push(.info, .cmd, "bad \xff\xfe bytes \x01");
+    var bytes: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&bytes);
+    try ring.writeJson(.{}, 0, 10, &w);
+    const parsed = try std.json.parseFromSlice(struct { total: u64, entries: []const struct { text: []const u8 }, truncated: bool }, std.testing.allocator, w.buffered(), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.entries.len);
+    try std.testing.expectEqual(@as(usize, 191), parsed.value.entries[0].text.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(parsed.value.entries[1].text));
+}
+
+test "devtools log inbox never stores half a character" {
+    var inbox: Inbox = .{};
+    var ring: Ring = .{};
+    var key: [text_bytes + 1]u8 = undefined;
+    @memset(key[0..191], 'k');
+    @memcpy(key[191..], "é");
+    inbox.push(1, .info, .game, &key);
+    inbox.drain(&ring);
+    try std.testing.expectEqual(@as(usize, 191), ring.newest(0).?.text().len);
+}
+
+test "devtools log a nearly full reply truncates instead of failing" {
+    var ring: Ring = .{};
+    var line: [text_bytes]u8 = undefined;
+    @memset(&line, 0x01); // Escapes to six bytes each: the worst case.
+    for (0..20) |i| {
+        line[0] = @intCast('a' + i);
+        ring.push(.info, .game, &line);
+    }
+    var bytes: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&bytes);
+    try ring.writeJson(.{}, 0, 100, &w);
+    try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "\"truncated\":true}"));
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    defer parsed.deinit();
+    const entries = parsed.value.object.get("entries").?.array.items;
+    try std.testing.expect(entries.len > 0 and entries.len < 20);
+}
+
+test "devtools log clear keeps the sequence so a polling client sees what follows" {
+    var ring: Ring = .{};
+    ring.push(.info, .game, "one");
+    ring.push(.info, .game, "two");
+    const seen = ring.newest(0).?.sequence;
+    ring.clear();
+    try std.testing.expectEqual(@as(usize, 0), ring.len());
+    ring.push(.info, .game, "two"); // Not collapsed into the cleared entry.
+    try std.testing.expectEqual(@as(usize, 1), ring.len());
+    try std.testing.expectEqual(@as(u32, 1), ring.newest(0).?.count);
+    try std.testing.expectEqual(seen + 1, ring.newest(0).?.sequence);
+    var bytes: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&bytes);
+    try ring.writeJson(.{}, seen, 10, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"seq\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"seq\":2") == null);
+}
+
+test "devtools log a limit of zero returns no entries" {
+    var ring: Ring = .{};
+    ring.push(.info, .game, "one");
+    ring.push(.warn, .game, "two");
+    var bytes: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&bytes);
+    try ring.writeJson(.{}, 0, 0, &w);
+    try std.testing.expectEqualStrings(
+        "{\"total\":2,\"seen\":{\"info\":1,\"warn\":1,\"error\":0},\"entries\":[],\"truncated\":false}",
+        w.buffered(),
+    );
 }

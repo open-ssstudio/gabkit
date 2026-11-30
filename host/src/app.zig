@@ -2305,6 +2305,10 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
             try Rig.C.handleEvent(state, &raw, true);
         }
     };
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    // The saved layout goes beside the overrides file: keep it out of the working tree and out of later runs.
+    var tune_buf: [128]u8 = undefined;
     var rig: Rig = undefined;
     try rig.init(agent_test_policy);
     defer rig.deinit();
@@ -2315,6 +2319,7 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     ctx.device = try host.gpu.Device.init();
     defer ctx.device.deinit();
     ctx.gpa = std.testing.allocator;
+    ctx.tune_file = try std.fmt.bufPrint(&tune_buf, ".zig-cache/tmp/{s}/tune.json", .{temp.sub_path});
     var dev: devtools.Dev = .{};
     try dev.attach(ctx);
     defer dev.deinit();
@@ -2379,6 +2384,58 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     try std.testing.expectEqual(@as(usize, 8), rig.state.game.raw_keys);
 }
 
+test "devtools app keyboard focus returns to the game and a quality tier never disables the overlay" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const Rig = AgentRig(DevTestGame);
+    const Probe = struct {
+        calls: u32 = 0,
+        fn changed(p: *@This(), _: u8) void {
+            p.calls += 1;
+        }
+    };
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var tune_buf: [128]u8 = undefined;
+    var rig: Rig = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    try std.testing.expect(sdl.SDL_SetWindowSize(rig.window, 960, 640));
+    const ctx = &rig.state.ctx;
+    ctx.metrics = try Metrics.fetch(rig.window);
+    ctx.device = try host.gpu.Device.init();
+    defer ctx.device.deinit();
+    ctx.gpa = std.testing.allocator;
+    ctx.tune_file = try std.fmt.bufPrint(&tune_buf, ".zig-cache/tmp/{s}/tune.json", .{temp.sub_path});
+    var dev: devtools.Dev = .{};
+    try dev.attach(ctx);
+    defer dev.deinit();
+    defer dev.detach(ctx);
+    var probe: Probe = .{};
+    dev.onQuality(&probe, Probe.changed);
+    dev.quality_tier = 2; // Chosen before the panel exists: creating the toolbar is not a change.
+    dev.panel_open = true;
+    try Rig.C.advance(&rig.state);
+    try Rig.C.advance(&rig.state);
+    const panel = dev.panel.?;
+    try std.testing.expect(!dev.panel_disabled);
+    try std.testing.expectEqual(@as(u8, 2), dev.quality_tier);
+    try std.testing.expectEqual(@as(u32, 0), probe.calls);
+    dev.quality_tier = 200; // Out of the dropdown's range: clamped when shown instead of failing.
+    try Rig.C.advance(&rig.state);
+    try std.testing.expect(!dev.panel_disabled);
+
+    try rig.clickNode(panel, "Dock/Tunables/Search");
+    try std.testing.expect(panel.search.isFocused());
+    try rig.click(100, 300); // The game
+    try std.testing.expect(!panel.search.isFocused() and panel.controls.focused() == null);
+    try rig.clickNode(panel, "Dock/Tunables/Search");
+    try std.testing.expect(panel.search.isFocused());
+    dev.layout.dock_open = false;
+    try Rig.C.advance(&rig.state);
+    try std.testing.expect(!panel.search.isFocused() and panel.controls.focused() == null);
+}
+
 const DevAppRig = AgentRig(DevTestGame);
 
 fn waitForDevReply(rig: *DevAppRig, client: *host.agent.control.TestClient, previous: u32) ![]const u8 {
@@ -2407,6 +2464,8 @@ test "devtools panel Pause interrupts a live step and reports completed ticks" {
     defer ctx.device.deinit();
     ctx.gpa = std.testing.allocator;
     ctx.agent.out_dir = try std.fmt.bufPrint(&out_buf, ".zig-cache/tmp/{s}", .{temp.sub_path});
+    var tune_buf: [128]u8 = undefined;
+    ctx.tune_file = try std.fmt.bufPrint(&tune_buf, ".zig-cache/tmp/{s}/tune.json", .{temp.sub_path});
     try host.agent.control.Control.start(&ctx.agent, 0, "Panel step", false);
     const control = ctx.agent.control.?;
     const client = try host.agent.control.TestClient.connect(control.port);
@@ -2465,6 +2524,8 @@ test "devtools app captures from script, live control and profiler buttons" {
     defer ctx.device.deinit();
     ctx.gpa = std.testing.allocator;
     ctx.agent.out_dir = out;
+    var tune_buf: [128]u8 = undefined;
+    ctx.tune_file = try std.fmt.bufPrint(&tune_buf, ".zig-cache/tmp/{s}/tune.json", .{temp.sub_path});
     var dev: devtools.Dev = .{};
     try dev.attach(ctx);
     defer dev.deinit();

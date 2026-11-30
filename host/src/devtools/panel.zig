@@ -12,7 +12,8 @@ const overrides = @import("overrides.zig");
 const logs = @import("log.zig");
 const dock_layout = @import("dock_layout.zig");
 const ConsoleDrawer = @import("console_drawer.zig");
-const Dev = @import("dev.zig").Dev;
+const dev_module = @import("dev.zig");
+const Dev = dev_module.Dev;
 const ui = host.ui;
 const gpu = host.gpu;
 const sdl = host.sdl;
@@ -40,6 +41,9 @@ const grid_viewport = 1100;
 const transparent: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
 const speeds = [_]f32{ 0.25, 0.5, 1, 2, 4, 8 };
 const quality_items = [_][]const u8{ "Auto", "Low", "Medium", "High" };
+comptime {
+    std.debug.assert(quality_items.len == dev_module.quality_levels);
+}
 
 const Edit = struct { row: usize, component: ?u32 };
 const Entry = struct {
@@ -346,6 +350,8 @@ pub const Panel = struct {
         errdefer p.log_search.deinit();
         try p.log_view.bind(&p.screen, &p.controls);
         try p.setupChrome();
+        // Selecting the dropdown's first entry queued an event; it is a default, not a choice.
+        p.controls.clearEvents();
         // Hidden labels such as a row's reset button may shape for the first time well after opening.
         for (p.screen.runtime.nodes, 0..) |*node, i| {
             if (node.p.text != null and node.reserved_text == null)
@@ -757,21 +763,6 @@ pub const Panel = struct {
         }
     }
 
-    /// The free rectangle left of the dock, below the toolbar and above the drawer and status bar: x, y, w, h in pixels.
-    /// Null without the shell.
-    pub fn viewport(p: *const Panel) ?[4]f32 {
-        if (!p.geo_valid or !p.geo.shell) return null;
-        const g = &p.geo;
-        var left: f32 = 0;
-        var right = g.w;
-        var bottom = g.h - status_height;
-        if (g.dock) |d| {
-            if (g.side == .right) right = d.x else left = d.x + d.w;
-        }
-        if (g.drawer_visible) |d| bottom = @min(bottom, d.y);
-        return .{ left, top_height, @max(1, right - left), @max(1, bottom - top_height) };
-    }
-
     pub fn settling(p: *const Panel) bool {
         return p.drawer_t > 0 or p.drawer_goal;
     }
@@ -854,10 +845,8 @@ pub const Panel = struct {
             }
             if (p.log_view.handle(e)) continue;
             switch (e.kind) {
-                .selected => if (e.node == p.ids.quality) {
-                    dev.quality_tier = @intCast(e.index);
-                    if (dev.quality_callback) |notify| notify(dev.quality_tier);
-                },
+                // `setQuality` ignores the echo of the tier the toolbar was just synced to.
+                .selected => if (e.node == p.ids.quality) dev.setQuality(@intCast(e.index)),
                 .menu_activated => if (std.enums.fromInt(Cmd, e.index)) |cmd| try p.command(dev, ctx, cmd),
                 .clicked => try p.clicked(dev, ctx, e.node),
                 else => {},
@@ -1055,7 +1044,11 @@ pub const Panel = struct {
                     p.held = true;
                     return true;
                 }
-                if (!p.overShell(v)) return false;
+                if (!p.overShell(v)) {
+                    // A press on the game gives the keyboard back to it.
+                    try p.blurShell(&dev.registry);
+                    return false;
+                }
                 p.held = true;
                 if (host.profiler.enabled and dev.layout.active == .profiler and p.geo.dock != null and p.profile.clickGraph(v.x, v.y)) {
                     p.graph_held = true;
@@ -1171,6 +1164,22 @@ pub const Panel = struct {
         }
         try p.drain(dev, ctx);
         return true;
+    }
+
+    /// Drops keyboard focus from the dock's fields (search and the value editor).
+    fn blurDock(p: *Panel) !void {
+        if (p.controls.focused()) |id| if (id == p.search_id or id == p.edit_id) try p.controls.blur();
+        p.search.setFocus(false);
+        p.edit.setFocus(false);
+    }
+
+    /// Drops keyboard focus from every shell field, so keys and text reach the game again.
+    fn blurShell(p: *Panel, registry: *tune.Registry) !void {
+        try p.endEdit(registry, false);
+        try p.blurDock();
+        if (p.controls.focused() != null or p.prompt.isFocused() or p.log_search.isFocused()) try p.controls.blur();
+        p.prompt.setFocus(false);
+        p.log_search.setFocus(false);
     }
 
     fn ownsKeyboard(p: *const Panel) bool {
@@ -1351,7 +1360,9 @@ pub const Panel = struct {
         var speed: [32]u8 = undefined;
         try s.node(ids.speed_label).set(.text, .{ .literal = std.fmt.bufPrint(&speed, "{d}x", .{time.speed}) catch "" });
         try s.node(ids.dock_button_icon).set(.region, if (dev.layout.dock_open) .{ 64, 48, 16, 16 } else .{ 48, 48, 16, 16 });
-        if (dev.quality_tier != p.controls.dropdownSelected(ids.quality)) try p.controls.setDropdownSelected(ids.quality, dev.quality_tier);
+        // A tier outside the dropdown would make the selection fail and switch the overlay off.
+        const tier: u32 = @min(dev.quality_tier, quality_items.len - 1);
+        if (tier != p.controls.dropdownSelected(ids.quality)) try p.controls.setDropdownSelected(ids.quality, tier);
         if (p.build_shown != dev.build_revision) {
             p.build_shown = dev.build_revision;
             var text: [96]u8 = undefined;
@@ -1417,6 +1428,8 @@ pub const Panel = struct {
             if (p.geo_valid and (g.active != p.geo.active or g.dock == null)) {
                 if (p.controls.isPopupOpen(p.drop)) try p.controls.closePopup(p.drop);
                 try p.endEdit(&dev.registry, false);
+                // The dock's search field goes with the dock; the keyboard returns to the game.
+                if (g.dock == null) try p.blurDock();
             }
             try p.apply(g);
             p.geo = g;

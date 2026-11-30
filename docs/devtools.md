@@ -92,21 +92,23 @@ target that the host composites over the game, so the game's own text engine and
 - The **status bar** shows frames per second, frame time, CPU and GPU milliseconds and allocations of the latest
   profiler frame (when built with `-Dprofiler`), the last panel message, and the hotkeys. It refreshes four times a
   second.
-- The **console drawer** slides up from the bottom of the window (or of the free area when the shell is open) and
+- The **console drawer** slides up from the bottom of the window and
   resizes by dragging its top edge (120 to 900 px, default 260).
 
 The dock side, dock width, open state, active tab, tab order and drawer height persist in `devtools-layout.json`, next to
-the overrides file (the overrides file itself stays tunables-only). It is written when you stop dragging or change a
-setting, and read once at the first boundary.
+the overrides file (the overrides file itself stays tunables-only). It is written atomically when you stop dragging or
+change a setting, and read once at the first boundary. A saved active tab of Profiler in a build without `-Dprofiler`
+falls back to the first tab.
 
-**The game's rectangle.** While the shell is open, `dev.viewport()` returns `?[4]f32` (x, y, w, h in pixels): the area
-left of or right of the dock, below the toolbar and above the status bar and the drawer. A game that wants the chrome
-never to cover it letterboxes into it and maps pointer coordinates through it. It returns null when the shell is closed,
-and then the drawer is an overlay on the full-window game. The horde demo does this in `renderWindow`.
+**The shell draws over the game.** The game is always fullscreen: it never resizes or letterboxes for the toolbar, dock,
+drawer or status bar, which are an overlay drawn after the game's own layers. Pointer presses over the chrome go to the
+shell; a press anywhere else goes to the game and takes keyboard focus out of the shell's fields. F1, the backtick and F3
+stay editor keys whatever has focus.
 
-**Quality and build slots.** `dev.onQuality(fn (tier: u8) void)` is called on the host thread when the toolbar's
-dropdown changes (0 Auto, 1 Low, 2 Medium, 3 High); `dev.quality_tier` holds the current value, and a game that
-changes the tier itself can set it. `dev.setBuildStatus(number, state, detail)` fills the build slot at the right of
+**Quality and build slots.** `dev.onQuality(context, callback)` (the context pointer first, then `fn (@TypeOf(context), u8) void`)
+is called on the host thread when the toolbar's dropdown changes to a different tier (0 Auto, 1 Low, 2 Medium, 3 High);
+`dev.quality_tier` holds the current value, and a game that changes the tier itself calls `dev.setQuality(tier)`, which
+clamps it to that range and notifies the callback only for a real change. `dev.setBuildStatus(number, state, detail)` fills the build slot at the right of
 the toolbar: `.none` shows "no dev build" (dim), `.building` "build N running", `.ok` "build N ok", `.failed`
 "build N failed: detail" in red, where `detail` (at most 48 bytes, for example `file:line`) is shown only for a failure.
 
@@ -244,6 +246,9 @@ From `host/`, use `zig build test-devtools` for reflection, overrides, typed com
 the warm allocation check. `zig build horde-devtools -- --check` drives the real app callbacks using a startup file,
 console input and agent commands. It checks saving and hot reload, opens and closes both surfaces, pins a profiler
 frame, and verifies a 120-frame panel capture with `gk-prof summary`. It writes `artifacts/dt1/panel.png`,
-`console.png` and `profiler.png`. `zig build horde-devtools -- --check --devtools-shots 1920x1080` writes the shell and
-drawer screenshots at that window size to `artifacts/devui` and checks that the open UI allocates nothing per frame. `zig build horde-devtools-bin`
+`console.png` and `profiler.png`, checks that keyboard focus leaves the Tunables search when you press on the game or hide the
+dock, and fails when the profiler's busiest-frame allocation count with the shell or the drawer open exceeds the closed one
+(measured after a 90-frame warm-up, where the game allocates nothing; a missing profiler fails the check).
+`zig build horde-devtools -- --check --devtools-shots 1920x1080` writes the shell and
+drawer screenshots at that window size to `artifacts/devui` and makes the same allocation check. `zig build horde-devtools-bin`
 installs the Debug executable for `--gk-listen` sessions.

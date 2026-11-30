@@ -50,6 +50,15 @@ pub const Options = struct {
     tune_capacity: usize = tune.Registry.default_capacity,
 };
 
+/// The quality dropdown's entries: Auto, Low, Medium, High.
+pub const quality_levels = 4;
+
+/// A callback's context is a single-item pointer, as for `command` and `onTouch` in the shared shape.
+fn checkContext(comptime T: type) void {
+    if (@typeInfo(T) != .pointer or @typeInfo(T).pointer.size != .one)
+        @compileError("a dev tools callback takes a single-item pointer as its context, found " ++ @typeName(T));
+}
+
 pub const Dev = if (enabled) struct {
     registry: tune.Registry = .{},
     registry_allocator: ?std.mem.Allocator = null,
@@ -80,9 +89,11 @@ pub const Dev = if (enabled) struct {
     layout: dock_layout.Layout = .{},
     layout_loaded: bool = false,
     layout_dirty: bool = false,
-    /// The toolbar's quality choice: 0 Auto, 1 Low, 2 Medium, 3 High. The host applies it through `onQuality`.
+    /// The toolbar's quality choice: 0 Auto, 1 Low, 2 Medium, 3 High (at most `quality_levels - 1`). The host applies it
+    /// through `onQuality`. Change it with `setQuality`, which clamps and notifies.
     quality_tier: u8 = 0,
-    quality_callback: ?*const fn (tier: u8) void = null,
+    quality_context: ?*anyopaque = null,
+    quality_run: ?*const fn (context: ?*anyopaque, tier: u8) void = null,
     build_number: u32 = 0,
     build_state: BuildState = .none,
     build_detail: [48]u8 = undefined,
@@ -150,6 +161,13 @@ pub const Dev = if (enabled) struct {
         var bytes: [dock_layout.max_file_bytes]u8 = undefined;
         const read = dir().readFile(io, name, &bytes) catch return;
         dev.layout = dock_layout.Layout.parse(read);
+        // The Profiler tab does not exist without `-Dprofiler`: a layout saved by a profiling build opens on another tab.
+        if (!host.profiler.enabled and dev.layout.active == .profiler) {
+            for (dev.layout.order) |tab| if (tab != .profiler) {
+                dev.layout.active = tab;
+                break;
+            };
+        }
     }
 
     fn saveLayout(dev: *Dev) void {
@@ -159,7 +177,13 @@ pub const Dev = if (enabled) struct {
         var bytes: [dock_layout.max_file_bytes]u8 = undefined;
         var w: std.Io.Writer = .fixed(&bytes);
         dev.layout.write(&w) catch return;
-        dir().writeFile(io, .{ .sub_path = name, .data = w.buffered() }) catch |err|
+        // Atomic, so a crash or a concurrent reader never sees half a layout.
+        var file = dir().createFileAtomic(io, name, .{ .make_path = true, .replace = true }) catch |err|
+            return dev.commands.logAs(.warn, .tune, @errorName(err));
+        defer file.deinit(io);
+        file.file.writeStreamingAll(io, w.buffered()) catch |err|
+            return dev.commands.logAs(.warn, .tune, @errorName(err));
+        file.replace(io) catch |err|
             dev.commands.logAs(.warn, .tune, @errorName(err));
     }
 
@@ -258,18 +282,25 @@ pub const Dev = if (enabled) struct {
         dev.build_revision +%= 1;
     }
 
-    /// The pixel rectangle (x, y, w, h) the game should draw into while the dev shell is open, so the chrome never
-    /// covers it: right of or left of the dock, below the toolbar, above the console drawer and status bar. Null when
-    /// the shell is closed (the console drawer alone overlays the full-window game). It follows the drawer's slide.
-    pub fn viewport(dev: *const Dev) ?[4]f32 {
-        if (!dev.panel_open or dev.panel_disabled) return null;
-        const panel = dev.panel orelse return null;
-        return panel.viewport();
+    /// `callback(context, tier)` runs on the host thread when the toolbar's quality dropdown changes: 0 Auto, 1 Low,
+    /// 2 Medium, 3 High. It does not run for the initial choice or for a repeat of the current one.
+    pub fn onQuality(dev: *Dev, context: anytype, comptime callback: fn (@TypeOf(context), u8) void) void {
+        comptime checkContext(@TypeOf(context));
+        const Wrap = struct {
+            fn run(erased: ?*anyopaque, tier: u8) void {
+                callback(@ptrCast(@alignCast(erased.?)), tier);
+            }
+        };
+        dev.quality_context = @ptrCast(@constCast(context));
+        dev.quality_run = Wrap.run;
     }
 
-    /// Called on the host thread when the toolbar's quality dropdown changes: 0 Auto, 1 Low, 2 Medium, 3 High.
-    pub fn onQuality(dev: *Dev, callback: *const fn (tier: u8) void) void {
-        dev.quality_callback = callback;
+    /// Sets the quality tier (clamped to the dropdown's range) and tells the `onQuality` callback when it changed.
+    pub fn setQuality(dev: *Dev, tier: u8) void {
+        const clamped: u8 = @min(tier, quality_levels - 1);
+        if (clamped == dev.quality_tier) return;
+        dev.quality_tier = clamped;
+        if (dev.quality_run) |notify| notify(dev.quality_context, clamped);
     }
 
     pub fn visible(dev: *const Dev) bool {
@@ -469,10 +500,10 @@ pub const Dev = if (enabled) struct {
     pub inline fn log(_: *Dev, _: []const u8) void {}
     pub inline fn logAs(_: *Dev, _: logs.Severity, _: logs.Category, _: []const u8) void {}
     pub inline fn setBuildStatus(_: *Dev, _: u32, _: BuildState, _: []const u8) void {}
-    pub inline fn viewport(_: *const Dev) ?[4]f32 {
-        return null;
+    pub inline fn onQuality(_: *Dev, context: anytype, comptime _: fn (@TypeOf(context), u8) void) void {
+        comptime checkContext(@TypeOf(context));
     }
-    pub inline fn onQuality(_: *Dev, _: *const fn (tier: u8) void) void {}
+    pub inline fn setQuality(_: *Dev, _: u8) void {}
     pub inline fn submit(_: *Dev, _: []const u8) !void {}
     pub inline fn save(_: *Dev) !void {}
     pub inline fn exportDiff(_: *const Dev, _: []const u8) !void {}
@@ -480,3 +511,27 @@ pub const Dev = if (enabled) struct {
         return null;
     }
 };
+
+test "devtools app quality callback fires on a real change only and the tier stays in the dropdown's range" {
+    if (!enabled) return error.SkipZigTest;
+    const Probe = struct {
+        calls: u32 = 0,
+        last: u8 = 0,
+        fn changed(p: *@This(), tier: u8) void {
+            p.calls += 1;
+            p.last = tier;
+        }
+    };
+    var probe: Probe = .{};
+    var dev: Dev = .{};
+    dev.onQuality(&probe, Probe.changed);
+    dev.setQuality(0); // The panel's creation selects Auto: not a change.
+    try std.testing.expectEqual(@as(u32, 0), probe.calls);
+    dev.setQuality(2);
+    dev.setQuality(2);
+    try std.testing.expectEqual(@as(u32, 1), probe.calls);
+    try std.testing.expectEqual(@as(u8, 2), probe.last);
+    dev.setQuality(200);
+    try std.testing.expectEqual(@as(u8, quality_levels - 1), dev.quality_tier);
+    try std.testing.expectEqual(@as(u32, 2), probe.calls);
+}

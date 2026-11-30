@@ -162,7 +162,8 @@ gk-ctl call log --json '{"severity":"warn","limit":2}'
 The reply is `{"ok":true,"log":{"total":N,"seen":{"info":N,"warn":N,"error":N},"entries":[...],"truncated":false}}`.
 Entries are oldest first: `{"seq":N,"t":ms,"severity":"warn","category":"tune","count":N,"text":"..."}`. `t` is
 milliseconds since SDL started (`SDL_GetTicks`), and `count` is greater than one when identical consecutive lines collapsed.
-`total` and `seen` count every line ever added, including ones the fixed-size ring (256 entries) dropped. `truncated` is true when the
+`total` is the `seq` of the newest entry ever created: it counts every entry, including ones the fixed-size ring (256 entries) dropped, and
+the console's Clear never resets it, so polling with `after` keeps working. `seen` counts the lines written per severity (repeats included) since the last Clear. A collapsed repeat keeps its `seq` (only `count` and `t` change). `limit` 0 returns no entries. `truncated` is true when the
 reply buffer held fewer entries than matched.
 
 ### Live commands

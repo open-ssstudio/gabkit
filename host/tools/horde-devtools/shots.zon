@@ -1,7 +1,7 @@
 .{
-    .max_frames = 400,
+    .max_frames = 460,
     .steps = .{
-        .{ .wait_frames = 30 },
+        .{ .wait_frames = 90 },
         .{ .call = .{ .name = "dt1.allocs", .args = "closed" } },
         .{ .call = .{ .name = "dt1.fill_log" } },
         .{ .call = .{ .name = "tune.set", .args = "bloom.intensity 0.875" } },

@@ -1141,17 +1141,20 @@ var previous_log: sdl.SDL_LogOutputFunction = null;
 var previous_log_data: ?*anyopaque = null;
 
 /// Receives every line `logFn` and the SDL capture see, with the scope's name ("" for SDL's). The dev tools set it to
-/// feed their console log; it runs on the logging thread, so it must be safe from any thread.
+/// feed their console log; it runs on the logging thread, so it must be safe from any thread. The dev tools set and clear
+/// `log_sink` on the host thread (attach and detach) without synchronization while another thread may be logging: a logger
+/// can still see the previous value for a moment, which is harmless because the sink is a plain function that touches only
+/// static state, but attach before spawning log-heavy threads and detach after they stop if that matters.
 pub const LogSink = *const fn (level: std.log.Level, scope: []const u8, text: []const u8) void;
 pub var log_sink: ?LogSink = null;
 
 fn captureLog(_: ?*anyopaque, category: c_int, priority: sdl.SDL_LogPriority, message: [*c]const u8) callconv(.c) void {
     if (message != null) {
         logLine(std.mem.span(message));
-        if (log_sink) |sink| {
+        if (enabled) if (log_sink) |sink| {
             const level: std.log.Level = if (priority >= sdl.SDL_LOG_PRIORITY_ERROR) .err else if (priority >= sdl.SDL_LOG_PRIORITY_WARN) .warn else .info;
             sink(level, "", std.mem.span(message));
-        }
+        };
     }
     if (previous_log) |forward| forward(previous_log_data, category, priority, message);
 }
@@ -1198,12 +1201,12 @@ pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comp
     var w: Writer = .fixed(&buf);
     w.print("{s}({t}): " ++ format, .{ level.asText(), scope } ++ args) catch {};
     logLine(w.buffered());
-    if (log_sink) |sink| {
+    if (enabled) if (log_sink) |sink| {
         var text: [ring.line_len]u8 = undefined;
         var tw: Writer = .fixed(&text);
         tw.print(format, args) catch {};
         sink(level, @tagName(scope), tw.buffered());
-    }
+    };
     std.log.defaultLog(level, scope, format, args);
 }
 

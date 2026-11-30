@@ -167,6 +167,7 @@ const Options = struct {
                 const size = std.mem.span(args[i]);
                 const x = std.mem.indexOfScalar(u8, size, 'x') orelse return error.InvalidArguments;
                 o.devtools_check = true;
+                o.action = .check;
                 o.devtools_shots = .{ try std.fmt.parseInt(c_int, size[0..x], 10), try std.fmt.parseInt(c_int, size[x + 1 ..], 10) };
             } else if (host.devtools.enabled and std.mem.eql(u8, arg, "--devtools-prof")) {
                 i += 1;
@@ -883,21 +884,14 @@ const Demo = struct {
     }
 
     fn renderWindow(d: *Demo, ctx: *host.app.Context, dev: *host.devtools.Dev) !gpu.Stats {
-        var play_metrics = ctx.metrics;
+        // The dev shell draws over the game, which never resizes.
+        const play_metrics = ctx.metrics;
         const pixels = play_metrics.pixels;
-        // With the dev shell open the game plays in the free rectangle between its panes.
-        const free: [4]f32 = dev.viewport() orelse .{ 0, 0, pixels[0], pixels[1] };
-        const scale = @min(free[2] / arena_w, free[3] / arena_h);
+        const scale = @min(pixels[0] / arena_w, pixels[1] / arena_h);
         const view: View = .{
             .scale = scale,
-            .ox = free[0] + (free[2] - arena_w * scale) * 0.5,
-            .oy = free[1] + (free[3] - arena_h * scale) * 0.5,
-        };
-        play_metrics.safe = .{
-            play_metrics.safe[0] + free[0],
-            play_metrics.safe[1] + free[1],
-            play_metrics.safe[2] + pixels[0] - free[0] - free[2],
-            play_metrics.safe[3] + pixels[1] - free[1] - free[3],
+            .ox = (pixels[0] - arena_w * scale) * 0.5,
+            .oy = (pixels[1] - arena_h * scale) * 0.5,
         };
         var layers: [11]gpu.Layer = undefined;
         const build_scope = host.profiler.scope("build");
@@ -1295,6 +1289,7 @@ const Window = struct {
                 try w.dev.command("dt1.expect_count", expectCount, .{});
                 try w.dev.command("dt1.expect_surface", expectSurface, .{});
                 try w.dev.command("dt1.tab", showTab, .{});
+                try w.dev.command("dt1.expect_focus", expectFocus, .{});
                 try w.dev.command("dt1.fill_log", fillLog, .{});
                 try w.dev.command("dt1.allocs", measureAllocs, .{});
                 try w.dev.command("dt1.replace_overrides", replaceOverrides, .{});
@@ -1333,6 +1328,13 @@ const Window = struct {
             return error.UnexpectedSurface;
     }
 
+    /// Whether any shell field holds keyboard focus: a hidden dock or a press on the game must clear it.
+    fn expectFocus(on: bool) !void {
+        const panel = active_window.?.dev.panel orelse return error.MissingPanel;
+        const focused = panel.search.isFocused() or panel.edit.isFocused() or panel.controls.focused() != null;
+        if (focused != on) return error.UnexpectedFocus;
+    }
+
     fn showTab(name: []const u8) !void {
         const dev = &active_window.?.dev;
         dev.layout.active = std.meta.stringToEnum(host.devtools.dock_layout.Tab, name) orelse return error.UnknownTab;
@@ -1363,9 +1365,11 @@ const Window = struct {
 
     var alloc_baseline: u64 = 0;
 
-    /// `closed` records the busiest frame's allocation count of the last 30 frames; `open` requires the same.
+    /// `closed` records the busiest frame's allocation count of the last 30 frames; `open` allows no more than that.
+    /// A non-zero closed count is the game's or the engine's own (the profiler counts every allocation on the frame),
+    /// so the check compares against it and reports it rather than demanding zero.
     fn measureAllocs(mode: []const u8) !void {
-        if (!host.profiler.enabled) return;
+        if (!host.profiler.enabled) return error.ProfilerDisabled;
         var most: u64 = 0;
         for (0..30) |i| {
             const sample = host.profiler.global.recent(@intCast(i)) orelse break;
@@ -1474,6 +1478,7 @@ fn devtoolsShots(init: std.process.Init, opts: Options, size: [2]c_int) !void {
     const dir = std.Io.Dir.cwd();
     try dir.createDirPath(init.io, folder);
     try dir.writeFile(init.io, .{ .sub_path = path, .data = "{}\n" });
+    dir.deleteFile(init.io, folder ++ "/devtools-layout.json") catch {};
     var label: [24]u8 = undefined;
     const text = try std.fmt.bufPrint(&label, "{d}x{d}", .{ size[0], size[1] });
     const source = try std.mem.replaceOwned(u8, init.arena.allocator(), @embedFile("horde-devtools/shots.zon"), "@SIZE@", text);
@@ -1502,6 +1507,8 @@ fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
     const dir = std.Io.Dir.cwd();
     try dir.createDirPath(init.io, folder);
     try dir.writeFile(init.io, .{ .sub_path = path, .data = "{\"horde.speed\":0.5}\n" });
+    // A layout saved by the last run (its Profiler tab tap) would hide the Tunables search the check types into.
+    dir.deleteFile(init.io, folder ++ "/devtools-layout.json") catch {};
     try dir.writeFile(init.io, .{ .sub_path = script, .data = @embedFile("horde-devtools/check.zon") });
     if (opts.devtools_shots) |size| return devtoolsShots(init, opts, size);
     const args = [_][:0]const u8{ "horde", "--tune-file", path, "--gk-script", script, "--gk-headless", "--gk-out", folder };
