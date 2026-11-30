@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const registry = @import("registry.zig");
+const schema = @import("schema.zig");
 
 /// One container's footprint. `path` is the dotted field path, e.g. `units` or `battle.bullets`.
 pub const Entry = struct {
@@ -115,8 +116,7 @@ pub fn assertUnstarted(v: anytype) void {
     walk(@typeInfo(@TypeOf(v)).pointer.child, v, "", &a);
 }
 
-/// Start every runtime-capacity container of `dst` (a fresh World) like the matching started container of `src`, so a
-/// container the image lacks keeps the capacity the live World gave it (one the image has takes the saved capacity).
+/// Start every runtime-capacity container of `dst` (a fresh World) like the matching started container of `src`.
 /// Containers inside optionals and unions are not paired: their presence differs between the two Worlds.
 pub fn startLike(gpa: std.mem.Allocator, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
     const World = @typeInfo(@TypeOf(dst)).pointer.child;
@@ -137,6 +137,43 @@ fn startLikeOf(comptime T: type, gpa: std.mem.Allocator, dst: *T, src: *const T)
             }
         },
         .array => |a| for (0..a.len) |i| try startLikeOf(a.child, gpa, &dst[i], &src[i]),
+        else => {},
+    }
+}
+
+/// After a restore has read an image into `dst` (a fresh World), start every runtime-capacity container the image lacks
+/// like the matching started container of `src` (the live World): a field added since the save, at any depth, or an
+/// array element past the image's array length. The containers the image holds were allocated once by the read, at
+/// their saved capacity, and are left alone. `node` is the image's type tree for `dst`, resolved by that read. As in
+/// `startLike`, containers inside optionals and unions are not paired.
+pub fn startLacking(gpa: std.mem.Allocator, node: *const schema.Node, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
+    const World = @typeInfo(@TypeOf(dst)).pointer.child;
+    try startLackingOf(World, gpa, node, dst, src);
+}
+
+fn startLackingOf(comptime T: type, gpa: std.mem.Allocator, node: *const schema.Node, dst: *T, src: *const T) std.mem.Allocator.Error!void {
+    if (comptime !registry.hasContainer(T)) return;
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            if (comptime registry.isContainer(T)) return; // in the image
+            // The read converted this struct, so its members are matched to fields (`slot`).
+            std.debug.assert(node.kind == .@"struct" and node.resolved);
+            inline for (s.field_names, s.field_types, s.field_attrs, 0..) |name, FT, attr, fi| {
+                if (comptime attr.@"comptime" or !registry.hasContainer(FT)) continue;
+                const d = &@field(dst.*, name);
+                const sv = &@field(src.*, name);
+                const held: ?*const schema.Member = for (node.members) |*m| {
+                    if (m.slot == fi) break m;
+                } else null;
+                if (held) |m| try startLackingOf(FT, gpa, m.node.?, d, sv) else try startLikeOf(FT, gpa, d, sv);
+            }
+        },
+        .array => |a| {
+            std.debug.assert(node.kind == .array and node.len <= a.len);
+            for (0..a.len) |i| {
+                if (i < node.len) try startLackingOf(a.child, gpa, node.child.?, &dst[i], &src[i]) else try startLikeOf(a.child, gpa, &dst[i], &src[i]);
+            }
+        },
         else => {},
     }
 }
