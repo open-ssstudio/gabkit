@@ -9,27 +9,24 @@ const wire = @import("../agent/wire.zig");
 /// The environment variable the watcher sets for the game: the absolute path of `status.zon`.
 pub const env_name = "GK_DEV_STATUS";
 
-const win32 = struct {
-    extern "kernel32" fn GetEnvironmentVariableW(name: [*:0]const u16, buffer: ?[*]u16, size: u32) callconv(.winapi) u32;
-    /// 32 K is the most a Windows variable can hold; a status path is far shorter, and a longer one reads as unset.
-    var wide: [1024]u16 = undefined;
-    var wtf8: [3 * 1024]u8 = undefined;
-};
+/// Windows: the variable converted to WTF-8, kept here so the slice stays valid. 3 bytes a UTF-16 unit, 32767 units at most.
+var windows_path: [if (@import("builtin").os.tag == .windows) 3 * 32767 else 0]u8 = undefined;
 
-/// The status file path from the environment, or null when the variable is unset. The slice is static storage: it
-/// outlives `SDL_Quit` (`SDL_getenv` does see the parent's variables, but `std.c.getenv` is kept because its slice
-/// stays valid after SDL is shut down). On Windows the C runtime's copy is in the ANSI code page, which garbles a
-/// non-ASCII project path, so the wide variable is read and converted to WTF-8, which `Dir` opens.
+/// The status file path from the environment, or null when the variable is unset or empty. The slice is static or
+/// environment storage that outlives `SDL_Quit` (`SDL_getenv` does see the parent's variables, but `std.c.getenv` is
+/// kept because its slice stays valid after SDL is shut down). On Windows the C runtime's copy is in the ANSI code
+/// page, which garbles a non-ASCII project path, so the wide variable is read and converted to WTF-8, which `Dir` opens.
 pub fn pathFromEnv() ?[]const u8 {
     if (comptime @import("builtin").os.tag == .windows) {
-        const name = std.unicode.utf8ToUtf16LeStringLiteral(env_name);
-        const n = win32.GetEnvironmentVariableW(name, &win32.wide, win32.wide.len);
-        // 0 is unset; a result of the buffer's size or more is the size needed, which did not fit.
-        if (n == 0 or n >= win32.wide.len) return null;
-        return win32.wtf8[0..std.unicode.wtf16LeToWtf8(&win32.wtf8, win32.wide[0..n])];
+        const environ: std.process.Environ = .{ .block = .global };
+        const wide = environ.getWindows(std.unicode.utf8ToUtf16LeStringLiteral(env_name)) orelse return null;
+        if (wide.len == 0) return null;
+        return windows_path[0..std.unicode.wtf16LeToWtf8(&windows_path, wide)];
     }
-    return std.mem.span(std.c.getenv(env_name) orelse return null);
+    const path = std.mem.span(std.c.getenv(env_name) orelse return null);
+    return if (path.len == 0) null else path;
 }
+
 /// The head of the file holds `.build`, `.ok` and the first errors; the tail holds `.building`, the last field.
 pub const head_bytes = 16 << 10;
 const tail_bytes = 128;

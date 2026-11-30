@@ -31,7 +31,6 @@ const drawer_mod = @import("gpu/drawer.zig");
 const materials = @import("gpu/materials.zig");
 const agent_mod = @import("agent/agent.zig");
 const Watch = @import("file_watch.zig").Watch;
-const wire = @import("agent/wire.zig");
 
 /// Live control on a desktop target: process spawning never compiles for Android or iOS.
 pub const enabled = materials.live;
@@ -83,54 +82,10 @@ const max_output = 64 << 10;
 const suffixes = [_][]const u8{ ".frag.spv", ".frag.msl", "-array.frag.spv", "-array.frag.msl", "-straight.frag.spv", "-straight.frag.msl", "-straight-array.frag.spv", "-straight-array.frag.msl" };
 const log = std.log.scoped(.shader_reload);
 
-/// The dev console log keeps 192 bytes a line; a longer report is cut here, with a marker, rather than silently.
-const console_line_bytes = 192;
-const cut_marker = "...";
-
-/// `fmt` printed into `buf`; a line that does not fit ends in `...` at a character boundary.
-fn lineText(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-    var w: std.Io.Writer = .fixed(buf);
-    w.print(fmt, args) catch {
-        const kept = wire.trimUtf8(w.buffered()[0..@min(w.buffered().len, buf.len - cut_marker.len)]);
-        @memcpy(buf[kept.len..][0..cut_marker.len], cut_marker);
-        return buf[0 .. kept.len + cut_marker.len];
-    };
-    return w.buffered();
-}
-
-/// One line for stderr and, while the dev tools listen, for their console log (the game window's Console) and `gk-ctl
-/// logs`, at `level` there: a failed reload is an error entry. Stderr gets warn for an error, which `zig test` would
-/// count as a failed test. The line always goes through the game's `std.log` (its `logFn`, `log_level`). A game that
-/// uses `host.agent.logFn` gets the console entry and the `logs` line from it; any other `logFn` has them added here,
-/// so there is exactly one of each. Nothing allocates.
+/// One line for stderr (the game's `std.log`), `gk-ctl logs` and, while the dev tools listen, their console log (the game
+/// window's Console), at `level` there: a failed reload is an error entry (stderr gets warn). See `control.report`.
 fn report(comptime level: std.log.Level, comptime fmt: []const u8, args: anytype) void {
-    reportVia(comptime std.options.logFn == host.agent.logFn, level, fmt, args);
-}
-
-/// `report` with the game's choice of `logFn` given, so a test can take the branch the test root does not.
-fn reportVia(comptime game_uses_agent_logfn: bool, comptime level: std.log.Level, comptime fmt: []const u8, args: anytype) void {
-    const std_level: std.log.Level = if (level == .err) .warn else level;
-    if (game_uses_agent_logfn) {
-        // `logFn` feeds the console at the level it is given: ask for the real one.
-        host.agent.control.sink_level = level;
-        defer host.agent.control.sink_level = null;
-        logAt(std_level, fmt, args);
-        return;
-    }
-    logAt(std_level, fmt, args);
-    const sink = host.agent.control.logSink() orelse return;
-    var buf: [console_line_bytes]u8 = undefined;
-    const text = lineText(&buf, fmt, args);
-    var logged: [console_line_bytes]u8 = undefined;
-    host.agent.logLine(lineText(&logged, "{s}(shader_reload): {s}", .{ std_level.asText(), text }));
-    sink(level, "shader_reload", text);
-}
-
-fn logAt(comptime level: std.log.Level, comptime fmt: []const u8, args: anytype) void {
-    switch (level) {
-        .warn => log.warn(fmt, args),
-        else => log.info(fmt, args),
-    }
+    host.agent.control.report(level, .shader_reload, fmt, args);
 }
 
 const Impl = struct {
@@ -932,7 +887,7 @@ test "a worker's finished compile reaches the drawer, a failure keeps the old sh
 const Console = struct {
     var severity: [8]std.log.Level = undefined;
     var scope: [8][32]u8 = undefined;
-    var text: [8][console_line_bytes]u8 = undefined;
+    var text: [8][host.agent.control.log_line_bytes]u8 = undefined;
     var len: [8]usize = undefined;
     var count: usize = 0;
 
@@ -982,54 +937,6 @@ test "a failed reload puts one error line in the dev console log and a later goo
     try rig.settle(1, 1);
     try std.testing.expectEqual(@as(usize, 3), Console.count);
     try std.testing.expectEqual(std.log.Level.info, Console.severity[2]);
-}
-
-test "a long shader error is cut with a marker at a character boundary" {
-    var buf: [console_line_bytes]u8 = undefined;
-    var long: [400]u8 = undefined;
-    for (0..200) |i| @memcpy(long[i * 2 ..][0..2], "\xc3\xa9");
-    const text = lineText(&buf, "x: {s}", .{@as([]const u8, &long)});
-    try std.testing.expectEqual(console_line_bytes, text.len);
-    try std.testing.expect(std.mem.endsWith(u8, text, cut_marker));
-    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
-    try std.testing.expectEqualStrings("short 3", lineText(&buf, "short {d}", .{3}));
-}
-
-test "a cut report keeps an invalid byte in the middle and the gk-ctl logs line fits its ring with the marker" {
-    var buf: [console_line_bytes]u8 = undefined;
-    var long: [400]u8 = undefined;
-    @memset(&long, 'x');
-    long[5] = 0xe9;
-    // The `logs` line is the prefix and the text in 192 bytes, the size the ring keeps.
-    const line = lineText(&buf, "{s}(shader_reload): {s}", .{ "warn", @as([]const u8, &long) });
-    try std.testing.expectEqual(console_line_bytes, line.len);
-    try std.testing.expect(std.mem.endsWith(u8, line, cut_marker));
-    try std.testing.expectEqual(@as(u8, 0xe9), line["warn(shader_reload): ".len + 5]);
-    // A cut in the middle of a character drops that character only.
-    var two: [400]u8 = undefined;
-    for (0..200) |i| @memcpy(two[i * 2 ..][0..2], "\xc3\xa9");
-    const cut = lineText(&buf, "{s}(shader_reload): {s}", .{ "warn", @as([]const u8, &two) });
-    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
-    try std.testing.expect(std.mem.endsWith(u8, cut, cut_marker));
-    try std.testing.expect(cut.len >= console_line_bytes - 1 - cut_marker.len);
-}
-
-test "with the agent's logFn the reloader adds no console entry of its own, and leaves the severity override clear" {
-    if (comptime !enabled) return error.SkipZigTest;
-    const previous = host.agent.control.logSink();
-    defer host.agent.control.setLogSink(previous);
-    Console.count = 0;
-    host.agent.control.setLogSink(Console.sink);
-    // The host test root logs through `defaultLog`, so the agent's branch is taken through the seam: its `logFn` is what
-    // feeds the sink, and a direct call here would make two entries.
-    reportVia(true, .info, "{s}: reloaded in {d} ms", .{ "a", 3 });
-    reportVia(true, .err, "{s}: failed", .{"a"});
-    try std.testing.expectEqual(@as(usize, 0), Console.count);
-    try std.testing.expect(host.agent.control.sink_level == null);
-    // The other branch makes exactly one entry per report.
-    reportVia(false, .err, "{s}: failed", .{"a"});
-    try std.testing.expectEqual(@as(usize, 1), Console.count);
-    try std.testing.expectEqual(std.log.Level.err, Console.severity[0]);
 }
 
 test "watching refuses a missing source and an unregistered material, and a reload cannot change the sampler count" {
