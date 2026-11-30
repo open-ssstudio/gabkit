@@ -81,6 +81,13 @@ scripts/csharp-smoke.sh                      # C# against the real library
 scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixels or per-frame cost (needs a GL desktop)
 ```
 
+`test-package` in CI: pass `-Dpackage-android=yes` (the default `auto` silently skips the APK when `~/Android/Sdk/build-tools` is
+missing; with `yes` a partial SDK, one without build-tools for example, fails hard), have network (every lazy dependency
+is fetched into an empty cache) and expect about 1.3 GB of output under `zig-out/test-package/` while it runs. On success
+the script deletes `cache`, `global-cache` and `stage` there and keeps the tarball and the log. `scripts/package.py pack`
+refuses a tree with uncommitted or untracked changes under the shipped paths and stages only git-tracked files; `test`
+(and `pack --allow-dirty`) warns instead.
+
 - Run the tests of every package a change touches, plus `zig build cross` for anything that ships on devices.
 - Tests are hermetic: they pass in a fresh clone with only the Zig global cache. Test data is committed (small) or a
   pinned `build.zig.zon` dependency, never a file in a git-ignored folder.
