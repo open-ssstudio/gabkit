@@ -379,9 +379,11 @@ pub const Agent = struct {
     }
 
     /// A hook of the game failed while a live `run` script was running: the script fails with `text` as its reason, so
-    /// the client's reply is `ok:false`. False when no live script is running (nothing changes then).
+    /// the client's reply is `ok:false`. A script whose last step passed this frame is not reported yet (`scriptDone`
+    /// runs at `endFrame`), so a failure in the same frame still fails it. False when no live script is running or it
+    /// already failed (nothing changes then).
     pub fn failLiveScript(a: *Agent, text: []const u8) bool {
-        if (!a.script_live or !a.has_script or a.status != .running) return false;
+        if (!a.script_live or !a.has_script or a.status == .failed) return false;
         a.kind = "hook";
         a.fail("{s}", .{text});
         return true;

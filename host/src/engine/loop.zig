@@ -28,7 +28,7 @@ const frame_mod = @import("frame.zig");
 const Frame = frame_mod.Frame;
 const gk_world = @import("gk_world");
 
-/// What `Ctx.seed` is for a run that gives none. Only a release build that nothing drives (no `--gk-seed`, no script, no
+/// What `Ctx.seed` is for a run that gives none. Only a build without agent control that nothing drives (no `--gk-seed`, no script, no
 /// `--gk-record`) takes a fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
 pub const default_seed: u64 = 0;
 
@@ -197,8 +197,10 @@ pub fn Loop(comptime Game: type) type {
             return self.core.hash();
         }
 
-        /// The World, tick count and seed as an image the core App restores (`gk.app` state).
+        /// The World, tick count and seed as an image the core App restores (`gk.app` state). `error.TickHeld` while a
+        /// failure is held: the World then holds the failed tick's partial effects, which resume re-runs.
         pub fn writeSnapshotAlloc(self: *const Self, gpa: std.mem.Allocator) ![]u8 {
+            if (self.app.failure != null) return error.TickHeld;
             return self.core.writeSnapshotAlloc(gpa);
         }
 
@@ -279,7 +281,7 @@ pub fn Loop(comptime Game: type) type {
 
         pub fn init(self: *Self, hc: *host.app.Context, args: [][*c]u8) !void {
             const hz: u32 = hc.agent.fixed_hz orelse config.hz;
-            // The OS seed is for a release build nobody drives; anything driven (a script, a recording, a given seed) or
+            // The OS seed is for a build without agent control that nobody drives; anything driven (a script, a recording, a given seed) or
             // any dev build is reproducible by default.
             const driven = hc.agent.has_script or hc.agent.recorder != null;
             const entropy = hc.agent_seed == null and !host.devtools.enabled and !driven;
@@ -290,7 +292,7 @@ pub fn Loop(comptime Game: type) type {
             try self.setup(hc.gpa, hc, args, .{ .seed = seed, .hz = hz, .entropy = entropy });
         }
 
-        /// The fixed step is the core App's (`hz` from `--gk-hz` or `Config.hz`), so the host's `dt` is not used.
+        /// The fixed step is the core App's (`hz` from `--gk-fixed-step` or `Config.hz`), so the host's `dt` is not used.
         pub fn tick(self: *Self, hc: *host.app.Context, dt: f32) !void {
             _ = dt;
             self.syncHold(hc);

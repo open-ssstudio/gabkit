@@ -27,7 +27,7 @@ pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 ```
 
 - `config` is `host.app.Config` itself and must be a `const` (the host reads it at comptime). The seed is `--gk-seed`
-  or the script's `.seed`; with neither it is `engine.default_seed` (0). Only a release build that nothing drives (no
+  or the script's `.seed`; with neither it is `engine.default_seed` (0). Only a build without agent control (`-Dagent-control`, default off outside Debug) that nothing drives (no
   seed, no script, no `--gk-record`) takes one from the OS: it logs it (`pass --gk-seed N to repeat this run`) and
   reports it in `gk-ctl get engine` (`seed_source`). The seed in use is written back to the agent, so `--gk-record`
   always saves `.seed`: `ctx.seed`.
@@ -59,8 +59,8 @@ Plugin and host access goes through the Ctx's `ext`, which the engine fills (the
   headless run, which has no plugins). `Frame.get(Plugin)` is the same but panics when the plugin was not added.
 - `engine.host(ctx)` is `?*host.app.Context` (window, device, input, agent), null when stepping without a window. It is
   not available in a plain gk_world headless run.
-- `engine.args(ctx)` is argv after the host's `--gk-*` flags; `engine.quit(ctx)` ends the run at the next frame
-  boundary; `engine.appOf(ctx)` is the engine App (for plugins).
+- `engine.args(ctx)` is argv after the host's `--gk-*` flags (empty in a plain gk_world run); `engine.quit(ctx)` ends the
+  run at the next frame boundary (it does nothing in a plain gk_world run, which has no App); `engine.appOf(ctx)` is the engine App (for plugins).
 
 ## Plugins
 
@@ -178,7 +178,10 @@ That handle is the whole headless surface; the loop behind it is not public (`He
 tick rate, the game's `Config.hz` when null). Its World, seed, tick count, snapshot, restore and hash are
 `gabkit.world.App.headless`'s (the Loop holds one), so an image written here restores in a plain gk_world headless App
 of the same World and the other way round: there is one headless path. A restore replaces the World, the tick count and
-the seed; plugin state is not in the image. It is how `host/example/engine/game.zig` tests;
+the seed; plugin state is not in the image. While a tick failure is held, `writeSnapshotAlloc` returns `error.TickHeld`:
+the failed tick's partial effects (the plugins before the failing hook, and the game's own writes before its error) stay in
+the World until `resume` runs that tick again, so plugins before the failing hook tick twice for that tick. `hash` still
+answers and includes those partial effects. It is how `host/example/engine/game.zig` tests;
 `src/engine/headless_test.zig` reaches the loop for lifecycle, failure and frame tests.
 
 ## Not yet

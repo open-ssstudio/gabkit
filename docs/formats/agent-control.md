@@ -184,7 +184,7 @@ the rect is where a `tap` would press. Current UI states are not readable from t
 
 `get engine` is registered by the `engine.agent` plugin of a `host.engine` game: `{"ticks":N,"seed":N,"seed_source":"given"|"entropy","paused":bool}`
 and, while a hook failure is held, `"failure":{"hook":"tick","plugin":"game","error":"Boom"}`. `paused` is true while
-the agent's pause is on or a failure is held; `seed_source` is `entropy` only in a release build that nothing drives (no `--gk-seed`, script or `--gk-record`) where the engine took the seed from the OS (it logs it, so the run can repeat with `--gk-seed N`); anything else uses the given seed or `engine.default_seed`. A hook failure is held
+the agent's pause is on or a failure is held; `seed_source` is `entropy` only in a build without agent control (`-Dagent-control`, default off outside Debug) that nothing drives (no `--gk-seed`, script or `--gk-record`) where the engine took the seed from the OS (it logs it, so the run can repeat with `--gk-seed N`); anything else uses the given seed or `engine.default_seed`. A hook failure is held
 only under live control that no script drives; with `--gk-script`, or with no live control, it ends the run with a
 failure exit that names the hook, the plugin and the error.
 

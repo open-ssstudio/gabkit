@@ -147,8 +147,15 @@ test "engine headless: a failing tick ends the run by default, or holds with sta
     try testing.expect(loop.app.failure == null);
 
     loop.app.pause_on_error = true;
+    const ticks_before = loop.core.tick_count;
     try loop.tickN(20);
     try testing.expectEqual(@as(u32, 5), loop.core.world.steps);
+    // The failed tick is not counted, and a held run stays where it is.
+    try testing.expectEqual(ticks_before, loop.core.tick_count);
+    try testing.expectEqual(ticks_before, loop.app.ticks);
+    try loop.tickN(5);
+    try testing.expectEqual(ticks_before, loop.core.tick_count);
+    try testing.expectEqual(ticks_before, loop.app.ticks);
     try testing.expectEqualStrings("game", loop.app.failure.?.who);
     try testing.expectEqual(engine.Hook.tick, loop.app.failure.?.hook);
     try testing.expectEqualStrings("tick hook of game failed: Probe", loop.app.failureText());
@@ -431,31 +438,57 @@ test "engine headless: ctx.rng seeds a stream with the run seed xor fnv64 of its
     try testing.expectEqual(want.next(), r.next());
 }
 
-/// One game's functions, written once: they run under a plain `gabkit.world.App.headless` and under the engine.
+/// One game's functions, written once: they run under a plain `gabkit.world.App.headless` and under the engine. The
+/// tick folds `dt`, `time` and `hz` into the World, so a Ctx that differs between the two changes the hash; the step a
+/// plugin's `tick` hook takes is `pluginStep`, which the plain side calls itself where the engine runs the plugin.
 const Shared = struct {
     pub const World = struct {
         loot: engine.Rng = .{},
         total: u64 = 0,
         last_ticks: u64 = 0,
+        mix: u64 = 0,
+        plugin_sum: u64 = 0,
     };
     pub fn start(world: *World, ctx: *engine.Ctx) !void {
         world.loot = ctx.rng(.loot);
     }
+    pub fn pluginStep(world: *World, ctx: *const engine.Ctx) void {
+        world.plugin_sum +%= ctx.ticks * 3 + ctx.hz;
+    }
     pub fn tick(world: *World, ctx: *engine.Ctx) !void {
-        world.total +%= world.loot.next() >> 32;
+        world.total +%= (world.loot.next() >> 32) +% world.plugin_sum;
         world.last_ticks = ctx.ticks;
+        world.mix = world.mix *% 31 +% @as(u32, @bitCast(ctx.dt)) +% @as(u64, @bitCast(ctx.time)) +% ctx.hz;
     }
 };
 const PlainShared = struct {
     pub const config = .{ .hz = 30 };
     pub const World = Shared.World;
     pub const start = Shared.start;
-    pub const tick = Shared.tick;
+    pub fn tick(world: *World, ctx: *engine.Ctx) !void {
+        Shared.pluginStep(world, ctx);
+        try Shared.tick(world, ctx);
+    }
+};
+/// The plugin side of `Shared.pluginStep`: its `tick` hook runs before the game's, and reaches the World through the
+/// pointer the game's `start` leaves (a plugin has no World access of its own).
+const StepPlugin = struct {
+    var world: ?*Shared.World = null;
+    pub fn tick(ctx: *engine.Ctx) !void {
+        Shared.pluginStep(world.?, ctx);
+    }
 };
 const EngineShared = struct {
     pub const config: engine.Config = .{ .title = "shared", .hz = 30 };
     pub const World = Shared.World;
-    pub const start = Shared.start;
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+        try app.add(StepPlugin);
+    }
+    pub fn start(w: *World, ctx: *engine.Ctx) !void {
+        StepPlugin.world = w;
+        try Shared.start(w, ctx);
+    }
     pub const tick = Shared.tick;
 };
 
@@ -469,10 +502,21 @@ test "engine headless: the same tick function gives the same World hash under gk
     try testing.expectEqual(plain.hash(), eng.hash());
     try testing.expectEqual(plain.tick_count, eng.ticks());
     try testing.expect(plain.world.total != 0);
+    try testing.expect(plain.world.plugin_sum != 0 and plain.world.plugin_sum == eng.world().plugin_sum);
     // A plain run has no plugins to reach; the engine's Ctx does.
     try testing.expect(plain.context().get(engine.audio) == null);
     try testing.expect(eng.loop.core.context().get(engine.audio) != null);
     try testing.expect(engine.host(&eng.loop.core.context()) == null);
+}
+
+test "engine headless: a different hz changes the hash, so the Ctx fields are really compared" {
+    var plain = try engine.world.App.headless(testing.allocator, .{ .seed = 99, .hz = 60 }, PlainShared);
+    defer plain.deinit();
+    try plain.tick(250);
+    var eng = try engine.headless(EngineShared, testing.allocator, .{ .seed = 99 });
+    defer eng.deinit();
+    try eng.tick(250);
+    try testing.expect(plain.hash() != eng.hash());
 }
 
 test "engine headless: snapshot and restore carry ticks and seed through gk.app, in both directions" {
@@ -486,11 +530,94 @@ test "engine headless: snapshot and restore carry ticks and seed through gk.app,
     try eng.restore(image, &report);
     try testing.expectEqual(@as(u64, 40), eng.ticks());
     try eng.tick(10);
-    var plain = try engine.world.App.headless(testing.allocator, .{ .seed = 5 }, PlainShared);
+    // The plain App is built with another seed: the image's seed wins.
+    var plain = try engine.world.App.headless(testing.allocator, .{ .seed = 6 }, PlainShared);
     defer plain.deinit();
     try plain.restore(image, &report);
     try testing.expectEqual(@as(u64, 40), plain.tick_count);
+    try testing.expectEqual(@as(u64, 5), plain.seed);
     try plain.tick(10);
     try testing.expectEqual(plain.hash(), eng.hash());
     try testing.expectEqual(@as(u64, 50), eng.loop.app.ticks);
+}
+
+test "engine headless: an image from a plain App restores into the engine with its ticks and seed" {
+    var plain = try engine.world.App.headless(testing.allocator, .{ .seed = 5 }, PlainShared);
+    defer plain.deinit();
+    try plain.tick(40);
+    const image = try plain.writeSnapshotAlloc(testing.allocator);
+    defer testing.allocator.free(image);
+    try plain.tick(10);
+    var eng = try engine.headless(EngineShared, testing.allocator, .{ .seed = 6 });
+    defer eng.deinit();
+    try eng.tick(3);
+    var report: engine.world.RestoreReport = .{};
+    try eng.restore(image, &report);
+    try testing.expectEqual(@as(u64, 40), eng.ticks());
+    try testing.expectEqual(@as(u64, 40), eng.loop.app.ticks);
+    try testing.expectEqual(@as(u64, 5), eng.loop.core.seed);
+    try testing.expectEqual(@as(u64, 5), eng.loop.app.seed);
+    try eng.tick(10);
+    try testing.expectEqual(plain.hash(), eng.hash());
+}
+
+test "engine headless: a snapshot is refused while a tick failure is held" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    const L = Loop(Probe);
+    const loop = try testing.allocator.create(L);
+    defer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .seed = 3, .hz = 10 });
+    defer loop.teardown();
+    loop.app.pause_on_error = true;
+    Probe.fail_at = 2;
+    defer Probe.fail_at = null;
+    try loop.tickN(5);
+    try testing.expectError(error.TickHeld, loop.writeSnapshotAlloc(testing.allocator));
+    loop.app.resumeRun();
+    Probe.fail_at = null;
+    const image = try loop.writeSnapshotAlloc(testing.allocator);
+    testing.allocator.free(image);
+}
+
+/// Uses `engine.args` and `engine.quit` the way a game's `start` and `tick` do.
+const ArgsQuit = struct {
+    pub const World = struct { argc: usize = 0, ticks: u32 = 0 };
+    pub fn start(world: *World, ctx: *engine.Ctx) !void {
+        world.argc = engine.args(ctx).len;
+    }
+    pub fn tick(world: *World, ctx: *engine.Ctx) !void {
+        world.ticks += 1;
+        engine.quit(ctx);
+    }
+};
+
+test "engine: args and quit are harmless under a plain gk_world headless run" {
+    var plain = try engine.world.App.headless(testing.allocator, .{}, ArgsQuit);
+    defer plain.deinit();
+    try plain.tick(3);
+    try testing.expectEqual(@as(usize, 0), plain.world.argc);
+    try testing.expectEqual(@as(u32, 3), plain.world.ticks);
+}
+
+test "engine headless: a hook that fails in the frame a live script passed fails that script" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    const L = Loop(Probe);
+    const loop = try testing.allocator.create(L);
+    defer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .seed = 3, .hz = 10 });
+    defer loop.teardown();
+    // Only the tick hooks run here, and no default plugin has one, so the stand-in host context is never read.
+    var hc: host.app.Context = undefined;
+    hc.agent = .{ .script_live = true, .has_script = true, .status = .passed };
+    loop.app.host = &hc;
+    defer loop.app.host = null;
+    Probe.fail_at = 2;
+    defer Probe.fail_at = null;
+    try loop.tickN(3);
+    try testing.expectEqual(host.agent.Agent.Status.failed, hc.agent.status);
+    try testing.expect(std.mem.indexOf(u8, hc.agent.message(), "tick hook of game failed: Probe") != null);
+    // The script is over (reported at the frame's end) and nothing holds the run: the next failure ends it.
+    try testing.expectError(error.Probe, loop.tickN(1));
 }

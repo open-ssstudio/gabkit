@@ -122,7 +122,7 @@ an image without a well-formed `gk.app` state is `BadImage`, and any failure cha
 `Ext = struct { ptr: *anyopaque, get: *const fn (ptr, id: TypeId) ?*anyopaque }`, and `ctx.get(T)` returns the object
 the host registered under `typeId(T)` (a comptime-unique key), or null. A type with a `State` declaration stands for that
 state (`ctx.get(Plugin)` is a `?*Plugin.State`). A plain headless run has no extension unless `Options.ext` gives one
-(`.{ .ext = &ext }`), so `ctx.get` is always null there; the engine host App sets it to reach its plugins and the host
+(`.{ .ext = &ext }`), so `ctx.get` is null there unless it does; the engine host App sets it to reach its plugins and the host
 context ([engine.md](engine.md)). `Options.hz` overrides the game's `config.hz`, and `app.context()` is the Ctx the
 next hook call gets (a fresh value each time).
 

@@ -65,8 +65,8 @@ pub const Ctx = struct {
     /// The host's extension, null in a plain headless run.
     ext: ?*const Ext = null,
 
-    /// What the host registered for `T`, or null: a plain headless run has no extension, so it always gives null
-    /// there. In the engine `T` is a plugin type (the result is its `State`) or a registered state type. A type with
+    /// What the host registered for `T`, or null: null unless `Options.ext` gives one (a plain
+    /// headless run gives none). In the engine `T` is a plugin type (the result is its `State`) or a registered state type. A type with
     /// a `State` declaration stands for that state.
     pub fn get(ctx: *const Ctx, comptime T: type) ?*Target(T) {
         const ext = ctx.ext orelse return null;

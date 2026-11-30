@@ -49,14 +49,16 @@ pub fn hostOf(ctx: *const Ctx) ?*host.app.Context {
     return ctx.get(host.app.Context);
 }
 
-/// The arguments left after the host took its `--gk-*` flags (empty without a window).
+/// The arguments left after the host took its `--gk-*` flags (empty without a window, and in a plain gk_world run).
 pub fn args(ctx: *const Ctx) []const [*c]u8 {
-    return appOf(ctx).args;
+    const app = ctx.get(App) orelse return &.{};
+    return app.args;
 }
 
-/// Ends the run at the next frame boundary.
+/// Ends the run at the next frame boundary. Does nothing in a plain gk_world run (no App behind the Ctx).
 pub fn quit(ctx: *const Ctx) void {
-    appOf(ctx).quit();
+    const app = ctx.get(App) orelse return;
+    app.quit();
 }
 
 const Hooks = struct {
@@ -245,8 +247,12 @@ pub const App = struct {
             app.report(hook, who, err);
             if (app.host) |hc| if (hc.agent.script_live) {
                 var buf: [note_capacity]u8 = undefined;
-                _ = hc.agent.failLiveScript(failureLine(&buf, hook, who, err));
-                return;
+                if (hc.agent.failLiveScript(failureLine(&buf, hook, who, err))) return;
+                // The script already failed this frame and its reply is pending: nothing drives the run now, so hold.
+                if (hc.agent.listening()) {
+                    if (app.failure == null) app.hold(hook, who, id, err);
+                    return;
+                }
             };
             return err;
         };
