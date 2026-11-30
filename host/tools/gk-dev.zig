@@ -91,12 +91,45 @@ const Phase = struct {
 
 /// What identifies a version of the game: a build that leaves the binary's content and the files installed beside it alone does
 /// not relaunch a running game. The binary's size and modification time cannot say: the incremental linker rewrites the output on
-/// every update and the install step copies it to a new file, whatever changed. `files` covers every other file under the binary's
-/// directory (`game.dev_bin`): each one's path, size and modification time (the install step copies the source's), and the
-/// content of the small ones.
-const BinId = struct { size: u64, hash: u64, files: u64 };
+/// every update and the install step copies it to a new file, whatever changed. `files` covers the other files a build installed
+/// below the binary's directory (`game.dev_bin`, see `Installed`): each one's path, size and modification time (the install step
+/// copies the source's), and the content of the small ones. XxHash64, not Wyhash: a review run reported two dev binaries that
+/// differ in one byte with the same Wyhash (not reproduced since). `complete` is false when a file could not be read: such an
+/// identity equals none.
+const BinId = struct { size: u64, hash: u64, files: u64, complete: bool };
 /// Files beside the binary up to this size are hashed by content; larger ones by size and modification time.
 const small_file = 1 << 20;
+
+/// The files below `game.dev_bin` that a build wrote, by path relative to that directory, with the change time they had when it
+/// wrote them. The watcher cannot ask the build what it installed, so it looks after every build summary: a file whose change time
+/// falls within the build (from its marker, or the spawn of the nested zig, to the summary) is one the build installed; a file
+/// written while no build ran (a save or a log the game writes beside its exe) is not, and a known one that changed outside a
+/// build is dropped. Dotfiles and the 16-hex-digit temporary names a killed install leaves are never counted. A runtime file the
+/// game writes during a build is taken for an installed one (docs/dev-loop.md: runtime files never go under `dev_bin`).
+const Installed = std.StringArrayHashMapUnmanaged(Seen);
+const Seen = struct { time: i96, seen: bool = true };
+/// A crash of the compiler or of the nested zig is retried at once only the first time after a build that ran (or an edit). A
+/// repeat waits this long, doubling up to `backoff_max_ms`.
+const backoff_first_ms = 15_000;
+const backoff_max_ms = 120_000;
+
+/// Consecutive crashes: a build whose compiler process died (`Watcher.finishDead`) or a watching nested zig that ended. A build
+/// that runs, an edit (a marker of a watching nested zig) and a change of `build.zig` or `build.zig.zon` reset it.
+const Crashes = struct {
+    count: u32 = 0,
+
+    /// One more crash: how long to wait before the restart, 0 for at once.
+    fn onCrash(c: *Crashes) u32 {
+        c.count +|= 1;
+        if (c.count == 1) return 0;
+        const doublings: u5 = @intCast(@min(c.count - 2, 4));
+        return @min(@as(u32, backoff_first_ms) << doublings, backoff_max_ms);
+    }
+
+    fn reset(c: *Crashes) void {
+        c.count = 0;
+    }
+};
 
 /// Process group ids (each child leads its own group, so the pid is the id); 0 when none.
 var zig_pid: std.atomic.Value(i32) = .init(0);
@@ -104,6 +137,13 @@ var game_pid: std.atomic.Value(i32) = .init(0);
 /// A compiler process of the nested zig died during a build, or a build ran with an old build.zig (`Watcher.feed`): the main
 /// loop restarts the nested zig.
 var restart_requested: std.atomic.Value(bool) = .init(false);
+/// A repeated compiler crash (`Watcher.finishDead`) backs off: the main loop restarts the nested zig at this instant (awake clock,
+/// milliseconds) unless an edit or a build that runs clears it first. 0 when none is due.
+var restart_at: std.atomic.Value(i64) = .init(0);
+
+fn awakeMs(io: Io) i64 {
+    return @intCast(@divTrunc(Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
+}
 /// SIGINT, SIGTERM or SIGHUP arrived (or the parent died). The handler only sets this: the main loop sees it within `tick_ms` (a
 /// game restart or a stop of the nested zig in progress finishes first) and runs the orderly shutdown. The signals are not blocked
 /// around spawns: a child inherits the signal mask through exec, so it would ignore SIGTERM. The main loop is the only thread that
@@ -178,6 +218,17 @@ const Watcher = struct {
     /// before the spawn, read by the pump).
     build_files: [2][]const u8 = undefined,
     build_before: [2]i96 = .{ 0, 0 },
+    /// Consecutive crashes (mutex held).
+    crashes: Crashes = .{},
+    /// Build summaries of the running nested zig (mutex held): once there is one, it watches, and a marker is an edit.
+    summaries: u32 = 0,
+    /// What the builds installed beside the binary (mutex held; `Installed`).
+    installed: Installed = .empty,
+    /// Lower bound of the start of the oldest build since the last scan of `installed`: its marker or the nested zig's spawn
+    /// (mutex held). A build stopped before its summary leaves it for the next scan.
+    scan_from: ?i96 = null,
+    /// A scan could not read an entry: the next identity is a change (mutex held).
+    unreadable: bool = false,
 
     fn log(w: *Watcher, comptime fmt: []const u8, args: anytype) void {
         _ = w;
@@ -195,6 +246,7 @@ const Watcher = struct {
     /// One line of the nested zig's output (not a marker line).
     fn feed(w: *Watcher, line: []const u8) !void {
         if (std.mem.startsWith(u8, line, "Build Summary:")) {
+            w.onSummary();
             // The nested zig never reconfigures (Zig 0.17.1 `--watch` does not watch build.zig in practice: the `zig build` driver
             // configures and hands the maker a finished configuration). A build that ends after build.zig changed ran with the old
             // one, maybe started by the same save (the build root is a watched directory): it is not the answer for that save.
@@ -222,16 +274,36 @@ const Watcher = struct {
     fn onMarker(w: *Watcher, ns: i64) void {
         w.mutex.lockUncancelable(w.io);
         defer w.mutex.unlock(w.io);
+        if (w.scan_from == null) w.scan_from = ns;
+        // A watching nested zig began a build: something was edited, so a crash is a first one again and a pending back-off
+        // restart is not needed (this build is the retry). The first build of a fresh nested zig is no edit.
+        if (w.summaries != 0) {
+            w.crashes.reset();
+            restart_at.store(0, .release);
+        }
         if (w.phase.onMarker(ns)) w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
+    }
+
+    /// A build summary: counts it and records what the build installed beside the binary.
+    fn onSummary(w: *Watcher) void {
+        w.mutex.lockUncancelable(w.io);
+        defer w.mutex.unlock(w.io);
+        w.summaries +|= 1;
+        const from = w.scan_from;
+        w.scan_from = null;
+        const now: i96 = Io.Clock.real.now(w.io).nanoseconds;
+        if (!scanInstalled(w.io, w.gpa, w.bin, from, now, &w.installed)) w.unreadable = true;
     }
 
     fn finishBuild(w: *Watcher, ok: bool) !void {
         defer w.clearPending();
         w.mutex.lockUncancelable(w.io);
         defer w.mutex.unlock(w.io);
-        // A build that ran is a fresh start for the retry bookkeeping of a stopped nested zig.
+        // A build that ran is a fresh start for the retry bookkeeping of a stopped nested zig and for the crash count.
         if (w.last_failure) |old| w.gpa.free(old);
         w.last_failure = null;
+        w.crashes.reset();
+        restart_at.store(0, .release);
         const unparsed = [_]Error{.{ .file = "", .line = 0, .column = 0, .message = "the build failed without a parsed error; see the watcher output" }};
         var errors: []const Error = w.pending.items;
         if (!ok and errors.len == 0) errors = &unparsed;
@@ -245,22 +317,34 @@ const Watcher = struct {
         }
     }
 
-    /// The build ended while a compiler process of the nested zig was dead (`pid`, a zombie): its result is void. It is published
-    /// as failed with `.building` still on, the game is not relaunched, and the main loop restarts the nested zig, whose first build
-    /// (stamped at its spawn) gives the real result.
+    /// The build ended while a compiler process of the nested zig was dead (`pid`, a zombie): its result is void and the game is
+    /// not relaunched. The first crash since a build that ran (or an edit) is published as failed with `.building` still on, and the
+    /// main loop restarts the nested zig at once, whose first build (stamped at its spawn) gives the real result. A repeat is the
+    /// answer: published with `.building` off, and the restart backs off (`Crashes`) while the nested zig keeps watching, so an
+    /// edit starts a build before then.
     fn finishDead(w: *Watcher, pid: i32) void {
         defer w.clearPending();
         w.mutex.lockUncancelable(w.io);
         defer w.mutex.unlock(w.io);
         if (w.last_failure) |old| w.gpa.free(old);
         w.last_failure = null;
-        w.phase.onFinish();
-        w.phase.building = true;
         w.want_check = false;
-        const dead = [_]Error{.{ .file = "", .line = 0, .column = 0, .message = "compiler process died during the build; restarting" }};
-        w.publish(&dead, false);
-        w.log("build {d} failed: a compiler process (pid {d}) died during the build; restarting the nested build", .{ w.build, pid });
-        restart_requested.store(true, .release);
+        const delay = w.crashes.onCrash();
+        w.phase.onFinish();
+        w.phase.building = delay == 0;
+        var buf: [160]u8 = undefined;
+        const message = if (delay == 0)
+            "compiler process died during the build; restarting"
+        else
+            std.fmt.bufPrint(&buf, "compiler process died during the build again; retrying in {d} s or at the next edit", .{delay / 1000}) catch unreachable;
+        w.publish(&.{.{ .file = "", .line = 0, .column = 0, .message = message }}, false);
+        if (delay == 0) {
+            w.log("build {d} failed: a compiler process (pid {d}) died during the build; restarting the nested build", .{ w.build, pid });
+            restart_requested.store(true, .release);
+        } else {
+            w.log("build {d} failed: a compiler process (pid {d}) died again ({d} in a row); restarting the nested build in {d} s or at the next edit", .{ w.build, pid, w.crashes.count, delay / 1000 });
+            restart_at.store(awakeMs(w.io) + delay, .release);
+        }
     }
 
     /// A build that ran with a `build.zig` older than the one on disk: its result is not published, `.building` stays on, and the
@@ -271,6 +355,7 @@ const Watcher = struct {
         defer w.mutex.unlock(w.io);
         w.phase.building = true;
         w.want_check = false;
+        w.crashes.reset();
         w.log("a build ran with the old build.zig or build.zig.zon; its result is dropped", .{});
         restart_requested.store(true, .release);
     }
@@ -329,12 +414,51 @@ const Watcher = struct {
         w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
     }
 
+    /// `build.zig` or `build.zig.zon` changed: a crash after it is a first one again.
+    fn resetCrashes(w: *Watcher) void {
+        w.mutex.lockUncancelable(w.io);
+        defer w.mutex.unlock(w.io);
+        w.crashes.reset();
+    }
+
     /// The old nested zig is gone and the next one is about to be spawned: stamp the start of the build it will run.
     fn stampSpawn(w: *Watcher) void {
         w.mutex.lockUncancelable(w.io);
         defer w.mutex.unlock(w.io);
-        w.phase.onSpawn(@intCast(Io.Clock.real.now(w.io).nanoseconds));
+        const now: i64 = @intCast(Io.Clock.real.now(w.io).nanoseconds);
+        w.phase.onSpawn(now);
+        w.summaries = 0;
+        if (w.scan_from == null) w.scan_from = now;
+        restart_at.store(0, .release);
         w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
+    }
+
+    /// The nested zig crashed: it ended by itself after it had watched (it printed a build summary), or it ended by a signal. Zig
+    /// 0.17.1's build runner can panic when a compiler process dies under it. Handled like `finishDead`: the first time `.building`
+    /// stays on and the restart is at once; a repeat is published as the answer and waits `Crashes`' back-off. Returns the wait in
+    /// milliseconds.
+    fn finishCrashed(w: *Watcher, text: []const u8) u32 {
+        defer w.clearPending();
+        w.mutex.lockUncancelable(w.io);
+        defer w.mutex.unlock(w.io);
+        if (w.last_failure) |old| w.gpa.free(old);
+        w.last_failure = null;
+        w.want_check = false;
+        const delay = w.crashes.onCrash();
+        w.phase.onFinish();
+        w.phase.building = delay == 0;
+        var buf: [200]u8 = undefined;
+        const message = (if (delay == 0)
+            std.fmt.bufPrint(&buf, "{s}; restarting", .{text})
+        else
+            std.fmt.bufPrint(&buf, "{s} again; retrying in {d} s or when build.zig changes", .{ text, delay / 1000 })) catch text;
+        w.publish(&.{.{ .file = "", .line = 0, .column = 0, .message = message }}, false);
+        if (delay == 0) {
+            w.log("build {d} failed: the nested build ended ({s}); restarting it", .{ w.build, text });
+        } else {
+            w.log("build {d} failed: the nested build ended again ({s}, {d} in a row); restarting it in {d} s or when build.zig changes", .{ w.build, text, w.crashes.count, delay / 1000 });
+        }
+        return delay;
     }
 
     fn writeStatus(w: *Watcher) !void {
@@ -405,13 +529,35 @@ const Watcher = struct {
         const build = w.build;
         w.mutex.unlock(w.io);
         if (!wanted) return;
-        const id = binId(w.io, w.gpa, w.bin) orelse return;
+        const id = w.currentId() orelse return;
         const running = if (w.game) |g| g.alive.load(.acquire) else false;
-        if (running) if (w.launched) |before| if (std.meta.eql(id, before))
+        if (running) if (w.launched) |before| if (id.complete and std.meta.eql(id, before))
             return w.log("build {d}: the game and its files are unchanged, so the game keeps running", .{build});
         // Recorded before the stop: a build that replaces the binary meanwhile is a change again.
         w.launched = id;
         w.restartGame(build);
+    }
+
+    /// Main loop only. The game's identity now; null when the binary cannot be read.
+    fn currentId(w: *Watcher) ?BinId {
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        w.mutex.lockUncancelable(w.io);
+        const unreadable = w.unreadable;
+        w.unreadable = false;
+        const paths = arena.dupe([]const u8, w.installed.keys()) catch {
+            w.mutex.unlock(w.io);
+            return null;
+        };
+        for (paths) |*p| p.* = arena.dupe(u8, p.*) catch {
+            w.mutex.unlock(w.io);
+            return null;
+        };
+        w.mutex.unlock(w.io);
+        var id = binId(w.io, w.bin, paths) orelse return null;
+        if (unreadable) id.complete = false;
+        return id;
     }
 
     /// Main loop only.
@@ -674,35 +820,138 @@ fn zombieInGroup(io: Io, pgid: i32) ?i32 {
     return null;
 }
 
-/// The game's identity (`BinId`): the binary at `bin` and every other file below its directory. Null when the binary cannot be
-/// read.
-fn binId(io: Io, gpa: Allocator, bin: []const u8) ?BinId {
+fn note(comptime fmt: []const u8, args: anytype) void {
+    if (!builtin.is_test) std.debug.print("[gk-dev] " ++ fmt ++ "\n", args);
+}
+
+/// The game's identity (`BinId`): the binary at `bin` and the `installed` files, paths relative to its directory. A file that
+/// cannot be read makes the identity incomplete (a change). Null when the binary cannot be read.
+fn binId(io: Io, bin: []const u8, installed: []const []const u8) ?BinId {
     const cwd = Io.Dir.cwd();
     var size: u64 = 0;
     const hash = hashFile(io, cwd, bin, &size) orelse return null;
-    var files: u64 = 0;
+    var id: BinId = .{ .size = size, .hash = hash, .files = 0, .complete = true };
+    const dir_path = std.fs.path.dirname(bin) orelse ".";
+    var dir = cwd.openDir(io, dir_path, .{}) catch |err| {
+        note("cannot open {s}: {t}; taking the game as changed", .{ dir_path, err });
+        id.complete = false;
+        return id;
+    };
+    defer dir.close(io);
+    for (installed) |path| {
+        var h: std.hash.XxHash64 = .init(0);
+        h.update(path);
+        if (dir.statFile(io, path, .{})) |stat| {
+            h.update(std.mem.asBytes(&stat.size));
+            h.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+            if (stat.size <= small_file) {
+                var n: u64 = 0;
+                if (hashFile(io, dir, path, &n)) |content| h.update(std.mem.asBytes(&content)) else {
+                    note("cannot read {s}/{s}; taking the game as changed", .{ dir_path, path });
+                    id.complete = false;
+                }
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => h.update("gone"), // removed since the last scan: its own state, compared like any other
+            else => {
+                note("cannot stat {s}/{s}: {t}; taking the game as changed", .{ dir_path, path, err });
+                id.complete = false;
+            },
+        }
+        // A sum, so the order of the entries does not matter.
+        id.files +%= h.final();
+    }
+    return id;
+}
+
+/// A file below `game.dev_bin` that is never part of the game: a dotfile (anywhere in the path) or a 16-hex-digit name, the
+/// temporary file of Zig's install (`std.Io.File.Atomic`) that a killed install leaves.
+fn skipInstalled(path: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |part| if (part[0] == '.') return true;
+    const base = std.fs.path.basename(path);
+    if (base.len != 16) return false;
+    for (base) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+/// Updates `installed` (`Installed`) after a build whose start is at or after `from` (null: no build start was seen, so this
+/// build wrote nothing new) and whose summary came at `now`, both wall clock. Entries it cannot read are kept and logged; false
+/// then, and the caller takes the next identity as a change.
+fn scanInstalled(io: Io, gpa: Allocator, bin: []const u8, from: ?i96, now: i96, installed: *Installed) bool {
+    var complete = true;
+    for (installed.values()) |*v| v.seen = false;
     const dir_path = std.fs.path.dirname(bin) orelse ".";
     const base = std.fs.path.basename(bin);
-    var dir = cwd.openDir(io, dir_path, .{ .iterate = true }) catch return .{ .size = size, .hash = hash, .files = 0 };
-    defer dir.close(io);
-    var walker = dir.walk(gpa) catch return null;
-    defer walker.deinit();
-    while (walker.next(io) catch return null) |entry| {
-        if (entry.kind != .file or std.mem.eql(u8, entry.path, base)) continue;
-        const stat = entry.dir.statFile(io, entry.basename, .{}) catch continue;
-        var h: std.hash.Wyhash = .init(0);
-        h.update(entry.path);
-        h.update(std.mem.asBytes(&stat.size));
-        h.update(std.mem.asBytes(&stat.mtime.nanoseconds));
-        if (stat.size <= small_file) {
-            var n: u64 = 0;
-            const content = hashFile(io, entry.dir, entry.basename, &n) orelse continue;
-            h.update(std.mem.asBytes(&content));
+    scan: {
+        var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => break :scan, // nothing installed yet
+            else => {
+                note("cannot open {s}: {t}", .{ dir_path, err });
+                complete = false;
+                break :scan;
+            },
+        };
+        defer dir.close(io);
+        var walker = dir.walk(gpa) catch {
+            complete = false;
+            break :scan;
+        };
+        defer walker.deinit();
+        while (true) {
+            // An error leaves the directory that failed; the walk goes on with the rest.
+            const next = walker.next(io) catch |err| {
+                note("cannot list an entry below {s}: {t}; taking the game as changed", .{ dir_path, err });
+                complete = false;
+                continue;
+            };
+            const entry = next orelse break;
+            if (entry.kind != .file or std.mem.eql(u8, entry.path, base) or skipInstalled(entry.path)) continue;
+            const known = installed.getPtr(entry.path);
+            const stat = entry.dir.statFile(io, entry.basename, .{}) catch |err| {
+                if (err == error.FileNotFound) continue; // removed since it was listed: gone, like one not listed
+                note("cannot stat {s}/{s}: {t}; taking the game as changed", .{ dir_path, entry.path, err });
+                if (known) |k| k.seen = true;
+                complete = false;
+                continue;
+            };
+            const time = statTime(stat);
+            // File times come from a coarse kernel clock, up to `save_margin_ns` behind the wall clock.
+            const by_build = if (from) |f| time >= f - save_margin_ns and time <= now + save_margin_ns else false;
+            if (by_build) {
+                if (known) |k| {
+                    k.* = .{ .time = time };
+                } else {
+                    const key = gpa.dupe(u8, entry.path) catch {
+                        complete = false;
+                        continue;
+                    };
+                    installed.put(gpa, key, .{ .time = time }) catch {
+                        gpa.free(key);
+                        complete = false;
+                    };
+                }
+            } else if (known) |k| {
+                // Unchanged since a build wrote it; one rewritten while no build ran is a runtime file after all.
+                if (k.time == time) k.seen = true;
+            }
         }
-        // A sum, so the order the directory lists its entries in does not matter.
-        files +%= h.final();
     }
-    return .{ .size = size, .hash = hash, .files = files };
+    if (!complete) {
+        // A failed walk cannot tell a removed file from one it did not reach: keep them all.
+        for (installed.values()) |*v| v.seen = true;
+    }
+    var i: usize = 0;
+    while (i < installed.count()) {
+        if (installed.values()[i].seen) {
+            i += 1;
+            continue;
+        }
+        const key = installed.keys()[i];
+        installed.swapRemoveAt(i);
+        gpa.free(key);
+    }
+    return complete;
 }
 
 fn hashFile(io: Io, dir: Io.Dir, path: []const u8, size: *u64) ?u64 {
@@ -710,7 +959,7 @@ fn hashFile(io: Io, dir: Io.Dir, path: []const u8, size: *u64) ?u64 {
     defer file.close(io);
     var buffer: [1 << 16]u8 = undefined;
     var reader = file.readerStreaming(io, &buffer);
-    var hash: std.hash.Wyhash = .init(0);
+    var hash: std.hash.XxHash64 = .init(0);
     size.* = 0;
     while (true) {
         const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
@@ -1105,11 +1354,15 @@ pub fn main(init: std.process.Init) !void {
             if (shutdown_requested.load(.acquire)) shutdown(&w, &run);
             w.launchIfChanged();
             if (restart) continue;
+            const due = restart_at.load(.acquire);
             if (restart_requested.load(.acquire)) {
                 // `finishDead` or `dropStale` logged the reason.
-            } else if (tick % (poll_ms / tick_ms) != 0 or !changed(&w, cwd, &build_files, &before)) {
-                continue;
-            } else w.log("build.zig or build.zig.zon changed; restarting the nested build", .{});
+            } else if (due != 0 and awakeMs(io) >= due) {
+                w.log("restarting the nested build after the back-off", .{});
+            } else if (tick % (poll_ms / tick_ms) == 0 and changed(&w, cwd, &build_files, &before)) {
+                w.log("build.zig or build.zig.zon changed; restarting the nested build", .{});
+                w.resetCrashes();
+            } else continue;
             restart = true;
             w.publishBuilding();
             stopZig(&w, &run);
@@ -1125,24 +1378,44 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
-        // The build runner exits instead of watching when build.zig itself does not compile. Report it as a failed build,
-        // then retry when a build file changes or 15 s after the spawn. A nested zig that crashed after running a while (Zig
-        // 0.17.1's build runner can panic when a compiler process dies under it) is retried at once; one that keeps failing at
-        // start is retried at most every 15 s.
+        // The nested zig ended by itself. One that had watched (printed a build summary) or that a signal ended crashed: Zig
+        // 0.17.1's build runner can panic when a compiler process dies under it. It is restarted at once the first time, then with
+        // a back-off (`finishCrashed`); a change of build.zig or build.zig.zon restarts it at once. While it is down nothing
+        // watches the sources, so an edit is built when the back-off ends.
         const text = try std.fmt.allocPrint(gpa, "zig build {f}", .{run.term});
         defer gpa.free(text);
+        w.mutex.lockUncancelable(io);
+        const watched = w.summaries != 0;
+        w.mutex.unlock(io);
+        if (watched or run.term == .signal) {
+            const delay = w.finishCrashed(text);
+            var waited: u32 = 0;
+            while (waited < delay) : (waited += poll_ms) {
+                if (changed(&w, cwd, &build_files, &before)) {
+                    w.log("build.zig or build.zig.zon changed; restarting the nested build", .{});
+                    w.resetCrashes();
+                    break;
+                }
+                w.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
+                if (shutdown_requested.load(.acquire)) shutdown(&w, null);
+            }
+            continue;
+        }
+
+        // The build runner exits instead of watching when build.zig itself does not compile. Report it as a failed build, then
+        // retry when a build file changes or 15 s after the exit.
         w.mutex.lockUncancelable(io);
         const errors = if (w.pending.items.len != 0) w.pending.items else &[_]Error{.{ .file = "", .line = 0, .column = 0, .message = text }};
         w.phase.onFinish();
         if (w.last_failure == null or !std.mem.eql(u8, w.last_failure.?, errors[0].message)) {
             w.publish(errors, false);
-            w.log("build {d} failed: the watcher stopped ({s}); retrying when build.zig changes or 15 s after its start", .{ w.build, text });
+            w.log("build {d} failed: the nested build ended before it watched ({s}); retrying when build.zig changes or in 15 s", .{ w.build, text });
             if (w.last_failure) |prev| gpa.free(prev);
             w.last_failure = try gpa.dupe(u8, errors[0].message);
         } else w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
         w.mutex.unlock(io);
         w.clearPending();
-        var waited: u32 = @as(u32, @min(tick, 15000 / tick_ms)) * tick_ms;
+        var waited: u32 = 0;
         while (waited < 15000 and !changed(&w, cwd, &build_files, &before)) : (waited += poll_ms) {
             w.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
             if (shutdown_requested.load(.acquire)) shutdown(&w, null);
@@ -1281,21 +1554,119 @@ test "the game's identity covers the binary and the files installed beside it" {
     defer gpa.free(dir);
     const bin = try std.fs.path.join(gpa, &.{ dir, "game" });
     defer gpa.free(bin);
-    const a = binId(io, gpa, bin).?;
+    const files = [_][]const u8{"fixture/message.txt"};
+    const a = binId(io, bin, &files).?;
     try std.testing.expectEqual(@as(u64, 9), a.size);
-    try std.testing.expect(std.meta.eql(a, binId(io, gpa, bin).?));
+    try std.testing.expect(a.complete);
+    try std.testing.expect(std.meta.eql(a, binId(io, bin, &files).?));
     // An asset with new content (and the same size and modification time) is a new version of the game.
     const before = try tmp.dir.statFile(io, "fixture/message.txt", .{});
     try tmp.dir.writeFile(io, .{ .sub_path = "fixture/message.txt", .data = "howdy" });
     try setMtime(io, tmp.dir, "fixture/message.txt", before.mtime);
-    const b = binId(io, gpa, bin).?;
+    const b = binId(io, bin, &files).?;
     try std.testing.expectEqual(a.hash, b.hash);
     try std.testing.expect(a.files != b.files);
+    // A file that is not installed does not count.
+    try tmp.dir.writeFile(io, .{ .sub_path = "save.dat", .data = "runtime" });
+    try std.testing.expect(std.meta.eql(b, binId(io, bin, &files).?));
     // So is a new binary; a missing binary has no identity.
     try tmp.dir.writeFile(io, .{ .sub_path = "game", .data = "binary v2" });
-    try std.testing.expect(binId(io, gpa, bin).?.hash != b.hash);
+    try std.testing.expect(binId(io, bin, &files).?.hash != b.hash);
     try tmp.dir.deleteFile(io, "game");
-    try std.testing.expect(binId(io, gpa, bin) == null);
+    try std.testing.expect(binId(io, bin, &files) == null);
+}
+
+test "a file hash tells apart one changed byte before and after a long zero run" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const zeros = 1 << 20;
+    const data = try gpa.alloc(u8, zeros + 2);
+    defer gpa.free(data);
+    var hashes: [5]u64 = undefined;
+    // All zero; one byte before the run changed (twice); one byte after it changed (twice).
+    const variants = [_][2]u8{ .{ 0, 0 }, .{ 1, 0 }, .{ 2, 0 }, .{ 0, 1 }, .{ 0, 2 } };
+    for (variants, &hashes) |v, *h| {
+        @memset(data, 0);
+        data[0] = v[0];
+        data[zeros + 1] = v[1];
+        try tmp.dir.writeFile(io, .{ .sub_path = "bin", .data = data });
+        var size: u64 = 0;
+        h.* = hashFile(io, tmp.dir, "bin", &size).?;
+        try std.testing.expectEqual(@as(u64, zeros + 2), size);
+        // The streamed hash is the hash of the whole content.
+        try std.testing.expectEqual(std.hash.XxHash64.hash(0, data), h.*);
+    }
+    for (hashes, 0..) |x, i| for (hashes[i + 1 ..]) |y| try std.testing.expect(x != y);
+}
+
+test "only files a build wrote count as installed" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var installed: Installed = .empty;
+    defer {
+        for (installed.keys()) |k| gpa.free(k);
+        installed.deinit(gpa);
+    }
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const bin = try std.fs.path.join(gpa, &.{ dir, "game" });
+    defer gpa.free(bin);
+    const now = struct {
+        fn f() i96 {
+            return Io.Clock.real.now(std.testing.io).nanoseconds;
+        }
+    }.f;
+    // Before any build: nothing is installed yet, and there is no directory either.
+    try std.testing.expect(scanInstalled(io, gpa, "/nonexistent-gk-dev/game", now(), now(), &installed));
+    // A build writes the binary, an asset, a dotfile and a temporary file of a killed install.
+    const start = now();
+    try tmp.dir.writeFile(io, .{ .sub_path = "game", .data = "binary" });
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/message.txt", .data = "hello" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".hidden", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "0123456789abcdef", .data = "" });
+    try std.testing.expect(scanInstalled(io, gpa, bin, start, now(), &installed));
+    try std.testing.expectEqual(@as(usize, 1), installed.count());
+    try std.testing.expect(installed.contains("data/message.txt"));
+    // The game writes beside its exe while no build runs; a build without a start writes nothing new.
+    try tmp.dir.writeFile(io, .{ .sub_path = "save.dat", .data = "runtime" });
+    try std.testing.expect(scanInstalled(io, gpa, bin, null, now(), &installed));
+    try std.testing.expectEqual(@as(usize, 1), installed.count());
+    // A build that runs after the write does not take it either: it was written before the build began.
+    try io.sleep(.fromMilliseconds(30), .awake);
+    try std.testing.expect(scanInstalled(io, gpa, bin, now(), now(), &installed));
+    try std.testing.expectEqual(@as(usize, 1), installed.count());
+    // An installed file rewritten while no build ran is a runtime file after all; a removed one is gone.
+    try io.sleep(.fromMilliseconds(30), .awake);
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/message.txt", .data = "edited" });
+    try std.testing.expect(scanInstalled(io, gpa, bin, null, now(), &installed));
+    try std.testing.expectEqual(@as(usize, 0), installed.count());
+    const again = now();
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/message.txt", .data = "hello" });
+    try std.testing.expect(scanInstalled(io, gpa, bin, again, now(), &installed));
+    try std.testing.expectEqual(@as(usize, 1), installed.count());
+    try tmp.dir.deleteFile(io, "data/message.txt");
+    try std.testing.expect(scanInstalled(io, gpa, bin, null, now(), &installed));
+    try std.testing.expectEqual(@as(usize, 0), installed.count());
+    try std.testing.expect(skipInstalled("a/.cache/x"));
+    try std.testing.expect(!skipInstalled("0123456789abcdeg"));
+    try std.testing.expect(!skipInstalled("message.txt"));
+}
+
+test "a crash restarts at once only the first time, then backs off up to two minutes" {
+    var c: Crashes = .{};
+    const expected = [_]u32{ 0, 15_000, 30_000, 60_000, 120_000, 120_000, 120_000 };
+    for (expected) |ms| try std.testing.expectEqual(ms, c.onCrash());
+    // A build that runs, an edit or a build file change resets it.
+    c.reset();
+    try std.testing.expectEqual(@as(u32, 0), c.onCrash());
+    try std.testing.expectEqual(@as(u32, 15_000), c.onCrash());
+    c.count = std.math.maxInt(u32);
+    try std.testing.expectEqual(@as(u32, 120_000), c.onCrash());
 }
 
 test "parseError reads located and bare errors, skips framing" {
