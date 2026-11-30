@@ -1,0 +1,11 @@
+// Drives host/example/engine: run 150 frames, check no frame allocated, take a shot, quit.
+// Run: cd host && zig build engine-smoke
+.{
+    .seed = 7,
+    .steps = .{
+        .{ .wait_frames = 150 },
+        .{ .expect = .{ .budget = .{ .metric = "allocs", .op = .eq, .value = 0, .frames = 100, .agg = .max } } },
+        .{ .shot = "engine.png" },
+        .quit,
+    },
+}

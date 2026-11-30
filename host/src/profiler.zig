@@ -905,7 +905,7 @@ pub const Overlay = struct {
     }
 
     /// Draws `text` with its top-left at (x, y); a font pixel is `scale` target pixels. Returns the width drawn.
-    fn text(o: *Overlay, x: f32, y: f32, scale: f32, text_bytes: []const u8, color: draw.Color) f32 {
+    pub fn text(o: *Overlay, x: f32, y: f32, scale: f32, text_bytes: []const u8, color: draw.Color) f32 {
         var cx = x;
         for (text_bytes) |byte| {
             const rows = font_rows[byte & 127];

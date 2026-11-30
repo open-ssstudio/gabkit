@@ -142,6 +142,31 @@ pub fn build(b: *std.Build) void {
     agent_smoke.has_side_effects = true;
     agent_smoke.stdio = .inherit;
     b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
+    // The engine App example (docs/engine.md): `engine-smoke` runs it headless under a script that also checks that no
+    // frame allocates; the tests tick its World without a window.
+    const engine_exe = executable(b, debug, "host-engine-example", "example/engine/main.zig");
+    const engine_smoke = b.addRunArtifact(engine_exe);
+    engine_smoke.addArg("--gk-script");
+    engine_smoke.addFileArg(b.path("example/scripts/engine.zon"));
+    engine_smoke.addArgs(&.{ "--gk-headless", "--gk-out", "artifacts/engine-smoke" });
+    engine_smoke.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/engine-prefs");
+    engine_smoke.setCwd(b.path("."));
+    engine_smoke.has_side_effects = true;
+    engine_smoke.stdio = .inherit;
+    b.step("engine-smoke", "Drive the engine example headless with its script; a failed step exits with code 2").dependOn(&engine_smoke.step);
+    b.step("engine-example", "Build the engine example").dependOn(&b.addInstallArtifact(engine_exe, .{}).step);
+    const engine_tests = b.step("test-engine", "Test the engine App, its plugin contract and the example World headless");
+    const engine_unit = b.addRunArtifact(b.addTest(.{ .root_module = debug.host, .filters = &.{ "engine plugins", "engine ctx", "engine check", "engine headless", "engine frame" } }));
+    const engine_example = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("example/engine/game.zig"),
+        .target = debug.host.resolved_target.?,
+        .optimize = .debug,
+        .imports = &.{.{ .name = "gk_host", .module = debug.host }},
+    }) }));
+    engine_tests.dependOn(&engine_unit.step);
+    engine_tests.dependOn(&engine_example.step);
+    test_step.dependOn(&engine_example.step);
+    test_step.dependOn(&engine_smoke.step);
     // Live shaders (docs/host.md "Live shaders"): the example draws through a custom material and watches
     // example/shader_live/live.frag. The shader tools come from GABKIT_GLSLANG and GABKIT_SPIRV_CROSS.
     if (agent_control orelse true) {
@@ -1929,6 +1954,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_mesh", .module = gabkit.module("gk_mesh") },
             .{ .name = "gk_scene3d", .module = gabkit.module("gk_scene3d") },
             .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
+            .{ .name = "gk_world", .module = gabkit.module("gk_world") },
         },
     });
     host.addIncludePath(source.path("include"));

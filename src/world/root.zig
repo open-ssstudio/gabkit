@@ -22,6 +22,9 @@ pub const Stats = table.Stats;
 pub const App = app.App;
 pub const Headless = app.Headless;
 pub const Ctx = app.Ctx;
+pub const Ext = app.Ext;
+pub const TypeId = app.TypeId;
+pub const typeId = app.typeId;
 
 pub const MemoryEntry = memory.Entry;
 pub const memoryReport = memory.report;

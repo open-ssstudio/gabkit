@@ -20,6 +20,7 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | Every GabCore system: verdict, status, consumers | `docs/port-catalog.md` |
 | GabKit UI (gkui): format, layout, text, states, editor, milestones U1–U7, open questions | `docs/ui-stack.md` |
 | SDL3 shell, SDL GPU drawer, shader artifacts and mobile host | `docs/host.md` |
+| Engine App and plugins (`host.engine`): game module contract, plugin hooks, default plugins, errors | `docs/engine.md` |
 | Visual regression gate: approved shots per scene and tier, `check-shots`, `approve-shots`, `shot-diff` | `docs/shot-gate.md` |
 | Effects, opt-in (`.effekseer = true`; GabKit particles are the default): Effekseer renderer, external layer, GPU particles, unsupported-feature check, hot reload, Unity concept map | `docs/effects.md` |
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
