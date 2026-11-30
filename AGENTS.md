@@ -20,6 +20,7 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | Every GabCore system: verdict, status, consumers | `docs/port-catalog.md` |
 | GabKit UI (gkui): format, layout, text, states, editor, milestones U1–U7, open questions | `docs/ui-stack.md` |
 | SDL3 shell, SDL GPU drawer, shader artifacts and mobile host | `docs/host.md` |
+| Visual regression gate: approved shots per scene and tier, `check-shots`, `approve-shots`, `shot-diff` | `docs/shot-gate.md` |
 | Effects, opt-in (`.effekseer = true`; GabKit particles are the default): Effekseer renderer, external layer, GPU particles, unsupported-feature check, hot reload, Unity concept map | `docs/effects.md` |
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
 | Gum-format runtime (`gum/`, used only by snkrx's C# parity reference) | `docs/gum-runtime.md` |
@@ -93,6 +94,9 @@ refuses a tree with uncommitted or untracked changes under the shipped paths and
 - Run the tests of every package a change touches, plus `zig build cross` for anything that ships on devices.
 - Tests are hermetic: they pass in a fresh clone with only the Zig global cache. Test data is committed (small) or a
   pinned `build.zig.zon` dependency, never a file in a git-ignored folder.
+- After visual work in a package that has a shot gate (`host/`: the horde demo; `host/tests/consumer`), run `zig build check-shots`
+  and look at any diff image under `zig-out/shots/diff/`. Never run `approve-shots`: the owner approves a new look
+  (`docs/shot-gate.md`).
 - Visual changes end with renders (`zig build shot`, the text demo, or conformance) that a person looks at. A passing
   test is not a visual check.
 - Performance claims cite `zig build bench` / `text-bench` medians (ReleaseFast) and bytes per frame.

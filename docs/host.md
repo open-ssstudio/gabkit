@@ -430,6 +430,8 @@ the script arena, and `zig build test-shell` repeats the shell's zero-SDL-alloca
 gestures and keys), and an inactive agent costs a branch per frame. Layout a `Screen` does for `read` or `hitTest` is the
 game's own cost, the same as drawing it.
 
+To gate a game's shots against approved ones, see the [visual regression gate](shot-gate.md).
+
 ### Recorder
 
 `--gk-record out.zon` writes what the user did as a script, with `.version = 1`. A press and release becomes the
