@@ -217,6 +217,7 @@ src/
   save/                 envelope, migrations, shape lock, slot store
   flow/                 tick-driven state machines, badges, stage events, time scale
   sequencing/           SoA columns, recording, clip scheduler, speed-up governor
+  world/                headless game world: generational tables and lists (SoA or rows), type registry, snapshot and restore with migration, world hash, headless App (see world.md)
   motion/               easing table, Catmull-Rom paths, projectile points, the `Motions` bank (tween, punch, shake, sequences; see motion.md); also used by gk_ui
   ui_policy/            input, button timing, layout and safe-area math, tweens, navigation, resources
   anim/                 baked sprite sets, frame players, pivoted quads, stable Y sorting

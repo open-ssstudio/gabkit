@@ -1,0 +1,114 @@
+# World (`gk_world`, `gabkit.world`)
+
+Headless game-state module: typed tables and lists with generational ids, a type registry, snapshot and restore with
+migration, a world hash, and the headless App. No SDL, no I/O, no allocation per tick. Source: `src/world/`; tests:
+`zig build test-world`; benchmarks: `zig build world-bench` (ReleaseFast) and `zig build world-bench-debug` (Debug).
+The host App, plugins and live restart (E2, E3), `gk.parts`, agent paths and the save slot store build on it.
+
+## A World
+
+A World is a plain struct of containers and fields. Every field needs a default, so `var w: World = .{}` is a valid
+empty world. Large worlds (100k rows is about 25 MB) belong on the heap: the headless App allocates the World itself.
+
+```zig
+const World = struct {
+    units: gabkit.world.Table(Unit, 4096) = .{},       // comptime capacity
+    bullets: gabkit.world.List(Bullet, 1024) = .{},
+    pets: gabkit.world.TableOf(Pet, .runtime, .{}) = .{}, // runtime capacity: start(gpa, n), resize(gpa, n)
+    gold: u64 = 0,
+};
+```
+
+Allowed field types: integers of 1 to 64 bits, floats, bool, enums, `@Vector`, arrays, optionals, structs, tagged
+unions, `FixedString(n)`, packed-struct flags, table `Id`s, and containers (`Table`, `List`) anywhere above a row.
+A table or list row may not hold a container; slices and pointers are rejected. Validation runs at comptime and names
+the field (`World.units.Unit.name: []const u8`).
+
+## Table
+
+`Table(T, cap)` is `TableOf(T, cap, .{})`; options: `.layout = .columns` (default, one array per field) or `.rows`
+(an array of whole structs), and `.warn` (the 80 percent warning, default on in dev builds). Both layouts give the same
+results, the same snapshots and the same hash.
+
+| Call | Meaning |
+|---|---|
+| `add(value) error{CapacityExceeded}!Id` | Add a row. Freed slots are reused last-in first-out; the new id carries a fresh generation. |
+| `remove(id) bool` | Remove a row; false for a stale id. The slot is reset to defaults. |
+| `get(id) ?Row`, `read(id) ?T` | A struct of field pointers, or a copy; null for a stale id. |
+| `idAt(index) ?Id` | The id of the live row in a slot. |
+| `rows()`, `rowsOf(.{ .a, .b })` | Iterate live rows in slot order: `while (it.next()) \|row\| row.hp.* -= 1;`. `rowsOf` carries only the named fields (cheaper in Debug). |
+| `.with(.{ .burning = true })`, `.without(...)` | Filter an iterator by the row's packed-struct `flags` field. |
+| `col(.field)` | The whole column as a slice over `[0..len]`; columns layout only. Freed slots hold defaults, so loops over it are harmless. |
+| `count()`, `capacity()`, `clear()`, `stats()` | Counts and housekeeping. |
+
+`Id` is `extern struct { index: u32, generation: u32 }`; generations start at 1, so the zero Id is never live.
+Iteration rules: removing the current or a not-yet-visited row is allowed (a removed row is not visited); a row added
+during an iteration is not visited by that iterator (it sees only rows that existed when it began).
+
+## List
+
+`List(T, cap)` is a dense array with `push`, `swapRemove(index)`, `clear`, `len()`, `get(index)`, `read(index)`,
+`col`, `rows`, `rowsOf`. No ids; indices move on `swapRemove`.
+
+## Capacity
+
+Comptime capacity lives inside the World. `.runtime` capacity is allocated from the caller's allocator with
+`start(gpa, n)`, grown by `resize(gpa, n)` (shrinking below the live slots fails) and released by
+`gabkit.world.memory.releaseRuntime(gpa, &world)`. A full container returns `error.CapacityExceeded`; nothing is
+reallocated behind your back. With `.warn`, a dev build logs once when a container passes 80 percent.
+
+## Memory report
+
+`memoryReport(world, out)` fills `out: []MemoryEntry` (size it with `containerCount(World)`), one per container:
+`{ path, bytes, meta_bytes, live, capacity }`. The profiler reads it.
+
+## Type registry
+
+`registry.signature(T)` is the layout text; for container-free types it equals `gk_hash.signature`. `registry.describe(T)`
+and `registry.registry(World)` give field descriptors (name, tag, offset-free) and a layout hash per type, the data the
+agent paths and editors read.
+
+## Snapshot, restore, hash
+
+```zig
+const bytes = try gabkit.world.snapshot.writeAlloc(gpa, &world, .{ .game_build = 7 });  // or write(world, buf, opts)
+var report: gabkit.world.RestoreReport = .{};
+const info = try gabkit.world.snapshot.restore(gpa, bytes, &world, &report);
+const h = gabkit.world.hash(&world);                                                    // u64, XxHash3
+```
+
+The image holds live rows only, plus free-slot order and per-slot generations, so ids stay valid across a restore and
+the next spawns reuse the same slots. Restore builds a scratch World and swaps it in only on success: a failed restore
+leaves the World untouched and `report.failedPath()` names the field. Format: [formats/world-image.md](formats/world-image.md).
+
+Migration, matched by field name: a field the image lacks takes its default (`report.added`); a field the image has and
+the World lacks is dropped (`report.dropped`); `pub const renamed = .{ .new_name = "old_name" }` in a struct maps an old
+name (`report.renamed`); integers and floats convert when the value fits (`error.OutOfRange` otherwise), enums map by
+variant name (`error.UnknownVariant`), fixed arrays and text may grow, and any other type change is `error.TypeChanged`.
+Converted fields are listed in `report.converted`. The hash covers every live row, generation and free-slot order and
+every other field; it ignores capacity and layout.
+
+## Headless App
+
+```zig
+const Game = struct {
+    pub const World = MyWorld;
+    pub const Streams = enum { combat, loot };        // optional, default one stream `main`
+    pub const config = .{ .hz = 30 };                 // optional
+    pub fn start(world: *World, ctx: *gabkit.world.Ctx(Game)) !void {}  // once per new World
+    pub fn tick(world: *World, ctx: *gabkit.world.Ctx(Game)) !void {}
+};
+var app = try gabkit.world.App.headless(gpa, .{ .seed = 42 }, Game);
+defer app.deinit();
+try app.tick(600);
+```
+
+`ctx.tick`, `ctx.hz`, `ctx.dt` and `ctx.rng(.stream)` (GabKit `Rng`, one seeded stream per name). The tick counter,
+seed and stream states are saved in the snapshot, so a restored run continues exactly: same seed and ticks give the
+same hash. `app.writeSnapshot`, `writeSnapshotAlloc`, `restore` and `hash` wrap the functions above.
+
+## Performance
+
+Budgets, checked by the bench steps: `col()` within 10 percent of a hand-written SoA loop; `rows()` within 2.5x of the
+column loop; in Debug, `rowsOf` under 10 ns and `rows()` under 20 ns per entity; at 10k entities a snapshot write under
+5 ms and a restore with migration under 10 ms. Measured numbers are in the E1 commit notes and the hub task.
