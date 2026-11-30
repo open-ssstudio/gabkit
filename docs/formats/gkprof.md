@@ -1,4 +1,4 @@
-# gk-prof capture format v3
+# gk-prof capture format v4
 
 `host/src/profile_capture.zig` defines the std-only capture codec and `host/tools/gk-prof.zig` reads it offline. The
 capture is a compact, little-endian binary stream. Integers marked `varint` use unsigned LEB128 (at most ten bytes for
@@ -10,7 +10,7 @@ have been finalized, followed by frames in capture order.
 | Offset | Size | Field |
 |---|---:|---|
 | 0 | 4 | magic `GKPF` |
-| 4 | 2 | format version, `3` (version `2` files still decode) |
+| 4 | 2 | format version, `4` (version `2` and `3` files still decode) |
 | 6 | 2 | flags, bit 0 indicates truncation |
 | 8 | 2 | thread-name count |
 | 10 | 2 | event-name count |
@@ -31,7 +31,7 @@ Exactly `frame_count` frames follow the tables:
 ```text
 varint frame_index
 varint frame_start_ns
-42 × varint counters (41 in a version 2 file), in the order below
+52 × varint counters (41 in a version 2 file, 42 in a version 3 file), in the order below
 varint event_count
 event_count × Event
 ```
@@ -62,16 +62,53 @@ The ordered counters are:
 | 18 | `texture_bytes_created` | 37 | `gpu_split` |
 | 38 | `shadow_occluders_dropped` | 39 | `shadow_segments_dropped` |
 | 40 | `light_contributors_skipped` | 41 | `present_wait_ns` |
+| 42 | `hw_cycles` | 43 | `hw_instructions` |
+| 44 | `hw_branches` | 45 | `hw_branch_misses` |
+| 46 | `hw_llc_ref` | 47 | `hw_llc_miss` |
+| 48 | `hw_dtlb_miss` | 49 | `hw_l1d_loads` |
+| 50 | `hw_l1d_miss` | 51 | `hw_flags` |
 
 `gpu_sync` and `gpu_split` are numeric status counters. Experimental per-pass measurements use ordinary zone names.
+
+### Versions
+
+The decoder reads a fixed counter count per version, `{2: 41, 3: 42, 4: 52}`; the counters after a file's count read as
+zero. Readers reject every other version (`VersionMismatch`), and a file whose frames do not parse with its version's
+count is `CorruptData`. A later version extends that table.
+
+| Version | Counters | Layout |
+|---:|---:|---|
+| 2 | 41 | indices 0 to 40, `frame_ns` to `light_contributors_skipped`; `cpu_ns` includes the present wait |
+| 3 | 42 | version 2 plus `present_wait_ns` (41); `cpu_ns` excludes the wait |
+| 4 | 52 | version 3 plus the hardware counters `hw_cycles` to `hw_l1d_miss` (42 to 50) and `hw_flags` (51) |
+
 Version 3 added `present_wait_ns` (index 41), the time blocked in the swapchain acquire and the presenting submit
-(zone `host.present.wait`), and made `cpu_ns` exclude it. Readers accept versions 2 and 3 and reject others. A version 2
-file decodes with `present_wait_ns` zero, and its `cpu_ns` still includes the wait. The decoder reads a fixed counter
-count per version (`{2: 41, 3: 42}`); a later version extends that table. `gk-prof summary` prints the capture `version`,
-adds `work_total_ns` (inclusive time minus the `host.present.wait` zones inside the zone; 0 for the wait zone) to every zone
-row, sorts `zones_by_total` by it, and lists the wait zone last in both arrays, flagged with `"wait":true`.
-`gk-prof diff` prints `baseline_version` and `candidate_version`. When they differ it compares `cpu_ns` on the version 2
-meaning (a version 3 capture's `cpu_ns + present_wait_ns` is exactly the version 2 callback span) and adds a `note` saying so.
+(zone `host.present.wait`), and made `cpu_ns` exclude it. A version 2 file decodes with `present_wait_ns` zero, and its
+`cpu_ns` still includes the wait. Versions 3 and 4 share that meaning.
+
+Version 4 added counters 42 to 51: the frame thread's hardware counter deltas for the frame (cycles, instructions,
+branches, branch misses, last-level cache references and misses, dTLB misses, L1d loads and misses; see
+[host.md](../host.md), "Hardware counters"). `hw_flags` is a bit set, not a value: bit 0 says the counters were read (the
+nine counts are zero when they were not, for example on Windows, macOS or a VM without a PMU), bit 1 says a counter group
+was multiplexed and its counts are scaled estimates, and bits 2 and up say which events were counted completely (bit 2
+plus the event's index, in the order of counters 42 to 50). An event outside the mask is stored as 0 and means
+"unavailable": on a hybrid CPU a frame that ran on an E-core has no `hw_l1d_miss`. Readers must test the mask before
+using a value. Version 2 and 3 files have no hardware counters: they decode as zero with no flag, so every hardware
+counter is unavailable. Per-scope counters and misses per item are live data (overlay, `gk-ctl profile`) and are not in
+captures.
+
+`gk-prof summary` prints the capture `version`, adds `work_total_ns` (inclusive time minus the `host.present.wait` zones
+inside the zone; 0 for the wait zone) to every zone row, sorts `zones_by_total` by it, and lists the wait zone last in
+both arrays, flagged with `"wait":true`. It averages, sums and takes the maximum of a hardware counter only over the
+selected frames that have it (the counter's `frames` field counts them, and everything is `null` when no frame has it)
+and never reports `hw_flags`.
+
+`gk-prof diff` prints `baseline_version` and `candidate_version`. When exactly one capture is version 2 it compares
+`cpu_ns` on the version 2 meaning (a version 3 or 4 capture's `cpu_ns + present_wait_ns` is exactly the version 2
+callback span) and adds a `note` saying so; versions 3 and 4 compare directly. It compares a hardware counter per frame
+that has it. Against a capture without hardware counters (any version 2 or 3 file, or a PMU that lacked the event) the
+row is not available: the missing side and `delta` and `percent` are `null` and the row has `"available":false`, never a
+change to or from zero. `hw_flags` is never a row.
 
 ## Events
 

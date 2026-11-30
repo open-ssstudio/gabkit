@@ -159,6 +159,11 @@ test "decode the version 2 horde capture fixture" {
     try std.testing.expect(!profile.truncated);
     try std.testing.expectEqualStrings("main", profile.threads[0]);
     try std.testing.expect(eventCount(&profile) > profile.frames.len);
+    // A version 2 capture has no hardware counters: they decode as zero and no frame carries the flag.
+    for (profile.frames) |*frame| {
+        for (capture.base_counter_count..capture.counter_names.len) |i| try std.testing.expectEqual(@as(u64, 0), frame.counters[i]);
+        try std.testing.expect(frame.counters[capture.hw_flags_index] & capture.hw_flag_valid == 0);
+    }
 }
 
 test "diff compares version 2 horde capture counters" {
@@ -181,7 +186,7 @@ test "diff compares version 2 horde capture counters" {
     try std.testing.expectEqual(@as(?f64, 4), largest.delta);
 }
 
-test "diff of a version 2 capture against a version 3 capture of the same frames reports no false cpu change" {
+test "diff of a version 2 capture against a version 4 capture of the same frames reports no false cpu change" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -190,17 +195,17 @@ test "diff of a version 2 capture against a version 3 capture of the same frames
     const cpu = comptime counterIndex("cpu_ns");
     const wait = comptime counterIndex("present_wait_ns");
 
-    // The same frames as a version 3 file: 40% of each callback span moves from cpu_ns into present_wait_ns.
+    // The same frames as a version 4 file: 40% of each callback span moves from cpu_ns into present_wait_ns.
     var encoded: std.Io.Writer.Allocating = .init(a);
     try capture.writeHeader(&encoded.writer, baseline.threads, baseline.names, baseline.frames.len);
     for (baseline.frames) |frame| {
-        var v3 = frame;
-        v3.counters[wait] = frame.counters[cpu] * 2 / 5;
-        v3.counters[cpu] = frame.counters[cpu] - v3.counters[wait];
-        try capture.writeFrame(&encoded.writer, v3);
+        var v4 = frame;
+        v4.counters[wait] = frame.counters[cpu] * 2 / 5;
+        v4.counters[cpu] = frame.counters[cpu] - v4.counters[wait];
+        try capture.writeFrame(&encoded.writer, v4);
     }
     const candidate = try capture.decode(a, encoded.written());
-    try std.testing.expectEqual(@as(u16, 3), candidate.version);
+    try std.testing.expectEqual(@as(u16, 4), candidate.version);
 
     for ([_]struct { *const capture.Profile, *const capture.Profile }{ .{ &baseline, &candidate }, .{ &candidate, &baseline } }) |pair| {
         const report = try capture.compare(a, pair[0], pair[1]);
