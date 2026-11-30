@@ -92,6 +92,8 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
         free_head: u32 = none_index,
         /// Spawn counter: iterators skip rows stamped after they were created. Not part of snapshots or hashes.
         counter: u32 = 0,
+        /// Bumped by every add and remove; iterators re-check their word when it moves.
+        version: u32 = 0,
         warned: bool = false,
 
         // -- buffers ------------------------------------------------------------------------------------------
@@ -260,6 +262,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             self.setAlive(i, true);
             self.counter +%= 1;
             self.stampsMut()[i] = self.counter;
+            self.version +%= 1;
             self.live += 1;
             self.noteUse();
             return .{ .index = i, .generation = self.gensC()[i] };
@@ -281,6 +284,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             self.frees()[i] = self.free_head;
             self.free_head = i;
             self.live -= 1;
+            self.version +%= 1;
         }
 
         /// Remove every row.
@@ -325,10 +329,14 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                 const TablePtr = if (mutable) *Self else *const Self;
 
                 t: TablePtr,
-                masks: []const u64,
                 nwords: usize,
+                /// Word being walked and the rows of it not yet returned.
                 wi: usize = 0,
-                rest: u64 = ~@as(u64, 0),
+                w: u64 = 0,
+                loaded: bool = false,
+                done: bool = false,
+                /// The table's mutation count when `w` was last checked against the alive mask.
+                ver: u32,
                 counter: u32,
                 req: FlagsInt = 0,
                 forbid: FlagsInt = 0,
@@ -337,28 +345,60 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                 /// removed since are skipped.
                 pub inline fn next(it: *It) ?It.Row {
                     @setRuntimeSafety(false);
-                    while (it.wi < it.nwords) {
-                        const w = it.masks[it.wi] & it.rest;
-                        if (w == 0) {
-                            it.wi += 1;
-                            it.rest = ~@as(u64, 0);
+                    while (true) {
+                        // The slow path works on a copy so the walk state stays in registers in the hot loop.
+                        if (it.t.version != it.ver or it.w == 0) {
+                            if (it.done) return null;
+                            it.* = it.refresh();
                             continue;
                         }
-                        const bit: u6 = @intCast(@ctz(w));
-                        it.rest &= ~(@as(u64, 1) << bit);
+                        const bit: u6 = @intCast(@ctz(it.w));
+                        it.w &= it.w - 1;
                         const i = it.wi * 64 + bit;
-                        if (it.counter != it.t.counter and @as(i32, @bitCast(it.t.stampAt(i) -% it.counter)) > 0) continue;
                         if (filtered) {
                             const f: FlagsInt = @bitCast(it.t.store.ptr("flags", i).*);
                             if (f & it.req != it.req or f & it.forbid != 0) continue;
                         }
                         return it.t.rowAt(names, i);
                     }
-                    return null;
+                }
+
+                /// The table changed since the last check (drop removed rows and rows respawned into a slot), or the
+                /// word is used up (load the next one).
+                fn refresh(self: It) It {
+                    var o = self;
+                    if (o.t.version != o.ver) {
+                        o.ver = o.t.version;
+                        if (o.loaded) o.w = o.filter(o.w & o.t.aliveMask()[o.wi]);
+                    }
+                    if (o.w == 0) {
+                        const n = if (o.loaded) o.wi + 1 else 0;
+                        if (n >= o.nwords) {
+                            o.done = true;
+                        } else {
+                            o.wi = n;
+                            o.loaded = true;
+                            o.w = o.filter(o.t.aliveMask()[n]);
+                        }
+                    }
+                    return o;
+                }
+
+                /// Clear the rows of `w` spawned after this iterator began.
+                fn filter(it: *const It, w0: u64) u64 {
+                    if (it.counter == it.t.counter) return w0;
+                    var w = w0;
+                    var m = w0;
+                    while (m != 0) {
+                        const bit: u6 = @intCast(@ctz(m));
+                        m &= m - 1;
+                        if (@as(i32, @bitCast(it.t.stampAt(it.wi * 64 + bit) -% it.counter)) > 0) w &= ~(@as(u64, 1) << bit);
+                    }
+                    return w;
                 }
 
                 fn toFiltered(it: It) Iterator(names, mutable, true) {
-                    return .{ .t = it.t, .masks = it.masks, .nwords = it.nwords, .wi = it.wi, .rest = it.rest, .counter = it.counter, .req = it.req, .forbid = it.forbid };
+                    return .{ .t = it.t, .nwords = it.nwords, .wi = it.wi, .w = it.w, .loaded = it.loaded, .done = it.done, .ver = it.ver, .counter = it.counter, .req = it.req, .forbid = it.forbid };
                 }
 
                 /// Keep rows whose `flags` have every flag named true in `m`: `.with(.{ .burning = true })`.
@@ -392,8 +432,8 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
         fn makeIter(self: anytype, comptime names: []const [:0]const u8) Iterator(names, !store_mod.constOf(@TypeOf(self)), false) {
             return .{
                 .t = self,
-                .masks = self.aliveMask(),
                 .nwords = (self.len + 63) / 64,
+                .ver = self.version,
                 .counter = self.counter,
             };
         }

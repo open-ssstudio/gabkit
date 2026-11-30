@@ -87,6 +87,11 @@ fn verdict(ok: bool) []const u8 {
     return if (ok) "ok" else "OVER BUDGET";
 }
 
+/// The snapshot budgets are for optimised builds; a Debug run only reports the times.
+fn snapVerdict(ok: bool) []const u8 {
+    return if (!release) "release only" else verdict(ok);
+}
+
 fn run(comptime n: u32) !void {
     const B = Bench(n);
     const b = try std.heap.page_allocator.create(B);
@@ -175,8 +180,8 @@ fn snapshotBench() !void {
     const h = gk.hash(w1);
     const hash_ms = @as(f64, @floatFromInt(now() - hash_t0)) / 1e6;
     std.debug.print(
-        "snapshot at {d} entities ({d} bytes): write {d:.2} ms (budget 5: {s})  restore {d:.2} ms  restore with migration {d:.2} ms (budget 10: {s})  hash {d:.2} ms ({x})\n",
-        .{ SnapN, size, write_ms, verdict(write_ms < 5), same_ms, mig_ms, verdict(mig_ms < 10), hash_ms, h },
+        "snapshot at {d} entities ({d} bytes): write {d:.2} ms (budget 5, release: {s})  restore {d:.2} ms  restore with migration {d:.2} ms (budget 10, release: {s})  hash {d:.2} ms ({x})\n",
+        .{ SnapN, size, write_ms, snapVerdict(write_ms < 5), same_ms, mig_ms, snapVerdict(mig_ms < 10), hash_ms, h },
     );
     std.debug.print("          migration report: added {d}, converted {d}, dropped {d}\n", .{ report.added.count, report.converted.count, report.dropped.count });
 }

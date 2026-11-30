@@ -109,6 +109,9 @@ same hash. `app.writeSnapshot`, `writeSnapshotAlloc`, `restore` and `hash` wrap 
 
 ## Performance
 
-Budgets, checked by the bench steps: `col()` within 10 percent of a hand-written SoA loop; `rows()` within 2.5x of the
-column loop; in Debug, `rowsOf` under 10 ns and `rows()` under 20 ns per entity; at 10k entities a snapshot write under
-5 ms and a restore with migration under 10 ms. Measured numbers are in the E1 commit notes and the hub task.
+Budgets, checked by the bench steps (the snapshot ones in ReleaseFast): `col()` within 10 percent of a hand-written SoA
+loop; `rows()` within 2.5x of the column loop; in Debug, `rowsOf` under 10 ns and `rows()` under 20 ns per entity; at
+10k entities a snapshot write under 5 ms and a restore with migration under 10 ms. Measured on a loaded 20-thread
+machine (a 248-byte entity, ns per entity): `col()` equals the hand SoA loop (0.2 to 0.4), `rows()` and `rowsOf` take
+0.7 to 0.9 in ReleaseFast (2.2 to 4x the vectorised column loop; the 1k case misses the 2.5x budget), and 9.5 and 19.6
+in Debug. A 10k snapshot writes in 0.7 ms and restores with migration in 1.2 ms.
