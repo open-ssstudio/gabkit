@@ -5804,6 +5804,8 @@ pub const Drawer = struct {
         const suffix = if (head != null) layers[1..] else layers;
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {
+            // A patch that fails partway has rewritten some cached vertices: never reuse that prefix.
+            errdefer drawer.prefix = null;
             if (head == null or !prefix.matchesStorage(head.?, target, drawer.options)) {
                 drawer.prefix = null;
             } else if (prefix.layer.revision == head.?.revision) {

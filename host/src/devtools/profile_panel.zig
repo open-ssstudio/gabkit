@@ -341,11 +341,12 @@ pub const Tab = if (profiler.enabled) struct {
 
     pub fn wheel(tab: *Tab, x: f32, y: f32, dy: f32) bool {
         if (contains(tab.treeRect(), x, y)) {
-            if (dy < 0) tab.tree_offset = @min(tab.tree_offset + 3, tab.flat_len -| tab.visibleRows()) else tab.tree_offset -|= 3;
+            // `dy` is positive for wheel down here, as for the console and the Tunables grid: later rows.
+            if (dy > 0) tab.tree_offset = @min(tab.tree_offset + 3, tab.flat_len -| tab.visibleRows()) else tab.tree_offset -|= 3;
             return true;
         }
         if (!contains(tab.lanesRect(), x, y)) return false;
-        if (dy < 0) tab.lane_offset += 1 else tab.lane_offset -|= 1;
+        if (dy > 0) tab.lane_offset += 1 else tab.lane_offset -|= 1;
         return true;
     }
 

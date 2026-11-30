@@ -400,8 +400,8 @@ pub const Cache = struct {
     /// The current patch spliced: the list's length and later nodes' ranges moved.
     spliced: bool = false,
     /// Splices in the current patch; past `max_splices` the pass rebuilds instead. Each splice moves the rest of the
-    /// list and every node's range: about 1/95 of a rebuild (measured on 4100 commands), so the cap bounds a pass near
-    /// 1.3 rebuilds.
+    /// list and every node's range: about 1/95 of a rebuild (measured on 4100 commands). A capped pass does 128 splices
+    /// (about 1.35 rebuilds) and then the full rebuild, so the worst pass costs about 2.3 rebuilds.
     pass_splices: u32 = 0,
     max_splices: u32 = 128,
 

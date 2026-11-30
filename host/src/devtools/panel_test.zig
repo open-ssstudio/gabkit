@@ -515,16 +515,16 @@ fn profilerCallTree() !void {
     try std.testing.expectEqual(@as(usize, 75), tab.flat_len);
     try std.testing.expectEqualStrings("ct.c", Probe.name(tab, 3));
 
-    // The wheel stops at the last full page and at the top, even between draws.
+    // Wheel down (SDL dy < 0) stops at the last full page, wheel up at the top, even between draws.
     const last = tab.flat_len - visible;
     for (0..40) |_| {
-        try std.testing.expect(try dev.consume(&ctx, .{ .wheel = .{ .position = .{ .x = row_x, .y = rowY(rows, 1) }, .dx = 0, .dy = 1 } }));
+        try std.testing.expect(try dev.consume(&ctx, .{ .wheel = .{ .position = .{ .x = row_x, .y = rowY(rows, 1) }, .dx = 0, .dy = -1 } }));
         try std.testing.expect(tab.tree_offset <= last);
     }
     try std.testing.expectEqual(last, tab.tree_offset);
     try dev.boundary(&ctx, dt);
     try std.testing.expectEqual(last, tab.tree_offset);
-    for (0..40) |_| try std.testing.expect(try dev.consume(&ctx, .{ .wheel = .{ .position = .{ .x = row_x, .y = rowY(rows, 1) }, .dx = 0, .dy = -1 } }));
+    for (0..40) |_| try std.testing.expect(try dev.consume(&ctx, .{ .wheel = .{ .position = .{ .x = row_x, .y = rowY(rows, 1) }, .dx = 0, .dy = 1 } }));
     try std.testing.expectEqual(@as(usize, 0), tab.tree_offset);
     try dev.boundary(&ctx, dt);
 
