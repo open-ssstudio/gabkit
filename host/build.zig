@@ -2034,8 +2034,9 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "profiler", profiler orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
-    // `host.shader_reload` exists only here (`materials.live`): Android and iOS Debug builds resolve no paths for it.
-    const live_shaders = live_control and switch (target.result.os.tag) {
+    // `host.shader_reload` exists only here (`materials.live`): Android (an os tag of .linux, so named by its abi) and iOS Debug
+    // builds resolve no paths for it and skip the `cache-root` step; the reloader stays inert there.
+    const live_shaders = live_control and !android and switch (target.result.os.tag) {
         .linux, .windows, .macos => true,
         else => false,
     };
