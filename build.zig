@@ -81,7 +81,7 @@ pub fn build(b: *std.Build) void {
         test_package.addArgs(&.{ "test", b.root.joinString(b.allocator, "zig-out/test-package") catch @panic("out of memory"), "--zig", b.graph.zig_exe, "--android", @tagName(package_android) });
         test_package.stdio = .inherit;
         test_package.has_side_effects = true;
-        b.step("test-package", "Pack GabKit as a release tarball and build templates/minimal from it in an empty cache (needs network)").dependOn(&test_package.step);
+        b.step("test-package", "Pack GabKit as a release tarball and build templates/minimal (release and dev-build) from it in an empty cache (needs network)").dependOn(&test_package.step);
         // The published core package omits the separate UI package.
         b.dependOnDirectoryMetadata(b.path("."));
         if (b.root.access(b.graph.io, "ui/build.zig", .{})) |_| {

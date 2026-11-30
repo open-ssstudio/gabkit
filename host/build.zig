@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     const ui_hot_reload = b.option(bool, "ui-hot-reload", "Compile host.ui_reload, the .ui.zon hot reload helper; default on for debug builds only (see docs/host.md)");
     const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
     const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
-    const cross = b.step("cross", "Build Android libraries and compile-check the iOS host");
+    const cross = b.step("cross", "Build Android libraries and compile-check the iOS host, plus the Android and iOS Debug host with agent control (compile only)");
     if (b.isRoot() and (b.option(bool, "regenerate-shaders", "Enable shader tool dependencies") orelse false)) {
         const glslang = b.lazyDependency("glslang", .{});
         const spirv_cross = b.lazyDependency("spirv_cross", .{});
@@ -1262,13 +1262,17 @@ pub fn build(b: *std.Build) void {
         consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
 
         const android = androidTarget(b, arch);
-        const audio_host = addHost(b, android, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
-        const audio_fixture = b.createModule(.{
-            .root_source_file = b.path("tests/audio_android.zig"),
-            .target = android,
-            .optimize = cross_optimize,
-        });
-        cross.dependOn(&addMobileApp(b, audio_host.host, audio_fixture).step);
+        // The second pass is the profile a game's dev build uses on a device (Debug, agent control on, live shaders off); it is
+        // compile-only: nothing is installed, so it cannot collide with the `cross/` outputs.
+        for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }) |mode, control| {
+            const audio_host = addHost(b, android, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
+            const audio_fixture = b.createModule(.{
+                .root_source_file = b.path("tests/audio_android.zig"),
+                .target = android,
+                .optimize = mode,
+            });
+            cross.dependOn(&addMobileApp(b, audio_host.host, audio_fixture).step);
+        }
     }
     cross.dependOn(consumer);
     // Windows desktop as a debug host, so live agent control and DevTools are compiled in. Compile and link only: it
@@ -1311,19 +1315,25 @@ pub fn build(b: *std.Build) void {
     cross.dependOn(&consumer_gk_ctl_exit.step);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
-        const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
-        const ios_lib = b.addLibrary(.{
-            .name = "main",
-            .linkage = .static,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("example/mobile.zig"),
-                .target = ios_target,
-                .optimize = cross_optimize,
-                .strip = cross_strip,
-                .imports = &.{.{ .name = "gk_host", .module = ios.host }},
-            }),
-        });
-        cross.dependOn(&b.addInstallArtifact(ios_lib, .{ .dest_dir = .{ .override = .{ .custom = "cross/ios-arm64" } } }).step);
+        for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }, 0..) |mode, control, pass| {
+            const ios = addHost(b, ios_target, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
+            const ios_lib = b.addLibrary(.{
+                .name = "main",
+                .linkage = .static,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("example/mobile.zig"),
+                    .target = ios_target,
+                    .optimize = mode,
+                    .strip = cross_strip,
+                    .imports = &.{.{ .name = "gk_host", .module = ios.host }},
+                }),
+            });
+            // The Debug pass (agent control on) is compile-only, like the Android one above.
+            cross.dependOn(if (pass == 0)
+                &b.addInstallArtifact(ios_lib, .{ .dest_dir = .{ .override = .{ .custom = "cross/ios-arm64" } } }).step
+            else
+                &ios_lib.step);
+        }
         // The Swift glue (StoreKit 2, Keychain, Game Center) is type-checked against the iPhoneOS SDK. unverified: this
         // machine has no iOS SDK, so the step has never run here.
         const sdk_root = b.graph.environ_map.get("IOS_SDKROOT").?;
