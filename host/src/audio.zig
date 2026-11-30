@@ -3634,6 +3634,21 @@ test "dummy SDL driver plays looping, resampled, crossfading streams and allocat
     try testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
 }
 
+/// Opens a stream, waiting (up to 20 s) for the consumer thread to retire one when every slot is taken.
+fn openWhenFree(mixer: *Mixer, bytes: []const u8, options: StreamOptions) !StreamId {
+    const deadline = sdl.SDL_GetTicks() + 20_000;
+    while (true) {
+        return mixer.openStream(bytes, options) catch |err| switch (err) {
+            error.StreamCapacity => {
+                if (sdl.SDL_GetTicks() >= deadline) return error.StreamReclaimTimeout;
+                sdl.SDL_Delay(1);
+                continue;
+            },
+            else => err,
+        };
+    }
+}
+
 test "threaded callback runs streams while the producer opens, crossfades, stops and reclaims them" {
     const Consumer = struct {
         mixer: *Mixer,
@@ -3668,22 +3683,16 @@ test "threaded callback runs streams while the producer opens, crossfades, stops
     var consumer: Consumer = .{ .mixer = &mixer };
     const thread = try std.Thread.spawn(.{}, Consumer.consume, .{&consumer});
     var opened: usize = 0;
+    const rounds = 120;
     {
         defer thread.join();
         defer consumer.done.store(true, .release);
-        for (0..120) |round| {
-            _ = mixer.reclaimStreams();
-            const a = mixer.openStream(fixtures.mono48, .{ .loop = true, .volume = 0.8 }) catch |err| switch (err) {
-                error.StreamCapacity => continue,
-                else => return err,
-            };
-            const b = mixer.openStream(fixtures.stereo44, .{ .loop = true, .loop_start = 3000, .bus = 1, .copy = round % 2 == 0 }) catch |err| switch (err) {
-                error.StreamCapacity => {
-                    _ = try mixer.stopStream(a, 0);
-                    continue;
-                },
-                else => return err,
-            };
+        for (0..rounds) |round| {
+            // A slot frees only when the consumer thread retires a stream, so a full table means "wait for the consumer",
+            // never "skip the round": under load the consumer can be starved for a long time, and the count of opens
+            // must not depend on scheduling.
+            const a = try openWhenFree(&mixer, fixtures.mono48, .{ .loop = true, .volume = 0.8 });
+            const b = try openWhenFree(&mixer, fixtures.stereo44, .{ .loop = true, .loop_start = 3000, .bus = 1, .copy = round % 2 == 0 });
             opened += 2;
             _ = try mixer.playStream(a, 0.002);
             _ = try mixer.setStreamVolume(a, 0.5);
@@ -3698,7 +3707,7 @@ test "threaded callback runs streams while the producer opens, crossfades, stops
         }
     }
     try std.testing.expect(!consumer.bad);
-    try std.testing.expect(opened > 20);
+    try std.testing.expectEqual(@as(usize, rounds * 2), opened);
     try std.testing.expect(consumer.peak > 0);
 }
 
