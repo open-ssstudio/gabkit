@@ -248,6 +248,7 @@ const Spy = struct {
         ui_paints: usize = 0,
         effects: usize = 0,
         has_text: bool = false,
+        last_dt: f32 = -1,
     };
     pub fn frame(s: *State, _: *engine.Ctx) !void {
         s.frames += 1;
@@ -257,6 +258,7 @@ const Spy = struct {
     }
     pub fn present(s: *State, f: *engine.Frame) !void {
         s.presents += 1;
+        s.last_dt = f.dt;
         s.below = f.below.len;
         s.above = f.above.len;
         const display = f.display();
@@ -328,7 +330,7 @@ test "engine headless: a replaced render still gets the frame, and the profiler 
     defer loop.teardown();
     try testing.expectEqualStrings("spy", loop.app.entries[0].name);
     try testing.expectEqual(@as(usize, 7), loop.app.count);
-    try loop.frameOnce(.{ 100, 100 }, 0);
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
     const spy = loop.core.context().get(Spy).?;
     try testing.expectEqual(@as(u32, 1), spy.presents);
     try testing.expectEqual(@as(usize, 1), spy.below);
@@ -342,11 +344,28 @@ test "engine frame: layers, a textured UI screen, effects and the over list reac
     defer testing.allocator.destroy(loop);
     defer loop.teardown();
     Drawing.layered = true;
-    try loop.frameOnce(.{ 100, 100 }, 0.5);
+    try loop.frameOnce(.{ 100, 100 }, 0.5, 0);
     const spy = loop.core.context().get(Spy).?;
     try testing.expectEqualStrings("wwwuw", spy.kinds[0..spy.kind_count]);
     try testing.expectEqual(@as(usize, 1), spy.ui_textures);
     try testing.expectEqual(@as(usize, 1), spy.ui_paints);
+}
+
+test "engine frame: Frame.dt is the dt the host gave the frame, and 0 where a frame has no host" {
+    const loop = try drawingLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    const spy = loop.core.context().get(Spy).?;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expectEqual(@as(f32, 0), spy.last_dt);
+    try loop.frameOnce(.{ 100, 100 }, 0, 0.016);
+    try testing.expectEqual(@as(f32, 0.016), spy.last_dt);
+    try loop.frameOnce(.{ 100, 100 }, 0.5, 0.25);
+    try testing.expectEqual(@as(f32, 0.25), spy.last_dt);
+    // The fixed tick step stays the Ctx's, whatever the frame time is.
+    try testing.expectEqual(@as(f32, 0.1), loop.core.context().dt);
+    var ctx = loop.core.context();
+    try testing.expectEqual(@as(f32, 0), loop.storage.frame(&ctx, 0, .{ 1, 1 }, 0).dt);
 }
 
 test "engine frame: a full list fails the push, and the capacity is the game's" {
@@ -356,7 +375,7 @@ test "engine frame: a full list fails the push, and the capacity is the game's" 
     defer testing.allocator.destroy(loop);
     defer loop.teardown();
     var frame_ctx = loop.core.context();
-    var f = loop.storage.frame(&frame_ctx, 0, .{ 1, 1 });
+    var f = loop.storage.frame(&frame_ctx, 0, .{ 1, 1 }, 0);
     for (0..8) |_| try f.solid(0, 0, 1, 1, .{ .r = 0, .g = 0, .b = 0, .a = 255 });
     try testing.expectError(error.CapacityExceeded, f.solid(0, 0, 1, 1, .{ .r = 0, .g = 0, .b = 0, .a = 255 }));
     try testing.expect(loop.storage.notes[0].warned);
@@ -369,21 +388,21 @@ test "engine headless: a held failure skips tick and frame hooks but still draws
     defer testing.allocator.destroy(loop);
     defer loop.teardown();
     loop.app.pause_on_error = true;
-    try loop.frameOnce(.{ 100, 100 }, 0);
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
     const spy = loop.core.context().get(Spy).?;
     try testing.expectEqual(@as(u32, 1), spy.frames);
     Drawing.fail_tick = true;
     try loop.tickN(1);
     try testing.expect(loop.app.failure != null);
-    try loop.frameOnce(.{ 100, 100 }, 0);
-    try loop.frameOnce(.{ 100, 100 }, 0);
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
     try testing.expectEqual(@as(u32, 1), spy.frames);
     try testing.expectEqual(@as(u32, 3), spy.draws);
     try testing.expectEqual(@as(u32, 3), spy.presents);
     try testing.expectEqual(@as(u32, 3), Drawing.draws);
     try testing.expectEqual(@as(usize, 1), spy.below);
     loop.app.resumeRun();
-    try loop.frameOnce(.{ 100, 100 }, 0);
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
     try testing.expectEqual(@as(u32, 2), spy.frames);
 }
 
@@ -395,18 +414,18 @@ test "engine headless: a failed game draw presents without the game's commands a
     defer loop.teardown();
     loop.app.pause_on_error = true;
     Drawing.fail_draw = true;
-    try loop.frameOnce(.{ 100, 100 }, 0);
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
     const spy = loop.core.context().get(Spy).?;
     try testing.expectEqual(engine.Hook.draw, loop.app.failure.?.hook);
     try testing.expectEqual(@as(u32, 1), spy.presents);
     try testing.expectEqual(@as(usize, 0), spy.below);
-    try loop.frameOnce(.{ 100, 100 }, 0);
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
     try testing.expectEqual(@as(u32, 1), Drawing.draws);
     try testing.expectEqual(@as(u32, 2), spy.presents);
 
     loop.app.pause_on_error = false;
     loop.app.resumeRun();
-    try testing.expectError(error.DrawBoom, loop.frameOnce(.{ 100, 100 }, 0));
+    try testing.expectError(error.DrawBoom, loop.frameOnce(.{ 100, 100 }, 0, 0));
 }
 
 test "engine headless: a draw that fails while another failure is held still leaves out its commands" {
@@ -420,7 +439,7 @@ test "engine headless: a draw that fails while another failure is held still lea
     try loop.tickN(1);
     try testing.expectEqual(engine.Hook.tick, loop.app.failure.?.hook);
     Drawing.fail_draw = true;
-    try loop.frameOnce(.{ 100, 100 }, 0);
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
     const spy = loop.core.context().get(Spy).?;
     try testing.expectEqual(engine.Hook.tick, loop.app.failure.?.hook);
     try testing.expectEqual(@as(u32, 1), Drawing.draws);
@@ -660,4 +679,35 @@ test "engine headless: a hook that fails in the frame a live script passed fails
     try testing.expect(std.mem.indexOf(u8, hc.agent.message(), "tick hook of game failed: Probe") != null);
     // The script is over (reported at the frame's end) and nothing holds the run: the next failure ends it.
     try testing.expectError(error.Probe, loop.tickN(1));
+}
+
+const Tuned = struct {
+    pub const config: engine.Config = .{ .title = "tuned", .hz = 30 };
+    pub const World = struct { steps: u32 = 0 };
+    var settings: struct { speed: f32 = 1 } = .{};
+    var registered: bool = false;
+
+    pub fn start(_: *World, ctx: *engine.Ctx) !void {
+        try host.tune.register(&ctx.get(engine.devtools).?.dev, "tuned", &settings);
+        registered = true;
+    }
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        world.steps += 1;
+    }
+};
+
+test "engine devtools: headless keeps the registry for register and attaches nothing" {
+    Tuned.registered = false;
+    var h = try engine.headless(Tuned, testing.allocator, .{});
+    defer h.deinit();
+    try h.tick(5);
+    try testing.expect(Tuned.registered);
+    try testing.expectEqual(@as(u32, 5), h.world().steps);
+    const dev = &h.loop.core.context().get(engine.devtools).?.dev;
+    if (host.devtools.enabled) {
+        try testing.expect(dev.agent == null);
+        try testing.expect(dev.panel == null);
+        try testing.expect(dev.override_storage == null);
+        try testing.expect(dev.registry.count > 0);
+    }
 }

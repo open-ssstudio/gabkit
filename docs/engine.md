@@ -135,7 +135,7 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 | `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before, up to 8, and registers it with agent control (the top first); `detach(ctx, &screen)`. The texture table and the screen must outlive their attachment (detach before freeing them) |
 | `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).?.open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
-| `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches. Empty without `-Dagent-control` |
+| `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches. Empty without `-Dagent-control`. Inert headless (`engine.headless`): the registry is made so `register` works and tunables can be read, and nothing attaches (no panel, overrides file, console or agent bridge), so a game needs no headless guard |
 | `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) |
 | `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over everything |
 
@@ -149,7 +149,7 @@ control, dev tools time controls and the profiler frames all stay in `app.zig`; 
 ## Frame
 
 `Frame` is what `draw` fills, in storage the Loop allocates at setup (never in a frame) and binds before any `draw`
-hook, so plugin order does not matter and `render` can be replaced. Fields: `f.ctx`, `f.alpha`, `f.size` (drawable
+hook, so plugin order does not matter and `render` can be replaced. Fields: `f.ctx`, `f.alpha`, `f.dt`, `f.size` (drawable
 pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExceeded` when full and log one warning at
 80%:
 
@@ -163,7 +163,14 @@ pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExcee
 
 On screen the order is `below`, `layers`, `screens`, `above`; `f.display()` composes it into the `gpu.Frame` the drawer
 takes (always as `layers`, so it carries the paint table, textures and effects), and `f.text` is the shared glyph atlas.
-`f.get(Plugin)` is `ctx.get(Plugin).?`. Capacities are the game's: `pub const frame_capacity: engine.FrameCapacity = .{ .world =
+`f.get(Plugin)` is `ctx.get(Plugin).?`.
+
+`f.dt` is the real time in seconds since the previous drawn frame, for UI animation and other presentation work (a game need
+not read `SDL_GetTicksNS`). It is never for game rules: those use `ctx.dt`, the fixed step, so replays and rewinds stay
+deterministic. It is 0 on the first frame and after a suspend or a minimised stretch, capped at `host.app.max_frame_dt`
+(0.25 s) after a stall, not scaled by `gk-ctl` time controls (it keeps running while the game is paused), and the fixed step
+under `--gk-fixed-step` or a script, so a scripted run sees the same value on any machine. Headless runs draw no frames
+(`engine.headless` has no frame call); a frame built without a host gets 0, and the loop-level tests pass any `dt` they like. Capacities are the game's: `pub const frame_capacity: engine.FrameCapacity = .{ .world =
 8192, .overlay = 4096, .layers = 16, .screens = 8, .effects = 4 }`. Using `draw` for anything but filling the frame is
 a mistake: the World is const.
 

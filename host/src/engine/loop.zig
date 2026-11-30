@@ -227,7 +227,7 @@ pub fn Loop(comptime Game: type) type {
         /// One frame. While a failure is held the `frame` hooks and the game's `frame` are skipped, but `draw`
         /// (on the const World), `present` and the overlays still run, so the window, shots and the profiler work.
         /// A draw hook that fails leaves out whatever it pushed.
-        pub fn frameOnce(self: *Self, size: [2]f32, alpha: f32) !void {
+        pub fn frameOnce(self: *Self, size: [2]f32, alpha: f32, dt: f32) !void {
             const app = &self.app;
             var ctx = self.core.context();
             ctx.alpha = alpha;
@@ -243,7 +243,7 @@ pub fn Loop(comptime Game: type) type {
                 defer zone.end();
                 try app.check(.frame, "game", Game.frame(self.core.world, &ctx));
             }
-            var f = self.storage.frame(&ctx, alpha, size);
+            var f = self.storage.frame(&ctx, alpha, size, dt);
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.draw orelse continue;
                 if (failedHere(app, .draw, entry.id)) continue;
@@ -315,7 +315,7 @@ pub fn Loop(comptime Game: type) type {
 
         pub fn frame(self: *Self, hc: *host.app.Context, alpha: f32) !void {
             self.syncHold(hc);
-            try self.frameOnce(hc.metrics.pixels, alpha);
+            try self.frameOnce(hc.metrics.pixels, alpha, hc.frame_dt);
         }
 
         pub fn event(self: *Self, hc: *host.app.Context, ev: Event) !void {

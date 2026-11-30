@@ -67,7 +67,8 @@ pub const assets = struct {
 
 /// The dev tools (settings registry, overlay, console, overrides file). `start` makes the registry, so a game's
 /// `start` registers its settings (`host.tune.register(&ctx.get(engine.devtools).?.dev, ...)`) and `ready` attaches.
-/// Without `-Dagent-control` the plugin is empty.
+/// Without `-Dagent-control` the plugin is empty; headless (no window) it only keeps the registry, so registering
+/// settings works and nothing attaches.
 pub const devtools = struct {
     pub const name = "devtools";
     pub const transient = true;
@@ -78,7 +79,6 @@ pub const devtools = struct {
 
     pub fn start(s: *State, ctx: *Ctx) !void {
         if (!host.devtools.enabled) return;
-        if (hostOf(ctx) == null) return;
         try s.dev.init(appOf(ctx).gpa, .{});
         s.initialised = true;
     }

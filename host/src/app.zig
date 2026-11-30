@@ -270,6 +270,9 @@ const Pointer = union(enum) {
 /// What produced a pointer event.
 pub const PointerDevice = enum { mouse, touch };
 
+/// The longest `Context.frame_dt` a frame reports, in seconds: a stall or a pause must not jump presentation animation.
+pub const max_frame_dt: f32 = 0.25;
+
 pub const Context = struct {
     window: *sdl.SDL_Window,
     device: host.gpu.Device,
@@ -283,6 +286,10 @@ pub const Context = struct {
     /// finger or a scripted touch is `.touch`; the touch pseudo mouse SDL adds is dropped, so a mouse event is a mouse.
     pointer_device: PointerDevice = .mouse,
     stop: bool = false,
+    /// Real seconds since the previous frame (`engine.Frame.dt`), set before the frame callback: 0 on the first frame and
+    /// after a suspend, at most `max_frame_dt`, the fixed step under a fixed-step agent run. Not the tick `dt`.
+    frame_dt: f32 = 0,
+    last_frame_ns: ?u64 = null,
     /// On-screen keyboard height in drawable pixels from the window bottom; 0 when hidden and on desktop.
     keyboard_inset: f32 = 0,
     /// Set by `startTextWith`: editing keys arrive as `.key`. Plain `startText` leaves them raw.
@@ -659,6 +666,7 @@ pub fn Callbacks(comptime Game: type) type {
             const ctx = &state.ctx;
             if (life.suspended) {
                 state.clock.reset();
+                ctx.last_frame_ns = null;
                 try cancelPointer(state);
                 try deliverGame(state, .background);
             }
@@ -688,6 +696,7 @@ pub fn Callbacks(comptime Game: type) type {
                 }
                 // Desktop callbacks may keep running when the platform has no blocking pump.
                 sdl.SDL_Delay(16);
+                ctx.last_frame_ns = null;
                 return;
             }
             if (ctx.stop) return;
@@ -766,6 +775,8 @@ pub fn Callbacks(comptime Game: type) type {
                 // GPU creation and submits are only legal at the drawer's frame boundary: `Drawer.present` closes this window.
                 host.gpu.Guard.compose_open = true;
                 defer host.gpu.Guard.compose_open = false;
+            ctx.frame_dt = frameDt(if (fixed != null) dt else null, ctx.last_frame_ns, now);
+            ctx.last_frame_ns = now;
                 try state.game.frame(ctx, alpha);
             }
             if (ctx.agent.on) {
@@ -1180,6 +1191,22 @@ pub fn Callbacks(comptime Game: type) type {
 
 fn mousePosition(m: Metrics, x: f32, y: f32) input.Vec2 {
     return .{ .x = x * m.pixels[0] / m.window[0], .y = y * m.pixels[1] / m.window[1] };
+}
+
+/// `Context.frame_dt`: the fixed step when there is one, else the real time since `last` (null: no earlier frame, 0), capped.
+fn frameDt(fixed_step: ?f32, last: ?u64, now: u64) f32 {
+    if (fixed_step) |step| return step;
+    const earlier = last orelse return 0;
+    return @min(seconds(now -| earlier), max_frame_dt);
+}
+
+test "frame dt: 0 on the first frame, real time after, capped after a stall, the fixed step when fixed" {
+    const ms = std.time.ns_per_ms;
+    try std.testing.expectEqual(@as(f32, 0), frameDt(null, null, 5000 * ms));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.016), frameDt(null, 1000 * ms, 1016 * ms), 1e-6);
+    try std.testing.expectEqual(max_frame_dt, frameDt(null, 1000 * ms, 9000 * ms));
+    try std.testing.expectEqual(@as(f32, 0), frameDt(null, 2000 * ms, 1000 * ms));
+    try std.testing.expectEqual(@as(f32, 0.5), frameDt(0.5, 1000 * ms, 9000 * ms));
 }
 
 fn seconds(ns: u64) f32 {
