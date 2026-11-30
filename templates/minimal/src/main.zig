@@ -28,7 +28,7 @@ const Game = struct {
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
         const len = try host.assets.readInto("hello.txt", &game.message);
-        const a = std.heap.c_allocator;
+        const a = ctx.gpa;
         game.drawer = try gpu.Drawer.init(a, ctx.device, .{});
         errdefer game.drawer.deinit();
         game.text = try host.text.Engine.init(a, .failing, .{});
