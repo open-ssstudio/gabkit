@@ -7,6 +7,7 @@
 //! for `FixedString` and `table{row}` / `list{row}` for the containers. Capacity and layout are not part of it.
 
 const std = @import("std");
+const gk_foundation = @import("gk_foundation");
 const gk_hash = @import("gk_hash");
 const FixedString = @import("gk_collections").FixedString;
 
@@ -95,54 +96,59 @@ fn validName(comptime name: []const u8) bool {
     return true;
 }
 
-fn check(comptime T: type, comptime path: []const u8, comptime in_row: bool) void {
-    @setEvalBranchQuota(1_000_000);
-    switch (@typeInfo(T)) {
-        .bool => {},
-        .int => |i| if (i.bits == 0 or i.bits > 64) @compileError(path ++ ": integers must be 1 to 64 bits, found " ++ @typeName(T)),
-        .float => if (T != f16 and T != f32 and T != f64) @compileError(path ++ ": unsupported float " ++ @typeName(T)),
-        .@"enum" => |e| {
-            if (@typeInfo(e.tag_type).int.bits > 64) @compileError(path ++ ": enum tag wider than 64 bits");
-            for (e.field_names) |name| if (!validName(name)) @compileError(path ++ "." ++ name ++ ": variant names must be letters, digits and underscores");
-        },
-        .vector => |v| switch (@typeInfo(v.child)) {
-            .int, .float, .bool => check(v.child, path ++ "[]", in_row),
-            else => @compileError(path ++ ": unsupported vector element " ++ @typeName(v.child)),
-        },
-        .array => |a| check(a.child, path ++ "[]", in_row),
-        .optional => |o| check(o.child, path ++ ".?", in_row),
-        .@"struct" => |s| {
-            if (isContainer(T)) {
-                if (in_row) @compileError(path ++ ": a table row cannot hold a container");
-                check(T.Item, path ++ "." ++ shortName(@typeName(T.Item)), true);
-                return;
+/// The World's policy for `gk_foundation.plain.walk`: the plain-data rule plus integer and float widths, names, tagged
+/// exhaustive unions, vectors, containers (never inside a table row) and text types.
+fn Rules(comptime in_row: bool) type {
+    return struct {
+        pub const optional_path = ".?";
+        pub const skip_comptime = true;
+
+        /// True when `T` is fully validated here (the walk must not look inside): vectors, containers and text.
+        pub fn own(comptime T: type, comptime path: []const u8) bool {
+            switch (@typeInfo(T)) {
+                .void => @compileError(path ++ ": " ++ @typeName(T) ++ " is not plain data"), // only a union variant may be void
+                .int => |i| if (i.bits == 0 or i.bits > 64) @compileError(path ++ ": integers must be 1 to 64 bits, found " ++ @typeName(T)),
+                .float => if (T != f16 and T != f32 and T != f64) @compileError(path ++ ": unsupported float " ++ @typeName(T)),
+                .@"enum" => |e| {
+                    if (@typeInfo(e.tag_type).int.bits > 64) @compileError(path ++ ": enum tag wider than 64 bits");
+                    for (e.field_names) |name| if (!validName(name)) @compileError(path ++ "." ++ name ++ ": variant names must be letters, digits and underscores");
+                },
+                .vector => |v| {
+                    switch (@typeInfo(v.child)) {
+                        .int, .float, .bool => gk_foundation.plain.walk(v.child, path ++ "[]", @This()),
+                        else => @compileError(path ++ ": unsupported vector element " ++ @typeName(v.child)),
+                    }
+                    return true;
+                },
+                .@"struct" => {
+                    if (isContainer(T)) {
+                        if (in_row) @compileError(path ++ ": a table row cannot hold a container");
+                        gk_foundation.plain.walk(T.Item, path ++ "." ++ shortName(@typeName(T.Item)), Rules(true));
+                        return true;
+                    }
+                    return isText(T);
+                },
+                .@"union" => |u| {
+                    if (u.tag_type == null) @compileError(path ++ ": untagged union " ++ @typeName(T));
+                    // An unnamed tag value would select no variant: the tag must name exactly the variants.
+                    if (@typeInfo(u.tag_type.?).@"enum".mode != .exhaustive) @compileError(path ++ ": union tag must be exhaustive, found non-exhaustive " ++ @typeName(u.tag_type.?));
+                },
+                else => {},
             }
-            if (isText(T)) return;
-            for (s.field_names, s.field_types, s.field_attrs) |name, FT, attr| {
-                if (attr.@"comptime") continue;
-                if (!validName(name)) @compileError(path ++ "." ++ name ++ ": field names must be letters, digits and underscores");
-                if (attr.default_value_ptr == null) @compileError(path ++ "." ++ name ++ ": missing default value (" ++ @typeName(FT) ++ ")");
-                check(FT, path ++ "." ++ name, in_row);
-            }
-        },
-        .@"union" => |u| {
-            if (u.tag_type == null) @compileError(path ++ ": untagged union " ++ @typeName(T));
-            // An unnamed tag value would select no variant: the tag must name exactly the variants.
-            if (@typeInfo(u.tag_type.?).@"enum".mode != .exhaustive) @compileError(path ++ ": union tag must be exhaustive, found non-exhaustive " ++ @typeName(u.tag_type.?));
-            for (u.field_names, u.field_types) |name, FT| {
-                if (!validName(name)) @compileError(path ++ "." ++ name ++ ": variant names must be letters, digits and underscores");
-                if (FT != void) check(FT, path ++ "." ++ name, in_row); // a void variant carries no payload
-            }
-        },
-        else => @compileError(path ++ ": " ++ @typeName(T) ++ " is not plain data"),
-    }
+            return false;
+        }
+
+        pub fn member(comptime path: []const u8, comptime name: []const u8, comptime variant: bool) void {
+            if (!validName(name)) @compileError(path ++ "." ++ name ++ (if (variant) ": variant names" else ": field names") ++ " must be letters, digits and underscores");
+        }
+    };
 }
 
 /// Compile error naming the path of the first field that breaks the plain-data contract or lacks a default.
 pub fn validate(comptime World: type) void {
     comptime {
         if (@typeInfo(World) != .@"struct") @compileError("World must be a struct, found " ++ @typeName(World));
-        check(World, shortName(@typeName(World)), false);
+        gk_foundation.plain.walk(World, shortName(@typeName(World)), Rules(false));
     }
 }
 
@@ -150,7 +156,7 @@ pub fn validate(comptime World: type) void {
 pub fn validateRow(comptime T: type) void {
     comptime {
         if (@typeInfo(T) != .@"struct" or @typeInfo(T).@"struct".layout == .@"packed") @compileError("a table row must be a plain struct, found " ++ @typeName(T));
-        check(T, shortName(@typeName(T)), true);
+        gk_foundation.plain.walk(T, shortName(@typeName(T)), Rules(true));
     }
 }
 
