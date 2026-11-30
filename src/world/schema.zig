@@ -84,10 +84,10 @@ pub const Parser = struct {
 
     fn intNode(p: *Parser, start: usize, name: []const u8) ParseError!*Node {
         const bits = std.fmt.parseInt(u16, name[1..], 10) catch return error.BadImage;
-        if (bits == 0 or bits > 64 or bits % 8 != 0) return error.BadImage;
+        if (bits == 0 or bits > 64) return error.BadImage;
         const n = try p.make(.int, start);
         n.signed = name[0] == 'i';
-        n.bits = bits;
+        n.bits = (bits + 7) / 8 * 8; // the wire width
         return n;
     }
 
@@ -137,7 +137,7 @@ pub const Parser = struct {
             n.bits = std.fmt.parseInt(u16, name[1..], 10) catch unreachable;
             return n;
         }
-        if (name[0] == 'u' or name[0] == 'i') return p.intNode(start, name);
+        if ((name[0] == 'u' or name[0] == 'i') and !std.mem.eql(u8, name, "union")) return p.intNode(start, name);
         if (std.mem.eql(u8, name, "text")) {
             try p.eat('(');
             const cap = try p.number();

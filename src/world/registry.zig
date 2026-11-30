@@ -25,15 +25,20 @@ pub fn isId(comptime T: type) bool {
 
 pub fn isText(comptime T: type) bool {
     if (@typeInfo(T) != .@"struct" or isContainer(T)) return false;
-    if (!@hasDecl(T, "capacity") or @TypeOf(T.capacity) != comptime_int) return false;
+    if (!@hasDecl(T, "capacity") or @TypeOf(T.capacity) != usize) return false;
     return T == FixedString(T.capacity);
 }
 
 pub fn isFlags(comptime T: type) bool {
     const info = @typeInfo(T);
     if (info != .@"struct" or info.@"struct".layout != .@"packed") return false;
-    for (info.@"struct".field_types) |FT| if (FT != bool) return false;
-    return info.@"struct".field_names.len > 0;
+    var named = false;
+    for (info.@"struct".field_names, info.@"struct".field_types) |name, FT| {
+        if (name[0] == '_') continue; // padding
+        if (FT != bool) return false;
+        named = true;
+    }
+    return named;
 }
 
 pub fn tagOf(comptime T: type) Tag {
