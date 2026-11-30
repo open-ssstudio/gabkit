@@ -165,9 +165,15 @@ pub const System = struct {
     /// Re-entrancy guard of the public calls that mutate or read the pools.
     fn reentered(s: *const System, comptime what: []const u8) bool {
         if (!s.in_hook) return false;
-        if (builtin.mode == .debug) @panic("particles: a hook called System." ++ what ++ "; hooks must not call into the System");
+        const release_path = comptime builtin.mode != .debug;
+        if (!release_path and !(builtin.is_test and test_release_reentry))
+            @panic("particles: a hook called System." ++ what ++ "; hooks must not call into the System");
         return true;
     }
+
+    /// Tests only: a debug build takes the release path of the re-entrancy guard (the call is ignored), so the debug suite
+    /// covers what a release build does.
+    pub var test_release_reentry: bool = false;
 
     pub fn init(gpa: Allocator, o: Options) Allocator.Error!System {
         var s: System = .{ .gpa = gpa, .rng = Rng.init(o.seed), .sprites = o.sprites, .max_emitters = o.max_emitters };

@@ -1516,7 +1516,10 @@ artifacts did not change.
   loading screen (a frame boundary, outside `Game.frame`; it fails with `error.ParticleMaterialsPreparedWhileComposing`
   inside the compose window; idempotent; a no-op on a headless drawer) so the first such frame compiles nothing. Once
   they are built, every later `registerMaterial`, `pipelinesForFormat` and `warm` keeps building them for the new
-  material or format. `gpu_counters.pipelines_created` counts the pipelines the drawer's sets create, which is what the tests
+  material or format. If the GPU refuses them at that first frame boundary, the drawer logs once, stops retrying and draws
+  particle layers with the default shader (like the RGBA8 fallback of a refused HDR set); a later successful
+  `prepareParticleMaterials` builds them and turns the materials back on. `prepareParticleMaterials` itself returns the error.
+  `gpu_counters.pipelines_created` counts the pipelines the drawer's sets create, which is what the tests
   use to show that an unused feature builds nothing.
 - **Errors and limits.** Alpha-family blends only: another blend fails with `error.UnsupportedSpriteBlend`, as for any
   particle layer; an unregistered id, or a straight blend on a custom material without a straight variant, fails with

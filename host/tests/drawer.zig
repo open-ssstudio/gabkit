@@ -3864,6 +3864,48 @@ test "prepareParticleMaterials builds them at a frame boundary, refuses inside t
     try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
 }
 
+test "a refused lazy particle-material build is logged once, not retried, and the layer draws with the default shader" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const violations = gpu.gpu_counters.violations;
+    var drawer = try particleMaterialRig(device);
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    const red: gpu.Material = .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 1);
+    var plain: [target_pixels]u8 = undefined;
+    try drawMaterialParticles(&drawer, target, sheet, .{});
+    try target.readRgba(&plain);
+    var drawn: [target_pixels]u8 = undefined;
+
+    pipeline.test_fail_format = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    defer pipeline.test_fail_format = null;
+    // The first frame with a particle material tries the build, which fails: the frame still draws, with the default shader.
+    try drawMaterialParticles(&drawer, target, sheet, red);
+    try target.readRgba(&drawn);
+    try std.testing.expect(!drawer.material_particles_ready);
+    try std.testing.expect(drawer.material_particles_failed);
+    try std.testing.expectEqualSlices(u8, &plain, &drawn);
+    // Later frames do not retry: no pipeline is created, even once the failure is gone.
+    pipeline.test_fail_format = null;
+    const latched = gpu.gpu_counters.pipelines_created;
+    try drawMaterialParticles(&drawer, target, sheet, red);
+    try std.testing.expectEqual(latched, gpu.gpu_counters.pipelines_created);
+    try std.testing.expect(!drawer.material_particles_ready);
+
+    // An explicit prepare builds them and turns the materials back on.
+    try drawer.prepareParticleMaterials();
+    try std.testing.expect(drawer.material_particles_ready and !drawer.material_particles_failed);
+    try drawMaterialParticles(&drawer, target, sheet, red);
+    try target.readRgba(&drawn);
+    try std.testing.expect(!std.mem.eql(u8, &plain, &drawn));
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+}
+
 const CheckerParams = extern struct { a: [4]f32, b: [4]f32, cell: [4]f32 };
 
 test "a custom material shader built through shaders.sh draws on both paths" {

@@ -1508,6 +1508,9 @@ pub const Drawer = struct {
     /// particle layer that has a non-default material, or by `prepareParticleMaterials`; from then on every later material and
     /// format gets them at creation.
     material_particles_ready: bool = false,
+    /// The lazy build of the particle-layer material pipelines failed (logged once): later frames do not retry it and draw
+    /// particle layers with the default shader. A successful `prepareParticleMaterials` clears it.
+    material_particles_failed: bool = false,
     /// The 3D state: meshes, pipelines (built when a `scene3d` layer first appears), depth targets, the frame's scenes.
     scene: s3.State = undefined,
     /// UI 3D views already given a pass this frame.
@@ -1750,7 +1753,7 @@ pub const Drawer = struct {
         if (options.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
         // A boot frame with a masked UI layer builds the mask pipelines here, off the first real frame.
         if (options.frame) |boot| try drawer.ensureMasks(boot);
-        if (options.frame) |boot| try drawer.ensureParticleMaterials(boot);
+        if (options.frame) |boot| drawer.ensureParticleMaterials(boot);
         _ = try drawer.pipelinesForFormat(format);
         drawer.refreshComposites();
         drawer.refreshFrameEffects();
@@ -3858,7 +3861,8 @@ pub const Drawer = struct {
 
     fn particleLayer(drawer: *Drawer, layer: ParticleLayer, sample: batch.Sample) !void {
         const base = try drawer.reserveInstances(layer, &drawer.particle_count) orelse return;
-        if (layer.material.id != .default) {
+        // After a failed lazy build (`ensureParticleMaterials`) the layer draws with the default particle shader.
+        if (layer.material.id != .default and !drawer.material_particles_failed) {
             try drawer.useMaterial(&layer.material, layer.blend, true);
             drawer.last_material = null;
         }
@@ -4335,7 +4339,7 @@ pub const Drawer = struct {
             try drawer.queueFrameText(frame.text);
             if (drawer.device.handle != target.device.handle) return error.WrongDevice;
             try drawer.ensureMasks(frame);
-            try drawer.ensureParticleMaterials(frame);
+            drawer.ensureParticleMaterials(frame);
             try drawer.ensureScene3d(frame, null);
             break :blk Profile.mark(prof, .setup, .prepare, start);
         };
@@ -4357,7 +4361,7 @@ pub const Drawer = struct {
             const start = Profile.begin(prof, .setup);
             try drawer.queueFrameText(frame.text);
             try drawer.ensureMasks(frame);
-            try drawer.ensureParticleMaterials(frame);
+            drawer.ensureParticleMaterials(frame);
             const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
             drawer.refreshComposites();
             drawer.refreshFrameEffects();
@@ -4686,10 +4690,14 @@ pub const Drawer = struct {
     /// Builds the particle-layer material pipelines (`ParticleLayer.material`) at the first frame boundary whose frame has a
     /// particle layer with a non-default material, in every pipeline set the drawer has; later sets and materials get them at
     /// creation. Never mid-frame: this runs at the top of `render`, `present` and `warm`, under `Boundary`. A game that draws
-    /// materials on particle layers calls `prepareParticleMaterials` at a loading screen instead.
-    fn ensureParticleMaterials(drawer: *Drawer, frame: Frame) !void {
-        if (drawer.headless or drawer.material_particles_ready or !frame.hasMaterialParticles()) return;
-        try drawer.buildParticleMaterials();
+    /// materials on particle layers calls `prepareParticleMaterials` at a loading screen instead. It cannot fail the frame: if
+    /// the GPU refuses the pipelines, the drawer logs once, stops retrying and draws particle layers with the default shader.
+    fn ensureParticleMaterials(drawer: *Drawer, frame: Frame) void {
+        if (drawer.headless or drawer.material_particles_ready or drawer.material_particles_failed or !frame.hasMaterialParticles()) return;
+        drawer.buildParticleMaterials() catch |err| {
+            drawer.material_particles_failed = true;
+            materialFailure("particle-layer material pipelines could not be built ({s}); particle layers draw with the default shader", .{@errorName(err)});
+        };
     }
 
     /// Builds the particle-layer material pipelines now, for every material registered so far and, from then on, every later one,
@@ -4712,6 +4720,7 @@ pub const Drawer = struct {
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
             try drawer.swapchain_pipelines.initMaterialParticles(drawer.device, drawer.swapchain_format, &drawer.materials);
         drawer.material_particles_ready = true;
+        drawer.material_particles_failed = false;
     }
 
     /// Builds the soft-mask pipelines and the dummy array texture at the first frame boundary with a masked UI layer, in
