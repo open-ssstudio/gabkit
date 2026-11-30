@@ -176,14 +176,15 @@ vendor or fork GabKit code into a game.
 
 ## Dev loop
 
-- A desktop game's `build.zig` calls `host.addGame` (`host/build.zig`), which gives two fixed profiles: **dev** (Debug, Zig's
+- A desktop game's `build.zig` calls `host.addGame` (`host/build.zig`; `.create_game` returns the game module per profile, like `addAndroidApk`), which gives two fixed profiles: **dev** (Debug, Zig's
   own x86_64 backend on Linux, dev tools and agent control on) and **release** (LLVM ReleaseSafe, nothing dev-only).
   Never pick a profile with a per-command flag; `zig build release` builds the release profile.
 - **One watcher per worktree:** run `zig build dev` once, in the background. It rebuilds on save, relaunches the game after
   each successful build (the old game keeps running after a failed one) and writes `.gk-dev/status.zon`:
-  `.{ .build, .ok, .errors = .{ .{ .file, .line, .column, .message } }, .bin }`.
-- **Your compile check is the next `.build` number** in that file: edit, wait for the number to increase, read `.ok` and
-  `.errors`. Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from nothing when an
+  `.{ .build, .ok, .errors = .{ .{ .file, .line, .column, .message } }, .bin, .finished }` (`.finished` is wall-clock ns).
+- **Your compile check is a build finished after your last save:** the watcher cannot see a build start, so after a batch of
+  edits wait for `.finished` later than the last save, then until `.build` stays unchanged for about a second (a build in
+  flight when you saved may have missed the edit and Zig rebuilds right after), then read `.ok` and `.errors`. Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from nothing when an
   incremental build looks wrong; arguments after a second `--` go to the game. Stop the watcher by PID when you finish.
   Details: `docs/dev-loop.md`.
 
