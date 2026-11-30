@@ -2344,9 +2344,10 @@ simple polygons. Sprite lights would need their own shader and row mapping. Norm
 three-light approximation.
 
 Each row is keyed by the accepted occluder geometry and material flags plus that point's world position and
-radius. `accept` rasterizes changed rows before swapchain acquire, and `preLight` uploads only contiguous runs of
-dirty, populated rows with the fenced scratch transfer. A static scene uploads **0 B/frame** once warm. The atlas
-uses 65,536 GPU bytes, with up to 2,048 transfer bytes per changed, populated row and 196,608 B reserved across
+radius. `accept` rasterizes changed rows before swapchain acquire, and `preLight` uploads the span from the lowest
+to the highest dirty, populated row in one copy with the fenced scratch transfer; clean rows inside the span are
+rewritten from their CPU copy. A static scene uploads **0 B/frame** once warm. The atlas uses 65,536 GPU bytes, with
+2,048 transfer bytes per row in the span (at most 65,536 B and one copy pass per frame) and 196,608 B reserved across
 three transfer slots. The module adds zero render passes and at most one draw when a batch spans the row budget.
 
 Lavapipe (llvmpipe, LLVM 22.1.8), `lighting-demo` at 640 × 384 with five boxes and a 320 × 192 medium light
