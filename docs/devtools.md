@@ -64,46 +64,63 @@ live-control framing. The number of rows that fit depends on the encoded paths a
 `get`, `reset`, `save` and `help` are reserved, as are `tune.set`, `tune.reset` and `tune.save`; registering one is a
 compile error.
 
-## Shell and console drawer
+## Shell and floating windows
 
-The dev tools draw as an editor shell and a separate console drawer. Both render into one window-sized transparent
-target that the host composites over the game, so the game's own text engine and UI are unaffected.
+The dev tools draw as a thin shell (menu bar, toolbar, status bar) and four floating windows: **Tunables**,
+**Profiler**, **World** and **Console**. Each window is an instance of GabKit UI's `Window` control (see
+[ui-stack.md](ui-stack.md#window-floating-windows)): a title bar with the title, a collapse button and a close
+button, and a body the dev tools fill. Everything renders into one window-sized transparent target that the host
+composites over the game, so the game's own text engine and UI are unaffected.
 
 | Key | Action |
 |---|---|
-| **F1** | Show or hide the shell: menu bar, toolbar, dock, status bar |
-| **`** (backtick) | Open or close the console drawer, with or without the shell |
-| **Ctrl+S** | Save overrides (while the shell or drawer is visible) |
-| **Ctrl+F** | Focus the Tunables search field |
-| **Esc** | Leave a text field; in the console prompt it closes the drawer |
+| **F1** | Show or hide everything: the strips and every open window |
+| **`** (backtick) | Open or close the Console window; with the shell closed it opens the Console alone over the game |
+| **Ctrl+S** | Save overrides (while the shell or the Console is visible) |
+| **Ctrl+F** | Open and raise the Tunables window and focus its search field |
+| **Esc** | Leave a text field; a Console opened alone over the game closes |
 | **Up/Down**, **Tab** | Console command history and completion |
 | **PageUp/PageDown**, wheel | Scroll the console log |
 
-**Layout** (row height 22 px, UI font 12 px and 11 px, one dark skin with a single blue accent):
+**Windows.** Drag a window by its title bar (it starts after 5 px of movement, so a click does not move it). Resize
+it from any edge or corner (a few pixels each side of the frame line); it keeps a minimum size and stays inside the area
+between the menu bar and the status bar. The collapse button, or a double click on the title bar, folds a window to its
+title bar and unfolds it. The close button closes it; reopen it from the **View** menu. A press anywhere on a window
+raises it and gives it the keyboard focus (a blue line on its title bar). The first-run layout puts Tunables at the right
+(340 px wide, the full height between the strips), the Console along the bottom (35% of the height, beside Tunables
+on a window at least 900 px wide, else under it) and leaves Profiler and World closed. On a narrow or portrait window
+the defaults fit and the windows overlap, the Console in front. Until you move, resize or fold a window the layout
+follows the window size.
 
-- The **menu bar** has File (save, reset all, close), View (tab, dock visibility, dock side, console), Tools (pause,
-  step, speed, capture, clear log) and Help (hotkeys).
-- The **toolbar** has play or pause, step one frame, speed, the quality tier dropdown (Auto, Low, Medium, High), profile
-  capture, save, the console and dock buttons, and the build slot at the right.
-- The **dock** holds the tabs **Tunables**, **Profiler** and **World** (an empty placeholder for the scene hierarchy).
-  Drag a tab to reorder it. The button next to the close button moves the dock to the other side, and its edge is a
-  grip: drag it to resize (300 to 720 px, default 340). Tunables keeps the previous behaviour: search over paths and
-  docs, `*` and a reset button on changed rows, per-group reset, exact entry, colour editors.
+- The **menu bar** has File (save, reset all, close), View (a check per window, Fade idle windows, Window opacity,
+  Reset layout), Tools (pause, step, speed, capture, clear log) and Help (hotkeys). **Window opacity** steps the
+  focused window (every window when none has the focus) through 100, 85, 70 and 55%; **Fade idle windows** dims every
+  window the pointer is not over to 55% of its opacity.
+- The **toolbar** stays a strip: play or pause, step one frame, speed, the quality tier dropdown (Auto, Low, Medium,
+  High), profile capture, save, a button for the Console window, and the build slot at the right.
+- **Tunables** keeps search over paths and docs, `*` and a reset button on changed rows, per-group reset, exact entry
+  and colour editors. **World** is an empty placeholder for the scene hierarchy. **Profiler** needs `-Dprofiler`; it
+  does not open without it.
 - The **status bar** shows frames per second, frame time, CPU and GPU milliseconds and allocations of the latest
   profiler frame (when built with `-Dprofiler`), the last panel message, and the hotkeys. It refreshes four times a
   second.
-- The **console drawer** slides up from the bottom of the window and
-  resizes by dragging its top edge (120 to 900 px, default 260).
+- The **Console** window holds the log and the prompt; see below.
 
-The dock side, dock width, open state, active tab, tab order and drawer height persist in `devtools-layout.json`, next to
-the overrides file (the overrides file itself stays tunables-only). It is written atomically when you stop dragging or
-change a setting, and read once at the first boundary. A saved active tab of Profiler in a build without `-Dprofiler`
-falls back to the first tab.
+**Layout file.** Every window's rectangle, folded state, stacking order, visibility and opacity, the idle fade and
+whether you arranged the layout persist in `devtools-windows.json`, next to the overrides file (the overrides file
+itself stays tunables-only). The file is a version-2 JSON object, `{"version":2,"customized":true,"idle_fade":1,
+"windows":[{"name":"tunables","x":620,"y":52,"w":340,"h":566,"collapsed":false,"z":1,"visible":true,"opacity":1},...]}`;
+unknown windows and fields are skipped and out-of-range values clamp to the window. It is written atomically when a
+drag or resize ends or a window opens, closes, folds or comes to the front, and read once at the first boundary. A saved
+Profiler that is open in a build without `-Dprofiler` opens closed. The previous dock's `devtools-layout.json` is
+ignored; delete it.
 
-**The shell draws over the game.** The game is always fullscreen: it never resizes or letterboxes for the toolbar, dock,
-drawer or status bar, which are an overlay drawn after the game's own layers. Pointer presses over the chrome go to the
-shell; a press anywhere else goes to the game and takes keyboard focus out of the shell's fields. F1, the backtick and F3
-stay editor keys whatever has focus.
+**Input rules.** The shell draws over the game, and the game is always fullscreen: it never resizes or letterboxes for
+the strips or the windows. A press goes to the topmost window under the pointer (the whole rectangle, however
+transparent the window is), else to a strip, else to the game. A press on the game blurs the windows and the shell's
+fields. Keyboard events go to the dev UI only while a window holds the focus (or a menu is open); with none focused the
+game keeps its keys, whatever the pointer hovers. The wheel and hover follow the same rectangles. F1, the backtick and
+F3 stay editor keys whatever has focus.
 
 **Quality and build slots.** `dev.onQuality(context, callback)` (the context pointer first, then `fn (@TypeOf(context), u8) void`)
 is called on the host thread when the toolbar's dropdown changes to a different tier (0 Auto, 1 Low, 2 Medium, 3 High);
@@ -128,8 +145,10 @@ the toolbar: `.none` shows "no dev build" (dim), `.building` "build N running", 
 The log is a fixed ring of 256 entries (`logs.Ring`, no allocation after attachment). Each entry has a time (SDL ticks,
 shown as `mm:ss.mmm`), a severity (`info`, `warn`, `error`), a category (`tune`, `cmd`, `agent`, `game`, `engine`,
 `build`) and up to 192 bytes of text. An identical line (same severity, category and text) right after the newest entry
-raises its count (`x3`) instead of adding a row. The drawer's header has severity toggles with counts, a category
-dropdown and a search field (it matches the text and the category name); errors are red and warnings amber.
+raises its count (`x3`) instead of adding a row. The Console's header has severity toggles with counts, a category
+dropdown and a search field (it matches the text and the category name); errors are red and warnings amber. The
+Console window's close button, the backtick or the **Console** entry in the View menu hides it, and Esc in the prompt
+leaves the prompt.
 
 ```zig
 dev.log("loaded level 3");                       // info, category game
@@ -146,7 +165,7 @@ the same entries with the `log` action and query, see [agent control](formats/ag
 
 The host reserves override storage at attachment. It creates the UI surface, text atlas and capacity-sized buffers
 on the first open and reuses them on later opens, so opening, closing and drawing allocate nothing per frame (the
-profiler's allocation counter stays at zero with the shell and the drawer open). The grid recycles the visible
+profiler's allocation counter stays at zero with the shell and the windows open). The grid recycles the visible
 widgets. If creating or updating the surface fails, the host logs the error once and disables the overlay for the rest
 of the run.
 
@@ -213,9 +232,10 @@ via the same `Agent.Spec` as the scene editor. `set` maps to `tune.set`, which a
 .{ .call = .{ .name = "tune.set", .args = "fog.density 0.6" } }
 ```
 
-## Profiler tab
+## Profiler window
 
-Open the **Profiler** tab to view recent frame times. Click a column to pin its frame, or select **Follow latest** to
+Open the **Profiler** window (View menu) to view recent frame times. While another window covers the plotted graph or
+the thread timeline the plot is not drawn, because it draws above the UI layer. Click a column to pin its frame, or select **Follow latest** to
 resume following the newest one. The selected frame shows a per-thread timeline, a table ordered by exclusive zone
 time, render counters, memory allocation activity and the submit-to-fence GPU estimate. Hover a timeline zone for
 its name and duration. Scroll the timeline if there are more lanes than fit.
@@ -244,11 +264,14 @@ The spike threshold controls the line on the chart, **Arm spike** and **Pause on
 
 From `host/`, use `zig build test-devtools` for reflection, overrides, typed commands, registry specs, built-ins and
 the warm allocation check. `zig build horde-devtools -- --check` drives the real app callbacks using a startup file,
-console input and agent commands. It checks saving and hot reload, opens and closes both surfaces, pins a profiler
+console input and agent commands. It checks saving and hot reload, opens and closes both surfaces, drags a window by its
+title bar and resizes it from an edge, folds and unfolds one, closes one with its button and reopens it with Ctrl+F,
+checks that a press inside a semi-transparent window never reaches the game while one beside it does, pins a profiler
 frame, and verifies a 120-frame panel capture with `gk-prof summary`. It writes `artifacts/dt1/panel.png`,
-`console.png` and `profiler.png`, checks that keyboard focus leaves the Tunables search when you press on the game or hide the
-dock, and fails when the profiler's busiest-frame allocation count with the shell or the drawer open exceeds the closed one
-(measured after a 90-frame warm-up, where the game allocates nothing; a missing profiler fails the check).
+`console.png`, `folded.png`, `translucent.png` and `profiler.png`, checks that keyboard focus leaves the Tunables search
+when you press on the game or close the window, and fails when the profiler's busiest-frame allocation count with the
+shell or the windows open (also during the drag and resize) exceeds the closed one (measured after a 90-frame warm-up,
+where the game allocates nothing; a missing profiler fails the check).
 `zig build horde-devtools -- --check --devtools-shots 1920x1080` writes the shell and
-drawer screenshots at that window size to `artifacts/devui` and makes the same allocation check. `zig build horde-devtools-bin`
+window screenshots at that window size to `artifacts/devui` and makes the same allocation check. `zig build horde-devtools-bin`
 installs the Debug executable for `--gk-listen` sessions.

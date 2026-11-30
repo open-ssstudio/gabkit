@@ -1,4 +1,4 @@
-//! The console drawer's rows and filters. The shell owns the nodes' placement; this module owns what the rows show:
+//! The console window's rows and filters. The shell owns the nodes' placement; this module owns what the rows show:
 //! a fixed pool of `LogRow` items bottom-aligned in the log area, filled from the shared `log.Ring` only when the
 //! ring, the filter or the scroll position changed.
 const std = @import("std");
@@ -12,8 +12,8 @@ pub const max_rows = 64;
 pub const row_height = 16;
 pub const header_height = 26;
 pub const bar_height = 28;
-/// The log area starts below the 2 px accent edge and the header.
-pub const log_top = header_height + 4;
+/// The log area starts below the header and a 2 px gap.
+pub const log_top = header_height + 2;
 pub const search_bytes = 64;
 pub const category_items = [_][]const u8{ "All", "tune", "cmd", "agent", "game", "engine", "build" };
 
@@ -36,6 +36,20 @@ const Key = struct {
     rows: usize = 0,
 };
 
+/// What the match count was taken for: counting walks the whole ring, so it reruns only when one of these changed.
+const Counted = struct {
+    revision: u64 = std.math.maxInt(u64),
+    severities: u3 = 0,
+    category: ?log.Category = null,
+    search_len: usize = 0,
+    search: [search_bytes]u8 = undefined,
+
+    fn same(c: *const Counted, other: *const Counted) bool {
+        return c.revision == other.revision and c.severities == other.severities and c.category == other.category and
+            c.search_len == other.search_len and std.mem.eql(u8, c.search[0..c.search_len], other.search[0..other.search_len]);
+    }
+};
+
 pub const Drawer = struct {
     log_area: Id,
     thumb: Id,
@@ -54,20 +68,22 @@ pub const Drawer = struct {
     area_width: f32 = 0,
     matches: usize = 0,
     key: Key = .{},
+    counted: Counted = .{},
     chip_counts: [3]u64 = @splat(std.math.maxInt(u64)),
 
-    pub fn bind(d: *Drawer, screen: *ui.Screen, controls: *kit.Controls) !void {
+    /// `body` is the console window's body node, which holds `Header`, `Log`, `Thumb` and `Bar`.
+    pub fn bind(d: *Drawer, screen: *ui.Screen, controls: *kit.Controls, body: Id) !void {
         const find = struct {
-            fn at(s: *const ui.Screen, path: []const u8) Id {
-                return s.runtime.find(path).?;
+            fn at(s: *const ui.Screen, root: Id, path: []const u8) Id {
+                return s.runtime.findFrom(root, path).?;
             }
         }.at;
         d.* = .{ .log_area = undefined, .thumb = undefined, .chips = undefined, .chip_labels = undefined, .category_id = undefined };
-        d.log_area = find(screen, "Drawer/Log");
-        d.thumb = find(screen, "Drawer/Thumb");
-        d.category_id = find(screen, "Drawer/Header/Category");
+        d.log_area = find(screen, body, "Log");
+        d.thumb = find(screen, body, "Thumb");
+        d.category_id = find(screen, body, "Header/Category");
         inline for (.{ "ChipInfo", "ChipWarn", "ChipError" }, 0..) |name, i| {
-            d.chips[i] = find(screen, "Drawer/Header/" ++ name);
+            d.chips[i] = find(screen, body, "Header/" ++ name);
             d.chip_labels[i] = screen.runtime.findFrom(d.chips[i], "Label").?;
             try screen.node(d.chip_labels[i]).reserveText(16, null);
             try controls.setChecked(d.chips[i], true);
@@ -126,7 +142,7 @@ pub const Drawer = struct {
         return false;
     }
 
-    /// Places the rows for a log area of this size. Call whenever the drawer's size changes.
+    /// Places the rows for a log area of this size. Call whenever the window's body size changes.
     pub fn resize(d: *Drawer, screen: *ui.Screen, width: f32, height: f32) !void {
         const rows: usize = @min(max_rows, @as(usize, @intFromFloat(@max(0, height) / row_height)));
         if (width != d.area_width or height != d.area_height) {
@@ -158,7 +174,11 @@ pub const Drawer = struct {
     /// Rewrites the rows when the ring, the filter, the scroll position or the row count changed.
     pub fn refresh(d: *Drawer, screen: *ui.Screen, ring: *const log.Ring) !void {
         const f = d.filter();
-        d.matches = ring.countMatching(f);
+        var counted: Counted = .{ .revision = ring.revision, .severities = d.severities, .category = d.category, .search_len = d.search_len, .search = d.search };
+        if (!counted.same(&d.counted)) {
+            d.matches = ring.countMatching(f);
+            d.counted = counted;
+        }
         d.offset = @min(d.offset, d.matches -| d.visible_rows);
         const key: Key = .{
             .revision = ring.revision,

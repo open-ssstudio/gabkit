@@ -1269,6 +1269,7 @@ const Window = struct {
     dev: host.devtools.Dev = .{},
     tuning: if (host.devtools.enabled) HordeTuning else void = if (host.devtools.enabled) .{} else {},
     touched: bool = false,
+    presses: u32 = 0,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
         w.* = .{};
@@ -1287,7 +1288,12 @@ const Window = struct {
                 try w.dev.command("dt1.expect_speed", expectSpeed, w, .{});
                 try w.dev.command("dt1.expect_count", expectCount, w, .{});
                 try w.dev.command("dt1.expect_surface", expectSurface, w, .{});
-                try w.dev.command("dt1.tab", showTab, w, .{});
+                try w.dev.command("dt1.window", windowAction, w, .{});
+                try w.dev.command("dt1.expect_open", expectOpen, w, .{});
+                try w.dev.command("dt1.expect_collapsed", expectCollapsed, w, .{});
+                try w.dev.command("dt1.expect_rect", expectRect, w, .{});
+                try w.dev.command("dt1.opacity", setOpacity, w, .{});
+                try w.dev.command("dt1.expect_presses", expectPresses, w, .{});
                 try w.dev.command("dt1.expect_focus", expectFocus, w, .{});
                 try w.dev.command("dt1.fill_log", fillLog, w, .{});
                 try w.dev.command("dt1.allocs", measureAllocs, w, .{});
@@ -1325,17 +1331,64 @@ const Window = struct {
             return error.UnexpectedSurface;
     }
 
-    /// Whether any shell field holds keyboard focus: a hidden dock or a press on the game must clear it.
+    /// Whether any shell field holds keyboard focus: a closed window or a press on the game must clear it.
     fn expectFocus(w: *Window, on: bool) !void {
         const panel = w.dev.panel orelse return error.MissingPanel;
         const focused = panel.search.isFocused() or panel.edit.isFocused() or panel.controls.focused() != null;
         if (focused != on) return error.UnexpectedFocus;
     }
 
-    fn showTab(w: *Window, name: []const u8) !void {
-        const dev = &w.dev;
-        dev.layout.active = std.meta.stringToEnum(host.devtools.dock_layout.Tab, name) orelse return error.UnknownTab;
-        dev.layout_dirty = true;
+    fn windowIndex(w: *Window, name: []const u8) !struct { *@TypeOf(w.dev.panel.?.set), usize } {
+        const panel = w.dev.panel orelse return error.MissingPanel;
+        return .{ &panel.set, panel.set.index(name) orelse return error.UnknownWindow };
+    }
+
+    /// `name` is tunables, profiler, world or console; `action` is open, close, collapse or expand.
+    fn windowAction(w: *Window, name: []const u8, action: []const u8) !void {
+        const set, const i = try windowIndex(w, name);
+        if (std.mem.eql(u8, action, "open")) {
+            set.show(i);
+        } else if (std.mem.eql(u8, action, "close")) {
+            set.hide(i);
+        } else if (std.mem.eql(u8, action, "collapse")) {
+            set.setCollapsed(i, true);
+        } else if (std.mem.eql(u8, action, "expand")) {
+            set.setCollapsed(i, false);
+        } else return error.UnknownAction;
+    }
+
+    fn expectOpen(w: *Window, name: []const u8, on: bool) !void {
+        const set, const i = try windowIndex(w, name);
+        if (set.open(i) != on) return error.UnexpectedWindowOpen;
+    }
+
+    fn expectCollapsed(w: *Window, name: []const u8, on: bool) !void {
+        const set, const i = try windowIndex(w, name);
+        if (set.items[i].state.collapsed != on) return error.UnexpectedWindowCollapse;
+    }
+
+    /// The window's stored rectangle, within a pixel and a half.
+    fn expectRect(w: *Window, name: []const u8, x: f32, y: f32, width: f32, height: f32) !void {
+        const set, const i = try windowIndex(w, name);
+        const r = set.items[i].state.rect;
+        const tolerance = 1.5;
+        if (@abs(r.x - x) > tolerance or @abs(r.y - y) > tolerance or @abs(r.w - width) > tolerance or @abs(r.h - height) > tolerance) {
+            std.debug.print("window {s} is at {d} {d} {d} {d}, expected {d} {d} {d} {d}\n", .{ name, r.x, r.y, r.w, r.h, x, y, width, height });
+            return error.UnexpectedWindowRect;
+        }
+    }
+
+    fn setOpacity(w: *Window, name: []const u8, opacity: f32) !void {
+        const set, const i = try windowIndex(w, name);
+        set.setOpacity(i, opacity);
+    }
+
+    /// Presses that reached the game: one outside every window and strip, none through a window.
+    fn expectPresses(w: *Window, n: u32) !void {
+        if (w.presses != n) {
+            std.debug.print("{d} presses reached the game, expected {d}\n", .{ w.presses, n });
+            return error.UnexpectedPresses;
+        }
     }
 
     /// Mixed severities and categories over a few seconds, for the console screenshots.
@@ -1420,6 +1473,7 @@ const Window = struct {
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
         switch (e) {
             .back => ctx.stop = true,
+            .pointer_down => w.presses += 1,
             .sdl => |ev| {
                 if (ev.type != sdl.SDL_EVENT_KEY_DOWN or ev.key.repeat) return;
                 if (ev.key.key == sdl.SDLK_ESCAPE) ctx.stop = true;
@@ -1474,7 +1528,7 @@ fn devtoolsShots(init: std.process.Init, opts: Options, size: [2]c_int) !void {
     const dir = std.Io.Dir.cwd();
     try dir.createDirPath(init.io, folder);
     try dir.writeFile(init.io, .{ .sub_path = path, .data = "{}\n" });
-    dir.deleteFile(init.io, folder ++ "/devtools-layout.json") catch {};
+    dir.deleteFile(init.io, folder ++ "/devtools-windows.json") catch {};
     var label: [24]u8 = undefined;
     const text = try std.fmt.bufPrint(&label, "{d}x{d}", .{ size[0], size[1] });
     const source = try std.mem.replaceOwned(u8, init.arena.allocator(), @embedFile("horde-devtools/shots.zon"), "@SIZE@", text);
@@ -1503,8 +1557,8 @@ fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
     const dir = std.Io.Dir.cwd();
     try dir.createDirPath(init.io, folder);
     try dir.writeFile(init.io, .{ .sub_path = path, .data = "{\"horde.speed\":0.5}\n" });
-    // A layout saved by the last run (its Profiler tab tap) would hide the Tunables search the check types into.
-    dir.deleteFile(init.io, folder ++ "/devtools-layout.json") catch {};
+    // A layout saved by the last run (its dragged and folded windows) would move what the check taps.
+    dir.deleteFile(init.io, folder ++ "/devtools-windows.json") catch {};
     try dir.writeFile(init.io, .{ .sub_path = script, .data = @embedFile("horde-devtools/check.zon") });
     if (opts.devtools_shots) |size| return devtoolsShots(init, opts, size);
     const args = [_][:0]const u8{ "horde", "--tune-file", path, "--gk-script", script, "--gk-headless", "--gk-out", folder };

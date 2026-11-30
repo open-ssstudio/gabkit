@@ -1,0 +1,1049 @@
+//! Floating windows of GabKit UI. A `Set` owns a fixed list of windows over one canvas: each has a title bar with a
+//! collapse and a close button, drags by the title bar, resizes from all four edges and corners, folds to its title
+//! bar, fades when the pointer is elsewhere, and stacks in z-order with a click raising and focusing it. It sits beside
+//! `panels.zig` (splitters): a splitter divides one container, a window floats over the rest. Docking is planned on the
+//! same control and the same `State`.
+//!
+//! A window is a `EkWindow` instance (`host/tools/editkit/EkWindow.ui.zon`): `Bar` (with `Title`, `CollapseSlot/Collapse`,
+//! `CloseSlot/Close` and `Focus`) over a clipped `Body` that the screen fills through `.mount = "Body"`. The set writes the frame's
+//! position, size, visibility and alpha, the body's content stays with the owner, which reads `bodyRect`. The
+//! title bar buttons are ordinary `Controls` buttons: `press` reports them as parts and the owner forwards the press, then
+//! maps the click back with `partOfNode`.
+//!
+//! Input is the owner's to route: `at` is a rect-limited hit test that returns the topmost window under a point;
+//! `press` raises and focuses it and starts a drag or a resize; `move` and `release` follow it; `cancel` ends it. A
+//! press outside every window blurs, so the keyboard goes back to whatever is behind. Nothing here reads the platform or
+//! the file system: `write` and `parse` turn the states into bytes and the owner stores them.
+//!
+//! Nothing allocates after `init`: the windows live in the owner's slice, a layout file parses into a stack scratch.
+
+const std = @import("std");
+const ui = @import("gk_ui");
+
+pub const Id = ui.host.Id;
+pub const Rect = ui.draw.Rect;
+const Screen = ui.Screen;
+
+/// Canvas pixels of the title bar, the frame line around the window and the button squares; they match the template.
+pub const bar_height: f32 = 24;
+pub const border: f32 = 1;
+pub const button_size: f32 = 18;
+pub const button_gap: f32 = 2;
+pub const button_inset: f32 = 3;
+/// The resize band straddles each edge: this much outside the window and this much inside.
+pub const grip_out: f32 = 3;
+pub const grip_in: f32 = 2;
+/// Canvas pixels a press on the title bar must move before it drags.
+pub const drag_slop: f32 = 5;
+/// Seconds between the two clicks of a title bar double click, which folds or unfolds the window.
+pub const double_click: f32 = 0.35;
+pub const fold_seconds: f32 = 0.14;
+pub const max_windows = 16;
+pub const version = 2;
+const z_limit: u16 = 60000;
+
+/// What a layout file keeps of one window.
+pub const State = struct {
+    rect: Rect = .{ .x = 40, .y = 60, .w = 320, .h = 240 },
+    collapsed: bool = false,
+    z: u16 = 0,
+    visible: bool = true,
+    /// 0 to 1, the window's own transparency; `Set.idle_fade` multiplies it while the pointer is elsewhere.
+    opacity: f32 = 1,
+};
+
+pub const Config = struct {
+    /// Key in the layout file: letters, digits and underscores.
+    name: []const u8,
+    title: []const u8,
+    /// Smallest size, canvas pixels; the height includes the title bar.
+    min_w: f32 = 180,
+    min_h: f32 = 90,
+    resizable: bool = true,
+    /// Whether `Set.idle_fade` applies.
+    fade: bool = true,
+    /// The state `Set.resetLayout` returns to when the owner gives no other.
+    state: State = .{},
+};
+
+/// The frame's parts, found by name under the frame node.
+pub const Binding = struct {
+    frame: Id,
+    title: Id,
+    collapse: Id,
+    collapse_icon: Id,
+    close: Id,
+    focus: Id,
+    body: Id,
+
+    pub fn find(screen: *const Screen, frame: Id) ?Binding {
+        const rt = &screen.runtime;
+        return .{
+            .frame = frame,
+            .title = rt.findFrom(frame, "Bar/Title") orelse return null,
+            .collapse = rt.findFrom(frame, "Bar/CollapseSlot/Collapse") orelse return null,
+            .collapse_icon = rt.findFrom(frame, "Bar/CollapseSlot/Collapse/Icon") orelse return null,
+            .close = rt.findFrom(frame, "Bar/CloseSlot/Close") orelse return null,
+            .focus = rt.findFrom(frame, "Bar/Focus") orelse return null,
+            .body = rt.findFrom(frame, "Body") orelse return null,
+        };
+    }
+};
+
+/// Icon-atlas cells of the collapse button: a chevron down while the window is open, right while it is folded.
+const chevron_down: [4]u32 = .{ 112, 0, 16, 16 };
+const chevron_right: [4]u32 = .{ 96, 0, 16, 16 };
+
+const Applied = struct {
+    rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    alpha: u8 = 255,
+    visible: bool = false,
+    focused: bool = false,
+    collapsed: bool = false,
+    body: bool = true,
+};
+
+pub const Window = struct {
+    name: []const u8,
+    title: []const u8,
+    min_w: f32,
+    min_h: f32,
+    resizable: bool,
+    fade: bool,
+    state: State,
+    defaults: State,
+    /// 0 open to 1 folded, eased toward the goal by `Set.step`.
+    fold: f32 = 0,
+    /// The owner keeps the window out of sight without closing it (its shell is hidden): not persisted.
+    suppressed: bool = false,
+    binding: ?Binding = null,
+    applied: Applied = .{},
+    applied_valid: bool = false,
+};
+
+pub const Part = enum { body, title, collapse, close, edge };
+
+pub const Edge = packed struct(u4) {
+    left: bool = false,
+    right: bool = false,
+    top: bool = false,
+    bottom: bool = false,
+
+    fn any(e: Edge) bool {
+        return @as(u4, @bitCast(e)) != 0;
+    }
+};
+
+pub const Hit = struct {
+    window: usize,
+    part: Part,
+    /// Which edges or corner the press grabs, for `.edge`.
+    edge: Edge = .{},
+};
+
+const Drag = union(enum) {
+    none,
+    title: struct { window: usize, x: f32, y: f32, grab_x: f32, grab_y: f32, moving: bool },
+    resize: struct { window: usize, edge: Edge, start: Rect, x: f32, y: f32 },
+};
+
+fn ease(t: f32) f32 {
+    return t * t * (3 - 2 * t);
+}
+
+fn inside(r: Rect, x: f32, y: f32) bool {
+    return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
+}
+
+pub const Set = struct {
+    items: []Window,
+    /// The area windows live in; set it from the canvas, less any strips the owner keeps for itself.
+    bounds: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// Opacity factor of the windows with `fade` while the pointer is not over them; 1 turns the fade off.
+    idle_fade: f32 = 1,
+    focused: ?usize = null,
+    hovered: ?usize = null,
+    /// The user moved, resized or folded a window: the owner stops recomputing its default layout.
+    customized: bool = false,
+    /// The persisted layout changed since the owner last cleared this; a drag in progress should delay the save.
+    dirty: bool = false,
+    drag: Drag = .none,
+    clock: f32 = 0,
+    last_click_window: ?usize = null,
+    last_click: f32 = -10,
+    /// The draw order (sibling order of the frames) is out of date.
+    order_dirty: bool = true,
+    /// The frames sit just below this node (a popup layer, say); null puts them at the end of their parent.
+    above: ?Id = null,
+
+    pub fn init(buffer: []Window, configs: []const Config) Set {
+        std.debug.assert(configs.len <= buffer.len and configs.len <= max_windows);
+        for (configs, buffer[0..configs.len], 0..) |c, *w, i| {
+            for (c.name) |ch| std.debug.assert(std.ascii.isAlphanumeric(ch) or ch == '_');
+            var state = c.state;
+            state.z = @intCast(i + 1);
+            w.* = .{ .name = c.name, .title = c.title, .min_w = c.min_w, .min_h = @max(c.min_h, bar_height + 1), .resizable = c.resizable, .fade = c.fade, .state = state, .defaults = state };
+        }
+        return .{ .items = buffer[0..configs.len] };
+    }
+
+    pub fn index(set: *const Set, name: []const u8) ?usize {
+        for (set.items, 0..) |w, i| if (std.mem.eql(u8, w.name, name)) return i;
+        return null;
+    }
+
+    // ── geometry ────────────────────────────────────────────────────────────────────────────────
+
+    /// The rectangle on screen: the stored one, its height following the fold.
+    pub fn shown(set: *const Set, i: usize) Rect {
+        const w = &set.items[i];
+        var r = w.state.rect;
+        r.h = bar_height + (r.h - bar_height) * (1 - ease(w.fold));
+        return r;
+    }
+
+    /// Where the body's content goes, canvas pixels (the frame line and the title bar excluded), for the expanded
+    /// window: a fold clips the body instead of re-laying it out.
+    pub fn bodyRect(set: *const Set, i: usize) Rect {
+        const r = set.items[i].state.rect;
+        return .{ .x = r.x + border, .y = r.y + bar_height, .w = r.w - 2 * border, .h = @max(0, r.h - bar_height - border) };
+    }
+
+    /// The stored size is expanded; the body is hidden while a window is folded or folding.
+    pub fn bodyVisible(set: *const Set, i: usize) bool {
+        return set.items[i].fold < 1;
+    }
+
+    fn height(w: *const Window) f32 {
+        return if (w.state.collapsed) bar_height else w.state.rect.h;
+    }
+
+    /// Size and position within the bounds: at least the minimum size, no larger than the bounds, wholly inside them
+    /// (or flush at the top-left when it cannot fit, which keeps the title bar reachable).
+    fn clampRect(set: *const Set, w: *const Window, r: Rect, h_override: ?f32) Rect {
+        const b = set.bounds;
+        if (b.w <= 0 or b.h <= 0) return r;
+        var out = r;
+        out.w = std.math.clamp(r.w, w.min_w, @max(w.min_w, b.w));
+        out.h = std.math.clamp(r.h, w.min_h, @max(w.min_h, b.h));
+        const shown_h = h_override orelse out.h;
+        out.x = std.math.clamp(r.x, b.x, @max(b.x, b.x + b.w - out.w));
+        out.y = std.math.clamp(r.y, b.y, @max(b.y, b.y + b.h - shown_h));
+        return out;
+    }
+
+    fn constrain(set: *Set, i: usize) void {
+        const w = &set.items[i];
+        w.state.rect = set.clampRect(w, w.state.rect, if (w.state.collapsed) bar_height else null);
+    }
+
+    pub fn setBounds(set: *Set, bounds: Rect) void {
+        set.bounds = bounds;
+        set.fit();
+    }
+
+    /// Pulls every window back inside the bounds (a canvas resize).
+    pub fn fit(set: *Set) void {
+        for (0..set.items.len) |i| set.constrain(i);
+    }
+
+    // ── hit testing ─────────────────────────────────────────────────────────────────────────────
+
+    fn partAt(set: *const Set, i: usize, x: f32, y: f32) ?Hit {
+        const w = &set.items[i];
+        const r = set.shown(i);
+        const resizing = w.resizable and !w.state.collapsed and w.fold == 0;
+        const reach: Rect = if (resizing)
+            .{ .x = r.x - grip_out, .y = r.y - grip_out, .w = r.w + 2 * grip_out, .h = r.h + 2 * grip_out }
+        else
+            r;
+        if (!inside(reach, x, y)) return null;
+        if (resizing) {
+            const edge: Edge = .{
+                .left = x < r.x + grip_in,
+                .right = x >= r.x + r.w - grip_in,
+                .top = y < r.y + grip_in,
+                .bottom = y >= r.y + r.h - grip_in,
+            };
+            if (edge.any()) return .{ .window = i, .part = .edge, .edge = edge };
+        }
+        if (y >= r.y + bar_height) return .{ .window = i, .part = .body };
+        const right = r.x + r.w - border - button_inset;
+        const top = r.y + button_inset;
+        const close: Rect = .{ .x = right - button_size, .y = top, .w = button_size, .h = button_size };
+        if (inside(close, x, y)) return .{ .window = i, .part = .close };
+        const collapse: Rect = .{ .x = close.x - button_gap - button_size, .y = top, .w = button_size, .h = button_size };
+        if (inside(collapse, x, y)) return .{ .window = i, .part = .collapse };
+        return .{ .window = i, .part = .title };
+    }
+
+    /// The topmost visible window under the point, and the part of it.
+    pub fn at(set: *const Set, x: f32, y: f32) ?Hit {
+        var best: ?Hit = null;
+        var best_z: u32 = 0;
+        for (set.items, 0..) |w, i| {
+            if (!w.state.visible or w.suppressed) continue;
+            const hit = set.partAt(i, x, y) orelse continue;
+            if (best == null or w.state.z > best_z) {
+                best = hit;
+                best_z = w.state.z;
+            }
+        }
+        return best;
+    }
+
+    /// The window and button a `Controls` node belongs to, for the clicks the title bar buttons raise.
+    pub fn partOfNode(set: *const Set, node: Id) ?Hit {
+        for (set.items, 0..) |w, i| {
+            const b = w.binding orelse continue;
+            if (node == b.collapse) return .{ .window = i, .part = .collapse };
+            if (node == b.close) return .{ .window = i, .part = .close };
+        }
+        return null;
+    }
+
+    // ── input ───────────────────────────────────────────────────────────────────────────────────
+
+    /// A press at the point: the window under it comes to the front and takes the focus, and a press on its title
+    /// bar or an edge starts a drag or a resize. Returns what it hit; null (and the focus is dropped) when it hit none.
+    pub fn press(set: *Set, x: f32, y: f32) ?Hit {
+        const hit = set.at(x, y) orelse {
+            set.drag = .none;
+            set.blur();
+            return null;
+        };
+        set.raise(hit.window);
+        set.focus(hit.window);
+        switch (hit.part) {
+            .title => {
+                const r = set.items[hit.window].state.rect;
+                set.drag = .{ .title = .{ .window = hit.window, .x = x, .y = y, .grab_x = x - r.x, .grab_y = y - r.y, .moving = false } };
+            },
+            .edge => set.drag = .{ .resize = .{ .window = hit.window, .edge = hit.edge, .start = set.items[hit.window].state.rect, .x = x, .y = y } },
+            else => set.drag = .none,
+        }
+        return hit;
+    }
+
+    /// The pointer moved while pressed. True when a title or edge press owns the pointer (the owner forwards nothing
+    /// else), also before the title press has moved past the slop.
+    pub fn move(set: *Set, x: f32, y: f32) bool {
+        switch (set.drag) {
+            .none => return false,
+            .title => |*t| {
+                if (!t.moving) {
+                    if (@max(@abs(x - t.x), @abs(y - t.y)) < drag_slop) return true;
+                    t.moving = true;
+                }
+                const w = &set.items[t.window];
+                w.state.rect.x = x - t.grab_x;
+                w.state.rect.y = y - t.grab_y;
+                set.constrain(t.window);
+                set.changed(true);
+            },
+            .resize => |r| {
+                const w = &set.items[r.window];
+                w.state.rect = set.resized(w, r.start, r.edge, x - r.x, y - r.y);
+                set.changed(true);
+            },
+        }
+        return true;
+    }
+
+    /// One axis of a resize: the grabbed edge follows the pointer between the minimum size and the bounds.
+    fn axis(start: f32, size: f32, delta: f32, grab_start: bool, grab_end: bool, min: f32, lo: f32, hi: f32) struct { f32, f32 } {
+        const end = start + size;
+        if (grab_start) {
+            const s = std.math.clamp(start + delta, @min(lo, end - min), end - min);
+            return .{ s, end - s };
+        }
+        if (grab_end) {
+            const e = std.math.clamp(end + delta, start + min, @max(start + min, hi));
+            return .{ start, e - start };
+        }
+        return .{ start, size };
+    }
+
+    fn resized(set: *const Set, w: *const Window, start: Rect, edge: Edge, dx: f32, dy: f32) Rect {
+        const b = set.bounds;
+        const bounded = b.w > 0 and b.h > 0;
+        const x, const wd = axis(start.x, start.w, dx, edge.left, edge.right, w.min_w, if (bounded) b.x else -1e9, if (bounded) b.x + b.w else 1e9);
+        const y, const ht = axis(start.y, start.h, dy, edge.top, edge.bottom, w.min_h, if (bounded) b.y else -1e9, if (bounded) b.y + b.h else 1e9);
+        return .{ .x = x, .y = y, .w = wd, .h = ht };
+    }
+
+    /// The press ended. True when it was a title or edge press (the owner forwards nothing else); a title press that
+    /// never moved is a click, and two in a row fold or unfold the window.
+    pub fn release(set: *Set) bool {
+        const drag = set.drag;
+        set.drag = .none;
+        switch (drag) {
+            .none => return false,
+            .resize => return true,
+            .title => |t| {
+                if (t.moving) return true;
+                if (set.last_click_window == t.window and set.clock - set.last_click <= double_click) {
+                    set.last_click_window = null;
+                    set.toggleCollapse(t.window);
+                } else {
+                    set.last_click_window = t.window;
+                    set.last_click = set.clock;
+                }
+                return true;
+            },
+        }
+    }
+
+    /// The pointer was taken away (a cancelled touch, the pointer left the window): the drag stops where it is.
+    pub fn cancel(set: *Set) void {
+        set.drag = .none;
+    }
+
+    /// A drag or resize is in progress: the owner holds back saving the layout until it ends.
+    pub fn dragging(set: *const Set) bool {
+        return switch (set.drag) {
+            .none => false,
+            .title => |t| t.moving,
+            .resize => true,
+        };
+    }
+
+    /// The pointer is at the point without a button down.
+    pub fn hover(set: *Set, x: f32, y: f32) void {
+        set.hovered = if (set.at(x, y)) |hit| hit.window else null;
+    }
+
+    pub fn hoverLeave(set: *Set) void {
+        set.hovered = null;
+    }
+
+    // ── state ───────────────────────────────────────────────────────────────────────────────────
+
+    fn changed(set: *Set, user_arranged: bool) void {
+        set.dirty = true;
+        if (user_arranged) set.customized = true;
+    }
+
+    /// Brings the window in front of the others. Not a layout change by itself, but z is saved: marks `dirty`.
+    pub fn raise(set: *Set, i: usize) void {
+        var top: u16 = 0;
+        var above: usize = 0;
+        for (set.items, 0..) |w, j| {
+            if (j != i and w.state.z >= set.items[i].state.z) above += 1;
+            top = @max(top, w.state.z);
+        }
+        if (above == 0) return;
+        if (top >= z_limit) {
+            set.normalizeZ();
+            top = @intCast(set.items.len);
+        }
+        set.items[i].state.z = top + 1;
+        set.order_dirty = true;
+        set.changed(false);
+    }
+
+    /// Ranks the z values 1..n in their current order (ties by position in the list).
+    fn normalizeZ(set: *Set) void {
+        var rank: [max_windows]u16 = undefined;
+        for (set.items, 0..) |w, i| {
+            var r: u16 = 1;
+            for (set.items, 0..) |other, j| {
+                if (other.state.z < w.state.z or (other.state.z == w.state.z and j < i)) r += 1;
+            }
+            rank[i] = r;
+        }
+        for (set.items, 0..) |*w, i| w.state.z = rank[i];
+        set.order_dirty = true;
+    }
+
+    pub fn focus(set: *Set, i: usize) void {
+        set.focused = i;
+    }
+
+    pub fn blur(set: *Set) void {
+        set.focused = null;
+    }
+
+    /// Opens the window, in front and focused.
+    pub fn show(set: *Set, i: usize) void {
+        const w = &set.items[i];
+        if (!w.state.visible) {
+            w.state.visible = true;
+            set.changed(false);
+        }
+        set.constrain(i);
+        set.raise(i);
+        set.focus(i);
+    }
+
+    /// Closes the window; a drag of it ends and the focus goes if it had it.
+    pub fn hide(set: *Set, i: usize) void {
+        const w = &set.items[i];
+        if (w.state.visible) {
+            w.state.visible = false;
+            set.changed(false);
+        }
+        set.letGo(i);
+    }
+
+    /// Keeps the window out of sight (or brings it back) without touching what is saved.
+    pub fn setSuppressed(set: *Set, i: usize, suppressed: bool) void {
+        set.items[i].suppressed = suppressed;
+        if (suppressed) set.letGo(i);
+    }
+
+    /// Whether the window can be seen and hit.
+    pub fn open(set: *const Set, i: usize) bool {
+        return set.items[i].state.visible and !set.items[i].suppressed;
+    }
+
+    fn letGo(set: *Set, i: usize) void {
+        if (set.focused == i) set.blur();
+        if (set.hovered == i) set.hovered = null;
+        switch (set.drag) {
+            .none => {},
+            .title => |t| if (t.window == i) {
+                set.drag = .none;
+            },
+            .resize => |r| if (r.window == i) {
+                set.drag = .none;
+            },
+        }
+    }
+
+    pub fn setVisible(set: *Set, i: usize, visible: bool) void {
+        if (visible) set.show(i) else set.hide(i);
+    }
+
+    pub fn setCollapsed(set: *Set, i: usize, collapsed: bool) void {
+        const w = &set.items[i];
+        if (w.state.collapsed == collapsed) return;
+        w.state.collapsed = collapsed;
+        // Opening it again can push it past the bounds.
+        set.constrain(i);
+        set.changed(true);
+    }
+
+    pub fn toggleCollapse(set: *Set, i: usize) void {
+        set.setCollapsed(i, !set.items[i].state.collapsed);
+    }
+
+    pub fn setOpacity(set: *Set, i: usize, opacity: f32) void {
+        set.items[i].state.opacity = std.math.clamp(opacity, 0.1, 1);
+        set.changed(false);
+    }
+
+    pub fn setIdleFade(set: *Set, fade: f32) void {
+        set.idle_fade = std.math.clamp(fade, 0.1, 1);
+        set.changed(false);
+    }
+
+    /// Every window back to the state it was configured with (or `states`, one per window), none customised.
+    pub fn resetLayout(set: *Set, states: ?[]const State) void {
+        for (set.items, 0..) |*w, i| {
+            if (states) |list| w.defaults = list[i];
+            w.state = w.defaults;
+            w.state.z = @intCast(i + 1);
+        }
+        set.customized = false;
+        set.drag = .none;
+        set.order_dirty = true;
+        set.fit();
+        set.dirty = true;
+    }
+
+    // ── time and nodes ──────────────────────────────────────────────────────────────────────────
+
+    /// Advances the fold animation and the double-click clock. True while a window is still folding.
+    pub fn step(set: *Set, dt: f32) bool {
+        set.clock += dt;
+        var moving = false;
+        for (set.items) |*w| {
+            const goal: f32 = if (w.state.collapsed) 1 else 0;
+            if (w.fold == goal) continue;
+            const delta = dt / fold_seconds;
+            w.fold = if (goal > w.fold) @min(goal, w.fold + delta) else @max(goal, w.fold - delta);
+            if (w.fold != goal) moving = true;
+        }
+        return moving;
+    }
+
+    pub fn settling(set: *const Set) bool {
+        for (set.items) |w| {
+            if (w.fold != (if (w.state.collapsed) @as(f32, 1) else 0)) return true;
+        }
+        return false;
+    }
+
+    /// The window's alpha byte: its opacity, times the idle fade while the pointer is elsewhere.
+    pub fn alphaByte(set: *const Set, i: usize) u8 {
+        const w = &set.items[i];
+        var a = w.state.opacity;
+        const over = set.hovered == i or set.focusedDrag(i);
+        if (w.fade and !over) a *= set.idle_fade;
+        return @intFromFloat(@round(std.math.clamp(a, 0, 1) * 255));
+    }
+
+    fn focusedDrag(set: *const Set, i: usize) bool {
+        return switch (set.drag) {
+            .none => false,
+            .title => |t| t.window == i,
+            .resize => |r| r.window == i,
+        };
+    }
+
+    /// Binds a window to its frame node (an `EkWindow` instance) and writes the title.
+    pub fn bind(set: *Set, screen: *Screen, i: usize, frame: Id) !void {
+        const b = Binding.find(screen, frame) orelse return error.MissingParts;
+        set.items[i].binding = b;
+        set.items[i].applied_valid = false;
+        try screen.node(b.title).reserveText(set.items[i].title.len + 8, null);
+        try screen.node(b.title).set(.text, .{ .literal = set.items[i].title });
+    }
+
+    /// Writes the frames' draw order (z ascending) when a raise changed it, then each frame's changes.
+    pub fn apply(set: *Set, screen: *Screen) !void {
+        if (set.order_dirty) {
+            set.order_dirty = false;
+            var done: [max_windows]bool = @splat(false);
+            for (set.items) |_| {
+                var next: ?usize = null;
+                for (set.items, 0..) |w, i| {
+                    if (done[i] or w.binding == null) continue;
+                    if (next == null or w.state.z < set.items[next.?].state.z) next = i;
+                }
+                const i = next orelse break;
+                done[i] = true;
+                try screen.moveNode(set.items[i].binding.?.frame, set.above);
+            }
+        }
+        for (0..set.items.len) |i| try set.applyOne(screen, i);
+    }
+
+    fn applyOne(set: *Set, screen: *Screen, i: usize) !void {
+        const w = &set.items[i];
+        const b = w.binding orelse return;
+        const want: Applied = .{
+            .rect = set.shown(i),
+            .alpha = set.alphaByte(i),
+            .visible = w.state.visible and !w.suppressed,
+            .focused = set.focused == i,
+            .collapsed = w.state.collapsed,
+            .body = w.fold < 1,
+        };
+        const have = w.applied;
+        const fresh = !w.applied_valid;
+        if (!fresh and std.meta.eql(want, have)) return;
+        w.applied = want;
+        w.applied_valid = true;
+        const frame = screen.node(b.frame);
+        if (fresh or want.visible != have.visible) try frame.set(.visible, want.visible);
+        if (!want.visible) return;
+        if (fresh or !std.meta.eql(want.rect, have.rect)) {
+            try frame.set(.x, want.rect.x);
+            try frame.set(.y, want.rect.y);
+            try frame.set(.w, .{ .px = want.rect.w });
+            try frame.set(.h, .{ .px = want.rect.h });
+        }
+        if (fresh or want.alpha != have.alpha) try frame.set(.alpha, want.alpha);
+        if (fresh or want.focused != have.focused) try screen.node(b.focus).set(.visible, want.focused);
+        if (fresh or want.collapsed != have.collapsed)
+            try screen.node(b.collapse_icon).set(.region, if (want.collapsed) chevron_right else chevron_down);
+        if (fresh or want.body != have.body) try screen.node(b.body).set(.visible, want.body);
+    }
+
+    // ── persistence ─────────────────────────────────────────────────────────────────────────────
+
+    /// The layout as JSON, one entry per window by name. The owner writes the bytes; this does no I/O.
+    pub fn write(set: *const Set, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{{\"version\":{d},\"customized\":{},\"idle_fade\":{d:.2},\"windows\":[", .{ version, set.customized, set.idle_fade });
+        for (set.items, 0..) |win, i| {
+            if (i != 0) try w.writeAll(",");
+            const s = win.state;
+            try w.print("{{\"name\":\"{s}\",\"x\":{d:.0},\"y\":{d:.0},\"w\":{d:.0},\"h\":{d:.0},\"collapsed\":{},\"z\":{d},\"visible\":{},\"opacity\":{d:.2}}}", .{
+                win.name, s.rect.x, s.rect.y, s.rect.w, s.rect.h, s.collapsed, s.z, s.visible, s.opacity,
+            });
+        }
+        try w.writeAll("]}\n");
+    }
+
+    /// A rough upper bound of `write`'s output for this many windows, for the owner's buffer.
+    pub fn writeBound(count: usize) usize {
+        return 96 + count * 192;
+    }
+
+    const WireWindow = struct {
+        name: []const u8 = "",
+        x: ?f64 = null,
+        y: ?f64 = null,
+        w: ?f64 = null,
+        h: ?f64 = null,
+        collapsed: ?bool = null,
+        z: ?f64 = null,
+        visible: ?bool = null,
+        opacity: ?f64 = null,
+    };
+    const Wire = struct {
+        version: u32 = 0,
+        customized: ?bool = null,
+        idle_fade: ?f64 = null,
+        windows: ?[]const WireWindow = null,
+    };
+
+    /// Reads a layout over the current states, which stay the defaults for whatever the bytes lack: unknown windows
+    /// are skipped, absent or out-of-range fields keep the default or clamp to the bounds, and bytes that are not a
+    /// layout of this version change nothing. True when the bytes were taken.
+    pub fn parse(set: *Set, bytes: []const u8) bool {
+        var scratch: [max_windows * 192 + 512]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+        const wire = std.json.parseFromSliceLeaky(Wire, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+        if (wire.version != version) return false;
+        if (wire.customized) |on| set.customized = on;
+        if (wire.idle_fade) |f| if (std.math.isFinite(f)) {
+            set.idle_fade = @floatCast(std.math.clamp(f, 0.1, 1));
+        };
+        for (wire.windows orelse &.{}) |entry| {
+            const i = set.index(entry.name) orelse continue;
+            const s = &set.items[i].state;
+            if (entry.x) |v| s.rect.x = coordinate(v, s.rect.x);
+            if (entry.y) |v| s.rect.y = coordinate(v, s.rect.y);
+            if (entry.w) |v| s.rect.w = coordinate(v, s.rect.w);
+            if (entry.h) |v| s.rect.h = coordinate(v, s.rect.h);
+            if (entry.collapsed) |v| s.collapsed = v;
+            if (entry.visible) |v| s.visible = v;
+            if (entry.z) |v| s.z = @intFromFloat(std.math.clamp(@round(coordinate(v, 0)), 0, z_limit));
+            if (entry.opacity) |v| s.opacity = std.math.clamp(coordinate(v, 1), 0.1, 1);
+            set.items[i].fold = if (s.collapsed) 1 else 0;
+        }
+        set.normalizeZ();
+        set.fit();
+        set.dirty = false;
+        return true;
+    }
+
+    fn coordinate(v: f64, fallback: f32) f32 {
+        if (!std.math.isFinite(v)) return fallback;
+        return @floatCast(std.math.clamp(v, -100000, 100000));
+    }
+};
+
+// ── tests ───────────────────────────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+fn near(expected: f32, actual: f32) !void {
+    try testing.expectApproxEqAbs(expected, actual, 0.01);
+}
+
+const test_configs = [_]Config{
+    .{ .name = "alpha", .title = "Alpha", .min_w = 100, .min_h = 60, .state = .{ .rect = .{ .x = 100, .y = 100, .w = 200, .h = 150 } } },
+    .{ .name = "beta", .title = "Beta", .min_w = 100, .min_h = 60, .state = .{ .rect = .{ .x = 150, .y = 130, .w = 200, .h = 150 } } },
+    .{ .name = "gamma", .title = "Gamma", .min_w = 100, .min_h = 60, .state = .{ .rect = .{ .x = 600, .y = 20, .w = 150, .h = 100 }, .visible = false } },
+};
+
+fn rig(buffer: *[3]Window) Set {
+    var set = Set.init(buffer, &test_configs);
+    set.setBounds(.{ .x = 0, .y = 50, .w = 800, .h = 500 });
+    return set;
+}
+
+test "window: dragging by the title bar waits for the slop, follows the grab point and stays inside the bounds" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    // Alpha's title bar at (120, 110), Beta is not there.
+    const hit = set.press(120, 110).?;
+    try testing.expectEqual(Part.title, hit.part);
+    try testing.expectEqual(@as(usize, 0), hit.window);
+    try testing.expect(set.move(122, 111));
+    try testing.expect(!set.dragging());
+    try near(100, set.items[0].state.rect.x);
+    try testing.expect(set.move(220, 160));
+    try testing.expect(set.dragging());
+    try near(200, set.items[0].state.rect.x);
+    try near(150, set.items[0].state.rect.y);
+    try testing.expect(set.customized and set.dirty);
+    // Far past the right and top edges: flush against the bounds.
+    _ = set.move(5000, -500);
+    try near(600, set.items[0].state.rect.x);
+    try near(50, set.items[0].state.rect.y);
+    try testing.expect(set.release());
+    try testing.expect(!set.dragging());
+    try testing.expect(!set.move(0, 0));
+}
+
+test "window: a cancelled drag keeps the window where it is and ends the press" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    _ = set.press(120, 110);
+    _ = set.move(160, 150);
+    set.cancel();
+    try testing.expect(!set.dragging());
+    try testing.expect(!set.move(300, 300));
+    try near(140, set.items[0].state.rect.x);
+    try testing.expect(!set.release());
+}
+
+test "window: resizing from edges and corners clamps to the minimum size and the bounds" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    // The right edge of Alpha is x = 300; grab it from outside by 2 px.
+    var hit = set.press(302, 115).?;
+    try testing.expectEqual(Part.edge, hit.part);
+    try testing.expect(hit.edge.right and !hit.edge.left and !hit.edge.top and !hit.edge.bottom);
+    _ = set.move(352, 180);
+    try near(250, set.items[0].state.rect.w);
+    try near(100, set.items[0].state.rect.x);
+    _ = set.move(0, 180);
+    try near(100, set.items[0].state.rect.w);
+    _ = set.move(9000, 180);
+    try near(700, set.items[0].state.rect.w);
+    try testing.expect(set.release());
+    // The top-left corner moves the origin and keeps the far corner fixed, down to the minimum size.
+    hit = set.press(100, 100).?;
+    try testing.expect(hit.edge.left and hit.edge.top);
+    _ = set.move(5000, 5000);
+    const r = set.items[0].state.rect;
+    try near(800, r.x + r.w);
+    try near(250, r.y + r.h);
+    try near(100, r.w);
+    try near(60, r.h);
+    _ = set.move(-900, -900);
+    try near(0, set.items[0].state.rect.x);
+    try near(50, set.items[0].state.rect.y);
+    try near(800, set.items[0].state.rect.x + set.items[0].state.rect.w);
+    _ = set.release();
+}
+
+test "window: collapse folds to the title bar, hides the body and refuses resizing" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    set.toggleCollapse(0);
+    try testing.expect(set.settling());
+    var frames: usize = 0;
+    while (set.step(0.016)) frames += 1;
+    try testing.expect(frames >= 7 and frames <= 10);
+    try near(bar_height, set.shown(0).h);
+    try near(150, set.items[0].state.rect.h);
+    try testing.expect(!set.bodyVisible(0));
+    // Below the title bar is now nothing, and there is no resize band.
+    try testing.expect(set.at(120, 200) == null);
+    try testing.expect(set.at(302, 110) == null);
+    set.toggleCollapse(0);
+    while (set.step(0.016)) {}
+    try near(150, set.shown(0).h);
+    try near(150, set.bodyRect(0).h + bar_height + border);
+    set.toggleCollapse(0);
+    _ = set.step(0.05);
+    try near(150, set.bodyRect(0).h + bar_height + border);
+    set.toggleCollapse(0);
+    while (set.step(0.016)) {}
+    // A double click on the title bar folds it.
+    _ = set.press(120, 110);
+    _ = set.release();
+    _ = set.step(0.1);
+    _ = set.press(120, 110);
+    _ = set.release();
+    try testing.expect(set.items[0].state.collapsed);
+    // A slow second click does not.
+    set.toggleCollapse(0);
+    _ = set.press(120, 110);
+    _ = set.release();
+    _ = set.step(0.5);
+    _ = set.press(120, 110);
+    _ = set.release();
+    try testing.expect(!set.items[0].state.collapsed);
+}
+
+test "window: expanding a collapsed window at the bottom keeps it inside the bounds" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    set.setCollapsed(0, true);
+    set.items[0].state.rect.y = 50 + 500 - bar_height;
+    set.constrain(0);
+    try near(50 + 500 - bar_height, set.items[0].state.rect.y);
+    set.setCollapsed(0, false);
+    try near(50 + 500 - 150, set.items[0].state.rect.y);
+}
+
+test "window: a press raises and focuses, and a press on nothing blurs" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    try testing.expect(set.items[1].state.z > set.items[0].state.z);
+    // Alpha at the part not covered by Beta (x 150..350, y 130..280).
+    const hit = set.press(120, 110).?;
+    try testing.expectEqual(@as(usize, 0), hit.window);
+    try testing.expect(set.items[0].state.z > set.items[1].state.z);
+    try testing.expectEqual(@as(?usize, 0), set.focused);
+    try testing.expect(set.order_dirty);
+    _ = set.release();
+    _ = set.press(500, 400);
+    try testing.expectEqual(@as(?usize, null), set.focused);
+    // Raising the top window again changes nothing.
+    set.dirty = false;
+    set.raise(0);
+    try testing.expect(!set.dirty);
+}
+
+test "window: the hit test returns the topmost window through overlaps and nothing outside the rectangles" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    // (200, 150) is in both Alpha and Beta; Beta was created last, so it is in front.
+    try testing.expectEqual(@as(usize, 1), set.at(200, 150).?.window);
+    try testing.expectEqual(Part.body, set.at(200, 200).?.part);
+    set.raise(0);
+    try testing.expectEqual(@as(usize, 0), set.at(200, 200).?.window);
+    // Beta's title bar is not covered by Alpha's body? It is: Alpha is in front now.
+    try testing.expectEqual(@as(usize, 0), set.at(200, 150).?.window);
+    // The hidden Gamma never hits; outside every rectangle (past the grip band) is the game.
+    try testing.expect(set.at(650, 40) == null);
+    try testing.expect(set.at(20, 20) == null);
+    try testing.expect(set.at(90, 90) == null);
+    set.show(2);
+    try testing.expectEqual(@as(usize, 2), set.at(650, 40 + bar_height).?.window);
+    set.hide(2);
+    try testing.expect(set.at(650, 100) == null);
+}
+
+test "window: title bar buttons are parts and the buttons' nodes map back to their window" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    // Alpha spans x 100..300, y 100..250; the close button is at its top right.
+    const close = set.at(300 - border - button_inset - 5, 100 + button_inset + 5).?;
+    try testing.expectEqual(Part.close, close.part);
+    const collapse = set.at(300 - border - button_inset - button_size - button_gap - 5, 100 + button_inset + 5).?;
+    try testing.expectEqual(Part.collapse, collapse.part);
+    try testing.expectEqual(Part.title, set.at(120, 110).?.part);
+    set.items[0].binding = .{ .frame = 1, .title = 2, .collapse = 3, .collapse_icon = 4, .close = 5, .focus = 6, .body = 7 };
+    try testing.expectEqual(Part.close, set.partOfNode(5).?.part);
+    try testing.expectEqual(@as(usize, 0), set.partOfNode(3).?.window);
+    try testing.expect(set.partOfNode(99) == null);
+    // A press on a button raises and focuses but starts no drag.
+    _ = set.press(300 - border - button_inset - 5, 100 + button_inset + 5);
+    try testing.expect(!set.move(500, 400));
+}
+
+test "window: hiding the focused window blurs it and ends its drag; show brings it back in front and focused" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    _ = set.press(120, 110);
+    _ = set.move(200, 200);
+    set.hide(0);
+    try testing.expectEqual(@as(?usize, null), set.focused);
+    try testing.expect(!set.dragging());
+    try testing.expect(set.at(120, 150) == null);
+    set.show(0);
+    try testing.expectEqual(@as(?usize, 0), set.focused);
+    try testing.expectEqual(@as(usize, 0), set.at(200, 200).?.window);
+}
+
+test "window: bounds changes pull windows back and idle fade follows the pointer" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    set.setBounds(.{ .x = 0, .y = 50, .w = 320, .h = 200 });
+    const r = set.items[1].state.rect;
+    try testing.expect(r.x + r.w <= 320 and r.y + r.h <= 250 and r.x >= 0 and r.y >= 50);
+    // Too small for the minimum size: flush top-left, title bar reachable.
+    set.setBounds(.{ .x = 0, .y = 50, .w = 60, .h = 40 });
+    try near(0, set.items[0].state.rect.x);
+    try near(50, set.items[0].state.rect.y);
+    try near(100, set.items[0].state.rect.w);
+    try testing.expectEqual(@as(u8, 255), set.alphaByte(0));
+    set.setIdleFade(0.5);
+    try testing.expectEqual(@as(u8, 128), set.alphaByte(0));
+    set.setBounds(.{ .x = 0, .y = 50, .w = 800, .h = 500 });
+    set.items[1].state.rect.x = 400;
+    set.hover(set.items[0].state.rect.x + 10, set.items[0].state.rect.y + 10);
+    try testing.expectEqual(@as(?usize, 0), set.hovered);
+    try testing.expectEqual(@as(u8, 255), set.alphaByte(0));
+    try testing.expectEqual(@as(u8, 128), set.alphaByte(1));
+    set.setOpacity(0, 0.5);
+    try testing.expectEqual(@as(u8, 128), set.alphaByte(0));
+    set.hoverLeave();
+    try testing.expectEqual(@as(u8, 64), set.alphaByte(0));
+}
+
+test "window: a layout round-trips by name and unknown, missing or damaged input falls back to the defaults" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    _ = set.press(120, 110);
+    _ = set.move(220, 200);
+    _ = set.release();
+    set.setCollapsed(1, true);
+    set.setOpacity(1, 0.75);
+    set.setIdleFade(0.6);
+    set.show(2);
+    var bytes: [Set.writeBound(3)]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&bytes);
+    try set.write(&w);
+    var other_buffer: [3]Window = undefined;
+    var other = rig(&other_buffer);
+    try testing.expect(other.parse(w.buffered()));
+    for (set.items, other.items) |a, b| {
+        try testing.expectEqualStrings(a.name, b.name);
+        try near(a.state.rect.x, b.state.rect.x);
+        try near(a.state.rect.y, b.state.rect.y);
+        try near(a.state.rect.w, b.state.rect.w);
+        try near(a.state.rect.h, b.state.rect.h);
+        try testing.expectEqual(a.state.collapsed, b.state.collapsed);
+        try testing.expectEqual(a.state.visible, b.state.visible);
+        try near(a.state.opacity, b.state.opacity);
+    }
+    // The z values are ranks again after a read, so the order is what carries over.
+    for (set.items, 0..) |a, i| for (set.items, 0..) |b, j| {
+        try testing.expectEqual(a.state.z < b.state.z, other.items[i].state.z < other.items[j].state.z);
+    };
+    try testing.expect(other.customized);
+    try near(0.6, other.idle_fade);
+    try testing.expectEqual(@as(f32, 1), other.items[1].fold);
+
+    // Bad input leaves the configured states alone.
+    const defaults = [_]State{ test_configs[0].state, test_configs[1].state, test_configs[2].state };
+    for ([_][]const u8{ "", "not json", "{", "[]", "{\"version\":1,\"windows\":[]}", "{\"version\":2,\"windows\":3}", "{\"version\":2,\"windows\":[{\"name\":5}]}" }) |bad| {
+        var fresh_buffer: [3]Window = undefined;
+        var fresh = rig(&fresh_buffer);
+        try testing.expect(!fresh.parse(bad));
+        for (fresh.items, defaults) |item, d| try near(d.rect.x, item.state.rect.x);
+        try testing.expect(!fresh.customized);
+    }
+}
+
+test "window: odd values clamp, unknown names are skipped and missing fields keep their defaults" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    const odd =
+        \\{"version":2,"windows":[
+        \\ {"name":"alpha","x":-5000,"y":99999,"w":1,"h":999999,"opacity":9,"z":-4},
+        \\ {"name":"nobody","x":1},
+        \\ {"name":"beta","collapsed":true}
+        \\]}
+    ;
+    try testing.expect(set.parse(odd));
+    const a = set.items[0].state;
+    try near(0, a.rect.x);
+    try near(100, a.rect.w);
+    try testing.expect(a.rect.h <= 500 and a.rect.y + a.rect.h <= 550);
+    try near(1, a.opacity);
+    const b = set.items[1].state;
+    try testing.expect(b.collapsed);
+    try near(150, b.rect.x);
+    try near(200, b.rect.w);
+    // The z values are ranks again: distinct and starting at one.
+    var seen: [4]bool = @splat(false);
+    for (set.items) |w| seen[w.state.z] = true;
+    try testing.expect(seen[1] and seen[2] and seen[3]);
+}
+
+test "window: layout reset returns to the defaults and the draw order follows z" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    _ = set.press(120, 110);
+    _ = set.move(300, 300);
+    _ = set.release();
+    set.setCollapsed(1, true);
+    try testing.expect(set.customized);
+    set.resetLayout(null);
+    try testing.expect(!set.customized);
+    try near(100, set.items[0].state.rect.x);
+    try testing.expect(!set.items[1].state.collapsed);
+    try testing.expect(set.items[0].state.z < set.items[1].state.z);
+}

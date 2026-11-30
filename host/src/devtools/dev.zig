@@ -9,7 +9,7 @@ const sdl = host.sdl;
 const Watch = @import("../file_watch.zig").Watch;
 pub const console = @import("console.zig");
 pub const logs = @import("log.zig");
-pub const dock_layout = @import("dock_layout.zig");
+pub const windows = @import("windows.zig");
 pub const tune = @import("tune.zig");
 const overrides = @import("overrides.zig");
 
@@ -69,7 +69,11 @@ pub const Dev = if (enabled) struct {
     panel_open: bool = false,
     panel_disabled: bool = false,
     disabled_press: bool = false,
+    /// The console opened alone over the game (F1 is closed): only the Console window shows, without the strips. With the
+    /// shell open the Console is an ordinary window and its own visibility decides.
     console_open: bool = false,
+    /// A backtick pressed while the shell is open; the panel toggles the Console window on its next update.
+    console_toggle: bool = false,
     skip_grave_text: bool = false,
     held: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
     owned_keys: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
@@ -79,10 +83,11 @@ pub const Dev = if (enabled) struct {
     touch_callback: ?console.Touch = null,
     panel_was_open: bool = false,
     time: Time = .init(0),
-    /// The shell's saved layout. Loaded from `devtools-layout.json` beside the overrides file on first use.
-    layout: dock_layout.Layout = .{},
+    /// The saved window layout: `devtools-windows.json` beside the overrides file, read on first use and handed to the
+    /// panel when it is created. The panel owns the live state and the file is rewritten when it changes.
+    layout_bytes: [windows.max_file_bytes]u8 = undefined,
+    layout_len: usize = 0,
     layout_loaded: bool = false,
-    layout_dirty: bool = false,
     /// The toolbar's quality choice: 0 Auto, 1 Low, 2 Medium, 3 High (at most `quality_levels - 1`). The host applies it
     /// through `onQuality`. Change it with `setQuality`, which clamps and notifies.
     quality_tier: u8 = 0,
@@ -145,32 +150,23 @@ pub const Dev = if (enabled) struct {
 
     fn layoutPath(dev: *const Dev, buffer: []u8) ?[]const u8 {
         const folder = std.fs.path.dirname(dev.path) orelse "";
-        return std.fmt.bufPrint(buffer, "{s}{s}{s}", .{ folder, if (folder.len != 0) "/" else "", dock_layout.file_name }) catch null;
+        return std.fmt.bufPrint(buffer, "{s}{s}{s}", .{ folder, if (folder.len != 0) "/" else "", windows.file_name }) catch null;
     }
 
     fn loadLayout(dev: *Dev) void {
         dev.layout_loaded = true;
         var path: [std.fs.max_path_bytes]u8 = undefined;
         const name = dev.layoutPath(&path) orelse return;
-        var bytes: [dock_layout.max_file_bytes]u8 = undefined;
-        const read = dir().readFile(io, name, &bytes) catch return;
-        dev.layout = dock_layout.Layout.parse(read);
-        // The Profiler tab does not exist without `-Dprofiler`: a layout saved by a profiling build opens on another tab.
-        if (!host.profiler.enabled and dev.layout.active == .profiler) {
-            for (dev.layout.order) |tab| if (tab != .profiler) {
-                dev.layout.active = tab;
-                break;
-            };
-        }
+        const read = dir().readFile(io, name, &dev.layout_bytes) catch return;
+        dev.layout_len = read.len;
     }
 
-    fn saveLayout(dev: *Dev) void {
-        dev.layout_dirty = false;
+    fn saveLayout(dev: *Dev, panel: *Panel) void {
         var path: [std.fs.max_path_bytes]u8 = undefined;
         const name = dev.layoutPath(&path) orelse return;
-        var bytes: [dock_layout.max_file_bytes]u8 = undefined;
+        var bytes: [windows.max_file_bytes]u8 = undefined;
         var w: std.Io.Writer = .fixed(&bytes);
-        dev.layout.write(&w) catch return;
+        panel.set.write(&w) catch return;
         // Atomic, so a crash or a concurrent reader never sees half a layout.
         var file = dir().createFileAtomic(io, name, .{ .make_path = true, .replace = true }) catch |err|
             return dev.commands.logAs(.warn, .tune, @errorName(err));
@@ -312,11 +308,9 @@ pub const Dev = if (enabled) struct {
         return !dev.panel_disabled and (dev.panel_open or dev.console_open);
     }
 
-    /// The overlay still draws while the console drawer slides out.
+    /// Whether the overlay draws this frame.
     pub fn rendering(dev: *const Dev) bool {
-        if (dev.visible()) return true;
-        const panel = dev.panel orelse return false;
-        return !dev.panel_disabled and panel.settling();
+        return dev.visible();
     }
 
     pub fn timeFor(dev: *Dev, ctx: *host.app.Context) *Time {
@@ -366,13 +360,18 @@ pub const Dev = if (enabled) struct {
         switch (e) {
             .sdl => |raw| if (raw.type == sdl.SDL_EVENT_KEY_DOWN or raw.type == sdl.SDL_EVENT_KEY_UP) {
                 if (raw.key.key == sdl.SDLK_F1) {
-                    if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) dev.panel_open = !dev.panel_open;
+                    if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) {
+                        dev.panel_open = !dev.panel_open;
+                        dev.console_open = false;
+                    }
                     return true;
                 }
                 if (raw.key.key == sdl.SDLK_GRAVE) {
                     if (raw.type == sdl.SDL_EVENT_KEY_DOWN) {
                         dev.skip_grave_text = true;
-                        if (!raw.key.repeat) dev.console_open = !dev.console_open;
+                        if (!raw.key.repeat) {
+                            if (dev.panel_open) dev.console_toggle = true else dev.console_open = !dev.console_open;
+                        }
                     }
                     return true;
                 }
@@ -410,16 +409,17 @@ pub const Dev = if (enabled) struct {
         dev.override_storage.?.cache.reportUnknown(&dev.registry, dev.declared_groups, .{});
         if (dev.panel) |panel| try panel.beforeFrame(dev, ctx);
         if (dev.visible()) {
-            if (dev.panel == null) dev.panel = try Panel.create(ctx, dev.registry.storage.len);
+            if (dev.panel == null) dev.panel = try Panel.create(ctx, dev.registry.storage.len, dev.layout_bytes[0..dev.layout_len]);
             const panel = dev.panel.?;
             if (!dev.panel_was_open) panel.sampleMouse(ctx);
             try panel.update(dev, ctx, dt);
-        } else {
-            if (dev.panel_was_open) try dev.panel.?.close(ctx);
-            if (dev.rendering()) try dev.panel.?.update(dev, ctx, dt);
-        }
+        } else if (dev.panel_was_open) try dev.panel.?.close(ctx);
         dev.panel_was_open = dev.visible();
-        if (dev.layout_dirty and !(dev.panel != null and dev.panel.?.dragging())) dev.saveLayout();
+        // A drag or resize in progress holds the save back until it ends.
+        if (dev.panel) |panel| if (panel.set.dirty and !panel.dragging()) {
+            panel.set.dirty = false;
+            dev.saveLayout(panel);
+        };
     }
 
     /// Append the layer after the game's UI. The host prepared its contents before entering the game callbacks.
@@ -433,6 +433,7 @@ pub const Dev = if (enabled) struct {
         dev.panel_disabled = true;
         dev.panel_open = false;
         dev.console_open = false;
+        dev.console_toggle = false;
         dev.panel_was_open = false;
         if (dev.panel) |panel| {
             dev.disabled_press = panel.held;

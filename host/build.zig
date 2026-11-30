@@ -70,11 +70,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
-        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log" } });
+        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows" } });
         devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
     }
     // `console` and `log` import the agent's wire helpers, so they run inside the host module (the filters above).
-    for ([_][]const u8{ "tune_test", "overrides_test", "dock_layout" }) |name| {
+    for ([_][]const u8{ "tune_test", "overrides_test" }) |name| {
         const module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/devtools/{s}.zig", .{name})), .target = b.graph.host, .optimize = .debug });
         const unit = b.addRunArtifact(b.addTest(.{ .root_module = module }));
         devtools_tests.dependOn(&unit.step);
@@ -1976,7 +1976,7 @@ fn addDataviewsDemo(b: *std.Build, m: Modules, skin: gabkit_ui_build.UiBake) *st
 fn addDevPanelSkin(b: *std.Build, ui: *std.Build.Dependency, icons: std.Build.LazyPath) gabkit_ui_build.UiBake {
     const project = b.addWriteFiles();
     _ = project.addCopyDirectory(b.path("src/devtools/ui"), ".", .{});
-    for ([_][]const u8{ "EkButton", "EkField", "EkDropdown", "EkIconButton", "EkMenuBar", "EkMenuBarItem", "EkMenuPopup", "EkMenuRow", "EkDropPop", "EkListBox", "EkListRowPlain", "EkTip" }) |name| {
+    for ([_][]const u8{ "EkButton", "EkField", "EkDropdown", "EkIconButton", "EkMenuBar", "EkMenuBarItem", "EkMenuPopup", "EkMenuRow", "EkDropPop", "EkListBox", "EkListRowPlain", "EkTip", "EkWindow" }) |name| {
         const file = b.fmt("{s}.ui.zon", .{name});
         _ = project.addCopyFile(b.path(b.fmt("tools/editkit/{s}", .{file})), file);
     }

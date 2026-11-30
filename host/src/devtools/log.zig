@@ -208,6 +208,11 @@ pub const Ring = struct {
 const entry_reserve = 6 * text_bytes + 160;
 
 /// Lines from any thread (`std.log`, a worker) wait here until the host thread moves them into the ring.
+///
+/// The lock is a spin lock on purpose: every critical section is bounded and tiny (one slot copied in or out, no
+/// allocation, no syscall, no callback), so a contender waits for well under a microsecond and a blocking mutex would
+/// cost more than it saves. `drain` takes the lock once per slot rather than for the whole batch, so a logging thread
+/// never waits for the host thread to fill the ring.
 pub const Inbox = struct {
     const Slot = struct {
         time_ms: u64 = 0,
@@ -239,19 +244,30 @@ pub const Inbox = struct {
 
     /// Moves everything into `ring`. Host thread only.
     pub fn drain(b: *Inbox, ring: *Ring) void {
+        var local: Slot = undefined;
+        while (b.pop(&local)) ring.pushAt(local.time_ms, local.severity, local.category, local.bytes[0..local.len]);
+        const dropped = b.takeDropped();
+        if (dropped != 0) {
+            var buffer: [48]u8 = undefined;
+            ring.push(.warn, .engine, std.fmt.bufPrint(&buffer, "{d} log lines dropped", .{dropped}) catch "log lines dropped");
+        }
+    }
+
+    fn pop(b: *Inbox, out: *Slot) bool {
         while (!b.lock.tryLock()) std.atomic.spinLoopHint();
         defer b.lock.unlock();
-        while (b.count != 0) {
-            const slot = &b.slots[b.head];
-            ring.pushAt(slot.time_ms, slot.severity, slot.category, slot.bytes[0..slot.len]);
-            b.head = (b.head + 1) % inbox_capacity;
-            b.count -= 1;
-        }
-        if (b.dropped != 0) {
-            var buffer: [48]u8 = undefined;
-            ring.push(.warn, .engine, std.fmt.bufPrint(&buffer, "{d} log lines dropped", .{b.dropped}) catch "log lines dropped");
-            b.dropped = 0;
-        }
+        if (b.count == 0) return false;
+        out.* = b.slots[b.head];
+        b.head = (b.head + 1) % inbox_capacity;
+        b.count -= 1;
+        return true;
+    }
+
+    fn takeDropped(b: *Inbox) usize {
+        while (!b.lock.tryLock()) std.atomic.spinLoopHint();
+        defer b.lock.unlock();
+        defer b.dropped = 0;
+        return b.dropped;
     }
 };
 

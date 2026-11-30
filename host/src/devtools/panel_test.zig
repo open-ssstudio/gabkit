@@ -53,6 +53,11 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
     try std.testing.expect(try dev.consume(&ctx, .{ .hover = .{ .x = 900, .y = 600 } }));
+    // Hovering a window gives it no keyboard; a press in it focuses it, and then it owns the keys.
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 900, .y = 600 } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 900, .y = 600 } } }));
     try std.testing.expect(try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     const warm = counter.alloc_index;
     const resized = counter.resize_index;
@@ -112,23 +117,24 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(std.mem.indexOf(u8, try temp.dir.readFile(io, "overrides.json", &saved), "fog.density") == null);
     try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
-    // The drawer slides out over about nine frames before the overlay stops drawing.
-    for (0..12) |_| try dev.boundary(&ctx, 1.0 / 60.0);
+    try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) == null);
     if (host.profiler.enabled) {
         try host.profiler.init(.{});
         defer host.profiler.deinit();
         dev.panel_open = true;
         const panel = dev.panel.?;
-        dev.layout.active = .profiler;
+        panel.set.show(@intFromEnum(host.devtools.windows.Win.profiler));
         host.profiler.global.beginFrame();
         host.profiler.global.cur.frame_ns = 20 * std.time.ns_per_ms;
         const zone = host.profiler.zone("devtools test zone");
         zone.end();
         host.profiler.global.endFrame();
         try dev.boundary(&ctx, 1.0 / 60.0);
-        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 700, .y = 190 } }));
-        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 700, .y = 190 } } }));
+        const graph = panel.profile.plotRects()[0];
+        const click: host.input.Vec2 = .{ .x = graph.x + graph.w / 2, .y = graph.y + graph.h / 2 };
+        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = click }));
+        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = click } }));
         try dev.boundary(&ctx, 1.0 / 60.0);
         try std.testing.expect(panel.profile.pinned);
         try std.testing.expect(panel.profile.snapshot.count != 0);
@@ -147,7 +153,11 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     dev.panel_open = true;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 700, .y = 180 } }));
-    dev.console_open = true;
+    // With the shell open the backtick toggles the Console window: the first closes it, the second opens it focused.
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(!dev.panel.?.set.open(@intFromEnum(host.devtools.windows.Win.console)));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(sdl.SDL_TextInputActive(ctx.window) and ctx.edit_keys);
     const Probe = struct {

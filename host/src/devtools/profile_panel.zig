@@ -75,6 +75,11 @@ pub const Tab = if (profiler.enabled) struct {
         return .{ .x = tab.origin[0] + lanes_left, .y = tab.origin[1] + lanes_top, .w = tab.width - lanes_left, .h = rows * lane_height };
     }
 
+    /// The plotted rectangles, for the shell's overlap check.
+    pub fn plotRects(tab: *const Tab) [2]Rect {
+        return .{ tab.graphRect(), tab.lanesRect() };
+    }
+
     pub fn bind(tab: *Tab, screen: *ui.Screen) !void {
         const threads = find(screen, "Threads");
         const top = find(screen, "Top");
@@ -339,7 +344,7 @@ fn asFloat(n: anytype) f32 {
 }
 
 fn find(screen: *const ui.Screen, comptime name: []const u8) Id {
-    return screen.runtime.find("Dock/Profile/" ++ name).?;
+    return screen.runtime.find("WinProfiler/Body/Profile/" ++ name).?;
 }
 
 fn prefix(text: []const u8, max: usize) []const u8 {

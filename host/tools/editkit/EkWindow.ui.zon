@@ -1,0 +1,30 @@
+// A floating window frame for `gk_ui_controls.window` (ui/src/controls/window.zig): a frame line, a 23 px title bar with
+// a focus mark, the title and the collapse and close buttons, and a clipped `Body` that an instance fills with
+// `.mount = "Body"`. The window control writes the frame's position, size, alpha and visibility, the collapse icon and
+// the focus mark; the sizes below mirror its constants (`bar_height` 24, `border` 1, `button_size` 18, `button_gap` 2,
+// `button_inset` 3), and the title bar's buttons are the pieces it hit-tests.
+.{
+    .kind = .component,
+    .name = "EkWindow",
+    .root = .{
+        .name = "EkWindow",
+        .size = .{ .w = 320, .h = 240 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#3A3E4A" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#1F2127" } },
+            .{ .name = "Body", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -25 } }, .offset = .{ 1, 24 }, .clip = true },
+            .{ .name = "Bar", .size = .{ .w = .{ .parent = -2 }, .h = 23 }, .offset = .{ 1, 1 }, .children = .{
+                .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#2A2D35" } },
+                .{ .name = "Line", .size = .{ .w = .{ .percent = 100 }, .h = 1 }, .offset = .{ 0, 22 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+                .{ .name = "Focus", .size = .{ .w = .{ .percent = 100 }, .h = 2 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3F88EA" } },
+                .{ .name = "Title", .size = .{ .w = .{ .parent = -56 }, .h = .{ .percent = 100 } }, .offset = .{ 8, 0 }, .text = .{ .style = "ui", .str = "Window", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+                .{ .name = "CollapseSlot", .size = .{ .w = 18, .h = 18 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -23, 2 }, .children = .{
+                    .{ .name = "Collapse", .instance = "EkIconButton", .overrides = .{ .w = 18, .h = 18, .@"Icon.x" = 1, .@"Icon.y" = 1, .@"Icon.region" = .{ 112, 0, 16, 16 } } },
+                } },
+                .{ .name = "CloseSlot", .size = .{ .w = 18, .h = 18 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -3, 2 }, .children = .{
+                    .{ .name = "Close", .instance = "EkIconButton", .overrides = .{ .w = 18, .h = 18, .@"Icon.x" = 1, .@"Icon.y" = 1, .@"Icon.region" = .{ 32, 16, 16, 16 } } },
+                } },
+            } },
+        },
+    },
+}

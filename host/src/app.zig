@@ -2341,7 +2341,13 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     var hover: sdl.SDL_Event = .{ .motion = .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .which = 1, .x = 700, .y = 300 } };
     try Rig.C.handleEvent(&rig.state, &hover, true);
     try std.testing.expectEqual(input.Vec2{ .x = 700, .y = 300 }, panel.mouse_position.?);
+    // Hovering a window does not give it the keyboard: only the focused window gets keys, so the game keeps this one.
+    const raw_before = rig.state.game.raw_keys;
+    const mapped_before = rig.state.game.mapped_keys;
     try Test.key(&rig.state, sdl.SDLK_RIGHT, sdl.SDL_SCANCODE_RIGHT);
+    const right_raw = rig.state.game.raw_keys - raw_before;
+    const right_mapped = rig.state.game.mapped_keys - mapped_before;
+    try std.testing.expect(right_raw != 0);
     try Test.keyWithMods(&rig.state, sdl.SDLK_C, sdl.SDL_SCANCODE_C, sdl.SDL_KMOD_CTRL);
     try Test.keyWithMods(&rig.state, sdl.SDLK_X, sdl.SDL_SCANCODE_X, sdl.SDL_KMOD_CTRL);
     try Test.keyWithMods(&rig.state, sdl.SDLK_V, sdl.SDL_SCANCODE_V, sdl.SDL_KMOD_CTRL);
@@ -2364,7 +2370,7 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     try std.testing.expectEqual(@as(usize, 1), rig.state.game.hover_leave);
     try std.testing.expectEqual(@as(usize, 1), rig.state.game.raw_leave);
 
-    try rig.clickNode(panel, "Dock/Tunables/Search");
+    try rig.clickNode(panel, "WinTunables/Body/Search");
     try std.testing.expect(panel.search.isFocused());
     hover.motion.x = 20;
     try Rig.C.handleEvent(&rig.state, &hover, true);
@@ -2382,8 +2388,8 @@ test "devtools app routes keys by focus or hover and keeps non-opt-in mouse fall
     try Test.keyWithMods(&rig.state, sdl.SDLK_V, sdl.SDL_SCANCODE_V, sdl.SDL_KMOD_CTRL);
     try std.testing.expectEqualStrings("ab dc", panel.search.value());
     try std.testing.expectEqual(@as(usize, 3), rig.state.game.clipboard_keys);
-    try std.testing.expectEqual(@as(usize, 4), rig.state.game.mapped_keys);
-    try std.testing.expectEqual(@as(usize, 8), rig.state.game.raw_keys);
+    try std.testing.expectEqual(4 + right_mapped, rig.state.game.mapped_keys);
+    try std.testing.expectEqual(8 + right_raw, rig.state.game.raw_keys);
 }
 
 test "devtools app keyboard focus returns to the game and a quality tier never disables the overlay" {
@@ -2427,13 +2433,13 @@ test "devtools app keyboard focus returns to the game and a quality tier never d
     try Rig.C.advance(&rig.state);
     try std.testing.expect(!dev.panel_disabled);
 
-    try rig.clickNode(panel, "Dock/Tunables/Search");
+    try rig.clickNode(panel, "WinTunables/Body/Search");
     try std.testing.expect(panel.search.isFocused());
     try rig.click(100, 300); // The game
     try std.testing.expect(!panel.search.isFocused() and panel.controls.focused() == null);
-    try rig.clickNode(panel, "Dock/Tunables/Search");
+    try rig.clickNode(panel, "WinTunables/Body/Search");
     try std.testing.expect(panel.search.isFocused());
-    dev.layout.dock_open = false;
+    panel.set.hide(@intFromEnum(devtools.windows.Win.tunables));
     try Rig.C.advance(&rig.state);
     try std.testing.expect(!panel.search.isFocused() and panel.controls.focused() == null);
 }
@@ -2589,10 +2595,10 @@ test "devtools app captures from script, live control and profiler buttons" {
 
     dev.panel_open = true;
     try DevAppRig.C.advance(&rig.state);
-    try rig.clickNode(dev.panel.?, "Dock/Tabs/Tab1");
+    dev.panel.?.set.show(@intFromEnum(devtools.windows.Win.profiler));
     try DevAppRig.C.advance(&rig.state);
 
-    try rig.clickNode(dev.panel.?, "Dock/Profile/Capture");
+    try rig.clickNode(dev.panel.?, "WinProfiler/Body/Profile/Capture");
     try DevAppRig.C.advance(&rig.state);
     const panel_capture = dev.panel.?.profile.handle orelse return error.MissingPanelCapture;
     const first_panel_frame = profiler.global.recent(0).?.index + 1;
@@ -2604,7 +2610,7 @@ test "devtools app captures from script, live control and profiler buttons" {
     try std.testing.expectEqual(.ready, panel_capture.status());
     try Check.file(temp.dir, std.fs.path.basename(panel_capture.path), first_panel_frame, 120);
 
-    try rig.clickNode(dev.panel.?, "Dock/Profile/ArmSpike"); // Arm spike
+    try rig.clickNode(dev.panel.?, "WinProfiler/Body/Profile/ArmSpike"); // Arm spike
     try DevAppRig.C.advance(&rig.state);
     const panel_spike = dev.panel.?.profile.handle orelse return error.MissingPanelCapture;
     try std.testing.expectEqual(.pending, panel_spike.status());
@@ -2628,7 +2634,7 @@ test "devtools app captures from script, live control and profiler buttons" {
         sdl.SDL_Delay(1);
     }
     try std.testing.expectEqual(.ready, uncollected.status());
-    try rig.clickNode(dev.panel.?, "Dock/Profile/Capture");
+    try rig.clickNode(dev.panel.?, "WinProfiler/Body/Profile/Capture");
     try dev.boundary(ctx, 1.0 / 60.0);
     const panel = dev.panel.?;
     try std.testing.expect(panel.profile.handle == null);

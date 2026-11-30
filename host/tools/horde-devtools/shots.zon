@@ -1,23 +1,31 @@
 .{
-    .max_frames = 460,
+    .max_frames = 520,
     .steps = .{
         .{ .wait_frames = 90 },
         .{ .call = .{ .name = "dt1.allocs", .args = "closed" } },
         .{ .call = .{ .name = "dt1.fill_log" } },
         .{ .call = .{ .name = "tune.set", .args = "bloom.intensity 0.875" } },
         .{ .call = .{ .name = "tune.set", .args = "horde.speed 1.25" } },
-        .{ .key_raw = .{ .code = 1073741882 } }, // F1: the shell with Tunables
+        .{ .key_raw = .{ .code = 1073741882 } }, // F1: the shell with the Tunables and Console windows
         .{ .wait_frames = 40 },
         .{ .shot = "shell-tunables-@SIZE@.png" },
-        .{ .call = .{ .name = "dt1.tab", .args = "profiler" } },
+        .{ .call = .{ .name = "dt1.window", .args = "profiler open" } }, // In front of the other two
         .{ .wait_frames = 40 },
         .{ .shot = "shell-profiler-@SIZE@.png" },
-        .{ .call = .{ .name = "dt1.tab", .args = "tunables" } },
-        .{ .key_raw = .{ .code = 96 } }, // Backtick: the drawer over the game, beside the shell
+        .{ .call = .{ .name = "dt1.window", .args = "world open" } },
+        .{ .call = .{ .name = "dt1.window", .args = "console collapse" } },
+        .{ .call = .{ .name = "dt1.opacity", .args = "tunables 0.8" } },
+        .{ .wait_frames = 40 },
+        .{ .shot = "shell-windows-@SIZE@.png" },
+        .{ .call = .{ .name = "dt1.allocs", .args = "open" } },
+        .{ .call = .{ .name = "dt1.opacity", .args = "tunables 1" } },
+        .{ .call = .{ .name = "dt1.window", .args = "console expand" } },
+        .{ .call = .{ .name = "dt1.window", .args = "profiler close" } },
+        .{ .call = .{ .name = "dt1.window", .args = "world close" } },
         .{ .wait_frames = 40 },
         .{ .shot = "console-shell-@SIZE@.png" },
-        .{ .call = .{ .name = "dt1.allocs", .args = "open" } },
-        .{ .key_raw = .{ .code = 1073741882 } }, // F1: the drawer alone
+        .{ .key_raw = .{ .code = 1073741882 } }, // F1: the shell closes
+        .{ .key_raw = .{ .code = 96 } }, // Backtick: the Console window alone over the game
         .{ .wait_frames = 40 },
         .{ .shot = "console-only-@SIZE@.png" },
         .{ .call = .{ .name = "dt1.allocs", .args = "open" } },
