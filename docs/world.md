@@ -81,20 +81,23 @@ const h = gabkit.world.hash(&world);                                            
 
 The image holds live rows only, plus free-slot order and per-slot generations, so ids stay valid across a restore and
 the next spawns reuse the same slots. Restore builds a scratch World and swaps it in only on success: a failed restore
-leaves the World untouched and `report.failedPath()` names the field. Runtime-capacity containers keep the live
-container's capacity, including a container the image lacks. When the image uses more slots the capacity grows to
-exactly the slot count, and that grown capacity is kept by later restores. A container with no started live
-counterpart (every container of a fresh `.{}` World, and any container inside an optional or a union) takes the
-image's saved capacity, bounded to twice the slots used plus 64 and never below the slots used (a container saved
-unstarted stays unstarted), so the next `add` or `push` has room. Format: [formats/world-image.md](formats/world-image.md).
+leaves the World untouched (also on `OutOfMemory`) and `report.failedPath()` names the field. Capacity is image state:
+a runtime-capacity container restores to the capacity it was saved with, or to the live container's when that is
+larger, so a restored run never runs out of room where the saved run did not. A container with no started live
+counterpart (every container of a fresh `.{}` World, and any container inside an optional or a union) takes exactly
+the saved capacity (a container saved unstarted stays unstarted); a container the image lacks keeps the live
+capacity. The total is bounded by the restore budget: `snapshot.restoreWith(gpa, bytes, &world, &report,
+.{ .max_container_bytes = n })` (default 512 MiB, which `restore` uses) caps the bytes all runtime containers of the
+restored World hold, and a restore past it fails with `error.RestoreBudgetExceeded` before allocating and changes
+nothing. Format: [formats/world-image.md](formats/world-image.md).
 
 Migration, matched by field name: a field the image lacks takes its default (`report.added`); a field the image has and
 the World lacks is dropped (`report.dropped`); `pub const renamed = .{ .new_name = "old_name" }` in a struct maps an old
 name (`report.renamed`); integers and floats convert when the value fits (`error.OutOfRange` otherwise, also for an f64 beyond the f32 range),
 enums map by variant name (`error.UnknownVariant`), fixed arrays and text may grow (shrinking one is
 `error.TypeChanged`), a field made optional (`X` to `?X`) keeps its value, and any other type change is
-`error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image) is `error.BadImage`; restore
-never panics or loops on one.
+`error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image, also in a dropped field) is
+`error.BadImage`; restore never panics or loops on one.
 Converted fields are listed in `report.converted`. The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 

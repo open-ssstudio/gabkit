@@ -22,6 +22,14 @@ pub const Options = struct {
     states: []const State = &.{},
 };
 
+pub const RestoreOptions = struct {
+    /// The restore budget: the most bytes the runtime-capacity containers of the restored World may hold, summed over
+    /// all of them (rows plus per-slot bookkeeping, at the capacity each is restored to). Capacity is image state, so a
+    /// damaged image could otherwise ask for any size; past the budget a restore fails with `RestoreBudgetExceeded`
+    /// and changes nothing.
+    max_container_bytes: usize = codec.default_max_container_bytes,
+};
+
 pub const Info = struct {
     gabkit_build: u64,
     game_build: u64,
@@ -151,12 +159,17 @@ pub fn inspect(image: []const u8) RestoreError!Info {
     return (try parseSections(image)).info;
 }
 
-/// Restore `image` into `world`. A fresh World is built on the side and swapped in only on success, so a failed
-/// restore leaves `world` untouched; `report` lists what migration changed, and names the field that failed.
-/// Runtime-capacity containers are allocated from `gpa`: each keeps the capacity of the live container (grown when
-/// the image uses more slots); one with no started live counterpart takes the image's capacity, bounded (see
-/// `codec.freshCapacity`). The old storage is released on success.
+/// Restore `image` into `world` with the default options (see `restoreWith`).
 pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report: *Report) RestoreError!Info {
+    return restoreWith(gpa, image, world, report, .{});
+}
+
+/// Restore `image` into `world`. A fresh World is built on the side and swapped in only on success, so a failed
+/// restore (including `OutOfMemory`) leaves `world` untouched; `report` lists what migration changed, and names the
+/// field that failed. Runtime-capacity containers are allocated from `gpa` at the capacity the image saved, or the
+/// live container's when that is larger, so the restored run has the room the saved run had. Their total is bounded
+/// by `opts.max_container_bytes`. The old storage is released on success.
+pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, report: *Report, opts: RestoreOptions) RestoreError!Info {
     const World = worldType(@TypeOf(world));
     comptime registry.validate(World);
     report.* = .{};
@@ -174,7 +187,7 @@ pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report
     defer if (!ok) memory.releaseRuntime(gpa, scratch);
     try memory.startLike(gpa, scratch, world);
 
-    var ctx: codec.Ctx = .{ .gpa = gpa, .report = report };
+    var ctx: codec.Ctx = .{ .gpa = gpa, .report = report, .budget = opts.max_container_bytes };
     var wr: codec.Reader = .{ .data = sec.world_bytes };
     try codec.convertInto(World, root, &wr, &ctx, scratch, comptime registry.shortName(@typeName(World)));
     if (wr.remaining() != 0) return error.BadImage;

@@ -17,10 +17,11 @@ order in memory or container layout (columns or rows).
 The state section carries plugin state (the headless App stores `"gk.app"`: u64 tick count and u64 seed). Unknown
 entries are ignored. Any length that runs past the image, trailing bytes in the world section, bytes after the state
 section, or a state section that is not exactly its entries, is `BadImage`; so is
-any count that cannot fit in the bytes left (each type's minimum encoded size is known from the signature), and any
-value outside its type (a tag, an integer outside its declared width, also when migrating to a wider type, a bool other
-than 0 or 1, a generation of 0, a text longer than the image's own `text(n)`). A struct, enum or union that names a member
-twice is `BadImage`; when a rename maps two image fields onto one field of the World (`renamed` old name and new
+any count that cannot fit in the bytes left (each type's minimum encoded size is known from the signature; a list row
+costs at least one byte unless the World's row type is zero-sized), and any value outside its type (a tag, an integer
+outside its declared width, also when migrating to a wider type, a bool or presence byte other than 0 or 1, a
+generation of 0, a text longer than the image's own `text(n)`). Fields the World drops are checked the same way. A
+struct, enum or union that names a member twice, or an enum that gives two members one value, is `BadImage`; when a rename maps two image fields onto one field of the World (`renamed` old name and new
 name), the first claims it and the second is dropped.
 
 ## Value encoding
@@ -33,11 +34,17 @@ A **table** writes: capacity (snapshot only, not hashed), slots used, free count
 generation per used slot, then the live rows in ascending slot order. A **list** writes capacity (snapshot only), its
 length, then its rows. Restoring into a smaller comptime capacity succeeds when the slots used still fit, or when
 the slots past the capacity are all free (they are dropped with the table tail); otherwise it is `CapacityExceeded`. A
-runtime container keeps the live container's capacity, grown to the slots the image uses. With no started live
-container (a fresh World, or a container inside an optional or union) it takes `max(slots used, min(image capacity,
-2 * slots used + 64))`, so a damaged image cannot ask for a huge allocation; an image capacity of 0 leaves it
-unstarted. A table's free list may not repeat a slot, also past a smaller comptime capacity. A list of rows that
-encode to zero bytes is limited to 2^20 rows per image.
+table's free list may not repeat a slot, also past a smaller comptime capacity.
+
+The capacity of a runtime container is image state: it restores to the image's capacity, or to the live container's
+when that is larger (a container with no started live counterpart, in a fresh World or inside an optional or union,
+takes exactly the image's; an image capacity of 0 leaves it unstarted). A restored run therefore has at least the room
+the saved run had. Because the image chooses the capacity, allocation is bounded by the **restore budget**, not by the
+image size: `RestoreOptions.max_container_bytes` (default 512 MiB) caps the bytes all runtime containers of the restored
+World hold (rows plus per-slot bookkeeping, at their restored capacities, including storage started like the live
+World). Each container is charged before it is allocated; past the budget the restore fails with
+`RestoreBudgetExceeded` and changes nothing. Comptime capacities live inside the World and are not charged. A list
+whose World row type is zero-sized holds nothing per row, so its length is limited to 2^20 rows per list instead.
 
 ## Type signature
 

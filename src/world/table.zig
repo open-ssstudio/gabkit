@@ -451,6 +451,12 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
 
         // -- image --------------------------------------------------------------------------------------------
 
+        /// Bytes a runtime table of capacity `n` allocates: rows, then the alive mask, generations, spawn stamps and
+        /// free list (as `start` allocates them).
+        fn restoreBytes(n: u32) u64 {
+            return @as(u64, n) * (@sizeOf(T) + 4 + 8 + 4) + (@as(u64, n) + 63) / 64 * 8;
+        }
+
         /// Stream: capacity (snapshot only), slots used, free count, free slots in reuse order, a generation per slot,
         /// then the live rows in ascending slot order.
         pub fn writeImage(self: *const Self, s: *codec.Sink) void {
@@ -494,17 +500,13 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             if (@as(u64, src_len) * 4 + @as(u64, free_count) * 4 > r.remaining()) return error.BadImage;
             try codec.fits(node.child.?, src_len - free_count, r);
             if (rt) {
-                // Runtime capacity: a scratch table started like the live one keeps its capacity, grown to the slots
-                // the image uses. With no started counterpart it takes the image's capacity, bounded (see
-                // `codec.freshCapacity`), so it can take more rows.
-                if (self.capacity() == 0) {
-                    const n = codec.freshCapacity(src_len, src_cap);
-                    if (n > 0) self.start(ctx.gpa, n) catch return error.OutOfMemory;
-                } else if (src_len > self.capacity()) {
-                    self.resize(ctx.gpa, src_len) catch |e| switch (e) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.CapacityExceeded => unreachable,
-                    };
+                // Capacity is image state: the saved one, or the live one when larger (a scratch table is started like
+                // the live one; unpaired it is unstarted). Charged to the restore budget before it is allocated.
+                const want = @max(self.capacity(), src_cap);
+                try ctx.charge(path, restoreBytes(want));
+                if (want != self.capacity()) {
+                    self.release(ctx.gpa);
+                    self.start(ctx.gpa, want) catch return error.OutOfMemory;
                 }
             }
             const cap_now = self.capacity();
@@ -518,18 +520,16 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             var prev: u32 = none_index;
             var dropped: u32 = 0;
             // One bit per dropped tail slot: a slot listed twice is damage (the live slots are caught by the mask).
-            const seen_tail = ctx.gpa.alloc(u64, (@as(usize, dropped_needed) + 63) / 64) catch return error.OutOfMemory;
-            defer ctx.gpa.free(seen_tail);
-            @memset(seen_tail, 0);
+            var seen_tail = std.bit_set.Dynamic.initEmpty(ctx.gpa, dropped_needed) catch return error.OutOfMemory;
+            defer seen_tail.deinit(ctx.gpa);
             var k: u32 = 0;
             while (k < free_count) : (k += 1) {
                 const f = try r.r32();
                 if (f >= src_len) return error.BadImage;
                 if (f >= eff_len) {
                     const bit = f - eff_len;
-                    const m = @as(u64, 1) << @intCast(bit % 64);
-                    if (seen_tail[bit / 64] & m != 0) return error.BadImage;
-                    seen_tail[bit / 64] |= m;
+                    if (seen_tail.isSet(bit)) return error.BadImage;
+                    seen_tail.set(bit);
                     dropped += 1;
                     continue;
                 }
@@ -547,6 +547,8 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                 g[j] = std.mem.readInt(u32, gb[j * 4 ..][0..4], .little);
                 if (g[j] == 0) return error.BadImage; // generations start at 1 and never return to 0
             }
+            // The dropped tail slots are not kept, but a generation of 0 there is damage all the same.
+            for (eff_len..src_len) |j| if (std.mem.readInt(u32, gb[j * 4 ..][0..4], .little) == 0) return error.BadImage;
 
             self.len = eff_len;
             const row_path = path ++ "." ++ comptime registry.shortName(@typeName(T));

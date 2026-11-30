@@ -14,7 +14,11 @@ const memory = @import("memory.zig");
 const Node = schema.Node;
 const Allocator = std.mem.Allocator;
 
-pub const Error = error{ BadImage, TypeChanged, OutOfRange, UnknownVariant, CapacityExceeded, OutOfMemory };
+pub const Error = error{ BadImage, TypeChanged, OutOfRange, UnknownVariant, CapacityExceeded, RestoreBudgetExceeded, OutOfMemory };
+
+/// The default restore budget: the most bytes a restore may give the runtime-capacity containers of the World it
+/// builds, summed over all of them (`snapshot.RestoreOptions.max_container_bytes`).
+pub const default_max_container_bytes: usize = 512 << 20;
 
 fn Wide(comptime T: type) type {
     return switch (T) {
@@ -349,6 +353,15 @@ pub fn readInto(comptime T: type, r: *Reader, out: *T) error{BadImage}!void {
 pub const Ctx = struct {
     gpa: Allocator,
     report: *schema.Report,
+    /// Container bytes this restore may still allocate (see `charge`).
+    budget: u64 = default_max_container_bytes,
+
+    /// Take `bytes` of container storage from the budget before allocating it; `RestoreBudgetExceeded` when it does
+    /// not fit. Storage started like the live World counts too, so the total a restore holds stays within the budget.
+    pub fn charge(c: *Ctx, comptime path: []const u8, bytes: u64) Error!void {
+        if (bytes > c.budget) return c.fail(path, error.RestoreBudgetExceeded);
+        c.budget -= bytes;
+    }
 
     pub fn fail(c: *Ctx, comptime path: []const u8, err: Error) Error {
         if (c.report.failed_len == 0) {
@@ -456,14 +469,6 @@ fn readSrcInt(node: *const Node, r: *Reader) error{BadImage}!i128 {
     return sv;
 }
 
-/// The capacity of a runtime container that has no started live counterpart: the image's saved capacity, bounded to
-/// twice the slots in use plus 64 so a damaged image cannot ask for a huge allocation, and never below the slots in
-/// use. An image container that was never started (saved capacity 0) stays unstarted.
-pub fn freshCapacity(src_len: u32, src_cap: u32) u32 {
-    const bound = @as(u64, src_len) * 2 + 64;
-    return @intCast(@max(@as(u64, src_len), @min(@as(u64, src_cap), bound)));
-}
-
 fn readSrcFloat(node: *const Node, r: *Reader) error{BadImage}!f64 {
     return switch (node.bits) {
         16 => @floatCast(@as(f16, @bitCast(try r.int(u16)))),
@@ -480,14 +485,26 @@ pub fn fits(node: *const Node, count: u64, r: *const Reader) error{BadImage}!voi
     if (need > r.remaining()) return error.BadImage;
 }
 
-/// Skip one encoded value described by `node`. Counts are checked against the remaining bytes first, so a damaged
-/// image fails fast and a count of empty values costs nothing.
+/// Skip one encoded value described by `node`, validating it as a read would: a dropped field must be as well formed
+/// as a kept one. Counts are checked against the remaining bytes first, so a damaged image fails fast and a count of
+/// empty values costs nothing.
 pub fn skip(node: *const Node, r: *Reader) error{BadImage}!void {
     switch (node.kind) {
         .void => {},
-        .int, .float, .@"enum" => _ = try r.bytes(node.bits / 8),
-        .bool => _ = try r.bytes(1),
-        .optional => if ((try r.int(u8)) == 1) try skip(node.child.?, r),
+        .int => _ = try readSrcInt(node, r),
+        .float => _ = try r.bytes(node.bits / 8),
+        .@"enum" => {
+            const v = try readSrcInt(node, r);
+            for (node.members) |m| {
+                if (m.value == v) break;
+            } else return error.BadImage;
+        },
+        .bool => if ((try r.int(u8)) > 1) return error.BadImage,
+        .optional => switch (try r.int(u8)) {
+            0 => {},
+            1 => try skip(node.child.?, r),
+            else => return error.BadImage,
+        },
         .array, .vector => {
             const child = node.child.?;
             if (child.min_size == 0) return;
@@ -500,21 +517,28 @@ pub fn skip(node: *const Node, r: *Reader) error{BadImage}!void {
             for (node.members) |m| if (m.value == tag) return skip(m.node.?, r);
             return error.BadImage;
         },
-        .text => _ = try r.bytes(try r.r32()),
-        .list => {
-            _ = try r.r32();
+        .text => {
             const len = try r.r32();
+            if (len > node.len) return error.BadImage;
+            _ = try r.bytes(len);
+        },
+        .list => {
+            const cap = try r.r32();
+            const len = try r.r32();
+            if (len > cap) return error.BadImage;
             const child = node.child.?;
             if (child.min_size == 0) return;
             try fits(child, len, r);
             for (0..len) |_| try skip(child, r);
         },
         .table => {
-            _ = try r.r32();
+            const cap = try r.r32();
             const len = try r.r32();
             const free = try r.r32();
-            if (free > len) return error.BadImage;
-            _ = try r.bytes(@as(usize, free) * 4 + @as(usize, len) * 4);
+            if (free > len or len > cap) return error.BadImage;
+            if (@as(u64, free) * 4 + @as(u64, len) * 4 > r.remaining()) return error.BadImage;
+            for (0..free) |_| if ((try r.r32()) >= len) return error.BadImage;
+            for (0..len) |_| if ((try r.r32()) == 0) return error.BadImage; // generations start at 1
             const child = node.child.?;
             if (child.min_size == 0) return;
             try fits(child, len - free, r);
@@ -599,13 +623,14 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
                     else => return error.BadImage,
                 }
             }
-            // A payload with containers is built fresh and never aliases `out`, so releasing it on failure cannot free
-            // storage `out` still owns; `out`'s own containers are released only once the new payload is complete.
+            // The payload starts from `out`'s value, so a field the image lacks keeps the World's default with or
+            // without containers. `out` is part of the scratch World and optionals are never started like the live
+            // World, so its runtime containers own no storage: releasing `p` on failure frees only what it started.
             const owns = comptime registry.hasContainer(o.child);
-            var p: o.child = if (owns) defaultOf(o.child) else (out.* orelse defaultOf(o.child));
+            if (owns) if (out.*) |*cur| memory.assertUnstarted(cur);
+            var p: o.child = out.* orelse defaultOf(o.child);
             errdefer if (owns) memory.releaseRuntime(ctx.gpa, &p);
             try convertInto(o.child, payload_node, r, ctx, &p, path ++ ".?");
-            if (owns) memory.releaseRuntime(ctx.gpa, out);
             out.* = p;
         },
         .@"struct" => |st| {

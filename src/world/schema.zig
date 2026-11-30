@@ -198,12 +198,16 @@ pub const Parser = struct {
             try p.eat('{');
             var list: std.ArrayList(Member) = .empty;
             var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var values: std.AutoHashMapUnmanaged(i128, void) = .empty;
             while (p.peek() != '}') {
                 if (list.items.len > 0) try p.eat(',');
                 const mname = try p.ident();
                 if ((try seen.getOrPut(p.arena, mname)).found_existing) return error.BadImage;
                 try p.eat('=');
-                try list.append(p.arena, .{ .name = mname, .value = try p.number() });
+                const value = try p.number();
+                // A value twice would make one image tag mean two variants.
+                if ((try values.getOrPut(p.arena, value)).found_existing) return error.BadImage;
+                try list.append(p.arena, .{ .name = mname, .value = value });
             }
             p.pos += 1;
             const n = try p.make(.@"enum", start);
