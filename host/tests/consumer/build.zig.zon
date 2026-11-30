@@ -1,7 +1,7 @@
 .{
     .name = .host_consumer_fixture,
     .fingerprint = 0x5d738dcb850fa5c5,
-    .version = "0.0.0",
+    .version = "0.1.0",
     .paths = .{ "build.zig", "build.zig.zon", "icons", "assets", "materials", "src", "text-stress-assets", "sdk" },
     .dependencies = .{ .gabkit_host = .{ .path = "../.." } },
 }

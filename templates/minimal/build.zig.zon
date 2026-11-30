@@ -1,0 +1,15 @@
+.{
+    .name = .gabkit_minimal,
+    .version = "0.1.0",
+    .fingerprint = 0x8db2cde373230383,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // The url and hash below are placeholders: `zig fetch --save=gabkit_host <url of the GabKit release tarball>` writes the real ones.
+        // `zig build test-package` in the GabKit repo substitutes a freshly packed file:// tarball before it builds this directory.
+        .gabkit_host = .{
+            .url = "https://example.invalid/gabkit-0.1.0.tar.gz",
+            .hash = "gabkit_host-0.1.0-unset",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "icons" },
+}
