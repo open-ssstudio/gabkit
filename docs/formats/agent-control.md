@@ -64,7 +64,7 @@ the access list the folder gives it.
 ```json
 {"id":7,"token":"5b0f2d3c4a9e18776655aabbccddeeff","cmd":"tap","target":{"path":"Shop/Claim"}}
 {"id":7,"ok":true,"frame":412}
-{"id":8,"cmd":"tap","target":{"path":"Shop/Nope"}}
+{"id":8,"cmd":"query","path":"Shop/Nope"}
 {"id":8,"ok":false,"frame":413,"error":"node \"Shop/Nope\" does not exist","code":"not_found","hint":"Use `gk-ctl tree` to list node paths."}
 ```
 
@@ -88,7 +88,7 @@ text a failing scripted step prints; `code`, one of the names below for a client
 |---|---|
 | `unauthorized` | Missing or wrong token. |
 | `busy` | Another client holds the connection. |
-| `invalid_request` | The line is not a request envelope: not JSON, or a bad `id`, `token` or `cmd` field. |
+| `invalid_request` | The line is not a request envelope: not JSON, or a wrong-typed `id`, `token` or `cmd`. A missing `cmd` is `unknown_command` with an empty name. |
 | `line_too_long` | The line is over 65536 bytes. |
 | `unknown_command` | `cmd` is not a command this build knows. |
 | `invalid_arg` | A missing, malformed or out-of-range argument: a wrong field type, an unknown enum value, or a script that does not parse. |

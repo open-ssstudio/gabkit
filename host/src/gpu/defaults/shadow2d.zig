@@ -1,6 +1,7 @@
 //! Polar point-light shadows on the public light contributor hook. The CPU
 //! rasterizes the angular spans of world segments and uploads only the used rows.
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("../../../root.zig");
 const sdl = host.sdl;
 const hl = @import("../hooklight.zig");
@@ -122,21 +123,22 @@ pub const Shadow2d = struct {
             sdl.SDL_Log("GabKit Shadow2d segment cap (%u): dropped polygons totalling %zu edges", @as(c_uint, max_segments), segments_dropped);
         }
         if (self.polygon_count == 0) return false;
-        // The iterator yields exactly `point_count` points (hooklight.Points). A drawer that breaks that is a defect: assert it, and in a release
-        // build decline this frame's contribution instead of drawing rows for lights that are not there.
+        // The iterator yields exactly `point_count` points (hooklight.Points); only the first `rows` are drawn. A drawer that breaks that is a defect:
+        // it stops a Debug build, and any other build declines this frame's contribution rather than draw rows for lights that are not there.
+        const rows: u32 = @min(max_lights, p.point_count);
         var counted = p.points();
         var yielded: u32 = 0;
-        while (counted.next()) |_| yielded += 1;
-        std.debug.assert(yielded == p.point_count);
-        if (yielded != p.point_count) {
+        while (yielded < rows and counted.next() != null) yielded += 1;
+        if (yielded != rows) {
+            if (builtin.mode == .debug) @panic("Shadow2d: the light iterator yielded fewer points than point_count");
             if (!self.logged_point_mismatch) {
                 self.logged_point_mismatch = true;
-                sdl.SDL_Log("GabKit Shadow2d declined: the light iterator yielded %u points, the drawer counted %u", @as(c_uint, yielded), @as(c_uint, p.point_count));
+                sdl.SDL_Log("GabKit Shadow2d declined: the light iterator yielded %u points, the drawer counted %u", @as(c_uint, yielded), @as(c_uint, rows));
             }
             return false;
         }
         try out.put(@as([2]u64, .{ hash.final(), @backingInt(p.geometry.quality) }));
-        self.rows = @intCast(@min(max_lights, p.point_count));
+        self.rows = @intCast(rows);
         self.filter_radius = switch (p.geometry.quality) {
             .off, .low => 0,
             .medium => 1,
@@ -144,7 +146,7 @@ pub const Shadow2d = struct {
         };
         var points = p.points();
         for (self.pixels[0..self.rows], 0..) |*row, i| {
-            const point = points.next().?; // checked above: `rows` is at most `point_count`
+            const point = points.next().?; // checked above: the iterator yields at least `rows` points
             var row_hash = hash;
             row_hash.update(std.mem.asBytes(&point.pos));
             row_hash.update(std.mem.asBytes(&point.radius));

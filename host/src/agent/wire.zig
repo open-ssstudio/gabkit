@@ -16,11 +16,11 @@ pub const Code = enum {
     unauthorized,
     /// Another client holds the connection.
     busy,
-    /// The line is not a request: not JSON, a wrong field type or an unknown field.
+    /// The line is not a request envelope: not JSON, or a wrong-typed `id`, `token` or `cmd`.
     invalid_request,
     line_too_long,
     unknown_command,
-    /// A missing, malformed or out-of-range argument, or a script that does not parse.
+    /// A missing, malformed or out-of-range argument: a wrong field type or an unknown enum value (unknown keys are ignored), or a script that does not parse.
     invalid_arg,
     /// A node, query, action or command name that is not registered.
     not_found,
