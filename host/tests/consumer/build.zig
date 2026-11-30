@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) void {
     if (ui.import_table.get("gk_ui_text_api").? != text.import_table.get("gk_ui_text_api").?)
         @panic("gk_ui and gk_ui_text must share the consumer's text API module");
     const game = mobileGame(b, dep, target, optimize);
+    var desktop_exe: ?*std.Build.Step.Compile = null;
     if (target.result.abi.isAndroid()) {
         const lib = host.addMobileApp(b, host_module, game);
         lib.root_module.strip = b.option(bool, "cross-strip", "Strip the Android library") orelse lib.root_module.strip;
@@ -37,6 +38,7 @@ pub fn build(b: *std.Build) void {
             exe.use_llvm = true;
         }
         b.installArtifact(exe);
+        desktop_exe = exe;
     }
 
     // A consumer-owned sprite material (docs/host.md "Custom materials"): `materials/stripes.frag` is compiled by
@@ -80,6 +82,17 @@ pub fn build(b: *std.Build) void {
         const run_check = b.addRunArtifact(material_check);
         b.step("material-check", "Register and draw the consumer's own custom sprite material (needs a GPU; skips without one)").dependOn(&run_check.step);
     }
+
+    // Visual regression gate (docs/shot-gate.md): `check-shots` renders the scenes headless and compares them with `shots/approved`.
+    if (desktop_exe) |exe| _ = host.addShotGate(b, dep, .{
+        .exe = exe,
+        .scenes = &.{
+            .{ .name = "title", .script = b.path("shots/title.zon") },
+            .{ .name = "typing", .script = b.path("shots/typing.zon") },
+        },
+        // The consumer reads fixture/message.txt through the host's asset root, which is beside the executable.
+        .assets = &.{.{ .source = b.path("assets/fixture/message.txt"), .dest = "fixture/message.txt" }},
+    });
 
     const apk = host.addAndroidApk(b, dep, .{
         .optimize = optimize,
