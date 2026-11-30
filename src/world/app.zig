@@ -62,6 +62,9 @@ pub const Ctx = struct {
     /// How far this frame is into the next tick, 0 to 1, for interpolating drawn positions. The host App sets it
     /// before `frame`; it is 0 everywhere else (headless, `start`, `tick`).
     alpha: f32 = 0,
+    /// Real seconds since the previous drawn frame, for presentation work in `frame` hooks (a UI tween); never for
+    /// game rules, which use `dt`. The host App sets it before `frame`; 0 everywhere else, like `alpha`.
+    frame_dt: f32 = 0,
     /// The host's extension, null in a plain headless run.
     ext: ?*const Ext = null,
 

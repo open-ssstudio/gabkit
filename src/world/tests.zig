@@ -1030,11 +1030,12 @@ test "Ctx: get reaches what the host's extension registers, by type; a plain run
     };
     var host: Host = .{ .thing = &thing, .plugin = &plugin };
     const ext: gk_world.Ext = .{ .ptr = &host, .get = Host.get };
-    const ctx: gk_world.Ctx = .{ .seed = 1, .ext = &ext, .alpha = 0.25 };
+    const ctx: gk_world.Ctx = .{ .seed = 1, .ext = &ext, .alpha = 0.25, .frame_dt = 0.016 };
     try testing.expect(ctx.get(ExtThing).? == &thing);
     try testing.expect(ctx.get(ExtPlugin).? == &plugin);
     try testing.expect(ctx.get(u32) == null);
     try testing.expectEqual(@as(f32, 0.25), ctx.alpha);
+    try testing.expectEqual(@as(f32, 0.016), ctx.frame_dt);
     const plain: gk_world.Ctx = .{ .seed = 1 };
     try testing.expect(plain.get(ExtThing) == null);
     // A headless run given an extension hands it to every hook's Ctx.
@@ -1043,6 +1044,7 @@ test "Ctx: get reaches what the host's extension registers, by type; a plain run
     try testing.expect(app.context().get(ExtThing).? == &thing);
     try testing.expectEqual(@as(u32, 60), app.context().hz);
     try testing.expect(app.context().alpha == 0);
+    try testing.expect(app.context().frame_dt == 0);
 }
 
 test "world hash: the buffered hasher equals the unbuffered one" {

@@ -51,7 +51,7 @@ There is one type, `engine.Ctx = gabkit.world.Ctx`, and every hook takes `*engin
 `event`, `quit` and the plugin hooks. The same `tick` function therefore runs under `gabkit.world.App.headless` (a plain
 test or simulation) and under the engine, and gives the same World hash from the same seed and tick count. Fields:
 `ctx.seed`, `ctx.ticks` (completed; inside a tick, its index), `ctx.hz`, `ctx.dt` (fixed tick seconds), `ctx.time`
-(`ticks / hz`) and `ctx.alpha` (interpolation factor, 0 to 1: set before `frame`, 0 in `start`, `tick` and headless).
+(`ticks / hz`) and `ctx.alpha` (interpolation factor, 0 to 1: set before `frame`, 0 in `start`, `tick` and headless) and `ctx.frame_dt` (real seconds since the previous drawn frame, set with `alpha`, 0 elsewhere; see Frame).
 `ctx.rng(.stream)` returns a `gk.Rng` by value seeded `ctx.seed ^ fnv64(@tagName(stream))` (GabKit's FNV-1a 64, GKIT-D42),
 so the same seed and name give the same sequence and different names are independent; keep it in the World, where its
 state belongs. The core App saves only ticks and seed (`gk.app`, 16 bytes).
@@ -166,11 +166,15 @@ takes (always as `layers`, so it carries the paint table, textures and effects),
 `f.get(Plugin)` is `ctx.get(Plugin).?`.
 
 `f.dt` is the real time in seconds since the previous drawn frame, for UI animation and other presentation work (a game need
-not read `SDL_GetTicksNS`). It is never for game rules: those use `ctx.dt`, the fixed step, so replays and rewinds stay
-deterministic. It is 0 on the first frame and after a suspend or a minimised stretch, capped at `host.app.max_frame_dt`
-(0.25 s) after a stall, not scaled by `gk-ctl` time controls (it keeps running while the game is paused), and the fixed step
-under `--gk-fixed-step` or a script, so a scripted run sees the same value on any machine. Headless runs draw no frames
-(`engine.headless` has no frame call); a frame built without a host gets 0, and the loop-level tests pass any `dt` they like. Capacities are the game's: `pub const frame_capacity: engine.FrameCapacity = .{ .world =
+not read `SDL_GetTicksNS`). It equals `ctx.frame_dt`, which the game's and the plugins' `frame` hooks see (a UI tween advances
+there; `tick` sees 0, like `alpha`). It is never for game rules: those use `ctx.dt`, the fixed step, so replays and rewinds
+stay deterministic. It is 0 on the first frame and after a suspend or a minimised stretch, capped at `host.app.max_frame_dt`
+(0.25 s) after a stall, and not scaled by `gk-ctl` time controls (it keeps running while the game is paused). Under a fixed
+step (`--gk-fixed-step`, and `--gk-script` and `--gk-record`, which force one; not a live `gk-ctl run`) it is the fixed step
+from the first frame on, so such a run sees the same value on any machine. Headless runs draw no frames
+(`engine.headless` has no frame call); a frame built without a host gets 0, and the loop-level tests pass any `dt` they like.
+
+Capacities are the game's: `pub const frame_capacity: engine.FrameCapacity = .{ .world =
 8192, .overlay = 4096, .layers = 16, .screens = 8, .effects = 4 }`. Using `draw` for anything but filling the frame is
 a mistake: the World is const.
 

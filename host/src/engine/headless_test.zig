@@ -249,9 +249,11 @@ const Spy = struct {
         effects: usize = 0,
         has_text: bool = false,
         last_dt: f32 = -1,
+        hook_dt: f32 = -1,
     };
-    pub fn frame(s: *State, _: *engine.Ctx) !void {
+    pub fn frame(s: *State, ctx: *engine.Ctx) !void {
         s.frames += 1;
+        s.hook_dt = ctx.frame_dt;
     }
     pub fn draw(s: *State, _: *engine.Frame) !void {
         s.draws += 1;
@@ -287,14 +289,20 @@ const Drawing = struct {
     var fail_draw = false;
     var fail_tick = false;
     var layered = false;
+    var game_frame_dt: f32 = -1;
+    var tick_frame_dt: f32 = -1;
 
     pub fn plugins(app: *engine.App) !void {
         try app.add(engine.defaults);
         try app.replace(engine.render, Spy);
     }
     pub fn start(_: *World, _: *engine.Ctx) !void {}
-    pub fn tick(_: *World, _: *engine.Ctx) !void {
+    pub fn tick(_: *World, ctx: *engine.Ctx) !void {
+        tick_frame_dt = ctx.frame_dt;
         if (fail_tick) return error.TickBoom;
+    }
+    pub fn frame(_: *World, ctx: *engine.Ctx) !void {
+        game_frame_dt = ctx.frame_dt;
     }
     pub fn draw(_: *const World, f: *engine.Frame) !void {
         draws += 1;
@@ -362,10 +370,17 @@ test "engine frame: Frame.dt is the dt the host gave the frame, and 0 where a fr
     try testing.expectEqual(@as(f32, 0.016), spy.last_dt);
     try loop.frameOnce(.{ 100, 100 }, 0.5, 0.25);
     try testing.expectEqual(@as(f32, 0.25), spy.last_dt);
+    // The frame hooks of a plugin and of the game see the same value as draw and present; a tick sees 0, like alpha.
+    try testing.expectEqual(@as(f32, 0.25), spy.hook_dt);
+    try testing.expectEqual(@as(f32, 0.25), Drawing.game_frame_dt);
+    try loop.tickN(1);
+    try testing.expectEqual(@as(f32, 0), Drawing.tick_frame_dt);
     // The fixed tick step stays the Ctx's, whatever the frame time is.
     try testing.expectEqual(@as(f32, 0.1), loop.core.context().dt);
     var ctx = loop.core.context();
-    try testing.expectEqual(@as(f32, 0), loop.storage.frame(&ctx, 0, .{ 1, 1 }, 0).dt);
+    try testing.expectEqual(@as(f32, 0), loop.storage.frame(&ctx, 0, .{ 1, 1 }).dt);
+    ctx.frame_dt = 0.5;
+    try testing.expectEqual(@as(f32, 0.5), loop.storage.frame(&ctx, 0, .{ 1, 1 }).dt);
 }
 
 test "engine frame: a full list fails the push, and the capacity is the game's" {
@@ -375,7 +390,7 @@ test "engine frame: a full list fails the push, and the capacity is the game's" 
     defer testing.allocator.destroy(loop);
     defer loop.teardown();
     var frame_ctx = loop.core.context();
-    var f = loop.storage.frame(&frame_ctx, 0, .{ 1, 1 }, 0);
+    var f = loop.storage.frame(&frame_ctx, 0, .{ 1, 1 });
     for (0..8) |_| try f.solid(0, 0, 1, 1, .{ .r = 0, .g = 0, .b = 0, .a = 255 });
     try testing.expectError(error.CapacityExceeded, f.solid(0, 0, 1, 1, .{ .r = 0, .g = 0, .b = 0, .a = 255 }));
     try testing.expect(loop.storage.notes[0].warned);

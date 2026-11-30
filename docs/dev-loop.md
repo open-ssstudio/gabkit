@@ -62,10 +62,11 @@ module's import graph and panics if any module imports a `gk_host` that is not t
 | `zig build release` | Builds and installs the release profile into `zig-out/bin` |
 | `zig build dev` | The watcher (below) |
 | `zig build dev-build` | The dev profile, installed into `dev/bin` under the install prefix (the watcher uses `.gk-dev/out/dev/bin`), so a one-shot run never replaces the release binary in `bin`. It is what the watcher rebuilds; agents wait on the status file instead of running it |
-| `zig build gk-ctl -- <args>` | Builds the live-control client from the GabKit dependency (for the build host) and runs it from the build root, where the watcher runs the game, so it finds the game's `artifacts/gk-ctl` discovery file with no flags: `zig build gk-ctl -- wait-ready --timeout 60`, `zig build gk-ctl -- quit`. A game started with another `--gk-out` takes `-- --dir DIR COMMAND` (see [host.md](host.md#gk-ctl)). With no game running it exits 1 after `gk-ctl: no running game found` |
+| `zig build gk-ctl -- <args>` | The convenience form: builds the live-control client from the GabKit dependency (for the build host) and runs it from the build root, where the watcher runs the game, so it finds the game's `artifacts/gk-ctl` discovery file with no flags: `zig build gk-ctl -- wait-ready --timeout 60`, `zig build gk-ctl -- quit`. The game must listen: start it with `zig build dev -- -- --gk-listen` (add `--gk-headless --gk-fixed-step 60` without a display). Relative arguments (`shot out.png`, `push FILE`, `--dir rel`) resolve against the build root, and a game started from another directory writes its discovery file there, which this step does not find (pass `--dir`). `zig build` maps every failure to exit 1 and pays a configure (about 7 s) per call, so it cannot tell a failed step or expect (gk-ctl exit 2) from no game (exit 3) |
+| `zig build gk-ctl-bin` | Installs the same client to `zig-out/bin/gk-ctl`. Scripted loops and exit-code checks run that binary from the build root (`zig-out/bin/gk-ctl wait-ready`; exit 2 is a failed step or expect, 3 no game or no reply), not the `gk-ctl` step |
 
-`GameOptions.step_prefix` (default none) puts a prefix on all four names (`"tool-"` gives `tool-dev`, `tool-dev-build`,
-`tool-release`, `tool-gk-ctl`), so a second `addGame` in the same `build.zig` does not collide on step names. A prefixed game's watcher
+`GameOptions.step_prefix` (default none) puts a prefix on all five names (`"tool-"` gives `tool-dev`, `tool-dev-build`,
+`tool-release`, `tool-gk-ctl`, `tool-gk-ctl-bin`), so a second `addGame` in the same `build.zig` does not collide on step names. A prefixed game's watcher
 keeps its state in `.gk-dev-tool` instead of `.gk-dev`.
 
 CI, the reviewer's full suite and every release build stay clean one-shot LLVM builds.

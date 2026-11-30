@@ -775,8 +775,8 @@ pub fn Callbacks(comptime Game: type) type {
                 // GPU creation and submits are only legal at the drawer's frame boundary: `Drawer.present` closes this window.
                 host.gpu.Guard.compose_open = true;
                 defer host.gpu.Guard.compose_open = false;
-            ctx.frame_dt = frameDt(if (fixed != null) dt else null, ctx.last_frame_ns, now);
-            ctx.last_frame_ns = now;
+                ctx.frame_dt = frameDt(if (fixed != null) dt else null, ctx.last_frame_ns, now);
+                ctx.last_frame_ns = now;
                 try state.game.frame(ctx, alpha);
             }
             if (ctx.agent.on) {
@@ -1800,6 +1800,38 @@ test "system cursors are made lazily, reused and freed" {
     ctx.setCursor(.arrow);
     ctx.destroyCursors();
     for (ctx.cursors) |slot| try std.testing.expect(slot == null);
+}
+
+test "the frame callback's Context.frame_dt: the fixed step under a fixed step, 0 after a minimized stretch" {
+    const Fake = struct {
+        var seen: f32 = -1;
+        pub fn event(_: *@This(), _: *Context, _: Event) !void {}
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), c: *Context, _: f32) !void {
+            seen = c.frame_dt;
+        }
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    rig.frames(2);
+    try std.testing.expectEqual(@as(f32, 1.0 / 60.0), Fake.seen);
+
+    // Without a fixed step the first frame has no earlier one, and a minimized stretch forgets the earlier one.
+    rig.state.ctx.agent.on = false;
+    rig.state.ctx.agent.fixed_hz = null;
+    rig.state.ctx.last_frame_ns = null;
+    rig.frames(1);
+    try std.testing.expectEqual(@as(f32, 0), Fake.seen);
+    rig.frames(1);
+    try std.testing.expect(Fake.seen > 0 and Fake.seen <= max_frame_dt);
+    rig.state.minimized = true;
+    rig.frames(1);
+    try std.testing.expectEqual(@as(?u64, null), rig.state.ctx.last_frame_ns);
+    rig.state.minimized = false;
+    rig.frames(1);
+    try std.testing.expectEqual(@as(f32, 0), Fake.seen);
 }
 
 test "a scripted long press fires the hold before it releases" {

@@ -231,6 +231,7 @@ pub fn Loop(comptime Game: type) type {
             const app = &self.app;
             var ctx = self.core.context();
             ctx.alpha = alpha;
+            ctx.frame_dt = dt;
             if (app.failure == null) {
                 for (app.plugins()) |*entry| {
                     const hook = entry.hooks.frame orelse continue;
@@ -243,7 +244,7 @@ pub fn Loop(comptime Game: type) type {
                 defer zone.end();
                 try app.check(.frame, "game", Game.frame(self.core.world, &ctx));
             }
-            var f = self.storage.frame(&ctx, alpha, size, dt);
+            var f = self.storage.frame(&ctx, alpha, size);
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.draw orelse continue;
                 if (failedHere(app, .draw, entry.id)) continue;
