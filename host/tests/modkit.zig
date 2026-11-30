@@ -38,7 +38,7 @@ pub const Probe = struct {
         shows: bool = true,
     };
 
-    pub fn accept(self: *Probe, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) !bool {
+    pub fn accept(self: *Probe, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
         _ = p;
         if (self.accepted_n < self.accepted.len) {
             self.accepted[self.accepted_n] = s.id;
@@ -49,7 +49,7 @@ pub const Probe = struct {
         return true;
     }
 
-    pub fn ensure(self: *Probe, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Probe, p: *const hp.EnsureParams) hp.Error!void {
         self.formats = p.formats;
         self.ensured += 1;
     }
@@ -81,7 +81,7 @@ fn Fullscreen(comptime shader: anytype) type {
 
         pub const Settings = struct {};
 
-        pub fn accept(self: *Self, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) !bool {
+        pub fn accept(self: *Self, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
             _ = self;
             _ = s;
             _ = p;
@@ -89,7 +89,7 @@ fn Fullscreen(comptime shader: anytype) type {
             return true;
         }
 
-        pub fn ensure(self: *Self, p: *const hp.EnsureParams) !void {
+        pub fn ensure(self: *Self, p: *const hp.EnsureParams) hp.Error!void {
             try self.pipes.ensure(p, shader, 1, 0, &.{ hp.slot_rgba8, hp.slot_hdr });
         }
 

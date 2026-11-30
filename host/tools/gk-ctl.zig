@@ -670,7 +670,7 @@ const Reply = struct {
     ok: bool = false,
     png_base64: ?[]const u8 = null,
     bytes: ?u64 = null,
-    @"error": std.json.Value = .null,
+    @"error": ?[]const u8 = null,
     code: ?[]const u8 = null,
     hint: ?[]const u8 = null,
     hz: ?u32 = null,
@@ -696,10 +696,7 @@ fn readReply(arena: std.mem.Allocator, reader: *Io.net.Stream.Reader, waited_s: 
 fn finish(io: Io, line: []const u8, parsed: Reply, save_to: ?[]const u8, arena: std.mem.Allocator) !u8 {
     // This game does not take our token (an older run's file, or another game): let the caller try the next one.
     if (!parsed.ok) {
-        if (parsed.@"error" == .string) {
-            const message = parsed.@"error".string;
-            if (std.mem.startsWith(u8, message, "bad token") or std.mem.startsWith(u8, message, "token required")) return error.AuthFailed;
-        }
+        if (parsed.code) |code| if (std.mem.eql(u8, code, @tagName(wire.Code.unauthorized))) return error.AuthFailed;
         if (parsed.code) |code| std.debug.print("gk-ctl: {s}\n", .{code});
         if (parsed.hint) |hint| std.debug.print("gk-ctl: {s}\n", .{hint});
     }
@@ -837,21 +834,18 @@ test "call json accepts only objects and help maps to filtered commands" {
     try std.testing.expectError(error.Usage, buildRequest(arena, io, "call", &.{ "apply", "--json", "not-json" }, &request.writer, &save_to, &wait));
 }
 
-test "error reply metadata is additive to the v1 message" {
+test "failure replies have one shape" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const parsed = try std.json.parseFromSliceLeaky(Reply, arena.allocator(),
         \\{"ok":false,"error":"cannot apply","frame":10,"code":"rejected","hint":"Choose another item"}
     , .{ .ignore_unknown_fields = true });
     try std.testing.expect(!parsed.ok);
-    try std.testing.expectEqualStrings("cannot apply", parsed.@"error".string);
+    try std.testing.expectEqualStrings("cannot apply", parsed.@"error".?);
     try std.testing.expectEqualStrings("rejected", parsed.code.?);
     try std.testing.expectEqualStrings("Choose another item", parsed.hint.?);
 
-    const object = try std.json.parseFromSliceLeaky(Reply, arena.allocator(),
-        \\{"ok":false,"error":{"reason":"game-specific"}}
-    , .{});
-    try std.testing.expectEqualStrings("game-specific", object.@"error".object.get("reason").?.string);
+    for (std.enums.values(wire.Code)) |code| try std.testing.expect(code.hint().len != 0);
 }
 
 test "set translates to the registered tune command" {

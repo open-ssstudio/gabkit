@@ -63,9 +63,9 @@ pub const Overlay = struct {
         };
     }
 
-    pub fn ensure(self: *Overlay, params: *const hooks.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Overlay, params: *const hooks.EnsureParams) gpu.hook.Error!void {
         if (self.device) |old| {
-            if (old != params.device.handle) return error.DeviceChanged;
+            if (old != params.device.handle) return error.EffectUnavailable;
         } else self.device = params.device.handle;
 
         var needs_pipelines = false;
@@ -93,11 +93,11 @@ pub const Overlay = struct {
         }
     }
 
-    pub fn accept(_: *Overlay, settings: *const Settings, _: *const hooks.SceneParams, out: gpu.hook.PayloadWriter) anyerror!?hooks.Needs {
+    pub fn accept(_: *Overlay, settings: *const Settings, _: *const hooks.SceneParams, out: gpu.hook.PayloadWriter) gpu.hook.AcceptError!?hooks.Needs {
         if (settings.grid.len == 0 and settings.handles.len == 0) return null;
-        const grid_count = std.math.cast(u32, settings.grid.len) orelse return error.TooManyLines;
-        const handle_count = std.math.cast(u32, settings.handles.len) orelse return error.TooManyLines;
-        if (handle_count > std.math.maxInt(u32) - grid_count) return error.TooManyLines;
+        const grid_count = std.math.cast(u32, settings.grid.len) orelse return error.OutOfMemory;
+        const handle_count = std.math.cast(u32, settings.handles.len) orelse return error.OutOfMemory;
+        if (handle_count > std.math.maxInt(u32) - grid_count) return error.OutOfMemory;
         try out.put(Header{ .grid_count = grid_count, .handle_count = handle_count, .reserved = .{ 0, 0 } });
         for (settings.grid) |line| try out.put(line);
         for (settings.handles) |line| try out.put(line);

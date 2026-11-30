@@ -16,7 +16,7 @@ changing what an existing command or field means, or removing one, bumps the ver
 
 - TCP on `127.0.0.1` only, one connection at a time. The host listens when started with `--gk-listen[=port]` (port 0
   or no port picks a free one) and is built with live control (below). Without the flag nothing listens.
-- A second connection receives `{"ok":false,"error":"busy: another client is connected"}` and is closed. The slot
+- A second connection receives a `busy` failure (`{"ok":false,"error":"busy: another client is connected","code":"busy","hint":"..."}`) and is closed. The slot
   frees when the first client disconnects, and a command still running for it is cancelled (a held press is cancelled,
   never released). A client that only shuts down its sending side keeps being served: every line it sent is answered
   and the replies are sent before the host closes the connection. While it waits for a long command, another
@@ -24,7 +24,7 @@ changing what an existing command or field means, or removing one, bumps the ver
   one that has gone. (Any local process can take the slot first: loopback TCP has no way to prevent it. Without the
   token it can do nothing else.)
 - One JSON object per line: UTF-8, ended by `\n` (`\r\n` is accepted; blank lines are ignored). A line longer than
-  65536 bytes (`wire.max_line`) is refused with `{"ok":false,"error":"line too long ..."}`; the rest of that line is
+  65536 bytes (`wire.max_line`) is refused with a `line_too_long` failure; the rest of that line is
   dropped and, once the connection is authenticated, it stays usable (before that, see the next rules).
 - Requests are answered in order, one reply line per request line. A client may send several requests without waiting;
   the host runs them one at a time.
@@ -64,8 +64,8 @@ the access list the folder gives it.
 ```json
 {"id":7,"token":"5b0f2d3c4a9e18776655aabbccddeeff","cmd":"tap","target":{"path":"Shop/Claim"}}
 {"id":7,"ok":true,"frame":412}
-{"id":8,"cmd":"tap","target":{"path":"Shop/Nope"}}
-{"id":8,"ok":false,"frame":413,"error":"node \"Shop/Nope\" does not exist"}
+{"id":8,"cmd":"query","path":"Shop/Nope"}
+{"id":8,"ok":false,"frame":413,"error":"node \"Shop/Nope\" does not exist","code":"not_found","hint":"Use `gk-ctl tree` to list node paths."}
 ```
 
 | Field | Meaning |
@@ -75,10 +75,42 @@ the access list the folder gives it.
 | `cmd` | The command name (below). Unknown names are an error reply. |
 
 Every reply has `ok` and `frame` (the host's frame counter when the reply was made), except the busy refusal and
-`reply too large`; failures have `error`, a human-readable message that is the same text a failing scripted step prints. Once the connection is
+`reply too large`.
+
+### Failures
+
+Every failure has one shape, with all three fields always present: `error`, a human-readable message that is the same
+text a failing scripted step prints; `code`, one of the names below for a client to branch on; `hint`, what to try next.
+`code` and `hint` are never empty. The names are `wire.Code` in `host/src/agent/wire.zig`, the same list the host and
+`gk-ctl` use.
+
+| `code` | Meaning |
+|---|---|
+| `unauthorized` | Missing or wrong token. |
+| `busy` | Another client holds the connection. |
+| `invalid_request` | The line is not a request envelope: not JSON, or a wrong-typed `id`, `token` or `cmd`. A missing `cmd` is `unknown_command` with an empty name. |
+| `line_too_long` | The line is over 65536 bytes. |
+| `unknown_command` | `cmd` is not a command this build knows. |
+| `invalid_arg` | A missing, malformed or out-of-range argument: a wrong field type, an unknown enum value, or a script that does not parse. |
+| `not_found` | A node, query, action or command name that is not registered. |
+| `wrong_state` | Valid command, wrong game state (`step` while running, `record start` while recording ...). |
+| `unsupported` | The build or game lacks what the command needs (profiler, asset reloader). |
+| `step_failed` | A step or script failed. |
+| `expect_failed` | A live `expect` (a plain one or a budget) did not hold. Inside a `run` script it is a `step_failed` for that step. |
+| `action_failed` | A game callback (action, query, push sink) returned an error or an invalid reply. |
+| `rejected` | A game action refused the request. |
+| `reply_too_large` | The reply did not fit; ask for less. |
+| `cancelled` | The command was cancelled. |
+| `capture_pending`, `capture_failed`, `capture_stopped` | Profiler capture failures. |
+| `io_failed` | A file could not be read or written. |
+| `internal` | A host failure; report it. |
+
+A game's action writes the same shape (`host.agent.Agent.writeFailure`); its `code` is one of the names above or a name
+the game defines. An action reply with `"ok":false` that lacks `error`, `code` or `hint` is an invalid reply and
+becomes an `action_failed` failure. Once the connection is
 authenticated, errors never close it. Before the first valid token any failure (a bad or missing token, a line that is
 not JSON, one that is too long) gets one error reply and the host closes the connection; a bad token closes it after
-authentication too. Malformed JSON, a wrong field type, an unknown field value (a key name that does not exist), an
+authentication too. Malformed JSON (`invalid_request`), a wrong field type or an unknown enum value (`invalid_arg`; unknown keys are ignored), an
 unknown command and an oversized line are all error replies.
 
 Strings in requests are JSON strings and may contain any escape. Numbers are plain JSON numbers. Strings in replies
@@ -121,13 +153,11 @@ for a named profiler scope in milliseconds, `zone:NAME` for named zone time in m
 latest plotted value. Budgets use the newest finished frames. A name never interned in the timeline fails with
 `unknown metric name`. A known name absent from a frame contributes zero unless the frame reported drops for that
 metric type, in which case the budget fails with `data dropped`. A sample present in a frame with drops can under-report.
-Live budget failures include a `code` and a `hint` alongside the v1 `error` string.
 
 Games may register editor actions alongside legacy commands. A live `call` runs an action synchronously at the frame
 boundary and returns the action's complete JSON envelope with the protocol `id` and `frame` fields added. An action
 receives `args` as JSON text and writes either `{"ok":true,"result":...}` or
-`{"ok":false,"error":"<message>","code":"<code>","hint":"<hint>"}`. The optional `code` and `hint`
-fields are siblings of the v1 `error` string. In scripts and `--check` runs, the same callback runs and its reply
+`{"ok":false,"error":"<message>","code":"<code>","hint":"<hint>"}` (see Failures). In scripts and `--check` runs, the same callback runs and its reply
 must contain a boolean `ok`. A false flag, malformed JSON, or a callback error fails that step.
 
 `gk-ctl call NAME --json '{...}'` validates that the supplied JSON is an object and sends its text in the `args`
@@ -135,7 +165,7 @@ string. Put `--json` immediately after `NAME`. Elsewhere it is part of the legac
 
 When an action exceeds the 56 KiB reply buffer, live control returns `code: "reply_too_large"` and recommends
 `limit`/`offset` paging or the local `gk-scene` CLI. The scripted runner reports `reply_too_large` for the failed step.
-Games opt into a `not_found` code for unknown live `call` names by setting `Agent.structured_calls`.
+A live `call` of a name that is neither a registered action nor a registered command fails with `not_found`.
 
 `shot` without `path` renders to a temporary `<out>/gk-ctl/shot-<pid>.png` (removed again) and returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
 for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
@@ -199,8 +229,7 @@ For these commands, `--timeout SECONDS`
 is a hard reply deadline; without it, fixed captures add their expected frame time and spike captures wait up to ten
 minutes.
 
-Live `profile` errors keep the v1 `error` string and add a `code` and a `hint`. Capture failures include the cause
-in the error string when available.
+Capture failures include the cause in the `error` string when available.
 
 `query` and `tree` use the screens the game registered with `ctx.agent.addScreen`; paths are the scripts' paths, and
 the rect is where a `tap` would press. Current UI states are not readable from the runtime and are not reported.
@@ -234,7 +263,7 @@ the reply to `end`. Adding the command keeps protocol version 1.
 | What | Limit |
 |---|---|
 | Request line | 65536 bytes |
-| Reply (except a returned shot) | 56 KiB; a larger one becomes `{"ok":false,"error":"reply too large"}` |
+| Reply (except a returned shot) | 56 KiB; a larger one becomes a `reply_too_large` failure |
 | Returned shot | 1 MiB of PNG |
 | `text` step | 1023 bytes |
 | Registered commands and actions | 64 each |

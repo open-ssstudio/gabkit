@@ -9,6 +9,7 @@ const ui = host.ui;
 const agent_mod = @import("agent.zig");
 const Agent = agent_mod.Agent;
 const wire = @import("wire.zig");
+const Code = wire.Code;
 const protocol = @import("protocol.zig");
 const profiler = @import("../profiler.zig");
 const net = @import("net.zig");
@@ -37,7 +38,8 @@ const tree_limit = reply_max - 2048;
 const Time = @import("../dev_time.zig").Time;
 const max_logs = 256;
 
-const busy_reply = "{\"ok\":false,\"error\":\"busy: another client is connected\"}\n";
+const busy_reply = "{\"ok\":false,\"error\":\"busy: another client is connected\",\"code\":\"busy\",\"hint\":\"" ++ Code.busy.hint() ++ "\"}\n";
+const too_large_reply = "{\"ok\":false,\"error\":\"reply too large\",\"code\":\"reply_too_large\",\"hint\":\"" ++ Code.reply_too_large.hint() ++ "\"}\n";
 
 pub const State = enum {
     idle,
@@ -235,9 +237,9 @@ pub const Control = struct {
         if (!std.mem.eql(u8, env.cmd, "cancel")) return;
         if (env.token) |t| if (!wire.tokenEql(t, &c.token)) return;
         if (c.state == .capture)
-            c.failStructured("cancelled", "cancelled", "Start another capture when ready.")
+            c.failStructured(.cancelled, "cancelled", "Start another capture when ready.")
         else
-            c.fail("cancelled", .{});
+            c.fail(.cancelled, "cancelled", .{});
         c.cancel(a);
         c.consume(nl + 1);
         c.id = env.id;
@@ -389,8 +391,8 @@ pub const Control = struct {
             if (c.client == net.invalid or c.cmd_gen != c.conn_gen) return;
             r.raw("}\n");
             if (r.failed) {
-                if (r.overflow_hint) |hint| return c.failStructured("reply_too_large", "reply too large", hint);
-                const fallback = "{\"ok\":false,\"error\":\"reply too large\"}\n";
+                if (r.overflow_hint) |hint| return c.failStructured(.reply_too_large, "reply too large", hint);
+                const fallback = too_large_reply;
                 const room = c.out[c.out_len..];
                 if (room.len >= fallback.len) {
                     @memcpy(room[0..fallback.len], fallback);
@@ -415,12 +417,11 @@ pub const Control = struct {
         r.end();
     }
 
-    fn fail(c: *Control, comptime fmt: []const u8, args: anytype) void {
+    /// A failed reply with the code's default hint. Use `failStructured` for a hint specific to the failure.
+    fn fail(c: *Control, code: Code, comptime fmt: []const u8, args: anytype) void {
         var buf: [512]u8 = undefined;
         const text = wire.trimUtf8(std.fmt.bufPrint(&buf, fmt, args) catch buf[0..]);
-        var r = c.reply(false);
-        r.print(",\"error\":{f}", .{Json{ .s = text }});
-        r.end();
+        c.failStructured(code, text, code.hint());
     }
 
     // Requests
@@ -440,10 +441,7 @@ pub const Control = struct {
                 .step => switch (a.runLive()) {
                     .running => return,
                     .failed => {
-                        if (c.kind == .expect and c.req.budget != null)
-                            c.failStructured("expect_failed", wire.trimUtf8(a.reasonText()), "Check the metric, recent profiler frames and budget threshold.")
-                        else
-                            c.fail("{s}", .{a.reasonText()});
+                        c.failStep(a);
                         a.endLive();
                         c.state = .idle;
                     },
@@ -468,7 +466,8 @@ pub const Control = struct {
             switch (c.takeLine() orelse break) {
                 .text => |line| c.begin(a, line),
                 .oversize => {
-                    c.fail("line too long (the limit is {d} bytes)", .{wire.max_line});
+                    c.id = null;
+                    c.fail(.line_too_long, "line too long (the limit is {d} bytes)", .{wire.max_line});
                     c.dropUnauthed();
                 },
             }
@@ -501,7 +500,7 @@ pub const Control = struct {
             var r = c.reply(true);
             r.print(",\"steps\":{d}", .{a.steps.len});
             r.end();
-        } else c.fail("step {d} ({s}): {s}", .{ a.current_index + 1, a.kind, a.reasonText() });
+        } else c.fail(.step_failed, "step {d} ({s}): {s}", .{ a.current_index + 1, a.kind, a.reasonText() });
         a.endScript();
         c.state = .idle;
         c.flush();
@@ -513,49 +512,49 @@ pub const Control = struct {
         c.fba = .init(c.scratch);
         const scratch = c.fba.allocator();
         const env = protocol.parseEnvelope(scratch, line) catch |failure| {
-            c.fail("invalid request: {s}", .{@errorName(failure)});
+            c.fail(.invalid_request, "invalid request: {s}", .{@errorName(failure)});
             return c.dropUnauthed();
         };
         c.id = env.id;
         if (!c.authed or env.token != null) {
             const good = if (env.token) |t| wire.tokenEql(t, &c.token) else false;
             if (!good) {
-                c.fail("{s}", .{if (env.token == null) "token required" else "bad token"});
+                c.fail(.unauthorized, "{s}", .{if (env.token == null) "token required" else "bad token"});
                 c.flush();
                 return c.dropClient();
             }
             c.authed = true;
         }
-        const cmd = std.meta.stringToEnum(protocol.Cmd, env.cmd) orelse return c.fail("unknown command \"{s}\"", .{env.cmd});
+        const cmd = std.meta.stringToEnum(protocol.Cmd, env.cmd) orelse return c.fail(.unknown_command, "unknown command \"{s}\"", .{env.cmd});
         c.req = protocol.parseRequest(scratch, line) catch |failure| {
-            if (cmd != .profile) return c.fail("invalid arguments for {s}: {s}", .{ env.cmd, @errorName(failure) });
+            if (cmd != .profile) return c.fail(.invalid_arg, "invalid arguments for {s}: {s}", .{ env.cmd, @errorName(failure) });
             var buf: [512]u8 = undefined;
             const message = std.fmt.bufPrint(&buf, "invalid arguments for profile: {s}", .{@errorName(failure)}) catch "invalid arguments for profile";
-            return c.failStructured("invalid_arg", message, "See the profile commands in gk-ctl --help.");
+            return c.failStructured(.invalid_arg, message, "See the profile commands in gk-ctl --help.");
         };
         c.kind = cmd;
         const r = &c.req;
         switch (cmd) {
             .tap, .long_press, .drag, .hover, .wheel, .key, .key_raw, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .log => switch (protocol.toStep(cmd, r)) {
                 .bad => |message| if (cmd == .expect and r.budget != null)
-                    c.failStructured("invalid_arg", message, "Check the budget metric, comparison and frame count.")
+                    c.failStructured(.invalid_arg, message, "Check the budget metric, comparison and frame count.")
                 else
-                    c.fail("{s}", .{message}),
+                    c.fail(.invalid_arg, "{s}", .{message}),
                 .step => |step| {
                     a.beginLive(step);
                     c.state = .step;
                 },
             },
             .call => {
-                const name = r.name orelse return c.fail("call needs a name", .{});
+                const name = r.name orelse return c.fail(.invalid_arg, "call needs a name", .{});
                 if (a.findAction(name)) |action| {
                     c.callAction(action, r.args);
-                } else if (a.structured_calls and a.findCommand(name) == null) {
+                } else if (a.findCommand(name) == null) {
                     var message: [512]u8 = undefined;
                     const text = std.fmt.bufPrint(&message, "no action \"{s}\" is registered", .{name}) catch "no action is registered";
-                    c.failStructured("not_found", text, "Use `gk-ctl help` to list registered actions.");
+                    c.failStructured(.not_found, text, "Use `gk-ctl help` to list registered actions.");
                 } else switch (protocol.toStep(cmd, r)) {
-                    .bad => |message| c.fail("{s}", .{message}),
+                    .bad => |message| c.fail(.invalid_arg, "{s}", .{message}),
                     .step => |step| {
                         a.beginLive(step);
                         c.state = .step;
@@ -575,17 +574,17 @@ pub const Control = struct {
                 c.pauseState();
             },
             .step => {
-                const n = r.n orelse return c.fail("step needs n", .{});
-                if (!c.time.paused) return c.fail("step needs the game paused; send pause first", .{});
-                if (n == 0 or n > 1_000_000) return c.fail("n must be between 1 and 1000000", .{});
+                const n = r.n orelse return c.fail(.invalid_arg, "step needs n", .{});
+                if (!c.time.paused) return c.fail(.wrong_state, "step needs the game paused; send pause first", .{});
+                if (n == 0 or n > 1_000_000) return c.fail(.invalid_arg, "n must be between 1 and 1000000", .{});
                 c.time.step_left = n;
                 c.time.interrupted_at = null;
                 c.step_start = c.time.stepped_ticks;
                 c.state = .step_n;
             },
             .speed => {
-                const s = r.speed orelse return c.fail("speed needs speed", .{});
-                if (!(s >= Time.min_speed and s <= Time.max_speed)) return c.fail("speed must be between {d} and {d}", .{ Time.min_speed, Time.max_speed });
+                const s = r.speed orelse return c.fail(.invalid_arg, "speed needs speed", .{});
+                if (!(s >= Time.min_speed and s <= Time.max_speed)) return c.fail(.invalid_arg, "speed must be between {d} and {d}", .{ Time.min_speed, Time.max_speed });
                 c.time.setSpeed(s);
                 var rep = c.reply(true);
                 rep.print(",\"speed\":{d}", .{s});
@@ -596,7 +595,7 @@ pub const Control = struct {
             .commands => c.commands(a, r),
             .get => c.get(a, r),
             // Compiled out with asset hot reload: a release build answers as if the command did not exist.
-            .push => if (comptime @import("host_options").asset_hot_reload) c.push(a, r) else c.fail("unknown command \"push\"", .{}),
+            .push => if (comptime @import("host_options").asset_hot_reload) c.push(a, r) else c.fail(.unknown_command, "unknown command \"push\"", .{}),
             .record => c.record(a, r),
             .run => c.runScript(a, r),
             // Nothing is running when a request is read.
@@ -631,7 +630,7 @@ pub const Control = struct {
             if (a.findAction(name) == null and !hasName(a.commands[0..a.command_count], name) and
                 !hasName(a.queries[0..a.query_count], name))
             {
-                return c.failStructured("not_found", "No command or query has that name.", "Use gk-ctl help to list registered commands.");
+                return c.failStructured(.not_found, "No command or query has that name.", "Use gk-ctl help to list registered commands.");
             }
         }
         var r = c.reply(true);
@@ -700,16 +699,16 @@ pub const Control = struct {
         var writer: Writer = .fixed(c.out[reply_start..end]);
         action.run(action.userdata, args, &writer) catch |failure| {
             if (failure == error.WriteFailed) return c.failStructured(
-                "reply_too_large",
+                .reply_too_large,
                 "action response exceeded the 56 KiB live-control reply limit",
                 "Use limit/offset to page scene, assets or history data, or run the local gk-scene CLI.",
             );
-            return c.fail("action \"{s}\" failed: {s}", .{ action.name, @errorName(failure) });
+            return c.fail(.action_failed, "action \"{s}\" failed: {s}", .{ action.name, @errorName(failure) });
         };
         const bytes = std.mem.trim(u8, writer.buffered(), " \t\r\n");
-        const is_success = Agent.actionReplyOk(bytes) orelse return c.fail("action \"{s}\" returned an invalid reply", .{action.name});
+        const is_success = Agent.actionReplyOk(bytes) orelse return c.fail(.action_failed, "action \"{s}\" returned an invalid reply", .{action.name});
         if (bytes.len < 2 or bytes[0] != '{' or bytes[bytes.len - 1] != '}')
-            return c.fail("action \"{s}\" returned an invalid reply", .{action.name});
+            return c.fail(.action_failed, "action \"{s}\" returned an invalid reply", .{action.name});
 
         const body = bytes[1 .. bytes.len - 1];
         var output: Writer = .fixed(c.out[c.out_len..][0..reply_max]);
@@ -725,7 +724,7 @@ pub const Control = struct {
     }
 
     fn replyTooLarge(c: *Control) void {
-        const fallback = "{\"ok\":false,\"error\":\"reply too large\"}\n";
+        const fallback = too_large_reply;
         const room = c.out[c.out_len..];
         if (room.len < fallback.len) return;
         @memcpy(room[0..fallback.len], fallback);
@@ -733,29 +732,51 @@ pub const Control = struct {
         c.replied +%= 1;
     }
 
-    fn failStructured(c: *Control, code: []const u8, message: []const u8, hint: []const u8) void {
+    /// The running live step failed: an `expect` (a plain one or a budget) is `expect_failed`, any other step `step_failed`.
+    fn failStep(c: *Control, a: *Agent) void {
+        if (c.kind != .expect) return c.fail(.step_failed, "{s}", .{a.reasonText()});
+        const hint = if (c.req.budget != null)
+            "Check the metric, recent profiler frames and budget threshold."
+        else
+            "Query the node or take a shot to see the state the expectation saw.";
+        c.failStructured(.expect_failed, wire.trimUtf8(a.reasonText()), hint);
+    }
+
+    fn failShotTooLarge(c: *Control, size: usize) void {
+        var buf: [160]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "the shot is {d} bytes and a reply takes at most {d}", .{ size, max_shot_png }) catch "the shot is too large for a reply";
+        c.failStructured(.reply_too_large, text, "Give a path.");
+    }
+
+    fn failNodeMissing(c: *Control, path: []const u8) void {
+        var buf: [512]u8 = undefined;
+        const text = wire.trimUtf8(std.fmt.bufPrint(&buf, "node \"{s}\" does not exist", .{path}) catch buf[0..]);
+        c.failStructured(.not_found, text, "Use `gk-ctl tree` to list node paths.");
+    }
+
+    fn failStructured(c: *Control, code: Code, message: []const u8, hint: []const u8) void {
         var r = c.reply(false);
-        r.print(",\"error\":{f},\"code\":{f},\"hint\":{f}", .{ Json{ .s = message }, Json{ .s = code }, Json{ .s = hint } });
+        r.print(",\"error\":{f},\"code\":\"{s}\",\"hint\":{f}", .{ Json{ .s = message }, @tagName(code), Json{ .s = hint } });
         r.end();
     }
 
     fn get(c: *Control, a: *Agent, req: *const protocol.Request) void {
-        const name = req.name orelse return c.fail("get needs a name", .{});
+        const name = req.name orelse return c.fail(.invalid_arg, "get needs a name", .{});
         const q = for (a.queries[0..a.query_count]) |q| {
             if (std.mem.eql(u8, q.name, name)) break q;
-        } else return c.fail("no query \"{s}\" is registered", .{name});
+        } else return c.fail(.not_found, "no query \"{s}\" is registered", .{name});
         var r = c.reply(true);
         r.raw(",\"value\":");
         // Every query gets the same cap: the reply limit, with room for the closing brace and newline.
         const limit = @min(r.w.buffer.len, reply_max) -| "}\n".len;
         var body: Writer = .fixed(r.w.buffer[@min(r.w.end, limit)..limit]);
         q.run(q.userdata, &body) catch |failure| {
-            if (failure != error.WriteFailed) return c.fail("query \"{s}\" failed: {s}", .{ name, @errorName(failure) });
+            if (failure != error.WriteFailed) return c.fail(.action_failed, "query \"{s}\" failed: {s}", .{ name, @errorName(failure) });
             r.failed = true;
             r.overflow_hint = "The query response exceeded the 56 KiB live-control reply limit. Reduce the number or size of the values it returns.";
             return r.end();
         };
-        if (body.end == 0) return c.fail("query \"{s}\" wrote no value", .{name});
+        if (body.end == 0) return c.fail(.action_failed, "query \"{s}\" wrote no value", .{name});
         r.w.end += body.end;
         r.end();
     }
@@ -766,43 +787,43 @@ pub const Control = struct {
     pub const max_push_bytes: u64 = 256 * 1024 * 1024;
 
     fn push(c: *Control, a: *Agent, req: *const protocol.Request) void {
-        const sink = a.push_sink orelse return c.fail("this game does not accept pushed assets (it installs no asset reloader, or hot reload is compiled out)", .{});
-        const action = req.action orelse return c.fail("push needs an action: begin, chunk, end or abort", .{});
+        const sink = a.push_sink orelse return c.fail(.unsupported, "this game does not accept pushed assets (it installs no asset reloader, or hot reload is compiled out)", .{});
+        const action = req.action orelse return c.fail(.invalid_arg, "push needs an action: begin, chunk, end or abort", .{});
         if (std.mem.eql(u8, action, "begin")) {
-            const name = req.name orelse return c.fail("push begin needs a name", .{});
-            const size = req.size orelse return c.fail("push begin needs a size", .{});
-            if (size == 0 or size > max_push_bytes) return c.fail("push size must be between 1 and {d} bytes", .{max_push_bytes});
-            sink.begin(sink.userdata, name, size) catch |failure| return c.fail("push begin failed: {s}", .{@errorName(failure)});
+            const name = req.name orelse return c.fail(.invalid_arg, "push begin needs a name", .{});
+            const size = req.size orelse return c.fail(.invalid_arg, "push begin needs a size", .{});
+            if (size == 0 or size > max_push_bytes) return c.fail(.invalid_arg, "push size must be between 1 and {d} bytes", .{max_push_bytes});
+            sink.begin(sink.userdata, name, size) catch |failure| return c.fail(.action_failed, "push begin failed: {s}", .{@errorName(failure)});
             c.pushing = sink;
             var r = c.reply(true);
             r.raw(",\"received\":0");
             r.end();
         } else if (std.mem.eql(u8, action, "chunk")) {
-            const offset = req.offset orelse return c.fail("push chunk needs an offset", .{});
-            const text = req.data orelse return c.fail("push chunk needs data (base64)", .{});
+            const offset = req.offset orelse return c.fail(.invalid_arg, "push chunk needs an offset", .{});
+            const text = req.data orelse return c.fail(.invalid_arg, "push chunk needs data (base64)", .{});
             const decoder = std.base64.standard.Decoder;
-            const len = decoder.calcSizeForSlice(text) catch return c.fail("push chunk data is not base64", .{});
-            if (len > max_push_chunk) return c.fail("a push chunk carries at most {d} bytes", .{max_push_chunk});
-            const bytes = c.fba.allocator().alloc(u8, len) catch return c.fail("push chunk too large for the request scratch", .{});
-            decoder.decode(bytes, text) catch return c.fail("push chunk data is not base64", .{});
-            sink.chunk(sink.userdata, offset, bytes) catch |failure| return c.fail("push chunk failed: {s}", .{@errorName(failure)});
+            const len = decoder.calcSizeForSlice(text) catch return c.fail(.invalid_arg, "push chunk data is not base64", .{});
+            if (len > max_push_chunk) return c.fail(.invalid_arg, "a push chunk carries at most {d} bytes", .{max_push_chunk});
+            const bytes = c.fba.allocator().alloc(u8, len) catch return c.fail(.invalid_arg, "push chunk too large for the request scratch", .{});
+            decoder.decode(bytes, text) catch return c.fail(.invalid_arg, "push chunk data is not base64", .{});
+            sink.chunk(sink.userdata, offset, bytes) catch |failure| return c.fail(.action_failed, "push chunk failed: {s}", .{@errorName(failure)});
             var r = c.reply(true);
             r.print(",\"received\":{d}", .{offset + bytes.len});
             r.end();
         } else if (std.mem.eql(u8, action, "end")) {
-            const hash: ?u64 = if (req.hash) |h| std.fmt.parseInt(u64, h, 16) catch return c.fail("push hash is 16 hex digits", .{}) else null;
+            const hash: ?u64 = if (req.hash) |h| std.fmt.parseInt(u64, h, 16) catch return c.fail(.invalid_arg, "push hash is 16 hex digits", .{}) else null;
             var r = c.reply(true);
             r.raw(",\"push\":");
             const before = r.w.end;
             c.pushing = null;
-            sink.end(sink.userdata, hash, &r.w) catch |failure| return c.fail("push end failed: {s}", .{@errorName(failure)});
-            if (r.w.end == before) return c.fail("push end wrote no result", .{});
+            sink.end(sink.userdata, hash, &r.w) catch |failure| return c.fail(.action_failed, "push end failed: {s}", .{@errorName(failure)});
+            if (r.w.end == before) return c.fail(.action_failed, "push end wrote no result", .{});
             r.end();
         } else if (std.mem.eql(u8, action, "abort")) {
             sink.abort(sink.userdata);
             c.pushing = null;
             c.ok();
-        } else c.fail("push action must be begin, chunk, end or abort", .{});
+        } else c.fail(.invalid_arg, "push action must be begin, chunk, end or abort", .{});
     }
 
     fn logs(c: *Control, req: *const protocol.Request) void {
@@ -816,7 +837,7 @@ pub const Control = struct {
     /// The profiler's newest frames, zones, spikes or capture. `action` can also change profiler switches.
     fn profile(c: *Control, a: *Agent, req: *const protocol.Request) void {
         if (!profiler.enabled) return c.failStructured(
-            "profiler_disabled",
+            .unsupported,
             "the profiler is not compiled in; build the game with -Dprofiler=true",
             "Use a Debug build or enable the profiler in the game build.",
         );
@@ -826,7 +847,7 @@ pub const Control = struct {
                 p.gpu_sync = true;
                 p.gpu_split = true;
             } else if (std.mem.eql(u8, action, "gpu_split_off")) p.gpu_split = false else if (std.mem.eql(u8, action, "read") or std.mem.eql(u8, action, "top") or std.mem.eql(u8, action, "zones") or std.mem.eql(u8, action, "spikes") or std.mem.eql(u8, action, "capture")) {} else return c.failStructured(
-                "invalid_arg",
+                .invalid_arg,
                 "profile action must be read, top, show, hide, toggle, gpu_sync_on, gpu_sync_off, gpu_split_on, gpu_split_off, zones, spikes or capture",
                 "See the profile commands in gk-ctl --help.",
             );
@@ -835,13 +856,13 @@ pub const Control = struct {
             if (std.mem.eql(u8, action, "top") or std.mem.eql(u8, action, "zones") or std.mem.eql(u8, action, "spikes")) {
                 const frames = req.frames orelse 60;
                 if (frames == 0 or frames > profiler.ring_len) return c.failStructured(
-                    "invalid_arg",
+                    .invalid_arg,
                     std.fmt.comptimePrint("query frames must be between 1 and {d}", .{profiler.ring_len}),
                     "Choose a valid --frames count.",
                 );
                 const spike_ms = req.ms orelse 16.6;
                 if (!std.math.isFinite(spike_ms) or spike_ms <= 0) return c.failStructured(
-                    "invalid_arg",
+                    .invalid_arg,
                     "spike threshold must be finite and greater than zero",
                     "Use a positive finite --ms.",
                 );
@@ -870,12 +891,12 @@ pub const Control = struct {
         const frames = req.frames;
         const ms = req.ms;
         if ((frames == null) == (ms == null)) return c.failStructured(
-            "invalid_arg",
+            .invalid_arg,
             "profile capture needs exactly one of frames or ms",
             "Use profile capture N for a fixed length or profile capture-spike --ms T for a spike.",
         );
         if (frames != null and req.before != null) return c.failStructured(
-            "invalid_arg",
+            .invalid_arg,
             "capture before only applies to a spike capture",
             "Use --before with profile capture-spike.",
         );
@@ -891,12 +912,12 @@ pub const Control = struct {
         var buf: [512]u8 = undefined;
         const message = std.fmt.bufPrint(&buf, "profiler capture failed: {s}", .{@errorName(failure)}) catch "profiler capture failed";
         switch (failure) {
-            error.InvalidFrameCount => c.failStructured("invalid_arg", message, "Choose a capture length from 1 to 4096 frames."),
-            error.InvalidSpike => c.failStructured("invalid_arg", message, "Use a positive finite --ms and a valid --before count."),
-            error.SpikeCaptureTooLarge => c.failStructured("invalid_arg", message, "Try a smaller --before count."),
-            error.InvalidCaptureName => c.failStructured("invalid_arg", message, "Use a .gkprof basename for --out."),
-            error.CapturePending => c.failStructured("capture_pending", message, "Wait for the current capture to finish."),
-            else => c.failStructured("capture_failed", message, "Check the capture settings and output directory."),
+            error.InvalidFrameCount => c.failStructured(.invalid_arg, message, "Choose a capture length from 1 to 4096 frames."),
+            error.InvalidSpike => c.failStructured(.invalid_arg, message, "Use a positive finite --ms and a valid --before count."),
+            error.SpikeCaptureTooLarge => c.failStructured(.invalid_arg, message, "Try a smaller --before count."),
+            error.InvalidCaptureName => c.failStructured(.invalid_arg, message, "Use a .gkprof basename for --out."),
+            error.CapturePending => c.failStructured(.capture_pending, message, "Wait for the current capture to finish."),
+            else => c.failStructured(.capture_failed, message, "Check the capture settings and output directory."),
         }
     }
 
@@ -907,7 +928,7 @@ pub const Control = struct {
         switch (handle.status()) {
             .idle => {
                 c.state = .idle;
-                c.failStructured("capture_stopped", "profiler capture stopped before completion", "Start another capture.");
+                c.failStructured(.capture_stopped, "profiler capture stopped before completion", "Start another capture.");
             },
             .pending => unreachable,
             .ready => {
@@ -924,21 +945,21 @@ pub const Control = struct {
     }
 
     fn record(c: *Control, a: *Agent, req: *const protocol.Request) void {
-        const action = req.action orelse return c.fail("record needs action start or stop", .{});
+        const action = req.action orelse return c.fail(.invalid_arg, "record needs action start or stop", .{});
         if (std.mem.eql(u8, action, "start")) {
-            const path = req.path orelse return c.fail("record start needs a path", .{});
-            if (a.recorder != null) return c.fail("already recording to {s}", .{a.record_path});
-            if (!a.startRecording(path)) return c.fail("the record path is too long", .{});
+            const path = req.path orelse return c.fail(.invalid_arg, "record start needs a path", .{});
+            if (a.recorder != null) return c.fail(.wrong_state, "already recording to {s}", .{a.record_path});
+            if (!a.startRecording(path)) return c.fail(.invalid_arg, "the record path is too long", .{});
             var r = c.reply(true);
             r.print(",\"path\":{f},\"fixed_step\":{}", .{ Json{ .s = path }, a.fixed_hz != null });
             r.end();
         } else if (std.mem.eql(u8, action, "stop")) {
-            if (a.recorder == null) return c.fail("not recording", .{});
-            const steps = a.stopRecording() catch return c.fail("{s}", .{a.reasonText()});
+            if (a.recorder == null) return c.fail(.wrong_state, "not recording", .{});
+            const steps = a.stopRecording() catch return c.fail(.io_failed, "{s}", .{a.reasonText()});
             var r = c.reply(true);
             r.print(",\"steps\":{d},\"path\":{f}", .{ steps, Json{ .s = a.record_path } });
             r.end();
-        } else c.fail("record action must be start or stop", .{});
+        } else c.fail(.invalid_arg, "record action must be start or stop", .{});
     }
 
     fn runScript(c: *Control, a: *Agent, req: *const protocol.Request) void {
@@ -949,13 +970,13 @@ pub const Control = struct {
         const name = req.path orelse req.name orelse "live";
         if (req.source) |source| loaded = source else if (req.path) |path| {
             var buf: [1024:0]u8 = undefined;
-            const pathz = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return c.fail("the script path is too long", .{});
+            const pathz = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return c.fail(.invalid_arg, "the script path is too long", .{});
             raw = sdl.SDL_LoadFile(pathz.ptr, &size);
-            if (raw == null) return c.fail("script {s}: cannot read: {s}", .{ path, std.mem.span(sdl.SDL_GetError()) });
+            if (raw == null) return c.fail(.io_failed, "script {s}: cannot read: {s}", .{ path, std.mem.span(sdl.SDL_GetError()) });
             loaded = @as([*]const u8, @ptrCast(raw.?))[0..size];
-        } else return c.fail("run needs a path or source", .{});
-        if (a.has_script and a.status == .running) return c.fail("a script is already running", .{});
-        a.startScript(name, loaded.?) catch return c.fail("{s}", .{a.reasonText()});
+        } else return c.fail(.invalid_arg, "run needs a path or source", .{});
+        if (a.has_script and a.status == .running) return c.fail(.wrong_state, "a script is already running", .{});
+        a.startScript(name, loaded.?) catch return c.fail(.invalid_arg, "{s}", .{a.reasonText()});
         c.state = .script;
     }
 
@@ -972,8 +993,8 @@ pub const Control = struct {
     }
 
     fn query(c: *Control, a: *Agent, req: *const protocol.Request) void {
-        const path = req.path orelse return c.fail("query needs a path", .{});
-        const found = a.find(path) orelse return c.fail("node \"{s}\" does not exist", .{path});
+        const path = req.path orelse return c.fail(.invalid_arg, "query needs a path", .{});
+        const found = a.find(path) orelse return c.failNodeMissing(path);
         var r = c.reply(true);
         r.raw(",");
         nodeFields(&r.w, found, path) catch {
@@ -994,7 +1015,7 @@ pub const Control = struct {
         var first = true;
         var truncated = false;
         if (req.path) |path| {
-            const found = a.find(path) orelse return c.fail("node \"{s}\" does not exist", .{path});
+            const found = a.find(path) orelse return c.failNodeMissing(path);
             truncated = writeTree(&r.w, found, path, depth, &first) catch blk: {
                 r.failed = true;
                 break :blk true;
@@ -1084,7 +1105,7 @@ pub const Control = struct {
         else
             std.fmt.bufPrint(&c.tmp_path, "gk-ctl/shot-{d}.png", .{net.pid()})) catch unreachable;
         switch (protocol.toStep(.shot, &.{ .path = path })) {
-            .bad => |message| c.fail("{s}", .{message}),
+            .bad => |message| c.fail(.invalid_arg, "{s}", .{message}),
             .step => |step| {
                 a.beginLive(step);
                 c.state = .step;
@@ -1095,7 +1116,7 @@ pub const Control = struct {
     fn settle(c: *Control, a: *Agent) void {
         c.state = .idle;
         defer a.endLive();
-        if (a.step_failed) return c.fail("{s}", .{a.reasonText()});
+        if (a.step_failed) return c.failStep(a);
         if (c.kind == .shot) return c.finishShot(a);
         c.ok();
     }
@@ -1108,12 +1129,12 @@ pub const Control = struct {
             return r.end();
         }
         var size: usize = 0;
-        const raw = sdl.SDL_LoadFile(path.ptr, &size) orelse return c.fail("cannot read the shot: {s}", .{std.mem.span(sdl.SDL_GetError())});
+        const raw = sdl.SDL_LoadFile(path.ptr, &size) orelse return c.fail(.io_failed, "cannot read the shot: {s}", .{std.mem.span(sdl.SDL_GetError())});
         defer sdl.SDL_free(raw);
         defer _ = sdl.SDL_RemovePath(path.ptr);
-        if (size > max_shot_png) return c.fail("the shot is {d} bytes and a reply takes at most {d}; give a path", .{ size, max_shot_png });
+        if (size > max_shot_png) return c.failShotTooLarge(size);
         // Allocated on the first shot returned in a reply and kept: the one allocation live control makes after start.
-        if (c.big.len == 0) c.big = c.gpa.alloc(u8, big_cap) catch return c.fail("out of memory", .{});
+        if (c.big.len == 0) c.big = c.gpa.alloc(u8, big_cap) catch return c.fail(.internal, "out of memory", .{});
         if (c.client == net.invalid or c.cmd_gen != c.conn_gen) return;
         var w: Writer = .fixed(c.big);
         if (c.id) |id| w.print("{{\"id\":{d},\"ok\":true,\"frame\":{d}", .{ id, c.frame }) catch unreachable else w.print("{{\"ok\":true,\"frame\":{d}", .{c.frame}) catch unreachable;
@@ -1333,7 +1354,7 @@ const Rig = struct {
 
     fn actionReply(_: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
         if (std.mem.eql(u8, args, "{\"fail\":true}")) {
-            try w.writeAll("{\"ok\":false,\"error\":\"cannot apply\",\"code\":\"rejected\"}");
+            try Agent.writeFailure(w, "rejected", "cannot apply", "Choose another item");
         } else {
             try w.print("{{\"ok\":true,\"result\":{{\"args\":{s}}}}}", .{args});
         }
@@ -1401,7 +1422,7 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"query\",\"path\":\"Box\"}", &.{ "\"visible\":true", "\"rect\":{\"x\":20,\"y\":40,\"w\":60,\"h\":80}", "\"text\":null", "\"children\":0" });
     try r.expectReply("{\"cmd\":\"query\",\"path\":\"Label\"}", &.{"\"text\":\"3\""});
     try r.expectReply("{\"cmd\":\"query\",\"path\":\"Gone\"}", &.{"\"visible\":false"});
-    try r.expectReply("{\"id\":3,\"cmd\":\"query\",\"path\":\"Nope\"}", &.{ "\"id\":3,\"ok\":false", "node \\\"Nope\\\" does not exist" });
+    try r.expectReply("{\"id\":3,\"cmd\":\"query\",\"path\":\"Nope\"}", &.{ "\"id\":3,\"ok\":false", "node \\\"Nope\\\" does not exist", "\"code\":\"not_found\"", "\"hint\":\"" });
     try r.expectReply("{\"cmd\":\"tree\",\"depth\":1}", &.{ "\"path\":\"\"", "\"path\":\"Box\"", "\"path\":\"Label\"", "\"path\":\"Gone\"", "\"truncated\":false" });
     try r.expectReply("{\"cmd\":\"tree\",\"path\":\"Label\"}", &.{ "\"path\":\"Label\"", "\"depth\":0" });
     try r.expectReply("{\"cmd\":\"get\",\"name\":\"answer\"}", &.{"\"value\":42"});
@@ -1453,7 +1474,7 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"tap\",\"target\":{\"x\":1}}", &.{"a target needs a path, or both x and y"});
 
     try r.expectReply("{\"cmd\":\"expect\",\"text_equals\":{\"path\":\"Label\",\"equals\":\"3\"}}", &.{"\"ok\":true"});
-    try r.expectReply("{\"cmd\":\"expect\",\"text_equals\":{\"path\":\"Label\",\"equals\":\"4\"}}", &.{"text of \\\"Label\\\" is \\\"3\\\", expected \\\"4\\\""});
+    try r.expectReply("{\"cmd\":\"expect\",\"text_equals\":{\"path\":\"Label\",\"equals\":\"4\"}}", &.{ "text of \\\"Label\\\" is \\\"3\\\", expected \\\"4\\\"", "\"code\":\"expect_failed\"", "\"hint\":\"Query" });
     try r.expectReply("{\"cmd\":\"wait_until\",\"hidden\":\"Gone\"}", &.{"\"ok\":true"});
     try r.expectReply("{\"cmd\":\"wait_until\",\"visible\":\"Gone\",\"timeout_frames\":2}", &.{"timed out after 2 frames"});
     const start = r.agent.frame;
@@ -1462,7 +1483,7 @@ test "live control answers over a real socket, in order, with the scripted steps
     try r.expectReply("{\"cmd\":\"call\",\"name\":\"mark\",\"args\":\"x\"}", &.{"\"ok\":true"});
     try std.testing.expectEqual(@as(u32, 1), r.marks);
     try r.expectReply("{\"cmd\":\"call\",\"name\":\"mark\",\"args\":\"boom\"}", &.{"command \\\"mark\\\" failed: Boom"});
-    try r.expectReply("{\"cmd\":\"call\",\"name\":\"zzz\"}", &.{"no command \\\"zzz\\\" is registered"});
+    try r.expectReply("{\"cmd\":\"call\",\"name\":\"zzz\"}", &.{ "no action \\\"zzz\\\" is registered", "\"code\":\"not_found\"" });
     try r.expectReply("{\"cmd\":\"text\",\"text\":\"hi\"}", &.{"text input is not active"});
     try r.expectReply("{\"cmd\":\"key\",\"key\":\"backspace\",\"shift\":true}", &.{"\"ok\":true"});
     try r.expectReply("{\"cmd\":\"log\",\"text\":\"from a client\"}", &.{"\"ok\":true"});
@@ -1620,7 +1641,6 @@ test "commands serializes specs and live call merges action envelopes" {
     try std.testing.expect(std.mem.indexOf(u8, large, "gk-scene") != null);
 
     c.out_len = 0;
-    a.structured_calls = true;
     c.begin(&a, "{\"id\":10,\"cmd\":\"call\",\"name\":\"missing\"}");
     const missing = c.out[0..c.out_len];
     try std.testing.expect(std.mem.indexOf(u8, missing, "\"id\":10") != null);
@@ -1701,8 +1721,8 @@ test "one client at a time, a token on the first message, and bad input is an er
 
     // Garbage, an unknown command, wrong types, CRLF and blank lines: error replies in order; the connection lives.
     try r.expectReply("this is not json", &.{ "\"ok\":false", "invalid request" });
-    try r.expectReply("{\"id\":4,\"cmd\":\"warp\"}", &.{ "\"id\":4,\"ok\":false", "unknown command \\\"warp\\\"" });
-    try r.expectReply("{\"id\":5,\"cmd\":\"tap\",\"target\":7}", &.{"\"id\":5,\"ok\":false"});
+    try r.expectReply("{\"id\":4,\"cmd\":\"warp\"}", &.{ "\"id\":4,\"ok\":false", "unknown command \\\"warp\\\"", "\"code\":\"unknown_command\"", "\"hint\":\"" });
+    try r.expectReply("{\"id\":5,\"cmd\":\"tap\",\"target\":7}", &.{ "\"id\":5,\"ok\":false", "\"code\":\"invalid_arg\"", "\"hint\":\"" });
     try r.expectReply("{\"id\":6,\"cmd\":\"key\",\"key\":\"nope\"}", &.{"\"id\":6,\"ok\":false"});
     try r.expectReply("{\"id\":7,\"cmd\":\"hello\"}\r", &.{"\"id\":7,\"ok\":true"});
     try r.client.send("\n\n");

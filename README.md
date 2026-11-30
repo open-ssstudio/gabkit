@@ -35,6 +35,7 @@ cd gum && zig build test-gum -Dgum-project=<path>.gumx   # pixel conformance aga
 | [docs/loc.md](docs/loc.md) | Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog` and generated keys, the UI `LocBridge`, pseudo-locale |
 | [docs/store.md](docs/store.md) | In-app purchases: the headless order coordinator (`gk_store`), wire contract, what the server must verify, fake store, threat notes |
 | [docs/auth.md](docs/auth.md) | Account auth protocol core (`gk_auth`): session state machine, PKCE, platform identity linking, wire contract, what the server must verify, threat notes |
+| [docs/parts.md](docs/parts.md) | Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox as plain structs with functions on one value |
 | [docs/text.md](docs/text.md) | The shaped text engine: HarfBuzz, FreeType SDF, line breaking, atlas, caches, fonts and fallback |
 | [docs/numeric-dmath.md](docs/numeric-dmath.md) | Deterministic simulation math and bit vectors |
 | [docs/formats/](docs/formats/) | On-disk formats: config blob, save, recording, `.uib`, sprite set, locale blob, store order table |

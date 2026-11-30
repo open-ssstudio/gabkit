@@ -628,15 +628,15 @@ test "scene effect sees exactly the assigned local shadows and their packed slic
         count: usize = 0,
         copied: bool = false,
 
-        fn accept(owner: *anyopaque, _: *const anyopaque, p: *const hooks.SceneParams, _: hooks.PayloadWriter) anyerror!?hooks.Needs {
+        fn accept(owner: *anyopaque, _: *const anyopaque, p: *const hooks.SceneParams, _: hooks.PayloadWriter) gpu.hook.AcceptError!?hooks.Needs {
             const self: *@This() = @ptrCast(@alignCast(owner));
-            try testing.expect(p.local_light_shadows.len <= self.shadows.len);
+            testing.expect(p.local_light_shadows.len <= self.shadows.len) catch @panic("too many local light shadows");
             self.count = p.local_light_shadows.len;
             @memcpy(self.shadows[0..self.count], p.local_light_shadows);
             return .{};
         }
 
-        fn ensure(_: *anyopaque, _: *const hooks.EnsureParams) anyerror!void {}
+        fn ensure(_: *anyopaque, _: *const hooks.EnsureParams) gpu.hook.Error!void {}
 
         fn draw(owner: *anyopaque, _: []align(16) const u8, p: *const hooks.PassParams) void {
             const self: *@This() = @ptrCast(@alignCast(owner));

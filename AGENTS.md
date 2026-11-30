@@ -29,6 +29,7 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | In-app purchase order coordinator (`gk_store`): wire contract, what the server must verify, fake store | `docs/store.md` |
 | Account auth protocol core (`gk_auth`): session machine, PKCE, identity linking, wire contract | `docs/auth.md` |
 | Motion: tween, punch, shake, sequences, UI binding (`gk_motion.Motions`, `Screen.applyMotions`) | `docs/motion.md` |
+| Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox | `docs/parts.md` |
 | Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets` | `docs/assets.md` |
 | On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack) | `docs/formats/*.md` |
 
@@ -39,7 +40,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `ui_policy`, `loc`, `anim`, `particles`, `store`, `auth`); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `loc`, `anim`, `particles`, `store`, `auth`); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` and `GabKit.g.cs` |
 | `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |
@@ -69,6 +70,7 @@ zig build test-sprite-bake                   # sprite baker: import, pack, scale
 zig build test-asset-bake                    # asset baker: scan, cache, packs, incremental e2e, build helper
 cd ui && zig build test-assets               # asset bake with a UI bundle (ui-bake)
 cd host && zig build test-anim-edit            # animation editor: manifest model, project discovery, pivots, headless UI shot and sessions
+zig build test-package                      # release tarball (scripts/package.py) built from file:// in an empty cache: templates/minimal desktop and, with an Android SDK, the APK
 zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS
 cd gum && zig build test --summary all       # Gum runtime (test-core: no GL window)
 cd ui && zig build test --summary all        # GabKit UI: format, bake, runtime, importer
@@ -79,6 +81,13 @@ cd tools/combat-bench && zig build bench     # per-frame code only: GPU timing o
 scripts/csharp-smoke.sh                      # C# against the real library
 scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixels or per-frame cost (needs a GL desktop)
 ```
+
+`test-package` in CI: pass `-Dpackage-android=yes` (the default `auto` silently skips the APK when `~/Android/Sdk/build-tools` is
+missing; with `yes` a partial SDK, one without build-tools for example, fails hard), have network (every lazy dependency
+is fetched into an empty cache) and expect about 1.3 GB of output under `zig-out/test-package/` while it runs. On success
+the script deletes `cache`, `global-cache` and `stage` there and keeps the tarball and the log. `scripts/package.py pack`
+refuses a tree with uncommitted or untracked changes under the shipped paths and stages only git-tracked files; `test`
+(and `pack --allow-dirty`) warns instead.
 
 - Run the tests of every package a change touches, plus `zig build cross` for anything that ships on devices.
 - Tests are hermetic: they pass in a fresh clone with only the Zig global cache. Test data is committed (small) or a

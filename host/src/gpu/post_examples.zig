@@ -27,7 +27,7 @@ pub const Shockwave = struct {
         return hp.effect(Shockwave, owner, settings, .hdr_scene, order);
     }
 
-    pub fn accept(self: *Shockwave, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *Shockwave, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
         _ = self;
         const strength = hp.clampFinite(s.strength, -0.5, 0.5, 0);
         if (strength == 0 or p.size[0] == 0 or p.size[1] == 0) return false;
@@ -39,7 +39,7 @@ pub const Shockwave = struct {
         return true;
     }
 
-    pub fn ensure(self: *Shockwave, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Shockwave, p: *const hp.EnsureParams) hp.Error!void {
         try self.pipes.ensure(p, host.shaders.post_shockwave, 1, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
     }
 
@@ -72,7 +72,7 @@ pub const Scanline = struct {
         return hp.effect(Scanline, owner, settings, .ldr, order);
     }
 
-    pub fn accept(self: *Scanline, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *Scanline, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
         _ = self;
         const amount = hp.clampFinite(s.amount, 0, 1, 0);
         const dim = hp.clampFinite(s.dim, 0, 1, 0);
@@ -84,7 +84,7 @@ pub const Scanline = struct {
         return true;
     }
 
-    pub fn ensure(self: *Scanline, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Scanline, p: *const hp.EnsureParams) hp.Error!void {
         try self.pipes.ensure(p, host.shaders.post_scanline, 1, 1, &.{hp.slot_rgba8});
     }
 
@@ -126,7 +126,7 @@ pub const QuickBloom = struct {
         return hp.effect(QuickBloom, owner, settings, .hdr_scene, order);
     }
 
-    pub fn accept(self: *QuickBloom, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *QuickBloom, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
         _ = self;
         const intensity = hp.clampFinite(s.intensity, 0, 1e6, 0);
         if (intensity <= 0 or p.size[0] < 2 or p.size[1] < 2) return false;
@@ -137,13 +137,13 @@ pub const QuickBloom = struct {
         return true;
     }
 
-    pub fn ensure(self: *QuickBloom, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *QuickBloom, p: *const hp.EnsureParams) hp.Error!void {
         try self.pipes.ensure(p, host.shaders.post_down_first, 1, 1, &.{hp.slot_rgba8});
         try self.pipes.ensure(p, host.shaders.post_down_first_hdr, 1, 1, &.{hp.slot_hdr});
     }
 
     /// The glow target follows the world target's size and format.
-    pub fn resize(self: *QuickBloom, p: *const hp.ResizeParams) anyerror!void {
+    pub fn resize(self: *QuickBloom, p: *const hp.ResizeParams) hp.Error!void {
         // A size of 0 asks every effect to release what it holds (the post targets are gone).
         if (p.size[0] == 0 or p.size[1] == 0) {
             if (self.glow) |old| sdl.SDL_ReleaseGPUTexture(p.device.handle, old);
@@ -208,7 +208,7 @@ pub const ReinhardComposite = struct {
         return hp.Composite.of(ReinhardComposite, owner, settings);
     }
 
-    pub fn accept(self: *ReinhardComposite, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *ReinhardComposite, s: *const Settings, p: *const hp.CompositeAccept, out: hp.PayloadWriter) hp.AcceptError!bool {
         _ = self;
         if (p.size[0] == 0 or p.size[1] == 0) return false;
         const white = hp.clampFinite(s.white_point, 0.1, 64, 4);
@@ -216,7 +216,7 @@ pub const ReinhardComposite = struct {
         return true;
     }
 
-    pub fn ensure(self: *ReinhardComposite, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *ReinhardComposite, p: *const hp.EnsureParams) hp.Error!void {
         try self.pipes.ensure(p, host.shaders.post_composite_reinhard, 2, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
     }
 

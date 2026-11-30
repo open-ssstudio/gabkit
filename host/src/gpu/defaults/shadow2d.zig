@@ -1,6 +1,7 @@
 //! Polar point-light shadows on the public light contributor hook. The CPU
 //! rasterizes the angular spans of world segments and uploads only the used rows.
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("../../../root.zig");
 const sdl = host.sdl;
 const hl = @import("../hooklight.zig");
@@ -53,12 +54,13 @@ pub const Shadow2d = struct {
     filter_radius: u8 = 0,
     logged_occluder_limit: bool = false,
     logged_segment_limit: bool = false,
+    logged_point_mismatch: bool = false,
 
     pub fn contributor(self: *Shadow2d, settings: *const Settings) hl.LightContributor {
         return hl.contributor(Shadow2d, self, settings, 0);
     }
 
-    pub fn ensure(self: *Shadow2d, p: *const hl.EnsureParams) !void {
+    pub fn ensure(self: *Shadow2d, p: *const hl.EnsureParams) hl.Error!void {
         if (self.atlas != null) return;
         self.atlas = try p.device.image(columns, max_lights, 1, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
     }
@@ -70,7 +72,7 @@ pub const Shadow2d = struct {
         self.dirty_rows = 0;
     }
 
-    pub fn accept(self: *Shadow2d, settings: *const Settings, p: *const hl.AcceptParams, out: hl.PayloadWriter) !bool {
+    pub fn accept(self: *Shadow2d, settings: *const Settings, p: *const hl.AcceptParams, out: hl.PayloadWriter) hl.AcceptError!bool {
         // Geometry and rasterization run in prepareCpu, before swapchain acquire.
         std.debug.assert(!Guard.frame_recording);
         if (p.point_count == 0 or settings.occluders.len == 0 or p.geometry.quality == .off) return false;
@@ -121,8 +123,22 @@ pub const Shadow2d = struct {
             sdl.SDL_Log("GabKit Shadow2d segment cap (%u): dropped polygons totalling %zu edges", @as(c_uint, max_segments), segments_dropped);
         }
         if (self.polygon_count == 0) return false;
+        // The iterator yields exactly `point_count` points (hooklight.Points); only the first `rows` are drawn. A drawer that breaks that is a defect:
+        // it stops a Debug build, and any other build declines this frame's contribution rather than draw rows for lights that are not there.
+        const rows: u32 = @min(max_lights, p.point_count);
+        var counted = p.points();
+        var yielded: u32 = 0;
+        while (yielded < rows and counted.next() != null) yielded += 1;
+        if (yielded != rows) {
+            if (builtin.mode == .debug) @panic("Shadow2d: the light iterator yielded fewer points than point_count");
+            if (!self.logged_point_mismatch) {
+                self.logged_point_mismatch = true;
+                sdl.SDL_Log("GabKit Shadow2d declined: the light iterator yielded %u points, the drawer counted %u", @as(c_uint, yielded), @as(c_uint, rows));
+            }
+            return false;
+        }
         try out.put(@as([2]u64, .{ hash.final(), @backingInt(p.geometry.quality) }));
-        self.rows = @intCast(@min(max_lights, p.point_count));
+        self.rows = @intCast(rows);
         self.filter_radius = switch (p.geometry.quality) {
             .off, .low => 0,
             .medium => 1,
@@ -130,7 +146,7 @@ pub const Shadow2d = struct {
         };
         var points = p.points();
         for (self.pixels[0..self.rows], 0..) |*row, i| {
-            const point = points.next() orelse return error.ShadowPointOrder;
+            const point = points.next().?; // checked above: the iterator yields at least `rows` points
             var row_hash = hash;
             row_hash.update(std.mem.asBytes(&point.pos));
             row_hash.update(std.mem.asBytes(&point.radius));

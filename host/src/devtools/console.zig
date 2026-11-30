@@ -13,10 +13,13 @@ pub const Command = struct {
     doc: []const u8,
     example: []const u8,
     args: []const Arg,
-    invoke: *const fn ([]const u8) anyerror!void,
+    /// The game's registered context, passed back to the handler as its first argument.
+    context: ?*anyopaque = null,
+    invoke: *const fn (context: ?*anyopaque, args: []const u8) anyerror!void,
 };
 
-/// Commands take string arguments as []const u8. Their bytes are valid only during the callback.
+/// A command handler is `fn (context: *T, ...arguments) !void`: the first parameter is the pointer the game registers
+/// with the command, the rest are the typed arguments. String arguments are []const u8, valid only during the callback.
 pub const Options = struct {
     doc: []const u8 = "",
     /// Zig function reflection exposes parameter types. Supply names for JSON and agent help when needed.
@@ -41,11 +44,24 @@ fn allArgsUseSafePointers(comptime fields: []const type) bool {
     return true;
 }
 
+/// The context pointer type a handler declares as its first parameter.
+pub fn ContextOf(comptime function: anytype) type {
+    const members = @typeInfo(std.meta.ArgsTuple(@TypeOf(function))).@"struct".field_types;
+    if (members.len == 0) @compileError("a console command takes its context pointer as the first parameter");
+    const T = members[0];
+    if (@typeInfo(T) != .pointer or @typeInfo(T).pointer.size != .one)
+        @compileError("a console command's first parameter must be a single-item pointer to the registered context, found " ++ @typeName(T));
+    return T;
+}
+
+/// Reflects a handler into a Command with no context yet; `dev.command` fills it in.
 pub fn reflect(comptime name: []const u8, comptime function: anytype, comptime options: Options) Command {
     const Fn = @TypeOf(function);
     const Args = std.meta.ArgsTuple(Fn);
-    const members = @typeInfo(Args).@"struct".field_types;
-    if (options.args.len != 0 and options.args.len != members.len) @compileError("console argument names must match function arity");
+    _ = ContextOf(function);
+    const all_members = @typeInfo(Args).@"struct".field_types;
+    const members = all_members[1..];
+    if (options.args.len != 0 and options.args.len != members.len) @compileError("console argument names must match the arity after the context parameter");
     const args = comptime blk: {
         var info: [members.len]Arg = undefined;
         for (members, 0..) |T, i| {
@@ -65,27 +81,28 @@ pub fn reflect(comptime name: []const u8, comptime function: anytype, comptime o
         break :blk &frozen;
     };
     const Invoke = struct {
-        fn run(raw: []const u8) !void {
+        fn run(context: ?*anyopaque, raw: []const u8) !void {
             var scratch: [4096]u8 = undefined;
             var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
             const allocator = fixed.allocator();
             var values: Args = undefined;
+            values[0] = @ptrCast(@alignCast(context.?));
             var words: Words = .{ .rest = std.mem.trim(u8, raw, whitespace) };
             if (words.rest.len > 0 and words.rest[0] == '{') {
                 const value = try parse(allocator, words.rest);
                 if (value != .object or value.object.count() != args.len) return error.InvalidArguments;
                 inline for (members, args, 0..) |T, arg, i| {
                     const item = value.object.get(arg.name) orelse return error.InvalidArguments;
-                    values[i] = try std.json.parseFromValueLeaky(T, allocator, item, .{});
+                    values[i + 1] = try std.json.parseFromValueLeaky(T, allocator, item, .{});
                 }
             } else {
                 inline for (members, 0..) |T, i| {
                     const word = (try words.next()) orelse return error.MissingArgument;
                     if (T == []const u8 or @typeInfo(T) == .@"enum") {
                         const item: std.json.Value = if (word[0] == '"') try parse(allocator, word) else .{ .string = word };
-                        values[i] = try std.json.parseFromValueLeaky(T, allocator, item, .{});
+                        values[i + 1] = try std.json.parseFromValueLeaky(T, allocator, item, .{});
                     } else {
-                        values[i] = try std.json.parseFromSliceLeaky(T, allocator, word, .{});
+                        values[i + 1] = try std.json.parseFromSliceLeaky(T, allocator, word, .{});
                     }
                 }
                 if (try words.next() != null) return error.TooManyArguments;
@@ -145,6 +162,12 @@ const Words = struct {
 };
 
 pub const builtins = [_][]const u8{ "set", "get", "reset", "save", "help" };
+
+/// Runs after a game command or a batch of edits that changed live settings.
+pub const Touch = struct {
+    context: ?*anyopaque,
+    run: *const fn (context: ?*anyopaque) void,
+};
 
 pub const Save = struct {
     ctx: *anyopaque,
@@ -231,11 +254,11 @@ pub const State = struct {
         return if (state.ring.newest(i)) |entry| entry.text() else "";
     }
 
-    pub fn drain(state: *State, registry: *tune.Registry, touch: ?*const fn () void) void {
+    pub fn drain(state: *State, registry: *tune.Registry, touch: ?Touch) void {
         state.drainWithSave(registry, touch, null);
     }
 
-    pub fn drainWithSave(state: *State, registry: *tune.Registry, touch: ?*const fn () void, save: ?Save) void {
+    pub fn drainWithSave(state: *State, registry: *tune.Registry, touch: ?Touch, save: ?Save) void {
         for (state.queue[0..state.queue_len]) |*entry| {
             var buffer: [line_bytes]u8 = undefined;
             const line = entry.get();
@@ -246,7 +269,7 @@ pub const State = struct {
                 continue;
             };
             if (out.end != 0) state.logAs(.info, .cmd, out.buffered());
-            if (touched) if (touch) |notify| notify();
+            if (touched) if (touch) |notify| notify.run(notify.context);
         }
         state.queue_len = 0;
     }
@@ -256,7 +279,7 @@ pub const State = struct {
         var words: Words = .{ .rest = line };
         const name = (try words.next()) orelse return false;
         if (state.find(name)) |command| {
-            try command.invoke(words.rest);
+            try command.invoke(command.context, words.rest);
             try writer.writeAll("OK");
             return true;
         }
@@ -363,19 +386,21 @@ const Completion = struct {
 
 test "devtools console reflects types and rejects invalid typed invocations" {
     const CommandState = struct {
-        var last: u32 = 0;
-        fn give(n: u32, label: []const u8, mode: enum { warm, cold }) !void {
+        last: u32 = 0,
+        fn give(self: *@This(), n: u32, label: []const u8, mode: enum { warm, cold }) !void {
             if (!std.mem.eql(u8, label, "red moon") or mode != .cold) return error.IncorrectArguments;
-            last = n;
+            self.last = n;
         }
     };
-    const cmd = comptime reflect("give", CommandState.give, .{ .args = &.{ "n", "label", "mode" } });
-    try cmd.invoke("3 \"red moon\" cold");
-    try std.testing.expectEqual(@as(u32, 3), CommandState.last);
-    try cmd.invoke("{\"label\":\"red moon\",\"n\":8,\"mode\":\"cold\"}");
-    try std.testing.expectEqual(@as(u32, 8), CommandState.last);
-    try std.testing.expectError(error.UnexpectedToken, cmd.invoke("true \"red moon\" cold"));
-    try std.testing.expectError(error.InvalidArguments, cmd.invoke("{\"label\":\"red moon\"}"));
+    var state: CommandState = .{};
+    var cmd = comptime reflect("give", CommandState.give, .{ .args = &.{ "n", "label", "mode" } });
+    cmd.context = &state;
+    try cmd.invoke(cmd.context, "3 \"red moon\" cold");
+    try std.testing.expectEqual(@as(u32, 3), state.last);
+    try cmd.invoke(cmd.context, "{\"label\":\"red moon\",\"n\":8,\"mode\":\"cold\"}");
+    try std.testing.expectEqual(@as(u32, 8), state.last);
+    try std.testing.expectError(error.UnexpectedToken, cmd.invoke(cmd.context, "true \"red moon\" cold"));
+    try std.testing.expectError(error.InvalidArguments, cmd.invoke(cmd.context, "{\"label\":\"red moon\"}"));
 }
 
 test "devtools console stages settings and completes commands, paths and enums" {
