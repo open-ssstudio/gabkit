@@ -1,0 +1,103 @@
+# Common pitfalls
+
+Read this before a review of game code on GabKit, or when something works but feels wrong. Each entry is a mistake
+seen in games built on GabKit, and the right way. The rules behind them are in [conventions.md](conventions.md).
+
+## The ones seen most
+
+| Mistake | Why it hurts | Right way |
+|---|---|---|
+| Seeding a run from OS entropy (`std.crypto.random`, `process.io.random`, the time) and ignoring the engine seed | Scripts, shots and bug reports stop repeating; replays cannot be checked | `ctx.rng(.name)` from the engine's seed (`--gk-seed`, the script `.seed`); with host callbacks, `ctx.agent_seed orelse <entropy>` for a new run only. A loaded save keeps its stored RNG |
+| `std.process` `gpa` or `std.heap.page_allocator` (or `c_allocator`) for game data | The profiler cannot see the allocation, so per-frame growth passes every `allocs` budget | `engine.appOf(ctx).gpa` (engine; `engine.Ctx` has no `gpa`), `ctx.gpa` (host callbacks), or an `Allocator` parameter in rules |
+| `page_allocator` inside rules code | A hidden global allocator in the sim; every call is a syscall-sized page | Take an `Allocator` parameter; allocate at load |
+| Presentation `dt` from `SDL_GetTicksNS` | Ignores pause, `gk-ctl speed`, fixed step and suspend; shots stop repeating | `ctx.frame_dt` or `Frame.dt` (engine); `ctx.frame_dt` on `host.app.Context` |
+| Feeding a real-time `dt` into rules | Replays, rewinds and the hash diverge | Rules use `ctx.dt`, the fixed step |
+| A local copy of a GabKit feature (a tuning catalog, a script runner, a private `--seed` / `--shot` flag and offscreen loop, a hand-built shader pipeline) | It forks the engine, misses fixes and drifts from the agent tools | Use the GabKit feature (`host.tune`, `--gk-script`, `--gk-seed`, `host.addMaterialShader`); if it lacks something, change GabKit |
+| An `ArrayList` of per-tick events (damage numbers, hits) that grows with `append` every frame | An allocation per frame and, if nothing drains it, unbounded growth | `world.List(T, cap)` or a fixed ring sized at load; drop or merge when full |
+| `stage: *const Stage` or a slice of config held in battle or World state | Not plain data: it cannot be saved, hashed or restored, and dangles after a reload | Store the stage id and look the config up when needed |
+| A borrowed pointer field that is valid "only inside step" | The same, and easy to read after it dies | Pass it as an argument to the systems that need it |
+| No `AGENTS.md` in the game repo (or no `CLAUDE.md` that imports it) | Agents in the game repo never see the GabKit rules, the build gate or this skill | Add `AGENTS.md` with the game's rules and build commands, and a one-line `CLAUDE.md`: `@AGENTS.md` |
+
+## Determinism
+
+| Mistake | Right way |
+|---|---|
+| `std.Random` anywhere in rules | `gabkit.Rng`, state stored in the World |
+| Reading the wall clock in meta code | The client passes `now` in |
+| Iterating a `std.AutoHashMap` in rules | `std.ArrayHashMap` or sorted keys |
+| A `ctx.rng(.name)` call per tick | Call it once in `start` and keep the `Rng` in the World; each call restarts the stream |
+
+## Allocation
+
+| Mistake | Right way |
+|---|---|
+| Setting UI text without capacity | `reserveText` at load, then `set(.text, ...)` per frame does not allocate |
+| Rules that pick a global allocator | Take an `Allocator` parameter |
+| A list of frame commands rebuilt into new memory each frame | Storage you own and reuse; the engine `Frame` lists are fixed capacity |
+
+## State
+
+| Mistake | Right way |
+|---|---|
+| A hand-written structural hash with a skip list | World tables and `gabkit.world.hash` |
+| A World field without a default | Every field needs one; the comptime check names it (`missing default value`) |
+| Duplicating a constant (the tick rate) in client and rules | One owner; the client reads it from the rules |
+| Restoring an untrusted save with the default 512 MiB budget on a phone | `restoreWith(..., .{ .max_container_bytes = <a few times the real need> })` |
+
+## Build and dependencies
+
+| Mistake | Right way |
+|---|---|
+| A second `b.dependency("gabkit", .{ .mesh = true, ... })` next to the host's, then patching `import_table` | Take modules from the host's builder (`dep.builder.dependency("gabkit", ...)` with the host's arguments); add a missing option to GabKit |
+| Importing `gk_scene3d` from one instance and `host.scene3d` from another | One source per module: `host.scene3d` |
+| Building `gk-ctl` from GabKit's internal files in the game's `build.zig` | `host.addGame` gives `zig build gk-ctl -- ARGS` and `zig build gk-ctl-bin` |
+| Branching on the exit code of `zig build gk-ctl -- ...` | It maps every failure to 1; run `zig-out/bin/gk-ctl` (from `gk-ctl-bin`): 2 failed step or expect, 3 no game |
+| The test step includes a module that imports `gk_host` | `zig build test` holds rules only; client tests get their own step |
+| A test step that depends on a bake that writes into `src/` | Generate into the build cache (`addWriteFiles`, a run step output) |
+| Varying `-Doptimize` or feature flags per command | `host.addGame` profiles; one shared cache |
+| Calling `b.option` or `b.step` inside `addGame`'s `create_game` | Read options before `addGame` into a file-level `var` (it is called twice; a second `b.option` panics) |
+| `addAssets` in `create_game` with the default cache name | The second profile panics (`cache name ... already used`): pass `.cache_name = b.fmt("assets-{t}", .{optimize})` |
+| A step added after `addGame` that reads a dev-build input without `dependOn(game.marker)` | Add the dependency, or `gk-dev wait` can pair your edit with an older build |
+| Release assets installed only by the default install step | Also `game.release_step.dependOn(...)`, so `zig build release` into a clean prefix runs |
+| Running `zig build` outside the project's build gate | Use the gate for every build; only the `zig build dev` watcher runs outside it |
+
+## Generated files and shaders
+
+| Mistake | Right way |
+|---|---|
+| Editing generated bindings, packs, generated `.ui.zon` or compiled shaders | Change the source or spec and rebuild |
+| Shaders compiled by a hand script with env vars, `.spv` committed by hand | `host.addMaterialShader`: ABI checked, live reload works |
+| Writing generated Zig into `src/` with a side-effect step | Generate into the build cache |
+
+## Errors
+
+| Mistake | Right way |
+|---|---|
+| `mixer.play(...) catch unreachable` | It fails `error.InvalidVoice` for a NaN or infinite volume, pitch or pan, or a pitch <= 0 (finite volume and pan are clamped), and `error.UnknownClip` for a bad clip id: check tuned values, drop the sound and log once |
+| `bufPrint(...) catch unreachable` into a small buffer | Size the buffer for the worst case, or handle `error.NoSpaceLeft` |
+| `if (!list.add(x)) unreachable` after a capacity check elsewhere | Handle `error.CapacityExceeded` where the add happens |
+| Writing to 3D instance or billboard lists without a capacity check | Check capacity; drop or merge extras |
+| Matching removed error names (`error.BadMagic`, `error.UnsupportedVersion`) from the loaders `docs/migrations/0.1.0.md` section 3 lists (loc, store, anim sets, `gk_assets` packs, mesh, GKAN, VAT, texture header, agent discovery) | `error.CorruptData`, `error.VersionMismatch` there. World snapshots keep their own set (`error.BadImage`, `error.UnsupportedVersion`, ...); `ui/` too |
+
+## Engine internals
+
+| Mistake | Right way |
+|---|---|
+| Setting `gpu.Guard` flags or other host globals by hand | Use the public API; if one is missing, it is a GabKit task |
+| A global (`var dev_game: ?*Game`) so dev command handlers can reach the game | `dev.command(name, handler, context, opts)` and `dev.onTouch(context, callback)` pass the context |
+| Hand-duplicating rules parameters into a tune struct | Put the `tune` hints on the rules' own settings struct (plain data, no host import needed) |
+| Re-parsing argv because the host removes `--gk-*` flags in place | `engine.args(ctx)` with the engine App; the `argv` `init` gets with callbacks |
+| `if (engine.host(ctx) != null)` around tunable registration | Not needed: the devtools plugin is inert headless and `register` works there |
+| Unwrapping `ctx.get(Plugin).?` in rules that also run under `gabkit.world.App.headless` | `ctx.get` is optional and null there: `if (ctx.get(P)) \|s\| ... else <default>` |
+| Freeing a post effect without `drawer.forgetEffect(owner)` | Forget it first (a frame effect: `releaseFrameEffect`), or the warm registry calls freed memory |
+| Calling an API from a doc or memory without checking it exists | Read the source; a missing API is "GabKit: to port" |
+
+## Verification
+
+| Mistake | Right way |
+|---|---|
+| Treating a passing build or a clean bake as done | Render and read the PNG |
+| Running `zig build approve-shots` | Only the owner approves; report the diff image instead |
+| No profiler zones in game systems | `host.profiler.zone("game.<system>")` in each heavy system |
+| Trusting a build status older than your edit | `.gk-dev/gk-dev wait FILE...` |
+| Leaving a game, a watcher or `zig build` running | Stop what you started, by PID |

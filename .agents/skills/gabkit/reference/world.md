@@ -1,0 +1,115 @@
+# World: game state, snapshots and the replay hash
+
+Read this when you design game state, add a table or a system, write saves or snapshots, rewind, compare runs by hash,
+or test rules headless.
+
+`gabkit.world` (module `gk_world`; doc `docs/world.md`, image format `docs/formats/world-image.md`) is the headless game
+state layer: typed tables and lists with generational ids, snapshot and restore with migration, a world hash and a
+headless App. No SDL, no I/O, no allocation per tick. The engine App ([game-loop.md](game-loop.md)) runs on it.
+
+## A World
+
+A World is a plain struct of containers and fields. Every field needs a default, so `.{}` is a valid empty World. A
+large World belongs on the heap (the headless App and the engine allocate it).
+
+A `.runtime` table must be started (and resized) with the allocator its owner frees it with: the App's. That is the
+`gpa` passed to `world.App.headless`, and `engine.appOf(ctx).gpa` in an engine game; `App.deinit` releases runtime
+containers with it, so another allocator leaks or frees foreign memory.
+
+Rules code has no allocator of its own (`world.Ctx` carries none, and rules never call `appOf`), so a rules `start` cannot
+start a `.runtime` table. Start it from the code that owns the App: a rules helper that takes an `Allocator`, called from
+the engine game's `start` with `engine.appOf(ctx).gpa`, and in rules tests on `app.world` with the `gpa` given to
+`App.headless`. Rules that must run with no client at all keep comptime capacities.
+
+```zig
+const world = gabkit.world;
+pub const World = struct {
+    units: world.Table(Unit, 1024) = .{},              // comptime capacity
+    shots: world.List(Shot, 256) = .{},
+    pets: world.TableOf(Pet, .runtime, .{}) = .{},     // runtime capacity: start(gpa, n), resize(gpa, n)
+    rng: gabkit.Rng = .{},
+    kills: u32 = 0,
+};
+```
+
+Allowed field types: integers of 1 to 64 bits, floats, bool, enums (non-exhaustive ones too, such as a typed id
+`enum(u16) { _ }`), `@Vector`, arrays, optionals, structs, tagged unions, `FixedString(n)`, packed-struct flags, table
+`Id`s, `gabkit.Rng`, and containers above row level. A row may not hold a container. Slices and pointers are rejected at
+comptime with the field's path (`World.units.Unit.name: []const u8`).
+
+The check is GabKit's one plain-data walk, `gk_foundation.plain.walk` (also behind `gk_parts`): a field without a
+default is a compile error (`missing default value`), and so is any type that is not plain data. Config is not part of
+the World: store its id (`stage: StageId`), never `*const Stage`.
+
+## Table and List
+
+| Call | Meaning |
+|---|---|
+| `add(value) error{CapacityExceeded}!Id` | Add a row; a freed slot is reused with a new generation |
+| `remove(id) bool` | False for a stale id |
+| `get(id) ?Row`, `read(id) ?T` | Field pointers, or a copy; null for a stale id |
+| `idAt(index) ?Id` | Id of the live row in a slot |
+| `rows()`, `rowsOf(.{ .a, .b })` | Iterate live rows: `while (it.next()) \|u\| u.hp.* -= 1;` |
+| `.with(.{ .burning = true })`, `.without(...)` | Filter an iterator by the row's packed-struct `flags` |
+| `col(.field)` | A column slice up to the high-water mark, **free slots included** (they hold defaults); for live rows iterate `rows()` / `rowsOf` |
+| `count()`, `capacity()`, `clear()`, `stats()` | Housekeeping |
+
+`List(T, cap)` is dense with `push`, `swapRemove(index)`, `clear`, `len()`, `get`, `read`, `col`, `rows`, `rowsOf`. No
+ids; indices move on `swapRemove`.
+
+- A reference to another row is its `Id`, never a pointer. Resolve it with `get(id)` each tick and treat null as
+  "gone". A row cannot hold an `Id` of its own table (a comptime dependency loop); keep such a link in another table or
+  list whose rows hold the ids, as `Shot.from` does in the recipe.
+- A full container returns `error.CapacityExceeded`; nothing reallocates behind your back. Decide per call site: drop
+  the event this tick, or fail the run.
+- Removing the current row during iteration is allowed. Rows added during an iteration are not visited by it.
+- A system is a plain function over the World (`fn move(w: *World, dt: f32) void`); `tick` calls systems in a fixed
+  order.
+- `world.memoryReport(&w, out)` lists each container's bytes, live rows and capacity.
+
+## Snapshot, restore, hash
+
+```zig
+const image = try world.snapshot.writeAlloc(gpa, &w, .{ .game_build = 7 });
+var report: world.RestoreReport = .{};
+_ = try world.snapshot.restoreWith(gpa, image, &w, &report, .{ .max_container_bytes = 16 << 20 });
+const h = world.hash(&w); // u64; ignores capacity and layout
+```
+
+- Restore is all or nothing: it builds the restored World on the side and swaps it in only on success. On failure the
+  World is untouched and `report.failedPath()` names the field. At its peak it holds the live World plus the restored
+  one, not two copies at live capacity.
+- The report lists `added`, `dropped`, `renamed` and `converted` paths; `report.isClean()` is true when none of them
+  happened (the image matched the World exactly).
+- Migration is by field name: a new field takes its default, a removed field is dropped, `pub const renamed = .{ .new =
+  "old" }` renames, numbers convert when the value fits (`error.OutOfRange` otherwise), enums map by name, arrays and
+  text may grow, `X` to `?X` keeps the value. Other type changes fail with `error.TypeChanged`; a damaged image is
+  `error.BadImage`, never a panic. The full `world.snapshot.RestoreError`: `BadImage`, `TypeChanged`, `OutOfRange`,
+  `UnknownVariant` (an enum or union tag the World no longer has), `CapacityExceeded`, `RestoreBudgetExceeded`,
+  `OutOfMemory`, `UnsupportedVersion` (an image format version this build cannot read).
+- Capacity is image state: every runtime container restores to exactly the capacity it was saved with, so a restored
+  or rewound run fails `CapacityExceeded` where the saved one did. Call `resize` after a restore for more room. A
+  container inside an optional or union that the image lacks comes out unstarted; `start` it.
+- `world.snapshot.RestoreOptions` (for `restoreWith`; `restore` uses the defaults):
+  - `max_container_bytes` (default 512 MiB): the budget for the container storage an image may ask for. Past it,
+    `error.RestoreBudgetExceeded` and nothing changes. A mobile game sets it near its real need: a tiny damaged image
+    can otherwise make a restore reserve close to the budget before it is refused.
+  - `max_type_bytes` (default 1 MiB): the largest type section accepted; past it, `error.BadImage`.
+- Same seed and same ticks give the same hash. Use it in tests, replays and desync checks.
+
+## Headless App
+
+```zig
+var app = try world.App.headless(gpa, .{ .seed = 42 }, Game); // Game has World, start, tick, optional config
+defer app.deinit();
+try app.tick(600);
+const h = app.hash();
+const image = try app.writeSnapshotAlloc(gpa);
+```
+
+`app.restore(image, &report)` and `app.restoreWith(image, &report, options)` restore World, seed and tick count, so a
+restored run continues exactly. `world.Ctx` gives `seed`, `ticks`, `hz`, `dt`, `time`, `alpha` and `frame_dt` (both 0
+headless), `rng(.name)` and `get(T)` (null in a plain headless run unless `Options.ext` gives an extension).
+`rng(.name)` returns a fresh `Rng` by value; store it in the World so it is part of the snapshot and hash.
+
+Checks in GabKit: `zig build test-world`, `zig build world-bench`.

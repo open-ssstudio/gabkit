@@ -1,0 +1,194 @@
+# Agent workflow: build, drive, look, tune
+
+Read this when you build and run the game as an agent: the dev loop and its compile check, driving the game with
+scripts or `gk-ctl`, using the dev UI and tunables, taking screenshots, running the shot gate, or editing shaders,
+screens and assets live. Each section gives the command and what output proves success. Contract: `docs/dev-loop.md`,
+`docs/host.md` "Agent control", `docs/devtools.md`.
+
+## The dev loop (`host.addGame` games)
+
+A desktop game whose `build.zig` calls `host.addGame` ([setup.md](setup.md)) has two fixed profiles, **dev** (Debug,
+Zig's own x86_64 backend on Linux, dev tools and agent control on) and **release** (LLVM ReleaseSafe, nothing
+dev-only), and these steps:
+
+| Step | Does |
+|---|---|
+| `zig build dev` | The watcher: rebuilds on save, relaunches the game when its binary or installed files changed, writes `.gk-dev/status.zon` |
+| `zig build dev-build` | One dev build into `dev/bin` under the prefix (the watcher uses `.gk-dev/out`); agents wait on the status file instead |
+| `zig build release` | The release profile into `zig-out/bin` (the clean LLVM build CI and the reviewer use) |
+| `zig build gk-ctl -- ARGS` | Builds gk-ctl from the GabKit dependency and runs it from the build root; every failure is exit 1 |
+| `zig build gk-ctl-bin` | Installs `zig-out/bin/gk-ctl`; run that binary for scripted loops and exit codes |
+
+**One watcher per worktree**, started once in the background, never through the build gate (it is long-running):
+
+```sh
+zig build dev                         # background; or: zig build dev -- -- --gk-listen  (args after the 2nd -- go to the game)
+.gk-dev/gk-dev wait src/rules.zig src/main.zig   # after each batch of edits: every file you wrote, created or deleted
+```
+
+| Output of `wait` | Exit | Means |
+|---|---|---|
+| `{"ok":true,"build":13,"errors":[],...}` | 0 | A build that started after your last save succeeded; the game was relaunched if it changed |
+| `{"ok":false,...,"errors":[{"file":...,"line":...,"column":...,"message":...}]}` | 1 | That build failed; fix the listed errors |
+| `{"timeout":true,"build":...,"building":...}` | 2 | No such build finished in time (`--timeout SECONDS`, default 120) |
+| usage text, or `cannot read the modification time ...` | 64 | Bad arguments (no file, unknown flag), or a file and its directory are unreadable |
+
+- `wait` takes `save_time` = the newest of each file's `max(mtime, ctime)` + 10 ms and waits for `.started > save_time`
+  and `.building == false`. Never compare against a later `date`: that is after the build that has your edit. A build
+  running when you saved never qualifies.
+- On a timeout the edit was outside the watched roots, in a directory created since the last configure, or the
+  watcher is down or busy: never trust an older status. There is no touch-`build.zig` fallback (editing `build.zig`
+  restarts the nested build, and `wait` answers that build).
+- A step you add after `addGame` that reads a file the dev build reads must `dependOn(game.marker)`, or `wait` can pair
+  your edit with a build that read the file earlier.
+- Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from an empty dev cache when
+  an incremental build looks wrong. One watcher per build root; a second exits. Stop it by PID when you finish.
+- `.gk-dev/status.zon` holds `.build`, `.ok`, `.errors` (`.file`, `.line`, `.column`, `.message`), `.bin`,
+  `.finished`, `.started` (wall-clock ns) and `.building`.
+- The watcher starts the game with `GK_DEV_STATUS` set to that file. A dev-profile game shows `build N running`, `build N
+  ok` or `build N failed: file:line: message` in the dev toolbar's build slot, and logs results under the console
+  category `build`; outside the watcher it shows `no dev build`.
+- Runtime files (saves, logs) go under `SDL_GetPrefPath` or `.gk-dev/data`, never beside the dev binary (`game.dev_bin`).
+
+Without `addGame` (Android, older games), build with the game's own steps and read the summary. Use the settings in
+`build.zig`; never add `-Doptimize` or feature flags per command. Run heavy builds through the machine's build gate if
+it has one.
+
+## Drive the game with a script
+
+```sh
+game --gk-script flows/shop.zon --gk-headless --gk-out artifacts/shots
+```
+
+- Exit 0: every step passed. Exit 2: a step failed (stderr: `script <file> step <n> (<kind>): <reason>`), the script did
+  not parse, a flag is invalid, or the Debug allocator found a leak. Exit 1: a startup or runtime failure (no GPU). An
+  engine hook that returns an error ends a script run with a failure exit, logged as `engine: tick hook of game failed:
+  <Error>`.
+- `--gk-headless` renders offscreen (lavapipe on Linux). A script implies a fixed step; `--gk-fixed-step HZ` sets one
+  without a script. `--gk-seed N` sets the run seed. `--gk-record flows/draft.zon` records play into a script.
+- Steps: `wait_frames`, `wait_seconds`, `tap`, `long_press`, `drag`, `hover`, `wheel`, `key`, `key_raw`, `text`,
+  `wait_until`, `expect` (`.visible`, `.text`, `.budget`), `shot`, `call`, `log`, `capture`, `quit`. Format:
+  `docs/formats/agent-script.md`.
+- With the engine App, the `engine.ui` plugin registers attached screens with agent control and `engine.render`
+  captures the frame. With host callbacks, register each screen (`ctx.agent.addScreen(null, &screen)`) and call
+  `host.agent.captureFrame(ctx, &drawer, display)` after presenting. Give every node a script touches a stable name.
+- Expose values with `agent.registerQuery(name, game, fn)` and actions with `agent.register(name, game, fn)`, where
+  `agent` is `ctx.agent` on `host.app.Context` (callbacks) or `engine.host(ctx).?.agent` in an engine game (null
+  without a window, so guard it: `if (engine.host(ctx)) |hc| try hc.agent.registerQuery(...)`). An engine game never
+  calls `addScreen`: `engine.ui` attach registers its screens.
+  A failing action writes its reply with `host.agent.Agent.writeFailure(w, code, message, hint)`.
+- Prefer node paths over coordinates. A passing script is not a visual check: open the shot.
+
+## Drive a running game (gk-ctl)
+
+Start the dev game listening (`zig build dev -- -- --gk-listen`; add `--gk-headless --gk-fixed-step 60` without a
+display) or any Debug build with `--gk-listen`. In a game repo run `zig build gk-ctl-bin` once, then from the build
+root:
+
+```sh
+zig-out/bin/gk-ctl wait-ready                 # blocks until the game answers
+zig-out/bin/gk-ctl tree --depth 3             # UI node paths
+zig-out/bin/gk-ctl tap Shop/Buy               # also: long-press, drag, hover, wheel, key, text
+zig-out/bin/gk-ctl expect text Shop/Gold 120  # assert
+zig-out/bin/gk-ctl shot artifacts/shop.png    # capture the presented frame
+zig-out/bin/gk-ctl query gems                 # a registerQuery value
+zig-out/bin/gk-ctl get engine                 # engine App: ticks, seed and seed_source, paused, the held failure
+zig-out/bin/gk-ctl pause                      # then: step 10, speed 4, resume
+zig-out/bin/gk-ctl logs 50                    # the game's recent log lines
+zig-out/bin/gk-ctl run flows/shop.zon         # a whole script against the live game
+zig-out/bin/gk-ctl quit
+```
+
+- Exit codes: 0 ok, 1 usage, 2 an error reply (a failed step or expect), 3 no game or no reply. `zig build gk-ctl --
+  ARGS` maps all of them to 1 and pays a configure per call.
+- A failed reply carries `error`, `code` and `hint`; branch on `code` (`not_found`, `expect_failed`, `unauthorized`,
+  ...), never on the text (`docs/formats/agent-control.md`).
+- The discovery file is in the game's `--gk-out` directory (default `artifacts`); pass `--dir` when the game ran from
+  another directory. In a GabKit checkout, `cd host && zig build gk-ctl` builds the same client.
+- An engine hook that fails under `--gk-listen` pauses the run instead of ending it: `gk-ctl hello` says `paused` and
+  names the failure, `gk-ctl resume` runs on.
+
+## Dev UI and tunables
+
+Built when the host option `agent-control` is on (the dev profile; Debug by default). With the engine App the
+`engine.devtools` plugin owns the `Dev`; with host callbacks the game owns one (recipes in [recipes.md](recipes.md)).
+
+The dev UI is a thin shell (menu bar, toolbar, status bar) and four floating windows: **Tunables**, **Profiler**,
+**World** (a placeholder for now) and **Console**. It draws over the game, which stays fullscreen.
+
+| Key | Does |
+|---|---|
+| F1 | Show or hide the shell and every open window |
+| backtick | Open or close the Console (alone over the game when the shell is closed) |
+| Ctrl+S | Save overrides to `tune/overrides.json` (`--tune-file PATH` for another file) |
+| Ctrl+F | Raise Tunables and focus its search |
+| Esc | Leave a text field; close a Console shown alone |
+
+- Windows drag by the title bar, resize from any edge, fold and close; View reopens them. The layout persists in
+  `devtools-windows.json` beside the overrides file.
+- The toolbar has pause, step, speed, the quality tier (`dev.onQuality(context, callback)`), capture, save and the
+  build slot. The status bar shows fps, frame time, Work, Wait, `GPU~` and allocations.
+- The **Console** log is a ring of 256 entries with categories `tune`, `cmd`, `agent`, `game`, `engine`, `build`. Write
+  to it with `dev.log(text)` or `dev.logAs(.warn, .engine, text)`; route `std.log` there with
+  `pub const std_options: std.Options = .{ .logFn = host.agent.logFn };`. Shader reload errors land there too.
+- Console commands: `set fog.density 0.6`, `get fog.density`, `reset fog`, `reset *`, `save`, `help`, and game
+  commands registered with `dev.command(name, handler, context, .{ .doc, .args })` (the handler's first parameter is
+  the context pointer: `docs/migrations/0.1.0.md` section 1).
+- A tunable is a field of a plain struct with `pub const tune = .{ .field = .{ .min, .max, .step, .unit, .doc } }`
+  (`.color`, `.skip` also), registered with `host.tune.register(&dev, "group", &settings)` before the dev tools attach.
+  The game reads its own fields; the host applies edits at the frame boundary before ticks.
+- From an agent: `gk-ctl set combat.damage_scale 1.5`, `gk-ctl get tune`, `gk-ctl call tune.save`, `gk-ctl call give_xp
+  500`. A script uses `.{ .call = .{ .name = "tune.set", .args = "fog.density 0.6" } }`.
+- A tuned rules value changes the run: mark it non-replayable in `dev.onTouch(context, callback)` when replays matter.
+- Under `engine.headless` the devtools plugin is inert: `register` works and tunables can be read, nothing attaches,
+  so the game needs no headless guard.
+
+## Screenshots and the shot gate
+
+- One-off: a script `shot` step (`.{ .shot = "title.png" }`, written under `--gk-out`) or `gk-ctl shot FILE`.
+- Gate: `host.addShotGate` (see [recipes.md](recipes.md)) adds two steps.
+
+```sh
+zig build check-shots     # render each scene headless, compare with shots/approved/<tier>/<scene>.png
+```
+
+| Result | Means |
+|---|---|
+| no output, exit 0 | every scene matches |
+| `FAIL <tier>/<scene>: N of M pixels over delta E ...` | changed; read `zig-out/shots/diff/<tier>/<scene>.png` (pink = changed) and `zig-out/shots/current/<tier>/<scene>.png` |
+| exit 2, missing approved shot | a new scene or tier; the owner approves it |
+
+- `zig build approve-shots` copies the current renders over the approved set. Only the owner runs it; an agent never
+  does.
+- Renders run on lavapipe (`GK_REQUIRE_SOFTWARE_GPU=1` makes a render fail on any other device), so they repeat.
+- A script scene's `shot` step must be named `<scene>.png`. Files the game reads at run time go in `.assets` or `.inputs`,
+  or the render is not re-run when they change.
+
+## Live shader reload
+
+For a sprite material (custom ones from `host.addMaterialShader`, and the built-in one) in a dev desktop build (live
+shaders are compiled out on Android, iOS and release): watch the source with `host.shader_reload.Reload` (recipe in
+[recipes.md](recipes.md)), run the game, edit the `.frag` and save.
+
+- Success: the frame changes within about a second; the console logs `name: reloaded in N ms`; `gk-ctl get shaders`
+  shows no `error`.
+- Failure: the old shader keeps drawing; the console, the log, `diagnostic()` and `gk-ctl get shaders` give file, line
+  and message.
+- Post, 3D and UI pipelines do not reload yet.
+- Commit the compiled outputs with `zig build -Dregenerate-materials=true` once the look is final (this one option is
+  meant to be passed per command: it writes the compiled shaders into the source tree).
+
+## UI hot reload
+
+Debug builds with `host.ui_reload` load screens from the `.ui.zon` sources ([ui.md](ui.md)). Edit a `.ui.zon`, save, wait
+about two seconds, then `gk-ctl expect` or `gk-ctl shot`. A failed bake keeps the old screen and logs `ui_reload:` with
+the file, line and field.
+
+## Asset hot reload
+
+With `host.asset_reload` (Debug), an edited file under the asset root is rebaked and reloaded without a restart. On a
+device: `gk-asset-bake SRC OUT && gk-ctl push OUT/main.gkpack`. Details: `docs/assets.md` "Hot reload (A3)".
+
+## Profiling
+
+See [performance.md](performance.md): the Profiler window, `gk-ctl profile`, captures, `gk-prof`, budgets.
