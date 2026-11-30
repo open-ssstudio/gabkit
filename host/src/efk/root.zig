@@ -479,17 +479,17 @@ pub const Manager = struct {
 
     const external_vtable: host.gpu.ExternalLayer.VTable = .{ .reserve = externalReserve, .prepare = externalPrepare, .finish = externalFinish, .draw = externalDraw };
 
-    fn externalReserve(owner: *anyopaque) anyerror!void {
+    fn externalReserve(owner: *anyopaque) host.gpu.hook.Error!void {
         const state: *render.State = @ptrCast(@alignCast(owner));
         const manager: Manager = .{ .ptr = state.manager.?, .state = state };
-        try manager.reserve();
+        manager.reserve() catch |err| return host.gpu.hook.narrow(err);
     }
 
-    fn externalPrepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) anyerror!void {
+    fn externalPrepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) host.gpu.hook.Error!void {
         const state: *render.State = @ptrCast(@alignCast(owner));
         const manager: Manager = .{ .ptr = state.manager.?, .state = state };
-        try manager.compute(cmd);
-        try manager.prepare(cmd, layer_mask);
+        manager.compute(cmd) catch |err| return host.gpu.hook.narrow(err);
+        manager.prepare(cmd, layer_mask) catch |err| return host.gpu.hook.narrow(err);
     }
 
     fn externalFinish(owner: *anyopaque, submitted: bool) void {
@@ -508,10 +508,10 @@ pub const Manager = struct {
         if (self.state) |state| externalFinish(state, submitted);
     }
 
-    fn externalDraw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+    fn externalDraw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) host.gpu.hook.Error!u32 {
         const state: *render.State = @ptrCast(@alignCast(owner));
         state.format = target_format;
-        return state.draw(cmd, pass, layer);
+        return state.draw(cmd, pass, layer) catch |err| host.gpu.hook.narrow(err);
     }
 
     pub const WarmOptions = struct {
@@ -625,7 +625,7 @@ pub const Manager = struct {
         state.known = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID);
     }
 
-    fn notifyFormats(owner: *anyopaque, p: *const host.gpu.hook.FormatChange) anyerror!void {
+    fn notifyFormats(owner: *anyopaque, p: *const host.gpu.hook.FormatChange) host.gpu.hook.Error!void {
         const state: *render.State = @ptrCast(@alignCast(owner));
         if (state.manager_gone) return;
         state.known = p.formats;
@@ -638,11 +638,11 @@ pub const Manager = struct {
         // Each warm instance plays from the manager's random stream: put it back, so the live effects played later get the seeds they would have had.
         const rand = c.gk_efk_rand_state(manager.ptr);
         defer c.gk_efk_set_rand_state(manager.ptr, rand);
-        var first: ?anyerror = null;
+        var first: ?host.gpu.hook.Error = null;
         for (0..host.gpu.hook.slot_count) |slot| {
             if (!p.slotBuilt(slot) or state.isWarmed(p.formats[slot])) continue;
             manager.warmEffects(state, effects[0..state.warmed_len], .{ .frames = state.warm_frames, .format = p.formats[slot] }) catch |err| {
-                if (first == null) first = err;
+                if (first == null) first = host.gpu.hook.narrow(err);
             };
         }
         if (first) |err| return err;

@@ -223,9 +223,9 @@ test "every truncation is rejected" {
     while (n < blob.len) : (n += 1) {
         if (Vat.parse(blob[0..n])) |_| return error.TestExpectedError else |_| {}
     }
-    // Every length of the header alone is Truncated.
+    // Every length of the header alone is truncated.
     n = 0;
-    while (n < vat.header_size) : (n += 1) try std.testing.expectError(error.Truncated, Vat.parse(blob[0..n]));
+    while (n < vat.header_size) : (n += 1) try std.testing.expectError(error.CorruptData, Vat.parse(blob[0..n]));
     // One byte more than the blob is a size mismatch.
     const longer = try a.alloc(u8, blob.len + 1);
     defer a.free(longer);
@@ -239,10 +239,10 @@ test "bad headers name their error" {
     const blob = try sample(a);
     defer a.free(blob);
     const size: u32 = @intCast(blob.len);
-    try expectParseError(blob, 0, u8, 'X', error.BadMagic);
-    try expectParseError(blob, 4, u16, 0, error.UnsupportedVersion);
-    try expectParseError(blob, 4, u16, 2, error.UnsupportedVersion);
-    try expectParseError(blob, 4, u16, 0xFFFF, error.UnsupportedVersion);
+    try expectParseError(blob, 0, u8, 'X', error.CorruptData);
+    try expectParseError(blob, 4, u16, 0, error.VersionMismatch);
+    try expectParseError(blob, 4, u16, 2, error.VersionMismatch);
+    try expectParseError(blob, 4, u16, 0xFFFF, error.VersionMismatch);
     try expectParseError(blob, 6, u16, 1, error.BadFlags);
     try expectParseError(blob, 8, u32, size + 16, error.BadSize);
     try expectParseError(blob, 8, u32, size - 1, error.BadSize);
@@ -255,7 +255,7 @@ test "bad headers name their error" {
     // Counts that disagree with the sections.
     try expectParseError(blob, 16, u32, 3, error.BadOffset);
     try expectParseError(blob, 20, u32, 3, error.BadOffset);
-    try expectParseError(blob, 16, u32, 0x7FFF_FFFF, error.Truncated);
+    try expectParseError(blob, 16, u32, 0x7FFF_FFFF, error.CorruptData);
     // Texture dimensions.
     try expectParseError(blob, 28, u32, 0, error.BadTexture);
     try expectParseError(blob, 32, u32, 0, error.BadTexture);
@@ -271,7 +271,7 @@ test "bad headers name their error" {
     try expectParseError(blob, 40, u32, 144, error.BadOffset);
     try expectParseError(blob, 44, u32, 0xFFFF_FFF0, error.BadOffset);
     try expectParseError(blob, 48, u32, 100, error.BadOffset);
-    try expectParseError(blob, 48, u32, 0xFFFF_FFF0, error.Truncated);
+    try expectParseError(blob, 48, u32, 0xFFFF_FFF0, error.CorruptData);
     try expectParseError(blob, 52, u32, 256, error.BadOffset);
     try expectParseError(blob, 52, u32, 288, error.BadOffset);
     try expectParseError(blob, 52, u32, 0xFFFF_FFF0, error.BadOffset);

@@ -36,14 +36,14 @@ pub const Dof = struct {
         return hp.effect(Dof, owner, settings, .hdr_scene, order);
     }
 
-    pub fn accept(self: *Dof, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *Dof, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
         _ = self;
         if (p.size[0] == 0 or p.size[1] == 0) return false;
         if (s.uniform) |u| try out.put(u);
         return true;
     }
 
-    pub fn ensure(self: *Dof, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Dof, p: *const hp.EnsureParams) hp.Error!void {
         try self.pipes.ensure(p, host.shaders.dof, 2, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
     }
 

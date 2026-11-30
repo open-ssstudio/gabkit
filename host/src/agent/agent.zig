@@ -108,8 +108,6 @@ pub const Agent = struct {
     on: bool = false,
     /// The game's name, for live control's discovery file and `hello`.
     name: []const u8 = "",
-    /// Use structured errors for unknown live action calls; legacy games keep the protocol's string error by default.
-    structured_calls: bool = false,
     headless: bool = false,
     /// Live control (control.zig); null unless `--gk-listen`, and then the only cost of it per frame is this check.
     /// Without the build option it is `void` and nothing that uses it is compiled.
@@ -356,13 +354,27 @@ pub const Agent = struct {
         a.action_count += 1;
     }
 
-    /// Validates the envelope an action callback writes and returns its success flag.
+    /// Validates the envelope an action callback writes and returns its success flag. A failure must carry the
+    /// one failure shape, non-empty `error`, `code` and `hint` strings, otherwise the envelope is invalid (null).
     pub fn actionReplyOk(bytes: []const u8) ?bool {
-        const Envelope = struct { ok: ?bool = null };
+        const Envelope = struct { ok: ?bool = null, @"error": ?[]const u8 = null, code: ?[]const u8 = null, hint: ?[]const u8 = null };
         var scratch: [4096]u8 = undefined;
         var fba: std.heap.FixedBufferAllocator = .init(&scratch);
         const envelope = std.json.parseFromSliceLeaky(Envelope, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return null;
-        return envelope.ok;
+        const ok = envelope.ok orelse return null;
+        if (!ok) {
+            const text = envelope.@"error" orelse return null;
+            const code = envelope.code orelse return null;
+            const hint = envelope.hint orelse return null;
+            if (text.len == 0 or code.len == 0 or hint.len == 0) return null;
+        }
+        return ok;
+    }
+
+    /// Writes the failure an action returns: `{"ok":false,"error":...,"code":...,"hint":...}`. `code` is one of
+    /// `wire.Code`'s names or a name the game defines.
+    pub fn writeFailure(writer: *std.Io.Writer, code: []const u8, text: []const u8, hint: []const u8) std.Io.Writer.Error!void {
+        try std.json.Stringify.value(.{ .ok = false, .@"error" = text, .code = code, .hint = hint }, .{}, writer);
     }
 
     /// Installs the receiver of live `push` uploads (null removes it). Called by `host.asset_reload`.
@@ -1171,7 +1183,7 @@ const Marks = struct {
 const ActionReplies = struct {
     fn run(_: ?*anyopaque, args: []const u8, writer: *std.Io.Writer) anyerror!void {
         if (std.mem.eql(u8, args, "false")) {
-            try writer.writeAll("{\"ok\":false,\"error\":\"cannot apply\",\"code\":\"rejected\"}");
+            try Agent.writeFailure(writer, "rejected", "cannot apply", "Choose another item");
         } else if (std.mem.eql(u8, args, "invalid")) {
             try writer.writeAll("not-json");
         } else {
@@ -1179,6 +1191,19 @@ const ActionReplies = struct {
         }
     }
 };
+
+test "an action failure must carry error, code and hint" {
+    try std.testing.expectEqual(@as(?bool, true), Agent.actionReplyOk("{\"ok\":true,\"result\":1}"));
+    try std.testing.expectEqual(@as(?bool, false), Agent.actionReplyOk("{\"ok\":false,\"error\":\"e\",\"code\":\"c\",\"hint\":\"h\"}"));
+    try std.testing.expectEqual(@as(?bool, null), Agent.actionReplyOk("{\"ok\":false,\"error\":\"e\",\"code\":\"c\"}"));
+    try std.testing.expectEqual(@as(?bool, null), Agent.actionReplyOk("{\"ok\":false,\"error\":\"e\",\"code\":\"\",\"hint\":\"h\"}"));
+    try std.testing.expectEqual(@as(?bool, null), Agent.actionReplyOk("{\"ok\":false,\"error\":\"e\",\"code\":\"c\",\"hint\":\"\"}"));
+    try std.testing.expectEqual(@as(?bool, null), Agent.actionReplyOk("{\"ok\":false,\"error\":{\"reason\":1},\"code\":\"c\",\"hint\":\"h\"}"));
+    var buffer: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try Agent.writeFailure(&w, "rejected", "cannot apply", "Choose another item");
+    try std.testing.expectEqual(@as(?bool, false), Agent.actionReplyOk(w.buffered()));
+}
 
 const Seen = struct { u32, Input };
 

@@ -68,7 +68,7 @@ pub const Bloom = struct {
         return hp.effect(Bloom, owner, settings, .hdr_scene, order);
     }
 
-    pub fn accept(self: *Bloom, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) anyerror!bool {
+    pub fn accept(self: *Bloom, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
         const intensity = hp.clampFinite(s.intensity, 0, 1e6, 0);
         if (intensity <= 0 or p.size[0] == 0 or p.size[1] == 0) return false;
         const limit = std.math.log2_int(u32, @max(1, @min(p.size[0], p.size[1])));
@@ -86,7 +86,7 @@ pub const Bloom = struct {
         return true;
     }
 
-    pub fn ensure(self: *Bloom, p: *const hp.EnsureParams) anyerror!void {
+    pub fn ensure(self: *Bloom, p: *const hp.EnsureParams) hp.Error!void {
         try self.down_first.ensure(p, host.shaders.post_down_first, 1, 1, &.{hp.slot_rgba8});
         try self.down_first.ensure(p, host.shaders.post_down_first_hdr, 1, 1, &.{hp.slot_hdr});
         try self.down.ensure(p, host.shaders.post_down, 1, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
@@ -95,7 +95,7 @@ pub const Bloom = struct {
 
     /// Makes the levels for the world target's size and format when they are not there already (every level in the world target's format), and
     /// releases them for a size of 0 (`ResizeParams`). The count is `@max(wanted, floor)`, never more than the size allows.
-    pub fn resize(self: *Bloom, p: *const hp.ResizeParams) anyerror!void {
+    pub fn resize(self: *Bloom, p: *const hp.ResizeParams) hp.Error!void {
         if (p.size[0] == 0 or p.size[1] == 0) {
             self.releaseLevels(p.device);
             self.wanted = 0;
