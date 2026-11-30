@@ -1,0 +1,24 @@
+// The small button of a property row: reset (an icon) and pick.
+.{
+    .kind = .component,
+    .name = "DtBtn",
+    .root = .{
+        .name = "DtBtn",
+        .size = .{ .w = 20, .h = 18 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "raised" } },
+            .{ .name = "Icon", .size = .{ .w = 16, .h = 16 }, .offset = .{ 2, 1 }, .sprite = .{ .tex = "icons.png", .region = .{ 96, 48, 16, 16 }, .tint = "accent_hi" } },
+            .{ .name = "Label", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .text = .{ .style = "ui", .str = "", .halign = .center, .valign = .center, .wrap = .none, .tint = "text" } },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "Bg", .tint, "raised" }},
+            .highlighted = .{.{ "Bg", .tint, "hover" }},
+            .pushed = .{.{ "Bg", .tint, "press" }},
+            .disabled = .{.{ "Bg", .tint, "bg" }},
+            .focused = .{.{ "Bg", .tint, "select" }},
+        },
+    },
+}

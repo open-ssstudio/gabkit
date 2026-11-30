@@ -399,8 +399,28 @@ pub const ExternalLayer = struct {
         finish: *const fn (owner: *anyopaque, submitted: bool) void,
         draw: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) hook.Error!u32,
         /// When set, runs in place of `reserve` after the frame slot has been waited. Warm-up can encode these staged contents more than once.
-        reserve_frame: ?*const fn (owner: *anyopaque, drawer: *const Drawer, frame_slot: usize) hook.Error!void = null,
+        reserve_frame: ?*const fn (owner: *anyopaque, frame: ReserveFrame) hook.Error!void = null,
     };
+
+    /// What `VTable.reserve_frame` gets: the drawer's device, its identity (compare it with the one the owner was bound
+    /// to) and the frame slot whose fence has been waited.
+    pub const ReserveFrame = struct {
+        device: *sdl.SDL_GPUDevice,
+        drawer_id: DrawerId,
+        slot: usize,
+    };
+};
+
+/// A drawer's identity (`Drawer.id`): handed out by `Drawer.init` from a process-wide counter, never reused within a
+/// process run, so an owner can tell which drawer calls it without holding a pointer to it.
+pub const DrawerId = enum(u64) {
+    _,
+
+    var next: std.atomic.Value(u64) = .init(0);
+
+    fn fresh() DrawerId {
+        return @enumFromInt(next.fetchAdd(1, .monotonic) + 1);
+    }
 };
 
 pub const Layer = union(enum) {
@@ -560,6 +580,23 @@ pub const Profile = struct {
     }
 };
 
+/// A call that blocks in the swapchain acquire or the submit that presents (vsync, the compositor or GPU back-pressure). It
+/// gets its own timeline zone and `dev.counters.present_wait_ns`, so the profiler reports idle time apart from work. Window
+/// frames only: an offscreen render never presents.
+const PresentWait = struct {
+    zone: profiler.Scoped,
+    start: u64,
+
+    inline fn begin() PresentWait {
+        return .{ .zone = profiler.zone(profiler.present_wait_zone), .start = if (profiler.enabled) profiler.nowNs() else 0 };
+    }
+
+    inline fn end(wait: PresentWait) void {
+        wait.zone.end();
+        if (profiler.enabled) dev.bump(&dev.counters.present_wait_ns, profiler.nowNs() -| wait.start);
+    }
+};
+
 /// The caller's profile, or one on the host clock when the profiler is on, so every present reports its stage times.
 fn ownProfile(frame: Frame, own: *Profile) ?*Profile {
     return frame.profile orelse if (profiler.enabled) own else null;
@@ -713,17 +750,17 @@ const WarmTracking = struct {
         }, 1, null) orelse error.GpuRenderPass;
     }
 
-    fn encode(tracking: WarmTracking, drawer: *const Drawer, cmd: *sdl.SDL_GPUCommandBuffer, target: Target) !void {
+    fn encode(tracking: WarmTracking, drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, target: Target) !void {
         {
             const pass = try loadPass(cmd, target.texture.?);
             defer sdl.SDL_EndGPURenderPass(pass);
             // SDL tracks these resources on bind, before any draw or descriptor update.
             drawer.pipelines.bindAll(pass);
-            // The built-in effects' pipelines (RGBA8 slot here, the HDR slot in the HDR pass below). A game's effects are not tracked: `warm` runs
-            // the frame it is given, which draws them (a registry of prepared effects, and a `VTable.warm`, are not built).
+            // The built-in effects' pipelines (RGBA8 slot here, the HDR slot in the HDR pass below), then the registered game effects'.
             drawer.builtin.bloom.bindAll(pass, hook.slot_rgba8);
             drawer.builtin.dof.bindAll(pass, hook.slot_rgba8);
             drawer.ffx.copy.bindAll(pass, hook.slot_rgba8);
+            try drawer.warmEffects(pass, dev.rgba, hook.slot_rgba8);
             const solid = drawer.solid.?.handle;
             for (drawer.samplers) |sampler|
                 sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = solid, .sampler = sampler }, 1);
@@ -741,6 +778,7 @@ const WarmTracking = struct {
             defer sdl.SDL_EndGPURenderPass(pass);
             drawer.swapchain_pipelines.bindAll(pass);
             drawer.ffx.copy.bindAll(pass, hook.slot_swapchain);
+            try drawer.warmEffects(pass, drawer.warm_swapchain_format, hook.slot_swapchain);
         }
         if (tracking.hdr_target) |texture| {
             const pass = try loadPass(cmd, texture);
@@ -748,6 +786,7 @@ const WarmTracking = struct {
             drawer.hdr_pipelines.bindAll(pass);
             drawer.builtin.bloom.bindAll(pass, hook.slot_hdr);
             drawer.builtin.dof.bindAll(pass, hook.slot_hdr);
+            try drawer.warmEffects(pass, postfx.hdr_format, hook.slot_hdr);
         }
     }
 };
@@ -1058,6 +1097,11 @@ const FfxRef = struct {
     skip: bool = false,
 };
 
+/// The post and frame effects with a `VTable.warm` that `preparePostEffect` and `prepareFrameEffect` registered (`Drawer.effect_registry_capacity`
+/// at once), by owner and vtable: what `Drawer.warm` warms.
+const effect_registry_slots = 32;
+const WarmEffect = struct { owner: *anyopaque, vtable: *const hookpost.VTable };
+
 /// The frame effects `Drawer.prepareFrameEffect` was given (`Drawer.frame_effect_capacity` at once): what the drawer calls `ensure` of again when
 /// the swapchain's format changes.
 const frame_effect_slots = 16;
@@ -1194,6 +1238,9 @@ pub const Stats = struct {
     atlas_pages: usize = 0,
     /// Draws whose material differs from the previous draw's (the default material counts); each is a run break.
     material_switches: usize = 0,
+    /// Particle layers with a non-default material that drew with the default shader because the particle-material pipelines
+    /// failed to build (`Drawer.materialParticlesFailed`). 0 when the pipelines exist or no layer uses a material.
+    particle_material_fallbacks: usize = 0,
     /// Passes of the post chain: the bloom levels and the composite (0 with post off). The world pass is not counted.
     post_passes: usize = 0,
     /// Light render passes, including any pre-light passes, and lights drawn and dropped over the tier's cap.
@@ -1354,6 +1401,8 @@ pub const Drawer = struct {
     pub const frame_slot_count = slot_count;
 
     device: Device,
+    /// This drawer's identity (`ExternalLayer.ReserveFrame.drawer_id`).
+    id: DrawerId,
     allocator: std.mem.Allocator,
     options: Options,
     batch: batch.Batch,
@@ -1409,6 +1458,11 @@ pub const Drawer = struct {
     /// `refreshFrameEffects` is calling their `ensure` (`prepareFrameEffect` and `releaseFrameEffect` are not allowed from there).
     ffx_prepared: [frame_effect_slots]PreparedFrameEffect = undefined,
     ffx_prepared_count: usize = 0,
+    /// The effects `Drawer.warm` warms (the first `warm_effect_count` entries; fixed capacity, never allocated).
+    warm_effects: [effect_registry_slots]WarmEffect = undefined,
+    warm_effect_count: usize = 0,
+    /// `warm` is calling the registered effects' `warm` (the registry must not change under it).
+    effects_warming: bool = false,
     ffx_refreshing: bool = false,
     logged_ffx_resize: bool = false,
     /// Effects drawn and skipped by the last encoded frame (`Stats.post_effects`, `post_effects_skipped`).
@@ -1448,6 +1502,8 @@ pub const Drawer = struct {
     logged_external: bool = false,
     instance_count: u32 = 0,
     particle_count: u32 = 0,
+    /// Particle layers with a non-default material drawn with the default shader this frame (`Stats.particle_material_fallbacks`).
+    particle_fallbacks: u32 = 0,
     paint_revision: u64 = 0,
     passes: std.ArrayList(RenderPass),
     arrays: [2]atlas.Array,
@@ -1491,6 +1547,10 @@ pub const Drawer = struct {
     /// particle layer that has a non-default material, or by `prepareParticleMaterials`; from then on every later material and
     /// format gets them at creation.
     material_particles_ready: bool = false,
+    /// The lazy build of the particle-layer material pipelines failed (logged once): later frames do not retry it and draw
+    /// particle layers with the default shader. A successful `prepareParticleMaterials` clears it, and so does `retryParticleMaterials`
+    /// (read it with `materialParticlesFailed`).
+    material_particles_failed: bool = false,
     /// The 3D state: meshes, pipelines (built when a `scene3d` layer first appears), depth targets, the frame's scenes.
     scene: s3.State = undefined,
     /// UI 3D views already given a pass this frame.
@@ -1596,6 +1656,7 @@ pub const Drawer = struct {
         return .{
             .frame_materials = frame_materials,
             .device = device,
+            .id = .fresh(),
             .allocator = a,
             .options = options,
             .batch = geometry,
@@ -1733,7 +1794,7 @@ pub const Drawer = struct {
         if (options.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
         // A boot frame with a masked UI layer builds the mask pipelines here, off the first real frame.
         if (options.frame) |boot| try drawer.ensureMasks(boot);
-        if (options.frame) |boot| try drawer.ensureParticleMaterials(boot);
+        if (options.frame) |boot| drawer.ensureParticleMaterials(boot);
         _ = try drawer.pipelinesForFormat(format);
         drawer.refreshComposites();
         drawer.refreshFrameEffects();
@@ -2696,6 +2757,7 @@ pub const Drawer = struct {
         drawer.batch.material_pad = 0;
         drawer.instance_count = 0;
         drawer.particle_count = 0;
+        drawer.particle_fallbacks = 0;
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
         var post_open = false;
@@ -2843,6 +2905,8 @@ pub const Drawer = struct {
             added.dof = null;
             drawer.scene.stats.dof_ignored += 1;
         }
+        // Only a post bracket's effects read a kept depth (a lights-only bracket with post off has none).
+        if (active.post != .world or !drawer.post.on()) added.keep_depth = false;
         const index = try drawer.scene.addScene(added, w, h);
         if (drawer.scene.dof_frame) |dof_index| if (dof_index == index) {
             drawer.frame_dof = true;
@@ -2901,6 +2965,7 @@ pub const Drawer = struct {
             scene.ao = null;
             scene.dof = null;
             scene.soft_particles = false;
+            scene.keep_depth = false;
             const index = try drawer.scene.addScene(scene, target.tw, target.th);
             const at = drawer.batch.run_count;
             // The texture holds premultiplied colour, so the clear is premultiplied too.
@@ -3636,7 +3701,7 @@ pub const Drawer = struct {
     fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
         const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
         const slot = switch (cmd.*) {
-            inline .quad, .solid, .glyph, .nine_slice, .view3d => |q| q.paint_slot,
+            inline .quad, .solid, .glyph, .nine_slice, .view3d, .rects => |q| q.paint_slot,
             .paint_scissor_push => |clip| clip.slot,
             else => 0,
         };
@@ -3644,7 +3709,7 @@ pub const Drawer = struct {
         geometry.paint_slot = if (slot == 0) 0 else @intCast(base + slot);
         // Refs are one-based into the layer's table; a run holds them one-based into the frame's.
         const refs: draw.MaskRefs = switch (cmd.*) {
-            inline .quad, .solid, .glyph, .nine_slice, .view3d => |q| q.mask,
+            inline .quad, .solid, .glyph, .nine_slice, .view3d, .rects => |q| q.mask,
             else => draw.no_masks,
         };
         geometry.mask = try frameMasks(display, refs, mask_base);
@@ -3657,6 +3722,12 @@ pub const Drawer = struct {
                 .tint = q.tint,
             }, sample, .{}, q.affine),
             .solid => |q| geometry.quad(.{
+                .texture = drawer.solid.?,
+                .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+                .dst = q.dst,
+                .tint = q.tint,
+            }, sample, .{}, q.affine),
+            .rects => |*r| for (0..r.items.len) |k| if (r.solid(k)) |q| geometry.quad(.{
                 .texture = drawer.solid.?,
                 .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
                 .dst = q.dst,
@@ -3712,6 +3783,8 @@ pub const Drawer = struct {
             const position = positions[i];
             const scissor: CommandPosition.Scissor = .from(command);
             if (!std.meta.eql(position.scissor, scissor)) return false;
+            // A rect list can outgrow the scratch, and its quad count changes with its items.
+            if (command.* == .rects) return false;
             if (scissor != .none) continue;
             const end = if (i + 1 == span.end) range.end else positions[i + 1].vertex;
             scratch.reset(0);
@@ -3795,15 +3868,20 @@ pub const Drawer = struct {
         return base;
     }
 
-    /// Interns `m` in the frame's table and makes it the material of the next quad or run. Fails when the material is
-    /// not registered, lacks the variant the blend needs, or the frame uses more than `max_frame_materials`.
-    fn useMaterial(drawer: *Drawer, m: *const Material, blend: Blend, array: bool) !void {
+    /// The errors `useMaterial` gives for `m` under `blend`, from the registry alone (no pipeline needs to exist).
+    fn checkMaterial(drawer: *const Drawer, m: *const Material, blend: Blend, array: bool) !void {
         switch (blend) {
             .straight_alpha, .premultiplied_alpha, .additive, .additive_premultiplied => {},
             else => return error.UnsupportedMaterialBlend,
         }
         if (m.pad > materials.max_pad) return error.InvalidMaterial;
         if (!drawer.materials.supports(m.id, blend == .straight_alpha, array)) return error.UnknownMaterial;
+    }
+
+    /// Interns `m` in the frame's table and makes it the material of the next quad or run. Fails when the material is
+    /// not registered, lacks the variant the blend needs, or the frame uses more than `max_frame_materials`.
+    fn useMaterial(drawer: *Drawer, m: *const Material, blend: Blend, array: bool) !void {
+        try drawer.checkMaterial(m, blend, array);
         const index: u16 = blk: {
             if (drawer.last_material == m) break :blk drawer.last_material_index;
             const table = drawer.frame_materials.items;
@@ -3841,9 +3919,16 @@ pub const Drawer = struct {
 
     fn particleLayer(drawer: *Drawer, layer: ParticleLayer, sample: batch.Sample) !void {
         const base = try drawer.reserveInstances(layer, &drawer.particle_count) orelse return;
+        // After a failed lazy build (`ensureParticleMaterials`) the layer draws with the default particle shader, but the
+        // material is still checked, so the same frame fails the same way on every device.
         if (layer.material.id != .default) {
-            try drawer.useMaterial(&layer.material, layer.blend, true);
-            drawer.last_material = null;
+            if (drawer.material_particles_failed) {
+                try drawer.checkMaterial(&layer.material, layer.blend, true);
+                drawer.particle_fallbacks += 1;
+            } else {
+                try drawer.useMaterial(&layer.material, layer.blend, true);
+                drawer.last_material = null;
+            }
         }
         defer drawer.batch.material = 0;
         const index: u32 = @intCast(drawer.particle_draws.items.len);
@@ -3880,7 +3965,10 @@ pub const Drawer = struct {
         }
         // SDL may present the acquired texture or recycle the buffer without a fence.
         drawer.unfenced_submit = true;
-        drawer.finishExternal(drawer.device.submit(cmd));
+        const blocked = PresentWait.begin();
+        const submitted = drawer.device.submit(cmd);
+        blocked.end();
+        drawer.finishExternal(submitted);
     }
 
     /// Lets every owner of the frame's external layers create its GPU resources before the command buffer exists.
@@ -3894,7 +3982,7 @@ pub const Drawer = struct {
             } else false;
             if (seen) continue;
             if (layer.vtable.reserve_frame) |reserve| {
-                try reserve(layer.owner, drawer, drawer.next_slot);
+                try reserve(layer.owner, .{ .device = drawer.device.handle, .drawer_id = drawer.id, .slot = drawer.next_slot });
             } else {
                 try layer.vtable.reserve(layer.owner);
             }
@@ -4036,6 +4124,7 @@ pub const Drawer = struct {
         for (display.commands) |*cmd| quads = try std.math.add(usize, quads, switch (cmd.*) {
             .quad, .glyph, .solid, .view3d => 1,
             .nine_slice => 9,
+            .rects => |r| r.items.len,
             .scissor_push, .paint_scissor_push, .scissor_pop => 0,
             // Its runs: one per listed batch, added below.
             .particles => 0,
@@ -4315,7 +4404,7 @@ pub const Drawer = struct {
             try drawer.queueFrameText(frame.text);
             if (drawer.device.handle != target.device.handle) return error.WrongDevice;
             try drawer.ensureMasks(frame);
-            try drawer.ensureParticleMaterials(frame);
+            drawer.ensureParticleMaterials(frame);
             try drawer.ensureScene3d(frame, null);
             break :blk Profile.mark(prof, .setup, .prepare, start);
         };
@@ -4337,7 +4426,7 @@ pub const Drawer = struct {
             const start = Profile.begin(prof, .setup);
             try drawer.queueFrameText(frame.text);
             try drawer.ensureMasks(frame);
-            try drawer.ensureParticleMaterials(frame);
+            drawer.ensureParticleMaterials(frame);
             const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
             drawer.refreshComposites();
             drawer.refreshFrameEffects();
@@ -4666,10 +4755,14 @@ pub const Drawer = struct {
     /// Builds the particle-layer material pipelines (`ParticleLayer.material`) at the first frame boundary whose frame has a
     /// particle layer with a non-default material, in every pipeline set the drawer has; later sets and materials get them at
     /// creation. Never mid-frame: this runs at the top of `render`, `present` and `warm`, under `Boundary`. A game that draws
-    /// materials on particle layers calls `prepareParticleMaterials` at a loading screen instead.
-    fn ensureParticleMaterials(drawer: *Drawer, frame: Frame) !void {
-        if (drawer.headless or drawer.material_particles_ready or !frame.hasMaterialParticles()) return;
-        try drawer.buildParticleMaterials();
+    /// materials on particle layers calls `prepareParticleMaterials` at a loading screen instead. It cannot fail the frame: if
+    /// the GPU refuses the pipelines, the drawer logs once, stops retrying and draws particle layers with the default shader.
+    fn ensureParticleMaterials(drawer: *Drawer, frame: Frame) void {
+        if (drawer.headless or drawer.material_particles_ready or drawer.material_particles_failed or !frame.hasMaterialParticles()) return;
+        drawer.buildParticleMaterials() catch |err| {
+            drawer.material_particles_failed = true;
+            materialFailure("particle-layer material pipelines could not be built ({s}); particle layers draw with the default shader", .{@errorName(err)});
+        };
     }
 
     /// Builds the particle-layer material pipelines now, for every material registered so far and, from then on, every later one,
@@ -4682,6 +4775,20 @@ pub const Drawer = struct {
         try drawer.buildParticleMaterials();
     }
 
+    /// True while the lazy build of the particle-layer material pipelines is latched as failed: particle layers with a material
+    /// draw with the default shader (`Stats.particle_material_fallbacks` counts them per frame). A game can check it at a
+    /// loading screen, after a frame or `prepareParticleMaterials`, and call `retryParticleMaterials`.
+    pub fn materialParticlesFailed(drawer: *const Drawer) bool {
+        return drawer.material_particles_failed;
+    }
+
+    /// Clears the failed latch so the next frame boundary with a material particle layer tries the build again (once more,
+    /// then it latches again if the GPU still refuses). No-op while nothing failed. `prepareParticleMaterials` retries at once
+    /// and returns the error instead.
+    pub fn retryParticleMaterials(drawer: *Drawer) void {
+        drawer.material_particles_failed = false;
+    }
+
     fn buildParticleMaterials(drawer: *Drawer) !void {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
@@ -4692,6 +4799,7 @@ pub const Drawer = struct {
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
             try drawer.swapchain_pipelines.initMaterialParticles(drawer.device, drawer.swapchain_format, &drawer.materials);
         drawer.material_particles_ready = true;
+        drawer.material_particles_failed = false;
     }
 
     /// Builds the soft-mask pipelines and the dummy array texture at the first frame boundary with a masked UI layer, in
@@ -4813,6 +4921,13 @@ pub const Drawer = struct {
         return postfx.physicalSize(drawer.post.config, width, height);
     }
 
+    /// The size in layer units a `scene3d` layer draws in on the post world pass, for a drawable of `width` x `height`: the drawable's, plus
+    /// the overscan texel in pixel-art mode (`dof_effect.SceneView.target`).
+    pub fn worldLayerPixels(drawer: *const Drawer, width: u32, height: u32) [2]u32 {
+        if (!drawer.post.on()) return .{ width, height };
+        return postfx.logicalSize(drawer.post.effective(), width, height);
+    }
+
     /// Builds what a scene with `Scene3d.ao` needs, now: the occlusion textures for `hint.viewport`, the occlusion and blur
     /// pipelines, the occlusion variants of the pipelines of the shapes the hint names, the depth-only prepass pipelines and a
     /// readable depth texture, so the first frame with occlusion creates nothing (docs/3d.md "Ambient occlusion"). Call
@@ -4921,10 +5036,13 @@ pub const Drawer = struct {
         if (effect.vtable.passthrough) return error.PassthroughOffWorld;
         if (drawer.headless) return;
         const formats = drawer.frameFormats();
-        const entry: *PreparedFrameEffect = for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
+        const known: ?*PreparedFrameEffect = for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
             if (e.owner == effect.owner) break e;
-        } else blk: {
-            if (drawer.ffx_prepared_count == frame_effect_capacity) return error.FrameEffectRegistryFull;
+        } else null;
+        if (known == null and drawer.ffx_prepared_count == frame_effect_capacity) return error.FrameEffectRegistryFull;
+        const warm_added = try drawer.registerWarm(effect.owner, effect.vtable);
+        errdefer if (warm_added) drawer.dropWarm(effect.owner, effect.vtable);
+        const entry = known orelse blk: {
             drawer.ffx_prepared_count += 1;
             break :blk &drawer.ffx_prepared[drawer.ffx_prepared_count - 1];
         };
@@ -4944,10 +5062,61 @@ pub const Drawer = struct {
         }
     }
 
-    /// Forgets a frame effect's owner (`prepareFrameEffect`): the drawer stops calling its `ensure` at frame boundaries. Call it before the owner
-    /// is freed (and before its `deinit`). Safe for an owner that was never prepared; not from inside an `ensure` the drawer calls at a boundary.
+    /// The most effects with a `VTable.warm` that `preparePostEffect` and `prepareFrameEffect` keep for `warm` at once.
+    pub const effect_registry_capacity = effect_registry_slots;
+
+    /// Remembers an effect with a `VTable.warm` for `warm` (once per owner and vtable); true when the pair is new, so a prepare that fails
+    /// after it can drop it again (`dropWarm`).
+    fn registerWarm(drawer: *Drawer, owner: *anyopaque, vtable: *const hookpost.VTable) !bool {
+        std.debug.assert(!drawer.effects_warming);
+        if (vtable.warm == null) return false;
+        for (drawer.warm_effects[0..drawer.warm_effect_count]) |e| {
+            if (e.owner == owner and e.vtable == vtable) return false;
+        }
+        if (drawer.warm_effect_count == effect_registry_capacity) return error.EffectRegistryFull;
+        drawer.warm_effects[drawer.warm_effect_count] = .{ .owner = owner, .vtable = vtable };
+        drawer.warm_effect_count += 1;
+        return true;
+    }
+
+    fn dropWarm(drawer: *Drawer, owner: *anyopaque, vtable: *const hookpost.VTable) void {
+        for (drawer.warm_effects[0..drawer.warm_effect_count], 0..) |e, i| {
+            if (e.owner != owner or e.vtable != vtable) continue;
+            drawer.warm_effect_count -= 1;
+            drawer.warm_effects[i] = drawer.warm_effects[drawer.warm_effect_count];
+            return;
+        }
+    }
+
+    /// Forgets every effect of `owner` that `preparePostEffect` or `prepareFrameEffect` registered for `warm`. **A game calls it before it frees
+    /// a post effect it prepared** (the drawer keeps the pointer to call `VTable.warm`; `releaseFrameEffect` does it for a frame effect). Safe for
+    /// an owner never prepared; `deinit` needs nothing. Not from inside a `warm` hook.
+    pub fn forgetEffect(drawer: *Drawer, owner: *anyopaque) void {
+        std.debug.assert(!drawer.effects_warming);
+        var i: usize = 0;
+        while (i < drawer.warm_effect_count) {
+            if (drawer.warm_effects[i].owner == owner) {
+                drawer.warm_effect_count -= 1;
+                drawer.warm_effects[i] = drawer.warm_effects[drawer.warm_effect_count];
+            } else i += 1;
+        }
+    }
+
+    /// Calls `VTable.warm` of every registered effect on a warm pass of format slot `slot`.
+    fn warmEffects(drawer: *Drawer, pass: *sdl.SDL_GPURenderPass, format: sdl.SDL_GPUTextureFormat, slot: usize) hook.Error!void {
+        std.debug.assert(!drawer.effects_warming);
+        drawer.effects_warming = true;
+        defer drawer.effects_warming = false;
+        const params: hookpost.WarmParams = .{ .pass = pass, .format = format, .format_slot = slot, .sampler = drawer.samplers[0].? };
+        for (drawer.warm_effects[0..drawer.warm_effect_count]) |e| try e.vtable.warm.?(e.owner, params);
+    }
+
+    /// Forgets a frame effect's owner (`prepareFrameEffect`): the drawer stops calling its `ensure` at frame boundaries and its `warm`
+    /// (`forgetEffect` of the owner). Call it before the owner is freed (and before its `deinit`). Safe for an owner that was never prepared;
+    /// not from inside an `ensure` the drawer calls at a boundary.
     pub fn releaseFrameEffect(drawer: *Drawer, owner: *anyopaque) void {
         std.debug.assert(!drawer.ffx_refreshing);
+        drawer.forgetEffect(owner);
         for (drawer.ffx_prepared[0..drawer.ffx_prepared_count], 0..) |e, i| {
             if (e.owner != owner) continue;
             drawer.ffx_prepared_count -= 1;
@@ -5248,6 +5417,8 @@ pub const Drawer = struct {
         if (!drawer.post.enabled) return error.PostNotEnabled;
         if (effect.vtable.passthrough and !effect.stage.onWorld()) return error.PassthroughOffWorld;
         if (effect.stage == .frame) return error.FrameStageEffect;
+        const warm_added = try drawer.registerWarm(effect.owner, effect.vtable);
+        errdefer if (warm_added) drawer.dropWarm(effect.owner, effect.vtable);
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         drawer.prepareHdr();
@@ -5930,6 +6101,8 @@ pub const Drawer = struct {
                 digest.value(scene.view_proj, 1024);
                 digest.value(scene.viewport, 64);
                 digest.add(scene.draws_end - scene.draws_begin);
+                // Only a scene that keeps its depth for its post effects adds to the digest, so every other frame keeps its golden.
+                if (scene.keep) digest.add(0x6b656570);
             }
             // Hash the draws and records as if every caster reference still had an inline record.
             // This keeps the digest independent of record sharing and GPU buffer offsets.
@@ -6111,7 +6284,10 @@ pub const Drawer = struct {
                 frame_recording = true;
             }
             if (target.window) |window| {
-                if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height)) {
+                const blocked = PresentWait.begin();
+                const got_swapchain = sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height);
+                blocked.end();
+                if (!got_swapchain) {
                     dev.Health.failed("swapchain acquire");
                     _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
                     drawer.finishExternal(false);
@@ -6167,7 +6343,11 @@ pub const Drawer = struct {
         {
             const render_zone: profiler.Scoped = if (split_sync) profiler.zone("gpu.split.render") else .{};
             defer render_zone.end();
+            // SDL submits the buffer and presents it here; with vsync on, the present can block until the next refresh.
+            // An offscreen render presents nothing: its submit is work, not a wait.
+            const blocked = if (target.window != null) PresentWait.begin() else null;
             const fence = device.submitFenced(cmd);
+            if (blocked) |waited| waited.end();
             if (drawer.light_hooks.frame.len != 0) drawer.light_hooks.finish(fence != null);
             slot.arm(fence orelse {
                 // SDL may have submitted the copy before the swapchain presentation failed.
@@ -6209,6 +6389,7 @@ pub const Drawer = struct {
             .texture_bytes_resident = drawer.residentBytes(),
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(visible_prefix),
+            .particle_material_fallbacks = drawer.particle_fallbacks,
             .post_passes = drawer.countPostPasses() - drawer.fx_surplus,
             .light_passes = drawer.countLightPasses() + drawer.light_hooks.frame.passes,
             .lights = drawer.lightsDrawn(),
@@ -7153,6 +7334,7 @@ pub const HeadlessDrawer = struct {
             .instances = @as(usize, drawer.instance_count) + drawer.particle_count,
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(cpu.visible_prefix),
+            .particle_material_fallbacks = drawer.particle_fallbacks,
             .post_passes = drawer.countPostPasses(),
             .light_passes = drawer.countLightPasses(),
             .lights = drawer.lightsDrawn(),
@@ -7182,6 +7364,11 @@ pub const HeadlessDrawer = struct {
     /// See `Drawer.releaseFrameEffect`: nothing was built or remembered on a headless drawer (a no-op, safe to call for symmetry).
     pub fn releaseFrameEffect(h: *HeadlessDrawer, owner: *anyopaque) void {
         h.inner.releaseFrameEffect(owner);
+    }
+
+    /// See `Drawer.forgetEffect`: nothing was registered on a headless drawer (a no-op, safe to call for symmetry).
+    pub fn forgetEffect(h: *HeadlessDrawer, owner: *anyopaque) void {
+        h.inner.forgetEffect(owner);
     }
 
     /// See `Drawer.prepareSnapshot`: validates the slot and size; there is no texture to make.

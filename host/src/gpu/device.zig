@@ -60,6 +60,10 @@ pub const Counters = struct {
     /// Profiler only (`host.profiler`): nanoseconds the CPU blocked on frame fences, and the sum and number of
     /// submit-to-observed-signal latencies. Left at zero when the profiler is compiled out.
     fence_wait_ns: u64 = 0,
+    /// Profiler only: nanoseconds the drawer was blocked in the swapchain acquire or the presenting submit: vsync,
+    /// compositor or GPU back-pressure (on lavapipe, the software rasteriser). Window frames only. Not work:
+    /// `FrameStats.cpu_ns` excludes it.
+    present_wait_ns: u64 = 0,
     gpu_latency_ns: u64 = 0,
     gpu_samples: u64 = 0,
 };

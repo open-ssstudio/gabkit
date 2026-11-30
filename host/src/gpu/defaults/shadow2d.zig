@@ -220,11 +220,13 @@ pub const Shadow2d = struct {
         if (p.point_occlusion != null) return null;
         const atlas = self.atlas orelse return null;
         const active = @as(u32, std.math.maxInt(u32)) >> @as(u5, @intCast(max_lights - self.rows));
-        var pending = self.dirty_rows & active;
+        const pending = self.dirty_rows & active;
         // Only stage cached bytes here. ScratchUpload is backed by the already-fenced slot.
-        while (pending != 0) {
+        // One copy covers the lowest to the highest dirty row: the clean rows between them
+        // mirror the GPU texels, and empty rows are never sampled, so rewriting them is safe.
+        if (pending != 0) {
             const y = @ctz(pending);
-            const h = @ctz(~(pending >> @as(u5, @intCast(y))));
+            const h = 32 - @clz(pending) - y;
             p.scratch.uploadRgba8(.{
                 .texture = atlas,
                 .y = y,
@@ -232,7 +234,6 @@ pub const Shadow2d = struct {
                 .h = h,
                 .d = 1,
             }, std.mem.sliceAsBytes(self.pixels[y..][0..h])) catch return null;
-            pending &= std.math.shl(u32, std.math.maxInt(u32), @as(u32, y) + h);
         }
         self.encoded_rows = self.dirty_rows & active;
         return .{ .point_occlusion = .{

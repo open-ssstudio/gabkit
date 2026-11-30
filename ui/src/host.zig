@@ -361,6 +361,11 @@ pub const Screen = struct {
     pub fn moveItem(s: *Screen, item: Id, before: ?Id) tree.Error!void {
         try s.runtime.moveItem(item, before);
     }
+
+    /// Moves a node among its siblings (draw order; the last is on top). Not the root.
+    pub fn moveNode(s: *Screen, id: Id, before: ?Id) tree.Error!void {
+        try s.runtime.moveNode(id, before);
+    }
 };
 
 pub fn PropertyType(comptime prop: schema.Property) type {
@@ -503,6 +508,11 @@ pub const NodeHandle = struct {
 
     pub fn setPositionOffset(n: NodeHandle, offset: [2]f32) tree.Error!void {
         try n.screen.runtime.setPositionOffset(n.id, offset);
+    }
+
+    /// See `Tree.setRects`.
+    pub fn setRects(n: NodeHandle, items: []const draw.RectFill) tree.Error!void {
+        try n.screen.runtime.setRects(n.id, items);
     }
 };
 

@@ -1,0 +1,37 @@
+// A dense property row: 22 px, one expander, a name column the grid sizes, then the editor for the property's kind.
+.{
+    .kind = .component,
+    .name = "DtPropRow",
+    .root = .{
+        .name = "DtPropRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 22 },
+        .layout = .{ .row = .{ .gap = 3, .align_cross = .center } },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "panel" } },
+            .{ .name = "Head", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .visible = false, .sprite = .{ .tex = "white.png", .tint = "raised" } },
+            .{ .name = "Expander", .instance = "DtExp" },
+            .{ .name = "Name", .size = .{ .w = 120, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "text" } },
+            .{ .name = "Check", .instance = "DtChk" },
+            .{ .name = "Num1", .instance = "DtNum" },
+            .{ .name = "Num2", .instance = "DtNum" },
+            .{ .name = "Num3", .instance = "DtNum" },
+            .{ .name = "Num4", .instance = "DtNum" },
+            .{ .name = "Drop", .instance = "DtDd" },
+            .{ .name = "Swatch", .instance = "DtSw" },
+            .{ .name = "Text", .size = .{ .w = .fill, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "text" } },
+            .{ .name = "Pick", .instance = "DtBtn", .overrides = .{ .@"Label.text" = "...", .@"Icon.visible" = false } },
+            .{ .name = "Reset", .instance = "DtBtn" },
+            .{ .name = "Pad2", .size = .{ .w = 4, .h = 22 } },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{.{ "Bg", .tint, "panel" }},
+            .highlighted = .{.{ "Bg", .tint, "row_alt" }},
+        },
+        .row_kind = .{
+            .section = .{.{ "Head", .visible, true }},
+            .prop = .{.{ "Head", .visible, false }},
+        },
+    },
+}

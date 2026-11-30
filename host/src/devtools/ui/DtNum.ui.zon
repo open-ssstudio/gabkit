@@ -1,0 +1,23 @@
+.{
+    .kind = .component,
+    .name = "DtNum",
+    .root = .{
+        .name = "DtNum",
+        .size = .{ .w = .fill, .h = 18 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "line" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "input" } },
+            .{ .name = "Value", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .text = .{ .style = "ui", .str = "", .halign = .center, .valign = .center, .wrap = .none, .tint = "white" } },
+        },
+    },
+    .behaviors = .{"number_field"},
+    .states = .{
+        .number_field = .{
+            .enabled = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "input" } },
+            .highlighted = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "raised" } },
+            .pushed = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "select" } },
+            .disabled = .{ .{ "Frame", .tint, "line" }, .{ "Bg", .tint, "bg" } },
+            .focused = .{ .{ "Frame", .tint, "accent" }, .{ "Bg", .tint, "input" } },
+        },
+    },
+}

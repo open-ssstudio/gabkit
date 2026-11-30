@@ -8,7 +8,10 @@ const Time = @import("../dev_time.zig").Time;
 const sdl = host.sdl;
 const Watch = @import("../file_watch.zig").Watch;
 pub const console = @import("console.zig");
+pub const logs = @import("log.zig");
+pub const windows = @import("windows.zig");
 pub const tune = @import("tune.zig");
+const build_status = @import("build_status.zig");
 const overrides = @import("overrides.zig");
 
 pub const enabled = @import("host_options").agent_control;
@@ -17,16 +20,39 @@ const io = std.Io.Threaded.global_single_threaded.io();
 fn dir() std.Io.Dir {
     return std.Io.Dir.cwd();
 }
+fn ticks() u64 {
+    return sdl.SDL_GetTicks();
+}
+
+/// Lines from `std.log` and SDL's log output reach the ring through here, from whatever thread logs them.
+var sink_inbox: logs.Inbox = .{};
+
+fn sinkLine(level: std.log.Level, scope: []const u8, text: []const u8) void {
+    const category: logs.Category = if (std.mem.eql(u8, scope, "tune")) .tune else if (std.mem.eql(u8, scope, "agent")) .agent else if (std.mem.eql(u8, scope, "build")) .build else if (std.mem.eql(u8, scope, "default") or std.mem.eql(u8, scope, "game")) .game else .engine;
+    const severity: logs.Severity = switch (level) {
+        .err => .@"error",
+        .warn => .warn,
+        else => .info,
+    };
+    sink_inbox.push(ticks(), severity, category, text);
+}
+
 const OverrideStorage = struct {
     allocator: std.mem.Allocator,
     cache: overrides.Cache = .{},
     bytes: [overrides.max_file_bytes]u8 = undefined,
 };
 
+/// What the toolbar's build slot shows. The host sets it with `Dev.setBuildStatus`.
+pub const BuildState = enum { none, building, ok, failed };
+
 pub const Options = struct {
     /// Includes built-ins. Override files stay limited to 64 KiB and live query replies to 56 KiB.
     tune_capacity: usize = tune.Registry.default_capacity,
 };
+
+/// The quality dropdown's entries: Auto, Low, Medium, High.
+pub const quality_levels = 4;
 
 pub const Dev = if (enabled) struct {
     registry: tune.Registry = .{},
@@ -44,7 +70,11 @@ pub const Dev = if (enabled) struct {
     panel_open: bool = false,
     panel_disabled: bool = false,
     disabled_press: bool = false,
+    /// The console opened alone over the game (F1 is closed): only the Console window shows, without the strips. With the
+    /// shell open the Console is an ordinary window and its own visibility decides.
     console_open: bool = false,
+    /// A backtick pressed while the shell is open; the panel toggles the Console window on its next update.
+    console_toggle: bool = false,
     skip_grave_text: bool = false,
     held: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
     owned_keys: std.StaticBitSet(sdl.SDL_SCANCODE_COUNT) = .empty,
@@ -54,6 +84,27 @@ pub const Dev = if (enabled) struct {
     touch_callback: ?console.Touch = null,
     panel_was_open: bool = false,
     time: Time = .init(0),
+    /// The saved window layout: `devtools-windows.json` beside the overrides file, read on first use and handed to the
+    /// panel when it is created. The panel owns the live state and the file is rewritten when it changes.
+    layout_bytes: [windows.max_read_bytes]u8 = undefined,
+    layout_len: usize = 0,
+    layout_loaded: bool = false,
+    /// The layout file could not be read or was not a layout: it is kept, not overwritten by the next window change,
+    /// until the user resets the layout (View > Reset layout) or saves (Ctrl+S), which write the current one.
+    layout_hold: bool = false,
+    /// The toolbar's quality choice: 0 Auto, 1 Low, 2 Medium, 3 High (at most `quality_levels - 1`). The host applies it
+    /// through `onQuality`. Change it with `setQuality`, which clamps and notifies.
+    quality_tier: u8 = 0,
+    quality_context: ?*anyopaque = null,
+    quality_run: ?*const fn (context: ?*anyopaque, tier: u8) void = null,
+    build_number: u32 = 0,
+    build_state: BuildState = .none,
+    build_detail: [48]u8 = undefined,
+    build_detail_len: u8 = 0,
+    /// Bumped by every `setBuildStatus`, so the toolbar knows to rewrite its label.
+    build_revision: u32 = 0,
+    /// Reads the watcher's `.gk-dev/status.zon` (`GK_DEV_STATUS`) into the build slot; idle when the game runs without it.
+    build_poll: build_status.Poller = .{},
 
     /// Call before the first game registration. An attach without game rows initializes the default capacity.
     pub fn init(dev: *Dev, allocator: std.mem.Allocator, options: Options) !void {
@@ -99,6 +150,78 @@ pub const Dev = if (enabled) struct {
         dev.time = .init(ctx.origin);
         dev.path = ctx.tune_file orelse overrides.default_path;
         dev.explicit_path = ctx.tune_file != null;
+        dev.commands.ring.clock = ticks;
+        host.agent.control.setLogSink(sinkLine);
+        // libc's table, which the watcher's spawn fills. `SDL_getenv` also sees a variable the parent set (checked against
+        // SDL 3.4.20 before and after `SDL_Init`), but it reads SDL's own copy of the environment, taken at first use and
+        // freed by `SDL_Quit`, and the poller borrows this slice for the whole run. Not a workaround for a missed variable.
+        if (std.c.getenv(build_status.env_name)) |path| dev.build_poll.start(dir(), std.mem.span(path));
+    }
+
+    /// Feeds the toolbar's build slot from the watcher's status file, at most four times a second, and logs a finished
+    /// build's result (a failure at error level, under `build`). A file that is missing or unreadable changes nothing.
+    fn pollBuildStatus(dev: *Dev, now_ns: u64) void {
+        switch (dev.build_poll.poll(io, now_ns)) {
+            .idle => {},
+            .malformed => |why| {
+                var line: [160]u8 = undefined;
+                dev.commands.logAs(.warn, .build, std.fmt.bufPrint(&line, "{s}: {s}; the build slot keeps its last value", .{ build_status.env_name, why }) catch build_status.env_name);
+            },
+            .update => |u| {
+                const state: BuildState = switch (u.state) {
+                    .building => .building,
+                    .ok => .ok,
+                    .failed => .failed,
+                };
+                const changed = dev.build_number != u.number or dev.build_state != state;
+                dev.setBuildStatus(u.number, state, u.text);
+                if (!changed or state == .building) return;
+                var line: [build_status.text_bytes + 32]u8 = undefined;
+                if (state == .ok) {
+                    dev.commands.logAs(.info, .build, std.fmt.bufPrint(&line, "build {d} ok", .{u.number}) catch "build ok");
+                } else {
+                    dev.commands.logAs(.@"error", .build, std.fmt.bufPrint(&line, "build {d} failed: {s}", .{ u.number, u.text }) catch "build failed");
+                }
+            },
+        }
+    }
+
+    fn layoutPath(dev: *const Dev, buffer: []u8) ?[]const u8 {
+        const folder = std.fs.path.dirname(dev.path) orelse "";
+        return std.fmt.bufPrint(buffer, "{s}{s}{s}", .{ folder, if (folder.len != 0) "/" else "", windows.file_name }) catch null;
+    }
+
+    const layout_kept = ": using the default layout; the file is kept until View > Reset layout or Save (Ctrl+S)";
+
+    fn loadLayout(dev: *Dev) void {
+        dev.layout_loaded = true;
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const name = dev.layoutPath(&path) orelse return;
+        const read = dir().readFile(io, name, &dev.layout_bytes) catch |err| {
+            // No file is the first run; any other failure is reported and the file left alone.
+            if (err == error.FileNotFound) return;
+            dev.layout_hold = true;
+            var line: [160]u8 = undefined;
+            dev.commands.logAs(.warn, .tune, std.fmt.bufPrint(&line, windows.file_name ++ ": {s}" ++ layout_kept, .{@errorName(err)}) catch windows.file_name);
+            return;
+        };
+        dev.layout_len = read.len;
+    }
+
+    fn saveLayout(dev: *Dev, panel: *Panel) void {
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const name = dev.layoutPath(&path) orelse return;
+        var bytes: [windows.max_file_bytes]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&bytes);
+        panel.set.write(&w) catch return;
+        // Atomic, so a crash or a concurrent reader never sees half a layout.
+        var file = dir().createFileAtomic(io, name, .{ .make_path = true, .replace = true }) catch |err|
+            return dev.commands.logAs(.warn, .tune, @errorName(err));
+        defer file.deinit(io);
+        file.file.writeStreamingAll(io, w.buffered()) catch |err|
+            return dev.commands.logAs(.warn, .tune, @errorName(err));
+        file.replace(io) catch |err|
+            dev.commands.logAs(.warn, .tune, @errorName(err));
     }
 
     fn reload(dev: *Dev) void {
@@ -187,8 +310,54 @@ pub const Dev = if (enabled) struct {
         dev.commands.log(line);
     }
 
+    /// Writes to the console log with a severity and category. Host thread only.
+    pub fn logAs(dev: *Dev, severity: logs.Severity, category: logs.Category, line: []const u8) void {
+        dev.commands.logAs(severity, category, line);
+    }
+
+    /// Sets the toolbar's build slot: "build N ok", "build N running", or, for `.failed`, "build N failed: detail" in
+    /// red. `detail` (a `file:line`, cut to 48 bytes) is shown only for a failure. `.none` shows "no dev build".
+    /// Host thread only.
+    pub fn setBuildStatus(dev: *Dev, number: u32, state: BuildState, detail: []const u8) void {
+        dev.build_number = number;
+        dev.build_state = state;
+        var n = @min(detail.len, dev.build_detail.len);
+        if (n < detail.len) while (n != 0 and detail[n] & 0xc0 == 0x80) {
+            n -= 1;
+        };
+        @memcpy(dev.build_detail[0..n], detail[0..n]);
+        dev.build_detail_len = @intCast(n);
+        dev.build_revision +%= 1;
+    }
+
+    /// `callback(context, tier)` runs on the host thread when the toolbar's quality dropdown changes: 0 Auto, 1 Low,
+    /// 2 Medium, 3 High. It does not run for the initial choice or for a repeat of the current one.
+    pub fn onQuality(dev: *Dev, context: anytype, comptime callback: fn (@TypeOf(context), u8) void) void {
+        comptime _ = console.ContextOf(callback);
+        const Wrap = struct {
+            fn run(erased: ?*anyopaque, tier: u8) void {
+                callback(@ptrCast(@alignCast(erased.?)), tier);
+            }
+        };
+        dev.quality_context = @ptrCast(@constCast(context));
+        dev.quality_run = Wrap.run;
+    }
+
+    /// Sets the quality tier (clamped to the dropdown's range) and tells the `onQuality` callback when it changed.
+    pub fn setQuality(dev: *Dev, tier: u8) void {
+        const clamped: u8 = @min(tier, quality_levels - 1);
+        if (clamped == dev.quality_tier) return;
+        dev.quality_tier = clamped;
+        if (dev.quality_run) |notify| notify(dev.quality_context, clamped);
+    }
+
     pub fn visible(dev: *const Dev) bool {
         return !dev.panel_disabled and (dev.panel_open or dev.console_open);
+    }
+
+    /// Whether the overlay draws this frame.
+    pub fn rendering(dev: *const Dev) bool {
+        return dev.visible();
     }
 
     pub fn timeFor(dev: *Dev, ctx: *host.app.Context) *Time {
@@ -238,13 +407,23 @@ pub const Dev = if (enabled) struct {
         switch (e) {
             .sdl => |raw| if (raw.type == sdl.SDL_EVENT_KEY_DOWN or raw.type == sdl.SDL_EVENT_KEY_UP) {
                 if (raw.key.key == sdl.SDLK_F1) {
-                    if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) dev.panel_open = !dev.panel_open;
+                    if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) {
+                        // F1 over the console shown alone closes it; otherwise it shows or hides the whole shell.
+                        if (dev.console_open and !dev.panel_open) {
+                            dev.console_open = false;
+                        } else {
+                            dev.panel_open = !dev.panel_open;
+                            dev.console_open = false;
+                        }
+                    }
                     return true;
                 }
                 if (raw.key.key == sdl.SDLK_GRAVE) {
                     if (raw.type == sdl.SDL_EVENT_KEY_DOWN) {
                         dev.skip_grave_text = true;
-                        if (!raw.key.repeat) dev.console_open = !dev.console_open;
+                        if (!raw.key.repeat) {
+                            if (dev.panel_open) dev.console_toggle = true else dev.console_open = !dev.console_open;
+                        }
                     }
                     return true;
                 }
@@ -267,6 +446,9 @@ pub const Dev = if (enabled) struct {
 
     pub fn boundary(dev: *Dev, ctx: *host.app.Context, dt: f32) !void {
         dev.skip_grave_text = false;
+        sink_inbox.drain(&dev.commands.ring);
+        dev.pollBuildStatus(sdl.SDL_GetTicksNS());
+        if (!dev.layout_loaded) dev.loadLayout();
         dev.discoverAudio(ctx);
         if (dev.watch == null) {
             dev.reload_pending = false;
@@ -280,19 +462,32 @@ pub const Dev = if (enabled) struct {
         dev.override_storage.?.cache.reportUnknown(&dev.registry, dev.declared_groups, .{});
         if (dev.panel) |panel| try panel.beforeFrame(dev, ctx);
         if (dev.visible()) {
-            if (dev.panel == null) dev.panel = try Panel.create(ctx, dev.registry.storage.len);
+            if (dev.panel == null) {
+                const panel = try Panel.create(ctx, dev.registry.storage.len, dev.layout_bytes[0..dev.layout_len]);
+                dev.panel = panel;
+                if (panel.layout_error) |err| {
+                    dev.layout_hold = true;
+                    dev.commands.logAs(.warn, .tune, switch (err) {
+                        error.NotALayout => windows.file_name ++ " is not a version-2 window layout (or is over 4 KiB)" ++ layout_kept,
+                        error.OutOfMemory => windows.file_name ++ " is too deeply nested or escaped to read" ++ layout_kept,
+                    });
+                }
+            }
             const panel = dev.panel.?;
             if (!dev.panel_was_open) panel.sampleMouse(ctx);
             try panel.update(dev, ctx, dt);
-        } else if (dev.panel_was_open) {
-            try dev.panel.?.close(ctx);
-        }
+        } else if (dev.panel_was_open) try dev.panel.?.close(ctx);
         dev.panel_was_open = dev.visible();
+        // A drag or resize in progress holds the save back until it ends; a kept layout file waits for a reset or a save.
+        if (dev.panel) |panel| if (panel.set.dirty and !panel.dragging() and !dev.layout_hold) {
+            panel.set.dirty = false;
+            dev.saveLayout(panel);
+        };
     }
 
     /// Append the layer after the game's UI. The host prepared its contents before entering the game callbacks.
     pub fn frame(dev: *Dev, ctx: *const host.app.Context) ?host.gpu.Layer {
-        if (!dev.visible()) return null;
+        if (!dev.rendering()) return null;
         if (dev.panel) |p| if (p.painted) return p.layer(ctx);
         return null;
     }
@@ -301,6 +496,7 @@ pub const Dev = if (enabled) struct {
         dev.panel_disabled = true;
         dev.panel_open = false;
         dev.console_open = false;
+        dev.console_toggle = false;
         dev.panel_was_open = false;
         if (dev.panel) |panel| {
             dev.disabled_press = panel.held;
@@ -315,6 +511,7 @@ pub const Dev = if (enabled) struct {
     /// instance, so a game that already cleared it can still call this. Safe to call more than once.
     pub fn detach(dev: *Dev, ctx: *host.app.Context) void {
         agent_bridge.detach(dev, &ctx.agent);
+        if (host.agent.control.logSink() == sinkLine) host.agent.control.setLogSink(null);
         if (ctx.dev == dev) ctx.dev = null;
         dev.agent = null;
     }
@@ -370,6 +567,12 @@ pub const Dev = if (enabled) struct {
     pub inline fn command(_: *Dev, comptime _: []const u8, comptime callback: anytype, _: console.ContextOf(callback), comptime _: console.Options) !void {}
     pub inline fn onTouch(_: *Dev, context: anytype, comptime _: fn (@TypeOf(context)) void) void {}
     pub inline fn log(_: *Dev, _: []const u8) void {}
+    pub inline fn logAs(_: *Dev, _: logs.Severity, _: logs.Category, _: []const u8) void {}
+    pub inline fn setBuildStatus(_: *Dev, _: u32, _: BuildState, _: []const u8) void {}
+    pub inline fn onQuality(_: *Dev, context: anytype, comptime callback: fn (@TypeOf(context), u8) void) void {
+        comptime _ = console.ContextOf(callback);
+    }
+    pub inline fn setQuality(_: *Dev, _: u8) void {}
     pub inline fn submit(_: *Dev, _: []const u8) !void {}
     pub inline fn save(_: *Dev) !void {}
     pub inline fn exportDiff(_: *const Dev, _: []const u8) !void {}
@@ -377,3 +580,84 @@ pub const Dev = if (enabled) struct {
         return null;
     }
 };
+
+test "devtools app quality callback fires on a real change only and the tier stays in the dropdown's range" {
+    if (!enabled) return error.SkipZigTest;
+    const Probe = struct {
+        calls: u32 = 0,
+        last: u8 = 0,
+        fn changed(p: *@This(), tier: u8) void {
+            p.calls += 1;
+            p.last = tier;
+        }
+    };
+    var probe: Probe = .{};
+    var dev: Dev = .{};
+    dev.onQuality(&probe, Probe.changed);
+    dev.setQuality(0); // The panel's creation selects Auto: not a change.
+    try std.testing.expectEqual(@as(u32, 0), probe.calls);
+    dev.setQuality(2);
+    dev.setQuality(2);
+    try std.testing.expectEqual(@as(u32, 1), probe.calls);
+    try std.testing.expectEqual(@as(u8, 2), probe.last);
+    dev.setQuality(200);
+    try std.testing.expectEqual(@as(u8, quality_levels - 1), dev.quality_tier);
+    try std.testing.expectEqual(@as(u32, 2), probe.calls);
+}
+
+test "devtools app build slot follows the watcher's status file and logs a failure once" {
+    if (!enabled) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tio = std.testing.io;
+    var dev: Dev = .{};
+    dev.build_poll.start(tmp.dir, "status.zon");
+    var now: u64 = 0;
+    const step = build_status.poll_interval_ns;
+    dev.pollBuildStatus(now); // no file yet
+    try std.testing.expectEqual(BuildState.none, dev.build_state);
+    try std.testing.expectEqual(@as(usize, 0), dev.commands.ring.len());
+
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = 4, .ok = false, .errors = .{ .{ .file = \"src/a.zig\", .line = 7, .column = 1, .message = \"boom\" } }, .building = false }\n" });
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(@as(u32, 4), dev.build_number);
+    try std.testing.expectEqual(BuildState.failed, dev.build_state);
+    try std.testing.expectEqualStrings("src/a.zig:7: boom", dev.build_detail[0..dev.build_detail_len]);
+    try std.testing.expectEqual(@as(usize, 1), dev.commands.ring.len());
+    const entry = dev.commands.ring.newest(0).?;
+    try std.testing.expectEqual(logs.Severity.@"error", entry.severity);
+    try std.testing.expectEqual(logs.Category.build, entry.category);
+    try std.testing.expectEqualStrings("build 4 failed: src/a.zig:7: boom", entry.text());
+
+    // A rebuild in flight shows the next number and logs nothing.
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = 4, .ok = false, .errors = .{ .{ .file = \"src/a.zig\", .line = 7, .column = 1, .message = \"boom\" } }, .building = true }\n" });
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(@as(u32, 5), dev.build_number);
+    try std.testing.expectEqual(BuildState.building, dev.build_state);
+    try std.testing.expectEqual(@as(usize, 1), dev.commands.ring.len());
+
+    // A malformed file leaves the slot as it was and warns once.
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = " });
+    dev.pollBuildStatus(now);
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = 99999" });
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(@as(u32, 5), dev.build_number);
+    try std.testing.expectEqual(BuildState.building, dev.build_state);
+    try std.testing.expectEqual(@as(usize, 2), dev.commands.ring.len());
+    try std.testing.expectEqual(logs.Severity.warn, dev.commands.ring.newest(0).?.severity);
+
+    // The next good file is read again; a removed one changes nothing.
+    now += step;
+    try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = 5, .ok = true, .errors = .{}, .building = false }\n" });
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(BuildState.ok, dev.build_state);
+    try std.testing.expectEqualStrings("build 5 ok", dev.commands.ring.newest(0).?.text());
+    now += step;
+    try tmp.dir.deleteFile(tio, "status.zon");
+    dev.pollBuildStatus(now);
+    try std.testing.expectEqual(BuildState.ok, dev.build_state);
+}

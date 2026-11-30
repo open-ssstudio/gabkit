@@ -3864,6 +3864,99 @@ test "prepareParticleMaterials builds them at a frame boundary, refuses inside t
     try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
 }
 
+test "a refused lazy particle-material build is logged once, not retried, and the layer draws with the default shader" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const violations = gpu.gpu_counters.violations;
+    var drawer = try particleMaterialRig(device);
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    const red: gpu.Material = .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 1);
+    var plain: [target_pixels]u8 = undefined;
+    try drawMaterialParticles(&drawer, target, sheet, .{});
+    try target.readRgba(&plain);
+    var drawn: [target_pixels]u8 = undefined;
+
+    pipeline.test_fail_format = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    defer pipeline.test_fail_format = null;
+    // The first frame with a particle material tries the build, which fails: the frame still draws, with the default shader.
+    try drawMaterialParticles(&drawer, target, sheet, red);
+    try target.readRgba(&drawn);
+    try std.testing.expect(!drawer.material_particles_ready);
+    try std.testing.expect(drawer.material_particles_failed);
+    try std.testing.expectEqualSlices(u8, &plain, &drawn);
+    // Later frames do not retry: no pipeline is created, even once the failure is gone.
+    pipeline.test_fail_format = null;
+    const latched = gpu.gpu_counters.pipelines_created;
+    try drawMaterialParticles(&drawer, target, sheet, red);
+    try std.testing.expectEqual(latched, gpu.gpu_counters.pipelines_created);
+    try std.testing.expect(!drawer.material_particles_ready);
+    // The material is still checked: an unregistered id is an error, as when the pipelines exist.
+    const unknown = gpu.Material.custom(@enumFromInt(gpu.materials_first_custom + 5), extern struct { a: [4]f32 }{ .a = .{ 0, 0, 0, 0 } }, 0, null);
+    try std.testing.expectError(error.UnknownMaterial, drawMaterialParticles(&drawer, target, sheet, unknown));
+
+    // An explicit prepare builds them and turns the materials back on.
+    try drawer.prepareParticleMaterials();
+    try std.testing.expect(drawer.material_particles_ready and !drawer.material_particles_failed);
+    try drawMaterialParticles(&drawer, target, sheet, red);
+    try target.readRgba(&drawn);
+    try std.testing.expect(!std.mem.eql(u8, &plain, &drawn));
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+}
+
+test "materialParticlesFailed and Stats.particle_material_fallbacks show the fallback, retryParticleMaterials tries again, and a later success clears it" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const violations = gpu.gpu_counters.violations;
+    var drawer = try particleMaterialRig(device);
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    const red: gpu.Material = .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 1);
+    const layers = [_]gpu.Layer{.{ .particles = .{ .sheet = sheet, .instances = &material_particles, .filter = .point, .material = red } }};
+    try std.testing.expect(!drawer.materialParticlesFailed());
+
+    pipeline.test_fail_format = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    defer pipeline.test_fail_format = null;
+    const failed = try drawer.render(target, .{ .clear = particle_clear, .layers = &layers });
+    try drawer.wait();
+    try std.testing.expect(drawer.materialParticlesFailed());
+    try std.testing.expectEqual(@as(usize, 1), failed.particle_material_fallbacks);
+    // A frame without a material layer counts none, and the latch stays.
+    const plain_layers = [_]gpu.Layer{.{ .particles = .{ .sheet = sheet, .instances = &material_particles, .filter = .point } }};
+    const plain = try drawer.render(target, .{ .clear = particle_clear, .layers = &plain_layers });
+    try drawer.wait();
+    try std.testing.expectEqual(@as(usize, 0), plain.particle_material_fallbacks);
+    try std.testing.expect(drawer.materialParticlesFailed());
+
+    // A retry while the GPU still refuses: the next frame tries once and latches again.
+    drawer.retryParticleMaterials();
+    try std.testing.expect(!drawer.materialParticlesFailed());
+    const again = try drawer.render(target, .{ .clear = particle_clear, .layers = &layers });
+    try drawer.wait();
+    try std.testing.expect(drawer.materialParticlesFailed());
+    try std.testing.expectEqual(@as(usize, 1), again.particle_material_fallbacks);
+
+    // The failure is gone: a retry builds them on the next frame and the fallback count returns to 0.
+    pipeline.test_fail_format = null;
+    drawer.retryParticleMaterials();
+    const fixed = try drawer.render(target, .{ .clear = particle_clear, .layers = &layers });
+    try drawer.wait();
+    try std.testing.expect(!drawer.materialParticlesFailed());
+    try std.testing.expect(drawer.material_particles_ready);
+    try std.testing.expectEqual(@as(usize, 0), fixed.particle_material_fallbacks);
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+}
+
 const CheckerParams = extern struct { a: [4]f32, b: [4]f32, cell: [4]f32 };
 
 test "a custom material shader built through shaders.sh draws on both paths" {

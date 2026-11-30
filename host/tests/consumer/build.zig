@@ -21,24 +21,27 @@ pub fn build(b: *std.Build) void {
     const text = host_module.import_table.get("gk_ui_text").?;
     if (ui.import_table.get("gk_ui_text_api").? != text.import_table.get("gk_ui_text_api").?)
         @panic("gk_ui and gk_ui_text must share the consumer's text API module");
-    const game = mobileGame(b, dep, target, optimize);
     var desktop_exe: ?*std.Build.Step.Compile = null;
     if (target.result.abi.isAndroid()) {
-        const lib = host.addMobileApp(b, host_module, game);
+        const lib = host.addMobileApp(b, host_module, mobileGame(b, dep, target, optimize));
         lib.root_module.strip = b.option(bool, "cross-strip", "Strip the Android library") orelse lib.root_module.strip;
         b.installArtifact(lib);
     } else {
-        b.installBinFile("assets/fixture/message.txt", "fixture/message.txt");
-        game.addImport("gk_host", host_module);
-        game.omit_frame_pointer = false;
-        const exe = b.addExecutable(.{ .name = "consumer", .root_module = game });
-        if (target.result.os.tag == .linux) {
-            exe.build_id = .sha1;
-            exe.use_lld = true;
-            exe.use_llvm = true;
-        }
-        b.installArtifact(exe);
-        desktop_exe = exe;
+        // The desktop game builds in two fixed profiles (docs/dev-loop.md): `zig build dev` for the watcher, `zig build release`
+        // (also the default step) for the LLVM ReleaseSafe binary. `-Doptimize` still sizes the checks and the Android builds below.
+        const game = host.addGame(b, .{ .name = "consumer", .target = target, .create_game = mobileGame });
+        // An import added after `addGame` must still reach Zig's build graph (`addGame` never caches the module graph).
+        const dev_options = b.addOptions();
+        dev_options.addOption(bool, "consumer_dev", true);
+        game.dev.root_module.addOptions("consumer_dev_options", dev_options);
+        const fixture = b.addInstallFileWithDir(b.path("assets/fixture/message.txt"), .bin, "fixture/message.txt");
+        b.getInstallStep().dependOn(&fixture.step);
+        // The dev binary lives in `game.dev_bin`, so its copy of the file sits beside it.
+        const dev_fixture = b.addInstallFileWithDir(b.path("assets/fixture/message.txt"), game.dev_bin, "fixture/message.txt");
+        dev_fixture.step.dependOn(game.marker); // it reads a file the edits change: the marker stamps first
+        game.dev_build.dependOn(&dev_fixture.step);
+        b.installArtifact(game.release);
+        desktop_exe = game.release;
     }
 
     // A consumer-owned sprite material (docs/host.md "Custom materials"): `materials/stripes.frag` is compiled by

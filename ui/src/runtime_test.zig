@@ -1258,6 +1258,43 @@ test "batched twin checks item recycling, nesting, reordering and writes" {
     for (pair.applied[twin.add_item_op..]) |count| try testing.expect(count > 0);
 }
 
+test "moveNode reorders authored siblings for paint and hit testing, and refuses the root" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 5, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "A", .size = px(60, 60), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 3, .component = null, .local = .{ .name = "B", .size = px(60, 60), .offset = .{ 20, 20 }, .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "C", .size = px(10, 10), .offset = .{ 100, 100 } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "D", .size = px(4, 4) } },
+        },
+    };
+    var pair = try twin.Twin.init(a, model, "Screen", null, view.pixels);
+    defer pair.deinit();
+    try pair.check();
+    const t = &pair.incremental;
+    const first = t.find("A").?;
+    const second = t.find("B").?;
+    try testing.expectEqual(@as(?tree.Id, second), hit.hitTest(t, 30, 30, null));
+    try pair.moveNode(first, null);
+    try pair.check();
+    try testing.expectEqual(@as(?tree.Id, first), hit.hitTest(t, 30, 30, null));
+    try testing.expectEqual(@as(?tree.Id, second), hit.hitTest(t, 70, 70, null));
+    try pair.moveNode(first, second);
+    try pair.check();
+    try testing.expectEqual(@as(?tree.Id, second), hit.hitTest(t, 30, 30, null));
+    try testing.expectError(error.UnknownNode, t.moveNode(0, null));
+    // Before a node of another parent is refused; before itself, or before the sibling it already precedes, is a no-op.
+    try testing.expectError(error.InvalidValue, t.moveNode(first, t.find("C/D").?));
+    const revision = t.revision;
+    try pair.moveNode(first, first);
+    try pair.moveNode(first, second);
+    try testing.expectEqual(revision, t.revision);
+    try pair.check();
+    try testing.expectEqual(@as(?tree.Id, second), hit.hitTest(t, 30, 30, null));
+}
+
 test "non-wrapping text aligns signed overflow and reuses intrinsic layout" {
     const model: uib.Model = .{
         .documents = &.{doc("Screen", .screen, 0)},

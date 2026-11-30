@@ -7,20 +7,24 @@ pub fn build(b: *std.Build) void {
     const dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
     const host_module = dep.module("gk_host");
 
-    const game = gameModule(b, target, optimize, host_module);
     if (target.result.abi.isAndroid()) {
-        b.installArtifact(host.addMobileApp(b, host_module, game));
+        b.installArtifact(host.addMobileApp(b, host_module, gameModule(b, target, optimize, host_module)));
     } else {
-        const exe = b.addExecutable(.{ .name = "minimal", .root_module = game });
-        if (target.result.os.tag == .linux) {
-            exe.use_lld = true;
-            exe.use_llvm = true;
-        }
-        b.installArtifact(exe);
-        b.installBinFile("assets/hello.txt", "hello.txt");
-        const run = b.addRunArtifact(exe);
+        // Two fixed profiles and the dev-loop steps `dev`, `dev-build`, `release`, `gk-ctl`, `gk-ctl-bin` (docs/dev-loop.md);
+        // `-Doptimize` above only sizes the Android builds. The default step installs the release profile.
+        const game = host.addGame(b, .{ .name = "minimal", .target = target, .create_game = desktopGame });
+        b.installArtifact(game.release);
+        // The game reads hello.txt beside its binary: one copy per profile (`.bin` for release, `game.dev_bin` for dev).
+        const release_asset = b.addInstallBinFile(b.path("assets/hello.txt"), "hello.txt");
+        b.getInstallStep().dependOn(&release_asset.step);
+        game.release_step.dependOn(&release_asset.step);
+        const dev_asset = b.addInstallFileWithDir(b.path("assets/hello.txt"), game.dev_bin, "hello.txt");
+        dev_asset.step.dependOn(game.marker); // it reads a file the edits change: the marker stamps first
+        game.dev_build.dependOn(&dev_asset.step);
+        const run = b.addRunArtifact(game.release);
         run.step.dependOn(b.getInstallStep());
-        b.step("run", "Run the game").dependOn(&run.step);
+        run.addPassthruArgs();
+        b.step("run", "Run the release build (zig build run -- <game arguments>)").dependOn(&run.step);
     }
 
     const apk = host.addAndroidApk(b, dep, .{
@@ -46,6 +50,10 @@ fn gameModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .optimize = optimize,
         .imports = &.{.{ .name = "gk_host", .module = host_module }},
     });
+}
+
+fn desktopGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return gameModule(b, target, optimize, dep.module("gk_host"));
 }
 
 fn apkGame(

@@ -1,6 +1,6 @@
 ---
 name: gabkit
-description: Use before writing or changing game code that runs on GabKit (resss02, resss03, resss04, snkrx or a new game) - adding GabKit to a build, the game loop (host.app callbacks or the engine App and plugins), World tables, determinism, saves and snapshots, allocation and performance rules, tunables, the dev UI, profiler, gk-ctl, screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites, particles, 3D, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
+description: Use before writing or changing game code that runs on GabKit (resss02, resss03, resss04, snkrx or a new game) - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites, particles, 3D and post effects, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
 ---
 
 # Using GabKit from a game
@@ -13,76 +13,60 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 
 ## Read before you call
 
-1. The reference file for your task (table below).
+1. The reference file for your task (table below), and [reference/conventions.md](reference/conventions.md) before
+   you write game code.
 2. For a module: `docs/architecture.md` (the rules) and the module's row in `docs/port-catalog.md`.
 3. The module's source (`src/<module>/`, `host/src/`, `ui/src/`) for the exact API. Never call or describe an API that
    is not there. A module the catalog has not built is "GabKit: to port" in the game's docs.
-
-Some features live on branches not yet merged into GabKit main. Text that depends on one is fenced with a
-`<!-- pending: BRANCH -->` comment. Before you use it, check the branch is merged: `git -C ~/ws/gabkit branch --merged main`
-lists it. If it is not, use the main-branch path the same file gives.
-
-| Marker | What it adds |
-|---|---|
-| `e1-world` | `gabkit.world`: tables, lists, snapshot images, world hash, `App.headless` |
-| `e2-app` | `host.engine`: the engine App with plugins, `Frame`, `engine.headless` |
-| `d0-dev-profile` | `host.addGame`, the dev and release profiles, `zig build dev`, `gk-dev wait` |
-| `devui-shell` | The dev UI as floating windows (Tunables, Profiler, World, Console) |
-| `hw-counters` | CPU hardware counters in the profiler |
+4. Bumping GabKit across a breaking change: `docs/migrations/0.1.0.md` (each section has a `grep` for the call sites).
 
 ## Where to read
 
 | Task | Read |
 |---|---|
-| Add GabKit to a game, a new game, build options, Android, snkrx (C#) | [reference/setup.md](reference/setup.md) |
+| Add GabKit to a game, a new game, `host.addGame` profiles, build options, Android, snkrx (C#) | [reference/setup.md](reference/setup.md) |
 | Which module does what; host and UI packages | [reference/modules.md](reference/modules.md) |
-| Game loop: callbacks, tick and frame, `Ctx`, plugins | [reference/game-loop.md](reference/game-loop.md) |
-| Game state in World tables, snapshots, replay hash | [reference/world.md](reference/world.md) |
-| Conventions: layering, determinism, allocation, errors, layout, data formats, GabKit or game | [reference/conventions.md](reference/conventions.md) |
-| Profiler zones, budgets, captures, the combat bench | [reference/performance.md](reference/performance.md) |
-| Agent loop: build and wait, gk-ctl, dev UI, tunables, screenshots, shot gate, live reload | [reference/workflow.md](reference/workflow.md) |
-| Copy-ready code: new game, table and system, save, UI screen, tunable, zone, shot, asset, material, test | [reference/recipes.md](reference/recipes.md) |
-| GabKit UI: `.ui.zon`, bake, screens, text, controls, motion, tooltips | [reference/ui.md](reference/ui.md) |
-| Drawing: sprites, particles, Effekseer, materials, post and lighting, 3D | [reference/rendering.md](reference/rendering.md) |
+| Game loop: the engine App, plugins, `Ctx`, `Frame`, tick and frame time; host callbacks | [reference/game-loop.md](reference/game-loop.md) |
+| Game state in World tables, snapshots, restore budgets, replay hash | [reference/world.md](reference/world.md) |
+| **Code conventions**: the rules for game code on GabKit, each with its reason and source | [reference/conventions.md](reference/conventions.md) |
+| Common pitfalls: mistakes games on GabKit have made, and the right way | [reference/pitfalls.md](reference/pitfalls.md) |
+| Profiler zones, Work and Wait, hardware counters, budgets, captures, the combat bench | [reference/performance.md](reference/performance.md) |
+| Agent loop: `zig build dev`, `gk-dev wait`, gk-ctl, dev UI windows, tunables, console, shots, live reload | [reference/workflow.md](reference/workflow.md) |
+| Copy-ready code: new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material | [reference/recipes.md](reference/recipes.md) |
+| GabKit UI: `.ui.zon`, bake, screens, text, controls, rect lists, windows, motion, tooltips | [reference/ui.md](reference/ui.md) |
+| Drawing: sprites, particles, Effekseer, materials, post effects and their hooks, lighting, 3D | [reference/rendering.md](reference/rendering.md) |
 | Localization, purchases, accounts, saves, audio | [reference/services.md](reference/services.md) |
-| Mistakes games have made, and the right way | [reference/pitfalls.md](reference/pitfalls.md) |
 
 ## The rules that matter most
 
-These hold everywhere. [reference/conventions.md](reference/conventions.md) has the reasons and details.
+These hold everywhere. [reference/conventions.md](reference/conventions.md) has each rule's reason and source.
 
-1. **Layering.** Rules modules (`logic`, `meta`, `sessions` or the game's names for them) import only `std` and the
-   `gabkit` core package. They never import `gk_host`, SDL or a platform SDK, so `zig build test` runs them headless.
-   Keep host modules out of the test step.
-2. **Randomness** is `gabkit.Rng`, never `std.Random`, OS entropy or a platform random in rules. Seed a run from
-   `ctx.agent_seed` when it is set (`--gk-seed`), so scripts and shots repeat.
-3. **No wall clock in rules.** Time comes from the tick (`dt`, tick count). Meta logic that needs real time (offline
-   earnings) takes `now` as an argument from the caller.
-4. **Zero allocation per tick and per frame** once warm. Allocate at load and on state changes, and reserve capacity
-   then. Allocate through `ctx.gpa` so the profiler counts it.
-5. **State is plain data.** No pointers, slices or config pointers in saved or hashed state: store ids and indices.
-6. **Errors** are error unions and optionals. Assertions check internal invariants only. No `catch unreachable` on
-   anything an input, a file or a tunable can make fail.
-7. **Data in files.** Content in `.zon`, screens in `.ui.zon`, strings through `gk_loc`, art through the asset bake.
-   Never edit generated files (bindings, packs, compiled shaders): change the source and rebuild.
-8. **Engine changes go in GabKit.** A reusable feature, fix or format is changed in the GabKit repo, never copied into
-   the game. Game rules, content, balance and screens never go into GabKit. GabKit is plugin-first: the core offers
-   extension points and defaults, and a game customises through them.
-9. **Build settings live in `build.zig`.** Never vary `-Doptimize`, feature flags or env vars per command: agents share
-   one build cache, and a changed setting rebuilds every dependency. The one exception is `-Dregenerate-materials=true`,
-   a one-off that writes compiled shaders into the source tree ([workflow.md](reference/workflow.md)).
-10. **A passing build is not a visual check.** Render the screen (a script `shot`, `gk-ctl shot`, `check-shots`) and
-    read the PNG.
+1. **Layering.** Rules modules import only `std` and the `gabkit` core package, never `gk_host`, SDL or a platform
+   SDK, so `zig build test` runs them headless. `zig build test` proves that headless closure only.
+2. **Randomness** is `gabkit.Rng` seeded by the engine (`ctx.rng(.name)`, from `--gk-seed` or the script seed), kept
+   in the World. Never `std.Random`, OS entropy or the time.
+3. **Time.** Rules use `ctx.dt` (the fixed tick). Presentation uses `ctx.frame_dt` / `Frame.dt`. Never `SDL_GetTicksNS`
+   or a wall clock in rules; meta code that needs real time takes `now` as an argument.
+4. **Zero allocation per tick and per frame** once warm. Allocate at load through `ctx.gpa` (the profiler counts it),
+   never `page_allocator` or `process.gpa` in game logic.
+5. **State is plain data.** World types hold no pointers, slices or allocators, and every field has a default. Refer
+   to rows and config by id.
+6. **Errors** are error unions and optionals. Assertions check internal invariants only.
+7. **Engine changes go in GabKit.** Never copy a GabKit feature into the game; change GabKit and consume it.
+8. **Build settings live in `build.zig`** (`host.addGame` gives the dev and release profiles). Never vary
+   `-Doptimize`, `-D` options or env per command. Run every build through the project's build gate if it has one.
+9. **A passing build is not a visual check.** Render the screen and read the PNG.
 
 ## Verify in the game
 
 | What | How | Proof |
 |---|---|---|
+| Compile check while editing | `zig build dev` once in the background, then `.gk-dev/gk-dev wait FILE...` | exit 0; 1 lists the errors ([workflow.md](reference/workflow.md)) |
 | Rules | `zig build test` (headless, no SDL) | test summary, exit 0 |
 | A flow | `game --gk-script flow.zon --gk-headless --gk-out DIR` | exit 0; exit 2 names the failed step |
-| A running build | `game --gk-listen`, then `gk-ctl wait-ready`, `gk-ctl tree`, `gk-ctl tap PATH`, `gk-ctl shot FILE` | `gk-ctl` exit 0 |
+| A running dev build | `zig build dev -- -- --gk-listen`, then `zig-out/bin/gk-ctl wait-ready`, `tree`, `tap PATH`, `shot FILE` (install it with `zig build gk-ctl-bin`) | exit 0; 2 a failed step or expect, 3 no game |
 | The look | read the PNG; `zig build check-shots` when the game has a gate | no `FAIL` line, exit 0 |
 | Frame cost | `gk-ctl profile capture 120 --out f.gkprof`, then `gk-prof summary f.gkprof` | zones within budget, no allocations |
 
-`zig build test` proves the headless closure only. Device behaviour, GPU drivers and 60 fps need a device run. After
-pulling a newer GabKit: rebuild, rerun the tests and re-render the screens.
+`zig build gk-ctl -- ARGS` is the convenience form; it maps every failure to exit 1. Device behaviour, GPU drivers and
+60 fps need a device run. After pulling a newer GabKit: rebuild, rerun the tests and re-render the screens.

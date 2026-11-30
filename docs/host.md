@@ -618,6 +618,10 @@ they disconnect; the 5 second token limit bounds it).
 ### `gk-ctl`
 
 `zig build gk-ctl` (in `host/`) installs `zig-out/bin/gk-ctl`, a std-only client that shares only `wire.zig` with the host.
+A game built with `host.addGame` runs it in its own repo as `zig build gk-ctl -- COMMAND [ARGS]` (the step is built from the
+GabKit dependency and runs from the build root, where `zig build dev` runs the game, so `artifacts` resolves without
+`--dir`; [dev-loop.md](dev-loop.md)). That step reports every failure as exit 1; an agent or script that branches on exit
+codes runs the binary `zig build gk-ctl-bin` installs (`zig-out/bin/gk-ctl`) from the build root.
 `zig build cross` also compile-checks it and the socket shim `net.c` for Windows (`x86_64-windows-gnu`) and macOS
 (`aarch64-macos`), compile only: nothing runs there.
 
@@ -704,7 +708,7 @@ temporary `gk-ctl/shot-<pid>.png`. `logs` reads a 48 KiB static ring.
 
 1. Start it: `game --gk-listen --gk-headless --gk-fixed-step 60 --gk-out artifacts &` (without `--gk-headless` a
    window opens; either works).
-2. `gk-ctl wait-ready` (exit 3 means it never came up; read the game's stderr).
+2. `gk-ctl wait-ready` (exit 3 means it never came up; read the game's stderr). In a game repo run the installed `zig-out/bin/gk-ctl` (`zig build gk-ctl-bin`) when you branch on exit codes: `zig build gk-ctl -- ...` maps every failure to 1.
 3. Explore: `gk-ctl tree --depth 3`, then `gk-ctl query <path>` for rects and text, `gk-ctl commands` for what the
    game registered and `gk-ctl get <name>` for its values.
 4. Drive: `tap`, `text`, `key`, `call`, and check with `expect` or `query` / `get`. An error reply names why
@@ -1345,8 +1349,9 @@ game.shaders.driveFromHost();                                          // the ho
 - A compile error, or pipelines that fail to build, change nothing: the old shader keeps drawing. The error (file, line,
   message; for a failure of `shaders.sh` or SPIRV-Cross the tool's first stderr line) is logged, returned by `diagnostic()`
   (the newest failure no later reload has resolved) and by `gk-ctl get shaders` (`error`, and per material), and cleared by
-  the next successful reload of that material. It is shown in the console once the dev UI log lands (GKIT-24.3); there is no
-  on-screen banner yet. One overall deadline of 30 s covers the whole compile, reading its output included (printing does not
+  the next successful reload of that material. While the dev tools are attached the failure is also an error line in the
+  dev console log (category `engine`, cut to 192 bytes with a `...` marker), and a reload that lands again an info line
+  (`name: reloaded in N ms`), so a broken shader shows in the game window; there is no on-screen banner. One overall deadline of 30 s covers the whole compile, reading its output included (printing does not
   extend it): on expiry the compile's process group is killed and `shader compile timed out after 30 s` is reported. The
   compiler's output is capped at 64 KiB per stream.
 - The compile runs in a process group of its own on Linux and macOS. Quitting while it runs (or the timeout) kills the whole
@@ -1413,9 +1418,9 @@ is not the default, so frames without materials keep their digests (the combat-b
 move). `FrameStats.material_switches` (`Stats.material_switches`, `gk-ctl profile`, budget metric
 `material_switches`) counts draws whose material differs from the previous draw's, the default included.
 
-**Not done (follow-ups).** Hot reload of custom shaders (a recompile through `shaders.sh` and a restart for now); a
-particle-layer material (`Layer.particles` still has its own shader); a noise texture for dissolve (the hash is blocky
-by design); per-instance colour. The MSL outputs are generated and unverified.
+**Not done (follow-ups).** A noise texture for dissolve (the hash is blocky by design); per-instance colour. The MSL
+outputs are generated and unverified. Custom shaders reload live in dev builds ("Live shaders" above), and a particle
+layer takes a material ([below](#particle-layer-materials)).
 
 ### UI particles
 
@@ -1516,7 +1521,14 @@ artifacts did not change.
   loading screen (a frame boundary, outside `Game.frame`; it fails with `error.ParticleMaterialsPreparedWhileComposing`
   inside the compose window; idempotent; a no-op on a headless drawer) so the first such frame compiles nothing. Once
   they are built, every later `registerMaterial`, `pipelinesForFormat` and `warm` keeps building them for the new
-  material or format. `gpu_counters.pipelines_created` counts the pipelines the drawer's sets create, which is what the tests
+  material or format. If the GPU refuses them at that first frame boundary, the drawer logs once, stops retrying and draws
+  particle layers with the default shader (like the RGBA8 fallback of a refused HDR set); a later successful
+  `prepareParticleMaterials` builds them and turns the materials back on. `prepareParticleMaterials` itself returns the error.
+  A game sees the fallback instead of only the log: `Drawer.materialParticlesFailed()` is true while the latch is set (check
+  it at a loading screen, after the first frame or `prepareParticleMaterials`), `Stats.particle_material_fallbacks` counts the
+  particle layers that drew with the default shader that frame, and `Drawer.retryParticleMaterials()` clears the latch so the
+  next frame boundary with a material particle layer tries the build again (it latches again if the GPU still refuses).
+  `gpu_counters.pipelines_created` counts the pipelines the drawer's sets create, which is what the tests
   use to show that an unused feature builds nothing.
 - **Errors and limits.** Alpha-family blends only: another blend fails with `error.UnsupportedSpriteBlend`, as for any
   particle layer; an unregistered id, or a straight blend on a custom material without a straight variant, fails with
@@ -1682,7 +1694,7 @@ frame is drawn after the composite, so it cannot be the cached head-UI prefix an
 
 **HDR, tonemap, posterize, pixel-art mode and grain (G3-0)** are in [HDR post](#hdr-post) below.
 
-**Not done.** A depth-of-field or distortion pass; automatic tier switching; MSL outputs are
+**Not done.** Automatic tier switching; MSL outputs are
 generated and **unverified on Metal**; no Mali device measurement (the tiers, the default pick and the budget are
 provisional); the head-UI prefix after the composite.
 
@@ -1871,6 +1883,12 @@ pixel-art upscale (G3-1 did this: [3D scenes](#3d-scenes)).
 
 Hook functions fail with two closed error sets, never `anyerror`: `accept` with `hook.AcceptError` (`error{OutOfMemory}`, the payload write) and `ensure`, `resize`, format `notify` and an external layer's `reserve`, `prepare`, `draw` with `hook.Error` (the GPU creation and submission names, `EffectUnavailable`, `EffectFailed`; `hook.narrow(err)` maps any other name onto `EffectFailed` and logs it once). The names are listed in `host/src/gpu/hook.zig`.
 
+**External layers** (`gpu.ExternalLayer`, docs/effects.md): the optional `VTable.reserve_frame(owner, ExternalLayer.ReserveFrame)` runs in place of `reserve`
+after the frame slot's fence was waited. `ReserveFrame` is `{ device, drawer_id, slot }`: the drawer's SDL device, its identity (`gpu.DrawerId`, the
+`Drawer.id` that `Drawer.init` hands out from a process-wide counter, never reused within a run; compare it with the one the owner was bound to) and the
+frame slot. **Breaking:** it took `(owner, *const Drawer, frame_slot)`. Migrate `drawer.device.handle` to `frame.device`, a stored `*const Drawer` to its
+`Drawer.id` compared with `frame.drawer_id`, and `frame_slot` to `frame.slot` (docs/migrations/0.1.0.md, section 5).
+
 A game or a module (like `gk_env3d`) adds fullscreen passes to the post chain without the renderer importing it: `PostParams.effects` lists
 `gpu.PostEffect`s (`{ owner, settings, tag, vtable, stage, order }`). Nothing is added to the renderer for an effect; an empty list (the default) adds no pass, no
 target, no digest value, and the frame is byte for byte what it was. The renderer's own bloom and depth of field are effects of this API too (below), and a game
@@ -1927,7 +1945,7 @@ and builds the vtable (`hookpost.effect(M, owner, settings, stage, order)` is th
 **Passes, depth, the bloom slot.** `hookpost.beginOn(p, texture, load)` opens a pass on a texture of the effect's own (`Load` is `.dont_care`, `.load` or
 `.{ .clear = rgba }`; `begin(p)` is `beginOn(p, p.target, .dont_care)`) and counts it in `PassParams.ctx.passes`; one effect records as many as it declared. A `load` pass
 on a level it wrote before blends onto it (`FullscreenPipes.blend`, `hookpost.additive_blend`). `PassParams.depth` is the scene depth of a `hdr_*` effect at the world
-target's size when **the effect's own bracket's** 3D scene kept it, for depth of field or soft particles (read-only; null in another bracket of the frame and otherwise: check it). `hookpost.publishBloom(p, texture, intensity)` fills the **bloom
+target's size when **the effect's own bracket's** 3D scene kept it, for depth of field, soft particles or `Scene3d.keep_depth` (read-only; null in another bracket of the frame and otherwise: check it). `hookpost.publishBloom(p, texture, intensity)` fills the **bloom
 slot**: the composite adds that texture, once, at that intensity, as it adds the built-in bloom's level 0 (the last effect to publish wins, and publishing is for the `hdr_*`
 stages). The built-in bloom comes last in `hdr_scene`, so it stands down (draws nothing, records no pass) when an effect before it has published; the GPU stats count what was
 recorded (a headless drawer's counts are predictions: it cannot see the bloom stand down). An effect that wrote no slot leaves the composite without a bloom.
@@ -1940,18 +1958,54 @@ numbers and give the same picture byte for byte, and are not counted in `Stats.p
 Their pipelines and targets follow the same rules: the bloom's with `enablePost`, the depth of field's with `prepareDof` or its first frame; `resize` follows the
 drawable, `Config.scale`, `Config.pixel_height` and HDR at the boundary. The bloom's levels are sized from the tier (`Config.bloom_mips`) whenever post is on, so a bloom
 that fades in later finds them made (and `warm` covers it); they are freed when the tier, `Config.effects.bloom` or the off tier drops the bloom. `Drawer.warm` binds the
-built-ins' pipelines; a game's effects are warmed by the frame it passes (a `VTable.warm` hook and a registry of prepared effects are not built).
+built-ins' pipelines, then calls the `warm` hook of every registered game effect (below, "Warm").
 
 **Retune or replace.** To retune, keep `PostParams.bloom.intensity` at 0 and put a `gpu.bloom_effect.Bloom` of your own in `effects` with your `Settings` (a game-owned
 `Bloom` is the sugar, byte for byte: the identity test). To replace, leave the intensity at 0 and put your own effect in `effects` that publishes the bloom slot:
-`gpu.post_examples.QuickBloom` is a one-level bloom with a texture of its own made in `resize`, a prefilter pass and `publishBloom`. Replacing depth of field is the same
-with an effect that reads `PassParams.depth`. Keeping `PostParams.bloom.intensity` above 0 as well changes nothing: the built-in bloom stands down for the effect that published first. A game-owned `Bloom` is
+`gpu.post_examples.QuickBloom` is a one-level bloom with a texture of its own made in `resize`, a prefilter pass and `publishBloom`. Keeping `PostParams.bloom.intensity` above 0 as well changes nothing: the built-in bloom stands down for the effect that published first. A game-owned `Bloom` is
 **not tier-gated**: it matches the sugar only when its `Settings.levels` is the tier's count (`postfx.mipCount`), and the stats count its declared passes as given.
+
+The depth of field is retuned or replaced the same way. Leave `Scene3d.dof` null and set **`Scene3d.keep_depth`** on the bracket's scene: the scene keeps its depth for
+the bracket's `hdr_*` effects (`PassParams.depth`) and no built-in effect is added (docs/3d.md "Depth of field"). To retune, list a game-owned `gpu.dof_effect.Dof` whose
+`Settings.uniform` is **`gpu.dof_effect.uniformFor(camera, settings, size, .{ .target = drawer.worldLayerPixels(w, h), .viewport = scene.viewport })`**: the scene's
+`camera`, a `Dof3d`, the world target's physical size (`drawer.worldPixels(w, h)`, what `AcceptParams.size` will be) and where the scene sits in the layer units it draws
+in. It is the function the sugar uses, so the picture is the sugar's byte for byte (the identity test). To replace, list your own effect that reads `PassParams.depth`.
+
+```zig
+var dof: gpu.dof_effect.Dof = .{};                       // the game owns it: dof.deinit(device) at shutdown
+var settings: gpu.dof_effect.Dof.Settings = .{};          // stable address: the effect reads it when the frame composes
+const fx = [_]gpu.PostEffect{dof.effect(&settings)};
+try drawer.preparePostEffect(fx[0], .{ .drawable = .{ w, h } }); // once, at a frame boundary (again after a resize)
+
+// every frame, before composing: the uniform follows this frame's camera and drawable size
+settings.uniform = gpu.dof_effect.uniformFor(camera, my_dof, drawer.worldPixels(w, h), .{ .target = drawer.worldLayerPixels(w, h) });
+// layers: .post_world, .{ .scene3d = .{ .camera = camera, ..., .keep_depth = true } }, .{ .post = .{ .effects = &fx } }
+```
+
+`uniformFor` depends on the camera and the drawable size, so compute it each frame from that frame's `camera`, `w` and `h`; a uniform kept from
+an earlier frame blurs by the old camera. `keep_depth` is dropped outside a `post_world` bracket and when post-processing is off (a lights-only
+bracket), so the effect then gets no depth.
 
 **Prepare.** `try drawer.preparePostEffect(effect, .{ .drawable = .{ w, h } })` at a frame boundary (`error.PostPreparedWhileComposing` while composing) builds the
 HDR pipelines when the config asks for HDR, runs `ensure` and makes the stage's targets for a drawable of that size (`.{}`: they are made at the first
 frame that draws the effect, at its boundary). Call it again after the swapchain format is known if the first call ran before the window's first frame. An
 effect that was not prepared is skipped and counted (`Stats.post_effects`, `Stats.post_effects_skipped`), never created while a frame records.
+
+**Warm.** An effect module may declare `pub fn warm(self, hookpost.WarmParams) hookpost.Error!void` (`VTable.warm`, optional). `preparePostEffect` and
+`prepareFrameEffect` register an effect that has one, by owner and vtable (the same pair again is a no-op; an effect without `warm` takes no entry), in a fixed registry
+of `Drawer.effect_registry_capacity` (32) entries, allocated with the drawer and never grown. `Drawer.warm` then calls each registered effect's `warm` once in every pass
+where it binds the built-in effects' pipelines: one per format slot (RGBA8, the swapchain's when it is not RGBA8, the HDR world's once HDR is on) of every command buffer
+it warms, so SDL tracks the effect's resources on each pooled buffer as it does the built-ins'. `WarmParams` is that open pass on a 1 x 1 target, its `format` and
+`format_slot`, and a nearest clamped `sampler`: bind the slot's pipelines (`FullscreenPipes.bindAll(p.pass, p.format_slot)`) and sample your own textures; draw nothing,
+create nothing, leave the pass open. An error from `warm` fails `Drawer.warm`. **The game calls `drawer.forgetEffect(owner)` before it frees a post effect it prepared**
+(it removes every entry of that owner; a no-op for an owner never registered; `Drawer.deinit` needs nothing). For a frame effect `releaseFrameEffect` is enough: it
+forgets the owner's warm entries too. A prepare that fails (`ensure`, a reserve, `resize`) leaves no warm entry it added, so an effect whose prepare failed may be
+freed at once (a frame effect still needs its `releaseFrameEffect`, since the drawer remembers it to retry `ensure`). Neither `forgetEffect` nor a prepare may run
+inside a `warm` hook (a debug assertion). `FullscreenPipes.bindAll(p.pass, p.format_slot)` binds what the slot was built for and does not check it against
+`p.format`: after a swapchain format change, `ensure` the effect for the new format (prepare it again) before `warm`.
+
+**Errors and limits.** `error.EffectRegistryFull`: `preparePostEffect` or `prepareFrameEffect` of a 33rd distinct (owner, vtable) with a `warm` hook. Nothing of the
+call is done (no `ensure`, no frame-effect entry); `forgetEffect` an owner you no longer use. A pair already registered always prepares.
 
 ```zig
 const gpu = host.gpu;
@@ -1972,7 +2026,9 @@ effect: keep a chain short, and fold what can be folded into one shader. The dig
 and `--shockwave --check` asserts them. `host/tests/post_hooks.zig` (with `host/tests/modkit.zig`, the kit for module-hook tests) covers the empty list
 against none (including `post.created` and `post.bytes()`), stage and order sorting, the pass count by stage, the digest, prepare (`ensure`, idempotence,
 the HDR format slot, targets by mode), the skip stat, zero allocation over 64 warm frames, sanitized settings, the Metal bindings of the effect shaders, and a
-copy-only effect that must read back byte for byte as the frame without it in every stage, for a plain, an RGBA8, a pixel-art and a `scale = 0.5` post, and with depth of field.
+copy-only effect that must read back byte for byte as the frame without it in every stage, for a plain, an RGBA8, a pixel-art and a `scale = 0.5` post, and with depth of field. The replaceable depth of field: a game-owned `Dof` under `keep_depth` against the `Scene3d.dof` sugar (lens, band and plane, in every mode), and a depth-reading effect
+under `keep_depth` with no built-in (the depth offered, the one-per-frame refusal, nothing outside a bracket, the digest). The warm hook: the registry (dedup by owner and
+vtable, no entry without `warm`, the 33rd refused with nothing done, `forgetEffect`) and `Drawer.warm` calling each registered effect once per warm pass.
 It also holds the built-in effects: a game-owned `Bloom` against the sugar in every mode, the `QuickBloom` replacement and its skip when unprepared, the levels following the
 drawable, `Config.scale` and HDR with zero allocation over 64 warm frames, the up passes' accumulation on a flat field, and the import check of `defaults/`.
 
@@ -2014,7 +2070,7 @@ is dropped and counted (`Stats.frame_captures_skipped`). The game decides what a
 or whose snapshot was released, is likewise skipped and counted, never created while recording.
 
 **Prepared effects and the swapchain's format.** `prepareFrameEffect` registers the owner (`Drawer.frame_effect_capacity`, 16, at once; `error.FrameEffectRegistryFull` beyond; the same address again
-replaces the entry), and at every later boundary (`present`, `warm`) the drawer calls the owner's `ensure` again when the **swapchain's format** changed (and only then: turning HDR on or off does not, since the frame stage is never drawn in the HDR slot), as it does for composite overrides: a wipe prepared before
+replaces the entry; an effect with a `warm` hook also takes an entry of the warm registry, "Warm" above, and `error.EffectRegistryFull` when it is full), and at every later boundary (`present`, `warm`) the drawer calls the owner's `ensure` again when the **swapchain's format** changed (and only then: turning HDR on or off does not, since the frame stage is never drawn in the HDR slot), as it does for composite overrides: a wipe prepared before
 the first present (the format is not known yet) or after a format change is built at that boundary, never while recording. A failing `ensure` is logged once per owner and format set and the effect is skipped
 and counted. `EdgeWipe.draw` also gives up (skipped and counted) when its pipeline was built for another format than the target's. **The owner calls `drawer.releaseFrameEffect(owner)` before it is freed**
 (its `deinit` cannot reach the drawer; a no-op for an owner never prepared).
@@ -2344,9 +2400,10 @@ simple polygons. Sprite lights would need their own shader and row mapping. Norm
 three-light approximation.
 
 Each row is keyed by the accepted occluder geometry and material flags plus that point's world position and
-radius. `accept` rasterizes changed rows before swapchain acquire, and `preLight` uploads only contiguous runs of
-dirty, populated rows with the fenced scratch transfer. A static scene uploads **0 B/frame** once warm. The atlas
-uses 65,536 GPU bytes, with up to 2,048 transfer bytes per changed, populated row and 196,608 B reserved across
+radius. `accept` rasterizes changed rows before swapchain acquire, and `preLight` uploads the span from the lowest
+to the highest dirty, populated row in one copy with the fenced scratch transfer; clean rows inside the span are
+rewritten from their CPU copy. A static scene uploads **0 B/frame** once warm. The atlas uses 65,536 GPU bytes, with
+2,048 transfer bytes per row in the span (at most 65,536 B and one copy pass per frame) and 196,608 B reserved across
 three transfer slots. The module adds zero render passes and at most one draw when a batch spans the row budget.
 
 Lavapipe (llvmpipe, LLVM 22.1.8), `lighting-demo` at 640 × 384 with five boxes and a 320 × 192 medium light
@@ -2490,8 +2547,9 @@ A drained ring's storage is reused for the next registration.
 
 | Field | Meaning |
 |---|---|
-| `frame_ns` | wall time from the previous frame's start: the delivered frame time |
-| `cpu_ns`, `ticks` | host and game work during the profiled frame (including the drawer's blocking waits) and how many ticks ran |
+| `frame_ns` | wall time from the previous frame's start to this one's, so it is the delivered time of the **previous** frame: frame N's own is `frame_ns` of N+1 (`Profiler.deliveredNs`; the newest frame reports its callback span) |
+| `cpu_ns`, `ticks` | CPU **work** of the profiled frame: the host and game callbacks minus `present_wait_ns`, so idle time until vsync never counts as cost (the panel and overlay call it Work); and how many ticks ran. Work includes `fence_wait_ns` (the GPU-sync and slot-reuse fence waits), which stays visible as FENCE |
+| `present_wait_ns` | time the drawer was blocked in the swapchain acquire (`SDL_WaitAndAcquireGPUSwapchainTexture`) or the presenting submit (`device.submitFenced`): vsync, compositor or GPU back-pressure (on lavapipe, the software rasteriser). Window frames only; timeline zone `host.present.wait`. See below |
 | `setup_ns`, `prepare_ns`, `staging_ns`, `acquire_ns`, `encode_ns`, `submit_ns` | the drawer's stage times of the frame's last present (what `Frame.profile` gives, always on while the profiler is) |
 | `fence_wait_ns` | time the CPU blocked on a frame fence: large means GPU-bound. Exact |
 | `gpu_ns` | **approximate** GPU time, see below |
@@ -2504,13 +2562,33 @@ A drained ring's storage is reused for the next registration.
 | `textures_created`, `texture_bytes_created` | GPU textures created in the frame |
 | `texture_bytes_resident`, `atlas_pages` | GPU memory of the drawer's textures and atlas arrays now; atlas pages in use |
 | `command_buffers`, `submits`, `violations` | from `gpu.gpu_counters`; violations are always 0 in a correct game |
-| `scopes` | up to 24 named main-thread scopes with total time and call count |
+| `scopes` | up to 24 named main-thread scopes with total time, call count, declared items and hardware counter sums |
+| `hw` | the frame thread's [hardware counter](#hardware-counters) deltas (`valid` false when unavailable) |
 | `allocs`, `alloc_bytes`, `frees`, `free_bytes` | successful operations and requested byte deltas through the counting allocator |
 | `alloc_violation` | a frame after the first completed frame made a counted allocation |
 | `zones_dropped` | lost recorder entries or overflowed lane, name or nesting capacity |
 
 `Stats` gained `instances`, `uploads`, `upload_bytes`, `texture_bytes_resident` and `atlas_pages` (defaults keep
 existing code compiling); `Drawer.residentBytes()` and `atlasPages()` read the last two.
+
+**The present wait.** Wait is time blocked in the swapchain acquire or the presenting submit: vsync, compositor or GPU
+back-pressure (on lavapipe, the software rasteriser), so it is not only vsync. With vsync on (SDL's default present mode,
+which the host does not change) a frame that finishes early blocks until the next refresh; where it blocks depends on the
+driver and compositor: in the swapchain acquire (observed on Wayland, NVIDIA) or inside the submit that presents (observed
+on X11). The drawer wraps both calls of a window frame in the zone `host.present.wait` (two zones per present) and adds
+their time to `present_wait_ns`; an offscreen `Drawer.render` presents nothing, so its submit is work and records no wait.
+`cpu_ns` is the frame's callback span minus that wait. For frame N, `frame_ns(N+1)` is about
+`cpu_ns(N) + present_wait_ns(N) + ~30 us` (the host loop outside the callbacks, measured in a window run; a headless run's loop adds more). SDL's submit cannot be split into command
+submission and presentation, so the submit-side wait zone includes SDL's command submission (normally tens of
+microseconds) as well as the present; the stage times `acquire_ns` and `submit_ns` still include the whole stage, wait
+included. `host.drawer.acquire` and `host.drawer.submit` stay around the wait, so their inclusive time contains it while
+their self time does not. `fence_wait_ns` is separate: it is the `gpu_sync` or slot-reuse fence wait, and it stays inside
+Work (shown as FENCE). To tell a GPU-bound frame from an idle one, read `GPU~` and `FENCE`: a large Wait with a small
+`GPU~` is idle time until the display; a large Wait or FENCE with a large `GPU~` means the GPU is the limit. The Profiler
+tab shows `Work`, `Wait` and `GPU~` and leaves the wait zone out of its top-zones table; `gk-ctl profile top` sorts by
+`work_ms` (a zone's inclusive time minus the present waits inside it) and flags the wait zone with `"wait":true`;
+`gk-prof summary` adds `work_total_ns` to each zone row, sorts `zones_by_total` by it, and lists the wait zone last with
+`"wait":true`.
 
 **GPU time is approximate.** SDL's GPU API has no timestamp queries. The profiler arms a timestamp at each submit and
 takes it when it sees the fence signalled: either a non-blocking query at the start of the next present or the wait the
@@ -2553,6 +2631,112 @@ stack before recording the callback. Long worker zones can span frames and are a
 that drains them. `profiler.mark("boss_spawn")` records an instant event and `profiler.plot("enemies", enemy_count)`
 records a finite numeric sample on that thread's counter track.
 
+**Hardware counters.** With the profiler on, the host counts the frame thread's CPU cache and pipeline events with no game
+code: cycles and instructions (IPC), branches and branch misses, L1d loads and misses, last-level cache references and
+misses, dTLB misses. Linux and Android use `perf_event_open` in user space (`exclude_kernel`); **Windows and macOS report
+unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and captures carry zeros). Release builds
+(`-Dprofiler` off) have none of this.
+
+- **Opening.** `profiler.init` (or the first frame) opens the calling thread's events, so it must be the frame thread.
+  **One sampling thread:** the thread that opened the counters is the only one that samples them (`frameBegin`,
+  `frameEnd`, `scopeBegin`, `scopeEnd` in `src/hw_counters.zig`; a signal handler on that thread is fine). The events
+  count that thread, the rseq guard uses that thread's rseq area, and the frame and scope state is unsynchronised, so a
+  call from any other thread gets no data (`N/A`) and asserts in Debug.
+  A failure (EACCES, a VM with no PMU, `perf_event_paranoid` above 2) logs one `gk_hw` line with the reason and the fix and
+  the app runs on. Desktop Linux needs `kernel.perf_event_paranoid <= 2` (`sudo sysctl kernel.perf_event_paranoid=2`).
+  Android release phones deny `perf_event_open` to apps; a development phone may need `setprop security.perf_harden 0` as
+  root (or a debuggable build and a lowered `perf_event_paranoid`). The Arm path is written from the kernel interface
+  and has not been run on a device. Events are opened close-on-exec.
+- **Hybrid CPUs.** A hybrid CPU has one PMU per core type (`/sys/bus/event_source/devices/cpu_core`, `cpu_atom`) and a
+  thread counts only on the PMU of the core it runs on, so one event set is opened per PMU (the PMU type goes in the high
+  config bits) and the deltas are summed. A non-hybrid machine has the single `cpu` PMU and plain types. On Arm each
+  `armv8_*`/`armv9_*` entry under `/sys/bus/event_source/devices` that has a `cpus` file is one cluster's PMU, up to 8.
+  The core types have different counter sets (the i5-13600KF has 8 general counters on a P-core and 6 on an E-core), and
+  the page's `index` is read on one core and executed with `rdpmc` a few instructions later. A thread that moves to
+  the other core type in between would run an index its new core lacks, which raises a general protection fault
+  (SIGSEGV; it crashed a test within seconds). On a hybrid CPU every `rdpmc` therefore runs inside an **rseq critical
+  section** (`src/hw_rseq.c`): the section reads the page's index and capability and executes `rdpmc`, and the kernel
+  aborts it when the thread is preempted, migrated or receives a signal inside it, so the sample retries instead of
+  faulting. The guard is used whenever the machine lists more than one core PMU, even when only one of them opened. The
+  thread's rseq area is glibc's (`__rseq_offset`, used whenever `__rseq_size` is at least 16: since glibc 2.40 that is
+  the kernel's feature size, 20, 28 or 33, not the 32-byte struct, and the guard touches only the first 16 bytes) or,
+  when libc registered none, one the profiler registers itself. That own area is unregistered by `close` on the
+  opening thread; a `close` on another thread cannot unregister it, and it is then never registered again, so two
+  threads never share it. If the thread has no usable area (no rseq, the kernel refuses, or the own area is still held),
+  a hybrid CPU reads frames with `read` and scopes show time only. The `gk_hw` log line says which area is in use. A
+  single-PMU CPU cannot change core type and reads the page directly. A migration is caught by the page's
+  seqlock too, so a counter read on another core is never kept.
+  If the kernel rejects every extended type the profiler retries with the generic types (one PMU): then a thread counts
+  only while it runs on the cluster the kernel assigns to them, so on a big.LITTLE chip frames that ran on the other clusters have
+  no hardware data (`N/A`), and a frame or scope that spans clusters counts only the part on the chosen one (it under-counts).
+- **Groups and multiplexing.** Events are three groups (cycles, instructions and branches, pinned and on the fixed
+  counters; last-level cache and dTLB; L1d) so a group reads in one syscall. A PMU with too few counters (E-cores have 6)
+  makes the kernel rotate the unpinned groups. Each sample carries every group's `time_running` (the group `read` returns it
+  with `time_enabled`; with `rdpmc` it comes from the leader's mmap page, extended to now with the TSC through
+  `time_offset`/`time_mult`/`time_shift` when the page sets `cap_user_time` and the leader holds a counter). All groups
+  of a sample are extended with the same single `rdtsc`, taken in the same seqlock pass as the counts: every page's lock,
+  then every counter and time field, one `rdtsc`, then every lock again (any change restarts the pass). Extending each
+  group with its own `rdtsc` gave the groups different times for one interval, and a group looked up to 1.5x too long (and
+  an E-core one 64x). For every counted interval the profiler takes each group's running time in that interval, and
+  scales the group's counts by (the pinned group 0's running time) / (the group's running time), so a count is the count
+  over the time the PMU was counting for the thread (the frame's count on that PMU). A value that was not measured is
+  unavailable, never a 0 or a guess: a group that did not run in the interval at all (group 0 included, a pinned group in
+  error state), one whose running time went backwards between the samples (a torn or stale page), one that ran under 1/64
+  of group 0's time (too far to scale), and, in a group that ran only part of the interval, every event that counted
+  nothing in it (a group that ran the whole interval can read a real 0). Exactness is a property of the interval: both
+  samples must have read their times exactly (a group `read`, or a page whose `cap_user_time` was set when it was read;
+  the kernel can clear it later). Without it the page times lag to the last kernel scheduling event, so nothing is
+  scaled: a group whose leader holds no counter (`index == 0`) at either end, or that the 30-frame running-time average
+  says is multiplexed, is unavailable, and the others report their raw counts. The 30-frame average is kept for the
+  multiplex display: the overlay prefixes the cache line with `~`, `FrameStats.hw.multiplexed` is set, `gk-ctl profile`
+  shows `"multiplexed":true`, and one log line says when it first scales. Scaled counts are estimates, noisier the less a
+  group ran in the interval.
+- **Partial events.** An event a PMU does not support is skipped there and listed in `partial`. A count is complete
+  for a frame or scope only when every PMU that ran in it has the event and (for a multiplexed group) the group ran. An
+  event that is not complete is unavailable (`null` in JSON, `N/A` in the overlay, the metric and budget are
+  unavailable, the capture mask bit is clear), never 0, and a ratio is available only when both its events are, so it
+  never divides one PMU's misses by another's loads. On the i5-13600KF the E-core PMU has no L1d miss event: a frame that
+  ran only on P-cores has `l1d_miss`, a frame that touched an E-core does not, and a run pinned to an E-core
+  (`HW_PROOF_CPU=12 zig build hw-proof`) shows `N/A`. `gk-ctl profile` `frame` averages cover the frames that have the
+  value. A scope's value must be complete in every one of its counted calls.
+- **Cost.** With `rdpmc` (x86 with user counter access, the usual case) frames and scopes read the counters through the
+  event's mmap page with no syscall. On the i5-13600KF (`zig build hw-proof`, `taskset -c 0` and `taskset -c 12`): a P-core
+  frame costs about 0.2 us and each scope about 0.18 us (24 scopes add 4.6 us); on an E-core about 0.3 us and 0.25 us
+  (24 scopes add 6.4 us). That is one pass over every page of every PMU per sample, one `rdtsc`, and on a hybrid CPU one
+  rseq-guarded call per live counter; a pass restarts only when a page changes under it, and the guard aborts a read
+  only when the thread is preempted, moved or signalled inside it (none in a pinned run; 33 thousand in 877 million back-to-back samples while another thread moved the thread between core types every few microseconds).
+  Without `rdpmc` frames read each group with `read` (about 6 syscalls per frame on a hybrid CPU) and scopes show time
+  only; a failed or short `read` marks that group's events stale, and any interval with a stale end reads `N/A` for
+  them, on every PMU (a PMU whose reads all failed cannot show whether the thread ran on it). A PMU whose group 0 time
+  is not exact at either end is inexact as a whole: no group of it is scaled. Each `rdpmc` read re-checks the page's user-access flag, index and width inside the kernel's seqlock and skips
+  the instruction when access was withdrawn. Writing 0 to `/sys/devices/cpu*/rdpmc` while counters are open can still
+  fault a read that is already past the check (SIGSEGV); that is accepted for a development profiler. Per-scope counters
+  need x86-64 `rdpmc`: other CPUs and OSes read frames only.
+- **Per frame.** `FrameStats.hw.counts` holds the deltas for the game callbacks of the frame. Budgets and scripts use the
+  metrics `ipc`, `cycles`, `instructions`, `l1d_loads`, `l1d_miss`, `l1d_miss_pct`, `llc_ref`, `llc_miss`, `llc_miss_pct`,
+  `dtlb_miss`, `branches`, `branch_miss`, `branch_miss_pct` (`gk-ctl expect llc_miss '<' 50000`). They are unavailable
+  rather than zero when the counters or the needed events are, and the budget says why. `.gkprof` captures carry them as
+  counters ([gkprof.md](formats/gkprof.md)).
+- **Per scope.** A `profiler.scope` on the frame thread also gets the counter deltas of its calls (inclusive of nested
+  scopes), summed in `ScopeTime.hw`. `var s = profiler.scope("ai"); s.items(units.len); defer s.end();` declares the
+  items processed (`items` totals every call; the per-item ratios `llc_miss_per_item` and `l1d_miss_per_item` that `gk-ctl profile top` reports divide by the items of the counted calls only, `ScopeTime.hw_items`). `zone` and worker-thread
+  scopes carry time only.
+- **Cache topology and memory regions.** The host reads cpu0's cache sizes from
+  `/sys/devices/system/cpu/cpu0/cache/index*` once (`profiler.caches.get()`; on a hybrid CPU these are the P-core's, and
+  L2 and L3 sizes are per cluster or shared). `profiler.memoryRegion("units", bytes)` registers a named size from the frame
+  thread (a table, a pool; a call from another thread is ignored and asserts in Debug); up to 32, no allocation, call it
+  each frame or on change. The overlay and `gk-ctl profile`
+  list each with the smallest level that holds it (`UNITS 2.4M L3`; `RAM` past the last level; JSON `fits` and the largest
+  level it `exceeds`). A region that fits L2 will still miss L1d when it is scanned.
+- **Overlay.** Two lines: `IPC`, `L1D MISS %`, `LLC %` of references, then `LLC MISS`, `DTLB` and `BR` miss rate per frame;
+  then up to three regions.
+- **`gk-ctl profile`.** Frames carry `"hw":[...]` (event order `cycles instructions branches branch_misses llc_ref llc_miss
+  dtlb_miss l1d_loads l1d_miss`). The reply, `top` and `zones` end with a `"hw"` object: `state`, `reason`, `rdpmc`,
+  `per_scope`, `multiplexed`, `pmus`, `events`, `partial` (events not counted on every PMU), `frame` (averages), `caches`
+  and `regions`. `top` and `zones` also list `"scopes"` rows with the summed counters and misses per item (null when a
+  scope was not counted or the event was not complete in every call; `"scopes_truncated"` is true when rows were left out
+  of the 8 KiB budget).
+
 **Memory.** Use `ctx.gpa` for game-owned allocations. `app.Config.gpa` selects the backing allocator. The
 default is a checked allocator in Debug and the C allocator in other builds. The profiler counts successful
 operations on `ctx.gpa` under the tag `game`. For additional live-byte buckets keep a
@@ -2593,24 +2777,24 @@ a key it did not ask to give up; horde sets `SDLK_F3`; the key is consumed while
 .p95, frames)` reduces a metric over the newest frames; `writeJson` is what `gk-ctl profile` prints.
 
 **`gk-ctl profile [N]`** (live control) returns `{"ok":true,"overlay":false,"gpu_sync":false,"total":N,"kept":N,
-"frames":[...oldest first, each with frame_ms, cpu_ms, gpu_ms, fence_wait_ms, ticks, stages_ms{...}, draws,
+"frames":[...oldest first, each with frame_ms, cpu_ms (work), gpu_ms, fence_wait_ms, present_wait_ms, ticks, stages_ms{...}, draws,
 vertices, quads, instances, material_switches, post_passes, light_passes, lights, lights_dropped, shadow_occluders_dropped,
 shadow_segments_dropped, light_contributors_skipped, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
-atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|gpu_ms:{avg,p95,
+atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|present_wait_ms|gpu_ms:{avg,p95,
 max}}}` for the newest `N` frames (default 30, at most 64). `profile show|hide|toggle|gpu-sync-on|gpu-sync-off`
 changes the overlay or the sync mode and returns the same reply. A build without the profiler replies `the profiler is
 not compiled in`. `profile top --frames N`, `profile zones` and `profile spikes` query the most expensive
-zones, timelines in the latest frame and delivered frames over 16.6 ms. See [agent-control.md](formats/agent-control.md).
+zones (each row has `total_ms`, `work_ms` without the present waits inside it, `calls`, and `wait` for the wait zone; rows are ordered by `work_ms`), timelines in the latest frame and delivered frames over 16.6 ms. See [agent-control.md](formats/agent-control.md).
 
 **Budgets in scripts.** `expect` takes a performance budget as well as node conditions:
 `.{ .expect = .{ .budget = .{ .metric = "frame_ms", .op = .lt, .value = 16.6 } } }`, `gk-ctl expect frame_ms '<' 16.6`,
 `gk-ctl expect draws '<=' 100 --frames 120 --agg max`. It reduces `metric` over the newest `frames` (default 60,
 at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`); a failure says
 `budget broken: draws avg over 2 frames is 6.500, expected < 6`. Metrics are the field names above in milliseconds
-or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
+or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms present_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
 draws material_switches post_passes light_passes lights lights_dropped shadow_occluders_dropped shadow_segments_dropped
 light_contributors_skipped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
-atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`). Use `scope:NAME` for a
+atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`, and the hardware metrics above). Use `scope:NAME` for a
 legacy scope, `zone:NAME` for inclusive timeline milliseconds summed across threads, or `plot:NAME` for the
 latest sample in a frame. Budgets report `unknown metric name` for a name never interned in the timeline. A known name
 absent from a frame contributes zero when the frame retained all relevant data. Budgets report `data dropped` when an
@@ -2976,6 +3160,8 @@ zig build test-controls-agent  # the controls gallery under a script that inject
 zig build gk-ctl             # the live-control client into zig-out/bin (see Agent control: live)
 zig build test-agent-live    # the example driven over its socket by gk-ctl
 ```
+
+A game's own `zig build dev` (from `host.addGame`) is the watcher that rebuilds on save and relaunches the game: [dev-loop.md](dev-loop.md).
 
 `scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, `sprite-particle.vert`, the fragment shaders and the
 Effekseer shaders (below). For Metal it moves the two instanced vertex shaders' storage buffers behind their uniform

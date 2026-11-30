@@ -180,6 +180,13 @@ pub const Bloom = struct {
         self.up.bindAll(render, slot);
     }
 
+    /// `VTable.warm`: `Drawer.warm` binds the pipelines of the pass's format slot for a game-owned `Bloom` (prepared with
+    /// `preparePostEffect`), as it does for the built-in one. After a swapchain format change prepare the effect again first
+    /// (`hookpost.WarmParams`).
+    pub fn warm(self: *Bloom, p: hp.WarmParams) hp.Error!void {
+        self.bindAll(p.pass, p.format_slot);
+    }
+
     /// Releases the levels (the pipelines stay); `resize` makes them again.
     pub fn releaseLevels(self: *Bloom, device: hp.Device) void {
         for (&self.mips) |*m| {

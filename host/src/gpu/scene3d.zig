@@ -679,6 +679,17 @@ pub const Dof3d = struct {
     quality: DofQuality = .medium,
     /// A blurred foreground also spreads over the sharp pixels behind it (costs nothing, but softens silhouettes).
     near_spread: bool = false,
+
+    /// What `dof_effect.uniformFor` returns (it calls this): the blur's numbers for a scene drawn with `camera` in a target of `target` logical
+    /// pixels at `viewport` (null: the whole target), for a world target of `size` physical pixels. The same function as `Scene3d.dof`'s.
+    pub fn uniform(settings: Dof3d, camera: Camera, size: [2]u32, target: [2]u32, viewport: ?g3.Viewport) ?DofUniform {
+        const d = State.sanitizeDof(settings) orelse return null;
+        if (target[0] == 0 or target[1] == 0 or size[0] == 0 or size[1] == 0) return null;
+        const vp = viewport orelse g3.Viewport{ .x = 0, .y = 0, .width = @floatFromInt(target[0]), .height = @floatFromInt(target[1]) };
+        const cam = State.drawCamera(camera, vp);
+        const vproj = cam.viewProjection();
+        return State.dofUniformOf(d, State.clipMap(vproj, cam.viewMatrix()), vproj.m, .{ vp.x, vp.y, vp.width, vp.height }, target, size);
+    }
 };
 
 /// What `Drawer.prepareDof` builds: the pass and the target for a world target of this size and format, and the depth texture the
@@ -740,6 +751,11 @@ pub const Scene3d = struct {
     /// "Soft particles"; `efk.Manager.setSceneCamera`). It costs the depth's store and its memory, like depth of field; one scene
     /// per frame has it (`Stats.soft_refused`), and not together with depth of field on another scene.
     soft_particles: bool = false,
+    /// The scene's depth is kept for its post bracket's `hdr_*` effects (`PassParams.depth`) without the built-in depth of field: what a
+    /// game-owned `dof_effect.Dof` or another depth-reading effect needs. It costs the depth's store and its memory; it shares the one kept
+    /// depth texture with `dof` and `soft_particles`, so one scene per frame keeps its depth (`Stats.keep_depth_refused`). Outside a
+    /// `post_world` bracket it does nothing. In the digest.
+    keep_depth: bool = false,
 };
 
 /// A view a UI node can show (`ui.draw.Command.view3d`): called once per frame with the node's size in pixels.
@@ -1188,6 +1204,8 @@ pub const SceneDraw = struct {
     effects_depth: bool = false,
     /// The scene keeps its depth for the effects layers after it.
     soft: bool = false,
+    /// The scene keeps its depth for its bracket's post effects (`Scene3d.keep_depth`).
+    keep: bool = false,
     /// The occlusion and depth of field the scene was accepted with (sanitised), with what their passes need: the projection
     /// alone, the view depth to clip map (`clipMap`), whether the camera is orthographic.
     ao: ?Ao3d = null,
@@ -1295,6 +1313,9 @@ pub const Stats = struct {
     dof_ignored: u32 = 0,
     soft_scenes: u32 = 0,
     soft_refused: u32 = 0,
+    /// `Scene3d.keep_depth`: scenes that kept their depth, and scenes refused (another scene of the frame keeps it).
+    keep_depth_scenes: u32 = 0,
+    keep_depth_refused: u32 = 0,
     dof_passes: u32 = 0,
     dof_bytes: u64 = 0,
     /// Wet scenes drawn with `Scene3d.wet`; the occlusion map: scenes that own one (at most one per frame), requests refused (a second scene
@@ -1502,6 +1523,12 @@ pub const State = struct {
     soft_frame: ?u32 = null,
     /// That scene's pass has run and cleared and stored its depth this frame (a scene that could not draw leaves it false).
     soft_written: bool = false,
+    /// The scene that asked for soft particles first this frame (`soft_frame` on the GPU; also set headless, where soft particles are not
+    /// drawn): what the one-kept-depth rule checks.
+    soft_claim: ?u32 = null,
+    /// The frame's one scene with `Scene3d.keep_depth`, and whether its pass has stored its depth this frame.
+    keep_frame: ?u32 = null,
+    keep_written: bool = false,
 
     pub fn init(a: std.mem.Allocator, headless: bool) State {
         return .{ .a = a, .headless = headless };
@@ -1622,6 +1649,9 @@ pub const State = struct {
         s.dof_frame = null;
         s.soft_frame = null;
         s.soft_written = false;
+        s.soft_claim = null;
+        s.keep_frame = null;
+        s.keep_written = false;
         s.stats = .{ .frame = s.frame };
     }
 
@@ -2557,9 +2587,7 @@ pub const State = struct {
             prim_bound += rec.prims.len;
         }
         try s.reserve(scene.instances.len, prim_bound, palette_bound, scene.billboards.len);
-        var cam = scene.camera;
-        cam.clip = .metal;
-        if (vp.width > 0 and vp.height > 0) cam.setAspect(vp.width / vp.height);
+        const cam = drawCamera(scene.camera, vp);
         const view = cam.viewMatrix();
         const vproj = cam.viewProjection();
         const frustum = g3.Frustum.fromViewProjection(vproj);
@@ -2905,6 +2933,7 @@ pub const State = struct {
         const ao_set = s.acceptAo(scene.ao, draws_end != draws_begin, index);
         const dof_set = s.acceptDof(scene.dof, draws_end != draws_begin, index);
         const soft_set = s.acceptSoft(scene.soft_particles, draws_end != draws_begin, index);
+        const keep_set = s.acceptKeep(scene.keep_depth, draws_end != draws_begin, index);
         const wet_set: ?WetDraw = if (scene.wet) |wv| s.acceptWet(wv) else null;
         // One map for the scene: the wet settings' own request decides it, else the first effect's.
         const occ_request: ?wet3d.Request = if (wet_set) |wd| (if (wd.settings.occlusion) |o| wet3d.Request{
@@ -2960,7 +2989,8 @@ pub const State = struct {
             .clip_map = clipMap(vproj, view),
             .ortho = ortho,
             .soft = soft_set,
-            .depth_sampled = ao_set != null or dof_set != null or soft_set or effects.depth,
+            .keep = keep_set,
+            .depth_sampled = ao_set != null or dof_set != null or soft_set or keep_set or effects.depth,
             .wet = wet_set,
             .occ = occ_set,
             .clip_bits = if (clip_height) |level| @bitCast(level) else 0,
@@ -3308,8 +3338,8 @@ pub const State = struct {
         const d = sanitizeDof(in orelse return null) orelse return null;
         if (!draws) return null;
         if (s.dof_state == .unsupported) return null;
-        // One kept depth texture: another scene that keeps its depth for soft particles has it.
-        if (s.dof_frame != null or (s.soft_frame != null and s.soft_frame.? != index)) {
+        // One kept depth texture: another scene that keeps its depth for soft particles or `keep_depth` has it.
+        if (s.dof_frame != null or s.keptElsewhere(index)) {
             s.stats.dof_refused += 1;
             return null;
         }
@@ -3319,14 +3349,36 @@ pub const State = struct {
     }
 
     fn acceptSoft(s: *State, on: bool, draws: bool, index: u32) bool {
-        if (!on or !draws or s.headless) return false;
-        if (s.soft_frame != null or (s.dof_frame != null and s.dof_frame.? != index)) {
-            s.stats.soft_refused += 1;
+        if (!on or !draws) return false;
+        if (s.soft_claim != null or s.keptElsewhere(index)) {
+            if (!s.headless) s.stats.soft_refused += 1;
             return false;
         }
+        // Headless claims the kept depth too, for the sharing rule only, so `dof` and `keep_depth` are refused as on the GPU.
+        s.soft_claim = index;
+        if (s.headless) return false;
         s.soft_frame = index;
         s.stats.soft_scenes += 1;
         return true;
+    }
+
+    fn acceptKeep(s: *State, on: bool, draws: bool, index: u32) bool {
+        if (!on or !draws) return false;
+        if (s.keep_frame != null or s.keptElsewhere(index)) {
+            s.stats.keep_depth_refused += 1;
+            return false;
+        }
+        s.keep_frame = index;
+        s.stats.keep_depth_scenes += 1;
+        return true;
+    }
+
+    /// A scene other than `index` holds the frame's one kept depth texture.
+    fn keptElsewhere(s: *const State, index: u32) bool {
+        for ([_]?u32{ s.dof_frame, s.soft_claim, s.keep_frame }) |frame| {
+            if (frame) |other| if (other != index) return true;
+        }
+        return false;
     }
 
     /// The depth of the frame's scene with soft particles, for the effects layers drawn after it; null without one.
@@ -3686,18 +3738,19 @@ pub const State = struct {
         return total;
     }
 
-    /// Scene `index` of the frame keeps its depth for depth of field or soft particles (accepted by `addScene`).
+    /// Scene `index` of the frame keeps its depth for depth of field, soft particles or `keep_depth` (accepted by `addScene`).
     pub fn keepsDepth(s: *const State, index: u32) bool {
-        return (s.dof_frame != null and s.dof_frame.? == index) or (s.soft_frame != null and s.soft_frame.? == index);
+        return s.dof_frame == index or s.soft_frame == index or s.keep_frame == index;
     }
 
     /// The depth a post effect of the bracket whose scene is `index` may sample: that scene's depth when it keeps it (depth of field, or soft
-    /// particles once its pass was encoded: `soft_written`) and it is a depth at `size`, the world target's. Null otherwise.
+    /// particles or `keep_depth` once its pass was encoded: `soft_written`, `keep_written`) and it is a depth at `size`, the world target's.
+    /// Null otherwise.
     pub fn postDepth(s: *const State, index: u32, size: [2]u32) ?*sdl.SDL_GPUTexture {
-        const kept = (s.dof_frame != null and s.dof_frame.? == index) or (s.soft_frame != null and s.soft_frame.? == index and s.soft_written);
+        const kept = s.dof_frame == index or (s.soft_frame == index and s.soft_written) or (s.keep_frame == index and s.keep_written);
         if (!kept or index >= s.scenes.items.len) return null;
         const scene = &s.scenes.items[index];
-        if (scene.dof == null and !scene.soft) return null;
+        if (scene.dof == null and !scene.soft and !scene.keep) return null;
         if (scene.depth_size[0] != size[0] or scene.depth_size[1] != size[1]) return null;
         return scene.depth;
     }
@@ -3708,11 +3761,18 @@ pub const State = struct {
         if (s.dof_state == .unsupported) return null;
         const scene = &s.scenes.items[s.dof_frame orelse return null];
         const d = scene.dof orelse return null;
+        return dofUniformOf(d, scene.clip_map, scene.view_proj, scene.viewport, scene.target, size);
+    }
+
+    /// `Dof3d.uniform` with the scene's numbers as `addScene` derives them from its camera (`drawCamera`): the one path of the built-in
+    /// effect's settings and a game's. `d` is sanitised.
+    fn dofUniformOf(d: Dof3d, clip_map: [4]f32, scene_view_proj: [16]f32, scene_vp: [4]f32, target: [2]u32, size: [2]u32) ?DofUniform {
+        if (target[0] == 0 or target[1] == 0) return null;
         const pw = size[0];
         const ph = size[1];
-        const sx = @as(f32, @floatFromInt(pw)) / @as(f32, @floatFromInt(scene.target[0]));
-        const sy = @as(f32, @floatFromInt(ph)) / @as(f32, @floatFromInt(scene.target[1]));
-        const vp: [4]f32 = .{ scene.viewport[0] * sx, scene.viewport[1] * sy, scene.viewport[2] * sx, scene.viewport[3] * sy };
+        const sx = @as(f32, @floatFromInt(pw)) / @as(f32, @floatFromInt(target[0]));
+        const sy = @as(f32, @floatFromInt(ph)) / @as(f32, @floatFromInt(target[1]));
+        const vp: [4]f32 = .{ scene_vp[0] * sx, scene_vp[1] * sy, scene_vp[2] * sx, scene_vp[3] * sy };
         const box = scissorOf(vp, pw, ph) orelse return null;
         const taps: f32 = switch (d.quality) {
             .low => 12,
@@ -3721,7 +3781,7 @@ pub const State = struct {
         };
         var u: DofUniform = std.mem.zeroes(DofUniform);
         u.inv_view_proj = Mat4.identity.m;
-        u.clip_map = scene.clip_map;
+        u.clip_map = clip_map;
         u.box = .{ @floatFromInt(box[0]), @floatFromInt(box[1]), @floatFromInt(box[2]), @floatFromInt(box[3]) };
         u.view = vp;
         u.mode = .{ 0, d.max_radius, taps, if (d.near_spread) 1 else 0 };
@@ -3739,7 +3799,7 @@ pub const State = struct {
             },
             .plane => |p| {
                 u.mode[0] = 2;
-                const view_proj = cropped(scene.view_proj, vp, box);
+                const view_proj = cropped(scene_view_proj, vp, box);
                 u.inv_view_proj = ((Mat4{ .m = view_proj }).inverse() orelse Mat4.identity).m;
                 u.plane = .{ p.normal[0], p.normal[1], p.normal[2], -(p.normal[0] * p.point[0] + p.normal[1] * p.point[1] + p.normal[2] * p.point[2]) };
                 u.b = .{ p.half_width, p.falloff, 0, 0 };
@@ -3788,6 +3848,14 @@ pub const State = struct {
         }
         out[2] = q.sliceCount();
         return out;
+    }
+
+    /// The camera a scene draws with: the drawer's clip space and the viewport's aspect.
+    fn drawCamera(camera: Camera, vp: g3.Viewport) Camera {
+        var cam = camera;
+        cam.clip = .metal;
+        if (vp.width > 0 and vp.height > 0) cam.setAspect(vp.width / vp.height);
+        return cam;
     }
 
     /// The coefficients of `clip z = a * d + b` and `clip w = c * d + e` for a point at view depth `d` on the view axis: z and w
@@ -4533,7 +4601,7 @@ pub const State = struct {
     /// soft particles, the kept one) and notes `format`, the target's, for the occlusion variants it needs.
     pub fn bindDepth(s: *State, device: dev.Device, index: u32, pw: u32, ph: u32, format: sdl.SDL_GPUTextureFormat) !void {
         const scene = &s.scenes.items[index];
-        scene.depth = if (scene.dof != null or scene.soft) try s.keptDepth(device, pw, ph) else try s.depthFor(device, pw, ph, scene.depth_sampled);
+        scene.depth = if (scene.dof != null or scene.soft or scene.keep) try s.keptDepth(device, pw, ph) else try s.depthFor(device, pw, ph, scene.depth_sampled);
         scene.depth_size = .{ pw, ph };
         if (scene.ao != null) s.ao_formats |= pipeBit(format);
     }
@@ -4888,6 +4956,7 @@ pub const State = struct {
         defer if (pass_open) sdl.SDL_EndGPURenderPass(pass);
         if (!drawable) return 0;
         if (s.soft_frame == scene_index) s.soft_written = true;
+        if (s.keep_frame == scene_index) s.keep_written = true;
         // SDL (debug mode) rejects a viewport that leaves the target, so the viewport is the clipped rectangle and the
         // crop is folded into clip space: the image lands where the full viewport would put it.
         const box = scissor.?;

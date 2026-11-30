@@ -1,4 +1,9 @@
-//! Lazy GabKit UI surface. Its text atlas and target are independent of the game's drawer.
+//! The dev tools shell: a menu bar, a toolbar and a status bar as strips, and four floating windows (Tunables, Profiler,
+//! World, Console) on GabKit UI's window control (`kit.window`). GabKit UI draws all of it into one window-sized
+//! transparent offscreen that the host composites over the game. Its text atlas and target are independent of the game's
+//! drawer. `ui/DevShell.ui.zon` holds the nodes; the window set places the frames from the saved layout, this file places
+//! the bodies' contents and routes input: a press goes to the topmost window under the pointer, else to a strip, else to
+//! the game.
 const std = @import("std");
 const host = @import("../../root.zig");
 const kit = @import("gk_ui_controls");
@@ -6,23 +11,41 @@ const tune = @import("tune.zig");
 const ProfileTab = @import("profile_panel.zig").Tab;
 const console = @import("console.zig");
 const overrides = @import("overrides.zig");
-const Dev = @import("dev.zig").Dev;
+const logs = @import("log.zig");
+const windows = @import("windows.zig");
+const ConsoleDrawer = @import("console_drawer.zig");
+const dev_module = @import("dev.zig");
+const Dev = dev_module.Dev;
 const ui = host.ui;
 const gpu = host.gpu;
 const sdl = host.sdl;
 const Id = ui.host.Id;
+const Rect = ui.draw.Rect;
 const Context = host.app.Context;
 const Prop = kit.props.Prop;
 const Value = kit.props.Value;
+const Win = windows.Win;
 
-const width = 520;
-const height = 630;
-const canvas: [2]f32 = .{ width, height };
 const max_text = console.line_bytes;
-const visible_lines = 17;
-const background: ui.draw.Color = .{ .r = 22, .g = 23, .b = 27, .a = 255 };
+const menu_height = 24;
+const toolbar_height = 28;
+const status_height = 22;
+comptime {
+    std.debug.assert(windows.strip_top == menu_height + toolbar_height and windows.strip_bottom == status_height);
+}
+const pad = 6;
+const status_interval = 0.25;
+/// What "Fade idle windows" multiplies a window's opacity by while the pointer is elsewhere.
+const idle_fade: f32 = 0.55;
+/// The property grid's row pool covers the tallest canvas; `setRows` grows it when a taller one arrives.
+const grid_row_height = 22;
+const transparent: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+const speeds = [_]f32{ 0.25, 0.5, 1, 2, 4, 8 };
+const quality_items = [_][]const u8{ "Auto", "Low", "Medium", "High" };
+comptime {
+    std.debug.assert(quality_items.len == dev_module.quality_levels);
+}
 
-const View = enum { tunables, console, profiler };
 const Edit = struct { row: usize, component: ?u32 };
 const Entry = struct {
     row: usize,
@@ -44,6 +67,121 @@ const RowDisplay = struct {
     changed_leaves: usize = 0,
 };
 
+const Cmd = enum(u32) {
+    save = 1,
+    reset_all,
+    close_tools,
+    toggle_tunables,
+    toggle_profiler,
+    toggle_world,
+    console,
+    fade_idle,
+    cycle_opacity,
+    reset_layout,
+    pause,
+    step,
+    speed,
+    capture,
+    clear_log,
+    hotkeys,
+};
+
+fn item(cmd: Cmd, label: []const u8, shortcut: []const u8) kit.menus.Item {
+    return .{ .id = @intFromEnum(cmd), .label = label, .shortcut = shortcut };
+}
+
+fn check(cmd: Cmd, label: []const u8, shortcut: []const u8) kit.menus.Item {
+    return .{ .kind = .check, .id = @intFromEnum(cmd), .label = label, .shortcut = shortcut };
+}
+
+/// The menus' content. Controls reads it when a popup opens and toggles the marks of check and radio items in it.
+const MenuData = struct {
+    file: [4]kit.menus.Item = undefined,
+    view: [9]kit.menus.Item = undefined,
+    tools: [6]kit.menus.Item = undefined,
+    help: [1]kit.menus.Item = undefined,
+    menus: [4]kit.menus.Menu = undefined,
+
+    fn init(m: *MenuData) void {
+        const sep: kit.menus.Item = .{ .kind = .separator };
+        m.file = .{ item(.save, "Save overrides", "Ctrl+S"), item(.reset_all, "Reset all tunables", ""), sep, item(.close_tools, "Close dev tools", "F1") };
+        m.view = .{
+            check(.toggle_tunables, "Tunables", "Ctrl+F"),
+            check(.toggle_profiler, "Profiler", ""),
+            check(.toggle_world, "World", ""),
+            check(.console, "Console", "Backtick"),
+            sep,
+            check(.fade_idle, "Fade idle windows", ""),
+            item(.cycle_opacity, "Window opacity", ""),
+            sep,
+            item(.reset_layout, "Reset layout", ""),
+        };
+        m.tools = .{
+            item(.pause, "Pause or resume", ""),
+            item(.step, "Step one frame", ""),
+            item(.speed, "Next speed", ""),
+            sep,
+            item(.capture, "Capture profile", ""),
+            item(.clear_log, "Clear console log", ""),
+        };
+        m.help = .{item(.hotkeys, "Hotkeys", "")};
+        m.menus = .{
+            .{ .label = "File", .items = &m.file },
+            .{ .label = "View", .items = &m.view },
+            .{ .label = "Tools", .items = &m.tools },
+            .{ .label = "Help", .items = &m.help },
+        };
+    }
+};
+
+const Ids = struct {
+    /// The window frames, in `Win` order.
+    win: [windows.count]Id,
+    tunables_body: Id,
+    profile_body: Id,
+    console_body: Id,
+    profile: Id,
+    search_row: Id,
+    save: Id,
+    reset_all: Id,
+    toolbar: Id,
+    status: Id,
+    menu_bar: Id,
+    play: Id,
+    play_icon: Id,
+    step: Id,
+    speed: Id,
+    speed_label: Id,
+    quality: Id,
+    capture: Id,
+    save_all: Id,
+    console_button: Id,
+    build: Id,
+    build_label: Id,
+    fps: Id,
+    frame: Id,
+    work: Id,
+    wait: Id,
+    gpu: Id,
+    alloc: Id,
+    message: Id,
+    console_search: Id,
+    console_clear: Id,
+    console_bar: Id,
+    prompt: Id,
+    drop_grid: Id,
+    drop_category: Id,
+    drop_quality: Id,
+    edit: Id,
+};
+
+const tunables_at = @intFromEnum(Win.tunables);
+const profiler_at = @intFromEnum(Win.profiler);
+const console_at = @intFromEnum(Win.console);
+
+/// A field to focus once the window it sits in is on screen (the frame's nodes only show after `apply`).
+const FocusRequest = enum { none, prompt, search };
+
 pub const Panel = struct {
     a: std.mem.Allocator,
     engine: host.text.Engine,
@@ -52,25 +190,24 @@ pub const Panel = struct {
     controls: kit.Controls,
     target: gpu.Offscreen,
     drawer: gpu.Drawer,
-    white: [1]?gpu.Texture,
+    textures: []?gpu.Texture,
     sprite: [1]gpu.World = undefined,
+    menu: MenuData = .{},
+    ids: Ids,
 
     grid: Id,
     drop: Id,
-    status: Id,
     search_id: Id,
     edit_id: Id,
     prompt_id: Id,
+    log_search_id: Id,
     prompt: kit.TextInput,
-    lines: [visible_lines]Id = undefined,
-    logged: usize = 0,
-    log_offset: usize = 0,
-    view: View = .tunables,
-    profile_selected: bool = false,
+    log_view: ConsoleDrawer.Drawer,
     profile: ProfileTab = .{},
     graph_held: bool = false,
     search: kit.TextInput,
     edit: kit.TextInput,
+    log_search: kit.TextInput,
     editing: ?Edit = null,
     text_owned: bool = false,
     text_previous: bool = false,
@@ -86,7 +223,32 @@ pub const Panel = struct {
     painted: bool = false,
     want_save: bool = false,
 
-    pub fn create(ctx: *Context, capacity: usize) !*Panel {
+    /// The floating windows. `set.items` points into `set_items`, which is stable because the panel lives on the heap.
+    set: kit.window.Set,
+    set_items: [windows.count]kit.window.Window = undefined,
+    /// The body rectangles last placed, and whether each window was open and unfolded last frame.
+    body_rects: [windows.count]Rect = undefined,
+    body_valid: [windows.count]bool = @splat(false),
+    shown_prev: [windows.count]bool = @splat(false),
+    quick_prev: bool = false,
+    focus_request: FocusRequest = .none,
+    strips_shown: bool = false,
+    strips_valid: bool = false,
+    /// Height the property grid's row pool was made for: the display's, or a taller canvas.
+    grid_pool: f32 = 0,
+    /// Why the saved layout was not taken (not a layout this version reads, or too much to parse); the defaults are in use.
+    layout_error: ?kit.window.Set.ParseError = null,
+    status_clock: f32 = 0,
+    status_frames: u32 = 0,
+    status_pending: bool = true,
+    /// The profiler frames since the last status refresh: the newest one counted and the sum of their frame times.
+    status_frame: ?u64 = null,
+    status_ns: u64 = 0,
+    status_samples: u32 = 0,
+    build_shown: ?u32 = null,
+
+    /// `saved` is the layout file's content (empty when there is none).
+    pub fn create(ctx: *Context, capacity: usize, saved: []const u8) !*Panel {
         const a = ctx.gpa;
         const p = try a.create(Panel);
         errdefer a.destroy(p);
@@ -99,6 +261,7 @@ pub const Panel = struct {
         @memset(row_display, .{});
         var project = try ui.Project.load(a, @embedFile("devtools.uib"));
         errdefer project.deinit();
+        const width, const height = pixelSize(ctx);
         p.* = .{
             .a = a,
             .project = project,
@@ -110,71 +273,79 @@ pub const Panel = struct {
             .controls = undefined,
             .target = undefined,
             .drawer = undefined,
-            .white = undefined,
+            .textures = &.{},
+            .ids = undefined,
+            .set = undefined,
             .grid = undefined,
             .drop = undefined,
-            .status = undefined,
             .search_id = undefined,
             .edit_id = undefined,
             .search = undefined,
             .edit = undefined,
             .prompt_id = undefined,
+            .log_search_id = undefined,
             .prompt = undefined,
+            .log_search = undefined,
+            .log_view = undefined,
         };
         errdefer p.engine.deinit();
-        const style = try p.engine.addStyle(.{ .name = "ui", .fonts = host.text.bundled_fonts, .size = 15, .mode = .sdf });
+        const canvas: [2]f32 = .{ @floatFromInt(width), @floatFromInt(height) };
+        // Two small bitmap styles: 12 px for labels and 11 px for dense text, like an editor.
+        const ui_style = try p.engine.addStyle(.{ .name = "ui", .fonts = host.text.bundled_fonts, .size = 12, .mode = .bitmap, .features = &.{"-kern"} });
+        const small_style = try p.engine.addStyle(.{ .name = "small", .fonts = host.text.bundled_fonts, .size = 11, .mode = .bitmap, .features = &.{"-kern"} });
         try p.engine.reserveText(.{
             .max_text_bytes = max_text + 32,
             .max_glyphs = max_text + 32,
             .max_lines = 2,
             .max_objects = 0,
-            .layouts = 512,
-            .atlas_entries = 1024,
+            .layouts = 2048,
+            .atlas_entries = 1536,
         });
         // The UI and diagnostics primarily use ASCII, with a few punctuation glyphs in the skin.
-        try p.engine.prewarm(style, &.{ " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", "— · …" });
-        p.screen = try project.create(a, "DevPanel", .{ .pixels = canvas, .engine = p.engine.apiEngine() });
+        const warm_text = [_][]const u8{ " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", "— · …" };
+        try p.engine.prewarm(ui_style, &warm_text);
+        try p.engine.prewarm(small_style, &warm_text);
+        p.screen = try project.create(a, "DevShell", .{ .pixels = canvas, .engine = p.engine.apiEngine() });
         errdefer p.screen.deinit();
-        try p.screen.reserveCommands(4096, max_text + 32);
-        p.grid = p.find("Grid");
-        p.drop = p.find("Drop");
-        p.status = p.find("Status");
-        p.search_id = p.find("Search");
-        p.edit_id = p.find("Edit");
-        p.prompt_id = p.find("Console/Prompt");
-        try p.screen.node(p.status).reserveText(max_text, null);
-        inline for (.{ "Pause", "Speed" }) |name|
-            try p.screen.node(p.find("TimeBar/" ++ name ++ "/Label")).reserveText(32, null);
+        p.screen.setCanvas(canvas, canvas);
+        try p.screen.reserveCommands(8192, max_text + 32);
+        try p.bindIds();
+        try p.screen.node(p.ids.message).reserveText(max_text, null);
+        try p.screen.node(p.ids.build_label).reserveText(96, null);
+        inline for (.{ "speed_label", "fps", "frame", "work", "wait", "gpu", "alloc" }) |name|
+            try p.screen.node(@field(p.ids, name)).reserveText(48, null);
 
         if (host.profiler.enabled) {
             try p.profile.bind(&p.screen);
         } else {
-            try p.screen.node(p.find("ShowProfiler")).set(.visible, false);
+            try p.screen.node(p.ids.capture).set(.visible, false);
         }
         p.controls = try kit.Controls.init(a, &p.screen, .{ .device = .mouse, .auto_device = true });
         errdefer p.controls.deinit();
-        try p.controls.setRows(p.grid, "PropRow", .{ .viewport = 463 });
-        try p.controls.setRows(p.find("Drop/List"), "EkListRowPlain", .{ .viewport = 132, .label_bytes = 128 });
+        p.grid_pool = poolHeight(ctx, canvas[1]);
+        try p.controls.setRows(p.grid, "DtPropRow", .{ .viewport = p.grid_pool });
+        try p.controls.setRows(p.screen.runtime.findFrom(p.ids.drop_grid, "List").?, "EkListRowPlain", .{ .viewport = 132, .label_bytes = 128 });
+        try p.controls.setRows(p.screen.runtime.findFrom(p.ids.drop_category, "List").?, "EkListRowPlain", .{ .viewport = 156 });
+        try p.controls.setRows(p.screen.runtime.findFrom(p.ids.drop_quality, "List").?, "EkListRowPlain", .{ .viewport = 90 });
         try p.controls.setTooltipNode(p.find("Tip"));
         // Reserve the visibility map once, including room for every registered leaf to start a group.
         @memset(p.props, .{ .name = "", .kind = .section, .collapsed = true });
         try p.controls.setProps(p.grid, p.props, p.drop);
         try p.controls.setProps(p.grid, p.props[0..0], p.drop);
-        try p.controls.setNameWidth(p.grid, 164);
+        try p.controls.setNameWidth(p.grid, 132);
         p.search = try p.makeInput(p.search_id, 64);
         errdefer p.search.deinit();
         p.edit = try p.makeInput(p.edit_id, 128);
         errdefer p.edit.deinit();
         p.prompt = try p.makeInput(p.prompt_id, max_text);
         errdefer p.prompt.deinit();
-        const log = p.find("Console/Log");
-        try p.screen.reserve("ConsoleLine", visible_lines);
-        for (&p.lines, 0..) |*id, i| {
-            id.* = try p.screen.addItem(log, "ConsoleLine");
-            const node = p.screen.node(id.*);
-            try node.setPositionOffset(.{ 8, 8 + 26 * @as(f32, @floatFromInt(i)) });
-            try node.reserveText(max_text, null);
-        }
+        p.log_search = try p.makeInput(p.log_search_id, ConsoleDrawer.search_bytes);
+        errdefer p.log_search.deinit();
+        try p.log_view.bind(&p.screen, &p.controls, p.ids.console_body);
+        try p.setupChrome();
+        try p.setupWindows(canvas, saved);
+        // Selecting the dropdown's first entry queued an event; it is a default, not a choice.
+        p.controls.clearEvents();
         // Hidden labels such as a row's reset button may shape for the first time well after opening.
         for (p.screen.runtime.nodes, 0..) |*node, i| {
             if (node.p.text != null and node.reserved_text == null)
@@ -183,10 +354,17 @@ pub const Panel = struct {
 
         p.target = try gpu.Offscreen.init(ctx.device, width, height);
         errdefer p.target.deinit();
-        p.drawer = try gpu.Drawer.init(a, ctx.device, .{ .max_quads = 4096 });
+        p.drawer = try gpu.Drawer.init(a, ctx.device, .{ .max_quads = 16384 });
         errdefer p.drawer.deinit();
-        p.white = .{try p.drawer.loadImage(@embedFile("devtools-white.png"), .{})};
-        try p.drawer.warm(.{ .target = p.target, .textures = 8 });
+        const baked = p.screen.runtime.model.textures;
+        p.textures = try a.alloc(?gpu.Texture, baked.len);
+        errdefer a.free(p.textures);
+        @memset(p.textures, null);
+        for (baked, p.textures) |entry, *slot| {
+            const png = if (std.mem.eql(u8, entry.path, "icons.png")) @embedFile("devtools-icons.png") else @embedFile("devtools-white.png");
+            slot.* = try p.drawer.loadImage(png, .{});
+        }
+        try p.drawer.warm(.{ .target = p.target, .textures = @intCast(@max(8, baked.len)) });
         return p;
     }
 
@@ -194,6 +372,7 @@ pub const Panel = struct {
         const a = p.a;
         p.drawer.deinit();
         p.target.deinit();
+        p.log_search.deinit();
         p.prompt.deinit();
         p.edit.deinit();
         p.search.deinit();
@@ -201,10 +380,119 @@ pub const Panel = struct {
         p.screen.deinit();
         p.project.deinit();
         p.engine.deinit();
+        a.free(p.textures);
         a.free(p.row_display);
         a.free(p.entries);
         a.free(p.props);
         a.destroy(p);
+    }
+
+    /// The property grid's row pool height: the display's height in pixels (so a window resized up to it never regrows
+    /// the pool), or the canvas when that is taller or the display is unknown.
+    fn poolHeight(ctx: *const Context, canvas_h: f32) f32 {
+        var h = @max(canvas_h, 480);
+        const display = sdl.SDL_GetDisplayForWindow(ctx.window);
+        if (display != 0) if (sdl.SDL_GetCurrentDisplayMode(display)) |mode| {
+            h = @max(h, @as(f32, @floatFromInt(mode.*.h)) * @max(1, mode.*.pixel_density));
+        };
+        return @ceil(h);
+    }
+
+    fn pixelSize(ctx: *const Context) struct { u32, u32 } {
+        return .{ @intFromFloat(@max(64, ctx.metrics.pixels[0])), @intFromFloat(@max(64, ctx.metrics.pixels[1])) };
+    }
+
+    fn bindIds(p: *Panel) !void {
+        const win_names = [windows.count][]const u8{ "WinTunables", "WinProfiler", "WinWorld", "WinConsole" };
+        var frames: [windows.count]Id = undefined;
+        for (&frames, win_names) |*id, name| id.* = p.find(name);
+        p.ids = .{
+            .win = frames,
+            .tunables_body = p.find("WinTunables/Body"),
+            .profile_body = p.find("WinProfiler/Body"),
+            .console_body = p.find("WinConsole/Body"),
+            .profile = p.find("WinProfiler/Body/Profile"),
+            .search_row = p.find("WinTunables/Body/Search"),
+            .save = p.find("WinTunables/Body/Save"),
+            .reset_all = p.find("WinTunables/Body/ResetAll"),
+            .toolbar = p.find("Toolbar"),
+            .status = p.find("Status"),
+            .menu_bar = p.find("MenuBar"),
+            .play = p.find("Toolbar/Play"),
+            .play_icon = p.find("Toolbar/Play/Icon"),
+            .step = p.find("Toolbar/Step"),
+            .speed = p.find("Toolbar/Speed"),
+            .speed_label = p.find("Toolbar/Speed/Label"),
+            .quality = p.find("Toolbar/Quality"),
+            .capture = p.find("Toolbar/Capture"),
+            .save_all = p.find("Toolbar/SaveAll"),
+            .console_button = p.find("Toolbar/ConsoleBtn"),
+            .build = p.find("Toolbar/Build"),
+            .build_label = p.find("Toolbar/Build/Label"),
+            .fps = p.find("Status/Fps"),
+            .frame = p.find("Status/Frame"),
+            .work = p.find("Status/Work"),
+            .wait = p.find("Status/Wait"),
+            .gpu = p.find("Status/Gpu"),
+            .alloc = p.find("Status/Alloc"),
+            .message = p.find("Status/Message"),
+            .console_search = p.find("WinConsole/Body/Header/Search"),
+            .console_clear = p.find("WinConsole/Body/Header/Clear"),
+            .console_bar = p.find("WinConsole/Body/Bar"),
+            .prompt = p.find("WinConsole/Body/Bar/Prompt"),
+            .drop_grid = p.find("DropGrid"),
+            .drop_category = p.find("DropCat"),
+            .drop_quality = p.find("DropQuality"),
+            .edit = p.find("WinTunables/Body/Edit"),
+        };
+        p.grid = p.find("WinTunables/Body/Grid");
+        p.drop = p.ids.drop_grid;
+        p.search_id = p.ids.search_row;
+        p.edit_id = p.ids.edit;
+        p.prompt_id = p.ids.prompt;
+        p.log_search_id = p.ids.console_search;
+    }
+
+    /// Binds the window frames, gives them the first-run layout for this canvas and then the saved one.
+    fn setupWindows(p: *Panel, canvas: [2]f32, saved: []const u8) !void {
+        p.set = try .init(&p.set_items, &windows.configs);
+        p.set.above = p.ids.menu_bar;
+        p.set.setBounds(windows.bounds(canvas[0], canvas[1]));
+        for (p.set.items, windows.defaults(canvas[0], canvas[1])) |*w, state| {
+            w.defaults = state;
+            w.state = state;
+        }
+        for (0..windows.count) |i| try p.set.bind(&p.screen, i, p.ids.win[i]);
+        if (saved.len != 0) p.set.parse(saved) catch |err| {
+            p.layout_error = err;
+        };
+        // The Profiler window has nothing to show without `-Dprofiler`: a layout saved by a profiling build opens it closed.
+        if (!host.profiler.enabled) p.set.items[profiler_at].state.visible = false;
+        p.set.dirty = false;
+    }
+
+    /// Menus, dropdown items and tooltips.
+    fn setupChrome(p: *Panel) !void {
+        const c = &p.controls;
+        p.menu.init();
+        try c.setMenuPopups(&.{ p.find("Menu0"), p.find("Menu1"), p.find("Menu2") }, 64);
+        try c.setMenuBar(p.ids.menu_bar, &p.menu.menus);
+        try c.setDropdown(p.ids.quality, p.ids.drop_quality, &quality_items);
+        try c.setDropdownSelected(p.ids.quality, 0);
+        try c.setDropdown(p.log_view.category_id, p.ids.drop_category, &ConsoleDrawer.category_items);
+        try c.setDropdownSelected(p.log_view.category_id, 0);
+        const tips = [_]struct { Id, []const u8 }{
+            .{ p.ids.play, "Pause or resume the game" },
+            .{ p.ids.step, "Step one frame" },
+            .{ p.ids.speed, "Game speed" },
+            .{ p.ids.capture, "Capture 120 frames to the profile folder" },
+            .{ p.ids.save_all, "Save overrides (Ctrl+S)" },
+            .{ p.ids.console_button, "Console window (`)" },
+            .{ p.ids.save, "Save overrides (Ctrl+S)" },
+            .{ p.ids.reset_all, "Reset every tunable" },
+            .{ p.ids.console_clear, "Clear the log" },
+        };
+        for (tips) |tip| c.setTooltip(tip[0], tip[1]);
     }
 
     fn makeInput(p: *Panel, id: Id, capacity: usize) !kit.TextInput {
@@ -226,7 +514,7 @@ pub const Panel = struct {
 
     pub fn say(p: *Panel, line: []const u8) !void {
         var buffer: [max_text]u8 = undefined;
-        try p.screen.node(p.status).set(.text, .{ .literal = singleLine(&buffer, line) });
+        try p.screen.node(p.ids.message).set(.text, .{ .literal = singleLine(&buffer, line) });
     }
 
     fn prefix(text: []const u8, limit: usize) []const u8 {
@@ -480,6 +768,7 @@ pub const Panel = struct {
         if (clamped) try p.say("Value clamped");
     }
 
+
     pub fn beforeFrame(p: *Panel, dev: *Dev, ctx: *Context) !void {
         if (host.profiler.enabled) {
             p.profile.observe(dev.timeFor(ctx));
@@ -487,10 +776,83 @@ pub const Panel = struct {
         }
     }
 
+    /// A window is being dragged or resized: the layout file waits until it ends.
+    pub fn dragging(p: *const Panel) bool {
+        return p.set.dragging();
+    }
+
+    /// Opens the window in front, or closes it. The Profiler has nothing to show without `-Dprofiler`. A folded Console
+    /// unfolds instead of closing, so the prompt it focuses is on screen.
+    fn toggleWindow(p: *Panel, win: Win) !void {
+        const i = @intFromEnum(win);
+        const folded = p.set.items[i].state.collapsed;
+        if (p.set.open(i) and !(win == .console and folded)) return p.set.hide(i);
+        if (win == .profiler and !host.profiler.enabled) return p.say("Build with -Dprofiler for the profiler");
+        if (win == .console) {
+            p.set.setCollapsed(i, false);
+            p.focus_request = .prompt;
+        }
+        p.set.show(i);
+    }
+
+    fn nextOpacity(current: f32) f32 {
+        const steps = [_]f32{ 1, 0.85, 0.7, 0.55 };
+        for (steps) |step| if (step < current - 0.01) return step;
+        return steps[0];
+    }
+
+    fn command(p: *Panel, dev: *Dev, ctx: *Context, cmd: Cmd) !void {
+        const time = dev.timeFor(ctx);
+        switch (cmd) {
+            .save => p.want_save = true,
+            .reset_all => _ = dev.registry.reset(""),
+            .close_tools => {
+                dev.panel_open = false;
+                dev.console_open = false;
+            },
+            .toggle_tunables => try p.toggleWindow(.tunables),
+            .toggle_profiler => try p.toggleWindow(.profiler),
+            .toggle_world => try p.toggleWindow(.world),
+            .console => try p.toggleWindow(.console),
+            .fade_idle => p.set.setIdleFade(if (p.set.idle_fade < 1) 1 else idle_fade),
+            .cycle_opacity => if (p.set.focused) |i|
+                p.set.setOpacity(i, nextOpacity(p.set.items[i].state.opacity))
+            else for (0..windows.count) |i|
+                p.set.setOpacity(i, nextOpacity(p.set.items[i].state.opacity)),
+            .reset_layout => {
+                // The layout file kept after a failed read is overwritten from now on.
+                dev.layout_hold = false;
+                p.set.resetLayout(&windows.defaults(@floatFromInt(p.target.width), @floatFromInt(p.target.height)));
+                if (!host.profiler.enabled) p.set.items[profiler_at].state.visible = false;
+            },
+            .pause => if (time.step_left != 0) time.interruptStep() else time.setPaused(!time.paused),
+            .step => {
+                time.setPaused(true);
+                if (time.step_left == 0) time.step_left = 1;
+            },
+            .speed => {
+                for (speeds, 0..) |speed, i| {
+                    if (speed > time.speed or i == speeds.len - 1) {
+                        time.setSpeed(if (speed > time.speed) speed else speeds[0]);
+                        break;
+                    }
+                }
+            },
+            .capture => if (host.profiler.enabled) {
+                p.profile.pending = .{ .frames = 120 };
+            },
+            .clear_log => {
+                dev.commands.ring.clear();
+                p.log_view.follow();
+            },
+            .hotkeys => try p.say("F1 dev tools   ` console window   Ctrl+S save overrides   Ctrl+F search tunables   Esc leaves a field"),
+        }
+    }
+
     fn drain(p: *Panel, dev: *Dev, ctx: *Context) !void {
         while (p.controls.poll()) |e| {
-            if (e.node == p.search_id or e.node == p.edit_id or e.node == p.prompt_id) {
-                const input = if (e.node == p.search_id) &p.search else if (e.node == p.edit_id) &p.edit else &p.prompt;
+            if (e.node == p.search_id or e.node == p.edit_id or e.node == p.prompt_id or e.node == p.log_search_id) {
+                const input = p.inputFor(e.node);
                 if (e.kind == .focus_changed) input.setFocus(e.focused);
                 if (e.kind == .pressed) _ = try input.tap(e.x, e.y);
             }
@@ -508,38 +870,13 @@ pub const Panel = struct {
                     else => {},
                 }
             }
-            if (e.kind == .clicked) {
-                const time = dev.timeFor(ctx);
-                if (e.node == p.find("Close")) {
-                    if (dev.console_open) dev.console_open = false else dev.panel_open = false;
-                } else if (e.node == p.find("ShowTunables")) {
-                    dev.console_open = false;
-                    dev.panel_open = true;
-                    p.profile_selected = false;
-                } else if (host.profiler.enabled and e.node == p.find("ShowProfiler")) {
-                    dev.console_open = false;
-                    dev.panel_open = true;
-                    p.profile_selected = true;
-                } else if (host.profiler.enabled and p.view == .profiler and p.profile.control(&p.screen, e.node)) {
-                    // The capture is armed at the next frame boundary.
-                } else if (e.node == p.find("TimeBar/Save")) {
-                    p.want_save = true;
-                } else if (e.node == p.find("TimeBar/ResetAll")) {
-                    _ = dev.registry.reset("");
-                } else if (e.node == p.find("TimeBar/Pause")) {
-                    if (time.step_left != 0) time.interruptStep() else time.setPaused(!time.paused);
-                } else if (e.node == p.find("TimeBar/Step")) {
-                    time.setPaused(true);
-                    if (time.step_left == 0) time.step_left = 1;
-                } else if (e.node == p.find("TimeBar/Speed")) {
-                    const speeds = [_]f32{ 0.25, 0.5, 1, 2, 4, 8 };
-                    for (speeds, 0..) |speed, i| {
-                        if (speed > time.speed or i == speeds.len - 1) {
-                            time.setSpeed(if (speed > time.speed) speed else speeds[0]);
-                            break;
-                        }
-                    }
-                }
+            if (p.log_view.handle(e)) continue;
+            switch (e.kind) {
+                // `setQuality` ignores the echo of the tier the toolbar was just synced to.
+                .selected => if (e.node == p.ids.quality) dev.setQuality(@intCast(e.index)),
+                .menu_activated => if (std.enums.fromInt(Cmd, e.index)) |cmd| try p.command(dev, ctx, cmd),
+                .clicked => try p.clicked(dev, ctx, e.node),
+                else => {},
             }
         }
         while (p.search.poll()) |e| switch (e) {
@@ -551,20 +888,57 @@ pub const Panel = struct {
             .canceled => try p.endEdit(&dev.registry, false),
             .submitted => try p.endEdit(&dev.registry, true),
         };
+        while (p.log_search.poll()) |e| switch (e) {
+            .changed => p.log_view.setSearch(p.log_search.value()),
+            .canceled, .submitted => try p.controls.blur(),
+        };
         while (p.prompt.poll()) |e| switch (e) {
             .changed => {},
             .submitted => {
                 dev.submit(p.prompt.value()) catch |err| dev.log(@errorName(err));
                 p.prompt.setValue("");
-                p.log_offset = 0;
+                p.log_view.follow();
             },
-            .canceled => dev.console_open = false,
+            .canceled => {
+                // Esc leaves the prompt; a console opened alone over the game goes with it.
+                if (!dev.panel_open) dev.console_open = false;
+                p.prompt.setFocus(false);
+                try p.controls.blur();
+            },
         };
         try p.syncText(ctx, dev.visible());
     }
 
+    fn clicked(p: *Panel, dev: *Dev, ctx: *Context, node: Id) !void {
+        const ids = &p.ids;
+        if (p.set.partOfNode(node)) |hit| {
+            switch (hit.part) {
+                .collapse => p.set.toggleCollapse(hit.window),
+                // The Console shown alone over the game is not open in the layout: closing it ends the quick console.
+                .close => if (hit.window == console_at and !dev.panel_open) {
+                    dev.console_open = false;
+                } else p.set.hide(hit.window),
+                else => {},
+            }
+            return;
+        }
+        if (node == ids.console_button) return p.command(dev, ctx, .console);
+        if (node == ids.play) return p.command(dev, ctx, .pause);
+        if (node == ids.step) return p.command(dev, ctx, .step);
+        if (node == ids.speed) return p.command(dev, ctx, .speed);
+        if (node == ids.capture) return p.command(dev, ctx, .capture);
+        if (node == ids.save or node == ids.save_all) return p.command(dev, ctx, .save);
+        if (node == ids.reset_all) return p.command(dev, ctx, .reset_all);
+        if (node == ids.console_clear) return p.command(dev, ctx, .clear_log);
+        if (host.profiler.enabled and p.set.open(profiler_at)) _ = p.profile.control(&p.screen, node);
+    }
+
+    fn inputFor(p: *Panel, id: Id) *kit.TextInput {
+        return if (id == p.search_id) &p.search else if (id == p.edit_id) &p.edit else if (id == p.log_search_id) &p.log_search else &p.prompt;
+    }
+
     fn syncText(p: *Panel, ctx: *Context, open: bool) !void {
-        const needed = open and (p.search.wantsText() or p.edit.wantsText() or p.prompt.wantsText());
+        const needed = open and (p.search.wantsText() or p.edit.wantsText() or p.prompt.wantsText() or p.log_search.wantsText());
         if (needed == p.text_owned) return;
         if (needed) {
             p.text_previous = sdl.SDL_TextInputActive(ctx.window);
@@ -581,6 +955,7 @@ pub const Panel = struct {
     fn focusedInput(p: *Panel) ?*kit.TextInput {
         if (p.prompt.isFocused()) return &p.prompt;
         if (p.edit.isFocused()) return &p.edit;
+        if (p.log_search.isFocused()) return &p.log_search;
         if (p.search.isFocused()) return &p.search;
         return null;
     }
@@ -596,6 +971,8 @@ pub const Panel = struct {
                 if (dev.commands.complete(&dev.registry, p.prompt.value(), &bytes)) |matched| p.prompt.setValue(matched);
                 return;
             },
+            .page_up => return p.log_view.scroll(@intCast(@max(1, p.log_view.visible_rows -| 1))),
+            .page_down => return p.log_view.scroll(-@as(isize, @intCast(@max(1, p.log_view.visible_rows -| 1)))),
             else => {},
         };
         if (p.focusedInput()) |input| if (input.key(k, mods)) return;
@@ -613,41 +990,90 @@ pub const Panel = struct {
         };
     }
 
-    fn ownsKeyboard(p: *const Panel, box: ui.draw.Rect) bool {
-        return p.controls.focused() != null or if (p.mouse_position) |point| inside(box, point) else false;
+    /// A menu or dropdown list is open: it can reach outside the windows' rectangles, so it takes every pointer event.
+    fn capturing(p: *const Panel) bool {
+        return p.controls.isMenuOpen() or p.controls.isPopupOpen(p.ids.drop_grid) or
+            p.controls.isPopupOpen(p.ids.drop_category) or p.controls.isPopupOpen(p.ids.drop_quality);
+    }
+
+    /// The menu bar, toolbar or status bar, which exist only while the whole shell is open.
+    fn overStrip(p: *const Panel, dev: *const Dev, v: host.input.Vec2) bool {
+        if (!dev.panel_open) return false;
+        return v.y < windows.strip_top or v.y >= @as(f32, @floatFromInt(p.target.height)) - windows.strip_bottom;
+    }
+
+    /// Whether the dev UI, not the game, takes a pointer at this point: a popup, a window or a strip.
+    fn overUi(p: *const Panel, dev: *const Dev, v: host.input.Vec2) bool {
+        return p.capturing() or p.set.at(v.x, v.y) != null or p.overStrip(dev, v);
+    }
+
+    /// Blurs the fields of the windows that do not hold the focus, so the keyboard goes to the focused window only.
+    fn syncFieldFocus(p: *Panel, registry: *tune.Registry) !void {
+        if (p.set.focused != tunables_at) {
+            try p.endEdit(registry, false);
+            try p.blurTunables();
+        }
+        if (p.set.focused != console_at) try p.blurConsole();
     }
 
     pub fn consume(p: *Panel, dev: *Dev, ctx: *Context, e: host.app.Event) !bool {
+        const was_capturing = p.capturing();
+        const consumed = try p.consumeEvent(dev, ctx, e);
+        // A dropdown gets the focus back when its list closes (a pick, Esc, a click outside): blur it, so a key after a
+        // pick reaches the game instead of the closed dropdown.
+        if (was_capturing and !p.capturing()) if (p.controls.focused()) |id| if (p.controls.kindOf(id) == .dropdown) {
+            try p.controls.blur();
+        };
+        return consumed;
+    }
+
+    fn consumeEvent(p: *Panel, dev: *Dev, ctx: *Context, e: host.app.Event) !bool {
         switch (e) {
             .pointer_up, .pointer_cancel => if (p.held and !dev.visible()) {
                 p.held = false;
                 p.graph_held = false;
+                p.set.cancel();
                 try p.controls.pointerCancel(1);
                 return true;
             },
             else => {},
         }
         if (!dev.visible()) return false;
-        const box = place(ctx);
-        const scale = box.w / width;
         switch (e) {
             .pointer_down => |v| {
                 if (ctx.pointer_device == .mouse) p.mouse_position = v;
-                if (!inside(box, v)) return false;
-                p.held = true;
-                if (host.profiler.enabled and p.view == .profiler and p.profile.clickGraph((v.x - box.x) / scale, (v.y - box.y) / scale)) {
-                    p.graph_held = true;
-                    return true;
-                }
+                if (!p.capturing()) {
+                    if (p.set.at(v.x, v.y) != null) {
+                        // The topmost window under the pointer takes the press (raised, focused); the game never sees it.
+                        const hit = p.set.press(v.x, v.y).?;
+                        try p.syncFieldFocus(&dev.registry);
+                        p.held = true;
+                        switch (hit.part) {
+                            .title, .edge => return true,
+                            .body => if (host.profiler.enabled and hit.window == profiler_at and p.profile.click(v.x, v.y)) {
+                                p.graph_held = true;
+                                return true;
+                            },
+                            .collapse, .close => {},
+                        }
+                    } else if (p.overStrip(dev, v)) {
+                        p.held = true;
+                    } else {
+                        // A press on the game blurs the windows and gives the keyboard back to it.
+                        p.set.blur();
+                        try p.blurShell(&dev.registry);
+                        return false;
+                    }
+                } else p.held = true;
                 const device: kit.controls.Device = if (ctx.pointer_device == .mouse) .mouse else .touch;
-                try p.controls.pointerDownAs(device, 1, (v.x - box.x) / scale, (v.y - box.y) / scale);
+                try p.controls.pointerDownAs(device, 1, v.x, v.y);
             },
             .pointer_move => |s| {
                 if (ctx.pointer_device == .mouse) p.mouse_position = s.position;
                 if (!p.held) return false;
                 if (p.graph_held) return true;
-                const v = s.position;
-                try p.controls.pointerMove(1, (v.x - box.x) / scale, (v.y - box.y) / scale);
+                if (p.set.move(s.position.x, s.position.y)) return true;
+                try p.controls.pointerMove(1, s.position.x, s.position.y);
             },
             .pointer_up => |s| {
                 if (ctx.pointer_device == .mouse) p.mouse_position = s.position;
@@ -657,28 +1083,33 @@ pub const Panel = struct {
                     p.graph_held = false;
                     return true;
                 }
-                const v = s.position;
-                try p.controls.pointerUp(1, (v.x - box.x) / scale, (v.y - box.y) / scale);
+                if (p.set.release()) return true;
+                try p.controls.pointerUp(1, s.position.x, s.position.y);
             },
             .pointer_cancel => {
                 if (!p.held) return false;
                 p.held = false;
                 p.graph_held = false;
+                p.set.cancel();
                 try p.controls.pointerCancel(1);
             },
             .long_press => return p.held,
             .hover => |v| {
                 p.mouse_position = v;
-                if (host.profiler.enabled and p.view == .profiler)
-                    p.profile.hovered = if (inside(box, v)) .{ (v.x - box.x) / scale, (v.y - box.y) / scale } else null;
-                if (!inside(box, v)) {
+                p.set.hover(v.x, v.y);
+                if (host.profiler.enabled) {
+                    const over = p.set.at(v.x, v.y);
+                    p.profile.hovered = if (over != null and over.?.window == profiler_at and !p.capturing()) .{ v.x, v.y } else null;
+                }
+                if (!p.overUi(dev, v)) {
                     try p.controls.hoverLeave();
                     return false;
                 }
-                try p.controls.hover((v.x - box.x) / scale, (v.y - box.y) / scale);
+                try p.controls.hover(v.x, v.y);
             },
             .hover_leave => {
                 p.mouse_position = null;
+                p.set.hoverLeave();
                 if (host.profiler.enabled) p.profile.hovered = null;
                 try p.controls.hoverLeave();
                 try p.drain(dev, ctx);
@@ -686,15 +1117,17 @@ pub const Panel = struct {
             },
             .wheel => |w| {
                 p.mouse_position = w.position;
-                if (!inside(box, w.position)) return false;
+                if (!p.overUi(dev, w.position)) return false;
                 const sign: f32 = if (w.flipped) 1 else -1;
-                if (host.profiler.enabled and p.view == .profiler and p.profile.wheel((w.position.x - box.x) / scale, (w.position.y - box.y) / scale, sign * w.dy))
-                    return true;
-                if (p.view == .console) {
-                    const max_offset = @min(dev.commands.log_sequence, console.State.max_log) -| visible_lines;
-                    if (w.dy * sign < 0) p.log_offset = @min(max_offset, p.log_offset + 3) else p.log_offset -|= 3;
-                    try p.refreshLog(dev);
-                } else try p.controls.wheel((w.position.x - box.x) / scale, (w.position.y - box.y) / scale, sign * 40 * w.dx, sign * 40 * w.dy);
+                if (!p.capturing()) if (p.set.at(w.position.x, w.position.y)) |hit| {
+                    if (hit.part == .body and hit.window == profiler_at and host.profiler.enabled and
+                        p.profile.wheel(w.position.x, w.position.y, sign * w.dy)) return true;
+                    if (hit.part == .body and hit.window == console_at) {
+                        p.log_view.scroll(if (w.dy * sign < 0) 3 else -3);
+                        return true;
+                    }
+                };
+                try p.controls.wheel(w.position.x, w.position.y, sign * 40 * w.dx, sign * 40 * w.dy);
             },
             .text => |bytes| {
                 if (p.focusedInput()) |input| input.insertText(bytes) else return false;
@@ -703,7 +1136,7 @@ pub const Panel = struct {
                 if (p.focusedInput()) |input| input.editing(ed.text, ed.start) else return false;
             },
             .key => |k| {
-                if (!p.ownsKeyboard(box)) return false;
+                if (!p.ownsKeyboard()) return false;
                 switch (k.key) {
                     .copy, .cut, .paste => {
                         const input = p.focusedInput() orelse return false;
@@ -714,15 +1147,26 @@ pub const Panel = struct {
             },
             .sdl => |raw| {
                 if (raw.type != sdl.SDL_EVENT_KEY_DOWN and raw.type != sdl.SDL_EVENT_KEY_UP) return false;
-                if (!p.ownsKeyboard(box)) return false;
                 const mods: kit.Mods = .{
                     .ctrl = raw.key.mod & sdl.SDL_KMOD_CTRL != 0,
                     .shift = raw.key.mod & sdl.SDL_KMOD_SHIFT != 0,
                     .alt = raw.key.mod & sdl.SDL_KMOD_ALT != 0,
                 };
-                if (raw.type == sdl.SDL_EVENT_KEY_DOWN and mods.ctrl and raw.key.key == sdl.SDLK_F and p.view == .tunables) {
-                    _ = try p.controls.focus(p.search_id);
-                } else if (rawKey(raw.key.key)) |k| {
+                // Ctrl+F opens and raises the Tunables window and focuses its search field, whoever has the keyboard.
+                if (dev.panel_open and mods.ctrl and raw.key.key == sdl.SDLK_F) {
+                    if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) {
+                        const ready = p.set.open(tunables_at) and p.set.items[tunables_at].fold == 0;
+                        p.set.setCollapsed(tunables_at, false);
+                        p.set.show(tunables_at);
+                        try p.syncFieldFocus(&dev.registry);
+                        // A window that was closed or folded has no visible field yet: the update focuses it.
+                        if (ready) _ = try p.controls.focus(p.search_id) else p.focus_request = .search;
+                    }
+                    try p.drain(dev, ctx);
+                    return true;
+                }
+                if (!p.ownsKeyboard()) return false;
+                if (rawKey(raw.key.key)) |k| {
                     if (raw.type == sdl.SDL_EVENT_KEY_UP) _ = try p.controls.keyUp(k) else try p.key(dev, k, mods);
                 } else return p.text_owned;
             },
@@ -730,6 +1174,35 @@ pub const Panel = struct {
         }
         try p.drain(dev, ctx);
         return true;
+    }
+
+    /// Drops keyboard focus from the Tunables window's fields (search and the value editor).
+    fn blurTunables(p: *Panel) !void {
+        if (p.controls.focused()) |id| if (id == p.search_id or id == p.edit_id) try p.controls.blur();
+        p.search.setFocus(false);
+        p.edit.setFocus(false);
+    }
+
+    /// Drops keyboard focus from the Console window's fields (the prompt and the log filter).
+    fn blurConsole(p: *Panel) !void {
+        if (p.controls.focused()) |id| if (id == p.prompt_id or id == p.log_search_id) try p.controls.blur();
+        p.prompt.setFocus(false);
+        p.log_search.setFocus(false);
+    }
+
+    /// Drops keyboard focus from every shell field, so keys and text reach the game again.
+    fn blurShell(p: *Panel, registry: *tune.Registry) !void {
+        try p.endEdit(registry, false);
+        try p.blurTunables();
+        try p.blurConsole();
+        if (p.controls.focused() != null) try p.controls.blur();
+    }
+
+    /// Keys go to the dev UI only while a control (a text field, a list, a slider) holds the focus or a menu is open,
+    /// like ImGui: a focused window with nothing focused in it leaves the arrows, Space, Enter and Esc to the game. A
+    /// dropdown whose list closed is blurred (`consume`), so it does not keep them.
+    fn ownsKeyboard(p: *Panel) bool {
+        return p.controls.focused() != null or p.focusedInput() != null or p.controls.isMenuOpen();
     }
 
     fn clipboard(ctx: *Context, input: *kit.TextInput, key_code: host.app.Key) !void {
@@ -768,83 +1241,314 @@ pub const Panel = struct {
     pub fn close(p: *Panel, ctx: *Context) !void {
         try p.syncText(ctx, false);
         p.mouse_position = null;
+        p.held = false;
+        p.graph_held = false;
+        p.set.cancel();
+        p.set.blur();
+        p.set.hoverLeave();
+        p.focus_request = .none;
         if (p.controls.isPopupOpen(p.drop)) try p.controls.closePopup(p.drop);
+        try p.controls.closeMenu();
         p.search.setFocus(false);
         p.edit.setFocus(false);
         p.prompt.setFocus(false);
+        p.log_search.setFocus(false);
         p.editing = null;
         try p.screen.node(p.edit_id).set(.visible, false);
         try p.controls.blur();
         try p.controls.hoverLeave();
     }
 
-    fn refreshLog(p: *Panel, dev: *const Dev) !void {
-        for (p.lines, 0..) |id, i| {
-            const line = dev.commands.recent(p.log_offset + (p.lines.len - 1 - i));
-            try p.screen.node(id).set(.text, .{ .literal = line });
-        }
-        p.logged = dev.commands.log_sequence;
+    fn setRect(p: *Panel, id: Id, x: f32, y: f32, w: ?f32, h: ?f32) !void {
+        const node = p.screen.node(id);
+        try node.set(.x, x);
+        try node.set(.y, y);
+        if (w) |value| try node.set(.w, .{ .px = value });
+        if (h) |value| try node.set(.h, .{ .px = value });
     }
 
-    fn updateMode(p: *Panel, dev: *Dev) !void {
-        const next: View = if (dev.console_open) .console else if (p.profile_selected) .profiler else .tunables;
-        if (p.view == next and !(next == .console and !dev.panel_was_open)) return;
-        p.view = next;
-        if (p.controls.isPopupOpen(p.drop)) try p.controls.closePopup(p.drop);
-        try p.endEdit(&dev.registry, false);
-        try p.controls.blur();
-        try p.screen.node(p.find("Console")).set(.visible, next == .console);
-        try p.screen.node(p.find("Profile")).set(.visible, next == .profiler);
-        try p.screen.node(p.search_id).set(.visible, next == .tunables);
-        try p.screen.node(p.grid).set(.visible, next == .tunables);
-        switch (next) {
-            .console => {
-                _ = try p.controls.focus(p.prompt_id);
-                p.prompt.setFocus(true);
-                try p.say("Up/Down history   ·   Tab complete   ·   Esc close");
+    /// The strips: shown with the whole shell, sized to the canvas.
+    fn placeStrips(p: *Panel, shell: bool) !void {
+        if (p.strips_valid and shell == p.strips_shown) return;
+        p.strips_valid = true;
+        p.strips_shown = shell;
+        const ids = &p.ids;
+        const s = &p.screen;
+        try s.node(ids.menu_bar).set(.visible, shell);
+        try s.node(ids.toolbar).set(.visible, shell);
+        try s.node(ids.status).set(.visible, shell);
+        if (!shell) return;
+        const w: f32 = @floatFromInt(p.target.width);
+        const h: f32 = @floatFromInt(p.target.height);
+        try p.setRect(ids.toolbar, 0, menu_height, w, toolbar_height);
+        try p.setRect(ids.status, 0, h - status_height, w, status_height);
+    }
+
+    /// Places the contents of each window's body. Everything but the Profiler's plotted rectangles is relative to the
+    /// body, so only a new size moves nodes; the Profiler also follows the window's position.
+    fn placeBodies(p: *Panel) !void {
+        for (0..windows.count) |i| {
+            const r = p.set.bodyRect(i);
+            const have = p.body_valid[i];
+            const old = p.body_rects[i];
+            if (have and std.meta.eql(r, old)) continue;
+            p.body_rects[i] = r;
+            p.body_valid[i] = true;
+            const resized = !have or r.w != old.w or r.h != old.h;
+            const ids = &p.ids;
+            switch (@as(Win, @enumFromInt(i))) {
+                .tunables => if (resized) {
+                    const inner = @max(40, r.w - 2 * pad);
+                    try p.setRect(ids.search_row, pad, pad, @max(40, r.w - 3 * pad - 52 - 4), 22);
+                    try p.setRect(ids.save, r.w - pad - 22 - 4 - 22, pad, null, null);
+                    try p.setRect(ids.reset_all, r.w - pad - 22, pad, null, null);
+                    try p.setRect(p.grid, pad, 34, inner, @max(40, r.h - 34 - pad));
+                    try p.setRect(ids.edit, pad, r.h - 28, inner, 22);
+                },
+                .profiler => {
+                    const inner = @max(80, r.w - 2 * pad);
+                    const tall = @max(0, r.h - 2 * pad);
+                    if (resized) try p.setRect(ids.profile, pad, pad, inner, tall);
+                    p.profile.origin = .{ r.x + pad, r.y + pad };
+                    p.profile.width = inner;
+                    p.profile.height = tall;
+                },
+                .world => {},
+                .console => if (resized) {
+                    const bar = ConsoleDrawer.bar_height;
+                    try p.log_view.resize(&p.screen, r.w, r.h - ConsoleDrawer.log_top - bar);
+                    try p.screen.node(ids.console_search).set(.w, .{ .px = @max(80, r.w - 420) });
+                    try p.setRect(ids.console_bar, 0, r.h - bar, r.w, bar);
+                    try p.setRect(ids.prompt, 26, 3, @max(40, r.w - 34), 22);
+                },
+            }
+        }
+    }
+
+    fn syncMenus(p: *Panel) void {
+        const open = [_]bool{ p.set.open(tunables_at), p.set.open(profiler_at), p.set.open(@intFromEnum(Win.world)), p.set.open(console_at) };
+        for (open, p.menu.view[0..4]) |on, *entry| entry.checked = on;
+        p.menu.view[5].checked = p.set.idle_fade < 1;
+    }
+
+    /// The toolbar and status bar: only the values that changed are written. The status bar refreshes every
+    /// `status_interval` of host `dt`.
+    fn syncChrome(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !void {
+        const ids = &p.ids;
+        const s = &p.screen;
+        const time = dev.timeFor(ctx);
+        const running = !(time.paused and time.step_left == 0);
+        try s.node(ids.play_icon).set(.region, if (running) .{ 16, 32, 16, 16 } else .{ 0, 32, 16, 16 });
+        var speed: [32]u8 = undefined;
+        try s.node(ids.speed_label).set(.text, .{ .literal = std.fmt.bufPrint(&speed, "{d}x", .{time.speed}) catch "" });
+        // A tier outside the dropdown would make the selection fail and switch the overlay off.
+        const tier: u32 = @min(dev.quality_tier, quality_items.len - 1);
+        if (tier != p.controls.dropdownSelected(ids.quality)) try p.controls.setDropdownSelected(ids.quality, tier);
+        if (p.build_shown != dev.build_revision) {
+            p.build_shown = dev.build_revision;
+            var text: [96]u8 = undefined;
+            const detail = dev.build_detail[0..dev.build_detail_len];
+            const shown = switch (dev.build_state) {
+                .none => std.fmt.bufPrint(&text, "no dev build", .{}),
+                .building => std.fmt.bufPrint(&text, "build {d} running", .{dev.build_number}),
+                .ok => std.fmt.bufPrint(&text, "build {d} ok", .{dev.build_number}),
+                .failed => if (detail.len != 0)
+                    std.fmt.bufPrint(&text, "build {d} failed: {s}", .{ dev.build_number, detail })
+                else
+                    std.fmt.bufPrint(&text, "build {d} failed", .{dev.build_number}),
+            } catch "build";
+            try s.node(ids.build_label).set(.text, .{ .literal = shown });
+            try s.node(ids.build).setState("build", @tagName(dev.build_state));
+        }
+        p.status_clock += dt;
+        p.status_frames += 1;
+        if (host.profiler.enabled) if (host.profiler.global.recent(0)) |frame| if (p.status_frame != frame.index) {
+            p.status_frame = frame.index;
+            p.status_ns +|= frame.frame_ns;
+            p.status_samples += 1;
+        };
+        if (p.status_clock < status_interval and !p.status_pending) return;
+        p.status_pending = false;
+        // Frames per second and frame time: the profiler's measured frame times when it is built in; else the host's
+        // `dt`, which under a fixed step is the tick, not the frame.
+        const frames: f32 = @floatFromInt(p.status_frames);
+        const average: f32 = if (p.status_samples != 0)
+            @floatCast(host.profiler.ms(p.status_ns) / 1000 / @as(f64, @floatFromInt(p.status_samples)))
+        else
+            p.status_clock / @max(1, frames);
+        p.status_clock = 0;
+        p.status_frames = 0;
+        p.status_ns = 0;
+        p.status_samples = 0;
+        var text: [48]u8 = undefined;
+        try s.node(ids.fps).set(.text, .{ .literal = std.fmt.bufPrint(&text, "{d:.0} fps", .{if (average > 0) 1 / average else 0}) catch "" });
+        try s.node(ids.frame).set(.text, .{ .literal = std.fmt.bufPrint(&text, "{d:.2} ms", .{average * 1000}) catch "" });
+        if (host.profiler.enabled) {
+            if (host.profiler.global.recent(0)) |frame| {
+                try s.node(ids.work).set(.text, .{ .literal = std.fmt.bufPrint(&text, "Work {d:.2} ms", .{host.profiler.ms(frame.cpu_ns)}) catch "" });
+                try s.node(ids.wait).set(.text, .{ .literal = std.fmt.bufPrint(&text, "Wait {d:.2} ms", .{host.profiler.ms(frame.present_wait_ns)}) catch "" });
+                try s.node(ids.gpu).set(.text, .{ .literal = std.fmt.bufPrint(&text, "GPU {d:.2} ms", .{host.profiler.ms(frame.gpu_ns)}) catch "" });
+                try s.node(ids.alloc).set(.text, .{ .literal = std.fmt.bufPrint(&text, "Allocs {d}", .{frame.allocs}) catch "" });
+                return;
+            }
+        }
+        try s.node(ids.work).set(.text, .{ .literal = "Work -" });
+        try s.node(ids.wait).set(.text, .{ .literal = "Wait -" });
+        try s.node(ids.gpu).set(.text, .{ .literal = "GPU -" });
+        try s.node(ids.alloc).set(.text, .{ .literal = "Allocs -" });
+    }
+
+    fn resizeTarget(p: *Panel, ctx: *Context) !void {
+        const width, const height = pixelSize(ctx);
+        if (width == p.target.width and height == p.target.height) return;
+        const target = try gpu.Offscreen.init(ctx.device, width, height);
+        p.target.deinit();
+        p.target = target;
+        try p.drawer.warm(.{ .target = p.target, .textures = @intCast(@max(8, p.textures.len)) });
+        const canvas: [2]f32 = .{ @floatFromInt(width), @floatFromInt(height) };
+        p.screen.setCanvas(canvas, canvas);
+        // The windows follow the canvas: until the user arranged them they take the first-run layout for the new size.
+        p.set.setBounds(windows.bounds(canvas[0], canvas[1]));
+        const defaults = windows.defaults(canvas[0], canvas[1]);
+        for (p.set.items, defaults) |*w, state| {
+            w.defaults = state;
+            if (!p.set.customized) w.state.rect = state.rect;
+        }
+        p.set.fit();
+        // A canvas taller than the display (or than the display seen at creation) needs more pooled rows.
+        if (canvas[1] > p.grid_pool) {
+            p.grid_pool = poolHeight(ctx, canvas[1]);
+            try p.controls.setRows(p.grid, "DtPropRow", .{ .viewport = p.grid_pool });
+            p.dirty = true;
+        }
+        p.body_valid = @splat(false);
+        p.strips_valid = false;
+        p.painted = false;
+    }
+
+    /// Window state that follows the surface: which windows exist (the shell open, or the console alone), the console
+    /// requests, and the cleanup when a window goes away or folds.
+    fn syncWindows(p: *Panel, dev: *Dev, shell: bool, quick: bool) !void {
+        const set = &p.set;
+        // The console opened alone over the game starts unfolded and focused; it shows without opening in the saved layout.
+        // Transient first, so unfolding it is not a layout change and the file is not rewritten.
+        if (quick != p.quick_prev) {
+            set.setTransient(console_at, quick);
+            if (quick) {
+                set.setCollapsed(console_at, false);
+                p.focus_request = .prompt;
+            }
+        }
+        p.quick_prev = quick;
+        if (dev.console_toggle) {
+            dev.console_toggle = false;
+            if (shell) try p.toggleWindow(.console);
+        }
+        for (0..windows.count) |i| set.setSuppressed(i, !(shell or (quick and i == console_at)));
+        for (0..windows.count) |i| {
+            const now = set.open(i) and !set.items[i].state.collapsed;
+            if (p.shown_prev[i] and !now) try p.windowGone(dev, i);
+            // The Profiler's plots kept what they showed when it went away: draw them afresh when it comes back.
+            if (host.profiler.enabled and i == profiler_at and now and !p.shown_prev[i]) p.profile.invalidate();
+            p.shown_prev[i] = now;
+        }
+    }
+
+    /// A window closed or folded: its popups, edit and fields go, and the keyboard returns to the game.
+    fn windowGone(p: *Panel, dev: *Dev, i: usize) !void {
+        switch (i) {
+            tunables_at => {
+                if (p.controls.isPopupOpen(p.drop)) try p.controls.closePopup(p.drop);
+                try p.endEdit(&dev.registry, false);
+                try p.blurTunables();
             },
-            .tunables => try p.say("R resets a row or group   ·   Ctrl+S saves overrides"),
-            .profiler => try p.say("Select a frame in the graph. GPU sync waits on the fence."),
+            console_at => try p.blurConsole(),
+            else => {},
         }
     }
 
     pub fn update(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !void {
-        try p.updateMode(dev);
-        if (p.view == .console and p.logged != dev.commands.log_sequence) try p.refreshLog(dev);
-        if (p.want_save) {
-            p.want_save = false;
-            if (dev.save()) |_| {
-                try p.say("Overrides saved");
-            } else |err| try p.say(@errorName(err));
+        const update_zone = host.profiler.zone("devtools.update");
+        var update_open = true;
+        errdefer if (update_open) update_zone.end();
+        try p.resizeTarget(ctx);
+        const shell = dev.panel_open and !dev.panel_disabled;
+        const quick = dev.console_open and !shell and !dev.panel_disabled;
+        try p.syncWindows(dev, shell, quick);
+        _ = p.set.step(dt);
+        try p.set.apply(&p.screen);
+        try p.placeBodies();
+        try p.placeStrips(shell);
+        switch (p.focus_request) {
+            .none => {},
+            .prompt => if (p.set.open(console_at)) {
+                p.focus_request = .none;
+                _ = try p.controls.focus(p.prompt_id);
+                p.prompt.setFocus(true);
+                p.log_view.follow();
+            },
+            .search => if (p.set.open(tunables_at)) {
+                p.focus_request = .none;
+                _ = try p.controls.focus(p.search_id);
+            },
         }
-        const time = dev.timeFor(ctx);
-        var speed: [32]u8 = undefined;
-        const label = std.fmt.bufPrint(&speed, "Speed {d}x", .{time.speed}) catch unreachable;
-        try p.screen.node(p.find("TimeBar/Speed/Label")).set(.text, .{ .literal = label });
-        try p.screen.node(p.find("TimeBar/Pause/Label")).set(.text, .{ .literal = if (time.paused and time.step_left == 0) "Resume" else "Pause" });
-        if (p.view == .tunables) {
+        p.syncMenus();
+        try p.syncChrome(dev, ctx, dt);
+        const tunables_shown = p.set.open(tunables_at) and p.set.bodyVisible(tunables_at);
+        if (tunables_shown) {
             if (p.dirty or p.registered_count != dev.registry.count)
                 try p.rebuild(&dev.registry)
             else
                 p.updateValues(&dev.registry);
         }
+        if (p.set.open(console_at) and p.set.bodyVisible(console_at)) try p.log_view.refresh(&p.screen, &dev.commands.ring);
+        if (p.want_save) {
+            p.want_save = false;
+            // Save also writes the layout over a file kept after a failed read.
+            if (dev.layout_hold) {
+                dev.layout_hold = false;
+                p.set.dirty = true;
+            }
+            if (dev.save()) |_| {
+                try p.say("Overrides saved");
+                dev.logAs(.info, .tune, "overrides saved");
+            } else |err| {
+                try p.say(@errorName(err));
+                dev.logAs(.@"error", .tune, @errorName(err));
+            }
+        }
         try p.controls.step(dt);
         try p.search.step(dt);
         try p.edit.step(dt);
         try p.prompt.step(dt);
+        try p.log_search.step(dt);
         try p.drain(dev, ctx);
 
-        const graph = if (host.profiler.enabled and p.view == .profiler) blk: {
+        // A Profiler draw rewrites its labels and plots, and the dev UI renders again: the tab draws only when what it
+        // shows changed, and a newer frame at most every `follow_interval_ns` of real time.
+        if (host.profiler.enabled and p.set.open(profiler_at) and p.set.bodyVisible(profiler_at)) {
             var status: [max_text]u8 = undefined;
             if (p.profile.captureMessage(&status)) |message| try p.say(message);
-            break :blk try p.profile.draw(&p.screen);
-        } else &.{};
-        const display = try p.screen.collectPaint(false);
-        if (!p.painted or display.changed or graph.len != 0) {
-            const layers = [_]gpu.Layer{ .{ .ui = .{ .commands = display.list.commands, .textures = &p.white } }, .{ .world = graph } };
+            if (p.profile.due(host.profiler.nowNs())) {
+                const draw_zone = host.profiler.zone("devtools.draw");
+                defer draw_zone.end();
+                try p.profile.draw(&p.screen);
+            }
+        }
+        update_zone.end();
+        update_open = false;
+        const display = layout: {
+            const layout_zone = host.profiler.zone("devtools.layout");
+            defer layout_zone.end();
+            break :layout try p.screen.collectPaint(false);
+        };
+        if (!p.painted or display.changed) {
+            const render_zone = host.profiler.zone("devtools.render");
+            defer render_zone.end();
+            const layers = [_]gpu.Layer{.{ .ui = .{ .commands = display.list.commands, .paint_table = display.list.paint_table, .textures = p.textures } }};
             _ = try p.drawer.render(p.target, .{
-                .clear = background,
-                .layers = layers[0..if (graph.len == 0) 1 else 2],
+                .clear = transparent,
+                .layers = &layers,
                 .text = .capture(p.engine.apiEngine()),
             });
             p.painted = true;
@@ -852,24 +1556,17 @@ pub const Panel = struct {
     }
 
     pub fn layer(p: *Panel, ctx: *const Context) gpu.Layer {
+        _ = ctx;
+        const w: f32 = @floatFromInt(p.target.width);
+        const h: f32 = @floatFromInt(p.target.height);
         p.sprite[0] = .{ .sprite = .{
             .texture = p.target.asTexture(),
-            .src = .{ .x = 0, .y = 0, .w = width, .h = height },
-            .dst = place(ctx),
+            .src = .{ .x = 0, .y = 0, .w = w, .h = h },
+            .dst = .{ .x = 0, .y = 0, .w = w, .h = h },
             .tint = .white,
-            .filter = .linear,
+            .filter = .point,
         } };
         return .{ .world = &p.sprite };
-    }
-
-    fn place(ctx: *const Context) ui.draw.Rect {
-        const pixels = ctx.metrics.pixels;
-        const scale = @min(1, pixels[0] * 0.85 / width, pixels[1] / height);
-        return .{ .x = pixels[0] - width * scale, .y = 0, .w = width * scale, .h = height * scale };
-    }
-
-    fn inside(box: ui.draw.Rect, point: host.input.Vec2) bool {
-        return point.x >= box.x and point.x < box.x + box.w and point.y >= box.y and point.y < box.y + box.h;
     }
 };
 

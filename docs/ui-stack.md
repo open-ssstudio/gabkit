@@ -286,6 +286,14 @@ for texture names or handles. The display cache uses its usual warm buffers. Unr
 nodes, then retire any frame that used the old ID before releasing its host texture or replacing
 the table entry. Discard the old ID when unregistering.
 
+A node can also draw a **rect list**: `node.setRects(items)` takes solid rectangles (`draw.RectFill`, canvas pixels
+from the node's top-left, each with a tint) and draws them over the node's sprite and under its text, cut to the node's
+rect and multiplied by its alpha, as one display-list command (`draw.Command.rects`). It is for plots: a bar chart or
+a timeline of hundreds of bars without a node per bar. The node borrows the slice until the next `setRects` or its
+removal; to change it, write the items and call `setRects` again. That re-emits the node's own commands only, whatever
+the list's length (an empty list draws no command, so a change to or from empty splices or rebuilds, as below), and
+runs no layout. Hot reload does not carry a rect list.
+
 Use `Screen.replaceTexture(id, width, height, region)` or `replaceTextureNamed` to update a
 registered runtime texture in place. The tree keeps the ID and bindings, validates live sprite
 regions and nine-slice borders against the new extent, and marks affected nodes for paint.
@@ -781,7 +789,8 @@ One engine for all text, every script, English included. The U3 [text implementa
   collapses the first pane (the second for a fixed second pane) and brings it back, and `split_changed` reports the
   first pane's size. Minimum sizes that together exceed the space are scaled down in proportion, so the panes never
   overflow. A mirrored (RTL) row drags and steps the right way round. Splitters nest by putting one into a pane;
-  `rebind` keeps the ratio. No docking (panes cannot be dragged out, tabbed or floated). **Colour picker** (`color.zig`): a `color_picker` node with a saturation and value
+  `rebind` keeps the ratio. No docking in splitters (panes cannot be dragged out or tabbed; floating panes are the Window control, see [Window: floating windows](#window-floating-windows)).
+ **Colour picker** (`color.zig`): a `color_picker` node with a saturation and value
   square (`Sv`), a hue strip, an optional alpha strip, number fields `R`, `G`, `B`, `A`, swatches `New` and `Old`, a
   hex field (the caller's `TextInput`, fed with `colorHex` and `setColorHex`) and a palette row (`setPalette`, the
   colours come from the caller). The square is two static gradients over a tinted base (white to transparent
@@ -833,7 +842,10 @@ One engine for all text, every script, English included. The U3 [text implementa
   Layout prepares text even outside the viewport. Drawing and hit testing skip a subtree when its transformed
   axis-aligned ink bounds lie outside the active ancestor clip. The bounds include the node rectangle, glyphs and their effects,
   and descendant ink within any child clips. Paint reuses composed ancestor scopes across a patch pass.
-  The draw list patches in place while the culled subtrees and per-node command counts stay the same.
+  The draw list patches in place while the culled subtrees stay the same. A node whose own command count changes (a
+  label with more or fewer glyphs) is spliced into the list and the later nodes' ranges move, when the list uses no paint
+  table and no soft masks and the node had commands before; the frame then reports a change with no patched span
+  (`Cache.splices` counts them). Otherwise, as for a node that had none, the list is rebuilt.
 - **Transitions:** a state category can declare a default tween, and each state can override it, in `.ui.zon`
   (`.transitions`, see [the format](formats/ui-bin.md#source)). Entering a state with a non-zero transition starts a
   tween for every numeric property the selection changes, from the value on screen, so retargeting a tween halfway
@@ -873,6 +885,48 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Effects:** drive paint transforms, including runtime rotation, with the P7 pooled spring bank and
   screen offsets with shake.
   See [presentation policy](port-catalog.md#d2d7-core-runtime-services-policy-cores-only).
+
+### Window: floating windows
+
+**Window** (`ui/src/controls/window.zig`, kit part `EkWindow.ui.zon`) is a floating, ImGui-style window, one control
+for every tool panel. `window.Set` holds the logic for up to 16 windows by name (`Config{name, title, min_w, min_h,
+resizable, fade, state}`), separate from the nodes. `Set.init(buffer, configs)` returns `error.TooManyWindows` when the
+configs outnumber the buffer or `max_windows`.
+
+- **Binding.** `bind(screen, i, frame)` ties a window to its frame node and reads the skin from the template: the bar
+  height, the border (the body's inset) and the close and collapse buttons' offsets from the frame's top-right corner,
+  so a template with other sizes needs no code change (`error.InvalidSkin` for a template that does not lay out). The
+  read shows a hidden body (a folded window) and every hidden ancestor of the frame (a closed shell) for its layout and
+  hides them again, an error included. A
+  template that declares a `fold` state category with `expanded` and `collapsed` gets it set on folding, which is how
+  `EkWindow` swaps its chevron; one without it simply has no folded look.
+- **Applying.** `apply(screen)` writes the frame rectangle, opacity, visibility, focus mark, fold state and body
+  visibility, only what changed, so nothing allocates per frame. A hidden window writes only its visibility; showing it
+  writes everything, so a window opened from hidden lands at its state rectangle. Opacity and the idle fade are the
+  frame's paint tint alpha (the template's root is `.dynamic = .{ .color = true }`), which multiplies every sprite and
+  glyph in the window.
+- **Input.** Title-bar buttons are ordinary `Controls` buttons (`partOfNode` maps their nodes back). The body is a
+  `.mount = "Body"` slot the caller fills. `press`, `move`, `release` and `cancel` take pointer events: a title-bar drag
+  starts after a 5 px slop (a click does not move the window) and `pointerCancel` ends it, all eight edges and corners
+  resize down to the minimum size, and the rectangle is clamped to `setBounds(...)`. `at(x, y)` is the rect-limited
+  hit test and returns the topmost open window under the point, whatever its opacity, as `Hit{window, part, edge}`
+  (`Part`: body, title, collapse, close, edge): a window at 30% opacity still takes the presses inside its rectangle,
+  and only presses outside every window rectangle go through. A press raises and focuses the window (`raise`, `focus`,
+  `blur`); a title double click or `toggleCollapse` folds it to the title bar with a short ease (`step(dt)`,
+  `settling`); `setOpacity` and `setIdleFade` fade it.
+- **Transient windows.** `setTransient(i, true)` shows a window without opening it in the saved layout (a console
+  shown alone over a game); `open(i)` is true for a visible or transient window, and the saved `visible` is untouched.
+  Raising or folding a transient window does not mark the layout dirty.
+- **Order and layout.** Z-order is the sibling order (`Tree.moveNode` and `Screen.moveNode` reorder authored
+  siblings). `State{rect, collapsed, z, visible, opacity}` is the serialisable part: `write(w)` and `parse(bytes)` read
+  and write a name-keyed JSON array (clamped, unknown windows skipped, version 2; a file is at most
+  `Set.max_file_bytes`, 4 KiB, and lists at most `max_windows` windows). `parse` returns `error.NotALayout` for bytes it
+  does not take and `error.OutOfMemory` when its fixed scratch runs out, and changes nothing either way.
+  `resetLayout(defaults)` restores a layout; a default `State.z` above zero sets the stacking order. The control does no file I/O; the host
+  writes the file atomically.
+- **Docking (planned).** Docking for the scene editor builds on this same control: a drop target splits or tabs a
+  `Set` window into a splitter pane, and the saved `State` grows a dock slot. That is layout version 3, and `parse`
+  must then migrate version-2 files (every window floating) instead of rejecting them, so saved layouts survive.
 
 ### Paint tables
 

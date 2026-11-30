@@ -47,25 +47,56 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     dev.panel_open = true;
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(dev.frame(&ctx) != null);
+    // A dummy video driver can report a mouse position; put the pointer over the game, away from every shell strip.
+    dev.panel.?.mouse_position = .{ .x = 300, .y = 300 };
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
     try std.testing.expect(try dev.consume(&ctx, .{ .hover = .{ .x = 900, .y = 600 } }));
+    // Hovering a window gives it no keyboard, and neither does focusing it with a press (ImGui: the game keeps its keys
+    // until a field has the focus); a focused field owns them.
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
+    // The press is on the Tunables title bar: the property grid below would take the focus itself, as a list does.
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 700, .y = 64 } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 700, .y = 64 } } }));
+    try std.testing.expect(dev.panel.?.set.focused != null and dev.panel.?.controls.focused() == null);
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
+    // A dropdown picked with the keyboard (Down opens its list, Enter picks) does not keep the keyboard: Space reaches
+    // the game.
+    const down_key: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_DOWN, .key = sdl.SDLK_DOWN, .repeat = false } };
+    const enter_key: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_RETURN, .key = sdl.SDLK_RETURN, .repeat = false } };
+    const quality = dev.panel.?.ids.quality;
+    try std.testing.expect(try dev.panel.?.controls.focus(quality));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &down_key }));
+    try std.testing.expect(dev.panel.?.controls.isPopupOpen(dev.panel.?.ids.drop_quality));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &down_key }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &enter_key }));
+    try std.testing.expect(!dev.panel.?.controls.isPopupOpen(dev.panel.?.ids.drop_quality));
+    try std.testing.expectEqual(@as(?u32, 1), dev.panel.?.controls.dropdownSelected(quality));
+    try std.testing.expect(dev.panel.?.controls.focused() == null);
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
+    try std.testing.expect(!try dev.consumeKey(&ctx, &space_up, .{ .sdl = &space_up }));
+    _ = try dev.panel.?.controls.focus(dev.panel.?.search_id);
     try std.testing.expect(try dev.consumeKey(&ctx, &space_down, .{ .sdl = &space_down }));
     const warm = counter.alloc_index;
     const resized = counter.resize_index;
     counter.fail_index = warm;
+    const panel_surface = dev.panel.?;
     // The bool is the second leaf under the fog section (row three).
-    const y = 119 + 28 * 2 + 14;
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 440 + 192, .y = y } }));
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 440 + 192, .y = y } } }));
+    const toggle_row = panel_surface.controls.propRowNode(panel_surface.grid, 2).?;
+    const toggle = panel_surface.screen.runtime.findFrom(toggle_row, "Check").?;
+    const toggle_rect = (try panel_surface.screen.read(toggle)).rect;
+    const toggle_point: host.input.Vec2 = .{ .x = toggle_rect.x + toggle_rect.w / 2, .y = toggle_rect.y + toggle_rect.h / 2 };
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = toggle_point }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = toggle_point } }));
     try std.testing.expect(!settings.enabled);
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(settings.enabled);
     try dev.submit("set fog.count 1000");
     try dev.submit("set fog.large 1e200");
     try dev.boundary(&ctx, 1.0 / 60.0);
-    const panel_surface = dev.panel.?;
     const expected = [_][]const u8{ "1000", "1e200" };
     for (expected, 3..) |want, i| {
         const row = panel_surface.controls.propRowNode(panel_surface.grid, @intCast(i)).?;
@@ -74,7 +105,7 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
         try std.testing.expectEqualStrings(want, panel_surface.screen.runtime.readNode(value).?.p.text.?.str.literal);
         if (i == 4) {
             const rect = (try panel_surface.screen.read(field)).rect;
-            const point: host.input.Vec2 = .{ .x = 440 + rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+            const point: host.input.Vec2 = .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
             try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = point }));
             try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = point } }));
             try std.testing.expectEqualStrings(want, panel_surface.edit.value());
@@ -114,15 +145,17 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
         defer host.profiler.deinit();
         dev.panel_open = true;
         const panel = dev.panel.?;
-        panel.profile_selected = true;
+        panel.set.show(@intFromEnum(host.devtools.windows.Win.profiler));
         host.profiler.global.beginFrame();
         host.profiler.global.cur.frame_ns = 20 * std.time.ns_per_ms;
         const zone = host.profiler.zone("devtools test zone");
         zone.end();
         host.profiler.global.endFrame();
         try dev.boundary(&ctx, 1.0 / 60.0);
-        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 700, .y = 190 } }));
-        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 700, .y = 190 } } }));
+        const graph = panel.profile.plotRects()[0];
+        const click: host.input.Vec2 = .{ .x = graph.x + graph.w / 2, .y = graph.y + graph.h / 2 };
+        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = click }));
+        try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = click } }));
         try dev.boundary(&ctx, 1.0 / 60.0);
         try std.testing.expect(panel.profile.pinned);
         try std.testing.expect(panel.profile.snapshot.count != 0);
@@ -138,10 +171,45 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     try std.testing.expectEqual(warm, counter.alloc_index);
     try std.testing.expectEqual(resized, counter.resize_index);
 
+    // The Console shown alone over the game does not open it in the layout, and F1 over it closes it.
+    const console_at = @intFromEnum(host.devtools.windows.Win.console);
+    const f1: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_F1, .repeat = false } };
+    dev.panel_open = true;
+    dev.console_open = false;
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    dev.panel.?.set.hide(console_at);
+    dev.panel_open = false;
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.console_open and dev.panel.?.set.open(console_at));
+    try std.testing.expect(!dev.panel.?.set.items[console_at].state.visible);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &f1 }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(!dev.console_open and !dev.panel_open);
+    try std.testing.expect(dev.frame(&ctx) == null);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &f1 }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.panel_open and !dev.panel.?.set.open(console_at));
+    // With the shell open the backtick on a folded Console unfolds it instead of closing it.
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.panel.?.set.open(console_at));
+    dev.panel.?.set.setCollapsed(console_at, true);
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(dev.panel.?.set.open(console_at) and !dev.panel.?.set.items[console_at].state.collapsed);
+    try std.testing.expect(dev.panel.?.prompt.isFocused());
+
     dev.panel_open = true;
     try dev.boundary(&ctx, 1.0 / 60.0);
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 180 } }));
-    dev.console_open = true;
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = 700, .y = 180 } }));
+    // With the shell open the backtick toggles the Console window: the first closes it, the second opens it focused.
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(!dev.panel.?.set.open(@intFromEnum(host.devtools.windows.Win.console)));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &grave }));
     try dev.boundary(&ctx, 1.0 / 60.0);
     try std.testing.expect(sdl.SDL_TextInputActive(ctx.window) and ctx.edit_keys);
     const Probe = struct {
@@ -160,8 +228,8 @@ test "devtools panel stages edits, allocates lazily and reuses the warm surface"
     dev.disablePanel(&ctx);
     try std.testing.expect(Probe.logged);
     try std.testing.expect(!sdl.SDL_TextInputActive(ctx.window) and !ctx.edit_keys);
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_move = .{ .position = .{ .x = 610, .y = 180 } } }));
-    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 610, .y = 180 } } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_move = .{ .position = .{ .x = 710, .y = 180 } } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 710, .y = 180 } } }));
     try std.testing.expect(!try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 180 } }));
 }
 
@@ -240,7 +308,7 @@ test "devtools panel searches, collapses and scrolls 600 rows without warm alloc
     const section = panel.controls.propRowNode(panel.grid, 0).?;
     const expander = panel.screen.runtime.findFrom(section, "Expander").?;
     const rect = (try panel.screen.read(expander)).rect;
-    const point: host.input.Vec2 = .{ .x = 440 + rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+    const point: host.input.Vec2 = .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
     try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = point }));
     try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = point } }));
     try dev.boundary(&ctx, dt);

@@ -1718,6 +1718,120 @@ test "motion fog shades opposite walls of a stamped crater in the sun direction"
     }
 }
 
+test "motion fog on a coarse field shades its crater walls without texel steps" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    // 37.5 cm texels, wider than the 10 cm slope step: the step grows to one texel, or each bilinear cell shades flat.
+    var field = try sim_field.Field.init(a, &rig.drawer, .{ .size = 12, .resolution = 32, .params = .denseBank() });
+    defer {
+        rig.drawer.wait() catch {};
+        field.deinit();
+    }
+    for (0..24) |_| {
+        field.begin(.{ 0, 0 }, 1.0 / 60.0);
+        field.disc(.{ .center = .{ 0, 0 }, .radius = 1.6, .softness = 0.65 });
+        _ = try rig.drawer.render(rig.target, .{ .layers = &.{field.layer()} });
+    }
+    var cam = g3.Camera.ortho(4, 1, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 8, 0), Vec3.zero, Vec3.init(0, 0, -1));
+    var fog = solidFog();
+    fog.hill_scale = 0.001;
+    fog.coverage_cutoff = 0;
+    fog.coverage_scale = 0.001;
+    fog.lighting = 1;
+    fog.shadows = false;
+    fog.carve_density_power = 1;
+    fog.resolution = 256;
+    fog.field = .{ .texture = field.texture(), .rect = field.rect() };
+    var scene = floorScene(cam, &list, fog);
+    scene.lighting.sun = .{ .direction = .{ 0.95, -0.31, 0 }, .color = .{ 1, 1, 1 }, .intensity = 1 };
+    const from_low = try shoot(rig, scene);
+    scene.lighting.sun.?.direction[0] = -0.95;
+    const from_high = try shoot(rig, scene);
+    // The sun-facing lift of each column of the left wall (eight rows): it ramps over the wall, with no jump at a texel edge
+    // (a 10 cm step gave flat runs and jumps of 152).
+    var peak: i64 = 0;
+    var jump: i64 = 0;
+    var previous = lift(&from_high, &from_low, 0, 60, 1, 68);
+    for (1..64) |x| {
+        const column = lift(&from_high, &from_low, x, 60, x + 1, 68);
+        peak = @max(peak, column);
+        jump = @max(jump, @as(i64, @intCast(@abs(column - previous))));
+        previous = column;
+    }
+    std.debug.print("coarse field wall: peak lift {d}, largest column jump {d} (eight rows)\n", .{ peak, jump });
+    try testing.expect(peak > 300);
+    try testing.expect(jump < 80);
+}
+
+test "motion fog shades the analytic carver and disc-edge slopes in the sun direction" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var flat = solidFog();
+    flat.hill_scale = 0.001;
+    flat.coverage_cutoff = 0;
+    flat.coverage_scale = 0.001;
+    flat.lighting = 1;
+    flat.shadows = false;
+    // Thinning by carvers turns on the motion variant without a field, so the slopes come from the analytic paths alone.
+    flat.carve_density_power = 1;
+    // One static carver in the middle (the strongest carver's smoothstep in `ground-fog.glsl`): its wall rises away from the centre.
+    var carver = flat;
+    carver.carvers[0] = .{ .x = 0, .z = 0, .radius = 3, .strength = 1 };
+    carver.carver_count = 1;
+    // The disc's soft edge, a ring from `radius - edge_softness` to `radius` that falls away from the centre; the carver is out of view.
+    // The view is 8 m wide, so the ring covers pixels 16 to 40 from each side.
+    var disc = flat;
+    disc.carvers[0] = .{ .x = 50, .z = 50, .radius = 1, .strength = 1 };
+    disc.carver_count = 1;
+    disc.radius = 3;
+    disc.edge_softness = 1.5;
+    const Case = struct { name: []const u8, fog: Fog, view: f32, rises_outward: bool };
+    const cases = [_]Case{
+        .{ .name = "carver", .fog = carver, .view = 4, .rises_outward = true },
+        .{ .name = "disc edge", .fog = disc, .view = 8, .rises_outward = false },
+    };
+    for (cases) |case| for ([_]u16{ 256, 128 }) |resolution| {
+        var cam = g3.Camera.ortho(case.view, 1, 0.1, 100, .metal);
+        cam.lookAt(Vec3.init(0, 8, 0), Vec3.zero, Vec3.init(0, 0, -1));
+        var fog = case.fog;
+        fog.resolution = resolution;
+        for ([_]bool{ true, false }) |along_x| {
+            const axis: usize = if (along_x) 0 else 2;
+            var scene = floorScene(cam, &list, fog);
+            scene.lighting.sun = .{ .direction = .{ 0, -0.31, 0 }, .color = .{ 1, 1, 1 }, .intensity = 1 };
+            scene.lighting.sun.?.direction[axis] = 0.95;
+            const from_low = try shoot(rig, scene);
+            scene.lighting.sun.?.direction[axis] = -0.95;
+            const from_high = try shoot(rig, scene);
+
+            // Each wall is lit more by the sun it faces; reversing the sun cancels opacity, so only the slope's shading is left.
+            const near: *const Shot = if (case.rises_outward) &from_high else &from_low;
+            const far: *const Shot = if (case.rises_outward) &from_low else &from_high;
+            const a0 = 24;
+            const a1 = 34;
+            const b0 = 59;
+            const b1 = 69;
+            const pixels = (a1 - a0) * (b1 - b0);
+            const low = if (along_x) lift(near, far, a0, b0, a1, b1) else lift(near, far, b0, a0, b1, a1);
+            const high = if (along_x)
+                lift(far, near, size - a1, b0, size - a0, b1)
+            else
+                lift(far, near, b0, size - a1, b1, size - a0);
+            std.debug.print("{s} ({d} quads, {s}): sun-facing lift (green levels) {d:.1}, {d:.1}\n", .{
+                case.name, resolution, if (along_x) "X" else "Z", @as(f64, @floatFromInt(low)) / pixels, @as(f64, @floatFromInt(high)) / pixels,
+            });
+            try testing.expect(low > 12 * pixels and high > 12 * pixels);
+        }
+    };
+}
+
 test "dense bank changes shape in place over one second and travels with wind" {
     const rig = try Rig.init(testing.allocator);
     defer rig.deinit(testing.allocator);

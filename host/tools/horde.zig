@@ -15,6 +15,9 @@ const cpuTime = common.cpuTime;
 const ensureParent = common.ensureParent;
 const finishEncoder = common.finishEncoder;
 
+/// Engine and game `std.log` lines also reach the dev tools console.
+pub const std_options: std.Options = .{ .logFn = host.agent.logFn };
+
 // The pack is baked by `gk-asset-bake` from the `horde.sprites` folder; its blob and pages are slices of this copy.
 const pack_file = @embedFile("horde_pack");
 const pack_bytes: [pack_file.len]u8 align(gk_assets.alignment) = pack_file.*;
@@ -144,6 +147,8 @@ const Options = struct {
     seconds: f32 = 10,
     seconds_explicit: bool = false,
     devtools_check: bool = false,
+    /// `--devtools-shots WxH`: the dev tools screenshot script at that window size, into `artifacts/devui`.
+    devtools_shots: ?[2]c_int = null,
     devtools_prof: if (host.devtools.enabled) []const u8 else void = if (host.devtools.enabled) "zig-out/bin/gk-prof" else {},
     tune_file: if (host.devtools.enabled) ?[]const u8 else void = if (host.devtools.enabled) null else {},
 
@@ -156,6 +161,14 @@ const Options = struct {
                 o.action = .check;
             } else if (std.mem.eql(u8, arg, "--devtools")) {
                 o.devtools_check = true;
+            } else if (std.mem.eql(u8, arg, "--devtools-shots")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                const size = std.mem.span(args[i]);
+                const x = std.mem.indexOfScalar(u8, size, 'x') orelse return error.InvalidArguments;
+                o.devtools_check = true;
+                o.action = .check;
+                o.devtools_shots = .{ try std.fmt.parseInt(c_int, size[0..x], 10), try std.fmt.parseInt(c_int, size[x + 1 ..], 10) };
             } else if (host.devtools.enabled and std.mem.eql(u8, arg, "--devtools-prof")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
@@ -871,9 +884,8 @@ const Demo = struct {
     }
 
     fn renderWindow(d: *Demo, ctx: *host.app.Context, dev: *host.devtools.Dev) !gpu.Stats {
-        var play_metrics = ctx.metrics;
-        if (host.devtools.enabled and window_opts.devtools_check)
-            play_metrics.pixels[0] -= @min(520, play_metrics.pixels[0] * 0.75);
+        // The dev shell draws over the game, which never resizes.
+        const play_metrics = ctx.metrics;
         const pixels = play_metrics.pixels;
         const scale = @min(pixels[0] / arena_w, pixels[1] / arena_h);
         const view: View = .{
@@ -1257,13 +1269,17 @@ const Window = struct {
     dev: host.devtools.Dev = .{},
     tuning: if (host.devtools.enabled) HordeTuning else void = if (host.devtools.enabled) .{} else {},
     touched: bool = false,
+    presses: u32 = 0,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
         w.* = .{};
         w.demo = try Demo.init(ctx.gpa, window_init.io, ctx.device, window_opts.count, window_opts.mode, true, true);
         errdefer w.demo.deinit();
         if (host.devtools.enabled) {
-            if (window_opts.devtools_check and !sdl.SDL_SetWindowSize(ctx.window, 960, 640)) return error.DevtoolsWindowSize;
+            if (window_opts.devtools_check) {
+                const size = window_opts.devtools_shots orelse .{ 960, 640 };
+                if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) return error.DevtoolsWindowSize;
+            }
             try w.dev.init(ctx.gpa, .{});
             errdefer if (ctx.dev == null) w.dev.deinit();
             try host.tune.register(&w.dev, "horde", &w.tuning);
@@ -1272,6 +1288,15 @@ const Window = struct {
                 try w.dev.command("dt1.expect_speed", expectSpeed, w, .{});
                 try w.dev.command("dt1.expect_count", expectCount, w, .{});
                 try w.dev.command("dt1.expect_surface", expectSurface, w, .{});
+                try w.dev.command("dt1.window", windowAction, w, .{});
+                try w.dev.command("dt1.expect_open", expectOpen, w, .{});
+                try w.dev.command("dt1.expect_collapsed", expectCollapsed, w, .{});
+                try w.dev.command("dt1.expect_rect", expectRect, w, .{});
+                try w.dev.command("dt1.opacity", setOpacity, w, .{});
+                try w.dev.command("dt1.expect_presses", expectPresses, w, .{});
+                try w.dev.command("dt1.expect_focus", expectFocus, w, .{});
+                try w.dev.command("dt1.fill_log", fillLog, w, .{});
+                try w.dev.command("dt1.allocs", measureAllocs, w, .{});
                 try w.dev.command("dt1.replace_overrides", replaceOverrides, w, .{});
                 if (host.profiler.enabled) {
                     try w.dev.command("dt1.expect_profile", expectProfile, w, .{});
@@ -1304,6 +1329,117 @@ const Window = struct {
         const dev = &w.dev;
         if (dev.panel_open != panel or dev.console_open != console or dev.visible() != (panel or console))
             return error.UnexpectedSurface;
+    }
+
+    /// Whether any shell field holds keyboard focus: a closed window or a press on the game must clear it.
+    fn expectFocus(w: *Window, on: bool) !void {
+        const panel = w.dev.panel orelse return error.MissingPanel;
+        const focused = panel.search.isFocused() or panel.edit.isFocused() or panel.controls.focused() != null;
+        if (focused != on) return error.UnexpectedFocus;
+    }
+
+    fn windowIndex(w: *Window, name: []const u8) !struct { *@TypeOf(w.dev.panel.?.set), usize } {
+        const panel = w.dev.panel orelse return error.MissingPanel;
+        return .{ &panel.set, panel.set.index(name) orelse return error.UnknownWindow };
+    }
+
+    /// `name` is tunables, profiler, world or console; `action` is open, close, collapse or expand.
+    fn windowAction(w: *Window, name: []const u8, action: []const u8) !void {
+        const set, const i = try windowIndex(w, name);
+        if (std.mem.eql(u8, action, "open")) {
+            set.show(i);
+        } else if (std.mem.eql(u8, action, "close")) {
+            set.hide(i);
+        } else if (std.mem.eql(u8, action, "collapse")) {
+            set.setCollapsed(i, true);
+        } else if (std.mem.eql(u8, action, "expand")) {
+            set.setCollapsed(i, false);
+        } else return error.UnknownAction;
+    }
+
+    fn expectOpen(w: *Window, name: []const u8, on: bool) !void {
+        const set, const i = try windowIndex(w, name);
+        if (set.open(i) != on) return error.UnexpectedWindowOpen;
+    }
+
+    fn expectCollapsed(w: *Window, name: []const u8, on: bool) !void {
+        const set, const i = try windowIndex(w, name);
+        if (set.items[i].state.collapsed != on) return error.UnexpectedWindowCollapse;
+    }
+
+    /// The window's stored rectangle, within a pixel and a half; an open window's frame node must be drawn there too.
+    fn expectRect(w: *Window, name: []const u8, x: f32, y: f32, width: f32, height: f32) !void {
+        const set, const i = try windowIndex(w, name);
+        const r = set.items[i].state.rect;
+        const tolerance = 1.5;
+        if (@abs(r.x - x) > tolerance or @abs(r.y - y) > tolerance or @abs(r.w - width) > tolerance or @abs(r.h - height) > tolerance) {
+            std.debug.print("window {s} is at {d} {d} {d} {d}, expected {d} {d} {d} {d}\n", .{ name, r.x, r.y, r.w, r.h, x, y, width, height });
+            return error.UnexpectedWindowRect;
+        }
+        if (!set.open(i)) return;
+        const panel = w.dev.panel.?;
+        const shown = set.shown(i);
+        const node = (try panel.screen.read(set.items[i].binding.?.frame)).rect;
+        if (@abs(node.x - shown.x) > tolerance or @abs(node.y - shown.y) > tolerance or @abs(node.w - shown.w) > tolerance or @abs(node.h - shown.h) > tolerance) {
+            std.debug.print("window {s} is drawn at {d} {d} {d} {d}, its state is {d} {d} {d} {d}\n", .{ name, node.x, node.y, node.w, node.h, shown.x, shown.y, shown.w, shown.h });
+            return error.UnexpectedWindowNodeRect;
+        }
+    }
+
+    fn setOpacity(w: *Window, name: []const u8, opacity: f32) !void {
+        const set, const i = try windowIndex(w, name);
+        set.setOpacity(i, opacity);
+    }
+
+    /// Presses that reached the game: one outside every window and strip, none through a window.
+    fn expectPresses(w: *Window, n: u32) !void {
+        if (w.presses != n) {
+            std.debug.print("{d} presses reached the game, expected {d}\n", .{ w.presses, n });
+            return error.UnexpectedPresses;
+        }
+    }
+
+    /// Mixed severities and categories over a few seconds, for the console screenshots.
+    fn fillLog(w: *Window) !void {
+        const ring = &w.dev.commands.ring;
+        const Line = struct { ms: u64, severity: host.devtools.logs.Severity, category: host.devtools.logs.Category, text: []const u8 };
+        const lines = [_]Line{
+            .{ .ms = 1204, .severity = .info, .category = .engine, .text = "Pipeline cache warmed in 38 ms" },
+            .{ .ms = 1390, .severity = .info, .category = .game, .text = "Level 3 loaded: 240 enemies" },
+            .{ .ms = 2875, .severity = .info, .category = .agent, .text = "gk-ctl connected from 127.0.0.1" },
+            .{ .ms = 3410, .severity = .warn, .category = .tune, .text = "horde.speed: clamped to 2" },
+            .{ .ms = 4960, .severity = .info, .category = .build, .text = "build 41 ok in 2.3 s" },
+            .{ .ms = 5122, .severity = .warn, .category = .engine, .text = "texture atlas 87% full" },
+            .{ .ms = 6031, .severity = .warn, .category = .game, .text = "enemy spawn delayed: arena full" },
+            .{ .ms = 6200, .severity = .warn, .category = .game, .text = "enemy spawn delayed: arena full" },
+            .{ .ms = 6407, .severity = .warn, .category = .game, .text = "enemy spawn delayed: arena full" },
+            .{ .ms = 7340, .severity = .@"error", .category = .engine, .text = "audio device lost, retrying" },
+            .{ .ms = 7345, .severity = .@"error", .category = .build, .text = "src/waves.zig:42:13: error: expected type 'u32', found 'f32'" },
+            .{ .ms = 8812, .severity = .info, .category = .cmd, .text = "> give_xp 500" },
+            .{ .ms = 9650, .severity = .info, .category = .tune, .text = "bloom.intensity = 0.875" },
+        };
+        for (lines) |line| ring.pushAt(line.ms, line.severity, line.category, line.text);
+    }
+
+    var alloc_baseline: u64 = 0;
+
+    /// `closed` records the busiest frame's allocation count of the last 30 frames; `open` allows no more than that.
+    /// A non-zero closed count is the game's or the engine's own (the profiler counts every allocation on the frame),
+    /// so the check compares against it and reports it rather than demanding zero.
+    fn measureAllocs(_: *Window, mode: []const u8) !void {
+        if (!host.profiler.enabled) return error.ProfilerDisabled;
+        var most: u64 = 0;
+        for (0..30) |i| {
+            const sample = host.profiler.global.recent(@intCast(i)) orelse break;
+            most = @max(most, sample.allocs);
+        }
+        if (std.mem.eql(u8, mode, "closed")) {
+            alloc_baseline = most;
+        } else if (most > alloc_baseline) {
+            std.debug.print("allocs per frame with the UI open: {d}, closed: {d}\n", .{ most, alloc_baseline });
+            return error.UiAllocates;
+        }
+        std.debug.print("allocs per frame ({s}): {d}\n", .{ mode, most });
     }
 
     fn expectProfile(w: *Window) !void {
@@ -1345,6 +1481,7 @@ const Window = struct {
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
         switch (e) {
             .back => ctx.stop = true,
+            .pointer_down => w.presses += 1,
             .sdl => |ev| {
                 if (ev.type != sdl.SDL_EVENT_KEY_DOWN or ev.key.repeat) return;
                 if (ev.key.key == sdl.SDLK_ESCAPE) ctx.stop = true;
@@ -1391,6 +1528,34 @@ const Window = struct {
     }
 };
 
+/// `--devtools-shots WxH`: the shell and the console drawer at one window size, into `artifacts/devui`.
+fn devtoolsShots(init: std.process.Init, opts: Options, size: [2]c_int) !void {
+    const folder = "artifacts/devui";
+    const path = folder ++ "/overrides.json";
+    const script = folder ++ "/horde-shots.zon";
+    const dir = std.Io.Dir.cwd();
+    try dir.createDirPath(init.io, folder);
+    try dir.writeFile(init.io, .{ .sub_path = path, .data = "{}\n" });
+    dir.deleteFile(init.io, folder ++ "/devtools-windows.json") catch {};
+    var label: [24]u8 = undefined;
+    const text = try std.fmt.bufPrint(&label, "{d}x{d}", .{ size[0], size[1] });
+    const source = try std.mem.replaceOwned(u8, init.arena.allocator(), @embedFile("horde-devtools/shots.zon"), "@SIZE@", text);
+    try dir.writeFile(init.io, .{ .sub_path = script, .data = source });
+    const args = [_][:0]const u8{ "horde", "--tune-file", path, "--gk-script", script, "--gk-headless", "--gk-out", folder };
+    var pointers: [args.len:null][*c]u8 = undefined;
+    pointers[args.len] = null;
+    for (args, pointers[0..]) |arg, *ptr| ptr.* = @constCast(arg.ptr);
+    window_init = init;
+    window_opts = opts;
+    window_opts.count = 240;
+    window_opts.mode.post = true;
+    window_opts.mode.post_tier = .low;
+    window_opts.mode.lights = true;
+    window_opts.mode.lights_tier = .low;
+    if (host.app.Callbacks(Window).run(args.len, &pointers) != 0) return error.DevtoolsShotsFailed;
+    std.debug.print("horde devtools: shots written to {s}\n", .{folder});
+}
+
 fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
     if (!host.devtools.enabled) return error.DevtoolsDisabled;
     if (!host.profiler.enabled) return error.ProfilerDisabled;
@@ -1400,7 +1565,10 @@ fn devtoolsCheck(init: std.process.Init, opts: Options) !void {
     const dir = std.Io.Dir.cwd();
     try dir.createDirPath(init.io, folder);
     try dir.writeFile(init.io, .{ .sub_path = path, .data = "{\"horde.speed\":0.5}\n" });
+    // A layout saved by the last run (its dragged and folded windows) would move what the check taps.
+    dir.deleteFile(init.io, folder ++ "/devtools-windows.json") catch {};
     try dir.writeFile(init.io, .{ .sub_path = script, .data = @embedFile("horde-devtools/check.zon") });
+    if (opts.devtools_shots) |size| return devtoolsShots(init, opts, size);
     const args = [_][:0]const u8{ "horde", "--tune-file", path, "--gk-script", script, "--gk-headless", "--gk-out", folder };
     var pointers: [args.len:null][*c]u8 = undefined;
     pointers[args.len] = null;

@@ -5,3 +5,5 @@ pub const Options = host.devtools.Options;
 pub const enabled = host.devtools.enabled;
 pub const tune = host.tune;
 pub const console = host.console;
+pub const logs = host.devtools.logs;
+pub const BuildState = host.devtools.BuildState;

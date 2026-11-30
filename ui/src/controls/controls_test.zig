@@ -1094,4 +1094,5 @@ test {
     _ = @import("props_test.zig");
     _ = @import("editor_test.zig");
     _ = @import("tooltips_test.zig");
+    _ = @import("window_test.zig");
 }

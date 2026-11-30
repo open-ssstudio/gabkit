@@ -8,8 +8,13 @@ const draw = @import("gk_ui").draw;
 const timeline = @import("profile_timeline.zig");
 const data = @import("profile_capture.zig");
 const profile_writer = @import("profile_writer.zig");
+const hwc = @import("hw_counters.zig");
+const cache = @import("cache_topology.zig");
 
 pub const enabled = @import("host_options").profiler;
+/// Hardware counter access for tools and tests (status, info, topology).
+pub const hardware = @import("hw_counters.zig");
+pub const caches = @import("cache_topology.zig");
 /// Maximum configured frames kept (four seconds at 60 Hz).
 pub const ring_len = timeline.history_len;
 pub const Config = timeline.Config;
@@ -17,18 +22,76 @@ var config: Config = .{};
 /// Distinct scope names per frame; more are counted in `scopes_dropped` and not timed.
 pub const max_scopes = 24;
 
+/// The timeline zone around each blocking present call (the swapchain acquire and the presenting submit). The profiler
+/// panel and `gk-ctl profile top` label it a wait and exclude it from cost; `gk-prof summary` reports it as a wait.
+pub const present_wait_zone = data.present_wait_zone;
+
 pub fn nowNs() u64 {
     return sdl.SDL_GetTicksNS();
 }
 
-pub const ScopeTime = struct { name: []const u8 = "", ns: u64 = 0, calls: u32 = 0 };
+/// Per-scope totals for a frame. `hw` sums the hardware counter deltas of the `hw_calls` calls that were counted, and
+/// `hw_mask` holds the events complete in every one of those calls; `items` is what all the scope's calls declared with
+/// `Scoped.items` and `hw_items` what the counted calls declared, the denominator of the per-item hardware ratios.
+pub const ScopeTime = struct {
+    name: []const u8 = "",
+    ns: u64 = 0,
+    calls: u32 = 0,
+    hw_calls: u32 = 0,
+    items: u64 = 0,
+    hw_items: u64 = 0,
+    hw: hwc.Counts = hwc.no_counts,
+    hw_mask: u16 = 0,
+
+    inline fn add(s: *ScopeTime, ns: u64, counted: ?hwc.Delta, item_count: u64) void {
+        s.ns +|= ns;
+        s.calls +|= 1;
+        s.items +|= item_count;
+        if (counted) |c| {
+            s.hw_mask = if (s.hw_calls == 0) c.mask else s.hw_mask & c.mask;
+            s.hw_calls +|= 1;
+            s.hw_items +|= item_count;
+            for (&s.hw, c.counts) |*total, v| total.* +|= v;
+        }
+    }
+};
+
+/// A frame's hardware counter deltas for the frame thread. `valid` is false when the counters are unavailable.
+pub const Hw = struct {
+    valid: bool = false,
+    /// A counter group was multiplexed by the kernel and its counts are scaled estimates.
+    multiplexed: bool = false,
+    /// `hw_counters.Event` bits that were counted.
+    mask: u16 = 0,
+    counts: hwc.Counts = hwc.no_counts,
+
+    /// The count of `e`, or null when it was not counted completely.
+    pub fn count(h: Hw, e: hwc.Event) ?u64 {
+        return if (h.valid and h.mask & hwc.bit(e) != 0) h.counts[@intFromEnum(e)] else null;
+    }
+
+    pub fn ipc(h: Hw) ?f64 {
+        return if (h.has(.instructions, .cycles)) hwc.ipc(&h.counts) else null;
+    }
+
+    /// `miss` over `total` in percent, from the same PMUs, or null.
+    pub fn percent(h: Hw, miss: hwc.Event, total: hwc.Event) ?f64 {
+        return if (h.has(miss, total)) hwc.percent(&h.counts, miss, total) else null;
+    }
+
+    fn has(h: Hw, a: hwc.Event, b: hwc.Event) bool {
+        return h.valid and h.mask & (hwc.bit(a) | hwc.bit(b)) == hwc.bit(a) | hwc.bit(b);
+    }
+};
 
 /// What one frame cost. Times are nanoseconds. `gpu_ns` is an approximation, see `Profiler.gpu_sync`.
 pub const FrameStats = struct {
     index: u64 = 0,
-    /// Wall time from the previous frame's start to this one's: the delivered frame time.
+    /// Wall time from the previous frame's start to this one's: the delivered time of the previous frame (N-1), not of this
+    /// one. Frame N's own delivered time is `recent(N+1).frame_ns`, see `Profiler.deliveredNs`.
     frame_ns: u64 = 0,
-    /// The game's `tick`s and `frame` callbacks, which include the drawer's CPU work and its blocking waits.
+    /// CPU work: the game's `tick`s and `frame` callbacks, including the drawer's CPU work and its fence waits
+    /// (`fence_wait_ns`), minus `present_wait_ns`.
     cpu_ns: u64 = 0,
     ticks: u32 = 0,
     // The drawer's stages of the last present in the frame.
@@ -40,6 +103,10 @@ pub const FrameStats = struct {
     submit_ns: u64 = 0,
     /// Time the CPU blocked waiting for a frame's fence: when this is large the GPU is the bottleneck. Exact.
     fence_wait_ns: u64 = 0,
+    /// Time the drawer blocked in the swapchain acquire and in the submit that presents, until the display released a
+    /// frame (vsync, the compositor or GPU back-pressure). Idle time, not cost: `cpu_ns` excludes it, and for frame N
+    /// `frame_ns(N+1)` is about `cpu_ns(N) + present_wait_ns(N)` plus ~30 us of host loop. Zone `present_wait_zone`.
+    present_wait_ns: u64 = 0,
     /// Approximate GPU time of a frame: from its submit to the moment we saw its fence signalled, so at most one
     /// frame late (and including queueing and presentation). SDL GPU exposes no timestamp queries. Zero when no
     /// fence was seen this frame.
@@ -90,6 +157,7 @@ pub const FrameStats = struct {
     gpu_split: bool = false,
     start_ns: u64 = 0,
     has_timeline: bool = false,
+    hw: Hw = .{},
 };
 
 /// What the drawer reports for a present.
@@ -123,14 +191,24 @@ pub const Scoped = if (enabled) struct {
     span: timeline.Span = .{},
     legacy_name: ?[]const u8 = null,
     start: u64 = 0,
+    hw: hwc.Slot = .{},
+    item_count: u64 = 0,
+
+    /// Declares how many items this scope processed (cumulative over calls of the same scope name); the profiler
+    /// reports counter deltas per item. Needs `var s = scope(...)`.
+    pub inline fn items(s: *Scoped, n: u64) void {
+        s.item_count +|= n;
+    }
 
     pub inline fn end(s: Scoped) void {
         const elapsed = timeline.endSpan(s.span);
         if (s.legacy_name) |name| {
-            if (timeline.mainActive()) global.addScope(name, s.span.labelId(), elapsed orelse timeline.nowNs() -| s.start);
+            const counted = hwc.scopeEnd(s.hw);
+            if (timeline.mainActive()) global.addScope(name, s.span.labelId(), elapsed orelse timeline.nowNs() -| s.start, counted, s.item_count);
         }
     }
 } else struct {
+    pub inline fn items(_: *Scoped, _: u64) void {}
     pub inline fn end(_: Scoped) void {}
 };
 
@@ -138,10 +216,12 @@ pub const Scoped = if (enabled) struct {
 pub inline fn scope(name: []const u8) Scoped {
     if (!enabled) return .{};
     const span = timeline.begin(name);
+    const main = timeline.mainThread();
     return .{
         .span = span,
-        .legacy_name = if (timeline.mainThread()) name else null,
+        .legacy_name = if (main) name else null,
         .start = if (span.valid()) span.start_ns else timeline.nowNs(),
+        .hw = if (main and timeline.mainActive()) hwc.scopeBegin() else .{},
     };
 }
 
@@ -178,6 +258,7 @@ pub fn init(options: Config) !void {
     errdefer if (new_overlay) |state| std.heap.page_allocator.destroy(state);
     try timeline.prepareMainWith(options);
     if (new_overlay) |state| overlay_state = state;
+    hwc.open();
     std.heap.page_allocator.free(global.ring);
     global = .{ .ring = ring, .overlay = global.overlay, .gpu_sync = global.gpu_sync, .gpu_split = global.gpu_split };
     config = options;
@@ -191,11 +272,13 @@ pub fn deinit() void {
     if (overlay_state) |state| std.heap.page_allocator.destroy(state);
     overlay_state = null;
     timeline.deinitMain();
+    hwc.close();
     config = .{};
 }
 
 pub fn prepareMainThread() void {
     if (!enabled) return;
+    hwc.open();
     timeline.prepareMain();
     if (overlay_state == null) overlay_state = createOverlay() catch null;
     if (global.ring.len == 0) {
@@ -224,11 +307,30 @@ pub inline fn plot(name: []const u8, value: anytype) void {
     if (std.math.isFinite(number)) timeline.point(name, .plot, number);
 }
 
+/// Why the hardware counters are off, for messages; empty while they work.
+pub fn hardwareReason() []const u8 {
+    return if (enabled) hwc.reason() else "profiler not compiled in";
+}
+
+var regions: if (enabled) cache.Regions else void = if (enabled) .{} else {};
+
+/// Reports the size of a named memory region (a table, a pool, a texture set) so the overlay and `gk-ctl profile` can
+/// say which CPU cache level it fits in. Frame thread only, each frame or when the size changes (a call from another
+/// thread is ignored, and asserts in Debug); `name` must live for the process. Up to 32 regions; further new names are
+/// ignored. No allocation.
+pub inline fn memoryRegion(name: []const u8, bytes: u64) void {
+    if (!enabled) return;
+    const main = timeline.mainThread();
+    std.debug.assert(main);
+    if (main) _ = regions.set(name, bytes);
+}
+
 pub const Metric = enum {
     frame_ms,
     cpu_ms,
     gpu_ms,
     fence_wait_ms,
+    present_wait_ms,
     setup_ms,
     prepare_ms,
     staging_ms,
@@ -261,6 +363,19 @@ pub const Metric = enum {
     alloc_bytes,
     frees,
     free_bytes,
+    cycles,
+    instructions,
+    ipc,
+    branches,
+    branch_miss,
+    branch_miss_pct,
+    l1d_loads,
+    l1d_miss,
+    l1d_miss_pct,
+    llc_ref,
+    llc_miss,
+    llc_miss_pct,
+    dtlb_miss,
 };
 
 pub const Agg = enum { last, avg, max, p95 };
@@ -310,7 +425,53 @@ pub fn metricValue(f: *const FrameStats, name: []const u8) ?f64 {
     return readMetric(f, name) catch null;
 }
 
-fn readMetric(f: *const FrameStats, name: []const u8) error{ UnknownMetric, DataDropped }!f64 {
+const MetricError = error{ UnknownMetric, DataDropped, Unavailable };
+
+/// Hardware counter metrics need the events they derive from; a frame without them is unavailable, never zero.
+fn hwMetric(f: *const FrameStats, metric: Metric) MetricError!f64 {
+    const E = hwc.Event;
+    const need: u16 = switch (metric) {
+        .cycles => hwc.bit(.cycles),
+        .instructions => hwc.bit(.instructions),
+        .ipc => hwc.bit(.cycles) | hwc.bit(.instructions),
+        .branches => hwc.bit(.branches),
+        .branch_miss => hwc.bit(.branch_misses),
+        .branch_miss_pct => hwc.bit(.branches) | hwc.bit(.branch_misses),
+        .l1d_loads => hwc.bit(.l1d_loads),
+        .l1d_miss => hwc.bit(.l1d_miss),
+        .l1d_miss_pct => hwc.bit(.l1d_loads) | hwc.bit(.l1d_miss),
+        .llc_ref => hwc.bit(.llc_ref),
+        .llc_miss => hwc.bit(.llc_miss),
+        .llc_miss_pct => hwc.bit(.llc_ref) | hwc.bit(.llc_miss),
+        .dtlb_miss => hwc.bit(.dtlb_miss),
+        else => unreachable,
+    };
+    if (!f.hw.valid or f.hw.mask & need != need) return error.Unavailable;
+    const c = &f.hw.counts;
+    const at = struct {
+        fn get(counts: *const hwc.Counts, e: E) f64 {
+            return @floatFromInt(counts[@intFromEnum(e)]);
+        }
+    }.get;
+    return switch (metric) {
+        .cycles => at(c, .cycles),
+        .instructions => at(c, .instructions),
+        .ipc => hwc.ipc(c),
+        .branches => at(c, .branches),
+        .branch_miss => at(c, .branch_misses),
+        .branch_miss_pct => hwc.percent(c, .branch_misses, .branches),
+        .l1d_loads => at(c, .l1d_loads),
+        .l1d_miss => at(c, .l1d_miss),
+        .l1d_miss_pct => hwc.percent(c, .l1d_miss, .l1d_loads),
+        .llc_ref => at(c, .llc_ref),
+        .llc_miss => at(c, .llc_miss),
+        .llc_miss_pct => hwc.percent(c, .llc_miss, .llc_ref),
+        .dtlb_miss => at(c, .dtlb_miss),
+        else => unreachable,
+    };
+}
+
+fn readMetric(f: *const FrameStats, name: []const u8) MetricError!f64 {
     if (std.mem.startsWith(u8, name, "scope:")) {
         const want = name["scope:".len..];
         _ = timeline.findName(want) orelse return error.UnknownMetric;
@@ -344,6 +505,7 @@ fn readMetric(f: *const FrameStats, name: []const u8) error{ UnknownMetric, Data
         .cpu_ms => ms(f.cpu_ns),
         .gpu_ms => ms(f.gpu_ns),
         .fence_wait_ms => ms(f.fence_wait_ns),
+        .present_wait_ms => ms(f.present_wait_ns),
         .setup_ms => ms(f.setup_ns),
         .prepare_ms => ms(f.prepare_ns),
         .staging_ms => ms(f.staging_ns),
@@ -376,6 +538,7 @@ fn readMetric(f: *const FrameStats, name: []const u8) error{ UnknownMetric, Data
         .alloc_bytes => @floatFromInt(f.alloc_bytes),
         .frees => @floatFromInt(f.frees),
         .free_bytes => @floatFromInt(f.free_bytes),
+        .cycles, .instructions, .ipc, .branches, .branch_miss, .branch_miss_pct, .l1d_loads, .l1d_miss, .l1d_miss_pct, .llc_ref, .llc_miss, .llc_miss_pct, .dtlb_miss => hwMetric(f, metric),
     };
 }
 
@@ -424,8 +587,10 @@ pub const Profiler = struct {
         p.frame_start = now;
         p.base = dev.counters;
         if (p == &global) {
+            hwc.open();
             timeline.beginMain();
             @memset(&p.scope_slots, 0);
+            hwc.frameBegin();
         }
         p.in_frame = true;
     }
@@ -485,7 +650,8 @@ pub const Profiler = struct {
         const now = dev.counters;
         const f = &p.cur;
         const end_ns = timeline.nowNs();
-        f.cpu_ns = end_ns -| p.frame_start;
+        f.present_wait_ns = now.present_wait_ns - p.base.present_wait_ns;
+        f.cpu_ns = (end_ns -| p.frame_start) -| f.present_wait_ns;
         f.gpu_sync = p.gpu_sync;
         f.gpu_split = p.gpu_sync and p.gpu_split;
         f.textures_created = @intCast(now.textures_created - p.base.textures_created);
@@ -497,6 +663,7 @@ pub const Profiler = struct {
         const samples = now.gpu_samples - p.base.gpu_samples;
         if (samples != 0) f.gpu_ns = (now.gpu_latency_ns - p.base.gpu_latency_ns) / samples;
         if (p == &global) {
+            if (hwc.frameEnd()) |d| f.hw = .{ .valid = true, .multiplexed = hwc.info().multiplexed, .mask = d.mask, .counts = d.counts };
             timeline.endMain();
             const frame = timeline.collect(p.frame_start, end_ns);
             f.allocs = frame.memory.allocs;
@@ -514,14 +681,12 @@ pub const Profiler = struct {
         if (p == &global) capture.armReserved(config);
     }
 
-    inline fn addScope(p: *Profiler, name: []const u8, id: ?u16, ns: u64) void {
+    inline fn addScope(p: *Profiler, name: []const u8, id: ?u16, ns: u64, counted: ?hwc.Delta, items: u64) void {
         const f = &p.cur;
         if (id) |interned| {
             const slot = &p.scope_slots[interned];
             if (slot.* != 0) {
-                const s = &f.scopes[slot.* - 1];
-                s.ns +|= ns;
-                s.calls +|= 1;
+                f.scopes[slot.* - 1].add(ns, counted, items);
                 return;
             }
             if (f.scope_count < max_scopes) slot.* = f.scope_count + 1;
@@ -529,8 +694,7 @@ pub const Profiler = struct {
             // A rejected timeline label can still feed an existing flat budget.
             for (f.scopes[0..f.scope_count]) |*s| {
                 if (std.mem.eql(u8, s.name, name)) {
-                    s.ns +|= ns;
-                    s.calls +|= 1;
+                    s.add(ns, counted, items);
                     return;
                 }
             }
@@ -539,7 +703,8 @@ pub const Profiler = struct {
             f.scopes_dropped += 1;
             return;
         }
-        f.scopes[f.scope_count] = .{ .name = name, .ns = ns, .calls = 1 };
+        f.scopes[f.scope_count] = .{ .name = name };
+        f.scopes[f.scope_count].add(ns, counted, items);
         f.scope_count += 1;
     }
 
@@ -555,12 +720,19 @@ pub const Profiler = struct {
         return &p.ring[(p.finished - 1 - i) % p.ring.len];
     }
 
+    /// The delivered time of the `i`th newest frame: the next frame's `frame_ns`, since `frame_ns` measures the frame before
+    /// it. The newest frame has no next one yet, so it reports its callback span (`cpu_ns + present_wait_ns`).
+    pub fn deliveredNs(p: *const Profiler, i: usize) u64 {
+        const f = p.recent(i).?;
+        return if (i > 0) p.recent(i - 1).?.frame_ns else f.cpu_ns +| f.present_wait_ns;
+    }
+
     /// `agg` of `metric` over the newest `frames` finished frames, or null when unavailable.
     pub fn aggregate(p: *const Profiler, metric: []const u8, agg: Agg, frames: usize) ?f64 {
         return p.measure(metric, agg, frames) catch null;
     }
 
-    pub fn measure(p: *const Profiler, metric: []const u8, agg: Agg, frames: usize) error{ NoFrames, UnknownMetric, DataDropped }!f64 {
+    pub fn measure(p: *const Profiler, metric: []const u8, agg: Agg, frames: usize) error{ NoFrames, UnknownMetric, DataDropped, Unavailable }!f64 {
         if (!enabled) return error.NoFrames;
         const n = @min(if (agg == .last) 1 else @max(frames, 1), p.count());
         if (n == 0) return error.NoFrames;
@@ -594,7 +766,7 @@ pub const Profiler = struct {
         while (i > 0) {
             i -= 1;
             const f = p.recent(i).?;
-            try w.print("{s}{{\"i\":{d},\"frame_ms\":{d:.3},\"cpu_ms\":{d:.3},\"gpu_ms\":{d:.3},\"fence_wait_ms\":{d:.3},\"ticks\":{d}," ++
+            try w.print("{s}{{\"i\":{d},\"frame_ms\":{d:.3},\"cpu_ms\":{d:.3},\"gpu_ms\":{d:.3},\"fence_wait_ms\":{d:.3},\"present_wait_ms\":{d:.3},\"ticks\":{d}," ++
                 "\"stages_ms\":{{\"setup\":{d:.3},\"prepare\":{d:.3},\"staging\":{d:.3},\"acquire\":{d:.3},\"encode\":{d:.3},\"submit\":{d:.3}}}," ++
                 "\"draws\":{d},\"vertices\":{d},\"quads\":{d},\"instances\":{d},\"uploads\":{d},\"upload_bytes\":{d}," ++
                 "\"textures_created\":{d},\"texture_bytes_created\":{d},\"texture_bytes_resident\":{d},\"atlas_pages\":{d},\"material_switches\":{d},\"post_passes\":{d},\"light_passes\":{d},\"lights\":{d},\"lights_dropped\":{d}", .{
@@ -604,6 +776,7 @@ pub const Profiler = struct {
                 ms(f.cpu_ns),
                 ms(f.gpu_ns),
                 ms(f.fence_wait_ns),
+                ms(f.present_wait_ns),
                 f.ticks,
                 ms(f.setup_ns),
                 ms(f.prepare_ns),
@@ -638,6 +811,14 @@ pub const Profiler = struct {
             try w.print(",\"allocs\":{d},\"alloc_bytes\":{d},\"frees\":{d},\"free_bytes\":{d},\"alloc_violation\":{},\"zones_dropped\":{d}", .{
                 f.allocs, f.alloc_bytes, f.frees, f.free_bytes, f.alloc_violation, f.zones_dropped,
             });
+            if (f.hw.valid) {
+                try w.writeAll(",\"hw\":[");
+                for (f.hw.counts, 0..) |v, k| {
+                    if (k != 0) try w.writeByte(',');
+                    if (f.hw.mask & (@as(u16, 1) << @as(u4, @intCast(k))) != 0) try w.print("{d}", .{v}) else try w.writeAll("null");
+                }
+                try w.writeByte(']');
+            }
             if (f.scope_count != 0) {
                 try w.writeAll(",\"scopes_ms\":{");
                 for (f.scopes[0..f.scope_count], 0..) |s, k| {
@@ -651,7 +832,7 @@ pub const Profiler = struct {
             try w.writeByte('}');
         }
         try w.writeAll("],\"summary\":{");
-        for ([_][]const u8{ "frame_ms", "cpu_ms", "gpu_ms", "allocs", "alloc_bytes" }, 0..) |name, k| {
+        for ([_][]const u8{ "frame_ms", "cpu_ms", "present_wait_ms", "gpu_ms", "allocs", "alloc_bytes" }, 0..) |name, k| {
             try w.print("{s}\"{s}\":{{\"avg\":{d:.3},\"p95\":{d:.3},\"max\":{d:.3}}}", .{
                 if (k == 0) "" else ",",
                 name,
@@ -671,7 +852,8 @@ pub const Profiler = struct {
                 try w.print(":{d}", .{event.value});
             }
         };
-        try w.writeByte('}');
+        try w.writeAll("},\"hw\":");
+        try writeHw(w, p, @min(take, 30));
     }
 };
 
@@ -702,6 +884,7 @@ const font_rows = blk: {
     table['+'] = .{ 0, 2, 7, 2, 0 };
     table['-'] = .{ 0, 0, 7, 0, 0 };
     table['~'] = .{ 0, 3, 6, 0, 0 };
+    table['%'] = .{ 5, 1, 2, 4, 5 };
     break :blk table;
 };
 
@@ -722,7 +905,7 @@ pub const Overlay = struct {
     }
 
     /// Draws `text` with its top-left at (x, y); a font pixel is `scale` target pixels. Returns the width drawn.
-    fn text(o: *Overlay, x: f32, y: f32, scale: f32, text_bytes: []const u8, color: draw.Color) f32 {
+    pub fn text(o: *Overlay, x: f32, y: f32, scale: f32, text_bytes: []const u8, color: draw.Color) f32 {
         var cx = x;
         for (text_bytes) |byte| {
             const rows = font_rows[byte & 127];
@@ -756,7 +939,9 @@ pub const Overlay = struct {
         const width = 4 * 38 * scale + 2 * pad;
         const graph_h = 14 * scale;
         const scope_lines: usize = if (p.recent(0)) |f| @min(f.scope_count, 4) else 0;
-        const height = pad * 2 + graph_h + line * @as(f32, @floatFromInt(5 + scope_lines)) + scale;
+        const region_lines: usize = @min(regions.len, 3);
+        const hw_lines: usize = if (hwc.status() == .open) 2 else 1;
+        const height = pad * 2 + graph_h + line * @as(f32, @floatFromInt(5 + scope_lines + hw_lines + region_lines)) + scale;
         o.rect(x, y, width, height, .{ .r = 8, .g = 12, .b = 18, .a = 200 });
         // Graph, oldest left.
         const gx = x + pad;
@@ -766,8 +951,7 @@ pub const Overlay = struct {
         var i = n;
         while (i > 0) {
             i -= 1;
-            const f = p.recent(i).?;
-            const v = ms(f.frame_ns);
+            const v = ms(p.deliveredNs(i));
             const h: f32 = @floatCast(@min(v / 33.3, 1) * graph_h);
             const color: draw.Color = if (v <= 16.7) .{ .r = 80, .g = 200, .b = 110, .a = 255 } else if (v <= 33.3) .{ .r = 230, .g = 190, .b = 60, .a = 255 } else .{ .r = 230, .g = 80, .b = 70, .a = 255 };
             o.rect(gx + @as(f32, @floatFromInt(n - 1 - i)) * bar, gy + graph_h - h, bar, h, color);
@@ -779,13 +963,36 @@ pub const Overlay = struct {
         const frame_avg = p.aggregate("frame_ms", .avg, window) orelse 0;
         const last = p.recent(0) orelse &FrameStats{};
         o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "FRAME {d:.1} MS  {d:.0} FPS", .{ frame_avg, if (frame_avg > 0) 1000 / frame_avg else 0 }) catch "");
-        o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "CPU {d:.1}  GPU~ {d:.1}  WAIT {d:.1}", .{ ms(last.cpu_ns), ms(last.gpu_ns), ms(last.fence_wait_ns) }) catch "");
+        o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "WORK {d:.1} WAIT {d:.1} GPU~ {d:.1} FEN {d:.1}", .{ ms(last.cpu_ns), ms(last.present_wait_ns), ms(last.gpu_ns), ms(last.fence_wait_ns) }) catch "");
         o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "DRAWS {d}  VERT {d}  INST {d}", .{ last.draws, last.vertices, last.instances }) catch "");
         var up: [16]u8 = undefined;
         var res: [16]u8 = undefined;
         var made: [16]u8 = undefined;
         o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "UP {d} / {s}  TEX +{d} {s} / {s}", .{ last.uploads, size(&up, last.upload_bytes), last.textures_created, size(&made, last.texture_bytes_created), size(&res, last.texture_bytes_resident) }) catch "");
         o.printLine(&ty, x + pad, scale, if (last.violations != 0) .{ .r = 230, .g = 80, .b = 70, .a = 255 } else dim, std.fmt.bufPrint(&buf, "ATLAS {d}  CMD {d}  SUBMIT {d}  BAD {d}", .{ last.atlas_pages, last.command_buffers, last.submits, last.violations }) catch "");
+        if (hwc.status() != .open) {
+            o.printLine(&ty, x + pad, scale, dim, "HW COUNTERS N/A");
+        } else if (!last.hw.valid) {
+            o.printLine(&ty, x + pad, scale, dim, "HW COUNTERS WAITING");
+            o.printLine(&ty, x + pad, scale, dim, "");
+        } else {
+            const approx: []const u8 = if (last.hw.multiplexed) "~" else "";
+            var n1: [12]u8 = undefined;
+            var n2: [12]u8 = undefined;
+            var p1: [12]u8 = undefined;
+            var p2: [12]u8 = undefined;
+            var p3: [12]u8 = undefined;
+            var ipc_buf: [12]u8 = undefined;
+            const ipc_text = if (last.hw.ipc()) |v| std.fmt.bufPrint(&ipc_buf, "{d:.2}", .{v}) catch "" else "N/A";
+            o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "{s}IPC {s}  L1D MISS {s}  LLC {s}", .{ approx, ipc_text, optPercent(&p1, last.hw.percent(.l1d_miss, .l1d_loads)), optPercent(&p2, last.hw.percent(.llc_miss, .llc_ref)) }) catch "");
+            o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "LLC MISS {s}  DTLB {s}  BR {s}", .{ optEvents(&n1, last.hw.count(.llc_miss)), optEvents(&n2, last.hw.count(.dtlb_miss)), optPercent(&p3, last.hw.percent(.branch_misses, .branches)) }) catch "");
+        }
+        const topo = cache.get();
+        for (regions.slice()[0..region_lines]) |region| {
+            var sz: [16]u8 = undefined;
+            var lv: [8]u8 = undefined;
+            o.printLine(&ty, x + pad, scale, dim, std.fmt.bufPrint(&buf, "{s} {s} {s}", .{ region.name, size(&sz, region.bytes), cache.fitLabel(topo, region.bytes, &lv) }) catch "");
+        }
         for (last.scopes[0..scope_lines]) |s| o.printLine(&ty, x + pad, scale, dim, std.fmt.bufPrint(&buf, "{s} {d:.2} MS", .{ s.name, ms(s.ns) }) catch "");
         return o.quads[0..o.len];
     }
@@ -795,6 +1002,21 @@ pub const Overlay = struct {
         y.* += 6 * scale;
     }
 };
+
+/// A percentage or "N/A" for a value the counters could not provide.
+fn optPercent(buf: []u8, v: ?f64) []const u8 {
+    return if (v) |x| std.fmt.bufPrint(buf, "{d:.1}%", .{x}) catch "" else "N/A";
+}
+
+fn optEvents(buf: []u8, n: ?u64) []const u8 {
+    return if (n) |x| eventCount(buf, x) else "N/A";
+}
+
+/// "812", "56K" or "4.2M" for an event count.
+fn eventCount(buf: []u8, n: u64) []const u8 {
+    const f: f64 = @floatFromInt(n);
+    return (if (n >= 1_000_000) std.fmt.bufPrint(buf, "{d:.1}M", .{f / 1e6}) else if (n >= 10_000) std.fmt.bufPrint(buf, "{d:.0}K", .{f / 1e3}) else std.fmt.bufPrint(buf, "{d}", .{n})) catch "";
+}
 
 /// "812", "56K" or "4.2M" for a byte count.
 fn size(buf: []u8, bytes: u64) []const u8 {
@@ -911,10 +1133,13 @@ pub fn captureStatus() profile_writer.Status {
 
 fn capturedFrame(frame: *const FrameStats, events: []const data.Event) data.Frame {
     var counters: [data.counter_names.len]u64 = undefined;
-    inline for (data.counter_names, &counters) |name, *value| {
+    inline for (data.counter_names[0..data.base_counter_count], counters[0..data.base_counter_count]) |name, *value| {
         const field = @field(frame.*, name);
         value.* = if (@TypeOf(field) == bool) @intFromBool(field) else field;
     }
+    const hw_base = data.base_counter_count;
+    for (0..hwc.event_count) |e| counters[hw_base + e] = if (frame.hw.valid and frame.hw.mask & (@as(u16, 1) << @as(u4, @intCast(e))) != 0) frame.hw.counts[e] else 0;
+    counters[hw_base + hwc.event_count] = if (frame.hw.valid) data.hw_flag_valid | (if (frame.hw.multiplexed) data.hw_flag_multiplexed else 0) | @as(u64, frame.hw.mask) << data.hw_flag_mask_shift else 0;
     return .{ .index = frame.index, .start_ns = frame.start_ns, .counters = counters, .events = events };
 }
 
@@ -970,7 +1195,10 @@ pub fn writeQuery(w: *std.Io.Writer, query: Query, frames: usize, spike_ms: f64)
                 }
                 count += 1;
             }
-            try w.print("],\"truncated\":{}", .{truncated});
+            try w.print("],\"truncated\":{},", .{truncated});
+            try writeScopeRows(w, &global, @min(1, n));
+            try w.writeAll(",\"hw\":");
+            try writeHw(w, &global, 1);
         },
         .spikes => {
             try w.print("\"threshold_ms\":{d},\"spikes\":[", .{spike_ms});
@@ -991,37 +1219,206 @@ fn writeTop(w: *std.Io.Writer, n: usize) std.Io.Writer.Error!void {
     const Row = struct {
         id: u16 = 0,
         time: u64 = 0,
+        /// Time blocked in present waits that ran inside this zone.
+        waited: u64 = 0,
         calls: u64 = 0,
 
-        fn most(_: void, a: @This(), b: @This()) bool {
-            return if (a.time == b.time) a.id < b.id else a.time > b.time;
+        fn work(r: @This()) u64 {
+            return r.time -| r.waited;
+        }
+
+        /// By cost without the waits, so the wait zone sinks and never reads as the top cost.
+        fn most(wait_id: ?u16, a: @This(), b: @This()) bool {
+            const wa = if (wait_id != null and a.id == wait_id.?) 0 else a.work();
+            const wb = if (wait_id != null and b.id == wait_id.?) 0 else b.work();
+            return if (wa == wb) a.id < b.id else wa > wb;
         }
     };
     var rows: [timeline.max_names]Row = @splat(.{});
-    for (0..n) |i| for (timeline.recent(global.recent(i).?.index).slice()) |event| {
-        if (event.kind != .zone) continue;
-        const row = &rows[event.name];
-        row.id = event.name;
-        row.time +|= event.end_ns - event.start_ns;
-        row.calls += 1;
-    };
+    const wait_id = timeline.findName(present_wait_zone);
+    for (0..n) |i| {
+        const events = timeline.recent(global.recent(i).?.index).slice();
+        // The time present waits inside a zone (same thread, contained) spent blocked is idle, not cost.
+        var waited: [timeline.max_events]u64 = undefined;
+        var order: [timeline.max_events]usize = undefined;
+        if (wait_id) |id| data.zoneWaitedInto(events, id, &waited, &order) else @memset(waited[0..events.len], 0);
+        for (events, 0..) |event, k| {
+            if (event.kind != .zone) continue;
+            const row = &rows[event.name];
+            row.id = event.name;
+            row.time +|= event.end_ns - event.start_ns;
+            row.calls += 1;
+            row.waited +|= waited[k];
+        }
+    }
     var len: usize = 0;
     for (rows) |row| {
         if (row.calls == 0) continue;
         rows[len] = row;
         len += 1;
     }
-    std.mem.sort(Row, rows[0..len], {}, Row.most);
+    std.mem.sort(Row, rows[0..len], wait_id, Row.most);
     try w.print("\"frames\":{d},\"top\":[", .{n});
     var written: usize = 0;
     var truncated = len > 64;
     for (rows[0..@min(64, len)]) |row| {
-        if (!try writeQueryRow(w, &written, .{ .name = timeline.name(row.id), .total_ms = ms(row.time), .calls = row.calls })) {
+        const is_wait = wait_id != null and row.id == wait_id.?;
+        if (!try writeQueryRow(w, &written, .{ .name = timeline.name(row.id), .total_ms = ms(row.time), .work_ms = if (is_wait) 0 else ms(row.work()), .calls = row.calls, .wait = is_wait })) {
             truncated = true;
             break;
         }
     }
     try w.print("],\"truncated\":{}", .{truncated});
+    try w.writeAll(",");
+    try writeScopeRows(w, &global, n);
+    try w.writeAll(",\"hw\":");
+    try writeHw(w, &global, n);
+}
+
+const ScopeRow = struct {
+    name: []const u8,
+    total_ms: f64,
+    calls: u64,
+    items: u64,
+    hw_calls: u64,
+    cycles: ?u64 = null,
+    instructions: ?u64 = null,
+    ipc: ?f64 = null,
+    l1d_miss: ?u64 = null,
+    llc_ref: ?u64 = null,
+    llc_miss: ?u64 = null,
+    dtlb_miss: ?u64 = null,
+    branch_miss: ?u64 = null,
+    llc_miss_per_item: ?f64 = null,
+    l1d_miss_per_item: ?f64 = null,
+};
+
+/// `"scopes":[...]`: the legacy `profiler.scope` totals over the newest `n` frames, with hardware counter sums and
+/// misses per declared item, then `"scopes_truncated"`. Counter fields are null when the scope was not counted (no
+/// rdpmc, or counters unavailable) or the event was not counted completely in every call.
+fn writeScopeRows(w: *std.Io.Writer, p: *const Profiler, n: usize) std.Io.Writer.Error!void {
+    var acc: [2 * max_scopes]ScopeTime = undefined;
+    var len: usize = 0;
+    for (0..n) |i| for (p.recent(i).?.scopes[0..p.recent(i).?.scope_count]) |s| {
+        const slot = for (acc[0..len]) |*a| {
+            if (std.mem.eql(u8, a.name, s.name)) break a;
+        } else if (len < acc.len) blk: {
+            acc[len] = .{ .name = s.name };
+            len += 1;
+            break :blk &acc[len - 1];
+        } else continue;
+        slot.ns +|= s.ns;
+        slot.calls +|= s.calls;
+        slot.items +|= s.items;
+        slot.hw_items +|= s.hw_items;
+        if (s.hw_calls != 0) {
+            slot.hw_mask = if (slot.hw_calls == 0) s.hw_mask else slot.hw_mask & s.hw_mask;
+            slot.hw_calls +|= s.hw_calls;
+            for (&slot.hw, s.hw) |*total, v| total.* +|= v;
+        }
+    };
+    try w.writeAll("\"scopes\":[");
+    var written: usize = 0;
+    var truncated = false;
+    for (acc[0..len]) |a| {
+        var row: ScopeRow = .{ .name = a.name, .total_ms = ms(a.ns), .calls = a.calls, .items = a.items, .hw_calls = a.hw_calls };
+        if (a.hw_calls != 0) {
+            const h: Hw = .{ .valid = true, .mask = a.hw_mask, .counts = a.hw };
+            row.cycles = h.count(.cycles);
+            row.instructions = h.count(.instructions);
+            row.ipc = h.ipc();
+            row.l1d_miss = h.count(.l1d_miss);
+            row.llc_ref = h.count(.llc_ref);
+            row.llc_miss = h.count(.llc_miss);
+            row.dtlb_miss = h.count(.dtlb_miss);
+            row.branch_miss = h.count(.branch_misses);
+            if (a.hw_items != 0) {
+                if (row.llc_miss) |v| row.llc_miss_per_item = hwc.ratio(v, a.hw_items);
+                if (row.l1d_miss) |v| row.l1d_miss_per_item = hwc.ratio(v, a.hw_items);
+            }
+        }
+        var storage: [1024]u8 = undefined;
+        var json: std.Io.Writer = .fixed(&storage);
+        std.json.Stringify.value(row, .{}, &json) catch {
+            truncated = true;
+            continue;
+        };
+        const bytes = json.buffered();
+        if (written + bytes.len + 1 > 8 * 1024) {
+            truncated = true;
+            break;
+        }
+        if (written != 0) try w.writeByte(',');
+        try w.writeAll(bytes);
+        written += bytes.len + 1;
+    }
+    try w.print("],\"scopes_truncated\":{}", .{truncated});
+}
+
+/// Average of a hardware metric over the newest `n` frames that have it, or null when none does.
+fn hwAverage(p: *const Profiler, name: []const u8, n: usize) ?f64 {
+    var sum: f64 = 0;
+    var got: usize = 0;
+    for (0..@min(n, p.count())) |i| {
+        if (metricValue(p.recent(i).?, name)) |v| {
+            sum += v;
+            got += 1;
+        }
+    }
+    return if (got == 0) null else sum / @as(f64, @floatFromInt(got));
+}
+
+/// The hardware counter object of the profile replies: status, PMUs, newest-frame averages, cache sizes and regions.
+fn writeHw(w: *std.Io.Writer, p: *const Profiler, n: usize) std.Io.Writer.Error!void {
+    const info = hwc.info();
+    try w.print("{{\"state\":\"{s}\",\"rdpmc\":{},\"per_scope\":{},\"multiplexed\":{},\"reason\":", .{ @tagName(info.state), info.rdpmc, info.rdpmc and info.state == .open, info.multiplexed });
+    try std.json.Stringify.encodeJsonString(hwc.reason(), .{}, w);
+    try w.writeAll(",\"pmus\":[");
+    for (0..info.pmu_count) |i| {
+        const d = hwc.pmuDesc(i).?;
+        if (i != 0) try w.writeByte(',');
+        try w.print("{{\"name\":\"{s}\",\"type\":{d},\"cpus\":{d}}}", .{ d.nameSlice(), d.type_id, d.cpus.count });
+    }
+    try w.writeAll("],\"events\":[");
+    var first = true;
+    inline for (std.enums.values(hwc.Event)) |e| if (info.avail & hwc.bit(e) != 0) {
+        try w.print("{s}\"{s}\"", .{ if (first) "" else ",", @tagName(e) });
+        first = false;
+    };
+    try w.writeAll("],\"partial\":[");
+    first = true;
+    inline for (std.enums.values(hwc.Event)) |e| if (info.partial & hwc.bit(e) != 0) {
+        try w.print("{s}\"{s}\"", .{ if (first) "" else ",", @tagName(e) });
+        first = false;
+    };
+    try w.writeAll("],\"frame\":");
+    if (p.recent(0)) |newest| if (info.state == .open and newest.hw.valid) {
+        const frames = @max(n, 1);
+        try w.print("{{\"frames\":{d}", .{@min(frames, p.count())});
+        inline for (.{ "cycles", "instructions", "ipc", "l1d_miss", "l1d_miss_pct", "llc_ref", "llc_miss", "llc_miss_pct", "dtlb_miss", "branch_miss_pct" }) |name| {
+            try w.print(",\"{s}\":", .{name});
+            if (hwAverage(p, name, frames)) |v| try w.print("{d:.3}", .{v}) else try w.writeAll("null");
+        }
+        try w.writeByte('}');
+    } else try w.writeAll("null") else try w.writeAll("null");
+    const topo = cache.get();
+    try w.writeAll(",\"caches\":[");
+    var levels: [cache.max_levels]cache.Level = undefined;
+    for (topo.dataLevels(&levels), 0..) |l, i| {
+        try w.print("{s}{{\"level\":{d},\"kind\":\"{s}\",\"size\":{d},\"line\":{d}}}", .{ if (i == 0) "" else ",", l.level, @tagName(l.kind), l.size, l.line });
+    }
+    try w.writeAll("],\"regions\":[");
+    for (regions.slice(), 0..) |region, i| {
+        var lv: [8]u8 = undefined;
+        if (i != 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try std.json.Stringify.encodeJsonString(region.name, .{}, w);
+        try w.print(",\"bytes\":{d},\"fits\":\"{s}\",\"exceeds\":", .{ region.bytes, cache.fitLabel(topo, region.bytes, &lv) });
+        var ex: [8]u8 = undefined;
+        if (topo.exceeds(region.bytes)) |l| try w.print("\"{s}\"", .{cache.levelLabel(l, &ex)}) else try w.writeAll("null");
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}");
 }
 
 fn writeQueryRow(w: *std.Io.Writer, written: *usize, row: anytype) std.Io.Writer.Error!bool {
@@ -1032,7 +1429,7 @@ fn writeQueryRow(w: *std.Io.Writer, written: *usize, row: anytype) std.Io.Writer
     const comma: usize = @intFromBool(written.* != 0);
     const total = written.* + bytes.len + comma;
     // Leave space for the live response envelope in its 56 KiB line.
-    if (total > 48 * 1024) return false;
+    if (total > 40 * 1024) return false;
     if (comma != 0) try w.writeByte(',');
     try w.writeAll(bytes);
     written.* = total;
@@ -1090,6 +1487,48 @@ test "scope times add up inside a frame" {
     try std.testing.expectEqual(@as(u32, 3), f.scopes[0].calls);
     try std.testing.expectEqualStrings("b", f.scopes[1].name);
     try std.testing.expect(metricValue(f, "scope:a").? >= 0);
+}
+
+test "the present wait is reported apart from work" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    defer deinit();
+    global.beginFrame();
+    const parent = zone("test.submit");
+    const wait_zone = zone(present_wait_zone);
+    const started = nowNs();
+    while (nowNs() - started < 3 * std.time.ns_per_ms) {}
+    wait_zone.end();
+    dev.bump(&dev.counters.present_wait_ns, nowNs() - started);
+    parent.end();
+    global.endFrame();
+    const f = global.recent(0).?;
+    try std.testing.expect(f.present_wait_ns >= 3 * std.time.ns_per_ms);
+    // Work is the callback span without the wait: a spin of only waiting leaves almost nothing.
+    try std.testing.expect(f.cpu_ns < std.time.ns_per_ms);
+    try std.testing.expect(metricValue(f, "present_wait_ms").? >= 3);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeQuery(&w, .top, 1, 16.6);
+    const json = w.buffered();
+    const Row = struct { name: []const u8, total_ms: f64, work_ms: f64, wait: bool };
+    const object = try std.fmt.allocPrint(std.testing.allocator, "{{{s}}}", .{json});
+    defer std.testing.allocator.free(object);
+    const parsed = try std.json.parseFromSlice(struct { top: []const Row }, std.testing.allocator, object, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const rows = parsed.value.top;
+    // The wait sinks below the zone that contains it, whose work excludes the wait.
+    var parent_at: ?usize = null;
+    var wait_at: ?usize = null;
+    for (rows, 0..) |row, i| {
+        if (std.mem.eql(u8, row.name, "test.submit")) parent_at = i;
+        if (std.mem.eql(u8, row.name, present_wait_zone)) wait_at = i;
+    }
+    try std.testing.expect(parent_at.? < wait_at.?);
+    try std.testing.expect(rows[wait_at.?].wait);
+    try std.testing.expect(!rows[parent_at.?].wait);
+    try std.testing.expect(rows[parent_at.?].total_ms >= 3);
+    try std.testing.expect(rows[parent_at.?].work_ms < 0.5);
 }
 
 test "laneless audio counts one dropped zone per callback" {
@@ -1458,4 +1897,149 @@ test "discarding early frames preserves history and leaves space for the next fr
     global.endFrame();
     try std.testing.expectEqual(@as(u32, 0), global.recent(0).?.zones_dropped);
     try std.testing.expect(try global.measure("zone:next game frame", .last, 1) > 0);
+}
+
+test "a window present records its acquire and submit waits and an offscreen render records none" {
+    if (!enabled) return error.SkipZigTest;
+    const agent = @import("agent/agent.zig");
+    const drawer_mod = @import("gpu/drawer.zig");
+    deinit();
+    agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    try init(.{});
+    defer deinit();
+    const window = sdl.SDL_CreateWindow("Present wait", 128, 128, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try dev.Device.init();
+    defer device.deinit();
+    try std.testing.expect(sdl.SDL_ClaimWindowForGPUDevice(device.handle, window));
+    defer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
+    var drawer = try drawer_mod.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    var target = try drawer_mod.Offscreen.init(device, 64, 64);
+    defer target.deinit();
+
+    global.beginFrame();
+    _ = try drawer.present(window, .{});
+    global.endFrame();
+    // Zone names are published on first use, so look it up after the present.
+    const wait_id = timeline.findName(present_wait_zone);
+    try std.testing.expect(wait_id != null);
+    const presented = global.recent(0).?;
+    var waits: usize = 0;
+    for (timeline.recent(presented.index).slice()) |event| {
+        if (event.kind == .zone and wait_id != null and event.name == wait_id.?) waits += 1;
+    }
+    // One for the swapchain acquire, one for the submit that presents.
+    try std.testing.expectEqual(@as(usize, 2), waits);
+    try std.testing.expect(presented.present_wait_ns > 0);
+
+    global.beginFrame();
+    _ = try drawer.render(target, .{});
+    global.endFrame();
+    const rendered = global.recent(0).?;
+    for (timeline.recent(rendered.index).slice()) |event| {
+        try std.testing.expect(!(event.kind == .zone and wait_id != null and event.name == wait_id.?));
+    }
+    try std.testing.expectEqual(@as(u64, 0), rendered.present_wait_ns);
+}
+
+test "hardware counter metric names are known and gate on availability" {
+    for ([_][]const u8{ "ipc", "l1d_miss", "l1d_miss_pct", "llc_ref", "llc_miss", "llc_miss_pct", "dtlb_miss", "branch_miss_pct", "cycles", "instructions", "l1d_loads", "branches", "branch_miss" }) |name| {
+        try std.testing.expect(knownMetric(name));
+    }
+    var f: FrameStats = .{};
+    try std.testing.expectEqual(@as(?f64, null), metricValue(&f, "ipc"));
+    try std.testing.expectError(error.Unavailable, readMetric(&f, "llc_miss"));
+    const E = hwc.Event;
+    f.hw = .{ .valid = true, .mask = hwc.bit(.cycles) | hwc.bit(.instructions) | hwc.bit(.llc_miss) | hwc.bit(.llc_ref) };
+    f.hw.counts[@intFromEnum(E.cycles)] = 1000;
+    f.hw.counts[@intFromEnum(E.instructions)] = 2500;
+    f.hw.counts[@intFromEnum(E.llc_ref)] = 400;
+    f.hw.counts[@intFromEnum(E.llc_miss)] = 100;
+    try std.testing.expectEqual(@as(f64, 2.5), metricValue(&f, "ipc").?);
+    try std.testing.expectEqual(@as(f64, 100), metricValue(&f, "llc_miss").?);
+    try std.testing.expectEqual(@as(f64, 25), metricValue(&f, "llc_miss_pct").?);
+    // The L1d events were not counted on this machine: unavailable, never zero.
+    try std.testing.expectEqual(@as(?f64, null), metricValue(&f, "l1d_miss_pct"));
+}
+
+test "a counter the PMU lacked is unavailable in frames, scopes and ratios, never zero" {
+    var h: Hw = .{ .valid = true, .mask = hwc.bit(.l1d_loads) | hwc.bit(.cycles) | hwc.bit(.instructions) };
+    h.counts[@intFromEnum(hwc.Event.l1d_loads)] = 1000;
+    h.counts[@intFromEnum(hwc.Event.cycles)] = 100;
+    h.counts[@intFromEnum(hwc.Event.instructions)] = 150;
+    try std.testing.expectEqual(@as(?u64, 1000), h.count(.l1d_loads));
+    try std.testing.expectEqual(@as(?u64, null), h.count(.l1d_miss));
+    try std.testing.expectEqual(@as(?f64, null), h.percent(.l1d_miss, .l1d_loads));
+    try std.testing.expectEqual(@as(?f64, 1.5), h.ipc());
+    var f: FrameStats = .{ .hw = h };
+    try std.testing.expectEqual(@as(?f64, null), metricValue(&f, "l1d_miss"));
+    try std.testing.expectEqual(@as(?f64, null), metricValue(&f, "l1d_miss_pct"));
+    try std.testing.expectEqual(@as(?f64, 1000), metricValue(&f, "l1d_loads"));
+    // A scope sums its calls and keeps only the events complete in every call.
+    var scope_time: ScopeTime = .{};
+    var call: hwc.Delta = .{ .mask = hwc.bit(.cycles) | hwc.bit(.l1d_miss) };
+    call.counts[@intFromEnum(hwc.Event.l1d_miss)] = 5;
+    scope_time.add(10, call, 4);
+    call.mask = hwc.bit(.cycles);
+    scope_time.add(10, call, 4);
+    try std.testing.expectEqual(hwc.bit(.cycles), scope_time.hw_mask);
+    try std.testing.expectEqual(@as(u64, 8), scope_time.items);
+    scope_time.add(10, null, 100);
+    // `items` counts every call; the per-item hardware ratios use only the counted ones.
+    try std.testing.expectEqual(@as(u64, 108), scope_time.items);
+    try std.testing.expectEqual(@as(u64, 8), scope_time.hw_items);
+    try std.testing.expectEqual(@as(u32, 3), scope_time.calls);
+}
+
+test "memory regions are listed by the profile reply" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    try init(.{});
+    defer deinit();
+    memoryRegion("units", 2_400_000);
+    memoryRegion("units", 2_500_000);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeHw(&w, &global, 1);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"name\":\"units\",\"bytes\":2500000,\"fits\":\"") != null);
+}
+
+test "scopes carry counter deltas and misses per item" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    defer deinit();
+    global.beginFrame();
+    var s = scope("hw-work");
+    s.items(1000);
+    var x: u64 = 1;
+    for (0..200_000) |i| x = x *% 6364136223846793005 +% i;
+    std.mem.doNotOptimizeAway(x);
+    s.end();
+    global.endFrame();
+    const f = global.recent(0).?;
+    if (hwc.status() != .open) {
+        try std.testing.expect(!f.hw.valid);
+        try std.testing.expect(hardwareReason().len != 0);
+        return;
+    }
+    try std.testing.expect(f.hw.valid);
+    try std.testing.expect(metricValue(f, "cycles").? > 100_000);
+    try std.testing.expectEqual(@as(u64, 1000), f.scopes[0].items);
+    if (hwc.info().rdpmc) {
+        try std.testing.expectEqual(@as(u32, 1), f.scopes[0].hw_calls);
+        try std.testing.expect(f.scopes[0].hw[@intFromEnum(hwc.Event.cycles)] > 100_000);
+        try std.testing.expect(f.scopes[0].hw[@intFromEnum(hwc.Event.cycles)] <= f.hw.counts[@intFromEnum(hwc.Event.cycles)]);
+    }
+    var buf: [16384]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeQuery(&w, .top, 1, 16.6);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"scopes\":[{\"name\":\"hw-work\"") != null);
+}
+
+test {
+    _ = hwc;
+    _ = cache;
 }

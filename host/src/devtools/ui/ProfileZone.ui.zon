@@ -1,14 +1,21 @@
+// A row of the profiler's call tree: the indent and the expander follow the node's depth. The column widths match the
+// header (`TreeTitle` in ProfileView).
 .{
     .kind = .component,
     .name = "ProfileZone",
     .root = .{
         .name = "ProfileZone",
-        .size = .{ .w = 495, .h = 19 },
+        .size = .{ .w = .{ .percent = 100 }, .h = 16 },
+        .layout = .{ .row = .{ .gap = 0, .align_cross = .center } },
         .children = .{
-            .{ .name = "Zone", .size = .{ .w = 230, .h = 19 }, .offset = .{ 6, 0 }, .clip = true, .text = .{ .style = "ui", .str = "", .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
-            .{ .name = "Self", .size = .{ .w = 80, .h = 19 }, .offset = .{ 248, 0 }, .text = .{ .style = "ui", .str = "", .valign = .center, .halign = .end, .tint = "#D6D9E0" } },
-            .{ .name = "Total", .size = .{ .w = 80, .h = 19 }, .offset = .{ 338, 0 }, .text = .{ .style = "ui", .str = "", .valign = .center, .halign = .end, .tint = "#D6D9E0" } },
-            .{ .name = "Calls", .size = .{ .w = 53, .h = 19 }, .offset = .{ 432, 0 }, .text = .{ .style = "ui", .str = "", .valign = .center, .halign = .end, .tint = "#D6D9E0" } },
+            .{ .name = "Pad", .size = .{ .w = 2, .h = 16 } },
+            .{ .name = "Indent", .size = .{ .w = 0, .h = 16 } },
+            .{ .name = "Arrow", .size = .{ .w = 16, .h = 16 }, .sprite = .{ .tex = "icons.png", .region = .{ 96, 0, 16, 16 }, .tint = "dim" } },
+            .{ .name = "Zone", .size = .{ .w = .fill, .h = 16 }, .clip = true, .text = .{ .style = "small", .str = "", .valign = .center, .wrap = .none, .tint = "text" } },
+            .{ .name = "Total", .size = .{ .w = 56, .h = 16 }, .text = .{ .style = "small", .str = "", .valign = .center, .halign = .end, .wrap = .none, .tint = "text" } },
+            .{ .name = "Self", .size = .{ .w = 56, .h = 16 }, .text = .{ .style = "small", .str = "", .valign = .center, .halign = .end, .wrap = .none, .tint = "text" } },
+            .{ .name = "Calls", .size = .{ .w = 40, .h = 16 }, .text = .{ .style = "small", .str = "", .valign = .center, .halign = .end, .wrap = .none, .tint = "text" } },
+            .{ .name = "Pad2", .size = .{ .w = 4, .h = 16 } },
         },
     },
 }

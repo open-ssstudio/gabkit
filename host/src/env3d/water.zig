@@ -422,17 +422,19 @@ pub const WaterEffect = struct {
         return 0;
     }
 
-    fn reserveFrame(owner: *anyopaque, drawer: *const gpu.Drawer, slot: usize) gpu.hook.Error!void {
+    fn reserveFrame(owner: *anyopaque, frame: gpu.ExternalLayer.ReserveFrame) gpu.hook.Error!void {
         const w: *WaterEffect = @ptrCast(@alignCast(owner));
+        const slot = frame.slot;
         w.encoded = .{};
-        if (w.drawer != drawer) return error.EffectUnavailable;
+        const bound = w.drawer orelse return error.EffectUnavailable;
+        if (bound.id != frame.drawer_id) return error.EffectUnavailable;
         if (!w.mapped or w.map == null) return;
         w.frame_slot = slot;
         if (w.dirty) {
             const upload = w.uploads[slot];
-            const raw = sdl.SDL_MapGPUTransferBuffer(drawer.device.handle, upload, false) orelse return error.TransferMap;
+            const raw = sdl.SDL_MapGPUTransferBuffer(frame.device, upload, false) orelse return error.TransferMap;
             @memcpy(@as([*]u8, @ptrCast(raw))[0..map_bytes], std.mem.sliceAsBytes(w.pixels));
-            sdl.SDL_UnmapGPUTransferBuffer(drawer.device.handle, upload);
+            sdl.SDL_UnmapGPUTransferBuffer(frame.device, upload);
         }
         // Warm may compose more than once before it reserves one set of external resources.
         w.frame_steps = if (w.advance_requested) w.clock.due() else 0;

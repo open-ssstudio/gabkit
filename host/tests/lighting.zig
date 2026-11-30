@@ -1288,6 +1288,127 @@ test "shadow atlas skips empty and cached rows, and updates just the changed row
     try std.testing.expectEqual(@as(usize, 0), inactive.light_contributors_skipped);
 }
 
+test "shadow atlas uploads separated dirty rows as one span and keeps the clean row between them" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var shadows: Shadow2d = .{};
+    defer shadows.deinit(device);
+    const walls = [_]gpu.Occluder2d{.{ .shape = .{ .box = .{ .min = .{ 25, 12 }, .max = .{ 29, 52 } } } }};
+    const item = shadows.contributor(&.{ .occluders = &walls });
+    try drawer.prepareLightContributor(item, Shadow2d.hint);
+    defer drawer.releaseLightContributor(&shadows);
+    // All three lights reach the wall from the right, so every row holds blockers.
+    var points = [_]gpu.PointLight{
+        .{ .pos = .{ 40.5, 20.5 }, .radius = 30, .falloff = 0 },
+        .{ .pos = .{ 58.5, 32.5 }, .radius = 40, .falloff = 0 },
+        .{ .pos = .{ 40.5, 44.5 }, .radius = 30, .falloff = 0 },
+    };
+    const layer: gpu.LightLayer = .{ .ambient = black, .point = &points, .contributors = &.{item} };
+    var pixels: [size * size * 4]u8 = undefined;
+    const row_bytes = Shadow2d.columns * 4;
+    const first = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 1), first.uploads);
+    try std.testing.expectEqual(@as(u64, 3 * row_bytes), first.upload_bytes - first.vertex_upload_bytes);
+    try std.testing.expect(redAt(&pixels, 35, 32) > 100);
+    try std.testing.expectEqual(@as(u8, 0), redAt(&pixels, 20, 32));
+
+    // Rows 0 and 2 change and row 1 stays cached: one copy covers rows 0..2, and row 1's
+    // CPU mirror still matches the GPU, so the middle light stays blocked by the wall.
+    points[0].radius = 28;
+    points[2].radius = 28;
+    const split = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 1), split.uploads);
+    try std.testing.expectEqual(@as(u64, 3 * row_bytes), split.upload_bytes - split.vertex_upload_bytes);
+    try std.testing.expect(redAt(&pixels, 35, 32) > 100);
+    try std.testing.expectEqual(@as(u8, 0), redAt(&pixels, 20, 32));
+
+    const cached = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 0), cached.uploads);
+}
+
+/// Downloads the whole shadow atlas (columns x max_lights RGBA8) into `out`.
+fn readAtlas(device: gpu.Device, atlas: *sdl.SDL_GPUTexture, out: *[Shadow2d.max_lights][Shadow2d.columns][4]u8) !void {
+    const bytes = @sizeOf(@TypeOf(out.*));
+    const transfer = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, bytes);
+    defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, transfer);
+    const cmd = try device.command();
+    const copy = sdl.SDL_BeginGPUCopyPass(cmd) orelse return error.CopyPass;
+    sdl.SDL_DownloadFromGPUTexture(copy, &.{ .texture = atlas, .w = Shadow2d.columns, .h = Shadow2d.max_lights, .d = 1 }, &.{ .transfer_buffer = transfer });
+    sdl.SDL_EndGPUCopyPass(copy);
+    const fence = device.submitFenced(cmd) orelse return error.GpuSubmit;
+    defer sdl.SDL_ReleaseGPUFence(device.handle, fence);
+    if (!device.waitFence(fence)) return error.GpuWait;
+    const raw: [*]const u8 = @ptrCast(sdl.SDL_MapGPUTransferBuffer(device.handle, transfer, false) orelse return error.TransferMap);
+    defer sdl.SDL_UnmapGPUTransferBuffer(device.handle, transfer);
+    @memcpy(std.mem.asBytes(out), raw[0..bytes]);
+}
+
+test "shadow atlas span upload rewrites empty rows inside the span with the CPU mirror and matches a full upload" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var shadows: Shadow2d = .{};
+    defer shadows.deinit(device);
+    const walls = [_]gpu.Occluder2d{.{ .shape = .{ .box = .{ .min = .{ 25, 12 }, .max = .{ 29, 52 } } } }};
+    const item = shadows.contributor(&.{ .occluders = &walls });
+    try drawer.prepareLightContributor(item, Shadow2d.hint);
+    defer drawer.releaseLightContributor(&shadows);
+    // Ten lights to the right of the wall: every row holds blockers.
+    var points: [10]gpu.PointLight = undefined;
+    for (&points, 0..) |*pt, i| pt.* = .{ .pos = .{ 40.5, 14.5 + 4 * @as(f32, @floatFromInt(i)) }, .radius = 30, .falloff = 0 };
+    const layer: gpu.LightLayer = .{ .ambient = black, .point = &points, .contributors = &.{item} };
+    var pixels: [size * size * 4]u8 = undefined;
+    const row_bytes = Shadow2d.columns * 4;
+    const first = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(u64, 10 * row_bytes), first.upload_bytes - first.vertex_upload_bytes);
+
+    // Rows 3..8 move far from the wall and become empty: nothing is uploaded, so the GPU rows keep the stale blockers.
+    for (points[3..9]) |*pt| pt.* = .{ .pos = .{ 58.5, 56.5 }, .radius = 2.25, .falloff = 0 };
+    const emptied = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 0), emptied.uploads);
+    try std.testing.expectEqual(@as(u32, 0b1_1111_1000), shadows.empty_rows & 0x3FF);
+    var gpu_rows: [Shadow2d.max_lights][Shadow2d.columns][4]u8 = undefined;
+    try readAtlas(device, shadows.atlas.?, &gpu_rows);
+    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&gpu_rows[4]), std.mem.asBytes(&shadows.pixels[4])));
+
+    // Rows 2 and 9 change, rows 3..8 stay empty: one copy covers rows 2..9 and rewrites the empty rows.
+    points[2].radius = 28;
+    points[9].radius = 28;
+    const span = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &pixels);
+    try std.testing.expectEqual(@as(usize, 1), span.uploads);
+    try std.testing.expectEqual(@as(u64, 8 * row_bytes), span.upload_bytes - span.vertex_upload_bytes);
+    try readAtlas(device, shadows.atlas.?, &gpu_rows);
+    for (2..10) |r| try std.testing.expectEqualSlices(u8, std.mem.asBytes(&shadows.pixels[r]), std.mem.asBytes(&gpu_rows[r]));
+    // Rows 0 and 1 were not in the span and still match their earlier upload; empty rows hold the no-blocker texel.
+    for (0..2) |r| try std.testing.expectEqualSlices(u8, std.mem.asBytes(&shadows.pixels[r]), std.mem.asBytes(&gpu_rows[r]));
+    for (3..9) |r| for (gpu_rows[r]) |texel| try std.testing.expectEqual([4]u8{ 127, 255, 255, 0 }, texel);
+    // The empty lights draw without blockers and the wall still shades the others.
+    try std.testing.expect(redAt(&pixels, 57, 56) > 100);
+    try std.testing.expect(redAt(&pixels, 35, 14) > 100);
+    try std.testing.expectEqual(@as(u8, 0), redAt(&pixels, 20, 32));
+
+    // A fresh instance uploading the same lights in one full upload gives the same texels in rows 0..9.
+    var fresh: Shadow2d = .{};
+    defer fresh.deinit(device);
+    const fresh_item = fresh.contributor(&.{ .occluders = &walls });
+    try drawer.prepareLightContributor(fresh_item, Shadow2d.hint);
+    defer drawer.releaseLightContributor(&fresh);
+    const fresh_layer: gpu.LightLayer = .{ .ambient = black, .point = &points, .contributors = &.{fresh_item} };
+    _ = try renderLit(&drawer, &target, &full_world, fresh_layer, .{}, &.{}, &pixels);
+    var full_rows: [Shadow2d.max_lights][Shadow2d.columns][4]u8 = undefined;
+    try readAtlas(device, fresh.atlas.?, &full_rows);
+    for (0..10) |r| try std.testing.expectEqualSlices(u8, std.mem.asBytes(&full_rows[r]), std.mem.asBytes(&gpu_rows[r]));
+}
+
 const AngularBinProbe = struct {
     pub const Settings = struct {};
     const texels = blk: {

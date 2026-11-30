@@ -1,0 +1,13 @@
+// A title bar button for the window fixture (`window_test.zig`).
+.{
+    .kind = .component,
+    .name = "WinBtn",
+    .root = .{
+        .name = "WinBtn",
+        .size = .{ .w = 20, .h = 20 },
+        .children = .{
+            .{ .name = "Icon", .size = .{ .w = 16, .h = 16 }, .offset = .{ 2, 2 }, .sprite = .{ .tex = "px.png", .region = .{ 0, 0, 1, 1 } } },
+        },
+    },
+    .behaviors = .{"button"},
+}

@@ -9,6 +9,8 @@ pub const crash = @import("src/crash.zig");
 pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
 pub const app = @import("src/app.zig");
+/// The engine App and plugin contract: a game declares a World, `start`, `tick` and `draw`, and plugins hold the engine's state (docs/engine.md).
+pub const engine = @import("src/engine/engine.zig");
 /// Agents: scripted runs (`--gk-script`, `--gk-headless`, recording) and live control (`--gk-listen`, `gk-ctl`); see
 /// docs/host.md "Agent control".
 pub const agent = @import("src/agent/agent.zig");
@@ -164,9 +166,11 @@ pub const shaders = struct {
 
 test {
     _ = app;
+    _ = engine;
     _ = agent;
     if (devtools.enabled) {
         _ = @import("src/devtools/panel_test.zig");
+        _ = @import("src/devtools/call_tree.zig");
         _ = @import("src/devtools/agent_bridge.zig");
         _ = devtools.builtins;
     }

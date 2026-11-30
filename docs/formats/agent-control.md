@@ -148,7 +148,7 @@ A `target` is `{"path":"A/B"}` or `{"x":10,"y":20}` (drawable pixels). The same 
 (`frames` of 0, a target with both forms, `text` over 1023 bytes ...): a reply of `ok:false` with the validator's message.
 A step that fails does not end the run; it is the reply to that command only.
 
-Performance budgets accept the frame metrics (including `allocs`, `alloc_bytes`, `frees` and `free_bytes`), `scope:NAME`
+Performance budgets accept the frame metrics (including `allocs`, `alloc_bytes`, `frees` and `free_bytes`, and the hardware counters `ipc`, `llc_miss`, `l1d_miss_pct`, ... listed in host.md), `scope:NAME`
 for a named profiler scope in milliseconds, `zone:NAME` for named zone time in milliseconds, and `plot:NAME` for the
 latest plotted value. Budgets use the newest finished frames. A name never interned in the timeline fails with
 `unknown metric name`. A known name absent from a frame contributes zero unless the frame reported drops for that
@@ -171,18 +171,44 @@ A live `call` of a name that is neither a registered action nor a registered com
 for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
 `--gk-out`, parent directories are created) and replies `{"ok":true,"path":"<resolved path>"}`.
 
+### Dev tools `log` action and `log.recent` query
+
+A game with dev tools attached also registers the action `log` and the query `log.recent` (`gk-ctl get log.recent`; an
+action and a query never share a name, so `help` lists each once). They read the
+structured console log the in-game drawer shows, so an agent and a person see the same entries. The query returns the
+newest 50 entries. The action takes optional JSON `args`:
+
+| Field | Meaning |
+|---|---|
+| `severity` | minimum severity: `info`, `warn` or `error` |
+| `category` | one of `tune`, `cmd`, `agent`, `game`, `engine`, `build` |
+| `search` | case-insensitive substring of the text or of the category name |
+| `after` | only entries with a larger `seq` (poll with the last `seq` seen) |
+| `limit` | newest matching entries to return, default 100, at most 256 |
+
+```sh
+gk-ctl call log --json '{"severity":"warn","limit":2}'
+```
+
+The reply is `{"ok":true,"log":{"total":N,"seen":{"info":N,"warn":N,"error":N},"entries":[...],"truncated":false}}`.
+Entries are oldest first: `{"seq":N,"t":ms,"severity":"warn","category":"tune","count":N,"text":"..."}`. `t` is
+milliseconds since SDL started (`SDL_GetTicks`), and `count` is greater than one when identical consecutive lines collapsed.
+`total` is the `seq` of the newest entry ever created: it counts every entry, including ones the fixed-size ring (256 entries) dropped, and
+the console's Clear never resets it, so polling with `after` keeps working. `seen` counts the lines written per severity (repeats included) since the last Clear. A collapsed repeat keeps its `seq` (only `count` and `t` change). `limit` 0 returns no entries. `truncated` is true when the
+reply buffer held fewer entries than matched.
+
 ### Live commands
 
 | `cmd` | Request fields | Reply fields |
 |---|---|---|
-| `hello` | none | `version`, `name`, `pid`, `paused`, `speed`, `hz`, `headless`, `fixed_hz` (number or null) |
+| `hello` | none | `version`, `name`, `pid`, `paused`, `speed`, `hz`, `headless`, `fixed_hz` (number or null), and `failure` (one line, `tick hook of game failed: Boom`) only while a game holds a failure |
 | `query` | `path` | `path`, `visible`, `rect` `{x,y,w,h}` in drawable pixels (or null), `text` (string or null), `children` |
 | `tree` | `path` (optional subtree root), `depth` (default 3, at most 32) | `nodes`: list of `{path, visible, rect, text, depth}`, parents before children; `truncated` when the reply limit (about 54 KiB) or a path longer than 512 bytes cut it short |
-| `pause` / `resume` | none | `paused` |
-| `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran; an error unless paused |
+| `pause` / `resume` | none | `paused`. A failed hook of a [`host.engine`](../engine.md#errors) game pauses the run through this same state; `resume` clears the failure and runs on |
+| `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran (a tick that failed or was skipped for a held failure is not counted, so a step can report fewer than `n`); an error unless paused |
 | `speed` | `speed` (0.1 to 8) | `speed` |
 | `logs` | `n` (default 50, at most 256) | `lines`: the last `n` log lines, oldest first, each at most 192 bytes |
-| `profile` | optional `n` or read `frames` (default 30, at most 64); other actions have their own frame fields below; optional `action`: `read`, `top`, `zones`, `spikes`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off`, `gpu_split_on`, `gpu_split_off`, `capture` | default/read returns the newest profiler frames, oldest first, and a summary including `live_bytes` (latest bytes by allocation tag). The `overlay`, `gpu_sync`, and `gpu_split` fields report the current switches. `top` returns the busiest zones over `frames` (default 60, up to 240); `zones` returns up to 128 zone events from the latest frame; `spikes` returns frames over `ms` (positive and finite, default 16.6 ms) in the newest `frames` (default 60, up to 240). `capture` accepts exactly one of `frames` (1 to 4096) or `ms` (positive finite spike threshold), optional `before` (0 to 240, default 60, only with `ms`) and optional `out` (a `.gkprof` basename with no path separators). It waits until the capture file is complete and replies with its `path`; files are written under `--gk-out` (`artifacts` by default). `gpu_split_on` enables split timing and GPU sync; `gpu_split_off` disables split timing. Existing `show`, `hide`, `toggle`, `gpu_sync_on` and `gpu_sync_off` actions are unchanged. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
+| `profile` | optional `n` or read `frames` (default 30, at most 64); other actions have their own frame fields below; optional `action`: `read`, `top`, `zones`, `spikes`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off`, `gpu_split_on`, `gpu_split_off`, `capture` | default/read returns the newest profiler frames, oldest first, and a summary including `live_bytes` (latest bytes by allocation tag). The `overlay`, `gpu_sync`, and `gpu_split` fields report the current switches. `top` returns the busiest zones over `frames` (default 60, up to 240) with `total_ms`, `work_ms` (total minus the present waits inside the zone) and `wait` (true for `host.present.wait`, whose `work_ms` is always 0), ordered by `work_ms`; `zones` returns up to 128 zone events from the latest frame; `spikes` returns frames over `ms` (positive and finite, default 16.6 ms) in the newest `frames` (default 60, up to 240). `capture` accepts exactly one of `frames` (1 to 4096) or `ms` (positive finite spike threshold), optional `before` (0 to 240, default 60, only with `ms`) and optional `out` (a `.gkprof` basename with no path separators). It waits until the capture file is complete and replies with its `path`; files are written under `--gk-out` (`artifacts` by default). `gpu_split_on` enables split timing and GPU sync; `gpu_split_off` disables split timing. Existing `show`, `hide`, `toggle`, `gpu_sync_on` and `gpu_sync_off` actions are unchanged. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
 | `commands` | optional `name` | `commands`, `queries`, and `specs`: the registered names and their optional help metadata; when `name` is present only that name is returned |
 | `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
 | `push` | `action` `begin` (`name`, `size`), `chunk` (`offset`, `data`), `end` (`hash`, optional) or `abort` | see [Push](#push); an error unless the game installed an asset reloader |
@@ -210,6 +236,12 @@ Capture failures include the cause in the `error` string when available.
 the rect is where a `tap` would press. Current UI states are not readable from the runtime and are not reported.
 `logs` returns what SDL's log output carried while listening, lines the game passed to `host.agent.logLine`, and
 `log` steps; a game can also route `std.log` through `host.agent.logFn`.
+
+`get engine` is registered by the `engine.agent` plugin of a `host.engine` game: `{"ticks":N,"seed":N,"seed_source":"given"|"entropy","paused":bool}`
+and, while a hook failure is held, `"failure":{"hook":"tick","plugin":"game","error":"Boom"}`. `paused` is true while
+the agent's pause is on or a failure is held; `seed_source` is `entropy` only in a build without agent control (`-Dagent-control`, default off outside Debug) that nothing drives (no `--gk-seed`, script or `--gk-record`) where the engine took the seed from the OS (it logs it, so the run can repeat with `--gk-seed N`); anything else uses the given seed or `engine.default_seed`. A hook failure is held
+only under live control that no script drives; with `--gk-script`, or with no live control, it ends the run with a
+failure exit that names the hook, the plugin and the error.
 
 `specs` is a JSON object keyed by registered command, action or query name. Each value has `description`,
 `args` (an array of `name`, `type`, `required`, `default` and `doc`), and `example`. A non-null `default`

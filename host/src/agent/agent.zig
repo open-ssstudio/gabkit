@@ -134,6 +134,9 @@ pub const Agent = struct {
     status: Status = .running,
 
     has_script: bool = false,
+    /// Why the run is held (a failed hook the engine paused on), shown by live control's `hello`; empty when nothing is.
+    held: [held_capacity]u8 = undefined,
+    held_len: u8 = 0,
     script_name: []const u8 = "",
     steps: []const Step = &.{},
     max_frames: u32 = 36000,
@@ -387,6 +390,17 @@ pub const Agent = struct {
         a.push_sink = sink;
     }
 
+    /// A hook of the game failed while a live `run` script was running: the script fails with `text` as its reason, so
+    /// the client's reply is `ok:false`. A script whose last step passed this frame is not reported yet (`scriptDone`
+    /// runs at `endFrame`), so a failure in the same frame still fails it. False when no live script is running or it
+    /// already failed (nothing changes then).
+    pub fn failLiveScript(a: *Agent, text: []const u8) bool {
+        if (!a.script_live or !a.has_script or a.status == .failed) return false;
+        a.kind = "hook";
+        a.fail("{s}", .{text});
+        return true;
+    }
+
     pub fn exitCode(a: *const Agent) u8 {
         return if (a.exit_failed) exit_script_failed else 0;
     }
@@ -395,6 +409,23 @@ pub const Agent = struct {
     /// the game running after a script ends.
     pub fn finished(a: *const Agent) bool {
         return a.stop_requested or (a.has_script and a.status != .running and !a.listening());
+    }
+
+    pub const held_capacity = 200;
+
+    /// Records why the run is held, for `hello`. The text is copied (and cut to `held_capacity`).
+    pub fn holdRun(a: *Agent, text: []const u8) void {
+        const n = @min(text.len, held_capacity);
+        @memcpy(a.held[0..n], text[0..n]);
+        a.held_len = @intCast(n);
+    }
+
+    pub fn unhold(a: *Agent) void {
+        a.held_len = 0;
+    }
+
+    pub fn heldText(a: *const Agent) []const u8 {
+        return a.held[0..a.held_len];
     }
 
     /// Live control is on.
@@ -886,6 +917,7 @@ pub const Agent = struct {
             error.NoFrames => a.note("no frame has been measured for {s} yet; wait a few frames first", .{b.metric}),
             error.UnknownMetric => a.note("unknown metric name: {s}", .{b.metric}),
             error.DataDropped => a.note("budget unavailable for {s}: data dropped", .{b.metric}),
+            error.Unavailable => a.note("budget unavailable for {s}: hardware counters are not available ({s})", .{ b.metric, profiler.hardwareReason() }),
         };
         if (b.op.holds(got, b.value)) return null;
         const frames = if (b.agg == .last) 1 else @min(b.frames, profiler.global.count());
