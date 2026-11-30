@@ -108,12 +108,12 @@ window the layout follows the window size.
   and colour editors. **World** is an empty placeholder for the scene hierarchy. **Profiler** needs `-Dprofiler`; it
   does not open without it. Its frame-time graph and thread timeline are pooled sprites in its own body (one bar per
   history sample, one per timeline event up to the profiler's 512), so they clip to the window and a window in front
-  covers them like any other content. Following the latest frame, they refresh with the status bar, four times a
-  second; a pin, a hover, a control or a resize redraws them at once, and a pinned frame costs nothing while nothing
-  changes.
-- The **status bar** shows frames per second, frame time, CPU and GPU milliseconds and allocations of the latest
-  profiler frame (when built with `-Dprofiler`), the last panel message, and the hotkeys. It refreshes four times a
-  second. With `-Dprofiler`, frames per second and frame time average the profiler's measured frame times since the
+  covers them like any other content. Following the latest frame, they redraw for a newer frame at most ten times a
+  second of real time; a pin, a hover, a control or a resize redraws them at once, and a pinned frame costs nothing
+  while nothing changes.
+- The **status bar** shows frames per second, frame time, Work, Wait and GPU milliseconds and allocations of the latest
+  profiler frame (when built with `-Dprofiler`; Work, Wait and `GPU~` as in the [Profiler window](#profiler-window)), the
+  last panel message, and the hotkeys. It refreshes four times a second of host `dt`. With `-Dprofiler`, frames per second and frame time average the profiler's measured frame times since the
   last refresh; without it they come from the host's frame `dt`, which under a fixed step is the tick.
 - The **Console** window holds the log and the prompt; see below.
 
@@ -255,7 +255,11 @@ via the same `Agent.Spec` as the scene editor. `set` maps to `tune.set`, which a
 Open the **Profiler** window (View menu) to view recent frame times. While another window covers the plotted graph or
 the thread timeline the plot is not drawn, because it draws above the UI layer. Click a column to pin its frame, or select **Follow latest** to
 resume following the newest one. The selected frame shows a per-thread timeline, a table ordered by exclusive zone
-time, render counters, memory allocation activity and the submit-to-fence GPU estimate. Hover a timeline zone for
+time, render counters, memory allocation activity and the submit-to-fence GPU estimate (`GPU~`). The headline shows the frame's
+delivered time (the next frame's `frame_ns`; the newest frame shows its callback span, marked `(span)`), then, in milliseconds,
+**Work** (CPU time without the wait; it includes FENCE, the GPU-sync and slot-reuse fence waits) and **Wait** (time blocked in
+the swapchain acquire or the presenting submit: vsync, compositor or GPU back-pressure, zone `host.present.wait`); the wait is
+idle time, so the table leaves it out. Read `GPU~` next to Wait to tell a GPU-bound frame from an idle one. Hover a timeline zone for
 its name and duration. Scroll the timeline if there are more lanes than fit.
 
 The spike threshold controls the line on the chart, **Arm spike** and **Pause on spike**. **Capture 120** writes a

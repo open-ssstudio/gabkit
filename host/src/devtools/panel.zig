@@ -160,7 +160,8 @@ const Ids = struct {
     build_label: Id,
     fps: Id,
     frame: Id,
-    cpu: Id,
+    work: Id,
+    wait: Id,
     gpu: Id,
     alloc: Id,
     message: Id,
@@ -311,7 +312,7 @@ pub const Panel = struct {
         try p.bindIds();
         try p.screen.node(p.ids.message).reserveText(max_text, null);
         try p.screen.node(p.ids.build_label).reserveText(96, null);
-        inline for (.{ "speed_label", "fps", "frame", "cpu", "gpu", "alloc" }) |name|
+        inline for (.{ "speed_label", "fps", "frame", "work", "wait", "gpu", "alloc" }) |name|
             try p.screen.node(@field(p.ids, name)).reserveText(48, null);
 
         if (host.profiler.enabled) {
@@ -430,7 +431,8 @@ pub const Panel = struct {
             .build_label = p.find("Toolbar/Build/Label"),
             .fps = p.find("Status/Fps"),
             .frame = p.find("Status/Frame"),
-            .cpu = p.find("Status/Cpu"),
+            .work = p.find("Status/Work"),
+            .wait = p.find("Status/Wait"),
             .gpu = p.find("Status/Gpu"),
             .alloc = p.find("Status/Alloc"),
             .message = p.find("Status/Message"),
@@ -1327,9 +1329,9 @@ pub const Panel = struct {
         p.menu.view[5].checked = p.set.idle_fade < 1;
     }
 
-    /// The toolbar and status bar: only the values that changed are written. True when the status bar refreshed (every
-    /// `status_interval` of host time), the beat the Profiler window follows too, so both share one dev UI render.
-    fn syncChrome(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !bool {
+    /// The toolbar and status bar: only the values that changed are written. The status bar refreshes every
+    /// `status_interval` of host `dt`.
+    fn syncChrome(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !void {
         const ids = &p.ids;
         const s = &p.screen;
         const time = dev.timeFor(ctx);
@@ -1363,7 +1365,7 @@ pub const Panel = struct {
             p.status_ns +|= frame.frame_ns;
             p.status_samples += 1;
         };
-        if (p.status_clock < status_interval and !p.status_pending) return false;
+        if (p.status_clock < status_interval and !p.status_pending) return;
         p.status_pending = false;
         // Frames per second and frame time: the profiler's measured frame times when it is built in; else the host's
         // `dt`, which under a fixed step is the tick, not the frame.
@@ -1381,16 +1383,17 @@ pub const Panel = struct {
         try s.node(ids.frame).set(.text, .{ .literal = std.fmt.bufPrint(&text, "{d:.2} ms", .{average * 1000}) catch "" });
         if (host.profiler.enabled) {
             if (host.profiler.global.recent(0)) |frame| {
-                try s.node(ids.cpu).set(.text, .{ .literal = std.fmt.bufPrint(&text, "CPU {d:.2} ms", .{host.profiler.ms(frame.cpu_ns)}) catch "" });
+                try s.node(ids.work).set(.text, .{ .literal = std.fmt.bufPrint(&text, "Work {d:.2} ms", .{host.profiler.ms(frame.cpu_ns)}) catch "" });
+                try s.node(ids.wait).set(.text, .{ .literal = std.fmt.bufPrint(&text, "Wait {d:.2} ms", .{host.profiler.ms(frame.present_wait_ns)}) catch "" });
                 try s.node(ids.gpu).set(.text, .{ .literal = std.fmt.bufPrint(&text, "GPU {d:.2} ms", .{host.profiler.ms(frame.gpu_ns)}) catch "" });
                 try s.node(ids.alloc).set(.text, .{ .literal = std.fmt.bufPrint(&text, "Allocs {d}", .{frame.allocs}) catch "" });
-                return true;
+                return;
             }
         }
-        try s.node(ids.cpu).set(.text, .{ .literal = "CPU -" });
+        try s.node(ids.work).set(.text, .{ .literal = "Work -" });
+        try s.node(ids.wait).set(.text, .{ .literal = "Wait -" });
         try s.node(ids.gpu).set(.text, .{ .literal = "GPU -" });
         try s.node(ids.alloc).set(.text, .{ .literal = "Allocs -" });
-        return true;
     }
 
     fn resizeTarget(p: *Panel, ctx: *Context) !void {
@@ -1485,7 +1488,7 @@ pub const Panel = struct {
             },
         }
         p.syncMenus();
-        const status_tick = try p.syncChrome(dev, ctx, dt);
+        try p.syncChrome(dev, ctx, dt);
         const tunables_shown = p.set.open(tunables_at) and p.set.bodyVisible(tunables_at);
         if (tunables_shown) {
             if (p.dirty or p.registered_count != dev.registry.count)
@@ -1518,11 +1521,11 @@ pub const Panel = struct {
 
         // The plots are pooled sprites in the Profiler's body: under the windows in front of it, clipped by its body.
         // Rewriting them re-lays out and re-renders the dev UI, so the tab draws only when what it shows changed, and a
-        // newer frame waits for the status bar's beat.
+        // newer frame at most ten times a second of real time.
         if (host.profiler.enabled and p.set.open(profiler_at) and p.set.bodyVisible(profiler_at)) {
             var status: [max_text]u8 = undefined;
             if (p.profile.captureMessage(&status)) |message| try p.say(message);
-            if (p.profile.due(status_tick)) try p.profile.draw(&p.screen);
+            if (p.profile.due(host.profiler.nowNs())) try p.profile.draw(&p.screen);
         }
         const display = try p.screen.collectPaint(false);
         if (!p.painted or display.changed) {

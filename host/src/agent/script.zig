@@ -34,11 +34,13 @@ pub const WaitUntil = struct {
 
 /// A performance budget over the newest `frames` finished frames, `agg` of `metric` compared with `value`:
 /// `.{ .metric = "frame_ms", .op = .lt, .value = 16.6 }`. Metrics: frame_ms, cpu_ms, gpu_ms (approximate),
-/// fence_wait_ms, setup_ms, prepare_ms, staging_ms, acquire_ms, encode_ms, submit_ms, ticks, draws, vertices, quads,
+/// fence_wait_ms, present_wait_ms (blocked in acquire or present; cpu_ms excludes it), setup_ms, prepare_ms, staging_ms, acquire_ms, encode_ms, submit_ms, ticks, draws, vertices, quads,
 /// instances, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident, atlas_pages,
 /// material_switches, post_passes, light_passes, lights, lights_dropped, shadow_occluders_dropped, shadow_segments_dropped,
 /// light_contributors_skipped, command_buffers, submits, violations, allocs,
-/// alloc_bytes, frees, free_bytes, `scope:NAME` (a `profiler.scope` in milliseconds), `zone:NAME` (zone time in ms),
+/// alloc_bytes, frees, free_bytes, the hardware counters (ipc, cycles, instructions, l1d_loads, l1d_miss, l1d_miss_pct,
+/// llc_ref, llc_miss, llc_miss_pct, dtlb_miss, branches, branch_miss, branch_miss_pct; unavailable off Linux or without a
+/// PMU), `scope:NAME` (a `profiler.scope` in milliseconds), `zone:NAME` (zone time in ms),
 /// and `plot:NAME` (the latest plot value). Needs the profiler
 /// (`-Dprofiler`, on in Debug).
 pub const Budget = struct {

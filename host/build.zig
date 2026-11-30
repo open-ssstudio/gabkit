@@ -40,13 +40,11 @@ pub fn build(b: *std.Build) void {
     });
     // The optional environment module (ground fog, the interaction field): a game imports it beside gk_host; a game that does not compiles none of it.
     b.modules.put(b.allocator, "gk_env3d", addEnv3d(b, native)) catch @panic("out of memory");
+    // The gate's image tool is part of the package so a consumer's `addShotGate` finds it as `dep.artifact("shot-diff")`.
+    const shot_diff = addShotDiff(b, b.lazyDependency("stb", .{}) orelse return, test_step);
     if (!b.isRoot()) return;
 
-    const gk_prof_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/profile_capture.zig"),
-        .target = b.graph.host,
-        .optimize = .debug,
-    }) });
+    const gk_prof_tests = b.addTest(.{ .root_module = profileCapture(b, b.graph.host, .debug) });
     const run_gk_prof_tests = b.addRunArtifact(gk_prof_tests);
     const test_gk_prof_step = b.step("test-gk-prof", "Test the gk-prof capture codec, reports and file safety");
     test_gk_prof_step.dependOn(&run_gk_prof_tests.step);
@@ -55,7 +53,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tools/gk-prof.zig"),
         .target = b.graph.host,
         .optimize = .debug,
-        .imports = &.{.{ .name = "profile_capture", .module = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = b.graph.host, .optimize = .debug }) }},
+        .imports = &.{.{ .name = "profile_capture", .module = profileCapture(b, b.graph.host, .debug) }},
     }) });
     gk_prof_tool_tests.root_module.addAnonymousImport("horde.gkprof", .{
         .root_source_file = b.path("tests/data/profiler/horde.gkprof"),
@@ -82,7 +80,7 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
-    const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "allocations in an event handler", "profiler budget fails" } });
+    const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "hw_counters.test", "cache_topology.test", "allocations in an event handler", "profiler budget fails", "window present records" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
     const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, false) orelse return;
     const profiler_bench = b.step("profiler-bench", "Measure the CPU time to record zones and scopes in Debug and ReleaseFast");
@@ -92,6 +90,10 @@ pub fn build(b: *std.Build) void {
         run.stdio = .inherit;
         profiler_bench.dependOn(&run.step);
     }
+    const hw_proof = b.step("hw-proof", "Run the hardware counter proof (array of structs against struct of arrays) and measure the counter overhead");
+    const hw_proof_run = b.addRunArtifact(executable(b, bench_host, "hw-proof", "tools/hw-proof.zig"));
+    hw_proof_run.stdio = .inherit;
+    hw_proof.dependOn(&hw_proof_run.step);
     // The environment module's own tests (its shader digests, the field's core and the ground fog's CPU and GPU checks) run on the debug host.
     const env3d_tests = b.addTest(.{ .root_module = addEnv3d(b, debug) });
     const run_env3d_tests = b.addRunArtifact(env3d_tests);
@@ -140,6 +142,17 @@ pub fn build(b: *std.Build) void {
     agent_smoke.has_side_effects = true;
     agent_smoke.stdio = .inherit;
     b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
+    // Live shaders (docs/host.md "Live shaders"): the example draws through a custom material and watches
+    // example/shader_live/live.frag. The shader tools come from GABKIT_GLSLANG and GABKIT_SPIRV_CROSS.
+    if (agent_control orelse true) {
+        const live_shader_exe = executable(b, debug, "host-shader-live-example", "example/shader_live.zig");
+        b.step("shader-live-example-bin", "Install the live shader example into zig-out/bin").dependOn(&b.addInstallArtifact(live_shader_exe, .{}).step);
+        const live_shader_run = b.addRunArtifact(live_shader_exe);
+        live_shader_run.addPassthruArgs();
+        live_shader_run.setCwd(b.path("."));
+        live_shader_run.stdio = .inherit;
+        b.step("shader-live-example", "Run the live shader example: edit example/shader_live/live.frag and watch it follow").dependOn(&live_shader_run.step);
+    }
     // The store, ads and identity demo: fakes on desktop, the real glue on Android (tests/consumer `apk-sdk`).
     const demo_options = examples.storeDemoOptions(b, "dev.gabkit.storedemo");
     const demo_exe = executable(b, debug, "host-store-demo", "example/store_demo.zig");
@@ -210,7 +223,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-gk-ctl", "Test gk-ctl request validation and help mapping").dependOn(&run_gk_ctl_tests.step);
     test_step.dependOn(&run_gk_ctl_tests.step);
 
-    const gk_prof_capture = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = target, .optimize = optimize });
+    const gk_prof_capture = profileCapture(b, target, optimize);
     const gk_prof = b.addExecutable(.{
         .name = "gk-prof",
         .root_module = b.createModule(.{
@@ -441,6 +454,19 @@ pub fn build(b: *std.Build) void {
 
     const horde = addHordeDemo(b, native, gabkit_dep, horde_set);
     b.installArtifact(horde);
+    // The visual regression gate on the horde demo: its approved shots are `shots/approved/<post tier>/<scene>.png`.
+    _ = addShotGateWith(b, shot_diff, .{
+        .exe = horde,
+        .scenes = &.{
+            .{ .name = "horde" },
+            .{ .name = "night", .args = &.{ "--lights", "medium" } },
+        },
+        .tiers = &.{
+            .{ .name = "post-off", .args = &.{ "--post", "off" } },
+            .{ .name = "post-high", .args = &.{ "--post", "high" } },
+        },
+        .downscale = 3,
+    });
     const horde_run = b.addRunArtifact(horde);
     horde_run.addPassthruArgs();
     horde_run.stdio = .inherit;
@@ -1604,6 +1630,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     host.addIncludePath(imageHeaders(b, stb));
     host.addCSourceFile(.{ .file = b.path("src/gpu/image.c") });
     host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c") });
+    host.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
     if (ios) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
         host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
@@ -1632,7 +1659,37 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "profiler", profiler orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
+    // `host.shader_reload` exists only here (`materials.live`): Android and iOS Debug builds resolve no paths for it.
+    const live_shaders = live_control and switch (target.result.os.tag) {
+        .linux, .windows, .macos => true,
+        else => false,
+    };
+    if (live_shaders) {
+        // `host.shader_reload` finds `scripts/shaders.sh` and the tools `addMaterialShader` built without environment variables.
+        // The game runs from any directory, so the paths must be absolute, and a build's own paths are not: they are relative to
+        // the invocation cwd, which the cached configure result does not key on. The host package root is resolved through its
+        // directory handle; the cache root has no handle until make time, so `cache-root` realpaths it there.
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = b.root.root_dir.handle.realPathFile(b.graph.io, if (b.root.sub_path.len == 0) "." else b.root.sub_path, &buf) catch |err|
+            std.debug.panic("cannot resolve the host directory: {t}", .{err});
+        options.addOption([]const u8, "host_dir", b.dupe(buf[0..n]));
+    }
     host.addOptions("host_options", options);
+    {
+        // `shader_cache` (see above): empty without live shaders, so the import always exists.
+        const cache_file = if (live_shaders) cache: {
+            const tool = b.addExecutable(.{ .name = "cache-root", .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/cache-root.zig"),
+                .target = b.graph.host,
+                .optimize = .debug,
+            }) });
+            const run = b.addRunArtifact(tool);
+            run.addDirectoryArg(std.Build.LazyPath.cache_root);
+            run.has_side_effects = true;
+            break :cache run.addOutputFileArg("shader_cache.zig");
+        } else b.addWriteFiles().add("shader_cache.zig", "pub const path = \"\";\n");
+        host.addAnonymousImport("shader_cache", .{ .root_source_file = cache_file });
+    }
     if (live_control) {
         host.addImport("gk_ui_controls", ui.module("gk_ui_controls"));
         const dev_icons = addIconAtlas(b);
@@ -2113,4 +2170,234 @@ fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *st
         .imports = &.{.{ .name = "gk_host", .module = m.host }},
     });
     return b.addExecutable(.{ .name = name, .root_module = app });
+}
+
+/// The capture format module. It imports hw_counters.zig, whose x86-64 Linux rseq guard is the C source `src/hw_rseq.c`.
+fn profileCapture(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const mod = b.createModule(.{ .root_source_file = b.path("src/profile_capture.zig"), .target = target, .optimize = optimize });
+    mod.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
+    return mod;
+}
+
+// ---- Visual regression gate (docs/shot-gate.md) ----
+
+/// One key scene. It renders through `ShotGateOptions.shot_flag` (`exe <args> <tier args> --shot OUT.png`) or, with
+/// `script`, through the agent path (`exe <args> <tier args> --gk-script SCRIPT --gk-headless --gk-out DIR`), where the
+/// script's single `shot` step must be named `<name>.png`.
+pub const ShotScene = struct {
+    name: []const u8,
+    args: []const []const u8 = &.{},
+    script: ?std.Build.LazyPath = null,
+};
+
+/// A quality tier: the arguments that select it (for example `--post low`). One approved set exists per tier.
+pub const ShotTier = struct {
+    name: []const u8,
+    args: []const []const u8 = &.{},
+};
+
+/// A file the render reads at run time, copied beside the executable (the host resolves `asset_root` from the
+/// executable's directory) under `dest`. It is also a cache input of the render.
+pub const ShotAsset = struct {
+    source: std.Build.LazyPath,
+    dest: []const u8,
+};
+
+pub const ShotGateOptions = struct {
+    exe: *std.Build.Step.Compile,
+    scenes: []const ShotScene,
+    tiers: []const ShotTier = &.{.{ .name = "default" }},
+    /// Relative to the build root; holds `<tier>/<scene>.png`. Committed.
+    approved_dir: []const u8 = "shots/approved",
+    shot_flag: []const u8 = "--shot",
+    /// Box-filter reduction of every render before it is compared or approved: the approved PNGs stay small.
+    downscale: u32 = 1,
+    /// Per-pixel Delta E, in full-resolution terms, above which a pixel counts as changed. The comparison divides it by
+    /// `downscale` (floor 0.5), because a reduced shot keeps only a share of a thin change's contrast.
+    threshold: f32 = 2.5,
+    /// FULL-resolution pixels a shot may have changed and still pass (the comparison divides by `downscale` squared,
+    /// rounding down). Zero: renders on one renderer are byte-identical.
+    max_pixels: u64 = 0,
+    /// Run the renders on Mesa lavapipe (Linux only), so approved shots are the same with the same Mesa version. The
+    /// step fails with a message elsewhere or when lavapipe is missing, and a render fails when its device is not llvmpipe.
+    software: bool = true,
+    /// Working directory of the renders; the build root when null.
+    cwd: ?std.Build.LazyPath = null,
+    /// Files the render reads at run time that are not reached through `cwd`, an absolute asset root or the executable
+    /// itself: each is a cache input, so a change re-renders. A render is cached by its arguments, executable and inputs only.
+    inputs: []const std.Build.LazyPath = &.{},
+    /// Run-time asset files placed beside the executable (a copy of it runs when this is non-empty). Cache inputs too.
+    assets: []const ShotAsset = &.{},
+};
+
+pub const ShotGate = struct {
+    check: *std.Build.Step,
+    approve: *std.Build.Step,
+};
+
+/// The `shot-diff` tool of the GabKit host package, for `addShotGate`.
+pub fn shotDiffTool(gabkit_dep: *std.Build.Dependency) *std.Build.Step.Compile {
+    return gabkit_dep.artifact("shot-diff");
+}
+
+/// Adds `check-shots` and `approve-shots` to the consumer's build: every scene is rendered at every tier, optionally
+/// reduced, and compared with `<approved_dir>/<tier>/<scene>.png`. `check-shots` fails with a diff image under
+/// `zig-out/shots/diff/` and the current render under `zig-out/shots/current/`. `approve-shots` copies the current
+/// renders into the approved set; the owner runs it, agents only run the check.
+pub fn addShotGate(b: *std.Build, gabkit_dep: *std.Build.Dependency, options: ShotGateOptions) ShotGate {
+    return addShotGateWith(b, shotDiffTool(gabkit_dep), options);
+}
+
+fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: ShotGateOptions) ShotGate {
+    // Names become path components under the install prefix, and `clean` deletes whole tier directories: a name that is
+    // not one component could point `clean` and the installs somewhere else.
+    for (options.tiers) |tier| if (!isPathComponent(tier.name)) std.debug.panic("shot gate: tier name \"{s}\" must be a single path component (no empty name, '/', '\\' or '..')", .{tier.name});
+    for (options.scenes) |scene| if (!isPathComponent(scene.name)) std.debug.panic("shot gate: scene name \"{s}\" must be a single path component (no empty name, '/', '\\' or '..')", .{scene.name});
+    if (options.downscale == 0) @panic("shot gate: .downscale must be 1 or more (1 keeps full resolution)");
+    const check = b.step("check-shots", "Render the key scenes at every tier and compare them with the approved shots (docs/shot-gate.md)");
+    const approve = b.step("approve-shots", "Copy the current renders over the approved shots (the owner runs this after looking at the diff)");
+    const exe_target = options.exe.rootModuleTarget();
+    if (exe_target.os.tag != b.graph.host.result.os.tag or exe_target.cpu.arch != b.graph.host.result.cpu.arch) {
+        const foreign = b.addFail(b.fmt("shot gate: {s} is built for {s}-{s}, which cannot run on this {s}-{s} machine; run the gate with a native target", .{
+            options.exe.name,
+            @tagName(exe_target.cpu.arch),
+            @tagName(exe_target.os.tag),
+            @tagName(b.graph.host.result.cpu.arch),
+            @tagName(b.graph.host.result.os.tag),
+        }));
+        check.dependOn(&foreign.step);
+        approve.dependOn(&foreign.step);
+        return .{ .check = check, .approve = approve };
+    }
+    const update = b.addUpdateSourceFiles();
+    approve.dependOn(&update.step);
+    const lavapipe: ?[]const u8 = if (options.software) findLavapipe(b) else null;
+    if (options.software) {
+        const message: ?[]const u8 = if (b.graph.host.result.os.tag != .linux)
+            "shot gate: software rendering (Mesa lavapipe) exists only on Linux, so approved shots are made and checked on Linux; set .software = false to approve on this platform"
+        else if (lavapipe == null)
+            "shot gate: needs Mesa lavapipe (lvp_icd.<arch>.json in /usr/share/vulkan/icd.d) so shots match the approved ones"
+        else
+            null;
+        if (message) |text| {
+            const missing = b.addFail(text);
+            check.dependOn(&missing.step);
+            approve.dependOn(&missing.step);
+            return .{ .check = check, .approve = approve };
+        }
+    }
+    // Stale images never survive a run: a crashed render or a missing approved shot leaves nothing that looks current.
+    // Whole `shots/current` and `shots/diff` under the install prefix go, so a dropped tier or scene leaves nothing either.
+    const current_dir: std.Build.LazyPath = .{ .relative = .{ .base = .install_prefix, .sub_path = "shots/current" } };
+    const diff_dir: std.Build.LazyPath = .{ .relative = .{ .base = .install_prefix, .sub_path = "shots/diff" } };
+    const clean = b.addRunArtifact(diff_tool);
+    clean.has_side_effects = true;
+    clean.addArg("clean");
+    clean.addDirectoryArg(current_dir);
+    clean.addDirectoryArg(diff_dir);
+    // Assets beside the executable: run a copy of it from a staging directory.
+    var staged: ?std.Build.LazyPath = null;
+    if (options.assets.len != 0) {
+        const stage = b.addWriteFiles();
+        staged = stage.addCopyFile(options.exe.getEmittedBin(), options.exe.out_filename);
+        for (options.assets) |asset| _ = stage.addCopyFile(asset.source, asset.dest);
+    }
+    for (options.tiers) |tier| for (options.scenes) |scene| {
+        const file = b.fmt("{s}.png", .{scene.name});
+        // `shot-diff exec` runs the game with the environment given as arguments (so the step's cache key has no
+        // inherited environment in it) and prints the game's stderr only when it fails.
+        const render = b.addRunArtifact(diff_tool);
+        render.step.name = b.fmt("render {s} ({s}/{s})", .{ options.exe.name, tier.name, file });
+        render.step.dependOn(&clean.step);
+        render.expectExitCode(0);
+        render.addArg("exec");
+        if (lavapipe) |icd| {
+            // The Vulkan loader reads VK_DRIVER_FILES (1.3.234+) or the older VK_ICD_FILENAMES; set both.
+            render.addArgs(&.{
+                "--env", b.fmt("VK_DRIVER_FILES={s}", .{icd}),
+                "--env", b.fmt("VK_ICD_FILENAMES={s}", .{icd}),
+                "--env", "GK_REQUIRE_SOFTWARE_GPU=1",
+            });
+        }
+        render.addArg("--");
+        if (staged) |exe_copy| render.addFileArg(exe_copy) else render.addArtifactArg(options.exe);
+        render.addArgs(scene.args);
+        render.addArgs(tier.args);
+        if (options.cwd) |cwd| render.setCwd(cwd);
+        for (options.inputs) |input| render.addFileInput(input);
+        for (options.assets) |asset| render.addFileInput(asset.source);
+        var shot: std.Build.LazyPath = undefined;
+        if (scene.script) |script| {
+            render.addArg("--gk-script");
+            render.addFileArg(script);
+            render.addArg("--gk-headless");
+            render.addArg("--gk-out");
+            shot = render.addOutputDirectoryArg("render").path(b, file);
+        } else {
+            render.addArg(options.shot_flag);
+            shot = render.addOutputFileArg(file);
+        }
+        if (options.downscale > 1) {
+            const reduce = b.addRunArtifact(diff_tool);
+            reduce.addArg("reduce");
+            reduce.addFileArg(shot);
+            const reduced = reduce.addOutputFileArg(file);
+            reduce.addArg(b.fmt("{d}", .{options.downscale}));
+            shot = reduced;
+        }
+        const label = b.fmt("{s}/{s}", .{ tier.name, scene.name });
+        const compare = b.addRunArtifact(diff_tool);
+        compare.setCwd(b.path("."));
+        compare.has_side_effects = true;
+        compare.step.dependOn(&clean.step);
+        compare.addArg("compare");
+        compare.addArg(b.pathJoin(&.{ options.approved_dir, tier.name, file }));
+        compare.addFileArg(shot);
+        compare.addArg("--diff");
+        compare.addFileArg(diff_dir.path(b, b.pathJoin(&.{ tier.name, file })));
+        compare.addArgs(&.{
+            "--threshold",  b.fmt("{d}", .{options.threshold}),
+            "--max-pixels", b.fmt("{d}", .{options.max_pixels}),
+            "--downscale",  b.fmt("{d}", .{options.downscale}),
+            "--name",       label,
+        });
+        check.dependOn(&compare.step);
+        check.dependOn(&b.addInstallFileWithDir(shot, .prefix, b.pathJoin(&.{ "shots", "current", tier.name, file })).step);
+        update.addCopyFileToSource(shot, b.pathJoin(&.{ options.approved_dir, tier.name, file }));
+    };
+    return .{ .check = check, .approve = approve };
+}
+
+/// True for a name that is exactly one path component, so joining it under a directory cannot leave that directory.
+fn isPathComponent(name: []const u8) bool {
+    return name.len != 0 and std.mem.indexOfAny(u8, name, "/\\") == null and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
+}
+
+fn findLavapipe(b: *std.Build) ?[]const u8 {
+    if (b.graph.host.result.os.tag != .linux) return null;
+    const arch = @tagName(b.graph.host.result.cpu.arch);
+    for ([_][]const u8{ "/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d" }) |dir| {
+        const path = b.fmt("{s}/lvp_icd.{s}.json", .{ dir, arch });
+        if (std.Io.Dir.accessAbsolute(b.graph.io, path, .{})) |_| return path else |_| {}
+    }
+    return null;
+}
+
+/// The `shot-diff` image comparison tool and its tests, built for the machine running the build.
+fn addShotDiff(b: *std.Build, stb: *std.Build.Dependency, test_step: *std.Build.Step) *std.Build.Step.Compile {
+    const module = b.createModule(.{
+        .root_source_file = b.path("tools/shot-diff.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+    });
+    module.addIncludePath(stb.path("."));
+    module.addCSourceFile(.{ .file = b.path("tools/shot-png.c"), .flags = &.{} });
+    const exe = b.addExecutable(.{ .name = "shot-diff", .root_module = module });
+    b.installArtifact(exe);
+    const tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("tools/shot_diff.zig"), .target = b.graph.host, .optimize = .Debug }) });
+    const run_tests = b.addRunArtifact(tests);
+    b.step("test-shot-diff", "Test the shot-diff perceptual comparison").dependOn(&run_tests.step);
+    test_step.dependOn(&run_tests.step);
+    return exe;
 }

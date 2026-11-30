@@ -430,6 +430,8 @@ the script arena, and `zig build test-shell` repeats the shell's zero-SDL-alloca
 gestures and keys), and an inactive agent costs a branch per frame. Layout a `Screen` does for `read` or `hitTest` is the
 game's own cost, the same as drawing it.
 
+To gate a game's shots against approved ones, see the [visual regression gate](shot-gate.md).
+
 ### Recorder
 
 `--gk-record out.zon` writes what the user did as a script, with `.version = 1`. A press and release becomes the
@@ -1312,6 +1314,61 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    `error.MaterialRegisteredWhileComposing`, or the pipeline-creation error; every failure logs the material's `name` and
    leaves nothing registered. Prove your own material with a `--check` or test that draws it, as
    `host/tests/consumer/src/material_check.zig` does (`zig build consumer-material-check` in `host`).
+
+**Live shaders** (`host.shader_reload`, dev builds only). Edit the `.frag` of a registered material and the running game
+follows without a restart. It is compiled in with live control (`host.devtools.enabled`, the DevTools switch: Debug by
+default) on a desktop target (Linux, Windows, macOS), so a release build and the Android and iOS hosts contain none of it
+and never spawn a process. Guard the use with `if (comptime host.shader_reload.enabled)`.
+
+```zig
+shaders: if (host.shader_reload.enabled) host.shader_reload.Reload else void,   // a field of the game
+// in init, inside `if (comptime host.shader_reload.enabled) { ... }`:
+game.shaders = try .init(gpa, .{ .drawer = &game.drawer });
+try game.shaders.watchMaterial(.{ .id = id, .source = "materials/stripes.frag" });   // error.FileNotFound for a wrong path
+try game.shaders.watchBuiltin(false);                                  // optional: shaders/sprite-material.frag
+try game.shaders.attachAgent(&ctx.agent);                              // `gk-ctl get shaders`
+game.shaders.driveFromHost();                                          // the host ticks it, also while paused
+// in quit: game.shaders.deinit()
+```
+
+- A poll (every `poll_ms`, default 100) stats the source, `material.glsl` and the source's direct `#include`s (looked up
+  beside the source, then in `host/shaders`, as the compiler does; a new include is watched after the next successful
+  compile). A change runs `scripts/shaders.sh --material` (the pinned glslang and SPIRV-Cross) as a child process on a
+  worker thread, then `Drawer.reloadMaterial` rebuilds that material's pipelines in every pipeline set at the next frame
+  boundary, outside the compose window. Ids, parameter blocks and draws in flight are untouched; SDL frees the old
+  pipelines when the GPU is done. The sampler count is the registered material's.
+- `driveFromHost()` makes the host call the reloader at every frame boundary, before the game's `tick`. Live control freezes
+  the game's `tick` while paused, so without it a paused frame would wait for the resume; look development on a paused
+  frame needs it. Without it, call `tick()` from the game's `tick`.
+- It covers sprite materials: the game's custom ones and the built-in one. Other built-in pipelines (post, 3D, UI) are not
+  reloadable yet.
+- A compile error, or pipelines that fail to build, change nothing: the old shader keeps drawing. The error (file, line,
+  message; for a failure of `shaders.sh` or SPIRV-Cross the tool's first stderr line) is logged, returned by `diagnostic()`
+  (the newest failure no later reload has resolved) and by `gk-ctl get shaders` (`error`, and per material), and cleared by
+  the next successful reload of that material. It is shown in the console once the dev UI log lands (GKIT-24.3); there is no
+  on-screen banner yet. One overall deadline of 30 s covers the whole compile, reading its output included (printing does not
+  extend it): on expiry the compile's process group is killed and `shader compile timed out after 30 s` is reported. The
+  compiler's output is capped at 64 KiB per stream.
+- The compile runs in a process group of its own on Linux and macOS. Quitting while it runs (or the timeout) kills the whole
+  group, TERM then KILL, so neither `sh` nor glslang or SPIRV-Cross outlive the game. A host killed by a signal cannot do that
+  (no `PR_SET_PDEATHSIG`: `std.process` has no pre-exec hook, and it fires on the death of the spawning thread, not the
+  process). On Windows the kill is best effort: only the compile's own process (`sh`) is killed, within 50 ms, by the
+  worker thread, and a glslang or SPIRV-Cross it started may outlive the game. One reloader per process (`driveFromHost`
+  asserts it). The wait after the output pipes close is not bounded separately.
+- Nothing allocates per frame while nothing changes. A reload allocates at the boundary.
+- Tools: `Options.glslang` / `spirv_cross`, else `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` (built executables), else the tools
+  `addMaterialShader` built under the build cache (`gabkit-shader-work`), else those under `host/artifacts/shader-build`.
+  The host directory is `Options.host_dir`, else `GABKIT_HOST_DIR`, else the package root the build recorded (an absolute path, resolved at configure time, so the game
+  runs from any directory; the build cache's path, where `addMaterialShader` leaves the tools, is resolved by the build's
+  `cache-root` step), so a consumer needs no environment variable. Compiled artifacts land in `Options.work_dir`, else
+  `gk-live-shaders` in that build cache, so the reload runs from any directory and writes nothing under the working
+  directory (only a build that recorded no cache falls back to `.zig-cache/gk-live-shaders` there). With no `scripts/shaders.sh` there the reloader logs one warning and does nothing; `init`
+  never fails for it, so a Debug game always starts.
+- Run `shaders.sh` before committing a live-edited source whose compiled files are committed (the host's own
+  `shaders/sprite-material.frag`, or a game's `addMaterialShader` output): the live reload compiles into a scratch folder
+  (`Options.work_dir`, by default under the build cache) only, and the shader digest test flags stale committed artifacts.
+- Linux/Vulkan (SPIR-V) is the verified target. The MSL variants are produced and handed over the same way, **unverified on Metal**.
+- Example: `zig build shader-live-example` in `host` runs `example/shader_live.zig`; edit `example/shader_live/live.frag`.
 
 **ABI.** `GABKIT_MATERIAL_ABI` in `material.glsl` is the contract between a compiled material and the host: the varying
 locations, the parameter block at set 3 binding 0, the sampler slots, the `region` semantics and the helper names. It is
@@ -2433,8 +2490,9 @@ A drained ring's storage is reused for the next registration.
 
 | Field | Meaning |
 |---|---|
-| `frame_ns` | wall time from the previous frame's start: the delivered frame time |
-| `cpu_ns`, `ticks` | host and game work during the profiled frame (including the drawer's blocking waits) and how many ticks ran |
+| `frame_ns` | wall time from the previous frame's start to this one's, so it is the delivered time of the **previous** frame: frame N's own is `frame_ns` of N+1 (`Profiler.deliveredNs`; the newest frame reports its callback span) |
+| `cpu_ns`, `ticks` | CPU **work** of the profiled frame: the host and game callbacks minus `present_wait_ns`, so idle time until vsync never counts as cost (the panel and overlay call it Work); and how many ticks ran. Work includes `fence_wait_ns` (the GPU-sync and slot-reuse fence waits), which stays visible as FENCE |
+| `present_wait_ns` | time the drawer was blocked in the swapchain acquire (`SDL_WaitAndAcquireGPUSwapchainTexture`) or the presenting submit (`device.submitFenced`): vsync, compositor or GPU back-pressure (on lavapipe, the software rasteriser). Window frames only; timeline zone `host.present.wait`. See below |
 | `setup_ns`, `prepare_ns`, `staging_ns`, `acquire_ns`, `encode_ns`, `submit_ns` | the drawer's stage times of the frame's last present (what `Frame.profile` gives, always on while the profiler is) |
 | `fence_wait_ns` | time the CPU blocked on a frame fence: large means GPU-bound. Exact |
 | `gpu_ns` | **approximate** GPU time, see below |
@@ -2447,13 +2505,33 @@ A drained ring's storage is reused for the next registration.
 | `textures_created`, `texture_bytes_created` | GPU textures created in the frame |
 | `texture_bytes_resident`, `atlas_pages` | GPU memory of the drawer's textures and atlas arrays now; atlas pages in use |
 | `command_buffers`, `submits`, `violations` | from `gpu.gpu_counters`; violations are always 0 in a correct game |
-| `scopes` | up to 24 named main-thread scopes with total time and call count |
+| `scopes` | up to 24 named main-thread scopes with total time, call count, declared items and hardware counter sums |
+| `hw` | the frame thread's [hardware counter](#hardware-counters) deltas (`valid` false when unavailable) |
 | `allocs`, `alloc_bytes`, `frees`, `free_bytes` | successful operations and requested byte deltas through the counting allocator |
 | `alloc_violation` | a frame after the first completed frame made a counted allocation |
 | `zones_dropped` | lost recorder entries or overflowed lane, name or nesting capacity |
 
 `Stats` gained `instances`, `uploads`, `upload_bytes`, `texture_bytes_resident` and `atlas_pages` (defaults keep
 existing code compiling); `Drawer.residentBytes()` and `atlasPages()` read the last two.
+
+**The present wait.** Wait is time blocked in the swapchain acquire or the presenting submit: vsync, compositor or GPU
+back-pressure (on lavapipe, the software rasteriser), so it is not only vsync. With vsync on (SDL's default present mode,
+which the host does not change) a frame that finishes early blocks until the next refresh; where it blocks depends on the
+driver and compositor: in the swapchain acquire (observed on Wayland, NVIDIA) or inside the submit that presents (observed
+on X11). The drawer wraps both calls of a window frame in the zone `host.present.wait` (two zones per present) and adds
+their time to `present_wait_ns`; an offscreen `Drawer.render` presents nothing, so its submit is work and records no wait.
+`cpu_ns` is the frame's callback span minus that wait. For frame N, `frame_ns(N+1)` is about
+`cpu_ns(N) + present_wait_ns(N) + ~30 us` (the host loop outside the callbacks, measured in a window run; a headless run's loop adds more). SDL's submit cannot be split into command
+submission and presentation, so the submit-side wait zone includes SDL's command submission (normally tens of
+microseconds) as well as the present; the stage times `acquire_ns` and `submit_ns` still include the whole stage, wait
+included. `host.drawer.acquire` and `host.drawer.submit` stay around the wait, so their inclusive time contains it while
+their self time does not. `fence_wait_ns` is separate: it is the `gpu_sync` or slot-reuse fence wait, and it stays inside
+Work (shown as FENCE). To tell a GPU-bound frame from an idle one, read `GPU~` and `FENCE`: a large Wait with a small
+`GPU~` is idle time until the display; a large Wait or FENCE with a large `GPU~` means the GPU is the limit. The Profiler
+tab shows `Work`, `Wait` and `GPU~` and leaves the wait zone out of its top-zones table; `gk-ctl profile top` sorts by
+`work_ms` (a zone's inclusive time minus the present waits inside it) and flags the wait zone with `"wait":true`;
+`gk-prof summary` adds `work_total_ns` to each zone row, sorts `zones_by_total` by it, and lists the wait zone last with
+`"wait":true`.
 
 **GPU time is approximate.** SDL's GPU API has no timestamp queries. The profiler arms a timestamp at each submit and
 takes it when it sees the fence signalled: either a non-blocking query at the start of the next present or the wait the
@@ -2496,6 +2574,112 @@ stack before recording the callback. Long worker zones can span frames and are a
 that drains them. `profiler.mark("boss_spawn")` records an instant event and `profiler.plot("enemies", enemy_count)`
 records a finite numeric sample on that thread's counter track.
 
+**Hardware counters.** With the profiler on, the host counts the frame thread's CPU cache and pipeline events with no game
+code: cycles and instructions (IPC), branches and branch misses, L1d loads and misses, last-level cache references and
+misses, dTLB misses. Linux and Android use `perf_event_open` in user space (`exclude_kernel`); **Windows and macOS report
+unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and captures carry zeros). Release builds
+(`-Dprofiler` off) have none of this.
+
+- **Opening.** `profiler.init` (or the first frame) opens the calling thread's events, so it must be the frame thread.
+  **One sampling thread:** the thread that opened the counters is the only one that samples them (`frameBegin`,
+  `frameEnd`, `scopeBegin`, `scopeEnd` in `src/hw_counters.zig`; a signal handler on that thread is fine). The events
+  count that thread, the rseq guard uses that thread's rseq area, and the frame and scope state is unsynchronised, so a
+  call from any other thread gets no data (`N/A`) and asserts in Debug.
+  A failure (EACCES, a VM with no PMU, `perf_event_paranoid` above 2) logs one `gk_hw` line with the reason and the fix and
+  the app runs on. Desktop Linux needs `kernel.perf_event_paranoid <= 2` (`sudo sysctl kernel.perf_event_paranoid=2`).
+  Android release phones deny `perf_event_open` to apps; a development phone may need `setprop security.perf_harden 0` as
+  root (or a debuggable build and a lowered `perf_event_paranoid`). The Arm path is written from the kernel interface
+  and has not been run on a device. Events are opened close-on-exec.
+- **Hybrid CPUs.** A hybrid CPU has one PMU per core type (`/sys/bus/event_source/devices/cpu_core`, `cpu_atom`) and a
+  thread counts only on the PMU of the core it runs on, so one event set is opened per PMU (the PMU type goes in the high
+  config bits) and the deltas are summed. A non-hybrid machine has the single `cpu` PMU and plain types. On Arm each
+  `armv8_*`/`armv9_*` entry under `/sys/bus/event_source/devices` that has a `cpus` file is one cluster's PMU, up to 8.
+  The core types have different counter sets (the i5-13600KF has 8 general counters on a P-core and 6 on an E-core), and
+  the page's `index` is read on one core and executed with `rdpmc` a few instructions later. A thread that moves to
+  the other core type in between would run an index its new core lacks, which raises a general protection fault
+  (SIGSEGV; it crashed a test within seconds). On a hybrid CPU every `rdpmc` therefore runs inside an **rseq critical
+  section** (`src/hw_rseq.c`): the section reads the page's index and capability and executes `rdpmc`, and the kernel
+  aborts it when the thread is preempted, migrated or receives a signal inside it, so the sample retries instead of
+  faulting. The guard is used whenever the machine lists more than one core PMU, even when only one of them opened. The
+  thread's rseq area is glibc's (`__rseq_offset`, used whenever `__rseq_size` is at least 16: since glibc 2.40 that is
+  the kernel's feature size, 20, 28 or 33, not the 32-byte struct, and the guard touches only the first 16 bytes) or,
+  when libc registered none, one the profiler registers itself. That own area is unregistered by `close` on the
+  opening thread; a `close` on another thread cannot unregister it, and it is then never registered again, so two
+  threads never share it. If the thread has no usable area (no rseq, the kernel refuses, or the own area is still held),
+  a hybrid CPU reads frames with `read` and scopes show time only. The `gk_hw` log line says which area is in use. A
+  single-PMU CPU cannot change core type and reads the page directly. A migration is caught by the page's
+  seqlock too, so a counter read on another core is never kept.
+  If the kernel rejects every extended type the profiler retries with the generic types (one PMU): then a thread counts
+  only while it runs on the cluster the kernel assigns to them, so on a big.LITTLE chip frames that ran on the other clusters have
+  no hardware data (`N/A`), and a frame or scope that spans clusters counts only the part on the chosen one (it under-counts).
+- **Groups and multiplexing.** Events are three groups (cycles, instructions and branches, pinned and on the fixed
+  counters; last-level cache and dTLB; L1d) so a group reads in one syscall. A PMU with too few counters (E-cores have 6)
+  makes the kernel rotate the unpinned groups. Each sample carries every group's `time_running` (the group `read` returns it
+  with `time_enabled`; with `rdpmc` it comes from the leader's mmap page, extended to now with the TSC through
+  `time_offset`/`time_mult`/`time_shift` when the page sets `cap_user_time` and the leader holds a counter). All groups
+  of a sample are extended with the same single `rdtsc`, taken in the same seqlock pass as the counts: every page's lock,
+  then every counter and time field, one `rdtsc`, then every lock again (any change restarts the pass). Extending each
+  group with its own `rdtsc` gave the groups different times for one interval, and a group looked up to 1.5x too long (and
+  an E-core one 64x). For every counted interval the profiler takes each group's running time in that interval, and
+  scales the group's counts by (the pinned group 0's running time) / (the group's running time), so a count is the count
+  over the time the PMU was counting for the thread (the frame's count on that PMU). A value that was not measured is
+  unavailable, never a 0 or a guess: a group that did not run in the interval at all (group 0 included, a pinned group in
+  error state), one whose running time went backwards between the samples (a torn or stale page), one that ran under 1/64
+  of group 0's time (too far to scale), and, in a group that ran only part of the interval, every event that counted
+  nothing in it (a group that ran the whole interval can read a real 0). Exactness is a property of the interval: both
+  samples must have read their times exactly (a group `read`, or a page whose `cap_user_time` was set when it was read;
+  the kernel can clear it later). Without it the page times lag to the last kernel scheduling event, so nothing is
+  scaled: a group whose leader holds no counter (`index == 0`) at either end, or that the 30-frame running-time average
+  says is multiplexed, is unavailable, and the others report their raw counts. The 30-frame average is kept for the
+  multiplex display: the overlay prefixes the cache line with `~`, `FrameStats.hw.multiplexed` is set, `gk-ctl profile`
+  shows `"multiplexed":true`, and one log line says when it first scales. Scaled counts are estimates, noisier the less a
+  group ran in the interval.
+- **Partial events.** An event a PMU does not support is skipped there and listed in `partial`. A count is complete
+  for a frame or scope only when every PMU that ran in it has the event and (for a multiplexed group) the group ran. An
+  event that is not complete is unavailable (`null` in JSON, `N/A` in the overlay, the metric and budget are
+  unavailable, the capture mask bit is clear), never 0, and a ratio is available only when both its events are, so it
+  never divides one PMU's misses by another's loads. On the i5-13600KF the E-core PMU has no L1d miss event: a frame that
+  ran only on P-cores has `l1d_miss`, a frame that touched an E-core does not, and a run pinned to an E-core
+  (`HW_PROOF_CPU=12 zig build hw-proof`) shows `N/A`. `gk-ctl profile` `frame` averages cover the frames that have the
+  value. A scope's value must be complete in every one of its counted calls.
+- **Cost.** With `rdpmc` (x86 with user counter access, the usual case) frames and scopes read the counters through the
+  event's mmap page with no syscall. On the i5-13600KF (`zig build hw-proof`, `taskset -c 0` and `taskset -c 12`): a P-core
+  frame costs about 0.2 us and each scope about 0.18 us (24 scopes add 4.6 us); on an E-core about 0.3 us and 0.25 us
+  (24 scopes add 6.4 us). That is one pass over every page of every PMU per sample, one `rdtsc`, and on a hybrid CPU one
+  rseq-guarded call per live counter; a pass restarts only when a page changes under it, and the guard aborts a read
+  only when the thread is preempted, moved or signalled inside it (none in a pinned run; 33 thousand in 877 million back-to-back samples while another thread moved the thread between core types every few microseconds).
+  Without `rdpmc` frames read each group with `read` (about 6 syscalls per frame on a hybrid CPU) and scopes show time
+  only; a failed or short `read` marks that group's events stale, and any interval with a stale end reads `N/A` for
+  them, on every PMU (a PMU whose reads all failed cannot show whether the thread ran on it). A PMU whose group 0 time
+  is not exact at either end is inexact as a whole: no group of it is scaled. Each `rdpmc` read re-checks the page's user-access flag, index and width inside the kernel's seqlock and skips
+  the instruction when access was withdrawn. Writing 0 to `/sys/devices/cpu*/rdpmc` while counters are open can still
+  fault a read that is already past the check (SIGSEGV); that is accepted for a development profiler. Per-scope counters
+  need x86-64 `rdpmc`: other CPUs and OSes read frames only.
+- **Per frame.** `FrameStats.hw.counts` holds the deltas for the game callbacks of the frame. Budgets and scripts use the
+  metrics `ipc`, `cycles`, `instructions`, `l1d_loads`, `l1d_miss`, `l1d_miss_pct`, `llc_ref`, `llc_miss`, `llc_miss_pct`,
+  `dtlb_miss`, `branches`, `branch_miss`, `branch_miss_pct` (`gk-ctl expect llc_miss '<' 50000`). They are unavailable
+  rather than zero when the counters or the needed events are, and the budget says why. `.gkprof` captures carry them as
+  counters ([gkprof.md](formats/gkprof.md)).
+- **Per scope.** A `profiler.scope` on the frame thread also gets the counter deltas of its calls (inclusive of nested
+  scopes), summed in `ScopeTime.hw`. `var s = profiler.scope("ai"); s.items(units.len); defer s.end();` declares the
+  items processed (`items` totals every call; the per-item ratios `llc_miss_per_item` and `l1d_miss_per_item` that `gk-ctl profile top` reports divide by the items of the counted calls only, `ScopeTime.hw_items`). `zone` and worker-thread
+  scopes carry time only.
+- **Cache topology and memory regions.** The host reads cpu0's cache sizes from
+  `/sys/devices/system/cpu/cpu0/cache/index*` once (`profiler.caches.get()`; on a hybrid CPU these are the P-core's, and
+  L2 and L3 sizes are per cluster or shared). `profiler.memoryRegion("units", bytes)` registers a named size from the frame
+  thread (a table, a pool; a call from another thread is ignored and asserts in Debug); up to 32, no allocation, call it
+  each frame or on change. The overlay and `gk-ctl profile`
+  list each with the smallest level that holds it (`UNITS 2.4M L3`; `RAM` past the last level; JSON `fits` and the largest
+  level it `exceeds`). A region that fits L2 will still miss L1d when it is scanned.
+- **Overlay.** Two lines: `IPC`, `L1D MISS %`, `LLC %` of references, then `LLC MISS`, `DTLB` and `BR` miss rate per frame;
+  then up to three regions.
+- **`gk-ctl profile`.** Frames carry `"hw":[...]` (event order `cycles instructions branches branch_misses llc_ref llc_miss
+  dtlb_miss l1d_loads l1d_miss`). The reply, `top` and `zones` end with a `"hw"` object: `state`, `reason`, `rdpmc`,
+  `per_scope`, `multiplexed`, `pmus`, `events`, `partial` (events not counted on every PMU), `frame` (averages), `caches`
+  and `regions`. `top` and `zones` also list `"scopes"` rows with the summed counters and misses per item (null when a
+  scope was not counted or the event was not complete in every call; `"scopes_truncated"` is true when rows were left out
+  of the 8 KiB budget).
+
 **Memory.** Use `ctx.gpa` for game-owned allocations. `app.Config.gpa` selects the backing allocator. The
 default is a checked allocator in Debug and the C allocator in other builds. The profiler counts successful
 operations on `ctx.gpa` under the tag `game`. For additional live-byte buckets keep a
@@ -2536,24 +2720,24 @@ a key it did not ask to give up; horde sets `SDLK_F3`; the key is consumed while
 .p95, frames)` reduces a metric over the newest frames; `writeJson` is what `gk-ctl profile` prints.
 
 **`gk-ctl profile [N]`** (live control) returns `{"ok":true,"overlay":false,"gpu_sync":false,"total":N,"kept":N,
-"frames":[...oldest first, each with frame_ms, cpu_ms, gpu_ms, fence_wait_ms, ticks, stages_ms{...}, draws,
+"frames":[...oldest first, each with frame_ms, cpu_ms (work), gpu_ms, fence_wait_ms, present_wait_ms, ticks, stages_ms{...}, draws,
 vertices, quads, instances, material_switches, post_passes, light_passes, lights, lights_dropped, shadow_occluders_dropped,
 shadow_segments_dropped, light_contributors_skipped, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
-atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|gpu_ms:{avg,p95,
+atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|present_wait_ms|gpu_ms:{avg,p95,
 max}}}` for the newest `N` frames (default 30, at most 64). `profile show|hide|toggle|gpu-sync-on|gpu-sync-off`
 changes the overlay or the sync mode and returns the same reply. A build without the profiler replies `the profiler is
 not compiled in`. `profile top --frames N`, `profile zones` and `profile spikes` query the most expensive
-zones, timelines in the latest frame and delivered frames over 16.6 ms. See [agent-control.md](formats/agent-control.md).
+zones (each row has `total_ms`, `work_ms` without the present waits inside it, `calls`, and `wait` for the wait zone; rows are ordered by `work_ms`), timelines in the latest frame and delivered frames over 16.6 ms. See [agent-control.md](formats/agent-control.md).
 
 **Budgets in scripts.** `expect` takes a performance budget as well as node conditions:
 `.{ .expect = .{ .budget = .{ .metric = "frame_ms", .op = .lt, .value = 16.6 } } }`, `gk-ctl expect frame_ms '<' 16.6`,
 `gk-ctl expect draws '<=' 100 --frames 120 --agg max`. It reduces `metric` over the newest `frames` (default 60,
 at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`); a failure says
 `budget broken: draws avg over 2 frames is 6.500, expected < 6`. Metrics are the field names above in milliseconds
-or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
+or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms present_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
 draws material_switches post_passes light_passes lights lights_dropped shadow_occluders_dropped shadow_segments_dropped
 light_contributors_skipped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
-atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`). Use `scope:NAME` for a
+atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`, and the hardware metrics above). Use `scope:NAME` for a
 legacy scope, `zone:NAME` for inclusive timeline milliseconds summed across threads, or `plot:NAME` for the
 latest sample in a frame. Budgets report `unknown metric name` for a name never interned in the timeline. A known name
 absent from a frame contributes zero when the frame retained all relevant data. Budgets report `data dropped` when an
