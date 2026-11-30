@@ -11,8 +11,8 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
 .uib -> ui.Project.load -> project.create(...) -> ui.Screen -> collectPaint -> gpu.Layer.ui -> Drawer.present
 ```
 
-- Sources are `.ui.zon` files (components, screens, states). Never edit a generated `.ui.zon` (resss02 generates them
-  with gumkit): change the generator's spec.
+- Sources are `.ui.zon` files (components, screens, states). Never edit a generated `.ui.zon` (a game may generate them
+  with its own generator): change the generator's spec.
 - `addUiBake(b, ui_dep, .{ .project, .out_name, .fonts, .palette, .verify })` returns `.uib`, `.bindings` (a module),
   `.font_sidecar` and `.binding_source`. Take `ui_dep` from the host's builder with the host's arguments
   (`.renderer = false, .text = true`).
@@ -21,15 +21,18 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
 - Reach nodes through the generated bindings (`nodes(&screen)` handles, typed `@"/Header/Title"()`) or, for a few nodes,
   `screen.runtime.find("Path")`. Reserve text and list capacity at load (`reserveText`, `reserve`), so updates do not
   allocate.
-- Register every screen a script or `gk-ctl` touches: `ctx.agent.addScreen(null, &screen)`. Give touched nodes stable
-  names.
+- Every screen a script or `gk-ctl` touches must be registered with agent control. Engine App: create the screen with
+  the `engine.ui` plugin's text engine and `attach` it; `attach` registers it, so an engine game never calls
+  `addScreen` (recipe 12 in [recipes.md](recipes.md)). Host callbacks: `ctx.agent.addScreen(null, &screen)`. Give
+  touched nodes stable names.
 
 ## Canvas and layout
 
 - Set `.canvas` to the design resolution; optionally declare a `.scaler`. `scale_with_screen_size` with
   `.screen_match_mode = .expand` gives an edge-to-edge canvas at least as large as the design on every device. Imported
   Gum screens use `letterbox`. See `docs/ui-stack.md` "Canvas scaler".
-- Each frame set `screen.view = ctx.metrics.apply(&screen.runtime)` before hit tests and paint; it carries the drawable
+- Each frame set `screen.view = ctx.metrics.apply(&screen.runtime)` before hit tests and paint (the `engine.ui` plugin
+  does this for attached screens); it carries the drawable
   size and safe insets.
 - `screen.hitTest(x, y, null)` takes device pixels. `screen.read` gives a node's rect in canvas pixels.
 
@@ -60,8 +63,9 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
   dev UI is built on it). `docs/ui-stack.md` "Window: floating windows".
 - Plots: `node.setRects(items)` draws a list of solid `draw.RectFill` rectangles (canvas pixels from the node's
   top-left) as one command, clipped to the node, without a node per bar. The node **borrows** the slice: keep it alive,
-  and after changing the items call `setRects` again (it re-emits only that node's commands, no layout). Hot reload
-  does not carry a rect list.
+  and after changing the items call `setRects` again (it re-emits only that node's commands, no layout). Keep the
+  drawn count steady when you can: the SDL drawer patches a list that draws the same number of rects in place, and a
+  changed count prepares the whole cached UI layer again. Hot reload does not carry a rect list.
 - Recipes: `host/tools/controls-demo.zig` (`cd host && zig build controls-demo -- --check`), `host/tools/dataviews-demo.zig`,
   `host/tools/editkit-demo.zig`.
 

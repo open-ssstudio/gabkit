@@ -6,7 +6,7 @@ in the module's source and its doc; the "Doc" column names the file under `docs/
 ## Core package (`gabkit`, no SDL)
 
 Import the umbrella `gabkit` (`core.module("gabkit")`) and reach modules as `gabkit.<name>`. Rules code may use all of
-these. Each is also a module of its own, `gk_<name>`.
+these except `io` (the sim never does I/O; the client or meta layer does). Each is also a module of its own, `gk_<name>`.
 
 | `gabkit.` | Does | Doc |
 |---|---|---|

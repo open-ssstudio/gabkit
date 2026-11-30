@@ -26,7 +26,9 @@ unchanged; GabKit plans to remove it (E2b in `docs/engine.md`).
 | `ctx.dt` (engine; `dt` argument of a callbacks `tick`) | The fixed tick step in seconds | Rules. Replays, rewinds and the hash depend on it |
 | `ctx.frame_dt`, `Frame.dt` (engine); `ctx.frame_dt` on `host.app.Context` | Real seconds since the previous drawn frame | Presentation: UI tweens, cosmetic animation |
 
-- `frame_dt` is 0 in `tick`, on the first frame and after a suspend, capped at `host.app.max_frame_dt` (0.25 s) after a
+- Never read `frame_dt` in `tick`. In the engine App it is 0 there; with host callbacks the ticks run before the host
+  sets it, so `tick` sees the previous frame's value.
+- `frame_dt` is 0 on the first frame and after a suspend, capped at `host.app.max_frame_dt` (0.25 s) after a
   stall, and not scaled by `gk-ctl` time controls. Under a fixed step (`--gk-fixed-step`, scripts, `--gk-record`) it is
   the fixed step, so scripted runs repeat on any machine.
 - Never read `SDL_GetTicksNS` or another clock for either. Never feed `frame_dt` into rules.
@@ -53,7 +55,10 @@ comptime { engine.exportMobile(@This()); }                        // exports not
 - `engine.Ctx` is `gabkit.world.Ctx`: `seed`, `ticks`, `hz`, `dt`, `time`, `alpha`, `frame_dt`, `ctx.rng(.name)`, and
   `ctx.get(Plugin)`, which is **optional**: `?*Plugin.State`, null for a plugin not added, a stateless one, and in a
   plain `gabkit.world.App.headless` run. Unwrap it (`orelse` a default) in rules code that also runs headless.
-- Helpers: `engine.host(ctx)` (`?*host.app.Context`, null without a window), `engine.args(ctx)` (argv after the host's
+- `engine.Ctx` has no allocator. Allocate through `engine.appOf(ctx).gpa` (the host's counted game allocator with a
+  window, the `engine.headless` allocator without); `appOf` panics in a plain `gabkit.world.App.headless` run, so
+  rules code takes an `Allocator` parameter instead.
+- Helpers: `engine.host(ctx)` (`?*host.app.Context`, null without a window; its `agent` registers queries), `engine.args(ctx)` (argv after the host's
   `--gk-*` flags), `engine.quit(ctx)` (ends the run at the next frame boundary), `engine.appOf(ctx)`.
 - Because `tick` takes a `gabkit.world.Ctx`, the same function runs under `gabkit.world.App.headless` in a rules test
   with no host, and gives the same hash from the same seed and tick count.
@@ -78,7 +83,7 @@ in add order. Each hook is a profiler zone `engine.<hook>.<plugin>` (the game's 
 | Default | Gives |
 |---|---|
 | `engine.render` | The `gpu.Drawer`; presents `f.display()` and captures for the agent. Replaceable |
-| `engine.ui` | The text engine and up to 8 screens: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })`, `detach(ctx, &screen)` before freeing the screen or table |
+| `engine.ui` | Its own text engine (`.engine`, null without a window) and up to `engine.ui.max_screens` (8) screens: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen and registers it with agent control; `detach(ctx, &screen)` before freeing the screen or table. **Create screens with the plugin's engine, never your own** (another engine's glyphs are not in the atlas the plugin uploads: `present hook of render failed: BadAtlasId`). Recipe 12 |
 | `engine.audio` | `try ctx.get(engine.audio).?.open(.{ .clips = ..., .voices = ... })` |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over `Config.asset_root` |
 | `engine.devtools` | `ctx.get(engine.devtools).?.dev`: register tunables in the game's `start`; `ready` attaches them. Inert headless: registration works, nothing attaches, no guard needed |

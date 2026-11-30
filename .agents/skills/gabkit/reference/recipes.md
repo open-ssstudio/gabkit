@@ -1,21 +1,24 @@
 # Recipes
 
 Read this when you need copy-ready code for a common job. Every complete snippet here was compiled against GabKit main
-in a scratch consumer copied from `templates/minimal`, and run where a run makes sense. Recipes 1 to 5 are the engine
-App shape every new game uses ([game-loop.md](game-loop.md)); recipes 6 to 11 are written for a `host.app.Callbacks`
-game, and their GabKit calls are the same under the engine App (recipe 7, the zone, is shape-independent).
+in a scratch consumer copied from `templates/minimal`, and run where a run makes sense. Recipes 1 to 5 and 12 are the
+engine App shape every new game uses ([game-loop.md](game-loop.md)); recipes 6 to 11 are written for a
+`host.app.Callbacks` game. Their build lines and GabKit calls carry over to the engine App, except where the engine
+owns the piece: UI screens (recipe 12, never recipe 9's own text engine), the dev tools (recipe 5) and the allocator
+(`engine.appOf(ctx).gpa`, not `ctx.gpa`). Recipe 7, the zone, is shape-independent.
 
-Build lines in recipes 6 to 11 go in `createGame` (recipe 2), which `addGame` calls once per profile: there `game` is
-the module being built, `dep` that profile's host dependency, and `target` / `optimize` its arguments. `b.option` and
-`b.step` stay in `build()` (read an option into a file-level `var` before `addGame`), and a bake called per profile
-needs its own cache name per profile (recipe 8).
+Build lines in recipes 6 to 12 go in `createGame` (recipe 2), which `addGame` calls exactly once per profile: there
+`game` is the module being built, `dep` that profile's host dependency, and `target` / `optimize` its arguments. Never
+call `createGame` yourself (recipe 2's `test-engine` reuses the dev profile's module), because each call repeats its
+bakes. `b.option` and `b.step` stay in `build()` (read an option into a file-level `var` before `addGame`), and a bake
+called per profile needs its own cache name per profile (recipe 8).
 
 Names like `mygame`, `Combat`, `stripes` are examples; keep the GabKit calls as they are.
 
 ## 1. New game from the template
 
 ```sh
-cp -r ~/ws/gabkit/templates/minimal mygame && cd mygame
+cp -r <gabkit checkout>/templates/minimal mygame && cd mygame   # or gabkit/templates/minimal in the unpacked tarball
 # build.zig.zon: rename .name; the first build rejects the old .fingerprint and prints the value to use
 zig fetch --save=gabkit_host <url of the GabKit release tarball>   # or .path = "../gabkit/host" for a checkout
 zig build dev            # in the background: the dev watcher builds, launches and relaunches the game
@@ -48,10 +51,9 @@ pub fn build(b: *std.Build) void {
     }) });
     b.step("test", "Run the headless rules tests").dependOn(&b.addRunArtifact(rules_tests).step);
 
-    // The whole game stepped through the engine without a window (links the host; not part of `test`).
-    const game_module = createGame(b, game.dev_dependency, target, .debug);
-    game_module.addImport("gk_host", game.dev_dependency.module("gk_host"));
-    const engine_tests = b.addTest(.{ .root_module = game_module, .use_llvm = true });
+    // The whole game stepped through the engine without a window (links the host; not part of `test`). It reuses the
+    // dev profile's module (gk_host already added): calling createGame again would repeat its bakes.
+    const engine_tests = b.addTest(.{ .root_module = game.dev.root_module, .use_llvm = true });
     b.step("test-engine", "Step the game headless through the engine").dependOn(&b.addRunArtifact(engine_tests).step);
 }
 
@@ -64,12 +66,14 @@ fn createGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
         .optimize = optimize,
         .imports = &.{.{ .name = "gabkit", .module = core.module("gabkit") }},
     });
-    return b.createModule(.{
+    const game = b.createModule(.{
         .root_source_file = b.path("src/main.zig"), // imports gk_host, which addGame adds
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "rules", .module = rules }},
     });
+    // Recipes 6 to 12 add their build lines here.
+    return game;
 }
 ```
 
@@ -299,7 +303,10 @@ const Game = struct {
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
         // ... fields at their final address first
         try game.dev.init(ctx.gpa, .{});
-        errdefer if (ctx.dev == null) game.dev.deinit();
+        // Until attach hands the Dev to the host, a failure frees it here. `ctx.dev` is `void` without agent control.
+        errdefer if (comptime host.devtools.enabled) {
+            if (ctx.dev == null) game.dev.deinit();
+        } else game.dev.deinit();
         try gk.tune.register(&game.dev, "combat", &game.combat);
         try game.dev.attach(ctx);
     }
@@ -452,8 +459,8 @@ game.text.deinit();
 ```
 
 Proof: a script `shot` shows "Battle" at the top left; `gk-ctl tree` lists `Main/Title`. For live editing, load
-the screen through `host.ui_reload.Reload` instead ([ui.md](ui.md)). With the engine App, attach the screen to the
-`engine.ui` plugin instead of drawing it yourself ([game-loop.md](game-loop.md)).
+the screen through `host.ui_reload.Reload` instead ([ui.md](ui.md)). With the engine App, use recipe 12 instead: the screen
+must be created with the `engine.ui` plugin's text engine, or the frame fails `BadAtlasId`.
 
 ## 10. Material shader with live reload
 
@@ -497,8 +504,8 @@ if (comptime host.shader_reload.enabled) {
 if (comptime host.shader_reload.enabled) game.shaders.deinit();
 ```
 
-Draw with a material value on a sprite or layer (`Params` is an `extern struct` of at most 64 bytes matching the
-shader's uniform block):
+Draw with a material value on a sprite or layer (`Params` is an `extern struct` of at most 64 bytes, a multiple
+of 4, laid out as the shader's std140 block: use vec4 members; `custom` asserts the size at comptime):
 
 ```zig
 const Params = extern struct { tint: [4]f32 };
@@ -534,3 +541,65 @@ _ = host.addShotGate(b, game.release_dependency, .{
 
 Run `zig build check-shots`. The first run fails: `shot-diff` prints `no approved shot shots/approved/default/title.png`
 and exits 2, and leaves the render in `zig-out/shots/current/default/title.png`. Read it, then ask the owner to approve.
+
+## 12. Engine game: a UI screen
+
+Recipe 9's `ui/Main.ui.zon` and its `addUiBake` lines in `createGame` (the bindings import is optional). The screen
+lives in a client plugin: its `State` is at a stable address the App owns, and its hooks run in order around the
+`engine.ui` plugin. `src/hud.zig`:
+
+```zig
+const host = @import("gk_host");
+const engine = host.engine;
+
+/// One screen, painted and registered with agent control by `engine.ui`. Add it after `engine.defaults`.
+pub const Hud = struct {
+    pub const transient = true; // start rebuilds it; never part of a snapshot
+    pub const State = struct {
+        project: ?host.ui.Project = null,
+        screen: ?host.ui.Screen = null,
+    };
+
+    pub fn start(s: *State, ctx: *engine.Ctx) !void {
+        const hc = engine.host(ctx) orelse return; // no window: engine.ui has no text engine, so no screen
+        const ui = ctx.get(engine.ui).?;
+        // The plugin's own text engine: glyphs land in the atlas engine.ui uploads. Never a second host.text.Engine.
+        const text = &ui.engine.?;
+        _ = try text.addStyle(.{ .name = "ui", .fonts = host.text.bundled_fonts[0..1], .size = 28 });
+        const gpa = engine.appOf(ctx).gpa; // engine.Ctx has no gpa
+        s.project = try host.ui.Project.load(gpa, @embedFile("game.uib"));
+        errdefer {
+            s.project.?.deinit();
+            s.project = null;
+        }
+        s.screen = try s.project.?.create(gpa, "Main", .{ .pixels = hc.metrics.pixels, .engine = text.apiEngine() });
+        errdefer {
+            s.screen.?.deinit();
+            s.screen = null;
+        }
+        const screen = &s.screen.?;
+        const title = screen.node(screen.runtime.find("Title").?);
+        try title.reserveText(32, null); // capacity at load, so later sets do not allocate
+        try title.set(.text, .{ .literal = "Battle" });
+        try ui.attach(ctx, screen, .{}); // paints it each frame and registers it: no addScreen
+    }
+
+    /// Plugins deinit in reverse add order, so this runs before engine.ui frees its text engine.
+    pub fn deinit(s: *State, ctx: *engine.Ctx) void {
+        if (s.screen) |*screen| {
+            ctx.get(engine.ui).?.detach(ctx, screen);
+            screen.deinit();
+        }
+        if (s.project) |*project| project.deinit();
+        s.* = .{};
+    }
+};
+```
+
+In `main.zig`: `try app.add(@import("hud.zig").Hud);` after `engine.defaults` in `plugins`. At most
+`engine.ui.max_screens` (8) screens are attached at once (`error.TooManyScreens`). A screen with textures passes
+`.textures` and `.load` to `attach` ([game-loop.md](game-loop.md)).
+
+Proof: `zig build release`, then `zig-out/bin/mygame --gk-script flows/ui.zon --gk-headless --gk-out artifacts` with a
+script that waits, `expect`s `.text = .{ .path = "Title", .equals = "Battle" }` and takes a `shot`; exit 0 and the PNG
+shows "Battle" at the top left. `zig build test-engine` still passes (the plugin stands down headless).

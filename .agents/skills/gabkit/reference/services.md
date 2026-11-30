@@ -26,8 +26,10 @@ sign-in.
 - `host.audio.Mixer.init(gpa, options)` sizes clip, voice, bus and stream pools once. Load clips at init
   (`loadWav`, `loadOgg`), then `play(clip, .{ ... })` returns an optional voice handle; `setVoice` changes volume,
   pitch and pan; `setBusDb` sets a bus.
-- `play` and `setVoice` fail with `error.InvalidVoice` for out-of-range values. Values computed from tunables can be
-  out of range: clamp them, or handle the error. Never `catch unreachable`.
+- `play` and `setVoice` fail with `error.InvalidVoice` when a volume, pitch or pan is NaN or infinite, or the pitch is
+  <= 0; a finite volume or pan outside its range is clamped. `play` also fails `error.UnknownClip` for a clip id the
+  mixer does not have. Values computed from tunables can hit these: check them, or handle the error. Never
+  `catch unreachable`.
 - Pause game audio on `.background`.
 - With the engine App, open the mixer through the `engine.audio` plugin ([game-loop.md](game-loop.md)).
 

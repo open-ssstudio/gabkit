@@ -20,7 +20,8 @@ defer zone.end();
 - Worker threads: `host.profiler.registerThread("ai-worker")` before recording, `defer host.profiler.unregisterThread()`,
   `host.profiler.workerIdle()` after each job.
 - `host.profiler.mark("boss_spawn")` records an instant; `host.profiler.plot("enemies", count)` records a sample.
-- Allocate through `ctx.gpa`: the profiler counts it under the tag `game`. For another bucket keep a
+- Allocate through the host's game allocator (`engine.appOf(ctx).gpa` in an engine game, `ctx.gpa` with host
+  callbacks): the profiler counts it under the tag `game`. For another bucket keep a
   `host.profiler.CountingAllocator{ .backing = backing, .tag = "assets" }` at a stable address and use `allocator()`.
   Any counted allocation after the first frame sets `alloc_violation`.
 
@@ -38,7 +39,9 @@ Start a Debug build with `--gk-listen` (or under a script), then:
 | `gk-ctl profile show` / `hide` / `toggle` | The on-screen overlay |
 | `gk-ctl profile gpu-sync-on` | Wait for each frame's fence so `gpu_ms` is tighter (perturbs timing) |
 
-Offline, with `gk-prof` (built by `zig build gk-prof` in GabKit's `host/`):
+Offline, with `gk-prof`. The host package exposes no `gk-prof` artifact or step to a consumer; build it in a GabKit
+checkout with `cd <gabkit checkout>/host && zig build gk-prof` (it lands in that `zig-out/bin`). Captures are written
+under the game's `--gk-out` directory (default `artifacts/`); `--out` takes a `.gkprof` basename only.
 
 ```sh
 gk-prof summary f.gkprof --frames 10..110   # JSON zone and counter statistics
@@ -93,7 +96,7 @@ cache and dTLB misses) on Linux and Android; Windows and macOS report them unava
 
 ## Profiler window
 
-In the dev UI (View > Profiler, needs `-Dprofiler`): a frame-time graph (click to pin a frame), Work, Wait and `GPU~`,
+In the dev UI (View > Profiler; the profiler is compiled into `addGame`'s dev profile and out of release): a frame-time graph (click to pin a frame), Work, Wait and `GPU~`,
 the hardware counter line, a per-thread timeline and a **call tree** of the selected thread (Total, Self and Calls per
 zone path; the present wait is a separate `(wait)` row). Capture 120 and Arm spike write the same `.gkprof` captures
 as `gk-ctl`. The dev tools' own cost shows under `frame.devtools`.

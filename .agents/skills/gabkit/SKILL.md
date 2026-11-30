@@ -1,12 +1,13 @@
 ---
 name: gabkit
-description: Use before writing or changing game code that runs on GabKit (resss02, resss03, resss04, snkrx or a new game) - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites, particles, 3D and post effects, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
+description: Use before writing or changing game code that runs on GabKit - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites, particles, 3D and post effects, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
 ---
 
 # Using GabKit from a game
 
-GabKit is a Zig 0.17.1 engine, consumed as a Zig package. A Zig game calls it directly. The C ABI and GabKit.Mono exist
-only for hosts in other languages (snkrx today). The repository is `~/ws/gabkit`. Changing GabKit itself follows its
+GabKit is a Zig 0.17.1 engine, consumed as a Zig package. A Zig game calls it directly. The C ABI exists for hosts in
+other languages (GabKit.Mono is legacy). Paths below such as `docs/` and `templates/` are relative to a GabKit checkout
+(`<gabkit checkout>`); the release tarball also ships them under `gabkit/`. Changing GabKit itself follows its
 `AGENTS.md`, not this skill.
 
 This file routes. Each topic has a reference file under `reference/`; its first line says when to read it.
@@ -24,7 +25,7 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 
 | Task | Read |
 |---|---|
-| Add GabKit to a game, a new game, `host.addGame` profiles, build options, Android, snkrx (C#) | [reference/setup.md](reference/setup.md) |
+| Add GabKit to a game, a new game, `host.addGame` profiles, build options, Android, other-language hosts | [reference/setup.md](reference/setup.md) |
 | Which module does what; host and UI packages | [reference/modules.md](reference/modules.md) |
 | Game loop: the engine App, plugins, `Ctx`, `Frame`, tick and frame time; host callbacks | [reference/game-loop.md](reference/game-loop.md) |
 | Game state in World tables, snapshots, restore budgets, replay hash | [reference/world.md](reference/world.md) |
@@ -47,8 +48,9 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
    in the World. Never `std.Random`, OS entropy or the time.
 3. **Time.** Rules use `ctx.dt` (the fixed tick). Presentation uses `ctx.frame_dt` / `Frame.dt`. Never `SDL_GetTicksNS`
    or a wall clock in rules; meta code that needs real time takes `now` as an argument.
-4. **Zero allocation per tick and per frame** once warm. Allocate at load through `ctx.gpa` (the profiler counts it),
-   never `page_allocator` or `process.gpa` in game logic.
+4. **Zero allocation per tick and per frame** once warm. Allocate at load through the host's counted allocator:
+   `engine.appOf(ctx).gpa` in an engine game, `ctx.gpa` with host callbacks; rules code takes an `Allocator`
+   parameter. Never `page_allocator` or `process.gpa` in game logic.
 5. **State is plain data.** World types hold no pointers, slices or allocators, and every field has a default. Refer
    to rows and config by id.
 6. **Errors** are error unions and optionals. Assertions check internal invariants only.
@@ -66,7 +68,7 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
 | A flow | `game --gk-script flow.zon --gk-headless --gk-out DIR` | exit 0; exit 2 names the failed step |
 | A running dev build | `zig build dev -- -- --gk-listen`, then `zig-out/bin/gk-ctl wait-ready`, `tree`, `tap PATH`, `shot FILE` (install it with `zig build gk-ctl-bin`) | exit 0; 2 a failed step or expect, 3 no game |
 | The look | read the PNG; `zig build check-shots` when the game has a gate | no `FAIL` line, exit 0 |
-| Frame cost | `gk-ctl profile capture 120 --out f.gkprof`, then `gk-prof summary f.gkprof` | zones within budget, no allocations |
+| Frame cost | `gk-ctl profile capture 120 --out f.gkprof` (written to `<--gk-out dir>/f.gkprof`, default `artifacts/`), then `gk-prof summary artifacts/f.gkprof` (build `gk-prof`: [performance.md](reference/performance.md)) | zones within budget, no allocations |
 
 `zig build gk-ctl -- ARGS` is the convenience form; it maps every failure to exit 1. Device behaviour, GPU drivers and
 60 fps need a device run. After pulling a newer GabKit: rebuild, rerun the tests and re-render the screens.

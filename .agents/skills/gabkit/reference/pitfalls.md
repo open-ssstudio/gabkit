@@ -8,7 +8,7 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | Mistake | Why it hurts | Right way |
 |---|---|---|
 | Seeding a run from OS entropy (`std.crypto.random`, `process.io.random`, the time) and ignoring the engine seed | Scripts, shots and bug reports stop repeating; replays cannot be checked | `ctx.rng(.name)` from the engine's seed (`--gk-seed`, the script `.seed`); with host callbacks, `ctx.agent_seed orelse <entropy>` for a new run only. A loaded save keeps its stored RNG |
-| `std.process` `gpa` or `std.heap.page_allocator` (or `c_allocator`) for game data | The profiler cannot see the allocation, so per-frame growth passes every `allocs` budget | `ctx.gpa`, or an `Allocator` parameter in rules |
+| `std.process` `gpa` or `std.heap.page_allocator` (or `c_allocator`) for game data | The profiler cannot see the allocation, so per-frame growth passes every `allocs` budget | `engine.appOf(ctx).gpa` (engine; `engine.Ctx` has no `gpa`), `ctx.gpa` (host callbacks), or an `Allocator` parameter in rules |
 | `page_allocator` inside rules code | A hidden global allocator in the sim; every call is a syscall-sized page | Take an `Allocator` parameter; allocate at load |
 | Presentation `dt` from `SDL_GetTicksNS` | Ignores pause, `gk-ctl speed`, fixed step and suspend; shots stop repeating | `ctx.frame_dt` or `Frame.dt` (engine); `ctx.frame_dt` on `host.app.Context` |
 | Feeding a real-time `dt` into rules | Replays, rewinds and the hash diverge | Rules use `ctx.dt`, the fixed step |
@@ -73,11 +73,11 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 
 | Mistake | Right way |
 |---|---|
-| `mixer.play(...) catch unreachable` with tuned volume or pitch | Clamp the values; on `error.InvalidVoice` drop the sound and log once |
+| `mixer.play(...) catch unreachable` | It fails `error.InvalidVoice` for a NaN or infinite volume, pitch or pan, or a pitch <= 0 (finite volume and pan are clamped), and `error.UnknownClip` for a bad clip id: check tuned values, drop the sound and log once |
 | `bufPrint(...) catch unreachable` into a small buffer | Size the buffer for the worst case, or handle `error.NoSpaceLeft` |
 | `if (!list.add(x)) unreachable` after a capacity check elsewhere | Handle `error.CapacityExceeded` where the add happens |
 | Writing to 3D instance or billboard lists without a capacity check | Check capacity; drop or merge extras |
-| Matching removed error names (`error.BadMagic`, `error.UnsupportedVersion`) | `error.CorruptData`, `error.VersionMismatch` (`docs/migrations/0.1.0.md` section 3) |
+| Matching removed error names (`error.BadMagic`, `error.UnsupportedVersion`) from the loaders `docs/migrations/0.1.0.md` section 3 lists (loc, store, anim sets, `gk_assets` packs, mesh, GKAN, VAT, texture header, agent discovery) | `error.CorruptData`, `error.VersionMismatch` there. World snapshots keep their own set (`error.BadImage`, `error.UnsupportedVersion`, ...); `ui/` too |
 
 ## Engine internals
 

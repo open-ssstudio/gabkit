@@ -12,6 +12,10 @@ headless App. No SDL, no I/O, no allocation per tick. The engine App ([game-loop
 A World is a plain struct of containers and fields. Every field needs a default, so `.{}` is a valid empty World. A
 large World belongs on the heap (the headless App and the engine allocate it).
 
+A `.runtime` table must be started (and resized) with the allocator its owner frees it with: the App's. That is the
+`gpa` passed to `world.App.headless`, and `engine.appOf(ctx).gpa` in an engine game; `App.deinit` releases runtime
+containers with it, so another allocator leaks or frees foreign memory.
+
 ```zig
 const world = gabkit.world;
 pub const World = struct {
@@ -42,7 +46,7 @@ the World: store its id (`stage: StageId`), never `*const Stage`.
 | `idAt(index) ?Id` | Id of the live row in a slot |
 | `rows()`, `rowsOf(.{ .a, .b })` | Iterate live rows: `while (it.next()) \|u\| u.hp.* -= 1;` |
 | `.with(.{ .burning = true })`, `.without(...)` | Filter an iterator by the row's packed-struct `flags` |
-| `col(.field)` | A whole column as a slice (columns layout, the default) |
+| `col(.field)` | A column slice up to the high-water mark, **free slots included** (they hold defaults); for live rows iterate `rows()` / `rowsOf` |
 | `count()`, `capacity()`, `clear()`, `stats()` | Housekeeping |
 
 `List(T, cap)` is dense with `push`, `swapRemove(index)`, `clear`, `len()`, `get`, `read`, `col`, `rows`, `rowsOf`. No
@@ -75,7 +79,9 @@ const h = world.hash(&w); // u64; ignores capacity and layout
 - Migration is by field name: a new field takes its default, a removed field is dropped, `pub const renamed = .{ .new =
   "old" }` renames, numbers convert when the value fits (`error.OutOfRange` otherwise), enums map by name, arrays and
   text may grow, `X` to `?X` keeps the value. Other type changes fail with `error.TypeChanged`; a damaged image is
-  `error.BadImage`, never a panic.
+  `error.BadImage`, never a panic. The full `world.snapshot.RestoreError`: `BadImage`, `TypeChanged`, `OutOfRange`,
+  `UnknownVariant` (an enum or union tag the World no longer has), `CapacityExceeded`, `RestoreBudgetExceeded`,
+  `OutOfMemory`, `UnsupportedVersion` (an image format version this build cannot read).
 - Capacity is image state: every runtime container restores to exactly the capacity it was saved with, so a restored
   or rewound run fails `CapacityExceeded` where the saved one did. Call `resize` after a restore for more room. A
   container inside an optional or union that the image lacks comes out unstarted; `start` it.

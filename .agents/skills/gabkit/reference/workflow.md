@@ -31,8 +31,9 @@ zig build dev                         # background; or: zig build dev -- -- --gk
 | `{"ok":true,"build":13,"errors":[],...}` | 0 | A build that started after your last save succeeded; the game was relaunched if it changed |
 | `{"ok":false,...,"errors":[{"file":...,"line":...,"column":...,"message":...}]}` | 1 | That build failed; fix the listed errors |
 | `{"timeout":true,"build":...,"building":...}` | 2 | No such build finished in time (`--timeout SECONDS`, default 120) |
+| usage text, or `cannot read the modification time ...` | 64 | Bad arguments (no file, unknown flag), or a file and its directory are unreadable |
 
-- `wait` takes `save_time` = the newest change time (ctime) of the files + 10 ms and waits for `.started > save_time`
+- `wait` takes `save_time` = the newest of each file's `max(mtime, ctime)` + 10 ms and waits for `.started > save_time`
   and `.building == false`. Never compare against a later `date`: that is after the build that has your edit. A build
   running when you saved never qualifies.
 - On a timeout the edit was outside the watched roots, in a directory created since the last configure, or the
@@ -71,7 +72,10 @@ game --gk-script flows/shop.zon --gk-headless --gk-out artifacts/shots
 - With the engine App, the `engine.ui` plugin registers attached screens with agent control and `engine.render`
   captures the frame. With host callbacks, register each screen (`ctx.agent.addScreen(null, &screen)`) and call
   `host.agent.captureFrame(ctx, &drawer, display)` after presenting. Give every node a script touches a stable name.
-- Expose values with `ctx.agent.registerQuery(name, game, fn)` and actions with `ctx.agent.register(name, game, fn)`.
+- Expose values with `agent.registerQuery(name, game, fn)` and actions with `agent.register(name, game, fn)`, where
+  `agent` is `ctx.agent` on `host.app.Context` (callbacks) or `engine.host(ctx).?.agent` in an engine game (null
+  without a window, so guard it: `if (engine.host(ctx)) |hc| try hc.agent.registerQuery(...)`). An engine game never
+  calls `addScreen`: `engine.ui` attach registers its screens.
   A failing action writes its reply with `host.agent.Agent.writeFailure(w, code, message, hint)`.
 - Prefer node paths over coordinates. A passing script is not a visual check: open the shot.
 
