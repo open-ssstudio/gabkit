@@ -1244,6 +1244,45 @@ fn lessItem(_: void, x: SortItem, y: SortItem) bool {
     return x.b < y.b;
 }
 
+/// Sorts `items` by `lessItem`, into the order `std.sort.pdq` gives (the order is total, so it is the only one): a stable LSD
+/// radix sort on the key, skipping the bytes every item shares, then each run of equal keys (rare) by `a` and `b`. Linear in
+/// the count, where a comparison sort of a large crowd costs tens of nanoseconds an item. `tmp` holds at least `items.len`.
+fn sortItems(items: []SortItem, tmp: []SortItem) void {
+    if (items.len < 256) return std.sort.pdq(SortItem, items, {}, lessItem);
+    std.debug.assert(tmp.len >= items.len);
+    var counts: [8][256]u32 = @splat(@splat(0));
+    for (items) |it| {
+        inline for (0..8) |d| counts[d][@as(u8, @truncate(it.key >> (d * 8)))] += 1;
+    }
+    var src = items;
+    var dst = tmp[0..items.len];
+    inline for (0..8) |d| {
+        const c = &counts[d];
+        if (c[@as(u8, @truncate(src[0].key >> (d * 8)))] != src.len) {
+            var sum: u32 = 0;
+            for (c) |*x| {
+                const n = x.*;
+                x.* = sum;
+                sum += n;
+            }
+            for (src) |it| {
+                const k: u8 = @truncate(it.key >> (d * 8));
+                dst[c[k]] = it;
+                c[k] += 1;
+            }
+            std.mem.swap([]SortItem, &src, &dst);
+        }
+    }
+    if (src.ptr != items.ptr) @memcpy(items, src);
+    var i: usize = 0;
+    while (i < items.len) {
+        var j = i + 1;
+        while (j < items.len and items[j].key == items[i].key) j += 1;
+        if (j - i > 1) std.sort.pdq(SortItem, items[i..j], {}, lessItem);
+        i = j;
+    }
+}
+
 fn validViewport(x: f32, y: f32, w: f32, h: f32) bool {
     return std.math.isFinite(x) and std.math.isFinite(y) and std.math.isFinite(w) and std.math.isFinite(h) and w >= 1 and h >= 1;
 }
@@ -1401,6 +1440,8 @@ pub const State = struct {
     skin_items: std.ArrayList(SortItem) = .empty,
     vat_items: std.ArrayList(SortItem) = .empty,
     blend_items: std.ArrayList(SortItem) = .empty,
+    /// Scratch for `sortItems`: as long as the longest list above.
+    sort_tmp: std.ArrayList(SortItem) = .empty,
     /// The textures the scene's opaque billboards use, in first-seen order: an alpha-tested billboard sorts by its texture's
     /// index here, which does not depend on where the allocator put the texture.
     bb_textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
@@ -1580,6 +1621,7 @@ pub const State = struct {
         s.vertices.deinit(s.a);
         s.items.deinit(s.a);
         s.blend_items.deinit(s.a);
+        s.sort_tmp.deinit(s.a);
         s.bb_textures.deinit(s.a);
         s.lit.deinit(s.a);
         s.shadow_views.deinit(s.a);
@@ -2539,6 +2581,7 @@ pub const State = struct {
         try s.vat_items.ensureTotalCapacity(s.a, prims);
         try s.items.ensureTotalCapacity(s.a, prims + billboards);
         try s.blend_items.ensureTotalCapacity(s.a, prims + billboards);
+        try s.sort_tmp.ensureTotalCapacity(s.a, prims + billboards);
         try s.bb_textures.ensureTotalCapacity(s.a, billboards);
         try s.records.ensureUnusedCapacity(s.a, prims);
         try s.vertices.ensureUnusedCapacity(s.a, billboards * 4);
@@ -2691,7 +2734,7 @@ pub const State = struct {
                 }
             }
         }
-        std.sort.pdq(SortItem, s.items.items, {}, lessItem);
+        sortItems(s.items.items, s.sort_tmp.allocatedSlice());
         // Opaque and masked mesh draws, grouped.
         var last_key: u64 = std.math.maxInt(u64);
         for (s.items.items) |item| {
@@ -2709,7 +2752,7 @@ pub const State = struct {
             last_key = group;
         }
         // Skinned opaque and masked draws, then the crowd, each grouped like the static ones.
-        std.sort.pdq(SortItem, s.skin_items.items, {}, lessItem);
+        sortItems(s.skin_items.items, s.sort_tmp.allocatedSlice());
         last_key = std.math.maxInt(u64);
         for (s.skin_items.items) |item| {
             const inst = &scene.instances[item.a];
@@ -2726,7 +2769,7 @@ pub const State = struct {
             }
             last_key = group;
         }
-        std.sort.pdq(SortItem, s.vat_items.items, {}, lessItem);
+        sortItems(s.vat_items.items, s.sort_tmp.allocatedSlice());
         last_key = std.math.maxInt(u64);
         for (s.vat_items.items) |item| {
             const inst = &scene.vat_instances[item.a];
@@ -2765,10 +2808,10 @@ pub const State = struct {
                 s.items.appendAssumeCapacity(.{ .key = (tex << 32) | (depthBits(distance) & 0xFFFF_FFFF), .a = @intCast(n), .b = 0 });
             }
         }
-        std.sort.pdq(SortItem, s.items.items, {}, lessItem);
+        sortItems(s.items.items, s.sort_tmp.allocatedSlice());
         for (s.items.items) |item| s.addBillboard(scene.billboards[item.a], toward, draws_begin);
         const draws_blended: u32 = @intCast(s.draws.items.len);
-        std.sort.pdq(SortItem, s.blend_items.items, {}, lessItem);
+        sortItems(s.blend_items.items, s.sort_tmp.allocatedSlice());
         for (s.blend_items.items) |item| {
             if (item.b == 0xFFFF_FFFF) {
                 s.addBillboard(scene.billboards[item.a], toward, draws_begin);
