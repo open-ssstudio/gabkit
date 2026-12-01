@@ -133,6 +133,13 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
                     return r;
                 }
 
+                /// The index of the row `next` returned last. Not valid before the first row or after
+                /// `removeCurrent` (the row moved in is returned by the next `next`, with its new index).
+                pub inline fn index(it: *const It) u32 {
+                    std.debug.assert(it.i > 0);
+                    return it.i - 1;
+                }
+
                 /// Remove the row `next` returned last, by moving the last row into its place. The moved row is
                 /// visited next unless it was pushed after the iterator began. Invalidates that row's pointers.
                 pub fn removeCurrent(it: *It) void {
