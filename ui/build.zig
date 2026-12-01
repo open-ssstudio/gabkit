@@ -93,7 +93,8 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui })).step);
     const bake = tool(b, ui, "ui-bake", "tools/bake.zig");
     b.installArtifact(bake);
-    addAssetTests(b, gabkit, ui, bake, tests);
+    const glyph_bake: ?*std.Build.Step.Compile = if (b.modules.get("gk_ui_text")) |shaped| glyphBakeTool(b, ui, shaped) else null;
+    addAssetTests(b, gabkit, ui, bake, glyph_bake, tests);
     b.installArtifact(tool(b, ui, "ui-reload-check", "tools/reload_check.zig"));
 
     const importer = tool(b, ui, "ui-import", "tools/import.zig");
@@ -120,7 +121,7 @@ pub fn build(b: *std.Build) void {
     });
     fast_ui.addImport("gk_ui_text_api", b.modules.get("gk_ui_text_api").?);
     if (b.modules.get("gk_ui_text")) |shaped| {
-        addHostTools(b, tests, bake, ui, fast_ui, shaped, renderer);
+        addHostTools(b, tests, bake, glyph_bake.?, ui, fast_ui, shaped, renderer);
         const input_run = addControlsTest(b, bake, ui, controls, shaped);
         tests.dependOn(input_run);
         controls_tests.dependOn(input_run);
@@ -340,7 +341,7 @@ fn addBakeInputs(run: *std.Build.Step.Run, options: UiBakeOptions) void {
     }
 }
 
-fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Compile, ui: *std.Build.Module, fast_ui: *std.Build.Module, shaped: *std.Build.Module, renderer: ?*std.Build.Module) void {
+fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Compile, glyph_bake: *std.Build.Step.Compile, ui: *std.Build.Module, fast_ui: *std.Build.Module, shaped: *std.Build.Module, renderer: ?*std.Build.Module) void {
     const fast_text = b.createModule(textOptions(b, fast_ui.resolved_target.?, .ReleaseFast, shaped.import_table.get("gk_ui_text_api").?, shaped.import_table.get("text_native").?));
     const bench = tool(b, fast_ui, "ui-bench", "tools/bench.zig");
     bench.root_module.addImport("gk_ui_text", fast_text);
@@ -349,11 +350,6 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
     bench_run.addPassthruArgs();
     b.step("bench", "Run the UI benchmark or twin check").dependOn(&bench_run.step);
 
-    // Built like ui-bake (the UI module's gabkit instance), so gk_loc shares gk_hash and gk_numfmt with the UI.
-    const glyph_bake = tool(b, ui, "ui-glyph-bake", "tools/glyph_bake.zig");
-    glyph_bake.root_module.addImport("gk_ui_text", shaped);
-    glyph_bake.root_module.addImport("gk_loc", gabkitDep(b, ui.resolved_target.?, ui.optimize.?).module("gk_loc"));
-    b.installArtifact(glyph_bake);
     const glyph_run = b.addRunArtifact(glyph_bake);
     glyph_run.addPassthruArgs();
     b.step("glyph-bake", "Bake one glyph atlas per locale from a UI bundle and its locale catalogs").dependOn(&glyph_run.step);
@@ -492,7 +488,16 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
 
 /// The unified asset bake with a UI bundle: the whole fixture project through the executable (incremental proof), and
 /// the UI bundle through `addAssets` inside the Zig build cache, compiled against its packs and generated bindings.
-fn addAssetTests(b: *std.Build, gabkit: *std.Build.Dependency, ui: *std.Build.Module, bake: *std.Build.Step.Compile, tests: *std.Build.Step) void {
+/// Built like ui-bake (the UI module's gabkit instance), so gk_loc shares gk_hash and gk_numfmt with the UI.
+fn glyphBakeTool(b: *std.Build, ui: *std.Build.Module, shaped: *std.Build.Module) *std.Build.Step.Compile {
+    const glyph_bake = tool(b, ui, "ui-glyph-bake", "tools/glyph_bake.zig");
+    glyph_bake.root_module.addImport("gk_ui_text", shaped);
+    glyph_bake.root_module.addImport("gk_loc", gabkitDep(b, ui.resolved_target.?, ui.optimize.?).module("gk_loc"));
+    b.installArtifact(glyph_bake);
+    return glyph_bake;
+}
+
+fn addAssetTests(b: *std.Build, gabkit: *std.Build.Dependency, ui: *std.Build.Module, bake: *std.Build.Step.Compile, glyph_bake: ?*std.Build.Step.Compile, tests: *std.Build.Step) void {
     const step = b.step("test-assets", "Bake the asset fixture project with ui-bake: incremental proof and build helper");
     const e2e = b.addRunFile(gabkit.namedLazyPath("gk-asset-bake-e2e"));
     e2e.addFileArg(gabkit.namedLazyPath("gk-asset-bake"));
@@ -502,6 +507,10 @@ fn addAssetTests(b: *std.Build, gabkit: *std.Build.Dependency, ui: *std.Build.Mo
     e2e.addFileArg(bake.getEmittedBin());
     e2e.addArg("--overlay");
     e2e.addDirectoryArg2(gabkit.path("tests/fixtures/assets-project-ui"), .{ .make_absolute = true });
+    if (glyph_bake) |exe| {
+        e2e.addArg("--glyph-bake");
+        e2e.addFileArg(exe.getEmittedBin());
+    }
     e2e.has_side_effects = true;
     step.dependOn(&e2e.step);
 

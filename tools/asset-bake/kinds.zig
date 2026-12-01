@@ -36,6 +36,7 @@ pub const Context = struct {
     asset: *const project.Asset,
     diags: *Diags,
     ui_bake: ?[]const u8,
+    glyph_bake: ?[]const u8 = null,
     tables: []const tables.TableDef,
     embed_mesh_images: bool = false,
     /// Baked blobs of the tables this asset depends on, by asset name.
@@ -90,6 +91,7 @@ pub fn bake(c: *Context) Error!cache.Object {
         .loc => |s| bakeLoc(c, s),
         .ui => |s| bakeUi(c, s),
         .mesh => |s| mesh_bake.bake(c, s),
+        .glyph_atlas => |s| bakeGlyphAtlas(c, s),
     };
 }
 
@@ -399,4 +401,87 @@ fn bakeUi(c: *Context, s: settings.Ui) Error!cache.Object {
         c.diags.addTextLines(c.asset.path, .warn, notes);
     }
     return .{ .entries = entries.items, .gens = gens, .notes = notes, .deps = try rootRelativeDeps(c, try cache.decodeDeps(c.a, deps_text)) };
+}
+
+fn depBlob(c: *Context, name: []const u8) ?[]const u8 {
+    for (c.dep_blobs) |d| if (std.mem.eql(u8, d.name, name)) return d.bytes;
+    return null;
+}
+
+/// One locale's glyph atlas: `ui-glyph-bake` over the bundle's baked `.uib` and font catalog and that locale's `GKLC`
+/// blob (`dep_blobs` "uib", "fonts", "gkloc", written to the scratch directory). The files it reads besides those
+/// (font files, `glyphs.zon`, rich names) are the object's dependencies.
+fn bakeGlyphAtlas(c: *Context, s: settings.GlyphAtlas) Error!cache.Object {
+    const exe = c.glyph_bake orelse return c.fail("`.glyphs` needs the glyph baker: pass `--glyph-bake PATH` (the `ui-glyph-bake` executable of the gabkit_ui package)", .{});
+    const fonts = depBlob(c, "fonts") orelse return c.fail("`.glyphs` needs the bundle's font map ({s}/fonts.zon or `.fonts`)", .{s.ui});
+    const cwd = Io.Dir.cwd();
+    const tmp_rel = c.tmp_dir;
+    cwd.deleteTree(c.io, tmp_rel) catch {};
+    cwd.createDirPath(c.io, tmp_rel) catch |e| return c.fail("cannot create '{s}': {s}", .{ tmp_rel, @errorName(e) });
+    defer cwd.deleteTree(c.io, tmp_rel) catch {};
+
+    const uib = try std.fmt.allocPrint(c.a, "{s}/ui.uib", .{tmp_rel});
+    const catalog = try std.fmt.allocPrint(c.a, "{s}/ui.uib.fonts.zon", .{tmp_rel});
+    const gkloc = try std.fmt.allocPrint(c.a, "{s}/locale.gkloc", .{tmp_rel});
+    for ([_][]const u8{ uib, catalog, gkloc }, [_][]const u8{ depBlob(c, "uib").?, fonts, depBlob(c, "gkloc").? }) |path, data| {
+        cwd.writeFile(c.io, .{ .sub_path = path, .data = data }) catch |e| return c.fail("cannot write '{s}': {s}", .{ path, @errorName(e) });
+    }
+    const out_dir = try std.fmt.allocPrint(c.a, "{s}/out", .{tmp_rel});
+    const depfile = try std.fmt.allocPrint(c.a, "{s}/deps.txt", .{tmp_rel});
+    const ui_dir = try std.fs.path.join(c.a, &.{ c.root_path, s.ui });
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(c.a, &.{ exe, "--uib", uib, "--fonts", catalog, "-o", out_dir, "--depfile", depfile });
+    try argv.appendSlice(c.a, &.{ "--font-root", try std.fs.path.join(c.a, &.{ ui_dir, s.font_root }) });
+    try argv.appendSlice(c.a, &.{ "--locale-blob", try std.fmt.allocPrint(c.a, "{s}={s}", .{ s.locale, gkloc }) });
+    try argv.appendSlice(c.a, &.{ "--page-size", try std.fmt.allocPrint(c.a, "{d}", .{s.page_size}) });
+    try argv.appendSlice(c.a, &.{ "--max-pages", try std.fmt.allocPrint(c.a, "{d}", .{s.max_pages}) });
+    if (s.rich_names.len != 0) try argv.appendSlice(c.a, &.{ "--rich-names", try std.fs.path.join(c.a, &.{ ui_dir, s.rich_names }) });
+    if (s.config.len != 0) try argv.appendSlice(c.a, &.{ "--config", try std.fs.path.join(c.a, &.{ ui_dir, s.config }) });
+
+    const result = std.process.run(c.gpa, c.io, .{ .argv = argv.items }) catch |e| return c.fail("cannot run '{s}': {s}", .{ exe, @errorName(e) });
+    defer c.gpa.free(result.stdout);
+    defer c.gpa.free(result.stderr);
+    // The tool prefixes its lines with the locale code; they belong to this asset.
+    const messages = try relabel(c, result.stderr, s.locale);
+    if (!(result.term == .exited and result.term.exited == 0)) {
+        const before = c.diags.errors;
+        c.diags.addTextLines(c.asset.path, .err, messages);
+        if (c.diags.errors == before) c.diags.err(c.asset.path, "ui-glyph-bake failed", .{});
+        return error.BakeFailed;
+    }
+    c.diags.addTextLines(c.asset.path, .warn, messages);
+    const atlas_path = try std.fmt.allocPrint(c.a, "{s}/{s}.gkga", .{ out_dir, s.locale });
+    const atlas = cwd.readFileAlloc(c.io, atlas_path, c.a, .limited(1 << 31)) catch |e| return c.fail("ui-glyph-bake wrote no atlas: {s}", .{@errorName(e)});
+    const deps_text = cwd.readFileAlloc(c.io, depfile, c.a, .limited(16 << 20)) catch |e| return c.fail("ui-glyph-bake wrote no dependency list: {s}", .{@errorName(e)});
+    // The scratch copies of the bundle, catalog and locale blob are keyed by their bytes already; record the real files.
+    const tmp_real = cwd.realPathFileAlloc(c.io, tmp_rel, c.a) catch |e| return c.fail("cannot resolve '{s}': {s}", .{ tmp_rel, @errorName(e) });
+    var real_deps: std.ArrayList([]const u8) = .empty;
+    for (try cache.decodeDeps(c.a, deps_text)) |file| {
+        const inside = file.len > tmp_real.len and std.mem.startsWith(u8, file, tmp_real) and file[tmp_real.len] == std.fs.path.sep;
+        if (!inside) try real_deps.append(c.a, file);
+    }
+    const entries = try c.a.alloc(cache.ObjEntry, 1);
+    entries[0] = .{ .id = c.asset.id, .kind = .glyph_atlas, .flags = 0, .payload = atlas };
+    return .{ .entries = entries, .notes = messages, .deps = try rootRelativeDeps(c, real_deps.items) };
+}
+
+/// `ui-glyph-bake`'s stderr with each `<code>: ` prefix replaced by the asset path; located lines stay; the rest get the
+/// path and `warning:`.
+fn relabel(c: *Context, text: []const u8, code: []const u8) Error![]const u8 {
+    var w: std.Io.Writer.Allocating = .init(c.a);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r");
+        if (line.len == 0) continue;
+        const own = line.len > code.len + 2 and std.mem.startsWith(u8, line, code) and std.mem.startsWith(u8, line[code.len..], ": ");
+        if (!own and (std.mem.find(u8, line, ": error: ") != null or std.mem.find(u8, line, ": warning: ") != null)) {
+            // Already located (a ZON parse error names its file).
+            w.writer.print("{s}\n", .{line}) catch return error.OutOfMemory;
+            continue;
+        }
+        const rest = if (own) line[code.len + 2 ..] else line;
+        const tagged = std.mem.startsWith(u8, rest, "warning: ") or std.mem.startsWith(u8, rest, "error: ") or std.mem.startsWith(u8, rest, "note: ");
+        w.writer.print("{s}: {s}{s}\n", .{ c.asset.path, if (tagged) "" else "warning: ", rest }) catch return error.OutOfMemory;
+    }
+    return w.written();
 }

@@ -1,4 +1,4 @@
-//! gk-asset-bake SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]...
+//! gk-asset-bake SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--glyph-bake EXE] [--pack NAME]...
 //!
 //! The stock executable links GabKit's demo config schemas (`tools/bake/demo_schema.zig`). A game with its own table
 //! schemas builds its own executable around `root.zig` and passes its `TableDef`s (docs/assets.md).
@@ -11,7 +11,7 @@ const Io = std.Io;
 pub const std_options: std.Options = .{ .logFn = bake.diag.logFn };
 
 const usage =
-    \\Usage: gk-asset-bake SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]...
+    \\Usage: gk-asset-bake SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--glyph-bake EXE] [--pack NAME]...
     \\
     \\SOURCE is the asset root. OUT receives <pack>.gkpack per pack, assets.zig (typed ids), gen/*.zig and
     \\asset-bake.outputs. Only assets whose inputs, settings or baker changed are baked again.
@@ -19,6 +19,7 @@ const usage =
     \\  --verbose     list each asset as baked or cached
     \\  --cache DIR   where baked objects are kept (default OUT/.asset-cache)
     \\  --ui-bake EXE the ui-bake executable of the gabkit_ui package (needed for *.ui folders)
+    \\  --glyph-bake EXE  the ui-glyph-bake executable (needed when a *.ui folder sets `.glyphs`)
     \\  --pack NAME   require that pack to exist; repeatable
     \\
 ;
@@ -51,10 +52,15 @@ pub fn main(init: std.process.Init) !void {
             opts.check = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             opts.verbose = true;
-        } else if (std.mem.eql(u8, arg, "--cache") or std.mem.eql(u8, arg, "--ui-bake") or std.mem.eql(u8, arg, "--pack")) {
+        } else if (std.mem.eql(u8, arg, "--cache") or std.mem.eql(u8, arg, "--ui-bake") or std.mem.eql(u8, arg, "--glyph-bake") or std.mem.eql(u8, arg, "--pack")) {
             i += 1;
             if (i >= args.len) return fail(io, "{s} needs a value", .{arg});
-            if (arg[2] == 'c') opts.cache = args[i] else if (arg[2] == 'u') opts.ui_bake = args[i] else try packs.append(init.arena.allocator(), args[i]);
+            switch (arg[2]) {
+                'c' => opts.cache = args[i],
+                'u' => opts.ui_bake = args[i],
+                'g' => opts.glyph_bake = args[i],
+                else => try packs.append(init.arena.allocator(), args[i]),
+            }
         } else if (arg.len > 0 and arg[0] == '-') {
             return fail(io, "unknown option '{s}'", .{arg});
         } else {

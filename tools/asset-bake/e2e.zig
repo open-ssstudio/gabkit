@@ -1,6 +1,6 @@
 //! End-to-end proof of the incremental bake, through the real `gk-asset-bake` executable.
 //!
-//!   asset-bake-e2e BAKER FIXTURE WORKDIR [--ui-bake EXE --overlay DIR]
+//!   asset-bake-e2e BAKER FIXTURE WORKDIR [--ui-bake EXE --overlay DIR [--glyph-bake EXE]]
 //!
 //! Copies FIXTURE into WORKDIR (and DIR over it: the UI bundle, which needs `ui-bake` from the UI package), then: bakes (everything
 //! baked), bakes again (nothing to do), changes one file (only it rebakes), deletes a source (its output goes away),
@@ -21,6 +21,7 @@ const Ctx = struct {
     baker: []const u8,
     work: []const u8,
     ui_bake: ?[]const u8,
+    glyph_bake: ?[]const u8 = null,
 
     fn path(c: Ctx, rel: []const u8) []const u8 {
         return std.fs.path.join(c.a, &.{ c.work, rel }) catch @panic("oom");
@@ -34,6 +35,7 @@ const Ctx = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(c.a, &.{ c.baker, c.path(src_rel), c.path(out_rel), "--cache", c.path(cache_rel) });
         if (c.ui_bake) |ui| try argv.appendSlice(c.a, &.{ "--ui-bake", ui });
+        if (c.glyph_bake) |g| try argv.appendSlice(c.a, &.{ "--glyph-bake", g });
         try argv.appendSlice(c.a, extra);
         const r = try std.process.run(c.a, c.io, .{ .argv = argv.items });
         const code: u8 = switch (r.term) {
@@ -79,12 +81,13 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 4) return error.Usage;
     var ui_bake: ?[]const u8 = null;
     var overlay: ?[]const u8 = null;
+    var glyph_bake: ?[]const u8 = null;
     var i: usize = 4;
     while (i + 1 < args.len) : (i += 2) {
-        if (std.mem.eql(u8, args[i], "--ui-bake")) ui_bake = args[i + 1] else if (std.mem.eql(u8, args[i], "--overlay")) overlay = args[i + 1] else return error.Usage;
+        if (std.mem.eql(u8, args[i], "--ui-bake")) ui_bake = args[i + 1] else if (std.mem.eql(u8, args[i], "--overlay")) overlay = args[i + 1] else if (std.mem.eql(u8, args[i], "--glyph-bake")) glyph_bake = args[i + 1] else return error.Usage;
     }
     const io = init.io;
-    const c: Ctx = .{ .a = a, .io = io, .baker = args[1], .work = args[3], .ui_bake = ui_bake };
+    const c: Ctx = .{ .a = a, .io = io, .baker = args[1], .work = args[3], .ui_bake = ui_bake, .glyph_bake = glyph_bake };
     const cwd = Io.Dir.cwd();
 
     cwd.deleteTree(io, c.work) catch {};
@@ -171,6 +174,9 @@ pub fn main(init: std.process.Init) !void {
     // 3c. Bakes that share one cache take turns: four at once, several rounds, no failures and identical outputs.
     try concurrent(c);
 
+    // 3d. Glyph atlases: one virtual asset and pack per locale; a cell edited in one locale rebakes only its atlas.
+    if (overlay != null and glyph_bake != null) try glyphCases(c, total);
+
     // 4. A deleted source removes its outputs.
     try expect(c.exists("out/gen/sprite_set_hero.zig"), "sprite set generated source exists before the delete", .{});
     try cwd.deleteTree(io, c.path("src/sprites"));
@@ -244,6 +250,7 @@ fn concurrent(c: Ctx) !void {
             var argv: std.ArrayList([]const u8) = .empty;
             try argv.appendSlice(c.a, &.{ c.baker, c.path("src"), c.path(outs[n]), "--cache", c.path("shared-cache") });
             if (c.ui_bake) |ui| try argv.appendSlice(c.a, &.{ "--ui-bake", ui });
+            if (c.glyph_bake) |g| try argv.appendSlice(c.a, &.{ "--glyph-bake", g });
             child.* = try std.process.spawn(c.io, .{ .argv = argv.items, .stdout = .ignore, .stderr = .inherit });
         }
         for (&children, 0..) |*child, n| {
@@ -259,6 +266,55 @@ fn concurrent(c: Ctx) !void {
         try expect(std.mem.eql(u8, reference, try c.read(name)), "concurrent bakes produced different packs", .{});
     }
     std.debug.print("4 concurrent bakes x 4 rounds sharing one cache: all succeeded, identical packs\n\n", .{});
+}
+
+fn glyphCases(c: Ctx, total: u32) !void {
+    const locales = [_][]const u8{ "en", "ja", "pseudo", "vi-VN" };
+    try c.write("src/ui/menu.ui.import.zon", ".{ .verify = false, .palette = \"../palette.json\", .glyphs = .{ .loc = \"loc/ui.loc\", .page_size = 512 } }\n");
+    const first = try c.bake("out", &.{"--verbose"});
+    try expect(first.code == 0, "glyph bake exit {d}", .{first.code});
+    try expect(has(first.out, try std.fmt.allocPrint(c.a, "{d} assets, {d} packs", .{ total + locales.len, 2 + locales.len })), "one glyph atlas asset and pack per locale", .{});
+    // The bundle's settings changed too, so it rebakes with its four atlases.
+    try expect(count(first.out, "  baked ") == 1 + locales.len and has(first.out, "  baked  ui/menu.ui (ui)"), "the bundle and its atlases bake", .{});
+    const ui_id = assets.idOfPath("ui/menu.ui");
+    for (locales) |code| {
+        try expect(has(first.out, try std.fmt.allocPrint(c.a, "  baked  ui/menu.ui#glyphs/{s} (glyph_atlas)", .{code})), "atlas {s} bakes", .{code});
+        const bytes = try alignedCopy(c.a, try c.read(try std.fmt.allocPrint(c.a, "out/glyphs-{s}.gkpack", .{code})));
+        const pack = try assets.Pack.parse(bytes);
+        try pack.verify();
+        const entry = pack.findKind(assets.glyphAtlasId(ui_id, code), .glyph_atlas) orelse return expect(false, "glyphs-{s}.gkpack lacks its atlas", .{code});
+        try expect(std.mem.startsWith(u8, entry.payload, "GKGA"), "the {s} atlas is a GKGA blob", .{code});
+        // The locale code is a u16 length and the bytes at the header's offset 56.
+        const at = std.mem.readInt(u32, entry.payload[56..60], .little);
+        const len = std.mem.readInt(u16, entry.payload[at..][0..2], .little);
+        try expect(std.mem.eql(u8, entry.payload[at + 2 ..][0..len], code), "the {s} atlas names its locale", .{code});
+    }
+    const settled = try c.bake("out", &.{});
+    try expect(settled.code == 0 and has(settled.out, "up to date"), "glyph atlases settle to a no-op", .{});
+
+    // One Japanese cell changes: the catalog and the ja atlas rebake, every other atlas stays cached and byte-identical.
+    const en_before = try c.read("out/glyphs-en.gkpack");
+    const ja_before = try c.read("out/glyphs-ja.gkpack");
+    const csv = try c.read("src/loc/ui.loc/UI.csv");
+    try c.write("src/loc/ui.loc/UI.csv", try std.mem.replaceOwned(u8, c.a, csv, "Chơi,プレイ", "Chơi,遊ぶ"));
+    const edit = try c.bake("out", &.{"--verbose"});
+    try expect(edit.code == 0 and count(edit.out, "  baked ") == 2 and has(edit.out, "  baked  loc/ui.loc (loc)") and
+        has(edit.out, "  baked  ui/menu.ui#glyphs/ja (glyph_atlas)"), "a ja cell rebakes only the catalog and the ja atlas", .{});
+    try expect(std.mem.eql(u8, en_before, try c.read("out/glyphs-en.gkpack")), "glyphs-en.gkpack changed", .{});
+    try expect(!std.mem.eql(u8, ja_before, try c.read("out/glyphs-ja.gkpack")), "glyphs-ja.gkpack should change", .{});
+    const check = try c.bake("out", &.{"--check"});
+    try expect(check.code == 0 and has(check.out, "up to date"), "--check is clean after the glyph bake", .{});
+
+    // A fresh bake reproduces every atlas pack byte for byte.
+    const fresh = try c.bake("glyph-fresh", &.{ "--cache", c.path("glyph-fresh-cache") });
+    try expect(fresh.code == 0, "fresh glyph bake exit {d}", .{fresh.code});
+    for (locales) |code| {
+        const name = try std.fmt.allocPrint(c.a, "glyphs-{s}.gkpack", .{code});
+        const a_bytes = try c.read(try std.fmt.allocPrint(c.a, "out/{s}", .{name}));
+        const b_bytes = try c.read(try std.fmt.allocPrint(c.a, "glyph-fresh/{s}", .{name}));
+        try expect(std.mem.eql(u8, a_bytes, b_bytes), "{s} differs between incremental and fresh bakes", .{name});
+    }
+    std.debug.print("glyph atlases: one pack per locale, a ja edit rebakes only ja, fresh bake identical\n\n", .{});
 }
 
 fn alignedCopy(a: Allocator, bytes: []const u8) ![]align(assets.alignment) u8 {

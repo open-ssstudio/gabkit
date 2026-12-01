@@ -127,8 +127,6 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
     defer project.deinit();
 
     // Font files, once each.
-    var font_dir = try cwd.openDir(init.io, font_root.?, .{});
-    defer font_dir.close(init.io);
     var files: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     for (catalog.styles) |style| for (style.files) |file| {
         if (!ui.schema.assetPath(file)) {
@@ -138,7 +136,11 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
         const entry = try files.getOrPut(a, file);
         if (entry.found_existing) continue;
         const path = try std.fs.path.join(a, &.{ font_root.?, file });
-        entry.value_ptr.* = readInput(a, init.io, path, &deps) catch |e| {
+        entry.value_ptr.* = readInput(a, init.io, path, &deps) catch |e| bundled: {
+            // A name the font root lacks may be one of GabKit's bundled fonts (as `bundled_assets` serves it at runtime).
+            if (e == error.FileNotFound) for (shaped.bundled_assets) |asset| {
+                if (std.mem.eql(u8, asset.path, file)) break :bundled asset.bytes;
+            };
             try err.print("{s}: {s}\n", .{ path, @errorName(e) });
             return 1;
         };
