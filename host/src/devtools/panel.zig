@@ -1305,7 +1305,8 @@ pub const Panel = struct {
                     try p.setRect(p.grid, pad, 34, inner, @max(40, r.h - 34 - pad));
                     try p.setRect(ids.edit, pad, r.h - 28, inner, 22);
                 },
-                .profiler => {
+                // The profile tab is an empty struct in a build without the profiler.
+                .profiler => if (host.profiler.enabled) {
                     const inner = @max(80, r.w - 2 * pad);
                     const tall = @max(0, r.h - 2 * pad);
                     if (resized) try p.setRect(ids.profile, pad, pad, inner, tall);

@@ -416,8 +416,7 @@ pub fn build(b: *std.Build) void {
             const live_restart = addLiveRestart(b, debug, gk_ctl, 100, "debug, 100 entities", "artifacts/live-restart-test");
             b.step("test-live-restart", "Restart a game under gk-dev into a build with a changed World; check the restored state and gk-ctl").dependOn(&live_restart.step);
             test_step.dependOn(&live_restart.step);
-            // The profiler stays on: dev tools with agent control and no profiler do not compile today (devtools/panel.zig).
-            if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse true, false)) |fast_live| {
+            if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse false, false)) |fast_live| {
                 const bench = addLiveRestart(b, fast_live, gk_ctl, 10_000, "ReleaseFast, 10k entities", "artifacts/live-restart-bench");
                 b.step("live-restart-bench", "Time build finished -> first restored frame with 10k migrated entities (ReleaseFast host with live control)").dependOn(&bench.step);
             }
