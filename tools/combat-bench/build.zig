@@ -36,6 +36,29 @@ pub fn build(b: *std.Build) void {
         run.stdio = .inherit;
         b.step(entry[0], entry[2]).dependOn(&run.step);
     }
+
+    // The siege's simulation alone on arrays and on World containers: ReleaseFast for the numbers, Debug for what a dev
+    // build costs. It needs only the GabKit root module. `world-siege-exe` installs both binaries without running them,
+    // so a timing run can be started on its own (`gk-bench-lock zig-out/bin/world-siege`).
+    const exe_step = b.step("world-siege-exe", "Build and install world-siege and world-siege-debug without running them");
+    for ([_]struct { []const u8, std.builtin.OptimizeMode, []const u8 }{
+        .{ "world-siege", .fast, "Siege simulation alone, arrays vs World List/Table, ReleaseFast (--scales, --passes, --ticks, --phases)" },
+        .{ "world-siege-debug", .debug, "The same in Debug" },
+    }) |entry| {
+        const kit = b.dependency("gabkit", .{ .target = target, .optimize = entry[1] });
+        const exe = b.addExecutable(.{ .name = entry[0], .root_module = b.createModule(.{
+            .root_source_file = b.path("src/world_bench.zig"),
+            .target = target,
+            .optimize = entry[1],
+            .imports = &.{.{ .name = "gabkit", .module = kit.module("gabkit") }},
+        }) });
+        exe_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        run.has_side_effects = true;
+        run.stdio = .inherit;
+        b.step(entry[0], entry[2]).dependOn(&run.step);
+    }
 }
 
 const Modules = struct {
