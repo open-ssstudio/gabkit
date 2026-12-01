@@ -85,6 +85,33 @@ const Entity = struct {
     player: anim.Player = .{},
 };
 
+const hw = host.profiler.hardware;
+
+/// Hardware counts of one scope over the measured frames of `--check` (instructions per frame, ring of 300).
+const HwStat = struct {
+    instr: [300]u64 = @splat(0),
+    cycles: u64 = 0,
+    llc_miss: u64 = 0,
+    n: usize = 0,
+
+    fn add(s: *HwStat, delta: ?hw.Delta) void {
+        const d = delta orelse return;
+        if (!d.has(.instructions, .cycles) or !d.has(.llc_miss, .llc_miss)) return;
+        s.instr[s.n % s.instr.len] = d.counts[@intFromEnum(hw.Event.instructions)];
+        s.cycles += d.counts[@intFromEnum(hw.Event.cycles)];
+        s.llc_miss += d.counts[@intFromEnum(hw.Event.llc_miss)];
+        s.n += 1;
+    }
+
+    fn medianInstr(s: *const HwStat) u64 {
+        var tmp = s.instr;
+        const n = @min(s.n, tmp.len);
+        if (n == 0) return 0;
+        std.mem.sort(u64, tmp[0..n], {}, std.sort.asc(u64));
+        return tmp[(n - 1) / 2];
+    }
+};
+
 fn toRect(r: anim.SpriteSet.Rect) ui.draw.Rect {
     return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
 }
@@ -315,6 +342,9 @@ const Demo = struct {
     order: []u32,
     order_count: usize = 0,
     sort_ns: u64 = 0,
+    hw_on: bool = false,
+    hw_sort: HwStat = .{},
+    hw_build: HwStat = .{},
     ys: []f32,
     cols: Columns = .{},
     scratch: []u32,
@@ -634,6 +664,7 @@ const Demo = struct {
     /// Order the sprites back to front. The hero rides along as `hero_sentinel`.
     fn sortBodies(d: *Demo) void {
         const t = cpuTime();
+        const hw_slot = if (d.hw_on) hw.scopeBegin() else hw.Slot{};
         const len = d.count + 1;
         // `refreshColumns` filled the keys of the enemies. The sort indexes the key table by index value, sentinel included.
         d.ys[hero_sentinel] = hero_y + 30;
@@ -645,6 +676,7 @@ const Demo = struct {
             anim.sortByY(d.order[0..len], d.ys, d.scratch[0..len]);
         }
         d.order_count = d.count;
+        if (d.hw_on) d.hw_sort.add(hw.scopeEnd(hw_slot));
         d.sort_ns = cpuTime() - t;
     }
 
@@ -1003,11 +1035,17 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
     var stage: [6][300]u64 = undefined;
     var uploads: [3]usize = @splat(0);
     var seen_layers: std.StaticBitSet(page_count) = .empty;
+    var written: usize = 0;
+    hw.open();
+    demo.hw_on = true;
     for (&samples, 0..) |*sample, i| {
         const t = cpuTime();
         try demo.update(dt);
         const updated = cpuTime();
+        const hw_slot = if (demo.hw_on) hw.scopeBegin() else hw.Slot{};
         const scene = demo.build(offscreen_view);
+        if (demo.hw_on) demo.hw_build.add(hw.scopeEnd(hw_slot));
+        written = scene.instances.len + scene.dying.len;
         const built = cpuTime();
         demo.refreshHud();
         const stats = try demo.renderOffscreen(target, scene, true);
@@ -1050,6 +1088,13 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
             uploads[2] / 300,
         },
     );
+    if (demo.hw_build.n != 0) {
+        const per = @as(f64, @floatFromInt(demo.hw_build.medianInstr())) / @as(f64, @floatFromInt(@max(written, 1)));
+        std.debug.print(
+            "horde hw (user-space, median of {d} frames): build {d} instr = {d:.2} per instance written ({d} instances), sort {d} instr, build cycles {d}/frame, build llc_miss {d}/frame\n",
+            .{ demo.hw_build.n, demo.hw_build.medianInstr(), per, written, demo.hw_sort.medianInstr(), demo.hw_build.cycles / demo.hw_build.n, demo.hw_build.llc_miss / demo.hw_build.n },
+        );
+    } else std.debug.print("horde hw: counters unavailable\n", .{});
     if (allocated != 0) return error.FrameAllocated;
     // The world layer, the instanced layer and, with materials, the dissolve layer for dying enemies.
     const layer_draws: u32 = if (mode.materials and !mode.legacy) 3 else 2;

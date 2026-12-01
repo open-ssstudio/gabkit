@@ -4,6 +4,8 @@
 
 - `gpu.writeSprites` and `gpu.writeSpritesSplit` write a `SpriteLayer`'s instances from columns of game data in one
   vectorised pass (docs/host.md "Writing instances in bulk", skill recipe 13). The horde demo's `build` uses them.
+- `anim.resortByYKeyed` is `resortByY` with a packed-key insertion pass and a radix fallback: the same stable order
+  (NaN last), about 3.8x fewer instructions on a 10k-row table that moved a little since the last frame.
 
 ## 0.1.0 (2026-12-01)
 

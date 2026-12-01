@@ -78,41 +78,28 @@ pub const SpriteCounts = struct { len: usize, split_len: usize };
 /// `out` must hold every row (`cols.x.len`, or `opts.order.len`), not only the live ones: the loop stores before
 /// it knows whether to keep the record. A `SpriteLayer` for the drawer is `out[0..n]`.
 pub fn writeSprites(out: []SpriteInstance, cols: SpriteColumns, opts: SpriteWrite) usize {
-    return switch (Variant.of(opts)) {
-        inline else => |v| run(v.ordered(), v.shifted(), false, out, &.{}, cols, opts, &.{}).len,
+    return switch (variantOf(cols, opts)) {
+        inline 0...7 => |v| run(v & 1 != 0, v & 2 != 0, v & 4 != 0, false, out, &.{}, cols, opts, &.{}).len,
     };
 }
 
 /// `writeSprites` with a second output: rows whose `split.mask` byte is non-zero are written to `split.out`, the rest
 /// to `out`. Both outputs must hold every row.
 pub fn writeSpritesSplit(out: []SpriteInstance, split: SpriteSplit, cols: SpriteColumns, opts: SpriteWrite) SpriteCounts {
-    return switch (Variant.of(opts)) {
-        inline else => |v| run(v.ordered(), v.shifted(), true, out, split.out, cols, opts, split.mask),
+    return switch (variantOf(cols, opts)) {
+        inline 0...7 => |v| run(v & 1 != 0, v & 2 != 0, v & 4 != 0, true, out, split.out, cols, opts, split.mask),
     };
 }
 
-/// The loop is compiled once per combination of the two options that change its shape.
-const Variant = enum(u2) {
-    plain,
-    ordered_only,
-    shifted_only,
-    ordered_shifted,
+/// The loop is compiled once per combination of the options that change its shape, a `u3` of bit 0 ordered, bit 1
+/// shifted and bit 2 dense (every column but `live` given and `live` too, so no read needs the broadcast mask).
+fn variantOf(cols: SpriteColumns, opts: SpriteWrite) u3 {
+    const moved = opts.offset[0] != 0 or opts.offset[1] != 0;
+    const dense = cols.scale.len != 0 and cols.region.len != 0 and cols.flags.len != 0 and cols.flash.len != 0 and cols.live.len != 0;
+    return @as(u3, @intFromBool(opts.order != null)) | @as(u3, @intFromBool(moved)) << 1 | @as(u3, @intFromBool(dense)) << 2;
+}
 
-    fn of(opts: SpriteWrite) Variant {
-        const moved = opts.offset[0] != 0 or opts.offset[1] != 0;
-        return @enumFromInt(@as(u2, @intFromBool(opts.order != null)) | @as(u2, @intFromBool(moved)) << 1);
-    }
-
-    fn ordered(v: Variant) bool {
-        return @intFromEnum(v) & 1 != 0;
-    }
-
-    fn shifted(v: Variant) bool {
-        return @intFromEnum(v) & 2 != 0;
-    }
-};
-
-/// A column that is either a slice or one repeated value, read without a branch: `p[i & m]`.
+/// A column that is either a slice or one repeated value, read without a branch: `p[i & m]`. A dense loop reads `p[i]`.
 fn Col(comptime T: type) type {
     return struct {
         p: [*]const T,
@@ -122,15 +109,23 @@ fn Col(comptime T: type) type {
             return if (s.len == 0) .{ .p = @ptrCast(one), .m = 0 } else .{ .p = s.ptr, .m = std.math.maxInt(usize) };
         }
 
-        inline fn at(c: @This(), i: usize) T {
-            return c.p[i & c.m];
+        inline fn at(c: @This(), i: usize, comptime dense: bool) T {
+            return if (dense) c.p[i] else c.p[i & c.m];
+        }
+
+        /// Four rows from `i`: a load, or the repeated value.
+        inline fn at4(c: @This(), i: usize) @Vector(4, T) {
+            return if (c.m == 0) @splat(c.p[0]) else @as(*align(1) const [4]T, @ptrCast(c.p + i)).*;
         }
     };
 }
 
+const U4 = @Vector(4, u32);
+
 fn run(
     comptime ordered: bool,
     comptime offset: bool,
+    comptime dense: bool,
     comptime split: bool,
     out: []SpriteInstance,
     alt: []SpriteInstance,
@@ -165,18 +160,45 @@ fn run(
 
     var n: usize = 0;
     var m: usize = 0;
-    for (0..count) |j| {
+    var j: usize = 0;
+    // Rows in order, no split: four at a time, transposed from the columns into four records.
+    if (!ordered and !split) while (j + 4 <= count) : (j += 4) {
+        const vx: @Vector(4, f32) = @as(*align(1) const [4]f32, @ptrCast(x + j)).*;
+        const vy: @Vector(4, f32) = @as(*align(1) const [4]f32, @ptrCast(y + j)).*;
+        const px = if (offset) vx + @as(@Vector(4, f32), @splat(dx)) else vx;
+        const py = if (offset) vy + @as(@Vector(4, f32), @splat(dy)) else vy;
+        const tail: U4 = @as(U4, @intCast(region.at4(j))) | @as(U4, @intCast(flags.at4(j))) << @splat(16) | @as(U4, @intCast(flash.at4(j))) << @splat(24);
+        const a: U4 = @bitCast(px);
+        const b: U4 = @bitCast(py);
+        const c: U4 = @bitCast(scale.at4(j));
+        const ab_lo = @shuffle(u32, a, b, [4]i32{ 0, -1, 1, -2 });
+        const ab_hi = @shuffle(u32, a, b, [4]i32{ 2, -3, 3, -4 });
+        const ct_lo = @shuffle(u32, c, tail, [4]i32{ 0, -1, 1, -2 });
+        const ct_hi = @shuffle(u32, c, tail, [4]i32{ 2, -3, 3, -4 });
+        const records = [4]U4{
+            @shuffle(u32, ab_lo, ct_lo, [4]i32{ 0, 1, -1, -2 }),
+            @shuffle(u32, ab_lo, ct_lo, [4]i32{ 2, 3, -3, -4 }),
+            @shuffle(u32, ab_hi, ct_hi, [4]i32{ 0, 1, -1, -2 }),
+            @shuffle(u32, ab_hi, ct_hi, [4]i32{ 2, 3, -3, -4 }),
+        };
+        inline for (records, 0..) |record, lane| {
+            @as(*[4]u32, @ptrCast(&out[n])).* = record;
+            n += @intFromBool(live.at(j + lane, dense) != 0);
+        }
+    };
+    while (j < count) : (j += 1) {
         const i: usize = if (ordered) order[j] else j;
         std.debug.assert(i < rows);
         const px = if (offset) x[i] + dx else x[i];
         const py = if (offset) y[i] + dy else y[i];
-        const tail: u32 = @as(u32, region.at(i)) | @as(u32, flags.at(i)) << 16 | @as(u32, flash.at(i)) << 24;
-        const record: [4]u32 = .{ @bitCast(px), @bitCast(py), @bitCast(scale.at(i)), tail };
-        const keep = live.at(i) != 0;
+        const tail: u32 = @as(u32, region.at(i, dense)) | @as(u32, flags.at(i, dense)) << 16 | @as(u32, flash.at(i, dense)) << 24;
+        const record: [4]u32 = .{ @bitCast(px), @bitCast(py), @bitCast(scale.at(i, dense)), tail };
+        const keep = live.at(i, dense) != 0;
         if (split) {
-            const other = to_alt.at(i) != 0;
-            @as(*[4]u32, @ptrCast(&out[n])).* = record;
-            @as(*[4]u32, @ptrCast(&alt[m])).* = record;
+            const other = to_alt.at(i, true) != 0;
+            // One store, to the output the row belongs to (a select, not a branch).
+            const dst: *[4]u32 = @ptrCast(if (other) &alt[m] else &out[n]);
+            dst.* = record;
             n += @intFromBool(keep and !other);
             m += @intFromBool(keep and other);
         } else {
