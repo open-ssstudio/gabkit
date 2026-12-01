@@ -1,0 +1,45 @@
+# Changelog
+
+## 0.1.0 (2026-12-01)
+
+The first tagged release. GabKit is a Zig game framework with an SDL 3 host on SDL's GPU API; games write all their
+rules in Zig. Breaking changes against pre-release main are in [docs/migrations/0.1.0.md](docs/migrations/0.1.0.md).
+
+Proven by resss04 E5 step 1: a shipped game's simulation runs as the engine App's World with byte-identical shots,
+recordings and state hashes.
+
+### Engine and World
+- World containers (`Table` with column storage and struct-like rows, `List`), the type registry, snapshot and restore
+  into a fresh World with migration by field name (image v2), world hash, dev rewind.
+- `gk.parts` shared entity parts; plain-data checks (`gk_foundation.plain`).
+- Engine App on the World: plugins, one context (`ctx.seed`, `ctx.rng`, `ctx.dt`, `ctx.frame_dt`), headless App for
+  tests and simulations, failures held and shown in dev builds.
+
+### Development loop
+- Two fixed build profiles (dev, release) and the `zig build dev` watcher with a status file, relaunch on change and
+  crash back-off; `addGame` with `dev`, `dev-build`, `release`, `gk-ctl`, `gk-ctl-bin` and `gk-prof` steps,
+  `GameOptions.host`, and shared asset bakes between profiles.
+- Live shader reload, UI hot reload, asset and tune hot reload.
+- Dev overlay drawn over the game (floating windows, console, tune panel, profiler with call tree, Work/Wait/GPU,
+  hardware counters), offline profiler CLI `gk-prof`.
+- Agent control: `--gk-script` scripted runs (taps, keys, text, waits, expects, shots), live `gk-ctl` over localhost,
+  recorder, one error shape `{error, code, hint}`.
+- Screenshot regression gate (shot gate) and the `combat-bench` performance gate.
+
+### Rendering, UI, text, audio
+- GPU renderer with materials, post-processing (bloom, depth of field and others), 2D lighting and shadows, particles,
+  Effekseer integration, 3D scenes and animation, ground fog (`gk_env3d`).
+- GabKit UI: `.ui.zon` format, baker, layout, controls and game widgets, editor with hot reload, frame transitions.
+- Shaped multilingual text with rich-text tags, localization catalog (`gk_loc`) and number formats.
+- Audio mixer with Ogg Vorbis clips and streamed music.
+
+### Assets, services, packaging
+- Unified incremental asset bake (`gk-asset-bake`, GKPK packs, typed ids), sprite and mesh bakes.
+- Store, ads, identity and auth glue (Play Billing, StoreKit 2, AppLovin MAX with consent, Play Games, Game Center).
+- Release tarball with `templates/minimal`; Android and iOS cross builds; C ABI bindings.
+- Consumer agent skill under `.agents/skills/gabkit/`.
+
+### Not yet verified
+- GKIT-11: on-device runs on Mali, Adreno and iOS (3D, post hooks, frame transitions).
+- GKIT-19: the Effekseer FreeEmitter bug is not yet reported upstream.
+- GKIT-20: macOS background-app focus steal and headless `ui-shot` on Metal.
