@@ -56,6 +56,29 @@ pub const ScopeTime = struct {
     }
 };
 
+/// Render stages with their own hardware counters (`stage`, docs/host.md "Per-stage counters").
+pub const Stage = data.Stage;
+pub const stage_count = data.stage_count;
+
+/// One stage's counters in a frame: `calls` counts the calls that were counted, `mask` holds the events complete in every
+/// one of them and `counts` their sums, like `ScopeTime.hw`. A stage with `calls == 0` was not counted in the frame.
+pub const StageHw = struct {
+    calls: u32 = 0,
+    mask: u16 = 0,
+    counts: hwc.Counts = hwc.no_counts,
+
+    inline fn add(s: *StageHw, d: hwc.Delta) void {
+        s.mask = if (s.calls == 0) d.mask else s.mask & d.mask;
+        s.calls +|= 1;
+        for (&s.counts, d.counts) |*total, v| total.* +|= v;
+    }
+
+    /// The count of `e`, or null when the stage was not counted or `e` was not counted completely.
+    pub fn count(s: StageHw, e: hwc.Event) ?u64 {
+        return if (s.calls != 0 and s.mask & hwc.bit(e) != 0) s.counts[@intFromEnum(e)] else null;
+    }
+};
+
 /// A frame's hardware counter deltas for the frame thread. `valid` is false when the counters are unavailable.
 pub const Hw = struct {
     valid: bool = false,
@@ -158,6 +181,8 @@ pub const FrameStats = struct {
     start_ns: u64 = 0,
     has_timeline: bool = false,
     hw: Hw = .{},
+    /// Per-stage hardware counters, indexed by `Stage`.
+    stages: [stage_count]StageHw = @splat(.{}),
 };
 
 /// What the drawer reports for a present.
@@ -211,6 +236,40 @@ pub const Scoped = if (enabled) struct {
     pub inline fn items(_: *Scoped, _: u64) void {}
     pub inline fn end(_: Scoped) void {}
 };
+
+/// End on the thread that began it, in reverse order of creation, like `Scoped`.
+pub const StageScope = if (enabled) struct {
+    slot: hwc.Slot = .{},
+    id: Stage = @enumFromInt(0),
+
+    pub inline fn end(s: StageScope) void {
+        if (s.slot.index == 0) return;
+        stageEnd(s);
+    }
+} else struct {
+    pub inline fn end(_: StageScope) void {}
+};
+
+/// Counts the calling frame thread's hardware counters over a render stage into `FrameStats.stages` (a call between
+/// `beginFrame` and `endFrame`; calls of one stage in a frame add up). The host brackets its drawer and 3D stages with it
+/// (`Stage`). Compiled out with the profiler. With the profiler on and the counters unavailable, or no per-scope counting
+/// (no `rdpmc`), a scope costs one branch to begin and one to end; counting costs two counter reads, so keep it to
+/// stages, not per-item work.
+pub inline fn stage(comptime id: Stage) StageScope {
+    if (!enabled) return .{};
+    if (hwc.status() != .open) return .{};
+    return stageBegin(id);
+}
+
+// The counting paths stay out of line, so the inlined part in a caller is only the status test and the slot test.
+noinline fn stageBegin(id: Stage) StageScope {
+    if (!timeline.mainActive()) return .{};
+    return .{ .slot = hwc.scopeBegin(), .id = id };
+}
+
+noinline fn stageEnd(s: StageScope) void {
+    if (hwc.scopeEnd(s.slot)) |d| global.addStage(s.id, d);
+}
 
 /// Names are program-lifetime UTF-8 strings, normally literals. Main-thread scopes also feed the legacy totals.
 pub inline fn scope(name: []const u8) Scoped {
@@ -410,7 +469,7 @@ pub const Op = enum {
 
 /// Checks metric syntax before recording starts. Named metrics are resolved when measured.
 pub fn knownMetric(name: []const u8) bool {
-    for ([_][]const u8{ "scope:", "zone:", "plot:" }) |prefix| {
+    for ([_][]const u8{ "scope:", "zone:", "plot:", "stage:" }) |prefix| {
         if (std.mem.startsWith(u8, name, prefix)) return name.len > prefix.len;
     }
     return std.meta.stringToEnum(Metric, name) != null;
@@ -472,6 +531,12 @@ fn hwMetric(f: *const FrameStats, metric: Metric) MetricError!f64 {
 }
 
 fn readMetric(f: *const FrameStats, name: []const u8) MetricError!f64 {
+    // `stage:NAME`: the stage's user-space instructions in the frame, unavailable when it was not counted.
+    if (std.mem.startsWith(u8, name, "stage:")) {
+        const id = std.meta.stringToEnum(Stage, name["stage:".len..]) orelse return error.UnknownMetric;
+        const instructions = f.stages[@intFromEnum(id)].count(.instructions) orelse return error.Unavailable;
+        return @floatFromInt(instructions);
+    }
     if (std.mem.startsWith(u8, name, "scope:")) {
         const want = name["scope:".len..];
         _ = timeline.findName(want) orelse return error.UnknownMetric;
@@ -681,6 +746,10 @@ pub const Profiler = struct {
         if (p == &global) capture.armReserved(config);
     }
 
+    fn addStage(p: *Profiler, id: Stage, d: hwc.Delta) void {
+        if (p.in_frame) p.cur.stages[@intFromEnum(id)].add(d);
+    }
+
     inline fn addScope(p: *Profiler, name: []const u8, id: ?u16, ns: u64, counted: ?hwc.Delta, items: u64) void {
         const f = &p.cur;
         if (id) |interned| {
@@ -819,6 +888,7 @@ pub const Profiler = struct {
                 }
                 try w.writeByte(']');
             }
+            try writeStageHw(w, f);
             if (f.scope_count != 0) {
                 try w.writeAll(",\"scopes_ms\":{");
                 for (f.scopes[0..f.scope_count], 0..) |s, k| {
@@ -856,6 +926,24 @@ pub const Profiler = struct {
         try writeHw(w, p, @min(take, 30));
     }
 };
+
+/// `,"stage_hw":{"NAME":{"calls":N,"hw":[...]}}` for the stages counted in the frame (nothing when none was): `hw` is in
+/// the order of the frame's `hw` array, `null` for an event not counted completely.
+fn writeStageHw(w: *std.Io.Writer, f: *const FrameStats) std.Io.Writer.Error!void {
+    var first = true;
+    for (f.stages, 0..) |st, i| {
+        if (st.calls == 0) continue;
+        try w.writeAll(if (first) ",\"stage_hw\":{" else ",");
+        first = false;
+        try w.print("\"{s}\":{{\"calls\":{d},\"hw\":[", .{ data.stage_names[i], st.calls });
+        for (st.counts, 0..) |v, k| {
+            if (k != 0) try w.writeByte(',');
+            if (st.mask & (@as(u16, 1) << @as(u4, @intCast(k))) != 0) try w.print("{d}", .{v}) else try w.writeAll("null");
+        }
+        try w.writeAll("]}");
+    }
+    if (!first) try w.writeByte('}');
+}
 
 // Overlay
 
@@ -1141,7 +1229,8 @@ pub fn captureStatus() profile_writer.Status {
     return if (enabled) capture.status() else .idle;
 }
 
-fn capturedFrame(frame: *const FrameStats, events: []const data.Event) data.Frame {
+/// `scopes` receives the stage records the returned frame points into, so it must outlive the frame's encoding.
+fn capturedFrame(frame: *const FrameStats, events: []const data.Event, scopes: *[stage_count]data.ScopeRecord) data.Frame {
     var counters: [data.counter_names.len]u64 = undefined;
     inline for (data.counter_names[0..data.base_counter_count], counters[0..data.base_counter_count]) |name, *value| {
         const field = @field(frame.*, name);
@@ -1150,7 +1239,13 @@ fn capturedFrame(frame: *const FrameStats, events: []const data.Event) data.Fram
     const hw_base = data.base_counter_count;
     for (0..hwc.event_count) |e| counters[hw_base + e] = if (frame.hw.valid and frame.hw.mask & (@as(u16, 1) << @as(u4, @intCast(e))) != 0) frame.hw.counts[e] else 0;
     counters[hw_base + hwc.event_count] = if (frame.hw.valid) data.hw_flag_valid | (if (frame.hw.multiplexed) data.hw_flag_multiplexed else 0) | @as(u64, frame.hw.mask) << data.hw_flag_mask_shift else 0;
-    return .{ .index = frame.index, .start_ns = frame.start_ns, .counters = counters, .events = events };
+    var records: usize = 0;
+    for (frame.stages, 0..) |st, i| {
+        if (st.calls == 0) continue;
+        scopes[records] = .{ .scope = @intCast(i), .calls = st.calls, .mask = st.mask, .counts = st.counts };
+        records += 1;
+    }
+    return .{ .index = frame.index, .start_ns = frame.start_ns, .counters = counters, .events = events, .scopes = scopes[0..records] };
 }
 
 fn advanceCapture(p: *const Profiler, events: []const data.Event) void {
@@ -1162,11 +1257,13 @@ fn advanceCapture(p: *const Profiler, events: []const data.Event) void {
             while (remaining != 0) {
                 remaining -= 1;
                 const frame = p.recent(remaining).?;
-                if (!capture.add(capturedFrame(frame, timeline.recent(frame.index).slice()))) return;
+                var scopes: [stage_count]data.ScopeRecord = undefined;
+                if (!capture.add(capturedFrame(frame, timeline.recent(frame.index).slice(), &scopes))) return;
             }
         },
     }
-    if (!capture.add(capturedFrame(&p.cur, events))) return;
+    var scopes: [stage_count]data.ScopeRecord = undefined;
+    if (!capture.add(capturedFrame(&p.cur, events, &scopes))) return;
     switch (capture.request) {
         .frames => |count| if (capture.written == count) capture.submit(),
         .spike => capture.submit(),
@@ -2074,6 +2171,117 @@ test "scopes carry counter deltas and misses per item" {
     var w: std.Io.Writer = .fixed(&buf);
     try writeQuery(&w, .top, 1, 16.6);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"scopes\":[{\"name\":\"hw-work\"") != null);
+}
+
+test "stage scopes count instructions per stage when per-scope counters work, and nothing otherwise" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    defer deinit();
+    global.beginFrame();
+    const outer = stage(.@"drawer.prepare");
+    var x: u64 = 1;
+    for (0..100_000) |i| x = x *% 6364136223846793005 +% i;
+    const inner = stage(.@"scene3d.sort");
+    for (0..200_000) |i| x = x *% 6364136223846793005 +% i;
+    std.mem.doNotOptimizeAway(x);
+    inner.end();
+    // The same stage again in the frame adds up.
+    stage(.@"scene3d.sort").end();
+    outer.end();
+    global.endFrame();
+    const f = global.recent(0).?;
+    const prepare = f.stages[@intFromEnum(Stage.@"drawer.prepare")];
+    const sort = f.stages[@intFromEnum(Stage.@"scene3d.sort")];
+    if (hwc.status() != .open or !hwc.info().rdpmc) {
+        // No counters: no stage was counted, and the scope never took a slot.
+        for (f.stages) |st| try std.testing.expectEqual(@as(u32, 0), st.calls);
+        try std.testing.expectEqual(@as(?u64, null), prepare.count(.instructions));
+        try std.testing.expectError(error.Unavailable, readMetric(f, "stage:scene3d.sort"));
+        return;
+    }
+    try std.testing.expectEqual(@as(u32, 1), prepare.calls);
+    try std.testing.expectEqual(@as(u32, 2), sort.calls);
+    const sort_instructions = sort.count(.instructions) orelse return error.TestUnexpectedResult;
+    const prepare_instructions = prepare.count(.instructions) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(sort_instructions > 200_000);
+    // The outer stage includes the inner one and is inside the frame's own count.
+    try std.testing.expect(prepare_instructions >= sort_instructions + 100_000);
+    try std.testing.expect(prepare_instructions <= f.hw.count(.instructions).?);
+    try std.testing.expectEqual(@as(f64, @floatFromInt(sort_instructions)), try readMetric(f, "stage:scene3d.sort"));
+    try std.testing.expectError(error.Unavailable, readMetric(f, "stage:scene3d.encode_ao"));
+    try std.testing.expectError(error.UnknownMetric, readMetric(f, "stage:nonsense"));
+    try std.testing.expect(knownMetric("stage:scene3d.sort"));
+}
+
+test "with the counters off a stage scope takes no slot" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    defer deinit();
+    hwc.disable();
+    global.beginFrame();
+    const s = stage(.@"drawer.encode");
+    try std.testing.expectEqual(@as(u8, 0), s.slot.index);
+    s.end();
+    global.endFrame();
+    for (global.recent(0).?.stages) |st| try std.testing.expectEqual(@as(u32, 0), st.calls);
+}
+
+test "stage counters are in the profile JSON and a capture file, and absent when not counted" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer deinit();
+    const io = std.testing.io;
+    var path_buf: [128]u8 = undefined;
+    const out = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    _ = try startCapture(.{ .frames = 2 }, out, "stages.gkprof");
+    for (0..2) |n| {
+        global.beginFrame();
+        // Inject what a counted stage would have recorded, so the path from frame to file does not need a PMU.
+        if (n == 1) {
+            var d: hwc.Delta = .{ .mask = hwc.bit(.instructions) | hwc.bit(.cycles) };
+            d.counts[@intFromEnum(hwc.Event.instructions)] = 1234;
+            d.counts[@intFromEnum(hwc.Event.cycles)] = 777;
+            global.cur.stages[@intFromEnum(Stage.@"scene3d.vat")].add(d);
+            global.cur.stages[@intFromEnum(Stage.@"scene3d.vat")].add(d);
+        }
+        global.endFrame();
+    }
+    capture.join();
+    try std.testing.expectEqual(.ready, captureStatus());
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const bytes = try tmp.dir.readFileAlloc(io, "stages.gkprof", arena.allocator(), .limited(1 << 20));
+    const profile = try data.decode(arena.allocator(), bytes);
+    try std.testing.expectEqual(@as(u16, 5), profile.version);
+    try std.testing.expectEqual(@as(usize, 2), profile.frames.len);
+    try std.testing.expectEqual(@as(usize, 0), profile.frames[0].scopes.len);
+    const records = profile.frames[1].scopes;
+    try std.testing.expectEqual(@as(usize, 1), records.len);
+    try std.testing.expectEqualStrings("scene3d.vat", profile.scope_names[records[0].scope]);
+    try std.testing.expectEqual(@as(u32, 2), records[0].calls);
+    try std.testing.expectEqual(@as(u64, 2468), records[0].counts[@intFromEnum(hwc.Event.instructions)]);
+    try std.testing.expectEqual(@as(u64, 1554), records[0].counts[@intFromEnum(hwc.Event.cycles)]);
+    try std.testing.expectEqual(@as(u64, 0), records[0].counts[@intFromEnum(hwc.Event.llc_miss)]);
+
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try global.writeJson(&w, 2);
+    const json = w.buffered();
+    const stage_hw = std.mem.indexOf(u8, json, "\"stage_hw\":{\"scene3d.vat\":{\"calls\":2,\"hw\":[1554,2468,null,null,null,null,null,null,null]}}") orelse return error.TestUnexpectedResult;
+    // Only the second frame has the key.
+    try std.testing.expect(std.mem.indexOf(u8, json[0..stage_hw], "stage_hw") == null);
+    try std.testing.expectEqual(@as(f64, 2468), try readMetric(global.recent(0).?, "stage:scene3d.vat"));
+}
+
+test "stage scopes compile to nothing without the profiler" {
+    if (enabled) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 0), @sizeOf(StageScope));
+    stage(.@"drawer.prepare").end();
+    try std.testing.expectEqual(@as(?u64, null), StageHw.count(.{}, .instructions));
+    try std.testing.expectEqualStrings("profiler not compiled in", hardwareReason());
 }
 
 test {

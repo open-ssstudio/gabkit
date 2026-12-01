@@ -1984,6 +1984,11 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     const raw = if (profiled) RawInstructions.open() else RawInstructions{};
     const instr = try a.alloc(u64, frames);
     defer a.free(instr);
+    // Per-stage counts of the host profiler (`profiler.stage`), per frame that counted the stage.
+    var stage_values: [host.profiler.stage_count][]u64 = undefined;
+    var stage_counted: [host.profiler.stage_count]usize = @splat(0);
+    for (&stage_values) |*values| values.* = try a.alloc(u64, frames);
+    defer for (stage_values) |values| a.free(values);
     var last: gpu.Stats = undefined;
     for (cpu, wall, game, instr, 0..) |*c, *wl, *g, *ins, n| {
         const start_game = demo_common.cpuTime();
@@ -1996,13 +2001,29 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
         last = try drawer.render(target.*, frame);
         ins.* = raw.read() - start_instr;
         c.* = demo_common.cpuTime() - start_cpu;
-        if (profiled) host.profiler.global.endFrame();
+        if (profiled) {
+            host.profiler.global.endFrame();
+            for (host.profiler.global.recent(0).?.stages, &stage_values, &stage_counted) |st, values, *counted| {
+                if (st.count(.instructions)) |v| {
+                    values[counted.*] = v;
+                    counted.* += 1;
+                }
+            }
+        }
         try drawer.wait();
         wl.* = wallTime() - start_wall;
     }
     if (profiled and raw.fd >= 0) {
         const hw_state = host.profiler.hardware.status();
         std.debug.print("crowd-demo render instructions (user space, own counter; host counters {s}): median {d} min {d} p95 {d} ({d} frames)\n", .{ @tagName(hw_state), percentile(instr, 50), percentile(instr, 0), percentile(instr, 95), frames });
+        const last_stages = host.profiler.global.recent(0).?.stages;
+        var calls: u32 = 0;
+        for (stage_values, stage_counted, last_stages, 0..) |values, counted, st, k| {
+            if (counted == 0) continue;
+            calls += st.calls;
+            std.debug.print("  stage {s}: instructions median {d} p95 {d} ({d} frames counted, {d} calls in the last)\n", .{ @tagName(@as(host.profiler.Stage, @enumFromInt(k))), percentile(values[0..counted], 50), percentile(values[0..counted], 95), counted, st.calls });
+        }
+        std.debug.print("  stage calls in the last frame: {d}\n", .{calls});
     }
     const scene = drawer.scene3dStats();
     const staged = drawer.scene.staged;
