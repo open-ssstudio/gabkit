@@ -656,5 +656,11 @@ layers[k] = .{ .sprites = .{ .sheet = sheet, .instances = instances[0 .. shadows
 - Empty columns repeat a default (`SpriteWrite.defaults`); `live` drops rows (free slots, a clip that is not playing).
 - The output slice must hold every row, live or not. A `bool` column is a `flags` column through `std.mem.sliceAsBytes`.
 - `gpu.writeSpritesSplit` routes rows with a non-zero mask byte to a second slice (dying enemies, a material layer).
-- Keep the columns primary (written by the sim) or refresh them in one sequential pass; reading a row-struct array in sort
-  order is what makes a plain loop slow (cache misses). Reference: `host/tools/horde.zig`, `docs/host.md` "Writing instances in bulk".
+- The writer pays off when the columns already exist: written by the sim, or World `Table.col()` slices. Do not copy an
+  array of structs into columns per entity just to call it. A game whose state is an array of structs should write
+  `SpriteInstance` directly in the loop it already runs (reading a row-struct array in sort order is what makes a plain
+  loop slow, so sort first and read in order). Measured on the horde demo, whose entities are structs and whose `update`
+  writes the render rows: the copy costs about 61 instructions per entity in `update`, `build` drops 1.13x at 400 to
+  1000 enemies and 3.03x at 10,000, and `build` + `update` together is about 15% higher at 400 to 1000 and 35% lower
+  at 10,000. Reference: `host/tools/horde.zig`, `docs/host.md` "Writing instances in bulk".
+- A short column or output panics in every build mode; an empty `split.mask` splits nothing.

@@ -343,6 +343,8 @@ const Demo = struct {
     order_count: usize = 0,
     sort_ns: u64 = 0,
     hw_on: bool = false,
+    /// Time `sortBodies` spent reading counters this frame, taken out of the build stage's timing.
+    hw_ns: u64 = 0,
     hw_sort: HwStat = .{},
     hw_build: HwStat = .{},
     hw_update: HwStat = .{},
@@ -670,8 +672,10 @@ const Demo = struct {
 
     /// Order the sprites back to front. The hero rides along as `hero_sentinel`.
     fn sortBodies(d: *Demo) void {
-        const t = cpuTime();
+        const before = cpuTime();
         const hw_slot = if (d.hw_on) hw.scopeBegin() else hw.Slot{};
+        const t = cpuTime();
+        if (d.hw_on) d.hw_ns += t - before;
         const len = d.count + 1;
         // `setRow` keeps the keys (`ys`) current. The sort indexes the key table by index value, sentinel included.
         if (!d.mode.legacy and !d.mode.full_sort and d.order_count == d.count) {
@@ -682,8 +686,12 @@ const Demo = struct {
             anim.sortByY(d.order[0..len], d.ys, d.scratch[0..len]);
         }
         d.order_count = d.count;
-        if (d.hw_on) d.hw_sort.add(hw.scopeEnd(hw_slot));
-        d.sort_ns = cpuTime() - t;
+        const sorted = cpuTime();
+        d.sort_ns = sorted - t;
+        if (d.hw_on) {
+            d.hw_sort.add(hw.scopeEnd(hw_slot));
+            d.hw_ns += cpuTime() - sorted;
+        }
     }
 
     fn build(d: *Demo, view: View) Scene {
@@ -1041,23 +1049,30 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
     var seen_layers: std.StaticBitSet(page_count) = .empty;
     var written: usize = 0;
     hw.open();
+    defer hw.close();
     demo.hw_on = true;
     for (&samples, 0..) |*sample, i| {
-        const t = cpuTime();
+        // The time stamps sit inside the counter scopes, so the timings below never include reading the counters; what
+        // lies between a scope's last stamp and the next one is subtracted from the frame total.
         const upd_slot = if (demo.hw_on) hw.scopeBegin() else hw.Slot{};
+        const t = cpuTime();
         try demo.update(dt);
-        if (demo.hw_on) demo.hw_update.add(hw.scopeEnd(upd_slot));
         const updated = cpuTime();
+        if (demo.hw_on) demo.hw_update.add(hw.scopeEnd(upd_slot));
         const hw_slot = if (demo.hw_on) hw.scopeBegin() else hw.Slot{};
+        const build_start = cpuTime();
+        var excluded = build_start - updated;
+        demo.hw_ns = 0;
         const scene = demo.build(offscreen_view);
-        if (demo.hw_on) demo.hw_build.add(hw.scopeEnd(hw_slot));
         written = scene.instances.len + scene.dying.len;
         const built = cpuTime();
+        if (demo.hw_on) demo.hw_build.add(hw.scopeEnd(hw_slot));
+        excluded += cpuTime() - built + demo.hw_ns;
         demo.refreshHud();
         const stats = try demo.renderOffscreen(target, scene, true);
-        sample.* = cpuTime() - t;
+        sample.* = cpuTime() - t - excluded;
         const times = demo.profile.times;
-        for (&stage, [_]u64{ updated - t, built - updated, demo.sort_ns, times.prepare, times.staging, times.encode }) |*column, value| column[i] = value;
+        for (&stage, [_]u64{ updated - t, built - build_start - demo.hw_ns, demo.sort_ns, times.prepare, times.staging, times.encode }) |*column, value| column[i] = value;
         for (&uploads, [_]usize{ stats.vertex_upload_bytes, stats.paint_upload_bytes, stats.instance_upload_bytes }) |*sum, bytes| sum.* += bytes;
         for (scene.world) |command| {
             if (command == .sprite) seen_layers.set(command.sprite.layer);

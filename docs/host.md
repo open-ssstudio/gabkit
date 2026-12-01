@@ -1240,9 +1240,16 @@ layers[k] = .{ .sprites = .{ .sheet = sheet, .instances = instances[0..n] } };
   `other` and the rest to `out`, for a second layer with its own material; it returns `.{ .len, .split_len }`.
 - The result equals the hand-written loop row by row (the same bits, in the same order). `out` must hold every row, live
   or not (`x.len`, or `order.len`): the loop stores each record before it knows whether to keep it.
-- The `horde` demo keeps its enemies in a row-per-enemy struct for the simulation and refreshes one set of columns from it
-  per frame (a sequential pass), then writes the shadows and the sorted bodies with three calls. Writing the columns
-  during the update, or keeping them as the primary store, removes that pass.
+- A column or output slice that is too short panics (`writeSprites: ...`) in every build mode, so a short `out` is never a
+  heap overrun. An `order` entry past `x.len` is checked in Debug only and is memory unsafe in Release. An empty
+  `SpriteSplit.mask` splits nothing: every row goes to `out`.
+- The `horde` demo keeps its enemies in a row-per-enemy struct for the simulation, and `update` writes one render row
+  (and its sort key) beside each entity as it changes, so `build` only calls the writer (three calls: shadows, bodies,
+  dying). That costs about 61 instructions per entity in `update`, for 1.13x fewer instructions in `build` at 400 to
+  1000 enemies and 3.03x fewer at 10,000 (user-space instruction counts; `build` + `update` together is about 15%
+  higher at 400 to 1000 and 35% lower at 10,000). The writer pays off most when the columns already exist (written by
+  the sim, or `Table.col()` slices); a game with a row-struct simulation that has no other reason to keep columns
+  can write `SpriteInstance` directly in the loop it already runs.
 
 For in-place command changes in the first layer, advance `UiLayer.revision` by one and pass
 `Screen.collect().patched` or `Screen.collectPaint(true).patched` into `UiLayer.patched`. Leave the span
