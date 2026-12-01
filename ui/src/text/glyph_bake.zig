@@ -55,7 +55,10 @@ pub const Report = struct {
     faces: []FaceReport = &.{},
 };
 
-pub const Problem = enum { none, overflow, oversized };
+/// Why nothing was written: `overflow` more pages than `max_pages`, `oversized` a glyph larger than a page,
+/// `too_many_faces` more than 65535 font faces, `bearing_range` a glyph bearing outside i16, `too_large` a blob past
+/// the format's size limits.
+pub const Problem = enum { none, overflow, oversized, too_many_faces, bearing_range, too_large };
 
 pub const Result = struct {
     /// The blob, or null when `problem` is not `.none`.
@@ -122,7 +125,15 @@ pub fn bake(a: Allocator, engine: *Engine, options: Options) (Allocator.Error ||
             .path = blob.path,
         });
     }
-    std.mem.sort(file.Face, faces.items, {}, file.Face.lessThan);
+    // Faces of one identity at two paths (the same file twice) keep the first path, so the blob does not depend on
+    // the harvest order.
+    std.mem.sort(file.Face, faces.items, {}, struct {
+        fn less(_: void, x: file.Face, y: file.Face) bool {
+            if (file.Face.lessThan({}, x, y)) return true;
+            if (file.Face.lessThan({}, y, x)) return false;
+            return std.mem.lessThan(u8, x.path, y.path);
+        }
+    }.less);
     var unique: usize = 0;
     for (faces.items) |face| {
         if (unique > 0 and !file.Face.lessThan({}, faces.items[unique - 1], face)) continue;
@@ -130,7 +141,7 @@ pub fn bake(a: Allocator, engine: *Engine, options: Options) (Allocator.Error ||
         unique += 1;
     }
     faces.shrinkRetainingCapacity(unique);
-    if (faces.items.len > std.math.maxInt(u16)) return error.OutOfMemory;
+    if (faces.items.len > std.math.maxInt(u16)) return .{ .bytes = null, .problem = .too_many_faces, .report = .{} };
     for (face_ids.keys(), face_ids.values()) |id, *slot| {
         const face_key = engine.fonts.faces.items[id].key;
         if (engine.fonts.blobs.items[face_key.data].system) continue;
@@ -243,8 +254,8 @@ pub fn bake(a: Allocator, engine: *Engine, options: Options) (Allocator.Error ||
             record.bin_h = e.bin.h;
             record.width = e.w;
             record.rows = e.h;
-            record.left = std.math.cast(i16, e.left) orelse return error.OutOfMemory;
-            record.top = std.math.cast(i16, e.top) orelse return error.OutOfMemory;
+            record.left = std.math.cast(i16, e.left) orelse return .{ .bytes = null, .problem = .bearing_range, .report = report };
+            record.top = std.math.cast(i16, e.top) orelse return .{ .bytes = null, .problem = .bearing_range, .report = report };
         } else if (item.entry == null) {
             record.empty = true;
         } else continue;
@@ -267,7 +278,8 @@ pub fn bake(a: Allocator, engine: *Engine, options: Options) (Allocator.Error ||
         .glyphs = records[0..count],
         .pages = pages,
     }) catch |err| switch (err) {
-        error.OutOfMemory, error.TooLarge => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge => return .{ .bytes = null, .problem = .too_large, .report = report },
     };
     report.bytes = bytes.len;
     return .{ .bytes = bytes, .problem = .none, .report = report };

@@ -662,7 +662,12 @@ const Runner = struct {
         for (deps) |f| {
             if (contains(known, f)) continue;
             const dir = if (std.fs.path.isAbsolute(f)) Io.Dir.cwd() else r.root;
-            const stat = dir.statFile(r.io, f, .{}) catch return true;
+            // A file still absent (a probed font the bake fell back from) was not edited: its later creation changes
+            // the dependency key instead.
+            const stat = dir.statFile(r.io, f, .{}) catch |e| switch (e) {
+                error.FileNotFound => continue,
+                else => return true,
+            };
             if (mtimeInBakeWindow(stat.mtime.nanoseconds, started.nanoseconds, now)) return true;
         }
         return false;

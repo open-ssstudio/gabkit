@@ -101,7 +101,13 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
         try err.writeAll(usage);
         return 2;
     }
-    if (loc_dir) |dir_path| try listLocales(a, init.io, dir_path, &locales);
+    if (loc_dir) |dir_path| {
+        try listLocales(a, init.io, dir_path, &locales);
+        if (locales.items.len == 0) {
+            try err.print("error: '{s}' has no .gkloc catalogs\n", .{dir_path});
+            return 2;
+        }
+    }
     std.mem.sort(Locale, locales.items, {}, struct {
         fn less(_: void, x: Locale, y: Locale) bool {
             return std.mem.lessThan(u8, x.code, y.code);
@@ -113,6 +119,8 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
     };
 
     var deps: std.ArrayList([]const u8) = .empty;
+    // Inputs probed but absent: recorded in the depfile by absolute path.
+    var missing: std.ArrayList([]const u8) = .empty;
     const uib_bytes = try readInput(a, init.io, uib_path.?, &deps);
     const catalog_path = fonts_path orelse try std.fmt.allocPrint(a, "{s}.fonts.zon", .{uib_path.?});
     const catalog_source = try a.dupeSentinel(u8, try readInput(a, init.io, catalog_path, &deps), 0);
@@ -138,8 +146,12 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
         const path = try std.fs.path.join(a, &.{ font_root.?, file });
         entry.value_ptr.* = readInput(a, init.io, path, &deps) catch |e| bundled: {
             // A name the font root lacks may be one of GabKit's bundled fonts (as `bundled_assets` serves it at runtime).
+            // The probed path joins the depfile, so adding the font there later rebakes.
             if (e == error.FileNotFound) for (shaped.bundled_assets) |asset| {
-                if (std.mem.eql(u8, asset.path, file)) break :bundled asset.bytes;
+                if (!std.mem.eql(u8, asset.path, file)) continue;
+                try missing.append(a, path);
+                try err.print("{s}: warning: not found; using GabKit's bundled '{s}'\n", .{ path, file });
+                break :bundled asset.bytes;
             };
             try err.print("{s}: {s}\n", .{ path, @errorName(e) });
             return 1;
@@ -193,6 +205,15 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
     if (depfile_path) |path| {
         var list: Io.Writer.Allocating = .init(a);
         for (deps.items) |file| try list.writer.print("{s}\n", .{try cwd.realPathFileAlloc(init.io, file, a)});
+        for (missing.items) |file| {
+            // The folder resolves like the inputs above when it exists; the file itself does not.
+            const dir = std.fs.path.dirname(file) orelse ".";
+            const absolute = if (cwd.realPathFileAlloc(init.io, dir, a)) |real|
+                try std.fs.path.join(a, &.{ real, std.fs.path.basename(file) })
+            else |_|
+                try std.fs.path.resolveAlloc(a, &.{ try cwd.realPathFileAlloc(init.io, ".", a), file });
+            try list.writer.print("{s}\n", .{absolute});
+        }
         try cwd.writeFile(init.io, .{ .sub_path = path, .data = list.written() });
     }
     return if (failed) 1 else 0;
@@ -393,7 +414,7 @@ fn bakeLocale(init: std.process.Init, job: Job, report: *Io.Writer, err: *Io.Wri
         try err.print("{s}: warning: {d} characters no font of style '{s}' covers ({s}; first in '{s}'); they rasterize at runtime with the OS fallback font\n", .{ code, map.count(), identity.name, chars.written(), map.values()[0] });
     }
 
-    const locale_hash = std.mem.readInt(u64, job.blob[80..88], .little);
+    const locale_hash = loc.layout.rd64(job.blob, loc.layout.h.content_hash);
     var result = try bake.bake(init.gpa, &engine, .{
         .page_size = job.page_size,
         .max_pages = job.max_pages,
@@ -418,6 +439,18 @@ fn bakeLocale(init: std.process.Init, job: Job, report: *Io.Writer, err: *Io.Wri
         },
         .oversized => {
             try err.print("{s}: error: {d} glyphs are larger than a {d} page\n", .{ code, r.oversized, job.page_size });
+            return false;
+        },
+        .too_many_faces => {
+            try err.print("{s}: error: the styles use more than 65535 font faces\n", .{code});
+            return false;
+        },
+        .bearing_range => {
+            try err.print("{s}: error: a glyph's bearing is outside the format's 16-bit range\n", .{code});
+            return false;
+        },
+        .too_large => {
+            try err.print("{s}: error: the atlas is past the format's size limits (65535 pages, 65535-byte strings)\n", .{code});
             return false;
         },
     }

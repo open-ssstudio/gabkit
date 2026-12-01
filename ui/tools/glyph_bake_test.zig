@@ -3,6 +3,7 @@
 const std = @import("std");
 const ui = @import("gk_ui");
 const shaped = @import("gk_ui_text");
+const loc = @import("gk_loc");
 const file = shaped.glyph_file;
 const t = std.testing;
 
@@ -19,13 +20,24 @@ test "ui-glyph-bake writes one deterministic atlas per locale that names its cat
         const view = try file.parse(first);
         try t.expectEqualStrings(code, view.locale);
         try t.expectEqual(shaped.raster_hash, view.raster_hash);
-        try t.expectEqual(std.mem.readInt(u64, gklc[80..88], .little), view.locale_hash);
+        try t.expectEqual(loc.layout.rd64(gklc, loc.layout.h.content_hash), view.locale_hash);
         try t.expectEqual(@as(u16, 512), view.page_size);
         try t.expect(view.glyph_count > 5 and view.page_count >= 1);
         for (0..view.face_count) |i| try t.expectEqualStrings("NotoSans.ttf.zst", view.face(@intCast(i)).path);
         // The fixture's `body` style is bitmap and not baked.
         for (0..view.glyph_count) |i| try t.expectEqual(shaped.api.GlyphMode.sdf, view.glyph(@intCast(i)).mode);
     }
+}
+
+test "a font root without the fonts bakes the bundled copies and records the probed paths" {
+    try t.expectEqualSlices(u8, runs[0][0], @embedFile("c/en.gkga"));
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("c.txt"), '\n');
+    var probed = false;
+    while (lines.next()) |line| {
+        try t.expect(std.fs.path.isAbsolute(line));
+        probed = probed or std.mem.endsWith(u8, line, "/testdata/NotoSans.ttf.zst");
+    }
+    try t.expect(probed);
 }
 
 test "a UI engine serves the fixture's strings from the baked atlas" {

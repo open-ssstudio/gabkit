@@ -470,6 +470,20 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
                 glyph_test.addAnonymousImport(b.fmt("{s}/{s}.gkga", .{ run_name, code }), .{ .root_source_file = atlases.path(b, b.fmt("{s}.gkga", .{code})) });
             }
         }
+        // A font root without the fonts: the bundled copies serve, with a warning, and the depfile names the probed path.
+        const fallback = b.addRunArtifact(glyph_bake);
+        fallback.addArg("--uib");
+        fallback.addFileArg(loc_blob);
+        fallback.addArg("--font-root");
+        fallback.addDirectoryArg(b.path("src/text/testdata"));
+        fallback.addArg("--loc");
+        fallback.addDirectoryArg(loc_out);
+        fallback.addArgs(&.{ "--page-size", "512", "--depfile" });
+        glyph_test.addAnonymousImport("c.txt", .{ .root_source_file = fallback.addOutputFileArg("c.txt") });
+        fallback.addArg("-o");
+        glyph_test.addAnonymousImport("c/en.gkga", .{ .root_source_file = fallback.addOutputDirectoryArg("glyphs").path(b, "en.gkga") });
+        fallback.expectExitCode(0);
+        fallback.expectStdErrMatch("NotoSans.ttf.zst: warning: not found; using GabKit's bundled 'NotoSans.ttf.zst'");
         const glyph_run_test = b.addRunArtifact(b.addTest(.{ .root_module = glyph_test }));
         b.step("test-glyph-bake", "Run ui-glyph-bake over the loc fixture and check its atlases").dependOn(&glyph_run_test.step);
         tests.dependOn(&glyph_run_test.step);

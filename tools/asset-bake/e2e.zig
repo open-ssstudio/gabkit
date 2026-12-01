@@ -22,6 +22,7 @@ const Ctx = struct {
     work: []const u8,
     ui_bake: ?[]const u8,
     glyph_bake: ?[]const u8 = null,
+    fixture: []const u8 = "",
 
     fn path(c: Ctx, rel: []const u8) []const u8 {
         return std.fs.path.join(c.a, &.{ c.work, rel }) catch @panic("oom");
@@ -87,7 +88,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, args[i], "--ui-bake")) ui_bake = args[i + 1] else if (std.mem.eql(u8, args[i], "--overlay")) overlay = args[i + 1] else if (std.mem.eql(u8, args[i], "--glyph-bake")) glyph_bake = args[i + 1] else return error.Usage;
     }
     const io = init.io;
-    const c: Ctx = .{ .a = a, .io = io, .baker = args[1], .work = args[3], .ui_bake = ui_bake, .glyph_bake = glyph_bake };
+    const c: Ctx = .{ .a = a, .io = io, .baker = args[1], .fixture = args[2], .work = args[3], .ui_bake = ui_bake, .glyph_bake = glyph_bake };
     const cwd = Io.Dir.cwd();
 
     cwd.deleteTree(io, c.work) catch {};
@@ -314,7 +315,21 @@ fn glyphCases(c: Ctx, total: u32) !void {
         const b_bytes = try c.read(try std.fmt.allocPrint(c.a, "glyph-fresh/{s}", .{name}));
         try expect(std.mem.eql(u8, a_bytes, b_bytes), "{s} differs between incremental and fresh bakes", .{name});
     }
-    std.debug.print("glyph atlases: one pack per locale, a ja edit rebakes only ja, fresh bake identical\n\n", .{});
+
+    // The bundle's fonts.zon names a font absent beside it, so the bake used GabKit's bundled copy and recorded the path
+    // it probed: the font appearing there rebakes every atlas (same bytes, same packs), then settles again.
+    try expect(has(first.err, "warning: not found; using GabKit's bundled 'NotoSans.ttf.zst'"), "the fallback warns", .{});
+    const bundled = try std.fs.path.join(c.a, &.{ c.fixture, "../../../ui/src/text/bundled/NotoSans.ttf.zst" });
+    const font = try Io.Dir.cwd().readFileAlloc(c.io, bundled, c.a, .limited(64 << 20));
+    const en_settled = try c.read("out/glyphs-en.gkpack");
+    try c.write("src/ui/menu.ui/NotoSans.ttf.zst", font);
+    const appeared = try c.bake("out", &.{"--verbose"});
+    try expect(appeared.code == 0 and !has(appeared.err, "using GabKit's bundled"), "the probed font is used once it exists", .{});
+    for (locales) |code| try expect(has(appeared.out, try std.fmt.allocPrint(c.a, "  baked  ui/menu.ui#glyphs/{s} (glyph_atlas)", .{code})), "atlas {s} rebakes when its probed font appears", .{code});
+    try expect(std.mem.eql(u8, en_settled, try c.read("out/glyphs-en.gkpack")), "the same font bytes bake the same en pack", .{});
+    const resettled = try c.bake("out", &.{});
+    try expect(resettled.code == 0 and has(resettled.out, "up to date"), "glyph atlases settle again once the font exists", .{});
+    std.debug.print("glyph atlases: one pack per locale, a ja edit rebakes only ja, fresh bake identical, a probed font rebakes\n\n", .{});
 }
 
 fn alignedCopy(a: Allocator, bytes: []const u8) ![]align(assets.alignment) u8 {
