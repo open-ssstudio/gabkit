@@ -176,7 +176,7 @@ pub const Frame = struct {
         try f.below.push(item);
     }
 
-    /// Draws over the UI and over everything else.
+    /// Draws over the UI and the layers; only the dev overlay (`f.top`) is over it.
     pub fn over(f: *Frame, item: gpu.World) error{CapacityExceeded}!void {
         try f.above.push(item);
     }
@@ -206,20 +206,21 @@ pub const Frame = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    pub const Mark = [5]usize;
+    pub const Mark = struct { lens: [5]usize, top: ?gpu.Layer };
 
-    /// The lists' lengths now, for `rewind`.
+    /// The lists' lengths and `top` now, for `rewind`.
     pub fn mark(f: *const Frame) Mark {
-        return .{ f.below.len, f.above.len, f.layers.len, f.screens.len, f.effects.len };
+        return .{ .lens = .{ f.below.len, f.above.len, f.layers.len, f.screens.len, f.effects.len }, .top = f.top };
     }
 
     /// Drops what was pushed since `mark`.
     pub fn rewind(f: *Frame, m: Mark) void {
-        f.below.len = m[0];
-        f.above.len = m[1];
-        f.layers.len = m[2];
-        f.screens.len = m[3];
-        f.effects.len = m[4];
+        f.below.len = m.lens[0];
+        f.above.len = m.lens[1];
+        f.layers.len = m.lens[2];
+        f.screens.len = m.lens[3];
+        f.effects.len = m.lens[4];
+        f.top = m.top;
     }
 
     /// Whether `layers` holds `item` already (a world layer over the same commands): `display()` then skips `top`.

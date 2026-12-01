@@ -8,6 +8,7 @@ const gpu = host.gpu;
 const engine = @import("engine.zig");
 const Loop = @import("loop.zig").Loop;
 const app_mod = @import("app.zig");
+const Frame = engine.Frame;
 
 const Probe = struct {
     pub const config: engine.Config = .{ .title = "probe", .hz = 30 };
@@ -250,6 +251,9 @@ const Spy = struct {
         has_text: bool = false,
         last_dt: f32 = -1,
         hook_dt: f32 = -1,
+        /// The last display layer's world commands, and how many display layers are `TopSetter.worlds`.
+        last_world: ?[*]const gpu.World = null,
+        top_matches: usize = 0,
     };
     pub fn frame(s: *State, ctx: *engine.Ctx) !void {
         s.frames += 1;
@@ -277,6 +281,16 @@ const Spy = struct {
                 s.ui_textures = layer.ui.textures.len;
                 s.ui_paints = layer.ui.paint_table.len;
             }
+        }
+        s.last_world = null;
+        s.top_matches = 0;
+        const top_ptr: [*]const gpu.World = &TopSetter.worlds;
+        for (display.layers) |layer| {
+            if (layer == .world and layer.world.ptr == top_ptr) s.top_matches += 1;
+        }
+        if (display.layers.len != 0) {
+            const last = display.layers[display.layers.len - 1];
+            if (last == .world) s.last_world = last.world.ptr;
         }
         s.effects = display.frame_effects.len;
         s.has_text = display.text != null;
@@ -868,6 +882,12 @@ const TopSetter = struct {
         pub fn tick(_: *@This().World, _: *engine.Ctx) !void {}
         pub fn draw(_: *const @This().World, f: *engine.Frame) !void {
             try f.solid(0, 0, 4, 4, .{ .r = 1, .g = 2, .b = 3, .a = 255 });
+            // Sentinels over the dev overlay's slot: a UI screen and an `above` command.
+            const quad: host.ui.draw.Command = .{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .dst = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 } } };
+            const paints = [_]host.ui.draw.PaintEntry{.{}};
+            const textures = [_]?gpu.Texture{null};
+            try f.screens.push(.{ .commands = &.{quad}, .paint_table = &paints, .textures = &textures });
+            try f.over(.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .tint = .{ .r = 5, .g = 5, .b = 5, .a = 255 } } });
             if (game_pushes_it) try f.layer(.{ .world = &worlds });
         }
     };
@@ -879,11 +899,25 @@ test "engine frame: the top layer is composed last, and not twice when the game 
     try loop.setup(testing.allocator, null, &.{}, .{ .hz = 10 });
     defer loop.teardown();
     const spy = loop.core.context().get(Spy).?;
+    const top_ptr: [*]const gpu.World = &TopSetter.worlds;
     TopSetter.game_pushes_it = false;
     try loop.frameOnce(.{ 100, 100 }, 0, 0);
-    try testing.expectEqualStrings("ww", spy.kinds[0..spy.kind_count]);
-    // The game still draws the overlay itself: below the UI, once; the top slot yields.
+    // below, UI screen, above, then the top layer last.
+    try testing.expectEqualStrings("wuww", spy.kinds[0..spy.kind_count]);
+    try testing.expect(spy.last_world.? == top_ptr);
+    try testing.expectEqual(@as(usize, 1), spy.top_matches);
+    // The game still pushes the overlay itself, below the UI: it appears once, and not in the last slot.
     TopSetter.game_pushes_it = true;
     try loop.frameOnce(.{ 100, 100 }, 0, 0);
-    try testing.expectEqualStrings("ww", spy.kinds[0..spy.kind_count]);
+    try testing.expectEqualStrings("wwuw", spy.kinds[0..spy.kind_count]);
+    try testing.expect(spy.last_world.? != top_ptr);
+    try testing.expectEqual(@as(usize, 1), spy.top_matches);
+}
+
+test "engine frame: rewind restores top with the lists" {
+    var f: Frame = .{ .ctx = undefined, .alpha = 0 };
+    const m = f.mark();
+    f.top = .{ .world = &TopSetter.worlds };
+    f.rewind(m);
+    try testing.expect(f.top == null);
 }

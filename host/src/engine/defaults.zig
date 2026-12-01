@@ -141,7 +141,7 @@ pub const agent = struct {
 };
 
 /// The profiler: the per-hook zones are the App's own (`engine.<hook>.<plugin>`); this plugin plots tick count and
-/// draws the overlay (`Config.profiler_key`, `gk-ctl profile show`) over everything else. While a hook failure is held
+/// draws the overlay (`Config.profiler_key`, `gk-ctl profile show`) over the UI and under the dev overlay (`Frame.top`). While a hook failure is held
 /// it also draws one line along the bottom naming the hook, the plugin and the error (profiler builds only).
 pub const profiler = struct {
     pub const name = "profiler";

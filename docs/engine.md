@@ -68,7 +68,9 @@ Plugin and host access goes through the Ctx's `ext`, which the engine fills (the
   a `*Ctx`, and under `engine.headless` and a plain `gabkit.world.App.headless` too. In `draw` and `present` the World is
   read-only: the Ctx behind `f.ctx` has the pointer cleared (`f.ctx.world(W)` panics there), and the const view is
   `f.readWorld(W)`, a `*const W`, so a `draw` or `present` hook cannot write the simulation. (`Frame.world` is taken: it
-  pushes a draw command under the UI.)
+  pushes a draw command under the UI.) The one place without a World is a plugin `deinit` after a failed launch (the core
+  App never came up): `ctx.world_ptr` is null there and `ctx.world(W)` panics, so a `deinit` that wants the World checks
+  `ctx.world_ptr != null` first.
 - `ctx.get(Plugin)` is `?*Plugin.State` (null for a stateless plugin, one that was not added, and in a plain gk_world
   headless run, which has no plugins). `Frame.get(Plugin)` is the same but panics when the plugin was not added.
 - `engine.host(ctx)` is `?*host.app.Context` (window, device, input, agent), null when stepping without a window. It is
@@ -148,7 +150,7 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
 | `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches; `draw` sets `f.top` to the dev overlay (the panel and console, when open). It has no hooks without `-Dagent-control`, so it costs nothing there. The overlay is composed last, over the UI and `above`, wherever the plugin sits in the order, so `engine.defaults` needs no special place for it; a game with its own plugin that also sets `f.top` puts devtools after it. A game that already pushes `dev.frame(hc)` through `f.layer` can keep doing so (it is not drawn twice: `display()` skips `f.top` when `layers` holds the same layer) but should delete that push to get the overlay over its UI screens. Inert headless (`engine.headless`): the registry is made so `register` works and tunables can be read, and nothing attaches (no panel, overrides file, console or agent bridge), so a game needs no headless guard |
 | `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) |
-| `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over everything |
+| `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over the UI, under the dev overlay (`f.top`) |
 
 Render, the text engine and the audio mixer allocate through `host.profiler.CountingAllocator` views tagged `render`,
 `text` and `audio`, so a script's `allocs` budget and `gk-ctl profile` see their growth (steady-state frames allocate
@@ -169,7 +171,7 @@ pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExcee
 | `f.below`, `f.world(w)`, `f.solid(..)` | World commands under everything | 4096 |
 | `f.layers`, `f.layer(gpu.Layer)` | Explicit layers in push order: several world layers, sprites, particles, offscreen, post brackets, 3D scenes | 16 |
 | `f.screens` | UI screens (`gpu.UiLayer`: commands, paint table, texture table), bottom to top; the ui plugin fills it, a game with its own UI pushes here | 8 |
-| `f.above`, `f.over(w)` | World commands over the UI and the layers (the profiler overlay, the failure line) | 4096 |
+| `f.above`, `f.over(w)` | World commands over the UI and the layers, under the dev overlay `f.top` (the profiler overlay, the failure line) | 4096 |
 | `f.effects` | Frame effects (screen wipes), after the last layer | 4 |
 
 On screen the order is `below`, `layers`, `screens`, `above`, then `f.top` (the dev tools overlay, one optional layer; `engine.devtools` sets it); `f.display()` composes it into the `gpu.Frame` the drawer
