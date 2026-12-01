@@ -60,13 +60,16 @@ pub const stage_names = blk: {
 };
 const all_event_bits: u16 = (1 << hwc.event_count) - 1;
 
-/// One stage's counters in one frame (version 5): the calls that were counted, the events complete in every one of
-/// them (`mask`, bit = `hw_counters.Event` index) and their summed values. A value outside the mask is 0 and means
-/// "unavailable". A stage with no counted call has no record.
+/// One stage's counters in one frame (version 5): how many times the stage ran (`calls`, at least 1), how many of those
+/// calls were counted (`hw_calls`, at most `calls`: a call is not counted when the scope stack is full or a hybrid CPU
+/// ran no counted interval), the events complete in every counted call (`mask`, bit = `hw_counters.Event` index) and
+/// the counted calls' summed values. A value outside the mask is 0 and means "unavailable"; the sums cover the whole
+/// stage only when `hw_calls == calls`. A stage that did not run has no record.
 pub const ScopeRecord = struct {
     /// Index into `Profile.scope_names`.
     scope: u8,
     calls: u32,
+    hw_calls: u32,
     mask: u16,
     counts: hwc.Counts = hwc.no_counts,
 };
@@ -95,9 +98,15 @@ fn countersInVersion(file_version: u16) ?usize {
 pub const present_wait_zone = "host.present.wait";
 
 pub const max_file_bytes = 64 * 1024 * 1024;
-pub const max_tables_bytes = 16 + 256 * (2 + 64) + 512 * (2 + 240);
+/// The stage count and the stage names, as the version 5 header holds them.
+const stage_table_bytes = blk: {
+    var n: usize = 2;
+    for (stage_names) |name| n += 2 + name.len;
+    break :blk n;
+};
+pub const max_tables_bytes = 16 + 256 * (2 + 64) + 512 * (2 + 240) + stage_table_bytes;
 pub fn frameByteBound(events: usize) usize {
-    return (3 + counter_names.len) * 10 + events * (5 + 8 + 6 * 10) + 10 + stage_count * (1 + 10 + 10 + hwc.event_count * 10);
+    return (3 + counter_names.len) * 10 + events * (5 + 8 + 6 * 10) + 10 + stage_count * (1 + 10 + 10 + 10 + hwc.event_count * 10);
 }
 const truncated_flag: u16 = 1;
 
@@ -167,6 +176,7 @@ const magic = "GKPF";
 /// version 5 the per-stage hardware counters. Version 2, 3 and 4 files still decode.
 const current_version: u16 = 5;
 const fixed_header_len = 16;
+const min_stage_record_len = 4; // stage, calls, counted calls and mask
 const min_event_len = 19; // kind/thread/depth, name, timestamps, value, and four counters
 
 /// The header follows the tables; frames can be buffered and written as they finish.
@@ -202,6 +212,7 @@ pub fn writeFrame(w: *std.Io.Writer, frame: Frame) std.Io.Writer.Error!void {
     for (frame.scopes) |record| {
         try w.writeByte(record.scope);
         try writeVarint(w, record.calls);
+        try writeVarint(w, record.hw_calls);
         try writeVarint(w, record.mask);
         for (record.counts, 0..) |value, e| if (record.mask & (@as(u16, 1) << @intCast(e)) != 0) try writeVarint(w, value);
     }
@@ -263,9 +274,11 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     errdefer a.free(scope_names);
     var parsed_scopes: usize = 0;
     errdefer for (scope_names[0..parsed_scopes]) |name| a.free(name);
-    for (scope_names) |*name| {
+    for (scope_names, 0..) |*name, i| {
         name.* = try r.string(a);
         parsed_scopes += 1;
+        if (name.len == 0) return error.CorruptData;
+        for (scope_names[0..i]) |earlier| if (std.mem.eql(u8, earlier, name.*)) return error.CorruptData;
     }
 
     // Index, start, counters, event count (and from version 5 the scope record count) each take at least one byte.
@@ -306,7 +319,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
         frame.scopes = &.{};
         if (file_version >= 5) {
             const record_count = std.math.cast(usize, try r.varint()) orelse return error.CorruptData;
-            if (record_count > scope_count) return error.CorruptData;
+            if (record_count > scope_count or record_count > r.remaining() / min_stage_record_len) return error.CorruptData;
             const records = try a.alloc(ScopeRecord, record_count);
             errdefer a.free(records);
             var previous: ?u8 = null;
@@ -315,8 +328,10 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
                 if (record.scope >= scope_count or (previous != null and record.scope <= previous.?)) return error.CorruptData;
                 previous = record.scope;
                 record.calls = std.math.cast(u32, try r.varint()) orelse return error.CorruptData;
+                record.hw_calls = std.math.cast(u32, try r.varint()) orelse return error.CorruptData;
+                if (record.calls == 0 or record.hw_calls > record.calls) return error.CorruptData;
                 record.mask = std.math.cast(u16, try r.varint()) orelse return error.CorruptData;
-                if (record.mask & ~all_event_bits != 0) return error.CorruptData;
+                if (record.mask & ~all_event_bits != 0 or (record.hw_calls == 0 and record.mask != 0)) return error.CorruptData;
                 record.counts = hwc.no_counts;
                 for (&record.counts, 0..) |*value, e| if (record.mask & (@as(u16, 1) << @intCast(e)) != 0) {
                     value.* = try r.varint();
@@ -565,7 +580,8 @@ fn stageValues(a: std.mem.Allocator, profile: *const Profile, selected: ?[]const
     for (0..n) |k| {
         const frame = &profile.frames[if (selected) |positions| positions[k] else k];
         for (frame.scopes) |record| {
-            if (record.scope == scope and record.mask & (@as(u16, 1) << @intCast(event)) != 0) try values.append(a, record.counts[event]);
+            // Only a stage whose every call was counted has a whole-stage value.
+            if (record.scope == scope and record.hw_calls == record.calls and record.mask & (@as(u16, 1) << @intCast(event)) != 0) try values.append(a, record.counts[event]);
         }
     }
     std.mem.sort(u64, values.items, {}, std.sort.asc(u64));
@@ -1592,7 +1608,7 @@ fn stageTestFrame(index: u64, records: []const ScopeRecord) Frame {
 
 /// A stage record counting instructions (and cycles when `cycles` is set) once.
 fn stageRecord(stage: Stage, instructions: u64, cycles: ?u64) ScopeRecord {
-    var record: ScopeRecord = .{ .scope = @intFromEnum(stage), .calls = 1, .mask = hwc.bit(.instructions) };
+    var record: ScopeRecord = .{ .scope = @intFromEnum(stage), .calls = 1, .hw_calls = 1, .mask = hwc.bit(.instructions) };
     record.counts[@intFromEnum(hwc.Event.instructions)] = instructions;
     if (cycles) |c| {
         record.mask |= hwc.bit(.cycles);
@@ -1692,8 +1708,12 @@ test "a corrupt stage record is rejected" {
         // Out of order, a repeated stage, a stage past the table, an event bit past the last event.
         &.{ good[1], good[0] },
         &.{ good[0], good[0] },
-        &.{.{ .scope = stage_count, .calls = 1, .mask = 0 }},
-        &.{.{ .scope = 0, .calls = 1, .mask = 1 << hwc.event_count }},
+        &.{.{ .scope = stage_count, .calls = 1, .hw_calls = 1, .mask = 0 }},
+        &.{.{ .scope = 0, .calls = 1, .hw_calls = 1, .mask = 1 << hwc.event_count }},
+        // A stage that never ran, more counted calls than calls, a mask without a counted call.
+        &.{.{ .scope = 0, .calls = 0, .hw_calls = 0, .mask = 0 }},
+        &.{.{ .scope = 0, .calls = 1, .hw_calls = 2, .mask = 0 }},
+        &.{.{ .scope = 0, .calls = 1, .hw_calls = 0, .mask = 1 }},
     };
     for (cases) |records| {
         var bytes: std.Io.Writer.Allocating = .init(a);
@@ -1709,6 +1729,95 @@ test "a corrupt stage record is rejected" {
     frame.scopes = &good;
     try writeFrame(&ok.writer, frame);
     _ = try decode(a, ok.written());
+}
+
+/// A one-frame file whose frame ends with `tail` in place of its stage records (the frame's own record count included).
+fn stageTailFile(a: std.mem.Allocator, tail: []const u8) ![]u8 {
+    var bytes: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&bytes.writer, &.{}, &.{}, 1);
+    try writeFrameCounters(&bytes.writer, hwTestFrame(1, 0, @splat(0)), v4_counter_count);
+    try bytes.writer.writeAll(tail);
+    return bytes.written();
+}
+
+test "corrupt stage input fails as CorruptData: truncation, counts, names and a hostile record count" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Every proper prefix of a good file (the name table, a stage record, the middle of a varint) is rejected.
+    var good: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&good.writer, &.{"main"}, &.{"x"}, 1);
+    var frame = hwTestFrame(1, hw_flag_valid | all_hw_mask, @splat(1));
+    frame.scopes = &.{ stageRecord(.@"drawer.prepare", 1 << 40, 7), stageRecord(.@"scene3d.sort", 3, null) };
+    try writeFrame(&good.writer, frame);
+    _ = try decode(a, good.written());
+    for (0..good.written().len) |len| try std.testing.expectError(error.CorruptData, decode(a, good.written()[0..len]));
+
+    // More records than the table has stages, and a count the rest of the file cannot hold (the allocation guard).
+    try std.testing.expectError(error.CorruptData, decode(a, try stageTailFile(a, &.{ 13, 0, 1, 1, 0 })));
+    try std.testing.expectError(error.CorruptData, decode(a, try stageTailFile(a, &.{ 12, 0, 1, 1, 0 })));
+    // A call count past u32, then past u32 for the counted calls.
+    try std.testing.expectError(error.CorruptData, decode(a, try stageTailFile(a, &.{ 1, 0, 0x80, 0x80, 0x80, 0x80, 0x10, 1, 0 })));
+    try std.testing.expectError(error.CorruptData, decode(a, try stageTailFile(a, &.{ 1, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x10, 0 })));
+    // The same bytes with in-range counts are a good file.
+    _ = try decode(a, try stageTailFile(a, &.{ 1, 0, 1, 1, 0 }));
+
+    // A stage table past 256 entries, an empty name and a repeated name.
+    const bytes = try a.dupe(u8, good.written());
+    std.mem.writeInt(u16, bytes[16..18], 257, .little);
+    try std.testing.expectError(error.CorruptData, decode(a, bytes));
+    var named: std.Io.Writer.Allocating = .init(a);
+    try writeHeaderVersion(&named.writer, 5, &.{}, &.{}, 0, false);
+    const table_start = 18 + 0;
+    try std.testing.expectEqual(stage_count, std.mem.readInt(u16, named.written()[16..18], .little));
+    const first_name_len = std.mem.readInt(u16, named.written()[table_start..][0..2], .little);
+    const copy = try a.dupe(u8, named.written());
+    // The second name becomes a copy of the first (both are 14 bytes, so the table does not shift), then
+    // the first name becomes empty.
+    const second_len = std.mem.readInt(u16, copy[table_start + 2 + first_name_len ..][0..2], .little);
+    try std.testing.expect(second_len >= first_name_len);
+    @memcpy(copy[table_start + 2 + first_name_len + 2 ..][0..first_name_len], named.written()[table_start + 2 ..][0..first_name_len]);
+    std.mem.writeInt(u16, copy[table_start + 2 + first_name_len ..][0..2], first_name_len, .little);
+    try std.testing.expectError(error.CorruptData, decode(a, copy));
+    const empty = try a.dupe(u8, named.written());
+    std.mem.writeInt(u16, empty[table_start..][0..2], 0, .little);
+    try std.testing.expectError(error.CorruptData, decode(a, empty));
+}
+
+test "a stage with an uncounted call has no whole-stage value" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var partial = stageRecord(.@"scene3d.vat", 100, null);
+    partial.calls = 3;
+    partial.hw_calls = 2;
+    var bytes: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&bytes.writer, &.{}, &.{}, 2);
+    try writeFrame(&bytes.writer, stageTestFrame(1, &.{partial}));
+    try writeFrame(&bytes.writer, stageTestFrame(2, &.{stageRecord(.@"scene3d.vat", 40, null)}));
+    const profile = try decode(a, bytes.written());
+    try std.testing.expectEqual(@as(u32, 3), profile.frames[0].scopes[0].calls);
+    try std.testing.expectEqual(@as(u32, 2), profile.frames[0].scopes[0].hw_calls);
+    const values = try stageValues(a, &profile, null, @intFromEnum(Stage.@"scene3d.vat"), @intFromEnum(hwc.Event.instructions));
+    try std.testing.expectEqualSlices(u64, &.{40}, values);
+}
+
+test "the largest header fits max_tables_bytes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = try a.alloc([]const u8, 256);
+    const thread_name: [64]u8 = @splat('t');
+    @memset(threads, &thread_name);
+    const names = try a.alloc([]const u8, 512);
+    const event_name: [240]u8 = @splat('n');
+    @memset(names, &event_name);
+    var bytes: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&bytes.writer, threads, names, 0);
+    try std.testing.expect(bytes.written().len <= max_tables_bytes);
+    // The bound is tight to the stage table: it was short by exactly that table before it was counted.
+    try std.testing.expectEqual(max_tables_bytes, bytes.written().len);
 }
 
 test "summary and diff aggregate hardware counters only over frames that have them" {
