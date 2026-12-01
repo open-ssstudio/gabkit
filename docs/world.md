@@ -79,7 +79,7 @@ agent paths and editors read.
 const bytes = try gabkit.world.snapshot.writeAlloc(gpa, &world, .{ .game_build = 7 });  // or write(world, buf, opts)
 var report: gabkit.world.RestoreReport = .{};
 const info = try gabkit.world.snapshot.restore(gpa, bytes, &world, &report);
-const h = gabkit.world.hash(&world);                                                    // u64, XxHash3
+const h = gabkit.world.hash(&world);                                                    // u64, XXH3-64 (seed 0)
 ```
 
 The image holds live rows only, plus free-slot order and per-slot generations, so ids stay valid across a restore and
@@ -161,4 +161,18 @@ loop; `rows()` at most 1 ns per entity in release (GKIT-D41); in Debug, `rowsOf`
 10k entities a snapshot write under 5 ms and a restore with migration under 10 ms. Measured on a loaded 20-thread
 machine (a 248-byte entity, ns per entity): `col()` equals the hand SoA loop (0.2 to 0.4), `rows()` and `rowsOf` take
 0.7 to 0.9 in ReleaseFast (2.2 to 4x the vectorised column loop, inside the 1 ns budget), and 9.5 and 19.6
-in Debug. A 10k snapshot writes in 0.7 ms and restores with migration in 1.2 ms.
+in Debug.
+
+Snapshot timings (`world-bench`, same entity, median of nine runs, quiet machine under `gk-bench-lock`; the 10k row
+carries the budgets, the other sizes only report):
+
+| Entities | Bytes | Write | Restore | Restore + migration | Hash before | Hash now |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1k | 248 KB | 0.08 ms | 0.10 ms | 0.13 to 0.18 ms | 0.44 ms | 0.09 ms |
+| 10k | 2.48 MB | 0.8 ms | 1.05 ms | 1.5 to 1.8 ms | 4.43 ms | 0.85 ms |
+| 100k | 24.8 MB | 8.3 ms | 15.6 ms | 21 to 23 ms | 44.8 ms | 8.2 ms |
+
+The hash is a persisted value and did not change, only its speed (GKIT-41): about 5x faster in ReleaseFast, within 10
+percent of the write, about 3 GB/s. std's `XxHash3` was the cost, not the field walk: its block loads compile to a
+byte-by-byte loop in Zig 0.17.1 and run at 0.6 GB/s, so `src/world/xxh3.zig` is the same function with vector loads.
+In Debug the 10k hash went from 28 to 34 ms to 11 ms (the write takes 9 ms there).
