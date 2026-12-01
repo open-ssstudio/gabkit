@@ -606,3 +606,42 @@ test "save damage fuzz: 10k seeded edits never panic, leave the World unchanged 
     try testing.expect(peak <= @sizeOf(Everything) + rt_bytes + 512);
     try testing.expect(applied > 0);
 }
+
+test "save: NaN keeps its sign across a load, so a runtime 0/0 resumes with the same hash" {
+    const gpa = testing.allocator;
+    const W = struct {
+        pub const save = .all;
+        a: f32 = 0,
+        b: f64 = 0,
+        c: f32 = 0,
+    };
+    var zero: f32 = 0;
+    std.mem.doNotOptimizeAway(&zero);
+    var zero64: f64 = 0;
+    std.mem.doNotOptimizeAway(&zero64);
+    var w: W = .{ .a = zero / zero, .b = zero64 / zero64, .c = std.math.nan(f32) };
+    try testing.expect(std.math.isNan(w.a) and std.math.isNan(w.b));
+    const text = try writeAlloc(gpa, &w);
+    defer gpa.free(text);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var b: W = .{};
+    var report: gk.RestoreReport = .{};
+    try save.apply(gpa, try parse(arena.allocator(), text), &b, &report, .{});
+    try testing.expectEqual(gk.hash(&w), gk.hash(&b));
+    try testing.expectEqual(std.math.signbit(w.a), std.math.signbit(b.a));
+    try testing.expect(std.mem.indexOf(u8, text, "\"c\":\"nan\"") != null);
+    w.a = -std.math.nan(f32);
+    const neg = try writeAlloc(gpa, &w);
+    defer gpa.free(neg);
+    try testing.expect(std.mem.indexOf(u8, neg, "\"a\":\"-nan\"") != null);
+}
+
+test "save depth: the JSON nesting of the saved view" {
+    try testing.expectEqual(@as(usize, 4), save.depth(FormatWorld));
+    try testing.expectEqual(@as(usize, 4), save.depth(Marked));
+    try testing.expectEqual(@as(usize, 3), save.depth(struct {
+        pub const save = .all;
+        grid: [2][2]u8 = @splat(@splat(0)),
+    }));
+}

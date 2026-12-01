@@ -192,7 +192,7 @@ pub fn run(a: Allocator, data: *Value, from: u32, to: u32, steps: []const Step) 
     }
     // A custom step may have built anything: hold the result to the document's nesting limit (module data sits
     // four levels into the envelope).
-    if (!within(work, 4)) return error.CorruptData;
+    if (!within(work, 4)) return error.CorruptData; // data sits inside the envelope, `modules` and the module
     data.* = work;
 }
 

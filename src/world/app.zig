@@ -77,6 +77,11 @@ pub const Ctx = struct {
     /// them. Read it with `ctx.world(W)`. The engine clears the pointer in the Ctx a `draw` or `present` hook sees.
     world_ptr: ?*anyopaque = null,
     world_id: ?TypeId = null,
+    /// The allocator of the App's World (its runtime-capacity containers); `Headless.context` sets it. A save load
+    /// frees and allocates the World's storage with it.
+    gpa: ?std.mem.Allocator = null,
+    /// Set only in the Ctx the game's `start` gets: the one Ctx whose clock (`setClock`) the App takes over.
+    starting: bool = false,
 
     /// What the host registered for `T`, or null: null unless `Options.ext` gives one (a plain
     /// headless run gives none). In the engine `T` is a plugin type (the result is its `State`) or a registered state type. A type with
@@ -109,9 +114,11 @@ pub const Ctx = struct {
         return .{ .ticks = ctx.ticks, .seed = ctx.seed };
     }
 
-    /// Set the clock, and `time` with it. In a game's `start` (a loaded save) the App takes it over once `start`
-    /// returns: the run goes on from that tick and seed.
+    /// Set the clock, and `time` with it. Only in a game's `start` (a loaded save), where the App takes it over once
+    /// `start` returns: the run goes on from that tick and seed. Any other hook's Ctx is a copy the App drops, so a
+    /// call there panics instead of losing the clock.
     pub fn setClock(ctx: *Ctx, c: Clock) void {
+        if (!ctx.starting) @panic("ctx.setClock: only in the game's start; elsewhere the App drops the Ctx (set the clock on the App)");
         ctx.ticks = c.ticks;
         ctx.seed = c.seed;
         ctx.time = @as(f64, @floatFromInt(c.ticks)) / @as(f64, @floatFromInt(ctx.hz));
@@ -152,6 +159,7 @@ pub fn Headless(comptime Game: type) type {
                 .ext = self.ext,
                 .world_ptr = self.world,
                 .world_id = typeId(World),
+                .gpa = self.gpa,
             };
         }
 
@@ -171,6 +179,7 @@ pub fn Headless(comptime Game: type) type {
             errdefer memory.releaseRuntime(gpa, world);
             if (@hasDecl(Game, "start")) {
                 var ctx = self.context();
+                ctx.starting = true;
                 try Game.start(world, &ctx);
                 // A `start` that loaded a save set the clock it saved (`Ctx.setClock`).
                 self.tick_count = ctx.ticks;

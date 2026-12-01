@@ -11,9 +11,16 @@ pub const schema_version: u32 = 1;
 pub const Error = error{ CorruptData, VersionMismatch, OutOfMemory };
 
 /// The deepest nesting of objects and arrays an envelope may hold, its own levels included (the envelope, `modules`,
-/// the module, `data`: module data has 60 levels). Deeper input is `CorruptData`, checked before it is parsed, so
+/// the module, `data`: module data has 61 levels). Deeper input is `CorruptData`, checked before it is parsed, so
 /// nothing that walks a document recursively (`migrate.cloneValue`, `write`) can run out of stack.
 pub const max_depth = migrate.max_depth;
+
+/// The envelope levels around a module's `data` (the envelope, `modules`, the module): data nests at most
+/// `max_depth - data_outer` levels.
+pub const data_outer = 3;
+
+/// What putting a module can fail with: the text nests deeper than a module's data may (`CorruptData`), or memory.
+pub const PutError = error{ CorruptData, OutOfMemory };
 
 pub const Doc = @This();
 
@@ -42,10 +49,10 @@ fn mapJson(e: anyerror) Error {
     return if (e == error.OutOfMemory) error.OutOfMemory else error.CorruptData;
 }
 
-/// Whether the JSON text `bytes` nests objects and arrays at most `max_depth` deep. Brackets inside strings do not
-/// count; malformed text is left to the parser.
-pub fn depthOk(bytes: []const u8) bool {
-    var depth: usize = 0;
+/// Whether the JSON text `bytes`, placed inside `outer` open levels, nests objects and arrays at most `max_depth` deep
+/// in all. Brackets inside strings do not count; malformed text is left to the parser.
+pub fn depthOk(bytes: []const u8, outer: usize) bool {
+    var depth: usize = outer;
     var in_string = false;
     var escaped = false;
     for (bytes) |c| {
@@ -73,7 +80,11 @@ pub fn depthOk(bytes: []const u8) bool {
 /// Parse JSON text into `a` with the depth limit. Numbers stay text (`.number_string`): exact for every integer
 /// width and float, and the typed `get` parses them at the field's type.
 pub fn parseValue(a: Allocator, bytes: []const u8) Error!json.Value {
-    if (!depthOk(bytes)) return error.CorruptData;
+    return parseAt(a, bytes, 0);
+}
+
+fn parseAt(a: Allocator, bytes: []const u8, outer: usize) Error!json.Value {
+    if (!depthOk(bytes, outer)) return error.CorruptData;
     return json.parseFromSliceLeaky(json.Value, a, bytes, .{ .parse_numbers = false }) catch |e| mapJson(e);
 }
 
@@ -147,19 +158,22 @@ pub fn remove(d: *Doc, id: []const u8) bool {
 }
 
 /// Stores `value` as module `M` at `M.version`, replacing any existing entry.
-pub fn put(d: *Doc, comptime M: type, value: M.Data) Allocator.Error!void {
+pub fn put(d: *Doc, comptime M: type, value: M.Data) PutError!void {
     const gpa = d.arena.child_allocator;
     const text = try json.Stringify.valueAlloc(gpa, value, .{});
     defer gpa.free(text);
     try d.putText(M.id, M.version, text);
 }
 
-/// Stores the JSON text `text` as module `id` at `version`, replacing any existing entry. The text is written by
-/// this build (a typed value or a World), so a parse failure, which includes passing `max_depth`, is reported as
-/// `OutOfMemory` like the stringify before it.
-pub fn putText(d: *Doc, id: []const u8, version: u32, text: []const u8) Allocator.Error!void {
+/// Stores the JSON text `text` as module `id` at `version`, replacing any existing entry. Text that is not JSON, or
+/// that nests deeper than module data may (`max_depth - data_outer` levels), is `CorruptData`: a module that saves
+/// must load.
+pub fn putText(d: *Doc, id: []const u8, version: u32, text: []const u8) PutError!void {
     const a = d.arena.allocator();
-    const data = parseValue(a, text) catch return error.OutOfMemory;
+    const data = parseAt(a, text, data_outer) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.CorruptData,
+    };
     if (d.find(id)) |e| {
         e.version = version;
         e.data = data;
@@ -178,21 +192,28 @@ pub const applyApp = world_save.applyApp;
 /// struct. Null when the module is absent. A version above `M.version` or below `M.min_version` is
 /// `VersionMismatch`; data that does not fit the struct is `CorruptData`. The result owns its memory.
 pub fn get(d: *Doc, comptime M: type, gpa: Allocator) Error!?json.Parsed(M.Data) {
-    const e = d.find(M.id) orelse return null;
-    if (e.version > M.version or e.version < M.min_version) return error.VersionMismatch;
-    if (e.version < M.version) {
-        try migrate.run(d.arena.allocator(), &e.data, e.version, M.version, M.steps);
-        e.version = M.version;
-    }
+    const data = (try d.migrated(M)) orelse return null;
     var parsed: json.Parsed(M.Data) = .{ .arena = try gpa.create(std.heap.ArenaAllocator), .value = undefined };
     errdefer gpa.destroy(parsed.arena);
     parsed.arena.* = .init(gpa);
     errdefer parsed.arena.deinit();
     const a = parsed.arena.allocator();
     // Typed parsing may keep references into its source, so give it a private copy.
-    const copy = try migrate.cloneValue(a, e.data);
+    const copy = try migrate.cloneValue(a, data);
     parsed.value = json.parseFromValueLeaky(M.Data, a, copy, .{ .ignore_unknown_fields = true }) catch |err| return mapJson(err);
     return parsed;
+}
+
+/// Module `M`'s data at `M.version`: migrated in place (all or nothing) when it is older. Null when the module is
+/// absent; `VersionMismatch` above `M.version` or below `M.min_version`.
+pub fn migrated(d: *Doc, comptime M: type) Error!?json.Value {
+    const e = d.find(M.id) orelse return null;
+    if (e.version > M.version or e.version < M.min_version) return error.VersionMismatch;
+    if (e.version < M.version) {
+        try migrate.run(d.arena.allocator(), &e.data, e.version, M.version, M.steps);
+        e.version = M.version;
+    }
+    return e.data;
 }
 
 fn lessById(_: void, a: Entry, b: Entry) bool {

@@ -219,11 +219,52 @@ pub fn fields(comptime World: type) []const []const u8 {
     return &names;
 }
 
+/// How many JSON levels (objects and arrays) the saved view of `World` nests, the World's own object included. The
+/// save envelope bounds it (`gk_save.WorldModule` checks it at compile time).
+pub fn depth(comptime World: type) usize {
+    const n = comptime blk: {
+        check(World);
+        break :blk nest(World, true);
+    };
+    return n;
+}
+
+fn nest(comptime T: type, comptime root: bool) usize {
+    @setEvalBranchQuota(1_000_000);
+    switch (@typeInfo(T)) {
+        .@"struct" => {
+            if (registry.isTable(T)) return 2 + nest(T.Item, false); // {len, free, gen, rows: [row]}
+            if (registry.isContainer(T)) return 1 + nest(T.Item, false);
+            if (registry.isText(T)) return 0;
+            if (registry.isId(T)) return 1;
+            var most: usize = 0;
+            for (savedNames(T, root)) |name| most = @max(most, nest(@FieldType(T, name), false));
+            return 1 + most;
+        },
+        .optional => |o| return nest(o.child, false),
+        .array => |a| return 1 + nest(a.child, false),
+        .vector => |v| return 1 + nest(v.child, false),
+        .@"union" => |u| {
+            var most: usize = 0;
+            for (u.field_types) |FT| most = @max(most, nest(FT, false));
+            return 1 + most;
+        },
+        else => return 0,
+    }
+}
+
 // -- write ----------------------------------------------------------------------------------------------------------
 
 /// A JSON object key: the field or variant name itself. GKIT-D109: kept in release builds.
 inline fn key(comptime name: []const u8) []const u8 {
+    comptime plainName(name);
     return "\"" ++ name ++ "\":";
+}
+
+/// Names are written into JSON as they are: one that would need escaping (`@"a\"b"`) is a compile error.
+fn plainName(comptime name: []const u8) void {
+    for (name) |c| if (c == '"' or c == '\\' or c < 0x20)
+        @compileError("gk_world.save: the name `" ++ name ++ "` needs JSON escaping; rename it");
 }
 
 /// The saved view of `world` (a pointer to a World) as one minified JSON object, fields in declaration order: the
@@ -254,15 +295,19 @@ fn writeValue(comptime T: type, v: *const T, w: *Writer) Writer.Error!void {
         .void => try w.writeAll("null"),
         .bool => try w.writeAll(if (v.*) "true" else "false"),
         .int => try w.print("{d}", .{v.*}),
+        // NaN keeps its sign (x86's `0.0 / 0.0` is negative) but not its payload: it loads as the quiet NaN.
         .float => if (std.math.isFinite(v.*)) try w.print("{d}", .{v.*}) else if (std.math.isNan(v.*))
-            try w.writeAll("\"nan\"")
+            try w.writeAll(if (std.math.signbit(v.*)) "\"-nan\"" else "\"nan\"")
         else
             try w.writeAll(if (v.* > 0) "\"inf\"" else "\"-inf\""),
-        .@"enum" => if (std.enums.tagName(T, v.*)) |name| {
-            try w.writeByte('"');
-            try w.writeAll(name);
-            try w.writeByte('"');
-        } else try w.print("{d}", .{@intFromEnum(v.*)}),
+        .@"enum" => {
+            comptime for (@typeInfo(T).@"enum".field_names) |n| plainName(n);
+            if (std.enums.tagName(T, v.*)) |name| {
+                try w.writeByte('"');
+                try w.writeAll(name);
+                try w.writeByte('"');
+            } else try w.print("{d}", .{@intFromEnum(v.*)});
+        },
         .vector => |vec| {
             try w.writeByte('[');
             inline for (0..vec.len) |i| {
@@ -299,6 +344,7 @@ fn writeValue(comptime T: type, v: *const T, w: *Writer) Writer.Error!void {
         },
         .@"union" => switch (v.*) {
             inline else => |*payload, tag| {
+                comptime plainName(@tagName(tag));
                 try w.writeAll("{\"tag\":\"" ++ @tagName(tag) ++ "\"");
                 if (comptime @TypeOf(payload.*) != void) {
                     try w.writeAll(",\"value\":");
