@@ -38,7 +38,7 @@ pub const Literal = struct {
 };
 
 /// A condition on the World, read by path (docs/world.md "Paths"): `.{ .path = "battle.wave", .op = .ge, .value = 3 }`.
-/// `value` is a number, an enum or flag name (`.boss` or `"boss"`), a string (the text of a text field) or `true` or `false`; a bare boolean path (`.{ .path = "units#3.flags.burning" }`)
+/// `value` is a number, an enum name (`.boss` or `"boss"`), a flags field's names (`"burning|frozen"`), a string (the text of a text field) or `true` or `false`; a bare boolean path (`.{ .path = "units#3.flags.burning" }`)
 /// has none and holds when the field is true. Comparisons: eq, ne, lt, le, gt, ge.
 pub const WorldCond = struct {
     path: []const u8,

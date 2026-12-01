@@ -556,6 +556,30 @@ fn intRange(comptime T: type) struct { i128, i128 } {
         .{ 0, (@as(i128, 1) << bits) - 1 };
 }
 
+/// The mask of a `|`, `,` or space separated list of flag names (`burning|frozen`, `none` is no bit).
+fn flagNames(comptime T: type, text: []const u8, d: *Diag) Error!@Int(.unsigned, @bitSizeOf(T)) {
+    const Int = @Int(.unsigned, @bitSizeOf(T));
+    const s = @typeInfo(T).@"struct";
+    var bits: Int = 0;
+    var parts = std.mem.tokenizeAny(u8, text, "|, ");
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "none")) continue;
+        var found = false;
+        inline for (s.field_names) |fname| {
+            if (comptime fname[0] != '_') {
+                if (std.mem.eql(u8, fname, part)) {
+                    var one: T = @bitCast(@as(Int, 0));
+                    @field(one, fname) = true;
+                    bits |= @as(Int, @bitCast(one));
+                    found = true;
+                }
+            }
+        }
+        if (!found) return d.fail(error.BadValue, "\"{s}\" is no flag (flags: {s})", .{ part, namesOf(T) });
+    }
+    return bits;
+}
+
 /// The converted value of `text`, written into `ptr` only when it is good.
 fn parseInto(comptime T: type, ptr: *T, text: []const u8, scratch: []u8, d: *Diag) Error!void {
     @setEvalBranchQuota(1_000_000);
@@ -636,28 +660,13 @@ fn parseInto(comptime T: type, ptr: *T, text: []const u8, scratch: []u8, d: *Dia
                     if (mask > std.math.maxInt(Int)) return d.fail(error.OutOfRange, "{s} does not fit the {d} flag bits", .{ flags_text, @bitSizeOf(T) });
                     if (@as(Int, @intCast(mask)) & ~named != 0) return d.fail(error.BadValue, "{s} sets bits that are no flag (flags: {s})", .{ flags_text, namesOf(T) });
                     bits = @intCast(mask);
-                } else |_| {
-                    var parts = std.mem.tokenizeAny(u8, flags_text, "|, ");
-                    while (parts.next()) |part| {
-                        if (std.mem.eql(u8, part, "none")) continue;
-                        var found = false;
-                        inline for (s.field_names) |fname| {
-                            if (comptime fname[0] != '_') {
-                                if (std.mem.eql(u8, fname, part)) {
-                                    var one: T = @bitCast(@as(Int, 0));
-                                    @field(one, fname) = true;
-                                    bits |= @as(Int, @bitCast(one));
-                                    found = true;
-                                }
-                            }
-                        }
-                        if (!found) return d.fail(error.BadValue, "\"{s}\" is no flag (flags: {s})", .{ part, namesOf(T) });
-                    }
-                }
+                } else |_| bits = try flagNames(T, flags_text, d);
                 ptr.* = @bitCast(bits);
             } else if (comptime registry.isId(T)) {
                 const id_text = try unquote(scratch, t, d);
-                if (std.mem.eql(u8, id_text, "null") or std.mem.eql(u8, id_text, "none")) {
+                // `null` is JSON's null; the quoted string "null" is not it (an id's own spelling is `none`).
+                const bare_null = std.mem.eql(u8, t, "null");
+                if (bare_null or std.mem.eql(u8, id_text, "none")) {
                     ptr.* = .{};
                 } else {
                     const colon = std.mem.indexOfScalar(u8, id_text, ':') orelse return d.fail(error.BadValue, "an id is written index:generation, or none", .{});
@@ -814,7 +823,16 @@ const Check = struct {
                     const have: Int = @bitCast(ptr.*);
                     switch (c.value) {
                         .int => |i| c.holds = orderHolds(std.math.order(@as(i128, have), i), op),
-                        else => return d.fail(error.BadValue, "{s} is flags: name one bit (.{s}) or compare the mask with a number", .{ c.path, namesOf(T) }),
+                        // `burning|frozen`: exactly those flags are set (== or !=).
+                        .name => |n| {
+                            const want = try flagNames(T, n, d);
+                            c.holds = switch (op) {
+                                .eq => have == want,
+                                .ne => have != want,
+                                else => return d.fail(error.BadValue, "{s} is flags: use == or != with names, or compare the mask with a number", .{c.path}),
+                            };
+                        },
+                        else => return d.fail(error.BadValue, "{s} is flags: name its bits (burning|frozen) or compare the mask with a number (or test one bit: .{s})", .{ c.path, namesOf(T) }),
                     }
                 } else return d.fail(error.BadValue, "{s} is a struct: compare one of its fields (.{s})", .{ c.path, namesOf(T) });
             },

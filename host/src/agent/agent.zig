@@ -1420,7 +1420,7 @@ test "expect checks state and names what it saw" {
 
 const ProbeWorld = struct {
     battle: struct { wave: u32 = 0, boss: enum { none, ogre } = .none } = .{},
-    flags: packed struct(u8) { burning: bool = false, _pad: u7 = 0 } = .{},
+    flags: packed struct(u8) { burning: bool = false, frozen: bool = false, _pad: u6 = 0 } = .{},
     gold: u16 = 0,
 
     fn check(userdata: ?*anyopaque, path: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool {
@@ -1550,6 +1550,29 @@ test "world conditions: a string value is a name or text, and serialize writes w
     const again = try format.parse(std.testing.allocator, arena.allocator(), try arena.allocator().dupeSentinel(u8, out.written(), 0), &diagnostics);
     try std.testing.expectEqualStrings("burning|frozen", again.steps[1].expect.world.literal.text);
     try std.testing.expect(again.steps[1].expect.world.op == .ne);
+}
+
+test "world conditions: a flag name list and an enum name run against a World" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var world: ProbeWorld = .{ .battle = .{ .boss = .ogre }, .flags = .{ .burning = true, .frozen = true } };
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .expect = .{ .world = .{ .path = "flags", .value = "burning|frozen" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags", .op = .ne, .value = "burning" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "battle.boss", .value = "ogre" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags", .value = "burning" } } },
+        \\} }
+    );
+    defer a.deinit();
+    try world.install(&a);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 20, &seen);
+    // The first three hold; the fourth (only burning) is the one that fails.
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expectEqual(@as(u32, 3), a.current_index);
 }
 
 test "world conditions: a malformed one is a problem, and a game without a World fails the step" {

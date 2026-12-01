@@ -175,6 +175,7 @@ pub const View = struct {
         const size: i64 = @intCast(@max(1, v.visible_rows));
         const next: i64 = @as(i64, v.offset) + delta * size;
         v.offset = @intCast(std.math.clamp(next, 0, v.lastOffset()));
+        v.lost_len = 0;
     }
 
     /// The wheel moves by rows, and never past the end.
@@ -182,6 +183,7 @@ pub const View = struct {
         const room: i64 = @as(i64, v.total) - @as(i64, @intCast(v.visible_rows));
         const next: i64 = @as(i64, v.offset) + rows;
         v.offset = @intCast(std.math.clamp(next, 0, @max(0, room)));
+        v.lost_len = 0;
     }
 
     /// Rewrites what changed: the path, the rows, the range. `source` is null for a game with no World.
@@ -200,17 +202,16 @@ pub const View = struct {
             // navigates.
             var text: [112]u8 = undefined;
             const message = std.fmt.bufPrint(&text, "{s}", .{if (d.text().len != 0) d.text() else @errorName(err)}) catch "";
-            if (v.path_len != 0) {
-                v.up();
-                v.lost_len = @min(message.len, v.lost.len);
-                @memcpy(v.lost[0..v.lost_len], message[0..v.lost_len]);
-            }
-            try v.setNote(screen, if (v.lost_len != 0) v.lost[0..v.lost_len] else message);
+            // (At the root there is no parent to go to, and a new failure replaces an older note.)
+            if (v.path_len != 0) v.up();
+            v.lost_len = @min(message.len, v.lost.len);
+            @memcpy(v.lost[0..v.lost_len], message[0..v.lost_len]);
+            try v.setNote(screen, v.lost[0..v.lost_len]);
             try v.hideRows(screen, 0);
             return;
         };
         v.total = listing.total;
-        if (listing.count == 0 and v.offset != 0 and listing.total != 0) {
+        if (rows != 0 and listing.count == 0 and v.offset != 0 and listing.total != 0) {
             // The table shrank under the page: the last page that has rows.
             v.offset = v.lastOffset();
             return v.refresh(screen, source);

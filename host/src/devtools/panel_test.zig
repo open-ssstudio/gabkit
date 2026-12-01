@@ -628,6 +628,12 @@ test "devtools panel World window pages a table of 5000 rows, follows live value
     try dev.boundary(&ctx, dt);
     try std.testing.expect(view.lost_len != 0);
     try std.testing.expectEqual(view.lost_len, view.note_len);
+    // Paging and scrolling are navigation too: they clear it.
+    view.page(1);
+    try std.testing.expectEqual(@as(usize, 0), view.lost_len);
+    view.lost_len = 1;
+    view.scroll(1);
+    try std.testing.expectEqual(@as(usize, 0), view.lost_len);
     view.goTo("crates");
     try std.testing.expectEqual(@as(usize, 0), view.lost_len);
     // A table that shrank under the page lands on its real last page.

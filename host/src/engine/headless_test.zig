@@ -824,7 +824,7 @@ test "engine world actions: JSON strings carry flags, ids and none, for set and 
     try testing.expect(std.mem.indexOf(u8, try act("set", loop, "{\"path\":\"units#0.flags\",\"value\":128}", &buf), "\"ok\":false") != null);
 }
 
-test "engine world actions: a held failure refuses set, spawn, despawn and snapshot load with wrong_state" {
+test "engine world actions: a held failure refuses set, spawn and despawn with wrong_state" {
     app_mod.quiet_in_tests = true;
     defer app_mod.quiet_in_tests = false;
     const L = Loop(ActGame);

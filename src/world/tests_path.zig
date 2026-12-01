@@ -378,3 +378,18 @@ test "numbers and bools sent as JSON strings convert like the bare value" {
     try testing.expect(w.battle.boss_alive);
     try testing.expectError(error.OutOfRange, path.set(&w, "battle.wave", "\"-1\"", &d));
 }
+
+test "the quoted string \"null\" is not null" {
+    var w: World = .{};
+    _ = try w.units.add(.{ .note = 5 });
+    var d: path.Diag = .{};
+    try testing.expectError(error.BadValue, path.set(&w, "units#0.note", "\"null\"", &d));
+    try testing.expectEqual(@as(?u32, 5), w.units.read(w.units.idAt(0).?).?.note);
+    try path.set(&w, "units#0.note", "null", &d);
+    try testing.expectEqual(@as(?u32, null), w.units.read(w.units.idAt(0).?).?.note);
+    try path.set(&w, "battle.focus", "\"3:1\"", &d);
+    try testing.expectError(error.BadValue, path.set(&w, "battle.focus", "\"null\"", &d));
+    try testing.expectEqual(@as(u32, 3), w.battle.focus.index);
+    try path.set(&w, "battle.focus", "null", &d);
+    try testing.expect(w.battle.focus.isNone());
+}
