@@ -68,26 +68,33 @@ to a counted loop per run, the fastest Table walk: use it for full-scan searches
 
 ## List
 
-`List(T, cap)` is a dense array with `push`, `swapRemove(index)`, `orderedRemove(index)`, `retain(ctx, keep)`, `clear`,
-`len()`, `get(index)`, `read(index)`, `col`, `rows`, `rowsOf`, `items()` and `mut()`. No ids; indices move on
+`List(T, cap)` is a dense array with `push`, `swapRemove(index)`, `orderedRemove(index)`, `retain(ctx, keep)`, `truncate(n)`,
+`clear`, `len()`, `get(index)`, `read(index)`, `col`, `rows`, `rowsOf`, `items()` and `mut()`. No ids; indices move on
 `swapRemove` (the last row fills the gap). Its iterator has `it.index()` and `it.removeCurrent()` like the Table's:
 `removeCurrent` moves the last row into the freed index, and that row is visited next (with its new index) unless it was
 pushed after the iterator began, so no row is skipped or visited twice.
 
 - **Order-preserving removal.** `orderedRemove(i)` shifts the later rows down one place (one memmove, O(n)); the rows
   stay in push order. `retain(ctx, comptime keep)` calls `keep(ctx, row)` once per row, front to back, and compacts the
-  rows it keeps in place in one pass (no allocation, order preserved); it returns the number removed. `row` is the
-  mutable row of `rows()`, so `keep` may update a row it keeps. Contract: `row` is valid only during the call, so `keep`
+  rows it keeps in place in one pass (no allocation, order preserved); it returns the number removed. `row` is `*T`
+  when the rows are stored whole (the rows layout, or a packed struct or union) and a mutable row of field pointers in the
+  columns layout (as `rows()` gives), so `keep` may update a row it keeps. `get` and `rows()` still give field pointers
+  for a plain struct in either layout. Contract: `row` is valid only during the call, so `keep`
   must not keep it, and must not read or keep pointers to other rows of this list (rows move during the pass); it must
   not push or remove; it returns `bool` and cannot fail. Pass `{}` as `ctx` when unused. Both work in either layout.
   **Neither may run while a `rows()` / `rowsOf()` iterator is walking**: the rows shift under the iterator and it skips
   one (Debug builds assert at the next `next()`; Release builds do not check). To drop rows during a walk use `retain`
   instead of a loop, or `it.removeCurrent()` when the order does not matter.
+- **Truncate.** `truncate(n)` keeps the first `n` rows and allocates nothing (`n` at most `len()`). It is the end step
+  of a manual compaction loop: walk `mut()` or `rows()`, write the kept rows forward, then cut the length; use it where
+  `retain` cannot express the loop because the body calls back into game code. Like `clear`, it counts as an order edit
+  (a `rows()` walk across it panics at the next `next()` in Debug builds), and `items()` / `mut()` slices taken before the
+  call still show the old length.
 - **Slice view (rows layout).** `items()` is the live rows as `[]const T` and `mut()` as `[]T`: `for (list.mut()) |*e|
   e.hp -= 1`. It is the fast path for a loop over whole rows (a pointer to each row, no per-field pointers). Using it
   with the columns layout is a compile error (`col()` is the columns-layout view, and is a compile error in the rows
-  layout). **The slice is valid until the next `push`, `swapRemove`, `orderedRemove`, `retain`, `clear`, `resize`,
-  `release` or snapshot restore**; field writes through it are fine.
+  layout). **The slice is valid until the next `push`, `swapRemove`, `orderedRemove`, `retain`, `truncate`, `clear`,
+  `resize`, `release` or snapshot restore**; field writes through it are fine.
 - **Union and packed rows.** `List(T, cap)` accepts a tagged `union(enum)` or a `packed struct` as `T` (a `Table` row
   stays a plain struct). These rows are always stored whole: the layout option is ignored (`layout` reads `.rows`)
   because a packed field has no pointer and a union has no columns. `get`, `rows()` and `retain` give a `*T` (or `*const

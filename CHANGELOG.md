@@ -9,6 +9,10 @@
   radix fallback: the same stable order (NaN last), about 4x fewer instructions than `sortByY` on a 10k-row table
   that moved a little since the last frame.
 
+### World List truncate (GKIT-53)
+- `List.truncate(n)` keeps the first `n` rows (the end step of an in-place compaction loop); `List.retain` hands `*T` to
+  `keep` in the rows layout (columns layout unchanged); `clear` and `truncate` bump the Debug `rows()` order guard.
+
 ### World List (GKIT-40)
 - `List.orderedRemove(i)` and `List.retain(ctx, keep)` remove rows and keep push order (both layouts, no allocation);
   `List.items()` / `mut()` give the live rows as a `[]T` slice (rows layout); a `List` row may be a tagged union or a

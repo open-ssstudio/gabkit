@@ -48,14 +48,23 @@ test "list: orderedRemove keeps push order at the start, middle and end, in both
     try orderedRemoveCases(ListOf(Shot, 8, .{ .layout = .columns, .warn = false }));
 }
 
+// `retain` hands `*Shot` in the rows layout and a row of field pointers in the columns layout.
+fn idOf(r: anytype) u32 {
+    return if (@TypeOf(r) == *Shot) r.id else r.id.*;
+}
+
 const Pred = struct {
     fn odd(_: void, r: anytype) bool {
-        return r.id.* % 2 == 1;
+        return idOf(r) % 2 == 1;
     }
     fn above(min: u32, r: anytype) bool {
-        return r.id.* > min;
+        return idOf(r) > min;
     }
     fn tick(_: void, r: anytype) bool {
+        if (@TypeOf(r) == *Shot) {
+            r.life -|= 1;
+            return r.life > 0;
+        }
         r.life.* -|= 1;
         return r.life.* > 0;
     }
@@ -95,7 +104,7 @@ fn retainCases(comptime L: type) !void {
             };
             const Mask = struct {
                 fn keep(m: u32, r: anytype) bool {
-                    return m >> @intCast(r.id.*) & 1 == 1;
+                    return m >> @intCast(idOf(r)) & 1 == 1;
                 }
             };
             try testing.expectEqual(n - @as(u32, @intCast(ref_n)), l.retain(mask, Mask.keep));
@@ -107,6 +116,84 @@ fn retainCases(comptime L: type) !void {
 test "list: retain compacts in order, against a filtered array, in both layouts" {
     try retainCases(ListOf(Shot, 16, .{ .layout = .rows, .warn = false }));
     try retainCases(ListOf(Shot, 16, .{ .layout = .columns, .warn = false }));
+}
+
+test "list: retain hands *T in the rows layout and field pointers in the columns layout" {
+    const L = ListOf(Shot, 8, .{ .layout = .rows, .warn = false });
+    var l: L = .{};
+    try fill(&l, 6); // id 0..5, life 0, 2, .., 10
+    const Keep = struct {
+        fn f(bonus: u16, r: *Shot) bool {
+            if (r.id % 2 == 0 or r.life < 2) return false; // reads two fields
+            r.life += bonus; // a kept row is updated in place
+            return true;
+        }
+    };
+    try testing.expectEqual(@as(u32, 3), l.retain(@as(u16, 100), Keep.f));
+    try expectIds(&l, &.{ 1, 3, 5 });
+    try testing.expectEqual(@as(u16, 106), l.read(1).?.life);
+    try testing.expectEqual(@as(u16, 110), l.read(2).?.life);
+
+    // Columns layout is unchanged: a row of field pointers.
+    var c: ListOf(Shot, 8, .{ .layout = .columns, .warn = false }) = .{};
+    try fill(&c, 6);
+    try testing.expectEqual(@as(u32, 3), c.retain({}, struct {
+        fn f(_: void, r: anytype) bool {
+            comptime std.debug.assert(@TypeOf(r.id) == *u32);
+            if (r.id.* % 2 == 0 or r.life.* < 2) return false;
+            r.life.* += 100;
+            return true;
+        }
+    }.f));
+    try expectIds(&c, &.{ 1, 3, 5 });
+    try testing.expectEqual(@as(u16, 106), c.read(1).?.life);
+}
+
+fn truncateCases(comptime L: type) !void {
+    var l: L = .{};
+    try fill(&l, 6);
+    l.truncate(6); // equal: no change
+    try expectIds(&l, &.{ 0, 1, 2, 3, 4, 5 });
+    l.truncate(4);
+    try expectIds(&l, &.{ 0, 1, 2, 3 });
+    _ = try l.push(.{ .id = 9 });
+    try expectIds(&l, &.{ 0, 1, 2, 3, 9 });
+    l.truncate(0);
+    try expectIds(&l, &.{});
+    l.truncate(0); // empty list
+    try expectIds(&l, &.{});
+}
+
+test "list: truncate keeps the first n rows, in both layouts" {
+    try truncateCases(ListOf(Shot, 8, .{ .layout = .rows, .warn = false }));
+    try truncateCases(ListOf(Shot, 8, .{ .layout = .columns, .warn = false }));
+
+    // The manual compaction loop it ends.
+    var l: ListOf(Shot, 8, .{ .layout = .rows, .warn = false }) = .{};
+    try fill(&l, 8);
+    var w: u32 = 0;
+    for (l.mut()) |*e| if (e.id % 3 != 0) {
+        l.mut()[w] = e.*;
+        w += 1;
+    };
+    const stale = l.items();
+    l.truncate(w);
+    try expectIds(&l, &.{ 1, 2, 4, 5, 7 });
+    try testing.expectEqual(@as(usize, 8), stale.len); // slices taken before still show the old length
+}
+
+test "list: truncate and clear bump the order guard (Debug builds panic a rows() walk across them)" {
+    if (comptime @import("builtin").mode != .debug) return error.SkipZigTest;
+    inline for (.{ .truncate, .clear }) |op| {
+        var l: ListOf(Shot, 8, .{ .layout = .rows, .warn = false }) = .{};
+        try fill(&l, 4);
+        var it = l.rows();
+        _ = it.next();
+        try testing.expectEqual(it.edits, l.order_edits);
+        if (op == .truncate) l.truncate(2) else l.clear();
+        // The next `next()` would trip `assert(it.edits == it.t.order_edits)`.
+        try testing.expect(it.edits != l.order_edits);
+    }
 }
 
 test "list: orderedRemove and retain with runtime capacity" {
