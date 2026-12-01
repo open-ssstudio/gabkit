@@ -126,18 +126,21 @@ const Unit2 = struct {
     armor: u16 = 5, // added
 };
 
-const SnapN = 10_000;
-const World1 = struct { units: gk.TableOf(Unit, SnapN, .{ .warn = false }) = .{}, gold: u64 = 0 };
-const World2 = struct { units: gk.TableOf(Unit2, SnapN, .{ .warn = false }) = .{}, gold: u64 = 0 };
+fn World1(comptime n: u32) type {
+    return struct { units: gk.TableOf(Unit, n, .{ .warn = false }) = .{}, gold: u64 = 0 };
+}
+fn World2(comptime n: u32) type {
+    return struct { units: gk.TableOf(Unit2, n, .{ .warn = false }) = .{}, gold: u64 = 0 };
+}
 
 fn medianMs(samples: []f64) f64 {
     std.mem.sort(f64, samples, {}, std.sort.asc(f64));
     return samples[samples.len / 2];
 }
 
-fn snapshotBench() !void {
+fn snapshotBench(comptime SnapN: u32) !void {
     const gpa = std.heap.page_allocator;
-    const w1 = try gpa.create(World1);
+    const w1 = try gpa.create(World1(SnapN));
     defer gpa.destroy(w1);
     w1.* = .{};
     for (0..SnapN) |i| {
@@ -157,7 +160,7 @@ fn snapshotBench() !void {
     const write_ms = medianMs(&samples);
 
     var report: gk.RestoreReport = .{};
-    const w1b = try gpa.create(World1);
+    const w1b = try gpa.create(World1(SnapN));
     defer gpa.destroy(w1b);
     w1b.* = .{};
     for (&samples) |*s| {
@@ -167,7 +170,7 @@ fn snapshotBench() !void {
     }
     const same_ms = medianMs(&samples);
 
-    const w2 = try gpa.create(World2);
+    const w2 = try gpa.create(World2(SnapN));
     defer gpa.destroy(w2);
     w2.* = .{};
     for (&samples) |*s| {
@@ -195,5 +198,7 @@ pub fn main() !void {
     try run(1_000);
     try run(10_000);
     try run(100_000);
-    try snapshotBench();
+    try snapshotBench(1_000);
+    try snapshotBench(10_000);
+    try snapshotBench(100_000);
 }
