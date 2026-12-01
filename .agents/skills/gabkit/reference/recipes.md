@@ -636,3 +636,31 @@ Use the language tag the screens use, and the style ids the screens use (`.style
 style). `.scale` matters only for bitmap styles. The glyphs are uploaded by the normal frame (`takeUploads`).
 Proof: `zig build text-bench` in `ui/` prints the cold, prewarmed and async lines; a prewarmed first layout rasterizes nothing and
 allocates about 3.5 KB. `prewarmSet` returns the number of glyphs the atlas had no room for (0 when all fit). Reserved labels (`reserveText` classes) rasterize inline on a miss, so prewarm their characters too.
+
+## 14. Write a crowd of sprite instances from columns
+
+For a `Layer.sprites` crowd (hundreds to ten thousands of sprites), fill the instance slice with `gpu.writeSprites`
+from the columns the game already keeps (`Table.col()` slices), never one `SpriteInstance` per call:
+
+```zig
+// instances: []gpu.SpriteInstance, allocated once for the most rows (warm: zero allocation per frame)
+const shadows = gpu.writeSprites(instances, .{
+    .x = pos_x[0..n], .y = pos_y[0..n], .scale = scale[0..n], .live = alive[0..n],
+}, .{ .offset = .{ 0, 2 }, .defaults = .{ .region = shadow_region } });
+const bodies = gpu.writeSprites(instances[shadows..], .{
+    .x = pos_x, .y = pos_y, .scale = scale, .region = frame, .flags = flip_bytes, .flash = flash, .live = alive,
+}, .{ .order = y_sorted }); // rows in draw order; `order.len` rows must fit in the slice
+layers[k] = .{ .sprites = .{ .sheet = sheet, .instances = instances[0 .. shadows + bodies] } };
+```
+
+- Empty columns repeat a default (`SpriteWrite.defaults`); `live` drops rows (free slots, a clip that is not playing).
+- The output slice must hold every row, live or not. A `bool` column is a `flags` column through `std.mem.sliceAsBytes`.
+- `gpu.writeSpritesSplit` routes rows with a non-zero mask byte to a second slice (dying enemies, a material layer).
+- The writer pays off when the columns already exist: written by the sim, or World `Table.col()` slices. Do not copy an
+  array of structs into columns per entity just to call it. A game whose state is an array of structs should write
+  `SpriteInstance` directly in the loop it already runs (reading a row-struct array in sort order is what makes a plain
+  loop slow, so sort first and read in order). Measured on the horde demo, whose entities are structs and whose `update`
+  writes the render rows: the copy costs about 61 instructions per entity in `update`, `build` drops 1.13x at 400 to
+  1000 enemies and 3.03x at 10,000, and `build` + `update` together is about 15% higher at 400 to 1000 and 35% lower
+  at 10,000. Reference: `host/tools/horde.zig`, `docs/host.md` "Writing instances in bulk".
+- A short column or output panics in every build mode; an empty `split.mask` splits nothing.

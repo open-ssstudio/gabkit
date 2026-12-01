@@ -85,6 +85,33 @@ const Entity = struct {
     player: anim.Player = .{},
 };
 
+const hw = host.profiler.hardware;
+
+/// Hardware counts of one scope over the measured frames of `--check` (instructions per frame, ring of 300).
+const HwStat = struct {
+    instr: [300]u64 = @splat(0),
+    cycles: u64 = 0,
+    llc_miss: u64 = 0,
+    n: usize = 0,
+
+    fn add(s: *HwStat, delta: ?hw.Delta) void {
+        const d = delta orelse return;
+        if (!d.has(.instructions, .cycles) or !d.has(.llc_miss, .llc_miss)) return;
+        s.instr[s.n % s.instr.len] = d.counts[@intFromEnum(hw.Event.instructions)];
+        s.cycles += d.counts[@intFromEnum(hw.Event.cycles)];
+        s.llc_miss += d.counts[@intFromEnum(hw.Event.llc_miss)];
+        s.n += 1;
+    }
+
+    fn medianInstr(s: *const HwStat) u64 {
+        var tmp = s.instr;
+        const n = @min(s.n, tmp.len);
+        if (n == 0) return 0;
+        std.mem.sort(u64, tmp[0..n], {}, std.sort.asc(u64));
+        return tmp[(n - 1) / 2];
+    }
+};
+
 fn toRect(r: anim.SpriteSet.Rect) ui.draw.Rect {
     return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
 }
@@ -115,6 +142,32 @@ const Mode = struct {
     /// (`Drawer.defaultLightQuality`). Works with `--post` (then bloom sees the lit image) and without it.
     lights: bool = false,
     lights_tier: ?gpu.LightQuality = null,
+};
+
+/// The render columns `gpu.writeSprites` reads: one row per enemy and the hero at `hero_sentinel`, written by `update`
+/// where an entity changes (`setRow`). A row whose clip is not playing has `live` 0. `dying` routes a row to the dissolve layer.
+const Columns = struct {
+    x: []f32 = &.{},
+    y: []f32 = &.{},
+    scale: []f32 = &.{},
+    region: []u16 = &.{},
+    flags: []u8 = &.{},
+    flash: []u8 = &.{},
+    live: []u8 = &.{},
+    dying: []u8 = &.{},
+
+    fn alloc(a: std.mem.Allocator) !Columns {
+        var c: Columns = .{};
+        errdefer c.free(a);
+        inline for (@typeInfo(Columns).@"struct".field_names) |name| {
+            @field(c, name) = try a.alloc(@typeInfo(@TypeOf(@field(c, name))).pointer.child, max_count + 1);
+        }
+        return c;
+    }
+
+    fn free(c: *Columns, a: std.mem.Allocator) void {
+        inline for (@typeInfo(Columns).@"struct".field_names) |name| a.free(@field(c.*, name));
+    }
 };
 
 const Scene = struct {
@@ -289,8 +342,16 @@ const Demo = struct {
     order: []u32,
     order_count: usize = 0,
     sort_ns: u64 = 0,
+    hw_on: bool = false,
+    /// Time `sortBodies` spent reading counters this frame, taken out of the build stage's timing.
+    hw_ns: u64 = 0,
+    hw_sort: HwStat = .{},
+    hw_build: HwStat = .{},
+    hw_update: HwStat = .{},
     ys: []f32,
+    cols: Columns = .{},
     scratch: []u32,
+    keys: []u64,
     /// One frame of sprite events for every entity, reused every step.
     events: []anim.Event,
     hud: ?Hud = null,
@@ -329,6 +390,7 @@ const Demo = struct {
             .order = &.{},
             .ys = &.{},
             .scratch = &.{},
+            .keys = &.{},
             .events = &.{},
         };
         const pack = try gk_assets.Pack.parse(&pack_bytes);
@@ -367,14 +429,18 @@ const Demo = struct {
         errdefer a.free(d.world);
         d.instances = try a.alloc(gpu.SpriteInstance, max_count * 2 + 2);
         errdefer a.free(d.instances);
-        d.dying = try a.alloc(gpu.SpriteInstance, max_count);
+        d.dying = try a.alloc(gpu.SpriteInstance, max_count + 1);
         errdefer a.free(d.dying);
         d.order = try a.alloc(u32, max_count + 1);
         errdefer a.free(d.order);
         d.ys = try a.alloc(f32, max_count + 1);
         errdefer a.free(d.ys);
+        d.cols = try Columns.alloc(a);
+        errdefer d.cols.free(a);
         d.scratch = try a.alloc(u32, max_count + 1);
         errdefer a.free(d.scratch);
+        d.keys = try a.alloc(u64, 2 * (max_count + 1));
+        errdefer a.free(d.keys);
         d.events = try a.alloc(anim.Event, max_count + 8);
         errdefer a.free(d.events);
         d.count = @min(@max(count, 1), max_count);
@@ -383,6 +449,7 @@ const Demo = struct {
             e.* = .{};
             try d.place(e, @intCast(i % 3), true);
         }
+        d.refreshColumns();
         return d;
     }
 
@@ -395,6 +462,8 @@ const Demo = struct {
         d.a.free(d.sparks);
         d.a.free(d.events);
         d.a.free(d.scratch);
+        d.a.free(d.keys);
+        d.cols.free(d.a);
         d.a.free(d.ys);
         d.a.free(d.order);
         d.a.free(d.dying);
@@ -465,6 +534,7 @@ const Demo = struct {
 
     fn setCount(d: *Demo, count: usize) void {
         d.count = std.math.clamp(count, 1, max_count);
+        d.refreshColumns();
     }
 
     fn startAttack(d: *Demo, e: *Entity) !void {
@@ -506,7 +576,7 @@ const Demo = struct {
         const step_ms: u32 = @intCast(d.anim_ns / std.time.ns_per_ms);
         d.anim_ns %= std.time.ns_per_ms;
         var events: anim.EventSink = .{ .buffer = d.events };
-        for (d.ents[0..d.count]) |*e| {
+        for (d.ents[0..d.count], 0..) |*e, i| {
             e.cooldown = @max(0, e.cooldown - dt_s);
             e.flash = @max(0, e.flash - dt_s);
             e.state_left = @max(0, e.state_left - dt_s);
@@ -549,6 +619,7 @@ const Demo = struct {
                     d.impacts += 1;
                 }
             }
+            d.setRow(i, d.bodyOf(@intCast(i)));
         }
         std.debug.assert(events.overflow == 0);
         const attempts = d.count / 60 + 1;
@@ -556,12 +627,15 @@ const Demo = struct {
             if (!d.rng.chance(0.55)) continue;
             var tries: usize = 0;
             while (tries < 8) : (tries += 1) {
-                const e = &d.ents[d.rng.below(@intCast(d.count))];
+                const k = d.rng.below(@intCast(d.count));
+                const e = &d.ents[k];
                 if (e.state == .hit or e.state == .die) continue;
                 try d.startHit(e);
+                d.setRow(k, d.bodyOf(@intCast(k)));
                 break;
             }
         }
+        d.setRow(hero_sentinel, d.bodyOf(hero_sentinel));
     }
 
     fn background(d: *Demo, view: View) usize {
@@ -598,20 +672,26 @@ const Demo = struct {
 
     /// Order the sprites back to front. The hero rides along as `hero_sentinel`.
     fn sortBodies(d: *Demo) void {
+        const before = cpuTime();
+        const hw_slot = if (d.hw_on) hw.scopeBegin() else hw.Slot{};
         const t = cpuTime();
+        if (d.hw_on) d.hw_ns += t - before;
         const len = d.count + 1;
-        for (d.ents[0..d.count], 0..) |e, i| d.ys[i] = e.y;
-        // The sort indexes the key table by index value, sentinel included.
-        d.ys[hero_sentinel] = hero_y + 30;
+        // `setRow` keeps the keys (`ys`) current. The sort indexes the key table by index value, sentinel included.
         if (!d.mode.legacy and !d.mode.full_sort and d.order_count == d.count) {
-            anim.resortByY(d.order[0..len], d.ys, d.scratch[0..len]);
+            anim.resortByYKeyed(d.order[0..len], d.ys, d.keys[0 .. 2 * len]);
         } else {
             for (d.order[0..d.count], 0..) |*idx, i| idx.* = @intCast(i);
             d.order[d.count] = hero_sentinel;
             anim.sortByY(d.order[0..len], d.ys, d.scratch[0..len]);
         }
         d.order_count = d.count;
-        d.sort_ns = cpuTime() - t;
+        const sorted = cpuTime();
+        d.sort_ns = sorted - t;
+        if (d.hw_on) {
+            d.hw_sort.add(hw.scopeEnd(hw_slot));
+            d.hw_ns += cpuTime() - sorted;
+        }
     }
 
     fn build(d: *Demo, view: View) Scene {
@@ -731,35 +811,47 @@ const Demo = struct {
         return .{ .world = d.world[0..n], .instances = &.{}, .view = view };
     }
 
+    /// Every row from the entities: at init and when the count grows (`update` keeps the rows current after that).
+    fn refreshColumns(d: *Demo) void {
+        for (0..d.count) |i| d.setRow(i, d.bodyOf(@intCast(i)));
+        d.setRow(hero_sentinel, d.bodyOf(hero_sentinel));
+    }
+
+    /// One render row and its sort key, written where the entity changes (`update`), not once per build.
+    fn setRow(d: *Demo, i: usize, body: ?Body) void {
+        const c = &d.cols;
+        d.ys[i] = if (i == hero_sentinel) hero_y + 30 else d.ents[i].y;
+        const b = body orelse {
+            c.live[i] = 0;
+            return;
+        };
+        c.live[i] = 1;
+        c.x[i] = b.x;
+        c.y[i] = b.y;
+        c.scale[i] = b.scale;
+        c.region[i] = b.region;
+        c.flags[i] = if (b.flip) gpu.SpriteInstance.flip_x else 0;
+        c.flash[i] = b.flash;
+        c.dying[i] = @intFromBool(b.dying);
+    }
+
     /// All shadows first, then the bodies in `order`, in arena units.
     fn buildInstances(d: *Demo, len: usize) []const gpu.SpriteInstance {
-        var n: usize = 0;
+        const c = &d.cols;
+        const count = d.count;
         d.dying_len = 0;
-        for (d.ents[0..d.count]) |*e| {
-            if (anim.Player.frame(e.player, d.set) == null) continue;
-            d.instances[n] = .{ .x = e.x, .y = e.y + 2, .scale = e.scale, .region = shadow_region };
-            n += 1;
-        }
-        const split = d.mode.materials;
-        for (d.order[0..len]) |idx| {
-            const body = d.bodyOf(idx) orelse continue;
-            const instance: gpu.SpriteInstance = .{
-                .x = body.x,
-                .y = body.y,
-                .scale = body.scale,
-                .region = body.region,
-                .flags = if (body.flip) gpu.SpriteInstance.flip_x else 0,
-                .flash = body.flash,
-            };
-            if (split and body.dying) {
-                d.dying[d.dying_len] = instance;
-                d.dying_len += 1;
-            } else {
-                d.instances[n] = instance;
-                n += 1;
-            }
-        }
-        return d.instances[0..n];
+        const shadows = gpu.writeSprites(d.instances, .{
+            .x = c.x[0..count],
+            .y = c.y[0..count],
+            .scale = c.scale[0..count],
+            .live = c.live[0..count],
+        }, .{ .offset = .{ 0, 2 }, .defaults = .{ .region = shadow_region } });
+        const bodies: gpu.SpriteColumns = .{ .x = c.x, .y = c.y, .scale = c.scale, .region = c.region, .flags = c.flags, .flash = c.flash, .live = c.live };
+        const order = d.order[0..len];
+        if (!d.mode.materials) return d.instances[0 .. shadows + gpu.writeSprites(d.instances[shadows..], bodies, .{ .order = order })];
+        const written = gpu.writeSpritesSplit(d.instances[shadows..], .{ .mask = c.dying, .out = d.dying }, bodies, .{ .order = order });
+        d.dying_len = written.split_len;
+        return d.instances[0 .. shadows + written.len];
     }
 
     /// `flash` is the per-instance material amount: the hit flash, or for a dying enemy the dissolve progress.
@@ -955,17 +1047,32 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
     var stage: [6][300]u64 = undefined;
     var uploads: [3]usize = @splat(0);
     var seen_layers: std.StaticBitSet(page_count) = .empty;
+    var written: usize = 0;
+    hw.open();
+    defer hw.close();
+    demo.hw_on = true;
     for (&samples, 0..) |*sample, i| {
+        // The time stamps sit inside the counter scopes, so the timings below never include reading the counters; what
+        // lies between a scope's last stamp and the next one is subtracted from the frame total.
+        const upd_slot = if (demo.hw_on) hw.scopeBegin() else hw.Slot{};
         const t = cpuTime();
         try demo.update(dt);
         const updated = cpuTime();
+        if (demo.hw_on) demo.hw_update.add(hw.scopeEnd(upd_slot));
+        const hw_slot = if (demo.hw_on) hw.scopeBegin() else hw.Slot{};
+        const build_start = cpuTime();
+        var excluded = build_start - updated;
+        demo.hw_ns = 0;
         const scene = demo.build(offscreen_view);
+        written = scene.instances.len + scene.dying.len;
         const built = cpuTime();
+        if (demo.hw_on) demo.hw_build.add(hw.scopeEnd(hw_slot));
+        excluded += cpuTime() - built + demo.hw_ns;
         demo.refreshHud();
         const stats = try demo.renderOffscreen(target, scene, true);
-        sample.* = cpuTime() - t;
+        sample.* = cpuTime() - t - excluded;
         const times = demo.profile.times;
-        for (&stage, [_]u64{ updated - t, built - updated, demo.sort_ns, times.prepare, times.staging, times.encode }) |*column, value| column[i] = value;
+        for (&stage, [_]u64{ updated - t, built - build_start - demo.hw_ns, demo.sort_ns, times.prepare, times.staging, times.encode }) |*column, value| column[i] = value;
         for (&uploads, [_]usize{ stats.vertex_upload_bytes, stats.paint_upload_bytes, stats.instance_upload_bytes }) |*sum, bytes| sum.* += bytes;
         for (scene.world) |command| {
             if (command == .sprite) seen_layers.set(command.sprite.layer);
@@ -1002,6 +1109,13 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
             uploads[2] / 300,
         },
     );
+    if (demo.hw_build.n != 0) {
+        const per = @as(f64, @floatFromInt(demo.hw_build.medianInstr())) / @as(f64, @floatFromInt(@max(written, 1)));
+        std.debug.print(
+            "horde hw (user-space, median of {d} frames): build {d} instr = {d:.2} per instance written ({d} instances), sort {d} instr, build cycles {d}/frame, build llc_miss {d}/frame, update {d} instr\n",
+            .{ demo.hw_build.n, demo.hw_build.medianInstr(), per, written, demo.hw_sort.medianInstr(), demo.hw_build.cycles / demo.hw_build.n, demo.hw_build.llc_miss / demo.hw_build.n, demo.hw_update.medianInstr() },
+        );
+    } else std.debug.print("horde hw: counters unavailable\n", .{});
     if (allocated != 0) return error.FrameAllocated;
     // The world layer, the instanced layer and, with materials, the dissolve layer for dying enemies.
     const layer_draws: u32 = if (mode.materials and !mode.legacy) 3 else 2;

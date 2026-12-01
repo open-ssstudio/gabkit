@@ -1193,6 +1193,13 @@ table clamps to its last entry in the shader. An empty `instances` slice draws n
 `Stats.quads` counts instances, `Stats.draws` counts the layer's draw, and `Stats.instance_upload_bytes`
 reports the instance transfer.
 
+**Draw cost floor.** `Stats.draws` counts runs, and the batcher (`Batch.nextRun`) has already merged adjacent quads with
+the same state (pipeline, texture, sampler, clip) into one run; `Drawer.encode` also skips a bind that repeats the
+previous run's. What is left is one SDL draw per run, about 0.3 to 0.4 us each (SDL has no command replay). A frame of
+alternating textures, such as the text stress scenes (a one-quad `sprite_point` run between about 270-index
+`glyph_linear` runs), cannot merge further, so a merge or skip-unchanged pass in `encode` finds nothing to save; the
+levers are fewer distinct states (atlas them) and fewer runs, not cheaper encoding of the same runs.
+
 Each fenced frame slot owns one instance storage buffer and its staging buffer, grown to a power of two at
 frame boundaries like the paint table. All sprites layers of a frame append to that buffer in order, and each
 draw gets its base. `SpriteLayer.revision` works like `UiLayer.revision`: a slot keeps the leading sprites
@@ -1205,6 +1212,44 @@ Mutating instances in place without a new revision can alternate old and new con
 slots that already hold the revision keep their copy; Debug fingerprints resident instances and panics. Leave the revision null for data that
 changes every frame, which stages `16 * n` bytes. Warm accepts a boot frame with sprites layers. Zero
 allocation per frame holds once warm.
+
+#### Writing instances in bulk
+
+The drawer copies `SpriteLayer.instances` to the GPU as it is, so the CPU cost of a crowd is the loop that writes the
+16-byte records. `gpu.writeSprites` (`host/src/gpu/sprites.zig`) writes them straight from the columns a game keeps
+(`World` table `col()` slices, or plain arrays), one 16-byte store per sprite and no per-sprite call:
+
+```zig
+const n = gpu.writeSprites(instances, .{
+    .x = table.col(.x), .y = table.col(.y), .scale = table.col(.scale),
+    .region = table.col(.frame),
+    .flags = std.mem.sliceAsBytes(table.col(.flip)), // a bool column: true is 1, which is SpriteInstance.flip_x
+    .flash = table.col(.flash),
+    .live = std.mem.sliceAsBytes(table.col(.alive)), // free Table slots hold defaults: skip them
+}, .{ .order = sorted }); // optional: the rows in a y-sort or visibility order
+layers[k] = .{ .sprites = .{ .sheet = sheet, .instances = instances[0..n] } };
+```
+
+- `SpriteColumns`: `x` and `y` are required and `x.len` is the row count. `scale`, `region`, `flags`, `flash` and `live`
+  may be empty: an empty column repeats `SpriteWrite.defaults` (`scale` 1, the others 0) for every row, and an empty
+  `live` keeps every row. `live` is a byte per row; a zero byte drops the row, and the rows after it close the gap.
+- `SpriteWrite.order` writes rows in the given order (a gather: the columns are read at `order[j]`, and the output holds
+  `order.len` sprites at most). `SpriteWrite.offset` is added to `x` and `y` (a drop shadow is the same columns with
+  `.offset = .{ 0, 2 }` and `.defaults = .{ .region = shadow }`).
+- `writeSpritesSplit(out, .{ .mask = dying, .out = other }, cols, opts)` writes the rows whose `mask` byte is non-zero to
+  `other` and the rest to `out`, for a second layer with its own material; it returns `.{ .len, .split_len }`.
+- The result equals the hand-written loop row by row (the same bits, in the same order). `out` must hold every row, live
+  or not (`x.len`, or `order.len`): the loop stores each record before it knows whether to keep it.
+- A column or output slice that is too short panics (`writeSprites: ...`) in every build mode, so a short `out` is never a
+  heap overrun. An `order` entry past `x.len` is checked in Debug only and is memory unsafe in Release. An empty
+  `SpriteSplit.mask` splits nothing: every row goes to `out`.
+- The `horde` demo keeps its enemies in a row-per-enemy struct for the simulation, and `update` writes one render row
+  (and its sort key) beside each entity as it changes, so `build` only calls the writer (three calls: shadows, bodies,
+  dying). That costs about 61 instructions per entity in `update`, for 1.13x fewer instructions in `build` at 400 to
+  1000 enemies and 3.03x fewer at 10,000 (user-space instruction counts; `build` + `update` together is about 15%
+  higher at 400 to 1000 and 35% lower at 10,000). The writer pays off most when the columns already exist (written by
+  the sim, or `Table.col()` slices); a game with a row-struct simulation that has no other reason to keep columns
+  can write `SpriteInstance` directly in the loop it already runs.
 
 For in-place command changes in the first layer, advance `UiLayer.revision` by one and pass
 `Screen.collect().patched` or `Screen.collectPaint(true).patched` into `UiLayer.patched`. Leave the span
@@ -3345,8 +3390,9 @@ centre, flashing on hits and dying into an edge respawn. The simulation owns eve
 only tells the sprite player which clip to show. A build-time Zig program generates the art
 (`tools/horde-gen.zig`), which the baker packs into three pages at a 384-pixel cap. The demo uploads
 them as a `gpu.SpriteSheet`, keeps its index array across frames and re-sorts it with per-index y keys and
-scratch using `gk_anim.resortByY` while the count is unchanged (`sortByY` after a change), and writes one
+scratch using `gk_anim.resortByYKeyed` while the count is unchanged (`sortByY` after a change), and writes one
 16-byte `SpriteInstance` per sprite (all shadows, then the sorted bodies and the hero) into a `.sprites` layer
+with `gpu.writeSprites` over render columns that `update` writes where an entity changes
 over a `.world` layer of background solids. That is one instanced draw plus one solid draw, with a third draw
 for the text HUD. `--legacy` selects the former path, one `gpu.World` sprite per quad sorted with `sortByY`
 every frame. `--full-sort` keeps the instanced layer but sorts from scratch. Both are for A/B runs.

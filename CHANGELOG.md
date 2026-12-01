@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Sprite writer (GKIT-43)
+- `gpu.writeSprites` and `gpu.writeSpritesSplit` write a `SpriteLayer`'s instances from columns of game data in one
+  vectorised pass (docs/host.md "Writing instances in bulk", skill recipe 14). The horde demo's `build` uses them.
+- `anim.resortByYKeyed` is `resortByY` below `anim.keyed_min` (4096) rows; from there a packed-key insertion pass with a
+  radix fallback: the same stable order (NaN last), about 4x fewer instructions than `sortByY` on a 10k-row table
+  that moved a little since the last frame.
+
 ### World List (GKIT-40)
 - `List.orderedRemove(i)` and `List.retain(ctx, keep)` remove rows and keep push order (both layouts, no allocation);
   `List.items()` / `mut()` give the live rows as a `[]T` slice (rows layout); a `List` row may be a tagged union or a
