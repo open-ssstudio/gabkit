@@ -372,6 +372,22 @@ pub const Agent = struct {
         try a.screens.append(a.gpa, .{ .name = name, .screen = screen });
     }
 
+    /// Makes room for `n` more screens, so a caller that removes and re-adds several can do it without a failure
+    /// halfway (`addScreenAssumeCapacity`).
+    pub fn reserveScreens(a: *Agent, n: usize) error{OutOfMemory}!void {
+        try a.screens.ensureUnusedCapacity(a.gpa, n);
+    }
+
+    /// `addScreen` after `reserveScreens` (or `removeScreen`) made room.
+    pub fn addScreenAssumeCapacity(a: *Agent, name: ?[]const u8, screen: *ui.Screen) void {
+        a.screens.appendAssumeCapacity(.{ .name = name, .screen = screen });
+    }
+
+    pub fn hasScreen(a: *const Agent, screen: *const ui.Screen) bool {
+        for (a.screens.items) |entry| if (entry.screen == screen) return true;
+        return false;
+    }
+
     pub fn removeScreen(a: *Agent, screen: *ui.Screen) void {
         var kept: usize = 0;
         for (a.screens.items) |entry| {

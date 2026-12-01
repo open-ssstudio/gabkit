@@ -360,15 +360,17 @@ const Scanner = struct {
                     for (parsed.locales) |l| try codes.append(s.a, l.code);
                 } else |_| {}
             } else |_| {}
-            if (codes.items.len == 0) continue;
-            if (loc.settings.loc.pseudo) try codes.append(s.a, "pseudo");
-            if (loc.settings.loc.length) try codes.append(s.a, "length");
+            // Without languages the folder bakes no atlases, but a typo in `.strict_locales` is still worth reporting.
+            const has_languages = codes.items.len != 0;
+            if (has_languages and loc.settings.loc.pseudo) try codes.append(s.a, "pseudo");
+            if (has_languages and loc.settings.loc.length) try codes.append(s.a, "length");
             for (g.strict_locales) |wanted| {
                 const known = for (codes.items) |code| {
                     if (std.mem.eql(u8, code, wanted)) break true;
                 } else false;
                 if (!known) s.diags.err(sidecar, "`.glyphs.strict_locales` names '{s}', which is not a locale this bundle bakes (the locales of {s}, plus pseudo and length when that folder bakes them)", .{ wanted, json_path });
             }
+            if (!has_languages) continue;
             for (codes.items) |code| {
                 if (code.len == 0 or code.len > 64 or !validPackName(code)) {
                     s.diags.err(json_path, "locale code '{s}' cannot name a glyph pack (letters, digits, '_' or '-')", .{code});

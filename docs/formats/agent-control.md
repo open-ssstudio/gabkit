@@ -94,7 +94,7 @@ text a failing scripted step prints; `code`, one of the names below for a client
 | `invalid_arg` | A missing, malformed or out-of-range argument: a wrong field type, an unknown enum value, or a script that does not parse. |
 | `not_found` | A node, query, action or command name that is not registered. |
 | `wrong_state` | Valid command, wrong game state (`step` while running, `record start` while recording ...). |
-| `unsupported` | The build or game lacks what the command needs (profiler, asset reloader). |
+| `unsupported` | The build or game lacks what the command needs (profiler, asset reloader, capture: `record` in a build without `-Dcapture`). |
 | `step_failed` | A step or script failed. |
 | `expect_failed` | A live `expect` (a plain one or a budget) did not hold. Inside a `run` script it is a `step_failed` for that step. |
 | `action_failed` | A game callback (action, query, push sink) returned an error or an invalid reply. |
@@ -212,7 +212,7 @@ reply buffer held fewer entries than matched.
 | `commands` | optional `name` | `commands`, `queries`, and `specs`: the registered names and their optional help metadata; when `name` is present only that name is returned |
 | `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
 | `push` | `action` `begin` (`name`, `size`), `chunk` (`offset`, `data`), `end` (`hash`, optional) or `abort` | see [Push](#push); an error unless the game installed an asset reloader |
-| `record` | `action` `"start"` with `path`, or `"stop"` | `start`: `path`, `fixed_step`; `stop`: `steps`, `path` |
+| `record` | `action` `"start"` with `path`, or `"stop"` | `start`: `path`, `fixed_step`; `stop`: `steps`, `path`. `unsupported` in a build without `-Dcapture` (capture is on in Debug by default; `HostOptions.capture` for release) |
 | `run` | `source` (the script text) or `path` (a file the host reads); `name` | `steps`, when the script passed; its failure, as `step N (kind): reason`, is an error |
 | `cancel` | none | `cancelled`: true when a command was running (it gets the error `cancelled`; a held press is cancelled, not released, and a pending profiler capture is abandoned unless file publication has already begun); false otherwise. Honoured as soon as it is the next line the host has read; a client that disconnects, or is replaced as described under Transport, cancels its command too |
 | `quit` | none | the host stops after the reply is sent; exit code 0, or 2 when a `--gk-script` of this run had failed |

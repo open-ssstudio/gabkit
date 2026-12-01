@@ -6,6 +6,8 @@
 - `engine.ui` and agent control keep their screens in a list that grows on `attach` instead of eight fixed slots:
   `engine.ui.max_screens` and `error.TooManyScreens` are gone, a failed grow is `error.OutOfMemory`. Capacity for 16 is
   reserved at startup (most games never allocate), `detach` keeps the capacity, and nothing allocates per frame.
+  `attach` reserves in both lists before changing either (`Agent.reserveScreens`), so an out-of-memory leaves them as they
+  were; the plugin list is counted in the profiler under "ui".
 
 ### Combat bench ceilings (GKIT-52)
 - The combat bench's warm-up allocation ceilings (Zig calls, bytes, FreeType/HarfBuzz calls, per replay) moved from
@@ -16,6 +18,8 @@
 - `ui-glyph-bake --strict` turns the uncovered-character warning into an `error:` with the same text and a non-zero exit
   (no atlas for that locale). Asset bake: `.glyphs = .{ ..., .strict = true }` for every locale, or
   `.strict_locales = .{ "en", "ja" }` for the listed ones (an unknown code is an error); part of each atlas's cache key.
+  A strict failure also deletes a stale `<out>/<code>.gkga`, and a typo in `.strict_locales` is reported even when the
+  `.loc` folder has no `languages.json`.
 
 ### Capture by build profile (GKIT-52)
 - Host build option `-Dcapture` (`HostOptions.capture`): `--gk-capture`, `--gk-record`, the live `record` command and the

@@ -99,7 +99,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
     const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "hw_counters.test", "cache_topology.test", "allocations in an event handler", "profiler budget fails", "window present records" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
-    const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, false, false) orelse return;
+    const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, capture orelse false, false) orelse return;
     const profiler_bench = b.step("profiler-bench", "Measure the CPU time to record zones and scopes in Debug and ReleaseFast");
     for ([_]Modules{ debug, bench_host }) |mode| {
         const exe = executable(b, mode, "profiler-bench", "tools/profiler-bench.zig");
@@ -441,7 +441,7 @@ pub fn build(b: *std.Build) void {
             const live_restart = addLiveRestart(b, debug, gk_ctl, 100, "debug, 100 entities", "artifacts/live-restart-test");
             b.step("test-live-restart", "Restart a game under gk-dev into a build with a changed World; check the restored state and gk-ctl").dependOn(&live_restart.step);
             test_step.dependOn(&live_restart.step);
-            if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse false, false, false)) |fast_live| {
+            if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse false, capture orelse false, false)) |fast_live| {
                 const bench = addLiveRestart(b, fast_live, gk_ctl, 10_000, "ReleaseFast, 10k entities", "artifacts/live-restart-bench");
                 b.step("live-restart-bench", "Time build finished -> first restored frame with 10k migrated entities (ReleaseFast host with live control)").dependOn(&bench.step);
             }

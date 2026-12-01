@@ -33,21 +33,39 @@ pub const State = struct {
     /// counting view tagged "text".
     engine: ?host.text.Engine = null,
     counting: host.profiler.CountingAllocator = .{ .backing = std.heap.c_allocator, .tag = "text" },
-    /// Grows on `attach` (never per frame); `detach` keeps the capacity.
+    /// Grows on `attach` (never per frame); `detach` keeps the capacity. Allocates through a counting view tagged "ui".
     slots: std.ArrayList(Slot) = .empty,
-    gpa: std.mem.Allocator = std.heap.c_allocator,
+    slot_counting: host.profiler.CountingAllocator = .{ .backing = std.heap.c_allocator, .tag = "ui" },
+
+    fn gpa(s: *State) std.mem.Allocator {
+        return s.slot_counting.allocator();
+    }
 
     /// Paints `screen` over the ones already attached and lets agent control address it. The screen must outlive the
     /// attachment.
     pub fn attach(s: *State, ctx: *Ctx, screen: *host.ui.Screen, options: Options) !void {
-        try s.slots.append(s.gpa, .{ .screen = screen, .options = options });
-        errdefer _ = s.slots.pop();
-        try s.syncAgent(ctx);
+        try s.attachTo(if (hostOf(ctx)) |hc| &hc.agent else null, screen, options);
     }
 
     pub fn detach(s: *State, ctx: *Ctx, screen: *host.ui.Screen) void {
         s.drop(screen);
         if (hostOf(ctx)) |hc| hc.agent.removeScreen(screen);
+    }
+
+    fn attachTo(s: *State, agent: ?*host.agent.Agent, screen: *host.ui.Screen, options: Options) !void {
+        // Reserve everything that can fail before anything changes, so an out-of-memory leaves both lists as they were:
+        // `syncAgent` removes this plugin's screens from the agent and re-adds them all, so the agent needs room for
+        // the screens it does not hold yet.
+        try s.slots.ensureUnusedCapacity(s.gpa(), 1);
+        if (agent) |a| {
+            var unregistered: usize = 1;
+            for (s.slots.items) |slot| {
+                if (!a.hasScreen(slot.screen)) unregistered += 1;
+            }
+            try a.reserveScreens(unregistered);
+        }
+        s.slots.appendAssumeCapacity(.{ .screen = screen, .options = options });
+        if (agent) |a| s.syncAgent(a);
     }
 
     pub fn detachAll(s: *State, ctx: *Ctx) void {
@@ -65,29 +83,27 @@ pub const State = struct {
     }
 
     /// Agent control hit-tests front to back: the top of the stack first.
-    fn syncAgent(s: *State, ctx: *Ctx) !void {
-        const hc = hostOf(ctx) orelse return;
-        for (s.slots.items) |slot| hc.agent.removeScreen(slot.screen);
+    fn syncAgent(s: *State, agent: *host.agent.Agent) void {
+        for (s.slots.items) |slot| agent.removeScreen(slot.screen);
         var i = s.slots.items.len;
         while (i > 0) {
             i -= 1;
             const slot = s.slots.items[i];
-            try hc.agent.addScreen(slot.options.name, slot.screen);
+            agent.addScreenAssumeCapacity(slot.options.name, slot.screen);
         }
     }
 };
 
 pub fn start(s: *State, ctx: *Ctx) !void {
-    try s.slots.ensureTotalCapacity(s.gpa, reserved_screens);
-    if (hostOf(ctx) == null) return;
-    s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, .{});
+    if (hostOf(ctx) != null) s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, .{});
+    try s.slots.ensureTotalCapacity(s.gpa(), reserved_screens);
 }
 
 pub fn deinit(s: *State, ctx: *Ctx) void {
     s.detachAll(ctx);
     if (s.engine) |*engine| engine.deinit();
     s.engine = null;
-    s.slots.deinit(s.gpa);
+    s.slots.deinit(s.gpa());
     s.slots = .empty;
 }
 
@@ -112,14 +128,14 @@ pub fn draw(s: *State, f: *Frame) !void {
 }
 
 test "engine ui: screens attach without a cap, and a detach keeps the capacity so a re-attach allocates nothing" {
-    var s: State = .{ .gpa = std.testing.allocator };
-    defer s.slots.deinit(std.testing.allocator);
-    try s.slots.ensureTotalCapacity(s.gpa, reserved_screens);
+    var s: State = .{ .slot_counting = .{ .backing = std.testing.allocator, .tag = "ui" } };
+    defer s.slots.deinit(s.gpa());
+    try s.slots.ensureTotalCapacity(s.gpa(), reserved_screens);
     const reserved = s.slots.capacity;
     // Only the pointers are stored; nothing here reads the screens.
     var screens: [100]*host.ui.Screen = undefined;
     for (&screens, 0..) |*screen, i| screen.* = @ptrFromInt(@alignOf(host.ui.Screen) * (i + 1));
-    for (screens) |screen| try s.slots.append(s.gpa, .{ .screen = screen, .options = .{} });
+    for (screens) |screen| try s.attachTo(null, screen, .{});
     try std.testing.expectEqual(@as(usize, 100), s.slots.items.len);
     const grown = s.slots.capacity;
     try std.testing.expect(grown > reserved);
@@ -127,9 +143,48 @@ test "engine ui: screens attach without a cap, and a detach keeps the capacity s
     try std.testing.expectEqual(@as(usize, 0), s.slots.items.len);
     try std.testing.expectEqual(grown, s.slots.capacity);
     // From here on every allocation fails, so the second round proves the kept capacity serves it.
-    s.gpa = std.testing.failing_allocator;
-    for (screens) |screen| try s.slots.append(s.gpa, .{ .screen = screen, .options = .{} });
+    s.slot_counting.backing = std.testing.failing_allocator;
+    for (screens) |screen| try s.attachTo(null, screen, .{});
     try std.testing.expectEqual(@as(usize, 100), s.slots.items.len);
     try std.testing.expectEqual(grown, s.slots.capacity);
-    s.gpa = std.testing.allocator;
+    s.slot_counting.backing = std.testing.allocator;
+}
+
+test "engine ui: an attach that cannot grow the agent's list changes neither list" {
+    const agent = try std.testing.allocator.create(host.agent.Agent);
+    defer std.testing.allocator.destroy(agent);
+    agent.* = .{ .gpa = std.testing.allocator };
+    defer agent.screens.deinit(std.testing.allocator);
+    var s: State = .{ .slot_counting = .{ .backing = std.testing.allocator, .tag = "ui" } };
+    defer s.slots.deinit(s.gpa());
+    // Fill the agent exactly: a plugin screen is registered and the list is at capacity.
+    try agent.reserveScreens(2);
+    const first: *host.ui.Screen = @ptrFromInt(@alignOf(host.ui.Screen));
+    const second: *host.ui.Screen = @ptrFromInt(@alignOf(host.ui.Screen) * 2);
+    const third: *host.ui.Screen = @ptrFromInt(@alignOf(host.ui.Screen) * 3);
+    try s.attachTo(agent, first, .{ .name = "first" });
+    try s.attachTo(agent, second, .{ .name = "second" });
+    // Agent entries are front to back: the top of the stack first.
+    try std.testing.expectEqual(second, agent.screens.items[0].screen);
+    try std.testing.expectEqual(first, agent.screens.items[1].screen);
+    try s.slots.ensureTotalCapacity(s.gpa(), 8);
+    agent.screens.shrinkAndFree(agent.gpa, agent.screens.items.len);
+    // `std.testing.failing_allocator` cannot remap a live block, so wrap the testing allocator, failing every grow.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    agent.gpa = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, s.attachTo(agent, third, .{ .name = "third" }));
+    try std.testing.expectEqual(@as(usize, 2), s.slots.items.len);
+    try std.testing.expectEqual(@as(usize, 2), agent.screens.items.len);
+    try std.testing.expectEqual(second, agent.screens.items[0].screen);
+    try std.testing.expectEqual(first, agent.screens.items[1].screen);
+    // The slots list failing first is just as clean.
+    s.slot_counting.backing = failing.allocator();
+    s.slots.shrinkAndFree(std.testing.allocator, s.slots.items.len);
+    agent.gpa = std.testing.allocator;
+    try std.testing.expectError(error.OutOfMemory, s.attachTo(agent, third, .{ .name = "third" }));
+    try std.testing.expectEqual(@as(usize, 2), s.slots.items.len);
+    try std.testing.expectEqual(@as(usize, 2), agent.screens.items.len);
+    s.slot_counting.backing = std.testing.allocator;
+    try s.attachTo(agent, third, .{ .name = "third" });
+    try std.testing.expectEqual(third, agent.screens.items[0].screen);
 }

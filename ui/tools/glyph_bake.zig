@@ -422,10 +422,26 @@ fn bakeLocale(init: std.process.Init, job: Job, report: *Io.Writer, err: *Io.Wri
         if (map.count() == 0) continue;
         var chars: Io.Writer.Allocating = .init(a);
         for (map.keys()[0..@min(8, map.count())]) |cp| try chars.writer.print("{s}U+{X:0>4}", .{ if (chars.written().len == 0) "" else " ", cp });
-        try err.print("{s}: {s}: {d} characters no font of style '{s}' covers ({s}; first in '{s}'); they rasterize at runtime with the OS fallback font\n", .{ code, if (job.strict) "error" else "warning", map.count(), identity.name, chars.written(), map.values()[0] });
+        try err.print("{s}: {s}: {d} characters no font of style '{s}' covers ({s}; first in '{s}'){s}\n", .{
+            code,
+            if (job.strict) "error" else "warning",
+            map.count(),
+            identity.name,
+            chars.written(),
+            map.values()[0],
+            if (job.strict) "" else "; they rasterize at runtime with the OS fallback font",
+        });
         uncovered_failed = job.strict;
     }
-    if (uncovered_failed) return false;
+    if (uncovered_failed) {
+        // An atlas left by an earlier lenient bake must not outlive the failure.
+        const stale = try std.fmt.allocPrint(a, "{s}/{s}.gkga", .{ job.out_dir, code });
+        Io.Dir.cwd().deleteFile(init.io, stale) catch |failure| switch (failure) {
+            error.FileNotFound => {},
+            else => return failure,
+        };
+        return false;
+    }
 
     const locale_hash = loc.layout.rd64(job.blob, loc.layout.h.content_hash);
     var result = try bake.bake(init.gpa, &engine, .{
