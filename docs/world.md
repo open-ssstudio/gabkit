@@ -156,7 +156,9 @@ boss.hp                an optional is transparent; a null one is "absent"
 
 Engine games get these over live control (`gk-ctl world get|set|find|spawn|despawn|count|list|snapshot|hash`), in scripts
 (`wait_until` and `expect` with `.world` or `.query`) and in the dev overlay (docs/devtools.md). Register a named
-condition with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)` and use it as `.query = "boss_alive"`.
+condition with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)` and use it as `.query = "boss_alive"`. A query
+that takes an argument is `fn (*const World, Arg) bool` (`Arg`: an enum, an integer, a bool or `[]const u8`) and is called
+`.query = .{ .name = "rune_ready", .arg = .fire }` or `gk-ctl expect query rune_ready fire`.
 
 ## Headless App
 

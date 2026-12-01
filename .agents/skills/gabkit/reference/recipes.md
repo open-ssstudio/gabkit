@@ -332,7 +332,8 @@ field default.
 
 Drive and check a World from a script or the shell (engine game): `gk-ctl world set battle.wave 3`,
 `gk-ctl wait-until world battle.wave '>=' 3`, `gk-ctl expect query boss_alive` (register the query with
-`engine.worldQuery(ctx, world, "boss_alive", fn)`), or in a script
+`engine.worldQuery(ctx, world, "boss_alive", fn)`; a query with an argument, `fn (*const World, Element) bool`, is
+`gk-ctl expect query rune_ready fire`), or in a script
 `.{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 }, .timeout_frames = 600 } }`. A failure
 reads `battle.wave is 2, expected >= 3`.
 

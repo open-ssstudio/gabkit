@@ -194,7 +194,7 @@ const Line = struct {
 };
 
 pub const State = struct {
-    pub const max_commands = 48;
+    pub const max_commands = 256;
     pub const max_queue = 8;
     pub const max_history = 24;
     commands: [max_commands]Command = undefined,

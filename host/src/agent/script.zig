@@ -35,6 +35,17 @@ pub const Literal = struct {
     text: []const u8 = "",
     /// Written as a string (`"dogs"`), not an enum literal (`.dogs`); a script written back keeps its spelling.
     quoted: bool = false,
+
+    /// `{f}`: the literal as a script writes it.
+    pub fn format(l: Literal, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (l.kind) {
+            .none => try w.writeAll("none"),
+            .int => try w.print("{d}", .{l.int}),
+            .float => try w.print("{d}", .{l.float}),
+            .flag => try w.writeAll(if (l.int != 0) "true" else "false"),
+            .name => if (l.quoted) try w.print("\"{s}\"", .{l.text}) else try w.print(".{s}", .{l.text}),
+        }
+    }
 };
 
 /// A condition on the World, read by path (docs/world.md "Paths"): `.{ .path = "battle.wave", .op = .ge, .value = 3 }`.
@@ -68,6 +79,13 @@ pub const WorldCond = struct {
     }
 };
 
+/// A call of a World query the game registered (`engine.worldQuery`): `"boss_alive"`, or with an argument
+/// `.{ .name = "rune_ready", .arg = .fire }`. `arg` is an enum name, an integer, a bool or a string; `kind == .none` is no argument.
+pub const QueryCond = struct {
+    name: []const u8,
+    arg: Literal = .{},
+};
+
 /// Exactly one condition field is set.
 pub const WaitUntil = struct {
     visible: ?[]const u8 = null,
@@ -77,8 +95,10 @@ pub const WaitUntil = struct {
     text_equals: ?TextCheck = null,
     /// A World field compares true: `.{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 } }`.
     world: ?WorldCond = null,
-    /// A named query the game registered (`engine.worldQuery`) answers true.
-    query: ?[]const u8 = null,
+    /// A named query the game registered (`engine.worldQuery`) answers true. The raw ZON node (a string, or
+    /// `.{ .name, .arg }`), which `parse` resolves into `query_cond`; a request built in code sets `query_cond` and leaves this null.
+    query: ?Zoir.Node.Index = null,
+    query_cond: ?QueryCond = null,
     timeout_frames: u32 = 600,
 };
 
@@ -109,7 +129,9 @@ pub const Expect = union(enum) {
     text: TextCheck,
     budget: Budget,
     world: WorldCond,
-    query: []const u8,
+    /// The raw ZON node of a query (see `WaitUntil.query`); `parse` replaces it with `query_cond`.
+    query: Zoir.Node.Index,
+    query_cond: QueryCond,
 };
 
 /// A step that injects input takes at least one frame, so the next step sees what the game did with it.
@@ -186,9 +208,16 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
     defer zoir.deinit(gpa);
     const script = try std.zon.parse.fromZoir(Script, .{ .arena = arena, .ast = &ast, .zoir = &zoir, .diagnostics = diagnostics });
     for (@constCast(script.steps)) |*step| switch (step.*) {
-        .wait_until => |*w| if (w.world) |*c| try resolve(c, &ast, &zoir, arena),
+        .wait_until => |*w| {
+            if (w.world) |*c| try resolve(c, &ast, &zoir, arena);
+            if (w.query) |node| {
+                w.query_cond = try resolveQuery(node, &ast, &zoir, arena);
+                w.query = null;
+            }
+        },
         .expect => |*e| switch (e.*) {
             .world => |*c| try resolve(c, &ast, &zoir, arena),
+            .query => |node| e.* = .{ .query_cond = try resolveQuery(node, &ast, &zoir, arena) },
             else => {},
         },
         else => {},
@@ -224,20 +253,33 @@ fn emit(s: *std.zon.Serializer, v: anytype) std.Io.Writer.Error!void {
         }
         return st.end();
     }
+    // The raw node of a query is replaced by `query_cond` when a script is parsed and has no text of its own.
+    if (T == Zoir.Node.Index) return s.value(null, .{});
+    if (T == QueryCond) {
+        if (v.arg.kind == .none) return s.value(v.name, .{});
+        var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = 2 } });
+        try st.field("name", v.name, .{});
+        try st.fieldPrefix("arg");
+        try emitLiteral(s, v.arg);
+        return st.end();
+    }
     switch (@typeInfo(T)) {
         .optional => if (v) |x| try emit(s, x) else try s.value(null, .{}),
+        // A query is written under `query` from its resolved `query_cond`; the raw node has no text of its own.
         .@"struct" => |info| {
-            var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = info.field_names.len } });
+            const queried = comptime @hasField(T, "query_cond");
+            var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = info.field_names.len - @intFromBool(queried) } });
             inline for (info.field_names) |name| {
+                if (comptime queried and std.mem.eql(u8, name, "query_cond")) continue;
                 try st.fieldPrefix(name);
-                try emit(s, @field(v, name));
+                if (comptime queried and std.mem.eql(u8, name, "query")) try emit(s, v.query_cond) else try emit(s, @field(v, name));
             }
             try st.end();
         },
         .@"union" => switch (v) {
             inline else => |payload, tag| if (@TypeOf(payload) == void) try s.writer.print(".{s}", .{@tagName(tag)}) else {
                 var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = 1 } });
-                try st.fieldPrefix(@tagName(tag));
+                try st.fieldPrefix(if (comptime std.mem.eql(u8, @tagName(tag), "query_cond")) "query" else @tagName(tag));
                 try emit(s, payload);
                 try st.end();
             },
@@ -254,10 +296,49 @@ fn emit(s: *std.zon.Serializer, v: anytype) std.Io.Writer.Error!void {
     }
 }
 
+fn emitLiteral(s: *std.zon.Serializer, l: Literal) std.Io.Writer.Error!void {
+    switch (l.kind) {
+        .none => try s.value(null, .{}),
+        .int => try s.value(l.int, .{}),
+        .float => try s.value(l.float, .{}),
+        .flag => try s.value(l.int != 0, .{}),
+        .name => if (l.quoted) try s.value(l.text, .{}) else try s.ident(l.text),
+    }
+}
+
 /// Reads the literal behind `c.value`; one that is not a number, an enum literal, a string or a bool stays `.none` and `validate` says so.
 fn resolve(c: *WorldCond, ast: *const std.zig.Ast, zoir: *const Zoir, arena: std.mem.Allocator) error{OutOfMemory}!void {
     const node = c.value orelse return;
-    c.literal = switch (node.get(zoir)) {
+    c.literal = try readLiteral(node, ast, zoir, arena);
+}
+
+/// A query node: `"name"` or `.{ .name = "name", .arg = literal }`. Anything else leaves the name empty, which `validate` refuses.
+fn resolveQuery(node: Zoir.Node.Index, ast: *const std.zig.Ast, zoir: *const Zoir, arena: std.mem.Allocator) error{OutOfMemory}!QueryCond {
+    switch (node.get(zoir)) {
+        .string_literal => {
+            const l = try readLiteral(node, ast, zoir, arena);
+            return .{ .name = l.text };
+        },
+        .struct_literal => |st| {
+            var q: QueryCond = .{ .name = "" };
+            for (st.names, 0..) |field, i| {
+                const key = field.get(zoir);
+                const val = st.vals.at(@intCast(i));
+                if (std.mem.eql(u8, key, "name")) {
+                    const l = try readLiteral(val, ast, zoir, arena);
+                    if (l.kind == .name and l.quoted) q.name = l.text;
+                } else if (std.mem.eql(u8, key, "arg")) {
+                    q.arg = try readLiteral(val, ast, zoir, arena);
+                } else return .{ .name = "" };
+            }
+            return q;
+        },
+        else => return .{ .name = "" },
+    }
+}
+
+fn readLiteral(node: Zoir.Node.Index, ast: *const std.zig.Ast, zoir: *const Zoir, arena: std.mem.Allocator) error{OutOfMemory}!Literal {
+    return switch (node.get(zoir)) {
         .true => .{ .kind = .flag, .int = 1 },
         .false => .{ .kind = .flag, .int = 0 },
         .int_literal => |i| switch (i) {
@@ -280,6 +361,8 @@ fn resolve(c: *WorldCond, ast: *const std.zig.Ast, zoir: *const Zoir, arena: std
     };
 }
 
+const query_problem = "a query is a name (\"boss_alive\") or .{ .name = \"rune_ready\", .arg = .fire }";
+
 /// The first step that cannot run, one-based; `null` when the script is well formed.
 pub fn validate(script: Script) ?Problem {
     if ((script.version orelse version) != version) return .{ .step = 0, .message = "unsupported script version (this host reads version 1)" };
@@ -300,17 +383,19 @@ pub fn validate(script: Script) ?Problem {
             },
             .expect => |e| switch (e) {
                 .world => |c| c.problem(),
-                .query => |q| if (q.len == 0) "a query name is needed" else null,
+                .query => "a query must be resolved by script.parse",
+                .query_cond => |q| if (q.name.len == 0) query_problem else null,
                 .budget => |b| if (!profiler.enabled) "the profiler is not compiled in; build with -Dprofiler=true" else if (!profiler.knownMetric(b.metric)) "unknown budget metric (see script.Budget)" else if (!std.math.isFinite(b.value)) "budget value must be finite" else if (b.frames == 0 or b.frames > profiler.ring_len) "budget frames must be between 1 and 240" else null,
                 else => null,
             },
             .capture => |request| captureProblem(request),
             .wait_until => |w| blk: {
                 const set = @as(u8, @intFromBool(w.visible != null)) + @intFromBool(w.hidden != null) +
-                    @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null) + @intFromBool(w.world != null) + @intFromBool(w.query != null);
+                    @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null) + @intFromBool(w.world != null) + @intFromBool(w.query != null or w.query_cond != null);
                 if (set != 1) break :blk "set exactly one of visible, hidden, exists, text_equals, world, query";
                 if (w.world) |c| break :blk c.problem();
-                if (w.query) |q| break :blk if (q.len == 0) "a query name is needed" else null;
+                if (w.query != null) break :blk "a query must be resolved by script.parse";
+                if (w.query_cond) |q| break :blk if (q.name.len == 0) query_problem else null;
                 break :blk null;
             },
             else => null,

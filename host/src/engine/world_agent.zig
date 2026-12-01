@@ -136,7 +136,10 @@ fn tuneWalk(comptime T: type, comptime prefix: []const u8, ptr: *T, dev: anytype
     inline for (info.field_names, info.field_types) |name, FT| {
         if (comptime @typeInfo(FT) == .@"struct" and gk_world.registry.tagOf(FT) == .@"struct") {
             const path = prefix ++ name;
-            if (comptime @hasDecl(FT, "tune")) {
+            if (comptime @typeInfo(FT).@"struct".layout == .@"packed") {
+                // A packed struct has no addressable fields, so it cannot be registered by pointer.
+                if (comptime @hasDecl(FT, "tune")) std.log.scoped(.tune).info("{s}: a packed struct cannot be tuned by pointer; skipped", .{path});
+            } else if (comptime @hasDecl(FT, "tune")) {
                 host.tune.register(dev, path, &@field(ptr, name)) catch |err| switch (err) {
                     // The game registered this field by hand: its registration stands.
                     error.DuplicateTunable => std.log.scoped(.tune).info("{s}: already registered; the World field is not added again", .{path}),
@@ -151,18 +154,85 @@ fn tuneWalk(comptime T: type, comptime prefix: []const u8, ptr: *T, dev: anytype
     }
 }
 
-/// Makes `.{ .query = name }` in `wait_until` and `expect` answer with `f(world)`, where `f` is
-/// `fn (*const World) bool`. Call from the game's `start`; nothing happens without a window or agent.
+/// Makes `.{ .query = name }` in `wait_until` and `expect` answer with `f(world)`, where `f` is `fn (*const World) bool`,
+/// or with an argument, `.{ .query = .{ .name = name, .arg = .fire } }`, with `f(world, arg)` for
+/// `fn (*const World, Arg) bool`. `Arg` is an enum (the script gives its name), an integer, a bool or a `[]const u8`
+/// (the text borrows the script; do not keep it). The arg is converted per evaluation with no allocation; a missing, surplus
+/// or unreadable one fails the step and says what the query takes. Call from the game's `start`; nothing happens without
+/// a window or agent.
 pub fn worldQuery(ctx: *const app_mod.Ctx, world: anytype, name: []const u8, comptime f: anytype) !void {
     const hc = app_mod.hostOf(ctx) orelse return;
     const W = @typeInfo(@TypeOf(world)).pointer.child;
+    try hc.agent.registerWorldQuery(name, world, queryRunner(W, f));
+}
+
+/// The callback `Agent.registerWorldQuery` takes for `f` (see `worldQuery`).
+pub fn queryRunner(comptime W: type, comptime f: anytype) Agent.WorldQuery.RunFn {
+    const params = @typeInfo(@TypeOf(f)).@"fn".param_types;
+    comptime {
+        if (params.len < 1 or params.len > 2 or params[0].? != *const W)
+            @compileError("worldQuery: f must be fn (*const " ++ @typeName(W) ++ ") bool or fn (*const " ++ @typeName(W) ++ ", Arg) bool");
+    }
+    const Arg = if (params.len == 2) params[1].? else void;
     const Wrap = struct {
-        fn run(userdata: ?*anyopaque) bool {
+        fn run(userdata: ?*anyopaque, arg: host.agent.format.Literal, d: *world_path.Diag) error{BadArg}!bool {
             const w: *const W = @ptrCast(@alignCast(userdata));
-            return f(w);
+            if (comptime Arg == void) {
+                if (arg.kind != .none) {
+                    d.print("takes no arg, got {f}", .{arg});
+                    return error.BadArg;
+                }
+                return f(w);
+            } else {
+                return f(w, try queryArg(Arg, arg, d));
+            }
         }
     };
-    try hc.agent.registerWorldQuery(name, world, Wrap.run);
+    return Wrap.run;
+}
+
+/// What a query argument of type `A` is, for the message of a bad one.
+fn argDescription(comptime A: type) []const u8 {
+    return comptime switch (@typeInfo(A)) {
+        .@"enum" => |e| blk: {
+            var text: []const u8 = "an enum name (";
+            for (e.field_names, 0..) |n, i| text = text ++ (if (i == 0) "" else "|") ++ n;
+            break :blk text ++ ")";
+        },
+        .int => "an integer (" ++ @typeName(A) ++ ")",
+        .bool => "true or false",
+        .pointer => if (A == []const u8) "a string" else @compileError("worldQuery: a string argument is []const u8, not " ++ @typeName(A)),
+        else => @compileError("worldQuery: the argument must be an enum, an integer, a bool or []const u8, not " ++ @typeName(A)),
+    };
+}
+
+fn queryArg(comptime A: type, arg: host.agent.format.Literal, d: *world_path.Diag) error{BadArg}!A {
+    const Kind = host.agent.format.Literal.Kind;
+    const bad = struct {
+        fn at(dd: *world_path.Diag, a: host.agent.format.Literal) error{BadArg} {
+            if (a.kind == .none) dd.print("needs an arg: {s}", .{argDescription(A)}) else dd.print("arg must be {s}, got {f}", .{ argDescription(A), a });
+            return error.BadArg;
+        }
+    }.at;
+    switch (@typeInfo(A)) {
+        .@"enum" => {
+            if (arg.kind != Kind.name) return bad(d, arg);
+            return std.meta.stringToEnum(A, arg.text) orelse return bad(d, arg);
+        },
+        .int => {
+            if (arg.kind != Kind.int) return bad(d, arg);
+            return std.math.cast(A, arg.int) orelse return bad(d, arg);
+        },
+        .bool => {
+            if (arg.kind != Kind.flag) return bad(d, arg);
+            return arg.int != 0;
+        },
+        .pointer => {
+            if (arg.kind != Kind.name) return bad(d, arg);
+            return arg.text;
+        },
+        else => comptime unreachable,
+    }
 }
 
 fn code(err: world_path.Error) []const u8 {
