@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 5239c09d098b648c06f396a8399a34d72d18f99beddc8851dc05bc130311262e
+// GabKit source SHA-256: 979326fc5ff561b6489291b15ddfb6b0baf7e24a149abb870aeccb360bb035f1
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -33,7 +33,7 @@ struct Scene
 
 struct Instances
 {
-    float inst[1];
+    float4 inst[1];
 };
 
 struct main0_out
@@ -105,12 +105,18 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _154 [[buffer(0)]], const device Instances& _169 [[buffer(1)]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
-    uint at = (_154.draw.x + uint(int(gl_InstanceIndex))) * 24u;
-    float3 c0 = float3(_169.inst[at], _169.inst[at + 1u], _169.inst[at + 2u]);
-    float3 c1 = float3(_169.inst[at + 3u], _169.inst[at + 4u], _169.inst[at + 5u]);
-    float3 c2 = float3(_169.inst[at + 6u], _169.inst[at + 7u], _169.inst[at + 8u]);
-    float3 t = float3(_169.inst[at + 9u], _169.inst[at + 10u], _169.inst[at + 11u]);
-    float4 tint = float4(_169.inst[at + 12u], _169.inst[at + 13u], _169.inst[at + 14u], _169.inst[at + 15u]);
+    uint at = (_154.draw.x + uint(int(gl_InstanceIndex))) * 6u;
+    float4 w0 = _169.inst[at];
+    float4 w1 = _169.inst[at + 1u];
+    float4 w2 = _169.inst[at + 2u];
+    float4 w3 = _169.inst[at + 3u];
+    float4 w4 = _169.inst[at + 4u];
+    float4 w5 = _169.inst[at + 5u];
+    float3 c0 = w0.xyz;
+    float3 c1 = float3(w0.w, w1.xy);
+    float3 c2 = float3(w1.zw, w2.x);
+    float3 t = w2.yzw;
+    float4 tint = w3;
     float3 world = (float3x3(float3(c0), float3(c1), float3(c2)) * in.a_position) + t;
     float3 n0 = cross(c1, c2);
     float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
@@ -120,14 +126,14 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _154 [[buffer(0
     out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * in.a_tangent.xyz, in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
-    out.v_override = float2(_169.inst[at + 16u], _169.inst[at + 17u]);
-    out.v_emissive = float3(_169.inst[at + 18u], _169.inst[at + 19u], _169.inst[at + 20u]);
-    float param = _169.inst[at + 22u];
-    float param_1 = _169.inst[at + 23u];
-    float4 _405 = instanceFlash(param, param_1);
-    out.v_flash = _405;
-    bool wade = (as_type<uint>(_169.inst[at + 22u]) >> 31u) != 0u;
-    float _421;
+    out.v_override = w4.xy;
+    out.v_emissive = float3(w4.zw, w5.x);
+    float param = w5.z;
+    float param_1 = w5.w;
+    float4 _352 = instanceFlash(param, param_1);
+    out.v_flash = _352;
+    bool wade = (as_type<uint>(w5.z) >> 31u) != 0u;
+    float _367;
     if (_154.cfog.mode.y > 0.5)
     {
         ClassicFog param_2;
@@ -137,23 +143,23 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _154 [[buffer(0
         param_2.view_z = _154.cfog.view_z;
         param_2.eye = _154.cfog.eye;
         float3 param_3 = world;
-        _421 = classicFogFactor(param_2, param_3);
+        _367 = classicFogFactor(param_2, param_3);
     }
     else
     {
-        _421 = 0.0;
+        _367 = 0.0;
     }
-    out.v_cfog = _421;
+    out.v_cfog = _367;
     out.gl_Position = _154.view_proj * float4(world, 1.0);
-    float _458;
+    float _404;
     if (wade)
     {
-        _458 = world.y - as_type<float>(_154.draw.y);
+        _404 = world.y - as_type<float>(_154.draw.y);
     }
     else
     {
-        _458 = 1.0;
+        _404 = 1.0;
     }
-    out.gl_ClipDistance[0] = _458;
+    out.gl_ClipDistance[0] = _404;
     return out;
 }

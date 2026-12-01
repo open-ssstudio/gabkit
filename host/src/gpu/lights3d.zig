@@ -431,34 +431,58 @@ pub fn fitCascades(out: []Cascade, in: CascadeInput) void {
 /// A view-projection for a perspective shadow map from `eye` looking along `dir` (unit), with the given vertical field of view.
 pub fn perspectiveMatrix(eye: Vec3, dir: Vec3, fov: f32, near: f32, far: f32) Mat4 {
     var cam = g3.Camera.perspective(fov, 1, near, far, .metal);
-    const up = if (@abs(dir.y) > 0.99) Vec3.unit_x else Vec3.unit_y;
-    cam.lookAt(eye, eye.add(dir), up);
+    cam.view = shadowView(eye, dir);
     return cam.viewProjection();
+}
+
+/// The world-to-view matrix of a shadow map from `eye` looking along `dir`; its forward axis is the negated third row.
+pub fn shadowView(eye: Vec3, dir: Vec3) Mat4 {
+    const up = if (@abs(dir.y) > 0.99) Vec3.unit_x else Vec3.unit_y;
+    return Mat4.lookAt(eye, eye.add(dir), up);
 }
 
 /// The shadow map of a spot light: the matrix, and the world size of a texel at one metre (`2 tan(half fov) / res`).
 pub fn spotShadow(position: Vec3, dir: Vec3, outer: f32, range: f32, res: u32) struct { matrix: Mat4, texel_per_metre: f32 } {
     const r: f32 = @floatFromInt(res);
-    const tan_half = @tan(std.math.clamp(outer, 0.01, max_spot_angle)) * (1 + 6 / r);
+    const tan_half = spotTanHalf(outer, res);
     const half = std.math.atan(tan_half);
     return .{
-        .matrix = perspectiveMatrix(position, dir, 2 * half, shadowNear(range), range),
+        .matrix = perspectiveMatrix(position, dir, 2 * half, shadowNear(range), shadowFar(range)),
         .texel_per_metre = 2 * tan_half / r,
     };
+}
+
+/// The tangent of a spot shadow map's half field of view: the cone a little widened so the filter stays inside the map.
+pub fn spotTanHalf(outer: f32, res: u32) f32 {
+    const r: f32 = @floatFromInt(res);
+    return @tan(std.math.clamp(outer, 0.01, max_spot_angle)) * (1 + 6 / r);
+}
+
+/// The tangent of a cube face's half field of view: a little over 1 (90 degrees), so the filter stays inside a face.
+pub fn cubeTanHalf(res: u32) f32 {
+    const r: f32 = @floatFromInt(res);
+    return 1 + 6 / r;
 }
 
 pub fn shadowNear(range: f32) f32 {
     return @max(0.05, range * 0.005);
 }
 
+/// The far plane of a local light's shadow maps: the range, or twice the near distance when the range does not reach past
+/// the near plane (as `g3.Camera.perspective` places it). Scenes ignore a light whose range is not finite and positive.
+pub fn shadowFar(range: f32) f32 {
+    const n = shadowNear(range);
+    return if (range > n) range else 2 * n;
+}
+
 /// The six faces of a point light's cube (+x, -x, +y, -y, +z, -z), a little wider than 90 degrees so the filter stays inside a
 /// face; `texel_per_metre` is the world size of a texel at one metre.
 pub fn cubeShadow(position: Vec3, range: f32, res: u32, matrices: *[6]Mat4) f32 {
     const r: f32 = @floatFromInt(res);
-    const tan_half = 1 + 6 / r;
+    const tan_half = cubeTanHalf(res);
     const fov = 2 * std.math.atan(tan_half);
     const dirs = [6]Vec3{ Vec3.unit_x, Vec3.unit_x.neg(), Vec3.unit_y, Vec3.unit_y.neg(), Vec3.unit_z, Vec3.unit_z.neg() };
-    for (dirs, 0..) |d, i| matrices[i] = perspectiveMatrix(position, d, fov, shadowNear(range), range);
+    for (dirs, 0..) |d, i| matrices[i] = perspectiveMatrix(position, d, fov, shadowNear(range), shadowFar(range));
     return 2 * tan_half / r;
 }
 
