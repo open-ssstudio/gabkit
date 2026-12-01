@@ -169,25 +169,17 @@ pub const PostHint = struct { drawable: [2]u32 = .{ 0, 0 } };
 /// effects a frame will list: the chain's partner target (about as big as the frame target) is made only for 2 or more.
 pub const FrameHint = struct { drawable: [2]u32 = .{ 0, 0 }, offscreen: bool = false, chain: u8 = 1 };
 
-/// One instanced sprite. Position is the sprite's pivot anchor in layer units.
-pub const SpriteInstance = extern struct {
-    x: f32,
-    y: f32,
-    /// Uniform, greater than zero.
-    scale: f32,
-    /// Index into the sheet's regions. The shader clamps it to `region_count - 1`.
-    region: u16,
-    /// Bit 0 mirrors around the anchor, like `Placement.flip_x`.
-    flags: u8 = 0,
-    /// Flash weight 0..255, colour from `SpriteLayer.flash`.
-    flash: u8 = 0,
-
-    pub const flip_x: u8 = 1;
-};
-
-comptime {
-    if (@sizeOf(SpriteInstance) != 16) @compileError("sprite-instanced.vert reads 16-byte instances");
-}
+const sprite_write = @import("sprites.zig");
+/// One instanced sprite: 16 bytes, see `sprites.zig`.
+pub const SpriteInstance = sprite_write.SpriteInstance;
+/// Bulk writer for a `SpriteLayer`'s instances from columns of game data (docs/host.md "Writing instances in bulk").
+pub const SpriteColumns = sprite_write.SpriteColumns;
+pub const SpriteDefaults = sprite_write.SpriteDefaults;
+pub const SpriteWrite = sprite_write.SpriteWrite;
+pub const SpriteSplit = sprite_write.SpriteSplit;
+pub const SpriteCounts = sprite_write.SpriteCounts;
+pub const writeSprites = sprite_write.writeSprites;
+pub const writeSpritesSplit = sprite_write.writeSpritesSplit;
 
 /// One instanced particle, for `ParticleLayer`: a rotated, tinted, non-uniformly scaled sprite. Position is the
 /// sprite's pivot anchor in layer units, and the quad is flipped, scaled and then rotated about it.
@@ -7643,4 +7635,5 @@ pub const Offscreen = struct {
 test {
     _ = image;
     _ = atlas;
+    _ = sprite_write;
 }
