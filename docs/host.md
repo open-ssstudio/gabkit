@@ -1193,6 +1193,13 @@ table clamps to its last entry in the shader. An empty `instances` slice draws n
 `Stats.quads` counts instances, `Stats.draws` counts the layer's draw, and `Stats.instance_upload_bytes`
 reports the instance transfer.
 
+**Draw cost floor.** `Stats.draws` counts runs, and the batcher (`Batch.nextRun`) has already merged adjacent quads with
+the same state (pipeline, texture, sampler, clip) into one run; `Drawer.encode` also skips a bind that repeats the
+previous run's. What is left is one SDL draw per run, about 0.3 to 0.4 us each (SDL has no command replay). A frame of
+alternating textures, such as the text stress scenes (a one-quad `sprite_point` run between about 270-index
+`glyph_linear` runs), cannot merge further, so a merge or skip-unchanged pass in `encode` finds nothing to save; the
+levers are fewer distinct states (atlas them) and fewer runs, not cheaper encoding of the same runs.
+
 Each fenced frame slot owns one instance storage buffer and its staging buffer, grown to a power of two at
 frame boundaries like the paint table. All sprites layers of a frame append to that buffer in order, and each
 draw gets its base. `SpriteLayer.revision` works like `UiLayer.revision`: a slot keeps the leading sprites
@@ -3378,7 +3385,7 @@ only tells the sprite player which clip to show. A build-time Zig program genera
 them as a `gpu.SpriteSheet`, keeps its index array across frames and re-sorts it with per-index y keys and
 scratch using `gk_anim.resortByYKeyed` while the count is unchanged (`sortByY` after a change), and writes one
 16-byte `SpriteInstance` per sprite (all shadows, then the sorted bodies and the hero) into a `.sprites` layer
-with `gpu.writeSprites` over per-frame columns
+with `gpu.writeSprites` over render columns that `update` writes where an entity changes
 over a `.world` layer of background solids. That is one instanced draw plus one solid draw, with a third draw
 for the text HUD. `--legacy` selects the former path, one `gpu.World` sprite per quad sorted with `sortByY`
 every frame. `--full-sort` keeps the instanced layer but sorts from scratch. Both are for A/B runs.

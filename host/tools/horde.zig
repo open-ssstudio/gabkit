@@ -144,8 +144,8 @@ const Mode = struct {
     lights_tier: ?gpu.LightQuality = null,
 };
 
-/// The render columns `gpu.writeSprites` reads: one row per enemy and the hero at `hero_sentinel`, refreshed from `ents`
-/// once per build. A row whose clip is not playing has `live` 0. `dying` routes a row to the dissolve layer.
+/// The render columns `gpu.writeSprites` reads: one row per enemy and the hero at `hero_sentinel`, written by `update`
+/// where an entity changes (`setRow`). A row whose clip is not playing has `live` 0. `dying` routes a row to the dissolve layer.
 const Columns = struct {
     x: []f32 = &.{},
     y: []f32 = &.{},
@@ -345,6 +345,7 @@ const Demo = struct {
     hw_on: bool = false,
     hw_sort: HwStat = .{},
     hw_build: HwStat = .{},
+    hw_update: HwStat = .{},
     ys: []f32,
     cols: Columns = .{},
     scratch: []u32,
@@ -446,6 +447,7 @@ const Demo = struct {
             e.* = .{};
             try d.place(e, @intCast(i % 3), true);
         }
+        d.refreshColumns();
         return d;
     }
 
@@ -530,6 +532,7 @@ const Demo = struct {
 
     fn setCount(d: *Demo, count: usize) void {
         d.count = std.math.clamp(count, 1, max_count);
+        d.refreshColumns();
     }
 
     fn startAttack(d: *Demo, e: *Entity) !void {
@@ -571,7 +574,7 @@ const Demo = struct {
         const step_ms: u32 = @intCast(d.anim_ns / std.time.ns_per_ms);
         d.anim_ns %= std.time.ns_per_ms;
         var events: anim.EventSink = .{ .buffer = d.events };
-        for (d.ents[0..d.count]) |*e| {
+        for (d.ents[0..d.count], 0..) |*e, i| {
             e.cooldown = @max(0, e.cooldown - dt_s);
             e.flash = @max(0, e.flash - dt_s);
             e.state_left = @max(0, e.state_left - dt_s);
@@ -614,6 +617,7 @@ const Demo = struct {
                     d.impacts += 1;
                 }
             }
+            d.setRow(i, d.bodyOf(@intCast(i)));
         }
         std.debug.assert(events.overflow == 0);
         const attempts = d.count / 60 + 1;
@@ -621,12 +625,15 @@ const Demo = struct {
             if (!d.rng.chance(0.55)) continue;
             var tries: usize = 0;
             while (tries < 8) : (tries += 1) {
-                const e = &d.ents[d.rng.below(@intCast(d.count))];
+                const k = d.rng.below(@intCast(d.count));
+                const e = &d.ents[k];
                 if (e.state == .hit or e.state == .die) continue;
                 try d.startHit(e);
+                d.setRow(k, d.bodyOf(@intCast(k)));
                 break;
             }
         }
+        d.setRow(hero_sentinel, d.bodyOf(hero_sentinel));
     }
 
     fn background(d: *Demo, view: View) usize {
@@ -666,8 +673,7 @@ const Demo = struct {
         const t = cpuTime();
         const hw_slot = if (d.hw_on) hw.scopeBegin() else hw.Slot{};
         const len = d.count + 1;
-        // `refreshColumns` filled the keys of the enemies. The sort indexes the key table by index value, sentinel included.
-        d.ys[hero_sentinel] = hero_y + 30;
+        // `setRow` keeps the keys (`ys`) current. The sort indexes the key table by index value, sentinel included.
         if (!d.mode.legacy and !d.mode.full_sort and d.order_count == d.count) {
             anim.resortByYKeyed(d.order[0..len], d.ys, d.keys[0 .. 2 * len]);
         } else {
@@ -761,7 +767,6 @@ const Demo = struct {
 
     fn buildScene(d: *Demo, view: View) Scene {
         var n = d.background(view);
-        d.refreshColumns();
         d.sortBodies();
         const len = d.count + 1;
         if (!d.mode.legacy) return .{ .world = d.world[0..n], .instances = d.buildInstances(len), .dying = d.dying[0..d.dying_len], .view = view };
@@ -798,17 +803,16 @@ const Demo = struct {
         return .{ .world = d.world[0..n], .instances = &.{}, .view = view };
     }
 
-    /// The render columns and the sort keys from the entities, in one sequential pass.
+    /// Every row from the entities: at init and when the count grows (`update` keeps the rows current after that).
     fn refreshColumns(d: *Demo) void {
-        for (d.ents[0..d.count], 0..) |*e, i| {
-            d.ys[i] = e.y;
-            d.setRow(i, d.bodyOf(@intCast(i)));
-        }
+        for (0..d.count) |i| d.setRow(i, d.bodyOf(@intCast(i)));
         d.setRow(hero_sentinel, d.bodyOf(hero_sentinel));
     }
 
+    /// One render row and its sort key, written where the entity changes (`update`), not once per build.
     fn setRow(d: *Demo, i: usize, body: ?Body) void {
         const c = &d.cols;
+        d.ys[i] = if (i == hero_sentinel) hero_y + 30 else d.ents[i].y;
         const b = body orelse {
             c.live[i] = 0;
             return;
@@ -1040,7 +1044,9 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
     demo.hw_on = true;
     for (&samples, 0..) |*sample, i| {
         const t = cpuTime();
+        const upd_slot = if (demo.hw_on) hw.scopeBegin() else hw.Slot{};
         try demo.update(dt);
+        if (demo.hw_on) demo.hw_update.add(hw.scopeEnd(upd_slot));
         const updated = cpuTime();
         const hw_slot = if (demo.hw_on) hw.scopeBegin() else hw.Slot{};
         const scene = demo.build(offscreen_view);
@@ -1091,8 +1097,8 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
     if (demo.hw_build.n != 0) {
         const per = @as(f64, @floatFromInt(demo.hw_build.medianInstr())) / @as(f64, @floatFromInt(@max(written, 1)));
         std.debug.print(
-            "horde hw (user-space, median of {d} frames): build {d} instr = {d:.2} per instance written ({d} instances), sort {d} instr, build cycles {d}/frame, build llc_miss {d}/frame\n",
-            .{ demo.hw_build.n, demo.hw_build.medianInstr(), per, written, demo.hw_sort.medianInstr(), demo.hw_build.cycles / demo.hw_build.n, demo.hw_build.llc_miss / demo.hw_build.n },
+            "horde hw (user-space, median of {d} frames): build {d} instr = {d:.2} per instance written ({d} instances), sort {d} instr, build cycles {d}/frame, build llc_miss {d}/frame, update {d} instr\n",
+            .{ demo.hw_build.n, demo.hw_build.medianInstr(), per, written, demo.hw_sort.medianInstr(), demo.hw_build.cycles / demo.hw_build.n, demo.hw_build.llc_miss / demo.hw_build.n, demo.hw_update.medianInstr() },
         );
     } else std.debug.print("horde hw: counters unavailable\n", .{});
     if (allocated != 0) return error.FrameAllocated;
