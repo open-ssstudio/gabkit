@@ -11,6 +11,7 @@ const world_path = @import("gk_world").path;
 pub const format = @import("script.zig");
 pub const flags = @import("flags.zig");
 pub const record = @import("record.zig");
+pub const media = @import("media.zig");
 pub const control = @import("control.zig");
 pub const wire = @import("wire.zig");
 pub const protocol = @import("protocol.zig");
@@ -184,6 +185,8 @@ pub const Agent = struct {
     /// The key whose release is due on the next frame.
     release: ?format.RawKey = null,
     shot_pending: bool = false,
+    /// Video and audio capture (media.zig); idle unless a `media_start` step or `--gk-capture` began it.
+    media: media.Media = .{},
     /// This agent started the profiler capture and must release it on failure or cancellation.
     capture: ?profiler.CaptureHandle = null,
     capture_waiting: bool = false,
@@ -209,16 +212,25 @@ pub const Agent = struct {
 
     /// Builds the agent from the parsed flags. Prints the reason and returns `error.InvalidScript` for a script that
     /// cannot be read, parsed or validated; call before SDL starts.
-    pub fn init(f: Flags, hz: u16) error{InvalidScript}!Agent {
+    /// `fixed_step` is `Config.fixed_step`: the rate a script, recording or capture forces when `--gk-fixed-step` gives none.
+    pub fn init(f: Flags, hz: u16, fixed_step: ?u16) error{InvalidScript}!Agent {
         var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
         errdefer a.deinit();
         if (f.script) |path| try a.loadScript(path);
         // A recording is in frames, so the game must run on frame time for it to replay the same.
-        if ((a.has_script or f.record != null) and a.fixed_hz == null) a.fixed_hz = hz;
+        if ((a.has_script or f.record != null or f.capture != null) and a.fixed_hz == null) a.fixed_hz = fixed_step orelse hz;
         if (a.fixed_hz) |fixed| a.hz = fixed;
         if (f.record) |path| {
             a.recorder = record.Recorder.init(a.gpa);
             a.record_path = path;
+        }
+        if (f.capture) |path| {
+            var buf: [media.max_dir + 1]u8 = undefined;
+            const dir = a.outPath(&buf, path) orelse "";
+            a.media.start(a.gpa, a.hz, dir, .{ .dir = dir }) catch |failure| {
+                a.complain("gk: --gk-capture {s}: {s}\n", .{ path, @errorName(failure) });
+                return error.InvalidScript;
+            };
         }
         a.on = a.has_script or a.recorder != null or a.fixed_hz != null;
         return a;
@@ -232,6 +244,7 @@ pub const Agent = struct {
     }
 
     pub fn deinit(a: *Agent) void {
+        a.stopMedia();
         a.cancelOwnedCapture();
         if (live_on) if (a.control) |c| c.deinit(a);
         if (a.arena) |*arena| arena.deinit();
@@ -544,6 +557,10 @@ pub const Agent = struct {
             a.shot_pending = false;
             a.fail("the game did not capture the frame; call host.agent.captureFrame from frame()", .{});
         }
+        a.media.endFrame() catch |failure| {
+            _ = a.media.stop();
+            a.fail("media capture failed: {s}", .{@errorName(failure)});
+        };
         a.frame +%= 1;
         if (live_on) {
             if (a.control) |c| {
@@ -733,6 +750,34 @@ pub const Agent = struct {
                 a.shot_len = written.len;
                 a.shot_pending = true;
             },
+            .media_start => |m| {
+                if (a.media.active) {
+                    a.fail("a capture is already running; end it with media_stop", .{});
+                    return false;
+                }
+                if (a.fixed_hz == null) {
+                    a.fail("capture needs a fixed step (--gk-fixed-step, or a script run)", .{});
+                    return false;
+                }
+                var buf: [media.max_dir + 1]u8 = undefined;
+                const dir = a.outPath(&buf, m.dir) orelse {
+                    a.fail("the capture directory is too long", .{});
+                    return false;
+                };
+                a.media.start(a.gpa, a.hz, dir, .{ .dir = dir, .every = m.every, .video = m.video, .audio = m.audio }) catch |failure| {
+                    a.fail("media_start failed: {s}", .{@errorName(failure)});
+                    return false;
+                };
+                return a.done();
+            },
+            .media_stop => {
+                if (!a.media.active) {
+                    a.fail("media_stop without a running capture", .{});
+                    return false;
+                }
+                a.stopMedia();
+                return a.done();
+            },
             .capture => |request| {
                 if (!profiler.enabled) {
                     a.fail("the profiler is not compiled in; build with -Dprofiler=true", .{});
@@ -805,6 +850,23 @@ pub const Agent = struct {
         }
         a.current = null;
         return false;
+    }
+
+    /// `path` as a shot would resolve it: absolute, or under `--gk-out`.
+    fn outPath(a: *const Agent, buf: []u8, path: []const u8) ?[]const u8 {
+        if (std.fs.path.isAbsolute(path) or std.mem.eql(u8, a.out_dir, ".")) {
+            if (path.len > buf.len) return null;
+            @memcpy(buf[0..path.len], path);
+            return buf[0..path.len];
+        }
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ a.out_dir, path }) catch null;
+    }
+
+    /// Ends a running capture and says what it wrote.
+    fn stopMedia(a: *Agent) void {
+        const dir = a.media.dir[0..a.media.dir_len];
+        const summary = a.media.stop() orelse return;
+        std.debug.print("capture {s}: {d} images, {d} audio frames\n", .{ dir, summary.images, summary.audio_frames });
     }
 
     fn done(a: *Agent) bool {
@@ -1130,11 +1192,16 @@ pub const Agent = struct {
     }
 };
 
-/// Call from `frame()` after presenting: when a script asked for a shot this frame, renders `frame` again into an
+/// Call from `frame()` after presenting: while a capture runs (`media_start`, `--gk-capture`), writes this frame as an
+/// image (docs/host.md "Capture video and audio"); and when a script asked for a shot this frame, renders `frame` again into an
 /// offscreen target the size of the drawable and writes it as a PNG. Costs a flag test otherwise. Shots allocate, which
 /// the zero-allocation rule exempts; the flag is the only per-frame cost.
 pub fn captureFrame(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.Frame) void {
     const a = &ctx.agent;
+    if (a.media.active) a.media.drawnFrame(ctx, drawer, frame) catch |failure| {
+        _ = a.media.stop();
+        a.fail("media capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+    };
     if (!a.shot_pending) return;
     a.shot_pending = false;
     const path = a.shot_buf[0..a.shot_len :0];
@@ -1313,6 +1380,30 @@ fn drive(a: *Agent, until: u32, seen: *std.ArrayList(Seen)) !void {
         for (a.pump()) |input| try seen.append(std.testing.allocator, .{ a.frame, input });
         a.endFrame();
     }
+}
+
+test "a forced fixed step is --gk-fixed-step, then Config.fixed_step, then Config.hz; live play forces none" {
+    const cases = [_]struct { flag: ?u16, config: ?u16, hz: u16, fixed: ?u16 }{
+        .{ .flag = 45, .config = 30, .hz = 60, .fixed = 45 },
+        .{ .flag = null, .config = 30, .hz = 60, .fixed = 30 },
+        .{ .flag = null, .config = null, .hz = 60, .fixed = 60 },
+    };
+    for (cases) |c| {
+        // A recording forces a fixed step, as a script and a capture do.
+        var a = try Agent.init(.{ .record = "unused.zon", .fixed_hz = c.flag }, c.hz, c.config);
+        defer a.deinit();
+        try std.testing.expectEqual(c.fixed, a.fixed_hz);
+        try std.testing.expectEqual(c.fixed.?, a.hz);
+    }
+    // Nothing forces one: live play keeps the wall clock whatever `Config.fixed_step` says.
+    var live = try Agent.init(.{}, 60, 30);
+    defer live.deinit();
+    try std.testing.expectEqual(@as(?u16, null), live.fixed_hz);
+    try std.testing.expectEqual(@as(u16, 60), live.hz);
+    // The flag alone fixes the step with no script.
+    var flagged = try Agent.init(.{ .fixed_hz = 20 }, 60, 30);
+    defer flagged.deinit();
+    try std.testing.expectEqual(@as(?u16, 20), flagged.fixed_hz);
 }
 
 test "steps run at fixed-step frame boundaries and each input step takes its frames" {
