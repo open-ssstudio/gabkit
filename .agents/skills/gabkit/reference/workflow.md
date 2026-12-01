@@ -53,7 +53,7 @@ zig build dev                         # background; or: zig build dev -- -- --gk
 - **Live restart with state** (engine games, `dev-loop.md` "Live restart with state"): a rebuild restarts the game at the
   same tick with its World migrated to the new type; the watcher passes `--gk-restore .gk-dev/restart/NAME.gkimg`. The
   log lists every field the restore reset (`live restore: PATH reset to its default`), added, dropped or converted; the
-  overlay shows the resets (`docs/migrations/0.2.0.md` section 1). Every launch runs the game's `start` first (registrations survive a restart), then the image
+  overlay shows the resets (`docs/migrations/0.1.0.md` section 6). Every launch runs the game's `start` first (registrations survive a restart), then the image
   overwrites only what it holds: a new field (or a container `start` sizes) keeps what `start` gave it. Build
   World-derived plugin state, and ids into restored containers, in a plugin's `ready` hook (the game module has none),
   which sees the restored World. `gk-ctl fresh` (or F5 in the game) starts a fresh World. After a crash the next start repeats the same image; a

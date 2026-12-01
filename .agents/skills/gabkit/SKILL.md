@@ -19,8 +19,8 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 2. For a module: `docs/architecture.md` (the rules) and the module's row in `docs/port-catalog.md`.
 3. The module's source (`src/<module>/`, `host/src/`, `ui/src/`) for the exact API. Never call or describe an API that
    is not there. A module the catalog has not built is "GabKit: to port" in the game's docs.
-4. Bumping GabKit across a breaking change: the files under `docs/migrations/` for every release between your pin and the
-   target (`0.1.0.md`, `0.2.0.md`); each section has a `grep` for the call sites.
+4. Bumping GabKit across a breaking change: the file under `docs/migrations/` for every release between your pin and the
+   target (`0.1.0.md` today); each section has a `grep` for the call sites.
 
 ## Where to read
 
