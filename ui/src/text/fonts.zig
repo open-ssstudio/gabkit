@@ -218,6 +218,11 @@ pub const Face = struct {
         _ = c.FT_Done_Face(face.ft);
     }
 
+    /// True when the face maps `cp` to a glyph, or `cp` needs none (controls, joiners, selectors).
+    pub fn covers(face: *const Face, cp: u32) bool {
+        return coverageIgnorable(cp) or c.FT_Get_Char_Index(face.ft, cp) != 0;
+    }
+
     fn missingCodepoint(face: *const Face, cps: []const u32) ?u32 {
         for (cps) |cp| {
             if (!coverageIgnorable(cp) and c.FT_Get_Char_Index(face.ft, cp) == 0) return cp;

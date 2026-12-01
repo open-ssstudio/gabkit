@@ -349,6 +349,15 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
     bench_run.addPassthruArgs();
     b.step("bench", "Run the UI benchmark or twin check").dependOn(&bench_run.step);
 
+    // Built like ui-bake (the UI module's gabkit instance), so gk_loc shares gk_hash and gk_numfmt with the UI.
+    const glyph_bake = tool(b, ui, "ui-glyph-bake", "tools/glyph_bake.zig");
+    glyph_bake.root_module.addImport("gk_ui_text", shaped);
+    glyph_bake.root_module.addImport("gk_loc", gabkitDep(b, ui.resolved_target.?, ui.optimize.?).module("gk_loc"));
+    b.installArtifact(glyph_bake);
+    const glyph_run = b.addRunArtifact(glyph_bake);
+    glyph_run.addPassthruArgs();
+    b.step("glyph-bake", "Bake one glyph atlas per locale from a UI bundle and its locale catalogs").dependOn(&glyph_run.step);
+
     const fixture = b.addRunArtifact(bake);
     fixture.addDirectoryArg(b.path("tools/testdata/host"));
     for ([_][]const u8{ "Alias.ui.zon", "List.ui.zon", "Row.ui.zon" }) |file|
@@ -429,6 +438,45 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
         const loc_run = b.addRunArtifact(b.addTest(.{ .root_module = loc_test }));
         b.step("test-loc", "Run the loc bridge integration test").dependOn(&loc_run.step);
         tests.dependOn(&loc_run.step);
+
+        // ui-glyph-bake over the same fixture, twice: the atlases parse, match their catalogs and rebake identically.
+        const glyph_test = b.createModule(.{
+            .root_source_file = b.path("tools/glyph_bake_test.zig"),
+            .target = ui.resolved_target.?,
+            .optimize = ui.optimize.?,
+            .imports = &.{
+                .{ .name = "gk_ui", .module = ui },
+                .{ .name = "gk_ui_text", .module = shaped },
+                .{ .name = "gk_loc", .module = gabkit.module("gk_loc") },
+            },
+        });
+        glyph_test.addAnonymousImport("loc.uib", .{ .root_source_file = loc_blob });
+        glyph_test.addAnonymousImport("loc.fonts.zon", .{ .root_source_file = loc_blob.dirname().path(b, "loc.uib.fonts.zon") });
+        for ([_][]const u8{ "en", "vi-VN", "ja" }) |code| {
+            glyph_test.addAnonymousImport(b.fmt("{s}.gkloc", .{code}), .{ .root_source_file = loc_out.path(b, b.fmt("{s}.gkloc", .{code})) });
+        }
+        for ([_][]const u8{ "a", "b" }) |run_name| {
+            const glyph_fixture = b.addRunArtifact(glyph_bake);
+            glyph_fixture.addArg("--uib");
+            glyph_fixture.addFileArg(loc_blob);
+            glyph_fixture.addArg("--font-root");
+            glyph_fixture.addDirectoryArg(b.path("src/text/bundled"));
+            glyph_fixture.addArg("--loc");
+            glyph_fixture.addDirectoryArg(loc_out);
+            glyph_fixture.addArg("--page-size");
+            glyph_fixture.addArg("512");
+            glyph_fixture.addArg(if (run_name[0] == 'a') "--report" else "--depfile");
+            _ = glyph_fixture.addOutputFileArg(b.fmt("{s}.txt", .{run_name}));
+            glyph_fixture.addArg("-o");
+            const atlases = glyph_fixture.addOutputDirectoryArg("glyphs");
+            glyph_fixture.expectExitCode(0);
+            for ([_][]const u8{ "en", "vi-VN", "ja" }) |code| {
+                glyph_test.addAnonymousImport(b.fmt("{s}/{s}.gkga", .{ run_name, code }), .{ .root_source_file = atlases.path(b, b.fmt("{s}.gkga", .{code})) });
+            }
+        }
+        const glyph_run_test = b.addRunArtifact(b.addTest(.{ .root_module = glyph_test }));
+        b.step("test-glyph-bake", "Run ui-glyph-bake over the loc fixture and check its atlases").dependOn(&glyph_run_test.step);
+        tests.dependOn(&glyph_run_test.step);
     }
     if (renderer) |render| {
         const shot = tool(b, ui, "ui-shot", "tools/shot.zig");

@@ -38,6 +38,7 @@ pub const raster_hash = font.raster_hash;
 pub const glyph_file = @import("glyph_file.zig");
 pub const glyph_bake = @import("glyph_bake.zig");
 pub const raster_version = font.raster_version;
+pub const FaceId = font.FaceId;
 
 pub const bundled_catalog = @embedFile("bundled/styles.ui.zon");
 
