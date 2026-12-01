@@ -5470,6 +5470,41 @@ pub const State = struct {
     }
 };
 
+test "sortItems gives the order of pdq by lessItem" {
+    const a = std.testing.allocator;
+    var rng = gk_rng.Rng.init(0x5EED_50A7);
+    for (0..600) |round| {
+        const n = rng.below(3001);
+        const x = try a.alloc(SortItem, n);
+        defer a.free(x);
+        const y = try a.alloc(SortItem, n);
+        defer a.free(y);
+        const tmp = try a.alloc(SortItem, n + rng.below(5));
+        defer a.free(tmp);
+        const distinct: u64 = rng.below(64) + 1;
+        for (x) |*it| {
+            var key: u64 = switch (round % 6) {
+                0 => rng.next(),
+                // All equal: every byte pass is skipped, only the (a, b) order is left.
+                1 => 0x1234_5678_9abc_def0,
+                // Few distinct keys in non-adjacent bytes, with ties.
+                2 => (rng.next() % distinct) << 40 | (rng.next() % distinct) << 8,
+                3 => (rng.next() % distinct) * 0x0100_0000_0001_0000,
+                // Zero upper bytes, like the blended items' keys.
+                4 => ~@as(u64, @as(u32, @truncate(rng.next()))) & 0xFFFF_FFFF,
+                else => rng.next() % 4,
+            };
+            if (round % 6 == 0 and rng.below(2) == 0) key &= 0xFF00_00FF_0000_FF00;
+            // Small ranges, so whole (key, a, b) triples repeat.
+            it.* = .{ .key = key, .a = rng.below(50), .b = rng.below(4) };
+        }
+        @memcpy(y, x);
+        sortItems(x, tmp);
+        std.sort.pdq(SortItem, y, {}, lessItem);
+        for (x, y) |p, q| try std.testing.expect(p.key == q.key and p.a == q.a and p.b == q.b);
+    }
+}
+
 test "pooled static caster records retain each node transform across shadow views" {
     const testing = std.testing;
     const a = testing.allocator;
