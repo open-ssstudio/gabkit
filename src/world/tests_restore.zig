@@ -62,6 +62,7 @@ fn restoreErr(comptime W: type, gpa: std.mem.Allocator, x: *W, img: []const u8) 
 const Row = struct { v: u32 = 0 };
 const Tab = TableOf(Row, .runtime, .{ .warn = false });
 const Lst = gk_world.ListOf(Row, .runtime, .{ .warn = false });
+const memory_Lacking = gk_world.memory.Lacking;
 
 /// An encoded `table{v:u32}` holding one live row.
 fn tableOne(out: *B, gen: u32, v: u32) void {
@@ -1684,10 +1685,176 @@ test "memory.copy: an independent copy with the same hash; no allocation once ca
     try gk_world.memory.copy(gpa, &dst, &src);
     try testing.expectEqual(snapshot.hash(&src), snapshot.hash(&dst));
     try testing.expect(dst.maybe.?.l.store.data.v.ptr != src.maybe.?.l.store.data.v.ptr);
+    // While it stays non-null the copy reuses its storage: no allocation.
+    _ = try src.maybe.?.l.push(.{ .v = 7 });
+    var failing2 = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try gk_world.memory.copy(failing2.allocator(), &dst, &src);
+    try testing.expectEqual(snapshot.hash(&src), snapshot.hash(&dst));
     gk_world.memory.releaseRuntime(gpa, &src.maybe.?);
     src.maybe = null;
     try gk_world.memory.copy(gpa, &dst, &src);
     try testing.expect(dst.maybe == null);
+}
+
+test "memory.copy: a non-null optional or a same-tag union holding a runtime list copies without allocating" {
+    const gpa = testing.allocator;
+    const Fight = struct { wave: u32 = 0, bullets: Lst = .{} };
+    const Phase = union(enum) { idle: void, fight: Fight };
+    const CW = struct { battle: ?Fight = null, phase: Phase = .idle };
+    var src: CW = .{ .battle = .{ .wave = 1 }, .phase = .{ .fight = .{} } };
+    defer gk_world.memory.releaseRuntime(gpa, &src);
+    try src.battle.?.bullets.start(gpa, 64);
+    try src.phase.fight.bullets.start(gpa, 32);
+    var dst: CW = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &dst);
+    try gk_world.memory.copy(gpa, &dst, &src);
+    for (0..10) |t| {
+        _ = try src.battle.?.bullets.push(.{ .v = @intCast(t) });
+        _ = try src.phase.fight.bullets.push(.{ .v = @intCast(t) });
+        src.battle.?.wave += 1;
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        try gk_world.memory.copy(failing.allocator(), &dst, &src);
+        try testing.expectEqual(snapshot.hash(&src), snapshot.hash(&dst));
+    }
+    try testing.expectEqual(@as(u32, 10), dst.battle.?.bullets.len());
+    // A changed tag releases and copies fresh.
+    gk_world.memory.releaseRuntime(gpa, &src.phase);
+    src.phase = .idle;
+    try gk_world.memory.copy(gpa, &dst, &src);
+    try testing.expect(dst.phase == .idle);
+}
+
+test "lacking = .take: a container saved unstarted is the live one; one saved smaller grows to the live capacity" {
+    const gpa = testing.allocator;
+    const W = struct { gold: u32 = 0, drops: Lst = .{}, tab: Tab = .{} };
+    // Scenario A: the old build never started `drops`; the new `start` does.
+    var old: W = .{ .gold = 5 };
+    defer gk_world.memory.releaseRuntime(gpa, &old);
+    try old.tab.start(gpa, 4);
+    const kept = try old.tab.add(.{ .v = 1 });
+    _ = try old.tab.add(.{ .v = 2 });
+    const img_a = try snapshot.writeAlloc(gpa, &old, .{});
+    defer gpa.free(img_a);
+    // Scenario B: the image holds `drops` at 64 rows of capacity; the new `start` raises it to 256 (and the table to 16).
+    try old.drops.start(gpa, 64);
+    for (0..64) |i| _ = try old.drops.push(.{ .v = @intCast(i) });
+    const img_b = try snapshot.writeAlloc(gpa, &old, .{});
+    defer gpa.free(img_b);
+
+    for ([_]memory_Lacking{ .take, .start_like }) |how| {
+        var live: W = .{};
+        defer gk_world.memory.releaseRuntime(gpa, &live);
+        try live.drops.start(gpa, 64);
+        _ = try live.drops.push(.{ .v = 99 });
+        try live.tab.start(gpa, 4);
+        var report: Report = .{};
+        _ = try snapshot.restoreWith(gpa, img_a, &live, &report, .{ .on_field_error = .default, .lacking = how });
+        try testing.expectEqual(@as(u32, 5), live.gold);
+        if (how == .take) {
+            try testing.expectEqual(@as(u32, 64), live.drops.capacity());
+            try testing.expectEqual(@as(u32, 99), live.drops.read(0).?.v);
+            _ = try live.drops.push(.{ .v = 100 });
+        } else try testing.expectEqual(@as(u32, 0), live.drops.capacity()); // exact: a rewind replays the saved run
+        try testing.expectEqual(@as(u32, 1), live.tab.read(kept).?.v);
+    }
+    for ([_]memory_Lacking{ .take, .start_like }) |how| {
+        var live: W = .{};
+        defer gk_world.memory.releaseRuntime(gpa, &live);
+        try live.drops.start(gpa, 256);
+        try live.tab.start(gpa, 16);
+        var report: Report = .{};
+        _ = try snapshot.restoreWith(gpa, img_b, &live, &report, .{ .on_field_error = .default, .lacking = how });
+        try testing.expectEqual(@as(u32, 64), live.drops.len());
+        try testing.expectEqual(@as(u32, 63), live.drops.read(63).?.v);
+        try testing.expectEqual(@as(u32, 1), live.tab.read(kept).?.v);
+        if (how == .take) {
+            try testing.expectEqual(@as(u32, 256), live.drops.capacity());
+            _ = try live.drops.push(.{ .v = 64 }); // the replayed tick that overflowed 64 now fits
+            try testing.expectEqual(@as(u32, 16), live.tab.capacity());
+            for (0..14) |_| _ = try live.tab.add(.{ .v = 3 });
+            try testing.expectEqual(@as(u32, 1), live.tab.read(kept).?.v);
+        } else {
+            try testing.expectEqual(@as(u32, 64), live.drops.capacity());
+            try testing.expectEqual(@as(u32, 4), live.tab.capacity());
+        }
+    }
+}
+
+test "lacking = .take: every allocation failure leaves the live World whole" {
+    const gpa = testing.allocator;
+    const V1 = struct { drops: Lst = .{}, tab: Tab = .{} };
+    const V2 = struct { drops: Lst = .{}, tab: Tab = .{}, extra: Lst = .{} };
+    var old: V1 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &old);
+    try old.drops.start(gpa, 4);
+    _ = try old.drops.push(.{ .v = 1 });
+    const img = try snapshot.writeAlloc(gpa, &old, .{});
+    defer gpa.free(img);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var live: V2 = .{};
+        defer gk_world.memory.releaseRuntime(gpa, &live);
+        try live.drops.start(gpa, 32);
+        _ = try live.drops.push(.{ .v = 99 });
+        try live.tab.start(gpa, 8);
+        try live.extra.start(gpa, 8);
+        _ = try live.extra.push(.{ .v = 5 });
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var report: Report = .{};
+        if (snapshot.restoreWith(failing.allocator(), img, &live, &report, .{ .on_field_error = .default, .lacking = .take })) |_| {
+            try testing.expectEqual(@as(u32, 32), live.drops.capacity());
+            try testing.expectEqual(@as(u32, 1), live.drops.read(0).?.v);
+            try testing.expectEqual(@as(u32, 8), live.tab.capacity());
+            try testing.expectEqual(@as(u32, 5), live.extra.read(0).?.v);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(u32, 32), live.drops.capacity());
+            try testing.expectEqual(@as(u32, 99), live.drops.read(0).?.v);
+            try testing.expectEqual(@as(u32, 8), live.tab.capacity());
+            try testing.expectEqual(@as(u32, 5), live.extra.read(0).?.v);
+        }
+    }
+    try testing.expect(fail_index > 0);
+}
+
+test "lacking = .take: every field the image lacks keeps the live World's value; .start_like gives defaults" {
+    const gpa = testing.allocator;
+    const Rng = @import("gk_rng").Rng;
+    const V1 = struct { gold: u32 = 0, units: [2]u32 = @splat(0), hero: struct { hp: u32 = 0 } = .{} };
+    const V2 = struct {
+        gold: u32 = 0,
+        units: [3]u32 = @splat(0),
+        hero: struct { hp: u32 = 0, mana: u32 = 0 } = .{},
+        boss_rng: Rng = .{},
+        fixed: gk_world.List(Row, 8) = .{},
+    };
+    var v1: V1 = .{ .gold = 5, .units = .{ 1, 2 }, .hero = .{ .hp = 30 } };
+    const img = try snapshot.writeAlloc(gpa, &v1, .{});
+    defer gpa.free(img);
+    for ([_]memory_Lacking{ .take, .start_like }) |how| {
+        // What `start` made.
+        var live: V2 = .{ .gold = 1, .units = .{ 7, 8, 9 }, .hero = .{ .hp = 1, .mana = 40 }, .boss_rng = Rng.init(77) };
+        for (0..3) |i| _ = try live.fixed.push(.{ .v = @intCast(i + 10) });
+        var report: Report = .{};
+        _ = try snapshot.restoreWith(gpa, img, &live, &report, .{ .on_field_error = .default, .lacking = how });
+        try testing.expectEqual(@as(u32, 5), live.gold);
+        try testing.expectEqual(@as(u32, 1), live.units[0]);
+        try testing.expectEqual(@as(u32, 2), live.units[1]);
+        try testing.expectEqual(@as(u32, 30), live.hero.hp);
+        if (how == .take) {
+            try testing.expectEqual(@as(u32, 9), live.units[2]);
+            try testing.expectEqual(@as(u32, 40), live.hero.mana);
+            var want = Rng.init(77);
+            try testing.expectEqual(want.next(), live.boss_rng.next());
+            try testing.expectEqual(@as(u32, 3), live.fixed.len());
+            try testing.expectEqual(@as(u32, 12), live.fixed.read(2).?.v);
+        } else {
+            try testing.expectEqual(@as(u32, 0), live.units[2]);
+            try testing.expectEqual(@as(u32, 0), live.hero.mana);
+            try testing.expectEqual(@as(u32, 0), live.fixed.len());
+        }
+    }
 }
 
 test "lacking = .take: a container new in this build or reset keeps what the live World's holds" {

@@ -359,6 +359,13 @@ pub const Ctx = struct {
     on_field_error: OnFieldError = .fail,
     /// Container bytes this restore may still allocate (see `charge`).
     budget: u64 = default_max_container_bytes,
+    /// Under `.default`, the entry values of members over 256 bytes, saved as a stack (nested members push above their
+    /// parent's), so a restore allocates for them once, at the deepest nesting. The owner frees it (`deinit`).
+    saved: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(c: *Ctx) void {
+        c.saved.deinit(c.gpa);
+    }
 
     /// Take `bytes` of container storage from the budget before allocating it; `RestoreBudgetExceeded` when it does
     /// not fit. Every container read from the image is charged at its saved capacity; storage started like the live
@@ -595,15 +602,22 @@ fn convertMember(comptime T: type, comptime name: []const u8, comptime fpath: []
         } else try convertInto(FT, m.node.?, r, ctx, &@field(out.*, name), fpath);
         return;
     }
-    const big = comptime @sizeOf(FT) > 256;
+    const big = comptime !is_packed and @sizeOf(FT) > 256;
     var small: if (big) void else FT = undefined;
-    const entry: *FT = if (comptime big) try ctx.gpa.create(FT) else &small;
-    defer if (comptime big) ctx.gpa.destroy(entry);
-    // Byte copies for a field that is not packed: a Debug build copies an aggregate through a stack temporary.
-    if (comptime is_packed) entry.* = @field(out.*, name) else @memcpy(std.mem.asBytes(entry), std.mem.asBytes(&@field(out.*, name)));
+    _ = &small; // unused when `big`
+    // A big entry lives in `ctx.saved` at `at`; nested members may grow (move) that buffer, so it is addressed by offset.
+    const at = ctx.saved.items.len;
+    if (comptime big) {
+        if (comptime registry.hasContainer(FT)) memory.assertUnstarted(&@field(out.*, name));
+        try ctx.saved.appendSlice(ctx.gpa, std.mem.asBytes(&@field(out.*, name)));
+    } else if (comptime is_packed) small = @field(out.*, name) else {
+        // Byte copies: a Debug build copies an aggregate through a stack temporary.
+        @memcpy(std.mem.asBytes(&small), std.mem.asBytes(&@field(out.*, name)));
+    }
+    defer if (comptime big) ctx.saved.shrinkRetainingCapacity(at);
     const start = r.pos;
     const result: Error!void = if (comptime is_packed) blk: {
-        var tmp: FT = entry.*;
+        var tmp: FT = small;
         convertInto(FT, m.node.?, r, ctx, &tmp, fpath) catch |e| break :blk e;
         @field(out.*, name) = tmp;
         break :blk {};
@@ -612,16 +626,18 @@ fn convertMember(comptime T: type, comptime name: []const u8, comptime fpath: []
         if (!isMigrationError(err)) return err;
         r.pos = start;
         try skip(m.node.?, r, ctx.gpa);
+        // `memory.startLacking` must not walk this member's node (a failed read leaves it partly resolved or of another
+        // kind): `reset` makes it fill only the field's containers from the live World, and only those still unstarted,
+        // so instances read before or after keep their storage.
+        m.reset = true;
         if (comptime registry.hasContainer(FT)) {
             // The entry value is part of the unstarted scratch World, so it owns no storage; the failed read may have
-            // allocated some. `memory.startLacking` must not walk this member's node (a failed read leaves it partly
-            // resolved or of another kind): `reset` makes it start the field's containers like the live World's, and
-            // only those still unstarted, so instances read before or after keep their storage.
-            memory.assertUnstarted(entry);
+            // allocated some.
+            if (comptime !big) memory.assertUnstarted(&small);
             memory.releaseRuntime(ctx.gpa, &@field(out.*, name));
-            m.reset = true;
         }
-        if (comptime is_packed) @field(out.*, name) = entry.* else @memcpy(std.mem.asBytes(&@field(out.*, name)), std.mem.asBytes(entry));
+        const entry: []const u8 = if (comptime big) ctx.saved.items[at..][0..@sizeOf(FT)] else std.mem.asBytes(&small);
+        if (comptime is_packed) @field(out.*, name) = small else @memcpy(std.mem.asBytes(&@field(out.*, name)), entry);
         if (!ctx.report.reset.contains(fpath)) ctx.report.reset.add(fpath);
         ctx.report.failed_len = 0;
     };

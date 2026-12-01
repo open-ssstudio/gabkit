@@ -63,14 +63,25 @@ a dev build logs once when a container passes 80 percent.
 `gabkit.world.memory.copy(gpa, &dst, &src)` makes `dst` a copy of `src` (two Worlds of the same type, same build) without
 the snapshot codec: plain data as bytes, each container's rows into `dst`'s own storage (`copyFrom` on `List` and
 `Table`). A runtime container is reallocated only when its capacity differs from `src`'s, so copying between the same two
-Worlds allocates nothing once their capacities match; containers inside optionals and unions are copied fresh each time.
+Worlds allocates nothing once their capacities match; an optional or union holding containers copies into what the
+destination holds while its presence or tag is the same, and is copied fresh when that changes.
 The live restart keeps its pre-tick World this way (docs/dev-loop.md).
 
-`RestoreOptions.lacking` says how a runtime-capacity container the image lacks (a field added since the save, an array
-element past the saved length, or a member `on_field_error = .default` reset) is filled from the World being restored:
-`.start_like` (default) starts it empty at that container's capacity; `.take` moves that container over, storage and rows,
-allocating nothing (the live restart, GKIT-D82: whatever the game's `start` gave it stays). Containers inside optionals and
-unions are not filled either way.
+`RestoreOptions.lacking` says how what the image lacks is filled from the World being restored over:
+
+- `.start_like` (default; exact, for a rewind or `snapshot load`): a runtime-capacity container the image lacks (a field
+  added since the save, an array element past the saved length, or a member `on_field_error = .default` reset) starts
+  empty at the live container's capacity; every other value the image lacks takes its default.
+- `.take` (the live restart, GKIT-D82 "start, then restore": the image overwrites only what it holds). A field or array
+  element the image lacks takes the live World's value: plain data, ids, `Rng`s and comptime-capacity containers by
+  bytes, runtime containers moved with their storage and rows. A runtime container the image holds but saved unstarted
+  (capacity 0) is the live one; one saved at a capacity below the live one is regrown to the live capacity, keeping the
+  saved rows. A member `.default` reset keeps the value its enclosing default gives it (above), except its runtime
+  containers, which are the live ones. Moves allocate nothing and come after every allocation, so a failed restore still
+  leaves the World whole.
+
+Containers inside optionals and unions are not paired either way, and neither are rows: a field added to a container's
+row type takes its default in every restored row.
 
 ## Memory report
 

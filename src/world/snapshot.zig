@@ -41,9 +41,9 @@ pub const RestoreOptions = struct {
     /// restore and names it (`report.failedPath()`); `.default` gives that field its default, lists it in `report.reset`
     /// and keeps the rest of the World (GKIT-D68, the live restart's mode). Damage (BadImage), the budget and OutOfMemory fail either way.
     on_field_error: OnFieldError = .fail,
-    /// How a runtime-capacity container the image lacks (a field added since the save, or one reset by `.default`) is
-    /// filled from the live World: `.start_like` starts it empty at the live container's capacity; `.take` moves the
-    /// live container over, storage and rows (the live restart, GKIT-D82: what the game's `start` gave it stays).
+    /// How what the image lacks is filled from the World restored over (`memory.Lacking`): `.start_like` (exact, for a
+    /// rewind or `snapshot load`) or `.take` (the live restart, GKIT-D82: whatever the image lacks or saved unstarted
+    /// keeps what the game's `start` made, and a container `start` sized larger than the saved one keeps that size).
     lacking: memory.Lacking = .start_like,
 };
 
@@ -215,10 +215,13 @@ pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, re
     // it is read; only those it lacks are then started like the live World's. So a restore holds at most the live
     // World plus the restored one, not a second copy at the live capacities.
     var ctx: codec.Ctx = .{ .gpa = gpa, .report = report, .budget = opts.max_container_bytes, .on_field_error = opts.on_field_error };
+    defer ctx.deinit();
     var wr: codec.Reader = .{ .data = sec.world_bytes };
     try codec.convertInto(World, root, &wr, &ctx, scratch, comptime registry.shortName(@typeName(World)));
     if (wr.remaining() != 0) return error.BadImage;
-    try memory.startLacking(gpa, root, scratch, world, opts.lacking);
+    switch (opts.lacking) {
+        inline else => |how| try memory.startLacking(gpa, root, scratch, world, how),
+    }
 
     memory.releaseRuntime(gpa, world);
     // A byte copy, not `world.* = scratch.*`: a Debug build copies an aggregate through a World-sized stack temporary.
