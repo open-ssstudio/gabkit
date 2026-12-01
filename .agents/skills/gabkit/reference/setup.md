@@ -106,7 +106,7 @@ The host package has these options; each defaults to on for Debug builds only (`
 `host.addGame` owns the host dependency's arguments: the dev profile is Debug with `agent-control` on, so every row
 below except `effekseer` is on there; the release profile (ReleaseSafe or ReleaseFast) has them all off. `GameOptions.host`
 changes them for both profiles, never a `-D` flag: `.host = .{ .effekseer = true, .profiler = true }`. Its fields are
-`effekseer` (default false), `profiler`, `check_revision`, `asset_hot_reload` and `ui_hot_reload` (`null`, the default,
+`effekseer` (default false), `profiler`, `capture`, `check_revision`, `asset_hot_reload` and `ui_hot_reload` (`null`, the default,
 keeps the profile's default); `agent-control` stays tied to the profile. Builds outside `addGame` (Android, tools) set
 them on their own `b.dependency` call in `build.zig`, never per command.
 
@@ -114,6 +114,7 @@ them on their own `b.dependency` call in `build.zig`, never per command.
 |---|---|
 | `agent-control` | `--gk-listen`, `gk-ctl`, dev tools (`gk_devtools`), live shaders (desktop only) |
 | `profiler` | `host.profiler` zones, overlay, hardware counters, `gk-ctl profile`, budgets; off, every call is a no-op |
+| `capture` | `--gk-capture`, `--gk-record`, the live `record` command and the `media_start` / `media_stop` steps; off, they exit 2 or fail the script load with `capture is not compiled into this build` (shots stay) |
 | `ui-hot-reload` | `host.ui_reload` |
 | `asset-hot-reload` | `host.asset_reload`, `gk-ctl push` |
 | `check-revision` | The drawer checks that a UI or sprite layer's revision advanced whenever its contents changed (fingerprints every layer each frame) |

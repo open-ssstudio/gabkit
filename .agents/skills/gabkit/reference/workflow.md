@@ -86,7 +86,8 @@ game --gk-script flows/shop.zon --gk-headless --gk-out artifacts/shots
 - Video and audio of a run: `.{ .media_start = .{ .dir = "clips/a" } }` ... `.media_stop` in a script, or `--gk-capture DIR`
   for the whole run, write `frame_000000.png`, ... (every drawn frame; `.every = N` keeps each Nth) and `audio.wav`
   (the mixer, mixed offline at the fixed step) under `--gk-out`. Same seed, same bytes. Start it before the sound starts;
-  the render plugin (or your `captureFrame` call) draws the images. Details: `docs/host.md` "Capture video and audio".
+  the render plugin (or your `captureFrame` call) draws the images. Capture and `--gk-record` are compiled by the `capture`
+  host option (Debug default, off in release; `.host = .{ .capture = true }` keeps it); without it they exit 2. Details: `docs/host.md` "Capture video and audio".
 - With the engine App, the `engine.ui` plugin registers attached screens with agent control and `engine.render`
   captures the frame. With host callbacks, register each screen (`ctx.agent.addScreen(null, &screen)`) and call
   `host.agent.captureFrame(ctx, &drawer, display)` after presenting. Give every node a script touches a stable name.

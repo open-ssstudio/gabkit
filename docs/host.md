@@ -326,8 +326,8 @@ An unknown `--gk-*` flag exits with code 2.
 | `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. Wins over `Config.fixed_step` and `Config.hz`. |
 | `--gk-seed <u64>` | Exposed as `ctx.agent_seed`; overrides the script's `.seed`. Decimal or `0x` hex. |
 | `--gk-window <W>x<H>` | Starting window size in points, replacing `Config.width` and `Config.height` for the first window; works with `--gk-headless`, so scripted shots and `gk-ctl shot` come out at that size. Decimal integers 64 to 16384 around a lowercase `x`; anything else exits 2. Android and iOS log a warning and ignore it (the window is the screen). Kept in release builds. See Shots for HiDPI. |
-| `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). |
-| `--gk-capture <dir>` | Write every drawn frame as a PNG and the mixer's output as a WAV into `<dir>` (relative to `--gk-out`) for the whole run, warm-up frame included. Implies a fixed step. See [Capture video and audio](#capture-video-and-audio). |
+| `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). Needs `-Dcapture` (on in Debug, off in release): without it the flag exits 2 with `capture is not compiled into this build; -Dcapture or HostOptions.capture`. |
+| `--gk-capture <dir>` | Write every drawn frame as a PNG and the mixer's output as a WAV into `<dir>` (relative to `--gk-out`) for the whole run, warm-up frame included. Implies a fixed step. Needs `-Dcapture` (on in Debug, off in release): without it the flag exits 2 with the same message as `--gk-record`. See [Capture video and audio](#capture-video-and-audio). |
 | `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
 | `--gk-listen[=port]` | Listen for `gk-ctl` on `127.0.0.1` (see [live control](#agent-control-live-gk-ctl)). |
 | `--tune-file PATH` | In a development build, use this file for startup overrides, hot reload and saving. See [Dev tools](devtools.md). |
@@ -497,6 +497,15 @@ it prints `gk: capture failed: ...`, stops the run and exits 2. Closing the file
 and a capture still open at the end of the run fails the exit code. The WAV header is patched every 120 frames, so a
 run that crashes mid-capture leaves a WAV that plays up to its last patch (the samples after it are in the file but
 past the size the header states).
+
+**Build profile.** Capture and recording are compiled by the `capture` build option (`-Dcapture=true/false`;
+`HostOptions.capture` in `addGame`): on in Debug, off in ReleaseSafe, ReleaseFast and ReleaseSmall, so `addGame`'s dev profile
+has them and the release profile does not unless the game sets `.host = .{ .capture = true }`. Off, none of the code is
+compiled (the `Media` and `Recorder` state is not even in `host.agent.Agent`), `--gk-capture` and `--gk-record` exit 2
+with `capture is not compiled into this build; -Dcapture or HostOptions.capture`, a script or live `gk-ctl run` with a
+`media_start` or `media_stop` step fails to load (`script <file> step <n>: media_start: capture is not compiled into this
+build; ...`), and the live `record` command fails with code `unsupported`. Scripts, shots, `--gk-window` and the rest of agent
+control do not depend on it. With it on, a script, `--gk-record` or `--gk-capture` still forces the fixed step as before.
 
 Live control (`gk-ctl run`) accepts the same steps when the game runs under a fixed step; without one `media_start` fails.
 A capture a live script started ends with that script (finished, failed or cancelled), so the game's audio and frame rate
@@ -668,6 +677,7 @@ gk-ctl quit
 |---|---|
 | `--gk-listen` / `--gk-listen=PORT` | Listen on `127.0.0.1` (port 0, the default, picks a free one). Off unless given. Works with or without `--gk-fixed-step`, `--gk-headless` and `--gk-script`; after a script ends the game stays up and `quit` ends it. |
 | `-Dagent-control=true/false` | Build option of `host/build.zig`. Default: **on for Debug only**; off for ReleaseSafe, ReleaseFast and ReleaseSmall, because games ship ReleaseSafe (Android included) and shipping builds must carry none of it. When off, `--gk-listen` exits 2 with a message and no live-control code or socket shim is compiled in. A ReleaseSafe development build, or an Android or iOS development build, passes `-Dagent-control=true` (a game that depends on the host passes it like any option). |
+| `-Dcapture=true/false` | Build option of `host/build.zig`. Default: **on for Debug only**. When off, `--gk-capture`, `--gk-record`, the live `record` command and the `media_start` / `media_stop` steps are not compiled and are refused (see [Capture video and audio](#capture-video-and-audio)); shots and the rest of agent control stay. A ReleaseSafe or ReleaseFast development build passes `-Dcapture=true`. |
 | `-Dprofiler=true/false` | Build option of `host/build.zig`. Default: **on for Debug only**. When off, the frame profiler compiles to nothing: no ring, no timers, no overlay quads; `gk-ctl profile` and budget `expect`s report that it is not compiled in. A ReleaseSafe or ReleaseFast development build passes `-Dprofiler=true`. See Frame profiler. |
 
 When listening starts the host writes `<out>/gk-ctl/<name>-<pid>.zon` (port, token, pid, name; `<out>` is `--gk-out`,

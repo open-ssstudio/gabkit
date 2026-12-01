@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Capture by build profile (GKIT-52)
+- Host build option `-Dcapture` (`HostOptions.capture`): `--gk-capture`, `--gk-record`, the live `record` command and the
+  `media_start` / `media_stop` steps are compiled in Debug only by default, like `-Dprofiler`; `addGame`'s dev profile has
+  them and the release profile does not unless `.host = .{ .capture = true }`. Off, the flags exit 2 with `capture is not
+  compiled into this build; -Dcapture or HostOptions.capture`, a script with a media step fails to load naming the step,
+  and `host.agent.Agent` carries no capture or recorder state. Shots, scripts and the rest of agent control are unchanged.
+
 ### Sprite writer (GKIT-43)
 - `gpu.writeSprites` and `gpu.writeSpritesSplit` write a `SpriteLayer`'s instances from columns of game data in one
   vectorised pass (docs/host.md "Writing instances in bulk", skill recipe 14). The horde demo's `build` uses them.

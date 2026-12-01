@@ -419,7 +419,8 @@ pub fn validate(script: Script) ?Problem {
                 else => null,
             },
             .capture => |request| captureProblem(request),
-            .media_start => |m| if (m.dir.len == 0 or m.dir.len > media.max_dir) "dir must be 1 to 900 bytes" else if (m.every == 0) "every must be at least 1" else if (!m.video and !m.audio) "set video or audio" else null,
+            .media_start => |m| if (!media.enabled) "media_start: " ++ media.off_message else if (m.dir.len == 0 or m.dir.len > media.max_dir) "dir must be 1 to 900 bytes" else if (m.every == 0) "every must be at least 1" else if (!m.video and !m.audio) "set video or audio" else null,
+            .media_stop => if (!media.enabled) "media_stop: " ++ media.off_message else null,
             .wait_until => |w| blk: {
                 const set = @as(u8, @intFromBool(w.visible != null)) + @intFromBool(w.hidden != null) +
                     @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null) + @intFromBool(w.world != null) + @intFromBool(w.query != null or w.query_cond != null);
@@ -537,6 +538,7 @@ test "capture steps parse count and spike requests" {
 }
 
 test "media steps parse and validate" {
+    if (comptime !media.enabled) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var diagnostics: std.zon.parse.Diagnostics = undefined;

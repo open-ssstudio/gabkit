@@ -2062,6 +2062,7 @@ test "a scripted key goes down with its scancode and up on the next frame" {
 }
 
 test "a recording stores the tracker's classification of real presses" {
+    if (comptime !agent.capture_on) return error.SkipZigTest;
     const Fake = struct {
         pub fn event(_: *@This(), _: *Context, _: Event) !void {}
         pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
