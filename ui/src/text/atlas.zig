@@ -29,6 +29,33 @@ pub const Key = packed struct(u96) {
 
 pub const Id = u32;
 
+/// A glyph rasterized ahead of its first use, on a worker thread. The engine thread copies it into a page.
+pub const Ready = struct {
+    /// `pending`: the worker did not produce it, so the atlas rasterizes it on the engine's own face.
+    state: enum { pending, bitmap, empty, failed } = .pending,
+    err: api.Error = error.FontLoad,
+    width: u32 = 0,
+    rows: u32 = 0,
+    left: i32 = 0,
+    top: i32 = 0,
+    gray_ok: bool = false,
+    /// `rows` rows of `width` bytes, top row first.
+    pixels: []const u8 = &.{},
+};
+
+/// The rasterized glyph `pin` places: from a face or from a `Ready` result.
+const Glyph = struct {
+    width: u32,
+    rows: u32,
+    left: i32,
+    top: i32,
+    gray_ok: bool,
+    buffer: ?[*]const u8,
+    stride: usize,
+    /// FreeType bitmaps with a negative pitch store the bottom row first.
+    flipped: bool,
+};
+
 const Rect = struct { x: u16, y: u16, w: u16, h: u16 };
 const Placement = struct { page: u16, bin: Rect };
 
@@ -119,18 +146,18 @@ const Page = struct {
         }
     }
 
-    fn write(page: *Page, edge: usize, bin: Rect, bitmap: c.FT_Bitmap) void {
+    fn write(page: *Page, edge: usize, bin: Rect, bitmap: Glyph) void {
         const pad = padding(page.mode);
-        const stride: usize = @intCast(@abs(bitmap.pitch));
+        const stride = bitmap.stride;
         const x = @as(usize, bin.x) * tile;
         const y = @as(usize, bin.y) * tile;
         const w = @as(usize, bin.w) * tile;
         const h = @as(usize, bin.h) * tile;
         for (y..y + h) |row| @memset(page.pixels[row * edge + x ..][0..w], 0);
         for (0..bitmap.rows) |row| {
-            const src = if (bitmap.pitch >= 0) row else bitmap.rows - row - 1;
+            const src = if (!bitmap.flipped) row else bitmap.rows - row - 1;
             const dst = (y + pad + row) * edge + x + pad;
-            @memcpy(page.pixels[dst..][0..bitmap.width], bitmap.buffer[src * stride ..][0..bitmap.width]);
+            @memcpy(page.pixels[dst..][0..bitmap.width], bitmap.buffer.?[src * stride ..][0..bitmap.width]);
         }
         page.dirty_top = @min(page.dirty_top, @as(u16, @intCast(y)));
         page.dirty_end = @max(page.dirty_end, @as(u16, @intCast(y + h)));
@@ -153,6 +180,8 @@ pub const Atlas = struct {
     evictions: usize = 0,
     over_budget: usize = 0,
     entry_limit: ?usize = null,
+    /// Glyphs rasterized ahead of this layout's emission; consumed by `pin`. Entries point into worker results.
+    ready: std.AutoHashMapUnmanaged(Key, *const Ready) = .empty,
 
     pub fn init(a: Allocator, config: Config) api.Error!Atlas {
         const count = @as(usize, config.sdf_pages) + config.bitmap_pages;
@@ -175,6 +204,29 @@ pub const Atlas = struct {
         atlas.entries.deinit(atlas.a);
         atlas.lookup.deinit(atlas.a);
         atlas.empty_glyphs.deinit(atlas.a);
+        atlas.ready.deinit(atlas.a);
+    }
+
+    /// True when `pin` would rasterize `key`: it is neither resident nor known to be empty.
+    pub fn missing(atlas: *const Atlas, key: Key) bool {
+        return !atlas.lookup.contains(key) and !atlas.empty_glyphs.contains(key);
+    }
+
+    /// The largest glyph edge a page of `mode` holds, or null when the atlas has no such page.
+    pub fn maxEdge(atlas: *const Atlas, mode: api.GlyphMode) ?u16 {
+        const pad = padding(mode);
+        if (atlas.size <= 2 * pad or (mode == .sdf and atlas.pages[0].mode != .sdf) or
+            (mode == .bitmap and atlas.pages[atlas.pages.len - 1].mode != .bitmap)) return null;
+        return atlas.size - 2 * pad;
+    }
+
+    /// Open the first page of `mode` now, so the first glyph does not allocate it.
+    pub fn openPage(atlas: *Atlas, mode: api.GlyphMode) api.Error!void {
+        for (atlas.pages) |*page| {
+            if (page.mode != mode) continue;
+            if (page.pixels.len == 0) try page.init(atlas.a, atlas.size);
+            return;
+        }
     }
 
     pub fn bytesUsed(atlas: *const Atlas) usize {
@@ -203,29 +255,98 @@ pub const Atlas = struct {
         atlas.entry_limit = @intCast(slots);
     }
 
-    pub fn pin(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
+    /// Pin a resident glyph, or return null when it is not resident (rasterize it with `pinMiss`).
+    pub fn pinHit(atlas: *Atlas, key: Key) ?Id {
         atlas.tick += 1;
-        if (atlas.lookup.get(key)) |id| {
-            const entry = &atlas.entries.items[id];
-            entry.refs += 1;
-            entry.last_used = atlas.tick;
-            return id;
-        }
+        const id = atlas.lookup.get(key) orelse return null;
+        const entry = &atlas.entries.items[id];
+        entry.refs += 1;
+        entry.last_used = atlas.tick;
+        return id;
+    }
+
+    pub fn pin(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
+        return atlas.pinHit(key) orelse atlas.pinMiss(key, face);
+    }
+
+    /// Rasterize a glyph that `pinHit` did not find: from `ready` when a worker produced it, else on `face`.
+    pub fn pinMiss(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
         if (atlas.empty_glyphs.contains(key)) return null;
+        if (atlas.ready.get(key)) |ready| {
+            if (try atlas.fromReady(key, ready)) |found| return atlas.placeGlyph(key, found);
+            if (ready.state != .pending) return null;
+        }
+        return atlas.rasterOnFace(key, face);
+    }
+
+    /// Insert a worker's result as an unpinned resident glyph (prewarm). A pending result is rasterized on `face`.
+    pub fn insertReady(atlas: *Atlas, key: Key, ready: *const Ready, face: *font.Face) api.Error!void {
+        atlas.tick += 1;
+        if (atlas.lookup.contains(key) or atlas.empty_glyphs.contains(key)) return;
+        const id = blk: {
+            if (try atlas.fromReady(key, ready)) |found| break :blk try atlas.placeGlyph(key, found);
+            if (ready.state != .pending) return;
+            break :blk try atlas.rasterOnFace(key, face);
+        };
+        if (id) |pinned| atlas.release(pinned);
+    }
+
+    fn rasterOnFace(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
         const mode: api.GlyphMode = @fromBackingInt(@intCast(key.mode));
-        const pad = padding(mode);
-        if (atlas.size <= 2 * pad or (mode == .sdf and atlas.pages[0].mode != .sdf) or
-            (mode == .bitmap and atlas.pages[atlas.pages.len - 1].mode != .bitmap)) return error.OutOfMemory;
-        const slot = face.raster(key.glyph, key.size, mode, key.embolden, atlas.size - 2 * pad) catch |err| switch (err) {
+        const max_edge = atlas.maxEdge(mode) orelse return error.OutOfMemory;
+        const slot = face.raster(key.glyph, key.size, mode, key.embolden, max_edge) catch |err| switch (err) {
             error.FontLoad => return atlas.rememberEmpty(key),
             else => return err,
         };
         const bitmap = slot.bitmap;
+        return atlas.placeGlyph(key, .{
+            .width = bitmap.width,
+            .rows = bitmap.rows,
+            .left = slot.bitmap_left,
+            .top = slot.bitmap_top,
+            .gray_ok = bitmap.pixel_mode == c.FT_PIXEL_MODE_GRAY and bitmap.num_grays == if (mode == .sdf) @as(c_ushort, 255) else 256,
+            .buffer = bitmap.buffer,
+            .stride = @abs(bitmap.pitch),
+            .flipped = bitmap.pitch < 0,
+        });
+    }
+
+    /// The glyph for a finished worker result. Null for a pending result, and for a failed or empty one
+    /// that the caller turns into a remembered empty glyph or an error.
+    fn fromReady(atlas: *Atlas, key: Key, ready: *const Ready) api.Error!?Glyph {
+        switch (ready.state) {
+            .pending => return null,
+            .empty => {
+                _ = try atlas.rememberEmpty(key);
+                return null;
+            },
+            .failed => {
+                if (ready.err == error.FontLoad) {
+                    _ = try atlas.rememberEmpty(key);
+                    return null;
+                }
+                return ready.err;
+            },
+            .bitmap => return .{
+                .width = ready.width,
+                .rows = ready.rows,
+                .left = ready.left,
+                .top = ready.top,
+                .gray_ok = ready.gray_ok,
+                .buffer = ready.pixels.ptr,
+                .stride = ready.width,
+                .flipped = false,
+            },
+        }
+    }
+
+    fn placeGlyph(atlas: *Atlas, key: Key, bitmap: Glyph) api.Error!?Id {
+        const mode: api.GlyphMode = @fromBackingInt(@intCast(key.mode));
+        const pad = padding(mode);
         if (bitmap.width == 0 or bitmap.rows == 0 or bitmap.buffer == null) return atlas.rememberEmpty(key);
         if (@as(u64, bitmap.width) + @as(u32, 2) * pad > atlas.size or @as(u64, bitmap.rows) + @as(u32, 2) * pad > atlas.size)
             return error.OutOfMemory;
-        if (bitmap.pixel_mode != c.FT_PIXEL_MODE_GRAY or bitmap.num_grays != if (mode == .sdf) @as(c_ushort, 255) else 256)
-            return atlas.rememberEmpty(key);
+        if (!bitmap.gray_ok) return atlas.rememberEmpty(key);
         const w: u16 = @intCast(std.math.divCeil(u32, bitmap.width + 2 * pad, tile) catch unreachable);
         const h: u16 = @intCast(std.math.divCeil(u32, bitmap.rows + 2 * pad, tile) catch unreachable);
         const at_budget = if (atlas.entry_limit) |limit| atlas.lookup.count() >= limit else false;
@@ -261,8 +382,8 @@ pub const Atlas = struct {
             .bin = placement.bin,
             .w = @intCast(bitmap.width),
             .h = @intCast(bitmap.rows),
-            .left = slot.bitmap_left,
-            .top = slot.bitmap_top,
+            .left = bitmap.left,
+            .top = bitmap.top,
         };
         atlas.lookup.putAssumeCapacityNoClobber(key, id);
         if (grow_past_budget) atlas.over_budget += 1;

@@ -14,10 +14,11 @@ const usage =
     \\  tap PATH|X Y        long-press PATH|X Y [--frames N]       drag FROM TO [--frames N]   (a point is X,Y)
     \\  hover PATH|X Y      wheel PATH|X,Y DX DY   (DX DY are Event.wheel's values; the game must set hover_and_wheel)
     \\  key NAME [--shift] [--ctrl] [--alt]    key-raw CODE [--mod M]    text WORDS...
+    \\       NAME: left right home end backspace delete enter escape (editing keys), or up down pageup pagedown insert tab space f1..f24 (raw keys)
     \\  wait-frames N | wait-seconds S | wait-until visible|hidden|exists PATH [--timeout-frames N]
     \\  wait-until text PATH EQUALS | expect visible|not-visible|exists PATH | expect text PATH EQUALS
     \\  wait-until|expect world WORLD_PATH [OP VALUE] [--timeout-frames N]    a World field: wait-until world battle.wave '>=' 3; a bare bool: expect world units#3.flags.burning
-    \\  wait-until|expect query NAME [--timeout-frames N]                    a named World condition the game registered (engine.worldQuery)
+    \\  wait-until|expect query NAME [ARG] [--timeout-frames N]             a named World condition the game registered (engine.worldQuery); ARG is an enum name, number or bool for a query that takes one
     \\  world get PATH | set PATH VALUE | find TABLE [where] CONDS... | spawn TABLE [JSON] | despawn PATH | count PATH | list [PATH] [--offset N] [--limit N]
     \\  world snapshot save|load NAME | hash       the World by path (battle.wave, units#12.hp); writes land at a frame boundary
     \\  expect METRIC OP VALUE [--frames N] [--agg avg|max|p95|last]   a performance budget: expect frame_ms '<' 16.6, expect draws '<=' 100
@@ -289,6 +290,34 @@ fn count(comptime T: type, s: []const u8) !T {
     return std.fmt.parseInt(T, s, 10) catch error.Usage;
 }
 
+/// SDL keycodes (`SDLK_*`) for the keys `key NAME` sends as raw key events: the ones `app.Key` has no name for, which the
+/// host delivers as editing keys. F1 to F12 and F13 to F24 are `f1` ... `f24`, in any case.
+const raw_keys = [_]struct { name: []const u8, code: u32 }{
+    .{ .name = "up", .code = 0x40000052 },
+    .{ .name = "down", .code = 0x40000051 },
+    .{ .name = "pageup", .code = 0x4000004b },
+    .{ .name = "pagedown", .code = 0x4000004e },
+    .{ .name = "insert", .code = 0x40000049 },
+    .{ .name = "tab", .code = 0x09 },
+    .{ .name = "space", .code = 0x20 },
+};
+
+fn rawKeyCode(name: []const u8) ?u32 {
+    if (name.len >= 2 and (name[0] == 'f' or name[0] == 'F')) fkey: {
+        const n = std.fmt.parseInt(u8, name[1..], 10) catch break :fkey;
+        if (n >= 1 and n <= 12) return @as(u32, 0x4000003a) + (n - 1);
+        if (n >= 13 and n <= 24) return @as(u32, 0x40000068) + (n - 13);
+    }
+    for (raw_keys) |k| if (std.ascii.eqlIgnoreCase(k.name, name)) return k.code;
+    return null;
+}
+
+/// The key name of a `key` command: its one argument that is not a flag.
+fn keyArg(argv: []const []const u8) ?[]const u8 {
+    for (argv) |arg| if (!std.mem.startsWith(u8, arg, "--")) return arg;
+    return null;
+}
+
 /// A node path, or two numbers as `X,Y`.
 fn writeTarget(w: *Io.Writer, a: []const u8, b: ?[]const u8) !void {
     if (b) |y| {
@@ -334,7 +363,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try w.writeAll(argv[0]);
         return;
     }
-    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw")) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else if (eql(u8, name, "world")) "call" else if (eql(u8, name, "zones") or eql(u8, name, "spikes") or eql(u8, name, "capture") or eql(u8, name, "capture-spike")) "profile" else name;
+    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw") or (eql(u8, name, "key") and rawKeyCode(keyArg(argv) orelse "") != null)) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else if (eql(u8, name, "world")) "call" else if (eql(u8, name, "zones") or eql(u8, name, "spikes") or eql(u8, name, "capture") or eql(u8, name, "capture-spike")) "profile" else name;
     try w.print("{{\"cmd\":\"{s}\"", .{cmd});
     if (eql(u8, name, "tap") or eql(u8, name, "long-press")) {
         const frames = try a.option("--frames");
@@ -371,11 +400,18 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         const alt = a.flag("--alt");
         const r = a.rest();
         if (r.len != 1) return error.Usage;
-        try w.writeAll(",\"key\":");
-        try jsonString(w, r[0]);
-        if (shift) try w.writeAll(",\"shift\":true");
-        if (ctrl) try w.writeAll(",\"ctrl\":true");
-        if (alt) try w.writeAll(",\"alt\":true");
+        if (rawKeyCode(r[0])) |code| {
+            // SDL_KMOD_LSHIFT, SDL_KMOD_LCTRL, SDL_KMOD_LALT.
+            const mod: u16 = (if (shift) @as(u16, 0x0001) else 0) | (if (ctrl) @as(u16, 0x0040) else 0) | (if (alt) @as(u16, 0x0100) else 0);
+            try w.print(",\"code\":{d}", .{code});
+            if (mod != 0) try w.print(",\"mod\":{d}", .{mod});
+        } else {
+            try w.writeAll(",\"key\":");
+            try jsonString(w, r[0]);
+            if (shift) try w.writeAll(",\"shift\":true");
+            if (ctrl) try w.writeAll(",\"ctrl\":true");
+            if (alt) try w.writeAll(",\"alt\":true");
+        }
     } else if (eql(u8, name, "key-raw")) {
         const mod = try a.option("--mod");
         const r = a.rest();
@@ -487,9 +523,13 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
                 try conditionJson(w, r[3]);
             }
         } else if (eql(u8, r[0], "query")) {
-            if (r.len != 2) return error.Usage;
+            if (r.len != 2 and r.len != 3) return error.Usage;
             try w.writeAll(",\"query\":");
             try jsonString(w, r[1]);
+            if (r.len == 3) {
+                try w.writeAll(",\"arg\":");
+                try conditionJson(w, r[2]);
+            }
         } else {
             const kind = if (eql(u8, r[0], "not-visible")) "not_visible" else if (eql(u8, r[0], "text")) "text_equals" else r[0];
             if (!eql(u8, kind, "visible") and !eql(u8, kind, "hidden") and !eql(u8, kind, "exists") and !eql(u8, kind, "not_visible") and !eql(u8, kind, "text_equals")) return error.Usage;
@@ -971,6 +1011,35 @@ test "failure replies have one shape" {
     for (std.enums.values(wire.Code)) |code| try std.testing.expect(code.hint().len != 0);
 }
 
+test "key names: editing keys stay keys, F-keys and the rest become raw SDL keycodes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var save_to: ?[]const u8 = null;
+    var wait: Wait = .{};
+    const cases = [_]struct { args: []const []const u8, want: []const u8 }{
+        .{ .args = &.{"escape"}, .want = "{\"cmd\":\"key\",\"key\":\"escape\"}" },
+        .{ .args = &.{ "left", "--shift" }, .want = "{\"cmd\":\"key\",\"key\":\"left\",\"shift\":true}" },
+        .{ .args = &.{"F1"}, .want = "{\"cmd\":\"key_raw\",\"code\":1073741882}" },
+        .{ .args = &.{"f12"}, .want = "{\"cmd\":\"key_raw\",\"code\":1073741893}" },
+        .{ .args = &.{"F13"}, .want = "{\"cmd\":\"key_raw\",\"code\":1073741928}" },
+        .{ .args = &.{ "--ctrl", "F5", "--shift" }, .want = "{\"cmd\":\"key_raw\",\"code\":1073741886,\"mod\":65}" },
+        .{ .args = &.{"Up"}, .want = "{\"cmd\":\"key_raw\",\"code\":1073741906}" },
+        .{ .args = &.{"down"}, .want = "{\"cmd\":\"key_raw\",\"code\":1073741905}" },
+        .{ .args = &.{ "tab", "--alt" }, .want = "{\"cmd\":\"key_raw\",\"code\":9,\"mod\":256}" },
+        .{ .args = &.{"space"}, .want = "{\"cmd\":\"key_raw\",\"code\":32}" },
+        .{ .args = &.{"pagedown"}, .want = "{\"cmd\":\"key_raw\",\"code\":1073741902}" },
+    };
+    for (cases) |c| {
+        var request: Io.Writer.Allocating = .init(allocator);
+        try buildRequest(allocator, io, "key", c.args, &request.writer, &save_to, &wait);
+        try std.testing.expectEqualStrings(c.want, request.written());
+    }
+    // Not a key: F0, F25, F1x, and a bare "f".
+    for ([_][]const u8{ "f0", "f25", "f1x", "f" }) |name| try std.testing.expect(rawKeyCode(name) == null);
+}
+
 test "set translates to the registered tune command" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1004,6 +1073,9 @@ test "world commands become world.* calls and World conditions" {
         .{ .name = "expect", .args = &.{ "world", "units#3.team", "==", "dogs" }, .want = "{\"cmd\":\"expect\",\"world\":\"units#3.team\",\"op\":\"==\",\"value\":\"dogs\"}" },
         .{ .name = "expect", .args = &.{ "query", "boss_alive" }, .want = "{\"cmd\":\"expect\",\"query\":\"boss_alive\"}" },
         .{ .name = "wait-until", .args = &.{ "query", "boss_alive" }, .want = "{\"cmd\":\"wait_until\",\"query\":\"boss_alive\"}" },
+        .{ .name = "expect", .args = &.{ "query", "rune_ready", "fire" }, .want = "{\"cmd\":\"expect\",\"query\":\"rune_ready\",\"arg\":\"fire\"}" },
+        .{ .name = "wait-until", .args = &.{ "query", "wave_at_least", "3", "--timeout-frames", "60" }, .want = "{\"cmd\":\"wait_until\",\"query\":\"wave_at_least\",\"arg\":3,\"timeout_frames\":60}" },
+        .{ .name = "expect", .args = &.{ "query", "armed", "true" }, .want = "{\"cmd\":\"expect\",\"query\":\"armed\",\"arg\":true}" },
     };
     for (cases) |c| {
         var request: Io.Writer.Allocating = .init(allocator);

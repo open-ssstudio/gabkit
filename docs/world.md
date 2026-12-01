@@ -20,7 +20,7 @@ const World = struct {
 ```
 
 Allowed field types: integers of 1 to 64 bits, floats, bool, enums (non-exhaustive ones too, such as a typed id
-`enum(u16) { _ }`), `@Vector`, arrays, optionals, structs, tagged
+`enum(u16) { _ }`), `@Vector`, arrays, optionals, structs (a `packed struct` with integer, enum or nested packed fields too: paths read it and `set` writes one field through a copy of the packed value, so its neighbours stay), tagged
 unions (a variant may be `void`; the tag enum must be exhaustive), `FixedString(n)`, packed-struct flags, table `Id`s, `gk.Rng` (its default is a valid
 unseeded state), and containers (`Table`, `List`) anywhere above a row.
 A table or list row may not hold a container; slices and pointers are rejected. Validation runs at comptime and names
@@ -205,7 +205,9 @@ boss.hp                an optional is transparent; a null one is "absent"
 
 Engine games get these over live control (`gk-ctl world get|set|find|spawn|despawn|count|list|snapshot|hash`), in scripts
 (`wait_until` and `expect` with `.world` or `.query`) and in the dev overlay (docs/devtools.md). Register a named
-condition with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)` and use it as `.query = "boss_alive"`.
+condition with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)` and use it as `.query = "boss_alive"`. A query
+that takes an argument is `fn (*const World, Arg) bool` (`Arg`: an enum, an integer, a bool or `[]const u8`) and is called
+`.query = .{ .name = "rune_ready", .arg = .fire }` or `gk-ctl expect query rune_ready fire`.
 
 ## Headless App
 

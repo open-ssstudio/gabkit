@@ -1,0 +1,13 @@
+// Drives host/example/agent.zig with a capture: three frames of video and audio around a tap and a beep.
+// `zig build test-agent` runs it twice and compares every file.
+.{
+    .seed = 7,
+    .steps = .{
+        .{ .media_start = .{ .dir = "clip" } },
+        .{ .call = .{ .name = "beep" } },
+        .{ .tap = .{ .path = "Button" } },
+        .{ .wait_frames = 3 },
+        .media_stop,
+        .quit,
+    },
+}
