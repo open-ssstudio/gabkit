@@ -41,7 +41,7 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
 - Text goes through styles (font chain, size, SDF or bitmap, effects): `engine.addStyle(.{ .name, .fonts, .size })`.
   The style names in `.ui.zon` must exist.
 - Frame order: layout, glyphs, take uploads, draw. `collectPaint` and `gpu.Frame.text = .capture(engine)` do it for you.
-  Prewarm a screen's strings before it opens.
+  Prewarm a screen's strings before it opens, or the language's character set at load ([recipe 13](recipes.md)).
 - Rich text: strict TMP-style tags; `\<` and `\{` escape. Translated strings are checked against the source string's
   tags at bake and loc import.
 - No emoji or colour fonts. Strings come from `gk_loc` ([services.md](services.md)), never literals in rules.

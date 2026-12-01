@@ -40,6 +40,16 @@ positive insets. The UI runtime applies the negative part for an overflowing wra
 
 `prewarmAt` shapes and rasterizes a batch using the screen’s language, bitmap zoom, wrap width and line cap. It continues after individual `OutOfMemory` failures and returns the number of strings that failed. `prewarm` uses default requests and reports `OutOfMemory` if any strings failed. Prewarming releases its own pins after each string, so a batch can exceed the atlas budget and leave the most recently used glyphs resident. Apply `takeUploads` before opening the screen.
 
+`prewarmSet` warms a character set rather than strings: `PrewarmSet{ .styles, .scripts, .glyphs, .lang, .scale }` takes
+styles (empty = all), script presets (`latin`, `vietnamese`, `cyrillic`, `greek`, `kana`), the distinct characters of a UTF-8
+`glyphs` string, a language tag and the bitmap scale. Glyphs missing from the atlas are rasterized on worker threads
+(`Options.raster_threads`; null = up to three, 0 = engine thread only). `prewarmSet` returns when they are resident;
+`prewarmStart` returns after loading the fonts and opening the atlas page, and `prewarmPoll(max_glyphs)` then advances one
+bounded step per call (analyze, wait for the workers, or insert at most `max_glyphs` glyphs) until it returns `.done`.
+`prewarmFinish` waits for the warm in flight. The engine stays single-threaded for callers: use it from one thread and do not
+move it while a warm runs. When the atlas has no room for a glyph, that glyph is skipped. A layout's own missing glyphs are
+batched the same way on its first miss, except reserved layouts, which rasterize inline to keep their zero-allocation promise.
+
 ### Reserving capacity for changing strings
 
 Call `Engine.reserveText` during setup after registering the styles the engine will use. For example, an

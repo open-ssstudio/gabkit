@@ -453,6 +453,22 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Pre-warming:** at language load, a game's string table is shaped once, so the first time a CJK screen opens
   rasterizes nothing while the pre-warmed glyphs remain in the atlas. Match the screen’s language, width and line cap
   when pre-warming ellipsized text.
+- **Cold glyphs and `prewarmSet`:** a cold layout costs its missing glyphs, about 0.7 ms each (FreeType's
+  bitmap-to-SDF, 98% of the time; font loading is not the cost). The engine rasterizes a layout's missing glyphs on up
+  to three short-lived worker threads, each with a private FreeType library over the same read-only font bytes, so the
+  pixels are bit-identical to the single-thread result; the engine thread copies them into the atlas. The first
+  miss of a layout starts the batch, so a warm layout pays nothing. Reserved layouts (`use_reserved_layout`,
+  `reserve_layout`) keep their zero-allocation promise and rasterize inline. `Options.raster_threads` sets the worker
+  count (null = up to three, 0 = none). For a load screen or a locale change, warm the character set instead:
+  `engine.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = string_table_chars, .lang = "ja" })` blocks until resident
+  (workers run beside the caller); `prewarmStart` plus `prewarmPoll(64)` once per frame does it without stalling the
+  frame (each poll is bounded); `prewarmFinish` waits for one in flight. Apply `takeUploads` before drawing. Measured
+  (`zig build text-bench`, ReleaseFast, bench lock): cold Japanese paragraph (41 new glyphs, plain) 30.0 ms
+  before, 9.3 ms after (rich 33.9 ms before, 10.7 ms after; 30.0 ms with `raster_threads = 0`); prewarming Latin plus a
+  728-glyph Japanese set blocks for 65 ms (the same set takes about 0.5 s on one thread), after which the paragraph's
+  first layout takes 56 us and 3.5 KB of Zig allocation; the async form costs 0.6 ms to start and at most 0.8 ms per
+  64-glyph poll; the warm 200-string screen stays at 0 bytes and about 650 us. The 2.3 MB the first layout allocates is
+  the atlas page (2 MB, once per engine) and scratch, not per-layout garbage.
 - **Changing labels:** reserve the [shared text engine](text.md#reserving-capacity-for-changing-strings) once at
   boot. After expanding any runtime items with `Tree.reserve` and adding them, call
   `node.reserveText(storage_bytes, argument_bytes)` on each changing label. Budget
