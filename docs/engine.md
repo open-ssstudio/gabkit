@@ -84,7 +84,8 @@ pub fn plugins(app: *engine.App) !void {
 A plugin struct has an optional `pub const name` (zone and log name; default `@typeName`), an optional
 `pub const State` and optional hooks. State is created with `.{}`, so every field needs a default; it lives in memory
 the App owns and is freed after the plugin's `deinit`. Without a `State`, hooks drop their first parameter.
-`pub const transient = true` marks state that `start` rebuilds (recorded for restore and reload, E3).
+`pub const transient = true` marks state that `start` rebuilds. Plugin state is never in a World image: after a live
+restart (below) every plugin's `start` and `ready` run again on the restored World.
 
 | Hook | Signature (with State) | When |
 |---|---|---|
@@ -204,9 +205,22 @@ the World until `resume` runs that tick again, so plugins before the failing hoo
 answers and includes those partial effects. It is how `host/example/engine/game.zig` tests;
 `src/engine/headless_test.zig` reaches the loop for lifecycle, failure and frame tests.
 
+## Live restart
+
+Under `zig build dev` a game on this App restarts into a new build with its World (docs/dev-loop.md "Live restart with
+state"; `host/src/engine/live.zig`): in a desktop build with agent control the Loop announces itself to the watcher, polls
+the status file at the host's frame boundary (`boundary`, an optional `host.app.Callbacks` hook the host calls before
+anything else in a frame, even while minimized), and when asked writes `writeSnapshotAllocWith` plus a `gk.live` state (the
+window rectangle and the game's name) and stops with exit code 76. `--gk-restore IMAGE` makes `start` restore that image with
+`on_field_error = .default` in place of the game's `start`, between the plugins' `start` and `ready` hooks, at the image's
+tick and seed. The game's `start` therefore does not run after a restart: register agent queries, tunables and UI from a
+plugin. The fields the restore reset are logged, put in the dev console and shown on the overlay for 10 s. F5 or `gk-ctl
+fresh` (`engine.fresh`) asks the watcher for a fresh World. While a tick failure is held under live control, the restart
+image is the World before that tick (GKIT-D69), not the partial one `writeSnapshotAlloc` refuses to write.
+
 ## Not yet
 
-- Live restart and plugin-state snapshots (E3), registry hooks and agent paths over the World.
+- Plugin-state snapshots, registry hooks and agent paths over the World.
 - E2b: porting the examples and horde, deleting `Callbacks(Game)`, moving the hidden globals (drawer guard flags,
   profiler `global`, assets root, crash state) into plugin state.
 - The failure line is drawn by the profiler overlay path (profiler builds); the dev tools console drawer takes it over

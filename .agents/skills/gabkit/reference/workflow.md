@@ -45,11 +45,17 @@ zig build dev                         # background; or: zig build dev -- -- --gk
 - Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from an empty dev cache when
   an incremental build looks wrong. One watcher per build root; a second exits. Stop it by PID when you finish.
 - `.gk-dev/status.zon` holds `.build`, `.ok`, `.errors` (`.file`, `.line`, `.column`, `.message`), `.bin`,
-  `.finished`, `.started` (wall-clock ns) and `.building`.
+  `.finished`, `.started` (wall-clock ns), `.restart` and `.building`.
 - The watcher starts the game with `GK_DEV_STATUS` set to that file. A dev-profile game shows `build N running`, `build N
   ok` or `build N failed: file:line: message` in the dev toolbar's build slot, and logs results under the console
   category `build`; outside the watcher it shows `no dev build`.
 - Runtime files (saves, logs) go under `SDL_GetPrefPath` or `.gk-dev/data`, never beside the dev binary (`game.dev_bin`).
+- **Live restart with state** (engine games, `dev-loop.md` "Live restart with state"): a rebuild restarts the game at the
+  same tick with its World migrated to the new type; the watcher passes `--gk-restore .gk-dev/restart/NAME.gkimg`. The
+  log lists every field the restore reset (`live restore: PATH reset to its default`), added, dropped or converted; the
+  overlay shows the resets. The game's `start` does not run after a restore, so register queries, tunables and UI from a
+  plugin. `gk-ctl fresh` (or F5 in the game) starts a fresh World. After a crash the next start repeats the same image; a
+  held tick failure restarts from the World before that tick. gk-ctl re-attaches by itself (new discovery file).
 
 Without `addGame` (Android, older games), build with the game's own steps and read the summary. Use the settings in
 `build.zig`; never add `-Doptimize` or feature flags per command. Run heavy builds through the machine's build gate if

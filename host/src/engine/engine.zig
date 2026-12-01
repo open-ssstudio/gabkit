@@ -22,6 +22,8 @@ pub const args = app_mod.args;
 pub const quit = app_mod.quit;
 /// gk_world: `Table`, `List`, the registry, snapshot and the headless App the Loop runs on.
 pub const world = @import("gk_world");
+/// Live restart with state under `zig build dev` (docs/dev-loop.md "Live restart with state"); desktop dev builds.
+pub const live = @import("live.zig");
 pub const Hook = app_mod.Hook;
 pub const Failure = app_mod.Failure;
 pub const StateOf = app_mod.StateOf;
@@ -136,4 +138,5 @@ pub fn headless(comptime Game: type, gpa: std.mem.Allocator, options: HeadlessOp
 test {
     _ = app_mod;
     _ = @import("headless_test.zig");
+    _ = live;
 }

@@ -23,6 +23,7 @@ const usage =
     \\  zones | spikes | capture N [--out FILE] | capture spike --ms T [--before K] [--out FILE]
     \\  query PATH | tree [PATH] [--depth N] | get NAME | set PATH VALUE | call NAME [ARGS...] | call NAME --json '{...}' | log WORDS... | logs [N]
     \\  step N | speed X | record start PATH | record stop | run FLOW.zon
+    \\  fresh               under `zig build dev`: the game starts again with a fresh World (live restart)
     \\  shot [FILE]         saves the PNG to FILE (here); --remote PATH has the game write it instead
     \\  raw '{JSON}'        wait-ready [--timeout SECONDS]
     \\  push PACK [--name FILE]   uploads a baked asset pack in chunks; the game (built with -Dasset-hot-reload) reloads what changed
@@ -222,6 +223,11 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         if (argv.len < 2 or argv[0].len == 0 or std.mem.indexOfAny(u8, argv[0], " \t\r\n") != null)
             return error.Usage;
         var args: [3][]const u8 = .{ "tune.set", argv[0], try joinWords(arena, argv[1..]) };
+        return buildRequest(arena, io, "call", &args, w, save_to, wait);
+    }
+    if (std.mem.eql(u8, name, "fresh")) {
+        if (argv.len != 0) return error.Usage;
+        var args: [1][]const u8 = .{"engine.fresh"};
         return buildRequest(arena, io, "call", &args, w, save_to, wait);
     }
     var a = try Args.init(arena, argv);
@@ -857,4 +863,16 @@ test "set translates to the registered tune command" {
     var wait: Wait = .{};
     try buildRequest(arena.allocator(), std.testing.io, "set", &.{ "fog.density", "0.6" }, &request, &destination, &wait);
     try std.testing.expectEqualStrings("{\"cmd\":\"call\",\"name\":\"tune.set\",\"args\":\"fog.density 0.6\"}", request.buffered());
+}
+
+test "fresh is the engine's fresh command" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buffer: [256]u8 = undefined;
+    var request: Io.Writer = .fixed(&buffer);
+    var destination: ?[]const u8 = null;
+    var wait: Wait = .{};
+    try buildRequest(arena.allocator(), std.testing.io, "fresh", &.{}, &request, &destination, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"call\",\"name\":\"engine.fresh\"}", request.buffered());
+    try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "fresh", &.{"x"}, &request, &destination, &wait));
 }
