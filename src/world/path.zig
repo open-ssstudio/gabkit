@@ -197,6 +197,7 @@ pub fn validate(text: []const u8, d: *Diag) Error!void {
 /// A row with its declared defaults; a field with none is zero (an enum: its first variant).
 fn defaultRow(comptime T: type) T {
     @setEvalBranchQuota(1_000_000);
+    if (comptime @typeInfo(T) != .@"struct") return @import("codec.zig").defaultOf(T); // a union row: its first variant
     // `T{}` when every field has a default (the usual row); else the field-by-field fallback below.
     const all_default = comptime blk: {
         for (@typeInfo(T).@"struct".field_types, @typeInfo(T).@"struct".field_attrs) |FT, attr| {
@@ -402,7 +403,16 @@ fn walk(comptime T: type, ptr: anytype, it_in: Path, v: anytype, d: *Diag) Error
             };
             inline for (s.field_names, s.field_types, s.field_attrs) |fname, FT, attr| {
                 if (comptime attr.@"comptime") continue;
-                if (std.mem.eql(u8, fname, name)) return walk(FT, &@field(ptr.*, fname), it, v, d);
+                if (std.mem.eql(u8, fname, name)) {
+                    // A pointer into a packed field is not allowed: walk a copy and write it back.
+                    if (comptime s.layout == .@"packed") {
+                        var local: FT = @field(ptr.*, fname);
+                        try walk(FT, &local, it, v, d);
+                        if (comptime writesOf(V)) @field(ptr.*, fname) = local;
+                        return;
+                    }
+                    return walk(FT, &@field(ptr.*, fname), it, v, d);
+                }
             }
             return d.fail(error.BadPath, "{s} has no field \"{s}\" (fields: {s})", .{ if (here.len == 0) "the World" else here, name, namesOf(T) });
         },
@@ -516,7 +526,10 @@ fn writeValue(comptime T: type, v: *const T, w: *Writer, bare: bool) Writer.Erro
                     if (!first) try w.writeByte(',');
                     first = false;
                     try w.print("\"{s}\":", .{fname});
-                    try writeValue(FT, &@field(v.*, fname), w, bare);
+                    if (comptime s.layout == .@"packed") {
+                        const local: FT = @field(v.*, fname);
+                        try writeValue(FT, &local, w, bare);
+                    } else try writeValue(FT, &@field(v.*, fname), w, bare);
                 }
                 try w.writeByte('}');
             }
@@ -1216,7 +1229,12 @@ const ListV = struct {
                 var i: u32 = 0;
                 inline for (s.field_names, s.field_types, s.field_attrs) |fname, FT, attr| {
                     if (comptime attr.@"comptime") continue;
-                    if (i >= l.offset and l.room()) l.fill("." ++ fname, FT, &@field(ptr.*, fname));
+                    if (i >= l.offset and l.room()) {
+                        if (comptime s.layout == .@"packed") {
+                            const local: FT = @field(ptr.*, fname);
+                            l.fill("." ++ fname, FT, &local);
+                        } else l.fill("." ++ fname, FT, &@field(ptr.*, fname));
+                    }
                     i += 1;
                 }
                 l.result.total = i;

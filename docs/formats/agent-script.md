@@ -24,7 +24,7 @@ script that uses it, with a line and column); changing the meaning of an existin
 Parsing is strict: an unknown field or step kind is an error with its line and column. Load-time validation then
 rejects, naming the step (counted from 1): a target with both or neither of `path` and `x`/`y`, `frames = 0`,
 `text` over 1023 bytes, `wait_seconds` that is negative, not finite or over 65535, a `wait_until` that does not
-set exactly one condition, `alt` on `select_all`, `copy`, `paste` or `cut`, and invalid capture requests. Captures need
+set exactly one condition, a `media_start` with an empty or over-900-byte `dir`, `every = 0`, or neither `video` nor `audio`, `alt` on `select_all`, `copy`, `paste` or `cut`, and invalid capture requests. Captures need
 the profiler (`-Dprofiler`, on in Debug): frame captures take 1 to 4096 frames; spike captures need a positive finite
 `ms` threshold and `before` at most 240 (default 60).
 
@@ -44,10 +44,12 @@ A tagged union, written `.{ .kind = payload }` (`.quit` has no payload).
 | `key` | `{ key: Key, shift: bool = false, ctrl: bool = false, alt: bool = false }`; `Key` is `left right home end backspace delete enter escape select_all copy paste cut` |
 | `key_raw` | `{ code: u32, mod: u16 = 0 }`: an SDL keycode and `SDL_Keymod` bits |
 | `text` | string, at most 1023 bytes |
-| `wait_until` | `{ visible, hidden, exists: ?string, text_equals: ?TextCheck, timeout_frames: u32 = 600 }`, exactly one condition set |
+| `wait_until` | `{ visible, hidden, exists: ?string, text_equals: ?TextCheck, world: ?WorldCond, query: ?Query, timeout_frames: u32 = 600 }`, exactly one condition set; a `Query` is `"name"` or `.{ .name = "rune_ready", .arg = .fire }` (an enum name, integer, bool or string, converted to the type `engine.worldQuery` declared; host.md "Agent control") |
 | `expect` | one of `.visible`, `.not_visible`, `.exists` (a path), `.text = TextCheck` or `.budget = .{ .metric, .op, .value, .frames = 60, .agg = .avg }`, a frame-profiler budget (host.md "Frame profiler"): `.op` is `.lt .le .gt .ge .eq`, `.agg` is `.last .avg .max .p95`; needs a build with `-Dprofiler` (on in Debug) |
 | `shot` | string, a PNG path |
 | `capture` | `profiler.CaptureRequest`: `.frames = N` or `.spike = .{ .ms = T, .before = K }`; waits until the `.gkprof` file is complete |
+| `media_start` | `{ dir: string, every: u32 = 1, video: bool = true, audio: bool = true }`: starts writing every `every`th drawn frame as `dir/frame_NNNNNN.png` and the mixer's output as `dir/audio.wav`, relative to `--gk-out`; takes no frame (host.md "Capture video and audio") |
+| `media_stop` | none: ends the capture and closes the files |
 | `call` | `{ name: string, args: string = "" }` |
 | `log` | string |
 | `quit` | none |

@@ -57,9 +57,17 @@ the World: store its id (`stage: StageId`), never `*const Stage`.
 | `col(.field)` | A column slice up to the high-water mark, **free slots included** (they hold defaults); for live rows iterate `rows()` / `rowsOf` |
 | `count()`, `capacity()`, `clear()`, `stats()` | Housekeeping |
 
-`List(T, cap)` is dense with `push`, `swapRemove(index)`, `clear`, `len()`, `get`, `read`, `col`, `rows`, `rowsOf`. No
-ids; indices move on `swapRemove`. Its iterator has `index()` and `removeCurrent()` (the moved-in last row is visited
-next).
+`List(T, cap)` is dense with `push`, `swapRemove(index)`, `orderedRemove(index)`, `retain(ctx, keep)`, `clear`, `len()`,
+`get`, `read`, `col`, `rows`, `rowsOf`, `items()`, `mut()`. No ids; indices move on `swapRemove` (the last row fills the
+gap). Its iterator has `index()` and `removeCurrent()` (the moved-in last row is visited next).
+
+- `orderedRemove(i)` shifts later rows down (O(n) memmove); `retain(ctx, keep)` compacts in one pass, calling
+  `keep(ctx, row) bool` per row in order (row as in `rows()`, mutable; `{}` when no ctx) and returns the count removed.
+  Both keep push order, in either layout.
+- `items()` / `mut()` give the live rows as `[]const T` / `[]T` (rows layout only; a compile error in the columns
+  layout): `for (list.mut()) |*e| ...`. Valid until the next push, remove, `retain`, `clear`, `resize` or restore.
+- `T` may be a tagged `union(enum)` or a `packed struct`: always stored whole (layout option ignored), `get` / `rows()` /
+  `retain` hand out `*T`, `col` and `rowsOf` do not compile. Snapshots and migration work as for such a type in a field.
 
 Choosing a container and a walk:
 
@@ -122,7 +130,8 @@ and flag bits by name. `find units where hp < 20 and flags.burning` supports `an
 and returns at most 100 ids. In an engine game the same grammar is live: `gk-ctl world get|set|find|spawn|despawn|count|
 list|snapshot save|load NAME|hash`, script steps `.{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge,
 .value = 3 } } }` and `.{ .expect = .{ .query = "boss_alive" } }` (register it: `try engine.worldQuery(ctx, world,
-"boss_alive", fn)` in `start`), console `get`/`set`/`spawn`/`despawn`, and the World window. Writes land at a frame
+"boss_alive", fn)` in `start`; `fn (*const World, Arg) bool` takes an enum, integer, bool or `[]const u8` argument:
+`.query = .{ .name = "rune_ready", .arg = .fire }`), console `get`/`set`/`spawn`/`despawn`, and the World window. Writes land at a frame
 boundary. Full reference: `docs/world.md` "Paths".
 
 ## Headless App

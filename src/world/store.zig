@@ -71,9 +71,10 @@ pub fn pickNames(comptime T: type, comptime pick: anytype) []const [:0]const u8 
 }
 
 pub fn Store(comptime T: type, comptime cap: Cap, comptime layout: Layout) type {
-    const info = @typeInfo(T).@"struct";
-    const names = info.field_names;
-    const Cols = blk: {
+    // A union or packed row has no per-field storage: only the rows layout (List) holds it.
+    const names: []const [:0]const u8 = if (@typeInfo(T) == .@"struct") @typeInfo(T).@"struct".field_names else &.{};
+    const Cols = if (layout == .columns) blk: {
+        const info = @typeInfo(T).@"struct";
         var tys: [names.len]type = undefined;
         var attrs: [names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
         for (info.field_types, 0..) |FT, i| {
@@ -86,7 +87,7 @@ pub fn Store(comptime T: type, comptime cap: Cap, comptime layout: Layout) type 
         const final_tys = tys;
         const final_attrs = attrs;
         break :blk @Struct(.auto, null, names, &final_tys, &final_attrs);
-    };
+    } else void;
     const Data = if (layout == .columns) Cols else Buf(T, cap.runtime, cap.n);
 
     return struct {
@@ -111,8 +112,24 @@ pub fn Store(comptime T: type, comptime cap: Cap, comptime layout: Layout) type 
         }
 
         pub inline fn col(self: anytype, comptime name: []const u8, n: usize) SliceOf(@TypeOf(self), @FieldType(T, name)) {
-            if (layout != .columns) @compileError("col() needs the column layout; use rows(), rowsOf() or get()");
+            if (layout != .columns) {
+                if (@typeInfo(T) != .@"struct" or @typeInfo(T).@"struct".layout == .@"packed")
+                    @compileError("col() needs struct rows in the column layout; this row is a union or packed struct: use rows(), items() or get()");
+                @compileError("col() needs the column layout; use rows(), rowsOf() or get()");
+            }
             return @field(self.data, name)[0..n];
+        }
+
+        /// Pointer to the whole row `i`. Rows layout only.
+        pub inline fn rowPtr(self: anytype, i: usize) PtrTo(@TypeOf(self), T) {
+            if (layout != .rows) @compileError("rowPtr() needs the rows layout");
+            return &self.data[i];
+        }
+
+        /// The first `n` rows as one slice. Rows layout only.
+        pub inline fn rowSlice(self: anytype, n: usize) SliceOf(@TypeOf(self), T) {
+            if (layout != .rows) @compileError("items() and mut() need the rows layout; use col(), rows(), rowsOf() or get()");
+            return self.data[0..n];
         }
 
         pub inline fn load(self: *Self, i: usize, v: T) void {
@@ -141,6 +158,17 @@ pub fn Store(comptime T: type, comptime cap: Cap, comptime layout: Layout) type 
                     @field(self.data, n)[dst] = @field(self.data, n)[src];
                 },
                 .rows => self.data[dst] = self.data[src],
+            }
+        }
+
+        /// Move rows `at+1..n` down one place, dropping row `at` (`at < n`).
+        pub inline fn shiftDown(self: *Self, at: usize, n: usize) void {
+            switch (layout) {
+                .columns => inline for (names) |nm| {
+                    const c = @field(self.data, nm)[0..n];
+                    @memmove(c[at .. n - 1], c[at + 1 .. n]);
+                },
+                .rows => @memmove(self.data[at .. n - 1], self.data[at + 1 .. n]),
             }
         }
 

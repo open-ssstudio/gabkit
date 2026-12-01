@@ -393,3 +393,108 @@ test "the quoted string \"null\" is not null" {
     try path.set(&w, "battle.focus", "null", &d);
     try testing.expect(w.battle.focus.isNone());
 }
+
+// -- packed structs ----------------------------------------------------------------------------------------------
+
+const Inner = packed struct { lo: u3 = 0, hi: u5 = 0 };
+const Bits = packed struct { a: u4 = 0, b: u12 = 0, flag: bool = false, inner: Inner = .{}, kind: Team = .cats };
+
+const PRow = struct { hp: u8 = 1, bits: Bits = .{}, tail: u8 = 7 };
+
+const PWorld = struct {
+    bits: Bits = .{},
+    rows: Table(PRow, 4) = .{},
+    items: List(PRow, 4) = .{},
+};
+
+test "packed structs: get reads the whole struct and a field, nested and in rows" {
+    var w: PWorld = .{};
+    w.bits = .{ .a = 5, .b = 300, .flag = true, .inner = .{ .lo = 2, .hi = 17 }, .kind = .dogs };
+    _ = try w.rows.add(.{ .bits = .{ .a = 9, .b = 4000 } });
+    _ = try w.items.push(.{ .bits = .{ .inner = .{ .hi = 3 } } });
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings("{\"a\":5,\"b\":300,\"flag\":true,\"inner\":{\"lo\":2,\"hi\":17},\"kind\":\"dogs\"}", try getText(&w, "bits", &buf));
+    try testing.expectEqualStrings("300", try getText(&w, "bits.b", &buf));
+    try testing.expectEqualStrings("true", try getText(&w, "bits.flag", &buf));
+    try testing.expectEqualStrings("17", try getText(&w, "bits.inner.hi", &buf));
+    try testing.expectEqualStrings("\"dogs\"", try getText(&w, "bits.kind", &buf));
+    try testing.expectEqualStrings("4000", try getText(&w, "rows#0.bits.b", &buf));
+    try testing.expectEqualStrings("{\"lo\":0,\"hi\":0}", try getText(&w, "rows#0.bits.inner", &buf));
+    try testing.expectEqualStrings("3", try getText(&w, "items#0.bits.inner.hi", &buf));
+    try testing.expect(std.mem.indexOf(u8, try getText(&w, "rows#0", &buf), "\"bits\":{\"a\":9,\"b\":4000,") != null);
+    try testing.expectError(error.BadPath, getText(&w, "bits.nope", &buf));
+}
+
+test "packed structs: set changes one field and leaves its neighbours" {
+    var w: PWorld = .{};
+    w.bits = .{ .a = 5, .b = 300, .flag = true, .inner = .{ .lo = 2, .hi = 17 }, .kind = .dogs };
+    const id = try w.rows.add(.{ .bits = .{ .a = 9, .b = 4000 } });
+    _ = try w.items.push(.{ .bits = .{ .a = 1 } });
+    var d: path.Diag = .{};
+    try path.set(&w, "bits.b", "77", &d);
+    try testing.expectEqual(Bits{ .a = 5, .b = 77, .flag = true, .inner = .{ .lo = 2, .hi = 17 }, .kind = .dogs }, w.bits);
+    try path.set(&w, "bits.inner.hi", "31", &d);
+    try testing.expectEqual(@as(u5, 31), w.bits.inner.hi);
+    try testing.expectEqual(@as(u3, 2), w.bits.inner.lo);
+    try testing.expectEqual(@as(u12, 77), w.bits.b);
+    try path.set(&w, "bits.kind", "cats", &d);
+    try testing.expect(w.bits.kind == .cats and w.bits.flag and w.bits.a == 5);
+    // Out of range changes nothing.
+    try testing.expectError(error.OutOfRange, path.set(&w, "bits.a", "16", &d));
+    try testing.expectEqual(@as(u4, 5), w.bits.a);
+    // Rows of a table and of a list.
+    try path.set(&w, "rows#0.bits.a", "3", &d);
+    const row = w.rows.read(id).?;
+    try testing.expectEqual(@as(u4, 3), row.bits.a);
+    try testing.expectEqual(@as(u12, 4000), row.bits.b);
+    try testing.expectEqual(@as(u8, 7), row.tail);
+    try path.set(&w, "items#0.bits.inner.lo", "6", &d);
+    const item = w.items.read(0).?;
+    try testing.expectEqual(@as(u3, 6), item.bits.inner.lo);
+    try testing.expectEqual(@as(u4, 1), item.bits.a);
+}
+
+test "packed structs: conditions and find on a packed field" {
+    var w: PWorld = .{};
+    w.bits = .{ .a = 5, .b = 300, .flag = true };
+    _ = try w.rows.add(.{ .bits = .{ .b = 10 } });
+    _ = try w.rows.add(.{ .bits = .{ .b = 2000, .inner = .{ .hi = 9 } } });
+    _ = try w.items.push(.{ .bits = .{ .flag = true } });
+    var d: path.Diag = .{};
+    try testing.expect(try path.check(&w, "bits.b", .ge, .{ .int = 300 }, &d));
+    try testing.expect(!try path.check(&w, "bits.b", .gt, .{ .int = 300 }, &d));
+    try testing.expectEqualStrings("bits.b is 300, expected > 300", d.text());
+    try testing.expect(try path.check(&w, "bits.flag", .eq, .none, &d));
+    try testing.expect(try path.check(&w, "bits.kind", .eq, .{ .name = "cats" }, &d));
+    try testing.expect(try path.check(&w, "rows#1.bits.inner.hi", .eq, .{ .int = 9 }, &d));
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings("{\"table\":\"rows\",\"ids\":[\"rows#1@1\"],\"count\":1,\"truncated\":false}", try findText(&w, "rows", "bits.b > 100", &buf, &d));
+    try testing.expectEqualStrings("{\"table\":\"rows\",\"ids\":[\"rows#1@1\"],\"count\":1,\"truncated\":false}", try findText(&w, "rows", "bits.inner.hi == 9", &buf, &d));
+    try testing.expectEqualStrings("{\"table\":\"items\",\"ids\":[\"items#0\"],\"count\":1,\"truncated\":false}", try findText(&w, "items", "bits.flag", &buf, &d));
+}
+
+test "packed structs: the World listing shows them like plain structs" {
+    var w: PWorld = .{};
+    w.bits = .{ .a = 5, .b = 300 };
+    _ = try w.rows.add(.{});
+    var d: path.Diag = .{};
+    var out: [8]path.Entry = undefined;
+    const root = try path.list(&w, "", 0, &out, &d);
+    try testing.expectEqual(@as(u32, 3), root.total);
+    try testing.expectEqualStrings(".bits", out[0].suffixText());
+    try testing.expect(out[0].kind == .object);
+    const bits = try path.list(&w, "bits", 0, &out, &d);
+    try testing.expectEqual(@as(u32, 5), bits.total);
+    try testing.expectEqualStrings(".a", out[0].suffixText());
+    try testing.expectEqualStrings("5", out[0].valueText());
+    try testing.expect(out[0].editable);
+    try testing.expectEqualStrings(".b", out[1].suffixText());
+    try testing.expectEqualStrings("300", out[1].valueText());
+    try testing.expectEqualStrings(".inner", out[3].suffixText());
+    try testing.expect(out[3].kind == .object);
+    const inner = try path.list(&w, "bits.inner", 0, &out, &d);
+    try testing.expectEqual(@as(u32, 2), inner.total);
+    const row = try path.list(&w, "rows#0", 0, &out, &d);
+    try testing.expectEqual(@as(u32, 3), row.total);
+    try testing.expectEqualStrings(".bits", out[1].suffixText());
+}

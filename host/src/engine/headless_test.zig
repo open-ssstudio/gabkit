@@ -1076,3 +1076,250 @@ test "a build without development control refuses snapshot load and allows save"
     try std.testing.expect(@import("world_agent.zig").snapshotOpAllowed(false, "save"));
     try std.testing.expect(!@import("world_agent.zig").snapshotOpAllowed(false, "load"));
 }
+
+const FxRow = union(enum) { none, dmg: i32, burn: struct { ticks: u8 = 0 } };
+
+const UnionGame = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rng: engine.Rng = .{ .s = @splat(1) },
+        fx: @import("gk_world").List(FxRow, 8) = .{},
+        steps: u32 = 0,
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        world.steps += 1;
+    }
+};
+
+test "engine world actions: a World with union List rows compiles every action, the register path and the panel source" {
+    const L = Loop(UnionGame);
+    // Referencing `init` instantiates `world_agent.register` and the whole action table for this World.
+    _ = &L.init;
+    var h = try engine.headless(UnionGame, testing.allocator, .{});
+    defer h.deinit();
+    const loop = h.loop;
+    _ = @import("../devtools/world_source.zig").of(UnionGame.World, loop.core.world);
+    _ = try loop.core.world.fx.push(.{ .dmg = 3 });
+    var buf: [1024]u8 = undefined;
+    inline for (.{
+        .{ "get", "{\"path\":\"fx#0.dmg\"}", "\"value\":3" },
+        .{ "set", "{\"path\":\"fx#0.dmg\",\"value\":5}", "\"ok\":true" },
+        .{ "find", "{\"table\":\"fx\",\"where\":\"dmg == 5\"}", "fx#0" },
+        .{ "list", "{\"path\":\"fx\"}", "#0" },
+        .{ "count", "{\"path\":\"fx\"}", "\"ok\":true" },
+        .{ "spawn", "{\"table\":\"fx\",\"row\":{}}", "\"ok\":true" },
+        .{ "despawn", "{\"path\":\"fx#1\"}", "\"ok\":true" },
+        .{ "hash", "{}", "\"hash\"" },
+    }) |c| {
+        const reply = try act(c[0], loop, c[1], &buf);
+        try testing.expect(std.mem.indexOf(u8, reply, c[2]) != null);
+    }
+    try testing.expectEqual(@as(i32, 5), loop.core.world.fx.read(0).?.dmg);
+    try testing.expectEqual(@as(u32, 1), loop.core.world.fx.len());
+}
+
+const CellRow = packed struct { a: u4 = 0, b: u12 = 0, flag: bool = false };
+
+const CellGame = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rng: engine.Rng = .{ .s = @splat(1) },
+        cells: @import("gk_world").List(CellRow, 8) = .{},
+        steps: u32 = 0,
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        world.steps += 1;
+    }
+};
+
+test "engine world actions: a World with packed List rows runs get, set, find, list and spawn" {
+    const L = Loop(CellGame);
+    _ = &L.init;
+    var h = try engine.headless(CellGame, testing.allocator, .{});
+    defer h.deinit();
+    const loop = h.loop;
+    _ = @import("../devtools/world_source.zig").of(CellGame.World, loop.core.world);
+    _ = try loop.core.world.cells.push(.{ .a = 3, .b = 100 });
+    var buf: [1024]u8 = undefined;
+    inline for (.{
+        .{ "get", "{\"path\":\"cells#0.a\"}", "\"value\":3" },
+        .{ "set", "{\"path\":\"cells#0.b\",\"value\":9}", "\"ok\":true" },
+        .{ "find", "{\"table\":\"cells\",\"where\":\"b == 9\"}", "cells#0" },
+        .{ "list", "{\"path\":\"cells#0\"}", ".flag" },
+        .{ "spawn", "{\"table\":\"cells\",\"row\":{\"a\":2,\"flag\":true}}", "\"ok\":true" },
+        .{ "count", "{\"path\":\"cells\"}", "\"ok\":true" },
+    }) |c| {
+        const reply = try act(c[0], loop, c[1], &buf);
+        try testing.expect(std.mem.indexOf(u8, reply, c[2]) != null);
+    }
+    const cells = &loop.core.world.cells;
+    try testing.expectEqual(@as(u12, 9), cells.read(0).?.b);
+    try testing.expectEqual(@as(u32, 2), cells.len());
+    try testing.expectEqual(@as(u4, 2), cells.read(1).?.a);
+    try testing.expect(cells.read(1).?.flag);
+}
+
+const PkInner = packed struct { lo: u3 = 0, hi: u5 = 0 };
+const PkBits = packed struct {
+    a: u4 = 0,
+    b: u12 = 0,
+    flag: bool = false,
+    inner: PkInner = .{},
+};
+const PkRow = struct { hp: u16 = 10, bits: PkBits = .{} };
+
+const PackedGame = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rng: engine.Rng = .{ .s = @splat(1) },
+        bits: PkBits = .{ .a = 5, .b = 300, .flag = true, .inner = .{ .lo = 2, .hi = 17 } },
+        rows: @import("gk_world").Table(PkRow, 4) = .{},
+        fog: Fog = .{},
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+};
+
+test "engine headless: a World with packed structs lists, reads and writes by path, and tune by type skips them" {
+    var h = try engine.headless(PackedGame, testing.allocator, .{});
+    defer h.deinit();
+    const loop = h.loop;
+    const A = @import("world_agent.zig").Actions(@TypeOf(loop.*));
+    _ = try loop.core.world.rows.add(.{ .bits = .{ .a = 9, .b = 4000 } });
+    // The World panel's source lists a packed field like a plain struct.
+    var out: [8]gk_world_path.Entry = undefined;
+    var d: gk_world_path.Diag = .{};
+    const root = try A.srcList(loop, "", 0, &out, &d);
+    try testing.expectEqual(@as(u32, 4), root.total);
+    try testing.expectEqualStrings(".bits", out[1].suffixText());
+    try testing.expect(out[1].kind == .object);
+    const bits = try A.srcList(loop, "bits", 0, &out, &d);
+    try testing.expectEqual(@as(u32, 4), bits.total);
+    try testing.expectEqualStrings(".b", out[1].suffixText());
+    try testing.expectEqualStrings("300", out[1].valueText());
+    try testing.expect(out[1].editable);
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try A.srcGet(loop, "rows#0.bits", &w, &d);
+    try testing.expectEqualStrings("{\"a\":9,\"b\":4000,\"flag\":false,\"inner\":{\"lo\":0,\"hi\":0}}", w.buffered());
+    try A.srcSet(loop, "bits.b", "77", &d);
+    try A.srcSet(loop, "rows#0.bits.inner.hi", "5", &d);
+    try testing.expectEqual(@as(u12, 77), loop.core.world.bits.b);
+    try testing.expectEqual(@as(u4, 5), loop.core.world.bits.a);
+    try testing.expect(loop.core.world.bits.flag);
+    try testing.expectEqual(@as(u5, 17), loop.core.world.bits.inner.hi);
+    const row = loop.core.world.rows.read(loop.core.world.rows.idAt(0).?).?;
+    try testing.expectEqual(@as(u5, 5), row.bits.inner.hi);
+    try testing.expectEqual(@as(u12, 4000), row.bits.b);
+    // Tune by type walks past the packed struct (a `tune` declaration on one is a compile error) and still registers the rest.
+    if (!host.devtools.enabled) return;
+    try @import("world_agent.zig").registerTunables(@TypeOf(loop.*), loop);
+    const dev = &loop.app.get(@import("defaults.zig").devtools).?.dev;
+    try testing.expect(dev.registry.find("bits.a") == null);
+    try testing.expect(dev.registry.find("fog.density") != null);
+}
+
+const Element = enum { fire, ice };
+const QueryWorld = struct { wave: u32 = 3, element: Element = .fire, armed: bool = true, label: []const u8 = "boss" };
+
+fn queryRuneReady(w: *const QueryWorld, e: Element) bool {
+    return w.element == e;
+}
+fn queryWaveAtLeast(w: *const QueryWorld, n: u8) bool {
+    return w.wave >= n;
+}
+fn queryArmed(w: *const QueryWorld, on: bool) bool {
+    return w.armed == on;
+}
+fn queryLabel(w: *const QueryWorld, text: []const u8) bool {
+    return std.mem.eql(u8, w.label, text);
+}
+fn queryAnyWave(w: *const QueryWorld) bool {
+    return w.wave > 0;
+}
+
+/// Runs `source` against a World with the five queries registered; the agent after the run.
+fn runQueryScript(world: *QueryWorld, source: []const u8) !host.agent.Agent {
+    return runQueryScriptFlipping(world, source, null);
+}
+
+/// As `runQueryScript`, and at frame `flip_frame` the World's element turns to ice.
+fn runQueryScriptFlipping(world: *QueryWorld, source: []const u8, flip_frame: ?u32) !host.agent.Agent {
+    var a: host.agent.Agent = .{ .hz = 60 };
+    errdefer a.deinit();
+    try a.setScript("q.zon", source);
+    const wa = @import("world_agent.zig");
+    try a.registerWorldQuery("rune_ready", world, wa.queryRunner(QueryWorld, queryRuneReady));
+    try a.registerWorldQuery("wave_at_least", world, wa.queryRunner(QueryWorld, queryWaveAtLeast));
+    try a.registerWorldQuery("armed", world, wa.queryRunner(QueryWorld, queryArmed));
+    try a.registerWorldQuery("label_is", world, wa.queryRunner(QueryWorld, queryLabel));
+    try a.registerWorldQuery("any_wave", world, wa.queryRunner(QueryWorld, queryAnyWave));
+    while (a.frame < 50 and !a.finished()) {
+        if (flip_frame == a.frame) world.element = .ice;
+        _ = a.pump();
+        a.endFrame();
+    }
+    return a;
+}
+
+test "engine worldQuery: a typed argument reaches the query, true and false" {
+    var world: QueryWorld = .{};
+    var ok = try runQueryScript(&world,
+        \\.{ .steps = .{
+        \\    .{ .expect = .{ .query = .{ .name = "rune_ready", .arg = .fire } } },
+        \\    .{ .expect = .{ .query = .{ .name = "rune_ready", .arg = "fire" } } },
+        \\    .{ .wait_until = .{ .query = .{ .name = "wave_at_least", .arg = 3 } } },
+        \\    .{ .expect = .{ .query = .{ .name = "armed", .arg = true } } },
+        \\    .{ .expect = .{ .query = .{ .name = "label_is", .arg = "boss" } } },
+        \\    .{ .expect = .{ .query = "any_wave" } },
+        \\    .quit,
+        \\} }
+    );
+    defer ok.deinit();
+    try testing.expectEqual(host.agent.Agent.Status.passed, ok.status);
+    // A query that answers false names the argument it was asked with.
+    var no = try runQueryScript(&world, ".{ .steps = .{ .{ .expect = .{ .query = .{ .name = \"rune_ready\", .arg = .ice } } } } }");
+    defer no.deinit();
+    try testing.expectEqual(host.agent.Agent.Status.failed, no.status);
+    try testing.expectEqualStrings("query \"rune_ready\" with arg .ice is false", no.message());
+    // A wait that never holds times out with the same text.
+    var late = try runQueryScript(&world, ".{ .steps = .{ .{ .wait_until = .{ .query = .{ .name = \"wave_at_least\", .arg = 9 }, .timeout_frames = 3 } } } }");
+    defer late.deinit();
+    try testing.expectEqualStrings("timed out after 3 frames: query \"wave_at_least\" with arg 9 is false", late.message());
+    // The World changes between frames inside one wait: the query runs again each frame, so the wait ends only once the
+    // element is ice, not at the first look.
+    var flipped = try runQueryScriptFlipping(&world, ".{ .steps = .{ .{ .wait_until = .{ .query = .{ .name = \"rune_ready\", .arg = .ice }, .timeout_frames = 40 } }, .quit } }", 7);
+    defer flipped.deinit();
+    try testing.expectEqual(host.agent.Agent.Status.passed, flipped.status);
+    try testing.expect(flipped.frame >= 7);
+}
+
+test "engine worldQuery: a bad, missing or surplus argument fails the step and says what the query takes" {
+    var world: QueryWorld = .{};
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ ".{ .name = \"rune_ready\", .arg = .lava }", "query \"rune_ready\": arg must be an enum name (fire|ice), got .lava" },
+        .{ ".{ .name = \"rune_ready\", .arg = 1 }", "query \"rune_ready\": arg must be an enum name (fire|ice), got 1" },
+        .{ "\"rune_ready\"", "query \"rune_ready\": needs an arg: an enum name (fire|ice)" },
+        .{ ".{ .name = \"wave_at_least\", .arg = 300 }", "query \"wave_at_least\": arg must be an integer (u8), got 300" },
+        .{ ".{ .name = \"wave_at_least\", .arg = .three }", "query \"wave_at_least\": arg must be an integer (u8), got .three" },
+        .{ ".{ .name = \"armed\", .arg = 1 }", "query \"armed\": arg must be true or false, got 1" },
+        .{ ".{ .name = \"label_is\", .arg = 4 }", "query \"label_is\": arg must be a string, got 4" },
+        .{ ".{ .name = \"any_wave\", .arg = 1 }", "query \"any_wave\": takes no arg, got 1" },
+        .{ ".{ .name = \"nope\", .arg = 1 }", "no World query \"nope\" is registered" },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(testing.allocator, ".{{ .steps = .{{ .{{ .wait_until = .{{ .query = {s}, .timeout_frames = 500 }} }} }} }}", .{case[0]});
+        defer testing.allocator.free(source);
+        var a = try runQueryScript(&world, source);
+        defer a.deinit();
+        try testing.expectEqual(host.agent.Agent.Status.failed, a.status);
+        // A bad arg fails at once instead of waiting out the timeout.
+        try testing.expect(a.frame < 10);
+        if (std.mem.indexOf(u8, a.message(), case[1]) == null) {
+            std.debug.print("message: {s}\nwanted: {s}\n", .{ a.message(), case[1] });
+            return error.TestExpectedEqual;
+        }
+    }
+}

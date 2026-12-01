@@ -168,7 +168,12 @@ pub const Parser = struct {
             },
             else => {},
         }
-        const name = try p.ident();
+        var name = try p.ident();
+        // A list of a union row has no separator: `listunion(...)`.
+        if (std.mem.eql(u8, name, "listunion")) {
+            p.pos = start + 4;
+            name = name[0..4];
+        }
         if (std.mem.eql(u8, name, "bool")) return p.make(.bool, start);
         if (std.mem.eql(u8, name, "void")) return p.make(.void, start);
         if (std.mem.eql(u8, name, "f16") or std.mem.eql(u8, name, "f32") or std.mem.eql(u8, name, "f64")) {
@@ -187,7 +192,12 @@ pub const Parser = struct {
         }
         if (std.mem.eql(u8, name, "table") or std.mem.eql(u8, name, "list")) {
             const row_start = p.pos;
-            const row = try p.structBody(row_start, .@"struct");
+            // A list row may also be a tagged union; a table row is always a struct.
+            const row = if (name[0] == 'l' and p.peek() != '{') blk: {
+                const u = try p.node();
+                if (u.kind != .@"union") return error.BadImage;
+                break :blk u;
+            } else try p.structBody(row_start, .@"struct");
             const n = try p.make(if (name[0] == 't') .table else .list, start);
             n.child = row;
             return n;

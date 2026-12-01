@@ -26,6 +26,9 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | Reading the wall clock in meta code | The client passes `now` in |
 | Iterating a `std.AutoHashMap` in rules | `std.ArrayHashMap` or sorted keys |
 | A `ctx.rng(.name)` call per tick | Call it once in `start` and keep the `Rng` in the World; each call restarts the stream |
+| An eased camera (or any smoothed presentation value) left easing after a fast-forward or a seek | Snap it to its target when drawing begins, or the first drawn frames show the ease catching up |
+| Advancing presentation clocks (animation time) on a script's frame 0 | Frame 0 is a warm-up frame; skip the advance there, or every later frame is shifted by one |
+| Counting ticks by counting frames | A frame is not a tick: a frame can run no tick (for example a pick or input step that takes none). Count ticks in the tick |
 
 ## Allocation
 

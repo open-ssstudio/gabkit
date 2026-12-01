@@ -20,7 +20,7 @@ const World = struct {
 ```
 
 Allowed field types: integers of 1 to 64 bits, floats, bool, enums (non-exhaustive ones too, such as a typed id
-`enum(u16) { _ }`), `@Vector`, arrays, optionals, structs, tagged
+`enum(u16) { _ }`), `@Vector`, arrays, optionals, structs (a `packed struct` with integer, enum or nested packed fields too: paths read it and `set` writes one field through a copy of the packed value, so its neighbours stay), tagged
 unions (a variant may be `void`; the tag enum must be exhaustive), `FixedString(n)`, packed-struct flags, table `Id`s, `gk.Rng` (its default is a valid
 unseeded state), and containers (`Table`, `List`) anywhere above a row.
 A table or list row may not hold a container; slices and pointers are rejected. Validation runs at comptime and names
@@ -68,10 +68,38 @@ to a counted loop per run, the fastest Table walk: use it for full-scan searches
 
 ## List
 
-`List(T, cap)` is a dense array with `push`, `swapRemove(index)`, `clear`, `len()`, `get(index)`, `read(index)`,
-`col`, `rows`, `rowsOf`. No ids; indices move on `swapRemove`. Its iterator has `it.index()` and `it.removeCurrent()`
-like the Table's: `removeCurrent` moves the last row into the freed index, and that row is visited next (with its new
-index) unless it was pushed after the iterator began, so no row is skipped or visited twice.
+`List(T, cap)` is a dense array with `push`, `swapRemove(index)`, `orderedRemove(index)`, `retain(ctx, keep)`, `clear`,
+`len()`, `get(index)`, `read(index)`, `col`, `rows`, `rowsOf`, `items()` and `mut()`. No ids; indices move on
+`swapRemove` (the last row fills the gap). Its iterator has `it.index()` and `it.removeCurrent()` like the Table's:
+`removeCurrent` moves the last row into the freed index, and that row is visited next (with its new index) unless it was
+pushed after the iterator began, so no row is skipped or visited twice.
+
+- **Order-preserving removal.** `orderedRemove(i)` shifts the later rows down one place (one memmove, O(n)); the rows
+  stay in push order. `retain(ctx, comptime keep)` calls `keep(ctx, row)` once per row, front to back, and compacts the
+  rows it keeps in place in one pass (no allocation, order preserved); it returns the number removed. `row` is the
+  mutable row of `rows()`, so `keep` may update a row it keeps. Contract: `row` is valid only during the call, so `keep`
+  must not keep it, and must not read or keep pointers to other rows of this list (rows move during the pass); it must
+  not push or remove; it returns `bool` and cannot fail. Pass `{}` as `ctx` when unused. Both work in either layout.
+  **Neither may run while a `rows()` / `rowsOf()` iterator is walking**: the rows shift under the iterator and it skips
+  one (Debug builds assert at the next `next()`; Release builds do not check). To drop rows during a walk use `retain`
+  instead of a loop, or `it.removeCurrent()` when the order does not matter.
+- **Slice view (rows layout).** `items()` is the live rows as `[]const T` and `mut()` as `[]T`: `for (list.mut()) |*e|
+  e.hp -= 1`. It is the fast path for a loop over whole rows (a pointer to each row, no per-field pointers). Using it
+  with the columns layout is a compile error (`col()` is the columns-layout view, and is a compile error in the rows
+  layout). **The slice is valid until the next `push`, `swapRemove`, `orderedRemove`, `retain`, `clear`, `resize`,
+  `release` or snapshot restore**; field writes through it are fine.
+- **Union and packed rows.** `List(T, cap)` accepts a tagged `union(enum)` or a `packed struct` as `T` (a `Table` row
+  stays a plain struct). These rows are always stored whole: the layout option is ignored (`layout` reads `.rows`)
+  because a packed field has no pointer and a union has no columns. `get`, `rows()` and `retain` give a `*T` (or `*const
+  T`) instead of a struct of field pointers; `col` and `rowsOf` are compile errors; `read`, `push`, `swapRemove`,
+  `orderedRemove`, `items()` and `mut()` work as for struct rows. The image signature is `list` plus the union or struct
+  signature. Snapshot and migration follow the rules of a union or packed struct as a field (below): a union that gains
+  a variant restores by variant name, and an image variant the World lacks fails with `UnknownVariant`; a packed struct
+  matches fields by name, adds and drops them, and converts widths. In a restore that resets a field whose image does
+  not convert (`on_field_error = .default`), an unknown union variant in a List row resets the whole List field, not
+  just that row. Paths over union rows: `get`, `set` (fields of the active variant, `fx#0.dmg`), `check`, `list`, `find`
+  and `despawn` work; `spawn` always starts from the first variant, and choosing a variant through the spawn JSON is
+  unsupported. Packed rows follow the packed-struct support of paths.
 
 ## Capacity
 
@@ -177,7 +205,9 @@ boss.hp                an optional is transparent; a null one is "absent"
 
 Engine games get these over live control (`gk-ctl world get|set|find|spawn|despawn|count|list|snapshot|hash`), in scripts
 (`wait_until` and `expect` with `.world` or `.query`) and in the dev overlay (docs/devtools.md). Register a named
-condition with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)` and use it as `.query = "boss_alive"`.
+condition with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)` and use it as `.query = "boss_alive"`. A query
+that takes an argument is `fn (*const World, Arg) bool` (`Arg`: an enum, an integer, a bool or `[]const u8`) and is called
+`.query = .{ .name = "rune_ready", .arg = .fire }` or `gk-ctl expect query rune_ready fire`.
 
 ## Headless App
 

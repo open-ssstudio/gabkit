@@ -39,6 +39,11 @@ pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
   `pub const config: engine.Config = .{ .title = "..", .render = .{ .linear = true } };`. The Loop copies it into the App
   and `engine.render` passes it to `Drawer.init`; leaving it out is `.{}`, as before. A game that replaces `engine.render`
   reads it from `engine.appOf(ctx).render_options`. `host.app.Callbacks` games ignore it.
+- `config.fixed_step` (optional, `?u16`, a rate in Hz like `--gk-fixed-step`) is the tick rate a run that forces a fixed step
+  uses instead of `hz`: `--gk-script`, `--gk-record` and `--gk-capture` (a bench or shot game that scripts at another rate than it
+  plays at, for example `.hz = 30, .fixed_step = 60`). The core App then ticks at it (`ctx.hz`, `ctx.dt`), and
+  `--gk-fixed-step N` still wins over it. Live play, and a run that forces no step, keep `hz`; `null` (the default) keeps
+  the old rule of `hz`. Zero is `error.InvalidAppConfig`.
 - `pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }` (optional) sizes the frame's lists; see Frame.
 - A mobile build exports the SDL callbacks with `comptime { engine.exportMobile(Game); }` (it exports nothing on desktop, so it needs no guard), so it never names
   `Callbacks`.
@@ -157,7 +162,9 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 wires the World to the host: the `world.*` actions of live control and scripts (`gk-ctl world get|find|count|list|hash|snapshot`,
 and the dev-only writes `set|spawn|despawn|snapshot load`), the World conditions of `wait_until` and `expect`, the dev tools'
 World window and console `get`/`set`/`spawn`/`despawn`, and tune by type. `engine.worldQuery(ctx, world, "name", fn)` adds a
-named condition for `wait_until`/`expect`; call it from `start`. A World field whose type declares `pub const tune` joins the
+named condition for `wait_until`/`expect` (`fn (*const World) bool`, or `fn (*const World, Arg) bool` with `Arg` an enum, an
+integer, a bool or `[]const u8`, called as `.{ .query = .{ .name = "rune_ready", .arg = .fire } }`; a bad, missing or surplus arg
+fails the step and names the query and the type it takes); call it from `start`. A World field whose type declares `pub const tune` joins the
 Tunables window by itself, so a game no longer registers its World fields with `host.tune.register`; a field it did register
 by hand keeps that registration (docs/devtools.md). Without `-Dagent-control` only the read actions and conditions exist.
 
@@ -192,7 +199,7 @@ not read `SDL_GetTicksNS`). It equals `ctx.frame_dt`, which the game's and the p
 there; `tick` sees 0, like `alpha`). A game that replays or rewinds (a replay game) never uses it for rules: those use
 `ctx.dt`, the fixed step, so replays and rewinds stay deterministic. Other games may (GKIT-D85). It is 0 on the first frame and after a suspend or a minimised stretch, capped at `host.app.max_frame_dt`
 (0.25 s) after a stall, and not scaled by `gk-ctl` time controls (it keeps running while the game is paused). Under a fixed
-step (`--gk-fixed-step`, and `--gk-script` and `--gk-record`, which force one; not a live `gk-ctl run`) it is the fixed step
+step (`--gk-fixed-step`, and `--gk-script`, `--gk-record` and `--gk-capture`, which force one at `Config.fixed_step` or `hz`; not a live `gk-ctl run`) it is the fixed step
 from the first frame on, so such a run sees the same value on any machine. Headless runs draw no frames
 (`engine.headless` has no frame call); a frame built without a host gets 0, and the loop-level tests pass any `dt` they like.
 
