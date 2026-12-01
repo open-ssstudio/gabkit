@@ -626,9 +626,8 @@ fn convertMember(comptime T: type, comptime name: []const u8, comptime fpath: []
         if (!isMigrationError(err)) return err;
         r.pos = start;
         try skip(m.node.?, r, ctx.gpa);
-        // `memory.startLacking` must not walk this member's node (a failed read leaves it partly resolved or of another
-        // kind): `reset` makes it fill only the field's containers from the live World, and only those still unstarted,
-        // so instances read before or after keep their storage.
+        // A failed read leaves this member's node partly resolved or of another kind; `reset` tells `memory.startLacking`
+        // (see `Member.reset`). It is per member, not per instance: instances read before or after keep their storage.
         m.reset = true;
         if (comptime registry.hasContainer(FT)) {
             // The entry value is part of the unstarted scratch World, so it owns no storage; the failed read may have

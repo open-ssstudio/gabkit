@@ -189,7 +189,7 @@ fn copyOf(comptime T: type, comptime fresh: bool, gpa: std.mem.Allocator, dst: *
 /// Containers inside optionals and unions are not paired: their presence differs between the two Worlds.
 pub fn startLike(gpa: std.mem.Allocator, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
     const World = @typeInfo(@TypeOf(dst)).pointer.child;
-    try startLikeOf(World, .start_like, gpa, dst, src);
+    try startLikeOf(World, gpa, dst, src);
 }
 
 /// How a restore fills what the image lacks from the World it restores over (`RestoreOptions.lacking`).
@@ -201,49 +201,44 @@ pub const Lacking = enum {
     /// GKIT-D82, the live restart ("start, then restore"): the image overwrites only what it holds. A field or array
     /// element it lacks takes the live World's value, containers moved over with their storage and rows; a runtime
     /// container it holds but saved unstarted is the live one, and one saved smaller than the live one is read into
-    /// the live capacity. A member `.default` reset keeps its enclosing default, except its runtime containers, which
-    /// are the live ones.
+    /// the live capacity. Inside an optional or a union this holds only when the live World has it present with the
+    /// same tag; otherwise, and inside packed structs and flags, an added field takes its default. A value `.default`
+    /// reset keeps its default plain data and empty comptime-capacity containers, but takes the live World's runtime
+    /// containers and the fields added since the save.
     take,
 };
 
-fn SrcPtr(comptime T: type, comptime how: Lacking) type {
-    return if (how == .take) *T else *const T;
-}
-
-fn startLikeOf(comptime T: type, comptime how: Lacking, gpa: std.mem.Allocator, dst: *T, src: SrcPtr(T, how)) std.mem.Allocator.Error!void {
+fn startLikeOf(comptime T: type, gpa: std.mem.Allocator, dst: *T, src: *const T) std.mem.Allocator.Error!void {
     if (comptime !registry.hasContainer(T)) return;
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
             if (comptime registry.isContainer(T)) {
                 // Only an unstarted one: a member reset in some instances (`Member.reset`) also has instances the read started.
-                if (comptime T.runtime_capacity) if (src.capacity() > 0 and dst.capacity() == 0) switch (how) {
-                    .start_like => try dst.start(gpa, src.capacity()),
-                    .take => move(T, dst, src),
-                };
+                if (comptime T.runtime_capacity) if (src.capacity() > 0 and dst.capacity() == 0) try dst.start(gpa, src.capacity());
                 return;
             }
             inline for (s.field_names, s.field_types, s.field_attrs) |name, FT, attr| {
                 if (comptime attr.@"comptime") continue;
-                if (comptime registry.hasContainer(FT)) try startLikeOf(FT, how, gpa, &@field(dst.*, name), &@field(src.*, name));
+                if (comptime registry.hasContainer(FT)) try startLikeOf(FT, gpa, &@field(dst.*, name), &@field(src.*, name));
             }
         },
-        .array => |a| for (0..a.len) |i| try startLikeOf(a.child, how, gpa, &dst[i], &src[i]),
+        .array => |a| for (0..a.len) |i| try startLikeOf(a.child, gpa, &dst[i], &src[i]),
         else => {},
     }
 }
 
 /// After a restore has read an image into `dst` (a fresh World), fill what the image lacks from `src` (the live World)
 /// as `how` says (`Lacking`). The containers the image holds were allocated once by the read, at their saved capacity.
-/// `node` is the image's type tree for `dst`, resolved by that read. Containers inside optionals and unions are not
-/// paired. Under `.take` every allocation comes first, then the moves, which cannot fail: a restore that fails here
-/// leaves `src` whole.
+/// `node` is the image's type tree for `dst`, resolved by that read. `.start_like` does not pair optionals and unions;
+/// `.take` pairs those present on both sides with the same tag. Under `.take` every allocation comes first, then the
+/// moves, which cannot fail: a restore that fails here leaves `src` whole.
 pub fn startLacking(gpa: std.mem.Allocator, node: *const schema.Node, dst: anytype, src: anytype, comptime how: Lacking) std.mem.Allocator.Error!void {
     const World = @typeInfo(@TypeOf(dst)).pointer.child;
     switch (how) {
         .start_like => try startLackingOf(World, gpa, node, dst, src),
         .take => {
-            try growHeld(World, gpa, node, dst, src);
-            takeLacking(World, gpa, node, dst, src);
+            try growHeld(World, gpa, dst, src);
+            takeLacking(World, node, dst, src);
         },
     }
 }
@@ -267,24 +262,26 @@ fn startLackingOf(comptime T: type, gpa: std.mem.Allocator, node: *const schema.
                 const d = &@field(dst.*, name);
                 const sv = &@field(src.*, name);
                 if (heldMember(node, fi)) |m| {
-                    if (m.reset) try startLikeOf(FT, .start_like, gpa, d, sv) else try startLackingOf(FT, gpa, m.node.?, d, sv);
-                } else try startLikeOf(FT, .start_like, gpa, d, sv);
+                    if (m.reset) try startLikeOf(FT, gpa, d, sv) else try startLackingOf(FT, gpa, m.node.?, d, sv);
+                } else try startLikeOf(FT, gpa, d, sv);
             }
         },
         .array => |a| {
             std.debug.assert(node.kind == .array and node.len <= a.len);
             for (0..a.len) |i| {
-                if (i < node.len) try startLackingOf(a.child, gpa, node.child.?, &dst[i], &src[i]) else try startLikeOf(a.child, .start_like, gpa, &dst[i], &src[i]);
+                if (i < node.len) try startLackingOf(a.child, gpa, node.child.?, &dst[i], &src[i]) else try startLikeOf(a.child, gpa, &dst[i], &src[i]);
             }
         },
         else => {},
     }
 }
 
-/// `.take`, first pass: a runtime container the image holds at a capacity below the live one's is regrown to the live
-/// capacity (what `start` sized it to), keeping the rows read. Not charged to the restore budget: the size is not image
-/// state.
-fn growHeld(comptime T: type, gpa: std.mem.Allocator, node: *const schema.Node, dst: *T, src: *const T) std.mem.Allocator.Error!void {
+/// `.take`, first pass: a runtime container the read started at a capacity below the live one's is regrown to the live
+/// capacity (what `start` sized it to), keeping the rows read. Needs no schema: whatever the image lacks is still
+/// unstarted here, so only containers the image holds grow, in every instance (`Member.reset` is per member, not per
+/// instance). Optionals present on both sides and unions with the same tag are paired. Not charged to the restore
+/// budget: the size is not image state.
+fn growHeld(comptime T: type, gpa: std.mem.Allocator, dst: *T, src: *const T) std.mem.Allocator.Error!void {
     if (comptime !registry.hasContainer(T)) return;
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
@@ -297,55 +294,85 @@ fn growHeld(comptime T: type, gpa: std.mem.Allocator, node: *const schema.Node, 
                 };
                 return;
             }
-            std.debug.assert(node.kind == .@"struct" and node.resolved);
-            inline for (s.field_names, s.field_types, s.field_attrs, 0..) |name, FT, attr, fi| {
+            inline for (s.field_names, s.field_types, s.field_attrs) |name, FT, attr| {
                 if (comptime attr.@"comptime" or !registry.hasContainer(FT)) continue;
-                if (heldMember(node, fi)) |m| if (!m.reset) try growHeld(FT, gpa, m.node.?, &@field(dst.*, name), &@field(src.*, name));
+                try growHeld(FT, gpa, &@field(dst.*, name), &@field(src.*, name));
             }
         },
-        .array => |a| {
-            std.debug.assert(node.kind == .array and node.len <= a.len);
-            for (0..node.len) |i| try growHeld(a.child, gpa, node.child.?, &dst[i], &src[i]);
+        .array => |a| for (0..a.len) |i| try growHeld(a.child, gpa, &dst[i], &src[i]),
+        .optional => |o| if (dst.*) |*d| if (src.*) |*sv| try growHeld(o.child, gpa, d, sv),
+        .@"union" => if (std.meta.activeTag(dst.*) == std.meta.activeTag(src.*)) switch (dst.*) {
+            inline else => |*d, tag| try growHeld(@TypeOf(d.*), gpa, d, &@field(src.*, @tagName(tag))),
         },
         else => {},
     }
 }
 
+/// The node a `.take` walk can follow for a struct or array of type `T`: matched by the read. A member some instance
+/// failed to read (`Member.reset`) may have a node of another kind, or one no instance resolved; then only the
+/// unstarted runtime containers are taken.
+fn followable(comptime T: type, node: ?*const schema.Node) ?*const schema.Node {
+    const n = node orelse return null;
+    return switch (@typeInfo(T)) {
+        .@"struct" => if (n.kind == .@"struct" and n.resolved) n else null,
+        .array => |a| if (n.kind == .array and n.len <= a.len and n.child != null) n else null,
+        else => n,
+    };
+}
+
 /// `.take`, second pass (no allocation): what the image lacks comes from `src`; see `Lacking.take`. A struct read as
-/// unchanged (`node.same`) lacks nothing; ids, text, flags and packed structs are read whole.
-fn takeLacking(comptime T: type, gpa: std.mem.Allocator, node: *const schema.Node, dst: *T, src: *T) void {
+/// unchanged (`node.same`) lacks nothing; ids, text, flags and packed structs are read whole. Optionals present on
+/// both sides and unions with the same tag are paired; a payload the live World does not have keeps its defaults.
+fn takeLacking(comptime T: type, node: ?*const schema.Node, dst: *T, src: *T) void {
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
             if (comptime registry.isContainer(T)) {
-                // Saved unstarted (capacity 0): the live one, as `start` made it.
+                // Saved unstarted (capacity 0), or reset: the live one, as `start` made it.
                 if (comptime T.runtime_capacity) if (dst.capacity() == 0 and src.capacity() > 0) move(T, dst, src);
                 return;
             }
             if (comptime registry.tagOf(T) != .@"struct" or s.layout == .@"packed") return;
-            if (node.kind != .@"struct" or node.same) return;
-            std.debug.assert(node.resolved);
-            inline for (s.field_names, s.field_types, s.field_attrs, 0..) |name, FT, attr, fi| {
-                if (comptime attr.@"comptime") continue;
-                const d = &@field(dst.*, name);
-                const sv = &@field(src.*, name);
-                if (heldMember(node, fi)) |m| {
-                    if (!m.reset) {
-                        takeLacking(FT, gpa, m.node.?, d, sv);
-                    } else if (comptime registry.hasContainer(FT)) {
-                        startLikeOf(FT, .take, gpa, d, sv) catch unreachable; // `.take` allocates nothing
-                    }
-                } else move(FT, d, sv);
+            if (followable(T, node)) |n| {
+                if (n.same) return;
+                inline for (s.field_names, s.field_types, s.field_attrs, 0..) |name, FT, attr, fi| {
+                    if (comptime attr.@"comptime") continue;
+                    const d = &@field(dst.*, name);
+                    const sv = &@field(src.*, name);
+                    // A reset member is walked too: its instances that read fine get the live World's added fields.
+                    if (heldMember(n, fi)) |m| takeLacking(FT, m.node, d, sv) else move(FT, d, sv);
+                }
+            } else inline for (s.field_names, s.field_types, s.field_attrs) |name, FT, attr| {
+                if (comptime attr.@"comptime" or !registry.hasContainer(FT)) continue;
+                takeLacking(FT, null, &@field(dst.*, name), &@field(src.*, name));
             }
         },
         .array => |a| {
-            if (node.kind != .array or node.same) return;
-            std.debug.assert(node.len <= a.len);
-            for (0..a.len) |i| {
-                if (i < node.len) takeLacking(a.child, gpa, node.child.?, &dst[i], &src[i]) else move(a.child, &dst[i], &src[i]);
+            if (followable(T, node)) |n| {
+                if (n.same) return;
+                for (0..a.len) |i| {
+                    if (i < n.len) takeLacking(a.child, n.child, &dst[i], &src[i]) else move(a.child, &dst[i], &src[i]);
+                }
+            } else if (comptime registry.hasContainer(a.child)) {
+                for (0..a.len) |i| takeLacking(a.child, null, &dst[i], &src[i]);
             }
+        },
+        .optional => |o| if (dst.*) |*d| if (src.*) |*sv| {
+            // A `?X` field over an image's plain `X` is read against `X` (codec `convertInto`).
+            const payload: ?*const schema.Node = if (node) |n| (if (n.kind == .optional) n.child else n) else null;
+            takeLacking(o.child, payload, d, sv);
+        },
+        .@"union" => if (std.meta.activeTag(dst.*) == std.meta.activeTag(src.*)) switch (dst.*) {
+            inline else => |*d, tag| takeLacking(@TypeOf(d.*), variantNode(node, @tagName(tag)), d, &@field(src.*, @tagName(tag))),
         },
         else => {},
     }
+}
+
+fn variantNode(node: ?*const schema.Node, name: []const u8) ?*const schema.Node {
+    const n = node orelse return null;
+    if (n.kind != .@"union") return null;
+    for (n.members) |m| if (std.mem.eql(u8, m.name, name)) return m.node;
+    return null;
 }
 
 /// Move `src`'s value into `dst` (which owns no storage), containers with their storage; `src`'s runtime containers

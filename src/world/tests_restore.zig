@@ -1722,6 +1722,20 @@ test "memory.copy: a non-null optional or a same-tag union holding a runtime lis
     src.phase = .idle;
     try gk_world.memory.copy(gpa, &dst, &src);
     try testing.expect(dst.phase == .idle);
+    // Non-null, then null, then non-null again: presence changes release and copy fresh.
+    gk_world.memory.releaseRuntime(gpa, &src.battle);
+    src.battle = null;
+    try gk_world.memory.copy(gpa, &dst, &src);
+    try testing.expect(dst.battle == null);
+    src.battle = .{ .wave = 9 };
+    try src.battle.?.bullets.start(gpa, 16);
+    _ = try src.battle.?.bullets.push(.{ .v = 5 });
+    try gk_world.memory.copy(gpa, &dst, &src);
+    try testing.expectEqual(snapshot.hash(&src), snapshot.hash(&dst));
+    try testing.expectEqual(@as(u32, 16), dst.battle.?.bullets.capacity());
+    try testing.expectEqual(@as(u32, 5), dst.battle.?.bullets.read(0).?.v);
+    _ = try src.battle.?.bullets.push(.{ .v = 6 });
+    try testing.expectEqual(@as(u32, 1), dst.battle.?.bullets.len()); // independent storage
 }
 
 test "lacking = .take: a container saved unstarted is the live one; one saved smaller grows to the live capacity" {
@@ -1777,6 +1791,92 @@ test "lacking = .take: a container saved unstarted is the live one; one saved sm
             try testing.expectEqual(@as(u32, 64), live.drops.capacity());
             try testing.expectEqual(@as(u32, 4), live.tab.capacity());
         }
+    }
+}
+
+test "lacking = .take: a member reset in one array element still grows and fills the elements that read fine" {
+    const gpa = testing.allocator;
+    const F1 = struct { wave: u32 = 0, bullets: Lst = .{} };
+    const F2 = struct { wave: u32 = 0, bullets: Lst = .{}, boss: u32 = 0 };
+    const S1 = union(enum) { a: F1, c: F1 };
+    const S2 = union(enum) { a: F2 }; // no `c`: an element saved as `c` resets its `slot`
+    const U1 = struct { slot: S1 = .{ .a = .{} } };
+    const U2 = struct { slot: S2 = .{ .a = .{} }, added: u32 = 0 };
+    const W1 = struct { units: [2]U1 = @splat(.{}) };
+    const W2 = struct { units: [2]U2 = @splat(.{}) };
+    var old: W1 = .{ .units = .{ .{ .slot = .{ .a = .{ .wave = 3 } } }, .{ .slot = .{ .c = .{ .wave = 4 } } } } };
+    defer gk_world.memory.releaseRuntime(gpa, &old);
+    try old.units[0].slot.a.bullets.start(gpa, 16);
+    _ = try old.units[0].slot.a.bullets.push(.{ .v = 1 });
+    try old.units[1].slot.c.bullets.start(gpa, 16);
+    const img = try snapshot.writeAlloc(gpa, &old, .{});
+    defer gpa.free(img);
+
+    var live: W2 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &live);
+    for (&live.units, 0..) |*u, i| {
+        try u.slot.a.bullets.start(gpa, 64);
+        u.slot.a.boss = 70 + @as(u32, @intCast(i));
+        u.added = 7 + @as(u32, @intCast(i));
+    }
+    _ = try live.units[1].slot.a.bullets.push(.{ .v = 9 });
+    var report: Report = .{};
+    _ = try snapshot.restoreWith(gpa, img, &live, &report, .{ .on_field_error = .default, .lacking = .take });
+    try testing.expect(report.reset.contains("W2.units[].slot"));
+    // Read fine: the image's rows at the live capacity, and the field added since the save from `start`.
+    try testing.expectEqual(@as(u32, 3), live.units[0].slot.a.wave);
+    try testing.expectEqual(@as(u32, 64), live.units[0].slot.a.bullets.capacity());
+    try testing.expectEqual(@as(u32, 1), live.units[0].slot.a.bullets.read(0).?.v);
+    try testing.expectEqual(@as(u32, 70), live.units[0].slot.a.boss);
+    // Reset: default plain data, the live list, and the added field from `start`.
+    try testing.expectEqual(@as(u32, 0), live.units[1].slot.a.wave);
+    try testing.expectEqual(@as(u32, 64), live.units[1].slot.a.bullets.capacity());
+    try testing.expectEqual(@as(u32, 9), live.units[1].slot.a.bullets.read(0).?.v);
+    try testing.expectEqual(@as(u32, 71), live.units[1].slot.a.boss);
+    try testing.expectEqual(@as(u32, 7), live.units[0].added);
+    try testing.expectEqual(@as(u32, 8), live.units[1].added);
+}
+
+test "lacking = .take: a present optional and a same-tag union pair with the live World's" {
+    const gpa = testing.allocator;
+    const F1 = struct { wave: u32 = 0, bullets: Lst = .{} };
+    const F2 = struct { wave: u32 = 0, bullets: Lst = .{}, boss: u32 = 0 };
+    const P1 = union(enum) { idle: void, fight: F1 };
+    const P2 = union(enum) { idle: void, fight: F2 };
+    const W1 = struct { battle: ?F1 = null, phase: P1 = .idle };
+    const W2 = struct { battle: ?F2 = null, phase: P2 = .idle };
+    var old: W1 = .{ .battle = .{ .wave = 3 }, .phase = .{ .fight = .{ .wave = 4 } } };
+    defer gk_world.memory.releaseRuntime(gpa, &old);
+    try old.battle.?.bullets.start(gpa, 8);
+    _ = try old.battle.?.bullets.push(.{ .v = 1 });
+    try old.phase.fight.bullets.start(gpa, 8);
+    const img = try snapshot.writeAlloc(gpa, &old, .{});
+    defer gpa.free(img);
+
+    {
+        var live: W2 = .{ .battle = .{ .boss = 77 }, .phase = .{ .fight = .{ .boss = 55 } } };
+        defer gk_world.memory.releaseRuntime(gpa, &live);
+        try live.battle.?.bullets.start(gpa, 32);
+        try live.phase.fight.bullets.start(gpa, 32);
+        var report: Report = .{};
+        _ = try snapshot.restoreWith(gpa, img, &live, &report, .{ .on_field_error = .default, .lacking = .take });
+        try testing.expectEqual(@as(u32, 3), live.battle.?.wave);
+        try testing.expectEqual(@as(u32, 77), live.battle.?.boss);
+        try testing.expectEqual(@as(u32, 32), live.battle.?.bullets.capacity());
+        try testing.expectEqual(@as(u32, 1), live.battle.?.bullets.read(0).?.v);
+        try testing.expectEqual(@as(u32, 4), live.phase.fight.wave);
+        try testing.expectEqual(@as(u32, 55), live.phase.fight.boss);
+        try testing.expectEqual(@as(u32, 32), live.phase.fight.bullets.capacity());
+    }
+    {
+        // The live World has neither: the image's values with their saved capacities, added fields at their defaults.
+        var live: W2 = .{};
+        defer gk_world.memory.releaseRuntime(gpa, &live);
+        var report: Report = .{};
+        _ = try snapshot.restoreWith(gpa, img, &live, &report, .{ .on_field_error = .default, .lacking = .take });
+        try testing.expectEqual(@as(u32, 0), live.battle.?.boss);
+        try testing.expectEqual(@as(u32, 8), live.battle.?.bullets.capacity());
+        try testing.expectEqual(@as(u32, 0), live.phase.fight.boss);
     }
 }
 

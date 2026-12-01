@@ -16,7 +16,8 @@ pub const Member = struct {
     /// Index of the matching target field, resolved on first use.
     slot: u16 = no_slot,
     /// A restore with `on_field_error = .default` reset this member in at least one instance: its node may be partly
-    /// resolved, so `memory.startLacking` starts its containers like the live World's instead of walking it.
+    /// resolved or of another kind, so `memory.startLacking(.start_like)` starts its unstarted containers like the live
+    /// World's instead of walking it (`.take` walks only the struct nodes the read resolved).
     reset: bool = false,
 };
 
