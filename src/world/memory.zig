@@ -45,6 +45,7 @@ pub fn containerCount(comptime World: type) usize {
 }
 
 fn countIn(comptime T: type) usize {
+    @setEvalBranchQuota(1_000_000);
     if (!registry.hasContainer(T)) return 0;
     return switch (@typeInfo(T)) {
         .@"struct" => |s| blk: {

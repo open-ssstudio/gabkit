@@ -71,6 +71,8 @@ pub fn shortName(comptime full: []const u8) []const u8 {
 
 /// True when `T` holds a container anywhere inside.
 pub fn hasContainer(comptime T: type) bool {
+    // A game World holds hundreds of fields; the walkers call this from runtime functions whose comptime scope has the default quota.
+    @setEvalBranchQuota(1_000_000);
     return comptime switch (@typeInfo(T)) {
         .array => |a| hasContainer(a.child),
         .optional => |o| hasContainer(o.child),
