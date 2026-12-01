@@ -40,17 +40,38 @@ results, the same snapshots and the same hash.
 | `idAt(index) ?Id` | The id of the live row in a slot. |
 | `rows()`, `rowsOf(.{ .a, .b })` | Iterate live rows in slot order: `while (it.next()) \|row\| row.hp.* -= 1;`. `rowsOf` carries only the named fields (cheaper in Debug). |
 | `.with(.{ .burning = true })`, `.without(...)` | Filter an iterator by the row's packed-struct `flags` field. |
+| `it.index()`, `it.id()`, `it.removeCurrent()` | On a `rows`/`rowsOf` iterator or the dense view: the slot and id of the row `next` returned last, and its removal. |
+| `dense()`, `denseOf(.{ .a, .b })` | The dense view: the same rows and `Row` structs as `rows()`/`rowsOf`, with no per-row alive or version check. Only for loops that add and remove nothing (below). |
+| `d.nextRun()`, `d.row(i)` | The dense view's nested form: runs of consecutive live slots, each a counted loop: `while (d.nextRun()) \|run\| for (run.start..run.end) \|i\| { const e = d.row(i); ... }`. |
 | `col(.field)` | The whole column as a slice over `[0..len]`; columns layout only. Freed slots hold defaults, so loops over it are harmless. |
 | `count()`, `capacity()`, `clear()`, `stats()` | Counts and housekeeping. |
 
 `Id` is `extern struct { index: u32, generation: u32 }`; generations start at 1, so the zero Id is never live.
-Iteration rules: removing the current or a not-yet-visited row is allowed (a removed row is not visited); a row added
-during an iteration is not visited by that iterator (it sees only rows that existed when it began).
+Iteration rules for `rows()`/`rowsOf`: removing the current or a not-yet-visited row is allowed (a removed row is not
+visited); a row added during an iteration is not visited by that iterator (it sees only rows that existed when it
+began). `resize` is also fine; `release` and a snapshot restore (`readImage`) are not allowed during a loop (the
+iterator would read freed or replaced rows). `it.removeCurrent()` removes the row just returned; rows never move, so
+every later row is still visited once and none twice. Get a row's slot or id from the iterator (`it.index()`,
+`it.id()`), not from a separate walk; neither is valid after `removeCurrent` until the next `next()`, or after `next()`
+returned null.
+
+The dense view (`dense()`, `denseOf`) is for hot read-and-write sweeps. It cuts the alive mask into runs of
+consecutive live slots once per run (a full table is one run) and walks each run by index, like a `List`; it reads
+neither the version nor spawn stamps per row. **It is valid only while nothing is added to or removed from the table
+between creating the view and its last `next()`/`nextRun()`/`row()`, except the current row through `removeCurrent()`
+(in the `next()` form only).** Field writes are fine. Debug and ReleaseSafe builds check this at every `next()`,
+`nextRun()`, `row()` and `removeCurrent()` (per row, never per field read) and panic; release builds do not check, and
+a violation there makes the view skip rows, or yield removed or newly added ones. Add, remove and `resize` never make
+it read outside the table; `release` and a snapshot restore (`readImage`) are not allowed during the loop at all. A
+loop that adds rows, or removes rows other than the current one, uses `rows()`. The nested `nextRun()` form compiles
+to a counted loop per run, the fastest Table walk: use it for full-scan searches. Use one form per view.
 
 ## List
 
 `List(T, cap)` is a dense array with `push`, `swapRemove(index)`, `clear`, `len()`, `get(index)`, `read(index)`,
-`col`, `rows`, `rowsOf`. No ids; indices move on `swapRemove`.
+`col`, `rows`, `rowsOf`. No ids; indices move on `swapRemove`. Its iterator has `it.index()` and `it.removeCurrent()`
+like the Table's: `removeCurrent` moves the last row into the freed index, and that row is visited next (with its new
+index) unless it was pushed after the iterator began, so no row is skipped or visited twice.
 
 ## Capacity
 
@@ -199,3 +220,11 @@ loop; `rows()` at most 1 ns per entity in release (GKIT-D41); in Debug, `rowsOf`
 machine (a 248-byte entity, ns per entity): `col()` equals the hand SoA loop (0.2 to 0.4), `rows()` and `rowsOf` take
 0.7 to 0.9 in ReleaseFast (2.2 to 4x the vectorised column loop, inside the 1 ns budget), and 9.5 and 19.6
 in Debug. A 10k snapshot writes in 0.7 ms and restores with migration in 1.2 ms.
+
+The dense view is timed by combat-bench `world-siege` (2048 enemies, 1200 ticks, best of 7 passes, ReleaseFast,
+2026-12-01): enemies in a Table cost 1.09x the plain arrays through the dense view in the columns layout and 1.12x in
+the rows layout, against 1.37x (`col()` searches) and 1.65x (`rows()` searches) through the checked forms; a `List`
+costs 0.95x (rows) to 1.37x (columns). In a full-scan micro sweep over 2048 rows, the nested `nextRun()` form matches
+the array loop (0.55 ns per row against 0.55), `dense().next()` takes 0.68 and `rowsOf` 0.95. In Debug the dense view
+still checks the version at every `next()`, so it gains less (2.06x the arrays against 2.85x for `rows()` at 480
+enemies).

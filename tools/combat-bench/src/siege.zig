@@ -305,7 +305,7 @@ pub fn SiegeOf(comptime caps: Caps) type {
         fn chooseTarget(self: *const Self, kind: ShotKind) ?usize {
             var best: ?usize = null;
             var best_score: f32 = std.math.floatMax(f32);
-            for (self.enemies[0..self.enemy_count], 0..) |enemy, i| {
+            for (self.enemies[0..self.enemy_count], 0..) |*enemy, i| {
                 if (enemy.hp == 0) continue;
                 const score = targetScore(kind, enemy.pos, enemy.chilled, enemy.charged);
                 if (best == null or score < best_score) {
@@ -317,7 +317,7 @@ pub fn SiegeOf(comptime caps: Caps) type {
         }
 
         fn collideWithEnemy(self: *const Self, pos: Vec, ignore_enemy: ?u32) ?usize {
-            for (self.enemies[0..self.enemy_count], 0..) |enemy, i| {
+            for (self.enemies[0..self.enemy_count], 0..) |*enemy, i| {
                 if (enemy.hp == 0) continue;
                 if (ignore_enemy) |serial| {
                     if (enemy.serial == serial) continue;
@@ -371,7 +371,7 @@ pub fn SiegeOf(comptime caps: Caps) type {
             while (chained < jumps) : (chained += 1) {
                 var next: ?usize = null;
                 var best_score: f32 = chain_range;
-                for (self.enemies[0..self.enemy_count], 0..) |enemy, i| {
+                for (self.enemies[0..self.enemy_count], 0..) |*enemy, i| {
                     if (i == source or enemy.hp == 0 or enemy.charged != 0) continue;
                     const d2 = distanceSq(cursor, enemy.pos);
                     if (d2 < best_score) {
@@ -398,7 +398,7 @@ pub fn SiegeOf(comptime caps: Caps) type {
             while (emitted < 2) : (emitted += 1) {
                 var target: ?usize = null;
                 var best: f32 = shard_range;
-                for (self.enemies[0..self.enemy_count], 0..) |enemy, i| {
+                for (self.enemies[0..self.enemy_count], 0..) |*enemy, i| {
                     if (enemy.serial == source_serial or enemy.hp == 0) continue;
                     if (selected[0] == enemy.serial or selected[1] == enemy.serial) continue;
                     const d2 = distanceSq(origin, enemy.pos);
@@ -443,7 +443,7 @@ pub fn SiegeOf(comptime caps: Caps) type {
         fn outwardTarget(self: *const Self, direction: Vec) ?usize {
             var best: ?usize = null;
             var best_score: f32 = -std.math.floatMax(f32);
-            for (self.enemies[0..self.enemy_count], 0..) |enemy, i| {
+            for (self.enemies[0..self.enemy_count], 0..) |*enemy, i| {
                 if (enemy.hp == 0) continue;
                 const score = outwardScore(enemy.pos, direction) orelse continue;
                 if (best == null or score > best_score) {
