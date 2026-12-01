@@ -41,13 +41,15 @@ pub fn build(b: *std.Build) void {
     // The optional environment module (ground fog, the interaction field): a game imports it beside gk_host; a game that does not compiles none of it.
     b.modules.put(b.allocator, "gk_env3d", addEnv3d(b, native)) catch @panic("out of memory");
     // The offline profiler CLI for the build machine, so `addGame`'s `gk-prof` step finds it as `dep.artifact("gk-prof")`. Built only
-    // when a step that runs it is requested.
-    b.installArtifact(b.addExecutable(.{ .name = "gk-prof", .root_module = b.createModule(.{
+    // when a step that runs it is requested. Installed only as a dependency: in this package's own build the root-only `gk-prof`
+    // step below owns zig-out/bin/gk-prof.
+    const gk_prof_native = b.addExecutable(.{ .name = "gk-prof", .root_module = b.createModule(.{
         .root_source_file = b.path("tools/gk-prof.zig"),
         .target = b.graph.host,
         .optimize = .safe,
         .imports = &.{.{ .name = "profile_capture", .module = profileCapture(b, b.graph.host, .safe) }},
-    }) }));
+    }) });
+    if (!b.isRoot()) b.installArtifact(gk_prof_native);
     // The gate's image tool is part of the package so a consumer's `addShotGate` finds it as `dep.artifact("shot-diff")`.
     const shot_diff = addShotDiff(b, b.lazyDependency("stb", .{}) orelse return, test_step);
     if (!b.isRoot()) return;

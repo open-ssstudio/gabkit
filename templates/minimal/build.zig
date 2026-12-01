@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     if (target.result.abi.isAndroid()) {
         b.installArtifact(host.addMobileApp(b, host_module, gameModule(b, target, optimize, host_module)));
     } else {
-        // Two fixed profiles and the dev-loop steps `dev`, `dev-build`, `release`, `gk-ctl`, `gk-ctl-bin` (docs/dev-loop.md);
+        // Two fixed profiles and the dev-loop steps `dev`, `dev-build`, `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof` (docs/dev-loop.md);
         // `-Doptimize` above only sizes the Android builds. The default step installs the release profile.
         const game = host.addGame(b, .{ .name = "minimal", .target = target, .create_game = desktopGame });
         b.installArtifact(game.release);

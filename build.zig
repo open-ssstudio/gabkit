@@ -1015,7 +1015,8 @@ pub const BakedAssets = struct {
     directory: std.Build.LazyPath,
     /// `assets.zig`: typed ids per kind and the generated per-asset sources. Imports `gk_anim` and `gk_loc`. A call that
     /// shares an earlier bake (`AssetsOptions.cache_name`) gets the earlier module when its core dependency and `imports`
-    /// are the same too, else its own module over the same outputs (each profile's ids import that profile's core).
+    /// are the same too, else its own module over the same outputs (each profile's ids import that profile's core). A returned
+    /// module may be shared that way, so give a profile its imports through `AssetsOptions.imports`, never `addImport` on it.
     zig_module: *std.Build.Module,
 
     pub fn pack(self: BakedAssets, b: *std.Build, name: []const u8) std.Build.LazyPath {
@@ -1308,6 +1309,8 @@ fn addAssetBake(
         .imports = imports,
     });
     b.modules.put(b.allocator, "gk_scene_edit_asset_bake", scene_bake_module) catch @panic("OOM");
+    // Always built for the build machine at ReleaseSafe: `addAssets` shares one bake between core instances that differ only in
+    // target, cpu and optimize (`sameBaker`), so this executable and its imports must never depend on those.
     const baker = b.addExecutable(.{
         .name = "gk-asset-bake",
         .root_module = b.createModule(.{

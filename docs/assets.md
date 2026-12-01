@@ -86,7 +86,7 @@ outputs in place.
 const assets = gabkit.addAssets(b, gabkit_dep, .{
     .source = b.path("assets"),
     .packs = &.{ "main", "boot" },
-    .ui_bake = ui_dep.artifact("ui-bake").getEmittedBin(), // only with *.ui folders
+    .ui_bake = ui_dep.artifact("ui-bake").getEmittedBin(), // only with *.ui folders; inside addGame's create_game, build it once in build()
     .imports = &.{.{ .name = "gk_ui", .module = gk_ui }},   // what the generated bindings import
 });
 exe.root_module.addImport("assets", assets.zig_module);      // typed ids

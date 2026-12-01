@@ -288,7 +288,9 @@ returned. `addGame` makes them explicit first (`addModuleStepDependencies` in `h
 `createModuleDependenciesForStep`), then walks everything that leads to the dev binary and makes each step but the top-level
 step depend on the marker: every compile (the game, SDL, FreeType, HarfBuzz, `gk_ui_text_native`, `ui-bake`), `translate-c`, the
 `options` and `WriteFile` steps, the `ui-bake` run and the install. `zig build dev-build --summary all` shows it: each of those has a
-`run exe gk-dev-mark` beneath it (a repeat is folded into "reused dependencies").
+`run exe gk-dev-mark` beneath it (a repeat is folded into "reused dependencies"). A step both profiles share (a shared
+`addAssets` bake, an `options` module made in `build()`) keeps that edge, so `zig build release` also compiles the small Debug
+`gk-dev-mark` helper and runs it once; outside the watcher it prints nothing.
 
 A step you add **after** `addGame` returns is not in that walk. If it reads a file that the dev build reads (an asset install, a
 generator), call `step.dependOn(game.marker)`; otherwise it can read an edit before the marker stamps, and the agent rule can
