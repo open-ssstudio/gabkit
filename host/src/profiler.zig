@@ -1048,7 +1048,17 @@ pub const CountingAllocator = struct {
 
     pub fn allocator(a: *const CountingAllocator) std.mem.Allocator {
         if (!enabled) return a.backing;
-        return .{ .ptr = @constCast(a), .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        return .{ .ptr = @constCast(a), .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    /// The allocator under `a` when `a` is a counting view, else `a`: a module that counts under its own tag wraps
+    /// this, so its blocks are not counted twice.
+    pub fn unwrap(a: std.mem.Allocator) std.mem.Allocator {
+        if (!enabled or a.vtable != &vtable) return a;
+        const view: *const CountingAllocator = @ptrCast(@alignCast(a.ptr));
+        return view.backing;
     }
 
     fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
@@ -1630,6 +1640,33 @@ test "ctx allocator counts a warm game frame and a quiet frame" {
     global.endFrame();
     try std.testing.expectEqual(@as(u64, 0), global.recent(0).?.allocs);
     try std.testing.expect(!global.recent(0).?.alloc_violation);
+}
+
+test "a counting view wrapped over an unwrapped one counts each allocation once" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    defer deinit();
+    const game: CountingAllocator = .{ .backing = std.testing.allocator, .tag = "game" };
+    try std.testing.expectEqual(std.testing.allocator.vtable, CountingAllocator.unwrap(game.allocator()).vtable);
+    try std.testing.expectEqual(std.testing.allocator.vtable, CountingAllocator.unwrap(std.testing.allocator).vtable);
+    const effects: CountingAllocator = .{ .backing = CountingAllocator.unwrap(game.allocator()), .tag = "effects" };
+    global.beginFrame();
+    global.endFrame();
+    global.beginFrame();
+    const bytes = try effects.allocator().alloc(u8, 64);
+    defer effects.allocator().free(bytes);
+    global.endFrame();
+    const frame = global.recent(0).?;
+    try std.testing.expectEqual(@as(u64, 1), frame.allocs);
+    // The live bytes land on "effects" only.
+    var effects_live: ?f64 = null;
+    for (timeline.recent(frame.index).slice()) |event| {
+        if (event.kind != .live_bytes) continue;
+        const name = timeline.name(event.name);
+        try std.testing.expect(!std.mem.eql(u8, name, "game"));
+        if (std.mem.eql(u8, name, "effects")) effects_live = event.value;
+    }
+    try std.testing.expectEqual(@as(?f64, 64), effects_live);
 }
 
 test "worker allocations between frames count at the next boundary" {

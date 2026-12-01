@@ -23,7 +23,17 @@ Left out: every `CMakeLists.txt`, the flatbuffers `.fbs` sources (their generate
 with `-D__DISABLED_DEFAULT_TEXTURE_LOADER__`; the host decodes images itself.
 
 `sources.zig` lists the 73 `.cpp` files `host/build.zig` compiles (C++17, no generated files, no third-party
-dependencies). The wrapper `host/src/efk/gk_efk.cpp` is ours, not upstream's. Nothing here is edited.
+dependencies). The wrapper `host/src/efk/gk_efk.cpp` is ours, not upstream's. Upstream files are edited only as listed
+under "Local patches".
+
+## Local patches
+
+Each patch needs the owner's OK (GKIT-19) and is reapplied after an update. `host/src/efk/gk_efk.cpp` checks each one
+with a `static_assert`, so an update that drops a patch does not compile.
+
+| File | Change | Why |
+|---|---|---|
+| `Effekseer/Effekseer/Effekseer.InstanceGlobal.h` | `RenderedInstanceContainers` is a `CustomVector` (was `std::vector`); includes `Utils/Effekseer.CustomAllocator.h` | Allocated on every `play`; on `CustomAllocator` it goes through the hooks, which `host.efk` pools (GKIT-55, owner OK GKIT-D110) |
 
 ## Updating
 
@@ -31,4 +41,5 @@ dependencies). The wrapper `host/src/efk/gk_efk.cpp` is ours, not upstream's. No
 2. In a clone at that tag, from the repo root, with `$D` this directory:
    `cp LICENSE $D/ && rsync -a --delete --exclude CMakeLists.txt --exclude '*.fbs' --exclude 'Network/*.cpp' --exclude '*PngTextureLoader*' Dev/Cpp/Effekseer Dev/Cpp/EffekseerRendererCommon $D/`
 3. Regenerate `sources.zig`: every `*.cpp` under `Effekseer/` and `EffekseerRendererCommon/`, sorted.
+   Reapply the local patches above (`git diff` the previous update's commit for them) unless upstream made them unnecessary.
 4. Update the tag and commit above, then run the host tests (`cd host && zig build test`) and `zig build cross`.
