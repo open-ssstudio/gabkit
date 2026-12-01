@@ -34,6 +34,8 @@ pub const bundled_assets: []const FontAsset = &.{
 };
 /// See `fonts.raster_version`: baked glyph atlases carry this and go stale when it changes.
 pub const raster_hash = font.raster_hash;
+pub const glyph_file = @import("glyph_file.zig");
+pub const glyph_bake = @import("glyph_bake.zig");
 pub const raster_version = font.raster_version;
 
 pub const bundled_catalog = @embedFile("bundled/styles.ui.zon");
@@ -1965,4 +1967,5 @@ test {
     _ = providers;
     _ = @import("tests.zig");
     _ = @import("rich_tests.zig");
+    _ = @import("glyph_tests.zig");
 }

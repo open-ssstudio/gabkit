@@ -4,11 +4,11 @@ const c = @import("text_native");
 const font = @import("fonts.zig");
 const Allocator = std.mem.Allocator;
 
-const tile = 8;
+pub const tile = 8;
 const max_page_size = 4096;
 const pinned_age = std.math.maxInt(u64);
-const max_empty_entries = 1024;
-fn padding(mode: api.GlyphMode) u16 {
+pub const max_empty_entries = 1024;
+pub fn padding(mode: api.GlyphMode) u16 {
     return if (mode == .sdf) font.sdf_spread + 1 else 1;
 }
 
@@ -44,7 +44,7 @@ pub const Ready = struct {
 };
 
 /// The rasterized glyph `pin` places: from a face or from a `Ready` result.
-const Glyph = struct {
+pub const Glyph = struct {
     width: u32,
     rows: u32,
     left: i32,
@@ -346,7 +346,7 @@ pub const Atlas = struct {
         }
     }
 
-    fn placeGlyph(atlas: *Atlas, key: Key, bitmap: Glyph) api.Error!?Id {
+    pub fn placeGlyph(atlas: *Atlas, key: Key, bitmap: Glyph) api.Error!?Id {
         const mode: api.GlyphMode = @fromBackingInt(@intCast(key.mode));
         const pad = padding(mode);
         if (bitmap.width == 0 or bitmap.rows == 0 or bitmap.buffer == null) return atlas.rememberEmpty(key);
