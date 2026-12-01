@@ -10,8 +10,8 @@ owns the piece: UI screens (recipe 12, never recipe 9's own text engine), the de
 Build lines in recipes 6 to 12 go in `createGame` (recipe 2), which `addGame` calls exactly once per profile: there
 `game` is the module being built, `dep` that profile's host dependency, and `target` / `optimize` its arguments. Never
 call `createGame` yourself (recipe 2's `test-engine` reuses the dev profile's module), because each call repeats its
-bakes. `b.option` and `b.step` stay in `build()` (read an option into a file-level `var` before `addGame`), and a bake
-called per profile needs its own cache name per profile (recipe 8).
+bakes. `b.option` and `b.step` stay in `build()` (read an option into a file-level `var` before `addGame`); `addAssets`
+called per profile shares one bake between the profiles (recipe 8).
 
 Names like `mygame`, `Combat`, `stripes` are examples; keep the GabKit calls as they are.
 
@@ -347,9 +347,9 @@ Proof: `gk-ctl profile top` lists `game.battle`; a script budget on `zone:game.b
 var dev_assets: ?host.gabkit_build.BakedAssets = null;
 var release_assets: ?host.gabkit_build.BakedAssets = null;
 
-// In createGame. The typed-id module imports this profile's core, so each profile bakes; a repeated cache name panics.
+// In createGame. Both profiles share one bake; each gets a typed-id module that imports its own core.
 const core_dep = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
-const assets = host.gabkit_build.addAssets(b, core_dep, .{ .source = b.path("assets"), .cache_name = b.fmt("assets-{t}", .{optimize}) });
+const assets = host.gabkit_build.addAssets(b, core_dep, .{ .source = b.path("assets") });
 game.addImport("assets", assets.zig_module); // typed ids
 if (optimize == .debug) dev_assets = assets else release_assets = assets;
 

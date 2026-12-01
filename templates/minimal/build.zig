@@ -6,6 +6,10 @@ pub fn build(b: *std.Build) void {
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimization mode") orelse .safe;
     const dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
     const host_module = dep.module("gk_host");
+    // `addGame` calls `create_game` once per profile, so options are declared here and reach `desktopGame` through a file-level var.
+    const options = b.addOptions();
+    options.addOption(bool, "cheats", b.option(bool, "cheats", "Compile the debug cheats (an example option)") orelse false);
+    build_options = options.createModule();
 
     if (target.result.abi.isAndroid()) {
         b.installArtifact(host.addMobileApp(b, host_module, gameModule(b, target, optimize, host_module)));
@@ -52,8 +56,13 @@ fn gameModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
 }
 
+/// Set in `build()` before `addGame`; the game reads it as `@import("build_options")`.
+var build_options: *std.Build.Module = undefined;
+
 fn desktopGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
-    return gameModule(b, target, optimize, dep.module("gk_host"));
+    const game = gameModule(b, target, optimize, dep.module("gk_host"));
+    game.addImport("build_options", build_options);
+    return game;
 }
 
 fn apkGame(

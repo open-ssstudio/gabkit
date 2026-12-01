@@ -18,6 +18,7 @@ dev-only), and these steps:
 | `zig build release` | The release profile into `zig-out/bin` (the clean LLVM build CI and the reviewer use) |
 | `zig build gk-ctl -- ARGS` | Builds gk-ctl from the GabKit dependency and runs it from the build root; every failure is exit 1 |
 | `zig build gk-ctl-bin` | Installs `zig-out/bin/gk-ctl`; run that binary for scripted loops and exit codes |
+| `zig build gk-prof -- ARGS` | The offline profiler on a capture, from the build root: `summary artifacts/f.gkprof` ([performance.md](performance.md)) |
 
 **One watcher per worktree**, started once in the background, never through the build gate (it is long-running):
 

@@ -68,7 +68,7 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
 | A flow | `game --gk-script flow.zon --gk-headless --gk-out DIR` | exit 0; exit 2 names the failed step |
 | A running dev build | `zig build dev -- -- --gk-listen`, then `zig-out/bin/gk-ctl wait-ready`, `tree`, `tap PATH`, `shot FILE` (install it with `zig build gk-ctl-bin`) | exit 0; 2 a failed step or expect, 3 no game |
 | The look | read the PNG; `zig build check-shots` when the game has a gate | no `FAIL` line, exit 0 |
-| Frame cost | `gk-ctl profile capture 120 --out f.gkprof` (written to `<--gk-out dir>/f.gkprof`, default `artifacts/`), then `gk-prof summary artifacts/f.gkprof` (build `gk-prof`: [performance.md](reference/performance.md)) | zones within budget, no allocations |
+| Frame cost | `gk-ctl profile capture 120 --out f.gkprof` (written to `<--gk-out dir>/f.gkprof`, default `artifacts/`), then `zig build gk-prof -- summary artifacts/f.gkprof` ([performance.md](reference/performance.md)) | zones within budget, no allocations |
 
 `zig build gk-ctl -- ARGS` is the convenience form; it maps every failure to exit 1. Device behaviour, GPU drivers and
 60 fps need a device run. After pulling a newer GabKit: rebuild, rerun the tests and re-render the screens.

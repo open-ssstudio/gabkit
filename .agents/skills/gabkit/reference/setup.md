@@ -46,15 +46,18 @@ b.installArtifact(game.release); // the default step installs the release profil
 | dev | Debug, Zig's own backend on Linux x86_64 (LLVM Debug elsewhere) | on |
 | release | ReleaseSafe (`.release_optimize = .fast` for ReleaseFast), LLVM | off |
 
-- Steps: `dev` (the watcher), `dev-build`, `release`, `gk-ctl`, `gk-ctl-bin` ([workflow.md](workflow.md)).
+- Steps: `dev` (the watcher), `dev-build`, `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof` ([workflow.md](workflow.md)).
 - `GameOptions`: `.name`, `.target`, `.create_game`, `.dependency` (default `"gabkit_host"`), `.release_optimize`,
-  `.step_prefix` (a second game in one `build.zig`: `"tool-"` gives `tool-dev`, state in `.gk-dev-tool`).
+  `.step_prefix` (a second game in one `build.zig`: `"tool-"` gives `tool-dev`, state in `.gk-dev-tool`), `.host`
+  (the host build options for both profiles, below).
 - The result `Game` has `.dev`, `.release` (compile steps), `.dev_dependency`, `.release_dependency` (each profile's
   host package: `module("gk_devtools")`, `builder.dependency("gabkit", ...)`), `.dev_build`, `.marker`,
   `.release_step` and `.dev_bin` (the install dir of the dev binary).
 - `create_game(b, dep, target, optimize)` is called once per profile, so twice. It returns the game's root module with
   its own imports; `addGame` adds `gk_host` from `dep` and panics if any module imports another `gk_host`. It must not
-  declare `b.option` or `b.step`: read options before `addGame` and capture them.
+  declare `b.option` or `b.step`: declare them in `build()` before `addGame` and keep the values in a file-level `var`
+  the callback reads (the template's `build_options`). `addAssets` in it is fine: the second profile's identical call
+  shares the first one's bake.
 - Files the game reads beside its binary are installed twice: into `.bin` with `game.release_step.dependOn(...)` (so
   `zig build release` into a clean prefix runs), and into `game.dev_bin` with `step.dependOn(game.marker)` and
   `game.dev_build.dependOn(...)`. The template shows both.
@@ -101,10 +104,11 @@ Build helpers on the imported host build script:
 
 The host package has these options; each defaults to on for Debug builds only (`effekseer` defaults off).
 `host.addGame` owns the host dependency's arguments: the dev profile is Debug with `agent-control` on, so every row
-below except `effekseer` is on there; the release profile (ReleaseSafe or ReleaseFast) has them all off. `GameOptions`
-has no field for them, so a profile that needs another value (Effekseer in a game, say) is a GabKit change to
-`addGame`, not a `-D` flag. Builds outside `addGame` (Android, tools) set them on their own `b.dependency` call in
-`build.zig`, never per command.
+below except `effekseer` is on there; the release profile (ReleaseSafe or ReleaseFast) has them all off. `GameOptions.host`
+changes them for both profiles, never a `-D` flag: `.host = .{ .effekseer = true, .profiler = true }`. Its fields are
+`effekseer` (default false), `profiler`, `check_revision`, `asset_hot_reload` and `ui_hot_reload` (`null`, the default,
+keeps the profile's default); `agent-control` stays tied to the profile. Builds outside `addGame` (Android, tools) set
+them on their own `b.dependency` call in `build.zig`, never per command.
 
 | Option | Turns on |
 |---|---|

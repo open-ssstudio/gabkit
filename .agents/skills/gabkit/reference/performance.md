@@ -39,15 +39,17 @@ Start a Debug build with `--gk-listen` (or under a script), then:
 | `gk-ctl profile show` / `hide` / `toggle` | The on-screen overlay |
 | `gk-ctl profile gpu-sync-on` | Wait for each frame's fence so `gpu_ms` is tighter (perturbs timing) |
 
-Offline, with `gk-prof`. The host package exposes no `gk-prof` artifact or step to a consumer; build it in a GabKit
-checkout with `cd <gabkit checkout>/host && zig build gk-prof` (it lands in that `zig-out/bin`). Captures are written
-under the game's `--gk-out` directory (default `artifacts/`); `--out` takes a `.gkprof` basename only.
+Offline, with `gk-prof`: an `addGame` game runs it as `zig build gk-prof -- ARGS` from its build root (built from the
+GabKit dependency for this machine; a prefixed game's step is `<prefix>gk-prof`). Captures are written under the game's
+`--gk-out` directory (default `artifacts/`); `--out` takes a `.gkprof` basename only.
 
 ```sh
-gk-prof summary f.gkprof --frames 10..110   # JSON zone and counter statistics
-gk-prof diff base.gkprof candidate.gkprof   # JSON deltas between two captures
-gk-prof export f.gkprof --chrome f.json     # open in Perfetto or chrome://tracing
+zig build gk-prof -- summary artifacts/f.gkprof --frames 10..110   # JSON zone and counter statistics
+zig build gk-prof -- diff artifacts/base.gkprof artifacts/new.gkprof   # JSON deltas between two captures
+zig build gk-prof -- export artifacts/f.gkprof --chrome f.json      # open in Perfetto or chrome://tracing
 ```
+
+To profile the release build, keep the profiler in it: `.host = .{ .profiler = true }` in `addGame`'s options.
 
 A script can capture too: `.{ .capture = .{ .frames = 120 } }` or `.{ .capture = .{ .spike = .{ .ms = 20, .before = 30 } } }`.
 
@@ -96,7 +98,7 @@ cache and dTLB misses) on Linux and Android; Windows and macOS report them unava
 
 ## Profiler window
 
-In the dev UI (View > Profiler; the profiler is compiled into `addGame`'s dev profile and out of release): a frame-time graph (click to pin a frame), Work, Wait and `GPU~`,
+In the dev UI (View > Profiler; the profiler is compiled into `addGame`'s dev profile and out of release unless `.host = .{ .profiler = true }`): a frame-time graph (click to pin a frame), Work, Wait and `GPU~`,
 the hardware counter line, a per-thread timeline and a **call tree** of the selected thread (Total, Self and Calls per
 zone path; the present wait is a separate `(wait)` row). Capture 120 and Arm spike write the same `.gkprof` captures
 as `gk-ctl`. The dev tools' own cost shows under `frame.devtools`.
