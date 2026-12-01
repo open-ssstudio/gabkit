@@ -96,6 +96,12 @@ const hint_path = "Paths follow the World's fields: battle.wave, units#12.hp, gr
 pub fn register(comptime Loop: type, loop: *Loop, a: *Agent) !void {
     const A = Actions(Loop);
     a.setWorldAccess(.{ .userdata = loop, .check = A.check });
+    // The console and the World panel read the same paths through the dev tools' source.
+    if (comptime host.devtools.enabled) {
+        if (loop.app.get(@import("defaults.zig").devtools)) |state| if (state.initialised) {
+            state.dev.commands.world = .{ .userdata = loop, .list = A.srcList, .get = A.srcGet, .set = A.srcSet, .spawn = A.srcSpawn, .despawn = A.srcDespawn };
+        };
+    }
     if (!a.on and !a.listening()) return;
     try a.registerAction("world.get", loop, spec_get, A.get);
     try a.registerAction("world.set", loop, spec_set, A.set);
@@ -210,6 +216,28 @@ fn Actions(comptime Loop: type) type {
         fn check(userdata: ?*anyopaque, p: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool {
             const world: *const Loop.World = loopOf(userdata).core.world;
             return world_path.check(world, p, op, value, d);
+        }
+
+        fn srcList(userdata: ?*anyopaque, p: []const u8, offset: u32, out: []world_path.Entry, d: *world_path.Diag) world_path.Error!world_path.Listing {
+            return world_path.list(loopOf(userdata).core.world, p, offset, out, d);
+        }
+
+        fn srcGet(userdata: ?*anyopaque, p: []const u8, w: *Writer, d: *world_path.Diag) world_path.Error!void {
+            return world_path.get(loopOf(userdata).core.world, p, w, d);
+        }
+
+        fn srcSet(userdata: ?*anyopaque, p: []const u8, value: []const u8, d: *world_path.Diag) world_path.Error!void {
+            return world_path.set(loopOf(userdata).core.world, p, value, d);
+        }
+
+        fn srcSpawn(userdata: ?*anyopaque, table: []const u8, json: []const u8, w: *Writer, d: *world_path.Diag) world_path.Error!void {
+            var scratch: [arg_bytes]u8 = undefined;
+            var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+            return world_path.spawn(loopOf(userdata).core.world, table, json, fba.allocator(), w, d);
+        }
+
+        fn srcDespawn(userdata: ?*anyopaque, p: []const u8, d: *world_path.Diag) world_path.Error!void {
+            return world_path.despawn(loopOf(userdata).core.world, p, d);
         }
 
         const PathArgs = struct { path: []const u8 = "" };
