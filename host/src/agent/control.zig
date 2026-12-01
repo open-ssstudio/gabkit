@@ -971,6 +971,7 @@ pub const Control = struct {
     }
 
     fn record(c: *Control, a: *Agent, req: *const protocol.Request) void {
+        if (comptime !agent_mod.capture_on) return c.fail(.unsupported, agent_mod.capture_off_message, .{});
         const action = req.action orelse return c.fail(.invalid_arg, "record needs action start or stop", .{});
         if (std.mem.eql(u8, action, "start")) {
             const path = req.path orelse return c.fail(.invalid_arg, "record start needs a path", .{});
@@ -1046,7 +1047,7 @@ pub const Control = struct {
                 r.failed = true;
                 break :blk true;
             };
-        } else for (a.screens[0..a.screen_count]) |entry| {
+        } else for (a.screens.items) |entry| {
             const found: Agent.Found = .{ .screen = entry.screen, .id = entry.screen.runtime.publicId(0) };
             truncated = (writeTree(&r.w, found, entry.name orelse "", depth, &first) catch blk: {
                 r.failed = true;
@@ -2455,6 +2456,7 @@ fn expectClosedWav(path: [:0]const u8) !usize {
 }
 
 test "a capture a live run script started ends with the script, finished or cancelled" {
+    if (comptime !agent_mod.capture_on) return error.SkipZigTest;
     const r = try Rig.create();
     defer r.destroy();
     const wav = Rig.dir ++ "/cap-live/audio.wav";

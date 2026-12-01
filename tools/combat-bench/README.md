@@ -43,7 +43,9 @@ no GPU, no window and no network after the Zig global cache is filled. It fails 
   the HUD screen and its text engine, and the host drawer) and counts every call around each measured frame, and FreeType's
   own allocator (which also carries HarfBuzz) and SDL's allocator (hooked) are counted too. All must be zero. There are no
   third-party exceptions today. The warm-up pass is capped as well: its allocator calls, bytes and FreeType calls stay
-  under committed ceilings, so growth that never settles cannot hide in it.
+  under the committed ceilings in `src/warm_ceilings.zon` (a table per replay: `calls`, `bytes` and FreeType/HarfBuzz
+  `native`; `siege` covers its materials, post and lit variants), so growth that never settles cannot hide in it. A failure
+  prints the value, the ceiling and that file; raise a ceiling there in the commit that legitimately grows the warm-up.
 - **Caps.** Peak vertices and draw calls per replay stay within the ceilings in `src/golden.zig`.
 
 It prints CPU time per frame (median, p95) and does not gate on it.
@@ -115,6 +117,7 @@ and **R** to reset. The window letterboxes the 600x960 canvas.
 | `src/render.zig` | The renderer behind a replay: headless, offscreen on a device, or a window |
 | `src/replay.zig` | The two scripted replays, shared by `check` and `bench` |
 | `src/check.zig`, `src/bench.zig`, `src/golden.zig` | The two gates and their committed numbers |
+| `src/warm_ceilings.zon` | The warm-up allocation ceilings `check` gates on, per replay |
 | `src/world_siege.zig`, `src/world_bench.zig` | The siege on World containers and `world-siege`, which times it against the arrays |
 | `baselines/` | One `.zon` per measured adapter |
 | `assets/hud/` | HUD `.ui.zon` sources and small skin textures; `assets/pixel/` the sprites |

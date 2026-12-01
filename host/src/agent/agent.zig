@@ -20,6 +20,10 @@ pub const logLine = control.logLine;
 pub const logFn = control.logFn;
 /// False in builds without the `agent-control` option: every live-control path below is then dead code.
 const live_on = control.enabled;
+/// False in builds without the `capture` option (`-Dcapture`, `HostOptions.capture`): `--gk-capture`, `--gk-record`, the live `record`
+/// command and the `media_start` and `media_stop` steps are then refused, and none of that code is compiled. Shots stay.
+pub const capture_on = media.enabled;
+pub const capture_off_message = media.off_message;
 pub const Script = format.Script;
 pub const Step = format.Step;
 pub const Target = format.Target;
@@ -46,8 +50,10 @@ pub const Input = union(enum) {
 
 pub const exit_script_failed = 2;
 
+/// Screen entries `Agent.init` reserves, so a game with up to this many screens never allocates for them.
+const reserved_screens = 16;
+
 pub const Agent = struct {
-    pub const max_screens = 8;
     /// What a game and the dev tools register into: commands, actions, queries and World queries. Each entry is 32 to 96 bytes
     /// of the Agent, so the caps cost kilobytes (256 commands 20 KiB, 256 actions 24 KiB, 256 queries 20 KiB, 256 World queries 8 KiB).
     pub const max_commands = 256;
@@ -161,12 +167,12 @@ pub const Agent = struct {
     steps: []const Step = &.{},
     max_frames: u32 = 36000,
     arena: ?std.heap.ArenaAllocator = null,
-    recorder: ?record.Recorder = null,
+    recorder: if (capture_on) ?record.Recorder else void = if (capture_on) null else {},
     record_path: []const u8 = "",
     record_buf: [512]u8 = undefined,
 
-    screens: [max_screens]ScreenEntry = undefined,
-    screen_count: u8 = 0,
+    /// Grows on `addScreen` (never per frame); `removeScreen` keeps the capacity. `init` reserves `reserved_screens`.
+    screens: std.ArrayList(ScreenEntry) = .empty,
     commands: [max_commands]Command = undefined,
     command_count: u16 = 0,
     actions: [max_commands]Action = undefined,
@@ -195,7 +201,7 @@ pub const Agent = struct {
     release: ?format.RawKey = null,
     shot_pending: bool = false,
     /// Video and audio capture (media.zig); idle unless a `media_start` step or `--gk-capture` began it.
-    media: media.Media = .{},
+    media: if (capture_on) media.Media else void = if (capture_on) .{} else {},
     /// The running capture was started by a script's `media_start`, so the script's end stops it.
     media_from_script: bool = false,
     /// This agent started the profiler capture and must release it on failure or cancellation.
@@ -209,6 +215,11 @@ pub const Agent = struct {
     reason_len: usize = 0,
     scratch: [192]u8 = undefined,
     name_buf: [256]u8 = undefined,
+
+    /// `--gk-record` or a live `record start` is recording input.
+    pub fn recording(a: *const Agent) bool {
+        return capture_on and a.recorder != null;
+    }
 
     pub fn captureDir(a: *const Agent) []const u8 {
         return if (!a.out_explicit and std.mem.eql(u8, a.out_dir, ".")) "artifacts" else a.out_dir;
@@ -228,6 +239,8 @@ pub const Agent = struct {
     pub fn init(a: *Agent, f: Flags, hz: u16, fixed_step: ?u16) error{InvalidScript}!void {
         a.* = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
         errdefer a.deinit();
+        // A failed reserve only means the first attach allocates.
+        a.screens.ensureTotalCapacity(a.gpa, reserved_screens) catch {};
         if (f.script) |path| try a.loadScript(path);
         // A recording is in frames, so the game must run on frame time for it to replay the same.
         if ((a.has_script or f.record != null or f.capture != null) and a.fixed_hz == null) a.fixed_hz = fixed_step orelse hz;
@@ -238,19 +251,27 @@ pub const Agent = struct {
             }
             a.hz = fixed;
         }
-        if (f.record) |path| {
-            a.recorder = record.Recorder.init(a.gpa);
-            a.record_path = path;
-        }
-        if (f.capture) |path| {
-            var buf: [media.max_dir + 1]u8 = undefined;
-            const dir = a.outPath(&buf, path) orelse "";
-            a.media.start(a.gpa, a.hz, dir, .{ .dir = dir }) catch |failure| {
-                a.complain("gk: --gk-capture {s}: {s}\n", .{ path, @errorName(failure) });
+        if (comptime !capture_on) {
+            const flag = if (f.capture != null) "--gk-capture" else if (f.record != null) "--gk-record" else "";
+            if (flag.len != 0) {
+                a.complain("gk: {s}: " ++ capture_off_message ++ "\n", .{flag});
                 return error.InvalidScript;
-            };
+            }
+        } else {
+            if (f.record) |path| {
+                a.recorder = record.Recorder.init(a.gpa);
+                a.record_path = path;
+            }
+            if (f.capture) |path| {
+                var buf: [media.max_dir + 1]u8 = undefined;
+                const dir = a.outPath(&buf, path) orelse "";
+                a.media.start(a.gpa, a.hz, dir, .{ .dir = dir }) catch |failure| {
+                    a.complain("gk: --gk-capture {s}: {s}\n", .{ path, @errorName(failure) });
+                    return error.InvalidScript;
+                };
+            }
         }
-        a.on = a.has_script or a.recorder != null or a.fixed_hz != null;
+        a.on = a.has_script or (capture_on and a.recorder != null) or a.fixed_hz != null;
     }
 
     /// Starts live control on 127.0.0.1:`port` (0 picks a port) when the host was built with it. Call once SDL is up.
@@ -265,8 +286,9 @@ pub const Agent = struct {
         a.cancelOwnedCapture();
         if (live_on) if (a.control) |c| c.deinit(a);
         if (a.arena) |*arena| arena.deinit();
-        if (a.recorder) |*r| r.deinit();
+        if (capture_on) if (a.recorder) |*r| r.deinit();
         if (a.action_buf.len != 0) a.gpa.free(a.action_buf);
+        a.screens.deinit(a.gpa);
         a.* = .{};
     }
 
@@ -346,20 +368,34 @@ pub const Agent = struct {
     /// Lets scripts address `screen`'s nodes by path. With a `name`, paths start with `name/`; without one the path is
     /// relative to the screen root. The screen must stay alive until `removeScreen`. Register screens front to back:
     /// the first is hit-tested first when checking for cover and naming recorded taps.
-    pub fn addScreen(a: *Agent, name: ?[]const u8, screen: *ui.Screen) error{TooManyScreens}!void {
-        if (a.screen_count == max_screens) return error.TooManyScreens;
-        a.screens[a.screen_count] = .{ .name = name, .screen = screen };
-        a.screen_count += 1;
+    pub fn addScreen(a: *Agent, name: ?[]const u8, screen: *ui.Screen) error{OutOfMemory}!void {
+        try a.screens.append(a.gpa, .{ .name = name, .screen = screen });
+    }
+
+    /// Makes room for `n` more screens, so a caller that removes and re-adds several can do it without a failure
+    /// halfway (`addScreenAssumeCapacity`).
+    pub fn reserveScreens(a: *Agent, n: usize) error{OutOfMemory}!void {
+        try a.screens.ensureUnusedCapacity(a.gpa, n);
+    }
+
+    /// `addScreen` after `reserveScreens` (or `removeScreen`) made room.
+    pub fn addScreenAssumeCapacity(a: *Agent, name: ?[]const u8, screen: *ui.Screen) void {
+        a.screens.appendAssumeCapacity(.{ .name = name, .screen = screen });
+    }
+
+    pub fn hasScreen(a: *const Agent, screen: *const ui.Screen) bool {
+        for (a.screens.items) |entry| if (entry.screen == screen) return true;
+        return false;
     }
 
     pub fn removeScreen(a: *Agent, screen: *ui.Screen) void {
-        var kept: u8 = 0;
-        for (a.screens[0..a.screen_count]) |entry| {
+        var kept: usize = 0;
+        for (a.screens.items) |entry| {
             if (entry.screen == screen) continue;
-            a.screens[kept] = entry;
+            a.screens.items[kept] = entry;
             kept += 1;
         }
-        a.screen_count = kept;
+        a.screens.shrinkRetainingCapacity(kept);
     }
 
     /// Makes `call` steps with this `name` run `run`. `name` must outlive the agent.
@@ -576,7 +612,7 @@ pub const Agent = struct {
             a.shot_pending = false;
             a.fail("the game did not capture the frame; call host.agent.captureFrame from frame()", .{});
         }
-        a.media.endFrame() catch |failure| a.mediaFailed(failure);
+        if (capture_on) a.media.endFrame() catch |failure| a.mediaFailed(failure);
         a.frame +%= 1;
         if (live_on) {
             if (a.control) |c| {
@@ -764,6 +800,10 @@ pub const Agent = struct {
                 a.shot_pending = true;
             },
             .media_start => |m| {
+                if (comptime !capture_on) {
+                    a.fail("media_start: " ++ capture_off_message, .{});
+                    return false;
+                }
                 if (a.media.active) {
                     a.fail("a capture is already running; end it with media_stop", .{});
                     return false;
@@ -785,6 +825,10 @@ pub const Agent = struct {
                 return a.done();
             },
             .media_stop => {
+                if (comptime !capture_on) {
+                    a.fail("media_stop: " ++ capture_off_message, .{});
+                    return false;
+                }
                 if (!a.media.active) {
                     a.fail("media_stop without a running capture", .{});
                     return false;
@@ -881,6 +925,7 @@ pub const Agent = struct {
 
     /// Ends a running capture and says what it wrote. The files are closed even on error.
     fn stopMedia(a: *Agent) !void {
+        if (comptime !capture_on) return;
         a.media_from_script = false;
         const dir = a.media.dir[0..a.media.dir_len];
         const summary = (try a.media.stop()) orelse return;
@@ -904,6 +949,7 @@ pub const Agent = struct {
     /// A frame's capture failed: the capture is over. A running script fails at its current step; with no script the
     /// failure is the capture's own, not a live command's.
     fn mediaFailed(a: *Agent, failure: anyerror) void {
+        if (comptime !capture_on) return;
         _ = a.media.stop() catch {};
         a.media_from_script = false;
         if (a.has_script and a.status == .running) {
@@ -952,7 +998,7 @@ pub const Agent = struct {
 
     /// A path starting with a registered screen's name addresses that screen; unnamed screens take the whole path.
     pub fn find(a: *const Agent, path: []const u8) ?Found {
-        for (a.screens[0..a.screen_count]) |entry| {
+        for (a.screens.items) |entry| {
             const rest = if (entry.name) |name| strip(path, name) orelse continue else path;
             if (entry.screen.runtime.find(rest)) |id| return .{ .screen = entry.screen, .id = id };
         }
@@ -994,7 +1040,7 @@ pub const Agent = struct {
             // Screens are registered front to back: a front screen's node over the target covers it, though its
             // root is only the canvas. In the target's own screen the hit must be the target or inside it; an
             // ancestor or nothing means a clip hides the centre, and the search stops there, not behind it.
-            for (a.screens[0..a.screen_count]) |entry| {
+            for (a.screens.items) |entry| {
                 const entry_rt = &entry.screen.runtime;
                 const hit = entry.screen.hitTest(centre[0], centre[1], null) catch null;
                 if (entry.screen == found.screen) {
@@ -1132,12 +1178,14 @@ pub const Agent = struct {
 
     /// Call for every pointer event the host accepts. A no-op unless recording.
     pub fn recordDown(a: *Agent, pos: Vec2) void {
+        if (comptime !capture_on) return;
         const r = &(a.recorder orelse return);
         r.down(a.frame, pos, a.nameAt(pos)) catch recordFailed();
     }
 
     /// `kind` is the pointer tracker's classification of the press, from `Tracker.up`.
     pub fn recordUp(a: *Agent, pos: Vec2, kind: host.input.InputType) void {
+        if (comptime !capture_on) return;
         const r = &(a.recorder orelse return);
         r.up(a.frame, pos, kind) catch recordFailed();
     }
@@ -1145,6 +1193,7 @@ pub const Agent = struct {
     /// Key repeats and bare modifier presses are not recorded: a script's `key` has no repeat, and modifiers travel
     /// in the `mod` of the key they modify.
     pub fn recordKey(a: *Agent, code: u32, mod: u16, repeat: bool) void {
+        if (comptime !capture_on) return;
         const r = &(a.recorder orelse return);
         if (repeat) return;
         switch (code) {
@@ -1155,6 +1204,7 @@ pub const Agent = struct {
     }
 
     pub fn recordText(a: *Agent, bytes: []const u8) void {
+        if (comptime !capture_on) return;
         const r = &(a.recorder orelse return);
         r.text(a.frame, bytes) catch recordFailed();
     }
@@ -1165,7 +1215,7 @@ pub const Agent = struct {
 
     /// The path of the frontmost node under `pos` when it names that node uniquely, else null.
     fn nameAt(a: *Agent, pos: Vec2) ?[]const u8 {
-        for (a.screens[0..a.screen_count]) |entry| {
+        for (a.screens.items) |entry| {
             const rt = &entry.screen.runtime;
             const hit = (entry.screen.hitTest(pos.x, pos.y, null) catch continue) orelse continue;
             var index = rt.slot(hit) orelse continue;
@@ -1196,10 +1246,12 @@ pub const Agent = struct {
 
     /// Writes the recording, if any, to `--gk-record`'s path. Call once at shutdown.
     pub fn finishRecording(a: *Agent) void {
+        if (comptime !capture_on) return;
         a.writeRecording() catch {};
     }
 
     fn writeRecording(a: *Agent) error{RecordFailed}!void {
+        if (comptime !capture_on) return;
         const r = &(a.recorder orelse return);
         var out: std.Io.Writer.Allocating = .init(a.gpa);
         defer out.deinit();
@@ -1221,6 +1273,7 @@ pub const Agent = struct {
 
     /// Live control: records from now to `path`, written by `stopRecording`. False when the path does not fit.
     pub fn startRecording(a: *Agent, path: []const u8) bool {
+        if (comptime !capture_on) return false;
         if (path.len > a.record_buf.len) return false;
         @memcpy(a.record_buf[0..path.len], path);
         a.record_path = a.record_buf[0..path.len];
@@ -1232,6 +1285,7 @@ pub const Agent = struct {
 
     /// Writes the recording and returns its step count; `reasonText` says why when it cannot.
     pub fn stopRecording(a: *Agent) error{RecordFailed}!usize {
+        if (comptime !capture_on) return 0;
         const steps = (a.recorder orelse return 0).steps.items.len;
         try a.writeRecording();
         a.recorder.?.deinit();
@@ -1246,7 +1300,7 @@ pub const Agent = struct {
 /// the zero-allocation rule exempts; the flag is the only per-frame cost.
 pub fn captureFrame(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.Frame) void {
     const a = &ctx.agent;
-    if (a.media.active) a.media.drawnFrame(ctx, drawer, frame) catch |failure| a.mediaFailed(failure);
+    if (capture_on) if (a.media.active) a.media.drawnFrame(ctx, drawer, frame) catch |failure| a.mediaFailed(failure);
     if (!a.shot_pending) return;
     a.shot_pending = false;
     const path = a.shot_buf[0..a.shot_len :0];
@@ -1425,12 +1479,13 @@ fn drive(a: *Agent, until: u32, seen: *std.ArrayList(Seen)) !void {
 }
 
 test "a forced fixed step is --gk-fixed-step, then Config.fixed_step, then Config.hz; live play forces none" {
+    // Without capture a recording cannot force one; the flag and the script paths are the same code.
     const cases = [_]struct { flag: ?u16, config: ?u16, hz: u16, fixed: ?u16 }{
         .{ .flag = 45, .config = 30, .hz = 60, .fixed = 45 },
         .{ .flag = null, .config = 30, .hz = 60, .fixed = 30 },
         .{ .flag = null, .config = null, .hz = 60, .fixed = 60 },
     };
-    for (cases) |c| {
+    if (comptime capture_on) for (cases) |c| {
         // A recording forces a fixed step, as a script and a capture do.
         const a = try std.testing.allocator.create(Agent);
         defer std.testing.allocator.destroy(a);
@@ -1438,7 +1493,7 @@ test "a forced fixed step is --gk-fixed-step, then Config.fixed_step, then Confi
         defer a.deinit();
         try std.testing.expectEqual(c.fixed, a.fixed_hz);
         try std.testing.expectEqual(c.fixed.?, a.hz);
-    }
+    };
     // Nothing forces one: live play keeps the wall clock whatever `Config.fixed_step` says.
     const live = try std.testing.allocator.create(Agent);
     defer std.testing.allocator.destroy(live);
@@ -1910,6 +1965,7 @@ test "the frame cap stops a script that never ends" {
 }
 
 test "a recorded event stream replays as the same input at the same frames" {
+    if (comptime !capture_on) return error.SkipZigTest;
     var ts: TestUi = undefined;
     try ts.init(.{ 200, 400 });
     defer ts.deinit();
@@ -1968,6 +2024,7 @@ test "a recorded event stream replays as the same input at the same frames" {
 }
 
 test "a press records as the tracker classified it, whatever its length" {
+    if (comptime !capture_on) return error.SkipZigTest;
     var rec: Agent = .{ .recorder = record.Recorder.init(std.heap.c_allocator) };
     defer rec.deinit();
     // An 80 ms tap (5 frames) is still a tap; a swipe keeps its end points and duration.
@@ -1993,6 +2050,7 @@ const overlay_nodes = [_]ui.uib.Node{
 };
 
 test "a screen registered in front covers the screens behind it, in checks and in recordings" {
+    if (comptime !capture_on) return error.SkipZigTest;
     var front: TestUi = undefined;
     try front.initNodes(.{ 200, 400 }, &overlay_nodes);
     defer front.deinit();
@@ -2167,4 +2225,48 @@ test "script reports the capture writer's file error" {
     }
     try std.testing.expectEqual(exit_script_failed, a.exitCode());
     try std.testing.expectEqualStrings("profiler capture failed: NotDir", a.message());
+}
+
+test "capture is not compiled: --gk-capture and --gk-record are refused, and so are the media steps" {
+    if (comptime capture_on) return error.SkipZigTest;
+    // Nothing of the capture or the recording is in the Agent.
+    try std.testing.expect(@FieldType(Agent, "media") == void);
+    try std.testing.expect(@FieldType(Agent, "recorder") == void);
+    for ([_]Flags{ .{ .capture = "clip" }, .{ .record = "r.zon" } }) |flags_set| {
+        const a = try std.testing.allocator.create(Agent);
+        defer std.testing.allocator.destroy(a);
+        // The message goes to stderr and the agent is left empty; tests/agent_capture_off.zig reads the message of a real run.
+        try std.testing.expectError(error.InvalidScript, a.init(flags_set, 60, null));
+    }
+    // A script with a media step does not load, and the error names the step.
+    var a: Agent = .{ .gpa = std.testing.allocator };
+    defer a.deinit();
+    try std.testing.expectError(error.InvalidScript, a.setScript("clip.zon", ".{ .steps = .{ .{ .wait_frames = 1 }, .{ .media_start = .{ .dir = \"clip\" } } } }"));
+    try std.testing.expect(std.mem.indexOf(u8, a.reasonText(), "clip.zon step 2: media_start: " ++ capture_off_message) != null);
+    try std.testing.expectError(error.InvalidScript, a.setScript("stop.zon", ".{ .steps = .{ .media_stop } }"));
+    try std.testing.expect(std.mem.indexOf(u8, a.reasonText(), "step 1: media_stop: ") != null);
+    // Shots and the rest of a script load as before.
+    try a.setScript("ok.zon", ".{ .steps = .{ .{ .wait_frames = 1 }, .{ .shot = \"a.png\" } } }");
+}
+
+test "screens register without a cap, and removing them keeps the capacity so a re-register allocates nothing" {
+    const a = try std.testing.allocator.create(Agent);
+    defer std.testing.allocator.destroy(a);
+    a.* = .{ .gpa = std.testing.allocator };
+    defer a.screens.deinit(std.testing.allocator);
+    try a.screens.ensureTotalCapacity(a.gpa, reserved_screens);
+    // Only the pointers are stored; nothing here reads the screens.
+    var screens: [100]*ui.Screen = undefined;
+    for (&screens, 0..) |*screen, i| screen.* = @ptrFromInt(@alignOf(ui.Screen) * (i + 1));
+    for (screens) |screen| try a.addScreen(null, screen);
+    try std.testing.expectEqual(@as(usize, 100), a.screens.items.len);
+    const grown = a.screens.capacity;
+    for (screens) |screen| a.removeScreen(screen);
+    try std.testing.expectEqual(@as(usize, 0), a.screens.items.len);
+    try std.testing.expectEqual(grown, a.screens.capacity);
+    // From here on every allocation fails, so the second round proves the kept capacity serves it.
+    a.gpa = std.testing.failing_allocator;
+    for (screens) |screen| try a.addScreen(null, screen);
+    try std.testing.expectEqual(@as(usize, 100), a.screens.items.len);
+    a.gpa = std.testing.allocator;
 }

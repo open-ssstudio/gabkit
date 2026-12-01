@@ -484,7 +484,24 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
         glyph_test.addAnonymousImport("c/en.gkga", .{ .root_source_file = fallback.addOutputDirectoryArg("glyphs").path(b, "en.gkga") });
         fallback.expectExitCode(0);
         fallback.expectStdErrMatch("NotoSans.ttf.zst: warning: not found; using GabKit's bundled 'NotoSans.ttf.zst'");
+        // The fixture's ja strings need characters NotoSans lacks: a warning by default, and with `--strict` the same text as an
+        // error that fails the run (exit 1) while the covered locales still bake.
+        fallback.expectStdErrMatch("ja: warning: ");
+        fallback.expectStdErrMatch("characters no font of style 'title' covers");
+        const strict = b.addRunArtifact(glyph_bake);
+        strict.addArg("--uib");
+        strict.addFileArg(loc_blob);
+        strict.addArg("--font-root");
+        strict.addDirectoryArg(b.path("src/text/bundled"));
+        strict.addArg("--loc");
+        strict.addDirectoryArg(loc_out);
+        strict.addArgs(&.{ "--page-size", "512", "--strict", "-o" });
+        _ = strict.addOutputDirectoryArg("glyphs");
+        strict.expectExitCode(1);
+        strict.expectStdErrMatch("ja: error: ");
+        strict.expectStdErrMatch("characters no font of style 'title' covers");
         const glyph_run_test = b.addRunArtifact(b.addTest(.{ .root_module = glyph_test }));
+        glyph_run_test.step.dependOn(&strict.step);
         b.step("test-glyph-bake", "Run ui-glyph-bake over the loc fixture and check its atlases").dependOn(&glyph_run_test.step);
         tests.dependOn(&glyph_run_test.step);
     }

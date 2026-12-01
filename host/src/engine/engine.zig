@@ -142,5 +142,6 @@ pub fn headless(comptime Game: type, gpa: std.mem.Allocator, options: HeadlessOp
 test {
     _ = app_mod;
     _ = @import("headless_test.zig");
+    _ = @import("ui.zig");
     _ = live;
 }

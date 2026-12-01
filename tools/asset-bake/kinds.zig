@@ -438,6 +438,7 @@ fn bakeGlyphAtlas(c: *Context, s: settings.GlyphAtlas) Error!cache.Object {
     try argv.appendSlice(c.a, &.{ "--max-pages", try std.fmt.allocPrint(c.a, "{d}", .{s.max_pages}) });
     if (s.rich_names.len != 0) try argv.appendSlice(c.a, &.{ "--rich-names", try std.fs.path.join(c.a, &.{ ui_dir, s.rich_names }) });
     if (s.config.len != 0) try argv.appendSlice(c.a, &.{ "--config", try std.fs.path.join(c.a, &.{ ui_dir, s.config }) });
+    if (s.strict) try argv.append(c.a, "--strict");
 
     const result = std.process.run(c.gpa, c.io, .{ .argv = argv.items }) catch |e| return c.fail("cannot run '{s}': {s}", .{ exe, @errorName(e) });
     defer c.gpa.free(result.stdout);

@@ -30,7 +30,8 @@ pub fn build(b: *std.Build) void {
         shaders.dependOn(&b.addFail("Run zig build shaders -Dregenerate-shaders=true to enable shader dependencies").step);
     }
     const profiler = b.option(bool, "profiler", "Compile the frame profiler (CPU scopes, per-frame counters, overlay, gk-ctl profile, profile expects); default on for debug builds only. Off, every profiler call is a no-op with no storage");
-    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
+    const capture = b.option(bool, "capture", "Compile --gk-capture, --gk-record, the live `record` command and the media_start / media_stop script steps (docs/host.md \"Capture video and audio\"); default on for debug builds only, off for safe, fast and small. Off, they are refused and none of their code is compiled");
+    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     _ = b.addModule("gk_devtools", .{
         .root_source_file = b.path("src/devtools/api.zig"),
@@ -73,9 +74,15 @@ pub fn build(b: *std.Build) void {
     test_gk_prof_step.dependOn(&run_gk_prof_tool_tests.step);
     test_step.dependOn(&run_gk_prof_tool_tests.step);
 
-    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
+    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    // The capture-off side: the same host with `capture` off runs only the tests that name that case (the others check the on side).
+    const capture_off = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false, false) orelse return;
+    const capture_off_tests = b.addTest(.{ .name = "capture-off-tests", .root_module = capture_off.host, .filters = &.{"capture is not compiled"} });
+    const run_capture_off_tests = b.addRunArtifact(capture_off_tests);
+    b.step("test-capture-off", "Run the tests of a host built without -Dcapture").dependOn(&run_capture_off_tests.step);
+    test_step.dependOn(&run_capture_off_tests.step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
         const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows" } });
@@ -92,7 +99,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
     const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "hw_counters.test", "cache_topology.test", "allocations in an event handler", "profiler budget fails", "window present records" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
-    const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, false) orelse return;
+    const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, capture orelse false, false) orelse return;
     const profiler_bench = b.step("profiler-bench", "Measure the CPU time to record zones and scopes in Debug and ReleaseFast");
     for ([_]Modules{ debug, bench_host }) |mode| {
         const exe = executable(b, mode, "profiler-bench", "tools/profiler-bench.zig");
@@ -166,7 +173,7 @@ pub fn build(b: *std.Build) void {
     b.step("engine-smoke", "Drive the engine example headless with its script; a failed step exits with code 2").dependOn(&engine_smoke.step);
     b.step("engine-example", "Build the engine example").dependOn(&b.addInstallArtifact(engine_exe, .{}).step);
     const engine_tests = b.step("test-engine", "Test the engine App, its plugin contract and the example World headless");
-    const engine_unit = b.addRunArtifact(b.addTest(.{ .root_module = debug.host, .filters = &.{ "engine plugins", "engine ctx", "engine check", "engine headless", "engine frame" } }));
+    const engine_unit = b.addRunArtifact(b.addTest(.{ .root_module = debug.host, .filters = &.{ "engine plugins", "engine ctx", "engine check", "engine headless", "engine frame", "engine ui" } }));
     const engine_example = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("example/engine/game.zig"),
         .target = debug.host.resolved_target.?,
@@ -391,6 +398,24 @@ pub fn build(b: *std.Build) void {
         b.step("test-agent", "Run the agent example as a child process: exit codes, messages, shot determinism").dependOn(&agent_tests.step);
         test_step.dependOn(&agent_tests.step);
 
+        // The same example built without `capture`: the flags and steps are refused with exit 2, shots still work.
+        const off_runner = b.addExecutable(.{
+            .name = "agent-capture-off-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/agent_capture_off.zig"),
+                .target = debug.host.resolved_target.?,
+                .optimize = .debug,
+            }),
+        });
+        const off_tests = b.addRunArtifact(off_runner);
+        off_tests.addArtifactArg(executable(b, capture_off, "host-agent-example-capture-off", "example/agent.zig"));
+        off_tests.addArgs(&.{ ".", "artifacts/agent-capture-off-test" });
+        off_tests.setCwd(b.path("."));
+        off_tests.has_side_effects = true;
+        off_tests.stdio = .inherit;
+        b.step("test-agent-capture-off", "Run the agent example built without -Dcapture as a child process: --gk-capture, --gk-record and media steps exit 2").dependOn(&off_tests.step);
+        test_step.dependOn(&off_tests.step);
+
         if (live_tests_on) {
             const live_runner = b.addExecutable(.{
                 .name = "agent-live-test",
@@ -416,7 +441,7 @@ pub fn build(b: *std.Build) void {
             const live_restart = addLiveRestart(b, debug, gk_ctl, 100, "debug, 100 entities", "artifacts/live-restart-test");
             b.step("test-live-restart", "Restart a game under gk-dev into a build with a changed World; check the restored state and gk-ctl").dependOn(&live_restart.step);
             test_step.dependOn(&live_restart.step);
-            if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse false, false)) |fast_live| {
+            if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse false, capture orelse false, false)) |fast_live| {
                 const bench = addLiveRestart(b, fast_live, gk_ctl, 10_000, "ReleaseFast, 10k entities", "artifacts/live-restart-bench");
                 b.step("live-restart-bench", "Time build finished -> first restored frame with 10k migrated entities (ReleaseFast host with live control)").dependOn(&bench.step);
             }
@@ -702,8 +727,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&cards_check.step);
     // The crowd demo and bench (G3-2 phase 2): the SDL host with the animation runtime and the baker's fixture. It takes its mesh,
     // asset and animation modules from the one GabKit instance that has the animation runtime on.
-    const crowd_native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, true) orelse return;
-    const crowd_debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, true) orelse return;
+    const crowd_native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, true) orelse return;
+    const crowd_debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, true) orelse return;
     const crowd_demo = addCrowdDemo(b, crowd_native);
     b.installArtifact(crowd_demo);
     const crowd_run = b.addRunArtifact(crowd_demo);
@@ -1000,7 +1025,7 @@ pub fn build(b: *std.Build) void {
     _ = scene_project.addCopyDirectory(b.path("tools/scene-edit"), ".", .{ .include_extensions = &.{".ui.zon"} });
     const scene_ui = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = scene_project.getDirectory(), .out_name = "scene-edit.uib" });
 
-    const scene_host = addHost(b, b.graph.host, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, true) orelse return;
+    const scene_host = addHost(b, b.graph.host, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, true) orelse return;
     const scene_edit = addSceneEdit(b, scene_host, scene_ui, editkit_icons);
     const install_scene = b.addInstallArtifact(scene_edit, .{});
     b.step("scene-edit-bin", "Install the scene editor executable").dependOn(&install_scene.step);
@@ -1285,7 +1310,7 @@ pub fn build(b: *std.Build) void {
         // The second pass is the profile a game's dev build uses on a device (Debug, agent control on, live shaders off); it is
         // compile-only: nothing is installed, so it cannot collide with the `cross/` outputs.
         for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }) |mode, control| {
-            const audio_host = addHost(b, android, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
+            const audio_host = addHost(b, android, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
             const audio_fixture = b.createModule(.{
                 .root_source_file = b.path("tests/audio_android.zig"),
                 .target = android,
@@ -1298,7 +1323,7 @@ pub fn build(b: *std.Build) void {
     // Windows desktop as a debug host, so live agent control and DevTools are compiled in. Compile and link only: it
     // catches code that only Windows evaluates at runtime, such as a container-level `Dir.cwd()` (resss04, 2026-11-30).
     const windows = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = "x86_64-windows-gnu" }) catch unreachable);
-    const windows_host = addHost(b, windows, .debug, false, true, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
+    const windows_host = addHost(b, windows, .debug, false, true, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
     const windows_check = b.step("windows-check", "Compile and link the example host for Windows with agent control and DevTools on");
     const windows_example = executable(b, windows_host, "host-example-windows", "example/main.zig");
     windows_example.root_module.addImport("scene", b.createModule(.{
@@ -1344,7 +1369,7 @@ pub fn build(b: *std.Build) void {
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
         for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }, 0..) |mode, control, pass| {
-            const ios = addHost(b, ios_target, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
+            const ios = addHost(b, ios_target, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
             const ios_lib = b.addLibrary(.{
                 .name = "main",
                 .linkage = .static,
@@ -1507,6 +1532,9 @@ pub const HostOptions = struct {
     effekseer: bool = false,
     /// `profiler`: compile the frame profiler (CPU scopes, counters, overlay, `gk-ctl profile`). `true` keeps it in release.
     profiler: ?bool = null,
+    /// `capture`: compile `--gk-capture`, `--gk-record`, the live `record` command and the `media_start` / `media_stop` steps
+    /// (docs/host.md "Capture video and audio"). `true` keeps them in release; off, they are refused and not compiled.
+    capture: ?bool = null,
     /// `check-revision`: make the drawer verify that a layer's revision advanced whenever its contents changed.
     check_revision: ?bool = null,
     /// `asset-hot-reload`: compile `host.asset_reload`, the asset watcher and live `push` (docs/assets.md).
@@ -1744,6 +1772,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
             .@"agent-control" = if (profile == .dev) true else @as(?bool, null),
             .effekseer = if (host.effekseer) true else @as(?bool, null),
             .profiler = host.profiler,
+            .capture = host.capture,
             .@"check-revision" = host.check_revision,
             .@"asset-hot-reload" = host.asset_hot_reload,
             .@"ui-hot-reload" = host.ui_hot_reload,
@@ -2029,7 +2058,7 @@ fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old:
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
-fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, animation: bool) ?Modules {
+fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, capture: ?bool, animation: bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
     const ios = target.result.os.tag == .ios;
@@ -2111,6 +2140,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "asset_hot_reload", asset_hot_reload orelse (optimize == .debug));
     options.addOption(bool, "check_revision", check_revision orelse (optimize == .debug));
     options.addOption(bool, "profiler", profiler orelse (optimize == .debug));
+    options.addOption(bool, "capture", capture orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
     // `host.shader_reload` exists only here (`materials.live`): Android (an os tag of .linux, so named by its abi) and iOS Debug

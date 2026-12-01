@@ -132,6 +132,13 @@ pub const Glyphs = struct {
     max_pages: u16 = 16,
     /// Must equal the runtime atlas page size (`Options.atlas.page_size`), or the atlas is ignored at load.
     page_size: u16 = 1024,
+    /// Every locale's atlas bake fails on a character no font covers (`ui-glyph-bake --strict`) instead of warning, so a release
+    /// bake exits non-zero. That includes `pseudo` and `length`; to keep dev locales lenient list the shipped ones in
+    /// `strict_locales` instead.
+    strict: bool = false,
+    /// The locale codes whose atlas bake is strict; each must be a locale this bundle bakes (a typo is an error, not a
+    /// silent lenient bake). Ignored while `strict` is true.
+    strict_locales: []const []const u8 = &.{},
 };
 
 /// A virtual asset: the glyph atlas of one UI bundle for one locale. Every field is set by the scan.
@@ -146,6 +153,8 @@ pub const GlyphAtlas = struct {
     font_root: []const u8 = "",
     max_pages: u16 = 16,
     page_size: u16 = 1024,
+    /// This locale's bake is strict: an uncovered character is an error. Part of the cache key through `canonical`.
+    strict: bool = false,
 };
 
 pub fn Of(comptime kind: AssetKind) type {

@@ -607,8 +607,9 @@ pub const Hud = struct {
 };
 ```
 
-In `main.zig`: `try app.add(@import("hud.zig").Hud);` after `engine.defaults` in `plugins`. At most
-`engine.ui.max_screens` (8) screens are attached at once (`error.TooManyScreens`). A screen with textures passes
+In `main.zig`: `try app.add(@import("hud.zig").Hud);` after `engine.defaults` in `plugins`. Any
+number of screens can be attached at once (the list grows on attach and keeps its capacity on detach; 16 are reserved, so
+most games never allocate). A screen with textures passes
 `.textures` and `.load` to `attach` ([game-loop.md](game-loop.md)).
 
 Proof: `zig build release`, then `zig-out/bin/mygame --gk-script flows/ui.zon --gk-headless --gk-out artifacts` with a
@@ -707,5 +708,6 @@ for every bundle); load each one the screen shows.
 `load.status` is `.loaded`, or `.stale_raster` / `.page_size_mismatch` when the pack was baked by another GabKit
 or for another page size: nothing breaks, those glyphs just rasterize at runtime. `text.stats().baked_hits` and
 `.rasterized` show which path served a screen. The bake warns about characters no font covers (they rasterize with the
-OS fallback font) and fails when the glyphs need more than `.max_pages` pages. Docs: `docs/text.md#baked-glyph-atlases`,
+OS fallback font); `.strict = true` or `.strict_locales = .{ "en", "ja" }` in the `.glyphs` settings makes that an error
+(the bake exits non-zero), so make shipped locales strict and keep pseudo and dev locales lenient. It fails when the glyphs need more than `.max_pages` pages. Docs: `docs/text.md#baked-glyph-atlases`,
 `docs/assets.md#glyph-atlases`.

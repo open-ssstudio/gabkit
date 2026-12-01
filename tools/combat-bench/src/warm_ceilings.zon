@@ -1,0 +1,9 @@
+// Ceilings for what each replay's warm-up pass may allocate, read by `zig build check` through golden.zig.
+// `calls` and `bytes` are Zig allocator calls and bytes; `native` is FreeType and HarfBuzz allocator calls (text rasterizing
+// and shaping). A replay whose warm-up goes over its ceiling fails the check. Raise a ceiling here, in the commit that
+// legitimately grows the warm-up, and say why in the message; the siege ceilings also cover its materials, post and lit
+// variants. `zig build check` prints each replay's warm-up counts, so a value a little above today's is easy to set.
+.{
+    .relay = .{ .calls = 120, .bytes = 6_500_000, .native = 900 },
+    .siege = .{ .calls = 220, .bytes = 9_000_000, .native = 1500 },
+}

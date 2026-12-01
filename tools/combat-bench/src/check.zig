@@ -52,10 +52,13 @@ fn warmUp(counter: *const counting.Counting, driver: anytype, rig: *replay.Rig, 
     return .{ .calls = counter.calls - calls, .bytes = counter.bytes - bytes, .native = native.calls };
 }
 
+/// Where a failed warm-up ceiling is changed.
+const ceilings_file = "tools/combat-bench/src/warm_ceilings.zon";
+
 fn warmCaps(name: []const u8, warm: Warm, max_calls: usize, max_bytes: usize, max_native: usize) void {
-    expect(warm.calls <= max_calls, "{s}: warm-up made {d} allocator calls, ceiling {d}", .{ name, warm.calls, max_calls });
-    expect(warm.bytes <= max_bytes, "{s}: warm-up allocated {d} bytes, ceiling {d}", .{ name, warm.bytes, max_bytes });
-    expect(warm.native <= max_native, "{s}: warm-up made {d} FreeType or HarfBuzz allocator calls, ceiling {d}", .{ name, warm.native, max_native });
+    expect(warm.calls <= max_calls, "{s}: warm-up made {d} allocator calls, ceiling {d} (change it in " ++ ceilings_file ++ ")", .{ name, warm.calls, max_calls });
+    expect(warm.bytes <= max_bytes, "{s}: warm-up allocated {d} bytes, ceiling {d} (change it in " ++ ceilings_file ++ ")", .{ name, warm.bytes, max_bytes });
+    expect(warm.native <= max_native, "{s}: warm-up made {d} FreeType or HarfBuzz allocator calls, ceiling {d} (change it in " ++ ceilings_file ++ ")", .{ name, warm.native, max_native });
 }
 
 pub fn main(init: std.process.Init) !void {

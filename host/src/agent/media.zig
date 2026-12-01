@@ -18,6 +18,10 @@ const Writer = std.Io.Writer;
 
 pub const max_dir = 900;
 
+/// False without the `capture` build option: nothing below but `renderAgain` (the shots') is then analyzed, so none of it is compiled.
+pub const enabled = @import("host_options").capture;
+pub const off_message = "capture is not compiled into this build; -Dcapture or HostOptions.capture";
+
 pub const Request = struct {
     /// Output directory; created when missing.
     dir: []const u8,
@@ -319,6 +323,7 @@ pub const Media = struct {
 };
 
 test "samples per frame sum to the exact whole at any rate" {
+    if (comptime !enabled) return error.SkipZigTest;
     for ([_]u16{ 1, 24, 30, 44, 60, 90, 120, 144 }) |hz| {
         var total: u64 = 0;
         for (0..hz * 3) |i| total += samplesInFrame(i, hz);
@@ -328,6 +333,7 @@ test "samples per frame sum to the exact whole at any rate" {
 }
 
 test "the PNG encoder writes a valid file, the same bytes twice, and allocates nothing warm" {
+    if (comptime !enabled) return error.SkipZigTest;
     const w = 37;
     const h = 23;
     var pixels: [w * h * 4]u8 = undefined;
@@ -368,6 +374,7 @@ test "the PNG encoder writes a valid file, the same bytes twice, and allocates n
 }
 
 test "WAV header and PCM conversion" {
+    if (comptime !enabled) return error.SkipZigTest;
     const h = wavHeader(8);
     try std.testing.expectEqualSlices(u8, "RIFF", h[0..4]);
     try std.testing.expectEqual(@as(u32, 44), std.mem.readInt(u32, h[4..8], .little));

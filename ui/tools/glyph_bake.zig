@@ -15,7 +15,9 @@ const rich = ui.rich;
 const usage =
     \\usage: ui-glyph-bake --uib F.uib --font-root DIR (--loc DIR | --locale-blob CODE=FILE...) -o OUT_DIR
     \\         [--fonts F.uib.fonts.zon] [--rich-names N.zon] [--config glyphs.zon] [--page-size 1024]
-    \\         [--max-pages 16] [--report FILE] [--depfile FILE]
+    \\         [--max-pages 16] [--report FILE] [--depfile FILE] [--strict]
+    \\
+    \\--strict: a character no font covers is an error (exit 1, same text as the warning, no atlas) instead of a warning.
     \\
 ;
 
@@ -64,10 +66,15 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
     var out_dir: ?[]const u8 = null;
     var page_size: u16 = 1024;
     var max_pages: u16 = 16;
+    var strict = false;
     var locales: std.ArrayList(Locale) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (std.mem.eql(u8, arg, "--strict")) {
+            strict = true;
+            continue;
+        }
         if (i + 1 >= args.len) {
             try err.print("{s}: missing value\n{s}", .{ arg, usage });
             return 2;
@@ -197,6 +204,7 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
             .page_size = page_size,
             .max_pages = max_pages,
             .out_dir = out_dir.?,
+            .strict = strict,
         }, &report.writer, err);
         failed = failed or !status;
     }
@@ -275,6 +283,8 @@ const Job = struct {
     page_size: u16,
     max_pages: u16,
     out_dir: []const u8,
+    /// `--strict`: a character no font covers fails the locale.
+    strict: bool,
 };
 
 const Uncovered = struct { cp: u32, example: []const u8 };
@@ -407,11 +417,30 @@ fn bakeLocale(init: std.process.Init, job: Job, report: *Io.Writer, err: *Io.Wri
     for (identities.items) |identity| try harvest.request(identity.style, "\u{2026}", null);
     _ = api.takeUploads();
 
+    var uncovered_failed = false;
     for (identities.items, harvest.uncovered) |identity, map| {
         if (map.count() == 0) continue;
         var chars: Io.Writer.Allocating = .init(a);
         for (map.keys()[0..@min(8, map.count())]) |cp| try chars.writer.print("{s}U+{X:0>4}", .{ if (chars.written().len == 0) "" else " ", cp });
-        try err.print("{s}: warning: {d} characters no font of style '{s}' covers ({s}; first in '{s}'); they rasterize at runtime with the OS fallback font\n", .{ code, map.count(), identity.name, chars.written(), map.values()[0] });
+        try err.print("{s}: {s}: {d} characters no font of style '{s}' covers ({s}; first in '{s}'){s}\n", .{
+            code,
+            if (job.strict) "error" else "warning",
+            map.count(),
+            identity.name,
+            chars.written(),
+            map.values()[0],
+            if (job.strict) "" else "; they rasterize at runtime with the OS fallback font",
+        });
+        uncovered_failed = job.strict;
+    }
+    if (uncovered_failed) {
+        // An atlas left by an earlier lenient bake must not outlive the failure.
+        const stale = try std.fmt.allocPrint(a, "{s}/{s}.gkga", .{ job.out_dir, code });
+        Io.Dir.cwd().deleteFile(init.io, stale) catch |failure| switch (failure) {
+            error.FileNotFound => {},
+            else => return failure,
+        };
+        return false;
     }
 
     const locale_hash = loc.layout.rd64(job.blob, loc.layout.h.content_hash);
