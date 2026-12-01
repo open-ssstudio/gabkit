@@ -738,6 +738,8 @@ pub const Control = struct {
         if (c.kind != .expect) return c.fail(.step_failed, "{s}", .{a.reasonText()});
         const hint = if (c.req.budget != null)
             "Check the metric, recent profiler frames and budget threshold."
+        else if (c.req.world != null or c.req.query != null)
+            "Read the value with `gk-ctl world get PATH`; the check runs at a frame boundary, before the tick."
         else
             "Query the node or take a shot to see the state the expectation saw.";
         c.failStructured(.expect_failed, wire.trimUtf8(a.reasonText()), hint);

@@ -996,20 +996,18 @@ fn applyJson(comptime Item: type, item: *Item, value: std.json.Value, prefix: *P
 const SpawnV = struct {
     w: *Writer,
     table: []const u8,
-    json: []const u8,
-    gpa: std.mem.Allocator,
+    /// The row's fields as a JSON object; null is a default row.
+    row: ?std.json.Value,
 
     fn leaf(s: *SpawnV, comptime T: type, ptr: anytype, d: *Diag) Error!void {
         if (comptime !registry.isContainer(T)) return d.fail(error.BadPath, "{s} is {s}, not a table or list", .{ s.table, describe(T) });
         const Item = T.Item;
         var item: Item = defaultRow(Item);
-        const text = std.mem.trim(u8, s.json, " \t\r\n");
-        if (text.len != 0) {
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, s.gpa, text, .{}) catch return d.fail(error.BadValue, "the row is not valid JSON, or is too large (an object such as {{\"hp\":10}})", .{});
-            if (parsed != .object) return d.fail(error.BadValue, "the row must be a JSON object such as {{\"hp\":10}}", .{});
+        if (s.row) |row| {
+            if (row != .object) return d.fail(error.BadValue, "the row must be a JSON object such as {{\"hp\":10}}", .{});
             var setter: SetV = .{ .text = "" };
             var prefix: PathBuf = .{};
-            try applyJson(Item, &item, parsed, &prefix, &setter, d);
+            try applyJson(Item, &item, row, &prefix, &setter, d);
         }
         if (comptime registry.isTable(T)) {
             const id = ptr.add(item) catch return d.fail(error.CapacityExceeded, "{s} is full ({d} of {d} rows)", .{ s.table, ptr.count(), ptr.capacity() });
@@ -1023,10 +1021,19 @@ const SpawnV = struct {
 
 /// Adds a row to the table or list at `table_text`, from a JSON object of field values (nested objects and arrays
 /// follow the paths: `{"hp":30,"pos":{"x":4},"flags":{"burning":true}}`; fields it leaves out keep their defaults).
-/// Writes `{"id":"units#12@3"}`. `gpa` holds the parsed JSON; a bump allocator over a few KiB is enough.
-pub fn spawn(world: anytype, table_text: []const u8, json_text: []const u8, gpa: std.mem.Allocator, w: *Writer, d: *Diag) Error!void {
-    var v: SpawnV = .{ .w = w, .table = std.mem.trim(u8, table_text, " \t"), .json = json_text, .gpa = gpa };
+/// Writes `{"id":"units#12@3"}`. `row` null adds a default row. Nothing is added when a value is wrong.
+pub fn spawnValue(world: anytype, table_text: []const u8, row: ?std.json.Value, w: *Writer, d: *Diag) Error!void {
+    var v: SpawnV = .{ .w = w, .table = std.mem.trim(u8, table_text, " \t"), .row = row };
     try walk(worldOf(@TypeOf(world)), world, .init(table_text), &v, d);
+}
+
+/// `spawnValue` with the row as JSON text (empty text is a default row). `gpa` holds the parsed JSON; a bump
+/// allocator over a few KiB is enough.
+pub fn spawn(world: anytype, table_text: []const u8, json_text: []const u8, gpa: std.mem.Allocator, w: *Writer, d: *Diag) Error!void {
+    const text = std.mem.trim(u8, json_text, " \t\r\n");
+    const row: ?std.json.Value = if (text.len == 0) null else std.json.parseFromSliceLeaky(std.json.Value, gpa, text, .{}) catch
+        return d.fail(error.BadValue, "the row is not valid JSON, or is too large (an object such as {{\"hp\":10}})", .{});
+    return spawnValue(world, table_text, row, w, d);
 }
 
 const DespawnV = struct {

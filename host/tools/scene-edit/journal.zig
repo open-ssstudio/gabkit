@@ -114,8 +114,7 @@ pub const Journal = struct {
         for (steps) |step| if (step == .wait_frames) {
             max_frames +|= step.wait_frames;
         };
-        try std.zon.stringify.serialize(host.agent.Script{ .steps = steps, .max_frames = max_frames }, .{ .whitespace = true }, out);
-        try out.writeByte('\n');
+        try host.agent.format.serialize(.{ .steps = steps, .max_frames = max_frames }, out);
     }
 
     fn append(steps: *std.ArrayList(Step), arena: std.mem.Allocator, name: []const u8, args: anytype) !void {

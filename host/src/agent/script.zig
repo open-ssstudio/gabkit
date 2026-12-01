@@ -2,6 +2,9 @@
 const std = @import("std");
 const app = @import("../app.zig");
 const profiler = @import("../profiler.zig");
+const gk_world = @import("gk_world");
+const world_path = gk_world.path;
+const Zoir = std.zig.Zoir;
 
 /// Where to press: the centre of the node at `path`, or `x`, `y` in drawable pixels. Set exactly one form.
 pub const Target = struct {
@@ -22,6 +25,47 @@ pub const RawKey = struct { code: u32, mod: u16 = 0 };
 pub const TextCheck = struct { path: []const u8, equals: []const u8 };
 pub const Call = struct { name: []const u8, args: []const u8 = "" };
 
+/// What a World condition compares with, parsed from a ZON literal (see `WorldCond.value`).
+pub const Literal = struct {
+    pub const Kind = enum { none, int, float, name, flag };
+    kind: Kind = .none,
+    int: i64 = 0,
+    float: f64 = 0,
+    /// An enum name, or the text of a text field.
+    text: []const u8 = "",
+};
+
+/// A condition on the World, read by path (docs/world.md "Paths"): `.{ .path = "battle.wave", .op = .ge, .value = 3 }`.
+/// `value` is a number, an enum name (`.boss`) or `true` or `false`; a bare boolean path (`.{ .path = "units#3.flags.burning" }`)
+/// has none and holds when the field is true. Comparisons: eq, ne, lt, le, gt, ge.
+pub const WorldCond = struct {
+    path: []const u8,
+    op: world_path.Op = .eq,
+    /// The raw literal, resolved into `literal` by `parse`; a request built in code sets `literal` and leaves this null.
+    value: ?Zoir.Node.Index = null,
+    literal: Literal = .{},
+
+    /// The value `check` compares with.
+    pub fn target(c: WorldCond) world_path.Value {
+        return switch (c.literal.kind) {
+            .none => .none,
+            .int => .{ .int = c.literal.int },
+            .float => .{ .float = c.literal.float },
+            .name => .{ .name = c.literal.text },
+            .flag => .{ .flag = c.literal.int != 0 },
+        };
+    }
+
+    /// Null when it can run.
+    fn problem(c: WorldCond) ?[]const u8 {
+        var d: world_path.Diag = .{};
+        world_path.validate(c.path, &d) catch return "the World path is not valid (examples: battle.wave, units#3.hp)";
+        if (c.path.len == 0) return "a World condition needs a path";
+        if (c.value != null and c.literal.kind == .none) return "value must be a number, an enum name (.name) or true or false";
+        return null;
+    }
+};
+
 /// Exactly one condition field is set.
 pub const WaitUntil = struct {
     visible: ?[]const u8 = null,
@@ -29,6 +73,10 @@ pub const WaitUntil = struct {
     hidden: ?[]const u8 = null,
     exists: ?[]const u8 = null,
     text_equals: ?TextCheck = null,
+    /// A World field compares true: `.{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 } }`.
+    world: ?WorldCond = null,
+    /// A named query the game registered (`engine.worldQuery`) answers true.
+    query: ?[]const u8 = null,
     timeout_frames: u32 = 600,
 };
 
@@ -58,6 +106,8 @@ pub const Expect = union(enum) {
     exists: []const u8,
     text: TextCheck,
     budget: Budget,
+    world: WorldCond,
+    query: []const u8,
 };
 
 /// A step that injects input takes at least one frame, so the next step sees what the game did with it.
@@ -84,6 +134,24 @@ pub const Step = union(enum) {
     quit,
 };
 
+/// The steps `--gk-record` writes: the part of `Step` that serialises (a World condition's raw literal does not).
+pub const RecordedStep = union(enum) {
+    wait_frames: u32,
+    tap: Target,
+    long_press: LongPress,
+    drag: Drag,
+    key: KeyPress,
+    key_raw: RawKey,
+    text: []const u8,
+};
+
+/// A recording as a script file.
+pub const Recorded = struct {
+    version: ?u32 = null,
+    seed: ?u64 = null,
+    steps: []const RecordedStep,
+};
+
 /// The only script version this host reads; see docs/formats/agent-script.md.
 pub const version = 1;
 
@@ -108,7 +176,98 @@ const max_wait_seconds = 65535;
 
 /// Parses `source`; results live in `arena`. On `error.ParseZon`, `diagnostics` formats with line and column.
 pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8, diagnostics: *std.zon.parse.Diagnostics) error{ OutOfMemory, ParseZon }!Script {
-    return std.zon.parse.fromSlice(Script, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = diagnostics });
+    // The World conditions' values are literals of any scalar kind, which a ZON type cannot say, so they are read as
+    // raw nodes and resolved here, while the tree is alive.
+    var ast = try std.zig.Ast.parse(gpa, source, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = false });
+    defer zoir.deinit(gpa);
+    const script = try std.zon.parse.fromZoir(Script, .{ .arena = arena, .ast = &ast, .zoir = &zoir, .diagnostics = diagnostics });
+    for (@constCast(script.steps)) |*step| switch (step.*) {
+        .wait_until => |*w| if (w.world) |*c| try resolve(c, &zoir, arena),
+        .expect => |*e| switch (e.*) {
+            .world => |*c| try resolve(c, &zoir, arena),
+            else => {},
+        },
+        else => {},
+    };
+    return script;
+}
+
+/// Writes `script` as ZON that `parse` reads back. `std.zon.stringify` cannot do it: a World condition keeps its raw
+/// literal node beside the resolved one.
+pub fn serialize(script: Script, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    var s: std.zon.Serializer = .{ .writer = w };
+    try emit(&s, script);
+    try w.writeByte('\n');
+}
+
+fn emit(s: *std.zon.Serializer, v: anytype) std.Io.Writer.Error!void {
+    const T = @TypeOf(v);
+    if (T == WorldCond) {
+        var st = try s.beginStruct(.{ .whitespace_style = .{ .wrap = false } });
+        try st.field("path", v.path, .{});
+        try st.field("op", v.op, .{});
+        switch (v.literal.kind) {
+            .none => {},
+            .int => try st.field("value", v.literal.int, .{}),
+            .float => try st.field("value", v.literal.float, .{}),
+            .flag => try st.field("value", v.literal.int != 0, .{}),
+            .name => {
+                try st.fieldPrefix("value");
+                try s.ident(v.literal.text);
+            },
+        }
+        return st.end();
+    }
+    switch (@typeInfo(T)) {
+        .optional => if (v) |x| try emit(s, x) else try s.value(null, .{}),
+        .@"struct" => |info| {
+            var st = try s.beginStruct(.{});
+            inline for (info.field_names, info.field_types) |name, FT| {
+                const field = @field(v, name);
+                const skip = comptime @typeInfo(FT) == .optional;
+                if (!skip or field != null) {
+                    try st.fieldPrefix(name);
+                    try emit(s, field);
+                }
+            }
+            try st.end();
+        },
+        .@"union" => switch (v) {
+            inline else => |payload, tag| if (@TypeOf(payload) == void) try s.ident(@tagName(tag)) else {
+                var st = try s.beginStruct(.{ .whitespace_style = .{ .wrap = false } });
+                try st.fieldPrefix(@tagName(tag));
+                try emit(s, payload);
+                try st.end();
+            },
+        },
+        .pointer => |info| if (info.size == .slice and info.child != u8) {
+            var t = try s.beginTuple(.{});
+            for (v) |item| {
+                try t.fieldPrefix();
+                try emit(s, item);
+            }
+            try t.end();
+        } else try s.value(v, .{}),
+        else => try s.value(v, .{}),
+    }
+}
+
+/// Reads the literal behind `c.value`; one that is not a number, an enum literal or a bool stays `.none` and `validate` says so.
+fn resolve(c: *WorldCond, zoir: *const Zoir, arena: std.mem.Allocator) error{OutOfMemory}!void {
+    const node = c.value orelse return;
+    c.literal = switch (node.get(zoir)) {
+        .true => .{ .kind = .flag, .int = 1 },
+        .false => .{ .kind = .flag, .int = 0 },
+        .int_literal => |i| switch (i) {
+            .small => |n| .{ .kind = .int, .int = n },
+            .big => |b| if (b.toInt(i64)) |n| .{ .kind = .int, .int = n } else |_| .{},
+        },
+        .float_literal => |f| .{ .kind = .float, .float = @floatCast(f) },
+        .enum_literal => |name| .{ .kind = .name, .text = try arena.dupe(u8, name.get(zoir)) },
+        else => .{},
+    };
 }
 
 /// The first step that cannot run, one-based; `null` when the script is well formed.
@@ -130,14 +289,19 @@ pub fn validate(script: Script) ?Problem {
                 else => null,
             },
             .expect => |e| switch (e) {
+                .world => |c| c.problem(),
+                .query => |q| if (q.len == 0) "a query name is needed" else null,
                 .budget => |b| if (!profiler.enabled) "the profiler is not compiled in; build with -Dprofiler=true" else if (!profiler.knownMetric(b.metric)) "unknown budget metric (see script.Budget)" else if (!std.math.isFinite(b.value)) "budget value must be finite" else if (b.frames == 0 or b.frames > profiler.ring_len) "budget frames must be between 1 and 240" else null,
                 else => null,
             },
             .capture => |request| captureProblem(request),
             .wait_until => |w| blk: {
                 const set = @as(u8, @intFromBool(w.visible != null)) + @intFromBool(w.hidden != null) +
-                    @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null);
-                break :blk if (set != 1) "set exactly one of visible, hidden, exists, text_equals" else null;
+                    @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null) + @intFromBool(w.world != null) + @intFromBool(w.query != null);
+                if (set != 1) break :blk "set exactly one of visible, hidden, exists, text_equals, world, query";
+                if (w.world) |c| break :blk c.problem();
+                if (w.query) |q| break :blk if (q.len == 0) "a query name is needed" else null;
+                break :blk null;
             },
             else => null,
         };

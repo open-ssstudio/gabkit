@@ -1,0 +1,317 @@
+//! The World over the agent: the `world.*` actions of live control and scripts, the World conditions of `wait_until` and
+//! `expect`, and the game's named queries. Paths and value conversion are `gk_world.path` (docs/world.md "Paths");
+//! this file only reads the request, calls it and writes the reply. The actions run where every action does: at a frame
+//! boundary, before the tick, so a write is never seen half-way through a tick.
+//!
+//!     world.get      {"path":"battle.wave"}                          -> {"ok":true,"value":3}
+//!     world.set      {"path":"units#12.hp","value":50}               -> {"ok":true,"value":50}
+//!     world.find     {"table":"units","where":"hp < 20 and flags.burning"}
+//!     world.spawn    {"table":"units","row":{"hp":30,"team":"dogs"}} -> {"ok":true,"result":{"id":"units#12@3"}}
+//!     world.despawn  {"path":"units#12"}
+//!     world.count    {"path":"units"}
+//!     world.list     {"path":"units","offset":0,"limit":20}
+//!     world.snapshot {"op":"save","name":"before-boss"}              (and "load")
+//!     world.hash     {}
+const std = @import("std");
+const host = @import("../../root.zig");
+const gk_world = @import("gk_world");
+const world_path = gk_world.path;
+const Agent = host.agent.Agent;
+const Writer = std.Io.Writer;
+const app_mod = @import("app.zig");
+
+/// Scratch for one request's parsed JSON, on the stack. A row or value that needs more is refused.
+const arg_bytes = 16 * 1024;
+/// A snapshot file is read and written whole; this caps one.
+const max_snapshot_bytes = 256 * 1024 * 1024;
+
+const Spec = Agent.Spec;
+
+const spec_get: Spec = .{
+    .description = "Read the World at a path: a field, a row of a table, a vector element. A table or list answers {count, capacity}.",
+    .args = &.{.{ .name = "path", .type = "string", .required = true, .doc = "battle.wave, units#12.hp, units#12@3.flags.burning, grid[4].cost. Empty is the whole World." }},
+    .example = "{\"path\":\"battle.wave\"}",
+};
+const spec_set: Spec = .{
+    .description = "Write a field of the World at a frame boundary. The value converts like a snapshot migration: out of range is an error, never a clamp.",
+    .args = &.{
+        .{ .name = "path", .type = "string", .required = true, .doc = "The field to write (units#12.hp). Enums and flag bits take their names." },
+        .{ .name = "value", .type = "json", .required = true, .doc = "A number, a bool, null (an optional), or a string (an enum name or text)." },
+    },
+    .example = "{\"path\":\"units#12.hp\",\"value\":50}",
+};
+const spec_find: Spec = .{
+    .description = "The rows of a table or list that meet every condition, as table#index@generation ids (at most 100; count is the total).",
+    .args = &.{
+        .{ .name = "table", .type = "string", .required = true, .doc = "The table or list path (units)." },
+        .{ .name = "where", .type = "string", .required = true, .doc = "Terms joined by `and`: `field op value` with < <= == != >= >, an enum name or number, or a bare bool field (flags.burning)." },
+    },
+    .example = "{\"table\":\"units\",\"where\":\"team == dogs and hp < 20\"}",
+};
+const spec_spawn: Spec = .{
+    .description = "Add a row to a table or list from a JSON object of field values; fields left out keep their defaults. Nothing is added when a value is wrong.",
+    .args = &.{
+        .{ .name = "table", .type = "string", .required = true, .doc = "The table or list path (units)." },
+        .{ .name = "row", .type = "object", .doc = "Field values; nested objects and arrays follow paths ({\"pos\":[1,2],\"flags\":{\"burning\":true}})." },
+    },
+    .example = "{\"table\":\"units\",\"row\":{\"hp\":30,\"team\":\"dogs\"}}",
+};
+const spec_despawn: Spec = .{
+    .description = "Remove a row of a table or list. A list swaps its last row in, so its indices move; a table row's id goes stale.",
+    .args = &.{.{ .name = "path", .type = "string", .required = true, .doc = "The row: units#12." }},
+    .example = "{\"path\":\"units#12\"}",
+};
+const spec_count: Spec = .{
+    .description = "How many rows a table or list holds, and its capacity.",
+    .args = &.{.{ .name = "path", .type = "string", .required = true, .doc = "The table or list path (units)." }},
+    .example = "{\"path\":\"units\"}",
+};
+const spec_list: Spec = .{
+    .description = "The children of a node, paged: fields of a struct, elements of an array, live rows of a table. This is what the World panel shows.",
+    .args = &.{
+        .{ .name = "path", .type = "string", .doc = "The node; empty is the World." },
+        .{ .name = "offset", .type = "integer", .default = "0", .doc = "Children to skip." },
+        .{ .name = "limit", .type = "integer", .default = "20", .doc = "Children to return, at most 64." },
+    },
+    .example = "{\"path\":\"units\",\"offset\":20}",
+};
+const spec_snapshot: Spec = .{
+    .description = "Save the World, tick count and seed to a file under the capture directory (world/NAME.gkw), or load one back. Load is all or nothing; plugin state is not in the image.",
+    .args = &.{
+        .{ .name = "op", .type = "string", .required = true, .doc = "save or load." },
+        .{ .name = "name", .type = "string", .required = true, .doc = "Letters, digits, - _ and . only." },
+    },
+    .example = "{\"op\":\"save\",\"name\":\"before-boss\"}",
+};
+const spec_hash: Spec = .{
+    .description = "A hash of the whole World and the tick count: the same seed and ticks give the same hash.",
+    .example = "{}",
+};
+
+const hint_path = "Paths follow the World's fields: battle.wave, units#12.hp, grid[4].cost. `gk-ctl world list PATH` shows what a node holds.";
+
+/// Registers the World's actions and conditions with the agent. `loop` must not move afterwards (the Loop contract).
+/// Nothing is registered unless the agent is driven (a script, a recording, a fixed step or live control), so a
+/// shipped game pays nothing.
+pub fn register(comptime Loop: type, loop: *Loop, a: *Agent) !void {
+    const A = Actions(Loop);
+    a.setWorldAccess(.{ .userdata = loop, .check = A.check });
+    if (!a.on and !a.listening()) return;
+    try a.registerAction("world.get", loop, spec_get, A.get);
+    try a.registerAction("world.set", loop, spec_set, A.set);
+    try a.registerAction("world.find", loop, spec_find, A.find);
+    try a.registerAction("world.spawn", loop, spec_spawn, A.spawn);
+    try a.registerAction("world.despawn", loop, spec_despawn, A.despawn);
+    try a.registerAction("world.count", loop, spec_count, A.count);
+    try a.registerAction("world.list", loop, spec_list, A.list);
+    try a.registerAction("world.snapshot", loop, spec_snapshot, A.snapshot);
+    try a.registerAction("world.hash", loop, spec_hash, A.hash);
+}
+
+/// Makes `.{ .query = name }` in `wait_until` and `expect` answer with `f(world)`, where `f` is
+/// `fn (*const World) bool`. Call from the game's `start`; nothing happens without a window or agent.
+pub fn worldQuery(ctx: *const app_mod.Ctx, world: anytype, name: []const u8, comptime f: anytype) !void {
+    const hc = app_mod.hostOf(ctx) orelse return;
+    const W = @typeInfo(@TypeOf(world)).pointer.child;
+    const Wrap = struct {
+        fn run(userdata: ?*anyopaque) bool {
+            const w: *const W = @ptrCast(@alignCast(userdata));
+            return f(w);
+        }
+    };
+    try hc.agent.registerWorldQuery(name, world, Wrap.run);
+}
+
+fn code(err: world_path.Error) []const u8 {
+    return switch (err) {
+        error.BadPath, error.BadValue, error.OutOfRange => "invalid_arg",
+        error.Absent => "not_found",
+        error.CapacityExceeded => "rejected",
+        error.WriteFailed => "reply_too_large",
+    };
+}
+
+/// Replaces whatever the action wrote so far with a failure reply.
+fn refuse(w: *Writer, code_name: []const u8, text: []const u8, hint: []const u8) anyerror!void {
+    w.end = 0;
+    try Agent.writeFailure(w, code_name, text, hint);
+}
+
+fn refusePath(w: *Writer, err: world_path.Error, d: *const world_path.Diag) anyerror!void {
+    if (err == error.WriteFailed) return error.WriteFailed;
+    return refuse(w, code(err), d.text(), if (err == error.CapacityExceeded) "Despawn a row first, or raise the table's capacity." else hint_path);
+}
+
+/// The request's JSON, parsed into `T` from `scratch`. Null (after writing the failure) when it is not valid.
+fn parseArgs(comptime T: type, scratch: []u8, args: []const u8, w: *Writer) anyerror!?T {
+    var fba: std.heap.FixedBufferAllocator = .init(scratch);
+    const text = if (std.mem.trim(u8, args, " \t\r\n").len == 0) "{}" else args;
+    const parsed = std.json.parseFromSliceLeaky(T, fba.allocator(), text, .{ .ignore_unknown_fields = true }) catch |failure| {
+        var buf: [160]u8 = undefined;
+        const message = std.fmt.bufPrint(&buf, "the arguments are not valid for this action: {s} (they are a JSON object; see gk-ctl help)", .{@errorName(failure)}) catch "the arguments are not valid for this action";
+        try refuse(w, "invalid_arg", message, "Check the arguments with gk-ctl help world.NAME.");
+        return null;
+    };
+    return parsed;
+}
+
+/// A JSON scalar as the text `path.set` reads: numbers and bools as written, a string quoted.
+fn valueText(v: std.json.Value, buf: []u8) ?[]const u8 {
+    var w: Writer = .fixed(buf);
+    switch (v) {
+        .integer => |i| w.print("{d}", .{i}) catch return null,
+        .float => |f| w.print("{d}", .{f}) catch return null,
+        .number_string => |s| w.writeAll(s) catch return null,
+        .string => |s| std.json.Stringify.encodeJsonString(s, .{}, &w) catch return null,
+        .bool => |b| w.writeAll(if (b) "true" else "false") catch return null,
+        .null => w.writeAll("null") catch return null,
+        else => return null,
+    }
+    return w.buffered();
+}
+
+fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 96) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
+    return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
+}
+
+fn Actions(comptime Loop: type) type {
+    return struct {
+        fn loopOf(userdata: ?*anyopaque) *Loop {
+            return @ptrCast(@alignCast(userdata));
+        }
+
+        fn check(userdata: ?*anyopaque, p: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool {
+            const world: *const Loop.World = loopOf(userdata).core.world;
+            return world_path.check(world, p, op, value, d);
+        }
+
+        const PathArgs = struct { path: []const u8 = "" };
+
+        fn get(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+            var scratch: [arg_bytes]u8 = undefined;
+            const req = (try parseArgs(PathArgs, &scratch, args, w)) orelse return;
+            var d: world_path.Diag = .{};
+            try w.writeAll("{\"ok\":true,\"path\":");
+            try std.json.Stringify.encodeJsonString(req.path, .{}, w);
+            try w.writeAll(",\"value\":");
+            world_path.get(loopOf(userdata).core.world, req.path, w, &d) catch |err| return refusePath(w, err, &d);
+            try w.writeByte('}');
+        }
+
+        const SetArgs = struct { path: []const u8 = "", value: ?std.json.Value = null };
+
+        fn set(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+            var scratch: [arg_bytes]u8 = undefined;
+            const req = (try parseArgs(SetArgs, &scratch, args, w)) orelse return;
+            const value = req.value orelse return refuse(w, "invalid_arg", "world.set needs a value", "Send {\"path\":\"units#12.hp\",\"value\":50}.");
+            var text_buf: [1024]u8 = undefined;
+            const text = valueText(value, &text_buf) orelse return refuse(w, "invalid_arg", "the value must be a number, a bool, null or a string of at most 1000 bytes", "Set one field at a time; use world.spawn for a whole row.");
+            var d: world_path.Diag = .{};
+            const world = loopOf(userdata).core.world;
+            world_path.set(world, req.path, text, &d) catch |err| return refusePath(w, err, &d);
+            try w.writeAll("{\"ok\":true,\"path\":");
+            try std.json.Stringify.encodeJsonString(req.path, .{}, w);
+            try w.writeAll(",\"value\":");
+            world_path.get(world, req.path, w, &d) catch |err| return refusePath(w, err, &d);
+            try w.writeByte('}');
+        }
+
+        const FindArgs = struct { table: []const u8 = "", where: []const u8 = "" };
+
+        fn find(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+            var scratch: [arg_bytes]u8 = undefined;
+            const req = (try parseArgs(FindArgs, &scratch, args, w)) orelse return;
+            var d: world_path.Diag = .{};
+            try w.writeAll("{\"ok\":true,\"result\":");
+            world_path.find(loopOf(userdata).core.world, req.table, req.where, w, &d) catch |err| return refusePath(w, err, &d);
+            try w.writeByte('}');
+        }
+
+        const SpawnArgs = struct { table: []const u8 = "", row: ?std.json.Value = null };
+
+        fn spawn(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+            var scratch: [arg_bytes]u8 = undefined;
+            const req = (try parseArgs(SpawnArgs, &scratch, args, w)) orelse return;
+            var d: world_path.Diag = .{};
+            try w.writeAll("{\"ok\":true,\"result\":");
+            world_path.spawnValue(loopOf(userdata).core.world, req.table, req.row, w, &d) catch |err| return refusePath(w, err, &d);
+            try w.writeByte('}');
+        }
+
+        fn despawn(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+            var scratch: [arg_bytes]u8 = undefined;
+            const req = (try parseArgs(PathArgs, &scratch, args, w)) orelse return;
+            var d: world_path.Diag = .{};
+            world_path.despawn(loopOf(userdata).core.world, req.path, &d) catch |err| return refusePath(w, err, &d);
+            try w.writeAll("{\"ok\":true}");
+        }
+
+        fn count(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+            var scratch: [arg_bytes]u8 = undefined;
+            const req = (try parseArgs(PathArgs, &scratch, args, w)) orelse return;
+            var d: world_path.Diag = .{};
+            try w.writeAll("{\"ok\":true,\"result\":");
+            world_path.count(loopOf(userdata).core.world, req.path, w, &d) catch |err| return refusePath(w, err, &d);
+            try w.writeByte('}');
+        }
+
+        const ListArgs = struct { path: []const u8 = "", offset: u32 = 0, limit: u32 = 20 };
+        const max_list = 64;
+
+        fn list(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+            var scratch: [arg_bytes]u8 = undefined;
+            const req = (try parseArgs(ListArgs, &scratch, args, w)) orelse return;
+            var entries: [max_list]world_path.Entry = undefined;
+            var d: world_path.Diag = .{};
+            const room = @min(req.limit, max_list);
+            const world = loopOf(userdata).core.world;
+            const listing = world_path.list(world, req.path, req.offset, entries[0..room], &d) catch |err| return refusePath(w, err, &d);
+            const Json = host.agent.protocol.Json;
+            try w.print("{{\"ok\":true,\"path\":{f},\"kind\":\"{s}\",\"total\":{d},\"entries\":[", .{ Json{ .s = req.path }, @tagName(listing.kind), listing.total });
+            for (entries[0..listing.count], 0..) |*e, i| {
+                if (i != 0) try w.writeByte(',');
+                try w.print("{{\"suffix\":{f},\"value\":{f},\"kind\":\"{s}\",\"editable\":{}}}", .{ Json{ .s = e.suffixText() }, Json{ .s = e.valueText() }, @tagName(e.kind), e.editable });
+            }
+            try w.writeAll("]}");
+        }
+
+        const SnapshotArgs = struct { op: []const u8 = "", name: []const u8 = "" };
+
+        fn snapshot(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+            var scratch: [arg_bytes]u8 = undefined;
+            const req = (try parseArgs(SnapshotArgs, &scratch, args, w)) orelse return;
+            const loop = loopOf(userdata);
+            const save = std.mem.eql(u8, req.op, "save");
+            if (!save and !std.mem.eql(u8, req.op, "load")) return refuse(w, "invalid_arg", "op must be save or load", "Send {\"op\":\"save\",\"name\":\"before-boss\"}.");
+            if (!validName(req.name)) return refuse(w, "invalid_arg", "the snapshot name must be letters, digits, - _ and . (at most 96 bytes)", "Use a short name such as before-boss.");
+            const hc = loop.app.host orelse return refuse(w, "unsupported", "this run has no host context to name a snapshot directory", "Run the game under the host.");
+            var dir_buf: [512]u8 = undefined;
+            const dir = std.fmt.bufPrint(&dir_buf, "{s}/world", .{hc.agent.captureDir()}) catch return refuse(w, "invalid_arg", "the capture directory path is too long", "Pass a shorter --gk-out.");
+            var file_buf: [640]u8 = undefined;
+            const file = std.fmt.bufPrint(&file_buf, "{s}/{s}.gkw", .{ dir, req.name }) catch return refuse(w, "invalid_arg", "the snapshot path is too long", "Use a shorter name or --gk-out.");
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const gpa = loop.app.gpa;
+            if (save) {
+                const image = loop.writeSnapshotAlloc(gpa) catch |err| return refuse(w, "wrong_state", @errorName(err), "A held failure blocks a snapshot; gk-ctl resume first.");
+                defer gpa.free(image);
+                std.Io.Dir.cwd().createDirPath(io, dir) catch |err| return refuse(w, "io_failed", @errorName(err), "Check that the capture directory is writable.");
+                std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = image }) catch |err| return refuse(w, "io_failed", @errorName(err), "Check that the capture directory is writable.");
+                try w.print("{{\"ok\":true,\"name\":{f},\"path\":{f},\"bytes\":{d}}}", .{ host.agent.protocol.Json{ .s = req.name }, host.agent.protocol.Json{ .s = file }, image.len });
+                return;
+            }
+            const image = std.Io.Dir.cwd().readFileAlloc(io, file, gpa, .limited(max_snapshot_bytes)) catch |err| return refuse(w, if (err == error.FileNotFound) "not_found" else "io_failed", @errorName(err), "Save one first: world.snapshot {\"op\":\"save\",\"name\":NAME}.");
+            defer gpa.free(image);
+            var report: gk_world.RestoreReport = .{};
+            loop.restore(image, &report) catch |err| return refuse(w, "rejected", @errorName(err), "The image does not fit this World; nothing changed.");
+            try w.print("{{\"ok\":true,\"name\":{f},\"ticks\":{d}}}", .{ host.agent.protocol.Json{ .s = req.name }, loop.core.tick_count });
+        }
+
+        fn hash(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+            _ = args;
+            const loop = loopOf(userdata);
+            try w.print("{{\"ok\":true,\"hash\":\"{x:0>16}\",\"ticks\":{d}}}", .{ loop.hash(), loop.core.tick_count });
+        }
+    };
+}

@@ -16,9 +16,20 @@ pub const Unit = struct {
     bounces: u32 = 0,
 };
 
+pub const Team = enum(u8) { cats, dogs };
+
+/// A table row for the World paths (`gk-ctl world spawn crates ...`).
+pub const Crate = struct {
+    hp: u16 = 10,
+    team: Team = .cats,
+};
+
 pub const World = struct {
     rng: engine.Rng = .{ .s = @splat(0) },
     units: [unit_count]Unit = @splat(.{}),
+    /// Counts up once a second; `wait_until` on it in the smoke script reads it by path (`wave`).
+    wave: u32 = 0,
+    crates: engine.world.Table(Crate, 16) = .{},
     /// `--fail-tick=N` makes tick N fail once, to see what a failing hook does under a script or live control.
     fail_tick: u64 = std.math.maxInt(u64),
 };
@@ -35,6 +46,12 @@ pub fn start(world: *World, ctx: *engine.Ctx) !void {
     }
     // Live control: `gk-ctl get units` answers with the World's hash.
     if (engine.host(ctx)) |hc| try hc.agent.registerQuery("units", world, hashQuery);
+    // A named World condition: `.{ .wait_until = .{ .query = "crowded" } }`.
+    try engine.worldQuery(ctx, world, "crowded", crowded);
+}
+
+fn crowded(world: *const World) bool {
+    return world.crates.count() >= 3;
 }
 
 pub fn tick(world: *World, ctx: *engine.Ctx) !void {
@@ -43,6 +60,7 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void {
         return error.RequestedFailure;
     }
     for (&world.units) |*u| step(u, ctx.dt);
+    if (ctx.ticks % config.hz == config.hz - 1) world.wave += 1;
 }
 
 fn step(u: *Unit, dt: f32) void {

@@ -1,9 +1,28 @@
-// Drives host/example/engine: run 150 frames, check no frame allocated, take a shot, quit.
+// Drives host/example/engine: reads and writes its World by path, checks that no frame allocated, takes a shot, quits.
 // Run: cd host && zig build engine-smoke
 .{
     .seed = 7,
     .steps = .{
-        .{ .wait_frames = 150 },
+        // World paths (docs/world.md): `wave` counts seconds; `crates` is a table; `units` is an array.
+        .{ .call = .{ .name = "world.snapshot", .args = "{\"op\":\"save\",\"name\":\"smoke\"}" } },
+        .{ .wait_until = .{ .world = .{ .path = "wave", .op = .ge, .value = 2 }, .timeout_frames = 300 } },
+        .{ .expect = .{ .world = .{ .path = "units[3].bounces", .op = .ge, .value = 0 } } },
+        .{ .call = .{ .name = "world.spawn", .args = "{\"table\":\"crates\",\"row\":{\"hp\":30,\"team\":\"dogs\"}}" } },
+        .{ .expect = .{ .world = .{ .path = "crates#0.hp", .value = 30 } } },
+        .{ .expect = .{ .world = .{ .path = "crates#0.team", .value = .dogs } } },
+        .{ .call = .{ .name = "world.set", .args = "{\"path\":\"crates#0.hp\",\"value\":25}" } },
+        .{ .expect = .{ .world = .{ .path = "crates#0.hp", .op = .lt, .value = 30 } } },
+        .{ .call = .{ .name = "world.find", .args = "{\"table\":\"crates\",\"where\":\"team == dogs and hp < 30\"}" } },
+        .{ .call = .{ .name = "world.spawn", .args = "{\"table\":\"crates\"}" } },
+        .{ .call = .{ .name = "world.spawn", .args = "{\"table\":\"crates\"}" } },
+        .{ .wait_until = .{ .query = "crowded" } },
+        .{ .call = .{ .name = "world.despawn", .args = "{\"path\":\"crates#1\"}" } },
+        .{ .expect = .{ .world = .{ .path = "crates", .value = 2 } } },
+        // Back to the saved World: the crates are gone and the clock restarts.
+        .{ .call = .{ .name = "world.snapshot", .args = "{\"op\":\"load\",\"name\":\"smoke\"}" } },
+        .{ .expect = .{ .world = .{ .path = "crates", .value = 0 } } },
+        .{ .wait_until = .{ .world = .{ .path = "wave", .op = .ge, .value = 1 }, .timeout_frames = 300 } },
+        .{ .wait_frames = 110 },
         .{ .expect = .{ .budget = .{ .metric = "allocs", .op = .eq, .value = 0, .frames = 100, .agg = .max } } },
         .{ .shot = "engine.png" },
         .quit,
