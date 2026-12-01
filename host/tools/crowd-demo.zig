@@ -8,6 +8,7 @@
 //!   zig build crowd-demo -- --shot FILE.png [--t SECONDS]      one frame at 1920 x 1080
 //!   zig build crowd-demo -- --video FILE.mp4 --seconds S       60 fps
 //!   zig build crowd-demo -- --bench [--frames N] [--units N]   median and p95 frame times, draws, bytes uploaded
+//!   zig build crowd-demo -- --bench --passes P [--units N]     per-pass prepare, render CPU and GPU wait, P renders per frame
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
 //!   zig build crowd-demo -- --classic-fog [--forest | --retro | --iso] ...  classic distance fog (G3-4 phase 3), see below
@@ -46,14 +47,14 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
 const water_braziers = [2][3]f32{ .{ -5.65, 1.68, -1.50 }, .{ 1.65, 1.56, -3.76 } };
 const water_brazier_parts = water_braziers.len * 2;
 const water_brazier_range = 4.4;
-const max_units = 4096;
+const max_units = 32768;
 const hero_count = 6;
 const field = [2]f32{ 64, 38 };
 
@@ -1564,6 +1565,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var seconds: f32 = 8;
     var frames: usize = 600;
     var bench_mix: ?[]const u8 = null;
+    var passes: usize = 1;
     var units: usize = 1200;
     var units_set = false;
     var night = false;
@@ -1617,6 +1619,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--frames") and has_value) {
             i += 1;
             frames = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--passes") and has_value) {
+            i += 1;
+            passes = @max(try std.fmt.parseInt(usize, args[i], 10), 1);
         } else if (std.mem.eql(u8, arg, "--bench-mix") and has_value) {
             i += 1;
             bench_mix = args[i];
@@ -1885,6 +1890,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             if (thick) return benchThick(a, &drawer, &target, demo, frames, bench_mix);
             if (field_on) try benchField(&drawer, demo, frames);
             if (rain) try benchRain(a, &drawer, &target, demo, frames);
+            if (passes > 1) return benchPasses(a, &drawer, &target, demo, frames, passes);
             try bench(a, &drawer, &target, demo, frames, w, h);
         },
         .check => if (water) try crowd_water.check(a, &drawer, &target, demo.soldier_vat, loaded.soldier_idle) else if (shafts) try checkShafts(a, &drawer, &target, demo) else if (thick) try checkThick(a, &drawer, &target, demo) else if (rain) try checkRain(a, &drawer, &target, demo) else if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else if (wade) try checkWade(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
@@ -1985,6 +1991,57 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
             staged.records + staged.palette + staged.vertices + staged.caster_indices, staged.records,                     staged.palette,           staged.caster_indices,
         },
     );
+}
+
+/// `--bench --passes P`: the per-instance cost of the 3D path the way a game with several render passes per host frame pays it
+/// (GKIT-49). Each frame is posed once and rendered P times, each render followed by `wait`. Per pass: the drawer's prepare
+/// stage (thread CPU time), the whole render call (thread CPU time) and the wait for the GPU after submit (wall time, the GPU's
+/// work on the pass, since nothing else is queued).
+fn benchPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, frames: usize, passes: usize) !void {
+    const n = frames * passes;
+    const prep = try a.alloc(u64, n);
+    defer a.free(prep);
+    const cpu = try a.alloc(u64, n);
+    defer a.free(cpu);
+    const gpu_wait = try a.alloc(u64, n);
+    defer a.free(gpu_wait);
+    var profile: gpu.Profile = .{ .clock = demo_common.cpuTime };
+    for (0..30) |f| {
+        var frame = try demo.frame(@as(f32, @floatFromInt(f)) / 60.0);
+        frame.profile = &profile;
+        for (0..passes) |_| {
+            _ = try drawer.render(target.*, frame);
+            try drawer.wait();
+        }
+    }
+    var k: usize = 0;
+    for (0..frames) |f| {
+        var frame = try demo.frame(@as(f32, @floatFromInt(f + 30)) / 60.0);
+        frame.profile = &profile;
+        for (0..passes) |_| {
+            const start_cpu = demo_common.cpuTime();
+            _ = try drawer.render(target.*, frame);
+            cpu[k] = demo_common.cpuTime() - start_cpu;
+            prep[k] = profile.times.prepare;
+            const start_wait = wallTime();
+            try drawer.wait();
+            gpu_wait[k] = wallTime() - start_wait;
+            k += 1;
+        }
+    }
+    const scene = drawer.scene3dStats();
+    std.debug.print("crowd-demo passes: GPU {s} ({s}), {d} units ({d} VAT drawn, {d} culled), {d} frames x {d} passes, {d} draws, {d} shadow draws, {d} record bytes staged\n", .{
+        std.mem.span(drawer.device.name()), std.mem.span(sdl.SDL_GetGPUDeviceDriver(drawer.device.handle)), demo.units, scene.vat, scene.culled, frames, passes, scene.draws, scene.shadow_draws, drawer.scene.staged.records,
+    });
+    std.debug.print("  per pass (ms): prepare mean {d:.3} median {d:.3} p95 {d:.3}; render CPU mean {d:.3} median {d:.3}; GPU wait mean {d:.3} median {d:.3} p95 {d:.3}\n", .{
+        mean(prep), ms(percentile(prep, 50)), ms(percentile(prep, 95)), mean(cpu), ms(percentile(cpu, 50)), mean(gpu_wait), ms(percentile(gpu_wait, 50)), ms(percentile(gpu_wait, 95)),
+    });
+}
+
+fn mean(samples: []const u64) f64 {
+    var sum: u64 = 0;
+    for (samples) |x| sum += x;
+    return ms(sum) / @as(f64, @floatFromInt(@max(samples.len, 1)));
 }
 
 fn benchThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, frames: usize, mix_name: ?[]const u8) !void {
