@@ -866,6 +866,13 @@ pub fn frameEnd() ?Delta {
 
 pub const Slot = struct { index: u8 = 0, gen: u16 = 0 };
 
+/// Whether `scopeBegin` can count now: x86-64 Linux with `rdpmc` working. A cheap test for callers that want to skip the
+/// call (the stage scopes); false on Arm, on Android, with `rdpmc` withdrawn and before `open`.
+pub inline fn scopesCount() bool {
+    if (comptime !rdpmc_possible) return false;
+    return state == .open and rdpmc_ok;
+}
+
 /// Per-scope counting needs rdpmc: a `read` syscall per scope would cost more than the scope.
 pub inline fn scopeBegin() Slot {
     if (comptime !rdpmc_possible) return .{};

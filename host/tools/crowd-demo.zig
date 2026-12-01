@@ -1565,6 +1565,10 @@ const RawInstructions = struct {
         return if (linux.errno(rc) == .SUCCESS) .{ .fd = @intCast(rc) } else .{};
     }
 
+    fn close(r: RawInstructions) void {
+        if (r.fd >= 0) _ = std.os.linux.close(r.fd);
+    }
+
     fn read(r: RawInstructions) u64 {
         if (r.fd < 0) return 0;
         var value: u64 = 0;
@@ -1982,6 +1986,7 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     const profiled = host.profiler.enabled;
     if (bench_no_hw and profiled) host.profiler.hardware.disable();
     const raw = if (profiled) RawInstructions.open() else RawInstructions{};
+    defer raw.close();
     const instr = try a.alloc(u64, frames);
     defer a.free(instr);
     // Per-stage counts of the host profiler (`profiler.stage`), per frame that counted the stage.
@@ -2003,12 +2008,13 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
         c.* = demo_common.cpuTime() - start_cpu;
         if (profiled) {
             host.profiler.global.endFrame();
-            for (host.profiler.global.recent(0).?.stages, &stage_values, &stage_counted) |st, values, *counted| {
+            // `recent` is null when the profiler's ring did not allocate: the stage lines are then left out.
+            if (host.profiler.global.recent(0)) |recorded| for (recorded.stages, &stage_values, &stage_counted) |st, values, *counted| {
                 if (st.count(.instructions)) |v| {
                     values[counted.*] = v;
                     counted.* += 1;
                 }
-            }
+            };
         }
         try drawer.wait();
         wl.* = wallTime() - start_wall;
@@ -2016,7 +2022,8 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     if (profiled and raw.fd >= 0) {
         const hw_state = host.profiler.hardware.status();
         std.debug.print("crowd-demo render instructions (user space, own counter; host counters {s}): median {d} min {d} p95 {d} ({d} frames)\n", .{ @tagName(hw_state), percentile(instr, 50), percentile(instr, 0), percentile(instr, 95), frames });
-        const last_stages = host.profiler.global.recent(0).?.stages;
+        const no_stages: [host.profiler.stage_count]host.profiler.StageHw = @splat(.{});
+        const last_stages = if (host.profiler.global.recent(0)) |recorded| recorded.stages else no_stages;
         var calls: u32 = 0;
         for (stage_values, stage_counted, last_stages, 0..) |values, counted, st, k| {
             if (counted == 0) continue;

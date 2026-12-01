@@ -3349,6 +3349,7 @@ pub const State = struct {
             var subset: CasterSubset = undefined;
             // One counted stage for the cascade views and one for the lights' views, not one per view.
             var views_counted: profiler.StageScope = .{};
+            defer views_counted.end();
             for (0..slice_count) |k| {
                 if (k == 0 or k == cascades) {
                     views_counted.end();
@@ -3369,7 +3370,6 @@ pub const State = struct {
                 const r = slices[k].rect;
                 s.shadow_views.appendAssumeCapacity(.{ .matrix = slices[k].matrix, .rect = .{ r.x, r.y, r.w, r.h }, .draws_begin = casters.begin, .draws_end = casters.end });
             }
-            views_counted.end();
             s.stats.shadow_views += slice_count;
         }
         const shadow_end: u32 = @intCast(s.shadow_views.items.len);
