@@ -613,3 +613,25 @@ In `main.zig`: `try app.add(@import("hud.zig").Hud);` after `engine.defaults` in
 Proof: `zig build release`, then `zig-out/bin/mygame --gk-script flows/ui.zon --gk-headless --gk-out artifacts` with a
 script that waits, `expect`s `.text = .{ .path = "Title", .equals = "Battle" }` and takes a `shot`; exit 0 and the PNG
 shows "Battle" at the top left. `zig build test-engine` still passes (the plugin stands down headless).
+
+## 13. Prewarm text at load or on a locale change
+
+A cold CJK layout costs about 0.7 ms per new glyph, so the first screen in a language hitches. Warm the atlas before the
+screen opens, with the engine `engine.ui` owns (`const text = &ui.engine.?;`, as in recipe 12):
+
+```zig
+// At load: the Latin set plus every character the string table uses (the distinct characters of the
+// concatenated strings; no need to dedupe). Blocks until resident, raster work spread over worker threads;
+// `skipped` counts glyphs the atlas had no room for (0 when all fit).
+const skipped = try text.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = string_table_text, .lang = "ja" });
+
+// Without stalling a frame (a loading bar or a locale switch): start, then poll once per frame.
+try text.prewarmStart(.{ .glyphs = string_table_text, .lang = "ja" });
+// each frame, until it returns .done:
+if (try text.prewarmPoll(64) == .running) return; // each call is bounded
+```
+
+Use the language tag the screens use, and the style ids the screens use (`.styles = &.{ body, title }`; empty warms every
+style). `.scale` matters only for bitmap styles. The glyphs are uploaded by the normal frame (`takeUploads`).
+Proof: `zig build text-bench` in `ui/` prints the cold, prewarmed and async lines; a prewarmed first layout rasterizes nothing and
+allocates about 3.5 KB. `prewarmSet` returns the number of glyphs the atlas had no room for (0 when all fit). Reserved labels (`reserveText` classes) rasterize inline on a miss, so prewarm their characters too.

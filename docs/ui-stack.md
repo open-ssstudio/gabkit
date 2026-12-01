@@ -453,6 +453,28 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Pre-warming:** at language load, a game's string table is shaped once, so the first time a CJK screen opens
   rasterizes nothing while the pre-warmed glyphs remain in the atlas. Match the screen’s language, width and line cap
   when pre-warming ellipsized text.
+- **Cold glyphs and `prewarmSet`:** a cold layout costs its missing glyphs, about 0.7 ms each (FreeType's
+  bitmap-to-SDF, 98% of the time; font loading is not the cost). The engine rasterizes a layout's missing glyphs on up
+  to three short-lived worker threads beside the engine thread, each with a private FreeType library over the same
+  read-only font bytes, so the pixels are bit-identical to the single-thread result; the engine thread copies them into
+  the atlas. The first miss of a layout starts the batch, so a warm layout pays nothing. `prewarm` and `prewarmAt` batch
+  too. Layouts that games render per frame with `use_reserved_layout` or `reserve_layout` keep their zero-allocation
+  promise and rasterize inline. `Options.raster_threads` sets the worker count (null = up to three, 0 = none, above 7
+  clamped to 7). FreeType allocations on the worker threads are not in `native_alloc` counts. For a load screen or a
+  locale change, warm the character set instead:
+  `_ = try engine.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = string_table_chars, .lang = "ja" })` blocks until
+  resident (the engine thread rasterizes beside the workers) and returns the number of glyphs it could not make resident
+  (the atlas had no room, or an allocation failed); `prewarmStart` plus `prewarmPoll(64)` once per frame does it without
+  stalling the frame (each poll is bounded; an error ends the warm; a new `prewarmStart` cancels a running one);
+  `prewarmFinish` waits for one in flight and returns the same count. While an async warm runs, layouts rasterize their own glyphs on
+  the engine thread, because the warm owns the workers. Apply `takeUploads` before drawing. Measured (`zig build
+  text-bench`, ReleaseFast, bench lock, load about 4): cold Japanese paragraph (41 new glyphs, plain) 30.0 ms before,
+  10.0 ms after (rich 33.9 ms before, 11.4 ms after; 30.2 ms with `raster_threads = 0`); `prewarmAt` of the paragraph
+  30.1 ms with threads off, 9.9 ms on; `prewarmSet` of Latin plus the paragraph's characters (728 glyphs in the atlas
+  afterwards) blocks for 52 ms, against 174 ms with threads off, after which the paragraph's first layout takes 51 us
+  and 3.5 KB of Zig allocation; the async form costs 0.65 ms to start and at most 0.83 ms per 64-glyph poll; the warm
+  200-string screen stays at 0 bytes and about 680 us. The 2.3 MB the first layout allocates is the atlas page (2 MB,
+  once per engine) and scratch, not per-layout garbage.
 - **Changing labels:** reserve the [shared text engine](text.md#reserving-capacity-for-changing-strings) once at
   boot. After expanding any runtime items with `Tree.reserve` and adding them, call
   `node.reserveText(storage_bytes, argument_bytes)` on each changing label. Budget

@@ -94,7 +94,7 @@ const FontData = struct {
 
 pub const FaceId = u32;
 
-const FaceKey = struct {
+pub const FaceKey = struct {
     data: u32,
     index: u32,
     weight: f32,
@@ -197,37 +197,58 @@ pub const Face = struct {
     }
 
     pub fn raster(face: *Face, glyph: u32, size: u32, mode: api.GlyphMode, embolden: bool, max_edge: u16) api.Error!*const c.FT_GlyphSlotRec {
-        if (face.raster_size != size) {
-            if (c.FT_Set_Char_Size(face.ft, 0, @intCast(size), 72, 72) != 0) return error.FontLoad;
-            face.raster_size = size;
-        }
-        const flags = c.FT_LOAD_NO_BITMAP | (if (mode == .sdf) c.FT_LOAD_NO_HINTING else 0);
-        if (c.FT_Load_Glyph(face.ft, glyph, @intCast(flags)) != 0) return error.FontLoad;
-        const slot = face.ft.*.glyph;
-        if (slot.*.format != c.FT_GLYPH_FORMAT_OUTLINE) return error.FontLoad;
-        if (slot.*.outline.n_points == 0) return slot;
-        const weight = if (embolden) synthetic_bold else face.embolden;
-        if (weight > 0) {
-            const strength: c.FT_Pos = @intFromFloat(@as(f32, @floatFromInt(size)) * weight);
-            if (c.FT_Outline_Embolden(&slot.*.outline, strength) != 0) return error.FontLoad;
-            if (mode == .bitmap) {
-                const offset = -@divTrunc(strength, 2);
-                c.FT_Outline_Translate(&slot.*.outline, offset, offset);
-            }
-        }
-        var bounds: c.FT_BBox = undefined;
-        c.FT_Outline_Get_CBox(&slot.*.outline, &bounds);
-        const field_pad: i64 = if (mode == .sdf) 2 * sdf_spread else 0;
-        if (@divFloor(@as(i64, bounds.xMax) + 63, 64) - @divFloor(@as(i64, bounds.xMin), 64) + field_pad > max_edge or
-            @divFloor(@as(i64, bounds.yMax) + 63, 64) - @divFloor(@as(i64, bounds.yMin), 64) + field_pad > max_edge)
-            return error.OutOfMemory;
-        // Coverage resolves overlapping contours before the distance transform.
-        if (c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_NORMAL) != 0) return error.FontLoad;
-        if (mode == .sdf and slot.*.bitmap.rows != 0 and slot.*.bitmap.width != 0 and
-            c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_SDF) != 0) return error.FontLoad;
-        return slot;
+        return rasterGlyph(face.ft, &face.raster_size, face.embolden, glyph, size, mode, embolden, max_edge);
     }
 };
+
+/// Rasterize one glyph on `ft`, a face with its own size cache `raster_size`. Used by the engine's faces
+/// and by the raster workers' private faces, so both produce the same pixels.
+pub fn rasterGlyph(ft: c.FT_Face, raster_size: *u32, face_embolden: f32, glyph: u32, size: u32, mode: api.GlyphMode, embolden: bool, max_edge: u16) api.Error!*const c.FT_GlyphSlotRec {
+    if (raster_size.* != size) {
+        if (c.FT_Set_Char_Size(ft, 0, @intCast(size), 72, 72) != 0) return error.FontLoad;
+        raster_size.* = size;
+    }
+    const flags = c.FT_LOAD_NO_BITMAP | (if (mode == .sdf) c.FT_LOAD_NO_HINTING else 0);
+    if (c.FT_Load_Glyph(ft, glyph, @intCast(flags)) != 0) return error.FontLoad;
+    const slot = ft.*.glyph;
+    if (slot.*.format != c.FT_GLYPH_FORMAT_OUTLINE) return error.FontLoad;
+    if (slot.*.outline.n_points == 0) return slot;
+    const weight = if (embolden) synthetic_bold else face_embolden;
+    if (weight > 0) {
+        const strength: c.FT_Pos = @intFromFloat(@as(f32, @floatFromInt(size)) * weight);
+        if (c.FT_Outline_Embolden(&slot.*.outline, strength) != 0) return error.FontLoad;
+        if (mode == .bitmap) {
+            const offset = -@divTrunc(strength, 2);
+            c.FT_Outline_Translate(&slot.*.outline, offset, offset);
+        }
+    }
+    var bounds: c.FT_BBox = undefined;
+    c.FT_Outline_Get_CBox(&slot.*.outline, &bounds);
+    const field_pad: i64 = if (mode == .sdf) 2 * sdf_spread else 0;
+    if (@divFloor(@as(i64, bounds.xMax) + 63, 64) - @divFloor(@as(i64, bounds.xMin), 64) + field_pad > max_edge or
+        @divFloor(@as(i64, bounds.yMax) + 63, 64) - @divFloor(@as(i64, bounds.yMin), 64) + field_pad > max_edge)
+        return error.OutOfMemory;
+    // Coverage resolves overlapping contours before the distance transform.
+    if (c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_NORMAL) != 0) return error.FontLoad;
+    if (mode == .sdf and slot.*.bitmap.rows != 0 and slot.*.bitmap.width != 0 and
+        c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_SDF) != 0) return error.FontLoad;
+    return slot;
+}
+
+/// FreeType's allocator table for libraries the raster workers create. FreeType only reads it.
+pub var worker_memory: c.FT_MemoryRec_ = @import("native_alloc.zig").ft_memory;
+
+/// A FreeType library with the engine's modules and SDF spread.
+pub fn newLibrary(memory: *c.FT_MemoryRec_) api.Error!c.FT_Library {
+    var ft: c.FT_Library = null;
+    if (c.FT_New_Library(memory, &ft) != 0) return error.FontLoad;
+    errdefer _ = c.FT_Done_Library(ft);
+    c.FT_Add_Default_Modules(ft);
+    c.FT_Set_Default_Properties(ft);
+    const spread: c_uint = sdf_spread;
+    if (c.FT_Property_Set(ft, "bsdf", "spread", &spread) != 0) return error.FontLoad;
+    return ft;
+}
 
 pub const Fonts = struct {
     a: Allocator,
@@ -251,16 +272,11 @@ pub const Fonts = struct {
     defaults: []const provider.File,
 
     pub fn init(a: Allocator, io: Io, root: []const u8, assets: []const Asset, fallback: provider.Provider, defaults: []const provider.File) api.Error!Fonts {
-        var ft: c.FT_Library = null;
         const memory = try a.create(c.FT_MemoryRec_);
         errdefer a.destroy(memory);
         memory.* = @import("native_alloc.zig").ft_memory;
-        if (c.FT_New_Library(memory, &ft) != 0) return error.FontLoad;
+        const ft = try newLibrary(memory);
         errdefer _ = c.FT_Done_Library(ft);
-        c.FT_Add_Default_Modules(ft);
-        c.FT_Set_Default_Properties(ft);
-        const spread: c_uint = sdf_spread;
-        if (c.FT_Property_Set(ft, "bsdf", "spread", &spread) != 0) return error.FontLoad;
         return .{
             .a = a,
             .arena = .init(a),
@@ -365,18 +381,26 @@ pub const Fonts = struct {
         try fonts.coverage.ensureTotalCapacity(fonts.a, max_coverage_entries);
         try fonts.reserveChainMisses();
         if (fonts.fallback.candidate(0) != null) try fonts.reserveSystemMisses();
-        for (fonts.styles.items) |resolved| {
-            const spec = resolved.style;
-            for (spec.fonts) |file| {
-                const data = fonts.dataFor(file.path, false) catch |err| switch (err) {
-                    error.FontLoad => continue,
-                    else => return err,
-                };
-                try fonts.warmFace(data, file.index, spec, false);
-                if (attributed) {
-                    for (0..4) |emphasis| {
-                        try fonts.warmFace(data, file.index, emphasisStyle(spec, @intCast(emphasis)), true);
-                    }
+        for (0..fonts.styles.items.len) |id| try fonts.warmStyle(@intCast(id), attributed);
+    }
+
+    /// Load every font file in a style's chain and open its face, so the first layout does neither.
+    /// The read-only bytes of font blob `data`, valid until the engine is destroyed (system fonts: until dropped).
+    pub fn blobBytes(fonts: *const Fonts, data: u32) ?[]const u8 {
+        return fonts.blobs.items[data].memory.bytes() catch null;
+    }
+
+    pub fn warmStyle(fonts: *Fonts, id: api.StyleId, attributed: bool) api.Error!void {
+        const spec = fonts.styles.items[id].style;
+        for (spec.fonts) |file| {
+            const data = fonts.dataFor(file.path, false) catch |err| switch (err) {
+                error.FontLoad => continue,
+                else => return err,
+            };
+            try fonts.warmFace(data, file.index, spec, false);
+            if (attributed) {
+                for (0..4) |emphasis| {
+                    try fonts.warmFace(data, file.index, emphasisStyle(spec, @intCast(emphasis)), true);
                 }
             }
         }
@@ -467,16 +491,7 @@ pub const Fonts = struct {
     }
 
     fn newFace(fonts: *Fonts, key: FaceKey, bytes: []const u8) api.Error!Face {
-        var ft: c.FT_Face = null;
-        if (key.index > std.math.maxInt(i31)) return error.FontLoad;
-        if (c.FT_New_Memory_Face(fonts.ft, bytes.ptr, @intCast(bytes.len), @intCast(key.index), &ft) != 0) return error.FontLoad;
-        errdefer _ = c.FT_Done_Face(ft);
-        if (ft.*.face_flags & c.FT_FACE_FLAG_SCALABLE == 0 or ft.*.face_flags & (c.FT_FACE_FLAG_COLOR | c.FT_FACE_FLAG_SBIX) != 0 or
-            ft.*.units_per_EM == 0 or c.FT_Select_Charmap(ft, c.FT_ENCODING_UNICODE) != 0) return error.FontLoad;
-
-        if (ft.*.family_name != null and std.ascii.findIgnoreCase(std.mem.span(ft.*.family_name), "emoji") != null)
-            return error.FontLoad;
-
+        // HarfBuzz first: a color or bitmap font is rejected before FreeType does any more work.
         const blob = c.hb_blob_create(bytes.ptr, @intCast(bytes.len), c.HB_MEMORY_MODE_READONLY, null, null) orelse return error.OutOfMemory;
         defer c.hb_blob_destroy(blob);
         const hb_face = c.hb_face_create(blob, key.index) orelse return error.OutOfMemory;
@@ -491,52 +506,11 @@ pub const Fonts = struct {
         errdefer c.hb_font_destroy(hb);
         c.hb_ot_font_set_funcs(hb);
 
-        var has_weight = false;
-        var has_italic = false;
-        var mm: [*c]c.FT_MM_Var = null;
-        if (c.FT_Get_MM_Var(ft, &mm) == 0) {
-            if (mm == null) return error.FontLoad;
-            defer _ = c.FT_Done_MM_Var(fonts.ft, mm);
-            const n = mm.*.num_axis;
-            if (n == 0 or mm.*.axis == null) return error.FontLoad;
-            const coords = try fonts.a.alloc(c.FT_Fixed, n);
-            defer fonts.a.free(coords);
-            const design = try fonts.a.alloc(f32, n);
-            defer fonts.a.free(design);
-            for (mm.*.axis[0..n], coords, design) |axis, *coord, *value| {
-                var requested = @as(f32, @floatFromInt(axis.def)) / 65536;
-                switch (axis.tag) {
-                    tag("wght") => {
-                        requested = key.weight;
-                        has_weight = axis.maximum >= 600 * 65536;
-                    },
-                    tag("wdth") => requested = key.width,
-                    tag("ital") => if (key.italic) {
-                        requested = 1;
-                        has_italic = axis.maximum >= 32768;
-                    },
-                    tag("slnt") => if (key.italic) {
-                        requested = -12;
-                        has_italic = axis.minimum < 0;
-                    },
-                    else => {},
-                }
-                coord.* = @intFromFloat(@round(std.math.clamp(requested, @as(f32, @floatFromInt(axis.minimum)) / 65536, @as(f32, @floatFromInt(axis.maximum)) / 65536) * 65536));
-                value.* = @as(f32, @floatFromInt(coord.*)) / 65536;
-            }
-            if (c.FT_Set_Var_Design_Coordinates(ft, n, coords.ptr) != 0) return error.FontLoad;
-            c.hb_font_set_var_coords_design(hb, design.ptr, n);
-        }
-        const real_bold = (key.weight >= 600 and has_weight) or ft.*.style_flags & c.FT_STYLE_FLAG_BOLD != 0;
-        const real_italic = has_italic or ft.*.style_flags & c.FT_STYLE_FLAG_ITALIC != 0;
-        const embolden: f32 = if (!key.paint_synthesis and key.weight >= 600 and !real_bold) 0.035 else 0;
-        const slanted = !key.paint_synthesis and key.italic and !real_italic;
-        if (embolden > 0) c.hb_font_set_synthetic_bold(hb, embolden, embolden, 1);
-        if (slanted) {
-            var matrix: c.FT_Matrix = .{ .xx = 65536, .xy = 13933, .yx = 0, .yy = 65536 };
-            c.FT_Set_Transform(ft, &matrix, null);
-            c.hb_font_set_synthetic_slant(hb, 13933.0 / 65536.0);
-        }
+        const opened = try openFtFace(fonts.ft, fonts.a, key, bytes, hb);
+        errdefer _ = c.FT_Done_Face(opened.ft);
+        const ft = opened.ft;
+        if (opened.embolden > 0) c.hb_font_set_synthetic_bold(hb, opened.embolden, opened.embolden, 1);
+        if (opened.slanted) c.hb_font_set_synthetic_slant(hb, 13933.0 / 65536.0);
         const em: f32 = @floatFromInt(ft.*.units_per_EM);
         var cap: c.hb_position_t = 0;
         const has_cap = c.hb_ot_metrics_get_position(hb, c.HB_OT_METRICS_TAG_CAP_HEIGHT, &cap) != 0;
@@ -547,10 +521,10 @@ pub const Fonts = struct {
             .em = em,
             .baseline = @as(f32, @floatFromInt(ft.*.ascender)) / em,
             .height = @as(f32, @floatFromInt(ft.*.height)) / em,
-            .embolden = embolden,
-            .slanted = slanted,
-            .real_bold = real_bold,
-            .real_italic = real_italic,
+            .embolden = opened.embolden,
+            .slanted = opened.slanted,
+            .real_bold = opened.real_bold,
+            .real_italic = opened.real_italic,
             .cap_height = if (has_cap) @as(f32, @floatFromInt(cap)) / em else 0.7,
         };
     }
@@ -778,6 +752,74 @@ pub const Fonts = struct {
         @memset(fonts.system_misses, null);
     }
 };
+
+pub const FtFace = struct {
+    ft: c.FT_Face,
+    embolden: f32,
+    slanted: bool,
+    real_bold: bool,
+    real_italic: bool,
+};
+
+/// Open the FreeType face for `key` over `bytes` with its variation axes and synthetic slant set.
+/// `hb`, when given, receives the same variation coordinates. The raster workers call this without one.
+pub fn openFtFace(lib: c.FT_Library, a: Allocator, key: FaceKey, bytes: []const u8, hb: ?*c.hb_font_t) api.Error!FtFace {
+    var ft: c.FT_Face = null;
+    if (key.index > std.math.maxInt(i31)) return error.FontLoad;
+    if (c.FT_New_Memory_Face(lib, bytes.ptr, @intCast(bytes.len), @intCast(key.index), &ft) != 0) return error.FontLoad;
+    errdefer _ = c.FT_Done_Face(ft);
+    if (ft.*.face_flags & c.FT_FACE_FLAG_SCALABLE == 0 or ft.*.face_flags & (c.FT_FACE_FLAG_COLOR | c.FT_FACE_FLAG_SBIX) != 0 or
+        ft.*.units_per_EM == 0 or c.FT_Select_Charmap(ft, c.FT_ENCODING_UNICODE) != 0) return error.FontLoad;
+
+    if (ft.*.family_name != null and std.ascii.findIgnoreCase(std.mem.span(ft.*.family_name), "emoji") != null)
+        return error.FontLoad;
+
+    var has_weight = false;
+    var has_italic = false;
+    var mm: [*c]c.FT_MM_Var = null;
+    if (c.FT_Get_MM_Var(ft, &mm) == 0) {
+        if (mm == null) return error.FontLoad;
+        defer _ = c.FT_Done_MM_Var(lib, mm);
+        const n = mm.*.num_axis;
+        if (n == 0 or mm.*.axis == null) return error.FontLoad;
+        const coords = try a.alloc(c.FT_Fixed, n);
+        defer a.free(coords);
+        const design = try a.alloc(f32, n);
+        defer a.free(design);
+        for (mm.*.axis[0..n], coords, design) |axis, *coord, *value| {
+            var requested = @as(f32, @floatFromInt(axis.def)) / 65536;
+            switch (axis.tag) {
+                tag("wght") => {
+                    requested = key.weight;
+                    has_weight = axis.maximum >= 600 * 65536;
+                },
+                tag("wdth") => requested = key.width,
+                tag("ital") => if (key.italic) {
+                    requested = 1;
+                    has_italic = axis.maximum >= 32768;
+                },
+                tag("slnt") => if (key.italic) {
+                    requested = -12;
+                    has_italic = axis.minimum < 0;
+                },
+                else => {},
+            }
+            coord.* = @intFromFloat(@round(std.math.clamp(requested, @as(f32, @floatFromInt(axis.minimum)) / 65536, @as(f32, @floatFromInt(axis.maximum)) / 65536) * 65536));
+            value.* = @as(f32, @floatFromInt(coord.*)) / 65536;
+        }
+        if (c.FT_Set_Var_Design_Coordinates(ft, n, coords.ptr) != 0) return error.FontLoad;
+        if (hb) |font_handle| c.hb_font_set_var_coords_design(font_handle, design.ptr, n);
+    }
+    const real_bold = (key.weight >= 600 and has_weight) or ft.*.style_flags & c.FT_STYLE_FLAG_BOLD != 0;
+    const real_italic = has_italic or ft.*.style_flags & c.FT_STYLE_FLAG_ITALIC != 0;
+    const embolden: f32 = if (!key.paint_synthesis and key.weight >= 600 and !real_bold) 0.035 else 0;
+    const slanted = !key.paint_synthesis and key.italic and !real_italic;
+    if (slanted) {
+        var matrix: c.FT_Matrix = .{ .xx = 65536, .xy = 13933, .yx = 0, .yy = 65536 };
+        c.FT_Set_Transform(ft, &matrix, null);
+    }
+    return .{ .ft = ft, .embolden = embolden, .slanted = slanted, .real_bold = real_bold, .real_italic = real_italic };
+}
 
 pub fn positive(x: f32) bool {
     return std.math.isFinite(x) and x > 0;
