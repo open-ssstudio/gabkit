@@ -1398,18 +1398,19 @@ const CasterSubset = struct { mesh: []const u32, vat: []const u32 };
 
 /// The reach of one local light's shadow maps (GKIT-51): a caster bound it rejects is rejected by the sphere test of every
 /// map of the light, so testing it once per light before the maps' frustum tests keeps each map's caster set. A map's
-/// frustum (`lights3d.cubeShadow`, `spotShadow`) has its far plane at the range, its near plane in front of the light and
-/// side planes at `tan_half`. A sphere (centre at `d` from the light, radius `r`) that no plane of a face along axis `a`
-/// puts outside has `d.a` in [near - r, range + r] and each other axis within `tan_half (range + r) + r sqrt(1 +
-/// tan_half^2)`; that bound is at least `range + r`, so a point light's six faces lie inside a cube of it (a Chebyshev
+/// frustum (`lights3d.cubeShadow`, `spotShadow`) has its far plane at `lights3d.shadowFar` (the range, or past the near
+/// plane for a tiny range), its near plane in front of the light and side planes at `tan_half`. A sphere (centre at `d` from the light, radius `r`) that no plane of a face along axis `a`
+/// puts outside has `d.a` in [near - r, far + r] and each other axis within `tan_half (far + r) + r sqrt(1 +
+/// tan_half^2)`; that bound is at least `far + r`, so a point light's six faces lie inside a cube of it (a Chebyshev
 /// test: the cube's corners reach past the range sphere, which a face still takes). A spot's one map bounds the axial
-/// distance the same way and the lateral one by a square cone. The margins (relative, and absolute for the positions'
+/// distance (along the forward axis of its view matrix) the same way and the lateral one by a square cone. The margins (relative, and absolute for the positions'
 /// magnitude) keep the matrices' float error on the accepting side; NaN and negative radii are always accepted.
 const LightReach = struct {
     pos: Vec3,
-    /// The spot's unit direction; unused for a point light.
+    /// The forward axis of the spot map's view; unused for a point light.
     dir: Vec3,
-    range: f32,
+    /// The maps' far plane distance (`lights3d.shadowFar`).
+    far: f32,
     tan_half: f32,
     /// sqrt(1 + tan_half^2): a side plane's distance per unit of radius.
     secant: f32,
@@ -1418,9 +1419,15 @@ const LightReach = struct {
 
     const rel: f32 = 1e-3;
 
+    /// `dir` is the spot's direction as `lights3d.spotShadow` takes it; `range` the light's.
     fn init(pos: Vec3, dir: Vec3, range: f32, tan_half: f32, spot: bool) LightReach {
         const extent = @max(@abs(pos.x), @max(@abs(pos.y), @abs(pos.z)));
-        return .{ .pos = pos, .dir = dir, .range = range, .tan_half = tan_half, .secant = @sqrt(1 + tan_half * tan_half), .margin = 1e-4 * (1 + range + extent), .spot = spot };
+        const far = lights3d.shadowFar(range);
+        const axis = if (spot) blk: {
+            const v = lights3d.shadowView(pos, dir);
+            break :blk Vec3.init(-v.m[2], -v.m[6], -v.m[10]);
+        } else Vec3.zero;
+        return .{ .pos = pos, .dir = axis, .far = far, .tan_half = tan_half, .secant = @sqrt(1 + tan_half * tan_half), .margin = 1e-4 * (1 + far + extent), .spot = spot };
     }
 
     /// False only when every shadow map of the light rejects `b` (each comparison is false for a NaN, which accepts).
@@ -1430,11 +1437,11 @@ const LightReach = struct {
         const d = b.center.sub(l.pos);
         const t = l.tan_half;
         if (!l.spot) {
-            const side = (t * (l.range + r) + r * l.secant) * (1 + rel) + l.margin;
+            const side = (t * (l.far + r) + r * l.secant) * (1 + rel) + l.margin;
             return !(@abs(d.x) > side or @abs(d.y) > side or @abs(d.z) > side);
         }
         const a = d.dot(l.dir);
-        if (a > (l.range + r) * (1 + rel) + l.margin or a < -r - l.margin) return false;
+        if (a > (l.far + r) * (1 + rel) + l.margin or a < -r - l.margin) return false;
         // Each lateral axis of the map is within `t a + r secant` of the axis: the lateral distance within sqrt(2) of that.
         const k = t * a + r * l.secant + rel * (t * @abs(a) + r * l.secant) + l.margin;
         if (k < 0) return false;
@@ -1548,6 +1555,8 @@ pub const State = struct {
     sh_static_records: std.ArrayList(u32) = .empty,
     /// The instances within reach of the local light whose shadow maps are being built (`LightReach`).
     sh_reach_mesh: std.ArrayList(u32) = .empty,
+    /// Local light maps test only the casters in the light's reach (GKIT-51); a test turns it off to compare.
+    reach_filter: bool = true,
     sh_reach_vat: std.ArrayList(u32) = .empty,
     sh_items: std.ArrayList(CasterItem) = .empty,
     sh_groups: std.ArrayList(CasterGroup) = .empty,
@@ -3332,11 +3341,13 @@ pub const State = struct {
             }
             var subset: CasterSubset = undefined;
             for (0..slice_count) |k| {
-                if (reaches[k]) |*reach| subset = s.reachSubset(reach);
+                if (s.reach_filter) if (reaches[k]) |*reach| {
+                    subset = s.reachSubset(reach);
+                };
                 const casters = if (k < cascades)
                     try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound, false, null)
                 else
-                    try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound, false, subset);
+                    try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound, false, if (s.reach_filter) subset else null);
                 if (k < cascades) {
                     const r = layout.cascadeRect(@intCast(k));
                     slices[k] = .{ .matrix = casc[k].matrix, .rect = r, .params = .{ casc[k].texel, 0, 0, 0 } };
@@ -4437,14 +4448,8 @@ pub const State = struct {
         s.sh_bounds_index = index;
     }
 
-    fn casterTest(cull: CullKind, b: *const CasterBound) ?f32 {
-        return switch (cull) {
-            .cascade => casterTestAs(true, cull, b),
-            .frustum => casterTestAs(false, cull, b),
-        };
-    }
-
-    /// `casterTest` for a view kind known at compile time: no switch per instance.
+    /// Whether a shadow view takes the caster bound `b` (null: culled), for a view kind known at compile time, so no
+    /// switch per instance: a cascade gives the bound's entry depth, a frustum 0.
     inline fn casterTestAs(comptime cascade: bool, cull: CullKind, b: *const CasterBound) ?f32 {
         if (cascade) {
             const c = cull.cascade;
@@ -5689,7 +5694,8 @@ test "local light reach rejects only casters that every shadow map of the light 
         }
     }.f;
     const positions = [_]Vec3{ Vec3.zero, Vec3.init(3.25, 1.5, -7.75), Vec3.init(-1800.5, 40.25, 2600.125) };
-    const ranges = [_]f32{ 0.5, 6, 40 };
+    // 0.03 is inside the near plane: the maps' far plane is then twice the near distance (`lights3d.shadowFar`).
+    const ranges = [_]f32{ 0.03, 0.5, 6, 40 };
     const resolutions = [_]u32{ 64, 512, 2048 };
     const outers = [_]f32{ 0.02, 0.45, 1.0, lights3d.max_spot_angle };
     const dirs = [_]Vec3{ Vec3.init(0, -1, 0), Vec3.init(0.3, -0.9, 0.2), Vec3.unit_x, Vec3.init(0, 0.995, 0.1), Vec3.init(-0.6, 0.1, 0.8) };
@@ -5697,7 +5703,10 @@ test "local light reach rejects only casters that every shadow map of the light 
     var tested: u32 = 0;
     // Bounds within a part in a thousand of a map's extreme corner that some map takes: the reach must keep each of them.
     var borderline_taken: u32 = 0;
+    // Bounds just past the reach (one and a half to three times its margins): every map must reject each of them.
+    var outside: u32 = 0;
     for (positions) |pos| for (ranges) |range| for (resolutions) |res| {
+        const far = lights3d.shadowFar(range);
         var mats: [6]Mat4 = undefined;
         _ = lights3d.cubeShadow(pos, range, res, &mats);
         var cube: [6]g3.Frustum = undefined;
@@ -5709,9 +5718,11 @@ test "local light reach rejects only casters that every shadow map of the light 
             const dir = dir_raw.normalize(Vec3.unit_y);
             const sh = lights3d.spotShadow(pos, dir, outer, range, res);
             const t = lights3d.spotTanHalf(outer, res);
-            const up = if (@abs(dir.y) > 0.99) Vec3.unit_x else Vec3.unit_y;
-            const u = dir.cross(up).normalize(Vec3.unit_x);
-            spots[oi * dirs.len + di] = .{ .f = g3.Frustum.fromViewProjection(sh.matrix), .reach = LightReach.init(pos, dir, range, t, true), .u = u, .v = u.cross(dir), .t = t };
+            // The map's side and up axes: the first two rows of its view.
+            const view = lights3d.shadowView(pos, dir);
+            const u = Vec3.init(view.m[0], view.m[4], view.m[8]);
+            const v = Vec3.init(view.m[1], view.m[5], view.m[9]);
+            spots[oi * dirs.len + di] = .{ .f = g3.Frustum.fromViewProjection(sh.matrix), .reach = LightReach.init(pos, dir, range, t, true), .u = u, .v = v, .t = t };
         };
         for (0..400) |_| {
             const r = switch (rng.next() % 4) {
@@ -5733,11 +5744,11 @@ test "local light reach rejects only casters that every shadow map of the light 
             }.f;
             const border = rng.next() % 2 == 0;
             // The point light: anywhere in a cube twice the reach, or at a face's far corner.
-            const side = ct * (range + r) + r * @sqrt(1 + ct * ct);
+            const side = ct * (far + r) + r * @sqrt(1 + ct * ct);
             var d: [3]f32 = .{ (unit(&rng) - 0.5) * 4 * side, (unit(&rng) - 0.5) * 4 * side, (unit(&rng) - 0.5) * 4 * side };
             if (border) {
                 const axis: usize = @intCast(rng.next() % 3);
-                const along = (range + r) * jitter(&rng);
+                const along = (far + r) * jitter(&rng);
                 d[axis] = sign(&rng) * along;
                 d[(axis + 1) % 3] = sign(&rng) * (ct * along + r * @sqrt(1 + ct * ct)) * jitter(&rng);
                 d[(axis + 2) % 3] = sign(&rng) * (ct * along + r * @sqrt(1 + ct * ct)) * jitter(&rng);
@@ -5746,31 +5757,76 @@ test "local light reach rejects only casters that every shadow map of the light 
             const half = Vec3.init(r, r, r);
             const b: CasterBound = .{ .box = .{ .min = c.sub(half), .max = c.add(half) }, .center = c, .radius = r, .ok = true, .skin_mode = false, .statics = true };
             var taken = false;
-            for (cube) |f| taken = taken or State.casterTest(.{ .frustum = f }, &b) != null;
+            for (cube) |f| taken = taken or State.casterTestAs(false, .{ .frustum = f }, &b) != null;
             tested += 1;
             if (!cube_reach.accepts(&b)) {
                 try testing.expect(!taken);
                 rejected += 1;
             } else if (border and taken) borderline_taken += 1;
 
+            // Past the reach: one axis beyond the cube's side (with its margins), the others at a face's far corner.
+            const past = struct {
+                fn f(g: *gk_rng.Rng, exact: f32, reach: *const LightReach) f32 {
+                    const over = (exact * LightReach.rel + reach.margin) * (1.5 + 1.5 * unit(g));
+                    return exact + over;
+                }
+            }.f;
+            {
+                const axis: usize = @intCast(rng.next() % 3);
+                var o: [3]f32 = undefined;
+                const along = (far + r) * jitter(&rng);
+                o[axis] = sign(&rng) * along;
+                o[(axis + 1) % 3] = sign(&rng) * (ct * along + r * @sqrt(1 + ct * ct)) * jitter(&rng);
+                o[(axis + 2) % 3] = sign(&rng) * (ct * along + r * @sqrt(1 + ct * ct)) * jitter(&rng);
+                const out_axis: usize = @intCast(rng.next() % 3);
+                o[out_axis] = sign(&rng) * past(&rng, side, &cube_reach);
+                const oc = pos.add(Vec3.init(o[0], o[1], o[2]));
+                const ob: CasterBound = .{ .box = .{ .min = oc.sub(half), .max = oc.add(half) }, .center = oc, .radius = r, .ok = true, .skin_mode = false, .statics = true };
+                try testing.expect(!cube_reach.accepts(&ob));
+                for (cube) |f| try testing.expect(State.casterTestAs(false, .{ .frustum = f }, &ob) == null);
+                outside += 1;
+            }
+
             // A spot: anywhere in a ball twice its range, or at its map's far corner.
             const spot = &spots[@intCast(rng.next() % spots.len)];
-            var p = Vec3.init(d[0], d[1], d[2]).scale((range + r) / side);
+            var p = Vec3.init(d[0], d[1], d[2]).scale((far + r) / side);
             if (border) {
-                const along = (range + r) * jitter(&rng);
+                const along = (far + r) * jitter(&rng);
                 const lat = spot.t * along + r * @sqrt(1 + spot.t * spot.t);
                 p = spot.reach.dir.scale(along).add(spot.u.scale(sign(&rng) * lat * jitter(&rng))).add(spot.v.scale(sign(&rng) * lat * jitter(&rng)));
             }
             const sc = pos.add(p);
             const sb: CasterBound = .{ .box = .{ .min = sc.sub(half), .max = sc.add(half) }, .center = sc, .radius = r, .ok = true, .skin_mode = false, .statics = true };
-            const spot_taken = State.casterTest(.{ .frustum = spot.f }, &sb) != null;
+            const spot_taken = State.casterTestAs(false, .{ .frustum = spot.f }, &sb) != null;
             tested += 1;
             if (!spot.reach.accepts(&sb)) {
                 try testing.expect(!spot_taken);
                 rejected += 1;
             } else if (border and spot_taken) borderline_taken += 1;
+
+            // Past the spot's reach: beyond the far plane at a lateral corner, or at a corner beyond the square cone.
+            {
+                const sec = @sqrt(1 + spot.t * spot.t);
+                var along = (far + r) * jitter(&rng);
+                var lat = spot.t * along + r * sec;
+                if (rng.next() % 2 == 0) {
+                    along = past(&rng, far + r, &spot.reach);
+                    lat = spot.t * (far + r) + r * sec;
+                } else {
+                    // The reach's lateral bound at `along`, with its margins, then past it.
+                    const k = spot.t * along + r * sec + LightReach.rel * (spot.t * along + r * sec) + spot.reach.margin;
+                    lat = past(&rng, k, &spot.reach);
+                }
+                const op = spot.reach.dir.scale(along).add(spot.u.scale(sign(&rng) * lat)).add(spot.v.scale(sign(&rng) * lat));
+                const oc = pos.add(op);
+                const ob: CasterBound = .{ .box = .{ .min = oc.sub(half), .max = oc.add(half) }, .center = oc, .radius = r, .ok = true, .skin_mode = false, .statics = true };
+                try testing.expect(!spot.reach.accepts(&ob));
+                try testing.expect(State.casterTestAs(false, .{ .frustum = spot.f }, &ob) == null);
+                outside += 1;
+            }
         }
     };
+    try testing.expect(outside > 0);
     // The reach does reject, and the borderline bounds the maps take are many: the test is not vacuous.
     try testing.expect(rejected > tested / 4);
     if (rejected <= tested / 4 or borderline_taken <= tested / 20) std.debug.print("reach test: {d} tested, {d} rejected, {d} borderline taken\n", .{ tested, rejected, borderline_taken });
@@ -5778,9 +5834,66 @@ test "local light reach rejects only casters that every shadow map of the light 
     // NaN and negative radii are always accepted (each map takes a NaN).
     const reach = LightReach.init(Vec3.zero, Vec3.zero, 4, 1.01, false);
     const nan = std.math.nan(f32);
-    const far = Vec3.init(100, 0, 0);
-    try testing.expect(reach.accepts(&.{ .box = .{ .min = far, .max = far }, .center = far, .radius = nan, .ok = true, .skin_mode = false, .statics = true }));
-    try testing.expect(reach.accepts(&.{ .box = .{ .min = far, .max = far }, .center = far, .radius = -1, .ok = true, .skin_mode = false, .statics = true }));
-    try testing.expect(reach.accepts(&.{ .box = .{ .min = far, .max = far }, .center = Vec3.init(nan, 0, 0), .radius = 1, .ok = true, .skin_mode = false, .statics = true }));
-    try testing.expect(!reach.accepts(&.{ .box = .{ .min = far, .max = far }, .center = far, .radius = 1, .ok = true, .skin_mode = false, .statics = true }));
+    const away = Vec3.init(100, 0, 0);
+    try testing.expect(reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = away, .radius = nan, .ok = true, .skin_mode = false, .statics = true }));
+    try testing.expect(reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = away, .radius = -1, .ok = true, .skin_mode = false, .statics = true }));
+    try testing.expect(reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = Vec3.init(nan, 0, 0), .radius = 1, .ok = true, .skin_mode = false, .statics = true }));
+    try testing.expect(!reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = away, .radius = 1, .ok = true, .skin_mode = false, .statics = true }));
+}
+
+test "light reach keeps every local shadow view's casters, draws and records (GKIT-51)" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const positions = [3][3]f32{ .{ -0.5, 0, -0.5 }, .{ 0.5, 0, -0.5 }, .{ 0, 0.8, 0.5 } };
+    const stride = gk_mesh.format.vertex_stride;
+    var vertices: [positions.len * stride]u8 = @splat(0);
+    for (positions, 0..) |position, i| {
+        for (position, 0..) |coord, axis| std.mem.writeInt(u32, vertices[i * stride + axis * 4 ..][0..4], @bitCast(coord), .little);
+    }
+    const bytes = try gk_mesh.write.build(a, .{
+        .nodes = &.{.{ .mesh = 0 }},
+        .meshes = &.{.{ .first_primitive = 0, .primitive_count = 1 }},
+        .primitives = &.{.{ .vertices = &vertices, .indices = .{ .u16 = &.{ 0, 1, 2 } } }},
+    });
+    defer a.free(bytes);
+    var camera = Camera.perspective(1.0, 1, 0.1, 80, .metal);
+    camera.lookAt(Vec3.init(0, 25, 30), Vec3.zero, Vec3.unit_y);
+    const lights = [_]Light{
+        .{ .kind = .spot, .position = .{ 0, 5, 0 }, .range = 8, .shadow = true },
+        .{ .kind = .spot, .position = .{ 10, 4, -6 }, .direction = .{ 0.3, -1, 0.2 }, .range = 6, .outer_angle = 0.9, .shadow = true },
+        .{ .kind = .point, .position = .{ -8, 2, 8 }, .range = 5, .shadow = true },
+        .{ .kind = .point, .position = .{ 12, 1, 12 }, .range = 3, .shadow = true },
+    };
+    var drawers: [2]host.gpu.HeadlessDrawer = undefined;
+    for (&drawers, 0..) |*drawer, n| {
+        drawer.* = try host.gpu.HeadlessDrawer.initWith(a, .{ .max_quads = 16 }, .{ .wading_clip = true });
+        errdefer drawer.deinit();
+        const mesh = try drawer.loadMesh(bytes, null);
+        var instances: [144]Instance = undefined;
+        for (&instances, 0..) |*inst, i| {
+            const x: f32 = @floatFromInt(i % 12);
+            const z: f32 = @floatFromInt(i / 12);
+            inst.* = .{ .mesh = mesh, .world = Mat4.translation(Vec3.init(x * 3 - 18, @mod(x * z, 3) * 0.5, z * 3 - 18)) };
+        }
+        drawer.inner.scene.reach_filter = n == 0;
+        _ = try drawer.prepare(256, 256, .{ .layers = &.{.{ .scene3d = .{
+            .camera = camera,
+            .instances = &instances,
+            .lighting = .{ .sun = null },
+            .lights = &lights,
+            .shadows = .{ .spots = 2, .points = 2, .light_resolution = 64 },
+        } }} });
+    }
+    defer for (&drawers) |*drawer| drawer.deinit();
+    const on = &drawers[0].inner.scene;
+    const off = &drawers[1].inner.scene;
+    // The filter did leave casters out of the last light's maps, and those maps still drew some.
+    try testing.expect(on.sh_reach_mesh.items.len < on.sh_mesh.items.len);
+    try testing.expectEqual(2 + 2 * 6, on.shadow_views.items.len);
+    try testing.expect(on.stats.shadow_casters_lights > 0);
+    try testing.expectEqual(off.stats.shadow_casters_lights, on.stats.shadow_casters_lights);
+    try testing.expectEqualDeep(off.shadow_views.items, on.shadow_views.items);
+    try testing.expectEqualDeep(off.shadow_draws.items, on.shadow_draws.items);
+    try testing.expectEqualSlices(u32, off.caster_indices.items, on.caster_indices.items);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(off.records.items), std.mem.sliceAsBytes(on.records.items));
 }
