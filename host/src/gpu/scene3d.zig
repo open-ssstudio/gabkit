@@ -1491,6 +1491,11 @@ pub const State = struct {
     /// shadow views (valid where `vat_cached` is set: the instances the colour pass draws).
     vat_cache: std.ArrayList(Record) = .empty,
     vat_cached: std.ArrayList(bool) = .empty,
+    /// Which scene filled the cache (the frame and the scene's index) and its wading clip: a shadow view of another scene, or
+    /// one with another clip, makes its records itself.
+    vat_cache_frame: u64 = 0,
+    vat_cache_index: u32 = std.math.maxInt(u32),
+    vat_cache_clip_on: bool = false,
     sh_static_records: std.ArrayList(u32) = .empty,
     sh_items: std.ArrayList(CasterItem) = .empty,
     sh_groups: std.ArrayList(CasterGroup) = .empty,
@@ -2726,6 +2731,9 @@ pub const State = struct {
         s.vat_cache.items.len = scene.vat_instances.len;
         s.vat_cached.items.len = scene.vat_instances.len;
         @memset(s.vat_cached.items, false);
+        s.vat_cache_frame = s.frame;
+        s.vat_cache_index = @intCast(s.scenes.items.len);
+        s.vat_cache_clip_on = clip_on;
         var vat_id: VatId = undefined;
         var vat_have = false;
         var vat_found: ?*const VatRec = null;
@@ -4488,6 +4496,10 @@ pub const State = struct {
         // order, without a lookup per caster and primitive.
         var vat_groups: [16]u32 = undefined;
         var vat_groups_known: u16 = 0;
+        const use_cache = s.vat_cache_frame == s.frame and s.vat_cache_index == s.scenes.items.len and
+            s.vat_cache_clip_on == clip_on and s.vat_cached.items.len == scene.vat_instances.len;
+        // Every view that draws VAT casters is made inside the `addScene` whose cull filled the cache.
+        std.debug.assert(occluders_only or scene.vat_instances.len == 0 or use_cache);
         for (scene.vat_instances, s.sh_vat.items, 0..) |*inst, *b, n| {
             if (!b.ok or occluders_only) continue;
             if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
@@ -4516,7 +4528,7 @@ pub const State = struct {
                 s.sh_groups.items[g].count += 1;
                 if (b.animated_record == no_base) {
                     b.animated_record = @intCast(s.records.items.len);
-                    s.records.appendAssumeCapacity(if (n < s.vat_cached.items.len and s.vat_cached.items[n]) s.vat_cache.items[n] else vatRecord(inst, vat, clip_on and inst.wade));
+                    s.records.appendAssumeCapacity(if (use_cache and s.vat_cached.items[n]) s.vat_cache.items[n] else vatRecord(inst, vat, clip_on and inst.wade));
                     s.stats.shadow_record_bytes += @sizeOf(Record);
                 }
                 s.sh_items.appendAssumeCapacity(.{ .record = b.animated_record, .group = g });
