@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Local light caster prefilter (GKIT-51)
+- Shadow maps of point and spot lights skip instances outside the light's reach with one conservative test per instance and
+  light, before the per-face frustum tests; caster sets, shadow maps and pixels are unchanged (docs/host.md "3D scenes").
+- `pbr.vert`, `pbr-skin.vert` and `pbr-vat.vert` (and their clip and shadow variants) load the instance record as six
+  `vec4` / `uvec4` instead of 24 scalars, with the same bits.
+
 ### No screen cap (GKIT-52)
 - `engine.ui` and agent control keep their screens in a list that grows on `attach` instead of eight fixed slots:
   `engine.ui.max_screens` and `error.TooManyScreens` are gone, a failed grow is `error.OutOfMemory`. Capacity for 16 is

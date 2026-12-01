@@ -40,7 +40,8 @@ out gl_PerVertex {
 };
 #endif
 // Packed frame words can have subnormal or NaN float encodings. Load them as integers to preserve their bits on Metal.
-layout(set=0,binding=0,std430) readonly buffer Instances { uint inst[]; };
+// The 24-word record as six uvec4 loads (words 4k to 4k + 3 in inst[at + k]).
+layout(set=0,binding=0,std430) readonly buffer Instances { uvec4 inst[]; };
 layout(set=0,binding=1,std430) readonly buffer Atlas { uvec2 texel[]; };
 layout(set=1,binding=0,std140) uniform Scene {
     mat4 view_proj;
@@ -76,25 +77,31 @@ void sample_clip(uint f0, uint f1, float frac, uint vertex, out vec3 pos, out ve
 
 void main() {
 #ifdef POOLED_CASTER
-    uint at = a_caster_record * 24u;
+    uint at = a_caster_record * 6u;
 #else
-    uint at = (draw.x + uint(gl_InstanceIndex)) * 24u;
+    uint at = (draw.x + uint(gl_InstanceIndex)) * 6u;
 #endif
-    vec3 c0 = uintBitsToFloat(uvec3(inst[at], inst[at + 1u], inst[at + 2u]));
-    vec3 c1 = uintBitsToFloat(uvec3(inst[at + 3u], inst[at + 4u], inst[at + 5u]));
-    vec3 c2 = uintBitsToFloat(uvec3(inst[at + 6u], inst[at + 7u], inst[at + 8u]));
-    vec3 t = uintBitsToFloat(uvec3(inst[at + 9u], inst[at + 10u], inst[at + 11u]));
-    vec4 tint = uintBitsToFloat(uvec4(inst[at + 12u], inst[at + 13u], inst[at + 14u], inst[at + 15u]));
+    uvec4 w0 = inst[at];
+    uvec4 w1 = inst[at + 1u];
+    uvec4 w2 = inst[at + 2u];
+    uvec4 w3 = inst[at + 3u];
+    uvec4 w4 = inst[at + 4u];
+    uvec4 w5 = inst[at + 5u];
+    vec3 c0 = uintBitsToFloat(w0.xyz);
+    vec3 c1 = uintBitsToFloat(uvec3(w0.w, w1.xy));
+    vec3 c2 = uintBitsToFloat(uvec3(w1.zw, w2.x));
+    vec3 t = uintBitsToFloat(w2.yzw);
+    vec4 tint = uintBitsToFloat(w3);
     uint vertex = draw.w + uint(gl_VertexIndex);
     vec3 pos, nrm;
-    uint frame0 = inst[at + 16u];
-    uint frame1 = inst[at + 17u];
-    sample_clip(frame0 & 0xfffffu, frame1 & 0xfffffu, uintBitsToFloat(inst[at + 18u]), vertex, pos, nrm);
-    float blend = uintBitsToFloat(inst[at + 22u]);
+    uint frame0 = w4.x; // word 16
+    uint frame1 = w4.y;
+    sample_clip(frame0 & 0xfffffu, frame1 & 0xfffffu, uintBitsToFloat(w4.z), vertex, pos, nrm);
+    float blend = uintBitsToFloat(w5.z); // word 22
     if (blend > 0.0) {
         vec3 pos2, nrm2;
-        sample_clip(uint(uintBitsToFloat(inst[at + 19u])), uint(uintBitsToFloat(inst[at + 20u])),
-                    uintBitsToFloat(inst[at + 21u]), vertex, pos2, nrm2);
+        sample_clip(uint(uintBitsToFloat(w4.w)), uint(uintBitsToFloat(w5.x)),
+                    uintBitsToFloat(w5.y), vertex, pos2, nrm2);
         pos = mix(pos, pos2, blend);
         nrm = mix(nrm, nrm2, blend);
     }
@@ -117,7 +124,7 @@ void main() {
     v_color = a_color * tint;
     v_override = vec2(-1.0);
     v_emissive = vec3(0.0);
-    uint flash_ba = inst[at + 23u];
+    uint flash_ba = w5.w; // word 23
     v_flash = instanceFlash(float((frame0 >> 20u) << 12u | (frame1 >> 20u)), uintBitsToFloat(flash_ba & 0x7fffffffu));
 #ifdef CLIP
     bool wade = (flash_ba & 0x80000000u) != 0u;

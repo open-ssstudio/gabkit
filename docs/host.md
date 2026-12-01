@@ -2584,7 +2584,15 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   set 1 vertex uniform (view-projection and the first instance), set 2 the five material samplers, set 3 the scene and material
   uniforms. The MSL vertex stage reads the storage buffer from `[[buffer(1)]]` (a fixup in `scripts/shaders.sh`), and the
   first instance goes through the uniform because Metal's `[[instance_id]]` excludes the base instance. Regenerate after
-  editing with `zig build shaders -Dregenerate-shaders=true`.
+  editing with `zig build shaders -Dregenerate-shaders=true`. The three mesh vertex stages read the 24-word instance record
+  as six `vec4` (`uvec4` for `pbr-vat.vert`, whose packed frame words must keep their bits) and unpack it: the same bits as
+  24 scalar loads, in six loads.
+- Local light shadow casters (GKIT-51): before a point or spot light's maps cull their casters, one conservative reach test
+  per instance and light (a point light's six faces share it: a cube of half side `tan_half * (range + r) + r * sqrt(1 +
+  tan_half^2)` around the light, which the faces' union fits in; a spot's square cone with its far plane at the range)
+  leaves out the instances no map of the light can take. Each map then tests only the rest, so the caster sets, the shadow
+  maps and the pixels are those of the per-map tests alone; the scene3d test "local light reach rejects only casters that
+  every shadow map of the light rejects" checks borderline bounds against the real face frustums.
 - Fog shaders ([Volumetric fog](3d.md#volumetric-fog-g3-4)): the `-DFOG` fragment variants `pbr-fog*`, `pbr-lit-fog*` and
   `billboard-fog*` (each adds the integrated fog volume as a `sampler3D`, one more fragment sampler: set 2 binding 5 unlit, 6 lit with
   the light buffer moving to binding 7 and `[[buffer(3)]]` in MSL, binding 1 for the billboard; and the `FogApply` fragment

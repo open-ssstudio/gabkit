@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 0955755eae1bb75bd2ff990d75dcca2ed6957a86bdecd7db80231f8b6f9b6f83
+// GabKit source SHA-256: e9731305e383bf3a179abf7ae4bfe315f3ef1a928e084354ae2b9723ef6f08d7
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -17,7 +17,7 @@ struct ClassicFog
 
 struct Instances
 {
-    float inst[1];
+    float4 inst[1];
 };
 
 struct Palette
@@ -110,23 +110,29 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
     return fast::min(t, 1.0) * f.color.w;
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _158 [[buffer(1)]], constant Scene& _526 [[buffer(0)]], const device Palette& _256 [[buffer(2)]])
+vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _158 [[buffer(1)]], constant Scene& _468 [[buffer(0)]], const device Palette& _225 [[buffer(2)]])
 {
     main0_out out = {};
-    uint at = in.a_caster_record * 24u;
-    float3 c0 = float3(_158.inst[at], _158.inst[at + 1u], _158.inst[at + 2u]);
-    float3 c1 = float3(_158.inst[at + 3u], _158.inst[at + 4u], _158.inst[at + 5u]);
-    float3 c2 = float3(_158.inst[at + 6u], _158.inst[at + 7u], _158.inst[at + 8u]);
-    float3 t = float3(_158.inst[at + 9u], _158.inst[at + 10u], _158.inst[at + 11u]);
-    float4 tint = float4(_158.inst[at + 12u], _158.inst[at + 13u], _158.inst[at + 14u], _158.inst[at + 15u]);
-    uint base = uint(_158.inst[at + 21u]);
-    float4x4 _272 = _256.palette[base + in.a_joints.x] * in.a_weights.x;
-    float4x4 _281 = _256.palette[base + in.a_joints.y] * in.a_weights.y;
-    float4x4 _294 = float4x4(_272[0] + _281[0], _272[1] + _281[1], _272[2] + _281[2], _272[3] + _281[3]);
-    float4x4 _303 = _256.palette[base + in.a_joints.z] * in.a_weights.z;
-    float4x4 _316 = float4x4(_294[0] + _303[0], _294[1] + _303[1], _294[2] + _303[2], _294[3] + _303[3]);
-    float4x4 _325 = _256.palette[base + in.a_joints.w] * in.a_weights.w;
-    float4x4 skin = float4x4(_316[0] + _325[0], _316[1] + _325[1], _316[2] + _325[2], _316[3] + _325[3]);
+    uint at = in.a_caster_record * 6u;
+    float4 w0 = _158.inst[at];
+    float4 w1 = _158.inst[at + 1u];
+    float4 w2 = _158.inst[at + 2u];
+    float4 w3 = _158.inst[at + 3u];
+    float4 w4 = _158.inst[at + 4u];
+    float4 w5 = _158.inst[at + 5u];
+    float3 c0 = w0.xyz;
+    float3 c1 = float3(w0.w, w1.xy);
+    float3 c2 = float3(w1.zw, w2.x);
+    float3 t = w2.yzw;
+    float4 tint = w3;
+    uint base = uint(w5.y);
+    float4x4 _241 = _225.palette[base + in.a_joints.x] * in.a_weights.x;
+    float4x4 _250 = _225.palette[base + in.a_joints.y] * in.a_weights.y;
+    float4x4 _263 = float4x4(_241[0] + _250[0], _241[1] + _250[1], _241[2] + _250[2], _241[3] + _250[3]);
+    float4x4 _272 = _225.palette[base + in.a_joints.z] * in.a_weights.z;
+    float4x4 _285 = float4x4(_263[0] + _272[0], _263[1] + _272[1], _263[2] + _272[2], _263[3] + _272[3]);
+    float4x4 _294 = _225.palette[base + in.a_joints.w] * in.a_weights.w;
+    float4x4 skin = float4x4(_285[0] + _294[0], _285[1] + _294[1], _285[2] + _294[2], _285[3] + _294[3]);
     float3x3 skin3 = float3x3(skin[0].xyz, skin[1].xyz, skin[2].xyz);
     float3 local = (skin * float4(in.a_position, 1.0)).xyz;
     float3 world = (float3x3(float3(c0), float3(c1), float3(c2)) * local) + t;
@@ -138,40 +144,40 @@ vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _158 [[
     out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * (skin3 * in.a_tangent.xyz), in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
-    out.v_override = float2(_158.inst[at + 16u], _158.inst[at + 17u]);
-    out.v_emissive = float3(_158.inst[at + 18u], _158.inst[at + 19u], _158.inst[at + 20u]);
-    float param = _158.inst[at + 22u];
-    float param_1 = _158.inst[at + 23u];
-    float4 _510 = instanceFlash(param, param_1);
-    out.v_flash = _510;
-    bool wade = (as_type<uint>(_158.inst[at + 22u]) >> 31u) != 0u;
-    float _530;
-    if (_526.cfog.mode.y > 0.5)
+    out.v_override = w4.xy;
+    out.v_emissive = float3(w4.zw, w5.x);
+    float param = w5.z;
+    float param_1 = w5.w;
+    float4 _454 = instanceFlash(param, param_1);
+    out.v_flash = _454;
+    bool wade = (as_type<uint>(w5.z) >> 31u) != 0u;
+    float _473;
+    if (_468.cfog.mode.y > 0.5)
     {
         ClassicFog param_2;
-        param_2.color = _526.cfog.color;
-        param_2.curve = _526.cfog.curve;
-        param_2.mode = _526.cfog.mode;
-        param_2.view_z = _526.cfog.view_z;
-        param_2.eye = _526.cfog.eye;
+        param_2.color = _468.cfog.color;
+        param_2.curve = _468.cfog.curve;
+        param_2.mode = _468.cfog.mode;
+        param_2.view_z = _468.cfog.view_z;
+        param_2.eye = _468.cfog.eye;
         float3 param_3 = world;
-        _530 = classicFogFactor(param_2, param_3);
+        _473 = classicFogFactor(param_2, param_3);
     }
     else
     {
-        _530 = 0.0;
+        _473 = 0.0;
     }
-    out.v_cfog = _530;
-    out.gl_Position = _526.view_proj * float4(world, 1.0);
-    float _566;
+    out.v_cfog = _473;
+    out.gl_Position = _468.view_proj * float4(world, 1.0);
+    float _509;
     if (wade)
     {
-        _566 = world.y - as_type<float>(_526.draw.y);
+        _509 = world.y - as_type<float>(_468.draw.y);
     }
     else
     {
-        _566 = 1.0;
+        _509 = 1.0;
     }
-    out.gl_ClipDistance[0] = _566;
+    out.gl_ClipDistance[0] = _509;
     return out;
 }
