@@ -8,6 +8,7 @@ const Time = @import("../dev_time.zig").Time;
 const sdl = host.sdl;
 const Watch = @import("../file_watch.zig").Watch;
 pub const console = @import("console.zig");
+pub const world_source = @import("world_source.zig");
 pub const logs = @import("log.zig");
 pub const windows = @import("windows.zig");
 pub const tune = @import("tune.zig");
