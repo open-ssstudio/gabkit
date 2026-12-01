@@ -39,6 +39,9 @@ pub const Config = struct {
     /// the overlay opts in, for example with `sdl.SDLK_F3`.
     profiler_key: sdl.SDL_Keycode = 0,
     profiler: host.profiler.Config = .{},
+    /// The engine App's `gpu.Drawer` options (`engine.render` passes them to `Drawer.init`), for example
+    /// `.render = .{ .linear = true }`. Ignored by `host.app.Callbacks` games, which make their own Drawer.
+    render: host.gpu.Options = .{},
     /// Override the game allocator. Debug defaults to a checked allocator and other builds use libc.
     gpa: ?std.mem.Allocator = null,
     input_policy: input.Config = .{
@@ -600,7 +603,17 @@ pub fn Callbacks(comptime Game: type) type {
             } else null else null;
             const show_later = restore_rect != null and flags & sdl.SDL_WINDOW_HIDDEN == 0;
             if (show_later) flags |= sdl.SDL_WINDOW_HIDDEN;
-            const window = sdl.SDL_CreateWindow(config.title, config.width, config.height, flags) orelse return error.WindowInit;
+            var width = config.width;
+            var height = config.height;
+            if (parsed.flags.window) |size| {
+                if (builtin.abi.isAndroid() or builtin.os.tag == .ios) {
+                    sdl.SDL_Log("gk: --gk-window is ignored on this platform (the window is the screen)");
+                } else {
+                    width = size[0];
+                    height = size[1];
+                }
+            }
+            const window = sdl.SDL_CreateWindow(config.title, width, height, flags) orelse return error.WindowInit;
             errdefer sdl.SDL_DestroyWindow(window);
             if (restore_rect) |r| {
                 _ = sdl.SDL_SetWindowSize(window, r.w, r.h);

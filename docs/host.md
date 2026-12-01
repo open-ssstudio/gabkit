@@ -325,6 +325,7 @@ An unknown `--gk-*` flag exits with code 2.
 | `--gk-headless` | Offscreen video and dummy audio: no window is shown. On Linux it also selects Mesa lavapipe (a software Vulkan driver) when `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` are unset and its ICD is installed, because the offscreen window's swapchain needs a headless-capable device and pixels then match on every machine. Needs the offscreen video backend, which the Linux desktop build includes. On macOS, Metal needs a Cocoa window, so headless runs use the Cocoa driver with a hidden window at one pixel per point (no Retina doubling, so scripted coordinates match other platforms); `sdl.GK_HEADLESS_VIDEO_DRIVER` names the driver per platform. |
 | `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. |
 | `--gk-seed <u64>` | Exposed as `ctx.agent_seed`; overrides the script's `.seed`. Decimal or `0x` hex. |
+| `--gk-window <W>x<H>` | Starting window size in points, replacing `Config.width` and `Config.height` for the first window; works with `--gk-headless`, so scripted shots and `gk-ctl shot` come out at that size. Decimal integers 64 to 16384 around a lowercase `x`; anything else exits 2. Android and iOS log a warning and ignore it (the window is the screen). Kept in release builds. See Shots for HiDPI. |
 | `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). |
 | `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
 | `--gk-listen[=port]` | Listen for `gk-ctl` on `127.0.0.1` (see [live control](#agent-control-live-gk-ctl)). |
@@ -389,7 +390,9 @@ set, so keep it current every frame as the examples do.
 | `.{ .key_raw = .{ .code = 0x61, .mod = 0 } }` | An SDL keycode and `SDL_Keymod` bits, as a raw `.sdl` key-down event (or `.key` when `mapKey` claims it), released on the next frame. |
 | `.{ .text = "hello" }` | One committed-text event (`.text`), at most 1023 bytes. Like SDL, only while text input is active: without a prior `startText` or `startTextWith` the step fails. |
 | `.{ .wait_until = .{ .visible = "P", .timeout_frames = 600 } }` | Waits until the condition holds, failing at the timeout (default 600). Exactly one of `.visible`, `.hidden`, `.exists` (paths) or `.text_equals = .{ .path, .equals }`. `hidden` also holds for a missing node. |
-| `.{ .expect = .{ .text = .{ .path = "P", .equals = "3" } } }` | Fails now unless it holds. Forms: `.visible`, `.not_visible` (invisible or missing), `.exists`, `.text`. The message names what it saw: `text of "Counter" is "0", expected "9"`. |
+| `.{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 }, .timeout_frames = 600 } }` | Waits for a World field (engine games; docs/world.md "Paths"). `.op` is `.eq .ne .lt .le .gt .ge` (default `.eq`); `.value` is a number, `true`/`false` or an enum name (`.value = "dogs"`) or a flags field's names (`.value = "burning|frozen"`: exactly those bits, with `.eq` or `.ne`); leave `.op` and `.value` out for a bare bool (`.{ .path = "units#3.flags.burning" }`). The timeout message names what it saw: `battle.wave is 2, expected >= 3`. |
+| `.{ .wait_until = .{ .query = "boss_alive" } }` | Waits for a named World condition the game registered with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)`. |
+| `.{ .expect = .{ .text = .{ .path = "P", .equals = "3" } } }` | Fails now unless it holds. Forms: `.visible`, `.not_visible` (invisible or missing), `.exists`, `.text`, `.world` and `.query` (as in `wait_until`, failing now instead of waiting). The message names what it saw: `text of "Counter" is "0", expected "9"`. |
 | `.{ .shot = "a.png" }` | A PNG of the frame this step runs in (see Shots). |
 | `.{ .call = .{ .name = "reset", .args = "" } }` | Runs a command the game registered; an error fails the step. |
 | `.{ .log = "msg" }` | Prints `script <file>: msg` to stderr. |
@@ -422,7 +425,9 @@ stamped with the simulated frame time, so long presses and gesture classes are d
 ### Shots
 
 `captureFrame` renders the presented `gpu.Frame` again into an offscreen target the size of the drawable and writes
-a PNG (the host-shot path: `Offscreen`, `Drawer.render`, `writePng`). A `shot` step fails the run when the game did
+a PNG (the host-shot path: `Offscreen`, `Drawer.render`, `writePng`). A shot is the drawable's size, so
+`--gk-window WxH` with `--gk-headless` gives a WxH PNG (headless runs use one pixel per point, also on macOS); a
+desktop window on a HiDPI display has a drawable larger than WxH. A `shot` step fails the run when the game did
 not call it that frame. Parent directories of the path are created. Two exceptions to the zero-allocation-per-frame
 rule: shots allocate (only on frames that shoot), and a recording appends to its list per event. Everything else a
 running script allocates nothing once loaded (a test runs every step kind on a counting allocator that also backs
@@ -651,7 +656,9 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `hover PATH` / `hover X Y`, `wheel PATH\|X,Y DX DY` | `hover` and `wheel` (`DX DY` are `Event.wheel`'s values); an error reply when the game did not set `hover_and_wheel` |
 | `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input |
 | `wait-frames N`, `wait-seconds S`, `wait-until visible\|hidden\|exists PATH`, `wait-until text PATH EQUALS` | waits (`--timeout-frames N`) |
-| `expect visible\|not-visible\|exists PATH`, `expect text PATH EQUALS` | assertions |
+| `wait-until world WORLD_PATH [OP VALUE]`, `wait-until query NAME` | waits for a World field (`wait-until world battle.wave '>=' 3`, a bare path is a bool) or a registered World query |
+| `expect visible\|not-visible\|exists PATH`, `expect text PATH EQUALS`, `expect world WORLD_PATH [OP VALUE]`, `expect query NAME` | assertions |
+| `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
 | `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches |
 | `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking |

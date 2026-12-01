@@ -1,0 +1,21 @@
+// The World window's content: the path being shown with an Up button, a pool of `WorldRow` children (`world_panel.zig`
+// places and fills them), and a footer with the page buttons and the range. The shell sets the view's size to the body.
+.{
+    .kind = .component,
+    .name = "WorldView",
+    .root = .{
+        .name = "WorldView",
+        .size = .{ .w = 328, .h = 280 },
+        .children = .{
+            .{ .name = "Up", .instance = "EkButton", .overrides = .{ .x = 0, .y = 0, .w = 34, .@"Label.text" = "Up" } },
+            .{ .name = "Path", .size = .{ .w = .{ .parent = -40 }, .h = 22 }, .offset = .{ 40, 0 }, .clip = true, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "text" } },
+            .{ .name = "List", .size = .{ .w = .{ .percent = 100 }, .h = 220 }, .offset = .{ 0, 26 }, .clip = true, .children = .{
+                .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "input" } },
+            } },
+            .{ .name = "Note", .size = .{ .w = .{ .percent = 100 }, .h = 18 }, .offset = .{ 0, 40 }, .text = .{ .style = "small", .str = "", .halign = .center, .valign = .center, .wrap = .none, .tint = "faint" } },
+            .{ .name = "Prev", .instance = "EkButton", .overrides = .{ .x = 0, .y = 252, .w = 28, .@"Label.text" = "<" } },
+            .{ .name = "Next", .instance = "EkButton", .overrides = .{ .x = 32, .y = 252, .w = 28, .@"Label.text" = ">" } },
+            .{ .name = "Range", .size = .{ .w = .{ .parent = -68 }, .h = 22 }, .offset = .{ 68, 252 }, .clip = true, .text = .{ .style = "small", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "dim" } },
+        },
+    },
+}

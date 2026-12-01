@@ -3,14 +3,17 @@
 //! takes a const World, so drawing cannot change the simulation.
 //!
 //! On screen, bottom to top: `below` world commands, `layers` in push order, the UI `screens` in attach order, then
-//! `above` world commands. A game that needs another order pushes everything as `layers`.
+//! `above` world commands, then `top`, the dev tools overlay. A game that needs another order pushes everything as
+//! `layers`.
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const gpu = host.gpu;
 const Color = host.ui.draw.Color;
-const Ctx = @import("app.zig").Ctx;
+const app_mod = @import("app.zig");
+const Ctx = app_mod.Ctx;
+const gk_world = @import("gk_world");
 
 /// Capacities of one frame's lists. A game overrides them with `pub const frame_capacity: engine.FrameCapacity`.
 /// A list that fills past 80% logs one warning, and one that overflows fails the push with `error.CapacityExceeded`.
@@ -92,7 +95,7 @@ pub const Storage = struct {
         s.layers = try gpa.alloc(gpu.Layer, cap.layers);
         s.screens = try gpa.alloc(gpu.UiLayer, cap.screens);
         s.effects = try gpa.alloc(gpu.FrameEffect, cap.effects);
-        s.composed = try gpa.alloc(gpu.Layer, cap.layers + cap.screens + 2);
+        s.composed = try gpa.alloc(gpu.Layer, cap.layers + cap.screens + 3);
         return s;
     }
 
@@ -118,6 +121,8 @@ pub const Storage = struct {
             .screens = .{ .buf = s.screens, .note = &s.notes[3] },
             .effects = .{ .buf = s.effects, .note = &s.notes[4] },
             .composed = s.composed,
+            .world_ptr = ctx.world_ptr,
+            .world_id = ctx.world_id,
         };
     }
 };
@@ -147,15 +152,31 @@ pub const Frame = struct {
     /// The glyph atlas the UI screens share; the ui plugin sets it.
     text: ?gpu.Text = null,
     composed: []gpu.Layer = &.{},
+    /// The layer drawn after everything else, over the UI and `above`: the dev tools overlay (`engine.devtools` sets it
+    /// in its `draw`). `display()` leaves it out when `layers` already holds the same layer, so a game that still pushes
+    /// the overlay itself does not draw it twice.
+    top: ?gpu.Layer = null,
+    /// The World, const, for `readWorld`: the Loop copies it from the Ctx before clearing it there.
+    world_ptr: ?*const anyopaque = null,
+    world_id: ?gk_world.TypeId = null,
+    /// Set by `skipPresent`; every frame starts with it off.
+    skip_present: bool = false,
 
     pub const Worlds = List(gpu.World);
+
+    /// This frame runs no `present` hook: the render plugin acquires and presents nothing, so the frame does not wait
+    /// for vsync and the window keeps its previous picture. A `shot` step on such a frame fails like one on a frame the
+    /// game did not capture. For benchmarks that time simulation and draw work without the present; call it from `draw`.
+    pub fn skipPresent(f: *Frame) void {
+        f.skip_present = true;
+    }
 
     /// Draws under the UI.
     pub fn world(f: *Frame, item: gpu.World) error{CapacityExceeded}!void {
         try f.below.push(item);
     }
 
-    /// Draws over the UI and over everything else.
+    /// Draws over the UI and the layers; only the dev overlay (`f.top`) is over it.
     pub fn over(f: *Frame, item: gpu.World) error{CapacityExceeded}!void {
         try f.above.push(item);
     }
@@ -170,25 +191,45 @@ pub const Frame = struct {
         try f.layers.push(item);
     }
 
-    /// The state of a plugin, as `ctx.get`; a plugin that was not added panics.
-    pub fn get(f: *Frame, comptime P: type) *@import("app.zig").StateOf(P) {
-        return f.ctx.get(P) orelse @panic("engine: plugin not added: " ++ @import("app.zig").pluginName(P));
+    /// The state of a plugin, as `ctx.get`; a plugin that was not added panics. The plugin needs a `State`.
+    pub fn get(f: *Frame, comptime P: type) *app_mod.StateOf(P) {
+        if (app_mod.StateOf(P) == void) @compileError("engine: plugin " ++ app_mod.pluginName(P) ++ " has no State");
+        return f.ctx.get(P) orelse @panic("engine: plugin not added: " ++ comptime app_mod.pluginName(P));
     }
 
-    pub const Mark = [5]usize;
+    /// The game's World, read-only: the only World access a `draw` or `present` hook has, so drawing cannot write the
+    /// simulation (`f.ctx.world(W)` panics there). `W` is the game's `World`; another type panics. (The name is not
+    /// `world`, which pushes a draw command under the UI.)
+    pub fn readWorld(f: *const Frame, comptime W: type) *const W {
+        const ptr = f.world_ptr orelse @panic("Frame.readWorld: this frame has no World (built without a Loop)");
+        if (f.world_id != gk_world.typeId(W)) @panic("Frame.readWorld: wrong World type " ++ @typeName(W));
+        return @ptrCast(@alignCast(ptr));
+    }
 
-    /// The lists' lengths now, for `rewind`.
+    pub const Mark = struct { lens: [5]usize, top: ?gpu.Layer };
+
+    /// The lists' lengths and `top` now, for `rewind`.
     pub fn mark(f: *const Frame) Mark {
-        return .{ f.below.len, f.above.len, f.layers.len, f.screens.len, f.effects.len };
+        return .{ .lens = .{ f.below.len, f.above.len, f.layers.len, f.screens.len, f.effects.len }, .top = f.top };
     }
 
     /// Drops what was pushed since `mark`.
     pub fn rewind(f: *Frame, m: Mark) void {
-        f.below.len = m[0];
-        f.above.len = m[1];
-        f.layers.len = m[2];
-        f.screens.len = m[3];
-        f.effects.len = m[4];
+        f.below.len = m.lens[0];
+        f.above.len = m.lens[1];
+        f.layers.len = m.lens[2];
+        f.screens.len = m.lens[3];
+        f.effects.len = m.lens[4];
+        f.top = m.top;
+    }
+
+    /// Whether `layers` holds `item` already (a world layer over the same commands): `display()` then skips `top`.
+    fn pushed(f: *const Frame, item: gpu.Layer) bool {
+        if (item != .world) return false;
+        for (f.layers.slice()) |l| {
+            if (l == .world and l.world.ptr == item.world.ptr and l.world.len == item.world.len) return true;
+        }
+        return false;
     }
 
     /// The frame as the drawer takes it, in the order the module doc describes. Valid until the next frame; the
@@ -212,6 +253,10 @@ pub const Frame = struct {
             buf[n] = .{ .world = f.above.slice() };
             n += 1;
         }
+        if (f.top) |top| if (!f.pushed(top)) {
+            buf[n] = top;
+            n += 1;
+        };
         return .{ .layers = buf[0..n], .text = f.text, .clear = f.clear, .frame_effects = f.effects.slice() };
     }
 };

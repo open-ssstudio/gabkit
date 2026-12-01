@@ -7,6 +7,7 @@ const sdl = host.sdl;
 const gpu = host.gpu;
 const Ctx = @import("app.zig").Ctx;
 const hostOf = @import("app.zig").hostOf;
+const appOf = @import("app.zig").appOf;
 const Frame = @import("frame.zig").Frame;
 
 pub const name = "render";
@@ -21,9 +22,14 @@ pub const State = struct {
     drawer: ?gpu.Drawer = null,
 };
 
+/// The options `start` gives `Drawer.init`: the game's `Config.render`.
+pub fn options(ctx: *const Ctx) gpu.Options {
+    return appOf(ctx).render_options;
+}
+
 pub fn start(s: *State, ctx: *Ctx) !void {
     const hc = hostOf(ctx) orelse return;
-    s.drawer = try gpu.Drawer.init(s.counting.allocator(), hc.device, .{});
+    s.drawer = try gpu.Drawer.init(s.counting.allocator(), hc.device, options(ctx));
 }
 
 pub fn deinit(s: *State, _: *Ctx) void {

@@ -67,6 +67,10 @@ pub const Ctx = struct {
     frame_dt: f32 = 0,
     /// The host's extension, null in a plain headless run.
     ext: ?*const Ext = null,
+    /// The World the App owns and its type id, type-erased so plugins stay World-agnostic; `Headless.context` sets
+    /// them. Read it with `ctx.world(W)`. The engine clears the pointer in the Ctx a `draw` or `present` hook sees.
+    world_ptr: ?*anyopaque = null,
+    world_id: ?TypeId = null,
 
     /// What the host registered for `T`, or null: null unless `Options.ext` gives one (a plain
     /// headless run gives none). In the engine `T` is a plugin type (the result is its `State`) or a registered state type. A type with
@@ -75,6 +79,16 @@ pub const Ctx = struct {
         const ext = ctx.ext orelse return null;
         const found = ext.get(ext.ptr, typeId(T)) orelse return null;
         return @ptrCast(@alignCast(found));
+    }
+
+    /// The App's World as `*W`. `W` is checked against the World's type id and a wrong type panics (in every build: a
+    /// mistyped pointer would corrupt the World). Panics too where there is no World: before the App has one, and in
+    /// a `draw` or `present` hook's `f.ctx`, which has it cleared so drawing cannot write the simulation; those hooks
+    /// read it as `f.readWorld(W)`, a `*const W`.
+    pub fn world(ctx: *const Ctx, comptime W: type) *W {
+        const ptr = ctx.world_ptr orelse @panic("ctx.world: no World here (a draw or present hook reads it with Frame.readWorld)");
+        if (ctx.world_id != typeId(W)) @panic("ctx.world: wrong World type " ++ @typeName(W));
+        return @ptrCast(@alignCast(ptr));
     }
 
     fn Target(comptime T: type) type {
@@ -117,6 +131,8 @@ pub fn Headless(comptime Game: type) type {
                 .dt = 1.0 / @as(f32, @floatFromInt(self.hz)),
                 .time = @as(f64, @floatFromInt(self.tick_count)) / @as(f64, @floatFromInt(self.hz)),
                 .ext = self.ext,
+                .world_ptr = self.world,
+                .world_id = typeId(World),
             };
         }
 

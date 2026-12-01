@@ -7,6 +7,7 @@ const profiler = @import("../profiler.zig");
 const sdl = host.sdl;
 const ui = host.ui;
 const Vec2 = host.input.Vec2;
+const world_path = @import("gk_world").path;
 pub const format = @import("script.zig");
 pub const flags = @import("flags.zig");
 pub const record = @import("record.zig");
@@ -51,6 +52,7 @@ pub const Agent = struct {
     pub const max_inputs = 32;
     pub const Status = enum { running, passed, failed };
     pub const max_queries = 32;
+    pub const max_world_queries = 32;
     /// `args` is the step's argument string, empty when none.
     pub const CommandFn = *const fn (userdata: ?*anyopaque, args: []const u8) anyerror!void;
     /// Writes one JSON value, the answer of a `get` over live control. An error fails the `get`.
@@ -88,6 +90,14 @@ pub const Agent = struct {
         /// The upload is abandoned (the client said so or disconnected).
         abort: *const fn (userdata: ?*anyopaque) void,
     };
+    /// How `wait_until` and `expect` read the World without knowing its type: the engine Loop installs one
+    /// (`engine/world_agent.zig`). `check` is `world.path.check`; it never allocates.
+    pub const WorldAccess = struct {
+        userdata: ?*anyopaque,
+        check: *const fn (userdata: ?*anyopaque, path: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool,
+    };
+    /// A named condition on the World a game registers (`engine.worldQuery`): `.{ .query = "boss_alive" }`.
+    pub const WorldQuery = struct { name: []const u8, userdata: ?*anyopaque, run: *const fn (userdata: ?*anyopaque) bool };
     pub const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn, spec: ?Spec = null };
     pub const Query = struct { name: []const u8, userdata: ?*anyopaque, run: QueryFn, spec: ?Spec = null };
     pub const Action = struct { name: []const u8, userdata: ?*anyopaque, run: ActionFn, spec: Spec, script_reply: []u8 };
@@ -154,6 +164,10 @@ pub const Agent = struct {
     action_buf: []u8 = &.{},
     queries: [max_queries]Query = undefined,
     query_count: u8 = 0,
+    world_access: ?WorldAccess = null,
+    world_queries: [max_world_queries]WorldQuery = undefined,
+    world_query_count: u8 = 0,
+    world_diag: world_path.Diag = .{},
     pointer_targets: ?PointerTargets = null,
 
     next: u32 = 0,
@@ -340,6 +354,18 @@ pub const Agent = struct {
         if (a.query_count == max_queries) return error.TooManyCommands;
         a.queries[a.query_count] = .{ .name = name, .userdata = userdata, .run = callback, .spec = spec };
         a.query_count += 1;
+    }
+
+    /// Makes `wait_until` and `expect` steps with a `.world` condition read the World through `access`.
+    pub fn setWorldAccess(a: *Agent, access: WorldAccess) void {
+        a.world_access = access;
+    }
+
+    /// Makes `.{ .query = name }` conditions answer with `run`. `name` must outlive the agent.
+    pub fn registerWorldQuery(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: *const fn (userdata: ?*anyopaque) bool) error{TooManyCommands}!void {
+        if (a.world_query_count == max_world_queries) return error.TooManyCommands;
+        a.world_queries[a.world_query_count] = .{ .name = name, .userdata = userdata, .run = callback };
+        a.world_query_count += 1;
     }
 
     /// Registers a synchronous editor action. Its response buffer is allocated once here and reused by scripted
@@ -656,7 +682,15 @@ pub const Agent = struct {
             },
             .text => |t| a.emit(.{ .text = t }),
             .wait_until => |w| {
-                const unmet = a.checkWait(w) orelse return a.done();
+                const unmet = switch (a.checkWait(w)) {
+                    .holds => return a.done(),
+                    .unmet => |reason| reason,
+                    // A path or value that cannot be right will not become right by waiting.
+                    .broken => |reason| {
+                        a.fail("{s}", .{reason});
+                        return false;
+                    },
+                };
                 if (a.count >= w.timeout_frames) {
                     a.fail("timed out after {d} frames: {s}", .{ w.timeout_frames, unmet });
                     return false;
@@ -671,6 +705,14 @@ pub const Agent = struct {
                     .exists => |p| a.check(.exists, p, ""),
                     .text => |t| a.check(.text, t.path, t.equals),
                     .budget => |b| a.checkBudget(b),
+                    .world => |c| switch (a.checkWorld(c)) {
+                        .holds => null,
+                        .unmet, .broken => |reason| reason,
+                    },
+                    .query => |name| switch (a.checkQuery(name)) {
+                        .holds => null,
+                        .unmet, .broken => |reason| reason,
+                    },
                 };
                 if (unmet) |reason| {
                     a.fail("{s}", .{reason});
@@ -941,12 +983,39 @@ pub const Agent = struct {
         }
     }
 
-    fn checkWait(a: *Agent, w: format.WaitUntil) ?[]const u8 {
-        if (w.visible) |p| return a.check(.visible, p, "");
-        if (w.hidden) |p| return a.check(.hidden, p, "");
-        if (w.exists) |p| return a.check(.exists, p, "");
+    /// `unmet` may hold later; `broken` (an unknown path, a value of the wrong kind, an unregistered query) never will.
+    const Outcome = union(enum) { holds, unmet: []const u8, broken: []const u8 };
+
+    fn fromNode(unmet: ?[]const u8) Outcome {
+        return if (unmet) |reason| .{ .unmet = reason } else .holds;
+    }
+
+    /// Reads one World condition. A row that is not there yet (`units#3`) is unmet; a path that names nothing is broken.
+    fn checkWorld(a: *Agent, c: format.WorldCond) Outcome {
+        const access = a.world_access orelse return .{ .broken = "this game has no World the agent can read (it does not run on the engine Loop)" };
+        const holds = access.check(access.userdata, c.path, c.op, c.target(), &a.world_diag) catch |failure| return switch (failure) {
+            error.Absent => .{ .unmet = a.world_diag.text() },
+            else => .{ .broken = a.world_diag.text() },
+        };
+        return if (holds) .holds else .{ .unmet = a.world_diag.text() };
+    }
+
+    fn checkQuery(a: *Agent, name: []const u8) Outcome {
+        for (a.world_queries[0..a.world_query_count]) |q| {
+            if (!std.mem.eql(u8, q.name, name)) continue;
+            return if (q.run(q.userdata)) .holds else .{ .unmet = a.note("query \"{s}\" is false", .{name}) };
+        }
+        return .{ .broken = a.note("no World query \"{s}\" is registered (the game registers it with engine.worldQuery)", .{name}) };
+    }
+
+    fn checkWait(a: *Agent, w: format.WaitUntil) Outcome {
+        if (w.world) |c| return a.checkWorld(c);
+        if (w.query) |name| return a.checkQuery(name);
+        if (w.visible) |p| return fromNode(a.check(.visible, p, ""));
+        if (w.hidden) |p| return fromNode(a.check(.hidden, p, ""));
+        if (w.exists) |p| return fromNode(a.check(.exists, p, ""));
         const t = w.text_equals.?;
-        return a.check(.text, t.path, t.equals);
+        return fromNode(a.check(.text, t.path, t.equals));
     }
 
     // Recording
@@ -1347,6 +1416,214 @@ test "expect checks state and names what it saw" {
     try std.testing.expectEqual(Agent.Status.failed, a.status);
     try std.testing.expectEqual(@as(u32, 5), a.current_index);
     try std.testing.expectEqualStrings("text of \"Label\" is \"3\", expected \"4\"", a.message());
+}
+
+const ProbeWorld = struct {
+    battle: struct { wave: u32 = 0, boss: enum { none, ogre } = .none } = .{},
+    flags: packed struct(u8) { burning: bool = false, frozen: bool = false, _pad: u6 = 0 } = .{},
+    gold: u16 = 0,
+
+    fn check(userdata: ?*anyopaque, path: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool {
+        const w: *const ProbeWorld = @ptrCast(@alignCast(userdata));
+        return world_path.check(w, path, op, value, d);
+    }
+
+    fn bossAlive(userdata: ?*anyopaque) bool {
+        const w: *const ProbeWorld = @ptrCast(@alignCast(userdata));
+        return w.battle.boss != .none;
+    }
+
+    fn install(w: *ProbeWorld, a: *Agent) !void {
+        a.setWorldAccess(.{ .userdata = w, .check = check });
+        try a.registerWorldQuery("boss_alive", w, bossAlive);
+    }
+};
+
+test "world conditions: wait_until and expect pass, and read a path, an enum name and a bare flag" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var world: ProbeWorld = .{ .battle = .{ .wave = 5, .boss = .ogre }, .flags = .{ .burning = true } };
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 }, .timeout_frames = 4 } },
+        \\    .{ .wait_until = .{ .query = "boss_alive" } },
+        \\    .{ .expect = .{ .world = .{ .path = "battle.boss", .value = .ogre } } },
+        \\    .{ .expect = .{ .world = .{ .path = "battle.wave", .op = .ne, .value = 4 } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags.burning" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags.burning", .value = true } } },
+        \\    .{ .expect = .{ .query = "boss_alive" } },
+        \\    .quit,
+        \\} }
+    );
+    defer a.deinit();
+    try world.install(&a);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 50, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, a.status);
+}
+
+test "world conditions: a failed expect and a timed out wait name what was seen" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var world: ProbeWorld = .{ .battle = .{ .wave = 2 } };
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"battle.wave\", .op = .ge, .value = 3 } } } } }", "battle.wave is 2, expected >= 3" },
+        .{ ".{ .steps = .{ .{ .wait_until = .{ .world = .{ .path = \"battle.wave\", .op = .ge, .value = 3 }, .timeout_frames = 3 } } } }", "timed out after 3 frames: battle.wave is 2, expected >= 3" },
+        .{ ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"battle.boss\", .value = .ogre } } } } }", "battle.boss is none, expected == ogre" },
+        .{ ".{ .steps = .{ .{ .expect = .{ .query = \"boss_alive\" } } } }", "query \"boss_alive\" is false" },
+        .{ ".{ .steps = .{ .{ .wait_until = .{ .query = \"boss_alive\", .timeout_frames = 2 } } } }", "timed out after 2 frames: query \"boss_alive\" is false" },
+        // A path that names nothing fails at once instead of waiting out the timeout.
+        .{ ".{ .steps = .{ .{ .wait_until = .{ .world = .{ .path = \"battle.wve\", .value = 1 }, .timeout_frames = 500 } } } }", "battle has no field \"wve\"" },
+        .{ ".{ .steps = .{ .{ .expect = .{ .query = \"nope\" } } } }", "no World query \"nope\" is registered" },
+    };
+    for (cases) |case| {
+        var a = try testAgent(&ts, case[0]);
+        defer a.deinit();
+        try world.install(&a);
+        var seen: std.ArrayList(Seen) = .empty;
+        defer seen.deinit(std.testing.allocator);
+        try drive(&a, 50, &seen);
+        try std.testing.expectEqual(Agent.Status.failed, a.status);
+        if (std.mem.indexOf(u8, a.message(), case[1]) == null) {
+            std.debug.print("message: {s}\nwanted: {s}\n", .{ a.message(), case[1] });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+test "a script with World conditions serialises and parses back the same" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const source: [:0]const u8 =
+        \\.{ .seed = 7, .steps = .{
+        \\    .{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 }, .timeout_frames = 60 } },
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.team", .value = .dogs } } },
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.flags.burning" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "x", .value = true } } },
+        \\    .{ .wait_until = .{ .query = "boss_alive" } },
+        \\    .{ .tap = .{ .x = 1, .y = 2 } },
+        \\    .quit,
+        \\} }
+    ;
+    const first = try format.parse(std.testing.allocator, arena.allocator(), source, &diagnostics);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try format.serialize(first, &out.writer);
+    const text = try arena.allocator().dupeSentinel(u8, out.written(), 0);
+    const second = try format.parse(std.testing.allocator, arena.allocator(), text, &diagnostics);
+    try std.testing.expectEqual(first.steps.len, second.steps.len);
+    try std.testing.expectEqual(@as(?u64, 7), second.seed);
+    const w = second.steps[0].wait_until;
+    try std.testing.expectEqualStrings("battle.wave", w.world.?.path);
+    try std.testing.expectEqual(world_path.Op.ge, w.world.?.op);
+    try std.testing.expectEqual(@as(i64, 3), second.steps[0].wait_until.world.?.literal.int);
+    try std.testing.expectEqual(@as(u32, 60), w.timeout_frames);
+    try std.testing.expectEqualStrings("dogs", second.steps[1].expect.world.literal.text);
+    try std.testing.expect(second.steps[3].expect.world.literal.kind == .flag);
+    try std.testing.expectEqualStrings("boss_alive", second.steps[4].wait_until.query.?);
+    try std.testing.expect(second.steps[6] == .quit);
+}
+
+test "world conditions: a string value is a name or text, and serialize writes what std.zon.stringify writes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const source =
+        \\.{ .steps = .{
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.team", .value = "dogs" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.flags", .op = .ne, .value = "burning|frozen" } } },
+        \\    .{ .wait_until = .{ .world = .{ .path = "title", .value = "Hello world" } } },
+        \\} }
+    ;
+    const first = try format.parse(std.testing.allocator, arena.allocator(), try arena.allocator().dupeSentinel(u8, source, 0), &diagnostics);
+    try std.testing.expect(format.validate(first) == null);
+    try std.testing.expectEqualStrings("dogs", first.steps[0].expect.world.literal.text);
+    try std.testing.expect(first.steps[0].expect.world.literal.kind == .name);
+    try std.testing.expectEqualStrings("Hello world", first.steps[2].wait_until.world.?.literal.text);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try format.serialize(first, &out.writer);
+    const again = try format.parse(std.testing.allocator, arena.allocator(), try arena.allocator().dupeSentinel(u8, out.written(), 0), &diagnostics);
+    try std.testing.expectEqualStrings("burning|frozen", again.steps[1].expect.world.literal.text);
+    try std.testing.expect(again.steps[1].expect.world.op == .ne);
+}
+
+test "world conditions: a flag name list and an enum name run against a World" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var world: ProbeWorld = .{ .battle = .{ .boss = .ogre }, .flags = .{ .burning = true, .frozen = true } };
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .expect = .{ .world = .{ .path = "flags", .value = "burning|frozen" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags", .op = .ne, .value = "burning" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "battle.boss", .value = "ogre" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags", .value = "burning" } } },
+        \\} }
+    );
+    defer a.deinit();
+    try world.install(&a);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 20, &seen);
+    // The first three hold; the fourth (only burning) is the one that fails.
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expectEqual(@as(u32, 3), a.current_index);
+}
+
+test "world conditions: a malformed one is a problem, and a game without a World fails the step" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    for ([_][]const u8{
+        ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"a..b\" } } } } }",
+        ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"a.b\", .value = .{ .a = 1 } } } } } }",
+        ".{ .steps = .{ .{ .wait_until = .{ .query = \"q\", .visible = \"Box\" } } } }",
+        ".{ .steps = .{ .{ .wait_until = .{ .timeout_frames = 2 } } } }",
+    }) |source| {
+        const arena_source = try arena.allocator().dupeSentinel(u8, source, 0);
+        const script = try format.parse(std.testing.allocator, arena.allocator(), arena_source, &diagnostics);
+        try std.testing.expect(format.validate(script) != null);
+    }
+    var a = try testAgent(&ts, ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"battle.wave\", .value = 1 } } } } }");
+    defer a.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expect(std.mem.indexOf(u8, a.message(), "no World") != null);
+}
+
+test "world conditions: waiting on one allocates nothing per frame" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var counting: std.testing.FailingAllocator = .init(std.heap.c_allocator, .{});
+    var a: Agent = .{ .hz = 60, .gpa = counting.allocator() };
+    defer a.deinit();
+    try a.addScreen(null, &ts.screen);
+    try a.setScript("test.zon",
+        \\.{ .steps = .{
+        \\    .{ .wait_until = .{ .world = .{ .path = "gold", .op = .ge, .value = 1000 }, .timeout_frames = 30 } },
+        \\    .quit,
+        \\} }
+    );
+    var world: ProbeWorld = .{};
+    try world.install(&a);
+    const loaded = .{ counting.alloc_index, counting.resize_index, counting.allocated_bytes, counting.freed_bytes };
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 200, &seen);
+    // It timed out after waiting 30 frames, and none of them touched the allocator.
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expectEqual(loaded, .{ counting.alloc_index, counting.resize_index, counting.allocated_bytes, counting.freed_bytes });
 }
 
 test "expect checks a performance budget against the profiler's recent frames" {

@@ -149,6 +149,41 @@ in `report.reset` (`isClean` needs both empty). A field whose type changed is li
 read, so a field that then resets is in both lists. The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 
+## Paths
+
+`gabkit.world.path` reads, writes, compares, finds, spawns and despawns by text through the type registry, so agents,
+scripts, the console and the World panel share one grammar. All functions allocate nothing except `spawn` (its JSON
+goes into the allocator you pass) and run at a frame boundary, never inside a tick.
+
+```
+battle.wave            struct fields
+units#12.hp            a row of a table or list: #index
+units#12@3.hp          the same, requiring generation 3 (a stale id is an error, not another entity)
+grid[4].cost           an array or vector element
+units#12.flags.burning a flag bit, by name
+boss.hp                an optional is transparent; a null one is "absent"
+(empty)                the World itself
+```
+
+- `get` writes the value as JSON-like text; a struct or container writes a summary. `list` gives a node's children
+  (`Entry`: suffix, value text, kind, editable) for a page of a table or list, with the total. A table row's suffix is `#i@g`,
+  so a path built from it goes stale when the slot is reused; paging skips dead slots 64 at a time, so a page costs the page.
+- `set` converts like snapshot migration: an integer must fit its field (out of range is an error, never a clamp), a float
+  written to an integer must be whole, enums and flag bits are written by name, a bool by `true`/`false`. A value may be quoted (a JSON
+  string from an agent): flags (`"burning|frozen"`, or a mask that sets only named bits), ids (`"3:1"`, `"none"`), numbers
+  and bools convert from the unquoted text. A bad value is `BadValue` or `OutOfRange` with a one-line `Diag` naming the
+  path and what was seen. Over the agent the writes (`set`, `spawn`, `despawn`, `snapshot load`) are development-only
+  (`-Dagent-control`) and refused with `wrong_state` while a hook failure is held.
+- `find TABLE where CONDS`: conditions joined by `and`, each `path OP value` with `< <= == != >= >` on numbers and enum
+  names, or a bare bool field (`flags.burning`). It returns the matching ids as `table#index@generation`, at most 100.
+- `spawn TABLE {json}` adds a row from JSON (missing fields take the type's defaults; capacity errors are
+  `CapacityExceeded`) and returns its id; `despawn PATH` removes a row (a stale id is `Absent`).
+- Errors: `BadPath`, `BadValue`, `OutOfRange`, `Absent`, `CapacityExceeded`, `WriteFailed`.
+
+Engine games get these over live control (`gk-ctl world get|set|find|spawn|despawn|count|list|snapshot|hash`), in scripts
+(`wait_until` and `expect` with `.world` or `.query`) and in the dev overlay (docs/devtools.md). Register a named
+condition with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)` and use it as `.query = "boss_alive"`.
+
 ## Headless App
 
 ```zig
@@ -174,6 +209,8 @@ the game stores its `Rng`s in the World, so they are part of the snapshot and th
 `app.restore` is all or none: an image without a well-formed `gk.app` state is `BadImage`, and any failure changes
 nothing. With `on_field_error = .default` only the failed fields reset, and the rest restores.
 
+`ctx.world(W)` returns the App's World as `*W` for helpers that get only a Ctx: `W` is checked against the World's type id and a wrong type, or a Ctx with no World, panics. `Headless.context` sets it; the engine clears it in the Ctx behind a `draw` or `present` hook, which read the World const instead ([engine.md](engine.md)).
+
 `ext: ?*const Ext` is how a host App lets a hook reach what the core cannot name, without the core naming host types:
 `Ext = struct { ptr: *anyopaque, get: *const fn (ptr, id: TypeId) ?*anyopaque }`, and `ctx.get(T)` returns the object
 the host registered under `typeId(T)` (a comptime-unique key), or null. A type with a `State` declaration stands for that
@@ -188,5 +225,5 @@ Budgets, checked by the bench steps (the snapshot ones in ReleaseFast): `col()` 
 loop; `rows()` at most 1 ns per entity in release (GKIT-D41); in Debug, `rowsOf` under 10 ns and `rows()` under 20 ns per entity; at
 10k entities a snapshot write under 5 ms and a restore with migration under 10 ms. Measured on a loaded 20-thread
 machine (a 248-byte entity, ns per entity): `col()` equals the hand SoA loop (0.2 to 0.4), `rows()` and `rowsOf` take
-0.7 to 0.9 in ReleaseFast (2.2 to 4x the vectorised column loop; the 1k case misses the 2.5x budget), and 9.5 and 19.6
+0.7 to 0.9 in ReleaseFast (2.2 to 4x the vectorised column loop, inside the 1 ns budget), and 9.5 and 19.6
 in Debug. A 10k snapshot writes in 0.7 ms and restores with migration in 1.2 ms.

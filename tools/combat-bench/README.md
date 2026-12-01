@@ -67,6 +67,27 @@ adapter with no baseline (or one whose baseline names another adapter) exits non
 
 Select the adapter with Vulkan's usual environment (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`); leave them unset for the GPU.
 
+### world-siege
+
+The siege's simulation alone (no GPU, no rendering, no HUD) on its plain arrays and on GabKit World containers
+(`src/world_siege.zig`), from the replay's seed, to measure what a game written on `gabkit.world` pays. Not a gate.
+
+```sh
+zig build world-siege                                  # ReleaseFast: 480, 2048, 8192 and 16384 enemies, 5 passes
+zig build world-siege -- --scales 480,2048 --passes 3 --ticks 600 --phases
+zig build world-siege-debug -- --scales 480            # the same in Debug
+zig build world-siege-exe                              # install both to zig-out/bin, for a timing run on its own
+```
+
+Five variants per scale: `arrays` (`siege.SiegeOf`), enemies in a World `List` (columns, rows) and enemies in a World
+`Table` (columns, rows); shots and effects are `List`s in all four World forms. The rules pick the first enemy a shot
+overlaps and break ties by position, so only the `List` keeps the arrays' swap-remove order and replays them exactly
+(the unit tests prove it tick for tick and against `golden.siege.state_hash`; the tool fails if a List run's digest
+differs). A `Table` reuses freed slots and never moves rows, so it fights its own, equally valid battle; its two layouts
+must agree. Each scale prints the best pass's median and p95 tick time, nanoseconds per live enemy and shot, allocator
+calls per tick (counted, must be 0) and the battle's totals; `--phases` adds the time of each phase of `step`. Larger
+scales (`siege.stress`) grow the projectile and effect pools and the core's HP and ward by the crowd's factor.
+
 ## Play it
 
 ```sh
@@ -90,6 +111,7 @@ and **R** to reset. The window letterboxes the 600x960 canvas.
 | `src/render.zig` | The renderer behind a replay: headless, offscreen on a device, or a window |
 | `src/replay.zig` | The two scripted replays, shared by `check` and `bench` |
 | `src/check.zig`, `src/bench.zig`, `src/golden.zig` | The two gates and their committed numbers |
+| `src/world_siege.zig`, `src/world_bench.zig` | The siege on World containers and `world-siege`, which times it against the arrays |
 | `baselines/` | One `.zon` per measured adapter |
 | `assets/hud/` | HUD `.ui.zon` sources and small skin textures; `assets/pixel/` the sprites |
 | `reference/` | Historical: the numbers and notes from the standalone version that carried its own SDL backend |

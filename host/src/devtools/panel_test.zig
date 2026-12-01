@@ -539,3 +539,125 @@ fn profilerCallTree() !void {
     try std.testing.expectEqual(@as(u8, 0), tab.lane);
     try std.testing.expectEqual(@as(usize, 75), tab.flat_len);
 }
+
+test "devtools panel World window pages a table of 5000 rows, follows live values and edits through the console" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev world", 1280, 900, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 1280, 900 }, .window = .{ 1280, 900 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev world" }).input_policy),
+        .origin = 0,
+        .gpa = counter.allocator(),
+        .tune_file = path[0..path_len],
+    };
+    defer ctx.agent.deinit();
+
+    const gk_world = @import("gk_world");
+    const Crate = struct { hp: u16 = 10, alive: bool = true };
+    const World = struct { wave: u32 = 3, crates: gk_world.Table(Crate, 5000) = .{} };
+    const world = try std.testing.allocator.create(World);
+    defer std.testing.allocator.destroy(world);
+    world.* = .{};
+    for (0..5000) |i| _ = try world.crates.add(.{ .hp = @intCast(i % 100) });
+
+    var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{});
+    defer dev.deinit();
+    dev.commands.world = world_source.of(World, world);
+    try dev.attach(&ctx);
+    defer dev.detach(&ctx);
+    dev.panel_open = true;
+    const dt = 1.0 / 60.0;
+    try dev.boundary(&ctx, dt);
+    const panel = dev.panel.?;
+    const world_at: usize = @intFromEnum(windows.Win.world);
+    panel.set.show(world_at);
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    const view = &panel.world_view;
+    try std.testing.expect(view.visible_rows > 4);
+    // The World's own children: the fields, never a row per table row.
+    try std.testing.expectEqual(@as(u32, 2), view.total);
+    try std.testing.expectEqualStrings(".wave", view.shown(0).entry.suffixText());
+    try std.testing.expectEqualStrings("3", view.shown(0).entry.valueText());
+    try std.testing.expectEqualStrings("wave", view.shown(0).pathText());
+
+    // Into the table: one page of rows, and the range says how many there are.
+    view.goTo("crates");
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 5000), view.total);
+    try std.testing.expect(view.shown(0).visible);
+    try std.testing.expectEqualStrings("crates#0@1", view.shown(0).pathText());
+    const warm = counter.alloc_index;
+    counter.fail_index = warm;
+    view.page(1);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("#" ++ "", view.shown(0).entry.suffixText()[0..1]);
+    try std.testing.expectEqual(view.visible_rows, @as(usize, @intCast(view.offset)));
+    // A live value follows the World with no allocation.
+    view.goTo("wave");
+    world.wave = 9;
+    try dev.boundary(&ctx, dt);
+    view.goTo("");
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("9", view.shown(0).entry.valueText());
+    // A node that goes away returns to its parent.
+    view.goTo("crates#4999");
+    try dev.boundary(&ctx, dt);
+    _ = world.crates.remove(world.crates.idAt(4999).?);
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("crates", view.current());
+    // The reason stays on screen across frames until the user navigates.
+    try std.testing.expect(view.lost_len != 0);
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(view.lost_len != 0);
+    try std.testing.expectEqual(view.lost_len, view.note_len);
+    // Paging and scrolling are navigation too: they clear it.
+    view.page(1);
+    try std.testing.expectEqual(@as(usize, 0), view.lost_len);
+    view.lost_len = 1;
+    view.scroll(1);
+    try std.testing.expectEqual(@as(usize, 0), view.lost_len);
+    view.goTo("crates");
+    try std.testing.expectEqual(@as(usize, 0), view.lost_len);
+    // A table that shrank under the page lands on its real last page.
+    view.goTo("crates");
+    try dev.boundary(&ctx, dt);
+    view.offset = 100_000;
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    const rows: u32 = @intCast(view.visible_rows);
+    try std.testing.expectEqual((view.total - 1) / rows * rows, view.offset);
+
+    // A bool flips through the console's `set`, which runs at the next boundary.
+    view.goTo("crates#1");
+    try dev.boundary(&ctx, dt);
+    var alive: ?usize = null;
+    for (0..view.visible_rows) |i| {
+        if (std.mem.eql(u8, view.shown(i).entry.suffixText(), ".alive")) alive = i;
+    }
+    try std.testing.expect(alive != null);
+    try panel.worldAction(&dev, .{ .row = alive.? });
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(!(world.crates.read(world.crates.idAt(1).?).?.alive));
+}
+
+const world_source = @import("world_source.zig");
+const windows = @import("windows.zig");

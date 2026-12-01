@@ -93,6 +93,8 @@ pub const App = struct {
     host: ?*host.app.Context = null,
     /// Arguments left after the host took its `--gk-*` flags.
     args: []const [*c]u8 = &.{},
+    /// `Config.render`, which the Loop copies in at setup: what `engine.render` gives `Drawer.init`.
+    render_options: host.gpu.Options = .{},
     /// What `ctx.get` reaches: the Loop passes `&app.ext` to the core App as the Ctx's `ext`.
     ext: gk_world.Ext = undefined,
     /// Mirrors of the core App's tick count and seed, kept by the Loop for the agent's `engine` query, which has no Ctx.

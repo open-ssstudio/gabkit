@@ -73,7 +73,8 @@ game --gk-script flows/shop.zon --gk-headless --gk-out artifacts/shots
   engine hook that returns an error ends a script run with a failure exit, logged as `engine: tick hook of game failed:
   <Error>`.
 - `--gk-headless` renders offscreen (lavapipe on Linux). A script implies a fixed step; `--gk-fixed-step HZ` sets one
-  without a script. `--gk-seed N` sets the run seed. `--gk-record flows/draft.zon` records play into a script.
+  without a script. `--gk-window WxH` (64..16384) sets the starting window size, so headless shots are WxH (a layout
+  check at another size). `--gk-seed N` sets the run seed. `--gk-record flows/draft.zon` records play into a script.
 - Steps: `wait_frames`, `wait_seconds`, `tap`, `long_press`, `drag`, `hover`, `wheel`, `key`, `key_raw`, `text`,
   `wait_until`, `expect` (`.visible`, `.text`, `.budget`), `shot`, `call`, `log`, `capture`, `quit`. Format:
   `docs/formats/agent-script.md`.

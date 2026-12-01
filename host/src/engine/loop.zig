@@ -159,6 +159,7 @@ pub fn Loop(comptime Game: type) type {
             self.storage = try frame_mod.Storage.init(gpa, capacity);
             errdefer self.storage.deinit(gpa);
             self.app.host = hc;
+            self.app.render_options = config.render;
             self.app.args = args;
             self.app.seed = options.seed;
             self.app.seed_entropy = options.entropy;
@@ -294,6 +295,8 @@ pub fn Loop(comptime Game: type) type {
                 try app.check(.frame, "game", Game.frame(self.core.world, &ctx));
             }
             var f = self.storage.frame(&ctx, alpha, size);
+            // `draw` and `present` read the World const through `f.readWorld`; `f.ctx.world` stays a `frame`-time tool.
+            ctx.world_ptr = null;
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.draw orelse continue;
                 if (failedHere(app, .draw, entry.id)) continue;
@@ -312,11 +315,11 @@ pub fn Loop(comptime Game: type) type {
                 try app.check(.draw, "game", r);
             }
             if (comptime live_mod.enabled) try self.drawNotice(&f);
-            for (app.plugins()) |*entry| {
+            if (!f.skip_present) for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
                 if (failedHere(app, .present, entry.id)) continue;
                 try app.checkAs(.present, entry.name, entry.id, hook(&f, entry.state));
-            }
+            };
         }
 
         fn deliver(self: *Self, ev: Event) !void {
@@ -349,6 +352,10 @@ pub fn Loop(comptime Game: type) type {
             hc.agent.seed = seed;
             if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
             try self.setup(hc.gpa, hc, args, .{ .seed = seed, .hz = hz, .entropy = entropy, .restore = planned });
+            // Once per process, after `start` and any restore (the restore keeps the World's address, so the tunables
+            // registered by pointer stay valid).
+            try @import("world_agent.zig").register(Self, self, &hc.agent);
+            try @import("world_agent.zig").registerTunables(Self, self);
             if (comptime live_mod.enabled) {
                 if (self.live.restored) {
                     const r = planned.?;

@@ -12,6 +12,8 @@ pub const Flags = struct {
     /// One tick per frame at this rate, whatever the wall clock says.
     fixed_hz: ?u16 = null,
     seed: ?u64 = null,
+    /// Starting window size in points (`--gk-window WxH`), replacing `Config.width` and `Config.height`.
+    window: ?[2]u16 = null,
     /// Live control listens on 127.0.0.1 at this port; 0 picks one (`--gk-listen`, `--gk-listen=PORT`).
     listen: ?u16 = null,
     /// Shots with a relative path land here.
@@ -87,13 +89,29 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
         } else if (dev_enabled and std.mem.eql(u8, name, "restore")) {
             if (value.len == 0) return error.InvalidFlag;
             flags.restore = value;
+        } else if (std.mem.eql(u8, name, "window")) {
+            flags.window = parseWindow(value) orelse return error.InvalidFlag;
         } else return error.InvalidFlag;
     }
     return .{ .flags = flags, .rest = args[0..kept] };
 }
 
+/// `WxH`: two decimal integers in 64...16384 around a lowercase `x`.
+fn parseWindow(value: []const u8) ?[2]u16 {
+    const x = std.mem.indexOfScalar(u8, value, 'x') orelse return null;
+    var size: [2]u16 = undefined;
+    for ([_][]const u8{ value[0..x], value[x + 1 ..] }, &size) |text, *out| {
+        if (text.len == 0) return null;
+        for (text) |c| if (c < '0' or c > '9') return null;
+        const n = std.fmt.parseInt(u16, text, 10) catch return null;
+        if (n < 64 or n > 16384) return null;
+        out.* = n;
+    }
+    return size;
+}
+
 test "agent flags are consumed and the rest keeps its order" {
-    const storage = [_][:0]const u8{ "game", "--gk-script", "a.zon", "level", "--gk-headless", "--gk-fixed-step", "30", "--gk-seed", "0x10", "--gk-out", "o", "-v", "--gk-listen=4021" };
+    const storage = [_][:0]const u8{ "game", "--gk-script", "a.zon", "level", "--gk-headless", "--gk-fixed-step", "30", "--gk-seed", "0x10", "--gk-out", "o", "-v", "--gk-listen=4021", "--gk-window", "1280x720" };
     var argv: [storage.len][*c]u8 = undefined;
     for (&argv, storage) |*p, s| p.* = @constCast(s.ptr);
     var bad: []const u8 = "";
@@ -104,6 +122,7 @@ test "agent flags are consumed and the rest keeps its order" {
     try std.testing.expectEqual(@as(?u64, 16), parsed.flags.seed);
     try std.testing.expectEqualStrings("o", parsed.flags.out);
     try std.testing.expectEqual(@as(?u16, 4021), parsed.flags.listen);
+    try std.testing.expectEqual(@as(?[2]u16, .{ 1280, 720 }), parsed.flags.window);
     try std.testing.expectEqual(@as(usize, 3), parsed.rest.len);
     try std.testing.expectEqualStrings("level", std.mem.span(parsed.rest[1]));
     try std.testing.expectEqualStrings("-v", std.mem.span(parsed.rest[2]));
@@ -122,6 +141,44 @@ test "a bad agent flag is named" {
         try std.testing.expectError(error.InvalidFlag, parse(argv[0..case.len], &bad));
         try std.testing.expectEqualStrings(want, bad);
     }
+}
+
+test "--gk-window accepts WxH in range and rejects anything else" {
+    var bad: []const u8 = "";
+    for ([_][]const u8{ "64x64", "16384x16384", "320x200", "1080x2160" }) |value| {
+        var argv: [3][*c]u8 = undefined;
+        var buf: [3][32:0]u8 = undefined;
+        for ([_][]const u8{ "g", "--gk-window", value }, 0..) |s, i| {
+            @memcpy(buf[i][0..s.len], s);
+            buf[i][s.len] = 0;
+            argv[i] = &buf[i];
+        }
+        const parsed = try parse(&argv, &bad);
+        try std.testing.expect(parsed.flags.window != null);
+        try std.testing.expectEqual(@as(usize, 1), parsed.rest.len);
+    }
+    // A missing separator, wrong separator, junk, signs, spaces, and values out of range.
+    const rejects = [_][]const u8{ "", "1280", "1280x", "x720", "1280X720", "1280*720", "1280x720x1", "axb", "+1280x720", "-1280x720", "1280 x720", "1280x 720", "63x720", "1280x63", "16385x720", "1280x16385", "0x0", "99999999x720", "1_280x720", "0x500" };
+    for (rejects) |value| {
+        var argv: [3][*c]u8 = undefined;
+        var buf: [3][32:0]u8 = undefined;
+        for ([_][]const u8{ "g", "--gk-window", value }, 0..) |s, i| {
+            @memcpy(buf[i][0..s.len], s);
+            buf[i][s.len] = 0;
+            argv[i] = &buf[i];
+        }
+        try std.testing.expectError(error.InvalidFlag, parse(&argv, &bad));
+        try std.testing.expectEqualStrings("--gk-window", bad);
+    }
+    // A missing value.
+    var argv: [2][*c]u8 = undefined;
+    var buf: [2][16:0]u8 = undefined;
+    for ([_][]const u8{ "g", "--gk-window" }, 0..) |s, i| {
+        @memcpy(buf[i][0..s.len], s);
+        buf[i][s.len] = 0;
+        argv[i] = &buf[i];
+    }
+    try std.testing.expectError(error.InvalidFlag, parse(&argv, &bad));
 }
 
 test "devtools tune-file accepts both forms and rejects missing or flag-like values" {

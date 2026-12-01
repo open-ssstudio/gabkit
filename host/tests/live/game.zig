@@ -36,9 +36,6 @@ var first_frame = true;
 /// The watcher's build this process was launched for (`GK_DEV_BUILD`).
 var build: []const u8 = "?";
 
-/// The World `start` was given: the restore writes into the same World, so `ready` reads the final one through it.
-var the_world: ?*World = null;
-
 pub fn main(init: std.process.Init) !void {
     build = init.environ_map.get("GK_DEV_BUILD") orelse "?";
     return engine.main(@This(), init);
@@ -49,17 +46,16 @@ pub fn plugins(app: *engine.App) !void {
     try app.add(Probe);
 }
 
-/// A plugin that captures World-derived state in `ready`: after a live restart it must see the restored World.
+/// A plugin that captures World-derived state in `ready` through `ctx.world`: after a live restart it must see the
+/// restored World.
 const Probe = struct {
     pub const name = "probe";
     pub fn ready(ctx: *engine.Ctx) !void {
-        _ = ctx;
-        std.debug.print("live v{d} probe ready build={s} kept={d}\n", .{ options.version, build, the_world.?.kept });
+        std.debug.print("live v{d} probe ready build={s} kept={d}\n", .{ options.version, build, ctx.world(World).kept });
     }
 };
 
 pub fn start(world: *World, ctx: *engine.Ctx) !void {
-    the_world = world;
     std.debug.print("live v{d} start build={s}\n", .{ options.version, build });
     world.kept = if (v1) 42 else 1;
     if (v1) {

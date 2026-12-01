@@ -2280,6 +2280,7 @@ fn addHordeDemo(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, baked:
     const demo = demoExecutable(b, m, gabkit, "horde");
     demo.root_module.addImport("assets", baked.zig_module);
     demo.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);
+    demo.root_module.addImport("gk_world", m.host.import_table.get("gk_world").?);
     demo.root_module.addAnonymousImport("horde_pack", .{ .root_source_file = baked.pack(b, "main") });
     const options = b.addOptions();
     options.addOption(usize, "page_count", 3);

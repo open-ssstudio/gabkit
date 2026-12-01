@@ -264,6 +264,13 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             return self.isAlive(id.index) and self.gensC()[id.index] == id.generation;
         }
 
+        /// Bit `i & 63` of word `i / 64` says whether slot `i` is live: a caller that walks live rows (the World panel's
+        /// paging) skips whole dead words with a popcount. Words past `len` are 0.
+        pub inline fn aliveWord(self: *const Self, word: usize) u64 {
+            if (word >= (self.len + 63) / 64) return 0;
+            return self.aliveMask()[word];
+        }
+
         /// The current id of a live slot.
         pub fn idAt(self: *const Self, index: u32) ?Id {
             if (index >= self.len or !self.isAlive(index)) return null;
