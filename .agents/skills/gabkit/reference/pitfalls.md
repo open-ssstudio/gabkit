@@ -90,6 +90,7 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | Re-parsing argv because the host removes `--gk-*` flags in place | `engine.args(ctx)` with the engine App; the `argv` `init` gets with callbacks |
 | `if (engine.host(ctx) != null)` around tunable registration | Not needed: the devtools plugin is inert headless and `register` works there |
 | Unwrapping `ctx.get(Plugin).?` in rules that also run under `gabkit.world.App.headless` | `ctx.get` is optional and null there: `if (ctx.get(P)) \|s\| ... else <default>` |
+| Pushing `dev.frame(hc)` through `f.layer` in an engine game, or writing the World from `draw` through `f.ctx.world` | `engine.devtools` draws the overlay itself (`f.top`); `draw` reads the World with `f.readWorld(World)` (const) |
 | Freeing a post effect without `drawer.forgetEffect(owner)` | Forget it first (a frame effect: `releaseFrameEffect`), or the warm registry calls freed memory |
 | Calling an API from a doc or memory without checking it exists | Read the source; a missing API is "GabKit: to port" |
 

@@ -65,37 +65,50 @@ pub const assets = struct {
     };
 };
 
+const DevtoolsState = struct {
+    dev: host.devtools.Dev = .{},
+    initialised: bool = false,
+};
+
 /// The dev tools (settings registry, overlay, console, overrides file). `start` makes the registry, so a game's
 /// `start` registers its settings (`host.tune.register(&ctx.get(engine.devtools).?.dev, ...)`) and `ready` attaches.
-/// Without `-Dagent-control` the plugin is empty; headless (no window) it only keeps the registry, so registering
-/// settings works and nothing attaches.
-pub const devtools = struct {
+/// `draw` puts the dev overlay on top of the frame (`Frame.top`, composed after the UI and `above`, so it is last
+/// whatever the plugin order); a game that still pushes `dev.frame(hc)` through `f.layer` is not drawn twice. Without
+/// `-Dagent-control` the plugin is only its state: it has no hooks, so nothing runs. Headless (no window) it only keeps
+/// the registry, so registering settings works and nothing attaches.
+pub const devtools = if (host.devtools.enabled) struct {
     pub const name = "devtools";
     pub const transient = true;
-    pub const State = struct {
-        dev: host.devtools.Dev = .{},
-        initialised: bool = false,
-    };
+    pub const State = DevtoolsState;
 
     pub fn start(s: *State, ctx: *Ctx) !void {
-        if (!host.devtools.enabled) return;
         try s.dev.init(appOf(ctx).gpa, .{});
         s.initialised = true;
     }
 
     pub fn ready(s: *State, ctx: *Ctx) !void {
-        if (!host.devtools.enabled) return;
         const hc = hostOf(ctx) orelse return;
         try s.dev.attach(hc);
     }
 
+    /// The overlay layer, when the panel is open and painted; the host prepared its contents before the frame.
+    pub fn draw(s: *State, f: *Frame) !void {
+        const hc = hostOf(f.ctx) orelse return;
+        if (!s.initialised) return;
+        if (s.dev.frame(hc)) |layer| f.top = layer;
+    }
+
     /// The host detaches an attached instance at shutdown before the game quits; both calls are safe to repeat.
     pub fn deinit(s: *State, ctx: *Ctx) void {
-        if (!host.devtools.enabled or !s.initialised) return;
+        if (!s.initialised) return;
         if (hostOf(ctx)) |hc| s.dev.detach(hc);
         s.dev.deinit();
         s.initialised = false;
     }
+} else struct {
+    pub const name = "devtools";
+    pub const transient = true;
+    pub const State = DevtoolsState;
 };
 
 /// Agent control: registers the `engine` query (ticks, seed, pause state and the held failure) next to the game's own

@@ -38,6 +38,8 @@ if (game.dev.frame(ctx)) |overlay| {
 }
 ```
 
+With the engine App none of this is needed: `engine.devtools` owns the `Dev`, attaches it and sets `Frame.top` to the overlay in its `draw` (docs/engine.md).
+
 Initialize the `Dev` field with `.{}` and call `dev.init(ctx.gpa, .{})` before registering game settings. A game
 that only uses the built-ins can call `attach` directly. SDL app teardown releases the attached dev tools. If
 initialization fails before attachment, release the dev tools with `dev.deinit()`. After attachment, `dev.deinit()`

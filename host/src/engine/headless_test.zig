@@ -255,8 +255,10 @@ const Spy = struct {
         s.frames += 1;
         s.hook_dt = ctx.frame_dt;
     }
-    pub fn draw(s: *State, _: *engine.Frame) !void {
+    pub fn draw(s: *State, f: *engine.Frame) !void {
         s.draws += 1;
+        // `Frame.get` must compile and find this plugin's own state (a comptime name in its panic message once did not).
+        if (f.get(Spy) != s) return error.WrongState;
     }
     pub fn present(s: *State, f: *engine.Frame) !void {
         s.presents += 1;
@@ -742,4 +744,146 @@ test "engine devtools: headless keeps the registry for register and attaches not
         try testing.expect(dev.override_storage == null);
         try testing.expect(dev.registry.count > 0);
     }
+}
+
+// Config.render, ctx.world / Frame.readWorld and the devtools overlay slot (GKIT-39).
+
+const Linear = struct {
+    pub const config: engine.Config = .{ .title = "linear", .hz = 30, .render = .{ .linear = true, .max_quads = 1234 } };
+    pub const World = Probe.World;
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+};
+
+test "engine config: Config.render reaches the render plugin's Drawer options, and the default is unchanged" {
+    var h = try engine.headless(Linear, testing.allocator, .{});
+    defer h.deinit();
+    const ctx = h.loop.core.context();
+    const options = engine.render.options(&ctx);
+    try testing.expect(options.linear);
+    try testing.expectEqual(@as(u32, 1234), options.max_quads);
+    var plain = try engine.headless(Probe, testing.allocator, .{});
+    defer plain.deinit();
+    const plain_ctx = plain.loop.core.context();
+    try testing.expect(!engine.render.options(&plain_ctx).linear);
+    try testing.expectEqual((gpu.Options{}).max_quads, engine.render.options(&plain_ctx).max_quads);
+}
+
+const Worldly = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        in_start: u32 = 0,
+        plugin_ticks: u32 = 0,
+        game_ticks: u32 = 0,
+        in_frame: u32 = 0,
+    };
+    var drawn: u32 = 0;
+    var plugin_drawn: u32 = 0;
+    var ctx_cleared = false;
+
+    /// A game plugin: it knows the game's World, the engine plugins do not.
+    const Reader = struct {
+        pub fn start(ctx: *engine.Ctx) !void {
+            // Plugin `start` hooks run after the Loop set the pointer, before the game's `start`.
+            ctx.world(World).in_start += 10;
+        }
+        pub fn tick(ctx: *engine.Ctx) !void {
+            ctx.world(World).plugin_ticks += 1;
+        }
+        pub fn draw(f: *engine.Frame) !void {
+            plugin_drawn = f.readWorld(World).game_ticks;
+            ctx_cleared = f.ctx.world_ptr == null;
+        }
+    };
+
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+        try app.add(Reader);
+    }
+    pub fn start(world: *World, ctx: *engine.Ctx) !void {
+        // The pointer is the World the game's `start` was given.
+        std.debug.assert(ctx.world(World) == world);
+        world.in_start += 1;
+    }
+    pub fn tick(world: *World, ctx: *engine.Ctx) !void {
+        std.debug.assert(ctx.world(World) == world);
+        world.game_ticks += 1;
+    }
+    pub fn frame(_: *World, ctx: *engine.Ctx) !void {
+        ctx.world(World).in_frame += 1;
+    }
+    pub fn draw(world: *const World, f: *engine.Frame) !void {
+        drawn = world.game_ticks;
+        // `f.ctx.world` is cleared in draw; `readWorld` is the const view of the same World.
+        try testing.expectEqual(world, f.readWorld(World));
+    }
+};
+
+test "engine world: a plugin writes the World in start and tick, draw reads it const, headless works too" {
+    var h = try engine.headless(Worldly, testing.allocator, .{});
+    defer h.deinit();
+    try testing.expectEqual(@as(u32, 11), h.world().in_start);
+    try h.tick(5);
+    try testing.expectEqual(@as(u32, 5), h.world().plugin_ticks);
+    try testing.expectEqual(@as(u32, 5), h.world().game_ticks);
+    const same = h.loop.core.context().world(Worldly.World);
+    try testing.expect(same == h.loop.core.world);
+
+    try h.loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expectEqual(@as(u32, 1), h.world().in_frame);
+    try testing.expectEqual(@as(u32, 5), Worldly.drawn);
+    try testing.expectEqual(@as(u32, 5), Worldly.plugin_drawn);
+    try testing.expect(Worldly.ctx_cleared);
+}
+
+test "engine world: the plain gk_world headless Ctx carries the World too" {
+    const G = struct {
+        pub const World = struct { n: u32 = 0 };
+        pub fn tick(_: *World, ctx: *engine.Ctx) !void {
+            ctx.world(World).n += 2;
+        }
+    };
+    var h = try engine.world.App.headless(testing.allocator, .{}, G);
+    defer h.deinit();
+    try h.tick(3);
+    try testing.expectEqual(@as(u32, 6), h.world.n);
+}
+
+/// Sets the overlay slot the way `engine.devtools` does.
+const TopSetter = struct {
+    pub const worlds = [_]gpu.World{.{ .solid = .{ .dst = .{ .x = 2, .y = 2, .w = 2, .h = 2 }, .tint = .{ .r = 7, .g = 7, .b = 7, .a = 255 } } }};
+    var game_pushes_it = false;
+    pub fn draw(f: *engine.Frame) !void {
+        f.top = .{ .world = &worlds };
+    }
+    pub const Game = struct {
+        pub const config = Probe.config;
+        pub const World = Probe.World;
+        pub fn plugins(app: *engine.App) !void {
+            try app.add(engine.defaults);
+            try app.replace(engine.render, Spy);
+            try app.add(TopSetter);
+        }
+        pub fn start(_: *@This().World, _: *engine.Ctx) !void {}
+        pub fn tick(_: *@This().World, _: *engine.Ctx) !void {}
+        pub fn draw(_: *const @This().World, f: *engine.Frame) !void {
+            try f.solid(0, 0, 4, 4, .{ .r = 1, .g = 2, .b = 3, .a = 255 });
+            if (game_pushes_it) try f.layer(.{ .world = &worlds });
+        }
+    };
+};
+
+test "engine frame: the top layer is composed last, and not twice when the game pushed the same layer" {
+    const loop = try testing.allocator.create(Loop(TopSetter.Game));
+    defer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .hz = 10 });
+    defer loop.teardown();
+    const spy = loop.core.context().get(Spy).?;
+    TopSetter.game_pushes_it = false;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expectEqualStrings("ww", spy.kinds[0..spy.kind_count]);
+    // The game still draws the overlay itself: below the UI, once; the top slot yields.
+    TopSetter.game_pushes_it = true;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expectEqualStrings("ww", spy.kinds[0..spy.kind_count]);
 }

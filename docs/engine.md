@@ -34,6 +34,10 @@ pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
   seed in use is written back to the agent, so `--gk-record` always saves `.seed`. The engine keeps no generator of
   its own and never uses `std.Random`: the only randomness is the GabKit `Rng` each `ctx.rng(.name)` seeds from
   `ctx.seed`, which the game keeps in the World (see Ctx).
+- `config.render` (optional) is the `gpu.Drawer`'s options (`host.gpu.Options`: `linear`, `max_quads`, the atlas sizes, ...):
+  `pub const config: engine.Config = .{ .title = "..", .render = .{ .linear = true } };`. The Loop copies it into the App
+  and `engine.render` passes it to `Drawer.init`; leaving it out is `.{}`, as before. A game that replaces `engine.render`
+  reads it from `engine.appOf(ctx).render_options`. `host.app.Callbacks` games ignore it.
 - `pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }` (optional) sizes the frame's lists; see Frame.
 - A mobile build exports the SDL callbacks with `comptime { engine.exportMobile(Game); }` (it exports nothing on desktop, so it needs no guard), so it never names
   `Callbacks`.
@@ -58,6 +62,13 @@ state belongs. The core App saves only ticks and seed (`gk.app`, 16 bytes).
 
 Plugin and host access goes through the Ctx's `ext`, which the engine fills (the core names no host type):
 
+- `ctx.world(Game.World)` is `*Game.World`, the World the Loop owns, for plugins and helpers that get only a Ctx. The
+  engine plugins stay World-agnostic; a game's own plugin names its `World`. The type is compared by type id and a wrong
+  one panics (in every build). The pointer is set before the plugins' `start` hooks, so it works in every hook that takes
+  a `*Ctx`, and under `engine.headless` and a plain `gabkit.world.App.headless` too. In `draw` and `present` the World is
+  read-only: the Ctx behind `f.ctx` has the pointer cleared (`f.ctx.world(W)` panics there), and the const view is
+  `f.readWorld(W)`, a `*const W`, so a `draw` or `present` hook cannot write the simulation. (`Frame.world` is taken: it
+  pushes a draw command under the UI.)
 - `ctx.get(Plugin)` is `?*Plugin.State` (null for a stateless plugin, one that was not added, and in a plain gk_world
   headless run, which has no plugins). `Frame.get(Plugin)` is the same but panics when the plugin was not added.
 - `engine.host(ctx)` is `?*host.app.Context` (window, device, input, agent), null when stepping without a window. It is
@@ -92,7 +103,7 @@ the App owns and is freed after the plugin's `deinit`. Without a `State`, hooks 
 | `ready` | `(*State, *Ctx) !void` | Once, after the game's `start` (the dev tools attach here, after the game registered its settings) |
 | `tick` | `(*State, *Ctx) !void` | Every fixed tick |
 | `frame` | `(*State, *Ctx) !void` | Every frame, before drawing |
-| `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw` |
+| `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw`; the World is read with `f.readWorld(W)` (const) |
 | `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks) |
 | `event` | `(*State, *Ctx, Event) !void` | Every host event |
 | `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for every plugin whose `start` passed or that has none (so a plugin with only a `deinit` is torn down); after a failed launch, for the plugins that had started |
@@ -135,7 +146,7 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 | `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before, up to 8, and registers it with agent control (the top first); `detach(ctx, &screen)`. The texture table and the screen must outlive their attachment (detach before freeing them) |
 | `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).?.open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
-| `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches. Empty without `-Dagent-control`. Inert headless (`engine.headless`): the registry is made so `register` works and tunables can be read, and nothing attaches (no panel, overrides file, console or agent bridge), so a game needs no headless guard |
+| `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches; `draw` sets `f.top` to the dev overlay (the panel and console, when open). It has no hooks without `-Dagent-control`, so it costs nothing there. The overlay is composed last, over the UI and `above`, wherever the plugin sits in the order, so `engine.defaults` needs no special place for it; a game with its own plugin that also sets `f.top` puts devtools after it. A game that already pushes `dev.frame(hc)` through `f.layer` can keep doing so (it is not drawn twice: `display()` skips `f.top` when `layers` holds the same layer) but should delete that push to get the overlay over its UI screens. Inert headless (`engine.headless`): the registry is made so `register` works and tunables can be read, and nothing attaches (no panel, overrides file, console or agent bridge), so a game needs no headless guard |
 | `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) |
 | `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over everything |
 
@@ -161,9 +172,9 @@ pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExcee
 | `f.above`, `f.over(w)` | World commands over the UI and the layers (the profiler overlay, the failure line) | 4096 |
 | `f.effects` | Frame effects (screen wipes), after the last layer | 4 |
 
-On screen the order is `below`, `layers`, `screens`, `above`; `f.display()` composes it into the `gpu.Frame` the drawer
+On screen the order is `below`, `layers`, `screens`, `above`, then `f.top` (the dev tools overlay, one optional layer; `engine.devtools` sets it); `f.display()` composes it into the `gpu.Frame` the drawer
 takes (always as `layers`, so it carries the paint table, textures and effects), and `f.text` is the shared glyph atlas.
-`f.get(Plugin)` is `ctx.get(Plugin).?`.
+`f.get(Plugin)` is `ctx.get(Plugin).?` (it panics when the plugin was not added, and is a compile error for a plugin without a `State`). `f.readWorld(W)` is the game's World, const.
 
 `f.dt` is the real time in seconds since the previous drawn frame, for UI animation and other presentation work (a game need
 not read `SDL_GetTicksNS`). It equals `ctx.frame_dt`, which the game's and the plugins' `frame` hooks see (a UI tween advances
@@ -176,7 +187,7 @@ from the first frame on, so such a run sees the same value on any machine. Headl
 
 Capacities are the game's: `pub const frame_capacity: engine.FrameCapacity = .{ .world =
 8192, .overlay = 4096, .layers = 16, .screens = 8, .effects = 4 }`. Using `draw` for anything but filling the frame is
-a mistake: the World is const.
+a mistake: the World is const (`world: *const World`, `f.readWorld(W)`).
 
 ## Stepping without a window
 
