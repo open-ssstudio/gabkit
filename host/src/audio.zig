@@ -1166,21 +1166,27 @@ pub const DevMixers = if (dev_enabled) struct {
 
 threadlocal var dev_scope: if (dev_enabled) ?*DevMixers else void = if (dev_enabled) null else {};
 
-/// The first live mixer opened on this thread: the one host capture (`agent/media.zig`) taps. Game thread only.
+/// The mixer host capture (`agent/media.zig`) taps: the one opened while no other was open on this thread. Game thread only.
 threadlocal var primary_mixer: ?*Mixer = null;
-/// Host capture wants every mixer on this thread mixed offline, including one opened later.
+/// Host capture wants the primary mixer mixed offline, including one opened later.
 threadlocal var offline_wanted: bool = false;
 
-/// The mixer host capture taps: the first one opened on this thread that is still open.
+/// The mixer host capture taps: the first one opened on this thread, until it is closed. Closing it does not promote an
+/// older or later open mixer: the next one opened takes its place.
 pub fn primaryMixer() ?*Mixer {
     return primary_mixer;
 }
 
-/// Puts the primary mixer, and any mixer opened while it is on, in or out of offline mode (`Mixer.enterOffline`).
-pub fn requestOffline(on: bool) void {
-    offline_wanted = on;
-    const mixer = primary_mixer orelse return;
-    if (on) mixer.enterOffline() else mixer.leaveOffline();
+/// Puts the primary mixer, or the one that becomes primary while it is on, in or out of offline mode (`Mixer.enterOffline`).
+/// Other mixers stay live and are not captured. On error the request is dropped and nothing is offline.
+pub fn requestOffline(on: bool) !void {
+    if (!on) {
+        offline_wanted = false;
+        if (primary_mixer) |mixer| mixer.leaveOffline();
+        return;
+    }
+    if (primary_mixer) |mixer| try mixer.enterOffline();
+    offline_wanted = true;
 }
 
 pub inline fn setDevMixerScope(mixers: ?*DevMixers) void {
@@ -1225,8 +1231,10 @@ pub const Mixer = struct {
         }
         if (!sdl.SDL_ClearAudioStream(stream)) return error.AudioQueue;
         self.stream = stream;
-        if (primary_mixer == null) primary_mixer = self;
-        if (offline_wanted) self.enterOffline();
+        if (primary_mixer == null) {
+            if (offline_wanted) try self.enterOffline();
+            primary_mixer = self;
+        }
         if (dev_enabled) if (dev_scope) |mixers| {
             self.dev_next = mixers.first;
             self.dev_previous = &mixers.first;
@@ -1748,17 +1756,16 @@ pub const Mixer = struct {
         if (!sdl.SDL_ResumeAudioStreamDevice(self.stream)) return error.AudioResume;
     }
 
-    /// Takes the mixer off the device for a deterministic offline run (host capture): pauses it, waits out a callback
-    /// in flight, and from here on only `renderOffline` mixes, so the output depends on the commands and the frame
-    /// counts alone, not on the audio clock. `pause` and `resume` still record what the game wants. A mixer from
-    /// `initHeadless` has no device and never enters this mode.
-    pub fn enterOffline(self: *Mixer) void {
+    /// Takes the mixer off the device for a deterministic offline run (host capture): pauses it, and from here on only
+    /// `renderOffline` mixes, so the output depends on the commands and the frame counts alone, not on the audio clock.
+    /// `pause` and `resume` still record what the game wants. A mixer from `initHeadless` has no device and never enters
+    /// this mode. On error the mixer stays live.
+    pub fn enterOffline(self: *Mixer) !void {
         if (self.offline) return;
+        // SDL mixes a device's streams under the device lock, which pausing takes too: once the pause returns, no
+        // callback is in flight and none starts while the device is paused.
+        if (!sdl.SDL_PauseAudioStreamDevice(self.stream)) return error.AudioPause;
         self.offline = true;
-        _ = sdl.SDL_PauseAudioStreamDevice(self.stream);
-        // The callback runs under the stream lock; once it is ours, none is in flight and none will start.
-        _ = sdl.SDL_LockAudioStream(self.stream);
-        _ = sdl.SDL_UnlockAudioStream(self.stream);
     }
 
     /// Back to the device: it runs again when the game had resumed it.
@@ -2625,8 +2632,8 @@ test "offline mode keeps the device paused and mixes the same samples on every r
     sdl.SDL_SetMainReady();
     try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE));
     defer sdl.SDL_Quit();
-    requestOffline(true);
-    defer requestOffline(false);
+    try requestOffline(true);
+    defer requestOffline(false) catch {};
     const first = try offlineRun(testing.allocator, true);
     try testing.expectEqual(first, try offlineRun(testing.allocator, false));
     try testing.expect(primaryMixer() == null);
@@ -2637,8 +2644,35 @@ test "offline mode keeps the device paused and mixes the same samples on every r
     var probe: AudioProbe = .{};
     try testing.expect(sdl.SDL_SetAudioPostmixCallback(sdl.SDL_GetAudioStreamDevice(mixer.stream), AudioProbe.postmix, &probe));
     try mixer.@"resume"();
-    requestOffline(false);
+    try requestOffline(false);
     try probe.wait(2);
+}
+
+test "a mixer opened during a capture stays live, and the primary mixer leaves offline mode on stop" {
+    const testing = std.testing;
+    sdl.SDL_SetMainReady();
+    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE));
+    defer sdl.SDL_Quit();
+    const first = try Mixer.init(testing.allocator, .{ .voices = 1, .clips = 1 });
+    defer first.deinit();
+    try first.@"resume"();
+    try requestOffline(true);
+    defer requestOffline(false) catch {};
+    try testing.expect(first.offline);
+    const second = try Mixer.init(testing.allocator, .{ .voices = 1, .clips = 1 });
+    defer second.deinit();
+    try testing.expect(!second.offline and primaryMixer().? == first);
+    var probe: AudioProbe = .{};
+    try testing.expect(sdl.SDL_SetAudioPostmixCallback(sdl.SDL_GetAudioStreamDevice(second.stream), AudioProbe.postmix, &probe));
+    try second.@"resume"();
+    try probe.wait(2);
+    try requestOffline(false);
+    try testing.expect(!first.offline and !second.offline);
+    try testing.expect(sdl.SDL_AudioStreamDevicePaused(second.stream) == false);
+    // A mixer opened after the stop is not offline either.
+    const third = try Mixer.init(testing.allocator, .{ .voices = 1, .clips = 1 });
+    defer third.deinit();
+    try testing.expect(!third.offline);
 }
 
 test "dummy SDL driver plays resampled PCM and allocates no memory during warm playback" {

@@ -56,8 +56,9 @@ fn expectSameCapture(a: std.mem.Allocator, io: std.Io, comptime dir_fmt: []const
     if (!std.mem.eql(u8, wav_one[0..4], "RIFF") or !std.mem.eql(u8, wav_one[8..16], "WAVEfmt ")) return error.NotWav;
     const data_bytes = std.mem.readInt(u32, wav_one[40..44], .little);
     if (data_bytes + 44 != wav_one.len) return error.WavSizeWrong;
-    // Whole samples per frame: 48000 / hz for the rates used here.
-    if (data_bytes != images * (48000 / hz) * 4) {
+    // The samples of frame i are (i+1)*48000/hz - i*48000/hz, so n frames hold n*48000/hz in all, even when hz does not
+    // divide 48000.
+    if (data_bytes != images * 48000 / hz * 4) {
         std.debug.print("capture: {d} images at {d} Hz but {d} audio bytes\n", .{ images, hz, data_bytes });
         return error.WavLengthWrong;
     }
@@ -145,16 +146,24 @@ pub fn main(init: std.process.Init) !void {
     try h.expectExit("capture again", try h.run(&.{ "--gk-script", capture, "--gk-headless", "--gk-out", cap_two }), 0, " images, ");
     const images = try expectSameCapture(a, io, "{s}/clip", cap_one, cap_two, 60);
     if (images < 4) return error.CaptureTooShort;
-    const slow = try std.fmt.allocPrint(a, "{s}/cap-slow", .{out});
-    try h.expectExit("capture at 30 Hz", try h.run(&.{ "--gk-script", capture, "--gk-headless", "--gk-fixed-step", "30", "--gk-out", slow }), 0, " images, ");
-    _ = try expectSameCapture(a, io, "{s}/clip", slow, slow, 30);
-    // `--gk-capture DIR` records the whole run from frame 0, warm-up included.
+    // Other rates, each from two separate runs; 7 Hz does not divide 48000, so frames hold different sample counts.
+    for ([_]u16{ 30, 7 }) |hz| {
+        const hz_text = try std.fmt.allocPrint(a, "{d}", .{hz});
+        const slow_one = try std.fmt.allocPrint(a, "{s}/cap-{d}-one", .{ out, hz });
+        const slow_two = try std.fmt.allocPrint(a, "{s}/cap-{d}-two", .{ out, hz });
+        try h.expectExit("capture at a fixed step", try h.run(&.{ "--gk-script", capture, "--gk-headless", "--gk-fixed-step", hz_text, "--gk-out", slow_one }), 0, " images, ");
+        try h.expectExit("capture at a fixed step again", try h.run(&.{ "--gk-script", capture, "--gk-headless", "--gk-fixed-step", hz_text, "--gk-out", slow_two }), 0, " images, ");
+        _ = try expectSameCapture(a, io, "{s}/clip", slow_one, slow_two, hz);
+    }
+    // `--gk-capture DIR` records the whole run from frame 0, warm-up included. The directory is under `--gk-out`, so the
+    // script's own shots stay out of the source tree.
     const flag_one = try std.fmt.allocPrint(a, "{s}/flag-one", .{out});
     const flag_two = try std.fmt.allocPrint(a, "{s}/flag-two", .{out});
-    try h.expectExit("capture flag", try h.run(&.{ "--gk-script", smoke, "--gk-headless", "--gk-capture", flag_one }), 0, " images, ");
-    try h.expectExit("capture flag again", try h.run(&.{ "--gk-script", smoke, "--gk-headless", "--gk-capture", flag_two }), 0, " images, ");
-    const flag_images = try expectSameCapture(a, io, "{s}", flag_one, flag_two, 60);
+    try h.expectExit("capture flag", try h.run(&.{ "--gk-script", smoke, "--gk-headless", "--gk-out", flag_one, "--gk-capture", "rec" }), 0, " images, ");
+    try h.expectExit("capture flag again", try h.run(&.{ "--gk-script", smoke, "--gk-headless", "--gk-out", flag_two, "--gk-capture", "rec" }), 0, " images, ");
+    const flag_images = try expectSameCapture(a, io, "{s}/rec", flag_one, flag_two, 60);
     if (flag_images < 10) return error.CaptureTooShort;
+    try h.expectExit("capture into a path that cannot be a directory", try h.run(&.{ "--gk-script", smoke, "--gk-headless", "--gk-capture", "/dev/null/rec" }), 2, "--gk-capture /dev/null/rec");
     try h.expectExit("capture needs a direction", try h.run(&.{ "--gk-script", try h.data("fail_capture.zon"), "--gk-headless" }), 2, "media_stop without a running capture");
 
     try h.expectExit("expect failure", try h.run(&.{ "--gk-script", try h.data("fail_expect.zon"), "--gk-headless" }), 2, "step 2 (expect): text of \"Counter\" is \"0\", expected \"9\"");

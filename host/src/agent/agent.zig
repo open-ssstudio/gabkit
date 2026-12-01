@@ -187,6 +187,8 @@ pub const Agent = struct {
     shot_pending: bool = false,
     /// Video and audio capture (media.zig); idle unless a `media_start` step or `--gk-capture` began it.
     media: media.Media = .{},
+    /// The running capture was started by a script's `media_start`, so the script's end stops it.
+    media_from_script: bool = false,
     /// This agent started the profiler capture and must release it on failure or cancellation.
     capture: ?profiler.CaptureHandle = null,
     capture_waiting: bool = false,
@@ -219,7 +221,13 @@ pub const Agent = struct {
         if (f.script) |path| try a.loadScript(path);
         // A recording is in frames, so the game must run on frame time for it to replay the same.
         if ((a.has_script or f.record != null or f.capture != null) and a.fixed_hz == null) a.fixed_hz = fixed_step orelse hz;
-        if (a.fixed_hz) |fixed| a.hz = fixed;
+        if (a.fixed_hz) |fixed| {
+            if (fixed == 0) {
+                a.complain("gk: the fixed step must be at least 1 Hz\n", .{});
+                return error.InvalidScript;
+            }
+            a.hz = fixed;
+        }
         if (f.record) |path| {
             a.recorder = record.Recorder.init(a.gpa);
             a.record_path = path;
@@ -244,7 +252,7 @@ pub const Agent = struct {
     }
 
     pub fn deinit(a: *Agent) void {
-        a.stopMedia();
+        a.stopMedia() catch |failure| std.debug.print("gk: capture failed to finish: {s}\n", .{@errorName(failure)});
         a.cancelOwnedCapture();
         if (live_on) if (a.control) |c| c.deinit(a);
         if (a.arena) |*arena| arena.deinit();
@@ -315,6 +323,8 @@ pub const Agent = struct {
 
     /// The live script is over: the executor is free for commands again.
     pub fn endScript(a: *Agent) void {
+        // A capture the script left running would outlive it: the game stays silent and writes an image every frame.
+        if (a.media_from_script) a.endMedia();
         a.cancelOwnedCapture();
         a.has_script = false;
         a.script_live = false;
@@ -557,10 +567,7 @@ pub const Agent = struct {
             a.shot_pending = false;
             a.fail("the game did not capture the frame; call host.agent.captureFrame from frame()", .{});
         }
-        a.media.endFrame() catch |failure| {
-            _ = a.media.stop();
-            a.fail("media capture failed: {s}", .{@errorName(failure)});
-        };
+        a.media.endFrame() catch |failure| a.mediaFailed(failure);
         a.frame +%= 1;
         if (live_on) {
             if (a.control) |c| {
@@ -738,11 +745,7 @@ pub const Agent = struct {
                 return a.done();
             },
             .shot => |path| {
-                const joined = if (std.fs.path.isAbsolute(path) or std.mem.eql(u8, a.out_dir, "."))
-                    std.fmt.bufPrint(&a.shot_buf, "{s}", .{path})
-                else
-                    std.fmt.bufPrint(&a.shot_buf, "{s}/{s}", .{ a.out_dir, path });
-                const written = joined catch {
+                const written = a.outPath(a.shot_buf[0..a.shot_buf.len], path) orelse {
                     a.fail("the shot path is too long", .{});
                     return false;
                 };
@@ -765,9 +768,10 @@ pub const Agent = struct {
                     return false;
                 };
                 a.media.start(a.gpa, a.hz, dir, .{ .dir = dir, .every = m.every, .video = m.video, .audio = m.audio }) catch |failure| {
-                    a.fail("media_start failed: {s}", .{@errorName(failure)});
+                    a.fail("media_start failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
                     return false;
                 };
+                a.media_from_script = true;
                 return a.done();
             },
             .media_stop => {
@@ -775,7 +779,10 @@ pub const Agent = struct {
                     a.fail("media_stop without a running capture", .{});
                     return false;
                 }
-                a.stopMedia();
+                a.stopMedia() catch |failure| {
+                    a.fail("media_stop failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+                    return false;
+                };
                 return a.done();
             },
             .capture => |request| {
@@ -862,11 +869,36 @@ pub const Agent = struct {
         return std.fmt.bufPrint(buf, "{s}/{s}", .{ a.out_dir, path }) catch null;
     }
 
-    /// Ends a running capture and says what it wrote.
-    fn stopMedia(a: *Agent) void {
+    /// Ends a running capture and says what it wrote. The files are closed even on error.
+    fn stopMedia(a: *Agent) !void {
+        a.media_from_script = false;
         const dir = a.media.dir[0..a.media.dir_len];
-        const summary = a.media.stop() orelse return;
+        const summary = (try a.media.stop()) orelse return;
         std.debug.print("capture {s}: {d} images, {d} audio frames\n", .{ dir, summary.images, summary.audio_frames });
+    }
+
+    /// Ends the capture at the end of the run (the host calls it before reading `exitCode`): a capture that cannot be
+    /// finished fails the run.
+    pub fn endMedia(a: *Agent) void {
+        a.stopMedia() catch |failure| a.captureFailed("capture failed to finish: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+    }
+
+    /// A capture failure no script step owns (`--gk-capture`, or the end of the run): it fails the run and stops it
+    /// unless live control keeps the game up. A live script's run is not failed by it.
+    fn captureFailed(a: *Agent, comptime fmt: []const u8, args: anytype) void {
+        std.debug.print("gk: " ++ fmt ++ "\n", args);
+        if (!a.script_live) a.exit_failed = true;
+        if (!a.listening()) a.stop_requested = true;
+    }
+
+    /// A frame's capture failed: the capture is over. A running script fails at its current step; with no script the
+    /// failure is the capture's own, not a live command's.
+    fn mediaFailed(a: *Agent, failure: anyerror) void {
+        _ = a.media.stop() catch {};
+        a.media_from_script = false;
+        if (a.has_script and a.status == .running) {
+            a.fail("media capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+        } else a.captureFailed("capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
     }
 
     fn done(a: *Agent) bool {
@@ -1198,10 +1230,7 @@ pub const Agent = struct {
 /// the zero-allocation rule exempts; the flag is the only per-frame cost.
 pub fn captureFrame(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.Frame) void {
     const a = &ctx.agent;
-    if (a.media.active) a.media.drawnFrame(ctx, drawer, frame) catch |failure| {
-        _ = a.media.stop();
-        a.fail("media capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
-    };
+    if (a.media.active) a.media.drawnFrame(ctx, drawer, frame) catch |failure| a.mediaFailed(failure);
     if (!a.shot_pending) return;
     a.shot_pending = false;
     const path = a.shot_buf[0..a.shot_len :0];
@@ -1218,10 +1247,7 @@ fn writeShot(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.F
     }
     var target = try host.gpu.Offscreen.init(ctx.device, @intFromFloat(ctx.metrics.pixels[0]), @intFromFloat(ctx.metrics.pixels[1]));
     defer target.deinit();
-    var again = frame;
-    // The present that came first already uploaded this frame's glyphs.
-    if (again.text) |*text| text.uploads = &.{};
-    _ = try drawer.render(target, again);
+    try media.renderAgain(drawer, target, frame);
     try target.writePng(std.heap.c_allocator, path);
 }
 

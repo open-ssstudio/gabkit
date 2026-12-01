@@ -15,7 +15,8 @@
   `--gk-fixed-step` still overrides it.
 - Host video and audio capture: `media_start` / `media_stop` script steps and `--gk-capture DIR` write every drawn frame
   as `frame_NNNNNN.png` and the mixer's output (mixed offline at the fixed step) as `audio.wav`, byte-identical for the
-  same seed. `audio.primaryMixer()`, `audio.requestOffline`, `Mixer.enterOffline` and `leaveOffline` back it.
+  same seed. `audio.primaryMixer()`, `audio.requestOffline`, `Mixer.enterOffline` and `leaveOffline` back it; only the
+  primary mixer is captured, and a capture a live `gk-ctl run` script started ends with the script.
 - `gk-ctl key` takes `f1` to `f24`, `up`, `down`, `pageup`, `pagedown`, `insert`, `tab` and `space` (sent as raw keys).
 
 ## 0.1.0 (2026-12-01)

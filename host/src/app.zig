@@ -1175,6 +1175,8 @@ pub fn Callbacks(comptime Game: type) type {
                 }
                 if (devtools.enabled) ctx.dev_mixers.detachAll();
                 ctx.agent.finishRecording();
+                // A capture that fails to finish (a full disk) fails the run, so it ends before the exit code is read.
+                ctx.agent.endMedia();
                 script_exit = ctx.agent.exitCode();
                 const scripted = ctx.agent.has_script and !ctx.agent.script_live;
                 const writer_stalled = host.profiler.enabled and ctx.agent.captureWriterStalled();

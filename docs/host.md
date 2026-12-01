@@ -470,13 +470,14 @@ ffmpeg -framerate 60 -i artifacts/clips/battle/frame_%06d.png -i artifacts/clips
 **Determinism.** The files depend on the script, the seed, the game and the build, never on the wall clock: two runs give
 byte-identical PNGs (on lavapipe, as for shots) and a byte-identical WAV (`zig build test-agent` checks both for the
 example). The audio is mixed offline: from `media_start` the host takes the game's mixer (the first one opened on the
-thread, `audio.primaryMixer()`) off its device, so the audio thread does not run and the game's `resume` is deferred to
+thread while no other was open, `audio.primaryMixer()`) off its device, so the audio thread does not run and the game's `resume` is deferred to
 the end of the capture. At the end of each frame the host mixes exactly `48000 / hz` samples with `Mixer.renderOffline` (a
 whole number for each frame: `(i + 1) * 48000 / hz - i * 48000 / hz`, so the WAV is `frames * 48000 / hz` samples long
 at any step rate), applying the commands the game queued in that frame. A sound the game started in a frame is audible
 from that frame's samples. Start the capture before the sound begins: audio the device already mixed in real time before
 `media_start` is not deterministic, as always. With no mixer open the WAV is silence of the same length; a mixer opened
-mid-capture is mixed from then on. Only the primary mixer is captured. Each capture frame covers one host frame, whatever
+mid-capture is mixed from then on when it becomes the primary one. Only the primary mixer is captured: any other
+mixer keeps playing on its device in real time and is not in the WAV, nor does the capture pause it, at the start or the end. Each capture frame covers one host frame, whatever
 ticks it ran (a paused or fast game still gets `48000 / hz` samples a frame); a frame the game does not draw writes no image.
 
 **Allocation and throughput.** The audio buffers are allocated at `media_start` and the video buffers (an offscreen
@@ -489,7 +490,17 @@ build takes about 0.35 s a frame at that size, the cost of an unoptimised flate,
 build or at the 540 x 1080 default. The WAV is 192 KB per second of audio. A capture of a script that fails still closes
 its files and keeps what it wrote.
 
+**Failures.** A capture that cannot start (an unwritable directory, no fixed step, a device that will not pause for
+offline mixing) fails `media_start`, or exits 2 for `--gk-capture`. A write that fails mid-run (a full disk) ends the
+capture, and fails the script at its current step with `media capture failed: ...`; with `--gk-capture` and no script
+it prints `gk: capture failed: ...`, stops the run and exits 2. Closing the files can fail too: that fails `media_stop`,
+and a capture still open at the end of the run fails the exit code. The WAV header is patched every 120 frames, so a
+run that crashes mid-capture leaves a WAV that plays up to its last patch (the samples after it are in the file but
+past the size the header states).
+
 Live control (`gk-ctl run`) accepts the same steps when the game runs under a fixed step; without one `media_start` fails.
+A capture a live script started ends with that script (finished, failed or cancelled), so the game's audio and frame rate
+return to normal; `gk-ctl` has no command to start one outside a script.
 
 ### Recorder
 

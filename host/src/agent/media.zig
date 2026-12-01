@@ -152,6 +152,17 @@ fn toPcm(frames: []const audio.Frame, pcm: []i16) void {
     };
 }
 
+/// Draws `frame` once more into `target`, as a shot or a captured image does after the present.
+pub fn renderAgain(drawer: *host.gpu.Drawer, target: host.gpu.Offscreen, frame: host.gpu.Frame) !void {
+    var again = frame;
+    // The present that came first already uploaded this frame's glyphs.
+    if (again.text) |*text| text.uploads = &.{};
+    _ = try drawer.render(target, again);
+}
+
+/// Host frames between WAV header patches.
+const header_every = 120;
+
 pub const Media = struct {
     active: bool = false,
     video: bool = false,
@@ -181,6 +192,7 @@ pub const Media = struct {
     pub fn start(m: *Media, gpa: Allocator, hz: u16, dir: []const u8, req: Request) !void {
         std.debug.assert(!m.active);
         if (dir.len == 0 or dir.len > max_dir) return error.PathTooLong;
+        if (hz == 0) return error.ZeroRate;
         m.* = .{ .gpa = gpa, .hz = hz, .every = @max(req.every, 1), .video = req.video, .audio = req.audio };
         @memcpy(m.dir[0..dir.len], dir);
         m.dir[dir.len] = 0;
@@ -192,13 +204,16 @@ pub const Media = struct {
             const wav = sdl.SDL_IOFromFile(joined.ptr, "wb") orelse return error.WavOpen;
             errdefer _ = sdl.SDL_CloseIO(wav);
             const per_frame = samplesInFrame(0, hz) + 1;
-            m.mix = try gpa.alloc(audio.Frame, per_frame);
-            errdefer gpa.free(m.mix);
-            m.pcm = try gpa.alloc(i16, per_frame * 2);
+            const mix = try gpa.alloc(audio.Frame, per_frame);
+            errdefer gpa.free(mix);
+            const pcm = try gpa.alloc(i16, per_frame * 2);
+            errdefer gpa.free(pcm);
             const header = wavHeader(0);
             if (sdl.SDL_WriteIO(wav, &header, header.len) != header.len) return error.WavWrite;
+            try audio.requestOffline(true);
+            m.mix = mix;
+            m.pcm = pcm;
             m.wav = wav;
-            audio.requestOffline(true);
         }
         m.active = true;
     }
@@ -213,10 +228,7 @@ pub const Media = struct {
         const h: u32 = @intFromFloat(ctx.metrics.pixels[1]);
         try m.ensureVideo(ctx, w, h);
         var target = &m.target.?;
-        var again = frame;
-        // The present that came first already uploaded this frame's glyphs.
-        if (again.text) |*text| text.uploads = &.{};
-        _ = try drawer.render(target.*, again);
+        try renderAgain(drawer, target.*, frame);
         try target.readRgba(m.pixels);
         const png = try m.encoder.?.encode(m.pixels);
         var path: [max_dir + 32:0]u8 = undefined;
@@ -255,6 +267,9 @@ pub const Media = struct {
         const index = m.ended;
         m.ended += 1;
         if (!m.audio) return;
+        // The WAV header is patched now and then, so a run that dies mid-capture leaves a file that plays up to the
+        // last patch rather than one that claims no data.
+        if (index != 0 and index % header_every == 0) try m.patchHeader();
         const n = samplesInFrame(index, m.hz);
         const out = m.mix[0..n];
         if (audio.primaryMixer()) |mixer| mixer.renderOffline(out) else @memset(out, .{ 0, 0 });
@@ -264,21 +279,33 @@ pub const Media = struct {
         m.audio_frames += n;
     }
 
-    /// Ends the capture and closes the files; the audio goes back to the device. Safe to call when idle.
-    pub fn stop(m: *Media) ?Summary {
+    /// Rewrites the WAV header for the audio written so far and returns to the end of the file.
+    fn patchHeader(m: *Media) !void {
+        const wav = m.wav.?;
+        const bytes: u32 = @intCast(@min(m.audio_frames * 4, std.math.maxInt(u32) - 36));
+        const header = wavHeader(bytes);
+        if (sdl.SDL_SeekIO(wav, 0, sdl.SDL_IO_SEEK_SET) < 0) return error.WavSeek;
+        if (sdl.SDL_WriteIO(wav, &header, header.len) != header.len) return error.WavWrite;
+        if (sdl.SDL_SeekIO(wav, 0, sdl.SDL_IO_SEEK_END) < 0) return error.WavSeek;
+    }
+
+    /// Ends the capture and closes the files; the audio goes back to the device. Safe to call when idle (null).
+    /// Everything is released even when it fails; the error is the first that happened (a full disk shows here).
+    pub fn stop(m: *Media) !?Summary {
         if (!m.active) return null;
         m.active = false;
+        var failed: ?anyerror = null;
         if (m.wav) |wav| {
-            const bytes: u32 = @intCast(@min(m.audio_frames * 4, std.math.maxInt(u32) - 36));
-            const header = wavHeader(bytes);
-            if (sdl.SDL_SeekIO(wav, 0, sdl.SDL_IO_SEEK_SET) == 0) _ = sdl.SDL_WriteIO(wav, &header, header.len);
-            _ = sdl.SDL_CloseIO(wav);
+            m.patchHeader() catch |failure| {
+                failed = failure;
+            };
+            if (!sdl.SDL_CloseIO(wav) and failed == null) failed = error.WavClose;
             m.wav = null;
             m.gpa.free(m.mix);
             m.gpa.free(m.pcm);
             m.mix = &.{};
             m.pcm = &.{};
-            audio.requestOffline(false);
+            audio.requestOffline(false) catch {};
         }
         if (m.target) |t| t.deinit();
         m.target = null;
@@ -286,6 +313,7 @@ pub const Media = struct {
         m.encoder = null;
         m.gpa.free(m.pixels);
         m.pixels = &.{};
+        if (failed) |failure| return failure;
         return .{ .images = m.images, .audio_frames = m.audio_frames };
     }
 };
