@@ -4438,18 +4438,24 @@ pub const State = struct {
     }
 
     fn casterTest(cull: CullKind, b: *const CasterBound) ?f32 {
-        switch (cull) {
-            .cascade => |c| {
-                if (c.cullSphere(b.center, b.radius)) return null;
-                const r = c.cullBox(b.box);
-                if (r.outside or r.t_lo > c.t_max) return null;
-                return r.t_lo;
-            },
-            .frustum => |f| {
-                if (f.cullSphere(.{ .center = b.center, .radius = b.radius }) == .outside or f.cullAabb(b.box) == .outside) return null;
-                return 0;
-            },
+        return switch (cull) {
+            .cascade => casterTestAs(true, cull, b),
+            .frustum => casterTestAs(false, cull, b),
+        };
+    }
+
+    /// `casterTest` for a view kind known at compile time: no switch per instance.
+    inline fn casterTestAs(comptime cascade: bool, cull: CullKind, b: *const CasterBound) ?f32 {
+        if (cascade) {
+            const c = cull.cascade;
+            if (c.cullSphere(b.center, b.radius)) return null;
+            const r = c.cullBox(b.box);
+            if (r.outside or r.t_lo > c.t_max) return null;
+            return r.t_lo;
         }
+        const f = &cull.frustum;
+        if (f.cullSphere(.{ .center = b.center, .radius = b.radius }) == .outside or f.cullAabb(b.box) == .outside) return null;
+        return 0;
     }
 
     /// The group of `g`'s (kind, mesh, primitive, aux) in this view, appended on its first sight. A hash index keeps it O(1)
@@ -4515,10 +4521,15 @@ pub const State = struct {
     /// `subset`: only those instances are tested (a local light's reach, ascending, so the draws come out as for all of them);
     /// null tests all of them.
     fn addShadowView(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, occluders_only: bool, subset: ?CasterSubset) !ShadowViewOut {
-        return if (subset) |sub| s.addShadowViewOf(scene, cull, prim_bound, occluders_only, true, sub) else s.addShadowViewOf(scene, cull, prim_bound, occluders_only, false, undefined);
+        if (subset) |sub| return s.addShadowViewOf(scene, cull, prim_bound, occluders_only, false, true, sub);
+        return switch (cull) {
+            .cascade => s.addShadowViewOf(scene, cull, prim_bound, occluders_only, true, false, undefined),
+            .frustum => s.addShadowViewOf(scene, cull, prim_bound, occluders_only, false, false, undefined),
+        };
     }
 
-    fn addShadowViewOf(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, occluders_only: bool, comptime filtered: bool, subset: CasterSubset) !ShadowViewOut {
+    fn addShadowViewOf(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, occluders_only: bool, comptime cascade: bool, comptime filtered: bool, subset: CasterSubset) !ShadowViewOut {
+        std.debug.assert((cull == .cascade) == cascade and !(cascade and filtered));
         std.debug.assert(s.sh_mesh.items.len == scene.instances.len and s.sh_vat.items.len == scene.vat_instances.len);
         s.sh_items.clearRetainingCapacity();
         s.sh_groups.clearRetainingCapacity();
@@ -4531,15 +4542,18 @@ pub const State = struct {
         // The wading clip: a wading caster entirely under the water level casts nothing, so it is left out of the view.
         const clip_height = if (s.clipSupported()) sanitizedClip(scene.clip_height) else null;
         const clip_on = clip_height != null;
-        const mesh_count = if (filtered) subset.mesh.len else scene.instances.len;
+        // The slices, read once before the loops.
+        const mesh_instances = scene.instances;
+        const mesh_bounds = s.sh_mesh.items;
+        const mesh_count = if (filtered) subset.mesh.len else mesh_instances.len;
         for (0..mesh_count) |k| {
             const n: usize = if (filtered) subset.mesh[k] else k;
-            const inst = &scene.instances[n];
-            const b = &s.sh_mesh.items[n];
+            const inst = &mesh_instances[n];
+            const b = &mesh_bounds[n];
             if (!b.ok) continue;
             if (occluders_only and !inst.occluder) continue;
             if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
-            const t = casterTest(cull, b) orelse continue;
+            const t = casterTestAs(cascade, cull, b) orelse continue;
             const rec = s.meshRec(inst.mesh).?;
             const slot: u32 = @intCast(s.slotOf(inst.mesh).?);
             var drew = false;
@@ -4586,14 +4600,16 @@ pub const State = struct {
             s.vat_cache_clip_on == clip_on and s.vat_cached.items.len == scene.vat_instances.len;
         // Every view that draws VAT casters is made inside the `addScene` whose cull filled the cache.
         std.debug.assert(occluders_only or scene.vat_instances.len == 0 or use_cache);
-        const vat_count = if (filtered) subset.vat.len else scene.vat_instances.len;
+        const vat_instances = scene.vat_instances;
+        const vat_bounds = s.sh_vat.items;
+        const vat_count = if (filtered) subset.vat.len else vat_instances.len;
         for (0..vat_count) |k| {
             const n: usize = if (filtered) subset.vat[k] else k;
-            const inst = &scene.vat_instances[n];
-            const b = &s.sh_vat.items[n];
+            const inst = &vat_instances[n];
+            const b = &vat_bounds[n];
             if (!b.ok or occluders_only) continue;
             if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
-            const t = casterTest(cull, b) orelse continue;
+            const t = casterTestAs(cascade, cull, b) orelse continue;
             if (!vat_have or vat_id != inst.vat) {
                 vat_have = true;
                 vat_id = inst.vat;
@@ -4629,7 +4645,7 @@ pub const State = struct {
                 min_t = @min(min_t, t);
             }
         }
-        if (cull == .cascade) {
+        if (cascade) {
             const c = cull.cascade;
             // The map reaches the nearest caster toward the light, a texel past the receivers on both ends.
             c.t_min = @min(c.t_min, min_t) - c.texel;
