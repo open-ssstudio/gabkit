@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Shadow casters per instance (GKIT-56)
+- `Instance3d.cast` and `VatInstance3d.cast` (`gpu.CastMask3d`: one bit per sun cascade and one for point and spot maps;
+  `.all` default, `.none`, `.near_only`, `.sun_only`) choose the shadow maps an instance casts into; a map skips an
+  instance without its bit before any frustum test. The colour pass, the GPU instance record and the occlusion map are
+  unchanged. `Stats.shadow_casters_masked` counts what the masks left out. `crowd-demo --cast all|near|none`.
+- Sun cascades gather their casters from one light-space table per scene (the cascades share a basis): eight casters per
+  test, same caster sets, draws and pixels. At 20k VAT units (night, 3 cascades) the cascade views take 22% fewer
+  instructions and prepare 7.5% fewer with every mask `.all`; the crowd at `.near_only` cuts prepare by 43%
+  (docs/host.md "3D scenes").
+
 ### Returned shots of any real size (GKIT-54)
 - `gk-ctl shot FILE` without `--remote` failed with `reply_too_large` for a PNG over 1 MiB (a 1920x1080 shot is about 2 MiB).
   The host now grows its reply buffer to the shot on the first one returned and when a larger one arrives (rare, dev-only
