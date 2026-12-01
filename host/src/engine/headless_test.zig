@@ -921,3 +921,158 @@ test "engine frame: rewind restores top with the lists" {
     f.rewind(m);
     try testing.expect(f.top == null);
 }
+
+const Fog = struct {
+    density: f32 = 0.5,
+    steps: u8 = 4,
+    pub const tune = .{ .density = .{ .min = 0, .max = 2, .step = 0.01 } };
+};
+
+const TuneGame = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rng: engine.Rng = .{ .s = @splat(1) },
+        fog: Fog = .{},
+        battle: struct { haze: Fog = .{ .density = 1 }, wave: u32 = 0 } = .{},
+        plain: struct { n: u32 = 0 } = .{},
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+};
+
+test "engine headless: a World field whose type declares tune joins the tune registry with no registration" {
+    if (!host.devtools.enabled) return error.SkipZigTest;
+    var h = try engine.headless(TuneGame, testing.allocator, .{});
+    defer h.deinit();
+    try @import("world_agent.zig").registerTunables(@TypeOf(h.loop.*), h.loop);
+    const dev = &h.loop.app.get(@import("defaults.zig").devtools).?.dev;
+    const density = dev.registry.find("fog.density") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(f64, 0), density.min);
+    try testing.expectEqual(@as(f64, 2), density.max);
+    try testing.expect(dev.registry.find("fog.steps") != null);
+    const haze = dev.registry.find("battle.haze.density") orelse return error.TestUnexpectedResult;
+    // The reset value is the type's field default; the World's own initializer is the current value.
+    try testing.expectEqual(@as(f64, 0.5), haze.default.float);
+    try testing.expectEqual(@as(f64, 1), haze.value().float);
+    try testing.expect(dev.registry.find("battle.wave") == null);
+    try testing.expect(dev.registry.find("plain.n") == null);
+    // A staged write reaches the World when the registry applies it.
+    try dev.registry.set("fog.density", .{ .float = 1.5 });
+    _ = dev.registry.apply();
+    try testing.expectEqual(@as(f32, 1.5), h.loop.core.world.fog.density);
+}
+
+const ActFlags = packed struct(u8) {
+    burning: bool = false,
+    frozen: bool = false,
+    _pad: u6 = 0,
+};
+const ActTeam = enum(u8) { cats, dogs };
+const ActUnit = struct { hp: u16 = 10, team: ActTeam = .cats, flags: ActFlags = .{} };
+const ActUnits = @import("gk_world").Table(ActUnit, 8);
+
+const ActGame = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rng: engine.Rng = .{ .s = @splat(1) },
+        units: ActUnits = .{},
+        focus: ActUnits.Id = .{},
+        steps: u32 = 0,
+        fog: Fog = .{},
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        if (Probe.fail_at == world.steps) return error.Probe;
+        world.steps += 1;
+    }
+};
+
+fn act(comptime name: []const u8, loop: anytype, args: []const u8, buf: []u8) ![]const u8 {
+    const A = @import("world_agent.zig").Actions(@TypeOf(loop.*));
+    var w: std.Io.Writer = .fixed(buf);
+    try @field(A, name)(loop, args, &w);
+    return w.buffered();
+}
+
+test "engine world actions: JSON strings carry flags, ids and none, for set and for spawn" {
+    var h = try engine.headless(ActGame, testing.allocator, .{});
+    defer h.deinit();
+    const loop = h.loop;
+    var buf: [1024]u8 = undefined;
+    const spawned = try act("spawn", loop, "{\"table\":\"units\",\"row\":{\"hp\":30,\"team\":\"dogs\",\"flags\":\"burning|frozen\"}}", &buf);
+    try testing.expect(std.mem.indexOf(u8, spawned, "\"ok\":true") != null);
+    const id = loop.core.world.units.idAt(0).?;
+    const row = loop.core.world.units.read(id).?;
+    try testing.expect(row.flags.burning and row.flags.frozen);
+    try testing.expectEqual(ActTeam.dogs, row.team);
+    // set with a quoted flag list, then none.
+    try testing.expect(std.mem.indexOf(u8, try act("set", loop, "{\"path\":\"units#0.flags\",\"value\":\"burning\"}", &buf), "\"ok\":true") != null);
+    try testing.expect(!loop.core.world.units.read(id).?.flags.frozen);
+    try testing.expect(std.mem.indexOf(u8, try act("set", loop, "{\"path\":\"units#0.flags\",\"value\":\"none\"}", &buf), "\"ok\":true") != null);
+    try testing.expect(!loop.core.world.units.read(id).?.flags.burning);
+    // An id field takes "index:generation" and "none".
+    try testing.expect(std.mem.indexOf(u8, try act("set", loop, "{\"path\":\"focus\",\"value\":\"0:1\"}", &buf), "\"ok\":true") != null);
+    try testing.expectEqual(id, loop.core.world.focus);
+    try testing.expect(std.mem.indexOf(u8, try act("set", loop, "{\"path\":\"focus\",\"value\":\"none\"}", &buf), "\"ok\":true") != null);
+    try testing.expect(loop.core.world.focus.isNone());
+    // A mask with a padding bit is refused and nothing changes.
+    try testing.expect(std.mem.indexOf(u8, try act("set", loop, "{\"path\":\"units#0.flags\",\"value\":128}", &buf), "\"ok\":false") != null);
+}
+
+test "engine world actions: a held failure refuses set, spawn and despawn with wrong_state" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    const L = Loop(ActGame);
+    const loop = try testing.allocator.create(L);
+    defer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .seed = 3, .hz = 10 });
+    defer loop.teardown();
+    _ = try loop.core.world.units.add(.{});
+    loop.app.pause_on_error = true;
+    Probe.fail_at = 2;
+    defer Probe.fail_at = null;
+    try loop.tickN(5);
+    try testing.expect(loop.app.failure != null);
+    var buf: [1024]u8 = undefined;
+    inline for (.{
+        .{ "set", "{\"path\":\"units#0.hp\",\"value\":5}" },
+        .{ "spawn", "{\"table\":\"units\",\"row\":{}}" },
+        .{ "despawn", "{\"path\":\"units#0\"}" },
+    }) |c| {
+        const reply = try act(c[0], loop, c[1], &buf);
+        try testing.expect(std.mem.indexOf(u8, reply, "wrong_state") != null);
+    }
+    try testing.expectEqual(@as(u16, 10), loop.core.world.units.read(loop.core.world.units.idAt(0).?).?.hp);
+    try testing.expectEqual(@as(u32, 1), loop.core.world.units.count());
+    // The reads stay available while held.
+    try testing.expect(std.mem.indexOf(u8, try act("get", loop, "{\"path\":\"units#0.hp\"}", &buf), "\"value\":10") != null);
+    // The console's source refuses too.
+    const A = @import("world_agent.zig").Actions(L);
+    var d: gk_world_path.Diag = .{};
+    try testing.expectError(error.BadValue, A.srcSet(loop, "units#0.hp", "5", &d));
+    try testing.expect(std.mem.indexOf(u8, d.text(), "held") != null);
+    loop.app.resumeRun();
+    Probe.fail_at = null;
+    try testing.expect(std.mem.indexOf(u8, try act("set", loop, "{\"path\":\"units#0.hp\",\"value\":5}", &buf), "\"ok\":true") != null);
+}
+
+test "engine headless: tune by type leaves a field the game registered by hand alone" {
+    if (!host.devtools.enabled) return error.SkipZigTest;
+    var h = try engine.headless(ActGame, testing.allocator, .{});
+    defer h.deinit();
+    const dev = &h.loop.app.get(@import("defaults.zig").devtools).?.dev;
+    try host.tune.register(dev, "fog", &h.loop.core.world.fog);
+    const before = dev.registry.count;
+    try @import("world_agent.zig").registerTunables(@TypeOf(h.loop.*), h.loop);
+    try testing.expectEqual(before, dev.registry.count);
+    try @import("world_agent.zig").registerTunables(@TypeOf(h.loop.*), h.loop);
+}
+
+const gk_world_path = @import("gk_world").path;
+
+test "a build without development control refuses snapshot load and allows save" {
+    try std.testing.expect(@import("world_agent.zig").snapshotOpAllowed(true, "load"));
+    try std.testing.expect(@import("world_agent.zig").snapshotOpAllowed(true, "save"));
+    try std.testing.expect(@import("world_agent.zig").snapshotOpAllowed(false, "save"));
+    try std.testing.expect(!@import("world_agent.zig").snapshotOpAllowed(false, "load"));
+}

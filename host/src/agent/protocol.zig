@@ -3,6 +3,7 @@
 const std = @import("std");
 const app = @import("../app.zig");
 const script = @import("script.zig");
+const world_path = @import("gk_world").path;
 
 pub const Cmd = enum {
     // The scripted steps
@@ -86,6 +87,12 @@ pub const Request = struct {
     speed: ?f32 = null,
     /// `expect` of a performance budget.
     budget: ?script.Budget = null,
+    /// `wait_until` and `expect` on the World: a path (`battle.wave`), `op` (`>=`, `==`, `lt`, ...; default `==`) and `value`
+    /// (a number, a string for an enum name or text, or a bool; none for a bare boolean path). `query` names a registered World query.
+    world: ?[]const u8 = null,
+    op: ?[]const u8 = null,
+    value: ?std.json.Value = null,
+    query: ?[]const u8 = null,
     /// `push`: the whole file's size (begin), where this chunk starts (chunk), the chunk as base64 (chunk) and the
     /// xxHash3-64 of the whole file as 16 hex digits (end; optional).
     size: ?u64 = null,
@@ -129,14 +136,25 @@ pub fn toStep(cmd: Cmd, r: *const Request) Mapped {
         .wait_frames => .{ .wait_frames = r.frames orelse return bad("wait_frames needs frames") },
         .wait_seconds => .{ .wait_seconds = r.seconds orelse return bad("wait_seconds needs seconds") },
         .wait_until => blk: {
-            var w: script.WaitUntil = .{ .visible = r.visible, .hidden = r.hidden, .exists = r.exists, .text_equals = r.text_equals };
+            var w: script.WaitUntil = .{ .visible = r.visible, .hidden = r.hidden, .exists = r.exists, .text_equals = r.text_equals, .query = r.query };
+            switch (worldCond(r)) {
+                .none => {},
+                .cond => |c| w.world = c,
+                .bad => |message| return bad(message),
+            }
             if (r.timeout_frames) |t| w.timeout_frames = t;
             break :blk .{ .wait_until = w };
         },
         .expect => .{ .expect = blk: {
-            if (@as(u8, @intFromBool(r.visible != null)) + @intFromBool(r.not_visible != null) + @intFromBool(r.exists != null) + @intFromBool(r.text_equals != null) + @intFromBool(r.budget != null) != 1)
-                return bad("set exactly one of visible, not_visible, exists, text_equals, budget");
+            if (@as(u8, @intFromBool(r.visible != null)) + @intFromBool(r.not_visible != null) + @intFromBool(r.exists != null) + @intFromBool(r.text_equals != null) + @intFromBool(r.budget != null) + @intFromBool(r.world != null) + @intFromBool(r.query != null) != 1)
+                return bad("set exactly one of visible, not_visible, exists, text_equals, budget, world, query");
             if (r.budget) |b| break :blk .{ .budget = b };
+            if (r.query) |q| break :blk .{ .query = q };
+            switch (worldCond(r)) {
+                .none => {},
+                .cond => |c| break :blk .{ .world = c },
+                .bad => |message| return bad(message),
+            }
             if (r.visible) |p| break :blk .{ .visible = p };
             if (r.not_visible) |p| break :blk .{ .not_visible = p };
             if (r.exists) |p| break :blk .{ .exists = p };
@@ -149,6 +167,29 @@ pub fn toStep(cmd: Cmd, r: *const Request) Mapped {
     };
     if (script.validate(.{ .steps = &.{step} })) |problem| return bad(problem.message);
     return .{ .step = step };
+}
+
+const WorldResult = union(enum) { none, cond: script.WorldCond, bad: []const u8 };
+
+/// The World condition of a `wait_until` or `expect` request: `none` when it has no `world` path.
+fn worldCond(r: *const Request) WorldResult {
+    const path = r.world orelse return .none;
+    var c: script.WorldCond = .{ .path = path };
+    if (r.op) |text| c.op = world_path.Op.parse(text) orelse return .{ .bad = "op must be one of ==, !=, <, <=, >, >= (or eq, ne, lt, le, gt, ge)" };
+    if (r.value) |v| switch (v) {
+        .integer => |i| c.literal = .{ .kind = .int, .int = i },
+        .float => |f| c.literal = .{ .kind = .float, .float = f },
+        .number_string => |text| switch (world_path.Value.parse(text)) {
+            .int => |i| c.literal = .{ .kind = .int, .int = i },
+            .float => |f| c.literal = .{ .kind = .float, .float = f },
+            else => return .{ .bad = "value is not a number this build can compare" },
+        },
+        .string => |text| c.literal = .{ .kind = .name, .text = text },
+        .bool => |b| c.literal = .{ .kind = .flag, .int = @intFromBool(b) },
+        .null => c.literal = .{ .kind = .name, .text = "null" },
+        else => return .{ .bad = "value must be a number, a string or a bool" },
+    };
+    return .{ .cond = c };
 }
 
 fn bad(message: []const u8) Mapped {

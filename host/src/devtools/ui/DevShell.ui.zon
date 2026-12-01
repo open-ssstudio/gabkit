@@ -47,10 +47,8 @@
             .{ .name = "WinProfiler", .instance = "EkWindow", .overrides = .{ .x = 100, .y = 80, .w = 360, .h = 500, .visible = false }, .children = .{
                 .{ .name = "Profile", .instance = "ProfileView", .mount = "Body", .overrides = .{ .x = 6, .y = 6 } },
             } },
-            .{ .name = "WinWorld", .instance = "EkWindow", .overrides = .{ .x = 140, .y = 120, .w = 320, .h = 220, .visible = false }, .children = .{
-                .{ .name = "Glyph", .size = .{ .w = 32, .h = 32 }, .mount = "Body", .anchor = .top, .pivot = .{ 0.5, 0 }, .offset = .{ 0, 40 }, .sprite = .{ .tex = "icons.png", .region = .{ 80, 48, 16, 16 }, .tint = "faint" } },
-                .{ .name = "Title", .size = .{ .w = .{ .percent = 100 }, .h = 20 }, .mount = "Body", .offset = .{ 0, 80 }, .text = .{ .style = "ui", .str = "World", .halign = .center, .valign = .center, .wrap = .none, .tint = "dim" } },
-                .{ .name = "Note", .size = .{ .w = .{ .percent = 100 }, .h = 16 }, .mount = "Body", .offset = .{ 0, 100 }, .text = .{ .style = "small", .str = "Scene hierarchy and inspector arrive with the world milestone.", .halign = .center, .valign = .center, .wrap = .none, .tint = "faint" } },
+            .{ .name = "WinWorld", .instance = "EkWindow", .overrides = .{ .x = 140, .y = 120, .w = 360, .h = 320, .visible = false }, .children = .{
+                .{ .name = "World", .instance = "WorldView", .mount = "Body", .overrides = .{ .x = 6, .y = 6 } },
             } },
             .{ .name = "WinConsole", .instance = "EkWindow", .overrides = .{ .x = 0, .y = 358, .w = 620, .h = 260 }, .children = .{
                 .{ .name = "Header", .size = .{ .w = .{ .percent = 100 }, .h = 26 }, .mount = "Body", .offset = .{ 0, 0 }, .padding = .{ 6, 0 }, .layout = .{ .row = .{ .gap = 4, .align_cross = .center } }, .children = .{

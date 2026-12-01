@@ -150,8 +150,16 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 | `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).?.open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
 | `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches; `draw` sets `f.top` to the dev overlay (the panel and console, when open). It has no hooks without `-Dagent-control`, so it costs nothing there. The overlay is composed last, over the UI and `above`, wherever the plugin sits in the order, so `engine.defaults` needs no special place for it; a game with its own plugin that also sets `f.top` puts devtools after it. A game that already pushes `dev.frame(hc)` through `f.layer` can keep doing so (it is not drawn twice: `display()` skips `f.top` when `layers` holds the same layer) but should delete that push to get the overlay over its UI screens. Inert headless (`engine.headless`): the registry is made so `register` works and tunables can be read, and nothing attaches (no panel, overrides file, console or agent bridge), so a game needs no headless guard |
-| `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) |
+| `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) next to the game's own commands |
 | `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over the UI, under the dev overlay (`f.top`) |
+
+**The World by path (docs/world.md "Paths").** `Loop.init` (not a plugin, so it does not depend on `engine.agent` being added)
+wires the World to the host: the `world.*` actions of live control and scripts (`gk-ctl world get|find|count|list|hash|snapshot`,
+and the dev-only writes `set|spawn|despawn|snapshot load`), the World conditions of `wait_until` and `expect`, the dev tools'
+World window and console `get`/`set`/`spawn`/`despawn`, and tune by type. `engine.worldQuery(ctx, world, "name", fn)` adds a
+named condition for `wait_until`/`expect`; call it from `start`. A World field whose type declares `pub const tune` joins the
+Tunables window by itself, so a game no longer registers its World fields with `host.tune.register`; a field it did register
+by hand keeps that registration (docs/devtools.md). Without `-Dagent-control` only the read actions and conditions exist.
 
 Render, the text engine and the audio mixer allocate through `host.profiler.CountingAllocator` views tagged `render`,
 `text` and `audio`, so a script's `allocs` budget and `gk-ctl profile` see their growth (steady-state frames allocate

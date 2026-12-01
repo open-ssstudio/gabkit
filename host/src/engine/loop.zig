@@ -300,6 +300,8 @@ pub fn Loop(comptime Game: type) type {
             hc.agent.seed = seed;
             if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
             try self.setup(hc.gpa, hc, args, .{ .seed = seed, .hz = hz, .entropy = entropy });
+            try @import("world_agent.zig").register(Self, self, &hc.agent);
+            try @import("world_agent.zig").registerTunables(Self, self);
         }
 
         /// The fixed step is the core App's (`hz` from `--gk-fixed-step` or `Config.hz`), so the host's `dt` is not used.

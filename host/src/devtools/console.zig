@@ -3,6 +3,7 @@ const std = @import("std");
 const tune = @import("tune.zig");
 const overrides = @import("overrides.zig");
 const log_ring = @import("log.zig");
+const world_source = @import("world_source.zig");
 
 pub const line_bytes = 192;
 const whitespace = " \t\r\n";
@@ -204,6 +205,9 @@ pub const State = struct {
     history: [max_history]Line = @splat(.{}),
     history_count: usize = 0,
     history_position: usize = 0,
+    /// The game's World by path, when the engine installed one: `get` and `set` fall back to it for a path no tunable
+    /// has, and `spawn` and `despawn` work on it (a game command of the same name wins).
+    world: ?world_source.Source = null,
 
     pub fn add(state: *State, cmd: Command) !void {
         if (cmd.name.len == 0 or std.mem.indexOfAny(u8, cmd.name, whitespace) != null) return error.InvalidCommandName;
@@ -292,13 +296,19 @@ pub const State = struct {
         }
         if (std.mem.eql(u8, name, "help")) {
             const requested = (try words.next()) orelse {
-                try writer.writeAll("set PATH VALUE   get PATH   reset PATH   save   help COMMAND");
+                try writer.writeAll(if (state.world != null)
+                    "set/get PATH [VALUE]  spawn TABLE [JSON]  despawn PATH  reset PATH  save  help COMMAND"
+                else
+                    "set PATH VALUE   get PATH   reset PATH   save   help COMMAND");
                 for (state.commands[0..state.command_count]) |cmd| state.logAs(.info, .cmd, cmd.name);
                 return false;
             };
             const cmd = state.find(requested) orelse return error.UnknownCommand;
             try writer.print("{s}: {s}", .{ cmd.name, cmd.doc });
             return false;
+        }
+        if (state.world) |world| {
+            if (std.mem.eql(u8, name, "spawn") or std.mem.eql(u8, name, "despawn")) return state.worldEdit(world, name, &words, writer, null);
         }
         if (!std.mem.eql(u8, name, "reset") and !std.mem.eql(u8, name, "set") and !std.mem.eql(u8, name, "get")) return error.UnknownCommand;
         const path = (try words.next()) orelse return error.MissingPath;
@@ -309,7 +319,10 @@ pub const State = struct {
             try writer.print("Reset {d} changed settings", .{registry.reset(group)});
             return false;
         }
-        const row = registry.find(path) orelse return error.UnknownPath;
+        const row = registry.find(path) orelse {
+            const world = state.world orelse return error.UnknownPath;
+            return state.worldEdit(world, name, &words, writer, path);
+        };
         const clamped = if (std.mem.eql(u8, name, "set")) try overrides.stageText(row, words.rest) else blk: {
             if (try words.next() != null) return error.TooManyArguments;
             break :blk false;
@@ -322,6 +335,46 @@ pub const State = struct {
             while (writer.end != 0 and writer.end < written and writer.buffer[writer.end] & 0xc0 == 0x80) writer.end -= 1;
             writer.writeAll(suffix) catch unreachable;
         };
+        return false;
+    }
+
+    /// `get`, `set`, `spawn` and `despawn` on the World. A failure logs the path error as it is and the command ends. True
+    /// when the World was written, so the game's touch callback runs.
+    fn worldEdit(state: *State, world: world_source.Source, name: []const u8, words: *Words, writer: *std.Io.Writer, known_path: ?[]const u8) !bool {
+        var d: world_source.Diag = .{};
+        const first = known_path orelse (try words.next()) orelse return error.MissingPath;
+        const is = std.mem.eql;
+        if (is(u8, name, "get")) {
+            if (try words.next() != null) return error.TooManyArguments;
+            writer.print("{s} = ", .{first}) catch {};
+            world.get(world.userdata, first, writer, &d) catch |err| {
+                if (err != error.WriteFailed) return state.worldFailed(err, &d);
+                // A long value fills the line: show what fits.
+                writer.end = @min(writer.end, writer.buffer.len - 3);
+                writer.writeAll("...") catch unreachable;
+            };
+            return false;
+        }
+        if (is(u8, name, "set")) {
+            const value = std.mem.trim(u8, words.rest, whitespace);
+            if (value.len == 0) return error.MissingValue;
+            world.set(world.userdata, first, value, &d) catch |err| return state.worldFailed(err, &d);
+            writer.print("{s} = ", .{first}) catch {};
+            world.get(world.userdata, first, writer, &d) catch {};
+            return true;
+        }
+        if (is(u8, name, "spawn")) {
+            world.spawn(world.userdata, first, std.mem.trim(u8, words.rest, whitespace), writer, &d) catch |err| return state.worldFailed(err, &d);
+            return true;
+        }
+        if (try words.next() != null) return error.TooManyArguments;
+        world.despawn(world.userdata, first, &d) catch |err| return state.worldFailed(err, &d);
+        writer.print("Removed {s}", .{first}) catch {};
+        return true;
+    }
+
+    fn worldFailed(state: *State, err: world_source.Error, d: *const world_source.Diag) bool {
+        state.logAs(.@"error", .cmd, if (d.text().len != 0) d.text() else @errorName(err));
         return false;
     }
 
@@ -459,4 +512,35 @@ test "devtools console typed arguments permit only const string references" {
     try std.testing.expect(!argumentUsesSafePointers([]u8));
     try std.testing.expect(!argumentUsesSafePointers([]const u32));
     try std.testing.expect(!argumentUsesSafePointers(struct { name: ?[]u8 }));
+}
+
+test "devtools console reads and writes the World by path when the engine installed one" {
+    const gk_world = @import("gk_world");
+    const Team = enum(u8) { cats, dogs };
+    const Crate = struct { hp: u16 = 10, team: Team = .cats };
+    const World = struct { wave: u32 = 3, crates: gk_world.Table(Crate, 4) = .{} };
+    var w: World = .{};
+    var state: State = .{};
+    state.world = world_source.of(World, &w);
+    var rows: [8]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try state.submit("set wave 7");
+    try state.submit("spawn crates {\"hp\":30,\"team\":\"dogs\"}");
+    try state.submit("get crates#0.team");
+    try state.submit("set crates#0.hp 70000");
+    try state.submit("despawn crates#0");
+    try state.submit("get crates#0.hp");
+    state.drain(&registry, null);
+    try std.testing.expectEqual(@as(u32, 7), w.wave);
+    try std.testing.expectEqual(@as(u32, 0), w.crates.count());
+    // The log keeps each command and its result, newest first.
+    const wanted = [_][]const u8{ "crates#0.team = \"dogs\"", "Removed crates#0", "70000", "wave = 7" };
+    for (wanted) |needle| {
+        var found = false;
+        for (0..24) |i| found = found or std.mem.indexOf(u8, state.recent(i), needle) != null;
+        if (!found) {
+            std.debug.print("missing in the console log: {s}\n", .{needle});
+            return error.TestExpectedEqual;
+        }
+    }
 }

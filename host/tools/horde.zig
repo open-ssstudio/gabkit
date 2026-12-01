@@ -1267,6 +1267,9 @@ const Window = struct {
     pub const config: host.app.Config = .{ .title = "GabKit horde", .width = 450, .height = 900, .profiler_key = sdl.SDLK_F3, .gpa = std.heap.c_allocator };
     demo: Demo = undefined,
     dev: host.devtools.Dev = .{},
+    /// The World window's content in the `--devtools-shots` run: a small World of the demo's own, browsed through the same
+    /// source the engine installs.
+    shot_world: if (host.devtools.enabled) ShotWorld else void = undefined,
     tuning: if (host.devtools.enabled) HordeTuning else void = if (host.devtools.enabled) .{} else {},
     touched: bool = false,
     presses: u32 = 0,
@@ -1283,12 +1286,18 @@ const Window = struct {
             try w.dev.init(ctx.gpa, .{});
             errdefer if (ctx.dev == null) w.dev.deinit();
             try host.tune.register(&w.dev, "horde", &w.tuning);
+            if (window_opts.devtools_shots != null) {
+                w.shot_world = .{};
+                for (0..6) |i| _ = try w.shot_world.crates.add(.{ .hp = @intCast(40 + 9 * i), .team = if (i % 2 == 0) .cat else .dog, .burning = i == 3 });
+                w.dev.commands.world = host.devtools.world_source.of(ShotWorld, &w.shot_world);
+            }
             try w.dev.command("set_enemy_count", setEnemyCount, w, .{ .doc = "Set the number of enemies in the demo.", .example = "gk-ctl call set_enemy_count --json '{\"n\":300}'" });
             if (window_opts.devtools_check) {
                 try w.dev.command("dt1.expect_speed", expectSpeed, w, .{});
                 try w.dev.command("dt1.expect_count", expectCount, w, .{});
                 try w.dev.command("dt1.expect_surface", expectSurface, w, .{});
                 try w.dev.command("dt1.window", windowAction, w, .{});
+                try w.dev.command("dt1.world_go", worldGo, w, .{});
                 try w.dev.command("dt1.expect_open", expectOpen, w, .{});
                 try w.dev.command("dt1.expect_collapsed", expectCollapsed, w, .{});
                 try w.dev.command("dt1.expect_rect", expectRect, w, .{});
@@ -1355,6 +1364,12 @@ const Window = struct {
         } else if (std.mem.eql(u8, action, "expand")) {
             set.setCollapsed(i, false);
         } else return error.UnknownAction;
+    }
+
+    /// Moves the World window to a path (`-` is the root), as a click on a row would.
+    fn worldGo(w: *Window, path: []const u8) !void {
+        const panel = w.dev.panel orelse return error.MissingPanel;
+        panel.world_view.goTo(if (std.mem.eql(u8, path, "-")) "" else path);
     }
 
     fn expectOpen(w: *Window, name: []const u8, on: bool) !void {
@@ -1526,6 +1541,16 @@ const Window = struct {
     pub fn quit(w: *Window, _: *host.app.Context) void {
         w.demo.deinit();
     }
+};
+
+const ShotTeam = enum { cat, dog };
+const ShotCrate = struct { hp: u16 = 10, team: ShotTeam = .cat, burning: bool = false };
+const ShotWorld = struct {
+    wave: u32 = 3,
+    gold: i64 = 1250,
+    speed: f32 = 1.5,
+    boss_alive: bool = true,
+    crates: @import("gk_world").Table(ShotCrate, 5000) = .{},
 };
 
 /// `--devtools-shots WxH`: the shell and the console drawer at one window size, into `artifacts/devui`.

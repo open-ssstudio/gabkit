@@ -97,6 +97,18 @@ const h = world.hash(&w); // u64; ignores capacity and layout
   - `max_type_bytes` (default 1 MiB): the largest type section accepted; past it, `error.BadImage`.
 - Same seed and same ticks give the same hash. Use it in tests, replays and desync checks.
 
+## Paths: read and write a World by text
+
+`gabkit.world.path` addresses a World by field path: `battle.wave`, `units#12.hp`, `units#12@3.flags.burning` (`@3`
+checks the generation), `grid[4].cost`. `get`, `set`, `find`, `spawn`, `despawn`, `count`, `list` take the World, a path
+and a `Diag` that names what went wrong. `set` converts like migration: out of range is an error, never a clamp; enums
+and flag bits by name. `find units where hp < 20 and flags.burning` supports `and`, `< <= == != >= >` and bare bools,
+and returns at most 100 ids. In an engine game the same grammar is live: `gk-ctl world get|set|find|spawn|despawn|count|
+list|snapshot save|load NAME|hash`, script steps `.{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge,
+.value = 3 } } }` and `.{ .expect = .{ .query = "boss_alive" } }` (register it: `try engine.worldQuery(ctx, world,
+"boss_alive", fn)` in `start`), console `get`/`set`/`spawn`/`despawn`, and the World window. Writes land at a frame
+boundary. Full reference: `docs/world.md` "Paths".
+
 ## Headless App
 
 ```zig

@@ -326,6 +326,16 @@ With the engine App, register on the devtools plugin's `Dev` instead (recipe 5).
 Proof: F1 shows `combat.damage_scale`; `gk-ctl set combat.damage_scale 1.5` replies with the staged value;
 `gk-ctl get tune` lists it. With agent control off, every call is a no-op and `frame` returns null.
 
+Tune by type (engine game): give a World field's type `pub const tune = ...` (the declaration `host.tune.register`
+reads) and it appears in the Tunables window at its World path (`battle.haze`) with no registration. Reset uses the type's
+field default.
+
+Drive and check a World from a script or the shell (engine game): `gk-ctl world set battle.wave 3`,
+`gk-ctl wait-until world battle.wave '>=' 3`, `gk-ctl expect query boss_alive` (register the query with
+`engine.worldQuery(ctx, world, "boss_alive", fn)`), or in a script
+`.{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 }, .timeout_frames = 600 } }`. A failure
+reads `battle.wave is 2, expected >= 3`.
+
 ## 7. Add a profiler zone
 
 ```zig
