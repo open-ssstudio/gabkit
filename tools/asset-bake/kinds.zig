@@ -400,7 +400,8 @@ fn bakeUi(c: *Context, s: settings.Ui) Error!cache.Object {
         notes = w.written();
         c.diags.addTextLines(c.asset.path, .warn, notes);
     }
-    return .{ .entries = entries.items, .gens = gens, .notes = notes, .deps = try rootRelativeDeps(c, try cache.decodeDeps(c.a, deps_text)) };
+    const listed = try cache.parseDepfile(c.a, deps_text);
+    return .{ .entries = entries.items, .gens = gens, .notes = notes, .deps = try rootRelativeDeps(c, listed.files), .missing = try rootRelativeDeps(c, listed.missing) };
 }
 
 fn depBlob(c: *Context, name: []const u8) ?[]const u8 {
@@ -455,14 +456,15 @@ fn bakeGlyphAtlas(c: *Context, s: settings.GlyphAtlas) Error!cache.Object {
     const deps_text = cwd.readFileAlloc(c.io, depfile, c.a, .limited(16 << 20)) catch |e| return c.fail("ui-glyph-bake wrote no dependency list: {s}", .{@errorName(e)});
     // The scratch copies of the bundle, catalog and locale blob are keyed by their bytes already; record the real files.
     const tmp_real = cwd.realPathFileAlloc(c.io, tmp_rel, c.a) catch |e| return c.fail("cannot resolve '{s}': {s}", .{ tmp_rel, @errorName(e) });
+    const listed = try cache.parseDepfile(c.a, deps_text);
     var real_deps: std.ArrayList([]const u8) = .empty;
-    for (try cache.decodeDeps(c.a, deps_text)) |file| {
+    for (listed.files) |file| {
         const inside = file.len > tmp_real.len and std.mem.startsWith(u8, file, tmp_real) and file[tmp_real.len] == std.fs.path.sep;
         if (!inside) try real_deps.append(c.a, file);
     }
     const entries = try c.a.alloc(cache.ObjEntry, 1);
     entries[0] = .{ .id = c.asset.id, .kind = .glyph_atlas, .flags = 0, .payload = atlas };
-    return .{ .entries = entries, .notes = messages, .deps = try rootRelativeDeps(c, real_deps.items) };
+    return .{ .entries = entries, .notes = messages, .deps = try rootRelativeDeps(c, real_deps.items), .missing = try rootRelativeDeps(c, listed.missing) };
 }
 
 /// `ui-glyph-bake`'s stderr with each `<code>: ` prefix replaced by the asset path; located lines stay; the rest get the

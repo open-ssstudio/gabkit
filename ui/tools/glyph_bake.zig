@@ -119,7 +119,7 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
     };
 
     var deps: std.ArrayList([]const u8) = .empty;
-    // Inputs probed but absent: recorded in the depfile by absolute path.
+    // Inputs probed but absent: recorded in the depfile by absolute path, marked `?`.
     var missing: std.ArrayList([]const u8) = .empty;
     const uib_bytes = try readInput(a, init.io, uib_path.?, &deps);
     const catalog_path = fonts_path orelse try std.fmt.allocPrint(a, "{s}.fonts.zon", .{uib_path.?});
@@ -212,7 +212,7 @@ fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *
                 try std.fs.path.join(a, &.{ real, std.fs.path.basename(file) })
             else |_|
                 try std.fs.path.resolveAlloc(a, &.{ try cwd.realPathFileAlloc(init.io, ".", a), file });
-            try list.writer.print("{s}\n", .{absolute});
+            try list.writer.print("?{s}\n", .{absolute});
         }
         try cwd.writeFile(init.io, .{ .sub_path = path, .data = list.written() });
     }

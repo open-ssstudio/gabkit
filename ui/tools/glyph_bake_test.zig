@@ -34,8 +34,13 @@ test "a font root without the fonts bakes the bundled copies and records the pro
     var lines = std.mem.tokenizeScalar(u8, @embedFile("c.txt"), '\n');
     var probed = false;
     while (lines.next()) |line| {
-        try t.expect(std.fs.path.isAbsolute(line));
-        probed = probed or std.mem.endsWith(u8, line, "/testdata/NotoSans.ttf.zst");
+        // A probed path the tool did not find is marked `?`; every other line is a file it read.
+        const absent = line[0] == '?';
+        try t.expect(std.fs.path.isAbsolute(if (absent) line[1..] else line));
+        if (std.mem.endsWith(u8, line, "/testdata/NotoSans.ttf.zst")) {
+            try t.expect(absent);
+            probed = true;
+        }
     }
     try t.expect(probed);
 }

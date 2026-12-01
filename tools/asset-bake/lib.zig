@@ -628,7 +628,7 @@ const Runner = struct {
             // bake may have read either version: use the result now, but never store it under a key that names other bytes.
             const edited_files = !std.meta.eql(try r.filesKey(i), r.file_keys[i]);
             const edited_deps = if (deps_before) |before| !std.meta.eql(try r.depsKey(r.base_keys[i], recorded.?), before) else false;
-            const edited_new = usesDeps(asset.kind) and r.newDepTouched(asset, o.deps, recorded orelse &.{}, started);
+            const edited_new = usesDeps(asset.kind) and r.newDepTouched(asset, o.deps, recorded orelse &.{}, o.missing, started);
             if (edited_files or edited_deps or edited_new) {
                 // The result may mix old and new content: using it is fine, but recording it under the new content's key
                 // would serve it as current later.
@@ -655,17 +655,18 @@ const Runner = struct {
     }
 
     /// Files the bake read that the previous record did not list (a bundle's first bake, or a newly referenced texture)
-    /// cannot be compared with a hash from before the bake; for them the file time is the only evidence.
-    fn newDepTouched(r: *Runner, asset: *const project.Asset, deps: []const []const u8, known: []const []const u8, started: Io.Timestamp) bool {
+    /// cannot be compared with a hash from before the bake; for them the file time is the only evidence. One that is
+    /// gone was deleted after the bake read it, unless the tool reported it probed and absent (`missing`).
+    fn newDepTouched(r: *Runner, asset: *const project.Asset, deps: []const []const u8, known: []const []const u8, missing: []const []const u8, started: Io.Timestamp) bool {
         _ = asset;
         const now = Io.Timestamp.now(r.io, .real).nanoseconds;
         for (deps) |f| {
             if (contains(known, f)) continue;
             const dir = if (std.fs.path.isAbsolute(f)) Io.Dir.cwd() else r.root;
-            // A file still absent (a probed font the bake fell back from) was not edited: its later creation changes
-            // the dependency key instead.
+            // A file the tool probed and found absent, still absent, was not edited: its later creation changes the
+            // dependency key instead.
             const stat = dir.statFile(r.io, f, .{}) catch |e| switch (e) {
-                error.FileNotFound => continue,
+                error.FileNotFound => if (contains(missing, f)) continue else return true,
                 else => return true,
             };
             if (mtimeInBakeWindow(stat.mtime.nanoseconds, started.nanoseconds, now)) return true;
