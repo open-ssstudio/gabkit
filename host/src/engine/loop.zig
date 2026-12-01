@@ -166,6 +166,8 @@ pub fn Loop(comptime Game: type) type {
             if (comptime live_mod.enabled) {
                 self.live = .{ .restore = options.restore };
                 self.pre_world = null;
+                if (hc != null) self.live.attach();
+                self.app.live = self.live.active;
             }
             if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
             errdefer {
@@ -370,7 +372,6 @@ pub fn Loop(comptime Game: type) type {
                     hc.agent.seed = r.seed;
                     self.reportRestore(hc);
                 }
-                self.live.attach();
                 try hc.agent.register("engine.fresh", self, freshCommand);
                 self.live.announce(sdl.SDL_GetTicksNS());
             }

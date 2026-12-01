@@ -57,7 +57,10 @@ pub fn start(world: *World, ctx: *engine.Ctx) !void {
 }
 
 pub fn quit(_: *World, ctx: *engine.Ctx) void {
-    if (usesSaves(ctx)) writeSave(ctx) catch |err| std.log.warn("engine example: save not written: {s}", .{@errorName(err)});
+    if (!usesSaves(ctx)) return;
+    // A held tick failure leaves the World part-way through a tick: keep the last good save instead.
+    if (engine.appOf(ctx).failure != null) return std.log.warn("engine example: save not written: a hook failure is held", .{});
+    writeSave(ctx) catch |err| std.log.warn("engine example: save not written: {s}", .{@errorName(err)});
 }
 
 // -- saves ------------------------------------------------------------------------------------------------------------
@@ -65,10 +68,12 @@ pub fn quit(_: *World, ctx: *engine.Ctx) void {
 const Save = engine.save.WorldModule(World, .{});
 const save_slot = "run";
 
-/// Saves belong to a windowed run nobody drives: scripts, recordings and tests must start from their seed.
+/// Saves belong to a windowed run nobody drives: scripts, recordings, a given `--gk-seed` and tests start from their
+/// seed, and under `zig build dev` the watcher's image or a fresh World (F5, `gk-ctl fresh`) is the start.
 fn usesSaves(ctx: *const engine.Ctx) bool {
     const hc = engine.host(ctx) orelse return false;
-    if (hc.agent.has_script or hc.agent.recording()) return false;
+    if (hc.agent.has_script or hc.agent.recording() or hc.agent_seed != null) return false;
+    if (engine.appOf(ctx).live) return false;
     for (engine.args(ctx)) |arg| if (std.mem.eql(u8, std.mem.span(arg), "--fresh")) return false;
     return true;
 }
@@ -82,6 +87,7 @@ fn openFiles(gpa: std.mem.Allocator) !*engine.io.Runtime {
 }
 
 fn loadSave(ctx: *engine.Ctx) !void {
+    // The document's own allocator; `applyApp` takes the World's from the Ctx.
     const gpa = std.heap.smp_allocator;
     const rt = try openFiles(gpa);
     defer rt.destroy();
