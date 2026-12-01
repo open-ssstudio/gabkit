@@ -69,29 +69,43 @@ pub const Pack = struct {
     }
 };
 
+/// The asset bake's default `.glyphs.pack`: one pack per locale, `{locale}` replaced by its code.
+pub const default_glyph_pack = "glyphs-{locale}";
+
+pub const GlyphError = Error || error{BadPackPattern};
+
 /// A locale's baked glyph atlas (docs/text.md#baked-glyph-atlases): its pack, opened and verified, and the `GKGA` payload
-/// for `Engine.loadGlyphAtlas`. The engine borrows the page pixels from the pack: close it only after
-/// `engine.unloadGlyphAtlas()` and a `takeUploads` that retired the pages (`engine.glyphAtlasBorrows(pack.bytes)` is
-/// false).
+/// for `Engine.loadGlyphAtlas`. The engine borrows the payload from the first `takeUploads` after the load until its
+/// set retires, so the pack outlives the load: `close` refuses while the engine borrows it. `GlyphAtlases` does that
+/// bookkeeping.
 pub const GlyphAtlas = struct {
     pack: Pack,
     bytes: []const u8,
 
-    pub fn close(atlas: *GlyphAtlas) void {
+    /// Frees the pack unless `engine` (a `*gk_ui_text.Engine`) still borrows it, which is from its load until
+    /// `engine.unloadGlyphAtlas(bytes)` and the `takeUploads` that retire the set (at least two, and never while a
+    /// layout drawn from it is alive). Returns whether it closed; when it did not, the atlas is unchanged.
+    pub fn close(atlas: *GlyphAtlas, engine: anytype) bool {
+        if (engine.glyphAtlasBorrows(atlas.pack.bytes)) return false;
         atlas.pack.close();
         atlas.* = undefined;
+        return true;
     }
 };
 
-/// Opens `glyphs-<code>.gkpack` (the asset bake's default `.glyphs.pack`), verifies it and finds the atlas of UI bundle
-/// `ui` for `code` (`glyphAtlasId`). A missing pack is `error.NotFound`: the locale simply rasterizes at runtime.
-pub fn openGlyphAtlas(allocator: std.mem.Allocator, ui: Id, code: []const u8) Error!GlyphAtlas {
-    var name_buf: [128]u8 = undefined;
-    const name = std.fmt.bufPrint(&name_buf, "glyphs-{s}.gkpack", .{code}) catch return error.NotFound;
-    var pack = try Pack.open(allocator, name);
-    errdefer pack.close();
-    try pack.verify();
-    return .{ .pack = pack, .bytes = try pack.payload(gk_assets.glyphAtlasId(ui, code), .glyph_atlas) };
+/// Opens the pack `pack` names (`.glyphs.pack` of the UI folder, `{locale}` replaced by `code`, plus `.gkpack`),
+/// verifies it and finds the atlas of UI bundle `ui` for `code` (`glyphAtlasId`). A missing pack is `error.NotFound`:
+/// the locale simply rasterizes at runtime. A pattern without exactly one `{locale}` is `error.BadPackPattern`.
+pub fn openGlyphAtlas(allocator: std.mem.Allocator, pack: []const u8, ui: Id, code: []const u8) GlyphError!GlyphAtlas {
+    const at = std.mem.indexOf(u8, pack, "{locale}") orelse return error.BadPackPattern;
+    const rest = pack[at + "{locale}".len ..];
+    if (std.mem.indexOf(u8, rest, "{locale}") != null) return error.BadPackPattern;
+    const name = try std.fmt.allocPrint(allocator, "{s}{s}{s}.gkpack", .{ pack[0..at], code, rest });
+    defer allocator.free(name);
+    var opened = try Pack.open(allocator, name);
+    errdefer opened.close();
+    try opened.verify();
+    return .{ .pack = opened, .bytes = try opened.payload(gk_assets.glyphAtlasId(ui, code), .glyph_atlas) };
 }
 
 fn GlyphLoad(comptime EnginePtr: type) type {
@@ -99,14 +113,89 @@ fn GlyphLoad(comptime EnginePtr: type) type {
     return @typeInfo(@typeInfo(@TypeOf(Engine.loadGlyphAtlas)).@"fn".return_type.?).error_union.payload;
 }
 
-/// `openGlyphAtlas`, then `engine.loadGlyphAtlas` (a `*gk_ui_text.Engine`). Call it before switching the UI to the
-/// locale, so the relayout hits baked glyphs. A stale or mismatched atlas still returns the open pack with a load status
-/// other than `.loaded` (the engine rasterizes those glyphs; nothing is wrong, only slower): close it when unused.
-pub fn loadGlyphAtlas(allocator: std.mem.Allocator, engine: anytype, ui: Id, code: []const u8) !struct { atlas: GlyphAtlas, load: GlyphLoad(@TypeOf(engine)) } {
-    var atlas = try openGlyphAtlas(allocator, ui, code);
-    errdefer atlas.close();
+/// `openGlyphAtlas`, then `engine.loadGlyphAtlas` (a `*gk_ui_text.Engine`). A stale or mismatched atlas still returns
+/// the open pack with a load status other than `.loaded` (the engine rasterizes those glyphs; nothing is wrong, only
+/// slower). Either way close the atlas only through `GlyphAtlas.close`; `GlyphAtlases` keeps it for you.
+pub fn loadGlyphAtlas(allocator: std.mem.Allocator, engine: anytype, pack: []const u8, ui: Id, code: []const u8) !struct { atlas: GlyphAtlas, load: GlyphLoad(@TypeOf(engine)) } {
+    var atlas = try openGlyphAtlas(allocator, pack, ui, code);
+    errdefer atlas.pack.close();
     return .{ .atlas = atlas, .load = try engine.loadGlyphAtlas(atlas.bytes) };
 }
+
+/// The glyph atlas packs a text engine borrows: one live atlas per UI bundle, and the packs of replaced atlases until
+/// the engine stops borrowing them. Switching a bundle's locale and the per-frame `collect` allocate nothing past the
+/// pack itself and the lists' growth.
+pub const GlyphAtlases = struct {
+    allocator: std.mem.Allocator,
+    /// `.glyphs.pack` of the UI folders (`default_glyph_pack` unless the import settings changed it).
+    pack: []const u8 = default_glyph_pack,
+    live: std.ArrayList(Live) = .empty,
+    retiring: std.ArrayList(GlyphAtlas) = .empty,
+
+    const Live = struct { ui: Id, atlas: GlyphAtlas };
+
+    /// Load locale `code`'s atlas of bundle `ui` beside the others, then unload the bundle's previous atlas, whose
+    /// pack retires (`collect`). Call it before switching the UI to the locale, so the relayout hits baked glyphs.
+    /// All or nothing: a missing pack is an error and a load status other than `.loaded` is returned as is; either
+    /// way the previous atlas stays live and the new pack is closed.
+    pub fn switchTo(atlases: *GlyphAtlases, engine: anytype, ui: Id, code: []const u8) !GlyphLoad(@TypeOf(engine)) {
+        try atlases.live.ensureUnusedCapacity(atlases.allocator, 1);
+        try atlases.retiring.ensureUnusedCapacity(atlases.allocator, 1);
+        var got = try loadGlyphAtlas(atlases.allocator, engine, atlases.pack, ui, code);
+        if (got.load.status != .loaded) {
+            // An atlas that did not load is not borrowed.
+            const closed = got.atlas.close(engine);
+            std.debug.assert(closed);
+            return got.load;
+        }
+        for (atlases.live.items) |*entry| {
+            if (entry.ui != ui) continue;
+            _ = engine.unloadGlyphAtlas(entry.atlas.bytes);
+            atlases.retiring.appendAssumeCapacity(entry.atlas);
+            entry.atlas = got.atlas;
+            return got.load;
+        }
+        atlases.live.appendAssumeCapacity(.{ .ui = ui, .atlas = got.atlas });
+        return got.load;
+    }
+
+    /// Unload bundle `ui`'s atlas; its pack retires. Returns false when the bundle has none.
+    pub fn unload(atlases: *GlyphAtlases, engine: anytype, ui: Id) !bool {
+        for (atlases.live.items, 0..) |entry, i| {
+            if (entry.ui != ui) continue;
+            try atlases.retiring.ensureUnusedCapacity(atlases.allocator, 1);
+            _ = engine.unloadGlyphAtlas(entry.atlas.bytes);
+            atlases.retiring.appendAssumeCapacity(atlases.live.swapRemove(i).atlas);
+            return true;
+        }
+        return false;
+    }
+
+    /// Close every retiring pack the engine no longer borrows. Call after each `takeUploads`.
+    pub fn collect(atlases: *GlyphAtlases, engine: anytype) void {
+        var i: usize = 0;
+        while (i < atlases.retiring.items.len) {
+            if (atlases.retiring.items[i].close(engine)) {
+                _ = atlases.retiring.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
+    /// The number of packs still open: live and retiring.
+    pub fn openCount(atlases: *const GlyphAtlases) usize {
+        return atlases.live.items.len + atlases.retiring.items.len;
+    }
+
+    /// Free every pack. The engine must no longer borrow any: call it after the engine's `deinit` (which drops every
+    /// set at once), or after `unload` of each bundle and `collect` left nothing retiring.
+    pub fn deinit(atlases: *GlyphAtlases) void {
+        for (atlases.live.items) |*entry| entry.atlas.pack.close();
+        for (atlases.retiring.items) |*atlas| atlas.pack.close();
+        atlases.live.deinit(atlases.allocator);
+        atlases.retiring.deinit(atlases.allocator);
+        atlases.* = undefined;
+    }
+};
 
 /// `loadTexture` from a parsed pack view. With `reloadable` the texture is a token `Drawer.adoptReload` can later
 /// replace (docs/assets.md "Hot reload (A3)").
