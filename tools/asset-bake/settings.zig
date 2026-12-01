@@ -8,7 +8,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const AssetKind = enum { texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw, mesh };
+/// `glyph_atlas` is never scanned: the bake adds one per (UI bundle, locale) when the bundle's `.glyphs` is set.
+pub const AssetKind = enum { texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw, mesh, glyph_atlas };
 
 pub const Astc = enum { none, @"4x4", @"5x5", @"6x6", @"8x8" };
 
@@ -113,6 +114,38 @@ pub const Ui = struct {
     palette: []const u8 = "",
     rich_names: []const u8 = "",
     verify: bool = true,
+    /// Bake a glyph atlas per locale of a `.loc` folder (`ui-glyph-bake`, docs/text.md#baked-glyph-atlases); off while
+    /// `.glyphs.loc` is empty. A layer that sets `.glyphs` replaces the whole struct.
+    glyphs: Glyphs = .{},
+};
+
+pub const Glyphs = struct {
+    /// The `.loc` folder whose locales get an atlas, relative to the asset root; empty: no atlases.
+    loc: []const u8 = "",
+    /// `glyphs.zon` (extra characters, per-table styles) relative to the `.ui` folder; empty: none.
+    config: []const u8 = "",
+    /// Where the font files the font map names live, relative to the `.ui` folder; empty: the `.ui` folder. A name not
+    /// found there resolves against GabKit's bundled fonts.
+    font_root: []const u8 = "",
+    /// The pack of each atlas; `{locale}` becomes the locale code.
+    pack: []const u8 = "glyphs-{locale}",
+    max_pages: u16 = 16,
+    /// Must equal the runtime atlas page size (`Options.atlas.page_size`), or the atlas is ignored at load.
+    page_size: u16 = 1024,
+};
+
+/// A virtual asset: the glyph atlas of one UI bundle for one locale. Every field is set by the scan.
+pub const GlyphAtlas = struct {
+    /// The UI bundle's path and the loc folder's path, from the asset root.
+    ui: []const u8 = "",
+    loc: []const u8 = "",
+    locale: []const u8 = "",
+    /// The bundle's `.rich_names`, relative to its folder.
+    rich_names: []const u8 = "",
+    config: []const u8 = "",
+    font_root: []const u8 = "",
+    max_pages: u16 = 16,
+    page_size: u16 = 1024,
 };
 
 pub fn Of(comptime kind: AssetKind) type {
@@ -128,6 +161,7 @@ pub fn Of(comptime kind: AssetKind) type {
         .ui => Ui,
         .raw => Raw,
         .mesh => Mesh,
+        .glyph_atlas => GlyphAtlas,
     };
 }
 
@@ -227,7 +261,10 @@ pub const Layers = struct {
             @memcpy(joined[l.ignore.len..], d.ignore);
             out.ignore = joined;
         }
-        inline for (@typeInfo(AssetKind).@"enum".field_names) |name| overlay(&@field(out, name), @field(d, name));
+        inline for (@typeInfo(AssetKind).@"enum".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "glyph_atlas")) continue;
+            overlay(&@field(out, name), @field(d, name));
+        }
         return out;
     }
 };
@@ -260,6 +297,7 @@ pub const Effective = union(AssetKind) {
     ui: Ui,
     raw: Raw,
     mesh: Mesh,
+    glyph_atlas: GlyphAtlas,
 
     /// Deterministic text of the settings, for the cache key.
     pub fn canonical(e: Effective, a: Allocator) Allocator.Error![]const u8 {

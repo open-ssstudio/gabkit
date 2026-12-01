@@ -23,6 +23,24 @@
 - `engine.devtools` draws the dev overlay itself, into `Frame.top` (composed last); a game that pushed `dev.frame(hc)`
   through `f.layer` is not drawn twice. Without `-Dagent-control` the plugin has no hooks.
 
+### Baked glyph atlases (GKIT-45)
+- `ui-glyph-bake` rasterizes every glyph a locale's strings and UI literals need, per SDF style, into one `GKGA` blob per
+  locale ([docs/formats/glyph-atlas.md](docs/formats/glyph-atlas.md)); uncovered characters are warnings, overflow is an
+  error.
+- Asset bake: `.glyphs = .{ .loc = ... }` on a `.ui` folder adds one `glyph_atlas` (pack kind 17, id
+  `glyphAtlasId(ui, code)`) per locale in its own pack `glyphs-<code>`; editing one locale rebakes only its atlas.
+  `gk-asset-bake --glyph-bake EXE`, `addAssets(.glyph_bake = ...)`.
+- Text engine: `loadGlyphAtlas`, `unloadGlyphAtlas(bytes)`, `unloadGlyphAtlases`, `glyphAtlasBorrows`,
+  `glyphAtlasLoaded`; several atlases (one per UI bundle) live at once, up to `max_glyph_atlas_sets` live or retiring,
+  a load past that is `.too_many_sets` and changes nothing. Baked pages are reserved GPU pages (uploaded
+  whole once, never evicted, outside the dynamic budget, pixels borrowed zero-copy); glyphs are bit-identical to the
+  runtime raster, and a stale or corrupt blob falls back to it with identical output. `Stats.rasterized` and
+  `Stats.baked_hits`; `fonts.raster_hash`.
+- Host: `host.asset_pack.GlyphAtlases` (`switchTo`, `collect`, `unload`, `deinit(engine)`) keeps each bundle's live
+  atlas, opens each locale pack once for every bundle, and closes a pack once no bundle uses it and the engine stops
+  borrowing it; `openGlyphAtlas` / `loadGlyphAtlas(allocator, engine, pack, ui,
+  code)` and `GlyphAtlas.close(engine)`, which refuses while borrowed.
+
 ### Host capture (GKIT-46)
 - `Config.fixed_step` (`?u16`, Hz): the tick rate a script, recording or capture run forces instead of `hz`;
   `--gk-fixed-step` still overrides it.

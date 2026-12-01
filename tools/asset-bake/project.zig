@@ -243,6 +243,8 @@ const Scanner = struct {
         var common: settings.Partial(settings.Common) = .{};
         var mips_named = false;
         switch (kind) {
+            // Never scanned: the glyph atlases are added after the scan (`addGlyphAtlases`).
+            .glyph_atlas => unreachable,
             inline else => |k| {
                 const K = settings.Of(k);
                 var layered = @field(layers, @tagName(k));
@@ -299,16 +301,99 @@ const Scanner = struct {
                     ok = false;
                 }
             },
-            .ui => |v| inline for (.{ "fonts", "palette", "rich_names" }) |f| {
-                const value = @field(v, f);
-                if (value.len != 0 and !validRelativePath(value)) {
-                    s.diags.err(sidecar_path, "`.{s}` = '{s}' must be a relative path (no leading '/', backslash or ':')", .{ f, value });
-                    ok = false;
+            .ui => |v| {
+                inline for (.{ "fonts", "palette", "rich_names" }) |f| {
+                    const value = @field(v, f);
+                    if (value.len != 0 and !validRelativePath(value)) {
+                        s.diags.err(sidecar_path, "`.{s}` = '{s}' must be a relative path (no leading '/', backslash or ':')", .{ f, value });
+                        ok = false;
+                    }
+                }
+                if (v.glyphs.loc.len != 0) {
+                    const g = v.glyphs;
+                    inline for (.{ "loc", "config", "font_root" }) |f| {
+                        const value = @field(g, f);
+                        if (value.len != 0 and !validRelativePath(value)) {
+                            s.diags.err(sidecar_path, "`.glyphs.{s}` = '{s}' must be a relative path (no leading '/', backslash or ':')", .{ f, value });
+                            ok = false;
+                        }
+                    }
+                    if (std.mem.count(u8, g.pack, "{locale}") != 1) {
+                        s.diags.err(sidecar_path, "`.glyphs.pack` = '{s}' must name `{{locale}}` once (one pack per locale)", .{g.pack});
+                        ok = false;
+                    }
+                    if (g.page_size < 8 or g.page_size > 4096 or g.page_size % 8 != 0 or g.max_pages == 0) {
+                        s.diags.err(sidecar_path, "`.glyphs.page_size` must be a multiple of 8 from 8 to 4096 and `.max_pages` at least 1", .{});
+                        ok = false;
+                    }
                 }
             },
             else => {},
         }
         return ok;
+    }
+
+    /// One virtual `glyph_atlas` asset per locale of each UI bundle whose `.glyphs` is set: the locales `languages.json`
+    /// lists in its loc folder, plus `pseudo` and `length` when that folder's settings bake them. Path
+    /// `<bundle>#glyphs/<code>`, id `glyphAtlasId(bundle, code)`, no input files of its own (the bake keys it by the
+    /// bundle's baked bytes, that locale's baked catalog and the files `ui-glyph-bake` reads). A `languages.json` that does not parse
+    /// adds nothing here; the loc bake reports it.
+    fn addGlyphAtlases(s: *Scanner) !void {
+        const count = s.found.items.len;
+        for (0..count) |i| {
+            const ui = s.found.items[i];
+            if (ui.kind != .ui) continue;
+            const g = ui.settings.ui.glyphs;
+            if (g.loc.len == 0) continue;
+            const sidecar = try std.fmt.allocPrint(s.a, "{s}{s}", .{ ui.path, sidecar_suffix });
+            const loc = for (s.found.items[0..count]) |other| {
+                if (other.kind == .loc and std.mem.eql(u8, other.path, g.loc)) break other;
+            } else {
+                s.diags.err(sidecar, "`.glyphs.loc` = '{s}' is not a `.loc` folder of this asset root (a path from the root)", .{g.loc});
+                continue;
+            };
+            var codes: std.ArrayList([]const u8) = .empty;
+            const json_path = try s.join(loc.path, "languages.json");
+            if (s.root.readFileAlloc(s.io, json_path, s.a, .limited(16 << 20))) |json| {
+                const Wire = struct { locales: []const struct { code: []const u8 } };
+                if (std.json.parseFromSliceLeaky(Wire, s.a, json, .{ .ignore_unknown_fields = true })) |parsed| {
+                    for (parsed.locales) |l| try codes.append(s.a, l.code);
+                } else |_| {}
+            } else |_| {}
+            if (codes.items.len == 0) continue;
+            if (loc.settings.loc.pseudo) try codes.append(s.a, "pseudo");
+            if (loc.settings.loc.length) try codes.append(s.a, "length");
+            for (codes.items) |code| {
+                if (code.len == 0 or code.len > 64 or !validPackName(code)) {
+                    s.diags.err(json_path, "locale code '{s}' cannot name a glyph pack (letters, digits, '_' or '-')", .{code});
+                    continue;
+                }
+                const pack = try std.mem.replaceOwned(u8, s.a, g.pack, "{locale}", code);
+                if (!validPackName(pack)) {
+                    s.diags.err(sidecar, "glyph pack name '{s}' must be letters, digits, '_' or '-'", .{pack});
+                    continue;
+                }
+                try s.found.append(s.a, .{
+                    .path = try std.fmt.allocPrint(s.a, "{s}#glyphs/{s}", .{ ui.path, code }),
+                    .kind = .glyph_atlas,
+                    .is_dir = false,
+                    .name = try identifier(s.a, try std.fmt.allocPrint(s.a, "{s}_glyphs_{s}", .{ ui.name, code })),
+                    .pack = pack,
+                    .id = assets.glyphAtlasId(ui.id, code),
+                    .files = &.{},
+                    .settings = .{ .glyph_atlas = .{
+                        .ui = ui.path,
+                        .loc = loc.path,
+                        .locale = code,
+                        .rich_names = ui.settings.ui.rich_names,
+                        .config = g.config,
+                        .font_root = g.font_root,
+                        .max_pages = g.max_pages,
+                        .page_size = g.page_size,
+                    } },
+                });
+            }
+        }
     }
 
     /// The sheet image a sprite descriptor names (`meta.image`) is read by sprite-bake like the `.image` setting: a plain
@@ -400,6 +485,7 @@ fn matchesAny(name: []const u8, patterns: []const []const u8) bool {
 pub fn scan(a: Allocator, io: Io, root: Io.Dir, diags: *Diags) !Project {
     var s: Scanner = .{ .a = a, .io = io, .root = root, .diags = diags };
     try s.scanDir(root, "", .{}, false);
+    try s.addGlyphAtlases();
     const result = try finishScan(a, diags, s.found.items);
     meshTextureMips(a, io, root, result, diags);
     return .{ .assets = result };

@@ -1017,7 +1017,7 @@ pub const AssetsOptions = struct {
     /// Names this asset root's incremental cache under the build's local cache (`asset-bake/<cache_name>`, wherever
     /// `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` put it). Default: a hash identifying `source` (owning package and path, or the generated-file index). Each `addAssets` call in one build
     /// needs its own (two roots sharing a cache would prune each other's objects). A call that repeats an earlier call's
-    /// cache name with the same `source`, `packs`, `ui_bake` and baker (the same `baker`, or the default baker of the same
+    /// cache name with the same `source`, `packs`, `ui_bake`, `glyph_bake` and baker (the same `baker`, or the default baker of the same
     /// core package with the same options apart from `target` and `optimize`) shares that call's bake, so `addGame`'s
     /// `create_game` can call `addAssets` once per profile; the repeat with different settings is a build error.
     /// A generated `source` (the output of another build step) is identified by its position in this build graph, which
@@ -1027,6 +1027,9 @@ pub const AssetsOptions = struct {
     /// The `ui-bake` executable, needed only when the root holds `*.ui` folders (the gabkit_ui package names it
     /// `ui-bake`).
     ui_bake: ?std.Build.LazyPath = null,
+    /// The `ui-glyph-bake` executable, needed only when a `*.ui` folder sets `.glyphs` (one glyph atlas pack per locale,
+    /// docs/text.md#baked-glyph-atlases).
+    glyph_bake: ?std.Build.LazyPath = null,
     /// Extra imports of the generated module, for generated sources that need them (a UI bundle's bindings import
     /// `gk_ui`).
     imports: []const std.Build.Module.Import = &.{},
@@ -1093,6 +1096,7 @@ const BakeKey = struct {
     source: std.Build.LazyPath,
     packs: []const []const u8,
     ui_bake: ?std.Build.LazyPath,
+    glyph_bake: ?std.Build.LazyPath,
     baker: Baker,
 };
 
@@ -1181,6 +1185,8 @@ fn sameBake(a: BakeKey, b: BakeKey) bool {
     if (!sameLazyPath(a.source, b.source) or !sameBaker(a.baker, b.baker)) return false;
     if ((a.ui_bake == null) != (b.ui_bake == null)) return false;
     if (a.ui_bake) |path| if (!sameLazyPath(path, b.ui_bake.?)) return false;
+    if ((a.glyph_bake == null) != (b.glyph_bake == null)) return false;
+    if (a.glyph_bake) |path| if (!sameLazyPath(path, b.glyph_bake.?)) return false;
     if (a.packs.len != b.packs.len) return false;
     for (a.packs, b.packs) |x, y| if (!std.mem.eql(u8, x, y)) return false;
     return true;
@@ -1192,7 +1198,7 @@ pub fn addAssets(b: *std.Build, dep: *std.Build.Dependency, options: AssetsOptio
 }
 
 fn runAssetBake(b: *std.Build, baker: Baker, anim: *std.Build.Module, loc: *std.Build.Module, options: AssetsOptions) BakedAssets {
-    const key: BakeKey = .{ .source = options.source, .packs = options.packs, .ui_bake = options.ui_bake, .baker = baker };
+    const key: BakeKey = .{ .source = options.source, .packs = options.packs, .ui_bake = options.ui_bake, .glyph_bake = options.glyph_bake, .baker = baker };
     const imports = std.mem.concat(b.allocator, std.Build.Module.Import, &.{
         &.{ .{ .name = "gk_anim", .module = anim }, .{ .name = "gk_loc", .module = loc } },
         options.imports,
@@ -1201,7 +1207,7 @@ fn runAssetBake(b: *std.Build, baker: Baker, anim: *std.Build.Module, loc: *std.
     const taken = bakes.getOrPut(b.allocator, b.dupe(cache_name)) catch @panic("OOM");
     if (taken.found_existing) {
         const bake = taken.value_ptr.*;
-        if (!sameBake(bake.key, key)) std.debug.panic("addAssets: the cache name '{s}' is already used in this build by a call with different settings (source, packs, ui_bake or baker); pass a distinct `.cache_name` to each call", .{cache_name});
+        if (!sameBake(bake.key, key)) std.debug.panic("addAssets: the cache name '{s}' is already used in this build by a call with different settings (source, packs, ui_bake, glyph_bake or baker); pass a distinct `.cache_name` to each call", .{cache_name});
         for (bake.modules.items) |module| {
             if (sameImports(module, imports)) return .{ .directory = bake.directory, .zig_module = module };
         }
@@ -1224,6 +1230,10 @@ fn runAssetBake(b: *std.Build, baker: Baker, anim: *std.Build.Module, loc: *std.
     run.addDirectoryArg2(localCacheDir(b, b.fmt("asset-bake/{s}", .{cache_name})), .{ .make_absolute = true });
     if (options.ui_bake) |exe| {
         run.addArg("--ui-bake");
+        run.addFileArg(exe);
+    }
+    if (options.glyph_bake) |exe| {
+        run.addArg("--glyph-bake");
         run.addFileArg(exe);
     }
     for (options.packs) |name| run.addArgs(&.{ "--pack", name });

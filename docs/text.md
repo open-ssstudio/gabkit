@@ -190,6 +190,63 @@ The allocator packs glyphs on an 8 × 8 texel grid. Padding protects atlas sampl
 
 Hosts upload one channel. Sample coverage directly for bitmap. For SDF, bilinearly sample the distance texture with a midpoint of 128/255. Prepend `#version 330` or `#version 100` to [sdf.fs](../ui/render/shaders/sdf.fs) to match the raylib vertex shader. Supply `spread = 6`, reciprocal atlas dimensions as `atlasTexel`, and an antialiasing half-width near `0.55 × 48 / (canvas size × device scale)`. Outline width, shadow offset and glow width are shader texels. Convert canvas-pixel style defaults using `48 / effective canvas size`. The metrics omit effect padding.
 
+## Baked glyph atlases
+
+A locale's glyphs can be rasterized at bake time instead of on device. `ui-glyph-bake` (in `ui/`) lays out every string
+of a locale catalog (`GKLC`) and every UI literal with each SDF style identity of a baked bundle (`.uib` plus its font
+catalog), adds digits, the locale's number symbols, `+ - − . , % ×` and `glyphs.zon` `.extra` for strings with
+arguments, and writes one `<code>.gkga` per locale ([format](formats/glyph-atlas.md)). Bitmap styles are not baked in
+v1 (a note). A character no font of a style covers is a warning only: it is left out and rasterizes at runtime with the
+OS fallback font. More pages than `--max-pages`, or a glyph larger than a page, is an error.
+
+```
+ui-glyph-bake --uib F.uib --font-root DIR (--loc DIR | --locale-blob CODE=FILE...) -o OUT
+              [--fonts F.uib.fonts.zon] [--rich-names N.zon] [--config glyphs.zon] [--page-size 1024]
+              [--max-pages 16] [--report FILE] [--depfile FILE]
+```
+
+The report lists glyphs per face, pages, fill and bytes per locale. A font name the font root lacks resolves against the
+bundled fonts, with a warning. The depfile lists every file read, one absolute path per line; a probed font path that
+was absent is listed as `?PATH`, so creating that font later rebakes. `glyphs.zon` is `.{ .extra = "KMBT", .tables = .{ .{ .table = "Chat", .styles = .{"body"} } } }`:
+`.tables` narrows the styles a table's strings are laid out with (all SDF styles otherwise). The asset bake runs the tool
+per locale when a `.ui` folder sets `.glyphs` ([assets.md](assets.md#glyph-atlases)).
+
+At runtime, `engine.loadGlyphAtlas(bytes)` registers the atlas as a reserved set (D90): its pages get atlas page ids
+after the dynamic pages, are uploaded whole on the first `takeUploads` after the load, are never evicted and do not count
+against the dynamic budget, so dynamic text keeps all of it. The pixels are borrowed from `bytes` (zero copy, D91): keep
+them alive and unchanged until the set has retired. A baked glyph is found after the dynamic lookup misses, so a frame
+pays one extra hash lookup and nothing else; `Stats.baked_hits` counts the hits and `Stats.rasterized` the runtime
+rasters. Glyphs are bit-identical to what the runtime rasterizer would make, so baked and runtime glyphs mix freely.
+
+Load the styles first. Faces are matched by font content hash against the files the registered styles and the engine's
+default fonts name: the file at the face's recorded path first, the others (a renamed file) only while a face is still
+unresolved, so an atlas of Latin faces never loads a CJK fallback font. The result is a `GlyphAtlasLoad`: `.loaded`, or
+`.stale_raster` (the blob was baked by another raster version), `.page_size_mismatch` (the engine's `atlas.page_size`
+differs), `.corrupt`, `.unsupported_version` or `.too_many_sets` (below), plus the glyph, page and unresolved-face
+counts. Only `OutOfMemory` is an error. Anything not loaded logs one `gk_text` warning, changes nothing (the atlases
+already loaded stay as they were) and leaves those glyphs to the runtime path, with identical output: stale data is
+incomplete, never wrong.
+
+Several atlases can be live at once, one per UI bundle (the bake makes one per bundle and locale); a glyph two of them
+hold is served from the lowest set slot (which one is unspecified), with the same pixels. `unloadGlyphAtlas(bytes)` drops the atlas loaded from
+`bytes` from lookup at once (allocating nothing); `unloadGlyphAtlases()` drops all. An unloaded atlas's pages retire, and
+their ids are free again for pages of the same mode, at the first `takeUploads` with no layout still holding its glyphs
+(a release queued in a frame keeps them through that frame's take, so that is at least two takes after the unload).
+`glyphAtlasBorrows(bytes)` stays true until then; `glyphAtlasLoaded(bytes)` is true while it is live. So a bundle's
+locale switch is: open the new pack, `loadGlyphAtlas`, `unloadGlyphAtlas` the old blob, switch the UI (the relayout hits
+the baked glyphs), and close the old pack once `glyphAtlasBorrows` of it is false. At most `max_glyph_atlas_sets` (16)
+atlases are live or retiring at once; a load past that returns `.too_many_sets`. A layout that is never released (a
+persistent label laid out off the bridge) keeps its atlas retiring, and its slot taken, for as long as it lives.
+
+The host does this bookkeeping with `host.asset_pack.GlyphAtlases`: `switchTo(engine, ui, code)` opens and verifies the
+locale's pack (`.pack`, default `glyphs-{locale}`; opened once and shared by every bundle whose atlas it holds), loads
+the bundle's atlas, and unloads the bundle's previous one, all or nothing; `collect(engine)` after each `takeUploads`
+closes the packs no bundle uses that the engine no longer borrows. `deinit(engine)` unloads its atlases and frees the
+packs: call it before the engine's `deinit` (declare the engine first, so `defer` runs it first), with no `takeUploads`
+after it. The
+lower-level `openGlyphAtlas` / `loadGlyphAtlas` return a `GlyphAtlas` whose `close(engine)` refuses (returns false)
+while the engine borrows it.
+
 ## Fonts and fallback
 
 The [sample ZON catalog](../ui/src/text/bundled/styles.ui.zon) defines an ordered font chain and size for each style. Optional fields include `mode`, `weight` and `width` variation axes, `italic`, `effects` and global HarfBuzz feature strings such as `"-liga"`. File references accept a face `index` for collections. The Gum importer’s `gum:Fonts/X.ttf:52:o0:regular:upright` names resolve lazily against `Options.font_root` and the configured default chain. `gum:Default:…` uses that chain directly. Imported styles can use FreeType synthesis on static regular fonts. Rich emphasis selects real faces first. Synthetic italic and SDF bold use per-quad paint metadata.

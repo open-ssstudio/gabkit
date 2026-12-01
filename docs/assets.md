@@ -55,7 +55,7 @@ kind. Sidecar fields: `.pack`, `.name`, `.kind` plus the kind's own settings.
 | config_table | `.table` (required: a schema name registered with the baker), `.index` auto\|sequential\|ranges\|sorted, `.deps` (stems of tables it references), `.keys` (name of a generated key enum) |
 | config_constants | `.f32` (false) |
 | loc | `.fallback` source\|key, `.missing` warn\|err, `.pseudo`, `.length` |
-| ui | `.fonts`, `.palette`, `.rich_names`, `.verify` (true) |
+| ui | `.fonts`, `.palette`, `.rich_names`, `.verify` (true), `.glyphs` (off; see [Glyph atlases](#glyph-atlases)) |
 | mesh | `.optimize` (true): vertex cache, overdraw and vertex fetch reordering. Vertex-animation texture (a skinned file; [formats/vat.md](formats/vat.md)): `.vat` (false) adds a `vat` pack entry (kind 16, `assets.vatId(mesh id)`) beside the mesh and animation container; `.vat_fps` (30, 1 to 240), `.vat_clips` (names, in order; empty: every non-additive clip), `.vat_once` (clips that are one-shots; the rest loop), `.vat_skin` (0), `.vat_max_size` (4096, 256 to 16384: the texture side limit, a bake over it fails). With `.vat` off the output is unchanged |
 
 The default pack is `main`. Every asset belongs to exactly one pack; a pack is a scope loaded together (a boot pack, a
@@ -64,7 +64,7 @@ level pack).
 ## Running it
 
 ```bash
-zig build asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]...
+zig build asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--glyph-bake EXE] [--pack NAME]...
 ```
 
 `OUT` receives `<pack>.gkpack` per pack, `assets.zig`, `gen/*.zig` and `asset-bake.outputs`. `--check` changes nothing (it
@@ -74,7 +74,8 @@ creates no cache, no scratch files that stay) and exits 0 when running the bake 
 UI scratch space is `<cache>/tmp-check/` (a bake's is `<cache>/tmp/`, cleared under the lock; leftovers of a killed check
 older than a day are cleared too), and each run deletes only the scratch directories it made.
 `--ui-bake` is the `ui-bake` executable of the `ui/` package, needed only when the root has `*.ui` folders (`ui/` and
-the root packages depend on each other, so the bake runs it as a subprocess). `--pack NAME` requires that pack to exist.
+the root packages depend on each other, so the bake runs it as a subprocess). `--glyph-bake` is that package's
+`ui-glyph-bake`, needed only when a `.ui` folder sets `.glyphs`. `--pack NAME` requires that pack to exist.
 
 All bakers report through one diagnostic format, `path[:line:col]: error|warning: message`, sorted by location; the
 output of the third-party bakers' logging is captured into it. A bake with errors writes nothing and leaves the previous
@@ -87,6 +88,7 @@ const assets = gabkit.addAssets(b, gabkit_dep, .{
     .source = b.path("assets"),
     .packs = &.{ "main", "boot" },
     .ui_bake = ui_dep.artifact("ui-bake").getEmittedBin(), // only with *.ui folders; inside addGame's create_game, build it once in build()
+    .glyph_bake = ui_dep.artifact("ui-glyph-bake").getEmittedBin(), // only when a *.ui folder sets .glyphs
     .imports = &.{.{ .name = "gk_ui", .module = gk_ui }},   // what the generated bindings import
 });
 exe.root_module.addImport("assets", assets.zig_module);      // typed ids
@@ -97,7 +99,7 @@ exe.root_module.addAnonymousImport("main.gkpack", .{ .root_source_file = assets.
 `pack(b, name)` and `zig_module`. Its incremental cache lives in the build's local cache, `asset-bake/<cache_name>` (so `--cache-dir` and
 `ZIG_LOCAL_CACHE_DIR` apply, and nothing is written into the source tree). `cache_name` defaults to a hash that identifies `source` (owning package and path, or the generated-file index);
 for a generated source (the output of another build step) that is its index in the build graph, so adding or reordering steps renames the default, starts a cold cache and orphans the old directory: pass `.cache_name` explicitly there. Two `addAssets` calls in one build need different names, because two roots sharing a
-cache would prune each other's objects. A call that repeats an earlier name with the same source, packs, `ui_bake` and baker
+cache would prune each other's objects. A call that repeats an earlier name with the same source, packs, `ui_bake`, `glyph_bake` and baker
 (the same `.baker`, or the default baker of the same core package with the same options apart from `target` and `optimize`)
 shares the earlier bake instead: `host.addGame`'s `create_game` runs once per profile, and both profiles get one bake, each
 with a typed-id module importing its own core. The same name with different settings is a build error. The Zig build cache still skips the whole step when the source did not change.
@@ -146,6 +148,32 @@ File-system failures are reported with the path and the operation (`out/main.gkp
 
 Warnings are stored with each object and replayed when an asset is taken from the cache, except on the no-op fast path.
 Outputs are deterministic: a fresh bake into another folder is byte-identical.
+
+### Glyph atlases
+
+A `.ui` folder whose settings set `.glyphs` gets one baked glyph atlas per locale of a `.loc` folder
+([text.md](text.md#baked-glyph-atlases), [format](formats/glyph-atlas.md)):
+
+```zig
+// menu.ui.import.zon
+.{ .glyphs = .{ .loc = "loc/ui.loc", .config = "glyphs.zon", .page_size = 1024, .max_pages = 16 } }
+```
+
+`.loc` is the `.loc` folder's path from the asset root (required to turn the feature on), `.config` a `glyphs.zon`
+relative to the `.ui` folder, `.font_root` where the font map's files are (relative to the `.ui` folder, default the
+folder itself; a name not found there is looked up in GabKit's bundled fonts), `.pack` the pack name with `{locale}`
+in it (default `glyphs-{locale}`), `.max_pages` (16) and `.page_size` (1024, which must equal the runtime engine's
+`atlas.page_size` or the atlas is ignored at load). A layer that sets `.glyphs` replaces the whole struct.
+
+The bake adds a virtual asset per locale, `<ui path>#glyphs/<code>`, for every locale `languages.json` lists (plus
+`pseudo` and `length` when the loc folder bakes them), each a `glyph_atlas` entry (kind 17) with id
+`gk_assets.glyphAtlasId(ui id, code)` in its own pack. Its key is the glyph baker's content hash, the bundle's baked bytes,
+that locale's baked catalog alone and the files the tool read (font files, `glyphs.zon`, rich names, recorded like a
+UI bundle's dependencies), so editing one Japanese cell rebakes the catalog and the `ja` atlas only. Uncovered
+characters are warnings; overflowing `.max_pages` is an error. The generated module lists the atlases in `entries` (no
+enum: find them with `glyphAtlasId`). At runtime, `host.asset_pack.GlyphAtlases.switchTo(engine, ui_id, code)` opens the locale's
+pack (its `.pack` pattern, default `glyphs-{locale}`) and loads it before the UI switches locale
+([text.md](text.md#baked-glyph-atlases)).
 
 ## Ids and the generated module
 

@@ -73,6 +73,9 @@ pub const Object = struct {
     /// Absolute paths of files the bake read besides the asset's own inputs (a UI bundle's palette, textures...).
     /// Not part of the stored object: the runner records them in `deps/` and folds their contents into the key.
     deps: []const []const u8 = &.{},
+    /// The subset of `deps` the tool probed and found absent (it fell back to something else): a file still absent
+    /// after the bake was not edited during it. Not stored either.
+    missing: []const []const u8 = &.{},
 };
 
 const object_magic = "GKOB".*;
@@ -194,6 +197,26 @@ pub fn decodeDeps(a: Allocator, text: []const u8) Allocator.Error![]const []cons
     return normalizeDeps(a, lines.items);
 }
 
+/// A tool's `--depfile`: one path per line; a line `?PATH` names a file the tool probed and found absent (a font it
+/// replaced with a bundled copy), still a dependency, since its later creation changes the result.
+pub const Depfile = struct { files: []const []const u8, missing: []const []const u8 };
+
+pub fn parseDepfile(a: Allocator, text: []const u8) Allocator.Error!Depfile {
+    var files: std.ArrayList([]const u8) = .empty;
+    var missing: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, "\r");
+        if (t.len == 0) continue;
+        if (t[0] == '?') {
+            if (t.len == 1) continue;
+            try missing.append(a, t[1..]);
+            try files.append(a, t[1..]);
+        } else try files.append(a, t);
+    }
+    return .{ .files = try normalizeDeps(a, files.items), .missing = try normalizeDeps(a, missing.items) };
+}
+
 pub fn normalizeDeps(a: Allocator, files: []const []const u8) Allocator.Error![]const []const u8 {
     const sorted = try a.dupe([]const u8, files);
     std.mem.sort([]const u8, sorted, {}, struct {
@@ -278,6 +301,17 @@ test "object round trip and corruption" {
     const bad = try a.dupe(u8, bytes);
     bad[20] ^= 1;
     try std.testing.expect(try decodeObject(a, bad) == null);
+}
+
+test "a depfile marks probed absent files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const d = try parseDepfile(arena.allocator(), "/b/font.ttf\r\n?/a/gone.ttf\n\n/b/font.ttf\n?\n");
+    try std.testing.expectEqual(@as(usize, 2), d.files.len);
+    try std.testing.expectEqualStrings("/a/gone.ttf", d.files[0]);
+    try std.testing.expectEqualStrings("/b/font.ttf", d.files[1]);
+    try std.testing.expectEqual(@as(usize, 1), d.missing.len);
+    try std.testing.expectEqualStrings("/a/gone.ttf", d.missing[0]);
 }
 
 test "state round trip" {

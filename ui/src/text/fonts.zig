@@ -9,6 +9,33 @@ pub const synthetic_bold = 0.035;
 pub const sdf_px = api.sdf_px;
 pub const sdf_spread = 6;
 pub const max_canvas_size = 16384;
+/// Bump whenever `rasterGlyph` or the atlas placement can produce different pixels for the same key; baked glyph
+/// atlases (`glyph_file.zig`) made before the bump are then stale and rasterize at runtime instead.
+pub const raster_version: u32 = 1;
+/// Matrix of the synthetic slant `openFtFace` applies, in 16.16.
+pub const slant_xy: c.FT_Fixed = 13933;
+
+/// Identity of everything that shapes a rasterized glyph's pixels and placement, stored in baked glyph atlases.
+pub const raster_hash: u64 = blk: {
+    @setEvalBranchQuota(100_000);
+    const fields = [_]u64{
+        raster_version,
+        c.FREETYPE_MAJOR,
+        c.FREETYPE_MINOR,
+        c.FREETYPE_PATCH,
+        sdf_px,
+        sdf_spread,
+        8, // atlas tile edge
+        sdf_spread + 1, // SDF padding
+        1, // bitmap padding
+        @as(u32, @bitCast(@as(f32, synthetic_bold))),
+        slant_xy,
+    };
+    var bytes: [fields.len * 8]u8 = undefined;
+    for (fields, 0..) |field, i| std.mem.writeInt(u64, bytes[i * 8 ..][0..8], field, .little);
+    break :blk std.hash.XxHash3.hash(0, &bytes);
+};
+
 const max_font_bytes = 128 << 20;
 const max_fallback_attempts = 32;
 const max_coverage_entries = 4096;
@@ -85,6 +112,8 @@ const FontData = struct {
     path: []const u8,
     system: bool,
     memory: FontMemory,
+    /// XxHash3 of the decompressed font bytes, computed on first use (`Fonts.contentHash`).
+    content_hash: ?u64 = null,
 
     fn deinit(data: *FontData, a: Allocator, io: Io) void {
         data.memory.deinit(io);
@@ -187,6 +216,11 @@ pub const Face = struct {
     fn deinit(face: Face) void {
         c.hb_font_destroy(face.hb);
         _ = c.FT_Done_Face(face.ft);
+    }
+
+    /// True when the face maps `cp` to a glyph, or `cp` needs none (controls, joiners, selectors).
+    pub fn covers(face: *const Face, cp: u32) bool {
+        return coverageIgnorable(cp) or c.FT_Get_Char_Index(face.ft, cp) != 0;
     }
 
     fn missingCodepoint(face: *const Face, cps: []const u32) ?u32 {
@@ -388,6 +422,26 @@ pub const Fonts = struct {
     /// The read-only bytes of font blob `data`, valid until the engine is destroyed (system fonts: until dropped).
     pub fn blobBytes(fonts: *const Fonts, data: u32) ?[]const u8 {
         return fonts.blobs.items[data].memory.bytes() catch null;
+    }
+
+    /// XxHash3 of blob `data`'s decompressed bytes, hashed once and cached. Null when the blob did not load.
+    pub fn contentHash(fonts: *Fonts, data: u32) ?u64 {
+        const blob = &fonts.blobs.items[data];
+        if (blob.content_hash) |known| return known;
+        const bytes = blob.memory.bytes() catch return null;
+        blob.content_hash = std.hash.XxHash3.hash(0, bytes);
+        return blob.content_hash;
+    }
+
+    /// The blob for a non-system font file, loading it on first use.
+    pub fn fileData(fonts: *Fonts, file: []const u8) api.Error!u32 {
+        return fonts.dataFor(file, false);
+    }
+
+    /// Open (or find) the face `key` names. Used to map a baked glyph atlas's faces to live faces.
+    pub fn openKey(fonts: *Fonts, key: FaceKey) api.Error!FaceId {
+        const spec: Style = .{ .name = "", .fonts = &.{}, .size = 1, .weight = key.weight, .width = key.width, .italic = key.italic };
+        return fonts.openFace(key.data, key.index, spec, key.paint_synthesis);
     }
 
     pub fn warmStyle(fonts: *Fonts, id: api.StyleId, attributed: bool) api.Error!void {
@@ -812,10 +866,10 @@ pub fn openFtFace(lib: c.FT_Library, a: Allocator, key: FaceKey, bytes: []const 
     }
     const real_bold = (key.weight >= 600 and has_weight) or ft.*.style_flags & c.FT_STYLE_FLAG_BOLD != 0;
     const real_italic = has_italic or ft.*.style_flags & c.FT_STYLE_FLAG_ITALIC != 0;
-    const embolden: f32 = if (!key.paint_synthesis and key.weight >= 600 and !real_bold) 0.035 else 0;
+    const embolden: f32 = if (!key.paint_synthesis and key.weight >= 600 and !real_bold) synthetic_bold else 0;
     const slanted = !key.paint_synthesis and key.italic and !real_italic;
     if (slanted) {
-        var matrix: c.FT_Matrix = .{ .xx = 65536, .xy = 13933, .yx = 0, .yy = 65536 };
+        var matrix: c.FT_Matrix = .{ .xx = 65536, .xy = slant_xy, .yx = 0, .yy = 65536 };
         c.FT_Set_Transform(ft, &matrix, null);
     }
     return .{ .ft = ft, .embolden = embolden, .slanted = slanted, .real_bold = real_bold, .real_italic = real_italic };

@@ -37,6 +37,8 @@ pub const Options = struct {
     scene_mesh: ?SceneMesh = null,
     /// The `ui-bake` executable (the gabkit_ui package); needed only when the root holds `*.ui` folders.
     ui_bake: ?[]const u8 = null,
+    /// The `ui-glyph-bake` executable (the gabkit_ui package); needed only when a UI bundle sets `.glyphs`.
+    glyph_bake: ?[]const u8 = null,
     /// Packs that must exist (have at least one asset); a missing one is an error.
     require_packs: []const []const u8 = &.{},
     /// Config table schemas this baker links.
@@ -135,6 +137,7 @@ const Runner = struct {
     key_state: []u8 = &.{},
     objects: []?cache.Object = &.{},
     ui_identity: Key = .{ 0, 0 },
+    glyph_identity: Key = .{ 0, 0 },
     /// Set when an input changed while its bundle was being baked: the outputs of this run are not recorded as current.
     unstable: bool = false,
     baked: u32 = 0,
@@ -268,6 +271,14 @@ const Runner = struct {
             };
             r.ui_identity = h.final();
         }
+        if (r.opts.glyph_bake) |exe| {
+            var h: cache.Hasher = .{};
+            cache.hashFile(r.gpa, r.io, cwd, exe, &h) catch |e| {
+                r.diags.err(exe, "cannot read the glyph baker: {s}", .{@errorName(e)});
+                return .{ .status = .errors, .assets = out.assets };
+            };
+            r.glyph_identity = h.final();
+        }
 
         r.keys = try r.a.alloc(Key, r.list.len);
         r.base_keys = try r.a.alloc(Key, r.list.len);
@@ -382,6 +393,42 @@ const Runner = struct {
         return names.items;
     }
 
+    fn findAsset(r: *Runner, kind: settings.AssetKind, path: []const u8) ?usize {
+        for (r.list, 0..) |asset, i| {
+            if (asset.kind == kind and std.mem.eql(u8, asset.path, path)) return i;
+        }
+        return null;
+    }
+
+    const GlyphInputs = struct { uib: []const u8, fonts: ?[]const u8, gkloc: []const u8 };
+
+    /// The baked bundle and locale catalog a glyph atlas reads; null after a failure, with diagnostics recorded. Bakes
+    /// them (or takes them from the cache) while keying, since the atlas's key holds their bytes.
+    fn glyphInputs(r: *Runner, s: settings.GlyphAtlas) anyerror!?GlyphInputs {
+        const ui_i = r.findAsset(.ui, s.ui).?;
+        const loc_i = r.findAsset(.loc, s.loc).?;
+        _ = try r.keyOf(ui_i);
+        _ = try r.keyOf(loc_i);
+        if (r.diags.errors != 0) return null;
+        const ui = (try r.objectOf(ui_i)) orelse return null;
+        const loc = (try r.objectOf(loc_i)) orelse return null;
+        var out: GlyphInputs = .{ .uib = "", .fonts = null, .gkloc = "" };
+        const fonts_id = assets.subId(r.list[ui_i].id, "fonts");
+        for (ui.entries) |e| {
+            if (e.kind == .ui) out.uib = e.payload;
+            if (e.kind == .ui_fonts and e.id == fonts_id) out.fonts = e.payload;
+        }
+        const blob_id = assets.localeId(r.list[loc_i].id, s.locale);
+        for (loc.entries) |e| {
+            if (e.kind == .loc_blob and e.id == blob_id) out.gkloc = e.payload;
+        }
+        if (out.gkloc.len == 0) {
+            r.diags.err(try std.fmt.allocPrint(r.a, "{s}#glyphs/{s}", .{ s.ui, s.locale }), "{s} baked no catalog for locale '{s}'", .{ s.loc, s.locale });
+            return null;
+        }
+        return out;
+    }
+
     fn findTable(r: *Runner, name: []const u8) ?usize {
         for (r.list, 0..) |asset, i| {
             if (asset.kind == .config_table and std.mem.eql(u8, asset.name, name)) return i;
@@ -433,6 +480,19 @@ const Runner = struct {
                 }
             },
             .ui => h.key(r.ui_identity),
+            .glyph_atlas => |s| {
+                // What the atlas is baked from: the bundle's baked bytes (not its key, which changes once its dependency
+                // record exists) and this locale's catalog alone, so editing another locale's text leaves it cached.
+                h.key(r.glyph_identity);
+                const inputs = (try r.glyphInputs(s)) orelse {
+                    r.key_state[i] = 2;
+                    r.keys[i] = .{ 0, 0 };
+                    return r.keys[i];
+                };
+                h.framed(inputs.uib);
+                h.framed(inputs.fonts orelse "");
+                h.framed(inputs.gkloc);
+            },
             else => {},
         }
         r.base_keys[i] = h.final();
@@ -529,6 +589,12 @@ const Runner = struct {
                 try dep_blobs.append(r.a, .{ .name = dep, .bytes = dep_obj.entries[0].payload });
             }
         }
+        if (asset.settings == .glyph_atlas) {
+            const inputs = (try r.glyphInputs(asset.settings.glyph_atlas)) orelse return null;
+            try dep_blobs.append(r.a, .{ .name = "uib", .bytes = inputs.uib });
+            if (inputs.fonts) |f| try dep_blobs.append(r.a, .{ .name = "fonts", .bytes = f });
+            try dep_blobs.append(r.a, .{ .name = "gkloc", .bytes = inputs.gkloc });
+        }
         const scratch = try std.fmt.allocPrint(r.a, "{s}/{s}/{s}-{x:0>16}", .{ r.cache_path, r.scratchRoot(), cache.keyHex(r.keys[i]), r.token });
         var ctx: kinds.Context = .{
             .a = r.a,
@@ -540,6 +606,7 @@ const Runner = struct {
             .asset = asset,
             .diags = &r.diags,
             .ui_bake = r.opts.ui_bake,
+            .glyph_bake = r.opts.glyph_bake,
             .tables = r.opts.tables,
             .dep_blobs = dep_blobs.items,
             .embed_mesh_images = r.opts.embed_mesh_images,
@@ -561,7 +628,7 @@ const Runner = struct {
             // bake may have read either version: use the result now, but never store it under a key that names other bytes.
             const edited_files = !std.meta.eql(try r.filesKey(i), r.file_keys[i]);
             const edited_deps = if (deps_before) |before| !std.meta.eql(try r.depsKey(r.base_keys[i], recorded.?), before) else false;
-            const edited_new = usesDeps(asset.kind) and r.newDepTouched(asset, o.deps, recorded orelse &.{}, started);
+            const edited_new = usesDeps(asset.kind) and r.newDepTouched(asset, o.deps, recorded orelse &.{}, o.missing, started);
             if (edited_files or edited_deps or edited_new) {
                 // The result may mix old and new content: using it is fine, but recording it under the new content's key
                 // would serve it as current later.
@@ -588,14 +655,20 @@ const Runner = struct {
     }
 
     /// Files the bake read that the previous record did not list (a bundle's first bake, or a newly referenced texture)
-    /// cannot be compared with a hash from before the bake; for them the file time is the only evidence.
-    fn newDepTouched(r: *Runner, asset: *const project.Asset, deps: []const []const u8, known: []const []const u8, started: Io.Timestamp) bool {
+    /// cannot be compared with a hash from before the bake; for them the file time is the only evidence. One that is
+    /// gone was deleted after the bake read it, unless the tool reported it probed and absent (`missing`).
+    fn newDepTouched(r: *Runner, asset: *const project.Asset, deps: []const []const u8, known: []const []const u8, missing: []const []const u8, started: Io.Timestamp) bool {
         _ = asset;
         const now = Io.Timestamp.now(r.io, .real).nanoseconds;
         for (deps) |f| {
             if (contains(known, f)) continue;
             const dir = if (std.fs.path.isAbsolute(f)) Io.Dir.cwd() else r.root;
-            const stat = dir.statFile(r.io, f, .{}) catch return true;
+            // A file the tool probed and found absent, still absent, was not edited: its later creation changes the
+            // dependency key instead.
+            const stat = dir.statFile(r.io, f, .{}) catch |e| switch (e) {
+                error.FileNotFound => if (contains(missing, f)) continue else return true,
+                else => return true,
+            };
             if (mtimeInBakeWindow(stat.mtime.nanoseconds, started.nanoseconds, now)) return true;
         }
         return false;
@@ -798,9 +871,10 @@ fn dirExists(io: Io, parent: Io.Dir, path: []const u8) bool {
 }
 
 /// Kinds whose bake reads files beyond the asset's own inputs and reports them (`cache.Object.deps`): a UI bundle's
-/// palette and textures, a glTF's external buffers. Their contents join the cache key.
+/// palette and textures, a glTF's external buffers, a glyph atlas's font files and `glyphs.zon`. Their contents join the
+/// cache key.
 fn usesDeps(kind: settings.AssetKind) bool {
-    return kind == .ui or kind == .mesh;
+    return kind == .ui or kind == .mesh or kind == .glyph_atlas;
 }
 
 fn contains(list: []const []const u8, name: []const u8) bool {

@@ -664,3 +664,48 @@ layers[k] = .{ .sprites = .{ .sheet = sheet, .instances = instances[0 .. shadows
   1000 enemies and 3.03x at 10,000, and `build` + `update` together is about 15% higher at 400 to 1000 and 35% lower
   at 10,000. Reference: `host/tools/horde.zig`, `docs/host.md` "Writing instances in bulk".
 - A short column or output panics in every build mode; an empty `split.mask` splits nothing.
+
+## 15. Bake each locale's glyphs ahead of time
+
+Prewarming (recipe 13) still rasterizes on the device. For a CJK game, bake the glyphs instead: one pack per locale,
+loaded before the locale switch, so the first screen in that language rasterizes nothing. Build lines (in `createGame`,
+next to recipe 8's `addAssets`; `ui_dep` is the `gabkit_ui` dependency):
+
+```zig
+const assets = host.gabkit_build.addAssets(b, core_dep, .{
+    .source = b.path("assets"),
+    .ui_bake = ui_dep.artifact("ui-bake").getEmittedBin(),
+    .glyph_bake = ui_dep.artifact("ui-glyph-bake").getEmittedBin(),
+    .imports = &.{.{ .name = "gk_ui", .module = gk_ui }}, // what the generated bindings import
+});
+// install glyphs-<code>.gkpack beside main.gkpack, as recipe 8 does: assets.pack(b, "glyphs-ja")
+```
+
+`assets/ui/game.ui.import.zon` (the `.loc` path is from the asset root; `page_size` must equal the engine's
+`atlas.page_size`, 1024 by default):
+
+```zig
+.{ .glyphs = .{ .loc = "loc/game.loc", .config = "glyphs.zon" } } // glyphs.zon: .{ .extra = "KMBT" } for idle suffixes
+```
+
+In the game, with the engine `engine.ui` owns (`const text = &ui.engine.?;`, recipe 12), before switching the language:
+
+```zig
+// In your state: glyphs: host.asset_pack.GlyphAtlases = .{ .allocator = gpa }. On shutdown call
+// s.glyphs.deinit(text) before the UI deinits (it unloads its atlases and frees the packs; no takeUploads after it).
+if (s.glyphs.switchTo(text, assets.Ui.game.id(), "ja")) |load| {
+    std.log.info("ja glyphs: {s}", .{@tagName(load.status)});
+} else |e| if (e != error.NotFound) return e; // NotFound: no atlas for this locale, it rasterizes at runtime
+try bridge.switchTo(&ja_catalog, "ja", false); // the relayout hits the baked glyphs
+```
+
+Each frame, after the engine's `takeUploads`, call `s.glyphs.collect(text)`: it closes the previous locale's pack once
+the engine stops borrowing it (at least two takes later, never while a layout drawn from it is alive). Never free a
+pack the engine loaded yourself. Each bundle (`assets.Ui.*`) has its own atlas, in the locale's one pack (opened once
+for every bundle); load each one the screen shows.
+
+`load.status` is `.loaded`, or `.stale_raster` / `.page_size_mismatch` when the pack was baked by another GabKit
+or for another page size: nothing breaks, those glyphs just rasterize at runtime. `text.stats().baked_hits` and
+`.rasterized` show which path served a screen. The bake warns about characters no font covers (they rasterize with the
+OS fallback font) and fails when the glyphs need more than `.max_pages` pages. Docs: `docs/text.md#baked-glyph-atlases`,
+`docs/assets.md#glyph-atlases`.

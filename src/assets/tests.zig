@@ -190,6 +190,7 @@ test "kinds are stable" {
     try std.testing.expectEqual(@as(u8, 15), @intFromEnum(Kind.anim3d));
     try std.testing.expect(assets.anim3dId(1) != 1 and assets.anim3dId(1) == assets.subId(1, "anim3d"));
     try std.testing.expectEqual(@as(u8, 16), @intFromEnum(Kind.vat));
+    try std.testing.expectEqual(@as(u8, 17), @intFromEnum(Kind.glyph_atlas));
     try std.testing.expect(assets.vatId(1) != 1 and assets.vatId(1) == assets.subId(1, "vat") and assets.vatId(1) != assets.anim3dId(1));
 }
 
@@ -249,4 +250,14 @@ test "diff reports added, removed and changed ids by content hash, kind and flag
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
     try assets.diff(a, null, try Pack.parse(old_bytes), &out);
     try std.testing.expectEqual(@as(usize, 4), out.items.len);
+}
+
+test "glyphAtlasId is subId of the UI id and glyphs/<code>" {
+    const ui = assets.idOfPath("ui/menu.ui");
+    try std.testing.expectEqual(assets.subId(ui, "glyphs/ja"), assets.glyphAtlasId(ui, "ja"));
+    try std.testing.expect(assets.glyphAtlasId(ui, "ja") != assets.glyphAtlasId(ui, "en"));
+    // Any length, past every stack buffer.
+    const code: [1000]u8 = @splat('x');
+    const joined = "glyphs/".* ++ code;
+    try std.testing.expectEqual(assets.subId(ui, &joined), assets.glyphAtlasId(ui, &code));
 }

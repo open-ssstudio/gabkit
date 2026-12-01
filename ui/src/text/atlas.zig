@@ -2,13 +2,14 @@ const std = @import("std");
 const api = @import("gk_ui_text_api");
 const c = @import("text_native");
 const font = @import("fonts.zig");
+const glyph_file = @import("glyph_file.zig");
 const Allocator = std.mem.Allocator;
 
-const tile = 8;
+pub const tile = 8;
 const max_page_size = 4096;
 const pinned_age = std.math.maxInt(u64);
-const max_empty_entries = 1024;
-fn padding(mode: api.GlyphMode) u16 {
+pub const max_empty_entries = 1024;
+pub fn padding(mode: api.GlyphMode) u16 {
     return if (mode == .sdf) font.sdf_spread + 1 else 1;
 }
 
@@ -29,6 +30,62 @@ pub const Key = packed struct(u96) {
 
 pub const Id = u32;
 
+/// Ids with this bit set name a glyph of a baked set (`loadBaked`): bits 24..30 the set, bits 0..23 the glyph record.
+pub const baked_bit: Id = 1 << 31;
+const baked_set_shift = 24;
+const baked_index_mask: Id = (1 << baked_set_shift) - 1;
+/// The record index that marks an empty baked glyph in the map; never pinned.
+const baked_empty: Id = baked_index_mask;
+/// The most glyph records a baked set holds.
+pub const max_baked_glyphs = baked_empty;
+/// Live sets (one per loaded blob) plus sets still retiring (pinned by layouts made before an unload). A layout that
+/// is never released keeps its set retiring, and its slot taken, for as long as it lives.
+pub const max_baked_sets = 16;
+comptime {
+    std.debug.assert(max_baked_sets <= 1 << (31 - baked_set_shift));
+}
+
+/// A placed glyph as a quad needs it: the page, the source rectangle and the bearing.
+pub const Placed = struct { page: u16, src: api.Rect, left: i32, top: i32 };
+
+const BakedGlyph = struct {
+    page: u16,
+    bin_x: u16,
+    bin_y: u16,
+    w: u16,
+    h: u16,
+    left: i16,
+    top: i16,
+    mode: api.GlyphMode,
+    /// False when the record's face resolved to no face of the engine: it is never served.
+    served: bool,
+    /// A blank outline: mapped so the key is known, never pinned.
+    empty: bool,
+    key: Key,
+};
+
+/// One loaded glyph atlas. Its pixels and records are borrowed from the blob, which must stay alive until the set
+/// retires (`borrows`).
+const BakedSet = struct {
+    state: enum { free, live, retiring } = .free,
+    glyphs: []BakedGlyph = &.{},
+    /// Atlas page id of each page of the blob.
+    pages: []u16 = &.{},
+    /// Layout pins on this set's glyphs, and pins whose release is queued until the next `flushReleases`.
+    pins: usize = 0,
+    pending: usize = 0,
+    bytes: []const u8 = &.{},
+};
+
+/// An atlas page id past the dynamic pages, lent to a baked set's page.
+const BakedPage = struct {
+    set: ?u8 = null,
+    mode: api.GlyphMode = .sdf,
+    pixels: []const u8 = &.{},
+    /// Uploaded whole at the next `takeUploads`.
+    upload: bool = false,
+};
+
 /// A glyph rasterized ahead of its first use, on a worker thread. The engine thread copies it into a page.
 pub const Ready = struct {
     /// `pending`: the worker did not produce it, so the atlas rasterizes it on the engine's own face.
@@ -44,7 +101,7 @@ pub const Ready = struct {
 };
 
 /// The rasterized glyph `pin` places: from a face or from a `Ready` result.
-const Glyph = struct {
+pub const Glyph = struct {
     width: u32,
     rows: u32,
     left: i32,
@@ -179,9 +236,21 @@ pub const Atlas = struct {
     ages: []u64 = &.{},
     evictions: usize = 0,
     over_budget: usize = 0,
+    /// Pins served by the loaded baked set.
+    baked_hits: usize = 0,
+    /// Glyph rasters consumed: on the engine thread or from a worker, including empty and failed results.
+    rasterized: usize = 0,
     entry_limit: ?usize = null,
     /// Glyphs rasterized ahead of this layout's emission; consumed by `pin`. Entries point into worker results.
     ready: std.AutoHashMapUnmanaged(Key, *const Ready) = .empty,
+    /// The live baked sets' glyphs by runtime key; a key two sets hold maps to the lower slot (the pixels are
+    /// identical). Never evicted and outside `entry_limit`.
+    baked: std.AutoHashMapUnmanaged(Key, Id) = .empty,
+    sets: [max_baked_sets]BakedSet = @splat(.{}),
+    /// Page ids `pages.len + i`.
+    baked_pages: std.ArrayList(BakedPage) = .empty,
+    /// The upload array a load replaced; freed at the next `takeUploads`, so a taken slice stays valid until then.
+    old_uploads: []api.Upload = &.{},
 
     pub fn init(a: Allocator, config: Config) api.Error!Atlas {
         const count = @as(usize, config.sdf_pages) + config.bitmap_pages;
@@ -205,11 +274,15 @@ pub const Atlas = struct {
         atlas.lookup.deinit(atlas.a);
         atlas.empty_glyphs.deinit(atlas.a);
         atlas.ready.deinit(atlas.a);
+        atlas.baked.deinit(atlas.a);
+        for (&atlas.sets) |*set| atlas.freeSet(set);
+        atlas.baked_pages.deinit(atlas.a);
+        atlas.a.free(atlas.old_uploads);
     }
 
     /// True when `pin` would rasterize `key`: it is neither resident nor known to be empty.
     pub fn missing(atlas: *const Atlas, key: Key) bool {
-        return !atlas.lookup.contains(key) and !atlas.empty_glyphs.contains(key);
+        return !atlas.lookup.contains(key) and !atlas.empty_glyphs.contains(key) and !atlas.baked.contains(key);
     }
 
     /// The largest glyph edge a page of `mode` holds, or null when the atlas has no such page.
@@ -258,11 +331,205 @@ pub const Atlas = struct {
     /// Pin a resident glyph, or return null when it is not resident (rasterize it with `pinMiss`).
     pub fn pinHit(atlas: *Atlas, key: Key) ?Id {
         atlas.tick += 1;
-        const id = atlas.lookup.get(key) orelse return null;
+        const id = atlas.lookup.get(key) orelse return if (atlas.baked.count() == 0) null else atlas.pinBaked(key);
         const entry = &atlas.entries.items[id];
         entry.refs += 1;
         entry.last_used = atlas.tick;
         return id;
+    }
+
+    fn pinBaked(atlas: *Atlas, key: Key) ?Id {
+        const id = atlas.baked.get(key) orelse return null;
+        if (id & baked_index_mask == baked_empty) return null;
+        atlas.sets[setOf(id)].pins += 1;
+        atlas.baked_hits += 1;
+        return id;
+    }
+
+    fn setOf(id: Id) u8 {
+        return @intCast((id >> baked_set_shift) & 0x7f);
+    }
+
+    /// The page, source rectangle and bearing of a pinned glyph, resident or baked.
+    pub fn placed(atlas: *const Atlas, id: Id) Placed {
+        if (id & baked_bit == 0) {
+            const entry = &atlas.entries.items[id];
+            return .{ .page = entry.page, .src = entry.source(), .left = entry.left, .top = entry.top };
+        }
+        const glyph = atlas.sets[setOf(id)].glyphs[id & baked_index_mask];
+        const pad = padding(glyph.mode);
+        return .{
+            .page = glyph.page,
+            .src = .{
+                .x = @floatFromInt(@as(u32, glyph.bin_x) * tile + pad),
+                .y = @floatFromInt(@as(u32, glyph.bin_y) * tile + pad),
+                .w = @floatFromInt(glyph.w),
+                .h = @floatFromInt(glyph.h),
+            },
+            .left = glyph.left,
+            .top = glyph.top,
+        };
+    }
+
+    /// The mode of atlas page `page`, dynamic or baked.
+    pub fn pageMode(atlas: *const Atlas, page: u16) api.GlyphMode {
+        if (page < atlas.pages.len) return atlas.pages[page].mode;
+        return atlas.baked_pages.items[page - atlas.pages.len].mode;
+    }
+
+    /// True when a set slot is free for `loadBaked`.
+    pub fn canLoadBaked(atlas: *const Atlas) bool {
+        for (atlas.sets) |set| if (set.state == .free) return true;
+        return false;
+    }
+
+    /// Add `view` as a live baked set beside the ones already live. `faces` maps each of the blob's faces to a live
+    /// face, or null when no font of the engine matches it (its glyphs then rasterize at runtime). The caller has
+    /// checked the raster hash and page size. Returns the number of glyphs the set serves, or null when every set slot
+    /// is taken (`canLoadBaked`). Nothing changes when it returns null or fails.
+    pub fn loadBaked(atlas: *Atlas, view: glyph_file.View, faces: []const ?font.FaceId) api.Error!?u32 {
+        std.debug.assert(view.page_size == atlas.size and view.glyph_count < max_baked_glyphs and faces.len == view.face_count);
+        const slot: u8 = for (atlas.sets, 0..) |set, i| {
+            if (set.state == .free) break @intCast(i);
+        } else return null;
+        // A freed page id is reused only for a page of its mode: the host sized its texture for that mode.
+        var free_pages = [2]usize{ 0, 0 };
+        for (atlas.baked_pages.items) |page| {
+            if (page.set == null) free_pages[@backingInt(page.mode)] += 1;
+        }
+        var need = [2]usize{ 0, 0 };
+        for (0..view.page_count) |i| need[@backingInt(view.pageMode(@intCast(i)))] += 1;
+        const grow = (need[0] -| free_pages[0]) + (need[1] -| free_pages[1]);
+        const page_ids = atlas.pages.len + atlas.baked_pages.items.len + grow;
+        if (page_ids > std.math.maxInt(u16) + 1) return error.OutOfMemory;
+        var served: u32 = 0;
+        for (0..view.glyph_count) |i| served += @intFromBool(faces[view.glyph(@intCast(i)).face] != null);
+
+        const glyphs = try atlas.a.alloc(BakedGlyph, view.glyph_count);
+        errdefer atlas.a.free(glyphs);
+        const pages = try atlas.a.alloc(u16, view.page_count);
+        errdefer atlas.a.free(pages);
+        try atlas.baked_pages.ensureUnusedCapacity(atlas.a, grow);
+        try atlas.baked.ensureUnusedCapacity(atlas.a, served);
+        if (page_ids > atlas.uploads.len) {
+            const uploads = try atlas.a.alloc(api.Upload, page_ids);
+            // The array the last `takeUploads` returned stays valid until the next take; a newer one was never
+            // returned and can go now.
+            if (atlas.old_uploads.len == 0) atlas.old_uploads = atlas.uploads else atlas.a.free(atlas.uploads);
+            atlas.uploads = uploads;
+        }
+
+        // Nothing fails from here on.
+        for (pages, 0..) |*id, i| {
+            const mode = view.pageMode(@intCast(i));
+            const free = for (atlas.baked_pages.items, 0..) |page, at| {
+                if (page.set == null and page.mode == mode) break at;
+            } else blk: {
+                atlas.baked_pages.appendAssumeCapacity(.{});
+                break :blk atlas.baked_pages.items.len - 1;
+            };
+            atlas.baked_pages.items[free] = .{ .set = slot, .mode = mode, .pixels = view.page(@intCast(i)), .upload = true };
+            id.* = @intCast(atlas.pages.len + free);
+        }
+        for (glyphs, 0..) |*out, i| {
+            const record = view.glyph(@intCast(i));
+            const face = faces[record.face];
+            out.* = .{
+                .page = if (record.empty) 0 else pages[record.page],
+                .bin_x = record.bin_x,
+                .bin_y = record.bin_y,
+                .w = record.width,
+                .h = record.rows,
+                .left = record.left,
+                .top = record.top,
+                .mode = record.mode,
+                .served = face != null,
+                .empty = record.empty,
+                .key = .{ .face = face orelse 0, .glyph = record.glyph, .size = @intCast(record.size), .embolden = record.embolden, .mode = @intCast(@backingInt(record.mode)) },
+            };
+        }
+        atlas.sets[slot] = .{ .state = .live, .glyphs = glyphs, .pages = pages, .bytes = view.bytes };
+        atlas.serveSet(slot);
+        return served;
+    }
+
+    /// Map the served glyphs of set `slot` that no lower live set already maps. Capacity is reserved.
+    fn serveSet(atlas: *Atlas, slot: u8) void {
+        for (atlas.sets[slot].glyphs, 0..) |glyph, i| {
+            if (!glyph.served) continue;
+            const got = atlas.baked.getOrPutAssumeCapacity(glyph.key);
+            if (got.found_existing and setOf(got.value_ptr.*) < slot) continue;
+            const index: Id = if (glyph.empty) baked_empty else @intCast(i);
+            got.value_ptr.* = baked_bit | (@as(Id, slot) << baked_set_shift) | index;
+        }
+    }
+
+    /// Stop serving the live baked sets loaded from `bytes` (any that overlap it); their glyphs rasterize at runtime
+    /// unless another live set holds them. Their pages stay valid for layouts that pinned them and retire at the first
+    /// `takeUploads` that finds no pin on the set. Returns whether a set was unloaded. Allocates nothing.
+    pub fn unloadBaked(atlas: *Atlas, bytes: []const u8) bool {
+        var any = false;
+        for (&atlas.sets) |*set| {
+            if (set.state != .live or !overlapsBytes(set.bytes, bytes)) continue;
+            set.state = .retiring;
+            any = true;
+        }
+        if (!any) return false;
+        // Rebuild from the sets still live: their entries fit the capacity the bigger map had.
+        atlas.baked.clearRetainingCapacity();
+        for (atlas.sets, 0..) |set, slot| {
+            if (set.state == .live) atlas.serveSet(@intCast(slot));
+        }
+        return true;
+    }
+
+    /// Stop serving every live baked set (`unloadBaked`).
+    pub fn unloadAllBaked(atlas: *Atlas) void {
+        for (&atlas.sets) |*set| {
+            if (set.state == .live) set.state = .retiring;
+        }
+        atlas.baked.clearRetainingCapacity();
+    }
+
+    /// Free every retiring set nothing pins. Call before `flushReleases`, so a release queued this frame keeps its
+    /// pages until the next take (the host may still draw those quads).
+    pub fn retireBaked(atlas: *Atlas) void {
+        for (&atlas.sets, 0..) |*set, i| {
+            if (set.state != .retiring or set.pins != 0) continue;
+            for (atlas.baked_pages.items) |*page| {
+                // The id keeps its mode: the host's texture for it was sized for that mode.
+                if (page.set == @as(u8, @intCast(i))) page.* = .{ .mode = page.mode };
+            }
+            atlas.freeSet(set);
+        }
+    }
+
+    fn freeSet(atlas: *Atlas, set: *BakedSet) void {
+        atlas.a.free(set.glyphs);
+        atlas.a.free(set.pages);
+        set.* = .{};
+    }
+
+    /// True while a baked set (live or retiring) still borrows memory inside `bytes`.
+    pub fn borrows(atlas: *const Atlas, bytes: []const u8) bool {
+        for (atlas.sets) |set| {
+            if (set.state != .free and overlapsBytes(set.bytes, bytes)) return true;
+        }
+        return false;
+    }
+
+    /// True while a live baked set was loaded from (memory overlapping) `bytes`.
+    pub fn serves(atlas: *const Atlas, bytes: []const u8) bool {
+        for (atlas.sets) |set| {
+            if (set.state == .live and overlapsBytes(set.bytes, bytes)) return true;
+        }
+        return false;
+    }
+
+    fn overlapsBytes(a: []const u8, b: []const u8) bool {
+        const x = @intFromPtr(a.ptr);
+        const y = @intFromPtr(b.ptr);
+        return x < y + b.len and y < x + a.len;
     }
 
     pub fn pin(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
@@ -272,6 +539,12 @@ pub const Atlas = struct {
     /// Rasterize a glyph that `pinHit` did not find: from `ready` when a worker produced it, else on `face`.
     pub fn pinMiss(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
         if (atlas.empty_glyphs.contains(key)) return null;
+        if (atlas.baked.get(key)) |id| {
+            // Only an empty baked glyph reaches here: `pinHit` pins the others.
+            std.debug.assert(id & baked_index_mask == baked_empty);
+            atlas.baked_hits += 1;
+            return null;
+        }
         if (atlas.ready.get(key)) |ready| {
             if (try atlas.fromReady(key, ready)) |found| return atlas.placeGlyph(key, found);
             if (ready.state != .pending) return null;
@@ -282,7 +555,7 @@ pub const Atlas = struct {
     /// Insert a worker's result as an unpinned resident glyph (prewarm). A pending result is rasterized on `face`.
     pub fn insertReady(atlas: *Atlas, key: Key, ready: *const Ready, face: *font.Face) api.Error!void {
         atlas.tick += 1;
-        if (atlas.lookup.contains(key) or atlas.empty_glyphs.contains(key)) return;
+        if (!atlas.missing(key)) return;
         const id = blk: {
             if (try atlas.fromReady(key, ready)) |found| break :blk try atlas.placeGlyph(key, found);
             if (ready.state != .pending) return;
@@ -292,6 +565,7 @@ pub const Atlas = struct {
     }
 
     fn rasterOnFace(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
+        atlas.rasterized += 1;
         const mode: api.GlyphMode = @fromBackingInt(@intCast(key.mode));
         const max_edge = atlas.maxEdge(mode) orelse return error.OutOfMemory;
         const slot = face.raster(key.glyph, key.size, mode, key.embolden, max_edge) catch |err| switch (err) {
@@ -314,6 +588,7 @@ pub const Atlas = struct {
     /// The glyph for a finished worker result. Null for a pending result, and for a failed or empty one
     /// that the caller turns into a remembered empty glyph or an error.
     fn fromReady(atlas: *Atlas, key: Key, ready: *const Ready) api.Error!?Glyph {
+        if (ready.state != .pending) atlas.rasterized += 1;
         switch (ready.state) {
             .pending => return null,
             .empty => {
@@ -340,7 +615,7 @@ pub const Atlas = struct {
         }
     }
 
-    fn placeGlyph(atlas: *Atlas, key: Key, bitmap: Glyph) api.Error!?Id {
+    pub fn placeGlyph(atlas: *Atlas, key: Key, bitmap: Glyph) api.Error!?Id {
         const mode: api.GlyphMode = @fromBackingInt(@intCast(key.mode));
         const pad = padding(mode);
         if (bitmap.width == 0 or bitmap.rows == 0 or bitmap.buffer == null) return atlas.rememberEmpty(key);
@@ -491,12 +766,24 @@ pub const Atlas = struct {
     }
 
     pub fn release(atlas: *Atlas, id: Id) void {
+        if (id & baked_bit != 0) {
+            const set = &atlas.sets[setOf(id)];
+            std.debug.assert(set.pins > set.pending);
+            set.pins -= 1;
+            return;
+        }
         const entry = &atlas.entries.items[id];
         std.debug.assert(entry.active and entry.refs > 0);
         entry.refs -= 1;
     }
 
     pub fn deferRelease(atlas: *Atlas, id: Id) void {
+        if (id & baked_bit != 0) {
+            const set = &atlas.sets[setOf(id)];
+            std.debug.assert(set.pending < set.pins);
+            set.pending += 1;
+            return;
+        }
         const entry = &atlas.entries.items[id];
         std.debug.assert(entry.active and entry.pending_refs < entry.refs);
         if (entry.pending_refs == 0) {
@@ -507,6 +794,10 @@ pub const Atlas = struct {
     }
 
     pub fn flushReleases(atlas: *Atlas) void {
+        for (&atlas.sets) |*set| {
+            set.pins -= set.pending;
+            set.pending = 0;
+        }
         while (atlas.pending) |id| {
             const entry = &atlas.entries.items[id];
             atlas.pending = entry.next_pending;
@@ -537,6 +828,14 @@ pub const Atlas = struct {
             page.dirty_top = atlas.size;
             page.dirty_end = 0;
         }
+        for (atlas.baked_pages.items, atlas.pages.len..) |*page, i| {
+            if (!page.upload) continue;
+            page.upload = false;
+            atlas.uploads[count] = .{ .atlas = @intCast(i), .x = 0, .y = 0, .w = atlas.size, .h = atlas.size, .pixels = page.pixels };
+            count += 1;
+        }
+        atlas.a.free(atlas.old_uploads);
+        atlas.old_uploads = &.{};
         return atlas.uploads[0..count];
     }
 };

@@ -40,6 +40,9 @@ pub const Kind = enum(u8) {
     anim3d = 15,
     /// `GKVT` vertex-animation texture (`gk_mesh.vat`, docs/formats/vat.md), baked beside a skinned mesh when its `vat` setting is on.
     vat = 16,
+    /// `GKGA` baked glyph atlas of one locale of a UI bundle (docs/formats/glyph-atlas.md), in its own pack
+    /// `glyphs-<code>`; loaded with `Engine.loadGlyphAtlas`.
+    glyph_atlas = 17,
 };
 
 /// Entry flag bits (`Asset.flags`). Which bits mean something depends on the kind.
@@ -87,6 +90,15 @@ pub fn anim3dId(mesh: Id) Id {
 /// The id of the `vat` entry of a skinned glTF: `subId(mesh_id, "vat")`.
 pub fn vatId(mesh: Id) Id {
     return subId(mesh, "vat");
+}
+
+/// The id of the baked glyph atlas of locale `code` of a UI bundle: `subId(ui_id, "glyphs/" ++ code)`.
+pub fn glyphAtlasId(ui: Id, code: []const u8) Id {
+    // Streamed, so any code length hashes like `subId` over the concatenation.
+    var h = hash.XxHash3.init(ui);
+    h.update("glyphs/");
+    h.update(code);
+    return h.final();
 }
 
 /// The id of the blob of locale `code` of a loc catalog.

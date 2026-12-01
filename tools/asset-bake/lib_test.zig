@@ -186,7 +186,8 @@ test "case-only differences between pack names are errors" {
 
 /// A shell script with the `ui-bake` command line (`SRC -o UIB --emit-zig ZIG --depfile DEPS ...`). It reads nothing, but
 /// reports `SRC/a.ui.zon` and `<root>/palette.json` (a file outside the `.ui` folder) as its dependencies, like the real
-/// one. `touch-me` in the root makes it rewrite the palette mid-bake; `slow` makes it take a moment.
+/// one. `touch-me` in the root makes it rewrite the palette mid-bake, `delete-me` delete it after "reading" it;
+/// `probe-me` makes it report `<root>/absent.json` as probed and absent (`?PATH`); `slow` makes it take a moment.
 const fake_ui_bake =
     \\#!/bin/sh
     \\src="$1"; uib="$3"; zig="$5"; deps="$7"
@@ -195,6 +196,8 @@ const fake_ui_bake =
     \\printf 'bundle' > "$uib"
     \\printf 'pub const ui = 1;\n' > "$zig"
     \\printf '%s\n%s\n' "$src/a.ui.zon" "$root/palette.json" > "$deps"
+    \\[ -e "$root/probe-me" ] && printf '?%s\n' "$root/absent.json" >> "$deps"
+    \\[ -e "$root/delete-me" ] && rm "$root/palette.json"
     \\[ -e "$root/touch-me" ] && printf 'changed by someone else' > "$root/palette.json"
     \\[ -e "$root/touch-old" ] && { printf 'changed by someone else' > "$root/palette.json"; touch -d '2001-01-01 00:00:00' "$root/palette.json"; }
     \\exit 0
@@ -206,7 +209,7 @@ fn addUi(p: *Project, root: []const u8, palette: []const u8) !void {
     try p.write(try std.fs.path.join(a, &.{ root, "u.ui/a.ui.zon" }), ".{}");
     try p.write(try std.fs.path.join(a, &.{ root, "u.ui/btn.dat" }), "button v1");
     try p.write(try std.fs.path.join(a, &.{ root, "palette.json" }), palette);
-    try p.write(try std.fs.path.join(a, &.{ root, "folder.import.zon" }), ".{ .ignore = .{ \"palette.json\", \"touch-me\", \"touch-old\", \"slow\" } }");
+    try p.write(try std.fs.path.join(a, &.{ root, "folder.import.zon" }), ".{ .ignore = .{ \"palette.json\", \"touch-me\", \"touch-old\", \"slow\", \"delete-me\", \"probe-me\", \"absent.json\" } }");
 }
 
 /// Writes the stand-in `ui-bake` next to the project; returns its path.
@@ -277,6 +280,43 @@ test "an input edited while its bundle bakes is not recorded as current" {
     try std.testing.expect(again.outcome.baked >= 1);
     const settled = try p.bake(.{ .ui_bake = ui });
     try std.testing.expect(settled.outcome.up_to_date);
+}
+
+test "a new dependency deleted during the bake is not recorded as current" {
+    try skipWithoutShell();
+    const p = try Project.init();
+    defer p.deinit();
+    const ui = try installFakeUiBake(p);
+    try addUi(p, "src", "palette one");
+    try p.write("src/delete-me", "");
+    const racy = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expectEqual(lib.Status.ok, racy.outcome.status);
+    try std.testing.expect(has(racy.err, "changed while the asset was being baked"));
+    try std.testing.expect(!p.exists("cache/state.txt"));
+    try p.tmp.dir.deleteFile(std.testing.io, "src/delete-me");
+    try p.write("src/palette.json", "palette one");
+    const again = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(again.outcome.baked >= 1);
+    try std.testing.expect(!has(again.err, "changed while"));
+    const settled = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(settled.outcome.up_to_date);
+}
+
+test "a file the tool probed and found absent settles, and its creation rebakes" {
+    try skipWithoutShell();
+    const p = try Project.init();
+    defer p.deinit();
+    const ui = try installFakeUiBake(p);
+    try addUi(p, "src", "palette one");
+    try p.write("src/probe-me", "");
+    const first = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expectEqual(lib.Status.ok, first.outcome.status);
+    try std.testing.expect(!has(first.err, "changed while"));
+    const settled = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(settled.outcome.up_to_date);
+    try p.write("src/absent.json", "now here");
+    const created = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expectEqual(@as(u32, 1), created.outcome.baked);
 }
 
 test "a recorded dependency edited during the bake is caught by its content even when its file time did not move" {

@@ -46,3 +46,176 @@ test "a baked pack opens through host.assets and serves payloads without allocat
     try std.testing.expectError(error.BadSize, host.asset_pack.Pack.open(a, "bad.gkpack"));
     try std.testing.expectError(error.NotFound, host.asset_pack.Pack.open(a, "missing.gkpack"));
 }
+
+/// The text engine's glyph-atlas borrowing as the host helpers see it: a load borrows the blob until an unload and
+/// the next take.
+const FakeEngine = struct {
+    const Load = struct { status: enum { loaded, stale_raster } };
+    loaded: [4][]const u8 = undefined,
+    states: [4]enum { free, live, retiring } = @splat(.free),
+    stale: bool = false,
+
+    pub fn loadGlyphAtlas(f: *FakeEngine, blob: []const u8) error{OutOfMemory}!Load {
+        if (f.stale) return .{ .status = .stale_raster };
+        const slot = std.mem.indexOfScalar(@TypeOf(f.states[0]), &f.states, .free).?;
+        f.loaded[slot] = blob;
+        f.states[slot] = .live;
+        return .{ .status = .loaded };
+    }
+
+    pub fn unloadGlyphAtlas(f: *FakeEngine, blob: []const u8) bool {
+        for (&f.states, f.loaded) |*state, bytes| {
+            if (state.* == .live and bytes.ptr == blob.ptr) {
+                state.* = .retiring;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn glyphAtlasBorrows(f: *const FakeEngine, bytes: []const u8) bool {
+        for (f.states, f.loaded) |state, blob| {
+            if (state != .free and @intFromPtr(blob.ptr) >= @intFromPtr(bytes.ptr) and @intFromPtr(blob.ptr) < @intFromPtr(bytes.ptr) + bytes.len) return true;
+        }
+        return false;
+    }
+
+    fn takeUploads(f: *FakeEngine) void {
+        for (&f.states) |*state| if (state.* == .retiring) {
+            state.* = .free;
+        };
+    }
+
+    fn used(f: *const FakeEngine) usize {
+        var n: usize = 0;
+        for (f.states) |state| n += @intFromBool(state != .free);
+        return n;
+    }
+
+    fn serving(f: *const FakeEngine, payload: []const u8) bool {
+        for (f.states, f.loaded) |state, blob| if (state == .live and std.mem.eql(u8, blob, payload)) return true;
+        return false;
+    }
+};
+
+fn writeGlyphPacks(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, uis: []const gk_assets.Id, codes: []const []const u8) !void {
+    for (codes) |code| {
+        var entries: [2]gk_assets.NewEntry = undefined;
+        for (uis, 0..) |ui, n| entries[n] = .{ .id = gk_assets.glyphAtlasId(ui, code), .kind = .glyph_atlas, .payload = try std.fmt.allocPrint(a, "GKGA-{d}-{s}", .{ n, code }) };
+        defer for (entries[0..uis.len]) |entry| a.free(entry.payload);
+        const bytes = try gk_assets.build(a, entries[0..uis.len]);
+        defer a.free(bytes);
+        const name = try std.fmt.allocPrint(a, "glyphs-{s}.gkpack", .{code});
+        defer a.free(name);
+        try dir.writeFile(io, .{ .sub_path = name, .data = bytes });
+    }
+}
+
+test "a glyph atlas pack opens by locale, hands its payload zero-copy, and refuses to close while borrowed" {
+    if (builtin.abi.isAndroid()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ui = gk_assets.idOfPath("ui/menu.ui");
+    try writeGlyphPacks(io, tmp.dir, a, &.{ui}, &.{"ja"});
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try host.assets.init(root);
+    defer host.assets.deinit();
+
+    const asset_pack = host.asset_pack;
+    var engine: FakeEngine = .{};
+    var got = try asset_pack.loadGlyphAtlas(a, &engine, asset_pack.default_glyph_pack, ui, "ja");
+    try std.testing.expect(got.load.status == .loaded);
+    try std.testing.expectEqualStrings("GKGA-0-ja", got.atlas.bytes);
+    try std.testing.expect(engine.loaded[0].ptr == got.atlas.bytes.ptr);
+    // Closing before the engine lets go is refused, and the pack stays intact.
+    try std.testing.expect(!got.atlas.close(&engine));
+    try std.testing.expect(engine.unloadGlyphAtlas(got.atlas.bytes));
+    try std.testing.expect(!got.atlas.close(&engine));
+    try std.testing.expectEqualStrings("GKGA-0-ja", got.atlas.bytes);
+    engine.takeUploads();
+    try std.testing.expect(got.atlas.close(&engine));
+
+    try std.testing.expectError(error.NotFound, asset_pack.openGlyphAtlas(a, asset_pack.default_glyph_pack, ui, "en"));
+    try std.testing.expectError(error.NotFound, asset_pack.openGlyphAtlas(a, asset_pack.default_glyph_pack, gk_assets.idOfPath("ui/other.ui"), "ja"));
+    try std.testing.expectError(error.BadPackPattern, asset_pack.openGlyphAtlas(a, "glyphs", ui, "ja"));
+    try std.testing.expectError(error.BadPackPattern, asset_pack.openGlyphAtlas(a, "{locale}-{locale}", ui, "ja"));
+    // A code past the asset path limit is an error of its own, never a buffer overflow or a missing pack.
+    const long: [300]u8 = @splat('x');
+    try std.testing.expectError(error.TooLarge, asset_pack.openGlyphAtlas(a, "{locale}", ui, &long));
+    var custom = try asset_pack.openGlyphAtlas(a, "glyphs-{locale}", ui, "ja");
+    try std.testing.expect(custom.close(&engine));
+}
+
+test "GlyphAtlases shares a locale pack between bundles and closes it once none uses it and the engine lets go" {
+    if (builtin.abi.isAndroid()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const menu = gk_assets.idOfPath("ui/menu.ui");
+    const hud = gk_assets.idOfPath("ui/hud.ui");
+    try writeGlyphPacks(io, tmp.dir, a, &.{ menu, hud }, &.{ "en", "ja" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try host.assets.init(root);
+    defer host.assets.deinit();
+
+    // The engine first, so the deferred deinit of the atlases runs before it.
+    var engine: FakeEngine = .{};
+    var atlases: host.asset_pack.GlyphAtlases = .{ .allocator = a };
+    defer atlases.deinit(&engine);
+    try std.testing.expect((try atlases.switchTo(&engine, menu, "en")).status == .loaded);
+    try std.testing.expect((try atlases.switchTo(&engine, hud, "en")).status == .loaded);
+    try std.testing.expect(engine.serving("GKGA-0-en") and engine.serving("GKGA-1-en"));
+    // Both bundles' atlases come from one open pack.
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
+    // The atlas a bundle already has: nothing changes.
+    try std.testing.expect((try atlases.switchTo(&engine, menu, "en")).status == .loaded);
+    try std.testing.expectEqual(@as(usize, 2), engine.used());
+    try std.testing.expect(engine.serving("GKGA-0-en"));
+
+    // The menu switches to ja: the en pack stays, the hud still uses it.
+    try std.testing.expect((try atlases.switchTo(&engine, menu, "ja")).status == .loaded);
+    try std.testing.expect(engine.serving("GKGA-0-ja") and !engine.serving("GKGA-0-en") and engine.serving("GKGA-1-en"));
+    try std.testing.expectEqual(@as(usize, 2), atlases.openCount());
+    engine.takeUploads();
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 2), atlases.openCount());
+    // The hud follows: the en pack retires once, and closes only after a take retires its last atlas.
+    try std.testing.expect((try atlases.switchTo(&engine, hud, "ja")).status == .loaded);
+    try std.testing.expect(engine.serving("GKGA-1-ja") and !engine.serving("GKGA-1-en"));
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 2), atlases.openCount());
+    engine.takeUploads();
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
+
+    // All or nothing: a missing pack or a stale atlas leaves the live ones in place, and opens nothing.
+    try std.testing.expectError(error.NotFound, atlases.switchTo(&engine, menu, "vi"));
+    engine.stale = true;
+    try std.testing.expect((try atlases.switchTo(&engine, hud, "en")).status == .stale_raster);
+    engine.stale = false;
+    try std.testing.expect(engine.serving("GKGA-0-ja") and engine.serving("GKGA-1-ja"));
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
+
+    try std.testing.expect(atlases.unload(&engine, hud));
+    try std.testing.expect(!atlases.unload(&engine, hud));
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
+    try std.testing.expect(atlases.unload(&engine, menu));
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
+    engine.takeUploads();
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 0), atlases.openCount());
+
+    // deinit unloads what it loaded and frees its packs, borrowed or not (the engine takes no uploads after it).
+    var other: host.asset_pack.GlyphAtlases = .{ .allocator = a };
+    _ = try other.switchTo(&engine, menu, "en");
+    try std.testing.expect(engine.serving("GKGA-0-en"));
+    other.deinit(&engine);
+    try std.testing.expect(!engine.serving("GKGA-0-en"));
+}

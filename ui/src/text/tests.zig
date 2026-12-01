@@ -1404,3 +1404,40 @@ test "an allocation failure during a warm ends it and the engine warms again" {
     try t.expect(engine.warm == null);
     try t.expect(engine.atlas.lookup.count() > 40);
 }
+
+test "golden raster pixels: a change forces a fonts.raster_version bump" {
+    // Baked glyph atlases store pixels made by `rasterGlyph` and placed by `Page.write`. If this hash changes,
+    // bump `fonts.raster_version` (so baked atlases go stale) and update both constants below.
+    const golden_pixels: u64 = 0x472df56662198e0a;
+    const golden_raster_hash: u64 = 0x3819ce4ac14d705e;
+    var engine = try bundledEngine(t.allocator, 0);
+    defer engine.deinit();
+    const files: []const text.FontFile = &.{ .{ .path = "NotoSans.ttf.zst" }, .{ .path = "NotoSansJP.ttf.zst" } };
+    const styles = [_]text.api.StyleId{
+        try engine.apiEngine().style("body"),
+        try engine.apiEngine().style("body-bitmap"),
+        try engine.addStyle(.{ .name = "golden-bold", .fonts = files, .size = 24, .weight = 700 }),
+        try engine.addStyle(.{ .name = "golden-italic", .fonts = files, .size = 24, .italic = true }),
+        try engine.addStyle(.{ .name = "golden-bitmap-bold", .fonts = files, .size = 24, .weight = 700, .mode = .bitmap }),
+    };
+    const api = engine.apiEngine();
+    var hasher = std.hash.XxHash3.init(0);
+    for (styles) |style| {
+        const layout = try api.layout(&.{ .style = style, .text = "Ag字ẫ", .lang = "vi", .max_width = null });
+        defer api.release(layout.id);
+        for (api.glyphs(layout.id)) |quad| {
+            hasher.update(std.mem.asBytes(&quad.atlas));
+            hasher.update(std.mem.asBytes(&quad.src));
+            hasher.update(std.mem.asBytes(&quad.dst));
+        }
+    }
+    for (api.takeUploads()) |upload| {
+        hasher.update(std.mem.asBytes(&upload.atlas));
+        hasher.update(upload.pixels);
+    }
+    const pixels = hasher.final();
+    if (pixels != golden_pixels or text.raster_hash != golden_raster_hash) {
+        std.debug.print("golden raster: pixels 0x{x}, raster_hash 0x{x}\n", .{ pixels, text.raster_hash });
+        return error.TestExpectedEqual;
+    }
+}

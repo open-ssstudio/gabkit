@@ -140,6 +140,31 @@ first and `defer bridge.deinit()` after it. `Screen.deinit` asserts, in safe bui
 the assert is the chosen guard. In dev builds the bridge logs each rejected entry once with its first issue, and each
 `rich_key` name that is not in the catalog once. Text set with `setTextArgs` is not re-formatted by `switchTo`: see Number formats. Test: `cd ui && zig build test-loc`.
 
+### Baked glyphs per locale
+
+A locale's glyphs can come pre-rasterized from the asset bake (`.glyphs` on the `.ui` folder, [assets.md](assets.md#glyph-atlases)):
+one `glyphs-<code>.gkpack` per locale, baked from that locale's catalog, so a Japanese edit rebakes only `ja`. Load it
+before switching, so the relayout `switchTo` does hits the baked glyphs:
+
+```zig
+// Declared after the engine, so it deinits first: unloads its atlases and frees the packs.
+var glyphs: host.asset_pack.GlyphAtlases = .{ .allocator = gpa };
+defer glyphs.deinit(&engine);
+
+if (glyphs.switchTo(&engine, ids.Ui.menu.id(), "ja")) |load| {
+    std.log.info("ja glyphs: {s}", .{@tagName(load.status)});
+} else |e| if (e != error.NotFound) return e; // NotFound: no atlas for this locale, it rasterizes at runtime
+try bridge.switchTo(&ja_catalog, "ja", false);
+// Every frame, after the engine's takeUploads:
+glyphs.collect(&engine);
+```
+
+`switchTo` loads the new atlas and unloads the bundle's previous one; that pack closes in `collect` only once the engine
+stops borrowing it, which is at least two takes later and never while a layout drawn from it is alive.
+
+A stale atlas (another raster version or page size) loads as `.stale_raster` or `.page_size_mismatch` and changes
+nothing on screen; see [text.md](text.md#baked-glyph-atlases).
+
 ## Number formats
 
 An argument can carry a specifier, `{n:SPEC}`: `F<d>` fixed decimals, `P`/`P<d>` percent, `N`/`N<d>` grouped thousands,

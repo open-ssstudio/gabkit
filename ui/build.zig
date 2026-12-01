@@ -93,7 +93,8 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui })).step);
     const bake = tool(b, ui, "ui-bake", "tools/bake.zig");
     b.installArtifact(bake);
-    addAssetTests(b, gabkit, ui, bake, tests);
+    const glyph_bake: ?*std.Build.Step.Compile = if (b.modules.get("gk_ui_text")) |shaped| glyphBakeTool(b, ui, shaped) else null;
+    addAssetTests(b, gabkit, ui, bake, glyph_bake, tests);
     b.installArtifact(tool(b, ui, "ui-reload-check", "tools/reload_check.zig"));
 
     const importer = tool(b, ui, "ui-import", "tools/import.zig");
@@ -120,7 +121,7 @@ pub fn build(b: *std.Build) void {
     });
     fast_ui.addImport("gk_ui_text_api", b.modules.get("gk_ui_text_api").?);
     if (b.modules.get("gk_ui_text")) |shaped| {
-        addHostTools(b, tests, bake, ui, fast_ui, shaped, renderer);
+        addHostTools(b, tests, bake, glyph_bake.?, ui, fast_ui, shaped, renderer);
         const input_run = addControlsTest(b, bake, ui, controls, shaped);
         tests.dependOn(input_run);
         controls_tests.dependOn(input_run);
@@ -340,7 +341,7 @@ fn addBakeInputs(run: *std.Build.Step.Run, options: UiBakeOptions) void {
     }
 }
 
-fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Compile, ui: *std.Build.Module, fast_ui: *std.Build.Module, shaped: *std.Build.Module, renderer: ?*std.Build.Module) void {
+fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Compile, glyph_bake: *std.Build.Step.Compile, ui: *std.Build.Module, fast_ui: *std.Build.Module, shaped: *std.Build.Module, renderer: ?*std.Build.Module) void {
     const fast_text = b.createModule(textOptions(b, fast_ui.resolved_target.?, .ReleaseFast, shaped.import_table.get("gk_ui_text_api").?, shaped.import_table.get("text_native").?));
     const bench = tool(b, fast_ui, "ui-bench", "tools/bench.zig");
     bench.root_module.addImport("gk_ui_text", fast_text);
@@ -348,6 +349,10 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
     const bench_run = b.addRunArtifact(bench);
     bench_run.addPassthruArgs();
     b.step("bench", "Run the UI benchmark or twin check").dependOn(&bench_run.step);
+
+    const glyph_run = b.addRunArtifact(glyph_bake);
+    glyph_run.addPassthruArgs();
+    b.step("glyph-bake", "Bake one glyph atlas per locale from a UI bundle and its locale catalogs").dependOn(&glyph_run.step);
 
     const fixture = b.addRunArtifact(bake);
     fixture.addDirectoryArg(b.path("tools/testdata/host"));
@@ -429,6 +434,59 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
         const loc_run = b.addRunArtifact(b.addTest(.{ .root_module = loc_test }));
         b.step("test-loc", "Run the loc bridge integration test").dependOn(&loc_run.step);
         tests.dependOn(&loc_run.step);
+
+        // ui-glyph-bake over the same fixture, twice: the atlases parse, match their catalogs and rebake identically.
+        const glyph_test = b.createModule(.{
+            .root_source_file = b.path("tools/glyph_bake_test.zig"),
+            .target = ui.resolved_target.?,
+            .optimize = ui.optimize.?,
+            .imports = &.{
+                .{ .name = "gk_ui", .module = ui },
+                .{ .name = "gk_ui_text", .module = shaped },
+                .{ .name = "gk_loc", .module = gabkit.module("gk_loc") },
+            },
+        });
+        glyph_test.addAnonymousImport("loc.uib", .{ .root_source_file = loc_blob });
+        glyph_test.addAnonymousImport("loc.fonts.zon", .{ .root_source_file = loc_blob.dirname().path(b, "loc.uib.fonts.zon") });
+        for ([_][]const u8{ "en", "vi-VN", "ja" }) |code| {
+            glyph_test.addAnonymousImport(b.fmt("{s}.gkloc", .{code}), .{ .root_source_file = loc_out.path(b, b.fmt("{s}.gkloc", .{code})) });
+        }
+        for ([_][]const u8{ "a", "b" }) |run_name| {
+            const glyph_fixture = b.addRunArtifact(glyph_bake);
+            glyph_fixture.addArg("--uib");
+            glyph_fixture.addFileArg(loc_blob);
+            glyph_fixture.addArg("--font-root");
+            glyph_fixture.addDirectoryArg(b.path("src/text/bundled"));
+            glyph_fixture.addArg("--loc");
+            glyph_fixture.addDirectoryArg(loc_out);
+            glyph_fixture.addArg("--page-size");
+            glyph_fixture.addArg("512");
+            glyph_fixture.addArg(if (run_name[0] == 'a') "--report" else "--depfile");
+            _ = glyph_fixture.addOutputFileArg(b.fmt("{s}.txt", .{run_name}));
+            glyph_fixture.addArg("-o");
+            const atlases = glyph_fixture.addOutputDirectoryArg("glyphs");
+            glyph_fixture.expectExitCode(0);
+            for ([_][]const u8{ "en", "vi-VN", "ja" }) |code| {
+                glyph_test.addAnonymousImport(b.fmt("{s}/{s}.gkga", .{ run_name, code }), .{ .root_source_file = atlases.path(b, b.fmt("{s}.gkga", .{code})) });
+            }
+        }
+        // A font root without the fonts: the bundled copies serve, with a warning, and the depfile names the probed path.
+        const fallback = b.addRunArtifact(glyph_bake);
+        fallback.addArg("--uib");
+        fallback.addFileArg(loc_blob);
+        fallback.addArg("--font-root");
+        fallback.addDirectoryArg(b.path("src/text/testdata"));
+        fallback.addArg("--loc");
+        fallback.addDirectoryArg(loc_out);
+        fallback.addArgs(&.{ "--page-size", "512", "--depfile" });
+        glyph_test.addAnonymousImport("c.txt", .{ .root_source_file = fallback.addOutputFileArg("c.txt") });
+        fallback.addArg("-o");
+        glyph_test.addAnonymousImport("c/en.gkga", .{ .root_source_file = fallback.addOutputDirectoryArg("glyphs").path(b, "en.gkga") });
+        fallback.expectExitCode(0);
+        fallback.expectStdErrMatch("NotoSans.ttf.zst: warning: not found; using GabKit's bundled 'NotoSans.ttf.zst'");
+        const glyph_run_test = b.addRunArtifact(b.addTest(.{ .root_module = glyph_test }));
+        b.step("test-glyph-bake", "Run ui-glyph-bake over the loc fixture and check its atlases").dependOn(&glyph_run_test.step);
+        tests.dependOn(&glyph_run_test.step);
     }
     if (renderer) |render| {
         const shot = tool(b, ui, "ui-shot", "tools/shot.zig");
@@ -444,7 +502,16 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
 
 /// The unified asset bake with a UI bundle: the whole fixture project through the executable (incremental proof), and
 /// the UI bundle through `addAssets` inside the Zig build cache, compiled against its packs and generated bindings.
-fn addAssetTests(b: *std.Build, gabkit: *std.Build.Dependency, ui: *std.Build.Module, bake: *std.Build.Step.Compile, tests: *std.Build.Step) void {
+/// Built like ui-bake (the UI module's gabkit instance), so gk_loc shares gk_hash and gk_numfmt with the UI.
+fn glyphBakeTool(b: *std.Build, ui: *std.Build.Module, shaped: *std.Build.Module) *std.Build.Step.Compile {
+    const glyph_bake = tool(b, ui, "ui-glyph-bake", "tools/glyph_bake.zig");
+    glyph_bake.root_module.addImport("gk_ui_text", shaped);
+    glyph_bake.root_module.addImport("gk_loc", gabkitDep(b, ui.resolved_target.?, ui.optimize.?).module("gk_loc"));
+    b.installArtifact(glyph_bake);
+    return glyph_bake;
+}
+
+fn addAssetTests(b: *std.Build, gabkit: *std.Build.Dependency, ui: *std.Build.Module, bake: *std.Build.Step.Compile, glyph_bake: ?*std.Build.Step.Compile, tests: *std.Build.Step) void {
     const step = b.step("test-assets", "Bake the asset fixture project with ui-bake: incremental proof and build helper");
     const e2e = b.addRunFile(gabkit.namedLazyPath("gk-asset-bake-e2e"));
     e2e.addFileArg(gabkit.namedLazyPath("gk-asset-bake"));
@@ -454,6 +521,10 @@ fn addAssetTests(b: *std.Build, gabkit: *std.Build.Dependency, ui: *std.Build.Mo
     e2e.addFileArg(bake.getEmittedBin());
     e2e.addArg("--overlay");
     e2e.addDirectoryArg2(gabkit.path("tests/fixtures/assets-project-ui"), .{ .make_absolute = true });
+    if (glyph_bake) |exe| {
+        e2e.addArg("--glyph-bake");
+        e2e.addFileArg(exe.getEmittedBin());
+    }
     e2e.has_side_effects = true;
     step.dependOn(&e2e.step);
 
