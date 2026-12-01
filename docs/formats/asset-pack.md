@@ -44,7 +44,8 @@ An asset id is xxHash3-64 (seed 0, `gk_hash`) of the normalized project path: sl
 root, no leading `./`, no `..`, with the extension (`textures/hero.png`; a folder asset keeps its folder suffix:
 `sprites/hero.sprites`). Parts of one asset use `subId(parent, name)`: xxHash3-64 of `name` seeded with the parent id.
 Sprite pages are `pageId(set, index, astc)` (name `page-<n>.png` or `page-<n>.astc`), locale blobs `localeId(catalog,
-code)`, a UI bundle's font catalog `subId(ui, "fonts")`.
+code)`, a UI bundle's font catalog `subId(ui, "fonts")`, its glyph atlas of one locale `glyphAtlasId(ui, code)` =
+`subId(ui, "glyphs/" ++ code)`.
 
 ## Kinds and flags
 
@@ -66,8 +67,9 @@ code)`, a UI bundle's font catalog `subId(ui, "fonts")`.
 | 14 | `mesh` | A `GKMS` mesh blob, version 1 static or version 2 skinned ([mesh.md](mesh.md)) | none |
 | 15 | `anim3d` | A `GKAN` skeleton and animation container ([anim3d.md](anim3d.md)); its id is `anim3dId(mesh id)`, written only next to a skinned mesh | none |
 | 16 | `vat` | A `GKVT` vertex-animation texture ([vat.md](vat.md)); its id is `vatId(mesh id)`, written only next to a skinned mesh whose `vat` setting is on | none |
+| 17 | `glyph_atlas` | A `GKGA` baked glyph atlas of one locale ([glyph-atlas.md](glyph-atlas.md)); its id is `glyphAtlasId(ui id, code)`, written only when the bundle sets `.glyphs`, in that locale's own pack (`glyphs-<code>`) | bit 0: compressed pages, reserved and always 0 (D91) |
 
-Unknown kinds fail `Pack.parse` (a reader older than kind 15 rejects only packs that hold a skinned mesh, and one older than kind 16 only packs that hold a VAT). Unknown flag bits are ignored by readers.
+Unknown kinds fail `Pack.parse` (a reader older than kind 15 rejects only packs that hold a skinned mesh, one older than kind 16 only packs that hold a VAT, and one older than kind 17 only glyph atlas packs). Unknown flag bits are ignored by readers.
 
 ### Texture payload (`GKTX`)
 

@@ -69,6 +69,45 @@ pub const Pack = struct {
     }
 };
 
+/// A locale's baked glyph atlas (docs/text.md#baked-glyph-atlases): its pack, opened and verified, and the `GKGA` payload
+/// for `Engine.loadGlyphAtlas`. The engine borrows the page pixels from the pack: close it only after
+/// `engine.unloadGlyphAtlas()` and a `takeUploads` that retired the pages (`engine.glyphAtlasBorrows(pack.bytes)` is
+/// false).
+pub const GlyphAtlas = struct {
+    pack: Pack,
+    bytes: []const u8,
+
+    pub fn close(atlas: *GlyphAtlas) void {
+        atlas.pack.close();
+        atlas.* = undefined;
+    }
+};
+
+/// Opens `glyphs-<code>.gkpack` (the asset bake's default `.glyphs.pack`), verifies it and finds the atlas of UI bundle
+/// `ui` for `code` (`glyphAtlasId`). A missing pack is `error.NotFound`: the locale simply rasterizes at runtime.
+pub fn openGlyphAtlas(allocator: std.mem.Allocator, ui: Id, code: []const u8) Error!GlyphAtlas {
+    var name_buf: [128]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "glyphs-{s}.gkpack", .{code}) catch return error.NotFound;
+    var pack = try Pack.open(allocator, name);
+    errdefer pack.close();
+    try pack.verify();
+    return .{ .pack = pack, .bytes = try pack.payload(gk_assets.glyphAtlasId(ui, code), .glyph_atlas) };
+}
+
+fn GlyphLoad(comptime EnginePtr: type) type {
+    const Engine = @typeInfo(EnginePtr).pointer.child;
+    return @typeInfo(@typeInfo(@TypeOf(Engine.loadGlyphAtlas)).@"fn".return_type.?).error_union.payload;
+}
+
+/// `openGlyphAtlas`, then `engine.loadGlyphAtlas` (a `*gk_ui_text.Engine`). Call it before switching the UI to the
+/// locale, so the relayout hits baked glyphs. A stale or mismatched atlas still returns the open pack with a load status
+/// other than `.loaded` (the engine rasterizes those glyphs; nothing is wrong, only slower): close it when unused.
+pub fn loadGlyphAtlas(allocator: std.mem.Allocator, engine: anytype, ui: Id, code: []const u8) !struct { atlas: GlyphAtlas, load: GlyphLoad(@TypeOf(engine)) } {
+    var atlas = try openGlyphAtlas(allocator, ui, code);
+    errdefer atlas.close();
+    return .{ .atlas = atlas, .load = try engine.loadGlyphAtlas(atlas.bytes) };
+}
+
 /// `loadTexture` from a parsed pack view. With `reloadable` the texture is a token `Drawer.adoptReload` can later
 /// replace (docs/assets.md "Hot reload (A3)").
 pub fn loadTextureFrom(view: gk_assets.Pack, drawer: *drawer_mod.Drawer, id: Id, reloadable: bool) !Texture {

@@ -10,6 +10,19 @@
 - `engine.devtools` draws the dev overlay itself, into `Frame.top` (composed last); a game that pushed `dev.frame(hc)`
   through `f.layer` is not drawn twice. Without `-Dagent-control` the plugin has no hooks.
 
+### Baked glyph atlases (GKIT-45)
+- `ui-glyph-bake` rasterizes every glyph a locale's strings and UI literals need, per SDF style, into one `GKGA` blob per
+  locale ([docs/formats/glyph-atlas.md](docs/formats/glyph-atlas.md)); uncovered characters are warnings, overflow is an
+  error.
+- Asset bake: `.glyphs = .{ .loc = ... }` on a `.ui` folder adds one `glyph_atlas` (pack kind 17, id
+  `glyphAtlasId(ui, code)`) per locale in its own pack `glyphs-<code>`; editing one locale rebakes only its atlas.
+  `gk-asset-bake --glyph-bake EXE`, `addAssets(.glyph_bake = ...)`.
+- Text engine: `loadGlyphAtlas`/`unloadGlyphAtlas`/`glyphAtlasBorrows`. Baked pages are reserved GPU pages (uploaded
+  whole once, never evicted, outside the dynamic budget, pixels borrowed zero-copy); glyphs are bit-identical to the
+  runtime raster, and a stale or corrupt blob falls back to it with identical output. `Stats.rasterized` and
+  `Stats.baked_hits`; `fonts.raster_hash`.
+- Host: `host.asset_pack.loadGlyphAtlas(allocator, engine, ui, code)` and `openGlyphAtlas`.
+
 ## 0.1.0 (2026-12-01)
 
 The first tagged release. GabKit is a Zig game framework with an SDL 3 host on SDL's GPU API; games write all their

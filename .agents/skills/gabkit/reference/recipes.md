@@ -635,3 +635,43 @@ Use the language tag the screens use, and the style ids the screens use (`.style
 style). `.scale` matters only for bitmap styles. The glyphs are uploaded by the normal frame (`takeUploads`).
 Proof: `zig build text-bench` in `ui/` prints the cold, prewarmed and async lines; a prewarmed first layout rasterizes nothing and
 allocates about 3.5 KB. `prewarmSet` returns the number of glyphs the atlas had no room for (0 when all fit). Reserved labels (`reserveText` classes) rasterize inline on a miss, so prewarm their characters too.
+
+## 14. Bake each locale's glyphs ahead of time
+
+Prewarming (recipe 13) still rasterizes on the device. For a CJK game, bake the glyphs instead: one pack per locale,
+loaded before the locale switch, so the first screen in that language rasterizes nothing. Build lines (in `createGame`,
+next to recipe 8's `addAssets`; `ui_dep` is the `gabkit_ui` dependency):
+
+```zig
+const assets = host.gabkit_build.addAssets(b, core_dep, .{
+    .source = b.path("assets"),
+    .ui_bake = ui_dep.artifact("ui-bake").getEmittedBin(),
+    .glyph_bake = ui_dep.artifact("ui-glyph-bake").getEmittedBin(),
+    .imports = &.{.{ .name = "gk_ui", .module = gk_ui }}, // what the generated bindings import
+});
+// install glyphs-<code>.gkpack beside main.gkpack, as recipe 8 does: assets.pack(b, "glyphs-ja")
+```
+
+`assets/ui/game.ui.import.zon` (the `.loc` path is from the asset root; `page_size` must equal the engine's
+`atlas.page_size`, 1024 by default):
+
+```zig
+.{ .glyphs = .{ .loc = "loc/game.loc", .config = "glyphs.zon" } } // glyphs.zon: .{ .extra = "KMBT" } for idle suffixes
+```
+
+In the game, with the engine `engine.ui` owns (`const text = &ui.engine.?;`, recipe 12), before switching the language:
+
+```zig
+if (host.asset_pack.loadGlyphAtlas(gpa, text, assets.Ui.game.id(), "ja")) |got| {
+    s.glyphs = got.atlas; // a ?host.asset_pack.GlyphAtlas in your state: keep it open while the engine uses it
+    std.log.info("ja glyphs: {s}", .{@tagName(got.load.status)});
+} else |e| if (e != error.NotFound) return e; // NotFound: no atlas for this locale, it rasterizes at runtime
+try bridge.switchTo(&ja_catalog, "ja", false); // the relayout hits the baked glyphs
+// The previous locale's atlas: close it once `text.glyphAtlasBorrows(old.pack.bytes)` is false (one frame later).
+```
+
+`got.load.status` is `.loaded`, or `.stale_raster` / `.page_size_mismatch` when the pack was baked by another GabKit
+or for another page size: nothing breaks, those glyphs just rasterize at runtime. `text.stats().baked_hits` and
+`.rasterized` show which path served a screen. The bake warns about characters no font covers (they rasterize with the
+OS fallback font) and fails when the glyphs need more than `.max_pages` pages. Docs: `docs/text.md#baked-glyph-atlases`,
+`docs/assets.md#glyph-atlases`.

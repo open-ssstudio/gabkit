@@ -450,6 +450,11 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Glyph atlas:** a bounded texture array with reference counts and least-recently-used eviction, so a CJK
   session cannot grow memory without limit. Uploads go to the host next to the draw list (a list of rectangles and
   pixels per frame), so hosts stay stateless apart from textures.
+- **Baked glyph atlases (GKIT-45):** the asset bake can rasterize each locale's glyphs ahead of time (`.glyphs` on
+  a `.ui` folder; `ui-glyph-bake`), one `GKGA` pack per locale. `engine.loadGlyphAtlas` adds them as reserved atlas pages
+  (uploaded whole once, never evicted, outside the dynamic budget, pixels borrowed from the pack) that serve the same
+  bit-identical glyphs with no runtime raster; a stale atlas falls back to runtime rasterizing with identical output.
+  See [text.md](text.md#baked-glyph-atlases) and [assets.md](assets.md#glyph-atlases).
 - **Pre-warming:** at language load, a game's string table is shaped once, so the first time a CJK screen opens
   rasterizes nothing while the pre-warmed glyphs remain in the atlas. Match the screen’s language, width and line cap
   when pre-warming ellipsized text.

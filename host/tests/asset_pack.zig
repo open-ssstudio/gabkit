@@ -46,3 +46,36 @@ test "a baked pack opens through host.assets and serves payloads without allocat
     try std.testing.expectError(error.BadSize, host.asset_pack.Pack.open(a, "bad.gkpack"));
     try std.testing.expectError(error.NotFound, host.asset_pack.Pack.open(a, "missing.gkpack"));
 }
+
+test "a glyph atlas pack opens by locale and hands its payload to the engine" {
+    if (builtin.abi.isAndroid()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ui = gk_assets.idOfPath("ui/menu.ui");
+    const bytes = try gk_assets.build(a, &.{.{ .id = gk_assets.glyphAtlasId(ui, "ja"), .kind = .glyph_atlas, .payload = "GKGA-ja" }});
+    defer a.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "glyphs-ja.gkpack", .data = bytes });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try host.assets.init(root);
+    defer host.assets.deinit();
+
+    const Fake = struct {
+        seen: []const u8 = "",
+        pub fn loadGlyphAtlas(f: *@This(), blob: []const u8) error{OutOfMemory}!u32 {
+            f.seen = blob;
+            return 7;
+        }
+    };
+    var engine: Fake = .{};
+    var got = try host.asset_pack.loadGlyphAtlas(a, &engine, ui, "ja");
+    defer got.atlas.close();
+    try std.testing.expectEqual(@as(u32, 7), got.load);
+    try std.testing.expectEqualStrings("GKGA-ja", engine.seen);
+    try std.testing.expect(engine.seen.ptr == got.atlas.bytes.ptr);
+    try std.testing.expectError(error.NotFound, host.asset_pack.openGlyphAtlas(a, ui, "en"));
+    try std.testing.expectError(error.NotFound, host.asset_pack.openGlyphAtlas(a, gk_assets.idOfPath("ui/other.ui"), "ja"));
+}
