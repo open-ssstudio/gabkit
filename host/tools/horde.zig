@@ -318,6 +318,7 @@ const Demo = struct {
     ys: []f32,
     cols: Columns = .{},
     scratch: []u32,
+    keys: []u64,
     /// One frame of sprite events for every entity, reused every step.
     events: []anim.Event,
     hud: ?Hud = null,
@@ -356,6 +357,7 @@ const Demo = struct {
             .order = &.{},
             .ys = &.{},
             .scratch = &.{},
+            .keys = &.{},
             .events = &.{},
         };
         const pack = try gk_assets.Pack.parse(&pack_bytes);
@@ -404,6 +406,8 @@ const Demo = struct {
         errdefer d.cols.free(a);
         d.scratch = try a.alloc(u32, max_count + 1);
         errdefer a.free(d.scratch);
+        d.keys = try a.alloc(u64, 2 * (max_count + 1));
+        errdefer a.free(d.keys);
         d.events = try a.alloc(anim.Event, max_count + 8);
         errdefer a.free(d.events);
         d.count = @min(@max(count, 1), max_count);
@@ -424,6 +428,7 @@ const Demo = struct {
         d.a.free(d.sparks);
         d.a.free(d.events);
         d.a.free(d.scratch);
+        d.a.free(d.keys);
         d.cols.free(d.a);
         d.a.free(d.ys);
         d.a.free(d.order);
@@ -633,7 +638,7 @@ const Demo = struct {
         // `refreshColumns` filled the keys of the enemies. The sort indexes the key table by index value, sentinel included.
         d.ys[hero_sentinel] = hero_y + 30;
         if (!d.mode.legacy and !d.mode.full_sort and d.order_count == d.count) {
-            anim.resortByY(d.order[0..len], d.ys, d.scratch[0..len]);
+            anim.resortByYKeyed(d.order[0..len], d.ys, d.keys[0 .. 2 * len]);
         } else {
             for (d.order[0..d.count], 0..) |*idx, i| idx.* = @intCast(i);
             d.order[d.count] = hero_sentinel;

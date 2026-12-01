@@ -3307,7 +3307,7 @@ centre, flashing on hits and dying into an edge respawn. The simulation owns eve
 only tells the sprite player which clip to show. A build-time Zig program generates the art
 (`tools/horde-gen.zig`), which the baker packs into three pages at a 384-pixel cap. The demo uploads
 them as a `gpu.SpriteSheet`, keeps its index array across frames and re-sorts it with per-index y keys and
-scratch using `gk_anim.resortByY` while the count is unchanged (`sortByY` after a change), and writes one
+scratch using `gk_anim.resortByYKeyed` while the count is unchanged (`sortByY` after a change), and writes one
 16-byte `SpriteInstance` per sprite (all shadows, then the sorted bodies and the hero) into a `.sprites` layer
 with `gpu.writeSprites` over per-frame columns
 over a `.world` layer of background solids. That is one instanced draw plus one solid draw, with a third draw

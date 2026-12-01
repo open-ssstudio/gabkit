@@ -323,5 +323,8 @@ blends. A layer applies one tint, one flash colour, one blend (`straight_alpha`,
 rotation, shear, non-uniform scale, per-sprite tint or blend, or any other blend mode. Both paths can share a
 frame, for example solids as `.world` below a `.sprites` layer. For depth order, keep the index array across
 frames and call `resortByY` on it: it costs about O(n) for a nearly sorted order and falls back to
-`sortByY` otherwise. See [instanced sprite layers](host.md#instanced-sprite-layers) for buffers,
+`sortByY` otherwise. `resortByYKeyed` gives the same order from caller scratch of `2 * indices.len` packed `u64`
+keys: shifting an index does not read `y` through another index, and the fallback is a radix sort instead of a
+merge sort, so a scrambled 10,000-sprite order costs about three linear passes. See
+[instanced sprite layers](host.md#instanced-sprite-layers) for buffers,
 revisions and limits.

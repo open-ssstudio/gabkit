@@ -65,6 +65,71 @@ pub fn resortByY(indices: []u32, y: []const f32, scratch: []u32) void {
     }
 }
 
+/// `resortByY` with the sort keys packed beside the indices, so shifting an index never reads `y` through another index,
+/// and with a radix sort in place of the merge sort fallback. `keys` is caller scratch of at least `2 * indices.len`
+/// entries (8 bytes each). The result is the same as `resortByY`: a stable order by ascending y, NaNs last. A
+/// nearly sorted order costs about O(n); after more than 2 moves per index it finishes with 3 radix passes.
+pub fn resortByYKeyed(indices: []u32, y: []const f32, keys: []u64) void {
+    const n = indices.len;
+    std.debug.assert(keys.len >= 2 * n);
+    if (n < 2) return;
+    const packed_keys = keys[0..n];
+    for (packed_keys, indices) |*k, index| k.* = @as(u64, yKey(y[index])) << 32 | index;
+    const budget = n *| 2;
+    var moves: usize = 0;
+    var sorted = true;
+    for (1..n) |i| {
+        const entry = packed_keys[i];
+        const key = entry >> 32;
+        var j = i;
+        while (j > 0 and key < packed_keys[j - 1] >> 32) : (j -= 1) packed_keys[j] = packed_keys[j - 1];
+        packed_keys[j] = entry;
+        moves += i - j;
+        // A sorted prefix followed by untouched input still sorts to the stable order of the input.
+        if (moves > budget) {
+            sorted = false;
+            break;
+        }
+    }
+    const result = if (sorted) packed_keys else radixByKey(packed_keys, keys[n .. 2 * n]);
+    for (indices, result) |*index, k| index.* = @truncate(k);
+}
+
+/// Stable LSD radix sort of `entries` by their high 32 bits in three passes of 11, 11 and 10 bits. Returns the slice
+/// holding the result, `entries` or `tmp`.
+fn radixByKey(entries: []u64, tmp: []u64) []u64 {
+    var counts: [3][2048]u32 = @splat(@splat(0));
+    for (entries) |e| {
+        counts[0][(e >> 32) & 2047] += 1;
+        counts[1][(e >> 43) & 2047] += 1;
+        counts[2][e >> 54] += 1;
+    }
+    var from = entries;
+    var to = tmp[0..entries.len];
+    inline for (0..3) |pass| {
+        var sum: u32 = 0;
+        for (&counts[pass]) |*c| {
+            const count = c.*;
+            c.* = sum;
+            sum += count;
+        }
+        for (from) |e| {
+            const digit = (e >> (32 + 11 * pass)) & 2047;
+            to[counts[pass][digit]] = e;
+            counts[pass][digit] += 1;
+        }
+        std.mem.swap([]u64, &from, &to);
+    }
+    return from;
+}
+
+/// Unsigned key whose order is `yLess`: -0 equals +0, every NaN is equal and last.
+fn yKey(v: f32) u32 {
+    if (std.math.isNan(v)) return std.math.maxInt(u32);
+    const bits: u32 = @bitCast(if (v == 0) @as(f32, 0) else v);
+    return if (bits >> 31 != 0) ~bits else bits | 0x8000_0000;
+}
+
 fn yLess(a: f32, b: f32) bool {
     return a < b or (!std.math.isNan(a) and std.math.isNan(b));
 }
@@ -84,6 +149,21 @@ test "stable y order" {
     indices = .{ 2, 1, 0, 3 };
     resortByY(&indices, &.{ 5, 0, 5, std.math.nan(f32) }, &scratch);
     try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0, 3 }, &indices);
+    var keys: [8]u64 = undefined;
+    indices = .{ 2, 1, 0, 3 };
+    resortByYKeyed(&indices, &.{ 5, 0, 5, std.math.nan(f32) }, &keys);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0, 3 }, &indices);
+    // -0 ties with +0, infinities order, and NaNs tie at the end in input order.
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    var wide = [_]u32{ 0, 1, 2, 3, 4, 5, 6 };
+    var wide_keys: [14]u64 = undefined;
+    var wide_scratch: [7]u32 = undefined;
+    resortByYKeyed(&wide, &.{ nan, 0, -0.0, inf, -inf, nan, -1 }, &wide_keys);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 6, 1, 2, 3, 0, 5 }, &wide);
+    wide = .{ 0, 1, 2, 3, 4, 5, 6 };
+    sortByY(&wide, &.{ nan, 0, -0.0, inf, -inf, nan, -1 }, &wide_scratch);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 6, 1, 2, 3, 0, 5 }, &wide);
 }
 
 test "resortByY matches sortByY and only falls back on scrambled input" {
@@ -115,9 +195,13 @@ test "resortByY matches sortByY and only falls back on scrambled input" {
         expected = order;
         sortByY(&expected, &y, &scratch);
         @memset(&scratch, sentinel);
+        var keyed = order;
+        var keys: [2 * n]u64 = undefined;
         resortByY(&order, &y, &scratch);
         try std.testing.expectEqualSlices(u32, &expected, &order);
         const fell_back = std.mem.indexOfNone(u32, &scratch, &.{sentinel}) != null;
         try std.testing.expectEqual(case != .nearly_sorted, fell_back);
+        resortByYKeyed(&keyed, &y, &keys);
+        try std.testing.expectEqualSlices(u32, &expected, &keyed);
     }
 }
