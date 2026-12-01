@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### World saves (GKIT-59, E6)
+- `gk_world.save`: a World marks what a save keeps (`pub const save = .{ .battle, .units }` or `.all`; `save_skip` on
+  nested types) and `save.write` writes that view as canonical JSON with no allocation; `save.apply` reads it back by
+  name, all or nothing (one scratch World sized by the live World), with the snapshot's migration rules and
+  `on_field_error`. Tables keep ids, generations, free-slot order and the next spawn slot. An unknown name, a World
+  without `save` and a saved id whose table is not saved are compile errors. Format: docs/formats/world-save.md; guide:
+  docs/world.md "Saves".
+- `gk_save` depends on `gk_world` and adds the `world` module (`WorldModule`, `Doc.putWorld`, `Doc.applyWorld`; versions
+  with no step get an empty one, names migrate the rest) and the App clock module `gk.app` (ticks and seed, GKIT-D106:
+  `Doc.putApp`, `Doc.applyApp`, `Ctx.clock`/`setClock`, `Headless.clock`/`setClock`). A game `start` that loads a save
+  hands its clock to the App, headless and in the engine loop. `engine.save` and `engine.io` expose `gk_save` and
+  `gk_io`; the engine example saves on quit and loads on start (`--fresh` skips it).
+- The save envelope rejects JSON nested deeper than 64 levels (`CorruptData`, `gk_save.max_depth`), also for a
+  migration's result, so `cloneValue` and `Doc.write` cannot overflow the stack on a tampered save.
+- The envelope keeps numbers as text (`parse_numbers = false`): **custom migration steps now see `.number_string`
+  instead of `.integer` / `.float`**. Parse it with `std.fmt.parseInt` / `parseFloat`.
+- `world-bench` times save write and parse plus apply (1k and 10k entities, a 46-field row at 1200) against the 1 MB
+  budgets; `test-world-save-errors` (part of `test`) checks the compile errors.
+
 ### Returned shots of any real size (GKIT-54)
 - `gk-ctl shot FILE` without `--remote` failed with `reply_too_large` for a PNG over 1 MiB (a 1920x1080 shot is about 2 MiB).
   The host now grows its reply buffer to the shot on the first one returned and when a larger one arrives (rare, dev-only

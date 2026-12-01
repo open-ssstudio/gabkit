@@ -224,6 +224,61 @@ in `report.reset` (`isClean` needs both empty). A field whose type changed is li
 read, so a field that then resets is in both lists. The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 
+## Saves
+
+A game save (run resume, checkpoints) is the World's saved view, written as the `world` module of a save envelope
+(`gk_save`), beside the App clock `gk.app`. Unlike a snapshot image it survives new builds: it is JSON matched by
+name, with the envelope's versions, steps, backup and quarantine. Format: [formats/world-save.md](formats/world-save.md).
+
+```zig
+pub const World = struct {
+    pub const save = .{ .battle, .units, .shots };   // or `.all`
+    battle: Battle = .{},
+    units: w.Table(Unit, 512) = .{},
+    shots: w.List(Shot, 256) = .{},
+    flow: FlowField = .{},                          // derived: not saved, rebuilt after a load
+};
+pub const Unit = struct {
+    pub const save_skip = .{.path_cache};          // nested types trim fields, like hash_skip
+    hp: u16 = 10,
+    target: ?Units.Id = null,
+    path_cache: [16]Vec2 = @splat(.{}),
+};
+pub const RunSave = gabkit.save.WorldModule(World, .{ .version = 1 });
+
+// Save, at a frame boundary (a pause, backgrounding, a checkpoint; never per tick):
+var doc = gabkit.save.Doc.init(gpa);
+defer doc.deinit();
+try doc.putApp(RunSave, ctx);                     // the World and the clock; `putWorld(RunSave, &world)` for the World only
+try store.saveDoc("run", &doc);                   // or `beginSave` with `doc.write` for an async write
+
+// Load, in `start` (after building the new World) or at a frame boundary:
+var loaded = try store.loadDoc("run");
+defer loaded.doc.deinit();
+var report: gabkit.world.RestoreReport = .{};
+_ = try loaded.doc.applyApp(RunSave, ctx, &report, .{}); // false when the slot has no World
+// then rebuild derived state (flow fields, caches) from the loaded World
+```
+
+- `save` goes on the World only: top-level field names, or `.all`. `save_skip` trims nested structs. A name that is
+  not a field, a World without `save` and a saved `Table(T).Id` whose table is not saved are compile errors.
+- `applyApp` / `applyWorld` are all or nothing: a failure (`CorruptData`, `TypeChanged`, `OutOfRange`,
+  `UnknownVariant`, `CapacityExceeded`, `OutOfMemory`, the envelope's `VersionMismatch`) leaves the World and the
+  clock unchanged and names the field in `report.failedPath()`. `on_field_error = .default` resets what cannot
+  migrate instead, as for a restore.
+- Migration is by name, as for a restore: fields the save lacks keep the World's value (so they keep what `start`
+  gave them), dropped keys are reported, `renamed` maps old names. Saved rows must fit the live capacity. Bump the
+  module version when the saved shape changes (the shape lock holds `RunSave.lockEntry()`); a step is needed only for
+  what names cannot express.
+- In `start`, `applyApp` with the hook's `ctx` restores the tick count and seed (`Ctx.setClock`); the App takes them
+  when `start` returns. Pass `.clock = false` to keep the new run's clock. The `gk.app` clock is required by default:
+  a document with a World but no clock is `CorruptData`.
+- The document's allocator is the World's: runtime-capacity containers are freed and allocated with it. A load
+  allocates one scratch World plus its runtime containers, sized by the live World, never by the input.
+- Release builds keep the saved view's names (GKIT-D109); a future name-stripping hardening build must leave them.
+
+The engine example (`host/example/engine/game.zig`) saves on quit and loads on start; `--fresh` starts a new World.
+
 ## Paths
 
 `gabkit.world.path` reads, writes, compares, finds, spawns and despawns by text through the type registry, so agents,

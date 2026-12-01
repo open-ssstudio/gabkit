@@ -34,13 +34,13 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 | Common pitfalls: mistakes games on GabKit have made, and the right way | [reference/pitfalls.md](reference/pitfalls.md) |
 | Profiler zones, Work and Wait, hardware counters, budgets, captures, the combat bench | [reference/performance.md](reference/performance.md) |
 | Agent loop: `zig build dev`, `gk-dev wait`, live restart, gk-ctl, scripts, capture, dev UI windows, tunables, console, shots, live reload | [reference/workflow.md](reference/workflow.md) |
-| Copy-ready code (15 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs | [reference/recipes.md](reference/recipes.md) |
+| Copy-ready code (16 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs, run resume | [reference/recipes.md](reference/recipes.md) |
 | GabKit UI: `.ui.zon`, bake, screens, text, controls, rect lists, windows, motion, tooltips | [reference/ui.md](reference/ui.md) |
 | Drawing: sprites, particles, Effekseer, materials, post effects and their hooks, lighting, 3D | [reference/rendering.md](reference/rendering.md) |
 | Localization, purchases, accounts, saves, audio | [reference/services.md](reference/services.md) |
 
-Copy-ready recipes 13 to 15 in [reference/recipes.md](reference/recipes.md) cover text prewarm, the sprite column writer and
-baked glyph atlases.
+Copy-ready recipes 13 to 16 in [reference/recipes.md](reference/recipes.md) cover text prewarm, the sprite column writer,
+baked glyph atlases and run resume (World saves).
 
 ## The rules that matter most
 

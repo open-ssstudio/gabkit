@@ -18,8 +18,12 @@ sign-in.
   changes, and a slot `Store`. Saves run through `std.Io` off the tick; writes are atomic (temp file, then rename).
 - Save on lifecycle `.background` events before returning (the OS may stop the app right after).
 - The sim never receives an `Io`: the client snapshots state and hands bytes to the save code.
-- World state saves as a snapshot image (`gabkit.world.snapshot`, [world.md](world.md)) with migration by field name.
-  Restore a save with `restoreWith` and a `max_container_bytes` budget near the game's real need.
+- World state saves as the `world` module (`gabkit.save.WorldModule`, `doc.putApp` / `doc.applyApp`; recipe 16,
+  `docs/world.md#saves`): JSON matched by name, all or nothing, with the App clock in `gk.app`. Mark the World with
+  `pub const save = .{ ... }` (or `.all`) and nested types with `save_skip`. The binary snapshot image is for dev
+  tools, replays and rewinds in one build, not for files players keep.
+- The envelope nests at most 64 levels and keeps numbers as text: custom migration steps see `.number_string`.
+  Set the store's read `limit` near 8 times the largest save.
 
 ## Audio (`docs/host.md` "Audio")
 

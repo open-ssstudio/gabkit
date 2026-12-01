@@ -191,9 +191,10 @@ test "snapshot and restore continue the same run" {
 
 Run: `zig build test`. Proof: the test summary, exit 0.
 
-For a save file, write `world.snapshot.writeAlloc(gpa, &w, .{ .game_build = N })` to disk with an atomic write (off the
-tick), and restore with `world.snapshot.restoreWith(gpa, bytes, &w, &report, .{ .max_container_bytes = limit })`;
-`report.isClean()` says whether any field was added, dropped, renamed or converted.
+For a save file players keep, use the World save module (recipe 16): JSON matched by name that survives new builds.
+The snapshot image is for rewinds, replays and dev tools within one build; restore it with
+`world.snapshot.restoreWith(gpa, bytes, &w, &report, .{ .max_container_bytes = limit })`. `report.isClean()` says
+whether any field was added, dropped, renamed or converted.
 
 ## 5. Engine game: `main.zig` with a tunable plugin and a zone
 
@@ -711,3 +712,43 @@ or for another page size: nothing breaks, those glyphs just rasterize at runtime
 OS fallback font); `.strict = true` or `.strict_locales = .{ "en", "ja" }` in the `.glyphs` settings makes that an error
 (the bake exits non-zero), so make shipped locales strict and keep pseudo and dev locales lenient. It fails when the glyphs need more than `.max_pages` pages. Docs: `docs/text.md#baked-glyph-atlases`,
 `docs/assets.md#glyph-atlases`.
+
+## 16. Save and resume a run (World save)
+
+The World's saved view as the `world` module of a save envelope, with the App clock (`gk.app`), so a run resumes
+after the app is killed. Mark the World, then save at a frame boundary and load in `start`:
+
+```zig
+pub const World = struct {
+    pub const save = .{ .battle, .units };      // or `.all`; derived fields stay out
+    battle: Battle = .{},
+    units: world.Table(Unit, 512) = .{},
+    flow: FlowField = .{},                       // rebuilt after a load
+};
+const RunSave = gabkit.save.WorldModule(World, .{ .version = 1 });
+
+pub fn start(w: *World, ctx: *engine.Ctx) !void {
+    buildNewRun(w, ctx);                         // the World a missing save starts from
+    var loaded = store.loadDoc("run") catch |e| switch (e) {
+        error.NotFound => return,
+        else => return e,
+    };
+    defer loaded.doc.deinit();
+    var report: world.RestoreReport = .{};
+    _ = try loaded.doc.applyApp(RunSave, ctx, &report, .{}); // World and clock, all or nothing
+    rebuildDerived(w);
+}
+
+fn saveRun(ctx: *engine.Ctx) !void {            // on `.background`, a pause or a checkpoint; never per tick
+    var doc = gabkit.save.Doc.init(gpa);         // the World's allocator
+    defer doc.deinit();
+    try doc.putApp(RunSave, ctx);
+    try store.saveDoc("run", &doc);
+}
+```
+
+Test the resume: 300 ticks, `putApp` on a headless App, a new App with `applyApp`, 300 more ticks, the same hash as a
+straight 600-tick run. Commit `RunSave.lockEntry()` in the shape lock and bump `version` when the saved shape changes;
+names migrate added, dropped, renamed and widened fields with no step. Docs: `docs/world.md#saves`,
+`docs/formats/world-save.md`.
+
