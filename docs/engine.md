@@ -175,8 +175,9 @@ All of this is registered once per process, after the game's `start` and any liv
 the same World, so `ctx.world`, the tunables' field pointers and the `worldQuery` conditions follow the restored World.
 
 Render, the text engine and the audio mixer allocate through `host.profiler.CountingAllocator` views tagged `render`,
-`text` and `audio`, so a script's `allocs` budget and `gk-ctl profile` see their growth (steady-state frames allocate
-nothing: `engine-smoke` checks `allocs == 0`).
+`text` and `audio` (and `host.efk` counts Effekseer's allocator hooks under `effects`), so a script's `allocs` budget and
+`gk-ctl profile` see their growth (steady-state frames allocate nothing: `engine-smoke` checks `allocs == 0`, `efk-demo
+--check` checks the Effekseer hooks).
 
 The host keeps what it did before: lifecycle, the pointer and key routing, the fixed-step clock, agent scripts and live
 control, dev tools time controls and the profiler frames all stay in `app.zig`; plugins do not duplicate them.
