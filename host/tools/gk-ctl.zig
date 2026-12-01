@@ -16,6 +16,10 @@ const usage =
     \\  key NAME [--shift] [--ctrl] [--alt]    key-raw CODE [--mod M]    text WORDS...
     \\  wait-frames N | wait-seconds S | wait-until visible|hidden|exists PATH [--timeout-frames N]
     \\  wait-until text PATH EQUALS | expect visible|not-visible|exists PATH | expect text PATH EQUALS
+    \\  wait-until|expect world WORLD_PATH [OP VALUE] [--timeout-frames N]    a World field: wait-until world battle.wave '>=' 3; a bare bool: expect world units#3.flags.burning
+    \\  wait-until|expect query NAME [--timeout-frames N]                    a named World condition the game registered (engine.worldQuery)
+    \\  world get PATH | set PATH VALUE | find TABLE [where] CONDS... | spawn TABLE [JSON] | despawn PATH | count PATH | list [PATH] [--offset N] [--limit N]
+    \\  world snapshot save|load NAME | hash       the World by path (battle.wave, units#12.hp); writes land at a frame boundary
     \\  expect METRIC OP VALUE [--frames N] [--agg avg|max|p95|last]   a performance budget: expect frame_ms '<' 16.6, expect draws '<=' 100
     \\  profile [N | --frames N] | profile top [--frames N] | profile zones | profile spikes [--frames N] [--ms T]
     \\  profile capture N [--out FILE] | profile capture-spike --ms T [--before K] [--out FILE]
@@ -172,6 +176,84 @@ const Args = struct {
     }
 };
 
+/// A typed value from the command line as JSON: a number, true, false and null as themselves, anything else a string
+/// (an enum name or text). What is sent is the parsed number, never the text typed.
+fn valueJson(w: *Io.Writer, s: []const u8) !void {
+    if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "null")) return w.writeAll(s);
+    if (std.fmt.parseInt(i64, s, 10)) |n| return w.print("{d}", .{n}) else |_| {}
+    if (std.fmt.parseInt(u64, s, 10)) |n| return w.print("{d}", .{n}) else |_| {}
+    if (number(s)) |f| return w.print("{d}", .{f}) else |_| {}
+    return jsonString(w, s);
+}
+
+/// `world SUB ...` as the `world.SUB` action's call: the rest of the request after `"cmd":"call"`.
+fn worldCall(arena: std.mem.Allocator, a: *Args, w: *Io.Writer) !void {
+    const eql = std.mem.eql;
+    const offset = try a.option("--offset");
+    const limit = try a.option("--limit");
+    const r = a.rest();
+    if (r.len == 0) return error.Usage;
+    const sub = r[0];
+    const rest = r[1..];
+    var args: Io.Writer.Allocating = .init(arena);
+    const j = &args.writer;
+    var action: []const u8 = sub;
+    if (eql(u8, sub, "get") or eql(u8, sub, "count") or eql(u8, sub, "despawn")) {
+        if (rest.len != 1) return error.Usage;
+        try j.writeAll("{\"path\":");
+        try jsonString(j, rest[0]);
+        try j.writeByte('}');
+    } else if (eql(u8, sub, "set")) {
+        if (rest.len != 2) return error.Usage;
+        try j.writeAll("{\"path\":");
+        try jsonString(j, rest[0]);
+        try j.writeAll(",\"value\":");
+        try valueJson(j, rest[1]);
+        try j.writeByte('}');
+    } else if (eql(u8, sub, "find")) {
+        // find TABLE [where] CONDS...: the conditions are one string, so they may be quoted or typed as words.
+        if (rest.len < 2) return error.Usage;
+        const conds = if (eql(u8, rest[1], "where")) rest[2..] else rest[1..];
+        if (conds.len == 0) return error.Usage;
+        try j.writeAll("{\"table\":");
+        try jsonString(j, rest[0]);
+        try j.writeAll(",\"where\":");
+        try jsonString(j, try joinWords(arena, conds));
+        try j.writeByte('}');
+    } else if (eql(u8, sub, "spawn")) {
+        if (rest.len < 1 or rest.len > 2) return error.Usage;
+        try j.writeAll("{\"table\":");
+        try jsonString(j, rest[0]);
+        if (rest.len == 2) {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, rest[1], .{}) catch return error.Usage;
+            if (parsed != .object) return error.Usage;
+            try j.writeAll(",\"row\":");
+            try j.writeAll(rest[1]);
+        }
+        try j.writeByte('}');
+    } else if (eql(u8, sub, "list")) {
+        if (rest.len > 1) return error.Usage;
+        try j.writeAll("{\"path\":");
+        try jsonString(j, if (rest.len == 1) rest[0] else "");
+        if (offset) |n| try j.print(",\"offset\":{d}", .{try count(u32, n)});
+        if (limit) |n| try j.print(",\"limit\":{d}", .{try count(u32, n)});
+        try j.writeByte('}');
+    } else if (eql(u8, sub, "snapshot")) {
+        if (rest.len != 2 or !(eql(u8, rest[0], "save") or eql(u8, rest[0], "load"))) return error.Usage;
+        try j.print("{{\"op\":\"{s}\",\"name\":", .{rest[0]});
+        try jsonString(j, rest[1]);
+        try j.writeByte('}');
+    } else if (eql(u8, sub, "hash")) {
+        if (rest.len != 0) return error.Usage;
+        try j.writeAll("{}");
+    } else return error.Usage;
+    action = try std.fmt.allocPrint(arena, "world.{s}", .{action});
+    try w.writeAll(",\"name\":");
+    try jsonString(w, action);
+    try w.writeAll(",\"args\":");
+    try jsonString(w, args.written());
+}
+
 fn jsonString(w: *Io.Writer, s: []const u8) !void {
     try std.json.Stringify.encodeJsonString(s, .{}, w);
 }
@@ -231,7 +313,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try w.writeAll(argv[0]);
         return;
     }
-    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw")) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else if (eql(u8, name, "zones") or eql(u8, name, "spikes") or eql(u8, name, "capture") or eql(u8, name, "capture-spike")) "profile" else name;
+    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw")) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else if (eql(u8, name, "world")) "call" else if (eql(u8, name, "zones") or eql(u8, name, "spikes") or eql(u8, name, "capture") or eql(u8, name, "capture-spike")) "profile" else name;
     try w.print("{{\"cmd\":\"{s}\"", .{cmd});
     if (eql(u8, name, "tap") or eql(u8, name, "long-press")) {
         const frames = try a.option("--frames");
@@ -366,23 +448,42 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
             try w.print(",\"agg\":\"{s}\"", .{g});
         }
         try w.writeByte('}');
+    } else if (eql(u8, name, "world")) {
+        try worldCall(arena, &a, w);
     } else if (eql(u8, name, "wait-until") or eql(u8, name, "expect")) {
         const timeout = try a.option("--timeout-frames");
         const r = a.rest();
         if (r.len < 2) return error.Usage;
-        const kind = if (eql(u8, r[0], "not-visible")) "not_visible" else if (eql(u8, r[0], "text")) "text_equals" else r[0];
-        if (!eql(u8, kind, "visible") and !eql(u8, kind, "hidden") and !eql(u8, kind, "exists") and !eql(u8, kind, "not_visible") and !eql(u8, kind, "text_equals")) return error.Usage;
-        try w.print(",\"{s}\":", .{kind});
-        if (eql(u8, kind, "text_equals")) {
-            if (r.len != 3) return error.Usage;
-            try w.writeAll("{\"path\":");
+        if (eql(u8, r[0], "world")) {
+            // world PATH [OP VALUE]: a bare path holds when the bool field is true.
+            if (r.len != 2 and r.len != 4) return error.Usage;
+            try w.writeAll(",\"world\":");
             try jsonString(w, r[1]);
-            try w.writeAll(",\"equals\":");
-            try jsonString(w, r[2]);
-            try w.writeByte('}');
-        } else {
+            if (r.len == 4) {
+                try w.writeAll(",\"op\":");
+                try jsonString(w, r[2]);
+                try w.writeAll(",\"value\":");
+                try valueJson(w, r[3]);
+            }
+        } else if (eql(u8, r[0], "query")) {
             if (r.len != 2) return error.Usage;
+            try w.writeAll(",\"query\":");
             try jsonString(w, r[1]);
+        } else {
+            const kind = if (eql(u8, r[0], "not-visible")) "not_visible" else if (eql(u8, r[0], "text")) "text_equals" else r[0];
+            if (!eql(u8, kind, "visible") and !eql(u8, kind, "hidden") and !eql(u8, kind, "exists") and !eql(u8, kind, "not_visible") and !eql(u8, kind, "text_equals")) return error.Usage;
+            try w.print(",\"{s}\":", .{kind});
+            if (eql(u8, kind, "text_equals")) {
+                if (r.len != 3) return error.Usage;
+                try w.writeAll("{\"path\":");
+                try jsonString(w, r[1]);
+                try w.writeAll(",\"equals\":");
+                try jsonString(w, r[2]);
+                try w.writeByte('}');
+            } else {
+                if (r.len != 2) return error.Usage;
+                try jsonString(w, r[1]);
+            }
         }
         if (timeout) |t| try w.print(",\"timeout_frames\":{d}", .{try count(u32, t)});
         if (eql(u8, name, "wait-until")) wait.frames = if (timeout) |t| try count(u32, t) else 600;
@@ -607,6 +708,7 @@ fn pushTo(arena: std.mem.Allocator, io: Io, target: Target, name: []const u8, by
 
 /// An `expect` that names none of the node conditions is a budget.
 fn isBudget(argv: []const []const u8) bool {
+    if (argv.len != 0 and (std.mem.eql(u8, argv[0], "world") or std.mem.eql(u8, argv[0], "query"))) return false;
     for (argv) |word| {
         for ([_][]const u8{ "visible", "not-visible", "hidden", "exists", "text" }) |kind| if (std.mem.eql(u8, word, kind)) return false;
     }
@@ -857,4 +959,34 @@ test "set translates to the registered tune command" {
     var wait: Wait = .{};
     try buildRequest(arena.allocator(), std.testing.io, "set", &.{ "fog.density", "0.6" }, &request, &destination, &wait);
     try std.testing.expectEqualStrings("{\"cmd\":\"call\",\"name\":\"tune.set\",\"args\":\"fog.density 0.6\"}", request.buffered());
+}
+
+test "world commands become world.* calls and World conditions" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var save_to: ?[]const u8 = null;
+    var wait: Wait = .{};
+    const cases = [_]struct { name: []const u8, args: []const []const u8, want: []const u8 }{
+        .{ .name = "world", .args = &.{ "get", "battle.wave" }, .want = "{\"cmd\":\"call\",\"name\":\"world.get\",\"args\":\"{\\\"path\\\":\\\"battle.wave\\\"}\"}" },
+        .{ .name = "world", .args = &.{ "set", "units#12.hp", "50" }, .want = "{\"cmd\":\"call\",\"name\":\"world.set\",\"args\":\"{\\\"path\\\":\\\"units#12.hp\\\",\\\"value\\\":50}\"}" },
+        .{ .name = "world", .args = &.{ "set", "units#12.team", "dogs" }, .want = "{\"cmd\":\"call\",\"name\":\"world.set\",\"args\":\"{\\\"path\\\":\\\"units#12.team\\\",\\\"value\\\":\\\"dogs\\\"}\"}" },
+        .{ .name = "world", .args = &.{ "find", "units", "where", "hp", "<", "20", "and", "flags.burning" }, .want = "{\"cmd\":\"call\",\"name\":\"world.find\",\"args\":\"{\\\"table\\\":\\\"units\\\",\\\"where\\\":\\\"hp < 20 and flags.burning\\\"}\"}" },
+        .{ .name = "world", .args = &.{"hash"}, .want = "{\"cmd\":\"call\",\"name\":\"world.hash\",\"args\":\"{}\"}" },
+        .{ .name = "wait-until", .args = &.{ "world", "battle.wave", ">=", "3", "--timeout-frames", "600" }, .want = "{\"cmd\":\"wait_until\",\"world\":\"battle.wave\",\"op\":\">=\",\"value\":3,\"timeout_frames\":600}" },
+        .{ .name = "expect", .args = &.{ "world", "units#3.flags.burning" }, .want = "{\"cmd\":\"expect\",\"world\":\"units#3.flags.burning\"}" },
+        .{ .name = "expect", .args = &.{ "world", "units#3.team", "==", "dogs" }, .want = "{\"cmd\":\"expect\",\"world\":\"units#3.team\",\"op\":\"==\",\"value\":\"dogs\"}" },
+        .{ .name = "expect", .args = &.{ "query", "boss_alive" }, .want = "{\"cmd\":\"expect\",\"query\":\"boss_alive\"}" },
+        .{ .name = "wait-until", .args = &.{ "query", "boss_alive" }, .want = "{\"cmd\":\"wait_until\",\"query\":\"boss_alive\"}" },
+    };
+    for (cases) |c| {
+        var request: Io.Writer.Allocating = .init(allocator);
+        wait = .{};
+        try buildRequest(allocator, io, c.name, c.args, &request.writer, &save_to, &wait);
+        try std.testing.expectEqualStrings(c.want, request.written());
+    }
+    var bad: Io.Writer.Allocating = .init(allocator);
+    try std.testing.expectError(error.Usage, buildRequest(allocator, io, "world", &.{ "set", "units#1.hp" }, &bad.writer, &save_to, &wait));
+    try std.testing.expectError(error.Usage, buildRequest(allocator, io, "world", &.{ "spawn", "units", "[1]" }, &bad.writer, &save_to, &wait));
 }
