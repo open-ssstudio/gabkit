@@ -36,6 +36,17 @@ pub const Literal = struct {
     text: []const u8 = "",
     /// Written as a string (`"dogs"`), not an enum literal (`.dogs`); a script written back keeps its spelling.
     quoted: bool = false,
+
+    /// `{f}`: the literal as a script writes it.
+    pub fn format(l: Literal, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (l.kind) {
+            .none => try w.writeAll("none"),
+            .int => try w.print("{d}", .{l.int}),
+            .float => try w.print("{d}", .{l.float}),
+            .flag => try w.writeAll(if (l.int != 0) "true" else "false"),
+            .name => if (l.quoted) try w.print("\"{s}\"", .{l.text}) else try w.print(".{s}", .{l.text}),
+        }
+    }
 };
 
 /// A condition on the World, read by path (docs/world.md "Paths"): `.{ .path = "battle.wave", .op = .ge, .value = 3 }`.
@@ -69,6 +80,16 @@ pub const WorldCond = struct {
     }
 };
 
+/// A call of a World query the game registered (`engine.worldQuery`): `"boss_alive"`, or with an argument
+/// `.{ .name = "rune_ready", .arg = .fire }`. `arg` is an enum name, an integer, a bool or a string; `kind == .none` is no argument.
+pub const QueryCond = struct {
+    name: []const u8,
+    arg: Literal = .{},
+    /// `.arg` is written but is not a number, an enum literal, a string or a bool (`null`, a struct, an integer past i64);
+    /// `validate` refuses it, so it never reads as "no argument".
+    arg_unreadable: bool = false,
+};
+
 /// Exactly one condition field is set.
 pub const WaitUntil = struct {
     visible: ?[]const u8 = null,
@@ -78,8 +99,10 @@ pub const WaitUntil = struct {
     text_equals: ?TextCheck = null,
     /// A World field compares true: `.{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 } }`.
     world: ?WorldCond = null,
-    /// A named query the game registered (`engine.worldQuery`) answers true.
-    query: ?[]const u8 = null,
+    /// A named query the game registered (`engine.worldQuery`) answers true. The raw ZON node (a string, or
+    /// `.{ .name, .arg }`), which `parse` resolves into `query_cond`; a request built in code sets `query_cond` and leaves this null.
+    query: ?Zoir.Node.Index = null,
+    query_cond: ?QueryCond = null,
     timeout_frames: u32 = 600,
 };
 
@@ -110,7 +133,9 @@ pub const Expect = union(enum) {
     text: TextCheck,
     budget: Budget,
     world: WorldCond,
-    query: []const u8,
+    /// The raw ZON node of a query (see `WaitUntil.query`); `parse` replaces it with `query_cond`.
+    query: Zoir.Node.Index,
+    query_cond: QueryCond,
 };
 
 /// Start writing every drawn frame as `DIR/frame_000000.png`, ... and the mixer's output as `DIR/audio.wav` (docs/host.md
@@ -201,9 +226,16 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
     defer zoir.deinit(gpa);
     const script = try std.zon.parse.fromZoir(Script, .{ .arena = arena, .ast = &ast, .zoir = &zoir, .diagnostics = diagnostics });
     for (@constCast(script.steps)) |*step| switch (step.*) {
-        .wait_until => |*w| if (w.world) |*c| try resolve(c, &ast, &zoir, arena),
+        .wait_until => |*w| {
+            if (w.world) |*c| try resolve(c, &ast, &zoir, arena);
+            if (w.query) |node| {
+                w.query_cond = try resolveQuery(node, &ast, &zoir, arena);
+                w.query = null;
+            }
+        },
         .expect => |*e| switch (e.*) {
             .world => |*c| try resolve(c, &ast, &zoir, arena),
+            .query => |node| e.* = .{ .query_cond = try resolveQuery(node, &ast, &zoir, arena) },
             else => {},
         },
         else => {},
@@ -211,10 +243,12 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
     return script;
 }
 
-/// Writes `script` as ZON that `parse` reads back. It writes what `std.zon.stringify.serialize(script, .{ .whitespace = true })`
-/// writes (every field, nulls included; a container wraps above two fields) for a script with no World condition value, so
-/// scene-edit's journal files are byte-identical to what they were. `std.zon.stringify` cannot do the job itself: a World
-/// condition keeps its raw literal node beside the resolved one.
+/// Writes `script` as ZON that `parse` reads back. Apart from the two cases below it writes what
+/// `std.zon.stringify.serialize(script, .{ .whitespace = true })` writes (every field, nulls included; a container wraps
+/// above two fields), so scene-edit's journal files are byte-identical to what they were. `std.zon.stringify` cannot do
+/// the job itself because a World condition and a query each keep a raw ZON node beside the resolved value: a World
+/// condition is written from its literal, and a query from `query_cond` under the key `query` (a bare name when it has
+/// no arg, so a script without an arg is unchanged). A test pins the plain-query text against the old string field.
 pub fn serialize(script: Script, w: *std.Io.Writer) std.Io.Writer.Error!void {
     var s: std.zon.Serializer = .{ .writer = w };
     try emit(&s, script);
@@ -239,20 +273,33 @@ fn emit(s: *std.zon.Serializer, v: anytype) std.Io.Writer.Error!void {
         }
         return st.end();
     }
+    // The raw node of a query is replaced by `query_cond` when a script is parsed and has no text of its own.
+    if (T == Zoir.Node.Index) return s.value(null, .{});
+    if (T == QueryCond) {
+        if (v.arg.kind == .none) return s.value(v.name, .{});
+        var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = 2 } });
+        try st.field("name", v.name, .{});
+        try st.fieldPrefix("arg");
+        try emitLiteral(s, v.arg);
+        return st.end();
+    }
     switch (@typeInfo(T)) {
         .optional => if (v) |x| try emit(s, x) else try s.value(null, .{}),
+        // A query is written under `query` from its resolved `query_cond`; the raw node has no text of its own.
         .@"struct" => |info| {
-            var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = info.field_names.len } });
+            const queried = comptime @hasField(T, "query_cond");
+            var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = info.field_names.len - @intFromBool(queried) } });
             inline for (info.field_names) |name| {
+                if (comptime queried and std.mem.eql(u8, name, "query_cond")) continue;
                 try st.fieldPrefix(name);
-                try emit(s, @field(v, name));
+                if (comptime queried and std.mem.eql(u8, name, "query")) try emit(s, v.query_cond) else try emit(s, @field(v, name));
             }
             try st.end();
         },
         .@"union" => switch (v) {
             inline else => |payload, tag| if (@TypeOf(payload) == void) try s.writer.print(".{s}", .{@tagName(tag)}) else {
                 var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = 1 } });
-                try st.fieldPrefix(@tagName(tag));
+                try st.fieldPrefix(if (comptime std.mem.eql(u8, @tagName(tag), "query_cond")) "query" else @tagName(tag));
                 try emit(s, payload);
                 try st.end();
             },
@@ -269,10 +316,50 @@ fn emit(s: *std.zon.Serializer, v: anytype) std.Io.Writer.Error!void {
     }
 }
 
+fn emitLiteral(s: *std.zon.Serializer, l: Literal) std.Io.Writer.Error!void {
+    switch (l.kind) {
+        .none => try s.value(null, .{}),
+        .int => try s.value(l.int, .{}),
+        .float => try s.value(l.float, .{}),
+        .flag => try s.value(l.int != 0, .{}),
+        .name => if (l.quoted) try s.value(l.text, .{}) else try s.ident(l.text),
+    }
+}
+
 /// Reads the literal behind `c.value`; one that is not a number, an enum literal, a string or a bool stays `.none` and `validate` says so.
 fn resolve(c: *WorldCond, ast: *const std.zig.Ast, zoir: *const Zoir, arena: std.mem.Allocator) error{OutOfMemory}!void {
     const node = c.value orelse return;
-    c.literal = switch (node.get(zoir)) {
+    c.literal = try readLiteral(node, ast, zoir, arena);
+}
+
+/// A query node: `"name"` or `.{ .name = "name", .arg = literal }`. Anything else leaves the name empty, which `validate` refuses.
+fn resolveQuery(node: Zoir.Node.Index, ast: *const std.zig.Ast, zoir: *const Zoir, arena: std.mem.Allocator) error{OutOfMemory}!QueryCond {
+    switch (node.get(zoir)) {
+        .string_literal => {
+            const l = try readLiteral(node, ast, zoir, arena);
+            return .{ .name = l.text };
+        },
+        .struct_literal => |st| {
+            var q: QueryCond = .{ .name = "" };
+            for (st.names, 0..) |field, i| {
+                const key = field.get(zoir);
+                const val = st.vals.at(@intCast(i));
+                if (std.mem.eql(u8, key, "name")) {
+                    const l = try readLiteral(val, ast, zoir, arena);
+                    if (l.kind == .name and l.quoted) q.name = l.text;
+                } else if (std.mem.eql(u8, key, "arg")) {
+                    q.arg = try readLiteral(val, ast, zoir, arena);
+                    q.arg_unreadable = q.arg.kind == .none;
+                } else return .{ .name = "" };
+            }
+            return q;
+        },
+        else => return .{ .name = "" },
+    }
+}
+
+fn readLiteral(node: Zoir.Node.Index, ast: *const std.zig.Ast, zoir: *const Zoir, arena: std.mem.Allocator) error{OutOfMemory}!Literal {
+    return switch (node.get(zoir)) {
         .true => .{ .kind = .flag, .int = 1 },
         .false => .{ .kind = .flag, .int = 0 },
         .int_literal => |i| switch (i) {
@@ -295,6 +382,17 @@ fn resolve(c: *WorldCond, ast: *const std.zig.Ast, zoir: *const Zoir, arena: std
     };
 }
 
+threadlocal var problem_buf: [192]u8 = undefined;
+
+/// The reason a query call cannot run, or null. The text lives in a thread-local buffer until the next call.
+fn queryProblem(q: QueryCond) ?[]const u8 {
+    if (q.name.len == 0) return query_problem;
+    if (q.arg_unreadable) return std.fmt.bufPrint(&problem_buf, "query \"{s}\": the arg cannot be read (it is an enum name, a number that fits i64, a bool or a string)", .{q.name}) catch "the arg of a query cannot be read";
+    return null;
+}
+
+const query_problem = "a query is a name (\"boss_alive\") or .{ .name = \"rune_ready\", .arg = .fire }";
+
 /// The first step that cannot run, one-based; `null` when the script is well formed.
 pub fn validate(script: Script) ?Problem {
     if ((script.version orelse version) != version) return .{ .step = 0, .message = "unsupported script version (this host reads version 1)" };
@@ -315,7 +413,8 @@ pub fn validate(script: Script) ?Problem {
             },
             .expect => |e| switch (e) {
                 .world => |c| c.problem(),
-                .query => |q| if (q.len == 0) "a query name is needed" else null,
+                .query => "a query must be resolved by script.parse",
+                .query_cond => |q| queryProblem(q),
                 .budget => |b| if (!profiler.enabled) "the profiler is not compiled in; build with -Dprofiler=true" else if (!profiler.knownMetric(b.metric)) "unknown budget metric (see script.Budget)" else if (!std.math.isFinite(b.value)) "budget value must be finite" else if (b.frames == 0 or b.frames > profiler.ring_len) "budget frames must be between 1 and 240" else null,
                 else => null,
             },
@@ -323,10 +422,11 @@ pub fn validate(script: Script) ?Problem {
             .media_start => |m| if (m.dir.len == 0 or m.dir.len > media.max_dir) "dir must be 1 to 900 bytes" else if (m.every == 0) "every must be at least 1" else if (!m.video and !m.audio) "set video or audio" else null,
             .wait_until => |w| blk: {
                 const set = @as(u8, @intFromBool(w.visible != null)) + @intFromBool(w.hidden != null) +
-                    @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null) + @intFromBool(w.world != null) + @intFromBool(w.query != null);
+                    @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null) + @intFromBool(w.world != null) + @intFromBool(w.query != null or w.query_cond != null);
                 if (set != 1) break :blk "set exactly one of visible, hidden, exists, text_equals, world, query";
                 if (w.world) |c| break :blk c.problem();
-                if (w.query) |q| break :blk if (q.len == 0) "a query name is needed" else null;
+                if (w.query != null) break :blk "a query must be resolved by script.parse";
+                if (w.query_cond) |q| break :blk queryProblem(q);
                 break :blk null;
             },
             else => null,
@@ -529,4 +629,69 @@ test "emit writes what std.zon.stringify writes for the same shapes (scene-edit'
     try std.testing.expectEqualStrings(theirs.written(), mine.written());
     // The null optionals are written, as stringify's default does.
     try std.testing.expect(std.mem.indexOf(u8, mine.written(), ".version = null") != null);
+}
+
+test "a query arg that cannot be read is a problem naming the query, not 'no arg'" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const bad = [_][:0]const u8{
+        ".{ .steps = .{ .{ .expect = .{ .query = .{ .name = \"rune_ready\", .arg = null } } } } }",
+        ".{ .steps = .{ .{ .expect = .{ .query = .{ .name = \"rune_ready\", .arg = .{ .x = 1 } } } } } }",
+        ".{ .steps = .{ .{ .wait_until = .{ .query = .{ .name = \"rune_ready\", .arg = 99999999999999999999 } } } } }",
+    };
+    for (bad) |source| {
+        const script = try parseText(source, &diagnostics, arena.allocator());
+        const problem = validate(script) orelse return error.TestExpectedProblem;
+        try std.testing.expectEqual(@as(usize, 1), problem.step);
+        try std.testing.expect(std.mem.indexOf(u8, problem.message, "query \"rune_ready\": the arg cannot be read") != null);
+    }
+    // Readable args, and no arg at all, stay fine.
+    const good = [_][:0]const u8{
+        ".{ .steps = .{ .{ .expect = .{ .query = .{ .name = \"q\", .arg = .fire } } } } }",
+        ".{ .steps = .{ .{ .expect = .{ .query = .{ .name = \"q\" } } } } }",
+        ".{ .steps = .{ .{ .expect = .{ .query = \"q\" } } } }",
+        ".{ .steps = .{ .{ .wait_until = .{ .query = .{ .name = \"q\", .arg = -5 } } } } }",
+    };
+    for (good) |source| {
+        const script = try parseText(source, &diagnostics, arena.allocator());
+        try std.testing.expectEqual(@as(?Problem, null), validate(script));
+    }
+}
+
+test "a plain query serialises exactly as it did when it was a string field" {
+    // The shapes before the query could take an argument: `query` a plain string in both forms.
+    const OldWait = struct {
+        visible: ?[]const u8 = null,
+        hidden: ?[]const u8 = null,
+        exists: ?[]const u8 = null,
+        text_equals: ?TextCheck = null,
+        world: ?u8 = null, // the old field's text is `null` here too; WorldCond cannot go through std's serializer
+        query: ?[]const u8 = null,
+        timeout_frames: u32 = 600,
+    };
+    const OldStep = union(enum) { wait_until: OldWait, expect: union(enum) { query: []const u8 } };
+    const OldScript = struct { version: ?u32 = null, seed: ?u64 = null, max_frames: u32 = 36000, steps: []const OldStep };
+    const old: OldScript = .{ .steps = &.{
+        .{ .wait_until = .{ .query = "x", .timeout_frames = 5 } },
+        .{ .expect = .{ .query = "x" } },
+    } };
+    const now: Script = .{ .steps = &.{
+        .{ .wait_until = .{ .query_cond = .{ .name = "x" }, .timeout_frames = 5 } },
+        .{ .expect = .{ .query_cond = .{ .name = "x" } } },
+    } };
+    var theirs: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer theirs.deinit();
+    var mine: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer mine.deinit();
+    try std.zon.stringify.serialize(old, .{ .whitespace = true }, &theirs.writer);
+    try serialize(now, &mine.writer);
+    try std.testing.expectEqualStrings(theirs.written(), mine.written());
+    // And the text parses back to the same call.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const again = try parseText(try arena.allocator().dupeSentinel(u8, mine.written(), 0), &diagnostics, arena.allocator());
+    try std.testing.expectEqualStrings("x", again.steps[0].wait_until.query_cond.?.name);
+    try std.testing.expectEqualStrings("x", again.steps[1].expect.query_cond.name);
 }

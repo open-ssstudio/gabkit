@@ -48,12 +48,14 @@ pub const exit_script_failed = 2;
 
 pub const Agent = struct {
     pub const max_screens = 8;
-    pub const max_commands = 64;
+    /// What a game and the dev tools register into: commands, actions, queries and World queries. Each entry is 32 to 96 bytes
+    /// of the Agent, so the caps cost kilobytes (256 commands 20 KiB, 256 actions 24 KiB, 256 queries 20 KiB, 256 World queries 8 KiB).
+    pub const max_commands = 256;
     pub const max_action_reply = 56 * 1024;
     pub const max_inputs = 32;
     pub const Status = enum { running, passed, failed };
-    pub const max_queries = 32;
-    pub const max_world_queries = 32;
+    pub const max_queries = 256;
+    pub const max_world_queries = 256;
     /// `args` is the step's argument string, empty when none.
     pub const CommandFn = *const fn (userdata: ?*anyopaque, args: []const u8) anyerror!void;
     /// Writes one JSON value, the answer of a `get` over live control. An error fails the `get`.
@@ -97,8 +99,15 @@ pub const Agent = struct {
         userdata: ?*anyopaque,
         check: *const fn (userdata: ?*anyopaque, path: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool,
     };
-    /// A named condition on the World a game registers (`engine.worldQuery`): `.{ .query = "boss_alive" }`.
-    pub const WorldQuery = struct { name: []const u8, userdata: ?*anyopaque, run: *const fn (userdata: ?*anyopaque) bool };
+    /// A named condition on the World a game registers (`engine.worldQuery`): `.{ .query = "boss_alive" }`, or with an
+    /// argument `.{ .query = .{ .name = "rune_ready", .arg = .fire } }`. `run` converts `arg` to the query's own type and
+    /// answers; a missing, surplus or unreadable argument is `error.BadArg` with the reason in `d`. It never allocates.
+    pub const WorldQuery = struct {
+        name: []const u8,
+        userdata: ?*anyopaque,
+        run: RunFn,
+        pub const RunFn = *const fn (userdata: ?*anyopaque, arg: format.Literal, d: *world_path.Diag) error{BadArg}!bool;
+    };
     pub const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn, spec: ?Spec = null };
     pub const Query = struct { name: []const u8, userdata: ?*anyopaque, run: QueryFn, spec: ?Spec = null };
     pub const Action = struct { name: []const u8, userdata: ?*anyopaque, run: ActionFn, spec: Spec, script_reply: []u8 };
@@ -159,15 +168,15 @@ pub const Agent = struct {
     screens: [max_screens]ScreenEntry = undefined,
     screen_count: u8 = 0,
     commands: [max_commands]Command = undefined,
-    command_count: u8 = 0,
+    command_count: u16 = 0,
     actions: [max_commands]Action = undefined,
-    action_count: u8 = 0,
+    action_count: u16 = 0,
     action_buf: []u8 = &.{},
     queries: [max_queries]Query = undefined,
-    query_count: u8 = 0,
+    query_count: u16 = 0,
     world_access: ?WorldAccess = null,
     world_queries: [max_world_queries]WorldQuery = undefined,
-    world_query_count: u8 = 0,
+    world_query_count: u16 = 0,
     world_diag: world_path.Diag = .{},
     pointer_targets: ?PointerTargets = null,
 
@@ -212,11 +221,12 @@ pub const Agent = struct {
         return false;
     }
 
-    /// Builds the agent from the parsed flags. Prints the reason and returns `error.InvalidScript` for a script that
-    /// cannot be read, parsed or validated; call before SDL starts.
+    /// Builds the agent from the parsed flags in place (`a` is where it will live: the Agent holds the registries, so it
+    /// is far too big to build as a stack value and copy). Prints the reason and returns `error.InvalidScript` for a script
+    /// that cannot be read, parsed or validated; call before SDL starts. On an error `a` is left empty.
     /// `fixed_step` is `Config.fixed_step`: the rate a script, recording or capture forces when `--gk-fixed-step` gives none.
-    pub fn init(f: Flags, hz: u16, fixed_step: ?u16) error{InvalidScript}!Agent {
-        var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
+    pub fn init(a: *Agent, f: Flags, hz: u16, fixed_step: ?u16) error{InvalidScript}!void {
+        a.* = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
         errdefer a.deinit();
         if (f.script) |path| try a.loadScript(path);
         // A recording is in frames, so the game must run on frame time for it to replay the same.
@@ -241,7 +251,6 @@ pub const Agent = struct {
             };
         }
         a.on = a.has_script or a.recorder != null or a.fixed_hz != null;
-        return a;
     }
 
     /// Starts live control on 127.0.0.1:`port` (0 picks a port) when the host was built with it. Call once SDL is up.
@@ -385,7 +394,7 @@ pub const Agent = struct {
     }
 
     /// Makes `.{ .query = name }` conditions answer with `run`. `name` must outlive the agent.
-    pub fn registerWorldQuery(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: *const fn (userdata: ?*anyopaque) bool) error{TooManyCommands}!void {
+    pub fn registerWorldQuery(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: WorldQuery.RunFn) error{TooManyCommands}!void {
         if (a.world_query_count == max_world_queries) return error.TooManyCommands;
         a.world_queries[a.world_query_count] = .{ .name = name, .userdata = userdata, .run = callback };
         a.world_query_count += 1;
@@ -733,7 +742,8 @@ pub const Agent = struct {
                         .holds => null,
                         .unmet, .broken => |reason| reason,
                     },
-                    .query => |name| switch (a.checkQuery(name)) {
+                    .query => a.note("a query was not resolved by script.parse", .{}),
+                    .query_cond => |q| switch (a.checkQuery(q)) {
                         .holds => null,
                         .unmet, .broken => |reason| reason,
                     },
@@ -1094,17 +1104,23 @@ pub const Agent = struct {
         return if (holds) .holds else .{ .unmet = a.world_diag.text() };
     }
 
-    fn checkQuery(a: *Agent, name: []const u8) Outcome {
+    fn checkQuery(a: *Agent, call: format.QueryCond) Outcome {
+        const name = call.name;
         for (a.world_queries[0..a.world_query_count]) |q| {
             if (!std.mem.eql(u8, q.name, name)) continue;
-            return if (q.run(q.userdata)) .holds else .{ .unmet = a.note("query \"{s}\" is false", .{name}) };
+            const holds = q.run(q.userdata, call.arg, &a.world_diag) catch return .{ .broken = a.note("query \"{s}\": {s}", .{ name, a.world_diag.text() }) };
+            if (holds) return .holds;
+            return .{ .unmet = if (call.arg.kind == .none)
+                a.note("query \"{s}\" is false", .{name})
+            else
+                a.note("query \"{s}\" with arg {f} is false", .{ name, call.arg }) };
         }
         return .{ .broken = a.note("no World query \"{s}\" is registered (the game registers it with engine.worldQuery)", .{name}) };
     }
 
     fn checkWait(a: *Agent, w: format.WaitUntil) Outcome {
         if (w.world) |c| return a.checkWorld(c);
-        if (w.query) |name| return a.checkQuery(name);
+        if (w.query_cond) |q| return a.checkQuery(q);
         if (w.visible) |p| return fromNode(a.check(.visible, p, ""));
         if (w.hidden) |p| return fromNode(a.check(.hidden, p, ""));
         if (w.exists) |p| return fromNode(a.check(.exists, p, ""));
@@ -1416,18 +1432,24 @@ test "a forced fixed step is --gk-fixed-step, then Config.fixed_step, then Confi
     };
     for (cases) |c| {
         // A recording forces a fixed step, as a script and a capture do.
-        var a = try Agent.init(.{ .record = "unused.zon", .fixed_hz = c.flag }, c.hz, c.config);
+        const a = try std.testing.allocator.create(Agent);
+        defer std.testing.allocator.destroy(a);
+        try a.init(.{ .record = "unused.zon", .fixed_hz = c.flag }, c.hz, c.config);
         defer a.deinit();
         try std.testing.expectEqual(c.fixed, a.fixed_hz);
         try std.testing.expectEqual(c.fixed.?, a.hz);
     }
     // Nothing forces one: live play keeps the wall clock whatever `Config.fixed_step` says.
-    var live = try Agent.init(.{}, 60, 30);
+    const live = try std.testing.allocator.create(Agent);
+    defer std.testing.allocator.destroy(live);
+    try live.init(.{}, 60, 30);
     defer live.deinit();
     try std.testing.expectEqual(@as(?u16, null), live.fixed_hz);
     try std.testing.expectEqual(@as(u16, 60), live.hz);
     // The flag alone fixes the step with no script.
-    var flagged = try Agent.init(.{ .fixed_hz = 20 }, 60, 30);
+    const flagged = try std.testing.allocator.create(Agent);
+    defer std.testing.allocator.destroy(flagged);
+    try flagged.init(.{ .fixed_hz = 20 }, 60, 30);
     defer flagged.deinit();
     try std.testing.expectEqual(@as(?u16, 20), flagged.fixed_hz);
 }
@@ -1545,7 +1567,11 @@ const ProbeWorld = struct {
         return world_path.check(w, path, op, value, d);
     }
 
-    fn bossAlive(userdata: ?*anyopaque) bool {
+    fn bossAlive(userdata: ?*anyopaque, arg: format.Literal, d: *world_path.Diag) error{BadArg}!bool {
+        if (arg.kind != .none) {
+            d.print("takes no arg", .{});
+            return error.BadArg;
+        }
         const w: *const ProbeWorld = @ptrCast(@alignCast(userdata));
         return w.battle.boss != .none;
     }
@@ -1622,6 +1648,8 @@ test "a script with World conditions serialises and parses back the same" {
         \\    .{ .expect = .{ .world = .{ .path = "units#1.flags.burning" } } },
         \\    .{ .expect = .{ .world = .{ .path = "x", .value = true } } },
         \\    .{ .wait_until = .{ .query = "boss_alive" } },
+        \\    .{ .expect = .{ .query = .{ .name = "rune_ready", .arg = .fire } } },
+        \\    .{ .wait_until = .{ .query = .{ .name = "wave_at_least", .arg = 3 }, .timeout_frames = 9 } },
         \\    .{ .tap = .{ .x = 1, .y = 2 } },
         \\    .quit,
         \\} }
@@ -1641,8 +1669,15 @@ test "a script with World conditions serialises and parses back the same" {
     try std.testing.expectEqual(@as(u32, 60), w.timeout_frames);
     try std.testing.expectEqualStrings("dogs", second.steps[1].expect.world.literal.text);
     try std.testing.expect(second.steps[3].expect.world.literal.kind == .flag);
-    try std.testing.expectEqualStrings("boss_alive", second.steps[4].wait_until.query.?);
-    try std.testing.expect(second.steps[6] == .quit);
+    try std.testing.expectEqualStrings("boss_alive", second.steps[4].wait_until.query_cond.?.name);
+    try std.testing.expect(second.steps[4].wait_until.query_cond.?.arg.kind == .none);
+    try std.testing.expectEqualStrings("rune_ready", second.steps[5].expect.query_cond.name);
+    try std.testing.expectEqualStrings("fire", second.steps[5].expect.query_cond.arg.text);
+    try std.testing.expect(second.steps[5].expect.query_cond.arg.kind == .name);
+    try std.testing.expectEqual(@as(i64, 3), second.steps[6].wait_until.query_cond.?.arg.int);
+    try std.testing.expectEqual(@as(u32, 9), second.steps[6].wait_until.timeout_frames);
+    try std.testing.expect(second.steps[8] == .quit);
+    try std.testing.expect(format.validate(second) == null);
 }
 
 test "world conditions: a string value is a name or text, and serialize writes what std.zon.stringify writes" {

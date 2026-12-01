@@ -18,7 +18,7 @@ const usage =
     \\  wait-frames N | wait-seconds S | wait-until visible|hidden|exists PATH [--timeout-frames N]
     \\  wait-until text PATH EQUALS | expect visible|not-visible|exists PATH | expect text PATH EQUALS
     \\  wait-until|expect world WORLD_PATH [OP VALUE] [--timeout-frames N]    a World field: wait-until world battle.wave '>=' 3; a bare bool: expect world units#3.flags.burning
-    \\  wait-until|expect query NAME [--timeout-frames N]                    a named World condition the game registered (engine.worldQuery)
+    \\  wait-until|expect query NAME [ARG] [--timeout-frames N]             a named World condition the game registered (engine.worldQuery); ARG is an enum name, number or bool for a query that takes one
     \\  world get PATH | set PATH VALUE | find TABLE [where] CONDS... | spawn TABLE [JSON] | despawn PATH | count PATH | list [PATH] [--offset N] [--limit N]
     \\  world snapshot save|load NAME | hash       the World by path (battle.wave, units#12.hp); writes land at a frame boundary
     \\  expect METRIC OP VALUE [--frames N] [--agg avg|max|p95|last]   a performance budget: expect frame_ms '<' 16.6, expect draws '<=' 100
@@ -523,9 +523,13 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
                 try conditionJson(w, r[3]);
             }
         } else if (eql(u8, r[0], "query")) {
-            if (r.len != 2) return error.Usage;
+            if (r.len != 2 and r.len != 3) return error.Usage;
             try w.writeAll(",\"query\":");
             try jsonString(w, r[1]);
+            if (r.len == 3) {
+                try w.writeAll(",\"arg\":");
+                try conditionJson(w, r[2]);
+            }
         } else {
             const kind = if (eql(u8, r[0], "not-visible")) "not_visible" else if (eql(u8, r[0], "text")) "text_equals" else r[0];
             if (!eql(u8, kind, "visible") and !eql(u8, kind, "hidden") and !eql(u8, kind, "exists") and !eql(u8, kind, "not_visible") and !eql(u8, kind, "text_equals")) return error.Usage;
@@ -1069,6 +1073,9 @@ test "world commands become world.* calls and World conditions" {
         .{ .name = "expect", .args = &.{ "world", "units#3.team", "==", "dogs" }, .want = "{\"cmd\":\"expect\",\"world\":\"units#3.team\",\"op\":\"==\",\"value\":\"dogs\"}" },
         .{ .name = "expect", .args = &.{ "query", "boss_alive" }, .want = "{\"cmd\":\"expect\",\"query\":\"boss_alive\"}" },
         .{ .name = "wait-until", .args = &.{ "query", "boss_alive" }, .want = "{\"cmd\":\"wait_until\",\"query\":\"boss_alive\"}" },
+        .{ .name = "expect", .args = &.{ "query", "rune_ready", "fire" }, .want = "{\"cmd\":\"expect\",\"query\":\"rune_ready\",\"arg\":\"fire\"}" },
+        .{ .name = "wait-until", .args = &.{ "query", "wave_at_least", "3", "--timeout-frames", "60" }, .want = "{\"cmd\":\"wait_until\",\"query\":\"wave_at_least\",\"arg\":3,\"timeout_frames\":60}" },
+        .{ .name = "expect", .args = &.{ "query", "armed", "true" }, .want = "{\"cmd\":\"expect\",\"query\":\"armed\",\"arg\":true}" },
     };
     for (cases) |c| {
         var request: Io.Writer.Allocating = .init(allocator);

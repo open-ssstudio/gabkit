@@ -162,7 +162,9 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 wires the World to the host: the `world.*` actions of live control and scripts (`gk-ctl world get|find|count|list|hash|snapshot`,
 and the dev-only writes `set|spawn|despawn|snapshot load`), the World conditions of `wait_until` and `expect`, the dev tools'
 World window and console `get`/`set`/`spawn`/`despawn`, and tune by type. `engine.worldQuery(ctx, world, "name", fn)` adds a
-named condition for `wait_until`/`expect`; call it from `start`. A World field whose type declares `pub const tune` joins the
+named condition for `wait_until`/`expect` (`fn (*const World) bool`, or `fn (*const World, Arg) bool` with `Arg` an enum, an
+integer, a bool or `[]const u8`, called as `.{ .query = .{ .name = "rune_ready", .arg = .fire } }`; a bad, missing or surplus arg
+fails the step and names the query and the type it takes); call it from `start`. A World field whose type declares `pub const tune` joins the
 Tunables window by itself, so a game no longer registers its World fields with `host.tune.register`; a field it did register
 by hand keeps that registration (docs/devtools.md). Without `-Dagent-control` only the read actions and conditions exist.
 

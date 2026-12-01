@@ -122,7 +122,8 @@ and flag bits by name. `find units where hp < 20 and flags.burning` supports `an
 and returns at most 100 ids. In an engine game the same grammar is live: `gk-ctl world get|set|find|spawn|despawn|count|
 list|snapshot save|load NAME|hash`, script steps `.{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge,
 .value = 3 } } }` and `.{ .expect = .{ .query = "boss_alive" } }` (register it: `try engine.worldQuery(ctx, world,
-"boss_alive", fn)` in `start`), console `get`/`set`/`spawn`/`despawn`, and the World window. Writes land at a frame
+"boss_alive", fn)` in `start`; `fn (*const World, Arg) bool` takes an enum, integer, bool or `[]const u8` argument:
+`.query = .{ .name = "rune_ready", .arg = .fire }`), console `get`/`set`/`spawn`/`despawn`, and the World window. Writes land at a frame
 boundary. Full reference: `docs/world.md` "Paths".
 
 ## Headless App

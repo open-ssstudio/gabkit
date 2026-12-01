@@ -220,7 +220,9 @@ An engine game (`engine.Loop`) with the dev tools on gives the dev tools a windo
   is logged as an error and nothing changes.
 - **Tune by type**: a World field whose type declares `pub const tune` (the same declaration `host.tune.register` reads)
   appears in the Tunables window with no registration, at the field's path (`battle.haze`). The walk covers plain
-  struct fields; tables, lists, arrays and unions are not walked. A game does not register its World fields by hand
+  struct fields; tables, lists, arrays, unions and packed structs are not walked (a packed struct has no addressable
+  fields, so it cannot be registered by pointer; a packed type that declares `pub const tune` is a compile error).
+  Packed structs are still listed, read and written by path in the World window and the console. A game does not register its World fields by hand
   any more; one it did register keeps its registration, and a full registry logs a warning and the launch goes on. The reset value is the type's own field default, not
   the World initializer's value.
 - Agent and script side: `gk-ctl world ...`, `wait-until world`, `expect world` (docs/host.md, Agent control).
