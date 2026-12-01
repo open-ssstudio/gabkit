@@ -2107,6 +2107,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_scene3d", .module = gabkit.module("gk_scene3d") },
             .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
             .{ .name = "gk_world", .module = gabkit.module("gk_world") },
+            .{ .name = "gk_save", .module = gabkit.module("gk_save") },
+            .{ .name = "gk_io", .module = gabkit.module("gk_io") },
         },
     });
     host.addIncludePath(source.path("include"));
