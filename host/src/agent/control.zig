@@ -26,9 +26,13 @@ const action_suffix_reserve = 32;
 const out_cap = 2 * reply_max;
 /// JSON parse scratch: a full line, its escaped strings and the parser's stack.
 const scratch_cap = 96 * 1024;
-/// The largest PNG `shot` returns in a reply; bigger ones need a path.
-pub const max_shot_png = 1024 * 1024;
-const big_cap = std.base64.standard.Encoder.calcSize(max_shot_png) + 256;
+/// Sanity ceiling of the PNG `shot` returns in a reply (no real game frame reaches it; a bigger one needs a path). The
+/// reply buffer grows to the shot it carries, up to this.
+pub const max_shot_png = 64 * 1024 * 1024;
+/// The reply buffer's growth step: a bigger shot rounds its need up to this, so frames of nearly one size share a buffer.
+const big_step = 1024 * 1024;
+/// Bytes a shot reply adds around the base64 text: the envelope up to `"png_base64":"` and the closing `"}\n`.
+const big_envelope = 256;
 /// A connection that has not sent a valid token in this long is dropped.
 const default_auth_timeout_ns = 5 * std.time.ns_per_s;
 const max_tree_depth = 32;
@@ -1160,9 +1164,15 @@ pub const Control = struct {
         defer sdl.SDL_free(raw);
         defer _ = sdl.SDL_RemovePath(path.ptr);
         if (size > max_shot_png) return c.failShotTooLarge(size);
-        // Allocated on the first shot returned in a reply and kept: the one allocation live control makes after start.
-        if (c.big.len == 0) c.big = c.gpa.alloc(u8, big_cap) catch return c.fail(.internal, "out of memory", .{});
         if (c.client == net.invalid or c.cmd_gen != c.conn_gen) return;
+        // A shot is rare and dev-only: the reply buffer is allocated on the first one returned and regrown, kept, when a
+        // larger one arrives (nothing is in flight in it: `ready` waits for `big_len == 0`).
+        const need = std.mem.alignForward(usize, std.base64.standard.Encoder.calcSize(size) + big_envelope, big_step);
+        if (c.big.len < need) {
+            const grown = c.gpa.alloc(u8, need) catch return c.fail(.internal, "out of memory", .{});
+            if (c.big.len != 0) c.gpa.free(c.big);
+            c.big = grown;
+        }
         var w: Writer = .fixed(c.big);
         if (c.id) |id| w.print("{{\"id\":{d},\"ok\":true,\"frame\":{d}", .{ id, c.frame }) catch unreachable else w.print("{{\"ok\":true,\"frame\":{d}", .{c.frame}) catch unreachable;
         w.print(",\"format\":\"png\",\"bytes\":{d},\"png_base64\":\"", .{size}) catch unreachable;
@@ -1814,6 +1824,73 @@ test "commands with a full registry of specs always fits the reply and leaves la
     c.commands(&a, &req);
     try std.testing.expect(std.mem.indexOf(u8, c.out[0..c.out_len], "\"specs\":{\"cmd_255\":{\"description\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, c.out[0..c.out_len], "specs_omitted") == null);
+}
+
+test "a returned shot grows the reply buffer to fit and is refused past the ceiling" {
+    var a: Agent = .{ .gpa = std.testing.allocator };
+    defer a.deinit();
+    var out: [out_cap]u8 = undefined;
+    var c: Control = .{
+        .gpa = std.testing.allocator,
+        .listener = net.invalid,
+        .client = 0,
+        .port = 0,
+        .token = undefined,
+        .block = &.{},
+        .in = &.{},
+        .cmd = &.{},
+        .scratch = &.{},
+        .out = &out,
+        .id = 4,
+        .shot_png = true,
+    };
+    defer if (c.big.len != 0) std.testing.allocator.free(c.big);
+    const path = try std.fmt.bufPrintSentinel(&a.shot_buf, "gk-shot-test-{d}.png", .{net.pid()}, 0);
+    a.shot_len = path.len;
+
+    // The 2 MiB-class shot of the report: noise a PNG encoder would not shrink.
+    const png = try std.testing.allocator.alloc(u8, 3 * 1024 * 1024 + 123);
+    defer std.testing.allocator.free(png);
+    var prng: std.Random.DefaultPrng = .init(7);
+    prng.random().bytes(png);
+    try std.testing.expect(sdl.SDL_SaveFile(path.ptr, png.ptr, png.len));
+    c.finishShot(&a);
+    try std.testing.expect(c.out_len == 0);
+    const first = c.big[0..c.big_len];
+    try std.testing.expect(c.big.len > 1024 * 1024);
+    try std.testing.expect(std.mem.startsWith(u8, first, "{\"id\":4,\"ok\":true,\"frame\":0,\"format\":\"png\",\"bytes\":3145851,\"png_base64\":\""));
+    try std.testing.expect(std.mem.endsWith(u8, first, "\"}\n"));
+    const head = std.mem.indexOf(u8, first, "\"png_base64\":\"").? + "\"png_base64\":\"".len;
+    const decoded = try std.testing.allocator.alloc(u8, png.len);
+    defer std.testing.allocator.free(decoded);
+    try std.base64.standard.Decoder.decode(decoded, first[head .. first.len - 3]);
+    try std.testing.expectEqualSlices(u8, png, decoded);
+    try std.testing.expect(sdl.SDL_GetPathInfo(path.ptr, null) == false); // removed after the read
+
+    // A smaller shot reuses the buffer; a larger one regrows it.
+    const kept = c.big.ptr;
+    try std.testing.expect(sdl.SDL_SaveFile(path.ptr, png.ptr, 1000));
+    c.finishShot(&a);
+    try std.testing.expect(c.big.ptr == kept and std.mem.indexOf(u8, c.big[0..c.big_len], "\"bytes\":1000,") != null);
+    const before = c.big.len;
+    const larger = try std.testing.allocator.alloc(u8, 5 * 1024 * 1024);
+    defer std.testing.allocator.free(larger);
+    @memset(larger, 0xAB);
+    try std.testing.expect(sdl.SDL_SaveFile(path.ptr, larger.ptr, larger.len));
+    c.finishShot(&a);
+    try std.testing.expect(c.big.len > before and c.big.len >= std.base64.standard.Encoder.calcSize(larger.len));
+
+    // Past the ceiling: reply_too_large with the path hint.
+    const huge = try std.testing.allocator.alloc(u8, max_shot_png + 1);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 0);
+    try std.testing.expect(sdl.SDL_SaveFile(path.ptr, huge.ptr, huge.len));
+    c.big_len = 0;
+    c.finishShot(&a);
+    const refusal = c.out[0..c.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, refusal, "\"code\":\"reply_too_large\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refusal, "Give a path.") != null);
+    try std.testing.expect(c.big_len == 0);
 }
 
 test "commands serializes specs and live call merges action envelopes" {

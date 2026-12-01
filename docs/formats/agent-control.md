@@ -168,7 +168,7 @@ When an action exceeds the 56 KiB reply buffer, live control returns `code: "rep
 A live `call` of a name that is neither a registered action nor a registered command fails with `not_found`.
 
 `shot` without `path` renders to a temporary `<out>/gk-ctl/shot-<pid>.png` (removed again) and returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
-for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
+for PNGs up to 64 MiB (the reply buffer grows to the shot; an error beyond that: give a path). With `path` the host writes the file (relative paths land in
 `--gk-out`, parent directories are created) and replies `{"ok":true,"path":"<resolved path>"}`.
 
 ### Dev tools `log` action and `log.recent` query
@@ -271,7 +271,7 @@ the reply to `end`. Adding the command keeps protocol version 1.
 |---|---|
 | Request line | 65536 bytes |
 | Reply (except a returned shot) | 56 KiB; a larger one becomes a `reply_too_large` failure |
-| Returned shot | 1 MiB of PNG |
+| Returned shot | 64 MiB of PNG (the sanity ceiling; the reply buffer grows to the shot, `gk-ctl` reads a reply line up to 96 MiB) |
 | `text` step | 1023 bytes |
 | Registered commands and actions | 64 each |
 | Registered queries | 32 |
@@ -279,7 +279,7 @@ the reply to `end`. Adding the command keeps protocol version 1.
 | Log ring | 256 lines of 192 bytes |
 
 Memory is fixed at startup (336 KiB, one allocation) plus the 48 KiB static log ring; registering the first action adds a
-56 KiB reply buffer reused by scripted checks. A returned shot allocates its 1.4 MiB reply buffer once, on first use.
+56 KiB reply buffer reused by scripted checks. A returned shot allocates its reply buffer (4/3 of the PNG, rounded up to 1 MiB) on first use and regrows it when a larger shot arrives; a 4K shot is a few tens of MiB, once.
 Parsing a request, running a step and answering use no heap after that. The exceptions are the ones scripts already
 have (and `push`'s upload buffer): `run` parses a script, `record` appends to a list, shots render and encode a PNG.
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Returned shots of any real size (GKIT-54)
+- `gk-ctl shot FILE` without `--remote` failed with `reply_too_large` for a PNG over 1 MiB (a 1920x1080 shot is about 2 MiB).
+  The host now grows its reply buffer to the shot on the first one returned and when a larger one arrives (rare, dev-only
+  allocation); the ceiling is 64 MiB of PNG, past it the failure and its "Give a path." hint remain. `gk-ctl` reads a
+  reply line of up to 96 MiB instead of 4 MiB (docs/formats/agent-control.md "Limits").
+
 ### Local light caster prefilter (GKIT-51)
 - Shadow maps of point and spot lights skip instances outside the light's reach with one conservative test per instance and
   light, before the per-face frustum tests; caster sets, shadow maps and pixels are unchanged (docs/host.md "3D scenes").
