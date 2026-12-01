@@ -586,7 +586,17 @@ pub fn Callbacks(comptime Game: type) type {
                 sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIDDEN
             else
                 sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY;
-            const window = sdl.SDL_CreateWindow(config.title, config.width, config.height, flags) orelse return error.WindowInit;
+            var width = config.width;
+            var height = config.height;
+            if (parsed.flags.window) |size| {
+                if (builtin.abi.isAndroid() or builtin.os.tag == .ios) {
+                    sdl.SDL_Log("gk: --gk-window is ignored on this platform (the window is the screen)");
+                } else {
+                    width = size[0];
+                    height = size[1];
+                }
+            }
+            const window = sdl.SDL_CreateWindow(config.title, width, height, flags) orelse return error.WindowInit;
             errdefer sdl.SDL_DestroyWindow(window);
             var device = host.gpu.Device.initWith(.{ .wading_clip = config.wading_clip }) catch |failure| {
                 sdl.SDL_Log("GabKit GPU startup: %s", sdl.SDL_GetError());
