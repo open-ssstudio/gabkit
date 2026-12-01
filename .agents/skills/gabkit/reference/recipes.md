@@ -735,20 +735,24 @@ pub fn start(w: *World, ctx: *engine.Ctx) !void {
     };
     defer loaded.doc.deinit();
     var report: world.RestoreReport = .{};
-    _ = try loaded.doc.applyApp(RunSave, ctx, &report, .{}); // World and clock, all or nothing
+    // World and clock, all or nothing. Only `start`'s ctx (another hook's panics); the World's allocator comes from
+    // the App (`ctx.gpa`), not the document's.
+    _ = try loaded.doc.applyApp(RunSave, ctx, &report, .{});
     rebuildDerived(w);
 }
 
 fn saveRun(ctx: *engine.Ctx) !void {            // on `.background`, a pause or a checkpoint; never per tick
-    var doc = gabkit.save.Doc.init(gpa);         // the World's allocator
+    var doc = gabkit.save.Doc.init(gpa);         // any allocator
     defer doc.deinit();
     try doc.putApp(RunSave, ctx);
     try store.saveDoc("run", &doc);
 }
 ```
 
-Test the resume: 300 ticks, `putApp` on a headless App, a new App with `applyApp`, 300 more ticks, the same hash as a
-straight 600-tick run. Commit `RunSave.lockEntry()` in the shape lock and bump `version` when the saved shape changes;
+Skip saves when the run is driven (a script, a recording, `--gk-seed`), under `zig build dev` (`engine.appOf(ctx).live`)
+and on a quit with a held failure (`engine.appOf(ctx).failure != null`). Test the resume: 300 ticks, `putApp` on a
+headless App, a new App with `applyApp`, 300 more ticks, the same hash as a straight 600-tick run. Commit
+`RunSave.lockEntry()` and `gabkit.save.AppModule` in the shape lock and bump `version` when the saved shape changes;
 names migrate added, dropped, renamed and widened fields with no step. Docs: `docs/world.md#saves`,
 `docs/formats/world-save.md`.
 

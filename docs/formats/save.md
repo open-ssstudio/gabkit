@@ -54,7 +54,9 @@ Ops address object keys by dotted path (`stats.hp`); arrays need a custom step. 
 ## Limits
 
 Parsing (`Doc.parse`, and `put` of a module value) accepts JSON nested at most 64 levels deep (`gk_save.max_depth`),
-counting the envelope's own objects; deeper input is `CorruptData` before it is parsed, and a migration whose result
+counting the envelope's own objects; deeper input is `CorruptData` before it is parsed. A module's data sits under
+three of them (the envelope, `modules`, the module), so `put`/`putText` count from there and refuse data nested deeper
+than 61 levels with `CorruptData`: what saves, loads. A migration whose result
 nests deeper is `CorruptData` too. So no route can give `migrate.cloneValue` or `Doc.write`, which recurse, a tree
 deeper than the limit, and a tampered save cannot overflow the stack.
 
