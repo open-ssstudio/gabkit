@@ -32,6 +32,10 @@ pub const bundled_assets: []const FontAsset = &.{
     .{ .path = "NotoSans.ttf.zst", .bytes = @embedFile("bundled/NotoSans.ttf.zst") },
     .{ .path = "NotoSansJP.ttf.zst", .bytes = @embedFile("bundled/NotoSansJP.ttf.zst") },
 };
+/// See `fonts.raster_version`: baked glyph atlases carry this and go stale when it changes.
+pub const raster_hash = font.raster_hash;
+pub const raster_version = font.raster_version;
+
 pub const bundled_catalog = @embedFile("bundled/styles.ui.zon");
 
 pub const Options = struct {
@@ -59,6 +63,10 @@ pub const Stats = struct {
     atlas_over_budget: usize,
     /// Successful reserved requests that used ordinary layout storage or grew layout scratch.
     reserve_misses: usize,
+    /// Glyphs rasterized into the dynamic atlas (engine thread or workers), including empty results.
+    rasterized: usize,
+    /// Glyph pins served by a loaded baked glyph atlas (`loadGlyphAtlas`).
+    baked_hits: usize,
 };
 
 const OwnedLayout = struct {
@@ -306,6 +314,8 @@ pub const Engine = struct {
             .evictions = engine.atlas.evictions,
             .atlas_over_budget = engine.atlas.over_budget,
             .reserve_misses = engine.reserve_misses,
+            .rasterized = engine.atlas.rasterized,
+            .baked_hits = engine.atlas.baked_hits,
         };
     }
 

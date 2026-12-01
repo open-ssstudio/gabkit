@@ -179,6 +179,10 @@ pub const Atlas = struct {
     ages: []u64 = &.{},
     evictions: usize = 0,
     over_budget: usize = 0,
+    /// Pins served by the loaded baked set.
+    baked_hits: usize = 0,
+    /// Glyph rasters consumed: on the engine thread or from a worker, including empty and failed results.
+    rasterized: usize = 0,
     entry_limit: ?usize = null,
     /// Glyphs rasterized ahead of this layout's emission; consumed by `pin`. Entries point into worker results.
     ready: std.AutoHashMapUnmanaged(Key, *const Ready) = .empty,
@@ -292,6 +296,7 @@ pub const Atlas = struct {
     }
 
     fn rasterOnFace(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
+        atlas.rasterized += 1;
         const mode: api.GlyphMode = @fromBackingInt(@intCast(key.mode));
         const max_edge = atlas.maxEdge(mode) orelse return error.OutOfMemory;
         const slot = face.raster(key.glyph, key.size, mode, key.embolden, max_edge) catch |err| switch (err) {
@@ -314,6 +319,7 @@ pub const Atlas = struct {
     /// The glyph for a finished worker result. Null for a pending result, and for a failed or empty one
     /// that the caller turns into a remembered empty glyph or an error.
     fn fromReady(atlas: *Atlas, key: Key, ready: *const Ready) api.Error!?Glyph {
+        if (ready.state != .pending) atlas.rasterized += 1;
         switch (ready.state) {
             .pending => return null,
             .empty => {
