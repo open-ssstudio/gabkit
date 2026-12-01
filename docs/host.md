@@ -2596,6 +2596,41 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   every shadow map of the light rejects" checks borderline bounds, and bounds just past the reach, against the real face
   frustums; "light reach keeps every local shadow view's casters, draws and records" compares a whole frame with and
   without the reach test.
+- Shadow casters per instance (GKIT-56): `Instance3d.cast` and `VatInstance3d.cast` (`gpu.CastMask3d`, a packed `u8`:
+  `cascade0` to `cascade3`, one per sun cascade, nearest first, and `local` for every point and spot map) say which shadow
+  maps an instance casts into. The default `.all` is the old behaviour; `.none`, `.near_only` (cascade 0 only) and
+  `.sun_only` (no point or spot map) are the presets, and any mix is a struct literal (`.{ .cascade2 = false }`). A map
+  whose bit is clear skips the instance before any frustum test: a cascade through its eligibility bits in the sun table
+  below, a local light in its reach pass (`reachSubset`), or, with the reach filter off, in its own caster loop before the
+  face frustum. The GPU instance record, the colour pass and the occlusion map
+  (`occluder`) are untouched; the mask is read with the caster bounds, which are rebuilt every frame, so a mask changed
+  between frames takes effect on the next one and nothing keeps an old caster set. `Stats.shadow_casters_cascade` and
+  `shadow_casters_lights` count accepted casters only; `Stats.shadow_casters_masked` counts the instances a mask left out,
+  per cascade and once per shadowed local light (not per face), reach filter on or off. Guide: far crowd members `.near_only` (their shadow in the far cascades is a
+  few texels; the near cascade, where the camera looks, keeps them), small props (pebbles, grass tufts, debris, pickups)
+  `.none`, units that never pass a torch `.sun_only`; heroes, bosses and large props stay `.all`. `crowd-demo --cast
+  near|none` sets the marching crowd to `.near_only` or `.none` (heroes and the ground keep `.all`).
+- Cascade caster gathering (GKIT-56): a sun's cascades share one light basis and differ only in their centre, half extent
+  and depth range, so once per scene and frame the casters' bounds are projected into light space (`LightSpace`: the
+  sphere's and the box's x and y, the radius, the box's half extents and its entry depth along the light, one column
+  each, plus the mask and wading eligibility), and each cascade tests eight casters at a time on those columns. The values
+  and comparisons are those of `Cascade.cullSphere` and `Cascade.cullBox` (both now go through `Basis.span`), so every
+  cascade takes the same casters in the same order; the test "the sun light space prefilter keeps every cascade's
+  casters, draws and records" compares whole frames with and without it (1 to 4 cascades, masks, waders over and under
+  the level, unusable and non-finite bounds).
+- Measured (GKIT-56, D94: user-space instructions per pass, `crowd-demo --night --ao --bench --units 20000 --passes 2
+  --frames 100`, 3 cascades, a shadowed lantern and spot; the median of 5 alternating runs' medians; "cascade views" is
+  the three cascades' gathering including the table, counted by a temporary counter scope around them):
+
+  | build, crowd `cast` | cascade views | prepare | shadow draws | record bytes staged |
+  |---|---|---|---|---|
+  | bdcae63 (before), `.all` | 15,496k | 43,231k | 35 | 5,233,632 |
+  | GKIT-56, `.all` | 12,041k (-22.3%) | 39,986k (-7.5%) | 35 | 5,233,632 |
+  | GKIT-56, `.near_only` | 4,248k (-72.6%) | 24,474k (-43.4%) | 19 | 4,002,624 |
+  | GKIT-56, `.none` | 2,316k (-85.1%) | 22,540k (-47.9%) | 17 | 3,338,304 |
+
+  The default's draws, shadow draws and staged record bytes equal the base's, and `crowd-demo --night --ao --shot` is
+  byte-identical to bdcae63's. `.near_only` also drops the crowd from the lantern's and the spot's maps.
 - Fog shaders ([Volumetric fog](3d.md#volumetric-fog-g3-4)): the `-DFOG` fragment variants `pbr-fog*`, `pbr-lit-fog*` and
   `billboard-fog*` (each adds the integrated fog volume as a `sampler3D`, one more fragment sampler: set 2 binding 5 unlit, 6 lit with
   the light buffer moving to binding 7 and `[[buffer(3)]]` in MSL, binding 1 for the billboard; and the `FogApply` fragment
@@ -2702,6 +2737,7 @@ A drained ring's storage is reused for the next registration.
 | `command_buffers`, `submits`, `violations` | from `gpu.gpu_counters`; violations are always 0 in a correct game |
 | `scopes` | up to 24 named main-thread scopes with total time, call count, declared items and hardware counter sums |
 | `hw` | the frame thread's [hardware counter](#hardware-counters) deltas (`valid` false when unavailable) |
+| `stages` | per [render stage](#hardware-counters) (`profiler.Stage`, 12 fixed scopes): calls and hardware counter sums of the frame (`calls` 0 when the stage was not counted) |
 | `allocs`, `alloc_bytes`, `frees`, `free_bytes` | successful operations and requested byte deltas through the counting allocator |
 | `alloc_violation` | a frame after the first completed frame made a counted allocation |
 | `zones_dropped` | lost recorder entries or overflowed lane, name or nesting capacity |
@@ -2859,6 +2895,28 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   scopes), summed in `ScopeTime.hw`. `var s = profiler.scope("ai"); s.items(units.len); defer s.end();` declares the
   items processed (`items` totals every call; the per-item ratios `llc_miss_per_item` and `l1d_miss_per_item` that `gk-ctl profile top` reports divide by the items of the counted calls only, `ScopeTime.hw_items`). `zone` and worker-thread
   scopes carry time only.
+- **Render stages.** The drawer and the 3D renderer count their own stages with `host.profiler.stage(.@"scene3d.vat")`
+  (a `StageScope`: `defer s.end()`), so a render-stage cost is measured with the profiler instead of a hand patch. The
+  twelve stages are `drawer.prepare`, `drawer.staging`, `drawer.encode`, `drawer.submit`, `scene3d.add` (one `addScene`),
+  `scene3d.vat` (VAT instance records), `scene3d.sort` (sorting a list of 256 or more items), `scene3d.shadow_cascade` and
+  `scene3d.shadow_local` (the shadow views' caster lists), `scene3d.encode_shadow`, `scene3d.encode_colour` and
+  `scene3d.encode_ao` (the encoded passes); stages nest, so `drawer.prepare` includes the `scene3d.*` CPU stages. They are
+  hardware-only: no timeline zone, no `ScopeTime` slot, so they never use the 24 scope names, and a capture holds only
+  these 12 stages, not the `profiler.scope` sums. Cost: with `-Dprofiler` off a stage is an empty struct and compiles to
+  nothing; with the profiler on and per-scope counting unavailable (counters closed or failed, no x86-64 `rdpmc`: Arm,
+  Android, `rdpmc` withdrawn in sysfs; or off the frame thread) it is two inlined tests at the begin (counting available,
+  frame thread) and one at the end, no call; with counters on it is two counter reads per counted stage: 24 reads a frame in the night scene with shadows and AO (12 stages,
+  one call each; `crowd-demo --night --ao --bench --units 20000`: 44.3 million user-space instructions a frame, +0.2% with
+  the stage counters on and +0.1% with the profiler on and the counters off, measured by an own perf counter). The results are `FrameStats.stages`, the `"stage_hw"` object of
+  `gk-ctl profile` frames (`{"NAME":{"calls":N,"hw_calls":M,"hw":[cycles,instructions,...]}}`: `calls` is how many times
+  the stage ran, `hw_calls` how many of those were counted, as for `ScopeTime`; a call is not counted when the scope
+  stack is full; `hw` sums the counted calls and is `null` for an event not counted completely; absent when no stage
+  ran with counting on), the metric `stage:NAME` (the instructions of the whole stage in the frame, for budgets and
+  `gk-ctl expect`; unavailable rather than 0, and unavailable when a call was not counted, `hw_calls < calls`) and the stage records of `.gkprof` v5, which
+  `gk-prof summary` and `gk-prof diff` print as `scope_hw` with per-stage instruction and cycle medians
+  ([gkprof.md](formats/gkprof.md)). `zig build crowd-demo -Dprofiler=true -- --night --ao --bench --units 20000` prints
+  each stage's median instructions and an own perf counter's total for the render; `--no-hw` turns the host counters
+  off so the cost of counting can be measured.
 - **Cache topology and memory regions.** The host reads cpu0's cache sizes from
   `/sys/devices/system/cpu/cpu0/cache/index*` once (`profiler.caches.get()`; on a hybrid CPU these are the P-core's, and
   L2 and L3 sizes are per cluster or shared). `profiler.memoryRegion("units", bytes)` registers a named size from the frame

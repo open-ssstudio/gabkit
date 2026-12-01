@@ -84,9 +84,11 @@ pub const Options = struct {
     /// Capacity of the instance pool (particles and nodes across all playing effects).
     max_instances: u31 = 4000,
     /// Backs Effekseer's custom-allocator containers and instance globals; the rest of Effekseer uses global
-    /// new/malloc. Effekseer keeps its allocator process-wide, so every live manager and loaded effect must agree
-    /// on one (or none). Effekseer does not check for failure, so running out of memory panics. Only called from
-    /// the thread that drives the manager.
+    /// new/malloc. Blocks up to 2 KiB are recycled through size-class free lists (`Pool`), so a warm frame makes no
+    /// allocator call; the pool grows only past its high-water mark and is counted in the profiler under "effects"
+    /// (a counting view passed here is unwrapped, so its own tag does not count it again). Effekseer keeps its
+    /// allocator process-wide, so every live manager and loaded effect must agree on one (or none). Effekseer does not
+    /// check for failure, so running out of memory panics. Only called from the thread that drives the manager.
     allocator: ?std.mem.Allocator = null,
     /// Enables drawing and effect textures. The drawer provides the device and the allocator for the renderer's own
     /// state. It must not move and must outlive the manager and every effect loaded from it (their textures are
@@ -154,21 +156,137 @@ pub const Effect = struct {
 // and effect holds a reference, mirroring the wrapper, so memory is never freed after the allocator is dropped.
 var hook_allocator: ?std.mem.Allocator = null;
 var allocator_refs: usize = 0;
+/// What the pool grows from: the game's allocator, counted under "effects" (a counting view the game passed is
+/// unwrapped, so a block is not counted twice).
+var hook_counting: host.profiler.CountingAllocator = .{ .backing = std.heap.c_allocator, .tag = "effects" };
+var hook_pool: Pool = .{};
+/// Tests only: the next `Manager.init` fails after Effekseer created (and freed) its manager.
+pub var testing_fail_create: bool = false;
 
 fn dropAllocatorRef() void {
     allocator_refs -= 1;
-    if (allocator_refs == 0) hook_allocator = null;
+    if (allocator_refs == 0) {
+        if (hook_allocator != null) hook_pool.deinit(hook_counting.allocator());
+        hook_allocator = null;
+    }
+}
+
+/// Size-class free lists in front of the hooks. Every `update` Effekseer frees and re-inserts the nodes of its draw-set
+/// map, and every `play` allocates an instance global and a node; recycling their blocks keeps a warm frame free of
+/// allocator calls (GKIT-D101). A class grows by a chunk when its list is empty, which happens only when more blocks are
+/// live than ever before, and the chunks are kept until the last manager and effect are gone. Blocks over `max_block`
+/// bytes or with a wider alignment go to the backing allocator. Single-threaded, like the hooks (no Effekseer worker
+/// threads).
+pub const Pool = struct {
+    /// Class width and block alignment: every block is a multiple of it from a chunk aligned to it.
+    pub const granule = 64;
+    pub const max_block = 2048;
+    const classes = max_block / granule;
+    /// A chunk holds about this many bytes of blocks, and at least `min_blocks` of them.
+    const chunk_bytes = 16 * 1024;
+    const min_blocks = 4;
+
+    const FreeBlock = struct { next: ?*FreeBlock };
+    /// Kept in the first `granule` bytes of each chunk.
+    const Chunk = struct { next: ?*Chunk, len: usize };
+
+    lists: [classes]?*FreeBlock = @splat(null),
+    chunks: ?*Chunk = null,
+    /// Chunk allocations and backing calls for blocks outside the classes, for the tests.
+    grows: usize = 0,
+    passed: usize = 0,
+    /// Safety builds: blocks handed out and not yet freed, per class and (last) for the blocks passed through. The pool
+    /// trusts the size it is given on free, so these catch the double frees, size mismatches and leaks a leak-checking
+    /// allocator would otherwise have caught, and `deinit` refuses to free chunks with a block still out.
+    live: if (safety) [classes + 1]usize else void = if (safety) @splat(0) else {},
+
+    const safety = std.debug.runtime_safety;
+
+    fn class(size: usize, alignment: usize) ?usize {
+        if (size == 0 or size > max_block or alignment > granule) return null;
+        return (size - 1) / granule;
+    }
+
+    pub fn alloc(p: *Pool, backing: std.mem.Allocator, size: usize, alignment: usize) ?[*]u8 {
+        const k = class(size, alignment) orelse {
+            p.passed += 1;
+            const bytes = backing.rawAlloc(size, .fromByteUnits(alignment), @returnAddress()) orelse return null;
+            if (safety) p.live[classes] += 1;
+            return bytes;
+        };
+        if (p.lists[k] == null and !p.grow(backing, k)) return null;
+        const block = p.lists[k].?;
+        p.lists[k] = block.next;
+        if (safety) p.live[k] += 1;
+        return @ptrCast(block);
+    }
+
+    /// `size` and `alignment` are those the block was allocated with.
+    pub fn free(p: *Pool, backing: std.mem.Allocator, ptr: [*]u8, size: usize, alignment: usize) void {
+        const k = class(size, alignment) orelse {
+            if (safety) {
+                std.debug.assert(p.live[classes] > 0);
+                p.live[classes] -= 1;
+            }
+            return backing.rawFree(ptr[0..size], .fromByteUnits(alignment), @returnAddress());
+        };
+        if (safety) {
+            std.debug.assert(p.live[k] > 0); // a double free, or a size that is not the allocated one
+            p.live[k] -= 1;
+            // A use after free reads 0xaa instead of a stale value.
+            @memset(ptr[0 .. (k + 1) * granule], undefined);
+        }
+        const block: *FreeBlock = @ptrCast(@alignCast(ptr));
+        block.* = .{ .next = p.lists[k] };
+        p.lists[k] = block;
+    }
+
+    fn grow(p: *Pool, backing: std.mem.Allocator, k: usize) bool {
+        const block = (k + 1) * granule;
+        const count = @max(min_blocks, chunk_bytes / block);
+        const len = granule + count * block;
+        const bytes = backing.rawAlloc(len, .fromByteUnits(granule), @returnAddress()) orelse return false;
+        const chunk: *Chunk = @ptrCast(@alignCast(bytes));
+        chunk.* = .{ .next = p.chunks, .len = len };
+        p.chunks = chunk;
+        p.grows += 1;
+        var i = count;
+        while (i > 0) {
+            i -= 1;
+            const b: *FreeBlock = @ptrCast(@alignCast(bytes + granule + i * block));
+            b.* = .{ .next = p.lists[k] };
+            p.lists[k] = b;
+        }
+        return true;
+    }
+
+    /// Frees every chunk; blocks handed out from them must all have been freed.
+    pub fn deinit(p: *Pool, backing: std.mem.Allocator) void {
+        if (safety) for (p.live) |n| std.debug.assert(n == 0); // a block still out would be used after free
+        var it = p.chunks;
+        while (it) |chunk| {
+            it = chunk.next;
+            backing.rawFree(@as([*]u8, @ptrCast(chunk))[0..chunk.len], .fromByteUnits(granule), @returnAddress());
+        }
+        p.* = .{};
+    }
+};
+
+/// Chunk allocations and backing calls for large blocks the hook pool made since the allocator was installed: steady
+/// after warm-up, so a test can check that a warm frame made none.
+pub fn hookPoolStats() struct { grows: usize, passed: usize } {
+    return .{ .grows = hook_pool.grows, .passed = hook_pool.passed };
 }
 
 fn hookAlloc(_: ?*anyopaque, size: usize, alignment: usize) callconv(.c) ?*anyopaque {
     // Effekseer dereferences the result unchecked, so failure cannot be reported.
-    return hook_allocator.?.rawAlloc(size, .fromByteUnits(alignment), @returnAddress()) orelse
+    return hook_pool.alloc(hook_counting.allocator(), size, alignment) orelse
         @panic("Effekseer allocation failed: OutOfMemory");
 }
 
 fn hookFree(_: ?*anyopaque, ptr: ?*anyopaque, size: usize, alignment: usize) callconv(.c) void {
     const bytes: [*]u8 = @ptrCast(ptr orelse return);
-    hook_allocator.?.rawFree(bytes[0..size], .fromByteUnits(alignment), @returnAddress());
+    hook_pool.free(hook_counting.allocator(), bytes, size, alignment);
 }
 
 const c_allocator: c.gk_efk_allocator = .{ .user = null, .alloc = hookAlloc, .free = hookFree };
@@ -224,7 +342,13 @@ pub const Manager = struct {
         const state: ?*render.State = if (options.drawer) |drawer| render.State.create(drawer, options.gpu_particles) catch return error.ManagerUnavailable else null;
         errdefer if (state) |s| s.destroy();
         const first = allocator_refs == 0;
-        if (first) hook_allocator = options.allocator;
+        if (first) {
+            // The pool was emptied when the last reference dropped (or a first create failed): its chunks belong to the
+            // allocator being replaced.
+            std.debug.assert(hook_pool.chunks == null);
+            hook_allocator = options.allocator;
+            if (options.allocator) |a| hook_counting.backing = host.profiler.CountingAllocator.unwrap(a);
+        }
         var gpu: c.gk_efk_gpu = undefined;
         if (state) |s| gpu = .{
             .texture_create = textureCreate,
@@ -241,8 +365,19 @@ pub const Manager = struct {
             .allocator = if (options.allocator != null) &c_allocator else null,
             .gpu = if (state != null) &gpu else null,
         };
-        const ptr = c.gk_efk_manager_create(&c_options) orelse {
-            if (first) hook_allocator = null;
+        var created = c.gk_efk_manager_create(&c_options);
+        if (builtin.is_test and testing_fail_create) {
+            // Like the wrapper's own failure after Effekseer allocated: everything freed, the pool's chunks still held.
+            testing_fail_create = false;
+            if (created) |made| c.gk_efk_manager_destroy(made);
+            created = null;
+        }
+        const ptr = created orelse {
+            if (first) {
+                // The failed create grew the pool from this allocator; the next first init may bring another.
+                if (hook_allocator != null) hook_pool.deinit(hook_counting.allocator());
+                hook_allocator = null;
+            }
             return error.ManagerUnavailable;
         };
         allocator_refs += 1;

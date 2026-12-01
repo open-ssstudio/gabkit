@@ -82,6 +82,7 @@ pub const MeshId = s3.MeshId;
 pub const Instance3d = s3.Instance;
 pub const VatId = s3.VatId;
 pub const VatInstance3d = s3.VatInstance;
+pub const CastMask3d = s3.CastMask;
 pub const Billboard3d = s3.Billboard;
 pub const Light3d = s3.Light;
 pub const LightKind3d = s3.LightKind;
@@ -6232,6 +6233,8 @@ pub const Drawer = struct {
         const prepared = blk: {
             const zone = profiler.zone("host.drawer.prepare");
             defer zone.end();
+            const counted = profiler.stage(.@"drawer.prepare");
+            defer counted.end();
             cpu = try drawer.prepareCpu(target, frame);
             slot = &drawer.slots[drawer.next_slot];
             try slot.wait(device);
@@ -6250,6 +6253,8 @@ pub const Drawer = struct {
         const staged = blk: {
             const zone = profiler.zone("host.drawer.staging");
             defer zone.end();
+            const counted = profiler.stage(.@"drawer.staging");
+            defer counted.end();
             uploads = try drawer.uploadBeforeDraw(slot);
             const prefix_vertices = if (drawer.prefix) |prefix| prefix.vertices else 0;
             const reuse_prefix = drawer.prefix != null and slot.prefix_uploaded;
@@ -6373,6 +6378,8 @@ pub const Drawer = struct {
         const draws = blk: {
             const zone = profiler.zone("host.drawer.encode");
             defer zone.end();
+            const counted = profiler.stage(.@"drawer.encode");
+            defer counted.end();
             break :blk if (split_sync)
                 drawer.encodeFrameDraw(cmd, slot, output, pipelines, visible_prefix)
             else
@@ -6380,9 +6387,13 @@ pub const Drawer = struct {
         };
         const encoded = Profile.mark(profile, .encode, .submit, acquired);
         const submit_zone = profiler.zone("host.drawer.submit");
+        const submit_counted = profiler.stage(.@"drawer.submit");
         var submit_zone_active = true;
         defer {
-            if (submit_zone_active) submit_zone.end();
+            if (submit_zone_active) {
+                submit_counted.end();
+                submit_zone.end();
+            }
         }
         {
             const render_zone: profiler.Scoped = if (split_sync) profiler.zone("gpu.split.render") else .{};
@@ -6414,6 +6425,7 @@ pub const Drawer = struct {
         // Sync-only mode preserves the normal submit and bookkeeping order.
         if (profiler.enabled and profiler.global.gpu_sync and !split_sync) slot.wait(device) catch {};
         _ = Profile.mark(profile, .submit, .outside, encoded);
+        submit_counted.end();
         submit_zone.end();
         submit_zone_active = false;
         const stats: Stats = .{

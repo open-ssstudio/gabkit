@@ -8,6 +8,8 @@
 //!   zig build crowd-demo -- --shot FILE.png [--t SECONDS]      one frame at 1920 x 1080
 //!   zig build crowd-demo -- --video FILE.mp4 --seconds S       60 fps
 //!   zig build crowd-demo -- --bench [--frames N] [--units N]   median and p95 frame times, draws, bytes uploaded
+//!   zig build crowd-demo -- --bench [--no-hw]                  with the profiler on (-Dprofiler=true): user-space instructions of each render (an own
+//!                                                              perf counter; `--no-hw` turns the host's hardware counters off, to measure their overhead)
 //!   zig build crowd-demo -- --bench --passes P [--units N]     per-pass prepare (time, instructions, LLC misses), render CPU and GPU wait, P renders per frame
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
@@ -17,6 +19,7 @@
 //!   zig build crowd-demo -- --ground-fog [--iso] ...           Zelda-style ground fog (G3-4d), see below
 //!   zig build crowd-demo -- --rain [--iso] [--night] ...      rain, wet ground, puddles, ripples and lightning (G3-5b), see below
 //!   zig build crowd-bench                                      the bench at 1,200 units (add `-- --units N` to change it)
+//!   zig build crowd-demo -- --cast all|near|none ...           the marching crowd casts into the nearest cascade only, or nowhere (GKIT-56)
 const std = @import("std");
 const host = @import("gk_host");
 const fixture = @import("fixture_gltf");
@@ -47,7 +50,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -407,6 +410,8 @@ const Demo = struct {
     hide_crowd: bool = false,
     /// `--wade`: every unit opts into the wading clip and the day scene names a water level (docs/3d.md "Wading clip").
     wade: bool = false,
+    /// `--cast near|none`: the shadow maps the marching crowd casts into (`VatInstance3d.cast`, GKIT-56); heroes and props keep `.all`.
+    cast: gpu.CastMask3d = .all,
     /// The pixel-art height the post chain runs at (0: full resolution), for the bench's report.
     post_height: u32 = pixel_height,
     layers: [3]gpu.Layer = undefined,
@@ -759,6 +764,7 @@ const Demo = struct {
                 .clip = clip,
                 .time = clip_time,
                 .wade = d.wade,
+                .cast = d.cast,
             };
             // A tenth of the marchers swing as they walk: the walk blended with the attack.
             if (!attacker and kind / 4 % 10 == 0) {
@@ -1542,6 +1548,39 @@ const Demo = struct {
     }
 };
 
+/// `--no-hw`: the bench turns the host profiler's hardware counters off (the stage scopes then cost their off path).
+var bench_no_hw = false;
+
+/// A user-space instruction counter of this thread, separate from the host profiler's, so a bench can count the frame's
+/// instructions with the profiler's counters off. Linux only; `read` is 0 elsewhere or when the kernel refuses.
+const RawInstructions = struct {
+    fd: i32 = -1,
+
+    fn open() RawInstructions {
+        if (@import("builtin").os.tag != .linux) return .{};
+        const linux = std.os.linux;
+        var attr: linux.perf_event_attr = .{
+            .type = .HARDWARE,
+            .config = @intFromEnum(linux.PERF.COUNT.HW.INSTRUCTIONS),
+        };
+        // Pinned, so the kernel keeps it on a counter beside the host's own groups; run on one P-core (`taskset -c 2`) on a hybrid CPU.
+        attr.flags = .{ .pinned = true, .exclude_kernel = true, .exclude_hv = true };
+        const rc = linux.perf_event_open(&attr, 0, -1, -1, linux.PERF.FLAG.FD_CLOEXEC);
+        return if (linux.errno(rc) == .SUCCESS) .{ .fd = @intCast(rc) } else .{};
+    }
+
+    fn close(r: RawInstructions) void {
+        if (r.fd >= 0) _ = std.os.linux.close(r.fd);
+    }
+
+    fn read(r: RawInstructions) u64 {
+        if (r.fd < 0) return 0;
+        var value: u64 = 0;
+        _ = std.os.linux.read(r.fd, @ptrCast(&value), @sizeOf(u64));
+        return value;
+    }
+};
+
 const Mode = union(enum) { shot: [:0]const u8, video: []const u8, bench, check };
 
 pub fn main(init: std.process.Init) !void {
@@ -1599,6 +1638,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var rain_look: crowd_rain.Look = .{};
     var effects_off = false;
     var wade = false;
+    var cast: gpu.CastMask3d = .all;
     var alternate = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -1625,6 +1665,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--bench-mix") and has_value) {
             i += 1;
             bench_mix = args[i];
+        } else if (std.mem.eql(u8, arg, "--cast") and has_value) {
+            i += 1;
+            cast = if (std.mem.eql(u8, args[i], "near")) .near_only else if (std.mem.eql(u8, args[i], "none")) .none else if (std.mem.eql(u8, args[i], "all")) .all else {
+                std.debug.print("{s}", .{usage});
+                return error.InvalidArguments;
+            };
         } else if (std.mem.eql(u8, arg, "--units") and has_value) {
             i += 1;
             units = @min(try std.fmt.parseInt(usize, args[i], 10), max_units);
@@ -1730,6 +1776,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             effects_off = true;
         } else if (std.mem.eql(u8, arg, "--ab")) {
             alternate = true;
+        } else if (std.mem.eql(u8, arg, "--no-hw")) {
+            bench_no_hw = true;
         } else if (std.mem.eql(u8, arg, "--bench")) {
             mode = .bench;
         } else if (std.mem.eql(u8, arg, "--check")) {
@@ -1859,6 +1907,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.dof = dof;
     demo.effects_off = effects_off;
     demo.wade = wade;
+    demo.cast = cast;
     demo.alternate = alternate;
     if (rain) {
         demo.rain = try crowd_rain.Rain.init(a, &drawer, night, iso);
@@ -1944,17 +1993,56 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
         _ = try drawer.render(target.*, try demo.frame(@as(f32, @floatFromInt(n)) / 60.0));
         try drawer.wait();
     }
+    // With the profiler on, each render is one profiler frame and its user-space instructions are counted by an own perf
+    // counter read inside it, so the count holds with the profiler's hardware counters off (`--no-hw`) as well.
+    const profiled = host.profiler.enabled;
+    if (bench_no_hw and profiled) host.profiler.hardware.disable();
+    const raw = if (profiled) RawInstructions.open() else RawInstructions{};
+    defer raw.close();
+    const instr = try a.alloc(u64, frames);
+    defer a.free(instr);
+    // Per-stage counts of the host profiler (`profiler.stage`), per frame that counted the stage.
+    var stage_values: [host.profiler.stage_count][]u64 = undefined;
+    var stage_counted: [host.profiler.stage_count]usize = @splat(0);
+    for (&stage_values) |*values| values.* = try a.alloc(u64, frames);
+    defer for (stage_values) |values| a.free(values);
     var last: gpu.Stats = undefined;
-    for (cpu, wall, game, 0..) |*c, *wl, *g, n| {
+    for (cpu, wall, game, instr, 0..) |*c, *wl, *g, *ins, n| {
         const start_game = demo_common.cpuTime();
         const frame = try demo.frame(@as(f32, @floatFromInt(n + 30)) / 60.0);
         g.* = demo_common.cpuTime() - start_game;
+        if (profiled) host.profiler.global.beginFrame();
         const start_cpu = demo_common.cpuTime();
         const start_wall = wallTime();
+        const start_instr = raw.read();
         last = try drawer.render(target.*, frame);
+        ins.* = raw.read() - start_instr;
         c.* = demo_common.cpuTime() - start_cpu;
+        if (profiled) {
+            host.profiler.global.endFrame();
+            // `recent` is null when the profiler's ring did not allocate: the stage lines are then left out.
+            if (host.profiler.global.recent(0)) |recorded| for (recorded.stages, &stage_values, &stage_counted) |st, values, *counted| {
+                if (st.count(.instructions)) |v| {
+                    values[counted.*] = v;
+                    counted.* += 1;
+                }
+            };
+        }
         try drawer.wait();
         wl.* = wallTime() - start_wall;
+    }
+    if (profiled and raw.fd >= 0) {
+        const hw_state = host.profiler.hardware.status();
+        std.debug.print("crowd-demo render instructions (user space, own counter; host counters {s}): median {d} min {d} p95 {d} ({d} frames)\n", .{ @tagName(hw_state), percentile(instr, 50), percentile(instr, 0), percentile(instr, 95), frames });
+        const no_stages: [host.profiler.stage_count]host.profiler.StageHw = @splat(.{});
+        const last_stages = if (host.profiler.global.recent(0)) |recorded| recorded.stages else no_stages;
+        var calls: u32 = 0;
+        for (stage_values, stage_counted, last_stages, 0..) |values, counted, st, k| {
+            if (counted == 0) continue;
+            calls += st.calls;
+            std.debug.print("  stage {s}: instructions median {d} p95 {d} ({d} frames counted, {d} calls in the last)\n", .{ @tagName(@as(host.profiler.Stage, @enumFromInt(k))), percentile(values[0..counted], 50), percentile(values[0..counted], 95), counted, st.calls });
+        }
+        std.debug.print("  stage calls in the last frame: {d}\n", .{calls});
     }
     const scene = drawer.scene3dStats();
     const staged = drawer.scene.staged;
@@ -2035,8 +2123,8 @@ fn benchPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
             cpu[k] = demo_common.cpuTime() - start_cpu;
             _ = hw.frameEnd();
             if (PrepareCounts.delta) |d| if (d.has(.instructions, .llc_miss)) {
-                instr[counted] = d.counts[@intFromEnum(hw.Event.instructions)];
-                llc[counted] = d.counts[@intFromEnum(hw.Event.llc_miss)];
+                instr[counted] = d.counts[@backingInt(hw.Event.instructions)];
+                llc[counted] = d.counts[@backingInt(hw.Event.llc_miss)];
                 counted += 1;
             };
             prep[k] = profile.times.prepare;

@@ -27,6 +27,41 @@
 - `world-bench` times save write and parse plus apply (1k and 10k entities, a 46-field row at 1200) against the 1 MB
   budgets; `test-world-save-errors` (part of `test`) checks the compile errors.
 
+### Shadow casters per instance (GKIT-56)
+- `Instance3d.cast` and `VatInstance3d.cast` (`gpu.CastMask3d`: one bit per sun cascade and one for point and spot maps;
+  `.all` default, `.none`, `.near_only`, `.sun_only`) choose the shadow maps an instance casts into; a map skips an
+  instance without its bit before any frustum test. The colour pass, the GPU instance record and the occlusion map are
+  unchanged. `Stats.shadow_casters_masked` counts what the masks left out. `crowd-demo --cast all|near|none`.
+- Sun cascades gather their casters from one light-space table per scene (the cascades share a basis): eight casters per
+  test, same caster sets, draws and pixels. At 20k VAT units (night, 3 cascades) the cascade views take 22% fewer
+  instructions and prepare 7.5% fewer with every mask `.all`; the crowd at `.near_only` cuts prepare by 43%
+  (docs/host.md "3D scenes").
+
+### Effekseer hook allocations pooled (GKIT-55)
+- `host.efk` puts size-class free lists (`efk.Pool`, blocks up to 2 KiB) behind Effekseer's allocator hooks. Effekseer
+  frees and re-inserts its draw-set map nodes on every `update` and allocates an instance global on every `play`; those
+  were allocator calls on every frame with live effects (resss04: 24 to 90 per frame on the game's tag) and now come from
+  the lists. A class grows by a chunk only past its high-water mark. The hooks count under a new profiler tag `effects`;
+  a counting view passed as `Options.allocator` is unwrapped (`profiler.CountingAllocator.unwrap`), so it is not counted
+  twice. `efk-demo --check` fails on a hooked allocator call after warm-up (its warm-up is now four seconds, so the
+  longest trail has been drawn). A local patch to the vendored Effekseer (owner OK GKIT-D110) puts the instance global's
+  rendered-container vector on `CustomAllocator`, so `play` no longer calls global `new`; what still does is a rare
+  high-water growth in `update` (docs/effects.md, vendored README "Local patches").
+
+### Render stage counters and per-scope counters in captures (GKIT-57)
+- `host.profiler.stage(.@"scene3d.vat")` counts the hardware counters of twelve fixed render stages: `drawer.prepare`,
+  `drawer.staging`, `drawer.encode`, `drawer.submit`, `scene3d.add`, `scene3d.vat`, `scene3d.sort`,
+  `scene3d.shadow_cascade`, `scene3d.shadow_local`, `scene3d.encode_shadow`, `scene3d.encode_colour` and
+  `scene3d.encode_ao`. They compile to nothing with `-Dprofiler` off and cost two inlined tests (and no call) where
+  per-scope counting is unavailable (no x86-64 `rdpmc`, counters off, off the frame thread). Results: `FrameStats.stages`
+  (`calls` and `hw_calls`, as for `ScopeTime`), `"stage_hw"` in `gk-ctl profile`, the metric `stage:NAME`
+  (docs/host.md "Hardware counters"). Captures hold only these 12 stages, not the `profiler.scope` sums.
+- `.gkprof` is version 5: a stage-name table in the header and per-frame stage records (calls, counted calls, event mask, counts). Version
+  2 to 4 files still read. `gk-prof summary` and `gk-prof diff` print `scope_hw`, the per-stage instruction and cycle
+  medians (docs/formats/gkprof.md).
+- `crowd-demo --bench` with the profiler on prints the render's user-space instructions and each stage's median;
+  `--no-hw` turns the host counters off.
+
 ### Returned shots of any real size (GKIT-54)
 - `gk-ctl shot FILE` without `--remote` failed with `reply_too_large` for a PNG over 1 MiB (a 1920x1080 shot is about 2 MiB).
   The host now grows its reply buffer to the shot on the first one returned and when a larger one arrives (rare, dev-only

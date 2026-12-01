@@ -229,3 +229,10 @@ test {
     _ = @import("tests/particles.zig");
     _ = @import("tests/efk_shaders.zig");
 }
+
+// A filtered test run (`zig build test-profiler-off`) compiles only what its tests reach, so the stage scopes' callers are
+// named here: the drawer's render stages and the 3D scene's prepare and encode must build with `-Dprofiler=false` too.
+test "render stage call sites compile without the profiler" {
+    _ = &gpu.Drawer.render;
+    _ = &@import("src/gpu/scene3d.zig").State.addScene;
+}

@@ -247,7 +247,28 @@ pub fn spotSphere(position: Vec3, dir: Vec3, outer: f32, range: f32) g3.Sphere {
 // Shadow maps
 
 /// An orthonormal light basis: `x` and `y` span the map, `l` is the direction the light travels. `p -> (x.p, y.p, l.p)`.
-pub const Basis = struct { x: Vec3, y: Vec3, l: Vec3 };
+pub const Basis = struct {
+    x: Vec3,
+    y: Vec3,
+    l: Vec3,
+
+    /// A world box in light space: its centre's x and y, its half extents along them, and its range along `l`. Every
+    /// cascade of a sun shares the basis, so these hold for all of them (`Cascade.cullBox` is this and the map's sides).
+    pub fn span(b: Basis, box: Aabb) Span {
+        const ctr = box.center();
+        const h = box.halfExtent();
+        const x = b.x;
+        const y = b.y;
+        const l = b.l;
+        const rx = h.x * @abs(x.x) + h.y * @abs(x.y) + h.z * @abs(x.z);
+        const ry = h.x * @abs(y.x) + h.y * @abs(y.y) + h.z * @abs(y.z);
+        const rl = h.x * @abs(l.x) + h.y * @abs(l.y) + h.z * @abs(l.z);
+        const t = ctr.dot(l);
+        return .{ .x = ctr.dot(x), .y = ctr.dot(y), .rx = rx, .ry = ry, .t_lo = t - rl, .t_hi = t + rl };
+    }
+
+    pub const Span = struct { x: f32, y: f32, rx: f32, ry: f32, t_lo: f32, t_hi: f32 };
+};
 
 pub fn lightBasis(travel: Vec3) Basis {
     const l = travel.normalize(Vec3.init(0, -1, 0));
@@ -302,19 +323,11 @@ pub const Cascade = struct {
 
     /// Whether a world box is outside the map's sides; also the range of `l.p` over the box.
     pub fn cullBox(c: *const Cascade, box: Aabb) struct { outside: bool, t_lo: f32, t_hi: f32 } {
-        const ctr = box.center();
-        const h = box.halfExtent();
-        const x = c.basis.x;
-        const y = c.basis.y;
-        const l = c.basis.l;
-        const rx = h.x * @abs(x.x) + h.y * @abs(x.y) + h.z * @abs(x.z);
-        const ry = h.x * @abs(y.x) + h.y * @abs(y.y) + h.z * @abs(y.z);
-        const rl = h.x * @abs(l.x) + h.y * @abs(l.y) + h.z * @abs(l.z);
-        const t = ctr.dot(l);
+        const sp = c.basis.span(box);
         return .{
-            .outside = @abs(ctr.dot(x) - c.cx) - rx > c.half or @abs(ctr.dot(y) - c.cy) - ry > c.half,
-            .t_lo = t - rl,
-            .t_hi = t + rl,
+            .outside = @abs(sp.x - c.cx) - sp.rx > c.half or @abs(sp.y - c.cy) - sp.ry > c.half,
+            .t_lo = sp.t_lo,
+            .t_hi = sp.t_hi,
         };
     }
 };
