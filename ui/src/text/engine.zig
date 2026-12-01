@@ -4,6 +4,7 @@ const font = @import("fonts.zig");
 const shape = @import("shape.zig");
 const glyph_atlas = @import("atlas.zig");
 const providers = @import("provider.zig");
+const raster_pool = @import("raster_pool.zig");
 const Allocator = std.mem.Allocator;
 
 pub const native_alloc = @import("native_alloc.zig");
@@ -43,6 +44,9 @@ pub const Options = struct {
     interface_language: []const u8 = "en",
     interface_direction: Direction = .ltr,
     text_scale: f32 = 1,
+    /// Worker threads that rasterize a layout's missing glyphs beside the engine thread. Null picks up to three,
+    /// fewer on a machine with fewer cores; 0 rasterizes every glyph on the engine thread.
+    raster_threads: ?u8 = null,
 };
 
 pub const Stats = struct {
@@ -204,6 +208,13 @@ pub const Engine = struct {
     free_layout: ?u16 = null,
     reserve_classes: std.ArrayList(ReservedClass) = .empty,
     reserve_misses: usize = 0,
+    raster: raster_pool.Pool,
+    /// Set once a layout's first miss has had its chance to batch the layout's missing glyphs.
+    ahead_tried: bool = false,
+    ahead_active: bool = false,
+    ahead: KeySink = .{},
+    ahead_results: std.ArrayList(raster_pool.Ready) = .empty,
+    warm: ?*Warm = null,
 
     const ReservedClass = struct {
         limits: LayoutClass = .{},
@@ -228,10 +239,15 @@ pub const Engine = struct {
             .language = try a.dupe(u8, options.interface_language),
             .direction = options.interface_direction,
             .text_scale = options.text_scale,
+            .raster = .init(options.raster_threads),
         };
     }
 
     pub fn deinit(engine: *Engine) void {
+        if (engine.warm) |job| engine.destroyWarm(job);
+        engine.raster.deinit();
+        engine.ahead.deinit(engine.a);
+        engine.ahead_results.deinit(engine.a);
         for (engine.layouts.items) |*owned| owned.deinit(engine.a);
         engine.layouts.deinit(engine.a);
         engine.reserve_classes.deinit(engine.a);
@@ -453,6 +469,268 @@ pub const Engine = struct {
         return failed;
     }
 
+    // Glyph rasterization ahead of emission -------------------------------------------------------------------
+
+    /// The first miss of a layout: rasterize every glyph the layout lacks on the worker threads, so emission
+    /// finds them in `atlas.ready` instead of paying about 0.7 ms each in turn. Best effort: any failure, a
+    /// small batch or an active prewarm leaves emission to rasterize inline.
+    fn rasterAhead(engine: *Engine, comptime attributed: bool, draw: Draw) void {
+        if (engine.raster.workers == 0 or engine.warm != null) return;
+        engine.ahead.clear();
+        engine.collectKeys(attributed, &engine.ahead, draw.size, draw.raster_size) catch return;
+        const tasks = engine.ahead.tasks.items;
+        if (tasks.len < raster_pool.min_batch) return;
+        engine.ahead_results.resize(engine.a, tasks.len) catch return;
+        @memset(engine.ahead_results.items, .{});
+        engine.ahead_active = true;
+        engine.raster.run(tasks, engine.ahead_results.items);
+        for (tasks, engine.ahead_results.items) |task, *result| {
+            engine.atlas.ready.put(engine.a, task.key, result) catch return;
+        }
+    }
+
+    fn endAhead(engine: *Engine) void {
+        if (!engine.ahead_active) return;
+        engine.ahead_active = false;
+        engine.atlas.ready.clearRetainingCapacity();
+        engine.ahead_results.clearRetainingCapacity();
+        engine.raster.endBatch();
+    }
+
+    /// Add a task to `sink` for every visible glyph of the laid-out lines that the atlas lacks.
+    fn collectKeys(engine: *Engine, comptime attributed: bool, sink: *KeySink, size: f32, raster_size: u22) api.Error!void {
+        for (engine.lines.items) |line| {
+            for (engine.parts.items[line.start..line.end]) |part| try engine.collectPart(attributed, sink, size, raster_size, part);
+            if (line.shortened) |part| try engine.collectPart(attributed, sink, size, raster_size, part);
+            if (line.ellipsis) |part| try engine.collectPart(attributed, sink, size, raster_size, part);
+        }
+    }
+
+    fn collectPart(engine: *Engine, comptime attributed: bool, sink: *KeySink, size: f32, raster_size: u22, part: Part) api.Error!void {
+        if (attributed and part.icon != null) return;
+        const face = &engine.fonts.faces.items[part.props.face];
+        const part_raster = if (part.mode == .sdf) font.sdf_px * 64 else raster_size;
+        const cp_start = if (part.start == part.end) engine.cps.items.len else part.start;
+        const max_edge = engine.atlas.maxEdge(part.mode) orelse return;
+        for (engine.shaped.items[part.glyph_begin..part.glyph_end]) |shaped| {
+            if (!shaped.visible or (sink.skip_notdef and shaped.id == 0)) continue;
+            const cp = cp_start + shaped.cluster;
+            const paint = if (attributed) engine.paintAt(size, cp) else {};
+            const bold = if (attributed) paint.bold and !face.real_bold and face.embolden == 0 else false;
+            const key = glyphKey(attributed, part, shaped.id, part_raster, paint, bold);
+            if (!engine.atlas.missing(key)) continue;
+            const seen = try sink.seen.getOrPut(engine.a, key);
+            if (seen.found_existing) continue;
+            const bytes = engine.fonts.blobBytes(face.key.data) orelse continue;
+            try sink.tasks.append(engine.a, .{ .key = key, .face = face.key, .bytes = bytes, .max_edge = max_edge });
+        }
+    }
+
+    // Prewarm ---------------------------------------------------------------------------------------------
+
+    /// Characters to rasterize for a script, as the glyphs a UI in that script draws most.
+    pub const PrewarmScript = enum { latin, vietnamese, cyrillic, greek, kana };
+
+    fn scriptRanges(script: PrewarmScript) []const [2]u32 {
+        return switch (script) {
+            .latin => &.{ .{ 0x21, 0x7e }, .{ 0xa1, 0x17f }, .{ 0x2010, 0x2027 }, .{ 0x20ac, 0x20ac } },
+            .vietnamese => &.{ .{ 0x1a0, 0x1a1 }, .{ 0x1af, 0x1b0 }, .{ 0x1ea0, 0x1ef9 } },
+            .cyrillic => &.{.{ 0x400, 0x4ff }},
+            .greek => &.{.{ 0x370, 0x3ff }},
+            .kana => &.{ .{ 0x3001, 0x3002 }, .{ 0x300c, 0x300f }, .{ 0x3041, 0x3096 }, .{ 0x30a1, 0x30fc } },
+        };
+    }
+
+    pub const PrewarmSet = struct {
+        /// Styles to warm. Empty warms every registered style.
+        styles: []const api.StyleId = &.{},
+        /// Character sets to rasterize, in addition to `glyphs`.
+        scripts: []const PrewarmScript = &.{},
+        /// UTF-8 text whose distinct characters are rasterized (a string table's characters, or a kanji list).
+        glyphs: []const u8 = "",
+        /// BCP 47 language tag, "" = the interface language. Selects language-specific glyphs and fallback fonts.
+        lang: []const u8 = "",
+        /// Device pixels per canvas pixel for bitmap-mode styles. SDF glyphs do not depend on it.
+        scale: f32 = 1,
+    };
+
+    pub const PrewarmState = enum { running, done };
+
+    /// Characters analyzed per `prewarmPoll` unit and per request.
+    const warm_chunk = 64;
+
+    const Warm = struct {
+        cps: []u32,
+        styles: []api.StyleId,
+        lang: []u8,
+        scale: f32,
+        phase: enum { collect, raster, merge } = .collect,
+        style_at: usize = 0,
+        cp_at: usize = 0,
+        sink: KeySink = .{ .skip_notdef = true },
+        results: std.ArrayList(raster_pool.Ready) = .empty,
+        job: raster_pool.Job = .{},
+        threaded: bool = false,
+        merged: usize = 0,
+    };
+
+    /// Rasterize `set` and return when it is resident in the atlas. Raster work spreads over the worker threads
+    /// while the engine thread waits. Apply `takeUploads` before drawing.
+    pub fn prewarmSet(engine: *Engine, set: PrewarmSet) api.Error!void {
+        try engine.prewarmStart(set);
+        try engine.prewarmFinish();
+    }
+
+    /// Begin warming `set` and return at once, after loading the style's font files and opening the atlas page.
+    /// Continue with `prewarmPoll` once per frame, or end with `prewarmFinish`. A warm already in progress is
+    /// finished first. The engine must not move or be used from another thread while the warm runs.
+    pub fn prewarmStart(engine: *Engine, set: PrewarmSet) api.Error!void {
+        try engine.prewarmFinish();
+        if (!font.positive(set.scale)) return error.FontLoad;
+        const style_count = engine.fonts.styles.items.len;
+        for (set.styles) |id| if (id >= style_count) return error.UnknownStyle;
+        const job = try engine.a.create(Warm);
+        errdefer engine.a.destroy(job);
+        const styles = try engine.a.alloc(api.StyleId, if (set.styles.len != 0) set.styles.len else style_count);
+        errdefer engine.a.free(styles);
+        if (set.styles.len != 0) @memcpy(styles, set.styles) else for (styles, 0..) |*id, i| {
+            id.* = @intCast(i);
+        }
+        const lang = try engine.a.dupe(u8, set.lang);
+        errdefer engine.a.free(lang);
+        var cps: std.ArrayList(u32) = .empty;
+        errdefer cps.deinit(engine.a);
+        for (set.scripts) |script| {
+            for (scriptRanges(script)) |range| {
+                var cp = range[0];
+                while (cp <= range[1]) : (cp += 1) try cps.append(engine.a, cp);
+            }
+        }
+        var offset: usize = 0;
+        while (offset < set.glyphs.len) {
+            const decoded = decodeAt(set.glyphs, offset);
+            offset += decoded.len;
+            if (decoded.cp > ' ') try cps.append(engine.a, decoded.cp);
+        }
+        std.mem.sort(u32, cps.items, {}, std.sort.asc(u32));
+        var unique: usize = 0;
+        for (cps.items) |cp| {
+            if (unique != 0 and cps.items[unique - 1] == cp) continue;
+            cps.items[unique] = cp;
+            unique += 1;
+        }
+        cps.shrinkRetainingCapacity(unique);
+        const owned_cps = try cps.toOwnedSlice(engine.a);
+        errdefer engine.a.free(owned_cps);
+
+        for (styles) |id| {
+            try engine.fonts.warmStyle(id, false);
+            try engine.atlas.openPage(engine.fonts.styles.items[id].style.mode);
+        }
+        job.* = .{ .cps = owned_cps, .styles = styles, .lang = lang, .scale = set.scale };
+        engine.warm = job;
+    }
+
+    /// Advance the warm by one bounded step. Each call analyzes at most `max_glyphs` characters, or inserts at
+    /// most `max_glyphs` rasterized glyphs, or checks the workers, so it never stalls a frame. Returns `.done`
+    /// when nothing is left.
+    pub fn prewarmPoll(engine: *Engine, max_glyphs: usize) api.Error!PrewarmState {
+        const job = engine.warm orelse return .done;
+        const budget = @max(max_glyphs, 1);
+        switch (job.phase) {
+            .collect => {
+                var left = budget;
+                while (left != 0 and job.style_at < job.styles.len) {
+                    const n = @min(left, @min(warm_chunk, job.cps.len - job.cp_at));
+                    if (n != 0) try engine.collectChunk(job, job.cps[job.cp_at..][0..n]);
+                    job.cp_at += n;
+                    left -= n;
+                    if (job.cp_at >= job.cps.len) {
+                        job.cp_at = 0;
+                        job.style_at += 1;
+                    }
+                }
+                if (job.style_at < job.styles.len) return .running;
+                const tasks = job.sink.tasks.items;
+                if (tasks.len == 0) return engine.endWarm(job);
+                try job.results.resize(engine.a, tasks.len);
+                @memset(job.results.items, .{});
+                job.threaded = engine.raster.start(&job.job, tasks, job.results.items);
+                job.phase = .raster;
+                return .running;
+            },
+            .raster => {
+                if (job.threaded) {
+                    if (!job.job.done()) return .running;
+                    job.job.join();
+                } else {
+                    engine.raster.runSlice(&job.job, budget);
+                    if (job.job.next.load(.monotonic) < job.sink.tasks.items.len) return .running;
+                }
+                job.phase = .merge;
+                return .running;
+            },
+            .merge => {
+                const tasks = job.sink.tasks.items;
+                const end = @min(tasks.len, job.merged +| budget);
+                for (tasks[job.merged..end], job.results.items[job.merged..end]) |task, *result| {
+                    engine.atlas.insertReady(task.key, result, &engine.fonts.faces.items[task.key.face]) catch |err| switch (err) {
+                        // The atlas had no room for this glyph; the rest of the set still goes in.
+                        error.OutOfMemory => {},
+                        else => return err,
+                    };
+                }
+                job.merged = end;
+                if (job.merged < tasks.len) return .running;
+                return engine.endWarm(job);
+            },
+        }
+    }
+
+    /// Wait for the warm in progress, if any, and make its glyphs resident. Blocks until the workers finish.
+    pub fn prewarmFinish(engine: *Engine) api.Error!void {
+        while (engine.warm) |job| {
+            if (job.phase == .raster and job.threaded) job.job.join();
+            _ = try engine.prewarmPoll(std.math.maxInt(usize));
+        }
+    }
+
+    fn endWarm(engine: *Engine, job: *Warm) PrewarmState {
+        engine.destroyWarm(job);
+        return .done;
+    }
+
+    fn destroyWarm(engine: *Engine, job: *Warm) void {
+        if (job.phase == .raster and job.threaded) job.job.join();
+        engine.raster.endBatch();
+        job.sink.deinit(engine.a);
+        job.results.deinit(engine.a);
+        engine.a.free(job.cps);
+        engine.a.free(job.styles);
+        engine.a.free(job.lang);
+        engine.a.destroy(job);
+        engine.warm = null;
+    }
+
+    /// Shape `chunk`'s characters as separate words in the current style and queue their missing glyphs.
+    fn collectChunk(engine: *Engine, job: *Warm, chunk: []const u32) api.Error!void {
+        var buffer: [warm_chunk * 5]u8 = undefined;
+        var len: usize = 0;
+        for (chunk) |cp| {
+            len += std.unicode.utf8Encode(@intCast(cp), buffer[len..]) catch continue;
+            buffer[len] = ' ';
+            len += 1;
+        }
+        const ctx = try engine.analyzeRequest(&.{
+            .style = job.styles[job.style_at],
+            .text = buffer[0..len],
+            .max_width = null,
+            .scale = job.scale,
+            .lang = job.lang,
+        }, null);
+        try engine.collectKeys(false, &job.sink, ctx.size, ctx.raster_size);
+    }
+
     fn analyzeRequest(engine: *Engine, req: *const api.Request, reduced_size: ?f32) api.Error!Context {
         if (req.style >= engine.fonts.styles.items.len) return error.UnknownStyle;
         if (!font.positive(req.scale) or !font.positive(req.line_height) or
@@ -621,6 +899,9 @@ pub const Engine = struct {
     }
 
     fn layoutImpl(engine: *Engine, req: *const api.Request, comptime track_reserve_misses: bool) api.Error!api.Layout {
+        // A reserved layout promises zero Zig allocation, which a batch (key list, results) would break.
+        engine.ahead_tried = req.use_reserved_layout or req.reserve_layout != null;
+        defer engine.endAhead();
         const scratch_before = if (track_reserve_misses and (req.use_reserved_layout or req.reserve_layout != null))
             engine.scratchCapacities()
         else
@@ -1209,19 +1490,21 @@ pub const Engine = struct {
             const advance = shaped.advance * size;
             if (shaped.visible) {
                 const bold = if (attributed) paint.bold and !face.real_bold and face.embolden == 0 else false;
-                const key: glyph_atlas.Key = .{
-                    .face = part.props.face,
-                    .glyph = shaped.id,
-                    .mode = @intCast(@backingInt(part.mode)),
-                    .size = if (attributed and part.mode == .bitmap and paint.raster_size != 0) paint.raster_size else raster_size,
-                    .embolden = bold and part.mode == .bitmap,
-                };
+                const key = glyphKey(attributed, part, shaped.id, raster_size, paint, bold);
                 if (attributed or part.space) {
                     try draw.owned.quads.ensureUnusedCapacity(engine.a, 1);
                     try draw.owned.pins.ensureUnusedCapacity(engine.a, 1);
                 }
                 if (attributed) try draw.owned.rich_quads.ensureUnusedCapacity(engine.a, 1);
-                if (try engine.atlas.pin(key, face)) |id| {
+                const pinned = engine.atlas.pinHit(key) orelse blk: {
+                    // The first miss of a layout batches the layout's missing glyphs across worker threads.
+                    if (!engine.ahead_tried) {
+                        engine.ahead_tried = true;
+                        if (engine.atlas.missing(key)) engine.rasterAhead(attributed, draw);
+                    }
+                    break :blk try engine.atlas.pinMiss(key, face);
+                };
+                if (pinned) |id| {
                     const entry = &engine.atlas.entries.items[id];
                     const src = entry.source();
                     const raster_to_canvas = if (attributed and part.mode == .sdf) size / font.sdf_px else plain_raster_to_canvas;
@@ -1514,6 +1797,35 @@ pub const Engine = struct {
             return cast(ptr).takeUploads();
         }
     };
+};
+
+/// The atlas key of one shaped glyph. `raster_size` is the part's raster size (a constant for SDF parts).
+fn glyphKey(comptime attributed: bool, part: Part, id: u32, raster_size: u22, paint: if (attributed) Paint else void, bold: bool) glyph_atlas.Key {
+    return .{
+        .face = part.props.face,
+        .glyph = id,
+        .mode = @intCast(@backingInt(part.mode)),
+        .size = if (attributed and part.mode == .bitmap and paint.raster_size != 0) paint.raster_size else raster_size,
+        .embolden = bold and part.mode == .bitmap,
+    };
+}
+
+/// Missing glyphs gathered for one batch, each key once.
+const KeySink = struct {
+    tasks: std.ArrayList(raster_pool.Task) = .empty,
+    seen: std.AutoHashMapUnmanaged(glyph_atlas.Key, void) = .empty,
+    /// Prewarm skips the missing-glyph box of characters no font covers.
+    skip_notdef: bool = false,
+
+    fn clear(sink: *KeySink) void {
+        sink.tasks.clearRetainingCapacity();
+        sink.seen.clearRetainingCapacity();
+    }
+
+    fn deinit(sink: *KeySink, a: Allocator) void {
+        sink.tasks.deinit(a);
+        sink.seen.deinit(a);
+    }
 };
 
 fn decodeAt(text: []const u8, offset: usize) struct { cp: u32, len: usize } {

@@ -10,18 +10,20 @@ pub fn main(init: std.process.Init) !void {
         "<size=120%><color=#8B2E5C>日本語の文章は、句読点と文字の間で</color></size>" ++
         "<link=help>自然に折り返されます。</link>";
     const paragraph = try parse(init.arena.allocator(), markup);
-    try measureCold(init, paragraph.text, null);
+    try measureCold(init, paragraph.text, null, .{}, "");
     report("rich", try measure(init, true));
-    try measureCold(init, paragraph.text, paragraph.attrs);
+    try measureCold(init, paragraph.text, paragraph.attrs, .{}, "");
+    try measureCold(init, paragraph.text, null, .{ .raster_threads = 0 }, " (raster threads off)");
+    try measurePrewarmed(init, paragraph.text);
 }
 
-fn measureCold(init: std.process.Init, value: []const u8, attrs: ?text.api.Attributes) !void {
+fn measureCold(init: std.process.Init, value: []const u8, attrs: ?text.api.Attributes, options: text.Options, note: []const u8) !void {
     var cold: [15]u64 = undefined;
     var cold_bytes: [cold.len]usize = undefined;
     var cold_atlas: usize = 0;
     for (&cold, &cold_bytes) |*ns, *bytes| {
         var counting = std.testing.FailingAllocator.init(init.gpa, .{});
-        var fresh = try text.Engine.init(counting.allocator(), init.io, .{});
+        var fresh = try text.Engine.init(counting.allocator(), init.io, options);
         defer fresh.deinit();
         try fresh.loadCatalog(text.bundled_catalog);
         const api = fresh.apiEngine();
@@ -36,8 +38,72 @@ fn measureCold(init: std.process.Init, value: []const u8, attrs: ?text.api.Attri
     }
     std.mem.sort(u64, &cold, {}, std.sort.asc(u64));
     std.mem.sort(usize, &cold_bytes, {}, std.sort.asc(usize));
-    std.debug.print("ReleaseFast cold {s} Japanese paragraph: median {d} us, {d} median Zig bytes/layout, {d} atlas bytes, {d} fresh engines\n", .{
-        if (attrs == null) "plain" else "rich", cold[cold.len / 2] / 1000, cold_bytes[cold.len / 2], cold_atlas, cold.len,
+    std.debug.print("ReleaseFast cold {s} Japanese paragraph{s}: median {d} us, {d} median Zig bytes/layout, {d} atlas bytes, {d} fresh engines\n", .{
+        if (attrs == null) "plain" else "rich", note, cold[cold.len / 2] / 1000, cold_bytes[cold.len / 2], cold_atlas, cold.len,
+    });
+}
+
+/// A game's load or locale change: prewarm the paragraph's characters plus Latin, then open the screen.
+fn measurePrewarmed(init: std.process.Init, value: []const u8) !void {
+    const set: text.Engine.PrewarmSet = .{ .scripts = &.{.latin}, .glyphs = value, .lang = "ja" };
+    var blocking: [15]u64 = undefined;
+    var start_cost: [blocking.len]u64 = undefined;
+    var step_max: [blocking.len]u64 = undefined;
+    var polls: [blocking.len]u64 = undefined;
+    var first: [blocking.len]u64 = undefined;
+    var first_bytes: [blocking.len]usize = undefined;
+    var glyphs: [blocking.len]usize = undefined;
+    for (0..blocking.len) |i| {
+        var counting = std.testing.FailingAllocator.init(init.gpa, .{});
+        var fresh = try text.Engine.init(counting.allocator(), init.io, .{});
+        defer fresh.deinit();
+        try fresh.loadCatalog(text.bundled_catalog);
+        const t0 = clock.now(init.io);
+        try fresh.prewarmSet(set);
+        blocking[i] = @intCast(t0.durationTo(clock.now(init.io)).toNanoseconds());
+        glyphs[i] = fresh.atlas.lookup.count();
+        const api = fresh.apiEngine();
+        const body = try api.style("body");
+        const before = counting.allocated_bytes;
+        const t1 = clock.now(init.io);
+        const layout = try api.layout(&.{ .style = body, .text = value, .lang = "ja", .max_width = 390 });
+        first[i] = @intCast(t1.durationTo(clock.now(init.io)).toNanoseconds());
+        first_bytes[i] = counting.allocated_bytes - before;
+        api.release(layout.id);
+    }
+    for (0..blocking.len) |i| {
+        var fresh = try text.Engine.init(init.gpa, init.io, .{});
+        defer fresh.deinit();
+        try fresh.loadCatalog(text.bundled_catalog);
+        const t0 = clock.now(init.io);
+        try fresh.prewarmStart(set);
+        start_cost[i] = @intCast(t0.durationTo(clock.now(init.io)).toNanoseconds());
+        var worst: u64 = 0;
+        var count: u64 = 0;
+        while (true) {
+            const t = clock.now(init.io);
+            const state = try fresh.prewarmPoll(64);
+            worst = @max(worst, @as(u64, @intCast(t.durationTo(clock.now(init.io)).toNanoseconds())));
+            count += 1;
+            if (state == .done) break;
+            // A frame of other work: the raster threads run beside it.
+            const frame = clock.now(init.io);
+            while (frame.durationTo(clock.now(init.io)).toNanoseconds() < 500_000) {}
+        }
+        step_max[i] = worst;
+        polls[i] = count;
+    }
+    std.mem.sort(usize, &first_bytes, {}, std.sort.asc(usize));
+    std.mem.sort(u64, &blocking, {}, std.sort.asc(u64));
+    std.mem.sort(u64, &first, {}, std.sort.asc(u64));
+    std.mem.sort(u64, &start_cost, {}, std.sort.asc(u64));
+    std.mem.sort(u64, &step_max, {}, std.sort.asc(u64));
+    std.mem.sort(u64, &polls, {}, std.sort.asc(u64));
+    std.debug.print("ReleaseFast prewarm Latin + Japanese paragraph ({d} glyphs resident): blocking median {d} us; first layout after prewarm median {d} us, {d} median Zig bytes\n", .{
+        glyphs[0], blocking[blocking.len / 2] / 1000, first[first.len / 2] / 1000, first_bytes[first_bytes.len / 2],
+    });
+    std.debug.print("ReleaseFast prewarm async: start median {d} us, worst poll step median {d} us over {d} polls of 64 glyphs\n", .{
+        start_cost[start_cost.len / 2] / 1000, step_max[step_max.len / 2] / 1000, polls[polls.len / 2],
     });
 }
 
