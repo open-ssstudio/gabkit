@@ -8,7 +8,7 @@
 //!   zig build crowd-demo -- --shot FILE.png [--t SECONDS]      one frame at 1920 x 1080
 //!   zig build crowd-demo -- --video FILE.mp4 --seconds S       60 fps
 //!   zig build crowd-demo -- --bench [--frames N] [--units N]   median and p95 frame times, draws, bytes uploaded
-//!   zig build crowd-demo -- --bench --passes P [--units N]     per-pass prepare, render CPU and GPU wait, P renders per frame
+//!   zig build crowd-demo -- --bench --passes P [--units N]     per-pass prepare (time, instructions, LLC misses), render CPU and GPU wait, P renders per frame
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
 //!   zig build crowd-demo -- --classic-fog [--forest | --retro | --iso] ...  classic distance fog (G3-4 phase 3), see below
@@ -2005,7 +2005,15 @@ fn benchPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     defer a.free(cpu);
     const gpu_wait = try a.alloc(u64, n);
     defer a.free(gpu_wait);
-    var profile: gpu.Profile = .{ .clock = demo_common.cpuTime };
+    // User-space instructions and LLC misses of the prepare stage (the drawer's stage hook brackets it), which unlike its time
+    // do not depend on the machine's load.
+    const hw = host.profiler.hardware;
+    hw.open();
+    const instr = try a.alloc(u64, n);
+    defer a.free(instr);
+    const llc = try a.alloc(u64, n);
+    defer a.free(llc);
+    var profile: gpu.Profile = .{ .clock = demo_common.cpuTime, .on_stage = PrepareCounts.onStage };
     for (0..30) |f| {
         var frame = try demo.frame(@as(f32, @floatFromInt(f)) / 60.0);
         frame.profile = &profile;
@@ -2014,14 +2022,23 @@ fn benchPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
             try drawer.wait();
         }
     }
+    var counted: usize = 0;
     var k: usize = 0;
     for (0..frames) |f| {
         var frame = try demo.frame(@as(f32, @floatFromInt(f + 30)) / 60.0);
         frame.profile = &profile;
         for (0..passes) |_| {
+            hw.frameBegin();
+            PrepareCounts.delta = null;
             const start_cpu = demo_common.cpuTime();
             _ = try drawer.render(target.*, frame);
             cpu[k] = demo_common.cpuTime() - start_cpu;
+            _ = hw.frameEnd();
+            if (PrepareCounts.delta) |d| if (d.has(.instructions, .llc_miss)) {
+                instr[counted] = d.counts[@intFromEnum(hw.Event.instructions)];
+                llc[counted] = d.counts[@intFromEnum(hw.Event.llc_miss)];
+                counted += 1;
+            };
             prep[k] = profile.times.prepare;
             const start_wait = wallTime();
             try drawer.wait();
@@ -2036,7 +2053,29 @@ fn benchPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     std.debug.print("  per pass (ms): prepare mean {d:.3} median {d:.3} p95 {d:.3}; render CPU mean {d:.3} median {d:.3}; GPU wait mean {d:.3} median {d:.3} p95 {d:.3}\n", .{
         mean(prep), ms(percentile(prep, 50)), ms(percentile(prep, 95)), mean(cpu), ms(percentile(cpu, 50)), mean(gpu_wait), ms(percentile(gpu_wait, 50)), ms(percentile(gpu_wait, 95)),
     });
+    if (counted == 0) {
+        std.debug.print("  prepare counters: unavailable ({s}; state {s})\n", .{ hw.reason(), @tagName(hw.status()) });
+        return;
+    }
+    std.debug.print("  prepare counters ({d} of {d} passes counted): instructions median {d} min {d}; LLC misses median {d}\n", .{
+        counted, n, percentile(instr[0..counted], 50), percentile(instr[0..counted], 0), percentile(llc[0..counted], 50),
+    });
 }
+
+/// The drawer's stage hook has no context, so the prepare-stage counter scope lives here.
+const PrepareCounts = struct {
+    var slot: host.profiler.hardware.Slot = .{};
+    var delta: ?host.profiler.hardware.Delta = null;
+
+    fn onStage(stage: gpu.Profile.Stage) void {
+        const hw = host.profiler.hardware;
+        switch (stage) {
+            .prepare => slot = hw.scopeBegin(),
+            .staging => delta = hw.scopeEnd(slot),
+            else => {},
+        }
+    }
+};
 
 fn mean(samples: []const u64) f64 {
     var sum: u64 = 0;
