@@ -1413,8 +1413,9 @@ const CasterBound = struct {
     ok: bool,
     skin_mode: bool,
     statics: bool,
-    /// The instance's `cast` mask, read with the bound (rebuilt with it every frame); `.none` when the bound is not `ok`.
-    cast: CastMask = .all,
+    /// The instance's `cast` mask, read with the bound (rebuilt with it every frame); `.none` when the bound is not `ok`, so a
+    /// mask test also rejects unusable bounds (`reachSubset`). No default: every bound states it.
+    cast: CastMask,
     /// The static primitives can have distinct node transforms. Skin and VAT each share one record per instance.
     static_base: usize = 0,
     animated_record: u32 = no_base,
@@ -3489,9 +3490,10 @@ pub const State = struct {
             }
             var subset: CasterSubset = undefined;
             for (0..slice_count) |k| {
-                if (s.reach_filter) if (reaches[k]) |*reach| {
-                    subset = s.reachSubset(reach);
-                };
+                if (reaches[k]) |*reach| {
+                    // A light's masked instances count once for all its maps, with or without the reach filter.
+                    if (s.reach_filter) subset = s.reachSubset(reach) else s.stats.shadow_casters_masked += s.sh_masked_local;
+                }
                 if (prefilter and k < cascades) {
                     if (k == 0) try s.fillSunSpace(scene, &casc, cascades);
                     subset = s.cascadeSubset(&casc[k], CastMask.cascadeBit(@intCast(k)));
@@ -4673,9 +4675,15 @@ pub const State = struct {
     fn reachSubset(s: *State, reach: *const LightReach) CasterSubset {
         s.sh_reach_mesh.clearRetainingCapacity();
         s.sh_reach_vat.clearRetainingCapacity();
-        // A bound that is not `ok` has no cast bit.
-        for (s.sh_mesh.items, 0..) |*b, n| if (b.cast.local and reach.accepts(b)) s.sh_reach_mesh.appendAssumeCapacity(@intCast(n));
-        for (s.sh_vat.items, 0..) |*b, n| if (b.cast.local and reach.accepts(b)) s.sh_reach_vat.appendAssumeCapacity(@intCast(n));
+        // `cast.local` stands for `ok` too (an unusable bound casts nowhere); an explicit `ok` test measured +0.3% of prepare.
+        for (s.sh_mesh.items, 0..) |*b, n| {
+            std.debug.assert(b.ok or @as(u8, @bitCast(b.cast)) == 0);
+            if (b.cast.local and reach.accepts(b)) s.sh_reach_mesh.appendAssumeCapacity(@intCast(n));
+        }
+        for (s.sh_vat.items, 0..) |*b, n| {
+            std.debug.assert(b.ok or @as(u8, @bitCast(b.cast)) == 0);
+            if (b.cast.local and reach.accepts(b)) s.sh_reach_vat.appendAssumeCapacity(@intCast(n));
+        }
         s.stats.shadow_casters_masked += s.sh_masked_local;
         return .{ .mesh = s.sh_reach_mesh.items, .vat = s.sh_reach_vat.items };
     }
@@ -4852,7 +4860,8 @@ pub const State = struct {
                 min_t = @min(min_t, t);
             }
         }
-        s.stats.shadow_casters_masked += masked;
+        // A local light's masked instances are counted once per light, by the caller.
+        if (cascade) s.stats.shadow_casters_masked += masked;
         if (cascade) {
             const c = cull.cascade;
             // The map reaches the nearest caster toward the light, a texel past the receivers on both ends.
@@ -5958,7 +5967,7 @@ test "local light reach rejects only casters that every shadow map of the light 
             }
             const c = pos.add(Vec3.init(d[0], d[1], d[2]));
             const half = Vec3.init(r, r, r);
-            const b: CasterBound = .{ .box = .{ .min = c.sub(half), .max = c.add(half) }, .center = c, .radius = r, .ok = true, .skin_mode = false, .statics = true };
+            const b: CasterBound = .{ .box = .{ .min = c.sub(half), .max = c.add(half) }, .center = c, .radius = r, .ok = true, .skin_mode = false, .statics = true, .cast = .all };
             var taken = false;
             for (cube) |f| taken = taken or State.casterTestAs(false, .{ .frustum = f }, &b) != null;
             tested += 1;
@@ -5984,7 +5993,7 @@ test "local light reach rejects only casters that every shadow map of the light 
                 const out_axis: usize = @intCast(rng.next() % 3);
                 o[out_axis] = sign(&rng) * past(&rng, side, &cube_reach);
                 const oc = pos.add(Vec3.init(o[0], o[1], o[2]));
-                const ob: CasterBound = .{ .box = .{ .min = oc.sub(half), .max = oc.add(half) }, .center = oc, .radius = r, .ok = true, .skin_mode = false, .statics = true };
+                const ob: CasterBound = .{ .box = .{ .min = oc.sub(half), .max = oc.add(half) }, .center = oc, .radius = r, .ok = true, .skin_mode = false, .statics = true, .cast = .all };
                 try testing.expect(!cube_reach.accepts(&ob));
                 for (cube) |f| try testing.expect(State.casterTestAs(false, .{ .frustum = f }, &ob) == null);
                 outside += 1;
@@ -5999,7 +6008,7 @@ test "local light reach rejects only casters that every shadow map of the light 
                 p = spot.reach.dir.scale(along).add(spot.u.scale(sign(&rng) * lat * jitter(&rng))).add(spot.v.scale(sign(&rng) * lat * jitter(&rng)));
             }
             const sc = pos.add(p);
-            const sb: CasterBound = .{ .box = .{ .min = sc.sub(half), .max = sc.add(half) }, .center = sc, .radius = r, .ok = true, .skin_mode = false, .statics = true };
+            const sb: CasterBound = .{ .box = .{ .min = sc.sub(half), .max = sc.add(half) }, .center = sc, .radius = r, .ok = true, .skin_mode = false, .statics = true, .cast = .all };
             const spot_taken = State.casterTestAs(false, .{ .frustum = spot.f }, &sb) != null;
             tested += 1;
             if (!spot.reach.accepts(&sb)) {
@@ -6022,7 +6031,7 @@ test "local light reach rejects only casters that every shadow map of the light 
                 }
                 const op = spot.reach.dir.scale(along).add(spot.u.scale(sign(&rng) * lat)).add(spot.v.scale(sign(&rng) * lat));
                 const oc = pos.add(op);
-                const ob: CasterBound = .{ .box = .{ .min = oc.sub(half), .max = oc.add(half) }, .center = oc, .radius = r, .ok = true, .skin_mode = false, .statics = true };
+                const ob: CasterBound = .{ .box = .{ .min = oc.sub(half), .max = oc.add(half) }, .center = oc, .radius = r, .ok = true, .skin_mode = false, .statics = true, .cast = .all };
                 try testing.expect(!spot.reach.accepts(&ob));
                 try testing.expect(State.casterTestAs(false, .{ .frustum = spot.f }, &ob) == null);
                 outside += 1;
@@ -6038,10 +6047,10 @@ test "local light reach rejects only casters that every shadow map of the light 
     const reach = LightReach.init(Vec3.zero, Vec3.zero, 4, 1.01, false);
     const nan = std.math.nan(f32);
     const away = Vec3.init(100, 0, 0);
-    try testing.expect(reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = away, .radius = nan, .ok = true, .skin_mode = false, .statics = true }));
-    try testing.expect(reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = away, .radius = -1, .ok = true, .skin_mode = false, .statics = true }));
-    try testing.expect(reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = Vec3.init(nan, 0, 0), .radius = 1, .ok = true, .skin_mode = false, .statics = true }));
-    try testing.expect(!reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = away, .radius = 1, .ok = true, .skin_mode = false, .statics = true }));
+    try testing.expect(reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = away, .radius = nan, .ok = true, .skin_mode = false, .statics = true, .cast = .all }));
+    try testing.expect(reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = away, .radius = -1, .ok = true, .skin_mode = false, .statics = true, .cast = .all }));
+    try testing.expect(reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = Vec3.init(nan, 0, 0), .radius = 1, .ok = true, .skin_mode = false, .statics = true, .cast = .all }));
+    try testing.expect(!reach.accepts(&.{ .box = .{ .min = away, .max = away }, .center = away, .radius = 1, .ok = true, .skin_mode = false, .statics = true, .cast = .all }));
 }
 
 test "light reach keeps every local shadow view's casters, draws and records (GKIT-51)" {

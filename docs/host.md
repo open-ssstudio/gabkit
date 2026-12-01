@@ -2601,11 +2601,12 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   maps an instance casts into. The default `.all` is the old behaviour; `.none`, `.near_only` (cascade 0 only) and
   `.sun_only` (no point or spot map) are the presets, and any mix is a struct literal (`.{ .cascade2 = false }`). A map
   whose bit is clear skips the instance before any frustum test: a cascade through its eligibility bits in the sun table
-  below, a local light in its reach pass (`reachSubset`). The GPU instance record, the colour pass and the occlusion map
+  below, a local light in its reach pass (`reachSubset`), or, with the reach filter off, in its own caster loop before the
+  face frustum. The GPU instance record, the colour pass and the occlusion map
   (`occluder`) are untouched; the mask is read with the caster bounds, which are rebuilt every frame, so a mask changed
   between frames takes effect on the next one and nothing keeps an old caster set. `Stats.shadow_casters_cascade` and
   `shadow_casters_lights` count accepted casters only; `Stats.shadow_casters_masked` counts the instances a mask left out,
-  per cascade and per shadowed local light. Guide: far crowd members `.near_only` (their shadow in the far cascades is a
+  per cascade and once per shadowed local light (not per face), reach filter on or off. Guide: far crowd members `.near_only` (their shadow in the far cascades is a
   few texels; the near cascade, where the camera looks, keeps them), small props (pebbles, grass tufts, debris, pickups)
   `.none`, units that never pass a torch `.sun_only`; heroes, bosses and large props stay `.all`. `crowd-demo --cast
   near|none` sets the marching crowd to `.near_only` or `.none` (heroes and the ground keep `.all`).

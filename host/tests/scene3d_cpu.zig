@@ -638,6 +638,7 @@ const ShadowSnap = struct {
         try testing.expectEqual(want.cascade, got.cascade);
         try testing.expectEqual(want.lights, got.lights);
         try testing.expectEqual(want.draws, got.draws);
+        try testing.expectEqual(want.masked, got.masked);
         try testing.expectEqualDeep(want.views, got.views);
         try testing.expectEqualDeep(want.shadow_draws, got.shadow_draws);
         try testing.expectEqualSlices(u32, want.indices, got.indices);

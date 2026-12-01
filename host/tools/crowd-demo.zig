@@ -17,7 +17,7 @@
 //!   zig build crowd-demo -- --ground-fog [--iso] ...           Zelda-style ground fog (G3-4d), see below
 //!   zig build crowd-demo -- --rain [--iso] [--night] ...      rain, wet ground, puddles, ripples and lightning (G3-5b), see below
 //!   zig build crowd-bench                                      the bench at 1,200 units (add `-- --units N` to change it)
-//!   zig build crowd-demo -- --cast near|none ...               the marching crowd casts into the nearest cascade only, or nowhere (GKIT-56)
+//!   zig build crowd-demo -- --cast all|near|none ...           the marching crowd casts into the nearest cascade only, or nowhere (GKIT-56)
 const std = @import("std");
 const host = @import("gk_host");
 const fixture = @import("fixture_gltf");
