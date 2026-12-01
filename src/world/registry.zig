@@ -162,6 +162,14 @@ pub fn validateRow(comptime T: type) void {
     }
 }
 
+/// Same check for a list row: a struct (plain or packed) or a tagged union, no containers inside.
+pub fn validateListRow(comptime T: type) void {
+    comptime {
+        if (@typeInfo(T) != .@"struct" and @typeInfo(T) != .@"union") @compileError("a list row must be a struct or a tagged union, found " ++ @typeName(T));
+        gk_foundation.plain.walk(T, shortName(@typeName(T)), Rules(true));
+    }
+}
+
 fn sig(comptime T: type) []const u8 {
     @setEvalBranchQuota(1_000_000);
     switch (@typeInfo(T)) {
