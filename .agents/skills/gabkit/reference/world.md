@@ -51,18 +51,32 @@ the World: store its id (`stage: StageId`), never `*const Stage`.
 | `idAt(index) ?Id` | Id of the live row in a slot |
 | `rows()`, `rowsOf(.{ .a, .b })` | Iterate live rows: `while (it.next()) \|u\| u.hp.* -= 1;` |
 | `.with(.{ .burning = true })`, `.without(...)` | Filter an iterator by the row's packed-struct `flags` |
+| `it.index()`, `it.id()`, `it.removeCurrent()` | Slot and id of the row just returned, and its removal; take them from the iterator, never from a second walk |
+| `dense()`, `denseOf(.{ .a, .b })` | Same rows and `Row`s as `rows()`/`rowsOf` with no per-row checks; only for loops that add and remove nothing (`removeCurrent` allowed) |
+| `d.nextRun()`, `d.row(i)` | The dense view as runs of live slots: `while (d.nextRun()) \|run\| for (run.start..run.end) \|i\| { const e = d.row(i); ... }`, the fastest Table walk |
 | `col(.field)` | A column slice up to the high-water mark, **free slots included** (they hold defaults); for live rows iterate `rows()` / `rowsOf` |
 | `count()`, `capacity()`, `clear()`, `stats()` | Housekeeping |
 
 `List(T, cap)` is dense with `push`, `swapRemove(index)`, `clear`, `len()`, `get`, `read`, `col`, `rows`, `rowsOf`. No
-ids; indices move on `swapRemove`.
+ids; indices move on `swapRemove`. Its iterator has `index()` and `removeCurrent()` (the moved-in last row is visited
+next).
+
+Choosing a container and a walk:
+
+- No stable ids needed: `List` (the fastest container; `rowsOf` or `col` loops). Ids that survive removals: `Table`.
+- Table hot sweeps that add and remove nothing (searches, per-entity updates): the dense view, the nested `nextRun()`
+  form for full scans. Debug and ReleaseSafe panic if the table changes under it; release does not check, so a loop
+  that adds rows or removes rows other than the current one must use `rows()`/`rowsOf`.
+- Cleanup passes: `rowsOf(.{.hp})` or `denseOf(.{.hp})` with `it.removeCurrent()`, never `idAt` plus `remove` in a
+  second walk.
 
 - A reference to another row is its `Id`, never a pointer. Resolve it with `get(id)` each tick and treat null as
   "gone". A row cannot hold an `Id` of its own table (a comptime dependency loop); keep such a link in another table or
   list whose rows hold the ids, as `Shot.from` does in the recipe.
 - A full container returns `error.CapacityExceeded`; nothing reallocates behind your back. Decide per call site: drop
   the event this tick, or fail the run.
-- Removing the current row during iteration is allowed. Rows added during an iteration are not visited by it.
+- `rows()`/`rowsOf`: removing the current or a later row during iteration is allowed. Rows added during an iteration
+  are not visited by it. The dense view allows neither, except `removeCurrent()`.
 - A system is a plain function over the World (`fn move(w: *World, dt: f32) void`); `tick` calls systems in a fixed
   order.
 - `world.memoryReport(&w, out)` lists each container's bytes, live rows and capacity.
