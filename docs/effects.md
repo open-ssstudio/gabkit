@@ -154,7 +154,9 @@ hooks behind `Options.allocator`; the rest uses global `new`, which no hook sees
 a map node and the instance global's rendered-container vector (8 bytes per rendered node, on `CustomAllocator` by a
 local patch, see the vendored README), and those blocks come back from the lists, so a warm frame makes no hooked allocator call. A class grows
 by a 16 KiB chunk only when more of its blocks are live than ever before, and the chunks are kept until the last manager
-and effect are gone. Larger blocks go to the allocator directly: the renderers' vertex staging vectors, which reserve
+and effect are gone (or a first manager fails to create). The pool trusts the size Effekseer passes to free, so safety
+builds count the live blocks per class, assert on a double free or a wrong size, fill freed blocks with `0xaa` and
+assert that no block is still out when the chunks are freed. Larger blocks go to the allocator directly: the renderers' vertex staging vectors, which reserve
 their high-water size (a trail's vector grows until the longest trail has been drawn) and then stay. The hooks count in
 the profiler under `effects`; a counting view passed as `Options.allocator` is unwrapped
 (`profiler.CountingAllocator.unwrap`), so the game's tag does not count them again. With `Options.allocator = null`

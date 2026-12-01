@@ -160,6 +160,8 @@ var allocator_refs: usize = 0;
 /// unwrapped, so a block is not counted twice).
 var hook_counting: host.profiler.CountingAllocator = .{ .backing = std.heap.c_allocator, .tag = "effects" };
 var hook_pool: Pool = .{};
+/// Tests only: the next `Manager.init` fails after Effekseer created (and freed) its manager.
+pub var testing_fail_create: bool = false;
 
 fn dropAllocatorRef() void {
     allocator_refs -= 1;
@@ -193,6 +195,12 @@ pub const Pool = struct {
     /// Chunk allocations and backing calls for blocks outside the classes, for the tests.
     grows: usize = 0,
     passed: usize = 0,
+    /// Safety builds: blocks handed out and not yet freed, per class and (last) for the blocks passed through. The pool
+    /// trusts the size it is given on free, so these catch the double frees, size mismatches and leaks a leak-checking
+    /// allocator would otherwise have caught, and `deinit` refuses to free chunks with a block still out.
+    live: if (safety) [classes + 1]usize else void = if (safety) @splat(0) else {},
+
+    const safety = std.debug.runtime_safety;
 
     fn class(size: usize, alignment: usize) ?usize {
         if (size == 0 or size > max_block or alignment > granule) return null;
@@ -202,17 +210,32 @@ pub const Pool = struct {
     pub fn alloc(p: *Pool, backing: std.mem.Allocator, size: usize, alignment: usize) ?[*]u8 {
         const k = class(size, alignment) orelse {
             p.passed += 1;
-            return backing.rawAlloc(size, .fromByteUnits(alignment), @returnAddress());
+            const bytes = backing.rawAlloc(size, .fromByteUnits(alignment), @returnAddress()) orelse return null;
+            if (safety) p.live[classes] += 1;
+            return bytes;
         };
         if (p.lists[k] == null and !p.grow(backing, k)) return null;
         const block = p.lists[k].?;
         p.lists[k] = block.next;
+        if (safety) p.live[k] += 1;
         return @ptrCast(block);
     }
 
     /// `size` and `alignment` are those the block was allocated with.
     pub fn free(p: *Pool, backing: std.mem.Allocator, ptr: [*]u8, size: usize, alignment: usize) void {
-        const k = class(size, alignment) orelse return backing.rawFree(ptr[0..size], .fromByteUnits(alignment), @returnAddress());
+        const k = class(size, alignment) orelse {
+            if (safety) {
+                std.debug.assert(p.live[classes] > 0);
+                p.live[classes] -= 1;
+            }
+            return backing.rawFree(ptr[0..size], .fromByteUnits(alignment), @returnAddress());
+        };
+        if (safety) {
+            std.debug.assert(p.live[k] > 0); // a double free, or a size that is not the allocated one
+            p.live[k] -= 1;
+            // A use after free reads 0xaa instead of a stale value.
+            @memset(ptr[0 .. (k + 1) * granule], undefined);
+        }
         const block: *FreeBlock = @ptrCast(@alignCast(ptr));
         block.* = .{ .next = p.lists[k] };
         p.lists[k] = block;
@@ -239,6 +262,7 @@ pub const Pool = struct {
 
     /// Frees every chunk; blocks handed out from them must all have been freed.
     pub fn deinit(p: *Pool, backing: std.mem.Allocator) void {
+        if (safety) for (p.live) |n| std.debug.assert(n == 0); // a block still out would be used after free
         var it = p.chunks;
         while (it) |chunk| {
             it = chunk.next;
@@ -319,6 +343,9 @@ pub const Manager = struct {
         errdefer if (state) |s| s.destroy();
         const first = allocator_refs == 0;
         if (first) {
+            // The pool was emptied when the last reference dropped (or a first create failed): its chunks belong to the
+            // allocator being replaced.
+            std.debug.assert(hook_pool.chunks == null);
             hook_allocator = options.allocator;
             if (options.allocator) |a| hook_counting.backing = host.profiler.CountingAllocator.unwrap(a);
         }
@@ -338,8 +365,19 @@ pub const Manager = struct {
             .allocator = if (options.allocator != null) &c_allocator else null,
             .gpu = if (state != null) &gpu else null,
         };
-        const ptr = c.gk_efk_manager_create(&c_options) orelse {
-            if (first) hook_allocator = null;
+        var created = c.gk_efk_manager_create(&c_options);
+        if (builtin.is_test and testing_fail_create) {
+            // Like the wrapper's own failure after Effekseer allocated: everything freed, the pool's chunks still held.
+            testing_fail_create = false;
+            if (created) |made| c.gk_efk_manager_destroy(made);
+            created = null;
+        }
+        const ptr = created orelse {
+            if (first) {
+                // The failed create grew the pool from this allocator; the next first init may bring another.
+                if (hook_allocator != null) hook_pool.deinit(hook_counting.allocator());
+                hook_allocator = null;
+            }
             return error.ManagerUnavailable;
         };
         allocator_refs += 1;

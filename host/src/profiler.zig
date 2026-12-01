@@ -1654,9 +1654,19 @@ test "a counting view wrapped over an unwrapped one counts each allocation once"
     global.endFrame();
     global.beginFrame();
     const bytes = try effects.allocator().alloc(u8, 64);
-    effects.allocator().free(bytes);
+    defer effects.allocator().free(bytes);
     global.endFrame();
-    try std.testing.expectEqual(@as(u64, 1), global.recent(0).?.allocs);
+    const frame = global.recent(0).?;
+    try std.testing.expectEqual(@as(u64, 1), frame.allocs);
+    // The live bytes land on "effects" only.
+    var effects_live: ?f64 = null;
+    for (timeline.recent(frame.index).slice()) |event| {
+        if (event.kind != .live_bytes) continue;
+        const name = timeline.name(event.name);
+        try std.testing.expect(!std.mem.eql(u8, name, "game"));
+        if (std.mem.eql(u8, name, "effects")) effects_live = event.value;
+    }
+    try std.testing.expectEqual(@as(?f64, 64), effects_live);
 }
 
 test "worker allocations between frames count at the next boundary" {

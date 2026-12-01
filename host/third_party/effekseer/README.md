@@ -28,7 +28,8 @@ under "Local patches".
 
 ## Local patches
 
-Each patch needs the owner's OK (GKIT-19) and is reapplied after an update.
+Each patch needs the owner's OK (GKIT-19) and is reapplied after an update. `host/src/efk/gk_efk.cpp` checks each one
+with a `static_assert`, so an update that drops a patch does not compile.
 
 | File | Change | Why |
 |---|---|---|
