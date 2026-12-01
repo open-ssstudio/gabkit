@@ -6,6 +6,7 @@ const glyph_atlas = @import("atlas.zig");
 const providers = @import("provider.zig");
 const raster_pool = @import("raster_pool.zig");
 const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.gk_text);
 
 pub const native_alloc = @import("native_alloc.zig");
 
@@ -54,6 +55,17 @@ pub const Options = struct {
     /// fewer on a machine with fewer cores; 0 rasterizes every glyph on the engine thread. Values above 7 are
     /// clamped to 7.
     raster_threads: ?u8 = null,
+};
+
+/// What `Engine.loadGlyphAtlas` did with a blob. Anything but `loaded` leaves every glyph to the runtime rasterizer.
+pub const GlyphAtlasLoad = struct {
+    pub const Status = enum { loaded, stale_raster, page_size_mismatch, corrupt, unsupported_version };
+    status: Status,
+    /// Glyph records served from the blob (records of unresolved faces excluded).
+    glyphs: u32 = 0,
+    /// Faces whose font content matches no font the engine's styles name; their glyphs rasterize at runtime.
+    faces_unresolved: u32 = 0,
+    pages: u16 = 0,
 };
 
 pub const Stats = struct {
@@ -302,6 +314,85 @@ pub const Engine = struct {
     pub fn styleSpec(engine: *const Engine, style: api.StyleId) ?Style {
         if (style >= engine.fonts.styles.items.len) return null;
         return engine.fonts.styles.items[style].style;
+    }
+
+    /// Serve the glyphs of a baked glyph atlas (`GKGA`, docs/formats/glyph-atlas.md) from reserved atlas pages: they
+    /// are uploaded whole at the next `takeUploads`, never evicted and outside the dynamic budget. Replaces the set a
+    /// previous call loaded. `bytes` is borrowed zero-copy: keep it alive and unchanged until `glyphAtlasBorrows`
+    /// returns false for it (after `unloadGlyphAtlas` or the next load, once every layout that drew from it is
+    /// released and a `takeUploads` ran). Call after the styles are registered, so their fonts resolve the blob's
+    /// faces. A stale, mismatched or corrupt blob is not an error: it reports a status, logs one warning, and every
+    /// glyph rasterizes at runtime exactly as without a blob. Only `OutOfMemory` fails.
+    pub fn loadGlyphAtlas(engine: *Engine, bytes: []const u8) api.Error!GlyphAtlasLoad {
+        engine.atlas.unloadBaked();
+        const view = glyph_file.parse(bytes) catch |err| {
+            const status: GlyphAtlasLoad.Status = switch (err) {
+                error.Corrupt => .corrupt,
+                error.UnsupportedVersion => .unsupported_version,
+            };
+            log.warn("glyph atlas not loaded ({s}): glyphs rasterize at runtime", .{@tagName(status)});
+            return .{ .status = status };
+        };
+        if (view.raster_hash != font.raster_hash) {
+            log.warn("glyph atlas '{s}' not loaded: baked by another rasterizer (raster hash {x:0>16}, engine {x:0>16}); rebake it", .{ view.locale, view.raster_hash, font.raster_hash });
+            return .{ .status = .stale_raster };
+        }
+        if (view.page_size != engine.atlas.size) {
+            log.warn("glyph atlas '{s}' not loaded: page size {d}, engine atlas pages are {d}", .{ view.locale, view.page_size, engine.atlas.size });
+            return .{ .status = .page_size_mismatch };
+        }
+        if (view.glyph_count >= glyph_atlas.max_baked_glyphs) {
+            log.warn("glyph atlas '{s}' not loaded: {d} glyphs is more than an atlas set holds", .{ view.locale, view.glyph_count });
+            return .{ .status = .corrupt };
+        }
+
+        // Fonts the styles name, by content: a baked face resolves only to a file with identical bytes.
+        var candidates: std.ArrayList(struct { hash: u64, data: u32 }) = .empty;
+        defer candidates.deinit(engine.a);
+        const faces = try engine.a.alloc(?font.FaceId, view.face_count);
+        defer engine.a.free(faces);
+        for (engine.fonts.styles.items) |resolved| try engine.addCandidates(&candidates, resolved.style.fonts);
+        try engine.addCandidates(&candidates, engine.fonts.defaults);
+        var unresolved: u32 = 0;
+        for (faces, 0..) |*slot, i| {
+            const face = view.face(@intCast(i));
+            slot.* = for (candidates.items) |candidate| {
+                if (candidate.hash != face.content_hash) continue;
+                break engine.fonts.openKey(.{ .data = candidate.data, .index = face.index, .weight = face.weight, .width = face.width, .italic = face.italic, .paint_synthesis = face.paint_synthesis }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+            } else null;
+            unresolved += @intFromBool(slot.* == null);
+        }
+        const served = try engine.atlas.loadBaked(view, faces);
+        if (unresolved != 0) {
+            log.warn("glyph atlas '{s}': {d} of {d} faces match no font of the engine (first: '{s}'); their glyphs rasterize at runtime", .{ view.locale, unresolved, view.face_count, view.face(@intCast(std.mem.indexOfScalar(?font.FaceId, faces, null).?)).path });
+        }
+        return .{ .status = .loaded, .glyphs = served, .faces_unresolved = unresolved, .pages = view.page_count };
+    }
+
+    fn addCandidates(engine: *Engine, list: anytype, files: []const FontFile) api.Error!void {
+        outer: for (files) |file| {
+            const data = engine.fonts.fileData(file.path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            for (list.items) |known| if (known.data == data) continue :outer;
+            const hash = engine.fonts.contentHash(data) orelse continue;
+            try list.append(engine.a, .{ .hash = hash, .data = data });
+        }
+    }
+
+    /// Stop serving the loaded glyph atlas; its glyphs rasterize at runtime again. Its pages stay until no layout
+    /// pins them.
+    pub fn unloadGlyphAtlas(engine: *Engine) void {
+        engine.atlas.unloadBaked();
+    }
+
+    /// True while a glyph atlas loaded from `bytes` (live or retiring) still borrows them.
+    pub fn glyphAtlasBorrows(engine: *const Engine, bytes: []const u8) bool {
+        return engine.atlas.borrows(bytes);
     }
 
     pub fn apiEngine(engine: *Engine) api.Engine {
@@ -1563,8 +1654,8 @@ pub const Engine = struct {
                     break :blk try engine.atlas.pinMiss(key, face);
                 };
                 if (pinned) |id| {
-                    const entry = &engine.atlas.entries.items[id];
-                    const src = entry.source();
+                    const entry = engine.atlas.placed(id);
+                    const src = entry.src;
                     const raster_to_canvas = if (attributed and part.mode == .sdf) size / font.sdf_px else plain_raster_to_canvas;
                     const dst: api.Rect = .{
                         .x = x.* + shaped.x_offset * size + @as(f32, @floatFromInt(entry.left)) * raster_to_canvas,
@@ -1797,12 +1888,13 @@ pub const Engine = struct {
     }
 
     pub fn takeUploads(engine: *Engine) []const api.Upload {
+        engine.atlas.retireBaked();
         engine.flushReleases();
         return engine.atlas.takeUploads();
     }
 
     pub fn atlasInfo(engine: *const Engine, page: u16) api.AtlasInfo {
-        return .{ .w = engine.atlas.size, .h = engine.atlas.size, .mode = engine.atlas.pages[page].mode };
+        return .{ .w = engine.atlas.size, .h = engine.atlas.size, .mode = engine.atlas.pageMode(page) };
     }
 
     pub const vtable: api.Engine.VTable = .{
