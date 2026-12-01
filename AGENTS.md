@@ -100,7 +100,9 @@ refuses a tree with uncommitted or untracked changes under the shipped paths and
   (`docs/shot-gate.md`).
 - Visual changes end with renders (`zig build shot`, the text demo, or conformance) that a person looks at. A passing
   test is not a visual check.
-- Performance claims cite `zig build bench` / `text-bench` medians (ReleaseFast) and bytes per frame.
+- Performance claims cite `zig build bench` / `text-bench` medians (ReleaseFast) and bytes per frame. A CPU before/after is
+  measured in user-space instruction counts (`host/src/hw_counters.zig`, the profiler `hw` scopes; GKIT-D94); wall-clock
+  numbers and GPU timing need the bench lock (`~/ws/bin/gk-bench-lock`).
 - **Dev loop (agent rule).** Run one watcher per worktree: `zig build dev` in the game or fixture's build root (for the
   consumer fixture, `host/tests/consumer`), in a background process, never through the build gate. Your compile check, after
   a batch of edits: `.gk-dev/gk-dev wait FILE...` (every file you wrote; `--timeout SECONDS`, default 120). It takes `save_time`

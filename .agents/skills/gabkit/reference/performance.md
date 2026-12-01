@@ -96,6 +96,22 @@ cache and dTLB misses) on Linux and Android; Windows and macOS report them unava
   ratios: `var s = host.profiler.scope("game.ai"); s.items(units.len); defer s.end();`.
 - `host.profiler.memoryRegion("units", bytes)` (frame thread, up to 32) shows which cache level a table fits in.
 
+## Compare two builds: count instructions, do not time
+
+Wall-clock moves with machine load, other builds and thermal state; user-space instruction counts do not (GKIT-D94). To
+show that a CPU change helps:
+
+- Run the same scene before and after (a script with `--gk-headless`, or a fixed bench) with the profiler on, and
+  compare `instructions` (and `cycles`, `ipc`, `llc_miss`) rather than `frame_ms`: a `host.profiler.scope` with
+  `s.items(n)` gives counts for one system, and `gk-prof diff base.gkprof new.gkprof` gives deltas between two captures.
+  Counters are per frame thread and user space (`host/src/hw_counters.zig`); where they are unavailable (Windows,
+  macOS, `perf_event_paranoid > 2`) say so and fall back to wall time.
+- Report instructions per item (per entity, per sprite, per byte) from a median of several runs, as
+  `docs/world.md` "Performance" and `host/tools/horde.zig` do.
+- Wall-clock numbers (a published figure, GPU time, a frame-time gate) need a quiet machine: use the project's bench lock
+  if it has one (GabKit's is `gk-bench-lock`; other projects name theirs in their `AGENTS.md`), and say the load.
+- A scripted run at a fixed step still measures wall time; gate times with headroom and counters exactly (see Budgets).
+
 ## Profiler window
 
 In the dev UI (View > Profiler; the profiler is compiled into `addGame`'s dev profile and out of release unless `.host = .{ .profiler = true }`): a frame-time graph (click to pin a frame), Work, Wait and `GPU~`,

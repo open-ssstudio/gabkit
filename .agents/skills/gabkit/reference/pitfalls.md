@@ -46,7 +46,7 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | A World field without a default | Every field needs one; the comptime check names it (`missing default value`) |
 | Duplicating a constant (the tick rate) in client and rules | One owner; the client reads it from the rules |
 | Restoring an untrusted save with the default 512 MiB budget on a phone | `restoreWith(..., .{ .max_container_bytes = <a few times the real need> })` |
-| A live-restart World field that holds an id `start` took (a new `hero: Id` set from `add` in `start`) | After the restore the field keeps `start`'s id, but the table holds the image's rows: the id can name another entity or none | Set ids into restored containers in `ready`, which sees the restored World |
+| A live-restart World field that holds an id `start` took (a new `hero: Id` set from `add` in `start`) | After the restore the field keeps `start`'s id, but the table holds the image's rows: the id can name another entity or none | Set ids into restored containers in a plugin's `ready` hook, which sees the restored World |
 
 ## Build and dependencies
 
@@ -102,6 +102,7 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 
 | Mistake | Right way |
 |---|---|
+| Timing a CPU change in wall milliseconds on a loaded machine (other builds running, no bench lock) | Compare `instructions` per item from the profiler counters (median of several runs); wall-clock only under the project's bench lock, and report the load ([performance.md](performance.md)) |
 | Treating a passing build or a clean bake as done | Render and read the PNG |
 | Running `zig build approve-shots` | Only the owner approves; report the diff image instead |
 | No profiler zones in game systems | `host.profiler.zone("game.<system>")` in each heavy system |

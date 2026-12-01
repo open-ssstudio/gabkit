@@ -22,7 +22,9 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
 - Crowds: load pages with `Drawer.loadSpriteSet` as one texture array and set `Sprite.layer` per frame, or
   `Drawer.loadSpriteSheet` and a `Layer.sprites` of 16-byte `SpriteInstance` records, written in bulk by
   `gpu.writeSprites` from your columns (recipe 14). Keep `gpu.World` sprites for
-  rotation, shear and per-sprite tint or blend. Reference: `cd host && zig build horde -- --check` (1,000 enemies, 0
+  rotation, shear and per-sprite tint or blend. Keep a crowd's y order with `anim.resortByYKeyed(indices, y, keys)` (the same stable order as
+  `resortByY`, cheaper on large tables whose order barely moves between frames; `keys` is `2 * n` `u64` of caller
+  scratch; below `anim.keyed_min`, 4096 rows, it is `resortByY`). Reference: `cd host && zig build horde -- --check` (1,000 enemies, 0
   bytes allocated per frame).
 - ASTC: `.astc` on `addSpriteSet`; pick with `drawer.supportsAstc(Set.astc_block)`, fall back to PNG.
 - Edit a PNG-folder set with `cd host && zig build anim-edit -- <folder>` (it owns the manifest's formatting).
@@ -77,7 +79,12 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
 - Drawing: `gpu.Layer.scene3d` with camera, viewport, lighting, `Instance3d` and `Billboard3d` lists, after
   `drawer.loadMesh(bytes, resolver)` at a frame boundary. A UI node can show a scene (`view3d`).
 - Skinned meshes (`Instance3d.skin`), VAT crowds (`drawer.loadVat`, `Scene3d.vat_instances`), lights and shadows, fog,
-  AO, depth of field: see `docs/3d.md`. Demos: `cd host && zig build scene3d-demo`, `crowd-demo`.
+  AO, depth of field: see `docs/3d.md`. Demos: `cd host && zig build scene3d-demo`, `crowd-demo`. A VAT crowd is the
+  cheap path for thousands of animated units: one 96-byte record per unit, one instanced draw per mesh primitive in
+  whatever order the list is, no allocation once the pass capacity has grown (`docs/3d.md` "VAT crowds"). Cost:
+  `cd host && zig build crowd-demo -- --bench --passes P` prints per-pass prepare and render CPU, and prepare
+  instructions per instance where counters are available (GKIT-49); compare builds in instructions, not milliseconds
+  ([performance.md](performance.md)).
 - Depth of field: `Scene3d.dof` is the built-in sugar. To retune or replace it, leave `dof` null, set
   `Scene3d.keep_depth = true` on the bracket's scene (inside a `post_world` bracket; one depth-keeping scene per frame),
   and list your own effect that reads `PassParams.depth`, or a game-owned `gpu.dof_effect.Dof` whose
