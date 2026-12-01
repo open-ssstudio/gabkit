@@ -2047,8 +2047,8 @@ fn benchPasses(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
             cpu[k] = demo_common.cpuTime() - start_cpu;
             _ = hw.frameEnd();
             if (PrepareCounts.delta) |d| if (d.has(.instructions, .llc_miss)) {
-                instr[counted] = d.counts[@intFromEnum(hw.Event.instructions)];
-                llc[counted] = d.counts[@intFromEnum(hw.Event.llc_miss)];
+                instr[counted] = d.counts[@backingInt(hw.Event.instructions)];
+                llc[counted] = d.counts[@backingInt(hw.Event.llc_miss)];
                 counted += 1;
             };
             prep[k] = profile.times.prepare;

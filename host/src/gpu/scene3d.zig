@@ -1413,7 +1413,7 @@ const CasterBound = struct {
     ok: bool,
     skin_mode: bool,
     statics: bool,
-    /// The instance's `cast` mask, read with the bound (rebuilt with it every frame).
+    /// The instance's `cast` mask, read with the bound (rebuilt with it every frame); `.none` when the bound is not `ok`.
     cast: CastMask = .all,
     /// The static primitives can have distinct node transforms. Skin and VAT each share one record per instance.
     static_base: usize = 0,
@@ -1484,6 +1484,107 @@ const LightReach = struct {
         if (k < 0) return false;
         const lat2 = d.dot(d) - a * a;
         return !(lat2 > 2 * k * k * (1 + rel));
+    }
+};
+
+/// The casters of one kind (static and skinned, or VAT) in the sun's light space (GKIT-56). A scene's cascades share one
+/// basis (`lights3d.fitCascades`) and differ only in their centre, half extent and depth range, so the dot products
+/// `Cascade.cullSphere` and `Cascade.cullBox` make per cascade are made once per caster here, and each cascade then tests
+/// eight casters at a time on them. The values and comparisons are those of the two culls, so a cascade takes exactly the
+/// casters `State.casterTestAs` takes. Columns of `padded` floats (`Col`); `elig` holds the instance's `CastMask` cascade
+/// bits when it can cast at all (its bound is usable and it is not under the wading level) and 0 otherwise and in the padding.
+const LightSpace = struct {
+    data: std.ArrayList(f32) = .empty,
+    elig: std.ArrayList(u8) = .empty,
+    padded: usize = 0,
+
+    const lanes = 8;
+    const V = @Vector(lanes, f32);
+    const Col = enum(u3) { sx, sy, r, bx, by, rx, ry, t_lo };
+    /// Every value of the `u3` is a column.
+    const cols = 8;
+
+    fn deinit(t: *LightSpace, a: std.mem.Allocator) void {
+        t.data.deinit(a);
+        t.elig.deinit(a);
+    }
+
+    fn col(t: *const LightSpace, c: Col) []f32 {
+        return t.data.items[@as(usize, @backingInt(c)) * t.padded ..][0..t.padded];
+    }
+
+    /// Fills the table for `bounds`, one per element of `instances` (`Instance` or `VatInstance`: their `wade`), with the
+    /// cascades `cascade_bits` names. Returns the cascade views the instances' masks leave them out of, summed.
+    fn fill(t: *LightSpace, a: std.mem.Allocator, bounds: []const CasterBound, instances: anytype, basis: lights3d.Basis, clip: ?f32, cascade_bits: u8) !u32 {
+        std.debug.assert(bounds.len == instances.len);
+        const padded = std.mem.alignForward(usize, bounds.len, lanes);
+        try t.data.resize(a, padded * cols);
+        try t.elig.resize(a, padded);
+        t.padded = padded;
+        const sx = t.col(.sx);
+        const sy = t.col(.sy);
+        const r = t.col(.r);
+        const bx = t.col(.bx);
+        const by = t.col(.by);
+        const rx = t.col(.rx);
+        const ry = t.col(.ry);
+        const t_lo = t.col(.t_lo);
+        const all_bits: u32 = @popCount(cascade_bits);
+        var masked: u32 = 0;
+        for (bounds, instances, 0..) |*b, *inst, i| {
+            var e: u8 = 0;
+            if (b.ok) {
+                const bits = @as(u8, @bitCast(b.cast)) & cascade_bits;
+                masked += all_bits - @popCount(bits);
+                // The wading clip: a wading caster entirely under the water level casts nothing (as `addShadowViewOf`).
+                if (!(clip != null and inst.wade and b.box.max.y <= clip.?)) e = bits;
+            }
+            t.elig.items[i] = e;
+            const sp = basis.span(b.box);
+            sx[i] = b.center.dot(basis.x);
+            sy[i] = b.center.dot(basis.y);
+            r[i] = b.radius;
+            bx[i] = sp.x;
+            by[i] = sp.y;
+            rx[i] = sp.rx;
+            ry[i] = sp.ry;
+            t_lo[i] = sp.t_lo;
+        }
+        @memset(t.elig.items[bounds.len..], 0);
+        for (0..cols) |c| @memset(t.data.items[c * padded + bounds.len ..][0 .. padded - bounds.len], 0);
+        return masked;
+    }
+
+    /// Appends, ascending, the instances cascade `c` (bit `bit` of the masks) takes: inside its four sides by the bounding
+    /// sphere and by the box, and not past its far end (`casterTestAs` for a cascade, the same comparisons, NaN accepting).
+    fn accept(t: *const LightSpace, c: *const lights3d.Cascade, bit: u8, out: *std.ArrayList(u32)) void {
+        const Mask = @Int(.unsigned, lanes);
+        const cx: V = @splat(c.cx);
+        const cy: V = @splat(c.cy);
+        const half: V = @splat(c.half);
+        const t_max: V = @splat(c.t_max);
+        const want: @Vector(lanes, u8) = @splat(bit);
+        const zero: @Vector(lanes, u8) = @splat(0);
+        const sx = t.col(.sx);
+        const sy = t.col(.sy);
+        const r = t.col(.r);
+        const bx = t.col(.bx);
+        const by = t.col(.by);
+        const rx = t.col(.rx);
+        const ry = t.col(.ry);
+        const t_lo = t.col(.t_lo);
+        var i: usize = 0;
+        while (i < t.padded) : (i += lanes) {
+            const e: @Vector(lanes, u8) = t.elig.items[i..][0..lanes].*;
+            const on: Mask = @bitCast(e & want != zero);
+            if (on == 0) continue;
+            const vr: V = r[i..][0..lanes].*;
+            const out_s: Mask = @as(Mask, @bitCast(@abs(@as(V, sx[i..][0..lanes].*) - cx) - vr > half)) | @as(Mask, @bitCast(@abs(@as(V, sy[i..][0..lanes].*) - cy) - vr > half));
+            const out_b: Mask = @as(Mask, @bitCast(@abs(@as(V, bx[i..][0..lanes].*) - cx) - @as(V, rx[i..][0..lanes].*) > half)) | @as(Mask, @bitCast(@abs(@as(V, by[i..][0..lanes].*) - cy) - @as(V, ry[i..][0..lanes].*) > half));
+            const far: Mask = @bitCast(@as(V, t_lo[i..][0..lanes].*) > t_max);
+            var m = on & ~(out_s | out_b | far);
+            while (m != 0) : (m &= m - 1) out.appendAssumeCapacity(@intCast(i + @ctz(m)));
+        }
     }
 };
 
@@ -1590,11 +1691,18 @@ pub const State = struct {
     vat_cache_index: u32 = std.math.maxInt(u32),
     vat_cache_clip_on: bool = false,
     sh_static_records: std.ArrayList(u32) = .empty,
+    /// The instances of the bounds whose `cast` mask leaves out local lights (`Stats.shadow_casters_masked`, per light).
+    sh_masked_local: u32 = 0,
     /// The instances within reach of the local light whose shadow maps are being built (`LightReach`).
     sh_reach_mesh: std.ArrayList(u32) = .empty,
     /// Local light maps test only the casters in the light's reach (GKIT-51); a test turns it off to compare.
     reach_filter: bool = true,
     sh_reach_vat: std.ArrayList(u32) = .empty,
+    /// The casters in the sun's light space, built once per scene for its cascades (GKIT-56); a cascade view's casters go
+    /// through `sh_reach_mesh` and `sh_reach_vat` too. A test turns the prefilter off to compare.
+    sh_sun_mesh: LightSpace = .{},
+    sh_sun_vat: LightSpace = .{},
+    cascade_prefilter: bool = true,
     sh_items: std.ArrayList(CasterItem) = .empty,
     sh_groups: std.ArrayList(CasterGroup) = .empty,
     /// Open-addressing index over `sh_groups` (stamped, so a new view needs no clearing).
@@ -1748,6 +1856,8 @@ pub const State = struct {
         s.sh_static_records.deinit(s.a);
         s.sh_reach_mesh.deinit(s.a);
         s.sh_reach_vat.deinit(s.a);
+        s.sh_sun_mesh.deinit(s.a);
+        s.sh_sun_vat.deinit(s.a);
         s.sh_items.deinit(s.a);
         s.sh_groups.deinit(s.a);
         if (s.sh_table.len != 0) s.a.free(s.sh_table);
@@ -3372,7 +3482,8 @@ pub const State = struct {
         if (slice_count != 0) {
             try s.buildCasterBounds(scene, @intCast(s.scenes.items.len), prim_bound);
             try s.shadow_views.ensureUnusedCapacity(s.a, slice_count);
-            if (slice_count > cascades) {
+            const prefilter = s.cascade_prefilter and cascades != 0;
+            if (slice_count > cascades or prefilter) {
                 try s.sh_reach_mesh.ensureTotalCapacity(s.a, s.sh_mesh.items.len);
                 try s.sh_reach_vat.ensureTotalCapacity(s.a, s.sh_vat.items.len);
             }
@@ -3381,8 +3492,15 @@ pub const State = struct {
                 if (s.reach_filter) if (reaches[k]) |*reach| {
                     subset = s.reachSubset(reach);
                 };
+                if (prefilter and k < cascades) {
+                    if (k == 0) try s.fillSunSpace(scene, &casc, cascades);
+                    subset = s.cascadeSubset(&casc[k], CastMask.cascadeBit(@intCast(k)));
+                }
                 const casters = if (k < cascades)
-                    try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound, CastMask.cascadeBit(@intCast(k)), null)
+                    (if (prefilter)
+                        try s.addShadowViewOf(scene, .{ .cascade = &casc[k] }, prim_bound, CastMask.cascadeBit(@intCast(k)), true, true, true, subset)
+                    else
+                        try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound, CastMask.cascadeBit(@intCast(k)), null))
                 else
                     try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound, CastMask.local_bit, if (s.reach_filter) subset else null);
                 if (k < cascades) {
@@ -4429,7 +4547,8 @@ pub const State = struct {
         s.sh_mesh.clearRetainingCapacity();
         s.sh_vat.clearRetainingCapacity();
         s.sh_static_records.clearRetainingCapacity();
-        const none: CasterBound = .{ .box = .{ .min = Vec3.zero, .max = Vec3.zero }, .center = Vec3.zero, .radius = 0, .ok = false, .skin_mode = false, .statics = true };
+        var no_local: u32 = 0;
+        const none: CasterBound = .{ .box = .{ .min = Vec3.zero, .max = Vec3.zero }, .center = Vec3.zero, .radius = 0, .ok = false, .skin_mode = false, .statics = true, .cast = .none };
         for (scene.instances) |*inst| {
             const rec = s.meshRec(inst.mesh) orelse {
                 s.sh_mesh.appendAssumeCapacity(none);
@@ -4448,6 +4567,7 @@ pub const State = struct {
             const sphere = bounding.transform(inst.world);
             const static_base = s.sh_static_records.items.len;
             s.sh_static_records.appendNTimesAssumeCapacity(no_base, rec.prims.len);
+            no_local += @intFromBool(!inst.cast.local);
             s.sh_mesh.appendAssumeCapacity(.{ .box = box.transform(inst.world), .center = sphere.center, .radius = sphere.radius, .ok = true, .skin_mode = skin_mode, .statics = statics, .cast = inst.cast, .static_base = static_base });
         }
         var vat_id: VatId = undefined;
@@ -4479,8 +4599,10 @@ pub const State = struct {
                 box = .{ .min = box.min.min(other.min), .max = box.max.max(other.max) };
             }
             const wbox = box.transform(inst.world);
+            no_local += @intFromBool(!inst.cast.local);
             s.sh_vat.appendAssumeCapacity(.{ .box = wbox, .center = wbox.center(), .radius = wbox.halfExtent().length(), .ok = true, .skin_mode = false, .statics = true, .cast = inst.cast });
         }
+        s.sh_masked_local = no_local;
         s.sh_bounds_frame = s.frame;
         s.sh_bounds_index = index;
     }
@@ -4551,18 +4673,29 @@ pub const State = struct {
     fn reachSubset(s: *State, reach: *const LightReach) CasterSubset {
         s.sh_reach_mesh.clearRetainingCapacity();
         s.sh_reach_vat.clearRetainingCapacity();
-        var masked: u32 = 0;
-        inline for (.{ s.sh_mesh.items, s.sh_vat.items }, .{ &s.sh_reach_mesh, &s.sh_reach_vat }) |bounds, out| {
-            for (bounds, 0..) |*b, n| {
-                if (!b.ok) continue;
-                if (!b.cast.local) {
-                    masked += 1;
-                    continue;
-                }
-                if (reach.accepts(b)) out.appendAssumeCapacity(@intCast(n));
-            }
-        }
-        s.stats.shadow_casters_masked += masked;
+        // A bound that is not `ok` has no cast bit.
+        for (s.sh_mesh.items, 0..) |*b, n| if (b.cast.local and reach.accepts(b)) s.sh_reach_mesh.appendAssumeCapacity(@intCast(n));
+        for (s.sh_vat.items, 0..) |*b, n| if (b.cast.local and reach.accepts(b)) s.sh_reach_vat.appendAssumeCapacity(@intCast(n));
+        s.stats.shadow_casters_masked += s.sh_masked_local;
+        return .{ .mesh = s.sh_reach_mesh.items, .vat = s.sh_reach_vat.items };
+    }
+
+    /// The sun's light space table of the scene's casters (`LightSpace`), for its `cascades` cascades; counts the views the
+    /// masks leave instances out of.
+    fn fillSunSpace(s: *State, scene: *const Scene3d, casc: []const lights3d.Cascade, cascades: u32) !void {
+        for (casc[1..cascades]) |*c| std.debug.assert(std.meta.eql(c.basis, casc[0].basis));
+        const clip = if (s.clipSupported()) sanitizedClip(scene.clip_height) else null;
+        const bits: u8 = @intCast((@as(u32, 1) << @intCast(cascades)) - 1);
+        s.stats.shadow_casters_masked += try s.sh_sun_mesh.fill(s.a, s.sh_mesh.items, scene.instances, casc[0].basis, clip, bits);
+        s.stats.shadow_casters_masked += try s.sh_sun_vat.fill(s.a, s.sh_vat.items, scene.vat_instances, casc[0].basis, clip, bits);
+    }
+
+    /// The instances cascade `c` takes (`LightSpace.accept`), ascending, in `sh_reach_mesh` and `sh_reach_vat`.
+    fn cascadeSubset(s: *State, c: *const lights3d.Cascade, bit: u8) CasterSubset {
+        s.sh_reach_mesh.clearRetainingCapacity();
+        s.sh_reach_vat.clearRetainingCapacity();
+        s.sh_sun_mesh.accept(c, bit, &s.sh_reach_mesh);
+        s.sh_sun_vat.accept(c, bit, &s.sh_reach_vat);
         return .{ .mesh = s.sh_reach_mesh.items, .vat = s.sh_reach_vat.items };
     }
 
@@ -4576,19 +4709,20 @@ pub const State = struct {
     /// `subset`: only those instances are tested (a local light's reach, ascending, so the draws come out as for all of them;
     /// `reachSubset` has applied the masks); null tests all of them.
     fn addShadowView(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, want: u8, subset: ?CasterSubset) !ShadowViewOut {
-        if (subset) |sub| return s.addShadowViewOf(scene, cull, prim_bound, want, false, true, sub);
+        if (subset) |sub| return s.addShadowViewOf(scene, cull, prim_bound, want, false, true, false, sub);
         return switch (cull) {
-            .cascade => s.addShadowViewOf(scene, cull, prim_bound, want, true, false, undefined),
-            .frustum => s.addShadowViewOf(scene, cull, prim_bound, want, false, false, undefined),
+            .cascade => s.addShadowViewOf(scene, cull, prim_bound, want, true, false, false, undefined),
+            .frustum => s.addShadowViewOf(scene, cull, prim_bound, want, false, false, false, undefined),
         };
     }
 
-    fn addShadowViewOf(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, want: u8, comptime cascade: bool, comptime filtered: bool, subset: CasterSubset) !ShadowViewOut {
+    /// `pre`: `subset` holds the casters a cascade takes (`cascadeSubset`), already tested: their entry depth is the table's.
+    fn addShadowViewOf(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, want: u8, comptime cascade: bool, comptime filtered: bool, comptime pre: bool, subset: CasterSubset) !ShadowViewOut {
         const occluders_only = want == 0;
         // A filtered view's subset has no masked instance in it.
         const check_mask = !filtered and !occluders_only;
         var masked: u32 = 0;
-        std.debug.assert((cull == .cascade) == cascade and !(cascade and filtered));
+        std.debug.assert((cull == .cascade) == cascade and (pre == (cascade and filtered)) and !(pre and occluders_only));
         std.debug.assert(s.sh_mesh.items.len == scene.instances.len and s.sh_vat.items.len == scene.vat_instances.len);
         s.sh_items.clearRetainingCapacity();
         s.sh_groups.clearRetainingCapacity();
@@ -4604,19 +4738,23 @@ pub const State = struct {
         // The slices, read once before the loops.
         const mesh_instances = scene.instances;
         const mesh_bounds = s.sh_mesh.items;
+        const mesh_t_lo = if (pre) s.sh_sun_mesh.col(.t_lo) else undefined;
+        const vat_t_lo = if (pre) s.sh_sun_vat.col(.t_lo) else undefined;
         const mesh_count = if (filtered) subset.mesh.len else mesh_instances.len;
         for (0..mesh_count) |k| {
             const n: usize = if (filtered) subset.mesh[k] else k;
             const inst = &mesh_instances[n];
             const b = &mesh_bounds[n];
-            if (!b.ok) continue;
-            if (occluders_only and !inst.occluder) continue;
-            if (check_mask and @as(u8, @bitCast(b.cast)) & want == 0) {
-                masked += 1;
-                continue;
-            }
-            if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
-            const t = casterTestAs(cascade, cull, b) orelse continue;
+            const t = if (pre) mesh_t_lo[n] else blk: {
+                if (!b.ok) continue;
+                if (occluders_only and !inst.occluder) continue;
+                if (check_mask and @as(u8, @bitCast(b.cast)) & want == 0) {
+                    masked += 1;
+                    continue;
+                }
+                if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
+                break :blk casterTestAs(cascade, cull, b) orelse continue;
+            };
             const rec = s.meshRec(inst.mesh).?;
             const slot: u32 = @intCast(s.slotOf(inst.mesh).?);
             var drew = false;
@@ -4670,13 +4808,15 @@ pub const State = struct {
             const n: usize = if (filtered) subset.vat[k] else k;
             const inst = &vat_instances[n];
             const b = &vat_bounds[n];
-            if (!b.ok or occluders_only) continue;
-            if (check_mask and @as(u8, @bitCast(b.cast)) & want == 0) {
-                masked += 1;
-                continue;
-            }
-            if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
-            const t = casterTestAs(cascade, cull, b) orelse continue;
+            const t = if (pre) vat_t_lo[n] else blk: {
+                if (!b.ok or occluders_only) continue;
+                if (check_mask and @as(u8, @bitCast(b.cast)) & want == 0) {
+                    masked += 1;
+                    continue;
+                }
+                if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
+                break :blk casterTestAs(cascade, cull, b) orelse continue;
+            };
             if (!vat_have or vat_id != inst.vat) {
                 vat_have = true;
                 vat_id = inst.vat;

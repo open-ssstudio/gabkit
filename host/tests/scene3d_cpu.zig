@@ -313,7 +313,11 @@ const Crowd = struct {
     pal: [][16]f32,
 
     fn init(a: std.mem.Allocator) !Crowd {
-        var h = try gpu.HeadlessDrawer.init(a, .{ .max_quads = 16 });
+        return initWith(a, .{});
+    }
+
+    fn initWith(a: std.mem.Allocator, device_options: gpu.Device.Options) !Crowd {
+        var h = try gpu.HeadlessDrawer.initWith(a, .{ .max_quads = 16 }, device_options);
         errdefer h.deinit();
         const bytes = try fixture.skinnedBlob(a, false, .{ 1, 1, 1, 1 });
         defer a.free(bytes);
@@ -755,4 +759,55 @@ test "a local light's cast mask gives the same casters with and without the ligh
     try testing.expect(x.lights > 0);
     try ShadowSnap.expectSame(x, y);
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(on.h.inner.scene.records.items), std.mem.sliceAsBytes(off.h.inner.scene.records.items));
+}
+
+test "the sun light space prefilter keeps every cascade's casters, draws and records, masks and wading included (GKIT-56)" {
+    const a = testing.allocator;
+    var on = try Crowd.initWith(a, .{ .wading_clip = true });
+    defer on.deinit(a);
+    var off = try Crowd.initWith(a, .{ .wading_clip = true });
+    defer off.deinit(a);
+    off.h.inner.scene.cascade_prefilter = false;
+    var statics: [60]gpu.Instance3d = undefined;
+    var crowd: [2003]gpu.VatInstance3d = undefined;
+    fillCast(&on, &statics, &crowd, .all, .all);
+    // Spread the casters over the cascades' sides and splits, with every kind of mask, waders under and over the level,
+    // and bounds that are not usable (an unknown clip) or not finite.
+    for (&crowd, 0..) |*u, i| {
+        const f: f32 = @floatFromInt(i);
+        u.world = Rig.at(@sin(f * 12.9898) * 30, @sin(f * 3.7) * 0.6, @sin(f * 78.233) * 40 - 15);
+        u.cast = switch (i % 7) {
+            0 => .near_only,
+            1 => .none,
+            2 => .{ .cascade0 = false },
+            3 => .{ .cascade2 = false, .local = false },
+            else => .all,
+        };
+        u.wade = i % 3 == 0;
+    }
+    crowd[2000].clip = 9;
+    crowd[2001].world = Rig.at(std.math.nan(f32), 0, 0);
+    crowd[2002].world = Rig.at(std.math.inf(f32), 0, 0);
+    for (&statics, 0..) |*inst, i| {
+        const f: f32 = @floatFromInt(i);
+        inst.world = Rig.at(@sin(f * 4.1) * 25, 0, @sin(f * 9.3) * 30 - 10);
+        inst.cast = if (i % 4 == 0) .near_only else .all;
+        inst.wade = i % 5 == 0;
+    }
+    for ([_]u8{ 1, 2, 3, 4 }) |cascades| {
+        var scene = castScene(&statics, &crowd);
+        scene.shadows.?.cascades = cascades;
+        scene.clip_height = 0.3;
+        _ = try on.prepare(scene);
+        _ = try off.prepare(scene);
+        const x = try ShadowSnap.take(a, &on.h);
+        defer x.free(a);
+        const y = try ShadowSnap.take(a, &off.h);
+        defer y.free(a);
+        for (0..cascades) |k| try testing.expect(x.cascade[k] > 0);
+        try testing.expect(x.masked > 0);
+        try testing.expectEqual(y.masked, x.masked);
+        try ShadowSnap.expectSame(y, x);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(off.h.inner.scene.records.items), std.mem.sliceAsBytes(on.h.inner.scene.records.items));
+    }
 }
