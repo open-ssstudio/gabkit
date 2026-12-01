@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `gpu.writeSprites` and `gpu.writeSpritesSplit` write a `SpriteLayer`'s instances from columns of game data in one
+  vectorised pass (docs/host.md "Writing instances in bulk", skill recipe 13). The horde demo's `build` uses them.
+
 ## 0.1.0 (2026-12-01)
 
 The first tagged release. GabKit is a Zig game framework with an SDL 3 host on SDL's GPU API; games write all their

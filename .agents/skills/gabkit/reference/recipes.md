@@ -603,3 +603,25 @@ In `main.zig`: `try app.add(@import("hud.zig").Hud);` after `engine.defaults` in
 Proof: `zig build release`, then `zig-out/bin/mygame --gk-script flows/ui.zon --gk-headless --gk-out artifacts` with a
 script that waits, `expect`s `.text = .{ .path = "Title", .equals = "Battle" }` and takes a `shot`; exit 0 and the PNG
 shows "Battle" at the top left. `zig build test-engine` still passes (the plugin stands down headless).
+
+## 13. Write a crowd of sprite instances from columns
+
+For a `Layer.sprites` crowd (hundreds to ten thousands of sprites), fill the instance slice with `gpu.writeSprites`
+from the columns the game already keeps (`Table.col()` slices), never one `SpriteInstance` per call:
+
+```zig
+// instances: []gpu.SpriteInstance, allocated once for the most rows (warm: zero allocation per frame)
+const shadows = gpu.writeSprites(instances, .{
+    .x = pos_x[0..n], .y = pos_y[0..n], .scale = scale[0..n], .live = alive[0..n],
+}, .{ .offset = .{ 0, 2 }, .defaults = .{ .region = shadow_region } });
+const bodies = gpu.writeSprites(instances[shadows..], .{
+    .x = pos_x, .y = pos_y, .scale = scale, .region = frame, .flags = flip_bytes, .flash = flash, .live = alive,
+}, .{ .order = y_sorted }); // rows in draw order; `order.len` rows must fit in the slice
+layers[k] = .{ .sprites = .{ .sheet = sheet, .instances = instances[0 .. shadows + bodies] } };
+```
+
+- Empty columns repeat a default (`SpriteWrite.defaults`); `live` drops rows (free slots, a clip that is not playing).
+- The output slice must hold every row, live or not. A `bool` column is a `flags` column through `std.mem.sliceAsBytes`.
+- `gpu.writeSpritesSplit` routes rows with a non-zero mask byte to a second slice (dying enemies, a material layer).
+- Keep the columns primary (written by the sim) or refresh them in one sequential pass; reading a row-struct array in sort
+  order is what makes a plain loop slow (cache misses). Reference: `host/tools/horde.zig`, `docs/host.md` "Writing instances in bulk".

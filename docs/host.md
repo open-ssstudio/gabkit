@@ -1137,6 +1137,37 @@ slots that already hold the revision keep their copy; Debug fingerprints residen
 changes every frame, which stages `16 * n` bytes. Warm accepts a boot frame with sprites layers. Zero
 allocation per frame holds once warm.
 
+#### Writing instances in bulk
+
+The drawer copies `SpriteLayer.instances` to the GPU as it is, so the CPU cost of a crowd is the loop that writes the
+16-byte records. `gpu.writeSprites` (`host/src/gpu/sprites.zig`) writes them straight from the columns a game keeps
+(`World` table `col()` slices, or plain arrays), one 16-byte store per sprite and no per-sprite call:
+
+```zig
+const n = gpu.writeSprites(instances, .{
+    .x = table.col(.x), .y = table.col(.y), .scale = table.col(.scale),
+    .region = table.col(.frame),
+    .flags = std.mem.sliceAsBytes(table.col(.flip)), // a bool column: true is 1, which is SpriteInstance.flip_x
+    .flash = table.col(.flash),
+    .live = std.mem.sliceAsBytes(table.col(.alive)), // free Table slots hold defaults: skip them
+}, .{ .order = sorted }); // optional: the rows in a y-sort or visibility order
+layers[k] = .{ .sprites = .{ .sheet = sheet, .instances = instances[0..n] } };
+```
+
+- `SpriteColumns`: `x` and `y` are required and `x.len` is the row count. `scale`, `region`, `flags`, `flash` and `live`
+  may be empty: an empty column repeats `SpriteWrite.defaults` (`scale` 1, the others 0) for every row, and an empty
+  `live` keeps every row. `live` is a byte per row; a zero byte drops the row, and the rows after it close the gap.
+- `SpriteWrite.order` writes rows in the given order (a gather: the columns are read at `order[j]`, and the output holds
+  `order.len` sprites at most). `SpriteWrite.offset` is added to `x` and `y` (a drop shadow is the same columns with
+  `.offset = .{ 0, 2 }` and `.defaults = .{ .region = shadow }`).
+- `writeSpritesSplit(out, .{ .mask = dying, .out = other }, cols, opts)` writes the rows whose `mask` byte is non-zero to
+  `other` and the rest to `out`, for a second layer with its own material; it returns `.{ .len, .split_len }`.
+- The result equals the hand-written loop row by row (the same bits, in the same order). `out` must hold every row, live
+  or not (`x.len`, or `order.len`): the loop stores each record before it knows whether to keep it.
+- The `horde` demo keeps its enemies in a row-per-enemy struct for the simulation and refreshes one set of columns from it
+  per frame (a sequential pass), then writes the shadows and the sorted bodies with three calls. Writing the columns
+  during the update, or keeping them as the primary store, removes that pass.
+
 For in-place command changes in the first layer, advance `UiLayer.revision` by one and pass
 `Screen.collect().patched` or `Screen.collectPaint(true).patched` into `UiLayer.patched`. Leave the span
 null when rebuilding the command list, changing shared textures or filters, or when the span no
@@ -3278,6 +3309,7 @@ only tells the sprite player which clip to show. A build-time Zig program genera
 them as a `gpu.SpriteSheet`, keeps its index array across frames and re-sorts it with per-index y keys and
 scratch using `gk_anim.resortByY` while the count is unchanged (`sortByY` after a change), and writes one
 16-byte `SpriteInstance` per sprite (all shadows, then the sorted bodies and the hero) into a `.sprites` layer
+with `gpu.writeSprites` over per-frame columns
 over a `.world` layer of background solids. That is one instanced draw plus one solid draw, with a third draw
 for the text HUD. `--legacy` selects the former path, one `gpu.World` sprite per quad sorted with `sortByY`
 every frame. `--full-sort` keeps the instanced layer but sorts from scratch. Both are for A/B runs.
