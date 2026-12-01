@@ -726,3 +726,43 @@ test "engine devtools: headless keeps the registry for register and attaches not
         try testing.expect(dev.registry.count > 0);
     }
 }
+
+const Fog = struct {
+    density: f32 = 0.5,
+    steps: u8 = 4,
+    pub const tune = .{ .density = .{ .min = 0, .max = 2, .step = 0.01 } };
+};
+
+const TuneGame = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rng: engine.Rng = .{ .s = @splat(1) },
+        fog: Fog = .{},
+        battle: struct { haze: Fog = .{ .density = 1 }, wave: u32 = 0 } = .{},
+        plain: struct { n: u32 = 0 } = .{},
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+};
+
+test "engine headless: a World field whose type declares tune joins the tune registry with no registration" {
+    if (!host.devtools.enabled) return error.SkipZigTest;
+    var h = try engine.headless(TuneGame, testing.allocator, .{});
+    defer h.deinit();
+    try @import("world_agent.zig").registerTunables(@TypeOf(h.loop.*), h.loop);
+    const dev = &h.loop.app.get(@import("defaults.zig").devtools).?.dev;
+    const density = dev.registry.find("fog.density") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(f64, 0), density.min);
+    try testing.expectEqual(@as(f64, 2), density.max);
+    try testing.expect(dev.registry.find("fog.steps") != null);
+    const haze = dev.registry.find("battle.haze.density") orelse return error.TestUnexpectedResult;
+    // The reset value is the type's field default; the World's own initializer is the current value.
+    try testing.expectEqual(@as(f64, 0.5), haze.default.float);
+    try testing.expectEqual(@as(f64, 1), haze.value().float);
+    try testing.expect(dev.registry.find("battle.wave") == null);
+    try testing.expect(dev.registry.find("plain.n") == null);
+    // A staged write reaches the World when the registry applies it.
+    try dev.registry.set("fog.density", .{ .float = 1.5 });
+    _ = dev.registry.apply();
+    try testing.expectEqual(@as(f32, 1.5), h.loop.core.world.fog.density);
+}

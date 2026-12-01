@@ -108,6 +108,31 @@ pub fn register(comptime Loop: type, loop: *Loop, a: *Agent) !void {
     try a.registerAction("world.hash", loop, spec_hash, A.hash);
 }
 
+/// Tune by type: every field of the World whose type declares `pub const tune` joins the tune registry under its path
+/// (`fog: Fog` in the World is `fog.density`, a `Fog` inside a plain struct `battle` is `battle.fog.density`), with no
+/// `tune.register` call. Tables, lists, arrays and unions are not walked. A type with a `tune` declaration opts in, so
+/// one with an unsupported field is a compile error, as it is for `tune.register`. Does nothing without dev tools.
+pub fn registerTunables(comptime Loop: type, loop: *Loop) !void {
+    if (comptime !host.devtools.enabled) return;
+    const state = loop.app.get(@import("defaults.zig").devtools) orelse return;
+    if (!state.initialised) return;
+    try tuneWalk(Loop.World, "", loop.core.world, &state.dev);
+}
+
+fn tuneWalk(comptime T: type, comptime prefix: []const u8, ptr: *T, dev: anytype) !void {
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, FT| {
+        if (comptime @typeInfo(FT) == .@"struct" and gk_world.registry.tagOf(FT) == .@"struct") {
+            const path = prefix ++ name;
+            if (comptime @hasDecl(FT, "tune")) {
+                try host.tune.register(dev, path, &@field(ptr, name));
+            } else {
+                try tuneWalk(FT, path ++ ".", &@field(ptr, name), dev);
+            }
+        }
+    }
+}
+
 /// Makes `.{ .query = name }` in `wait_until` and `expect` answer with `f(world)`, where `f` is
 /// `fn (*const World) bool`. Call from the game's `start`; nothing happens without a window or agent.
 pub fn worldQuery(ctx: *const app_mod.Ctx, world: anytype, name: []const u8, comptime f: anytype) !void {
