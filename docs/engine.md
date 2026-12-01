@@ -103,12 +103,16 @@ pub fn plugins(app: *engine.App) !void {
 A plugin struct has an optional `pub const name` (zone and log name; default `@typeName`), an optional
 `pub const State` and optional hooks. State is created with `.{}`, so every field needs a default; it lives in memory
 the App owns and is freed after the plugin's `deinit`. Without a `State`, hooks drop their first parameter.
-`pub const transient = true` marks state that `start` rebuilds (recorded for restore and reload, E3).
+`pub const transient = true` marks state that `start` rebuilds. Plugin state is never in a World image: a live restart
+(below) is a new process, so every plugin's `start` and `ready` run again. `start` sees the World before any restore (the
+fresh one the game's `start` is about to fill), and a restore overwrites whatever a plugin wrote to the World there;
+`ready` always sees the final World, fresh or restored. So World-derived plugin state (an index of units, pointers or
+slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 
 | Hook | Signature (with State) | When |
 |---|---|---|
-| `start` | `(*State, *Ctx) !void` | Once, plugins in order, then the game's `start` |
-| `ready` | `(*State, *Ctx) !void` | Once, after the game's `start` (the dev tools attach here, after the game registered its settings) |
+| `start` | `(*State, *Ctx) !void` | Once, plugins in order, then the game's `start`. Sees the World before any live-restart restore; build World-derived state in `ready` |
+| `ready` | `(*State, *Ctx) !void` | Once, after the game's `start` and after a live-restart restore, so it sees the final World (the dev tools attach here, after the game registered its settings) |
 | `tick` | `(*State, *Ctx) !void` | Every fixed tick |
 | `frame` | `(*State, *Ctx) !void` | Every frame, before drawing |
 | `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw`; the World is read with `f.readWorld(W)` (const) |
@@ -167,6 +171,8 @@ integer, a bool or `[]const u8`, called as `.{ .query = .{ .name = "rune_ready",
 fails the step and names the query and the type it takes); call it from `start`. A World field whose type declares `pub const tune` joins the
 Tunables window by itself, so a game no longer registers its World fields with `host.tune.register`; a field it did register
 by hand keeps that registration (docs/devtools.md). Without `-Dagent-control` only the read actions and conditions exist.
+All of this is registered once per process, after the game's `start` and any live-restart restore: the restore writes into
+the same World, so `ctx.world`, the tunables' field pointers and the `worldQuery` conditions follow the restored World.
 
 Render, the text engine and the audio mixer allocate through `host.profiler.CountingAllocator` views tagged `render`,
 `text` and `audio`, so a script's `allocs` budget and `gk-ctl profile` see their growth (steady-state frames allocate
@@ -233,9 +239,34 @@ the World until `resume` runs that tick again, so plugins before the failing hoo
 answers and includes those partial effects. It is how `host/example/engine/game.zig` tests;
 `src/engine/headless_test.zig` reaches the loop for lifecycle, failure and frame tests.
 
+## Live restart
+
+Under `zig build dev` a game on this App restarts into a new build with its World (docs/dev-loop.md "Live restart with
+state"; `host/src/engine/live.zig`): in a desktop build with agent control the Loop announces itself to the watcher, polls
+the status file at the host's frame boundary (`boundary`, an optional `host.app.Callbacks` hook the host calls before
+anything else in a frame, even while minimized), and when asked writes `writeSnapshotAllocWith` plus a `gk.live` state (the
+window rectangle and the game's name) and stops with exit code 76. With `--gk-restore IMAGE` every launch still runs the
+plugins' `start`, then the game's `start` (it sizes containers and registers agent queries, tunables and UI, once per
+process, so they survive a restart), then restores the image over the World with `on_field_error = .default` and `lacking =
+.take`, then runs the `ready` hooks (GKIT-D82). The restore overwrites the World data `start` wrote; the tick count, the
+seed and every `Rng` kept in the World continue from the image. The image overwrites only what it holds: a field new in
+this build (an `Rng`, an id, a container) keeps the value `start` gave it, a runtime container saved unstarted is the one
+`start` made, and one `start` sized larger than the saved one keeps that size (docs/world.md, `lacking`, lists the
+exceptions). An id or pointer that `start` took into a container the image holds is not valid after the restore: the
+container now holds the image's rows, so the id can name another entity. Set those in `ready`. A plugin's `start` sees the World before the restore and
+anything it writes there is overwritten; World-derived plugin state belongs in `ready`, which sees the restored World. A
+restore that fails changes nothing (restores are all or nothing), so the game goes on with the fresh World its `start`
+made at the launch seed, and the log says why. The fields the restore reset are logged, put in the dev console and shown
+on the overlay for 10 s. F5 or `gk-ctl
+fresh` (`engine.fresh`) asks the watcher for a fresh World. While a tick failure is held under live control, the restart
+image is the World before that tick (GKIT-D69), not the partial one `writeSnapshotAlloc` refuses to write: under the
+watcher with live control the Loop copies the World before every tick (`memory.copy`, no allocation once warm) and
+encodes the image from that copy at the tick count before the failed tick, leaving the live World as the failure left
+it (docs/dev-loop.md).
+
 ## Not yet
 
-- Live restart and plugin-state snapshots (E3), registry hooks and agent paths over the World.
+- Plugin-state snapshots and registry hooks (agent paths over the World shipped in E4: "The World by path" above).
 - E2b: porting the examples and horde, deleting `Callbacks(Game)`, moving the hidden globals (drawer guard flags,
   profiler `global`, assets root, crash state) into plugin state.
 - The failure line is drawn by the profiler overlay path (profiler builds); the dev tools console drawer takes it over

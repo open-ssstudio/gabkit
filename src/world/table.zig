@@ -219,6 +219,27 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             self.* = .{};
         }
 
+        /// Make this table a copy of `src` in its own storage (`memory.copy`). A runtime-capacity table reallocates
+        /// only when the capacities differ, so copying between the same two tables allocates nothing once they match.
+        pub fn copyFrom(self: *Self, gpa: std.mem.Allocator, src: *const Self) std.mem.Allocator.Error!void {
+            if (comptime rt) if (self.capacity() != src.capacity()) {
+                self.release(gpa);
+                if (src.capacity() > 0) try self.start(gpa, src.capacity());
+            };
+            // Slots `[0..len]` (the high-water mark: nothing past it is read) and the whole alive mask, one bit a slot.
+            const n = src.len;
+            self.store.copyRows(&src.store, n);
+            @memcpy(self.aliveMaskMut(), src.aliveMask());
+            @memcpy(self.gens()[0..n], src.gensC()[0..n]);
+            @memcpy(self.stampsMut()[0..n], src.stamps()[0..n]);
+            @memcpy(self.frees()[0..n], src.freesC()[0..n]);
+            inline for (@typeInfo(Self).@"struct".field_names) |name| {
+                if (comptime std.mem.eql(u8, name, "store") or std.mem.eql(u8, name, "alive") or std.mem.eql(u8, name, "gen") or
+                    std.mem.eql(u8, name, "stamp") or std.mem.eql(u8, name, "next_free")) continue;
+                @field(self.*, name) = @field(src.*, name);
+            }
+        }
+
         pub fn stats(self: *const Self) Stats {
             const c: usize = self.capacity();
             return .{

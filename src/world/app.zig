@@ -201,6 +201,20 @@ pub fn Headless(comptime Game: type) type {
             return snapshot.writeAlloc(gpa, self.world, .{ .gabkit_build = self.gabkit_build, .game_build = self.game_build, .states = &states });
         }
 
+        /// `writeSnapshotAlloc` with `extra` state entries after `gk.app` (names other than "gk.app"; the live restart stores its window there).
+        pub fn writeSnapshotAllocWith(self: *const Self, gpa: std.mem.Allocator, extra: []const snapshot.State) (std.mem.Allocator.Error || error{ImageTooLarge})![]u8 {
+            var st: [app_state_len]u8 = undefined;
+            self.encodeState(&st);
+            const states = try gpa.alloc(snapshot.State, extra.len + 1);
+            defer gpa.free(states);
+            states[0] = .{ .name = app_state, .bytes = &st };
+            for (extra, states[1..]) |e, *d| {
+                std.debug.assert(!std.mem.eql(u8, e.name, app_state));
+                d.* = e;
+            }
+            return snapshot.writeAlloc(gpa, self.world, .{ .gabkit_build = self.gabkit_build, .game_build = self.game_build, .states = states });
+        }
+
         /// Replace the World, tick count and seed from an image with the default restore options (see `restoreWith`).
         pub fn restore(self: *Self, image: []const u8, report: *snapshot.Report) snapshot.RestoreError!void {
             return self.restoreWith(image, report, .{});
@@ -208,7 +222,8 @@ pub fn Headless(comptime Game: type) type {
 
         /// Replace the World, tick count and seed from an image, under `opts` (the restore budget and type-section
         /// limit). All or nothing: an image without a well-formed `gk.app` state is `BadImage`, and on any failure
-        /// nothing changes.
+        /// nothing changes. The exception is `opts.on_field_error = .default`, where a field that cannot migrate resets
+        /// to its default (listed in `report.reset`) instead of failing the restore.
         pub fn restoreWith(self: *Self, image: []const u8, report: *snapshot.Report, opts: snapshot.RestoreOptions) snapshot.RestoreError!void {
             const st = (try snapshot.inspect(image)).state(app_state) orelse return error.BadImage;
             if (st.len != app_state_len) return error.BadImage;

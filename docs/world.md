@@ -109,6 +109,37 @@ Comptime capacity lives inside the World. `.runtime` capacity is allocated from 
 reallocated behind your back, except that a restore sets each container to its saved capacity (below). With `.warn`,
 a dev build logs once when a container passes 80 percent.
 
+`gabkit.world.memory.copy(gpa, &dst, &src)` makes `dst` a copy of `src` (two Worlds of the same type, same build) without
+the snapshot codec: plain data as bytes, each container's rows into `dst`'s own storage (`copyFrom` on `List` and
+`Table`). A runtime container is reallocated only when its capacity differs from `src`'s, so copying between the same two
+Worlds allocates nothing once their capacities match; an optional or union holding containers copies into what the
+destination holds while its presence or tag is the same, and is copied fresh when that changes.
+The live restart keeps its pre-tick World this way (docs/dev-loop.md).
+
+`RestoreOptions.lacking` says how what the image lacks is filled from the World being restored over:
+
+- `.start_like` (default; exact, for a rewind or `snapshot load`): a runtime-capacity container the image lacks (a field
+  added since the save, an array element past the saved length, or a member `on_field_error = .default` reset) starts
+  empty at the live container's capacity; every other value the image lacks takes its default.
+- `.take` (the live restart, GKIT-D82 "start, then restore": the image overwrites only what it holds). A field or array
+  element the image lacks takes the live World's value: plain data, ids, `Rng`s and comptime-capacity containers by
+  bytes, runtime containers moved with their storage and rows. A runtime container the image holds but saved unstarted
+  (capacity 0) is the live one; one saved at a capacity below the live one is regrown to the live capacity, keeping the
+  saved rows. An optional the image and the live World both hold, or a union with the same tag on both, is paired the
+  same way. Moves allocate nothing and come after every allocation, so a failed restore still leaves the World whole.
+  The exceptions, which take their default instead of the live value:
+  - a field added inside an optional or union payload the live World does not have (null, or another tag), inside a
+    packed struct, or inside a flags type;
+  - a value `on_field_error = .default` reset: its plain data and comptime-capacity containers (empty) take their
+    default; its runtime containers, and fields added since the save where the image's type of it still matches, come
+    from the live World. Its other instances, which read fine, are filled like any other value.
+
+  A new field that holds an id `start` took keeps that id, but the container it points into now holds the image's rows,
+  so it can name another entity or none: set ids into restored containers in `ready`.
+
+`.start_like` pairs no optional or union, and neither mode pairs rows: a field added to a container's row type takes its
+default in every restored row.
+
 ## Memory report
 
 `memoryReport(world, out)` fills `out: []MemoryEntry` (size it with `containerCount(World)`), one per container:
@@ -157,6 +188,18 @@ the game calls `start` on it.
   taken. Mobile games should pass a budget near their real need (a few times their largest legitimate World).
 - `max_type_bytes` (default 1 MiB): the largest type section accepted. Parsing it allocates outside the budget, about
   50 times its size, so a larger one is `error.BadImage` before parsing. Real signatures are kilobytes.
+- `on_field_error` (default `.fail`): what a field that cannot migrate does (`TypeChanged`, `OutOfRange`,
+  `UnknownVariant`, `CapacityExceeded`). `.fail` fails the restore and names the field (`report.failedPath()`).
+  `.default` gives that field the value its enclosing default gives it (`hero: Stats = .{ .hp = 100 }` resets
+  `hero.hp` to 100, not to `Stats`' own default; an array element field to that element's default), lists its path once
+  in `report.reset` and keeps the rest of the World (the live restart's mode, GKIT-D68). The reset unit is the innermost
+  struct member holding the failing value, instance by instance: a table row field that fails on some rows resets on
+  those rows only, a member of one array element resets in that element only, while a failure inside an array element,
+  an optional payload or a union payload resets the enclosing struct member as a whole. A table or list whose saved rows
+  no longer fit a smaller comptime capacity resets to empty. Damage (`BadImage`), the budget and `OutOfMemory` fail in
+  both modes. A reset field that holds runtime-capacity containers has them started like the live World's, as if the
+  image lacked the field, except inside an optional or a union, where they come out unstarted and the game calls
+  `start`; the instances of that member that read cleanly keep what they read.
 
 Format: [formats/world-image.md](formats/world-image.md).
 
@@ -169,7 +212,9 @@ any other value maps; into an exhaustive one only when a member has that value, 
 `error.TypeChanged`), a field made optional (`X` to `?X`) keeps its value, and any other type change is
 `error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image, also in a dropped field) is
 `error.BadImage`; restore never panics or loops on one.
-Converted fields are listed in `report.converted`. The hash covers every live row, generation and free-slot order and
+Converted fields are listed in `report.converted`, and with `on_field_error = .default` the fields that took their default
+in `report.reset` (`isClean` needs both empty). A field whose type changed is listed as converted before its values are
+read, so a field that then resets is in both lists. The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 
 ## Paths
@@ -229,8 +274,10 @@ try app.tick(600);
 `seed ^ fnv64(@tagName(name))` for any enum literal. There is no stream declaration and the App keeps no random state:
 the game stores its `Rng`s in the World, so they are part of the snapshot and the hash. The App saves only `ticks` and
 `seed` (the `gk.app` state), so a restored run continues exactly: same seed and ticks give the same hash.
-`app.writeSnapshot`, `writeSnapshotAlloc`, `restore`, `restoreWith` and `hash` wrap the functions above. `app.restore` is all or none:
-an image without a well-formed `gk.app` state is `BadImage`, and any failure changes nothing.
+`app.writeSnapshot`, `writeSnapshotAlloc`, `restore`, `restoreWith` and `hash` wrap the functions above;
+`writeSnapshotAllocWith(gpa, extra)` is `writeSnapshotAlloc` with more state entries after `gk.app` (any name but `gk.app`).
+`app.restore` is all or none: an image without a well-formed `gk.app` state is `BadImage`, and any failure changes
+nothing. With `on_field_error = .default` only the failed fields reset, and the rest restores.
 
 `ctx.world(W)` returns the App's World as `*W` for helpers that get only a Ctx: `W` is checked against the World's type id and a wrong type, or a Ctx with no World, panics. `Headless.context` sets it; the engine clears it in the Ctx behind a `draw` or `present` hook, which read the World const instead ([engine.md](engine.md)).
 

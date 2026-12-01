@@ -350,11 +350,22 @@ pub fn readInto(comptime T: type, r: *Reader, out: *T) error{BadImage}!void {
 // ---------------------------------------------------------------------------------------------------------------
 // Conversion
 
+/// What a field that cannot migrate does (`snapshot.RestoreOptions.on_field_error`).
+pub const OnFieldError = enum { fail, default };
+
 pub const Ctx = struct {
     gpa: Allocator,
     report: *schema.Report,
+    on_field_error: OnFieldError = .fail,
     /// Container bytes this restore may still allocate (see `charge`).
     budget: u64 = default_max_container_bytes,
+    /// Under `.default`, the entry values of members over 256 bytes, saved as a stack (nested members push above their
+    /// parent's), so a restore allocates for them once, at the deepest nesting. The owner frees it (`deinit`).
+    saved: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(c: *Ctx) void {
+        c.saved.deinit(c.gpa);
+    }
 
     /// Take `bytes` of container storage from the budget before allocating it; `RestoreBudgetExceeded` when it does
     /// not fit. Every container read from the image is charged at its saved capacity; storage started like the live
@@ -568,6 +579,69 @@ fn kindOfContainer(comptime T: type) schema.Kind {
     return if (registry.isTable(T)) .table else .list;
 }
 
+fn isMigrationError(err: Error) bool {
+    return switch (err) {
+        error.TypeChanged, error.OutOfRange, error.UnknownVariant, error.CapacityExceeded => true,
+        error.BadImage, error.RestoreBudgetExceeded, error.OutOfMemory => false,
+    };
+}
+
+/// Member `name` of `out` (path `fpath`), read through image member `m`. Under `on_field_error = .default` a field that
+/// cannot migrate gets back the value it held on entry (the enclosing value's default for it: `hero: Stats = .{ .hp =
+/// 100 }` resets `hero.hp` to 100, an array element to the array's element default), its image bytes are skipped, and it
+/// is listed once in `report.reset`. Each instance is converted on its own: one array element that does not fit resets
+/// only that element. The entry value is copied first, on the heap when it is large.
+fn convertMember(comptime T: type, comptime name: []const u8, comptime fpath: []const u8, m: *schema.Member, r: *Reader, ctx: *Ctx, out: *T) Error!void {
+    const FT = @FieldType(T, name);
+    const is_packed = comptime @typeInfo(T).@"struct".layout == .@"packed";
+    if (ctx.on_field_error == .fail) {
+        if (comptime is_packed) {
+            var tmp: FT = @field(out.*, name);
+            try convertInto(FT, m.node.?, r, ctx, &tmp, fpath);
+            @field(out.*, name) = tmp;
+        } else try convertInto(FT, m.node.?, r, ctx, &@field(out.*, name), fpath);
+        return;
+    }
+    const big = comptime !is_packed and @sizeOf(FT) > 256;
+    var small: if (big) void else FT = undefined;
+    _ = &small; // unused when `big`
+    // A big entry lives in `ctx.saved` at `at`; nested members may grow (move) that buffer, so it is addressed by offset.
+    const at = ctx.saved.items.len;
+    if (comptime big) {
+        if (comptime registry.hasContainer(FT)) memory.assertUnstarted(&@field(out.*, name));
+        try ctx.saved.appendSlice(ctx.gpa, std.mem.asBytes(&@field(out.*, name)));
+    } else if (comptime is_packed) small = @field(out.*, name) else {
+        // Byte copies: a Debug build copies an aggregate through a stack temporary.
+        @memcpy(std.mem.asBytes(&small), std.mem.asBytes(&@field(out.*, name)));
+    }
+    defer if (comptime big) ctx.saved.shrinkRetainingCapacity(at);
+    const start = r.pos;
+    const result: Error!void = if (comptime is_packed) blk: {
+        var tmp: FT = small;
+        convertInto(FT, m.node.?, r, ctx, &tmp, fpath) catch |e| break :blk e;
+        @field(out.*, name) = tmp;
+        break :blk {};
+    } else convertInto(FT, m.node.?, r, ctx, &@field(out.*, name), fpath);
+    result catch |err| {
+        if (!isMigrationError(err)) return err;
+        r.pos = start;
+        try skip(m.node.?, r, ctx.gpa);
+        // A failed read leaves this member's node partly resolved or of another kind; `reset` tells `memory.startLacking`
+        // (see `Member.reset`). It is per member, not per instance: instances read before or after keep their storage.
+        m.reset = true;
+        if (comptime registry.hasContainer(FT)) {
+            // The entry value is part of the unstarted scratch World, so it owns no storage; the failed read may have
+            // allocated some.
+            if (comptime !big) memory.assertUnstarted(&small);
+            memory.releaseRuntime(ctx.gpa, &@field(out.*, name));
+        }
+        const entry: []const u8 = if (comptime big) ctx.saved.items[at..][0..@sizeOf(FT)] else std.mem.asBytes(&small);
+        if (comptime is_packed) @field(out.*, name) = small else @memcpy(std.mem.asBytes(&@field(out.*, name)), entry);
+        if (!ctx.report.reset.contains(fpath)) ctx.report.reset.add(fpath);
+        ctx.report.failed_len = 0;
+    };
+}
+
 /// Read one value described by `node` into `out` as type `T`, converting where the image differs from `T`.
 /// `out` holds the field default on entry, which keeps whatever the image does not provide.
 pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T, comptime path: []const u8) Error!void {
@@ -675,15 +749,9 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
                     try skip(m.node.?, r, ctx.gpa);
                     continue;
                 }
-                inline for (st.field_names, st.field_types, st.field_attrs, 0..) |name, FT, attr, fi| {
+                inline for (st.field_names, st.field_attrs, 0..) |name, attr, fi| {
                     if (comptime !attr.@"comptime") {
-                        if (m.slot == fi) {
-                            if (comptime st.layout == .@"packed") {
-                                var tmp: FT = @field(out.*, name);
-                                try convertInto(FT, m.node.?, r, ctx, &tmp, path ++ "." ++ name);
-                                @field(out.*, name) = tmp;
-                            } else try convertInto(FT, m.node.?, r, ctx, &@field(out.*, name), path ++ "." ++ name);
-                        }
+                        if (m.slot == fi) try convertMember(T, name, path ++ "." ++ name, m, r, ctx, out);
                     }
                 }
             }

@@ -232,6 +232,7 @@ Written by the watcher; next to it the watcher keeps `.gk-dev/gk-dev`, a link to
     .bin = "/home/me/mygame/.gk-dev/out/dev/bin/mygame",
     .finished = 1795000000123456789,
     .started = 1795000000023456789,
+    .restart = 12,
     .building = false,
 }
 ```
@@ -244,6 +245,7 @@ Written by the watcher; next to it the watcher keeps `.gk-dev/gk-dev`, a link to
 | `.bin` | The dev binary's absolute path. After a failed build it is the last good binary, if any |
 | `.finished` | When the watcher saw the build end: nanoseconds of wall clock since the Unix epoch |
 | `.started` | A lower bound, in the same clock, of the start of the build that `.ok` and `.errors` belong to. It changes only together with a result (never while `.building`), to that build's marker, or to the spawn of the nested zig for a build that ran none; a result with no marker at all leaves it as it was |
+| `.restart` | The build a running restart-capable game is asked to restart into (0: none yet; see "Live restart with state"). A game launched for an older build writes its World image and exits. Readers that do not know the field ignore it |
 | `.building` | A build is in flight: the nested zig was started or its marker was seen, and its summary was not. Then `.build`, `.ok`, `.errors`, `.finished` and `.started` are still those of the previous build (after a watcher start: `.ok = false`, no errors, `.finished = 0`, `.started` = the watcher's start) |
 
 The file is local only. A watcher does not delete it at startup: after a restart it shows `.building = true` until the
@@ -416,9 +418,87 @@ copy, `.gk-dev/run/NAME-<build>.exe`, deletes the copy when that game exits and 
 install target is never the running image. It ends the game with TerminateProcess (no SIGTERM grace period) and has no
 orphan cleanup or parent-death handling. The Windows path is cross-compiled but has not been run.
 
+## Live restart with state
+
+An engine game (`host.engine`, docs/engine.md) built with agent control on a desktop OS keeps its World across a rebuild:
+the new binary starts at the same tick with the old World, migrated to the new World type. Games on `host.app.Callbacks`
+alone, release builds and devices keep the plain relaunch.
+
+The handshake, all in the build root's `.gk-dev` (game name `NAME` = the dev binary's file name without its extension):
+
+1. The watcher starts the game with `GK_DEV_IMAGE` (the absolute path of `.gk-dev/restart/NAME.gkimg`) and `GK_DEV_BUILD`
+   (the build it is launched for) next to `GK_DEV_STATUS`. It deletes `.gk-dev/restart/NAME.live` before each launch.
+2. Once its `start` (or restore) and the plugins' `ready` hooks ran, the game announces itself: it writes `build N` to
+   `.gk-dev/restart/NAME.live`, N its `GK_DEV_BUILD`. A failed write is retried about once a second (logged once). A
+   game that never writes it is restarted the old way.
+3. At every frame boundary (also while minimized) the game stats the status file every 50 ms and, when it changed, reads its
+   last 160 bytes for `.restart`; nothing is allocated. That is faster than the toolbar's 4 Hz poll so the restart fits its
+   budget. A read that fails is retried at the next poll.
+4. When a successful build changed the binary and the running game announced the build it was launched for, the watcher
+   writes `.restart = BUILD` to the status and waits up to 2 s for the game to exit.
+5. The game sees `.restart` above its own build, writes its image to `NAME.gkimg` (a temporary file, then a rename),
+   then `restarted BUILD` to `NAME.live` (BUILD the `.restart` it saw), and stops cleanly (game `quit`, plugin `deinit`, SDL
+   shutdown) with exit code 76.
+6. The image counts from the `restarted BUILD` line (or exit 76): the watcher then gives the game 1.5 s more to exit before
+   stopping it the usual way, and starts the new binary with `--gk-restore .gk-dev/restart/NAME.gkimg` (an absolute path)
+   either way. So the 2 s cover writing the image, not the shutdown. A game that dies after the rename but before the
+   line still counts when the image at the path is a new file (its inode, size or time changed since the request). If
+   the game ends without an image, or has not written it after 2 s, it is stopped and the new build starts fresh.
+
+A build that lands while a restored game is starting, before it announced, does not lose the World: that game has not
+ticked, so its image is still current, and the watcher stops it and starts the newer build on the same image (the log says
+"has not announced yet"). Past 2 s from its launch it may have ticked with an announce that failed; the watcher still
+restores the same image and logs that it may be a few ticks stale, since a small rewind beats a fresh World.
+
+The image is a World image (docs/formats/world-image.md, unchanged): the World plus the `gk.app` state (tick count and seed)
+and one more state entry, `gk.live`: version u32 (1), has-window u8, the window's x, y, width and height (i32, window
+coordinates), and the game's name (u32 length, bytes: `Config.app_name`, else `Config.title`). Unknown state entries are
+ignored by restores, so the format does not change. Audio is not kept (GKIT-D70), nor GPU caches.
+
+`--gk-restore IMAGE` exists only in builds with agent control; a release build rejects it like any unknown `--gk-*` flag
+(exit 2). The host reads the image before it creates the window, so a restored window opens hidden, is moved and sized to
+the old rectangle (Wayland ignores the position) and is then shown. The engine then runs the plugins' `start` hooks, the
+game's `start` on a fresh World (containers sized, agent queries, tunables and UI registered, as on any launch), restores
+the image over that World with migration, and runs the `ready` hooks (GKIT-D82). The restore overwrites the World data
+`start` wrote; the tick count, the seed and the World's `Rng`s are the image's, so the first tick is the one after the last
+tick of the old build. The image overwrites only what it holds (`lacking = .take`, docs/world.md): a field new in this
+build keeps the value `start` gave it (an `Rng` from `ctx.rng`, a sized container), a container the old build never
+started is the one `start` made, and raising a capacity in `start` takes effect on restart. An id or pointer that `start`
+took into a container the image holds is not valid after the restore: set those in `ready`. A plugin's `start` sees the World before the restore, its `ready` the restored one.
+Restoring uses `on_field_error = .default` (GKIT-D68, docs/world.md): a field that cannot migrate takes its default and is
+listed in the report. Every reset, added, dropped, renamed and converted field is printed to the log (`live restore: PATH reset
+to its default`, and so on) and to the dev console (category `engine`, resets as warnings), and the overlay shows the reset
+fields for 10 s. An image that cannot be used (bad header or sections, another image version, no `gk.app`, a damaged `gk.live`,
+another game's name, or a restore that fails anyway) leaves the fresh World the game's `start` made, at the launch seed
+(a restore is all or nothing, so nothing from the image stays), and logs why.
+
+The image stays where it is after a successful restore. If the restored game crashes, the next successful build (or any
+build that starts the game again) restores the same image, so the crash repeats with the same state. A game that quits by
+itself (exit 0) clears that: the next start is fresh. A fresh World on request: F5 in the game while the watcher runs it, or
+`gk-ctl fresh`; the game deletes the image and exits with code 75 and the watcher starts it again at once without one.
+The game does not see that F5.
+Outside the watcher `gk-ctl fresh` replies with an error. gk-ctl finds the restarted game through its new discovery file
+like any relaunch (the old game removed its own when it stopped).
+
+A tick failure that live control holds (docs/engine.md "Errors") is a common reason to rebuild. While a restart-capable game
+runs under live control without a script, the engine keeps a copy of the World from before the tick in progress
+(`memory.copy`: bytes and container rows into a second World allocated once, no encoding, no allocation per tick once the
+container capacities match); a restart while a tick failure is held writes the image from that copy, at the tick count
+before the failed tick, without touching the live World, so the fixed
+build runs the failed tick again from clean state (GKIT-D69). Only that restart encodes it. A held failure in another
+hook writes the current World; a held tick failure with no copy (it could not be allocated) writes the current World and
+logs a warning. The restart logs the copy's cost per tick. The dev rewind history (D1) does not exist yet; this one-deep
+copy stands in for it.
+
+`zig build test-live-restart` (host, Linux) runs the watcher with a fake `zig build --watch` that installs version 1 and then
+version 2 of `host/tests/live/game.zig` (a field added, one removed, a `u32` turned into an enum its value does not fit, a
+field added to 100 units, a list version 1 never starts and version 2's `start` sizes) and checks the restored state,
+the tick, the report, a plugin's `ready`, gk-ctl, two builds landing back to back (the second before the restored game
+announces), `fresh`, and a held tick failure followed by a fixed build that runs that tick again. `zig build
+live-restart-bench` does the same with 10,000 units on a ReleaseFast host with live control and prints the time from the
+build's end (`.finished`) to the first restored frame.
+
 ## Later
 
-- E3 restore: before stopping the old game the watcher will ask it for a World image and start the new binary with
-  `--gk-restore IMAGE` (the hook is `Watcher.prepareRestore` and `Restore` in `gk-dev.zig`).
 - A compile-error banner in the game's dev overlay: DevTools has no toast or banner facility yet. The status file is the
   data source.

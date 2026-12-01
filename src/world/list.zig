@@ -87,6 +87,22 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             self.* = .{};
         }
 
+        /// Make this list a copy of `src` in its own storage (`memory.copy`). A runtime-capacity list reallocates only
+        /// when the capacities differ, so copying between the same two lists allocates nothing once they match.
+        pub fn copyFrom(self: *Self, gpa: std.mem.Allocator, src: *const Self) std.mem.Allocator.Error!void {
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 3); // store, n, warned: copied below
+            if (comptime cap.runtime) {
+                if (self.capacity() != src.capacity()) {
+                    self.release(gpa);
+                    if (src.capacity() > 0) try self.start(gpa, src.capacity());
+                }
+            }
+            // Rows `[0..n]` and the header; a comptime-capacity list's rows past `n` are not read, so they are not copied.
+            self.store.copyRows(&src.store, src.n);
+            self.n = src.n;
+            self.warned = src.warned;
+        }
+
         pub fn stats(self: *const Self) Stats {
             return .{ .bytes = self.store.bytes(), .meta_bytes = 0, .live = self.n, .capacity = self.capacity() };
         }

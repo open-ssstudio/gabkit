@@ -410,6 +410,16 @@ pub fn build(b: *std.Build) void {
             live_tests.stdio = .inherit;
             b.step("test-agent-live", "Drive the agent example over its live-control socket with gk-ctl").dependOn(&live_tests.step);
             test_step.dependOn(&live_tests.step);
+
+            // Live restart with state under the gk-dev watcher (docs/dev-loop.md "Live restart with state"): the test with a
+            // small World on the debug host; the bench measures 10k migrated entities on a ReleaseFast host with live control.
+            const live_restart = addLiveRestart(b, debug, gk_ctl, 100, "debug, 100 entities", "artifacts/live-restart-test");
+            b.step("test-live-restart", "Restart a game under gk-dev into a build with a changed World; check the restored state and gk-ctl").dependOn(&live_restart.step);
+            test_step.dependOn(&live_restart.step);
+            if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse false, false)) |fast_live| {
+                const bench = addLiveRestart(b, fast_live, gk_ctl, 10_000, "ReleaseFast, 10k entities", "artifacts/live-restart-bench");
+                b.step("live-restart-bench", "Time build finished -> first restored frame with 10k migrated entities (ReleaseFast host with live control)").dependOn(&bench.step);
+            }
         }
     }
 
@@ -2606,6 +2616,38 @@ fn addFxPreview(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, set: g
     exe.root_module.addAnonymousImport("fx-preview_blob", .{ .root_source_file = set.blob });
     exe.root_module.addAnonymousImport("fx-preview_page_0", .{ .root_source_file = set.pages[0] });
     return exe;
+}
+
+/// `tests/live_restart.zig` over game `tests/live/game.zig` built as version 1 and 2 on `m`, the gk-dev watcher and a fake zig.
+fn addLiveRestart(b: *std.Build, m: Modules, gk_ctl: *std.Build.Step.Compile, entities: u32, label: []const u8, work: []const u8) *std.Build.Step.Run {
+    const tool = struct {
+        fn exe(bb: *std.Build, name: []const u8, path: []const u8) *std.Build.Step.Compile {
+            return bb.addExecutable(.{ .name = name, .root_module = bb.createModule(.{ .root_source_file = bb.path(path), .target = bb.graph.host, .optimize = .debug }) });
+        }
+    };
+    var games: [2]*std.Build.Step.Compile = undefined;
+    for (&games, 1..) |*game, version| {
+        const options = b.addOptions();
+        options.addOption(u32, "version", @intCast(version));
+        options.addOption(u32, "entities", entities);
+        game.* = b.addExecutable(.{ .name = "live", .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/live/game.zig"),
+            .target = m.host.resolved_target.?,
+            .optimize = m.host.optimize.?,
+            .imports = &.{ .{ .name = "gk_host", .module = m.host }, .{ .name = "live_options", .module = options.createModule() } },
+        }) });
+    }
+    const driver = b.addRunArtifact(tool.exe(b, "live-restart-test", "tests/live_restart.zig"));
+    driver.addArtifactArg(tool.exe(b, "gk-dev", "tools/gk-dev.zig"));
+    driver.addArtifactArg(tool.exe(b, "live-fake-zig", "tests/live/fake_zig.zig"));
+    driver.addArtifactArg(games[0]);
+    driver.addArtifactArg(games[1]);
+    driver.addArtifactArg(gk_ctl);
+    driver.addArgs(&.{ work, label });
+    driver.setCwd(b.path("."));
+    driver.has_side_effects = true;
+    driver.stdio = .inherit;
+    return driver;
 }
 
 fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *std.Build.Step.Compile {

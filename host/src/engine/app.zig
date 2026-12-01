@@ -224,7 +224,7 @@ pub const App = struct {
     /// Whether a failure now is held rather than ending the run: somebody is there to look and resume, which is live
     /// agent control with no script driving the run. Decided at failure time, because a live `run` starts a script
     /// after the launch.
-    fn shouldHold(app: *const App) bool {
+    pub fn shouldHold(app: *const App) bool {
         const hc = app.host orelse return app.pause_on_error;
         return hc.agent.listening() and !hc.agent.has_script;
     }
