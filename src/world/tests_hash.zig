@@ -304,3 +304,47 @@ test "world hash pins: runtime capacity containers" {
     pin(@src().line, 0x7fcf7402b0a0ec74, try hashChecked(w));
     try done();
 }
+
+test "xxh3: the streaming hasher equals std.hash.XxHash3 for every length and chunking" {
+    const Xxh3 = @import("xxh3.zig").Xxh3;
+    const gpa = testing.allocator;
+    const data = try gpa.alloc(u8, 70_000);
+    defer gpa.free(data);
+    var r: Rng = .{ .s = 99 };
+    for (data) |*b| b.* = @truncate(r.next());
+    const std_hash = std.hash.XxHash3.hash;
+
+    // Every length through the 240-byte one-shot range, the first scrambles and a few 256-byte buffer refills.
+    for (0..3500) |n| {
+        try testing.expectEqual(std_hash(0, data[0..n]), blk: {
+            var h = Xxh3.init();
+            h.update(data[0..n]);
+            break :blk h.final();
+        });
+    }
+    // Irregular chunks: tiny, odd, around 256 and 1024, and larger than the whole buffer.
+    var round: usize = 0;
+    while (round < 300) : (round += 1) {
+        const n = r.next() % (data.len - 700);
+        var h = Xxh3.init();
+        var at: usize = 0;
+        while (at < n) {
+            const want: usize = switch (r.next() % 6) {
+                0 => r.next() % 8,
+                1 => r.next() % 70,
+                2 => 250 + r.next() % 12,
+                3 => 1020 + r.next() % 10,
+                4 => r.next() % 5000,
+                else => 4096,
+            };
+            const len = @min(want, n - at);
+            h.update(data[at..][0..len]);
+            at += len;
+        }
+        try testing.expectEqual(std_hash(0, data[0..n]), h.final());
+        // `final` leaves the state usable: more input, same answer as one pass over everything.
+        const extra = r.next() % 700;
+        h.update(data[n..][0..extra]);
+        try testing.expectEqual(std_hash(0, data[0 .. n + extra]), h.final());
+    }
+}
