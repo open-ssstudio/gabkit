@@ -165,12 +165,18 @@ folder itself; a name not found there is looked up in GabKit's bundled fonts), `
 in it (default `glyphs-{locale}`), `.max_pages` (16) and `.page_size` (1024, which must equal the runtime engine's
 `atlas.page_size` or the atlas is ignored at load). A layer that sets `.glyphs` replaces the whole struct.
 
+`.strict = true` makes every locale's atlas bake fail on a character no font covers (`ui-glyph-bake --strict`): the bake
+exits non-zero and the diagnostic is the warning's text as an `error:`. `.strict_locales = .{ "en", "ja" }` does the same for
+the listed locales only, so a game makes its shipped locales strict and keeps `pseudo`, `length` and dev locales lenient
+(`.strict = true` includes those). A code in `.strict_locales` that the bundle does not bake is an error. The setting is
+part of each atlas's key, so making a locale strict rebakes it.
+
 The bake adds a virtual asset per locale, `<ui path>#glyphs/<code>`, for every locale `languages.json` lists (plus
 `pseudo` and `length` when the loc folder bakes them), each a `glyph_atlas` entry (kind 17) with id
 `gk_assets.glyphAtlasId(ui id, code)` in its own pack. Its key is the glyph baker's content hash, the bundle's baked bytes,
 that locale's baked catalog alone and the files the tool read (font files, `glyphs.zon`, rich names, recorded like a
 UI bundle's dependencies), so editing one Japanese cell rebakes the catalog and the `ja` atlas only. Uncovered
-characters are warnings; overflowing `.max_pages` is an error. The generated module lists the atlases in `entries` (no
+characters are warnings (errors for strict locales); overflowing `.max_pages` is an error. The generated module lists the atlases in `entries` (no
 enum: find them with `glyphAtlasId`). At runtime, `host.asset_pack.GlyphAtlases.switchTo(engine, ui_id, code)` opens the locale's
 pack (its `.pack` pattern, default `glyphs-{locale}`) and loads it before the UI switches locale
 ([text.md](text.md#baked-glyph-atlases)).

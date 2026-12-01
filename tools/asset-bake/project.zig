@@ -363,6 +363,12 @@ const Scanner = struct {
             if (codes.items.len == 0) continue;
             if (loc.settings.loc.pseudo) try codes.append(s.a, "pseudo");
             if (loc.settings.loc.length) try codes.append(s.a, "length");
+            for (g.strict_locales) |wanted| {
+                const known = for (codes.items) |code| {
+                    if (std.mem.eql(u8, code, wanted)) break true;
+                } else false;
+                if (!known) s.diags.err(sidecar, "`.glyphs.strict_locales` names '{s}', which is not a locale this bundle bakes (the locales of {s}, plus pseudo and length when that folder bakes them)", .{ wanted, json_path });
+            }
             for (codes.items) |code| {
                 if (code.len == 0 or code.len > 64 or !validPackName(code)) {
                     s.diags.err(json_path, "locale code '{s}' cannot name a glyph pack (letters, digits, '_' or '-')", .{code});
@@ -390,6 +396,9 @@ const Scanner = struct {
                         .font_root = g.font_root,
                         .max_pages = g.max_pages,
                         .page_size = g.page_size,
+                        .strict = g.strict or for (g.strict_locales) |wanted| {
+                            if (std.mem.eql(u8, wanted, code)) break true;
+                        } else false,
                     } },
                 });
             }

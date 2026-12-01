@@ -707,5 +707,6 @@ for every bundle); load each one the screen shows.
 `load.status` is `.loaded`, or `.stale_raster` / `.page_size_mismatch` when the pack was baked by another GabKit
 or for another page size: nothing breaks, those glyphs just rasterize at runtime. `text.stats().baked_hits` and
 `.rasterized` show which path served a screen. The bake warns about characters no font covers (they rasterize with the
-OS fallback font) and fails when the glyphs need more than `.max_pages` pages. Docs: `docs/text.md#baked-glyph-atlases`,
+OS fallback font); `.strict = true` or `.strict_locales = .{ "en", "ja" }` in the `.glyphs` settings makes that an error
+(the bake exits non-zero), so make shipped locales strict and keep pseudo and dev locales lenient. It fails when the glyphs need more than `.max_pages` pages. Docs: `docs/text.md#baked-glyph-atlases`,
 `docs/assets.md#glyph-atlases`.

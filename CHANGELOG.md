@@ -7,6 +7,11 @@
   `src/golden.zig` into `tools/combat-bench/src/warm_ceilings.zon`; same values (900 relay, 1500 siege FreeType/HarfBuzz),
   and a failing check prints the value, the ceiling and that file.
 
+### Strict glyph bake (GKIT-50)
+- `ui-glyph-bake --strict` turns the uncovered-character warning into an `error:` with the same text and a non-zero exit
+  (no atlas for that locale). Asset bake: `.glyphs = .{ ..., .strict = true }` for every locale, or
+  `.strict_locales = .{ "en", "ja" }` for the listed ones (an unknown code is an error); part of each atlas's cache key.
+
 ### Capture by build profile (GKIT-52)
 - Host build option `-Dcapture` (`HostOptions.capture`): `--gk-capture`, `--gk-record`, the live `record` command and the
   `media_start` / `media_stop` steps are compiled in Debug only by default, like `-Dprofiler`; `addGame`'s dev profile has

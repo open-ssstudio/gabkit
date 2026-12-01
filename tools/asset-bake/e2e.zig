@@ -329,6 +329,30 @@ fn glyphCases(c: Ctx, total: u32) !void {
     try expect(std.mem.eql(u8, en_settled, try c.read("out/glyphs-en.gkpack")), "the same font bytes bake the same en pack", .{});
     const resettled = try c.bake("out", &.{});
     try expect(resettled.code == 0 and has(resettled.out, "up to date"), "glyph atlases settle again once the font exists", .{});
+
+    // `.strict` / `.strict_locales`: the fixture's ja strings need characters the font lacks, so ja warns by default (above) and an
+    // atlas made strict fails the bake with the same text as an error. The setting is part of the atlas key.
+    const sidecar_head = ".{ .verify = false, .palette = \"../palette.json\", .glyphs = .{ .loc = \"loc/ui.loc\", .page_size = 512, ";
+    try c.write("src/ui/menu.ui.import.zon", sidecar_head ++ ".strict_locales = .{ \"en\", \"vi-VN\" } } }\n");
+    const lenient_ja = try c.bake("out", &.{"--verbose"});
+    try expect(lenient_ja.code == 0, "strict en and vi-VN with a lenient ja bake exit {d}", .{lenient_ja.code});
+    try expect(has(lenient_ja.out, "  baked  ui/menu.ui#glyphs/en (glyph_atlas)") and has(lenient_ja.out, "  baked  ui/menu.ui#glyphs/vi-VN (glyph_atlas)"), "making an atlas strict rebakes it", .{});
+    try expect(!has(lenient_ja.out, "  baked  ui/menu.ui#glyphs/ja (glyph_atlas)"), "the lenient ja atlas stays cached", .{});
+    try c.write("src/ui/menu.ui.import.zon", sidecar_head ++ ".strict_locales = .{ \"ja\" } } }\n");
+    const strict_ja = try c.bake("out-strict", &.{"--verbose"});
+    try expect(strict_ja.code != 0, "a strict ja atlas fails the bake", .{});
+    try expect(has(strict_ja.err, "ui/menu.ui#glyphs/ja: error: ") and has(strict_ja.err, "characters no font of style"), "the strict failure is the uncovered-character diagnostic as an error", .{});
+    try expect(!has(strict_ja.err, "glyphs/en: error") and !has(strict_ja.err, "glyphs/vi-VN: error"), "only the strict locale fails", .{});
+    try c.write("src/ui/menu.ui.import.zon", sidecar_head ++ ".strict = true } }\n");
+    const strict_all = try c.bake("out-strict", &.{});
+    try expect(strict_all.code != 0 and has(strict_all.err, "ui/menu.ui#glyphs/ja: error: "), "`.strict = true` fails on ja too", .{});
+    try c.write("src/ui/menu.ui.import.zon", sidecar_head ++ ".strict_locales = .{ \"xx\" } } }\n");
+    const typo = try c.bake("out-strict", &.{});
+    try expect(typo.code != 0 and has(typo.err, "`.glyphs.strict_locales` names 'xx'"), "a strict locale the bundle does not bake is an error", .{});
+    try c.write("src/ui/menu.ui.import.zon", ".{ .verify = false, .palette = \"../palette.json\", .glyphs = .{ .loc = \"loc/ui.loc\", .page_size = 512 } }\n");
+    const lenient = try c.bake("out", &.{});
+    try expect(lenient.code == 0, "the lenient sidecar bakes again, exit {d}", .{lenient.code});
+    std.debug.print("glyph atlases: strict locales fail on an uncovered character and rebake when made strict\n\n", .{});
     std.debug.print("glyph atlases: one pack per locale, a ja edit rebakes only ja, fresh bake identical, a probed font rebakes\n\n", .{});
 }
 

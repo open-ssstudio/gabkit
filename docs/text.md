@@ -196,20 +196,22 @@ A locale's glyphs can be rasterized at bake time instead of on device. `ui-glyph
 of a locale catalog (`GKLC`) and every UI literal with each SDF style identity of a baked bundle (`.uib` plus its font
 catalog), adds digits, the locale's number symbols, `+ - − . , % ×` and `glyphs.zon` `.extra` for strings with
 arguments, and writes one `<code>.gkga` per locale ([format](formats/glyph-atlas.md)). Bitmap styles are not baked in
-v1 (a note). A character no font of a style covers is a warning only: it is left out and rasterizes at runtime with the
-OS fallback font. More pages than `--max-pages`, or a glyph larger than a page, is an error.
+v1 (a note). A character no font of a style covers is a warning by default: it is left out and rasterizes at runtime with
+the OS fallback font. With `--strict` it is an error instead (same text, `error:`; the locale writes no atlas and the
+tool exits 1), so a release build can fail on a status code rather than on stderr text. More pages than `--max-pages`, or a glyph larger than a page, is an error.
 
 ```
 ui-glyph-bake --uib F.uib --font-root DIR (--loc DIR | --locale-blob CODE=FILE...) -o OUT
               [--fonts F.uib.fonts.zon] [--rich-names N.zon] [--config glyphs.zon] [--page-size 1024]
-              [--max-pages 16] [--report FILE] [--depfile FILE]
+              [--max-pages 16] [--report FILE] [--depfile FILE] [--strict]
 ```
 
 The report lists glyphs per face, pages, fill and bytes per locale. A font name the font root lacks resolves against the
 bundled fonts, with a warning. The depfile lists every file read, one absolute path per line; a probed font path that
 was absent is listed as `?PATH`, so creating that font later rebakes. `glyphs.zon` is `.{ .extra = "KMBT", .tables = .{ .{ .table = "Chat", .styles = .{"body"} } } }`:
 `.tables` narrows the styles a table's strings are laid out with (all SDF styles otherwise). The asset bake runs the tool
-per locale when a `.ui` folder sets `.glyphs` ([assets.md](assets.md#glyph-atlases)).
+per locale when a `.ui` folder sets `.glyphs` ([assets.md](assets.md#glyph-atlases)), with `--strict` for the locales its
+`.strict` / `.strict_locales` name.
 
 At runtime, `engine.loadGlyphAtlas(bytes)` registers the atlas as a reserved set (D90): its pages get atlas page ids
 after the dynamic pages, are uploaded whole on the first `takeUploads` after the load, are never evicted and do not count
