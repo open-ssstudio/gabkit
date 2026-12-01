@@ -13,8 +13,12 @@
 //!   rules, a different but equally valid fight). Timed for its cost; proven deterministic and layout independent.
 //!
 //! Hot searches over every enemy use `col()` loops in the column layout and `rows()` in the row layout (`col()` needs
-//! columns); per-entity updates use `rows()`. An enemy is passed around as its `Row` (a pointer per field), which stays
-//! valid until enemies are removed at the end of the tick.
+//! columns); per-entity updates use `rows()`. With `.sweep = .dense` (Table enemies only) they use the Table's dense
+//! view instead, with no per-row alive or version checks: the searches in its nested form (`denseOf(...).nextRun()`,
+//! then a counted loop over the run with `row(i)`), the update with `dense().next()`. Nothing adds or removes an enemy
+//! until the cleanup, which is what the view needs. Cleanup removes through the iterator (`removeCurrent`): the dense
+//! view's in the dense forms, `rowsOf`'s otherwise. An enemy is passed around as its `Row` (a pointer per field), which
+//! stays valid until enemies are removed at the end of the tick.
 const std = @import("std");
 const gabkit = @import("gabkit");
 const world = gabkit.world;
@@ -37,15 +41,23 @@ const distanceSq = rules.distanceSq;
 
 pub const EnemyStore = enum { list, table };
 
+/// How enemy searches walk a Table: its checked iterators (`col()` in columns, `rows()` in rows) or its dense view.
+pub const Sweep = enum { iterator, dense };
+
 pub const Options = struct {
     layout: world.Layout = .columns,
     enemies: EnemyStore = .list,
+    sweep: Sweep = .iterator,
 };
 
 pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
     const container: world.Options = .{ .layout = opts.layout, .warn = false };
     const table = opts.enemies == .table;
+    const dense = opts.sweep == .dense;
+    if (dense and !table) @compileError("the dense view is a Table's");
     const columns = opts.layout == .columns;
+    // Enemy searches over `col()` slices: the column layout unless the dense view replaces them.
+    const enemy_cols = columns and !dense;
     const Enemies = if (table) world.TableOf(Enemy, caps.enemies, container) else world.ListOf(Enemy, caps.enemies, container);
     const Shots = world.ListOf(Shot, caps.shots, container);
     const Effects = world.ListOf(Effect, caps.effects, container);
@@ -136,7 +148,8 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
         }
 
         fn advanceEnemies(self: *Self) void {
-            var it = self.enemies.rows();
+            // Launching shots adds no enemy, so the dense view holds.
+            var it = if (dense) self.enemies.dense() else self.enemies.rows();
             while (it.next()) |e| {
                 if (e.hp.* == 0) continue;
                 e.age.* +%= 1;
@@ -210,7 +223,7 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
 
         fn chooseTarget(self: *Self, kind: ShotKind) ?Foe {
             var best_score: f32 = std.math.floatMax(f32);
-            if (columns) {
+            if (enemy_cols) {
                 const e = &self.enemies;
                 var best: ?usize = null;
                 for (e.col(.hp), e.col(.pos), e.col(.chilled), e.col(.charged), 0..) |hp, pos, chilled, charged, i| {
@@ -221,6 +234,20 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
                         best_score = score;
                     }
                 }
+                return if (best) |i| self.foeAt(i) else null;
+            }
+            if (dense) {
+                var best: ?u32 = null;
+                var d = self.enemies.denseOf(.{ .hp, .pos, .chilled, .charged });
+                while (d.nextRun()) |run| for (run.start..run.end) |i| {
+                    const foe = d.row(i);
+                    if (foe.hp.* == 0) continue;
+                    const score = rules.targetScore(kind, foe.pos.*, foe.chilled.*, foe.charged.*);
+                    if (best == null or score < best_score) {
+                        best = @intCast(i);
+                        best_score = score;
+                    }
+                };
                 return if (best) |i| self.foeAt(i) else null;
             }
             var best: ?Foe = null;
@@ -237,7 +264,7 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
         }
 
         fn collideWithEnemy(self: *Self, pos: Vec, ignore_enemy: ?u32) ?Foe {
-            if (columns) {
+            if (enemy_cols) {
                 const e = &self.enemies;
                 for (e.col(.hp), e.col(.serial), e.col(.kind), e.col(.pos), 0..) |hp, serial, kind, at, i| {
                     if (hp == 0) continue;
@@ -247,6 +274,19 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
                     const r = rules.reach(kind);
                     if (distanceSq(pos, at) <= r * r) return self.foeAt(i);
                 }
+                return null;
+            }
+            if (dense) {
+                var d = self.enemies.denseOf(.{ .hp, .serial, .kind, .pos });
+                while (d.nextRun()) |run| for (run.start..run.end) |i| {
+                    const foe = d.row(i);
+                    if (foe.hp.* == 0) continue;
+                    if (ignore_enemy) |ignored| {
+                        if (foe.serial.* == ignored) continue;
+                    }
+                    const r = rules.reach(foe.kind.*);
+                    if (distanceSq(pos, foe.pos.*) <= r * r) return self.foeAt(@intCast(i));
+                };
                 return null;
             }
             var it = self.enemies.rows();
@@ -300,7 +340,7 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
         /// The nearest enemy to `cursor` within `chain_range`, not `source` and not charged.
         fn chainTarget(self: *Self, source: Foe, cursor: Vec) ?Foe {
             var best_score: f32 = rules.chain_range;
-            if (columns) {
+            if (enemy_cols) {
                 const e = &self.enemies;
                 const hps = e.col(.hp);
                 var next: ?usize = null;
@@ -312,6 +352,20 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
                         next = i;
                     }
                 }
+                return if (next) |i| self.foeAt(i) else null;
+            }
+            if (dense) {
+                var next: ?u32 = null;
+                var d = self.enemies.denseOf(.{ .hp, .charged, .pos });
+                while (d.nextRun()) |run| for (run.start..run.end) |i| {
+                    const foe = d.row(i);
+                    if (foe.hp == source.hp or foe.hp.* == 0 or foe.charged.* != 0) continue;
+                    const d2 = distanceSq(cursor, foe.pos.*);
+                    if (d2 < best_score) {
+                        best_score = d2;
+                        next = @intCast(i);
+                    }
+                };
                 return if (next) |i| self.foeAt(i) else null;
             }
             var next: ?Foe = null;
@@ -347,7 +401,7 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
         /// The nearest enemy to `origin` within `shard_range`, not the source and not already picked.
         fn shardTarget(self: *Self, source_serial: u32, selected: [2]?u32, origin: Vec) ?Foe {
             var best: f32 = rules.shard_range;
-            if (columns) {
+            if (enemy_cols) {
                 const e = &self.enemies;
                 var target: ?usize = null;
                 for (e.col(.serial), e.col(.hp), e.col(.pos), 0..) |serial, hp, pos, i| {
@@ -359,6 +413,21 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
                         target = i;
                     }
                 }
+                return if (target) |i| self.foeAt(i) else null;
+            }
+            if (dense) {
+                var target: ?u32 = null;
+                var d = self.enemies.denseOf(.{ .serial, .hp, .pos });
+                while (d.nextRun()) |run| for (run.start..run.end) |i| {
+                    const foe = d.row(i);
+                    if (foe.serial.* == source_serial or foe.hp.* == 0) continue;
+                    if (selected[0] == foe.serial.* or selected[1] == foe.serial.*) continue;
+                    const d2 = distanceSq(origin, foe.pos.*);
+                    if (d2 < best) {
+                        best = d2;
+                        target = @intCast(i);
+                    }
+                };
                 return if (target) |i| self.foeAt(i) else null;
             }
             var target: ?Foe = null;
@@ -414,7 +483,7 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
 
         fn outwardTarget(self: *Self, direction: Vec) ?Foe {
             var best_score: f32 = -std.math.floatMax(f32);
-            if (columns) {
+            if (enemy_cols) {
                 const e = &self.enemies;
                 var best: ?usize = null;
                 for (e.col(.hp), e.col(.pos), 0..) |hp, pos, i| {
@@ -425,6 +494,20 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
                         best_score = score;
                     }
                 }
+                return if (best) |i| self.foeAt(i) else null;
+            }
+            if (dense) {
+                var best: ?u32 = null;
+                var d = self.enemies.denseOf(.{ .hp, .pos });
+                while (d.nextRun()) |run| for (run.start..run.end) |i| {
+                    const foe = d.row(i);
+                    if (foe.hp.* == 0) continue;
+                    const score = rules.outwardScore(foe.pos.*, direction) orelse continue;
+                    if (best == null or score > best_score) {
+                        best = @intCast(i);
+                        best_score = score;
+                    }
+                };
                 return if (best) |i| self.foeAt(i) else null;
             }
             var best: ?Foe = null;
@@ -491,18 +574,10 @@ pub fn WorldSiegeOf(comptime caps: rules.Caps, comptime opts: Options) type {
         }
 
         fn removeDefeatedEnemies(self: *Self) void {
-            if (table) {
-                // A Table iterator yields no id, so removal walks the slots and asks each for its id.
-                var i: u32 = 0;
-                while (i < self.enemies.len) : (i += 1) {
-                    const id = self.enemies.idAt(i) orelse continue;
-                    if (self.enemies.get(id).?.hp.* == 0) _ = self.enemies.remove(id);
-                }
-            } else {
-                var it = self.enemies.rowsOf(.{.hp});
-                while (it.next()) |foe| {
-                    if (foe.hp.* == 0) it.removeCurrent();
-                }
+            // Removing the current row is the one removal the dense view allows.
+            var it = if (dense) self.enemies.denseOf(.{.hp}) else self.enemies.rowsOf(.{.hp});
+            while (it.next()) |foe| {
+                if (foe.hp.* == 0) it.removeCurrent();
             }
         }
 

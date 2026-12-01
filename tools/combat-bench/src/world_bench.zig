@@ -25,13 +25,15 @@ fn capsFor(comptime enemies: usize) rules.Caps {
 
 fn Variants(comptime caps: rules.Caps) type {
     return struct {
-        const names = [_][]const u8{ "arrays", "List columns", "List rows", "Table columns", "Table rows" };
+        const names = [_][]const u8{ "arrays", "List columns", "List rows", "Table columns", "Table rows", "Table dense col", "Table dense rows" };
         const types = .{
             rules.SiegeOf(caps),
             ws.WorldSiegeOf(caps, .{ .layout = .columns, .enemies = .list }),
             ws.WorldSiegeOf(caps, .{ .layout = .rows, .enemies = .list }),
             ws.WorldSiegeOf(caps, .{ .layout = .columns, .enemies = .table }),
             ws.WorldSiegeOf(caps, .{ .layout = .rows, .enemies = .table }),
+            ws.WorldSiegeOf(caps, .{ .layout = .columns, .enemies = .table, .sweep = .dense }),
+            ws.WorldSiegeOf(caps, .{ .layout = .rows, .enemies = .table, .sweep = .dense }),
         };
     };
 }
@@ -179,11 +181,11 @@ fn runScale(comptime enemies: usize, gpa: std.mem.Allocator, counter: *const cou
     std.debug.print("\n{d} enemies (shots {d}, effects {d}, core x{d}), {d} ticks, {d} passes, {s}\n", .{
         caps.enemies, caps.shots, caps.effects, caps.scale, options.ticks, options.passes, @tagName(builtin.mode),
     });
-    std.debug.print("  {s:<14} {s:>12} {s:>12} {s:>9} {s:>8} {s:>9}  {s}\n", .{ "variant", "median us", "p95 us", "ns/ent", "vs arr", "allocs/t", "battle" });
+    std.debug.print("  {s:<16} {s:>12} {s:>12} {s:>9} {s:>8} {s:>9}  {s}\n", .{ "variant", "median us", "p95 us", "ns/ent", "vs arr", "allocs/t", "battle" });
     const base: f64 = @floatFromInt(results[0].median);
     for (V.names, results) |name, r| {
         const same = r.digest == results[0].digest;
-        std.debug.print("  {s:<14} {d:>12.1} {d:>12.1} {d:>9.2} {d:>7.2}x {d:>9.3}  {s} kills {d}, launched {d}, reflects {d}, dropped {d}, core {d}, peak shots {d}, mean shots {d:.0}\n", .{
+        std.debug.print("  {s:<16} {d:>12.1} {d:>12.1} {d:>9.2} {d:>7.2}x {d:>9.3}  {s} kills {d}, launched {d}, reflects {d}, dropped {d}, core {d}, peak shots {d}, mean shots {d:.0}\n", .{
             name,
             @as(f64, @floatFromInt(r.median)) / 1000,
             @as(f64, @floatFromInt(r.p95)) / 1000,
@@ -212,7 +214,8 @@ fn runScale(comptime enemies: usize, gpa: std.mem.Allocator, counter: *const cou
     }
     // The List forms must replay the arrays exactly; a mismatch is a defect, not noise.
     if (results[1].digest != results[0].digest or results[2].digest != results[0].digest) return error.ListDiverged;
-    if (results[3].digest != results[4].digest) return error.TableLayoutsDiverged;
+    // Every Table form walks the live enemies in slot order, so all four fight the same battle.
+    for (results[4..7]) |r| if (r.digest != results[3].digest) return error.TableFormsDiverged;
     for (results) |r| if (r.alloc_calls != 0) return error.Allocated;
 }
 
