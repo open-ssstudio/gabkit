@@ -2702,6 +2702,7 @@ A drained ring's storage is reused for the next registration.
 | `command_buffers`, `submits`, `violations` | from `gpu.gpu_counters`; violations are always 0 in a correct game |
 | `scopes` | up to 24 named main-thread scopes with total time, call count, declared items and hardware counter sums |
 | `hw` | the frame thread's [hardware counter](#hardware-counters) deltas (`valid` false when unavailable) |
+| `stages` | per [render stage](#hardware-counters) (`profiler.Stage`, 12 fixed scopes): calls and hardware counter sums of the frame (`calls` 0 when the stage was not counted) |
 | `allocs`, `alloc_bytes`, `frees`, `free_bytes` | successful operations and requested byte deltas through the counting allocator |
 | `alloc_violation` | a frame after the first completed frame made a counted allocation |
 | `zones_dropped` | lost recorder entries or overflowed lane, name or nesting capacity |
@@ -2859,6 +2860,24 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   scopes), summed in `ScopeTime.hw`. `var s = profiler.scope("ai"); s.items(units.len); defer s.end();` declares the
   items processed (`items` totals every call; the per-item ratios `llc_miss_per_item` and `l1d_miss_per_item` that `gk-ctl profile top` reports divide by the items of the counted calls only, `ScopeTime.hw_items`). `zone` and worker-thread
   scopes carry time only.
+- **Render stages.** The drawer and the 3D renderer count their own stages with `host.profiler.stage(.@"scene3d.vat")`
+  (a `StageScope`: `defer s.end()`), so a render-stage cost is measured with the profiler instead of a hand patch. The
+  twelve stages are `drawer.prepare`, `drawer.staging`, `drawer.encode`, `drawer.submit`, `scene3d.add` (one `addScene`),
+  `scene3d.vat` (VAT instance records), `scene3d.sort` (sorting a list of 256 or more items), `scene3d.shadow_cascade` and
+  `scene3d.shadow_local` (the shadow views' caster lists), `scene3d.encode_shadow`, `scene3d.encode_colour` and
+  `scene3d.encode_ao` (the encoded passes); stages nest, so `drawer.prepare` includes the `scene3d.*` CPU stages. They are
+  hardware-only: no timeline zone, no `ScopeTime` slot, so they never use the 24 scope names. Cost: with `-Dprofiler` off
+  a stage is an empty struct and compiles to nothing; with the profiler on and the counters unavailable, off
+  or on a thread other than the frame thread it is one branch at the begin (a status test) and one at the end; with
+  counters on it is two counter reads per counted stage (a scene with shadows, AO and a few hundred lights reads them
+  about 25 times a frame, up to the scope depth of 64). The results are `FrameStats.stages`, the `"stage_hw"` object of
+  `gk-ctl profile` frames (`{"NAME":{"calls":N,"hw":[cycles,instructions,...]}}`, `null` for an event not counted
+  completely; absent when no stage was counted), the metric `stage:NAME` (the instructions of the stage in the frame,
+  for budgets and `gk-ctl expect`; unavailable rather than 0) and the stage records of `.gkprof` v5, which
+  `gk-prof summary` and `gk-prof diff` print as `scope_hw` with per-stage instruction and cycle medians
+  ([gkprof.md](formats/gkprof.md)). `zig build crowd-demo -Dprofiler=true -- --night --ao --bench --units 20000` prints
+  each stage's median instructions and an own perf counter's total for the render; `--no-hw` turns the host counters
+  off so the cost of counting can be measured.
 - **Cache topology and memory regions.** The host reads cpu0's cache sizes from
   `/sys/devices/system/cpu/cpu0/cache/index*` once (`profiler.caches.get()`; on a hybrid CPU these are the P-core's, and
   L2 and L3 sizes are per cluster or shared). `profiler.memoryRegion("units", bytes)` registers a named size from the frame
