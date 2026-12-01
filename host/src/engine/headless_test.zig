@@ -874,3 +874,10 @@ test "engine headless: tune by type leaves a field the game registered by hand a
 }
 
 const gk_world_path = @import("gk_world").path;
+
+test "a build without development control refuses snapshot load and allows save" {
+    try std.testing.expect(@import("world_agent.zig").snapshotOpAllowed(true, "load"));
+    try std.testing.expect(@import("world_agent.zig").snapshotOpAllowed(true, "save"));
+    try std.testing.expect(@import("world_agent.zig").snapshotOpAllowed(false, "save"));
+    try std.testing.expect(!@import("world_agent.zig").snapshotOpAllowed(false, "load"));
+}

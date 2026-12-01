@@ -76,7 +76,7 @@ const spec_list: Spec = .{
     .example = "{\"path\":\"units\",\"offset\":20}",
 };
 const spec_snapshot: Spec = .{
-    .description = "Save the World, tick count and seed to a file under the capture directory (world/NAME.gkw), or load one back. Load is all or nothing; plugin state is not in the image.",
+    .description = "Save the World, tick count and seed to a file under the capture directory (world/NAME.gkw), or load one back (development builds only). Load is all or nothing; plugin state is not in the image.",
     .args = &.{
         .{ .name = "op", .type = "string", .required = true, .doc = "save or load." },
         .{ .name = "name", .type = "string", .required = true, .doc = "Letters, digits, - _ and . only." },
@@ -211,6 +211,11 @@ fn valueText(v: std.json.Value, buf: []u8) ?[]const u8 {
         else => return null,
     }
     return w.buffered();
+}
+
+/// `load` replaces the World, so it is a write like `set`: without development control (`-Dagent-control`) only `save` runs.
+pub fn snapshotOpAllowed(dev_control: bool, op: []const u8) bool {
+    return dev_control or std.mem.eql(u8, op, "save");
 }
 
 const held_text = "the game is held on a failed hook, and a write would change the World that failed tick left half done";
@@ -374,6 +379,7 @@ pub fn Actions(comptime Loop: type) type {
             const loop = loopOf(userdata);
             const save = std.mem.eql(u8, req.op, "save");
             if (!save and !std.mem.eql(u8, req.op, "load")) return refuse(w, "invalid_arg", "op must be save or load", "Send {\"op\":\"save\",\"name\":\"before-boss\"}.");
+            if (!snapshotOpAllowed(host.agent.control.enabled, req.op)) return refuse(w, "wrong_state", "snapshot load replaces the World, and this build has no development control (-Dagent-control): only save is available", "Use a development build to load a snapshot.");
             if (!validName(req.name)) return refuse(w, "invalid_arg", "the snapshot name must be letters, digits, - _ and . (at most 96 bytes)", "Use a short name such as before-boss.");
             const hc = loop.app.host orelse return refuse(w, "unsupported", "this run has no host context to name a snapshot directory", "Run the game under the host.");
             var dir_buf: [512]u8 = undefined;
