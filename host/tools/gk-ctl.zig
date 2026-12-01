@@ -748,7 +748,7 @@ fn pushTo(arena: std.mem.Allocator, io: Io, target: Target, name: []const u8, by
     try jsonString(w, name);
     try w.print(",\"size\":{d}}}\n", .{bytes.len});
     try w.flush();
-    var got = try readReply(arena, &reader, timeout_s);
+    var got = try readReply(arena, &reader.interface, timeout_s);
     var parsed = got.reply orelse return badReply();
     if (!parsed.ok) return finish(io, got.line, parsed, null, arena);
 
@@ -761,14 +761,14 @@ fn pushTo(arena: std.mem.Allocator, io: Io, target: Target, name: []const u8, by
         _ = encoder.encode(text, piece);
         try w.print("{{\"id\":{d},\"cmd\":\"push\",\"action\":\"chunk\",\"offset\":{d},\"data\":\"{s}\"}}\n", .{ id, offset, text });
         try w.flush();
-        got = try readReply(arena, &reader, timeout_s);
+        got = try readReply(arena, &reader.interface, timeout_s);
         parsed = got.reply orelse return badReply();
         if (!parsed.ok) return finish(io, got.line, parsed, null, arena);
         offset += piece.len;
     }
     try w.print("{{\"id\":{d},\"cmd\":\"push\",\"action\":\"end\",\"hash\":\"{x:0>16}\"}}\n", .{ id, std.hash.XxHash3.hash(0, bytes) });
     try w.flush();
-    got = try readReply(arena, &reader, timeout_s);
+    got = try readReply(arena, &reader.interface, timeout_s);
     parsed = got.reply orelse return badReply();
     return finish(io, got.line, parsed, null, arena);
 }
@@ -806,7 +806,7 @@ fn exchange(arena: std.mem.Allocator, io: Io, target: Target, request: []const u
     setTimeouts(stream, timeout_s);
     var wbuf: [1024]u8 = undefined;
     var writer = stream.writer(io, &wbuf);
-    const rbuf = try arena.alloc(u8, 4 * 1024 * 1024);
+    const rbuf = try arena.alloc(u8, 64 * 1024);
     var reader = stream.reader(io, rbuf);
 
     // The first message of a connection carries the token, later ones need not.
@@ -814,7 +814,7 @@ fn exchange(arena: std.mem.Allocator, io: Io, target: Target, request: []const u
     if (wait.frames != 0 or wait.seconds != 0) {
         try writer.interface.print("{{\"id\":0,\"token\":\"{s}\",\"cmd\":\"hello\"}}\n", .{target.token});
         try writer.interface.flush();
-        const hello = try readReply(arena, &reader, timeout_s);
+        const hello = try readReply(arena, &reader.interface, timeout_s);
         if (hello.reply) |h| {
             if (!h.ok) return finish(io, hello.line, h, null, arena);
             const hz: f64 = @floatFromInt(@max(h.hz orelse 60, 1));
@@ -830,7 +830,7 @@ fn exchange(arena: std.mem.Allocator, io: Io, target: Target, request: []const u
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
 
-    const got = try readReply(arena, &reader, seconds);
+    const got = try readReply(arena, &reader.interface, seconds);
     const parsed = got.reply orelse return badReply();
     return finish(io, got.line, parsed, save_to, arena);
 }
@@ -850,15 +850,49 @@ fn badReply() u8 {
     return 2;
 }
 
-fn readReply(arena: std.mem.Allocator, reader: *Io.net.Stream.Reader, waited_s: u32) !struct { line: []const u8, reply: ?Reply } {
-    const line = (reader.interface.takeDelimiter('\n') catch |failure| switch (failure) {
+/// The longest reply line read: the base64 of the host's largest returned shot (64 MiB of PNG) plus its envelope. A line
+/// grows in the arena as it arrives, so only a shot ever takes more than the read buffer.
+const max_reply = 96 * 1024 * 1024;
+
+fn readReply(arena: std.mem.Allocator, reader: *Io.Reader, waited_s: u32) !struct { line: []const u8, reply: ?Reply } {
+    var text: Io.Writer.Allocating = .init(arena);
+    _ = reader.streamDelimiterLimit(&text.writer, '\n', .limited(max_reply)) catch |failure| switch (failure) {
         error.ReadFailed => {
             std.debug.print("gk-ctl: no reply within {d} s (raise --timeout)\n", .{waited_s});
             return error.NoReply;
         },
-        else => return failure,
-    }) orelse return error.EndOfStream;
+        error.StreamTooLong => {
+            std.debug.print("gk-ctl: the reply is longer than {d} bytes\n", .{max_reply});
+            return failure;
+        },
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    const line = text.written();
+    // The delimiter is next, unless the game closed the connection first.
+    _ = reader.takeByte() catch |failure| switch (failure) {
+        error.EndOfStream => if (line.len == 0) return error.EndOfStream,
+        error.ReadFailed => {
+            std.debug.print("gk-ctl: no reply within {d} s (raise --timeout)\n", .{waited_s});
+            return error.NoReply;
+        },
+    };
     return .{ .line = line, .reply = std.json.parseFromSliceLeaky(Reply, arena, line, .{ .ignore_unknown_fields = true }) catch null };
+}
+
+test "a reply line of a 4K shot (tens of MiB) is read whole, the next one after it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const shot = try allocator.alloc(u8, 24 * 1024 * 1024);
+    @memset(shot, 'A');
+    const wire_text = try std.fmt.allocPrint(allocator, "{{\"id\":1,\"ok\":true,\"png_base64\":\"{s}\"}}\n{{\"ok\":false}}\n", .{shot});
+    var source: Io.Reader = .fixed(wire_text);
+    const first = try readReply(allocator, &source, 1);
+    try std.testing.expectEqual(shot.len, first.reply.?.png_base64.?.len);
+    try std.testing.expect(first.reply.?.ok);
+    const second = try readReply(allocator, &source, 1);
+    try std.testing.expect(!second.reply.?.ok);
+    try std.testing.expectError(error.EndOfStream, readReply(allocator, &source, 1));
 }
 
 /// Prints the reply (or saves its shot) and gives the exit code; a token the game refuses is an error to the caller.
