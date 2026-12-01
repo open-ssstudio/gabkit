@@ -1,5 +1,8 @@
 //! Committed outcomes of the two replays. `zig build check` fails when any of them moves; a legitimate change (a rules
-//! or art change, a different draw-list shape) edits this file in the same commit and says why.
+//! or art change, a different draw-list shape) edits this file in the same commit and says why. The warm-up allocation
+//! ceilings are the exception: they live in `warm_ceilings.zon`.
+const ceilings = @import("warm_ceilings.zon");
+
 pub const Relay = struct {
     frames: usize,
     hp: u16,
@@ -12,8 +15,8 @@ pub const Relay = struct {
     /// Committed ceilings for the peak over the replay (a little above today's peak).
     max_vertices: usize,
     max_draws: usize,
-    /// Ceilings for what the warm-up pass allocates: Zig allocator calls and bytes, and FreeType/HarfBuzz calls. The
-    /// gate pass allocates nothing, so a leak or growth that never settles shows here.
+    /// Ceilings for what the warm-up pass allocates: Zig allocator calls and bytes, and FreeType/HarfBuzz calls (from
+    /// `warm_ceilings.zon`). The gate pass allocates nothing, so a leak or growth that never settles shows here.
     max_warm_calls: usize,
     max_warm_bytes: usize,
     max_warm_native: usize,
@@ -39,8 +42,8 @@ pub const Siege = struct {
     draw_hash: u64,
     max_vertices: usize,
     max_draws: usize,
-    /// Ceilings for what the warm-up pass allocates: Zig allocator calls and bytes, and FreeType/HarfBuzz calls. The
-    /// gate pass allocates nothing, so a leak or growth that never settles shows here.
+    /// Ceilings for what the warm-up pass allocates: Zig allocator calls and bytes, and FreeType/HarfBuzz calls (from
+    /// `warm_ceilings.zon`). The gate pass allocates nothing, so a leak or growth that never settles shows here.
     max_warm_calls: usize,
     max_warm_bytes: usize,
     max_warm_native: usize,
@@ -54,9 +57,9 @@ pub const relay: Relay = .{
     .draw_hash = 0x6d033b763af6247e,
     .max_vertices = 2700,
     .max_draws = 64,
-    .max_warm_calls = 120,
-    .max_warm_bytes = 6_500_000,
-    .max_warm_native = 900,
+    .max_warm_calls = ceilings.relay.calls,
+    .max_warm_bytes = ceilings.relay.bytes,
+    .max_warm_native = ceilings.relay.native,
 };
 
 pub const siege: Siege = .{
@@ -79,9 +82,9 @@ pub const siege: Siege = .{
     .draw_hash = 0x479ceb2b01971e20,
     .max_vertices = 8700,
     .max_draws = 100,
-    .max_warm_calls = 220,
-    .max_warm_bytes = 9_000_000,
-    .max_warm_native = 1500,
+    .max_warm_calls = ceilings.siege.calls,
+    .max_warm_bytes = ceilings.siege.bytes,
+    .max_warm_native = ceilings.siege.native,
 };
 
 /// The same siege replay drawn with sprite materials (`Rig.useMaterials`: chill and flash on the default path, an additive

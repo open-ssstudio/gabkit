@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Combat bench ceilings (GKIT-52)
+- The combat bench's warm-up allocation ceilings (Zig calls, bytes, FreeType/HarfBuzz calls, per replay) moved from
+  `src/golden.zig` into `tools/combat-bench/src/warm_ceilings.zon`; same values (900 relay, 1500 siege FreeType/HarfBuzz),
+  and a failing check prints the value, the ceiling and that file.
+
 ### Capture by build profile (GKIT-52)
 - Host build option `-Dcapture` (`HostOptions.capture`): `--gk-capture`, `--gk-record`, the live `record` command and the
   `media_start` / `media_stop` steps are compiled in Debug only by default, like `-Dprofiler`; `addGame`'s dev profile has
