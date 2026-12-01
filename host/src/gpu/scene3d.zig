@@ -4484,6 +4484,10 @@ pub const State = struct {
         var vat_mesh: *const MeshRec = undefined;
         var vat_mesh_slot: u32 = 0;
         var vat_slot: u32 = 0;
+        // The view's group of each of the run's first primitives, found on their first sight: the same groups, in the same
+        // order, without a lookup per caster and primitive.
+        var vat_groups: [16]u32 = undefined;
+        var vat_groups_known: u16 = 0;
         for (scene.vat_instances, s.sh_vat.items, 0..) |*inst, *b, n| {
             if (!b.ok or occluders_only) continue;
             if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
@@ -4495,11 +4499,20 @@ pub const State = struct {
                 vat_mesh = s.meshRec(vat.mesh).?;
                 vat_mesh_slot = @intCast(s.slotOf(vat.mesh).?);
                 vat_slot = @intCast(s.vatSlotOf(inst.vat).?);
+                vat_groups_known = 0;
             }
             var drew = false;
             for (vat_mesh.prims, 0..) |*prim, pi| {
                 if (prim.variant >= 4 or vat.bases[prim.gk_index] == no_vat_base) continue;
-                const g = casterGroup(s, &last, .{ .kind = .vat, .mesh = vat_mesh_slot, .prim = @intCast(pi), .variant = prim.variant, .wide = false, .aux = vat_slot });
+                const known = pi < vat_groups.len and (vat_groups_known >> @intCast(pi)) & 1 != 0;
+                const g = if (known) vat_groups[pi] else blk: {
+                    const found = casterGroup(s, &last, .{ .kind = .vat, .mesh = vat_mesh_slot, .prim = @intCast(pi), .variant = prim.variant, .wide = false, .aux = vat_slot });
+                    if (pi < vat_groups.len) {
+                        vat_groups[pi] = found;
+                        vat_groups_known |= @as(u16, 1) << @intCast(pi);
+                    }
+                    break :blk found;
+                };
                 s.sh_groups.items[g].count += 1;
                 if (b.animated_record == no_base) {
                     b.animated_record = @intCast(s.records.items.len);
