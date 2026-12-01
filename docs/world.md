@@ -175,4 +175,15 @@ carries the budgets, the other sizes only report):
 The hash is a persisted value and did not change, only its speed (GKIT-41): about 5x faster in ReleaseFast, within 10
 percent of the write, about 3 GB/s. std's `XxHash3` was the cost, not the field walk: its block loads compile to a
 byte-by-byte loop in Zig 0.17.1 and run at 0.6 GB/s, so `src/world/xxh3.zig` is the same function with vector loads.
-In Debug the 10k hash went from 28 to 34 ms to 11 ms (the write takes 9 ms there).
+
+Wall clock moves with machine load; user-space instruction counts do not (GKIT-D94). Instructions per snapshot byte of
+a 10k world, median of nine runs on one pinned P-core (`perf_event_open`, instructions and cycles on the `cpu_core` PMU;
+1k and 100k agree to three digits):
+
+| Build | Hash before | Hash now | Write |
+|---|---:|---:|---:|
+| ReleaseFast | 33.12 ins/B, 22.3 M cycles | 6.89 ins/B, 4.5 M cycles | 6.38 ins/B, 3.8 M cycles |
+| Debug | 88.5 ins/B, 58.4 M cycles | 80.3 ins/B, 57.5 M cycles | 65.5 ins/B, 47.6 M cycles |
+
+Debug runs the same scalar code either way (the vector loads only help an optimised build), so its hash gains about
+10 percent; wall-clock Debug timings taken on a loaded machine are not comparable between runs.
