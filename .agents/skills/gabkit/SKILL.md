@@ -44,10 +44,14 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
 
 1. **Layering.** Rules modules import only `std` and the `gabkit` core package, never `gk_host`, SDL or a platform
    SDK, so `zig build test` runs them headless. `zig build test` proves that headless closure only.
-2. **Randomness** is `gabkit.Rng` seeded by the engine (`ctx.rng(.name)`, from `--gk-seed` or the script seed), kept
-   in the World. Never `std.Random`, OS entropy or the time.
-3. **Time.** Rules use `ctx.dt` (the fixed tick). Presentation uses `ctx.frame_dt` / `Frame.dt`. Never `SDL_GetTicksNS`
-   or a wall clock in rules; meta code that needs real time takes `now` as an argument.
+2. **Randomness, in a replay game.** A game that replays, rewinds, verifies on a server or keeps golden runs (a
+   *replay game*) draws only from `gabkit.Rng` seeded by the engine (`ctx.rng(.name)`, from `--gk-seed` or the script
+   seed), kept in the World. Never `std.Random`, OS entropy or the time. Other games may use any generator;
+   `gabkit.Rng` is still the cheap default and keeps seeded scripts and bug reports repeatable.
+3. **Time, in a replay game.** Rules use `ctx.dt` (the fixed tick). Presentation uses `ctx.frame_dt` / `Frame.dt`.
+   Never `SDL_GetTicksNS` or a wall clock in rules; meta code that needs real time takes `now` as an argument. Other
+   games may run rules on `ctx.frame_dt` too. Whether a game is a replay game is its own choice, recorded in its
+   technical doc; the engine forces neither rule and a game that ignores them pays nothing for them.
 4. **Zero allocation per tick and per frame** once warm. Allocate at load through the host's counted allocator:
    `engine.appOf(ctx).gpa` in an engine game, `ctx.gpa` with host callbacks; rules code takes an `Allocator`
    parameter. Never `page_allocator` or `process.gpa` in game logic.

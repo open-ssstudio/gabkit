@@ -380,7 +380,7 @@ pub const Ctx = struct {
     }
 };
 
-fn defaultOf(comptime T: type) T {
+pub fn defaultOf(comptime T: type) T {
     return switch (@typeInfo(T)) {
         .void => {},
         .@"struct" => .{},

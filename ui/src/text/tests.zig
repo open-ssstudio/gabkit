@@ -1224,3 +1224,183 @@ test "caret stops at the reserved bound allocate nothing on first use" {
     try t.expect(stops.len > 20);
     try t.expectEqual(before, counting.allocated_bytes);
 }
+
+const warm_paragraph = "静かな朝、窓から入る光が机の上を照らします。Tiếng Việt: 日本語の文章は、句読点と文字の間で自然に折り返されます。";
+
+fn bundledEngine(a: std.mem.Allocator, threads: ?u8) !text.Engine {
+    var engine = try text.Engine.init(a, t.io, .{ .raster_threads = threads });
+    errdefer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    return engine;
+}
+
+test "worker-thread rasterization places the same pixels and quads as the engine thread" {
+    var serial = try bundledEngine(t.allocator, 0);
+    defer serial.deinit();
+    var parallel = try bundledEngine(t.allocator, 3);
+    defer parallel.deinit();
+    const a = serial.apiEngine();
+    const b = parallel.apiEngine();
+    const style = try a.style("body");
+    const bitmap = try a.style("body-bitmap");
+    var results: [2]text.api.Layout = undefined;
+    for ([_]text.api.StyleId{ style, bitmap }) |id| {
+        results[0] = try a.layout(&.{ .style = id, .text = warm_paragraph, .lang = "ja", .max_width = 390 });
+        results[1] = try b.layout(&.{ .style = id, .text = warm_paragraph, .lang = "ja", .max_width = 390 });
+        defer a.release(results[0].id);
+        defer b.release(results[1].id);
+        try t.expectEqual(results[0].metrics, results[1].metrics);
+        try t.expectEqualSlices(text.api.Glyph, a.glyphs(results[0].id), b.glyphs(results[1].id));
+    }
+    try t.expectEqual(serial.atlas.lookup.count(), parallel.atlas.lookup.count());
+    const serial_uploads = a.takeUploads();
+    const parallel_uploads = b.takeUploads();
+    try t.expectEqual(serial_uploads.len, parallel_uploads.len);
+    for (serial_uploads, parallel_uploads) |left, right| {
+        try t.expectEqual(left.atlas, right.atlas);
+        try t.expectEqualSlices(u8, left.pixels, right.pixels);
+    }
+    // The batch left nothing behind for the next layout.
+    try t.expectEqual(@as(usize, 0), parallel.atlas.ready.count());
+}
+
+test "prewarmSet leaves the first layout nothing to rasterize or allocate" {
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counting.allocator(), t.io, .{});
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const style = try api.style("body");
+    try t.expectEqual(@as(usize, 0), try engine.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = warm_paragraph, .lang = "ja" }));
+    try t.expect(engine.atlas.lookup.count() > 100);
+    try t.expect(api.takeUploads().len > 0);
+    const resident = engine.atlas.lookup.count();
+    const before = counting.allocated_bytes;
+    const layout = try api.layout(&.{ .style = style, .text = warm_paragraph, .lang = "ja", .max_width = 390 });
+    defer api.release(layout.id);
+    try t.expectEqual(resident, engine.atlas.lookup.count());
+    try t.expectEqual(@as(usize, 0), api.takeUploads().len);
+    try t.expect(counting.allocated_bytes - before < 64 * 1024);
+}
+
+test "prewarmPoll warms in bounded steps with and without worker threads" {
+    for ([_]?u8{ 0, 2 }) |threads| {
+        var engine = try bundledEngine(t.allocator, threads);
+        defer engine.deinit();
+        const api = engine.apiEngine();
+        const style = try api.style("body");
+        try engine.prewarmStart(.{ .glyphs = warm_paragraph, .lang = "ja" });
+        var polls: usize = 0;
+        while (try engine.prewarmPoll(8) == .running) : (polls += 1) {
+            try t.expect(polls < 10_000);
+            if (engine.warm) |job| if (job.phase == .raster and job.threaded) job.job.join();
+        }
+        try t.expect(polls > 3);
+        try t.expectEqual(text.Engine.PrewarmState.done, try engine.prewarmPoll(8));
+        try t.expect(engine.warm == null);
+        const resident = engine.atlas.lookup.count();
+        const layout = try api.layout(&.{ .style = style, .text = "静かな朝、窓から入る光が", .lang = "ja", .max_width = 390 });
+        defer api.release(layout.id);
+        try t.expectEqual(resident, engine.atlas.lookup.count());
+    }
+}
+
+test "prewarmStart rejects bad sets and deinit ends a warm whose workers are still running" {
+    var engine = try bundledEngine(t.allocator, 3);
+    defer engine.deinit();
+    try t.expectError(error.UnknownStyle, engine.prewarmStart(.{ .styles = &.{99} }));
+    try t.expectError(error.FontLoad, engine.prewarmStart(.{ .scale = 0 }));
+    const long_lang: [128]u8 = @splat('x');
+    try t.expectError(error.FontLoad, engine.prewarmStart(.{ .lang = &long_lang }));
+    try t.expect(engine.warm == null);
+    // Latin plus kana is several hundred glyphs: the workers need far longer than the polls below.
+    try engine.prewarmStart(.{ .scripts = &.{ .latin, .kana }, .glyphs = warm_paragraph, .lang = "ja" });
+    while (engine.warm.?.phase == .collect) _ = try engine.prewarmPoll(1000);
+    const job = engine.warm.?;
+    try t.expectEqual(.raster, job.phase);
+    try t.expect(job.job.spawned > 0);
+    // Leaving the test runs deinit, which cancels the warm and joins those workers.
+}
+
+test "a style whose font is missing is skipped and the warm still completes" {
+    var engine = try bundledEngine(t.allocator, 2);
+    defer engine.deinit();
+    const api = engine.apiEngine();
+    const body = try api.style("body");
+    const missing = try engine.addStyle(.{ .name = "missing", .size = 24, .fonts = &.{.{ .path = "no-such-font.ttf" }} });
+    try engine.prewarmStart(.{ .styles = &.{ missing, body }, .glyphs = warm_paragraph, .lang = "ja" });
+    var polls: usize = 0;
+    while (try engine.prewarmPoll(64) == .running) polls += 1;
+    try t.expect(engine.warm == null);
+    try t.expect(engine.atlas.lookup.count() > 40);
+    // The warm is over, so layouts batch again.
+    const batches = engine.ahead_batches;
+    const layout = try api.layout(&.{ .style = body, .text = "ぁぃぅぇぉゃゅょゎっ", .lang = "ja", .max_width = 390 });
+    defer api.release(layout.id);
+    try t.expectEqual(batches + 1, engine.ahead_batches);
+    // A set of only the missing style ends cleanly too, and an error from a later set does not wedge the engine.
+    try t.expectEqual(@as(usize, 0), try engine.prewarmSet(.{ .styles = &.{missing}, .glyphs = "abc" }));
+    try t.expect(engine.warm == null);
+}
+
+test "prewarmAt batches its cold glyphs on the worker threads and prewarmSet reports glyphs the atlas could not hold" {
+    var engine = try bundledEngine(t.allocator, 2);
+    defer engine.deinit();
+    const style = try engine.apiEngine().style("body");
+    try t.expectEqual(@as(usize, 0), try engine.prewarmAt(style, &.{warm_paragraph}, .{ .lang = "ja" }));
+    try t.expect(engine.ahead_batches > 0);
+
+    var tiny = try text.Engine.init(t.allocator, t.io, .{ .atlas = .{ .page_size = 64, .sdf_pages = 0, .bitmap_pages = 1 } });
+    defer tiny.deinit();
+    const large = try tiny.addStyle(.{ .name = "large bitmap", .size = 75, .mode = .bitmap, .fonts = text.bundled_fonts });
+    try t.expect(try tiny.prewarmSet(.{ .styles = &.{large}, .glyphs = "WiMmQ@gR" }) > 0);
+    try t.expectEqual(tiny.prewarmSkipped(), tiny.prewarmFinish() catch unreachable);
+}
+
+test "prewarmStart cancels a warm in its raster phase and the new set completes" {
+    var engine = try bundledEngine(t.allocator, 3);
+    defer engine.deinit();
+    try engine.prewarmStart(.{ .scripts = &.{ .latin, .kana, .cyrillic, .greek }, .glyphs = warm_paragraph, .lang = "ja" });
+    while (engine.warm.?.phase == .collect) _ = try engine.prewarmPoll(1000);
+    try t.expectEqual(.raster, engine.warm.?.phase);
+    try t.expect(engine.warm.?.job.spawned > 0);
+    // The cancelled warm merges nothing; the new, small set is all that becomes resident.
+    try engine.prewarmStart(.{ .glyphs = "abc" });
+    while (try engine.prewarmPoll(64) == .running) {}
+    try t.expect(engine.warm == null);
+    try t.expect(engine.atlas.lookup.count() >= 3);
+    try t.expect(engine.atlas.lookup.count() < 50);
+}
+
+test "prewarmSet places the same glyphs and pixels with worker threads as without" {
+    var serial = try bundledEngine(t.allocator, 0);
+    defer serial.deinit();
+    var threaded = try bundledEngine(t.allocator, 3);
+    defer threaded.deinit();
+    const set: text.Engine.PrewarmSet = .{ .scripts = &.{.latin}, .glyphs = warm_paragraph, .lang = "ja" };
+    try t.expectEqual(@as(usize, 0), try serial.prewarmSet(set));
+    try t.expectEqual(@as(usize, 0), try threaded.prewarmSet(set));
+    try t.expectEqual(serial.atlas.lookup.count(), threaded.atlas.lookup.count());
+    const left = serial.takeUploads();
+    const right = threaded.takeUploads();
+    try t.expectEqual(left.len, right.len);
+    for (left, right) |a, b| {
+        try t.expectEqual(a.atlas, b.atlas);
+        try t.expectEqualSlices(u8, a.pixels, b.pixels);
+    }
+}
+
+test "an allocation failure during a warm ends it and the engine warms again" {
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(failing.allocator(), t.io, .{ .raster_threads = 2 });
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    try engine.prewarmStart(.{ .glyphs = warm_paragraph, .lang = "ja" });
+    failing.fail_index = failing.alloc_index;
+    try t.expectError(error.OutOfMemory, engine.prewarmPoll(64));
+    try t.expect(engine.warm == null);
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expectEqual(@as(usize, 0), try engine.prewarmSet(.{ .glyphs = warm_paragraph, .lang = "ja" }));
+    try t.expect(engine.warm == null);
+    try t.expect(engine.atlas.lookup.count() > 40);
+}

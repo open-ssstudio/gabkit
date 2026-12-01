@@ -7,6 +7,7 @@ pub const codec = @import("codec.zig");
 pub const schema = @import("schema.zig");
 pub const memory = @import("memory.zig");
 pub const app = @import("app.zig");
+pub const path = @import("path.zig");
 
 const table = @import("table.zig");
 const list = @import("list.zig");
@@ -38,4 +39,6 @@ test {
     _ = @import("tests.zig");
     _ = @import("tests_restore.zig");
     _ = @import("tests_hash.zig");
+    _ = @import("tests_path.zig");
+    _ = @import("tests_list.zig");
 }

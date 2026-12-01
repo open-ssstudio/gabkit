@@ -51,18 +51,42 @@ the World: store its id (`stage: StageId`), never `*const Stage`.
 | `idAt(index) ?Id` | Id of the live row in a slot |
 | `rows()`, `rowsOf(.{ .a, .b })` | Iterate live rows: `while (it.next()) \|u\| u.hp.* -= 1;` |
 | `.with(.{ .burning = true })`, `.without(...)` | Filter an iterator by the row's packed-struct `flags` |
+| `it.index()`, `it.id()`, `it.removeCurrent()` | Slot and id of the row just returned, and its removal; take them from the iterator, never from a second walk |
+| `dense()`, `denseOf(.{ .a, .b })` | Same rows and `Row`s as `rows()`/`rowsOf` with no per-row checks; only for loops that add and remove nothing (`removeCurrent` allowed) |
+| `d.nextRun()`, `d.row(i)` | The dense view as runs of live slots: `while (d.nextRun()) \|run\| for (run.start..run.end) \|i\| { const e = d.row(i); ... }`, the fastest Table walk |
 | `col(.field)` | A column slice up to the high-water mark, **free slots included** (they hold defaults); for live rows iterate `rows()` / `rowsOf` |
 | `count()`, `capacity()`, `clear()`, `stats()` | Housekeeping |
 
-`List(T, cap)` is dense with `push`, `swapRemove(index)`, `clear`, `len()`, `get`, `read`, `col`, `rows`, `rowsOf`. No
-ids; indices move on `swapRemove`.
+`List(T, cap)` is dense with `push`, `swapRemove(index)`, `orderedRemove(index)`, `retain(ctx, keep)`, `clear`, `len()`,
+`get`, `read`, `col`, `rows`, `rowsOf`, `items()`, `mut()`. No ids; indices move on `swapRemove` (the last row fills the
+gap). Its iterator has `index()` and `removeCurrent()` (the moved-in last row is visited next).
+
+- `orderedRemove(i)` shifts later rows down (O(n) memmove); `retain(ctx, keep)` compacts in one pass, calling
+  `keep(ctx, row) bool` per row in order (row as in `rows()`, mutable; `{}` when no ctx) and returns the count removed.
+  Both keep push order, in either layout.
+- `items()` / `mut()` give the live rows as `[]const T` / `[]T` (rows layout only; a compile error in the columns
+  layout): `for (list.mut()) |*e| ...`. Valid until the next push, remove, `retain`, `clear`, `resize` or restore.
+- `T` may be a tagged `union(enum)` or a `packed struct`: always stored whole (layout option ignored), `get` / `rows()` /
+  `retain` hand out `*T`, `col` and `rowsOf` do not compile. Snapshots and migration work as for such a type in a field.
+
+Choosing a container and a walk:
+
+- No stable ids needed: `List` (the fastest container; `rowsOf` or `col` loops). Ids that survive removals: `Table`.
+- Table hot sweeps that add and remove nothing (searches, per-entity updates): the dense view, the nested `nextRun()`
+  form for full scans. Debug and ReleaseSafe panic if the table changes under it; release does not check, and there a
+  violation skips rows or yields removed or newly added ones, so a loop that adds rows or removes rows other than the
+  current one must use `rows()`/`rowsOf`.
+- No iterator, checked or dense, survives `release` or a snapshot restore during its loop.
+- Cleanup passes: `rowsOf(.{.hp})` or `denseOf(.{.hp})` with `it.removeCurrent()`, never `idAt` plus `remove` in a
+  second walk.
 
 - A reference to another row is its `Id`, never a pointer. Resolve it with `get(id)` each tick and treat null as
   "gone". A row cannot hold an `Id` of its own table (a comptime dependency loop); keep such a link in another table or
   list whose rows hold the ids, as `Shot.from` does in the recipe.
 - A full container returns `error.CapacityExceeded`; nothing reallocates behind your back. Decide per call site: drop
   the event this tick, or fail the run.
-- Removing the current row during iteration is allowed. Rows added during an iteration are not visited by it.
+- `rows()`/`rowsOf`: removing the current or a later row during iteration is allowed. Rows added during an iteration
+  are not visited by it. The dense view allows neither, except `removeCurrent()`.
 - A system is a plain function over the World (`fn move(w: *World, dt: f32) void`); `tick` calls systems in a fixed
   order.
 - `world.memoryReport(&w, out)` lists each container's bytes, live rows and capacity.
@@ -96,6 +120,19 @@ const h = world.hash(&w); // u64; ignores capacity and layout
     can otherwise make a restore reserve close to the budget before it is refused.
   - `max_type_bytes` (default 1 MiB): the largest type section accepted; past it, `error.BadImage`.
 - Same seed and same ticks give the same hash. Use it in tests, replays and desync checks.
+
+## Paths: read and write a World by text
+
+`gabkit.world.path` addresses a World by field path: `battle.wave`, `units#12.hp`, `units#12@3.flags.burning` (`@3`
+checks the generation), `grid[4].cost`. `get`, `set`, `find`, `spawn`, `despawn`, `count`, `list` take the World, a path
+and a `Diag` that names what went wrong. `set` converts like migration: out of range is an error, never a clamp; enums
+and flag bits by name. `find units where hp < 20 and flags.burning` supports `and`, `< <= == != >= >` and bare bools,
+and returns at most 100 ids. In an engine game the same grammar is live: `gk-ctl world get|set|find|spawn|despawn|count|
+list|snapshot save|load NAME|hash`, script steps `.{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge,
+.value = 3 } } }` and `.{ .expect = .{ .query = "boss_alive" } }` (register it: `try engine.worldQuery(ctx, world,
+"boss_alive", fn)` in `start`; `fn (*const World, Arg) bool` takes an enum, integer, bool or `[]const u8` argument:
+`.query = .{ .name = "rune_ready", .arg = .fire }`), console `get`/`set`/`spawn`/`despawn`, and the World window. Writes land at a frame
+boundary. Full reference: `docs/world.md` "Paths".
 
 ## Headless App
 

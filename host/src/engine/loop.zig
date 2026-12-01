@@ -126,6 +126,7 @@ pub fn Loop(comptime Game: type) type {
             self.storage = try frame_mod.Storage.init(gpa, capacity);
             errdefer self.storage.deinit(gpa);
             self.app.host = hc;
+            self.app.render_options = config.render;
             self.app.args = args;
             self.app.seed = options.seed;
             self.app.seed_entropy = options.entropy;
@@ -245,6 +246,8 @@ pub fn Loop(comptime Game: type) type {
                 try app.check(.frame, "game", Game.frame(self.core.world, &ctx));
             }
             var f = self.storage.frame(&ctx, alpha, size);
+            // `draw` and `present` read the World const through `f.readWorld`; `f.ctx.world` stays a `frame`-time tool.
+            ctx.world_ptr = null;
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.draw orelse continue;
                 if (failedHere(app, .draw, entry.id)) continue;
@@ -297,6 +300,8 @@ pub fn Loop(comptime Game: type) type {
             hc.agent.seed = seed;
             if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
             try self.setup(hc.gpa, hc, args, .{ .seed = seed, .hz = hz, .entropy = entropy });
+            try @import("world_agent.zig").register(Self, self, &hc.agent);
+            try @import("world_agent.zig").registerTunables(Self, self);
         }
 
         /// The fixed step is the core App's (`hz` from `--gk-fixed-step` or `Config.hz`), so the host's `dt` is not used.

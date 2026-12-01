@@ -38,6 +38,8 @@ if (game.dev.frame(ctx)) |overlay| {
 }
 ```
 
+With the engine App none of this is needed: `engine.devtools` owns the `Dev`, attaches it and sets `Frame.top` to the overlay in its `draw` (docs/engine.md).
+
 Initialize the `Dev` field with `.{}` and call `dev.init(ctx.gpa, .{})` before registering game settings. A game
 that only uses the built-ins can call `attach` directly. SDL app teardown releases the attached dev tools. If
 initialization fails before attachment, release the dev tools with `dev.deinit()`. After attachment, `dev.deinit()`
@@ -108,7 +110,7 @@ window the layout follows the window size.
 - The **toolbar** stays a strip: play or pause, step one frame, speed, the quality tier dropdown (Auto, Low, Medium,
   High), profile capture, save, a button for the Console window, and the build slot at the right.
 - **Tunables** keeps search over paths and docs, `*` and a reset button on changed rows, per-group reset, exact entry
-  and colour editors. **World** is an empty placeholder for the scene hierarchy. **Profiler** needs `-Dprofiler`; it
+  and colour editors. **World** browses the game's World by path (below). **Profiler** needs `-Dprofiler`; it
   does not open without it. Its frame-time graph and thread timeline are rect lists in its own body (`setRects` on two
   nodes: one bar per history sample, one per timeline event up to the profiler's 512), so they clip to the window and a
   window in front covers them like any other content, and a redraw re-emits two display commands without a layout
@@ -198,6 +200,32 @@ on the first open and reuses them on later opens, so opening, closing and drawin
 profiler's allocation counter stays at zero with the shell and the windows open). The grid recycles the visible
 widgets. If creating or updating the surface fails, the host logs the error once and disables the overlay for the rest
 of the run.
+
+## World panel and World commands
+
+An engine game (`engine.Loop`) with the dev tools on gives the dev tools a window onto its World, by path
+(docs/world.md "Paths"). A game with no World leaves the window with one line saying so.
+
+- **World window**: one node at a time. The first row is the World's own fields; a branch (struct, array, table, list)
+  opens on a click, `Up` goes to the parent, and the path shows above the rows. Leaves show their live value, read every
+  frame the window is open and rewritten only when the text changes (no allocation). A table or list is paged: `<` and `>`
+  (and the wheel) move by a page, the range reads `1-14 of 5000`, and no more rows are drawn than fit the window, so a
+  table of ten thousand costs one page. A row that goes away (a despawned entity) returns the window to its parent with
+  a note. Editing goes through the same write as `world.set`: a bool flips on a click; any other editable leaf puts
+  `set PATH VALUE` in the console prompt and focuses it, so the typed value is checked and applied like any console write.
+- **Console**: `get PATH` and `set PATH VALUE` take a World path when it is not a tune path (a tune row of that name
+  wins); `spawn TABLE {json}` and `despawn PATH` work over the same paths. `spawn` and `despawn` are not reserved, so a
+  game command of that name takes precedence. Writes apply at the next frame boundary and are refused while a hook
+  failure is held (`gk-ctl resume` first); an out-of-range or unknown value
+  is logged as an error and nothing changes.
+- **Tune by type**: a World field whose type declares `pub const tune` (the same declaration `host.tune.register` reads)
+  appears in the Tunables window with no registration, at the field's path (`battle.haze`). The walk covers plain
+  struct fields; tables, lists, arrays, unions and packed structs are not walked (a packed struct has no addressable
+  fields, so it cannot be registered by pointer; a packed type that declares `pub const tune` is a compile error).
+  Packed structs are still listed, read and written by path in the World window and the console. A game does not register its World fields by hand
+  any more; one it did register keeps its registration, and a full registry logs a warning and the launch goes on. The reset value is the type's own field default, not
+  the World initializer's value.
+- Agent and script side: `gk-ctl world ...`, `wait-until world`, `expect world` (docs/host.md, Agent control).
 
 ## Overrides
 
@@ -320,5 +348,5 @@ when you press on the game or close the window, and fails when the profiler's bu
 shell or the windows open (also during the drag and resize, and with the Profiler's plots and call tree drawing) exceeds the closed one (measured after a 90-frame warm-up,
 where the game allocates nothing; a missing profiler fails the check).
 `zig build horde-devtools -- --check --devtools-shots 1920x1080` writes the shell and
-window screenshots at that window size to `artifacts/devui` and makes the same allocation check. `zig build horde-devtools-bin`
+window screenshots (including `world-root-*.png` and `world-crates-*.png`, the World window on a small demo World) at that window size to `artifacts/devui` and makes the same allocation check. `zig build horde-devtools-bin`
 installs the Debug executable for `--gk-listen` sessions.

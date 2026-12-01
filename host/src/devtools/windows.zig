@@ -21,7 +21,7 @@ pub const strip_bottom: f32 = 22;
 pub const configs = [count]kit.window.Config{
     .{ .name = "tunables", .title = "Tunables", .min_w = 260, .min_h = 160 },
     .{ .name = "profiler", .title = "Profiler", .min_w = 360, .min_h = 200 },
-    .{ .name = "world", .title = "World", .min_w = 240, .min_h = 120 },
+    .{ .name = "world", .title = "World", .min_w = 240, .min_h = 140 },
     .{ .name = "console", .title = "Console", .min_w = 320, .min_h = 130 },
 };
 
@@ -32,11 +32,11 @@ pub fn bounds(w: f32, h: f32) Rect {
 
 /// How far from a window's top its title bar and the row of controls under it reach, canvas pixels: the part a default
 /// layout keeps uncovered (Tunables' search row, the Profiler's two button rows, the Console's filter row).
-pub const header = [count]f32{ 58, 78, 24, 50 };
+pub const header = [count]f32{ 58, 78, 50, 50 };
 /// The Profiler's default height: the title bar, the ProfileView (500 px: eight call tree rows) with its padding above
 /// and below, and the frame line.
 pub const profiler_height: f32 = 24 + 6 + 500 + 6 + 1;
-const world_height: f32 = 220;
+const world_height: f32 = 320;
 const gap: f32 = 8;
 
 /// The first-run stacking order, from the back: the windows opened later sit in front, as `show` puts them.
@@ -65,7 +65,7 @@ pub fn defaults(w: f32, h: f32) [count]State {
     const free_bottom = console.y - gap;
     const below_tunables = tunables.y + header[@intFromEnum(Win.tunables)] + gap;
     const profiler_w = @min(400, b.w - 2 * gap);
-    const world_w = @min(320, b.w - 2 * gap);
+    const world_w = @min(360, b.w - 2 * gap);
     const px = b.x + gap;
     // A window spanning x..x+width starts under Tunables' search row if it reaches under Tunables.
     const p_top = if (px + profiler_w > tunables.x) below_tunables else b.y + gap;

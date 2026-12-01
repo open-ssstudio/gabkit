@@ -20,6 +20,10 @@ pub const host = app_mod.hostOf;
 pub const args = app_mod.args;
 /// Ends the run at the next frame boundary.
 pub const quit = app_mod.quit;
+/// Registers a named World condition for scripts and gk-ctl: `try engine.worldQuery(ctx, world, "boss_alive", bossAlive)` in
+/// `start`, with `fn bossAlive(world: *const World) bool`; then `.{ .wait_until = .{ .query = "boss_alive" } }` and
+/// `.{ .expect = .{ .query = "boss_alive" } }`. Does nothing without a host (headless).
+pub const worldQuery = @import("world_agent.zig").worldQuery;
 /// gk_world: `Table`, `List`, the registry, snapshot and the headless App the Loop runs on.
 pub const world = @import("gk_world");
 pub const Hook = app_mod.Hook;

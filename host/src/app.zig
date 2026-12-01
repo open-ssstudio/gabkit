@@ -20,6 +20,10 @@ pub const Config = struct {
     width: c_int = 540,
     height: c_int = 1080,
     hz: u16 = 60,
+    /// The tick rate (Hz, like `--gk-fixed-step`) a script, recording or capture run forces, instead of `hz`: a game
+    /// that scripts or benches at another rate than it plays at declares it here. `--gk-fixed-step N` overrides it;
+    /// live play and a run that forces no step are unchanged. Null: `hz`. Not zero.
+    fixed_step: ?u16 = null,
     max_catch_up: u8 = 5,
     /// Deliver `Event.hover`, `Event.hover_leave` and `Event.wheel`. Off by default: a game that does not ask sees
     /// no mouse motion without a button, and mouse wheel and window-leave stay raw `Event.sdl`.
@@ -39,6 +43,9 @@ pub const Config = struct {
     /// the overlay opts in, for example with `sdl.SDLK_F3`.
     profiler_key: sdl.SDL_Keycode = 0,
     profiler: host.profiler.Config = .{},
+    /// The engine App's `gpu.Drawer` options (`engine.render` passes them to `Drawer.init`), for example
+    /// `.render = .{ .linear = true }`. Ignored by `host.app.Callbacks` games, which make their own Drawer.
+    render: host.gpu.Options = .{},
     /// Override the game allocator. Debug defaults to a checked allocator and other builds use libc.
     gpa: ?std.mem.Allocator = null,
     input_policy: input.Config = .{
@@ -561,14 +568,18 @@ pub fn Callbacks(comptime Game: type) type {
                 std.debug.print("gk: this build has no live control; rebuild with -Dagent-control (see docs/host.md \"Agent control: live\")\n", .{});
                 std.process.exit(agent.exit_script_failed);
             }
-            const control = agent.Agent.init(parsed.flags, config.hz) catch std.process.exit(agent.exit_script_failed);
+            // The Agent is built in a heap box and moved once into the State (heap to heap): it holds the command and query
+            // registries, so a by-value return would leave a stack temporary of that size on a small main thread.
+            const control = std.heap.c_allocator.create(agent.Agent) catch std.process.exit(agent.exit_script_failed);
+            defer std.heap.c_allocator.destroy(control);
+            control.init(parsed.flags, config.hz, config.fixed_step) catch std.process.exit(agent.exit_script_failed);
             const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
                 sdl.SDL_Log("GabKit crash setup: %s", @errorName(failure).ptr);
             };
             try pre_init_result;
             if (parsed.flags.headless) agent.applyHeadless();
-            if (config.hz == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)
+            if (config.hz == 0 or (config.fixed_step orelse 1) == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)
                 return error.InvalidAppConfig;
             if (builtin.abi.isAndroid()) {
                 _ = sdl.SDL_SetHint(sdl.SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
@@ -620,7 +631,6 @@ pub fn Callbacks(comptime Game: type) type {
                     .metrics = try Metrics.fetch(window),
                     .pointer = .init(config.input_policy),
                     .origin = sdl.SDL_GetTicksNS(),
-                    .agent = control,
                     .tune_file = parsed.flags.tune_file,
                     .agent_seed = control.seed,
                     .agent_active = control.on,
@@ -633,6 +643,7 @@ pub fn Callbacks(comptime Game: type) type {
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
             };
+            state.ctx.agent = control.*;
             const backing = config.gpa orelse if (builtin.mode == .debug) state.debug_gpa.allocator() else a;
             errdefer if (builtin.mode == .debug and config.gpa == null) {
                 _ = state.debug_gpa.deinit();
@@ -1168,6 +1179,8 @@ pub fn Callbacks(comptime Game: type) type {
                 }
                 if (devtools.enabled) ctx.dev_mixers.detachAll();
                 ctx.agent.finishRecording();
+                // A capture that fails to finish (a full disk) fails the run, so it ends before the exit code is read.
+                ctx.agent.endMedia();
                 script_exit = ctx.agent.exitCode();
                 const scripted = ctx.agent.has_script and !ctx.agent.script_live;
                 const writer_stalled = host.profiler.enabled and ctx.agent.captureWriterStalled();

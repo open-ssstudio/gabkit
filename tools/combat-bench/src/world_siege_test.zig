@@ -73,31 +73,51 @@ test "World List siege matches the arrays at a stress scale" {
     }
 }
 
-test "World Table siege is deterministic, layout independent and a full battle" {
-    const Columns = ws.WorldSiegeOf(rules.stock, .{ .layout = .columns, .enemies = .table });
-    const Rows = ws.WorldSiegeOf(rules.stock, .{ .layout = .rows, .enemies = .table });
-    const a = try testing.allocator.create(Columns);
+test "World Table siege is deterministic, layout and sweep independent and a full battle" {
+    const Forms = .{
+        ws.WorldSiegeOf(rules.stock, .{ .layout = .columns, .enemies = .table }),
+        ws.WorldSiegeOf(rules.stock, .{ .layout = .rows, .enemies = .table }),
+        ws.WorldSiegeOf(rules.stock, .{ .layout = .columns, .enemies = .table, .sweep = .dense }),
+        ws.WorldSiegeOf(rules.stock, .{ .layout = .rows, .enemies = .table, .sweep = .dense }),
+    };
+    const a = try testing.allocator.create(Forms[0]);
     defer testing.allocator.destroy(a);
-    const b = try testing.allocator.create(Rows);
-    defer testing.allocator.destroy(b);
     a.reset(seed, rules.max_enemies, .cascade);
-    b.reset(seed, rules.max_enemies, .cascade);
     var da: ws.Digest = .{};
-    var db: ws.Digest = .{};
+    var others: @Tuple(&.{ *Forms[1], *Forms[2], *Forms[3] }) = undefined;
+    var digests: [3]ws.Digest = @splat(.{});
+    inline for (0..3) |k| {
+        others[k] = try testing.allocator.create(Forms[k + 1]);
+        others[k].reset(seed, rules.max_enemies, .cascade);
+    }
+    defer inline for (0..3) |k| testing.allocator.destroy(others[k]);
     for (0..rules.duration) |_| {
         a.step();
-        b.step();
         da.fold(a);
-        db.fold(b);
-        try testing.expect(std.meta.eql(a.stats, b.stats));
-        try testing.expectEqual(a.enemies.count(), b.enemies.count());
-        var i: u32 = 0;
-        while (i < a.enemies.len) : (i += 1) {
-            const id = a.enemies.idAt(i) orelse continue;
-            try testing.expect(std.meta.eql(a.enemies.read(id).?, b.enemies.read(b.enemies.idAt(i).?).?));
+        inline for (0..3) |k| {
+            const b = others[k];
+            b.step();
+            digests[k].fold(b);
+            try testing.expect(std.meta.eql(a.stats, b.stats));
+            try testing.expectEqual(a.enemies.count(), b.enemies.count());
+            try testing.expectEqual(a.enemies.len, b.enemies.len);
+            var i: u32 = 0;
+            while (i < a.enemies.len) : (i += 1) {
+                const id = a.enemies.idAt(i) orelse {
+                    try testing.expect(b.enemies.idAt(i) == null);
+                    continue;
+                };
+                const other = b.enemies.idAt(i).?;
+                try testing.expectEqual(id.generation, other.generation);
+                try testing.expect(std.meta.eql(a.enemies.read(id).?, b.enemies.read(other).?));
+            }
         }
     }
-    try testing.expectEqual(da.final(), db.final());
+    const want = da.final();
+    for (&digests) |*d| try testing.expectEqual(want, d.final());
+    // Pinned, so a defect every Table form shares (removeCurrent in the cleanup, say) still fails. Its battle totals
+    // equal those of the idAt/remove cleanup at 303714a (kills 1483, launched 7122, reflects 5827, core 561).
+    try testing.expectEqual(@as(u64, 0xb904c08bef23c4b5), want);
     try testing.expectEqual(rules.duration, a.tick);
     try testing.expect(a.hp > 0);
     try testing.expectEqual(@as(u32, 0), a.stats.dropped);

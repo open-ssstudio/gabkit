@@ -326,6 +326,17 @@ With the engine App, register on the devtools plugin's `Dev` instead (recipe 5).
 Proof: F1 shows `combat.damage_scale`; `gk-ctl set combat.damage_scale 1.5` replies with the staged value;
 `gk-ctl get tune` lists it. With agent control off, every call is a no-op and `frame` returns null.
 
+Tune by type (engine game): give a World field's type `pub const tune = ...` (the declaration `host.tune.register`
+reads) and it appears in the Tunables window at its World path (`battle.haze`) with no registration. Reset uses the type's
+field default.
+
+Drive and check a World from a script or the shell (engine game): `gk-ctl world set battle.wave 3`,
+`gk-ctl wait-until world battle.wave '>=' 3`, `gk-ctl expect query boss_alive` (register the query with
+`engine.worldQuery(ctx, world, "boss_alive", fn)`; a query with an argument, `fn (*const World, Element) bool`, is
+`gk-ctl expect query rune_ready fire`), or in a script
+`.{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 }, .timeout_frames = 600 } }`. A failure
+reads `battle.wave is 2, expected >= 3`.
+
 ## 7. Add a profiler zone
 
 ```zig
@@ -603,3 +614,25 @@ In `main.zig`: `try app.add(@import("hud.zig").Hud);` after `engine.defaults` in
 Proof: `zig build release`, then `zig-out/bin/mygame --gk-script flows/ui.zon --gk-headless --gk-out artifacts` with a
 script that waits, `expect`s `.text = .{ .path = "Title", .equals = "Battle" }` and takes a `shot`; exit 0 and the PNG
 shows "Battle" at the top left. `zig build test-engine` still passes (the plugin stands down headless).
+
+## 13. Prewarm text at load or on a locale change
+
+A cold CJK layout costs about 0.7 ms per new glyph, so the first screen in a language hitches. Warm the atlas before the
+screen opens, with the engine `engine.ui` owns (`const text = &ui.engine.?;`, as in recipe 12):
+
+```zig
+// At load: the Latin set plus every character the string table uses (the distinct characters of the
+// concatenated strings; no need to dedupe). Blocks until resident, raster work spread over worker threads;
+// `skipped` counts glyphs the atlas had no room for (0 when all fit).
+const skipped = try text.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = string_table_text, .lang = "ja" });
+
+// Without stalling a frame (a loading bar or a locale switch): start, then poll once per frame.
+try text.prewarmStart(.{ .glyphs = string_table_text, .lang = "ja" });
+// each frame, until it returns .done:
+if (try text.prewarmPoll(64) == .running) return; // each call is bounded
+```
+
+Use the language tag the screens use, and the style ids the screens use (`.styles = &.{ body, title }`; empty warms every
+style). `.scale` matters only for bitmap styles. The glyphs are uploaded by the normal frame (`takeUploads`).
+Proof: `zig build text-bench` in `ui/` prints the cold, prewarmed and async lines; a prewarmed first layout rasterizes nothing and
+allocates about 3.5 KB. `prewarmSet` returns the number of glyphs the atlas had no room for (0 when all fit). Reserved labels (`reserveText` classes) rasterize inline on a miss, so prewarm their characters too.

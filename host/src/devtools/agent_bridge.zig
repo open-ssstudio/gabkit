@@ -99,7 +99,7 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
 
 pub fn detach(dev: *Dev, agent: *Agent) void {
     const userdata: ?*anyopaque = dev;
-    var commands: u8 = 0;
+    var commands: u16 = 0;
     for (agent.commands[0..agent.command_count]) |entry| {
         if ((entry.run == reset or entry.run == save) and entry.userdata == userdata) continue;
         if (entry.run == runCommand) {
@@ -111,7 +111,7 @@ pub fn detach(dev: *Dev, agent: *Agent) void {
     }
     agent.command_count = commands;
 
-    var actions: u8 = 0;
+    var actions: u16 = 0;
     for (agent.actions[0..agent.action_count]) |entry| {
         if ((entry.run == set or entry.run == logAction) and entry.userdata == userdata) continue;
         agent.actions[actions] = entry;
@@ -119,7 +119,7 @@ pub fn detach(dev: *Dev, agent: *Agent) void {
     }
     agent.action_count = actions;
 
-    var queries: u8 = 0;
+    var queries: u16 = 0;
     for (agent.queries[0..agent.query_count]) |entry| {
         if ((entry.run == query or entry.run == logQuery) and entry.userdata == userdata) continue;
         agent.queries[queries] = entry;

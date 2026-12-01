@@ -1,0 +1,31 @@
+// One child of the node the World panel shows: a branch arrow, the name (`.hp`, `#12`, `[3]`) and the live value. A
+// click goes into a branch, edits a leaf. `world_panel.zig` sets the `shape` and the texts.
+.{
+    .kind = .component,
+    .name = "WorldRow",
+    .root = .{
+        .name = "WorldRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 18 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "input" } },
+            .{ .name = "Arrow", .size = .{ .w = 16, .h = 16 }, .offset = .{ 2, 1 }, .sprite = .{ .tex = "icons.png", .region = .{ 96, 0, 16, 16 }, .tint = "dim" } },
+            .{ .name = "Name", .size = .{ .w = 120, .h = 18 }, .offset = .{ 20, 0 }, .clip = true, .text = .{ .style = "small", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "text" } },
+            .{ .name = "Value", .size = .{ .w = .{ .parent = -146 }, .h = 18 }, .offset = .{ 142, 0 }, .clip = true, .text = .{ .style = "small", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "accent_hi" } },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "Bg", .tint, "input" }},
+            .highlighted = .{.{ "Bg", .tint, "hover" }},
+            .pushed = .{.{ "Bg", .tint, "press" }},
+            .disabled = .{.{ "Bg", .tint, "input" }},
+            .focused = .{.{ "Bg", .tint, "input" }},
+        },
+        .shape = .{
+            .leaf = .{ .{ "Arrow", .visible, false }, .{ "Value", .tint, "accent_hi" } },
+            .fixed = .{ .{ "Arrow", .visible, false }, .{ "Value", .tint, "dim" } },
+            .branch = .{ .{ "Arrow", .visible, true }, .{ "Value", .tint, "dim" } },
+        },
+    },
+}

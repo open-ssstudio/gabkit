@@ -26,6 +26,9 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | Reading the wall clock in meta code | The client passes `now` in |
 | Iterating a `std.AutoHashMap` in rules | `std.ArrayHashMap` or sorted keys |
 | A `ctx.rng(.name)` call per tick | Call it once in `start` and keep the `Rng` in the World; each call restarts the stream |
+| An eased camera (or any smoothed presentation value) left easing after a fast-forward or a seek | Snap it to its target when drawing begins, or the first drawn frames show the ease catching up |
+| Advancing presentation clocks (animation time) on a script's frame 0 | Frame 0 is a warm-up frame; skip the advance there, or every later frame is shifted by one |
+| Counting ticks by counting frames | A frame is not a tick: a frame can run no tick (for example a pick or input step that takes none). Count ticks in the tick |
 
 ## Allocation
 
@@ -90,6 +93,7 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | Re-parsing argv because the host removes `--gk-*` flags in place | `engine.args(ctx)` with the engine App; the `argv` `init` gets with callbacks |
 | `if (engine.host(ctx) != null)` around tunable registration | Not needed: the devtools plugin is inert headless and `register` works there |
 | Unwrapping `ctx.get(Plugin).?` in rules that also run under `gabkit.world.App.headless` | `ctx.get` is optional and null there: `if (ctx.get(P)) \|s\| ... else <default>` |
+| Pushing `dev.frame(hc)` through `f.layer` in an engine game, or writing the World from `draw` through `f.ctx.world` | `engine.devtools` draws the overlay itself (`f.top`); `draw` reads the World with `f.readWorld(World)` (const) |
 | Freeing a post effect without `drawer.forgetEffect(owner)` | Forget it first (a frame effect: `releaseFrameEffect`), or the warm registry calls freed memory |
 | Calling an API from a doc or memory without checking it exists | Read the source; a missing API is "GabKit: to port" |
 
