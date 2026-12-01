@@ -325,6 +325,7 @@ An unknown `--gk-*` flag exits with code 2.
 | `--gk-headless` | Offscreen video and dummy audio: no window is shown. On Linux it also selects Mesa lavapipe (a software Vulkan driver) when `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` are unset and its ICD is installed, because the offscreen window's swapchain needs a headless-capable device and pixels then match on every machine. Needs the offscreen video backend, which the Linux desktop build includes. On macOS, Metal needs a Cocoa window, so headless runs use the Cocoa driver with a hidden window at one pixel per point (no Retina doubling, so scripted coordinates match other platforms); `sdl.GK_HEADLESS_VIDEO_DRIVER` names the driver per platform. |
 | `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. |
 | `--gk-seed <u64>` | Exposed as `ctx.agent_seed`; overrides the script's `.seed`. Decimal or `0x` hex. |
+| `--gk-window <W>x<H>` | Starting window size in points, replacing `Config.width` and `Config.height` for the first window; works with `--gk-headless`, so scripted shots and `gk-ctl shot` come out at that size. Decimal integers 64 to 16384 around a lowercase `x`; anything else exits 2. Android and iOS log a warning and ignore it (the window is the screen). Kept in release builds. See Shots for HiDPI. |
 | `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). |
 | `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
 | `--gk-listen[=port]` | Listen for `gk-ctl` on `127.0.0.1` (see [live control](#agent-control-live-gk-ctl)). |
@@ -422,7 +423,9 @@ stamped with the simulated frame time, so long presses and gesture classes are d
 ### Shots
 
 `captureFrame` renders the presented `gpu.Frame` again into an offscreen target the size of the drawable and writes
-a PNG (the host-shot path: `Offscreen`, `Drawer.render`, `writePng`). A `shot` step fails the run when the game did
+a PNG (the host-shot path: `Offscreen`, `Drawer.render`, `writePng`). A shot is the drawable's size, so
+`--gk-window WxH` with `--gk-headless` gives a WxH PNG (headless runs use one pixel per point, also on macOS); a
+desktop window on a HiDPI display has a drawable larger than WxH. A `shot` step fails the run when the game did
 not call it that frame. Parent directories of the path are created. Two exceptions to the zero-allocation-per-frame
 rule: shots allocate (only on frames that shoot), and a recording appends to its list per event. Everything else a
 running script allocates nothing once loaded (a test runs every step kind on a counting allocator that also backs

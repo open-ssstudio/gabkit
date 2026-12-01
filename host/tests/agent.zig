@@ -44,6 +44,7 @@ pub fn main(init: std.process.Init) !void {
 
     // These stop before SDL starts, so they never need a GPU.
     try h.expectExit("bad flag", try h.run(&.{"--gk-nope"}), 2, "bad agent flag --gk-nope");
+    try h.expectExit("bad window", try h.run(&.{ "--gk-window", "1280x" }), 2, "bad agent flag --gk-window");
     try h.expectExit("missing script", try h.run(&.{ "--gk-script", "does-not-exist.zon" }), 2, "does-not-exist.zon: cannot read");
     try h.expectExit("future version", try h.run(&.{ "--gk-script", try h.data("bad_version.zon") }), 2, "unsupported script version");
     try h.expectExit("type error", try h.run(&.{ "--gk-script", try h.data("bad_type.zon") }), 2, "bad_type.zon:2:");
@@ -70,6 +71,19 @@ pub fn main(init: std.process.Init) !void {
     const shot_other = try cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/smoke.png", .{other}), a, limit);
     if (shot_one.len < 1000 or !std.mem.eql(u8, shot_one, shot_two)) return error.ShotsDiffer;
     if (std.mem.eql(u8, shot_one, shot_other)) return error.SeedIgnored;
+
+    // `--gk-window WxH` sets the starting window, so the headless shot (the drawable's size) has that size.
+    const sized = try std.fmt.allocPrint(a, "{s}/sized", .{out});
+    try h.expectExit("window size", try h.run(&.{ "--gk-script", smoke, "--gk-headless", "--gk-window", "320x200", "--gk-out", sized }), 0, "");
+    const shot_sized = try cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/smoke.png", .{sized}), a, limit);
+    // PNG signature (8 bytes), IHDR length and type (8), then big-endian width and height.
+    if (shot_sized.len < 24 or std.mem.readInt(u32, shot_sized[16..20], .big) != 320 or std.mem.readInt(u32, shot_sized[20..24], .big) != 200) {
+        std.debug.print("--gk-window 320x200: shot is {d}x{d}\n", .{ std.mem.readInt(u32, shot_sized[16..20], .big), std.mem.readInt(u32, shot_sized[20..24], .big) });
+        return error.WindowSizeIgnored;
+    }
+    for ([_][]const u8{ "320x", "64x63", "16385x64", "1280" }) |bad_size| {
+        try h.expectExit("window size rejected", try h.run(&.{ "--gk-window", bad_size }), 2, "bad agent flag --gk-window");
+    }
 
     // Replaying the smoke script while recording transcribes the injected input; the recording must run again.
     const recording = try std.fmt.allocPrint(a, "{s}/recorded.zon", .{out});
