@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### No screen cap (GKIT-52)
+- `engine.ui` and agent control keep their screens in a list that grows on `attach` instead of eight fixed slots:
+  `engine.ui.max_screens` and `error.TooManyScreens` are gone, a failed grow is `error.OutOfMemory`. Capacity for 16 is
+  reserved at startup (most games never allocate), `detach` keeps the capacity, and nothing allocates per frame.
+
 ### Combat bench ceilings (GKIT-52)
 - The combat bench's warm-up allocation ceilings (Zig calls, bytes, FreeType/HarfBuzz calls, per replay) moved from
   `src/golden.zig` into `tools/combat-bench/src/warm_ceilings.zon`; same values (900 relay, 1500 siege FreeType/HarfBuzz),

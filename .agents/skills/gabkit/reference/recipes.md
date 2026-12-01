@@ -607,8 +607,9 @@ pub const Hud = struct {
 };
 ```
 
-In `main.zig`: `try app.add(@import("hud.zig").Hud);` after `engine.defaults` in `plugins`. At most
-`engine.ui.max_screens` (8) screens are attached at once (`error.TooManyScreens`). A screen with textures passes
+In `main.zig`: `try app.add(@import("hud.zig").Hud);` after `engine.defaults` in `plugins`. Any
+number of screens can be attached at once (the list grows on attach and keeps its capacity on detach; 16 are reserved, so
+most games never allocate). A screen with textures passes
 `.textures` and `.load` to `attach` ([game-loop.md](game-loop.md)).
 
 Proof: `zig build release`, then `zig-out/bin/mygame --gk-script flows/ui.zon --gk-headless --gk-out artifacts` with a

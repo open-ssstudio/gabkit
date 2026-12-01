@@ -50,8 +50,10 @@ pub const Input = union(enum) {
 
 pub const exit_script_failed = 2;
 
+/// Screen entries `Agent.init` reserves, so a game with up to this many screens never allocates for them.
+const reserved_screens = 16;
+
 pub const Agent = struct {
-    pub const max_screens = 8;
     /// What a game and the dev tools register into: commands, actions, queries and World queries. Each entry is 32 to 96 bytes
     /// of the Agent, so the caps cost kilobytes (256 commands 20 KiB, 256 actions 24 KiB, 256 queries 20 KiB, 256 World queries 8 KiB).
     pub const max_commands = 256;
@@ -169,8 +171,8 @@ pub const Agent = struct {
     record_path: []const u8 = "",
     record_buf: [512]u8 = undefined,
 
-    screens: [max_screens]ScreenEntry = undefined,
-    screen_count: u8 = 0,
+    /// Grows on `addScreen` (never per frame); `removeScreen` keeps the capacity. `init` reserves `reserved_screens`.
+    screens: std.ArrayList(ScreenEntry) = .empty,
     commands: [max_commands]Command = undefined,
     command_count: u16 = 0,
     actions: [max_commands]Action = undefined,
@@ -237,6 +239,8 @@ pub const Agent = struct {
     pub fn init(a: *Agent, f: Flags, hz: u16, fixed_step: ?u16) error{InvalidScript}!void {
         a.* = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
         errdefer a.deinit();
+        // A failed reserve only means the first attach allocates.
+        a.screens.ensureTotalCapacity(a.gpa, reserved_screens) catch {};
         if (f.script) |path| try a.loadScript(path);
         // A recording is in frames, so the game must run on frame time for it to replay the same.
         if ((a.has_script or f.record != null or f.capture != null) and a.fixed_hz == null) a.fixed_hz = fixed_step orelse hz;
@@ -284,6 +288,7 @@ pub const Agent = struct {
         if (a.arena) |*arena| arena.deinit();
         if (capture_on) if (a.recorder) |*r| r.deinit();
         if (a.action_buf.len != 0) a.gpa.free(a.action_buf);
+        a.screens.deinit(a.gpa);
         a.* = .{};
     }
 
@@ -363,20 +368,18 @@ pub const Agent = struct {
     /// Lets scripts address `screen`'s nodes by path. With a `name`, paths start with `name/`; without one the path is
     /// relative to the screen root. The screen must stay alive until `removeScreen`. Register screens front to back:
     /// the first is hit-tested first when checking for cover and naming recorded taps.
-    pub fn addScreen(a: *Agent, name: ?[]const u8, screen: *ui.Screen) error{TooManyScreens}!void {
-        if (a.screen_count == max_screens) return error.TooManyScreens;
-        a.screens[a.screen_count] = .{ .name = name, .screen = screen };
-        a.screen_count += 1;
+    pub fn addScreen(a: *Agent, name: ?[]const u8, screen: *ui.Screen) error{OutOfMemory}!void {
+        try a.screens.append(a.gpa, .{ .name = name, .screen = screen });
     }
 
     pub fn removeScreen(a: *Agent, screen: *ui.Screen) void {
-        var kept: u8 = 0;
-        for (a.screens[0..a.screen_count]) |entry| {
+        var kept: usize = 0;
+        for (a.screens.items) |entry| {
             if (entry.screen == screen) continue;
-            a.screens[kept] = entry;
+            a.screens.items[kept] = entry;
             kept += 1;
         }
-        a.screen_count = kept;
+        a.screens.shrinkRetainingCapacity(kept);
     }
 
     /// Makes `call` steps with this `name` run `run`. `name` must outlive the agent.
@@ -979,7 +982,7 @@ pub const Agent = struct {
 
     /// A path starting with a registered screen's name addresses that screen; unnamed screens take the whole path.
     pub fn find(a: *const Agent, path: []const u8) ?Found {
-        for (a.screens[0..a.screen_count]) |entry| {
+        for (a.screens.items) |entry| {
             const rest = if (entry.name) |name| strip(path, name) orelse continue else path;
             if (entry.screen.runtime.find(rest)) |id| return .{ .screen = entry.screen, .id = id };
         }
@@ -1021,7 +1024,7 @@ pub const Agent = struct {
             // Screens are registered front to back: a front screen's node over the target covers it, though its
             // root is only the canvas. In the target's own screen the hit must be the target or inside it; an
             // ancestor or nothing means a clip hides the centre, and the search stops there, not behind it.
-            for (a.screens[0..a.screen_count]) |entry| {
+            for (a.screens.items) |entry| {
                 const entry_rt = &entry.screen.runtime;
                 const hit = entry.screen.hitTest(centre[0], centre[1], null) catch null;
                 if (entry.screen == found.screen) {
@@ -1196,7 +1199,7 @@ pub const Agent = struct {
 
     /// The path of the frontmost node under `pos` when it names that node uniquely, else null.
     fn nameAt(a: *Agent, pos: Vec2) ?[]const u8 {
-        for (a.screens[0..a.screen_count]) |entry| {
+        for (a.screens.items) |entry| {
             const rt = &entry.screen.runtime;
             const hit = (entry.screen.hitTest(pos.x, pos.y, null) catch continue) orelse continue;
             var index = rt.slot(hit) orelse continue;
@@ -2228,4 +2231,26 @@ test "capture is not compiled: --gk-capture and --gk-record are refused, and so 
     try std.testing.expect(std.mem.indexOf(u8, a.reasonText(), "step 1: media_stop: ") != null);
     // Shots and the rest of a script load as before.
     try a.setScript("ok.zon", ".{ .steps = .{ .{ .wait_frames = 1 }, .{ .shot = \"a.png\" } } }");
+}
+
+test "screens register without a cap, and removing them keeps the capacity so a re-register allocates nothing" {
+    const a = try std.testing.allocator.create(Agent);
+    defer std.testing.allocator.destroy(a);
+    a.* = .{ .gpa = std.testing.allocator };
+    defer a.screens.deinit(std.testing.allocator);
+    try a.screens.ensureTotalCapacity(a.gpa, reserved_screens);
+    // Only the pointers are stored; nothing here reads the screens.
+    var screens: [100]*ui.Screen = undefined;
+    for (&screens, 0..) |*screen, i| screen.* = @ptrFromInt(@alignOf(ui.Screen) * (i + 1));
+    for (screens) |screen| try a.addScreen(null, screen);
+    try std.testing.expectEqual(@as(usize, 100), a.screens.items.len);
+    const grown = a.screens.capacity;
+    for (screens) |screen| a.removeScreen(screen);
+    try std.testing.expectEqual(@as(usize, 0), a.screens.items.len);
+    try std.testing.expectEqual(grown, a.screens.capacity);
+    // From here on every allocation fails, so the second round proves the kept capacity serves it.
+    a.gpa = std.testing.failing_allocator;
+    for (screens) |screen| try a.addScreen(null, screen);
+    try std.testing.expectEqual(@as(usize, 100), a.screens.items.len);
+    a.gpa = std.testing.allocator;
 }

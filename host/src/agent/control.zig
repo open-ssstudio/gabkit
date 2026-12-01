@@ -1047,7 +1047,7 @@ pub const Control = struct {
                 r.failed = true;
                 break :blk true;
             };
-        } else for (a.screens[0..a.screen_count]) |entry| {
+        } else for (a.screens.items) |entry| {
             const found: Agent.Found = .{ .screen = entry.screen, .id = entry.screen.runtime.publicId(0) };
             truncated = (writeTree(&r.w, found, entry.name orelse "", depth, &first) catch blk: {
                 r.failed = true;
