@@ -36,8 +36,43 @@ pub fn counterApplies(frame: *const Frame, i: usize) bool {
     return flags & hw_flag_valid != 0 and (flags >> hw_flag_mask_shift) & (@as(u64, 1) << @intCast(i - base_counter_count)) != 0;
 }
 
-/// Counters stored per capture version: `{2: 41, 3: 42, 4: 52}`. A file reads with the counters after its count at zero;
-/// a newer version extends `countersInVersion` and `counter_names` together. Every other version is `VersionMismatch`.
+/// Render stages with per-frame hardware counters (version 5). The file stores the names, so a later version only appends
+/// here; `profiler.stage(.name)` is the recording call. Several calls in a frame (one per scene, one per sort) are summed.
+pub const Stage = enum(u8) {
+    @"drawer.prepare",
+    @"drawer.staging",
+    @"drawer.encode",
+    @"drawer.submit",
+    @"scene3d.add",
+    @"scene3d.vat",
+    @"scene3d.sort",
+    @"scene3d.shadow_cascade",
+    @"scene3d.shadow_local",
+    @"scene3d.encode_shadow",
+    @"scene3d.encode_colour",
+    @"scene3d.encode_ao",
+};
+pub const stage_count = std.enums.values(Stage).len;
+pub const stage_names = blk: {
+    var names: [stage_count][]const u8 = undefined;
+    for (std.enums.values(Stage), 0..) |s, i| names[i] = @tagName(s);
+    break :blk names;
+};
+const all_event_bits: u16 = (1 << hwc.event_count) - 1;
+
+/// One stage's counters in one frame (version 5): the calls that were counted, the events complete in every one of
+/// them (`mask`, bit = `hw_counters.Event` index) and their summed values. A value outside the mask is 0 and means
+/// "unavailable". A stage with no counted call has no record.
+pub const ScopeRecord = struct {
+    /// Index into `Profile.scope_names`.
+    scope: u8,
+    calls: u32,
+    mask: u16,
+    counts: hwc.Counts = hwc.no_counts,
+};
+
+/// Counters stored per capture version: `{2: 41, 3: 42, 4: 52, 5: 52}`. A file reads with the counters after its count at
+/// zero; a newer version extends `countersInVersion` and `counter_names` together. Every other version is `VersionMismatch`.
 const v2_counter_count = 41;
 const v3_counter_count = 42;
 const v4_counter_count = 52;
@@ -50,7 +85,7 @@ fn countersInVersion(file_version: u16) ?usize {
     return switch (file_version) {
         2 => v2_counter_count,
         3 => v3_counter_count,
-        4 => v4_counter_count,
+        4, 5 => v4_counter_count,
         else => null,
     };
 }
@@ -62,7 +97,7 @@ pub const present_wait_zone = "host.present.wait";
 pub const max_file_bytes = 64 * 1024 * 1024;
 pub const max_tables_bytes = 16 + 256 * (2 + 64) + 512 * (2 + 240);
 pub fn frameByteBound(events: usize) usize {
-    return (3 + counter_names.len) * 10 + events * (5 + 8 + 6 * 10);
+    return (3 + counter_names.len) * 10 + events * (5 + 8 + 6 * 10) + 10 + stage_count * (1 + 10 + 10 + hwc.event_count * 10);
 }
 const truncated_flag: u16 = 1;
 
@@ -94,6 +129,8 @@ pub const Frame = struct {
     start_ns: u64,
     counters: [counter_names.len]u64,
     events: []const Event,
+    /// Version 5: the render stages counted in the frame, by ascending `scope`.
+    scopes: []const ScopeRecord = &.{},
 };
 
 pub const Profile = struct {
@@ -101,14 +138,21 @@ pub const Profile = struct {
     names: []const []const u8,
     frames: []Frame,
     truncated: bool = false,
-    /// The capture version the file was written with: version 2 `cpu_ns` includes the present wait, versions 3 and 4
-    /// exclude it. Only version 4 carries hardware counters.
+    /// The capture version the file was written with: version 2 `cpu_ns` includes the present wait, versions 3 and up
+    /// exclude it. Version 4 and up carry hardware counters, version 5 also the per-stage ones.
     version: u16 = current_version,
+    /// Version 5: the stage names `Frame.scopes` index. Empty for older files.
+    scope_names: []const []const u8 = &.{},
 
     pub fn deinit(self: *Profile, a: std.mem.Allocator) void {
         for (self.threads) |name| a.free(name);
         for (self.names) |name| a.free(name);
-        for (self.frames) |frame| a.free(frame.events);
+        for (self.frames) |frame| {
+            a.free(frame.events);
+            a.free(frame.scopes);
+        }
+        for (self.scope_names) |name| a.free(name);
+        a.free(self.scope_names);
         a.free(self.threads);
         a.free(self.names);
         a.free(self.frames);
@@ -119,9 +163,9 @@ pub const Profile = struct {
 pub const FrameRange = struct { first: u64, last: u64 };
 
 const magic = "GKPF";
-/// Version 3 added the `present_wait_ns` counter and made `cpu_ns` exclude it; version 4 added the hardware counters.
-/// Version 2 and 3 files still decode.
-const current_version: u16 = 4;
+/// Version 3 added the `present_wait_ns` counter and made `cpu_ns` exclude it; version 4 added the hardware counters;
+/// version 5 the per-stage hardware counters. Version 2, 3 and 4 files still decode.
+const current_version: u16 = 5;
 const fixed_header_len = 16;
 const min_event_len = 19; // kind/thread/depth, name, timestamps, value, and four counters
 
@@ -131,25 +175,39 @@ pub fn writeHeader(w: *std.Io.Writer, threads: []const []const u8, names: []cons
 }
 
 pub fn writeHeaderWithFlag(w: *std.Io.Writer, threads: []const []const u8, names: []const []const u8, frame_count: usize, truncated: bool) std.Io.Writer.Error!void {
+    return writeHeaderVersion(w, current_version, threads, names, frame_count, truncated);
+}
+
+/// `writeHeaderWithFlag` for an older layout (versions 2 to 4 have no stage table): tests use it to build old files.
+fn writeHeaderVersion(w: *std.Io.Writer, version: u16, threads: []const []const u8, names: []const []const u8, frame_count: usize, truncated: bool) std.Io.Writer.Error!void {
     std.debug.assert(threads.len <= @as(usize, std.math.maxInt(u8) + 1));
     std.debug.assert(names.len <= std.math.maxInt(u16));
     std.debug.assert(frame_count <= std.math.maxInt(u32));
     try w.writeAll(magic);
-    try writeFixedInt(w, u16, current_version);
+    try writeFixedInt(w, u16, version);
     try writeFixedInt(w, u16, if (truncated) truncated_flag else 0);
     try writeFixedInt(w, u16, @intCast(threads.len));
     try writeFixedInt(w, u16, @intCast(names.len));
     try writeFixedInt(w, u32, @intCast(frame_count));
+    if (version >= 5) try writeFixedInt(w, u16, stage_count);
     for (threads) |name| try writeString(w, name);
     for (names) |name| try writeString(w, name);
+    if (version >= 5) for (stage_names) |name| try writeString(w, name);
 }
 
 /// Writes one self-contained frame into the caller's preallocated output buffer.
 pub fn writeFrame(w: *std.Io.Writer, frame: Frame) std.Io.Writer.Error!void {
-    return writeFrameCounters(w, frame, counter_names.len);
+    try writeFrameCounters(w, frame, counter_names.len);
+    try writeVarint(w, frame.scopes.len);
+    for (frame.scopes) |record| {
+        try w.writeByte(record.scope);
+        try writeVarint(w, record.calls);
+        try writeVarint(w, record.mask);
+        for (record.counts, 0..) |value, e| if (record.mask & (@as(u16, 1) << @intCast(e)) != 0) try writeVarint(w, value);
+    }
 }
 
-/// `writeFrame` with only the first `stored` counters: tests use it to build an older version's layout.
+/// A frame up to its events with only the first `stored` counters: tests use it to build an older version's layout.
 fn writeFrameCounters(w: *std.Io.Writer, frame: Frame, stored: usize) std.Io.Writer.Error!void {
     try writeVarint(w, frame.index);
     try writeVarint(w, frame.start_ns);
@@ -181,9 +239,10 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
     const thread_count = try r.fixedInt(u16);
     const name_count = try r.fixedInt(u16);
     const frame_count: usize = try r.fixedInt(u32);
+    const scope_count: usize = if (file_version >= 5) try r.fixedInt(u16) else 0;
 
-    if (thread_count > @as(u16, std.math.maxInt(u8) + 1)) return error.CorruptData;
-    if (@as(usize, thread_count) + name_count > r.remaining() / 2) return error.CorruptData;
+    if (thread_count > @as(u16, std.math.maxInt(u8) + 1) or scope_count > @as(usize, std.math.maxInt(u8) + 1)) return error.CorruptData;
+    if (@as(usize, thread_count) + name_count + scope_count > r.remaining() / 2) return error.CorruptData;
     const threads = try a.alloc([]const u8, thread_count);
     errdefer a.free(threads);
     var parsed_threads: usize = 0;
@@ -200,13 +259,24 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
         name.* = try r.string(a);
         parsed_names += 1;
     }
+    const scope_names = try a.alloc([]const u8, scope_count);
+    errdefer a.free(scope_names);
+    var parsed_scopes: usize = 0;
+    errdefer for (scope_names[0..parsed_scopes]) |name| a.free(name);
+    for (scope_names) |*name| {
+        name.* = try r.string(a);
+        parsed_scopes += 1;
+    }
 
-    // Index, start, counters and event count each take at least one byte.
-    if (frame_count > r.remaining() / (3 + file_counters)) return error.CorruptData;
+    // Index, start, counters, event count (and from version 5 the scope record count) each take at least one byte.
+    if (frame_count > r.remaining() / (3 + file_counters + @intFromBool(file_version >= 5))) return error.CorruptData;
     const frames = try a.alloc(Frame, frame_count);
     errdefer a.free(frames);
     var parsed_frames: usize = 0;
-    errdefer for (frames[0..parsed_frames]) |frame| a.free(frame.events);
+    errdefer for (frames[0..parsed_frames]) |frame| {
+        a.free(frame.events);
+        a.free(frame.scopes);
+    };
     for (frames) |*frame| {
         frame.index = try r.varint();
         frame.start_ns = try r.varint();
@@ -233,10 +303,31 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Profile {
             if (event.kind == .zone and event.end_ns < event.start_ns) return error.CorruptData;
         }
         frame.events = events;
+        frame.scopes = &.{};
+        if (file_version >= 5) {
+            const record_count = std.math.cast(usize, try r.varint()) orelse return error.CorruptData;
+            if (record_count > scope_count) return error.CorruptData;
+            const records = try a.alloc(ScopeRecord, record_count);
+            errdefer a.free(records);
+            var previous: ?u8 = null;
+            for (records) |*record| {
+                record.scope = try r.byte();
+                if (record.scope >= scope_count or (previous != null and record.scope <= previous.?)) return error.CorruptData;
+                previous = record.scope;
+                record.calls = std.math.cast(u32, try r.varint()) orelse return error.CorruptData;
+                record.mask = std.math.cast(u16, try r.varint()) orelse return error.CorruptData;
+                if (record.mask & ~all_event_bits != 0) return error.CorruptData;
+                record.counts = hwc.no_counts;
+                for (&record.counts, 0..) |*value, e| if (record.mask & (@as(u16, 1) << @intCast(e)) != 0) {
+                    value.* = try r.varint();
+                };
+            }
+            frame.scopes = records;
+        }
         parsed_frames += 1;
     }
     if (r.remaining() != 0) return error.CorruptData;
-    return .{ .threads = threads, .names = names, .frames = frames, .truncated = flags & truncated_flag != 0, .version = file_version };
+    return .{ .threads = threads, .names = names, .frames = frames, .truncated = flags & truncated_flag != 0, .version = file_version, .scope_names = scope_names };
 }
 
 fn writeString(w: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
@@ -378,6 +469,18 @@ pub const DiffEntry = struct {
     available: bool = true,
 };
 
+/// A stage's median per-frame value of one hardware event, baseline against candidate (`DiffEntry.baseline` and `candidate`
+/// are medians over the frames that counted the event).
+pub const ScopeDiff = struct {
+    entry: DiffEntry,
+    event: []const u8,
+    baseline_frames: usize,
+    candidate_frames: usize,
+};
+
+/// The events `gk-prof diff` compares per stage.
+const diff_scope_events = [_]hwc.Event{ .instructions, .cycles };
+
 pub const DiffReport = struct {
     /// True when exactly one capture is version 2 and the other side's `cpu_ns` was raised by `present_wait_ns` to the
     /// version 2 meaning (the whole callback span). Versions 3 and 4 share one meaning and never normalise.
@@ -386,6 +489,7 @@ pub const DiffReport = struct {
     counters: []DiffEntry,
     plots: []DiffEntry,
     live_bytes: []DiffEntry,
+    scope_hw: []ScopeDiff,
 };
 
 /// Aggregates both captures, then sorts each result set by absolute change in descending order.
@@ -449,7 +553,70 @@ pub fn compare(a: std.mem.Allocator, baseline: *const Profile, candidate: *const
         .counters = try counters.toOwnedSlice(a),
         .plots = try namedDiffs(a, baseline, candidate, .plot),
         .live_bytes = try namedDiffs(a, baseline, candidate, .live_bytes),
+        .scope_hw = try scopeDiffs(a, baseline, candidate),
     };
+}
+
+/// Values of one hardware event of the stage `scope` over `selected` frames (all when null) that counted it completely,
+/// ascending. A frame without the stage, an old file or an event outside the mask contributes nothing.
+fn stageValues(a: std.mem.Allocator, profile: *const Profile, selected: ?[]const usize, scope: usize, event: usize) ![]u64 {
+    var values: std.ArrayList(u64) = .empty;
+    const n = if (selected) |positions| positions.len else profile.frames.len;
+    for (0..n) |k| {
+        const frame = &profile.frames[if (selected) |positions| positions[k] else k];
+        for (frame.scopes) |record| {
+            if (record.scope == scope and record.mask & (@as(u16, 1) << @intCast(event)) != 0) try values.append(a, record.counts[event]);
+        }
+    }
+    std.mem.sort(u64, values.items, {}, std.sort.asc(u64));
+    return values.items;
+}
+
+/// Median of ascending `values`; the mean of the two middle ones for an even count.
+fn median(values: []const u64) f64 {
+    const mid = values.len / 2;
+    if (values.len % 2 == 1) return @floatFromInt(values[mid]);
+    return (@as(f64, @floatFromInt(values[mid - 1])) + @as(f64, @floatFromInt(values[mid]))) / 2;
+}
+
+fn scopeIndex(profile: *const Profile, name: []const u8) ?usize {
+    for (profile.scope_names, 0..) |candidate, i| if (std.mem.eql(u8, candidate, name)) return i;
+    return null;
+}
+
+/// Per-stage medians of `diff_scope_events`, matched by stage name. A stage or event only one side counted (an older file,
+/// a PMU without the event) is a row with `available` false, never a change to or from zero; one neither counted has no row.
+fn scopeDiffs(a: std.mem.Allocator, baseline: *const Profile, candidate: *const Profile) ![]ScopeDiff {
+    var rows: std.ArrayList(ScopeDiff) = .empty;
+    for ([_]*const Profile{ baseline, candidate }, 0..) |side, side_index| {
+        for (side.scope_names) |name| {
+            // A name both sides have is handled from the baseline.
+            if (side_index == 1 and scopeIndex(baseline, name) != null) continue;
+            for (diff_scope_events) |event| {
+                const e = @intFromEnum(event);
+                const old = if (scopeIndex(baseline, name)) |i| try stageValues(a, baseline, null, i, e) else &.{};
+                const new = if (scopeIndex(candidate, name)) |i| try stageValues(a, candidate, null, i, e) else &.{};
+                if (old.len == 0 and new.len == 0) continue;
+                var entry: DiffEntry = if (old.len != 0 and new.len != 0)
+                    makeDiff(name, median(old), median(new))
+                else
+                    .{ .name = name, .baseline = null, .candidate = null, .delta = null, .percent = null, .impact = 0, .available = false };
+                if (!entry.available) {
+                    if (old.len != 0) entry.baseline = median(old);
+                    if (new.len != 0) entry.candidate = median(new);
+                }
+                try rows.append(a, .{ .entry = entry, .event = @tagName(event), .baseline_frames = old.len, .candidate_frames = new.len });
+            }
+        }
+    }
+    std.mem.sort(ScopeDiff, rows.items, {}, struct {
+        fn less(_: void, l: ScopeDiff, r: ScopeDiff) bool {
+            if (l.entry.impact != r.entry.impact) return l.entry.impact > r.entry.impact;
+            if (!std.mem.eql(u8, l.entry.name, r.entry.name)) return std.mem.lessThan(u8, l.entry.name, r.entry.name);
+            return std.mem.lessThan(u8, l.event, r.event);
+        }
+    }.less);
+    return rows.items;
 }
 
 fn addZoneTotals(map: *std.StringHashMap(u128), profile: *const Profile) !void {
@@ -596,7 +763,24 @@ pub fn writeDiff(a: std.mem.Allocator, baseline: *const Profile, candidate: *con
     try writeDiffEntries(report.plots, w);
     try w.writeAll(",\"live_bytes\":");
     try writeDiffEntries(report.live_bytes, w);
-    try w.writeAll("}\n");
+    try w.writeAll(",\"scope_hw\":[");
+    for (report.scope_hw, 0..) |row, i| {
+        if (i != 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try writeJsonString(w, row.entry.name);
+        try w.print(",\"event\":\"{s}\",\"baseline\":", .{row.event});
+        try writeOptional(w, row.entry.baseline);
+        try w.writeAll(",\"candidate\":");
+        try writeOptional(w, row.entry.candidate);
+        try w.writeAll(",\"delta\":");
+        try writeOptional(w, row.entry.delta);
+        try w.writeAll(",\"percent\":");
+        try writeOptional(w, row.entry.percent);
+        try w.print(",\"baseline_frames\":{d},\"candidate_frames\":{d}", .{ row.baseline_frames, row.candidate_frames });
+        if (!row.entry.available) try w.writeAll(",\"available\":false");
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}\n");
 }
 
 fn writeDiffEntries(rows: []const DiffEntry, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -757,7 +941,34 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     try writeNamedSeries(a, plots, "name", w);
     try w.writeAll(",\"live_bytes\":");
     try writeNamedSeries(a, live_bytes, "tag", w);
+    try w.writeAll(",\"scope_hw\":");
+    try writeScopeSummary(a, profile, selected.items, w);
     try w.writeAll("}\n");
+}
+
+/// Per stage and event, the distribution over the selected frames that counted it: `[{"name","events":{"instructions":
+/// {"frames","p50","p95","max"}, ...}}]`. Stages and events nothing counted are left out (all of them for a file before version 5).
+fn writeScopeSummary(a: std.mem.Allocator, profile: *const Profile, selected: []const usize, w: *std.Io.Writer) !void {
+    try w.writeByte('[');
+    var first_scope = true;
+    for (profile.scope_names, 0..) |name, scope| {
+        var wrote_name = false;
+        for (std.enums.values(hwc.Event)) |event| {
+            const values = try stageValues(a, profile, selected, scope, @intFromEnum(event));
+            if (values.len == 0) continue;
+            if (!wrote_name) {
+                if (!first_scope) try w.writeByte(',');
+                first_scope = false;
+                wrote_name = true;
+                try w.writeAll("{\"name\":");
+                try writeJsonString(w, name);
+                try w.writeAll(",\"events\":{");
+            } else try w.writeByte(',');
+            try w.print("\"{s}\":{{\"frames\":{d},\"p50\":{d},\"p95\":{d},\"max\":{d}}}", .{ @tagName(event), values.len, median(values), values[percentileRank(values.len, 95)], values[values.len - 1] });
+        }
+        if (wrote_name) try w.writeAll("}}");
+    }
+    try w.writeByte(']');
 }
 
 /// Moves the present wait zone behind every cost zone, keeping the rest in order.
@@ -1174,13 +1385,13 @@ fn testProfile(allocator: std.mem.Allocator, duration: u64, uploads: u64, frame_
     return decode(allocator, encoded.written());
 }
 
-test "the capture format is version 4 and still reads versions 2 and 3" {
+test "the capture format is version 5 and still reads versions 2, 3 and 4" {
     var header: [fixed_header_len]u8 = @splat(0);
     @memcpy(header[0..4], magic);
     header[4] = 1;
     try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
     header[4] = current_version + 1;
-    try std.testing.expectEqual(@as(u8, 5), header[4]);
+    try std.testing.expectEqual(@as(u8, 6), header[4]);
     try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
 
     // A version 2 file: no tables, one frame of 41 counters (each its index + 1) and no events.
@@ -1197,7 +1408,7 @@ test "the capture format is version 4 and still reads versions 2 and 3" {
     try std.testing.expectEqual(@as(u64, 0), old.frames[0].counters[counterIndex("present_wait_ns")]);
     try std.testing.expectEqual(@as(u16, 2), old.version);
 
-    // A version 4 file round trips the present wait, the hardware counters and their flags.
+    // A version 5 file round trips the present wait, the hardware counters and their flags.
     var counters: [counter_names.len]u64 = @splat(0);
     counters[counterIndex("present_wait_ns")] = 14_500_000;
     for (base_counter_count..hw_flags_index) |i| counters[i] = 1_000 + i;
@@ -1206,18 +1417,19 @@ test "the capture format is version 4 and still reads versions 2 and 3" {
     defer encoded.deinit();
     try writeHeader(&encoded.writer, &.{}, &.{}, 1);
     try writeFrame(&encoded.writer, .{ .index = 0, .start_ns = 0, .counters = counters, .events = &.{} });
-    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, encoded.written()[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, encoded.written()[4..6], .little));
     var current = try decode(std.testing.allocator, encoded.written());
     defer current.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u16, 4), current.version);
+    try std.testing.expectEqual(@as(u16, 5), current.version);
+    try std.testing.expectEqual(stage_count, current.scope_names.len);
+    try std.testing.expectEqualStrings("drawer.prepare", current.scope_names[0]);
     try std.testing.expectEqualSlices(u64, &counters, &current.frames[0].counters);
     for (base_counter_count..hw_flags_index) |i| try std.testing.expect(counterApplies(&current.frames[0], i));
 
     // A version 3 file: 42 counters, the present wait last. The hardware counters read as zero and are not available.
     var v3: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer v3.deinit();
-    try writeHeader(&v3.writer, &.{}, &.{}, 1);
-    std.mem.writeInt(u16, v3.written()[4..6], 3, .little);
+    try writeHeaderVersion(&v3.writer, 3, &.{}, &.{}, 1, false);
     try writeFrameCounters(&v3.writer, .{ .index = 0, .start_ns = 0, .counters = counters, .events = &.{} }, v3_counter_count);
     var middle = try decode(std.testing.allocator, v3.written());
     defer middle.deinit(std.testing.allocator);
@@ -1231,8 +1443,7 @@ test "the capture format is version 4 and still reads versions 2 and 3" {
     // A forged version 3 file with the 51-counter layout an unshipped branch once wrote: rejected, never read.
     var forged: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer forged.deinit();
-    try writeHeader(&forged.writer, &.{}, &.{}, 1);
-    std.mem.writeInt(u16, forged.written()[4..6], 3, .little);
+    try writeHeaderVersion(&forged.writer, 3, &.{}, &.{}, 1, false);
     var forged_counters: [counter_names.len]u64 = @splat(0);
     for (0..base_counter_count - 1) |i| forged_counters[i] = counters[i];
     for (base_counter_count - 1..51) |i| forged_counters[i] = 1_000_000 + i;
@@ -1258,8 +1469,7 @@ test "diff normalises cpu_ns only against version 2 and marks missing hardware c
     try writeFrame(&v4_bytes.writer, frame);
     const v4 = try decode(a, v4_bytes.written());
     var v3_bytes: std.Io.Writer.Allocating = .init(a);
-    try writeHeader(&v3_bytes.writer, &threads, &names, 1);
-    std.mem.writeInt(u16, v3_bytes.written()[4..6], 3, .little);
+    try writeHeaderVersion(&v3_bytes.writer, 3, &threads, &names, 1, false);
     try writeFrameCounters(&v3_bytes.writer, frame, v3_counter_count);
     const v3 = try decode(a, v3_bytes.written());
 
@@ -1331,7 +1541,7 @@ test "a summary ranks zones by work, without the present waits inside them" {
     var out: std.Io.Writer.Allocating = .init(a);
     try writeSummary(a, &profile, null, &out.writer);
     const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
-    try std.testing.expectEqual(@as(i64, 4), json.object.get("version").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), json.object.get("version").?.integer);
     const rows = json.object.get("zones_by_total").?.array.items;
     try std.testing.expectEqualStrings("encode", rows[0].object.get("name").?.string);
     try std.testing.expectEqual(@as(i64, 4_000), rows[0].object.get("work_total_ns").?.integer);
@@ -1352,7 +1562,7 @@ fn hwTestFrame(index: u64, flags: u64, counts: [hwc.event_count]u64) Frame {
 
 const all_hw_mask: u64 = ((1 << hwc.event_count) - 1) << hw_flag_mask_shift;
 
-test "version 4 hardware counters and flags round trip unchanged" {
+test "version 5 hardware counters and flags round trip unchanged" {
     const threads = [_][]const u8{"main"};
     const names = [_][]const u8{"x"};
     const full: [hwc.event_count]u64 = .{ 1_000_000, 2_500_000, 300_000, 3_000, 40_000, 5_000, 600, 700_000, 7_000 };
@@ -1364,7 +1574,7 @@ test "version 4 hardware counters and flags round trip unchanged" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const profile = try decode(arena.allocator(), encoded.written());
-    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, encoded.written()[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, encoded.written()[4..6], .little));
     try std.testing.expectEqual(@as(usize, 1), profile.frames.len);
     const got = profile.frames[0].counters;
     try std.testing.expectEqualSlices(u64, &full, got[base_counter_count..][0..hwc.event_count]);
@@ -1372,6 +1582,133 @@ test "version 4 hardware counters and flags round trip unchanged" {
     try std.testing.expectEqual(@as(u64, 3), got[hw_flags_index] & 3);
     for (base_counter_count..hw_flags_index) |i| try std.testing.expect(counterApplies(&profile.frames[0], i));
     try std.testing.expect(!counterApplies(&profile.frames[0], hw_flags_index));
+}
+
+fn stageTestFrame(index: u64, records: []const ScopeRecord) Frame {
+    var frame = hwTestFrame(index, hw_flag_valid | all_hw_mask, @splat(1));
+    frame.scopes = records;
+    return frame;
+}
+
+/// A stage record counting instructions (and cycles when `cycles` is set) once.
+fn stageRecord(stage: Stage, instructions: u64, cycles: ?u64) ScopeRecord {
+    var record: ScopeRecord = .{ .scope = @intFromEnum(stage), .calls = 1, .mask = hwc.bit(.instructions) };
+    record.counts[@intFromEnum(hwc.Event.instructions)] = instructions;
+    if (cycles) |c| {
+        record.mask |= hwc.bit(.cycles);
+        record.counts[@intFromEnum(hwc.Event.cycles)] = c;
+    }
+    return record;
+}
+
+test "version 5 per-stage counters round trip, summarize and diff by name" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{"x"};
+
+    var base: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&base.writer, &threads, &names, 3);
+    // Medians over the counted frames: prepare 200 (the 3rd frame counted nothing), sort 50 and 70.
+    try writeFrame(&base.writer, stageTestFrame(1, &.{ stageRecord(.@"drawer.prepare", 100, 400), stageRecord(.@"scene3d.sort", 50, null) }));
+    try writeFrame(&base.writer, stageTestFrame(2, &.{ stageRecord(.@"drawer.prepare", 300, 800), stageRecord(.@"scene3d.sort", 70, null) }));
+    try writeFrame(&base.writer, stageTestFrame(3, &.{}));
+    const baseline = try decode(a, base.written());
+    try std.testing.expectEqual(@as(usize, 2), baseline.frames[0].scopes.len);
+    try std.testing.expectEqual(@as(u32, 1), baseline.frames[1].scopes[0].calls);
+    try std.testing.expectEqual(@as(u64, 300), baseline.frames[1].scopes[0].counts[@intFromEnum(hwc.Event.instructions)]);
+    try std.testing.expectEqual(@as(u64, 0), baseline.frames[1].scopes[0].counts[@intFromEnum(hwc.Event.llc_miss)]);
+    try std.testing.expectEqual(@as(usize, 0), baseline.frames[2].scopes.len);
+
+    var cand: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&cand.writer, &threads, &names, 2);
+    try writeFrame(&cand.writer, stageTestFrame(1, &.{stageRecord(.@"drawer.prepare", 150, 500)}));
+    try writeFrame(&cand.writer, stageTestFrame(2, &.{stageRecord(.@"drawer.prepare", 250, 700)}));
+    const candidate = try decode(a, cand.written());
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    try writeSummary(a, &baseline, null, &out.writer);
+    var json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    const rows = json.object.get("scope_hw").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("drawer.prepare", rows[0].object.get("name").?.string);
+    const instructions = rows[0].object.get("events").?.object.get("instructions").?.object;
+    try std.testing.expectEqual(@as(f64, 2), jsonNumber(instructions.get("frames").?));
+    try std.testing.expectEqual(@as(f64, 200), jsonNumber(instructions.get("p50").?));
+    try std.testing.expectEqual(@as(f64, 300), jsonNumber(instructions.get("max").?));
+    // The sort counted no cycles, so it has no cycles entry.
+    try std.testing.expect(rows[1].object.get("events").?.object.get("cycles") == null);
+
+    // Diff: prepare moved from a median of 200 to 200 (same), cycles 600 to 600; the sort only the baseline has is not available.
+    out.clearRetainingCapacity();
+    try writeDiff(a, &baseline, &candidate, &out.writer);
+    json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    var seen_prepare = false;
+    var seen_sort = false;
+    for (json.object.get("scope_hw").?.array.items) |row| {
+        const name = row.object.get("name").?.string;
+        const event = row.object.get("event").?.string;
+        if (std.mem.eql(u8, name, "drawer.prepare") and std.mem.eql(u8, event, "instructions")) {
+            seen_prepare = true;
+            try std.testing.expectEqual(@as(f64, 200), jsonNumber(row.object.get("baseline").?));
+            try std.testing.expectEqual(@as(f64, 200), jsonNumber(row.object.get("candidate").?));
+            try std.testing.expectEqual(@as(f64, 0), jsonNumber(row.object.get("delta").?));
+        }
+        if (std.mem.eql(u8, name, "scene3d.sort")) {
+            seen_sort = true;
+            try std.testing.expect(row.object.get("available").?.bool == false);
+            try std.testing.expect(row.object.get("candidate").? == .null);
+            try std.testing.expectEqual(@as(f64, 60), jsonNumber(row.object.get("baseline").?));
+        }
+    }
+    try std.testing.expect(seen_prepare and seen_sort);
+
+    // Against a capture with no stage counters (any file before version 5) every stage row is not available.
+    var old: std.Io.Writer.Allocating = .init(a);
+    try writeHeaderVersion(&old.writer, 4, &threads, &names, 1, false);
+    try writeFrameCounters(&old.writer, hwTestFrame(1, hw_flag_valid | all_hw_mask, @splat(1)), v4_counter_count);
+    const v4 = try decode(a, old.written());
+    try std.testing.expectEqual(@as(u16, 4), v4.version);
+    try std.testing.expectEqual(@as(usize, 0), v4.scope_names.len);
+    const report = try compare(a, &v4, &baseline);
+    try std.testing.expect(report.scope_hw.len != 0);
+    for (report.scope_hw) |row| {
+        try std.testing.expect(!row.entry.available);
+        try std.testing.expectEqual(@as(?f64, null), row.entry.delta);
+    }
+    out.clearRetainingCapacity();
+    try writeSummary(a, &v4, null, &out.writer);
+    json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    try std.testing.expectEqual(@as(usize, 0), json.object.get("scope_hw").?.array.items.len);
+}
+
+test "a corrupt stage record is rejected" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const good = [_]ScopeRecord{ stageRecord(.@"drawer.prepare", 1, null), stageRecord(.@"drawer.encode", 1, null) };
+    const cases = [_][]const ScopeRecord{
+        // Out of order, a repeated stage, a stage past the table, an event bit past the last event.
+        &.{ good[1], good[0] },
+        &.{ good[0], good[0] },
+        &.{.{ .scope = stage_count, .calls = 1, .mask = 0 }},
+        &.{.{ .scope = 0, .calls = 1, .mask = 1 << hwc.event_count }},
+    };
+    for (cases) |records| {
+        var bytes: std.Io.Writer.Allocating = .init(a);
+        try writeHeader(&bytes.writer, &.{}, &.{}, 1);
+        var frame = hwTestFrame(1, 0, @splat(0));
+        frame.scopes = records;
+        try writeFrame(&bytes.writer, frame);
+        try std.testing.expectError(error.CorruptData, decode(a, bytes.written()));
+    }
+    var ok: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&ok.writer, &.{}, &.{}, 1);
+    var frame = hwTestFrame(1, 0, @splat(0));
+    frame.scopes = &good;
+    try writeFrame(&ok.writer, frame);
+    _ = try decode(a, ok.written());
 }
 
 test "summary and diff aggregate hardware counters only over frames that have them" {
