@@ -123,6 +123,37 @@ any other value maps; into an exhaustive one only when a member has that value, 
 Converted fields are listed in `report.converted`. The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 
+## Paths
+
+`gabkit.world.path` reads, writes, compares, finds, spawns and despawns by text through the type registry, so agents,
+scripts, the console and the World panel share one grammar. All functions allocate nothing except `spawn` (its JSON
+goes into the allocator you pass) and run at a frame boundary, never inside a tick.
+
+```
+battle.wave            struct fields
+units#12.hp            a row of a table or list: #index
+units#12@3.hp          the same, requiring generation 3 (a stale id is an error, not another entity)
+grid[4].cost           an array or vector element
+units#12.flags.burning a flag bit, by name
+boss.hp                an optional is transparent; a null one is "absent"
+(empty)                the World itself
+```
+
+- `get` writes the value as JSON-like text; a struct or container writes a summary. `list` gives a node's children
+  (`Entry`: suffix, value text, kind, editable) for a page of a table or list, with the total.
+- `set` converts like snapshot migration: an integer must fit its field (out of range is an error, never a clamp), a float
+  written to an integer must be whole, enums and flag bits are written by name, a bool by `true`/`false`. A bad value is
+  `BadValue` or `OutOfRange` with a one-line `Diag` naming the path and what was seen.
+- `find TABLE where CONDS`: conditions joined by `and`, each `path OP value` with `< <= == != >= >` on numbers and enum
+  names, or a bare bool field (`flags.burning`). It returns the matching ids as `table#index@generation`, at most 100.
+- `spawn TABLE {json}` adds a row from JSON (missing fields take the type's defaults; capacity errors are
+  `CapacityExceeded`) and returns its id; `despawn PATH` removes a row (a stale id is `Absent`).
+- Errors: `BadPath`, `BadValue`, `OutOfRange`, `Absent`, `CapacityExceeded`, `WriteFailed`.
+
+Engine games get these over live control (`gk-ctl world get|set|find|spawn|despawn|count|list|snapshot|hash`), in scripts
+(`wait_until` and `expect` with `.world` or `.query`) and in the dev overlay (docs/devtools.md). Register a named
+condition with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)` and use it as `.query = "boss_alive"`.
+
 ## Headless App
 
 ```zig
