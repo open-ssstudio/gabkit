@@ -3,13 +3,22 @@
 
 #include <Effekseer.h>
 #include <Effekseer/Effekseer.EffectNode.h>
+#include <Effekseer/Effekseer.InstanceGlobal.h>
 
 #include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+// Local patch to the vendored Effekseer (third_party/effekseer/README.md, "Local patches"): every play allocates this
+// vector, and on CustomAllocator it goes through the pooled hooks instead of global new (GKIT-55). An update that
+// drops the patch fails here.
+static_assert(std::is_same_v<decltype(Effekseer::InstanceGlobal::RenderedInstanceContainers),
+                             Effekseer::CustomVector<Effekseer::InstanceContainer*>>,
+              "reapply the InstanceGlobal patch from third_party/effekseer/README.md");
 
 namespace {
 

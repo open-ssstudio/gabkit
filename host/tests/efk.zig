@@ -59,6 +59,71 @@ test "an effect plays, counts its instances deterministically and ends" {
     try std.testing.expectEqualSlices(u32, &first, &second);
 }
 
+test "warm frames with live effects playing and updating make no allocator call (GKIT-55)" {
+    // Effekseer frees and re-inserts its draw-set map nodes on every update and allocates an instance global on every
+    // play; the hook pool recycles them. Eight effects with staggered lives, replayed as they end, so plays, updates and
+    // ends happen every few frames.
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const m = try efk.Manager.init(.{ .max_instances = 400, .allocator = counting.allocator() });
+    defer m.deinit();
+    const effect = try m.loadEffect(square, .{});
+    defer effect.release();
+    var handles: [8]efk.Handle = @splat(.invalid);
+    var plays: usize = 0;
+    var warm_plays: usize = 0;
+    var calls_after_warmup: usize = 0;
+    for (0..600) |frame| {
+        if (frame == 120) calls_after_warmup = counting.allocations + counting.deallocations;
+        for (&handles, 0..) |*h, i| {
+            if (frame % 8 != i or m.exists(h.*)) continue;
+            h.* = m.play(effect, @floatFromInt(i), 0, 0);
+            plays += 1;
+            if (frame >= 120) warm_plays += 1;
+        }
+        m.update(1.0 / 60.0);
+    }
+    try std.testing.expect(plays > 40);
+    try std.testing.expect(warm_plays >= 1);
+    try std.testing.expect(m.totalInstanceCount() > 0);
+    try std.testing.expectEqual(calls_after_warmup, counting.allocations + counting.deallocations);
+}
+
+test "the hook pool recycles blocks per size class and passes large ones through" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = counting.allocator();
+    var pool: efk.Pool = .{};
+    defer pool.deinit(a);
+    const first = pool.alloc(a, 384, 16).?;
+    try std.testing.expectEqual(@as(usize, 1), counting.allocations);
+    try std.testing.expect(@intFromPtr(first) % efk.Pool.granule == 0);
+    pool.free(a, first, 384, 16);
+    // The same class (321 to 384 bytes) hands the block back without a call.
+    try std.testing.expectEqual(first, pool.alloc(a, 330, 32).?);
+    const other = pool.alloc(a, 752, 16).?;
+    try std.testing.expectEqual(@as(usize, 2), counting.allocations);
+    pool.free(a, other, 752, 16);
+    pool.free(a, first, 330, 32);
+    const large = pool.alloc(a, efk.Pool.max_block + 1, 16).?;
+    try std.testing.expectEqual(@as(usize, 3), counting.allocations);
+    pool.free(a, large, efk.Pool.max_block + 1, 16);
+    try std.testing.expectEqual(@as(usize, 1), counting.deallocations);
+}
+
+test "a create that fails after Effekseer allocated releases the pool to its own allocator" {
+    // The hook pool grows from the first manager's allocator; a failed first create must hand its chunks back to that
+    // allocator, not to the next first manager's.
+    efk.testing_fail_create = true;
+    try std.testing.expectError(error.ManagerUnavailable, efk.Manager.init(.{ .max_instances = 100, .allocator = std.testing.allocator }));
+    var other: std.heap.DebugAllocator(.{}) = .init;
+    {
+        const m = try efk.Manager.init(.{ .max_instances = 100, .allocator = other.allocator() });
+        defer m.deinit();
+        var counts: [16]u32 = undefined;
+        _ = try playToEnd(m, square, &counts);
+    }
+    try std.testing.expectEqual(.ok, other.deinit());
+}
+
 test "transforms, pause and stop on a playing effect" {
     const m = try efk.Manager.init(.{ .max_instances = 100, .allocator = std.testing.allocator });
     defer m.deinit();

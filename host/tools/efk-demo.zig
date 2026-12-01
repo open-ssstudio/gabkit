@@ -384,8 +384,9 @@ fn runCheck(init: std.process.Init) !void {
     for (demo.emitters[0..demo.loaded]) |e| {
         if (e.effect.unsupported().any()) std.debug.print("efk-demo: {s} not drawn: {f}\n", .{ e.spec.file, e.effect.unsupported() });
     }
-    // Two seconds warm everything, including effects that start drawing later.
-    for (0..120) |_| {
+    // Four seconds warm everything, including effects that start drawing later. A trail's renderer reserves exactly its
+    // instance count, so its vector grows (once, through the hooks) until the longest trail was drawn, at 3.4 s.
+    for (0..240) |_| {
         demo.update(dt);
         _ = try demo.render(target);
     }
@@ -393,6 +394,7 @@ fn runCheck(init: std.process.Init) !void {
     const warm_growths = demo.manager.stats().growths;
     const gabkit_before = gabkit.allocated_bytes;
     const hooks_before = hooks.allocated_bytes;
+    const hook_calls_before = hooks.allocations + hooks.deallocations;
     var draws_max: u32 = 0;
     var draws_total: u64 = 0;
     var upload_total: u64 = 0;
@@ -419,6 +421,7 @@ fn runCheck(init: std.process.Init) !void {
     const stats = demo.manager.stats();
     const gabkit_bytes = gabkit.allocated_bytes - gabkit_before;
     const hooks_bytes = hooks.allocated_bytes - hooks_before;
+    const hook_calls = hooks.allocations + hooks.deallocations - hook_calls_before;
     std.debug.print(
         "efk-demo check: {d} frames, {d} effects, {d} instances max, {d} recorded draws/frame (max {d}), {d} pipelines ({d} created after warm-up), {d} upload bytes/frame (max {d}), {d} model buffers\n",
         .{ frames, demo.loaded, instances_max, draws_total / frames, draws_max, stats.pipelines, stats.pipelines - warm_pipelines, upload_total / frames, upload_max, stats.model_buffers },
@@ -428,10 +431,12 @@ fn runCheck(init: std.process.Init) !void {
         .{ if (demo.manager.gpuParticlesSupported()) "supported" else "unsupported on this device", @as(f64, @floatFromInt(dispatch_total)) / frames, emitters_max, particles_max },
     );
     std.debug.print(
-        "efk-demo allocation over {d} warm frames: GabKit {d} bytes, Effekseer hooks {d} bytes ({d:.1} per frame), renderer buffer growths {d}\n",
-        .{ frames, gabkit_bytes, hooks_bytes, @as(f64, @floatFromInt(hooks_bytes)) / frames, stats.growths - warm_growths },
+        "efk-demo allocation over {d} warm frames: GabKit {d} bytes, Effekseer hooks {d} bytes in {d} allocator calls (pool: {d} chunks, {d} large blocks since load), renderer buffer growths {d}\n",
+        .{ frames, gabkit_bytes, hooks_bytes, hook_calls, efk.hookPoolStats().grows, efk.hookPoolStats().passed, stats.growths - warm_growths },
     );
     if (gabkit_bytes != 0) return error.FrameAllocated;
+    // The effects replay as they end, so play and update run every frame: their blocks come from the hook pool (GKIT-55).
+    if (hook_calls != 0) return error.EffectsAllocated;
     if (stats.pipelines != warm_pipelines) return error.PipelineAfterWarmup;
     if (stats.growths != warm_growths) return error.BufferGrowth;
     if (draws_max == 0) return error.NothingDrawn;

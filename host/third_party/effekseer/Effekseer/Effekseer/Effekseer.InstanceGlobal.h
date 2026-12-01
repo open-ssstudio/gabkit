@@ -13,6 +13,7 @@
 #include "SIMD/Mat43f.h"
 #include "SIMD/Mat44f.h"
 #include "SIMD/Vec3f.h"
+#include "Utils/Effekseer.CustomAllocator.h"
 
 //----------------------------------------------------------------------------------
 //
@@ -83,7 +84,7 @@ public:
 
 	std::array<std::array<float, 4>, 16> dynamicEqResults;
 
-	std::vector<InstanceContainer*> RenderedInstanceContainers;
+	CustomVector<InstanceContainer*> RenderedInstanceContainers;
 	std::vector<ExternalModel> externalModels_;
 
 	std::array<float, 4> GetDynamicEquationResult(int32_t index);
