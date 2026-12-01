@@ -51,6 +51,25 @@ Ops address object keys by dotted path (`stats.hp`); arrays need a custom step. 
 `on_conflict` (destination already present): `keep_existing` (default; a rename/move still drops the source),
 `replace`, or `fail` (`CorruptData`).
 
+## Limits
+
+Parsing (`Doc.parse`, and `put` of a module value) accepts JSON nested at most 64 levels deep (`gk_save.max_depth`),
+counting the envelope's own objects; deeper input is `CorruptData` before it is parsed. A module's data sits under
+three of them (the envelope, `modules`, the module), so `put`/`putText` count from there and refuse data nested deeper
+than 61 levels with `CorruptData`: what saves, loads. A migration whose result
+nests deeper is `CorruptData` too. So no route can give `migrate.cloneValue` or `Doc.write`, which recurse, a tree
+deeper than the limit, and a tampered save cannot overflow the stack.
+
+Numbers are kept as text (`parse_numbers = false`): a module's `data` holds `.number_string` values, never `.integer`
+or `.float`, so 64-bit integers and floats keep every digit. Custom migration steps see `.number_string` for every
+number in the tree; parse it with `std.fmt.parseInt` / `parseFloat`, and write numbers as `.integer`, `.float` or
+`.number_string`.
+
+The read limit bounds a file's size (below). Pick it near 8 times the largest legitimate save: the parsed tree takes
+several times the bytes it came from.
+
+World saves are a module of this envelope: [world-save.md](world-save.md).
+
 ## Shape lock
 
 `save_schema.lock.json`, committed next to the game's code:

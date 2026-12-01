@@ -1,6 +1,8 @@
 //! A game on the engine App: a few units bounce around an arena. The World is plain data, `tick` is a plain function
 //! that calls the rest in order, and `draw` reads a const World. `zig build engine-smoke` runs it headless under a
-//! script; `zig build test-engine` ticks it without a window (`engine.headless`) and checks the hash. See docs/engine.md.
+//! script; `zig build test-engine` ticks it without a window (`engine.headless`) and checks the hash. A windowed run
+//! nobody drives saves on quit and loads on start (`--fresh` starts a new World). See docs/engine.md and docs/world.md
+//! "Saves".
 const std = @import("std");
 const engine = @import("gk_host").engine;
 
@@ -25,6 +27,8 @@ pub const Crate = struct {
 };
 
 pub const World = struct {
+    /// What a save keeps (docs/world.md "Saves"): `fail_tick` is a run flag, not game state.
+    pub const save = .{ .rng, .units, .wave, .crates };
     rng: engine.Rng = .{ .s = @splat(0) },
     units: [unit_count]Unit = @splat(.{}),
     /// Counts up once a second; `wait_until` on it in the smoke script reads it by path (`wave`).
@@ -44,10 +48,71 @@ pub fn start(world: *World, ctx: *engine.Ctx) !void {
         u.pos = .{ radius + world.rng.float01() * (arena[0] - 2 * radius), radius + world.rng.float01() * (arena[1] - 2 * radius) };
         u.vel = .{ (world.rng.float01() - 0.5) * 240, (world.rng.float01() - 0.5) * 240 };
     }
+    // A save replaces the new World and the clock (all or nothing); a missing or unreadable one keeps the new World.
+    if (usesSaves(ctx)) loadSave(ctx) catch |err| std.log.warn("engine example: save not loaded: {s}", .{@errorName(err)});
     // Live control: `gk-ctl get units` answers with the World's hash.
     if (engine.host(ctx)) |hc| try hc.agent.registerQuery("units", world, hashQuery);
     // A named World condition: `.{ .wait_until = .{ .query = "crowded" } }`.
     try engine.worldQuery(ctx, world, "crowded", crowded);
+}
+
+pub fn quit(_: *World, ctx: *engine.Ctx) void {
+    if (!usesSaves(ctx)) return;
+    // A held tick failure leaves the World part-way through a tick: keep the last good save instead.
+    if (engine.appOf(ctx).failure != null) return std.log.warn("engine example: save not written: a hook failure is held", .{});
+    writeSave(ctx) catch |err| std.log.warn("engine example: save not written: {s}", .{@errorName(err)});
+}
+
+// -- saves ------------------------------------------------------------------------------------------------------------
+
+const Save = engine.save.WorldModule(World, .{});
+const save_slot = "run";
+
+/// Saves belong to a windowed run nobody drives: scripts, recordings, a given `--gk-seed` and tests start from their
+/// seed, and under `zig build dev` the watcher's image or a fresh World (F5, `gk-ctl fresh`) is the start.
+fn usesSaves(ctx: *const engine.Ctx) bool {
+    const hc = engine.host(ctx) orelse return false;
+    if (hc.agent.has_script or hc.agent.recording() or hc.agent_seed != null) return false;
+    if (engine.appOf(ctx).live) return false;
+    for (engine.args(ctx)) |arg| if (std.mem.eql(u8, std.mem.span(arg), "--fresh")) return false;
+    return true;
+}
+
+/// A file runtime rooted at the per-user data directory; the caller destroys it.
+fn openFiles(gpa: std.mem.Allocator) !*engine.io.Runtime {
+    const sdl = @import("gk_host").sdl;
+    const pref = sdl.SDL_GetPrefPath("GabKit", "engine-example") orelse return error.NoPrefPath;
+    defer sdl.SDL_free(pref);
+    return engine.io.Runtime.create(gpa, std.mem.span(pref), .{});
+}
+
+fn loadSave(ctx: *engine.Ctx) !void {
+    // The document's own allocator; `applyApp` takes the World's from the Ctx.
+    const gpa = std.heap.smp_allocator;
+    const rt = try openFiles(gpa);
+    defer rt.destroy();
+    var store = engine.save.Store.init(rt, engine.save.store.default_dir);
+    defer store.deinit();
+    var loaded = store.loadDoc(save_slot) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return err,
+    };
+    defer loaded.doc.deinit();
+    var report: engine.world.RestoreReport = .{};
+    _ = try loaded.doc.applyApp(Save, ctx, &report, .{ .on_field_error = .default });
+    std.log.info("engine example: loaded the save at tick {d}", .{ctx.ticks});
+}
+
+fn writeSave(ctx: *engine.Ctx) !void {
+    const gpa = std.heap.smp_allocator;
+    const rt = try openFiles(gpa);
+    defer rt.destroy();
+    var store = engine.save.Store.init(rt, engine.save.store.default_dir);
+    defer store.deinit();
+    var doc = engine.save.Doc.init(gpa);
+    defer doc.deinit();
+    try doc.putApp(Save, ctx);
+    try store.saveDoc(save_slot, &doc);
 }
 
 fn crowded(world: *const World) bool {

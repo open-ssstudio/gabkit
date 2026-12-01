@@ -110,6 +110,9 @@ pub const App = struct {
     quit_requested: bool = false,
     /// The seed came from the OS, because neither `--gk-seed` nor a script gave one.
     seed_entropy: bool = false,
+    /// The run is under the `zig build dev` watcher (live restarts, `gk-ctl fresh`, F5), known before any `start`. A game
+    /// that keeps saves skips them then: the watcher's image and a fresh World are what the run must start from.
+    live: bool = false,
     note: [note_capacity]u8 = undefined,
     note_len: usize = 0,
 

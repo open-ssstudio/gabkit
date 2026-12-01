@@ -366,3 +366,19 @@ test "xxh3: the streaming hasher equals std.hash.XxHash3 for every length, offse
         try testing.expectEqual(std_hash(0, data[0 .. n + extra]), h.final());
     }
 }
+
+// GKIT-D109: release builds keep the saved view's names. The save format is keyed by field, variant and enum names,
+// so a name-stripping build (hardening H3) must leave `gk_world.save` alone. This runs in ReleaseFast.
+test "save keeps field, variant and enum names in ReleaseFast (D109)" {
+    const Saved = struct {
+        pub const save = .all;
+        hit_points: u16 = 7,
+        color: Color = .blue,
+        mode: Mode = .{ .chase = 3 },
+    };
+    const w: Saved = .{};
+    var buf: [128]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    try gk_world.save.write(&w, &out);
+    try testing.expectEqualStrings("{\"hit_points\":7,\"color\":\"blue\",\"mode\":{\"tag\":\"chase\",\"value\":3}}", out.buffered());
+}

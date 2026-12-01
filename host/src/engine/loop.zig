@@ -166,6 +166,8 @@ pub fn Loop(comptime Game: type) type {
             if (comptime live_mod.enabled) {
                 self.live = .{ .restore = options.restore };
                 self.pre_world = null;
+                if (hc != null) self.live.attach();
+                self.app.live = self.live.active;
             }
             if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
             errdefer {
@@ -173,6 +175,9 @@ pub fn Loop(comptime Game: type) type {
                 self.teardownPlugins(&ctx);
             }
             self.core = try Core.init(gpa, .{ .seed = options.seed, .hz = options.hz, .ext = &self.app.ext });
+            // A game `start` that loaded a save took its clock (`Ctx.setClock`, GKIT-D106).
+            self.app.ticks = self.core.tick_count;
+            self.app.seed = self.core.seed;
             self.started = true;
             if (comptime live_mod.enabled) self.live.restore = null;
         }
@@ -352,6 +357,7 @@ pub fn Loop(comptime Game: type) type {
             hc.agent.seed = seed;
             if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
             try self.setup(hc.gpa, hc, args, .{ .seed = seed, .hz = hz, .entropy = entropy, .restore = planned });
+            hc.agent.seed = self.core.seed; // a loaded save's seed
             // Once per process, after `start` and any restore (the restore keeps the World's address, so the tunables
             // registered by pointer stay valid).
             try @import("world_agent.zig").register(Self, self, &hc.agent);
@@ -366,7 +372,6 @@ pub fn Loop(comptime Game: type) type {
                     hc.agent.seed = r.seed;
                     self.reportRestore(hc);
                 }
-                self.live.attach();
                 try hc.agent.register("engine.fresh", self, freshCommand);
                 self.live.announce(sdl.SDL_GetTicksNS());
             }

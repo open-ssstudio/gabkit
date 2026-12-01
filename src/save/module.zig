@@ -13,27 +13,34 @@ pub const Config = struct {
     steps: []const migrate.Step = &.{},
 };
 
-pub fn Module(comptime T: type, comptime cfg: Config) type {
+/// The comptime checks of a module's config. `complete`: every version from `min_version` to `version - 1` must have a
+/// step (`WorldModule` fills the missing ones with empty steps instead).
+pub fn checkConfig(comptime id: []const u8, comptime version: u32, comptime min_version: u32, comptime steps: []const migrate.Step, comptime complete: bool) void {
     comptime {
-        if (cfg.id.len == 0) @compileError("save module id is empty");
-        if (cfg.version == 0) @compileError("save module '" ++ cfg.id ++ "': version must be >= 1");
-        if (cfg.min_version == 0 or cfg.min_version > cfg.version)
-            @compileError("save module '" ++ cfg.id ++ "': min_version must be in 1..version");
-        for (cfg.steps, 0..) |s, i| {
-            if (s.from < cfg.min_version or s.from >= cfg.version)
-                @compileError("save module '" ++ cfg.id ++ "': step outside min_version..version-1");
-            for (cfg.steps[0..i]) |p| {
-                if (p.from == s.from) @compileError("save module '" ++ cfg.id ++ "': duplicate step");
+        if (id.len == 0) @compileError("save module id is empty");
+        if (version == 0) @compileError("save module '" ++ id ++ "': version must be >= 1");
+        if (min_version == 0 or min_version > version)
+            @compileError("save module '" ++ id ++ "': min_version must be in 1..version");
+        for (steps, 0..) |s, i| {
+            if (s.from < min_version or s.from >= version)
+                @compileError("save module '" ++ id ++ "': step outside min_version..version-1");
+            for (steps[0..i]) |p| {
+                if (p.from == s.from) @compileError("save module '" ++ id ++ "': duplicate step");
             }
         }
-        var v = cfg.min_version;
-        while (v < cfg.version) : (v += 1) {
-            const covered = for (cfg.steps) |s| {
+        if (!complete) return;
+        var v = min_version;
+        while (v < version) : (v += 1) {
+            const covered = for (steps) |s| {
                 if (s.from == v) break true;
             } else false;
-            if (!covered) @compileError("save module '" ++ cfg.id ++ "': no migration step from a version below the current one");
+            if (!covered) @compileError("save module '" ++ id ++ "': no migration step from a version below the current one");
         }
     }
+}
+
+pub fn Module(comptime T: type, comptime cfg: Config) type {
+    checkConfig(cfg.id, cfg.version, cfg.min_version, cfg.steps, true);
     return struct {
         pub const Data = T;
         pub const id = cfg.id;

@@ -26,6 +26,11 @@ pub const quit = app_mod.quit;
 pub const worldQuery = @import("world_agent.zig").worldQuery;
 /// gk_world: `Table`, `List`, the registry, snapshot and the headless App the Loop runs on.
 pub const world = @import("gk_world");
+/// gk_save: the save envelope, slots (`Store`) and the World module (`WorldModule`, `Doc.putApp`, `Doc.applyApp`);
+/// docs/world.md "Saves".
+pub const save = @import("gk_save");
+/// gk_io: the file runtime a save `Store` works over.
+pub const io = @import("gk_io");
 /// Live restart with state under `zig build dev` (docs/dev-loop.md "Live restart with state"); desktop dev builds.
 pub const live = @import("live.zig");
 pub const Hook = app_mod.Hook;

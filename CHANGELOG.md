@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### World saves (GKIT-59, E6)
+- `gk_world.save`: a World marks what a save keeps (`pub const save = .{ .battle, .units }` or `.all`; `save_skip` on
+  nested types) and `save.write` writes that view as canonical JSON with no allocation; `save.apply` reads it back by
+  name, all or nothing (one scratch World sized by the live World), with the snapshot's migration rules and
+  `on_field_error`. Tables keep ids, generations, free-slot order and the next spawn slot. An unknown name, a World
+  without `save` and a saved id whose table is not saved are compile errors. Format: docs/formats/world-save.md; guide:
+  docs/world.md "Saves".
+- `gk_save` depends on `gk_world` and adds the `world` module (`WorldModule`, `Doc.putWorld`,
+  `Doc.applyWorld(M, gpa, world, ...)` with the World's allocator; versions with no step get an empty one, names
+  migrate the rest) and the App clock module `gk.app` (ticks and seed, GKIT-D106: `Doc.putApp`, `Doc.applyApp`,
+  `Ctx.clock`/`setClock`, `Headless.clock`/`setClock`). `applyApp` takes the World's allocator from the App
+  (`Headless.gpa`, the new `Ctx.gpa`) and a Ctx only in `start` (the new `Ctx.starting`; elsewhere it panics). A game
+  `start` that loads a save hands its clock to the App, headless and in the engine loop. `Doc.migrated(M)` is the
+  shared version check and migration. NaN is written with its sign (`"nan"`, `"-nan"`). `engine.save` and
+  `engine.io` expose `gk_save` and `gk_io`, and `App.live` says the run is under `zig build dev`; the engine example
+  saves on quit and loads on start, except when driven, under the watcher, with a held failure or with `--fresh`.
+- The save envelope rejects JSON nested deeper than 64 levels (`CorruptData`, `gk_save.max_depth`), also for a
+  migration's result, so `cloneValue` and `Doc.write` cannot overflow the stack on a tampered save. **`Doc.put` and
+  `putText` return `PutError`**: module data nested deeper than 61 levels (the envelope's three come first) or text
+  that is not JSON is `CorruptData`, so what saves, loads; `WorldModule` checks a World's nesting at compile time.
+- The envelope keeps numbers as text (`parse_numbers = false`): **custom migration steps now see `.number_string`
+  instead of `.integer` / `.float`**. Parse it with `std.fmt.parseInt` / `parseFloat`.
+- `world-bench` times save write and parse plus apply (1k and 10k entities, a 46-field row at 1200) against the 1 MB
+  budgets; `test-world-save-errors` (part of `test`) checks the compile errors.
+
 ### Shadow casters per instance (GKIT-56)
 - `Instance3d.cast` and `VatInstance3d.cast` (`gpu.CastMask3d`: one bit per sun cascade and one for point and spot maps;
   `.all` default, `.none`, `.near_only`, `.sun_only`) choose the shadow maps an instance casts into; a map skips an

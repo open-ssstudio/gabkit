@@ -679,6 +679,66 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
             return makeDense(self, store_mod.pickNames(T, pick));
         }
 
+        // -- save (`gk_world.save`) ------------------------------------------------------------------------------
+
+        /// The slot reused after `slot`, which is on the free list: `none_index` at its end. The list starts at
+        /// `free_head`.
+        pub fn nextFree(self: *const Self, slot: u32) u32 {
+            std.debug.assert(slot < self.len and !self.isAlive(slot));
+            return self.freesC()[slot];
+        }
+
+        /// The generation of every used slot, `[0..len]`.
+        pub fn generations(self: *const Self) []const u32 {
+            return self.gensC()[0..self.len];
+        }
+
+        /// Start loading a save: `n` used slots (at most the capacity), every one live at generation 1 with a default
+        /// row, and an empty free list. The loader then sets generations (`loadGeneration`), frees slots in reuse
+        /// order (`loadFree`) and fills the live rows (`loadRow`). Spawn stamps restart, as after a snapshot restore.
+        pub fn loadBegin(self: *Self, n: u32) void {
+            std.debug.assert(n <= self.capacity());
+            var i: u32 = 0;
+            while (i < @max(n, self.len)) : (i += 1) self.store.load(i, .{});
+            @memset(self.aliveMaskMut(), 0);
+            i = 0;
+            while (i < n) : (i += 1) {
+                self.setAlive(i, true);
+                self.gens()[i] = 1;
+                self.stampsMut()[i] = 0;
+                self.frees()[i] = none_index;
+            }
+            self.len = n;
+            self.live = n;
+            self.free_head = none_index;
+            self.counter = 0;
+            self.version +%= 1;
+        }
+
+        /// Set a used slot's generation (never 0).
+        pub fn loadGeneration(self: *Self, slot: u32, g: u32) void {
+            std.debug.assert(slot < self.len and g != 0);
+            self.gens()[slot] = g;
+        }
+
+        /// Free used slot `slot` during a load, after `prev` in reuse order (`none_index`: it heads the list). False
+        /// when the slot is already free.
+        pub fn loadFree(self: *Self, prev: u32, slot: u32) bool {
+            std.debug.assert(slot < self.len);
+            if (!self.isAlive(slot)) return false;
+            self.setAlive(slot, false);
+            self.frees()[slot] = none_index;
+            if (prev == none_index) self.free_head = slot else self.frees()[prev] = slot;
+            self.live -= 1;
+            return true;
+        }
+
+        /// Fill a live slot's row during a load.
+        pub fn loadRow(self: *Self, slot: u32, row: T) void {
+            std.debug.assert(slot < self.len and self.isAlive(slot));
+            self.store.load(slot, row);
+        }
+
         // -- image --------------------------------------------------------------------------------------------
 
         /// Bytes a runtime table of capacity `n` allocates: rows, then the alive mask, generations, spawn stamps and
