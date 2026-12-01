@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const gk_rng = @import("gk_rng");
 
 /// One instanced sprite. Position is the sprite's pivot anchor in layer units.
 pub const SpriteInstance = extern struct {
@@ -54,7 +55,8 @@ pub const SpriteDefaults = struct {
 };
 
 pub const SpriteWrite = struct {
-    /// Write the rows in this order (a y-sort, a visible list) instead of 0 to `x.len`. Each entry must be below `x.len`;
+    /// Write the rows in this order (a y-sort, a visible list) instead of 0 to `x.len`. Each entry must be below `x.len`
+    /// (checked in Debug only; entries may repeat or leave rows out);
     /// the output holds at most `order.len` sprites.
     order: ?[]const u32 = null,
     /// Added to every `x` and `y` (a drop shadow's offset). A position of -0 turns into +0 when an offset is given.
@@ -76,7 +78,9 @@ pub const SpriteCounts = struct { len: usize, split_len: usize };
 /// rows whose `live` byte is zero, in the same order.
 ///
 /// `out` must hold every row (`cols.x.len`, or `opts.order.len`), not only the live ones: the loop stores before
-/// it knows whether to keep the record. A `SpriteLayer` for the drawer is `out[0..n]`.
+/// it knows whether to keep the record. A `SpriteLayer` for the drawer is `out[0..n]`. A column or output that is
+/// too short panics in every build mode; an `order` entry past `cols.x.len` is checked in Debug only and is memory
+/// unsafe in Release.
 pub fn writeSprites(out: []SpriteInstance, cols: SpriteColumns, opts: SpriteWrite) usize {
     return switch (variantOf(cols, opts)) {
         inline 0...7 => |v| run(v & 1 != 0, v & 2 != 0, v & 4 != 0, false, out, &.{}, cols, opts, &.{}).len,
@@ -84,7 +88,8 @@ pub fn writeSprites(out: []SpriteInstance, cols: SpriteColumns, opts: SpriteWrit
 }
 
 /// `writeSprites` with a second output: rows whose `split.mask` byte is non-zero are written to `split.out`, the rest
-/// to `out`. Both outputs must hold every row.
+/// to `out`. Both outputs must hold every row. An empty `split.mask` splits nothing (every row goes to `out`), like an
+/// empty column elsewhere; a non-empty one must be at least `cols.x.len` long.
 pub fn writeSpritesSplit(out: []SpriteInstance, split: SpriteSplit, cols: SpriteColumns, opts: SpriteWrite) SpriteCounts {
     return switch (variantOf(cols, opts)) {
         inline 0...7 => |v| run(v & 1 != 0, v & 2 != 0, v & 4 != 0, true, out, split.out, cols, opts, split.mask),
@@ -135,12 +140,16 @@ fn run(
 ) SpriteCounts {
     const rows = cols.x.len;
     const count = if (ordered) opts.order.?.len else rows;
-    std.debug.assert(cols.y.len >= rows);
-    inline for (.{ cols.scale, cols.region, cols.flags, cols.flash, cols.live }) |c| std.debug.assert(c.len == 0 or c.len >= rows);
-    std.debug.assert(out.len >= count);
+    // The length checks are O(1) and run in every build mode: a short slice would be a heap overrun. The per-row
+    // `order[j] < rows` check below is Debug only.
+    if (cols.y.len < rows) @panic("writeSprites: y is shorter than x");
+    inline for (.{ cols.scale, cols.region, cols.flags, cols.flash, cols.live }) |c| {
+        if (c.len != 0 and c.len < rows) @panic("writeSprites: a column is shorter than x");
+    }
+    if (out.len < count) @panic("writeSprites: out is shorter than the rows to write");
     if (split) {
-        std.debug.assert(alt.len >= count);
-        std.debug.assert(mask_slice.len >= rows);
+        if (alt.len < count) @panic("writeSprites: split.out is shorter than the rows to write");
+        if (mask_slice.len != 0 and mask_slice.len < rows) @panic("writeSprites: split.mask is shorter than x");
     }
 
     const d = opts.defaults;
@@ -195,7 +204,7 @@ fn run(
         const record: [4]u32 = .{ @bitCast(px), @bitCast(py), @bitCast(scale.at(i, dense)), tail };
         const keep = live.at(i, dense) != 0;
         if (split) {
-            const other = to_alt.at(i, true) != 0;
+            const other = to_alt.at(i, false) != 0; // an empty mask reads the one `zero`
             // One store, to the output the row belongs to (a select, not a branch).
             const dst: *[4]u32 = @ptrCast(if (other) &alt[m] else &out[n]);
             dst.* = record;
@@ -292,4 +301,125 @@ test "writeSprites keeps the bits of an unshifted position and accepts a bool co
     try std.testing.expectEqual(SpriteInstance.flip_x, out[0].flags);
     try std.testing.expectEqual(@as(u8, 0), out[1].flags);
     try std.testing.expectEqual(@as(f32, 1), out[0].scale);
+}
+
+test "writeSprites and writeSpritesSplit equal a scalar reference on random inputs" {
+    var rng = gk_rng.Rng.init(0x5EED_0043);
+    const cap = 22;
+    const palette = [_]f32{ 0.0, -0.0, 1, -1, 0.5, 1234.5, -77.25, std.math.inf(f32), -std.math.inf(f32), std.math.floatMax(f32) };
+    var x: [cap]f32 = undefined;
+    var y: [cap]f32 = undefined;
+    var scale: [cap]f32 = undefined;
+    var region: [cap]u16 = undefined;
+    var flags: [cap]u8 = undefined;
+    var flash: [cap]u8 = undefined;
+    var live: [cap]u8 = undefined;
+    var mask: [cap]u8 = undefined;
+    var order_buf: [cap + 8]u32 = undefined;
+    var got: [cap + 8]SpriteInstance = undefined;
+    var got_alt: [cap + 8]SpriteInstance = undefined;
+    var want: [cap + 8]SpriteInstance = undefined;
+    var want_alt: [cap + 8]SpriteInstance = undefined;
+
+    for (0..1200) |iter| {
+        // Every row count 0 to 22 comes up (every n mod 4, the vector body and the scalar tail).
+        const rows: usize = iter % (cap + 1);
+        const value = struct {
+            fn f(r: *gk_rng.Rng, pal: []const f32) f32 {
+                return if (r.below(3) == 0) pal[r.below(@intCast(pal.len))] else r.float01() * 2000 - 1000;
+            }
+        }.f;
+        for (0..rows) |i| {
+            x[i] = value(&rng, &palette);
+            y[i] = value(&rng, &palette);
+            scale[i] = value(&rng, &palette);
+            region[i] = @truncate(rng.next());
+            flags[i] = @truncate(rng.next());
+            flash[i] = @truncate(rng.next());
+            live[i] = if (rng.below(4) == 0) 0 else @truncate(rng.next() | 1);
+            mask[i] = if (rng.below(3) == 0) @truncate(rng.next() | 1) else 0;
+        }
+        // Which optional columns are given (the rest repeat the defaults).
+        const given: u8 = @truncate(rng.next());
+        const cols: SpriteColumns = .{
+            .x = x[0..rows],
+            .y = y[0..rows],
+            .scale = if (given & 1 != 0) scale[0..rows] else &.{},
+            .region = if (given & 2 != 0) region[0..rows] else &.{},
+            .flags = if (given & 4 != 0) flags[0..rows] else &.{},
+            .flash = if (given & 8 != 0) flash[0..rows] else &.{},
+            .live = if (given & 16 != 0) live[0..rows] else &.{},
+        };
+        const defaults: SpriteDefaults = .{ .scale = value(&rng, &palette), .region = @truncate(rng.next()), .flags = @truncate(rng.next()), .flash = @truncate(rng.next()) };
+
+        // No order, a permutation, a subset, or an order with repeats.
+        var order_len: usize = rows;
+        const order_kind = rng.below(4);
+        switch (order_kind) {
+            0 => {},
+            1 => {
+                for (0..rows) |i| order_buf[i] = @intCast(i);
+                var i = rows;
+                while (i > 1) {
+                    i -= 1;
+                    std.mem.swap(u32, &order_buf[i], &order_buf[rng.below(@intCast(i + 1))]);
+                }
+            },
+            2 => {
+                order_len = 0;
+                for (0..rows) |i| if (rng.below(2) == 0) {
+                    order_buf[order_len] = @intCast(i);
+                    order_len += 1;
+                };
+                if (order_len > 1) for (0..order_len) |_| std.mem.swap(u32, &order_buf[rng.below(@intCast(order_len))], &order_buf[rng.below(@intCast(order_len))]);
+            },
+            else => {
+                order_len = if (rows == 0) 0 else rng.below(@intCast(rows + 8)) + 1;
+                for (0..order_len) |k| order_buf[k] = rng.below(@intCast(rows));
+            },
+        }
+        const offsets = [_][2]f32{ .{ 0, 0 }, .{ -0.0, 0 }, .{ 1.5, 0 }, .{ 0, -2 }, .{ value(&rng, palette[0..7]), value(&rng, palette[0..7]) } };
+        const offset = offsets[rng.below(offsets.len)];
+        const opts: SpriteWrite = .{ .order = if (order_kind == 0) null else order_buf[0..order_len], .offset = offset, .defaults = defaults };
+
+        // The scalar reference.
+        const count = if (order_kind == 0) rows else order_len;
+        const split = rng.below(2) == 0;
+        const mask_given = rng.below(4) != 0;
+        const moved = offset[0] != 0 or offset[1] != 0;
+        var wn: usize = 0;
+        var wm: usize = 0;
+        for (0..count) |j| {
+            const i: usize = if (order_kind == 0) j else order_buf[j];
+            if (given & 16 != 0 and live[i] == 0) continue;
+            const record: SpriteInstance = .{
+                .x = if (moved) x[i] + offset[0] else x[i],
+                .y = if (moved) y[i] + offset[1] else y[i],
+                .scale = if (given & 1 != 0) scale[i] else defaults.scale,
+                .region = if (given & 2 != 0) region[i] else defaults.region,
+                .flags = if (given & 4 != 0) flags[i] else defaults.flags,
+                .flash = if (given & 8 != 0) flash[i] else defaults.flash,
+            };
+            if (split and mask_given and mask[i] != 0) {
+                want_alt[wm] = record;
+                wm += 1;
+            } else {
+                want[wn] = record;
+                wn += 1;
+            }
+        }
+
+        // `out` is exactly as long as the rows to write.
+        if (split) {
+            const counts = writeSpritesSplit(got[0..count], .{ .mask = if (mask_given) mask[0..rows] else &.{}, .out = got_alt[0..count] }, cols, opts);
+            try std.testing.expectEqual(wn, counts.len);
+            try std.testing.expectEqual(wm, counts.split_len);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want[0..wn]), std.mem.sliceAsBytes(got[0..counts.len]));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_alt[0..wm]), std.mem.sliceAsBytes(got_alt[0..counts.split_len]));
+        } else {
+            const n = writeSprites(got[0..count], cols, opts);
+            try std.testing.expectEqual(wn, n);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want[0..wn]), std.mem.sliceAsBytes(got[0..n]));
+        }
+    }
 }
