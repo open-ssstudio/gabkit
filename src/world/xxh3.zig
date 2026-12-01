@@ -1,3 +1,6 @@
+//! Derived from Zig's std.hash.XxHash3 (MIT, Copyright (c) Zig contributors), itself from xxHash (BSD-2-Clause, Yann
+//! Collet).
+//!
 //! Streaming XXH3-64, seed 0: the same function as `std.hash.XxHash3` (same bytes in, same u64 out), with the 64-byte
 //! block loads written as unaligned vector loads.
 //!
@@ -12,7 +15,10 @@ const builtin = @import("builtin");
 const Block = @Vector(8, u64);
 const block_bytes = 64;
 
-const little = builtin.cpu.arch.endian() == .little;
+// The loads below read little-endian bytes as native words, and the one-shot path for short inputs is std's.
+comptime {
+    std.debug.assert(builtin.cpu.arch.endian() == .little);
+}
 
 const default_secret: [192]u8 = .{
     0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
@@ -29,9 +35,7 @@ const default_secret: [192]u8 = .{
     0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
 };
 
-/// A `var` copy that is never written: loads from a comptime-known `const` would be folded at compile time, and the
-/// compiler cannot fold a vector load from bytes.
-var secret_bytes: [192]u8 = default_secret;
+const secret_bytes = default_secret;
 
 const prime32_1: u64 = 0x9E3779B1;
 const prime32_2: u64 = 0x85EBCA77;
@@ -45,8 +49,8 @@ const prime_mx1: u64 = 0x165667919E3779F9;
 
 /// Unaligned little-endian load of 64 bytes as eight u64 lanes.
 inline fn load(p: *const [block_bytes]u8) Block {
-    const v = @as(*align(1) const Block, @ptrCast(p)).*;
-    return if (little) v else @byteSwap(v);
+    const words: [8]u64 = @as(*align(1) const [8]u64, @ptrCast(p)).*;
+    return words;
 }
 
 inline fn round(state: *Block, input: *const [block_bytes]u8, secret: *const [block_bytes]u8) void {

@@ -305,24 +305,43 @@ test "world hash pins: runtime capacity containers" {
     try done();
 }
 
-test "xxh3: the streaming hasher equals std.hash.XxHash3 for every length and chunking" {
+test "xxh3: the streaming hasher equals std.hash.XxHash3 for every length, offset and chunking" {
     const Xxh3 = @import("xxh3.zig").Xxh3;
     const gpa = testing.allocator;
-    const data = try gpa.alloc(u8, 70_000);
+    const data = try gpa.alloc(u8, 9000);
     defer gpa.free(data);
     var r: Rng = .{ .s = 99 };
     for (data) |*b| b.* = @truncate(r.next());
     const std_hash = std.hash.XxHash3.hash;
 
-    // Every length through the 240-byte one-shot range, the first scrambles and a few 256-byte buffer refills.
-    for (0..3500) |n| {
-        try testing.expectEqual(std_hash(0, data[0..n]), blk: {
+    // Every length through the 240-byte one-shot range, the first scrambles and the 256-byte buffer refills, at
+    // every start offset 0..7 (unaligned loads), fed in one update.
+    for (0..8) |off| {
+        for (0..4200) |n| {
             var h = Xxh3.init();
-            h.update(data[0..n]);
-            break :blk h.final();
-        });
+            h.update(data[off..][0..n]);
+            try testing.expectEqual(std_hash(0, data[off..][0..n]), h.final());
+        }
     }
-    // Irregular chunks: tiny, odd, around 256 and 1024, and larger than the whole buffer.
+    // Every chunk size 1..299 over lengths at the block (64), one-shot (240), buffer (256), scramble (1024) and
+    // larger edges; `final` twice must give the same answer, and an empty update changes nothing.
+    const lens = [_]usize{ 0, 1, 63, 64, 65, 239, 240, 241, 255, 256, 257, 319, 320, 321, 511, 512, 513, 1023, 1024, 1025, 1087, 1088, 1089, 2047, 2048, 2049, 3073, 4096, 4097, 8192, 8193 };
+    for (lens) |n| {
+        const want = std_hash(0, data[0..n]);
+        for (1..300) |c| {
+            var h = Xxh3.init();
+            var at: usize = 0;
+            while (at < n) {
+                const len = @min(c, n - at);
+                h.update(data[at..][0..len]);
+                h.update(data[0..0]);
+                at += len;
+            }
+            try testing.expectEqual(want, h.final());
+            try testing.expectEqual(want, h.final());
+        }
+    }
+    // Irregular chunks: tiny, odd, around 256 and 1024, and larger than the whole buffer; then more input after `final`.
     var round: usize = 0;
     while (round < 300) : (round += 1) {
         const n = r.next() % (data.len - 700);
@@ -342,7 +361,6 @@ test "xxh3: the streaming hasher equals std.hash.XxHash3 for every length and ch
             at += len;
         }
         try testing.expectEqual(std_hash(0, data[0..n]), h.final());
-        // `final` leaves the state usable: more input, same answer as one pass over everything.
         const extra = r.next() % 700;
         h.update(data[n..][0..extra]);
         try testing.expectEqual(std_hash(0, data[0 .. n + extra]), h.final());

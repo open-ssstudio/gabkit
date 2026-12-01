@@ -187,8 +187,8 @@ fn snapshotBench(comptime SnapN: u32) !void {
     }
     const hash_ms = medianMs(&samples);
     std.debug.print(
-        "snapshot at {d} entities ({d} bytes): write {d:.2} ms (budget 5, release: {s})  restore {d:.2} ms  restore with migration {d:.2} ms (budget 10, release: {s})  hash {d:.2} ms ({x})\n",
-        .{ SnapN, size, write_ms, snapVerdict(SnapN, write_ms < 5), same_ms, mig_ms, snapVerdict(SnapN, mig_ms < 10), hash_ms, h },
+        "snapshot at {d} entities ({d} bytes): write {d:.2} ms (budget 5, release: {s})  restore {d:.2} ms  restore with migration {d:.2} ms (budget 10, release: {s})  hash {d:.2} ms (budget 1.5x write, release: {s}) ({x})\n",
+        .{ SnapN, size, write_ms, snapVerdict(SnapN, write_ms < 5), same_ms, mig_ms, snapVerdict(SnapN, mig_ms < 10), hash_ms, snapVerdict(SnapN, hash_ms <= 1.5 * write_ms), h },
     );
     std.debug.print("          migration report: added {d}, converted {d}, dropped {d}\n", .{ report.added.count, report.converted.count, report.dropped.count });
 }
