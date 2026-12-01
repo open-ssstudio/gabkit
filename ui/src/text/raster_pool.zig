@@ -15,6 +15,7 @@ const glyph_atlas = @import("atlas.zig");
 
 /// Fewest missing glyphs worth a thread start. Below it the engine rasterizes inline.
 pub const min_batch = 6;
+/// Hard cap on worker threads: `Options.raster_threads` above it is clamped.
 pub const max_workers = 7;
 
 pub const Task = struct {
@@ -37,7 +38,7 @@ pub fn resolveWorkers(requested: ?u8) u8 {
 
 /// A worker's private FreeType state. Faces live for one batch because a system font blob can be
 /// replaced by a different font at the same index between batches.
-const Context = struct {
+pub const Context = struct {
     lib: c.FT_Library = null,
     faces: std.ArrayList(Face) = .empty,
     /// Bitmap copies handed to the engine; released after the engine consumed the batch.
@@ -111,7 +112,7 @@ pub const Job = struct {
     threads: [max_workers]std.Thread = undefined,
     spawned: u8 = 0,
 
-    fn run(job: *Job, ctx: *Context) void {
+    pub fn run(job: *Job, ctx: *Context) void {
         while (true) {
             const i = job.next.fetchAdd(1, .monotonic);
             if (i >= job.tasks.len) return;
@@ -138,53 +139,64 @@ pub const Job = struct {
 
 pub const Pool = struct {
     workers: u8,
-    /// Index 0 serves the engine thread, the rest serve worker threads.
-    contexts: [max_workers + 1]Context = @splat(.{}),
+    /// Heap state, allocated once on first use: the workers and jobs point at it, so the engine can move while a
+    /// batch runs. Index 0 serves the engine thread, the rest serve worker threads.
+    ctxs: ?*[max_workers + 1]Context = null,
 
     pub fn init(requested: ?u8) Pool {
         return .{ .workers = resolveWorkers(requested) };
     }
 
     pub fn deinit(pool: *Pool) void {
-        for (&pool.contexts) |*ctx| ctx.deinit();
+        const ctxs = pool.ctxs orelse return;
+        for (ctxs) |*ctx| ctx.deinit();
+        std.heap.c_allocator.destroy(ctxs);
+        pool.ctxs = null;
     }
 
-    /// Start workers on `job` and return without waiting. Returns false when no thread could start.
+    fn contexts(pool: *Pool) ?*[max_workers + 1]Context {
+        if (pool.ctxs) |ctxs| return ctxs;
+        const ctxs = std.heap.c_allocator.create([max_workers + 1]Context) catch return null;
+        ctxs.* = @splat(.{});
+        pool.ctxs = ctxs;
+        return ctxs;
+    }
+
+    /// Start workers on `job` and return without waiting. Returns false when no thread could start; the caller
+    /// then rasterizes on the engine thread.
     pub fn start(pool: *Pool, job: *Job, tasks: []const Task, results: []Ready) bool {
         job.* = .{ .tasks = tasks, .results = results };
+        if (comptime builtin.single_threaded) return false;
+        const ctxs = pool.contexts() orelse return false;
         const want = @min(pool.workers, tasks.len);
         for (0..want) |i| {
-            job.threads[job.spawned] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Job.worker, .{ job, &pool.contexts[i + 1] }) catch break;
+            job.threads[job.spawned] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Job.worker, .{ job, &ctxs[i + 1] }) catch break;
             job.spawned += 1;
         }
         return job.spawned != 0;
     }
 
-    /// Rasterize `tasks` into `results`, with the engine thread working beside the workers.
+    /// Rasterize `tasks` into `results`, with the engine thread working beside the workers. Results the pool
+    /// could not produce stay `.pending`.
     pub fn run(pool: *Pool, tasks: []const Task, results: []Ready) void {
-        var job: Job = undefined;
+        var job: Job = .{};
         _ = pool.start(&job, tasks, results);
-        job.run(&pool.contexts[0]);
+        pool.assist(&job);
         job.join();
     }
 
-    /// Process at most `limit` tasks of a job on the engine thread (the job has no workers).
-    pub fn runSlice(pool: *Pool, job: *Job, limit: usize) void {
-        for (0..limit) |_| {
-            const i = job.next.fetchAdd(1, .monotonic);
-            if (i >= job.tasks.len) {
-                job.next.store(job.tasks.len, .monotonic);
-                return;
-            }
-            job.results[i] = pool.contexts[0].raster(job.tasks[i]);
-        }
+    /// Work on `job`'s tasks on the engine thread until none are left to claim.
+    pub fn assist(pool: *Pool, job: *Job) void {
+        const ctxs = pool.contexts() orelse return;
+        job.run(&ctxs[0]);
     }
 
     /// Free the bitmap copies and faces of a consumed batch.
     pub fn endBatch(pool: *Pool) void {
-        for (&pool.contexts) |*ctx| {
+        const ctxs = pool.ctxs orelse return;
+        for (ctxs) |*ctx| {
             ctx.endBatch();
-            _ = ctx.arena.reset(.retain_capacity);
+            _ = ctx.arena.reset(.{ .retain_with_limit = 64 * 1024 });
         }
     }
 };

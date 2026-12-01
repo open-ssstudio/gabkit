@@ -15,6 +15,24 @@ pub fn main(init: std.process.Init) !void {
     try measureCold(init, paragraph.text, paragraph.attrs, .{}, "");
     try measureCold(init, paragraph.text, null, .{ .raster_threads = 0 }, " (raster threads off)");
     try measurePrewarmed(init, paragraph.text);
+    try measurePrewarmAt(init, paragraph.text, null, "");
+    try measurePrewarmAt(init, paragraph.text, 0, " (raster threads off)");
+}
+
+/// `prewarmAt` of the paragraph on fresh engines: the reserved-layout path a game's string-table warm-up takes.
+fn measurePrewarmAt(init: std.process.Init, value: []const u8, threads: ?u8, note: []const u8) !void {
+    var times: [15]u64 = undefined;
+    for (&times) |*ns| {
+        var fresh = try text.Engine.init(init.gpa, init.io, .{ .raster_threads = threads });
+        defer fresh.deinit();
+        try fresh.loadCatalog(text.bundled_catalog);
+        const body = try fresh.apiEngine().style("body");
+        const start = clock.now(init.io);
+        _ = try fresh.prewarmAt(body, &.{value}, .{ .lang = "ja", .max_width = 390 });
+        ns.* = @intCast(start.durationTo(clock.now(init.io)).toNanoseconds());
+    }
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+    std.debug.print("ReleaseFast prewarmAt Japanese paragraph{s}: median {d} us over {d} fresh engines\n", .{ note, times[times.len / 2] / 1000, times.len });
 }
 
 fn measureCold(init: std.process.Init, value: []const u8, attrs: ?text.api.Attributes, options: text.Options, note: []const u8) !void {
@@ -59,7 +77,7 @@ fn measurePrewarmed(init: std.process.Init, value: []const u8) !void {
         defer fresh.deinit();
         try fresh.loadCatalog(text.bundled_catalog);
         const t0 = clock.now(init.io);
-        try fresh.prewarmSet(set);
+        _ = try fresh.prewarmSet(set);
         blocking[i] = @intCast(t0.durationTo(clock.now(init.io)).toNanoseconds());
         glyphs[i] = fresh.atlas.lookup.count();
         const api = fresh.apiEngine();
@@ -93,6 +111,17 @@ fn measurePrewarmed(init: std.process.Init, value: []const u8) !void {
         step_max[i] = worst;
         polls[i] = count;
     }
+    var serial: [5]u64 = undefined;
+    for (&serial) |*ns| {
+        var fresh = try text.Engine.init(init.gpa, init.io, .{ .raster_threads = 0 });
+        defer fresh.deinit();
+        try fresh.loadCatalog(text.bundled_catalog);
+        const t0 = clock.now(init.io);
+        _ = try fresh.prewarmSet(set);
+        ns.* = @intCast(t0.durationTo(clock.now(init.io)).toNanoseconds());
+    }
+    std.mem.sort(u64, &serial, {}, std.sort.asc(u64));
+    std.debug.print("ReleaseFast prewarm same set, raster threads off: blocking median {d} us over {d} fresh engines\n", .{ serial[serial.len / 2] / 1000, serial.len });
     std.mem.sort(usize, &first_bytes, {}, std.sort.asc(usize));
     std.mem.sort(u64, &blocking, {}, std.sort.asc(u64));
     std.mem.sort(u64, &first, {}, std.sort.asc(u64));

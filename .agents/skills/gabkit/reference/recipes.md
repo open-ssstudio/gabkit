@@ -611,8 +611,9 @@ screen opens, with the engine `engine.ui` owns (`const text = &ui.engine.?;`, as
 
 ```zig
 // At load: the Latin set plus every character the string table uses (the distinct characters of the
-// concatenated strings; no need to dedupe). Blocks until resident, raster work spread over worker threads.
-try text.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = string_table_text, .lang = "ja" });
+// concatenated strings; no need to dedupe). Blocks until resident, raster work spread over worker threads;
+// `skipped` counts glyphs the atlas had no room for (0 when all fit).
+const skipped = try text.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = string_table_text, .lang = "ja" });
 
 // Without stalling a frame (a loading bar or a locale switch): start, then poll once per frame.
 try text.prewarmStart(.{ .glyphs = string_table_text, .lang = "ja" });
@@ -622,5 +623,5 @@ if (try text.prewarmPoll(64) == .running) return; // each call is bounded
 
 Use the language tag the screens use, and the style ids the screens use (`.styles = &.{ body, title }`; empty warms every
 style). `.scale` matters only for bitmap styles. The glyphs are uploaded by the normal frame (`takeUploads`).
-Proof: `zig build text-bench` in `ui/` prints the cold, prewarmed and async lines; a prewarmed first layout allocates nothing
-and rasterizes nothing. Reserved labels (`reserveText` classes) rasterize inline on a miss, so prewarm their characters too.
+Proof: `zig build text-bench` in `ui/` prints the cold, prewarmed and async lines; a prewarmed first layout rasterizes nothing and
+allocates about 3.5 KB. `prewarmSet` returns the number of glyphs the atlas had no room for (0 when all fit). Reserved labels (`reserveText` classes) rasterize inline on a miss, so prewarm their characters too.

@@ -1271,7 +1271,7 @@ test "prewarmSet leaves the first layout nothing to rasterize or allocate" {
     try engine.loadCatalog(text.bundled_catalog);
     const api = engine.apiEngine();
     const style = try api.style("body");
-    try engine.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = warm_paragraph, .lang = "ja" });
+    try t.expectEqual(@as(usize, 0), try engine.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = warm_paragraph, .lang = "ja" }));
     try t.expect(engine.atlas.lookup.count() > 100);
     try t.expect(api.takeUploads().len > 0);
     const resident = engine.atlas.lookup.count();
@@ -1305,12 +1305,55 @@ test "prewarmPoll warms in bounded steps with and without worker threads" {
     }
 }
 
-test "prewarmStart rejects an unknown style and deinit ends a warm in flight" {
-    var engine = try bundledEngine(t.allocator, 2);
+test "prewarmStart rejects bad sets and deinit ends a warm whose workers are still running" {
+    var engine = try bundledEngine(t.allocator, 3);
     defer engine.deinit();
     try t.expectError(error.UnknownStyle, engine.prewarmStart(.{ .styles = &.{99} }));
     try t.expectError(error.FontLoad, engine.prewarmStart(.{ .scale = 0 }));
-    try engine.prewarmStart(.{ .glyphs = warm_paragraph, .lang = "ja" });
-    _ = try engine.prewarmPoll(1000);
-    _ = try engine.prewarmPoll(1);
+    const long_lang: [128]u8 = @splat('x');
+    try t.expectError(error.FontLoad, engine.prewarmStart(.{ .lang = &long_lang }));
+    try t.expect(engine.warm == null);
+    // Latin plus kana is several hundred glyphs: the workers need far longer than the polls below.
+    try engine.prewarmStart(.{ .scripts = &.{ .latin, .kana }, .glyphs = warm_paragraph, .lang = "ja" });
+    while (engine.warm.?.phase == .collect) _ = try engine.prewarmPoll(1000);
+    const job = engine.warm.?;
+    try t.expectEqual(.raster, job.phase);
+    try t.expect(job.job.spawned > 0);
+    try t.expect(!job.job.done());
+    // Leaving the test runs deinit, which must join those workers.
+}
+
+test "a style whose font is missing is skipped and the warm still completes" {
+    var engine = try bundledEngine(t.allocator, 2);
+    defer engine.deinit();
+    const api = engine.apiEngine();
+    const body = try api.style("body");
+    const missing = try engine.addStyle(.{ .name = "missing", .size = 24, .fonts = &.{.{ .path = "no-such-font.ttf" }} });
+    try engine.prewarmStart(.{ .styles = &.{ missing, body }, .glyphs = warm_paragraph, .lang = "ja" });
+    var polls: usize = 0;
+    while (try engine.prewarmPoll(64) == .running) polls += 1;
+    try t.expect(engine.warm == null);
+    try t.expect(engine.atlas.lookup.count() > 40);
+    // The warm is over, so layouts batch again.
+    const batches = engine.ahead_batches;
+    const layout = try api.layout(&.{ .style = body, .text = "ぁぃぅぇぉゃゅょゎっ", .lang = "ja", .max_width = 390 });
+    defer api.release(layout.id);
+    try t.expectEqual(batches + 1, engine.ahead_batches);
+    // A set of only the missing style ends cleanly too, and an error from a later set does not wedge the engine.
+    try t.expectEqual(@as(usize, 0), try engine.prewarmSet(.{ .styles = &.{missing}, .glyphs = "abc" }));
+    try t.expect(engine.warm == null);
+}
+
+test "prewarmAt batches its cold glyphs on the worker threads and prewarmSet reports glyphs the atlas could not hold" {
+    var engine = try bundledEngine(t.allocator, 2);
+    defer engine.deinit();
+    const style = try engine.apiEngine().style("body");
+    try t.expectEqual(@as(usize, 0), try engine.prewarmAt(style, &.{warm_paragraph}, .{ .lang = "ja" }));
+    try t.expect(engine.ahead_batches > 0);
+
+    var tiny = try text.Engine.init(t.allocator, t.io, .{ .atlas = .{ .page_size = 64, .sdf_pages = 0, .bitmap_pages = 1 } });
+    defer tiny.deinit();
+    const large = try tiny.addStyle(.{ .name = "large bitmap", .size = 75, .mode = .bitmap, .fonts = text.bundled_fonts });
+    try t.expect(try tiny.prewarmSet(.{ .styles = &.{large}, .glyphs = "WiMmQ@gR" }) > 0);
+    try t.expectEqual(tiny.prewarmSkipped(), tiny.prewarmFinish() catch unreachable);
 }

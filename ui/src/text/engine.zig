@@ -45,7 +45,8 @@ pub const Options = struct {
     interface_direction: Direction = .ltr,
     text_scale: f32 = 1,
     /// Worker threads that rasterize a layout's missing glyphs beside the engine thread. Null picks up to three,
-    /// fewer on a machine with fewer cores; 0 rasterizes every glyph on the engine thread.
+    /// fewer on a machine with fewer cores; 0 rasterizes every glyph on the engine thread. Values above 7 are
+    /// clamped to 7.
     raster_threads: ?u8 = null,
 };
 
@@ -211,6 +212,12 @@ pub const Engine = struct {
     raster: raster_pool.Pool,
     /// Set once a layout's first miss has had its chance to batch the layout's missing glyphs.
     ahead_tried: bool = false,
+    /// Layout batches run since init (a counter for tests and tools).
+    ahead_batches: usize = 0,
+    /// True inside `prewarmAt`: its reserved-layout requests may still batch, because prewarm is not a frame path.
+    prewarming: bool = false,
+    /// Glyphs the atlas had no room for in the latest prewarm set.
+    warm_skipped: usize = 0,
     ahead_active: bool = false,
     ahead: KeySink = .{},
     ahead_results: std.ArrayList(raster_pool.Ready) = .empty,
@@ -447,6 +454,8 @@ pub const Engine = struct {
     /// Returns the number of strings that ran out of memory. Prewarm's own quads are never submitted for drawing.
     pub fn prewarmAt(engine: *Engine, style: api.StyleId, strings: []const []const u8, opts: PrewarmOptions) api.Error!usize {
         var failed: usize = 0;
+        engine.prewarming = true;
+        defer engine.prewarming = false;
         for (strings) |value| {
             const result = engine.layoutImpl(&.{
                 .style = style,
@@ -483,6 +492,7 @@ pub const Engine = struct {
         engine.ahead_results.resize(engine.a, tasks.len) catch return;
         @memset(engine.ahead_results.items, .{});
         engine.ahead_active = true;
+        engine.ahead_batches += 1;
         engine.raster.run(tasks, engine.ahead_results.items);
         for (tasks, engine.ahead_results.items) |task, *result| {
             engine.atlas.ready.put(engine.a, task.key, result) catch return;
@@ -560,6 +570,8 @@ pub const Engine = struct {
     const warm_chunk = 64;
 
     const Warm = struct {
+        /// The engine that started the warm; checked in debug builds so a move mid-warm is caught.
+        owner: *Engine,
         cps: []u32,
         styles: []api.StyleId,
         lang: []u8,
@@ -574,19 +586,24 @@ pub const Engine = struct {
         merged: usize = 0,
     };
 
-    /// Rasterize `set` and return when it is resident in the atlas. Raster work spreads over the worker threads
-    /// while the engine thread waits. Apply `takeUploads` before drawing.
-    pub fn prewarmSet(engine: *Engine, set: PrewarmSet) api.Error!void {
+    /// Rasterize `set` and return when it is resident in the atlas, with the number of glyphs the atlas had no
+    /// room for (like `prewarmAt`'s failure count; 0 when everything fit). The engine thread rasterizes beside
+    /// the workers while it waits. Apply `takeUploads` before drawing.
+    pub fn prewarmSet(engine: *Engine, set: PrewarmSet) api.Error!usize {
         try engine.prewarmStart(set);
-        try engine.prewarmFinish();
+        errdefer if (engine.warm) |job| engine.destroyWarm(job);
+        return engine.prewarmFinish();
     }
 
     /// Begin warming `set` and return at once, after loading the style's font files and opening the atlas page.
     /// Continue with `prewarmPoll` once per frame, or end with `prewarmFinish`. A warm already in progress is
-    /// finished first. The engine must not move or be used from another thread while the warm runs.
+    /// finished first. Use the engine from one thread and keep it at one address while a warm runs (checked in
+    /// debug builds). Layouts that run meanwhile rasterize their own glyphs on the engine thread, because the
+    /// warm owns the worker threads. A style whose fonts cannot be loaded is skipped, as in `reserve`.
     pub fn prewarmStart(engine: *Engine, set: PrewarmSet) api.Error!void {
-        try engine.prewarmFinish();
+        _ = try engine.prewarmFinish();
         if (!font.positive(set.scale)) return error.FontLoad;
+        if (set.lang.len >= 128) return error.FontLoad;
         const style_count = engine.fonts.styles.items.len;
         for (set.styles) |id| if (id >= style_count) return error.UnknownStyle;
         const job = try engine.a.create(Warm);
@@ -627,24 +644,43 @@ pub const Engine = struct {
             try engine.fonts.warmStyle(id, false);
             try engine.atlas.openPage(engine.fonts.styles.items[id].style.mode);
         }
-        job.* = .{ .cps = owned_cps, .styles = styles, .lang = lang, .scale = set.scale };
+        job.* = .{ .owner = engine, .cps = owned_cps, .styles = styles, .lang = lang, .scale = set.scale };
+        engine.warm_skipped = 0;
         engine.warm = job;
     }
 
     /// Advance the warm by one bounded step. Each call analyzes at most `max_glyphs` characters, or inserts at
-    /// most `max_glyphs` rasterized glyphs, or checks the workers, so it never stalls a frame. Returns `.done`
-    /// when nothing is left.
+    /// most `max_glyphs` rasterized glyphs, or checks the workers, so it never stalls a frame (with
+    /// `raster_threads = 0` the inserting step rasterizes up to `max_glyphs` glyphs itself). Returns `.done`
+    /// when nothing is left. An error ends the warm; the engine is usable again.
     pub fn prewarmPoll(engine: *Engine, max_glyphs: usize) api.Error!PrewarmState {
         const job = engine.warm orelse return .done;
+        std.debug.assert(job.owner == engine);
+        return engine.pollStep(job, max_glyphs) catch |err| {
+            engine.destroyWarm(job);
+            return err;
+        };
+    }
+
+    /// Glyphs the atlas had no room for in the latest prewarm set (also what `prewarmSet` and `prewarmFinish` return).
+    pub fn prewarmSkipped(engine: *const Engine) usize {
+        return engine.warm_skipped;
+    }
+
+    fn pollStep(engine: *Engine, job: *Warm, max_glyphs: usize) api.Error!PrewarmState {
         const budget = @max(max_glyphs, 1);
         switch (job.phase) {
             .collect => {
                 var left = budget;
                 while (left != 0 and job.style_at < job.styles.len) {
-                    const n = @min(left, @min(warm_chunk, job.cps.len - job.cp_at));
-                    if (n != 0) try engine.collectChunk(job, job.cps[job.cp_at..][0..n]);
+                    var n: usize = @min(left, @min(warm_chunk, job.cps.len - job.cp_at));
+                    if (n != 0) engine.collectChunk(job, job.cps[job.cp_at..][0..n]) catch |err| switch (err) {
+                        // No usable font for this style: skip the rest of its set, like `warmStyle`.
+                        error.FontLoad => n = job.cps.len - job.cp_at,
+                        else => return err,
+                    };
                     job.cp_at += n;
-                    left -= n;
+                    left -|= n;
                     if (job.cp_at >= job.cps.len) {
                         job.cp_at = 0;
                         job.style_at += 1;
@@ -655,18 +691,14 @@ pub const Engine = struct {
                 if (tasks.len == 0) return engine.endWarm(job);
                 try job.results.resize(engine.a, tasks.len);
                 @memset(job.results.items, .{});
+                // Without worker threads the results stay pending and the merge rasterizes each glyph itself.
                 job.threaded = engine.raster.start(&job.job, tasks, job.results.items);
-                job.phase = .raster;
+                job.phase = if (job.threaded) .raster else .merge;
                 return .running;
             },
             .raster => {
-                if (job.threaded) {
-                    if (!job.job.done()) return .running;
-                    job.job.join();
-                } else {
-                    engine.raster.runSlice(&job.job, budget);
-                    if (job.job.next.load(.monotonic) < job.sink.tasks.items.len) return .running;
-                }
+                if (!job.job.done()) return .running;
+                job.job.join();
                 job.phase = .merge;
                 return .running;
             },
@@ -676,7 +708,7 @@ pub const Engine = struct {
                 for (tasks[job.merged..end], job.results.items[job.merged..end]) |task, *result| {
                     engine.atlas.insertReady(task.key, result, &engine.fonts.faces.items[task.key.face]) catch |err| switch (err) {
                         // The atlas had no room for this glyph; the rest of the set still goes in.
-                        error.OutOfMemory => {},
+                        error.OutOfMemory => engine.warm_skipped += 1,
                         else => return err,
                     };
                 }
@@ -687,12 +719,18 @@ pub const Engine = struct {
         }
     }
 
-    /// Wait for the warm in progress, if any, and make its glyphs resident. Blocks until the workers finish.
-    pub fn prewarmFinish(engine: *Engine) api.Error!void {
+    /// Wait for the warm in progress, if any, and make its glyphs resident; returns the glyphs the atlas had no
+    /// room for. The engine thread rasterizes beside the workers while it waits.
+    pub fn prewarmFinish(engine: *Engine) api.Error!usize {
         while (engine.warm) |job| {
-            if (job.phase == .raster and job.threaded) job.job.join();
+            if (job.phase == .raster) {
+                engine.raster.assist(&job.job);
+                job.job.join();
+                job.phase = .merge;
+            }
             _ = try engine.prewarmPoll(std.math.maxInt(usize));
         }
+        return engine.warm_skipped;
     }
 
     fn endWarm(engine: *Engine, job: *Warm) PrewarmState {
@@ -701,7 +739,7 @@ pub const Engine = struct {
     }
 
     fn destroyWarm(engine: *Engine, job: *Warm) void {
-        if (job.phase == .raster and job.threaded) job.job.join();
+        if (job.phase == .raster) job.job.join();
         engine.raster.endBatch();
         job.sink.deinit(engine.a);
         job.results.deinit(engine.a);
@@ -900,7 +938,7 @@ pub const Engine = struct {
 
     fn layoutImpl(engine: *Engine, req: *const api.Request, comptime track_reserve_misses: bool) api.Error!api.Layout {
         // A reserved layout promises zero Zig allocation, which a batch (key list, results) would break.
-        engine.ahead_tried = req.use_reserved_layout or req.reserve_layout != null;
+        engine.ahead_tried = (req.use_reserved_layout or req.reserve_layout != null) and !engine.prewarming;
         defer engine.endAhead();
         const scratch_before = if (track_reserve_misses and (req.use_reserved_layout or req.reserve_layout != null))
             engine.scratchCapacities()
@@ -1498,9 +1536,9 @@ pub const Engine = struct {
                 if (attributed) try draw.owned.rich_quads.ensureUnusedCapacity(engine.a, 1);
                 const pinned = engine.atlas.pinHit(key) orelse blk: {
                     // The first miss of a layout batches the layout's missing glyphs across worker threads.
-                    if (!engine.ahead_tried) {
+                    if (!engine.ahead_tried and engine.atlas.missing(key)) {
                         engine.ahead_tried = true;
-                        if (engine.atlas.missing(key)) engine.rasterAhead(attributed, draw);
+                        engine.rasterAhead(attributed, draw);
                     }
                     break :blk try engine.atlas.pinMiss(key, face);
                 };
