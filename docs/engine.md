@@ -244,16 +244,18 @@ process, so they survive a restart), then restores the image over the World with
 .take`, then runs the `ready` hooks (GKIT-D82). The restore overwrites the World data `start` wrote; the tick count, the
 seed and every `Rng` kept in the World continue from the image. The image overwrites only what it holds: a field new in
 this build (an `Rng`, an id, a container) keeps the value `start` gave it, a runtime container saved unstarted is the one
-`start` made, and one `start` sized larger than the saved one keeps that size (docs/world.md, `lacking`). An id or pointer
-that `start` took into a container the image holds is not valid after the restore: set those in `ready`. A plugin's `start` sees the World before the restore and
+`start` made, and one `start` sized larger than the saved one keeps that size (docs/world.md, `lacking`, lists the
+exceptions). An id or pointer that `start` took into a container the image holds is not valid after the restore: the
+container now holds the image's rows, so the id can name another entity. Set those in `ready`. A plugin's `start` sees the World before the restore and
 anything it writes there is overwritten; World-derived plugin state belongs in `ready`, which sees the restored World. A
 restore that fails changes nothing (restores are all or nothing), so the game goes on with the fresh World its `start`
 made at the launch seed, and the log says why. The fields the restore reset are logged, put in the dev console and shown
 on the overlay for 10 s. F5 or `gk-ctl
 fresh` (`engine.fresh`) asks the watcher for a fresh World. While a tick failure is held under live control, the restart
 image is the World before that tick (GKIT-D69), not the partial one `writeSnapshotAlloc` refuses to write: under the
-watcher with live control the Loop copies the World before every tick (`memory.copy`, no allocation once warm) and puts
-that copy back before it encodes the image.
+watcher with live control the Loop copies the World before every tick (`memory.copy`, no allocation once warm) and
+encodes the image from that copy at the tick count before the failed tick, leaving the live World as the failure left
+it (docs/dev-loop.md).
 
 ## Not yet
 

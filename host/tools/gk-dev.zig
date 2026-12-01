@@ -172,6 +172,27 @@ const Record = struct {
     exe: []const u8,
 };
 
+/// What tells one image file from another: the game renames a new file into place (`live.writeAtomic`), so a new image
+/// has a new inode even where timestamps are coarse or the clock stepped back.
+const ImageId = struct { inode: Io.File.INode, size: u64, mtime: i96 };
+
+/// An image is at the path now that was not there, or not this one, when the restart was asked for.
+fn imageChanged(before: ?ImageId, after: ?ImageId) bool {
+    const a = after orelse return false;
+    const b = before orelse return true;
+    return a.inode != b.inode or a.size != b.size or a.mtime != b.mtime;
+}
+
+const Reuse = enum { none, current, maybe_stale };
+
+/// Whether a new build restores the image a running restored game has not announced yet. Within `restart_wait_ms` of its
+/// launch it is still starting and has not ticked, so the image is current; later its announce failed and it may have
+/// ticked, but a few ticks of rewind beat a fresh World.
+fn reuseRestored(restored: bool, image_ok: bool, age_ms: i64) Reuse {
+    if (!restored or !image_ok) return .none;
+    return if (age_ms < restart_wait_ms) .current else .maybe_stale;
+}
+
 const Game = struct {
     child: std.process.Child,
     alive: std.atomic.Value(bool) = .init(true),
@@ -187,7 +208,7 @@ const Game = struct {
     /// Launched with `--gk-restore`: until it announces, it has not ticked, so the image it restored is still current.
     restored: bool = false,
     /// When it was launched (`awakeMs`): a restored game that has not announced is taken as still starting only for
-    /// `restart_wait_ms`; after that it is a game whose announce failed, which may have ticked.
+    /// `restart_wait_ms`; after that it is a game whose announce failed, which may have ticked (`reuseRestored`).
     launched_ms: i64 = 0,
 };
 
@@ -638,22 +659,27 @@ const Watcher = struct {
     /// place, then exits. The image is used from that line on; the game then gets `stop_grace_ms` to exit by itself before
     /// the kill path, which no longer loses it. Without the line in time, or when the game ends without an image, the kill
     /// path and a fresh start follow. A game restored from the image that has not announced yet has not ticked, so the
-    /// image is still current and the new build restores it too (a build that lands during a restart). With no game
-    /// running, the image a restart left is used again (a crash after a restart repeats it).
+    /// image is still current and the new build restores it too (a build that lands during a restart; past the start
+    /// window, maybe a few ticks stale: `reuseRestored`). With no game running, the image a restart left is used again (a
+    /// crash after a restart repeats it).
     fn prepareRestore(w: *Watcher, build: u64) Restore {
         const game = w.game orelse return w.leftImage();
         if (!game.alive.load(.acquire)) return w.leftImage();
         if (!w.canRestart()) {
-            if (game.restored and w.image_ok.load(.acquire) and awakeMs(w.io) - game.launched_ms < restart_wait_ms) {
-                w.log("build {d}: the game restored from the image has not announced yet; the new build restores the same image", .{build});
-                return .{ .image = w.image_path };
+            const age_ms = awakeMs(w.io) - game.launched_ms;
+            switch (reuseRestored(game.restored, w.image_ok.load(.acquire), age_ms)) {
+                .current => w.log("build {d}: the game restored from the image has not announced yet; the new build restores the same image", .{build}),
+                .maybe_stale => w.log("build {d}: the game restored from the image has not announced after {d} ms; the new build restores the same image, which may be a few ticks stale", .{ build, age_ms }),
+                .none => {
+                    w.image_ok.store(false, .release);
+                    return .{};
+                },
             }
-            w.image_ok.store(false, .release);
-            return .{};
+            return .{ .image = w.image_path };
         }
         game.asked.store(true, .release);
         // An image renamed into place after this is this restart's, even if the game dies before it writes `restarted N`.
-        const asked_at: i96 = Io.Clock.real.now(w.io).nanoseconds;
+        const before = w.imageId();
         w.mutex.lockUncancelable(w.io);
         w.restart = build;
         w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
@@ -674,7 +700,7 @@ const Watcher = struct {
             w.image_ok.store(true, .release);
             return .{ .image = w.image_path };
         }
-        if (!game.alive.load(.acquire) and (liveExit(game.term) == .restarted or w.imageWritten(build) or w.imageSince(asked_at))) {
+        if (!game.alive.load(.acquire) and (liveExit(game.term) == .restarted or w.imageWritten(build) or imageChanged(before, w.imageId()))) {
             w.image_ok.store(true, .release);
             return .{ .image = w.image_path };
         }
@@ -693,10 +719,9 @@ const Watcher = struct {
         return liveRestarted(text) == build;
     }
 
-    /// The image file changed after `t` (a real-clock time): written for the restart asked at `t`.
-    fn imageSince(w: *Watcher, t: i96) bool {
-        const stat = Io.Dir.cwd().statFile(w.io, w.image_path, .{}) catch return false;
-        return stat.mtime.nanoseconds > t;
+    fn imageId(w: *Watcher) ?ImageId {
+        const stat = Io.Dir.cwd().statFile(w.io, w.image_path, .{}) catch return null;
+        return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime.nanoseconds };
     }
 
     fn leftImage(w: *Watcher) Restore {
@@ -1957,6 +1982,26 @@ test "leftover groups of a killed watcher are killed, reused pids are not" {
     defer gpa.free(not_leader);
     try std.testing.expectEqual(@as(u32, 0), killLeftovers(io, gpa, not_leader));
     try std.testing.expect(procStat(io, member_pid) != null);
+}
+
+test "a restored game that has not announced: its image is reused, past the start window as maybe stale" {
+    try std.testing.expectEqual(Reuse.current, reuseRestored(true, true, 0));
+    try std.testing.expectEqual(Reuse.current, reuseRestored(true, true, restart_wait_ms - 1));
+    try std.testing.expectEqual(Reuse.maybe_stale, reuseRestored(true, true, restart_wait_ms));
+    try std.testing.expectEqual(Reuse.maybe_stale, reuseRestored(true, true, 60_000));
+    try std.testing.expectEqual(Reuse.none, reuseRestored(false, true, 0));
+    try std.testing.expectEqual(Reuse.none, reuseRestored(true, false, 0));
+}
+
+test "an image counts as new when its identity changed, whatever its timestamp" {
+    const old: ImageId = .{ .inode = 10, .size = 100, .mtime = 5_000 };
+    try std.testing.expect(!imageChanged(old, old));
+    try std.testing.expect(!imageChanged(old, null));
+    try std.testing.expect(!imageChanged(null, null));
+    try std.testing.expect(imageChanged(null, old));
+    // Renamed into place with the same size and a timestamp that did not move (coarse, or a clock step back).
+    try std.testing.expect(imageChanged(old, .{ .inode = 11, .size = 100, .mtime = 5_000 }));
+    try std.testing.expect(imageChanged(old, .{ .inode = 11, .size = 100, .mtime = 4_000 }));
 }
 
 test "a live restart: the announce line names the build, and a game's exit code says what it did" {

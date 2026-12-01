@@ -70,6 +70,7 @@ pub fn start(world: *World, ctx: *engine.Ctx) !void {
         world.removed = 5;
         world.kind = 7;
     } else {
+        world.added = 11; // not the default 9: a restore that gave added fields their default would show 9
         try world.drops.start(engine.appOf(ctx).gpa, 64);
         _ = try world.drops.push(.{ .id = 7 });
         // A build that lands while this game starts, before it announces (tests/live_restart.zig, build 3).

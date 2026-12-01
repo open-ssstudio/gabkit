@@ -150,7 +150,7 @@ pub fn main(init: std.process.Init) !void {
     if (counter != ticks or ticks < 30) bad = true; // the restored tick continues where version 1 stopped
     if (try number(tick_line, "kept=") != 42) bad = true; // the image's value over the 1 that `start` wrote
     if (!std.mem.eql(u8, field(tick_line, "push=") orelse "", "ok") or !std.mem.eql(u8, field(tick_line, "drops=") orelse "", "2/64")) bad = true;
-    if (try number(tick_line, "added=") != 9) bad = true;
+    if (try number(tick_line, "added=") != 11) bad = true; // `start`'s value, not the default 9
     if (!std.mem.eql(u8, field(tick_line, "kind=") orelse "", "b")) bad = true;
     if (!std.mem.eql(u8, field(tick_line, "units=") orelse "", "ok")) bad = true;
     const after = text[mark..];

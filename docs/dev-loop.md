@@ -429,7 +429,8 @@ The handshake, all in the build root's `.gk-dev` (game name `NAME` = the dev bin
 1. The watcher starts the game with `GK_DEV_IMAGE` (the absolute path of `.gk-dev/restart/NAME.gkimg`) and `GK_DEV_BUILD`
    (the build it is launched for) next to `GK_DEV_STATUS`. It deletes `.gk-dev/restart/NAME.live` before each launch.
 2. Once its `start` (or restore) and the plugins' `ready` hooks ran, the game announces itself: it writes `build N` to
-   `.gk-dev/restart/NAME.live`, N its `GK_DEV_BUILD`. A game that never writes it is restarted the old way.
+   `.gk-dev/restart/NAME.live`, N its `GK_DEV_BUILD`. A failed write is retried about once a second (logged once). A
+   game that never writes it is restarted the old way.
 3. At every frame boundary (also while minimized) the game stats the status file every 50 ms and, when it changed, reads its
    last 160 bytes for `.restart`; nothing is allocated. That is faster than the toolbar's 4 Hz poll so the restart fits its
    budget. A read that fails is retried at the next poll.
@@ -440,12 +441,14 @@ The handshake, all in the build root's `.gk-dev` (game name `NAME` = the dev bin
    shutdown) with exit code 76.
 6. The image counts from the `restarted BUILD` line (or exit 76): the watcher then gives the game 1.5 s more to exit before
    stopping it the usual way, and starts the new binary with `--gk-restore .gk-dev/restart/NAME.gkimg` (an absolute path)
-   either way. So the 2 s cover writing the image, not the shutdown. If the game ends without the line or exit 76, or
-   has not written it after 2 s, it is stopped and the new build starts fresh.
+   either way. So the 2 s cover writing the image, not the shutdown. A game that dies after the rename but before the
+   line still counts when the image at the path is a new file (its inode, size or time changed since the request). If
+   the game ends without an image, or has not written it after 2 s, it is stopped and the new build starts fresh.
 
 A build that lands while a restored game is starting, before it announced, does not lose the World: that game has not
 ticked, so its image is still current, and the watcher stops it and starts the newer build on the same image (the log says
-"has not announced yet").
+"has not announced yet"). Past 2 s from its launch it may have ticked with an announce that failed; the watcher still
+restores the same image and logs that it may be a few ticks stale, since a small rewind beats a fresh World.
 
 The image is a World image (docs/formats/world-image.md, unchanged): the World plus the `gk.app` state (tick count and seed)
 and one more state entry, `gk.live`: version u32 (1), has-window u8, the window's x, y, width and height (i32, window

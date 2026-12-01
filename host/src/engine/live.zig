@@ -118,6 +118,8 @@ fn env(comptime name: [:0]const u8, buf: []u8) ?[]const u8 {
 const io = std.Io.Threaded.global_single_threaded.io();
 const path_bytes = 4096;
 const tail_bytes = 160;
+/// How often a failed announce is tried again.
+pub const announce_retry_ns: u64 = std.time.ns_per_s;
 
 /// The running game's side of the live restart, kept by the Loop. `active` only under the watcher (all three variables
 /// set) in a desktop dev build.
@@ -132,8 +134,10 @@ pub const Live = struct {
     build: u64 = 0,
     /// The `.restart` build that asked for the restart in progress.
     restart_to: u64 = 0,
-    /// `build N` is in `NAME.live`; `announce` retries at each boundary until it is.
+    /// `build N` is in `NAME.live`; until it is, `announce` retries at most once per `announce_retry_ns`.
     announced: bool = false,
+    /// When `announce` may try again after a failed write (`SDL_GetTicksNS`); 0 before the first failure.
+    announce_next_ns: u64 = 0,
     status_buf: [path_bytes]u8 = undefined,
     image_buf: [path_bytes]u8 = undefined,
     status_path: []const u8 = "",
@@ -194,9 +198,12 @@ pub const Live = struct {
     }
 
     /// `NAME.live` beside the image: `build N`. Written once the game runs, so the watcher knows it can ask for an image.
-    /// A failed write is retried at the next boundary (the Loop calls this until `announced`).
-    pub fn announce(l: *Live) void {
-        l.announced = l.writeLive("build", l.build);
+    /// The Loop calls this at every boundary until `announced`; a failed write is retried once `announce_retry_ns` has
+    /// passed, and only the first failure is logged.
+    pub fn announce(l: *Live, now_ns: u64) void {
+        if (l.announced or now_ns < l.announce_next_ns) return;
+        l.announced = l.writeLive("build", l.build, l.announce_next_ns == 0);
+        if (!l.announced) l.announce_next_ns = @max(now_ns, 1) + announce_retry_ns;
     }
 
     /// The image at `image_path`, atomically (a temporary file, then a rename); then `restarted N` in `NAME.live`, so the
@@ -204,17 +211,17 @@ pub const Live = struct {
     pub fn writeImage(l: *const Live, bytes: []const u8) !void {
         try writeAtomic(l.image_path, bytes);
         // Not fatal: the watcher also takes an image newer than its request once the game exits.
-        _ = l.writeLive("restarted", l.restart_to);
+        _ = l.writeLive("restarted", l.restart_to, true);
     }
 
-    fn writeLive(l: *const Live, comptime key: []const u8, build: u64) bool {
+    fn writeLive(l: *const Live, comptime key: []const u8, build: u64, log_failure: bool) bool {
         if (!l.active) return true;
         var path_buf: [path_bytes + 8]u8 = undefined;
         const path = livePath(&path_buf, l.image_path) orelse return true;
         var line: [48]u8 = undefined;
         const text = std.fmt.bufPrint(&line, key ++ " {d}\n", .{build}) catch unreachable;
         writeAtomic(path, text) catch |err| {
-            log("live: cannot write {s} ({s})", .{ path, @errorName(err) });
+            if (log_failure) log("live: cannot write {s} ({s}); retrying", .{ path, @errorName(err) });
             return false;
         };
         return true;
@@ -271,6 +278,22 @@ test "live: the gk.live state round trips, and damage or another game is refused
     var bad = buf;
     bad[0] = 9;
     try std.testing.expect(decodeState(bad[0..bytes.len]) == null);
+}
+
+test "live: a failed announce is retried at most once a second, and logged once" {
+    var path_buf: [64]u8 = undefined;
+    // A directory that does not exist: every write fails.
+    var l: Live = .{ .active = true, .image_path = try std.fmt.bufPrint(&path_buf, "/nonexistent-gk-live-test/x.gkimg", .{}) };
+    l.announce(5);
+    try std.testing.expect(!l.announced);
+    try std.testing.expectEqual(5 + announce_retry_ns, l.announce_next_ns);
+    l.announce(5 + announce_retry_ns - 1); // too soon: not tried
+    try std.testing.expectEqual(5 + announce_retry_ns, l.announce_next_ns);
+    l.announce(5 + announce_retry_ns);
+    try std.testing.expectEqual(5 + 2 * announce_retry_ns, l.announce_next_ns);
+    l.active = false; // inactive: nothing to write, so it counts as announced
+    l.announce(5 + 2 * announce_retry_ns);
+    try std.testing.expect(l.announced);
 }
 
 test "live: the status tail names the restart build" {

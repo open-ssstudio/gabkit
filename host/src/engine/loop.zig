@@ -368,7 +368,7 @@ pub fn Loop(comptime Game: type) type {
                 }
                 self.live.attach();
                 try hc.agent.register("engine.fresh", self, freshCommand);
-                self.live.announce();
+                self.live.announce(sdl.SDL_GetTicksNS());
             }
         }
 
@@ -423,7 +423,7 @@ pub fn Loop(comptime Game: type) type {
                 hc.stop = true;
                 return;
             }
-            if (!l.announced) l.announce();
+            if (!l.announced) l.announce(sdl.SDL_GetTicksNS());
             if (!l.restartWanted(sdl.SDL_GetTicksNS())) return;
             self.writeRestart(hc) catch |err| {
                 live_mod.log("live: the restart image was not written ({s}); the new build starts fresh", .{@errorName(err)});

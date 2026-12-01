@@ -76,12 +76,20 @@ The live restart keeps its pre-tick World this way (docs/dev-loop.md).
   element the image lacks takes the live World's value: plain data, ids, `Rng`s and comptime-capacity containers by
   bytes, runtime containers moved with their storage and rows. A runtime container the image holds but saved unstarted
   (capacity 0) is the live one; one saved at a capacity below the live one is regrown to the live capacity, keeping the
-  saved rows. A member `.default` reset keeps the value its enclosing default gives it (above), except its runtime
-  containers, which are the live ones. Moves allocate nothing and come after every allocation, so a failed restore still
-  leaves the World whole.
+  saved rows. An optional the image and the live World both hold, or a union with the same tag on both, is paired the
+  same way. Moves allocate nothing and come after every allocation, so a failed restore still leaves the World whole.
+  The exceptions, which take their default instead of the live value:
+  - a field added inside an optional or union payload the live World does not have (null, or another tag), inside a
+    packed struct, or inside a flags type;
+  - a value `on_field_error = .default` reset: its plain data and comptime-capacity containers (empty) take their
+    default; its runtime containers, and fields added since the save where the image's type of it still matches, come
+    from the live World. Its other instances, which read fine, are filled like any other value.
 
-Containers inside optionals and unions are not paired either way, and neither are rows: a field added to a container's
-row type takes its default in every restored row.
+  A new field that holds an id `start` took keeps that id, but the container it points into now holds the image's rows,
+  so it can name another entity or none: set ids into restored containers in `ready`.
+
+`.start_like` pairs no optional or union, and neither mode pairs rows: a field added to a container's row type takes its
+default in every restored row.
 
 ## Memory report
 

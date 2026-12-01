@@ -43,6 +43,7 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | A World field without a default | Every field needs one; the comptime check names it (`missing default value`) |
 | Duplicating a constant (the tick rate) in client and rules | One owner; the client reads it from the rules |
 | Restoring an untrusted save with the default 512 MiB budget on a phone | `restoreWith(..., .{ .max_container_bytes = <a few times the real need> })` |
+| A live-restart World field that holds an id `start` took (a new `hero: Id` set from `add` in `start`) | After the restore the field keeps `start`'s id, but the table holds the image's rows: the id can name another entity or none | Set ids into restored containers in `ready`, which sees the restored World |
 
 ## Build and dependencies
 
