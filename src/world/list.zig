@@ -1,5 +1,10 @@
-//! `List(T, capacity)`: a packed mass of rows with no ids. Rows stay in push order, changed only by `swapRemove`.
+//! `List(T, capacity)`: a packed mass of rows with no ids. Rows stay in push order until `swapRemove` moves the last
+//! row into a gap; `orderedRemove` and `retain` keep the order of the rows that stay.
 //! Same storage options as `Table`: columns or whole structs, comptime or runtime capacity.
+//!
+//! Rows are a struct, a packed struct or a tagged union. A packed struct or union row is stored as whole rows whatever
+//! `Options.layout` says (there are no field pointers into it): `get`, `rows()` and `retain` hand out `*T`, and
+//! `col`, `rowsOf` are compile errors. The rows layout also gives `items()` and `mut()`, the live rows as one slice.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -11,6 +16,10 @@ const table = @import("table.zig");
 
 const Cap = store_mod.Cap;
 
+/// Debug builds only: `orderedRemove` and `retain` count themselves so an iterator can assert it was not walking
+/// while they ran. Release builds carry no field and no check.
+const guard = builtin.mode == .debug;
+
 pub const Options = table.Options;
 pub const Stats = table.Stats;
 
@@ -19,25 +28,37 @@ pub fn List(comptime T: type, comptime cap_spec: anytype) type {
 }
 
 pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Options) type {
-    comptime registry.validateRow(T);
+    comptime registry.validateListRow(T);
     const cap = Cap.of(cap_spec);
-    const St = store_mod.Store(T, cap, opts.layout);
+    // No field pointers into a packed struct or a union, so those rows are always stored whole.
+    const whole = @typeInfo(T) != .@"struct" or @typeInfo(T).@"struct".layout == .@"packed";
+    const lay: store_mod.Layout = if (whole) .rows else opts.layout;
+    const St = store_mod.Store(T, cap, lay);
     const all_names = St.field_names;
+
+    // The row handle: a struct of field pointers, or `*T` when the row is stored whole.
+    const RowT = struct {
+        fn of(comptime names: []const [:0]const u8, comptime is_const: bool) type {
+            if (whole) return if (is_const) *const T else *T;
+            return store_mod.RowOf(T, names, is_const);
+        }
+    };
 
     return struct {
         const Self = @This();
 
         pub const Item = T;
         pub const gk_world_container = .list;
-        pub const layout = opts.layout;
+        pub const layout = lay;
         pub const runtime_capacity = cap.runtime;
 
-        pub const Row = store_mod.RowOf(T, all_names, false);
-        pub const ConstRow = store_mod.RowOf(T, all_names, true);
+        pub const Row = RowT.of(all_names, false);
+        pub const ConstRow = RowT.of(all_names, true);
 
         store: St = .{},
         n: u32 = 0,
         warned: bool = false,
+        order_edits: if (guard) u32 else void = if (guard) 0 else {},
 
         pub inline fn capacity(self: *const Self) u32 {
             return self.store.capacity();
@@ -91,18 +112,53 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             if (i != self.n) self.store.copyRow(i, self.n);
         }
 
+        /// Remove row `i` and move every later row down one place, so the rows stay in push order. Costs a memmove of
+        /// the rows after `i`; prefer `swapRemove` when the order does not matter. A loop that removes the row it is on
+        /// must not advance its index. **Do not call it while a `rows()` / `rowsOf()` iterator is walking**: the rows
+        /// shift under the iterator and one is skipped (Debug builds panic at the next `next()`). To drop rows during a
+        /// walk use `retain`, or `removeCurrent` when the order does not matter.
+        pub fn orderedRemove(self: *Self, i: u32) void {
+            std.debug.assert(i < self.n);
+            if (comptime guard) self.order_edits +%= 1;
+            if (i + 1 != self.n) self.store.shiftDown(i, self.n);
+            self.n -= 1;
+        }
+
+        /// Keep the rows for which `keep(ctx, row)` returns true, in one compaction pass that preserves their order
+        /// and allocates nothing; returns how many rows were removed. `row` is the iterator's mutable row (`*T` for a
+        /// packed struct or union), so `keep` may update a row it keeps. `ctx` is passed through (`{}` when unused).
+        ///
+        /// Contract for `keep`: `row` is valid only during that call, so `keep` must not keep it, and must not read or
+        /// keep pointers to other rows of this list (rows move while the pass runs). It must not push to or remove from
+        /// this list. It returns `bool` and cannot fail. Do not call `retain` while a `rows()` iterator is walking.
+        pub fn retain(self: *Self, ctx: anytype, comptime keep: anytype) u32 {
+            if (comptime guard) self.order_edits +%= 1;
+            var w: u32 = 0;
+            var i: u32 = 0;
+            const n = self.n;
+            while (i < n) : (i += 1) {
+                if (keep(ctx, self.rowAt(all_names, i))) {
+                    if (w != i) self.store.copyRow(w, i);
+                    w += 1;
+                }
+            }
+            self.n = w;
+            return n - w;
+        }
+
         pub fn clear(self: *Self) void {
             self.n = 0;
         }
 
-        pub inline fn rowAt(self: anytype, comptime names: []const [:0]const u8, i: usize) store_mod.RowOf(T, names, store_mod.constOf(@TypeOf(self))) {
+        pub inline fn rowAt(self: anytype, comptime names: []const [:0]const u8, i: usize) RowT.of(names, store_mod.constOf(@TypeOf(self))) {
             @setRuntimeSafety(false);
-            var r: store_mod.RowOf(T, names, store_mod.constOf(@TypeOf(self))) = undefined;
+            if (comptime whole) return self.store.rowPtr(i);
+            var r: RowT.of(names, store_mod.constOf(@TypeOf(self))) = undefined;
             inline for (names) |nm| @field(r, nm) = self.store.ptr(nm, i);
             return r;
         }
 
-        pub fn get(self: anytype, i: u32) ?store_mod.RowOf(T, all_names, store_mod.constOf(@TypeOf(self))) {
+        pub fn get(self: anytype, i: u32) ?RowT.of(all_names, store_mod.constOf(@TypeOf(self))) {
             if (i >= self.n) return null;
             return self.rowAt(all_names, i);
         }
@@ -117,16 +173,30 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             return self.store.col(@tagName(field), self.n);
         }
 
+        /// The live rows as one contiguous slice, for `for (list.items()) |e|`. Rows layout only (a compile error in the
+        /// columns layout). Valid until the next `push`, `swapRemove`, `orderedRemove`, `retain`, `clear`, `resize`,
+        /// `release` or snapshot restore.
+        pub inline fn items(self: *const Self) []const T {
+            return self.store.rowSlice(self.n);
+        }
+
+        /// `items()` for writing: `for (list.mut()) |*e| e.hp -= 1`. The same validity rule.
+        pub inline fn mut(self: *Self) []T {
+            return self.store.rowSlice(self.n);
+        }
+
         pub fn Iterator(comptime names: []const [:0]const u8, comptime mutable: bool) type {
             return struct {
                 const It = @This();
-                pub const Row = store_mod.RowOf(T, names, !mutable);
+                pub const Row = RowT.of(names, !mutable);
                 t: if (mutable) *Self else *const Self,
                 i: u32 = 0,
                 end: u32,
+                edits: if (guard) u32 else void = if (guard) 0 else {},
 
                 /// Rows in index order up to the length at creation; pushes made since are skipped.
                 pub inline fn next(it: *It) ?It.Row {
+                    if (comptime guard) std.debug.assert(it.edits == it.t.order_edits); // orderedRemove or retain during the walk
                     if (it.i >= it.end or it.i >= it.t.n) return null;
                     const r = it.t.rowAt(names, it.i);
                     it.i += 1;
@@ -157,11 +227,11 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
         }
 
         pub fn rows(self: anytype) Iterator(all_names, !store_mod.constOf(@TypeOf(self))) {
-            return .{ .t = self, .end = self.n };
+            return .{ .t = self, .end = self.n, .edits = if (guard) self.order_edits else {} };
         }
 
-        pub fn rowsOf(self: anytype, comptime pick: anytype) Iterator(store_mod.pickNames(T, pick), !store_mod.constOf(@TypeOf(self))) {
-            return .{ .t = self, .end = self.n };
+        pub fn rowsOf(self: anytype, comptime pick: anytype) if (whole) @compileError("rowsOf() needs plain struct rows; use rows() or items()") else Iterator(store_mod.pickNames(T, pick), !store_mod.constOf(@TypeOf(self))) {
+            return .{ .t = self, .end = self.n, .edits = if (guard) self.order_edits else {} };
         }
 
         /// Bytes a runtime list of capacity `n` is charged: what it allocates, and at least one byte a slot, so the
@@ -175,7 +245,7 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             s.meta32(self.capacity());
             s.w32(self.n);
             if (comptime (codec.rawSize(T) orelse 1) == 0) return; // rows that write nothing
-            for (0..self.n) |i| switch (opts.layout) {
+            for (0..self.n) |i| switch (lay) {
                 .columns => inline for (all_names) |nm| codec.write(s, @FieldType(T, nm), &@field(self.store.data, nm)[i]),
                 .rows => codec.write(s, T, &self.store.data[i]),
             };
@@ -205,7 +275,7 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
                 // Image rows of no bytes all read the same value: convert one and copy it. The copies are bounded by
                 // the capacity (charged, or comptime); rows of a zero-size type need none.
                 if (src_len > 0) {
-                    var row: T = .{};
+                    var row: T = codec.defaultOf(T);
                     if (same) try codec.readInto(T, r, &row) else try codec.convertInto(T, child, r, ctx, &row, row_path);
                     if (@sizeOf(T) != 0) for (0..src_len) |i| self.store.load(i, row);
                 }
@@ -217,7 +287,7 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
                         try codec.readInto(T, r, &row);
                         self.store.load(i, row);
                     } else {
-                        var row: T = .{};
+                        var row: T = codec.defaultOf(T);
                         try codec.convertInto(T, child, r, ctx, &row, row_path);
                         self.store.load(i, row);
                     }

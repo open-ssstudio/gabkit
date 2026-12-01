@@ -197,6 +197,7 @@ pub fn validate(text: []const u8, d: *Diag) Error!void {
 /// A row with its declared defaults; a field with none is zero (an enum: its first variant).
 fn defaultRow(comptime T: type) T {
     @setEvalBranchQuota(1_000_000);
+    if (comptime @typeInfo(T) != .@"struct") return @import("codec.zig").defaultOf(T); // a union row: its first variant
     // `T{}` when every field has a default (the usual row); else the field-by-field fallback below.
     const all_default = comptime blk: {
         for (@typeInfo(T).@"struct".field_types, @typeInfo(T).@"struct".field_attrs) |FT, attr| {

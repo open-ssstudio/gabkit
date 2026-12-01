@@ -1077,6 +1077,90 @@ test "a build without development control refuses snapshot load and allows save"
     try std.testing.expect(!@import("world_agent.zig").snapshotOpAllowed(false, "load"));
 }
 
+const FxRow = union(enum) { none, dmg: i32, burn: struct { ticks: u8 = 0 } };
+
+const UnionGame = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rng: engine.Rng = .{ .s = @splat(1) },
+        fx: @import("gk_world").List(FxRow, 8) = .{},
+        steps: u32 = 0,
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        world.steps += 1;
+    }
+};
+
+test "engine world actions: a World with union List rows compiles every action, the register path and the panel source" {
+    const L = Loop(UnionGame);
+    // Referencing `init` instantiates `world_agent.register` and the whole action table for this World.
+    _ = &L.init;
+    var h = try engine.headless(UnionGame, testing.allocator, .{});
+    defer h.deinit();
+    const loop = h.loop;
+    _ = @import("../devtools/world_source.zig").of(UnionGame.World, loop.core.world);
+    _ = try loop.core.world.fx.push(.{ .dmg = 3 });
+    var buf: [1024]u8 = undefined;
+    inline for (.{
+        .{ "get", "{\"path\":\"fx#0.dmg\"}", "\"value\":3" },
+        .{ "set", "{\"path\":\"fx#0.dmg\",\"value\":5}", "\"ok\":true" },
+        .{ "find", "{\"table\":\"fx\",\"where\":\"dmg == 5\"}", "fx#0" },
+        .{ "list", "{\"path\":\"fx\"}", "#0" },
+        .{ "count", "{\"path\":\"fx\"}", "\"ok\":true" },
+        .{ "spawn", "{\"table\":\"fx\",\"row\":{}}", "\"ok\":true" },
+        .{ "despawn", "{\"path\":\"fx#1\"}", "\"ok\":true" },
+        .{ "hash", "{}", "\"hash\"" },
+    }) |c| {
+        const reply = try act(c[0], loop, c[1], &buf);
+        try testing.expect(std.mem.indexOf(u8, reply, c[2]) != null);
+    }
+    try testing.expectEqual(@as(i32, 5), loop.core.world.fx.read(0).?.dmg);
+    try testing.expectEqual(@as(u32, 1), loop.core.world.fx.len());
+}
+
+const CellRow = packed struct { a: u4 = 0, b: u12 = 0, flag: bool = false };
+
+const CellGame = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rng: engine.Rng = .{ .s = @splat(1) },
+        cells: @import("gk_world").List(CellRow, 8) = .{},
+        steps: u32 = 0,
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        world.steps += 1;
+    }
+};
+
+test "engine world actions: a World with packed List rows runs get, set, find, list and spawn" {
+    const L = Loop(CellGame);
+    _ = &L.init;
+    var h = try engine.headless(CellGame, testing.allocator, .{});
+    defer h.deinit();
+    const loop = h.loop;
+    _ = @import("../devtools/world_source.zig").of(CellGame.World, loop.core.world);
+    _ = try loop.core.world.cells.push(.{ .a = 3, .b = 100 });
+    var buf: [1024]u8 = undefined;
+    inline for (.{
+        .{ "get", "{\"path\":\"cells#0.a\"}", "\"value\":3" },
+        .{ "set", "{\"path\":\"cells#0.b\",\"value\":9}", "\"ok\":true" },
+        .{ "find", "{\"table\":\"cells\",\"where\":\"b == 9\"}", "cells#0" },
+        .{ "list", "{\"path\":\"cells#0\"}", ".flag" },
+        .{ "spawn", "{\"table\":\"cells\",\"row\":{\"a\":2,\"flag\":true}}", "\"ok\":true" },
+        .{ "count", "{\"path\":\"cells\"}", "\"ok\":true" },
+    }) |c| {
+        const reply = try act(c[0], loop, c[1], &buf);
+        try testing.expect(std.mem.indexOf(u8, reply, c[2]) != null);
+    }
+    const cells = &loop.core.world.cells;
+    try testing.expectEqual(@as(u12, 9), cells.read(0).?.b);
+    try testing.expectEqual(@as(u32, 2), cells.len());
+    try testing.expectEqual(@as(u4, 2), cells.read(1).?.a);
+    try testing.expect(cells.read(1).?.flag);
+}
+
 const PkInner = packed struct { lo: u3 = 0, hi: u5 = 0 };
 const PkBits = packed struct {
     a: u4 = 0,

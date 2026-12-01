@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### World List (GKIT-40)
+- `List.orderedRemove(i)` and `List.retain(ctx, keep)` remove rows and keep push order (both layouts, no allocation);
+  `List.items()` / `mut()` give the live rows as a `[]T` slice (rows layout); a `List` row may be a tagged union or a
+  packed struct (stored whole, snapshot and migration included). The List header no longer says rows change only by
+  `swapRemove`.
+
 ### Engine App (GKIT-39)
 - `Frame.get` compiles (its panic message needed a comptime plugin name).
 - `Config.render`: the `gpu.Drawer` options for `engine.render` (`.render = .{ .linear = true }`).
