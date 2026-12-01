@@ -322,7 +322,8 @@ pub const Engine = struct {
 
     /// Serve the glyphs of a baked glyph atlas (`GKGA`, docs/formats/glyph-atlas.md) from reserved atlas pages: they
     /// are uploaded whole at the next `takeUploads`, never evicted and outside the dynamic budget. Several blobs can be
-    /// live at once (one per UI bundle); a glyph two of them hold is served from the one loaded first. To switch a
+    /// live at once (one per UI bundle); a glyph two of them hold is served from the lowest set slot (which one is
+    /// unspecified; the pixels are the same). To switch a
     /// bundle's locale, load the new blob, then `unloadGlyphAtlas` the old one. `bytes` is borrowed zero-copy: keep
     /// it alive and unchanged until `glyphAtlasBorrows` returns false for it (after `unloadGlyphAtlas`, once every
     /// layout that drew from it is released and two `takeUploads` ran). A layout that is never released keeps its

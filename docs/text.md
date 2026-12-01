@@ -206,7 +206,8 @@ ui-glyph-bake --uib F.uib --font-root DIR (--loc DIR | --locale-blob CODE=FILE..
 ```
 
 The report lists glyphs per face, pages, fill and bytes per locale. A font name the font root lacks resolves against the
-bundled fonts. `glyphs.zon` is `.{ .extra = "KMBT", .tables = .{ .{ .table = "Chat", .styles = .{"body"} } } }`:
+bundled fonts, with a warning. The depfile lists every file read, one absolute path per line; a probed font path that
+was absent is listed as `?PATH`, so creating that font later rebakes. `glyphs.zon` is `.{ .extra = "KMBT", .tables = .{ .{ .table = "Chat", .styles = .{"body"} } } }`:
 `.tables` narrows the styles a table's strings are laid out with (all SDF styles otherwise). The asset bake runs the tool
 per locale when a `.ui` folder sets `.glyphs` ([assets.md](assets.md#glyph-atlases)).
 
@@ -227,7 +228,7 @@ already loaded stay as they were) and leaves those glyphs to the runtime path, w
 incomplete, never wrong.
 
 Several atlases can be live at once, one per UI bundle (the bake makes one per bundle and locale); a glyph two of them
-hold is served from the one loaded first, with the same pixels. `unloadGlyphAtlas(bytes)` drops the atlas loaded from
+hold is served from the lowest set slot (which one is unspecified), with the same pixels. `unloadGlyphAtlas(bytes)` drops the atlas loaded from
 `bytes` from lookup at once (allocating nothing); `unloadGlyphAtlases()` drops all. An unloaded atlas's pages retire, and
 their ids are free again for pages of the same mode, at the first `takeUploads` with no layout still holding its glyphs
 (a release queued in a frame keeps them through that frame's take, so that is at least two takes after the unload).
@@ -238,8 +239,11 @@ atlases are live or retiring at once; a load past that returns `.too_many_sets`.
 persistent label laid out off the bridge) keeps its atlas retiring, and its slot taken, for as long as it lives.
 
 The host does this bookkeeping with `host.asset_pack.GlyphAtlases`: `switchTo(engine, ui, code)` opens and verifies the
-bundle's pack for the locale (`.pack`, default `glyphs-{locale}`), loads it, and unloads the bundle's previous atlas,
-all or nothing; `collect(engine)` after each `takeUploads` closes the replaced packs the engine no longer borrows. The
+locale's pack (`.pack`, default `glyphs-{locale}`; opened once and shared by every bundle whose atlas it holds), loads
+the bundle's atlas, and unloads the bundle's previous one, all or nothing; `collect(engine)` after each `takeUploads`
+closes the packs no bundle uses that the engine no longer borrows. `deinit(engine)` unloads its atlases and frees the
+packs: call it before the engine's `deinit` (declare the engine first, so `defer` runs it first), with no `takeUploads`
+after it. The
 lower-level `openGlyphAtlas` / `loadGlyphAtlas` return a `GlyphAtlas` whose `close(engine)` refuses (returns false)
 while the engine borrows it.
 

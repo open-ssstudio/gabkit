@@ -147,8 +147,13 @@ one `glyphs-<code>.gkpack` per locale, baked from that locale's catalog, so a Ja
 before switching, so the relayout `switchTo` does hits the baked glyphs:
 
 ```zig
-// glyphs: host.asset_pack.GlyphAtlases = .{ .allocator = gpa }, kept beside the engine.
-_ = glyphs.switchTo(&engine, ids.Ui.menu.id(), "ja") catch |e| if (e != error.NotFound) return e; // NotFound: rasterize at runtime
+// Declared after the engine, so it deinits first: unloads its atlases and frees the packs.
+var glyphs: host.asset_pack.GlyphAtlases = .{ .allocator = gpa };
+defer glyphs.deinit(&engine);
+
+if (glyphs.switchTo(&engine, ids.Ui.menu.id(), "ja")) |load| {
+    std.log.info("ja glyphs: {s}", .{@tagName(load.status)});
+} else |e| if (e != error.NotFound) return e; // NotFound: no atlas for this locale, it rasterizes at runtime
 try bridge.switchTo(&ja_catalog, "ja", false);
 // Every frame, after the engine's takeUploads:
 glyphs.collect(&engine);

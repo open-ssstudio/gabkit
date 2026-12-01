@@ -29,8 +29,9 @@
   whole once, never evicted, outside the dynamic budget, pixels borrowed zero-copy); glyphs are bit-identical to the
   runtime raster, and a stale or corrupt blob falls back to it with identical output. `Stats.rasterized` and
   `Stats.baked_hits`; `fonts.raster_hash`.
-- Host: `host.asset_pack.GlyphAtlases` (`switchTo`, `collect`, `unload`) keeps each bundle's live pack and closes
-  replaced packs once the engine stops borrowing them; `openGlyphAtlas` / `loadGlyphAtlas(allocator, engine, pack, ui,
+- Host: `host.asset_pack.GlyphAtlases` (`switchTo`, `collect`, `unload`, `deinit(engine)`) keeps each bundle's live
+  atlas, opens each locale pack once for every bundle, and closes a pack once no bundle uses it and the engine stops
+  borrowing it; `openGlyphAtlas` / `loadGlyphAtlas(allocator, engine, pack, ui,
   code)` and `GlyphAtlas.close(engine)`, which refuses while borrowed.
 
 ### Host capture (GKIT-46)
