@@ -9,8 +9,9 @@
   the lists. A class grows by a chunk only past its high-water mark. The hooks count under a new profiler tag `effects`;
   a counting view passed as `Options.allocator` is unwrapped (`profiler.CountingAllocator.unwrap`), so it is not counted
   twice. `efk-demo --check` fails on a hooked allocator call after warm-up (its warm-up is now four seconds, so the
-  longest trail has been drawn). Not covered: Effekseer's global `new`, which allocates one small vector per `play`
-  (docs/effects.md).
+  longest trail has been drawn). A local patch to the vendored Effekseer (owner OK GKIT-D110) puts the instance global's
+  rendered-container vector on `CustomAllocator`, so `play` no longer calls global `new`; what still does is a rare
+  high-water growth in `update` (docs/effects.md, vendored README "Local patches").
 
 ### Returned shots of any real size (GKIT-54)
 - `gk-ctl shot FILE` without `--remote` failed with `reply_too_large` for a PNG over 1 MiB (a 1920x1080 shot is about 2 MiB).

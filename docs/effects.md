@@ -150,8 +150,9 @@ hooks behind `Options.allocator`; the rest uses global `new`, which no hook sees
 
 **Through the hooks (pooled, GKIT-55).** The hooks recycle blocks of up to 2 KiB through size-class free lists
 (`efk.Pool`, 64-byte classes): every `update` frees and re-inserts the nodes of the manager's draw-set map
-(`std::map<int, DrawSet>` on `CustomAllocator`, 384 bytes each) and every `play` allocates an instance global (752 bytes)
-and a map node, and those blocks come back from the lists, so a warm frame makes no hooked allocator call. A class grows
+(`std::map<int, DrawSet>` on `CustomAllocator`, 384 bytes each) and every `play` allocates an instance global (752 bytes),
+a map node and the instance global's rendered-container vector (8 bytes per rendered node, on `CustomAllocator` by a
+local patch, see the vendored README), and those blocks come back from the lists, so a warm frame makes no hooked allocator call. A class grows
 by a 16 KiB chunk only when more of its blocks are live than ever before, and the chunks are kept until the last manager
 and effect are gone. Larger blocks go to the allocator directly: the renderers' vertex staging vectors, which reserve
 their high-water size (a trail's vector grows until the longest trail has been drawn) and then stay. The hooks count in
@@ -160,11 +161,10 @@ the profiler under `effects`; a counting view passed as `Options.allocator` is u
 Effekseer uses its own `new` and nothing is pooled or counted.
 
 **Through global `new` (not pooled, not counted).** Measured with a `malloc` interposer around the wrapper's update, play
-and record calls over 600 warm `efk-demo` frames: each `play` allocates one `std::vector<InstanceContainer*>`
-(`InstanceGlobal::RenderedInstanceContainers`, 8 bytes per rendered node) and frees it when the effect ends; `update`
-grows the `InstancePool` free-chunk queue once in a while (two calls in 600 frames, high-water). Recording and drawing
-made none. Pooling the `play` vector needs either a one-line change in the vendored source (that vector on
-`CustomAllocator`) or a global `operator new`; neither is done.
+and record calls over 600 warm `efk-demo` frames: 2 calls, both in one `update` growing the `InstancePool` free-chunk
+queue (a `std::deque`, 16 and 4096 bytes, high-water). `play` and recording made none. Before the
+`RenderedInstanceContainers` patch, each `play` also allocated that vector through global `new` (33 mallocs in those
+frames).
 
 Measured by `zig build efk-demo -Deffekseer=true -- --check` (debug build, 11 effects, up to 905 live instances including GPU particles,
 640x360 target): 14 recorded draws per frame (18 max), 5 pipelines (none created after warm-up), 87 KB uploaded per
