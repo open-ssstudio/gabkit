@@ -5,6 +5,7 @@ pub const migrate = @import("migrate.zig");
 pub const shape = @import("shape.zig");
 pub const module = @import("module.zig");
 pub const store = @import("store.zig");
+pub const world = @import("world.zig");
 
 pub const Module = module.Module;
 pub const lockEntries = module.lockEntries;
@@ -14,6 +15,14 @@ pub const Conflict = migrate.Conflict;
 pub const Store = store.Store;
 pub const LockEntry = shape.LockEntry;
 pub const schema_version = Doc.schema_version;
+pub const max_depth = Doc.max_depth;
+
+pub const WorldModule = world.WorldModule;
+pub const WorldConfig = world.WorldConfig;
+pub const AppModule = world.AppModule;
+pub const AppOptions = world.AppOptions;
+pub const ApplyOptions = world.ApplyOptions;
+pub const ApplyError = world.ApplyError;
 
 test {
     @import("std").testing.refAllDecls(@This());

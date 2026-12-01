@@ -47,6 +47,12 @@ pub const Ext = struct {
     get: *const fn (ptr: *anyopaque, id: TypeId) ?*anyopaque,
 };
 
+/// The App clock a save keeps beside the World (GKIT-D106, the `gk.app` module): ticks completed and the run seed.
+pub const Clock = struct {
+    ticks: u64 = 0,
+    seed: u64 = 0,
+};
+
 /// What a hook sees besides the World.
 pub const Ctx = struct {
     /// The run seed.
@@ -96,6 +102,19 @@ pub const Ctx = struct {
             .@"struct", .@"enum", .@"union", .@"opaque" => if (@hasDecl(T, "State")) T.State else T,
             else => T,
         };
+    }
+
+    /// The App clock: ticks completed and the seed.
+    pub fn clock(ctx: *const Ctx) Clock {
+        return .{ .ticks = ctx.ticks, .seed = ctx.seed };
+    }
+
+    /// Set the clock, and `time` with it. In a game's `start` (a loaded save) the App takes it over once `start`
+    /// returns: the run goes on from that tick and seed.
+    pub fn setClock(ctx: *Ctx, c: Clock) void {
+        ctx.ticks = c.ticks;
+        ctx.seed = c.seed;
+        ctx.time = @as(f64, @floatFromInt(c.ticks)) / @as(f64, @floatFromInt(ctx.hz));
     }
 
     /// A generator for the named stream, by value: `var r = ctx.rng(.loot)`. It is seeded `seed ^ fnv64(name)`, so
@@ -153,6 +172,9 @@ pub fn Headless(comptime Game: type) type {
             if (@hasDecl(Game, "start")) {
                 var ctx = self.context();
                 try Game.start(world, &ctx);
+                // A `start` that loaded a save set the clock it saved (`Ctx.setClock`).
+                self.tick_count = ctx.ticks;
+                self.seed = ctx.seed;
             }
             return self;
         }
@@ -171,6 +193,16 @@ pub fn Headless(comptime Game: type) type {
                 }
                 self.tick_count += 1;
             }
+        }
+
+        /// The App clock: ticks completed and the seed (GKIT-D106).
+        pub fn clock(self: *const Self) Clock {
+            return .{ .ticks = self.tick_count, .seed = self.seed };
+        }
+
+        pub fn setClock(self: *Self, c: Clock) void {
+            self.tick_count = c.ticks;
+            self.seed = c.seed;
         }
 
         /// The world hash: the same calls in the same order from the same seed give the same value.

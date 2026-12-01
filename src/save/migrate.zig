@@ -38,24 +38,52 @@ pub const Step = struct {
     custom: ?CustomFn = null,
 };
 
-pub fn cloneValue(a: Allocator, v: Value) Allocator.Error!Value {
+/// The nesting limit of a save document (`Doc.max_depth`).
+pub const max_depth = 64;
+
+/// A deep copy of `v` into `a`. Recursion is bounded: a value nested deeper than `max_depth` is `CorruptData`.
+pub fn cloneValue(a: Allocator, v: Value) error{ CorruptData, OutOfMemory }!Value {
+    return cloneAt(a, v, 1);
+}
+
+fn cloneAt(a: Allocator, v: Value, depth: usize) error{ CorruptData, OutOfMemory }!Value {
+    switch (v) {
+        .array, .object => if (depth > max_depth) return error.CorruptData,
+        else => {},
+    }
     return switch (v) {
         .null, .bool, .integer, .float => v,
         .number_string => |s| .{ .number_string = try a.dupe(u8, s) },
         .string => |s| .{ .string = try a.dupe(u8, s) },
         .array => |arr| blk: {
             var out = try json.Array.initCapacity(a, arr.items.len);
-            for (arr.items) |item| out.appendAssumeCapacity(try cloneValue(a, item));
+            for (arr.items) |item| out.appendAssumeCapacity(try cloneAt(a, item, depth + 1));
             break :blk .{ .array = out };
         },
         .object => |obj| blk: {
             var out: ObjectMap = .empty;
             try out.ensureTotalCapacity(a, obj.count());
             var it = obj.iterator();
-            while (it.next()) |e| out.putAssumeCapacity(try a.dupe(u8, e.key_ptr.*), try cloneValue(a, e.value_ptr.*));
+            while (it.next()) |e| out.putAssumeCapacity(try a.dupe(u8, e.key_ptr.*), try cloneAt(a, e.value_ptr.*, depth + 1));
             break :blk .{ .object = out };
         },
     };
+}
+
+/// Whether `v`, at nesting level `depth`, stays within `max_depth`. Recursion stops at the limit.
+fn within(v: Value, depth: usize) bool {
+    switch (v) {
+        .array => |arr| {
+            if (depth > max_depth) return false;
+            for (arr.items) |item| if (!within(item, depth + 1)) return false;
+        },
+        .object => |obj| {
+            if (depth > max_depth) return false;
+            for (obj.values()) |item| if (!within(item, depth + 1)) return false;
+        },
+        else => {},
+    }
+    return true;
 }
 
 const Split = struct { parent: []const u8, key: []const u8 };
@@ -145,7 +173,9 @@ fn applyOp(a: Allocator, root: *Value, op: Op) Error!void {
 }
 
 /// Runs steps `from .. to-1` on a copy of `data`, replacing `data` only when every step succeeded. A missing step
-/// is `VersionMismatch`. Allocates from `a` (a document arena); nothing is freed on failure.
+/// is `VersionMismatch`; a result nested past the document's limit is `CorruptData`. Numbers in a parsed document
+/// are `.number_string` (`Doc.parse` keeps them as text); a custom step reads them with `std.fmt.parseInt` or
+/// `parseFloat`. Allocates from `a` (a document arena); nothing is freed on failure.
 pub fn run(a: Allocator, data: *Value, from: u32, to: u32, steps: []const Step) Error!void {
     var work = try cloneValue(a, data.*);
     var v = from;
@@ -160,6 +190,9 @@ pub fn run(a: Allocator, data: *Value, from: u32, to: u32, steps: []const Step) 
             else => error.CorruptData,
         };
     }
+    // A custom step may have built anything: hold the result to the document's nesting limit (module data sits
+    // four levels into the envelope).
+    if (!within(work, 4)) return error.CorruptData;
     data.* = work;
 }
 

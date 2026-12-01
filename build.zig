@@ -21,7 +21,6 @@ const mods = [_]Mod{
     .{ .name = "gk_numeric", .path = "src/numeric/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng", "gk_dmath" } },
     .{ .name = "gk_io", .path = "src/io/root.zig", .deps = &.{"gk_foundation"} },
     .{ .name = "gk_config", .path = "src/config/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io" } },
-    .{ .name = "gk_save", .path = "src/save/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io" } },
     .{ .name = "gk_flow", .path = "src/flow/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
     .{ .name = "gk_sequencing", .path = "src/sequencing/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections" } },
     .{ .name = "gk_motion", .path = "src/motion/root.zig", .deps = &.{ "gk_rng", "gk_numeric" } },
@@ -37,6 +36,7 @@ const mods = [_]Mod{
     .{ .name = "gk_auth", .path = "src/auth/root.zig", .deps = &.{} },
     .{ .name = "gk_store", .path = "src/store/root.zig", .deps = &.{} },
     .{ .name = "gk_world", .path = "src/world/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
+    .{ .name = "gk_save", .path = "src/save/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io", "gk_world" } },
     .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },
 };
 
@@ -108,6 +108,30 @@ pub fn build(b: *std.Build) void {
         const step = b.step(b.fmt("test-{s}", .{m.name[3..]}), b.fmt("Run {s} tests", .{m.name}));
         step.dependOn(&run.step);
         test_all.dependOn(&run.step);
+    }
+
+    // gk_world.save's compile errors: each case under src/world/save_errors must fail with its message. Part of `test`.
+    {
+        const save_errors = b.step("test-world-save-errors", "Check that gk_world.save rejects bad marks at compile time");
+        for ([_][2][]const u8{
+            .{ "unknown_name", "gk_world.save: Bad.save names `mana`, which is not a field of Bad" },
+            .{ "unknown_skip", "gk_world.save: Unit.save_skip names `cache`, which is not a field of Unit" },
+            .{ "no_save", "gk_world.save: Bad has no `pub const save`: mark the fields a save keeps, like `pub const save = .{ .battle, .units };` or `pub const save = .all;`" },
+            .{ "unsaved_id", "): save that table too, or skip the field with save_skip" },
+        }) |case| {
+            const obj = b.addObject(.{
+                .name = b.fmt("save-error-{s}", .{case[0]}),
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(b.fmt("src/world/save_errors/{s}.zig", .{case[0]})),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "gk_world", .module = made[indexOf("gk_world")] }},
+                }),
+            });
+            obj.expect_errors = .{ .contains = case[1] };
+            save_errors.dependOn(&obj.step);
+        }
+        test_all.dependOn(save_errors);
     }
 
     if (b.isRoot()) {
@@ -248,11 +272,14 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/world/bench.zig"),
                 .target = target,
                 .optimize = cfg.mode,
-                .imports = &.{.{ .name = "gk_world", .module = chain[indexOf("gk_world")] }},
+                .imports = &.{
+                    .{ .name = "gk_world", .module = chain[indexOf("gk_world")] },
+                    .{ .name = "gk_save", .module = chain[indexOf("gk_save")] },
+                },
             }),
         });
         const run_bench = b.addRunArtifact(exe);
-        b.step(cfg.step, "Time Table, List and snapshot: ns per entity per loop").dependOn(&run_bench.step);
+        b.step(cfg.step, "Time Table, List, snapshot and save: ns per entity per loop").dependOn(&run_bench.step);
     }
 
     // The world hash pins and the XXH3 equivalence tests in ReleaseFast, where the vector block loads ship (the module

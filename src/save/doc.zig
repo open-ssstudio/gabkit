@@ -10,6 +10,11 @@ pub const schema_version: u32 = 1;
 
 pub const Error = error{ CorruptData, VersionMismatch, OutOfMemory };
 
+/// The deepest nesting of objects and arrays an envelope may hold, its own levels included (the envelope, `modules`,
+/// the module, `data`: module data has 60 levels). Deeper input is `CorruptData`, checked before it is parsed, so
+/// nothing that walks a document recursively (`migrate.cloneValue`, `write`) can run out of stack.
+pub const max_depth = migrate.max_depth;
+
 pub const Doc = @This();
 
 arena: std.heap.ArenaAllocator,
@@ -37,27 +42,68 @@ fn mapJson(e: anyerror) Error {
     return if (e == error.OutOfMemory) error.OutOfMemory else error.CorruptData;
 }
 
+/// Whether the JSON text `bytes` nests objects and arrays at most `max_depth` deep. Brackets inside strings do not
+/// count; malformed text is left to the parser.
+pub fn depthOk(bytes: []const u8) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (bytes) |c| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') in_string = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '{', '[' => {
+                depth += 1;
+                if (depth > max_depth) return false;
+            },
+            '}', ']' => depth -|= 1,
+            else => {},
+        }
+    }
+    return true;
+}
+
+/// Parse JSON text into `a` with the depth limit. Numbers stay text (`.number_string`): exact for every integer
+/// width and float, and the typed `get` parses them at the field's type.
+pub fn parseValue(a: Allocator, bytes: []const u8) Error!json.Value {
+    if (!depthOk(bytes)) return error.CorruptData;
+    return json.parseFromSliceLeaky(json.Value, a, bytes, .{ .parse_numbers = false }) catch |e| mapJson(e);
+}
+
+/// An integer member of the envelope, null when it is not one.
+fn intOf(v: json.Value) ?i64 {
+    return switch (v) {
+        .integer => |i| i,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
+}
+
 /// `CorruptData` for malformed JSON or a wrong shape; `VersionMismatch` when the envelope is from a newer format.
 pub fn parse(gpa: Allocator, bytes: []const u8) Error!Doc {
     var d = init(gpa);
     errdefer d.deinit();
     const a = d.arena.allocator();
 
-    const root = json.parseFromSliceLeaky(json.Value, a, bytes, .{}) catch |e| return mapJson(e);
+    const root = try parseValue(a, bytes);
     if (root != .object) return error.CorruptData;
 
-    const sv = root.object.get("schemaVersion") orelse return error.CorruptData;
-    if (sv != .integer or sv.integer < 1) return error.CorruptData;
-    if (sv.integer > schema_version) return error.VersionMismatch;
+    const sv = intOf(root.object.get("schemaVersion") orelse return error.CorruptData) orelse return error.CorruptData;
+    if (sv < 1) return error.CorruptData;
+    if (sv > schema_version) return error.VersionMismatch;
 
     if (root.object.get("build")) |b| {
         if (b != .string) return error.CorruptData;
         d.build = b.string;
     }
-    if (root.object.get("writtenAt")) |w| {
-        if (w != .integer) return error.CorruptData;
-        d.written_at = w.integer;
-    }
+    if (root.object.get("writtenAt")) |w| d.written_at = intOf(w) orelse return error.CorruptData;
     const mods = root.object.get("modules") orelse return error.CorruptData;
     if (mods != .object) return error.CorruptData;
 
@@ -65,10 +111,11 @@ pub fn parse(gpa: Allocator, bytes: []const u8) Error!Doc {
     while (it.next()) |kv| {
         const m = kv.value_ptr.*;
         if (m != .object) return error.CorruptData;
-        const ver = m.object.get("version") orelse return error.CorruptData;
-        if (ver != .integer or ver.integer < 1 or ver.integer > std.math.maxInt(u32)) return error.CorruptData;
+        const ver = intOf(m.object.get("version") orelse return error.CorruptData) orelse return error.CorruptData;
+        const version = std.math.cast(u32, ver) orelse return error.CorruptData;
+        if (version < 1) return error.CorruptData;
         const data = m.object.get("data") orelse return error.CorruptData;
-        try d.entries.append(a, .{ .id = kv.key_ptr.*, .version = @intCast(ver.integer), .data = data });
+        try d.entries.append(a, .{ .id = kv.key_ptr.*, .version = version, .data = data });
     }
     return d;
 }
@@ -102,17 +149,30 @@ pub fn remove(d: *Doc, id: []const u8) bool {
 /// Stores `value` as module `M` at `M.version`, replacing any existing entry.
 pub fn put(d: *Doc, comptime M: type, value: M.Data) Allocator.Error!void {
     const gpa = d.arena.child_allocator;
-    const a = d.arena.allocator();
     const text = try json.Stringify.valueAlloc(gpa, value, .{});
     defer gpa.free(text);
-    const data = json.parseFromSliceLeaky(json.Value, a, text, .{}) catch return error.OutOfMemory;
-    if (d.find(M.id)) |e| {
-        e.version = M.version;
+    try d.putText(M.id, M.version, text);
+}
+
+/// Stores the JSON text `text` as module `id` at `version`, replacing any existing entry. The text is written by
+/// this build (a typed value or a World), so a parse failure, which includes passing `max_depth`, is reported as
+/// `OutOfMemory` like the stringify before it.
+pub fn putText(d: *Doc, id: []const u8, version: u32, text: []const u8) Allocator.Error!void {
+    const a = d.arena.allocator();
+    const data = parseValue(a, text) catch return error.OutOfMemory;
+    if (d.find(id)) |e| {
+        e.version = version;
         e.data = data;
     } else {
-        try d.entries.append(a, .{ .id = try a.dupe(u8, M.id), .version = M.version, .data = data });
+        try d.entries.append(a, .{ .id = try a.dupe(u8, id), .version = version, .data = data });
     }
 }
+
+const world_save = @import("world.zig");
+pub const putWorld = world_save.putWorld;
+pub const applyWorld = world_save.applyWorld;
+pub const putApp = world_save.putApp;
+pub const applyApp = world_save.applyApp;
 
 /// Migrates module `M` to its current version if needed (in place, all-or-nothing) and parses it into the typed
 /// struct. Null when the module is absent. A version above `M.version` or below `M.min_version` is
@@ -139,7 +199,9 @@ fn lessById(_: void, a: Entry, b: Entry) bool {
     return std.mem.lessThan(u8, a.id, b.id);
 }
 
-/// The envelope as JSON text. Modules are written sorted by id so equal documents give equal bytes.
+/// The envelope as JSON text. Modules are written sorted by id so equal documents give equal bytes. Writing recurses
+/// once per nesting level: every route into a document (`parse`, `put`, `putText`, `migrate.run`) holds it to
+/// `max_depth`.
 pub fn write(d: *Doc, gpa: Allocator) Allocator.Error![]u8 {
     std.mem.sort(Entry, d.entries.items, {}, lessById);
     var aw: std.Io.Writer.Allocating = .init(gpa);

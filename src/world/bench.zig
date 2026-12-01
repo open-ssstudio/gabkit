@@ -1,9 +1,10 @@
-//! Table iteration and snapshot benchmark: `zig build world-bench` (ReleaseFast) and `zig build world-bench-debug`.
+//! Table iteration, snapshot and save benchmark: `zig build world-bench` (ReleaseFast) and `zig build world-bench-debug`.
 //! Ported from the GKIT-N90 prototype: a 248-byte entity, ns per entity per loop, median of nine samples.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const gk = @import("gk_world");
+const gk_save = @import("gk_save");
 
 fn now() u64 {
     var ts: std.os.linux.timespec = undefined;
@@ -193,6 +194,118 @@ fn snapshotBench(comptime SnapN: u32) !void {
     std.debug.print("          migration report: added {d}, converted {d}, dropped {d}\n", .{ report.added.count, report.converted.count, report.dropped.count });
 }
 
+// -- save (E6) ----------------------------------------------------------------------------------------------
+
+fn SaveWorld(comptime Row: type, comptime n: u32) type {
+    return struct {
+        pub const save = .all;
+        units: gk.TableOf(Row, n, .{ .warn = false }) = .{},
+        gold: u64 = 0,
+    };
+}
+
+const Kind = enum(u8) { melee, ranged, caster, support };
+
+/// A wide gameplay row: 46 scalar fields of mixed types (counters, stats, flags, enums).
+const Wide = blk: {
+    var names: [46][]const u8 = undefined;
+    var types: [46]type = undefined;
+    var attrs: [46]std.builtin.Type.Struct.FieldAttributes = undefined;
+    for (0..46) |i| {
+        names[i] = std.fmt.comptimePrint("field_{d}", .{i});
+        types[i] = switch (i % 6) {
+            0 => u32,
+            1 => f32,
+            2 => i16,
+            3 => bool,
+            4 => Kind,
+            else => u64,
+        };
+        attrs[i] = .{ .default_value_ptr = &std.mem.zeroes(types[i]) };
+    }
+    break :blk @Struct(.auto, null, &names, &types, &attrs);
+};
+
+fn fillWide(i: usize) Wide {
+    var r: Wide = .{};
+    const info = @typeInfo(Wide).@"struct";
+    inline for (info.field_names, info.field_types, 0..) |name, FT, k| {
+        const v = i *% 2654435761 +% k * 977;
+        @field(r, name) = switch (FT) {
+            u32 => @truncate(v),
+            f32 => @as(f32, @floatFromInt(v % 100_000)) * 0.37,
+            i16 => @as(i16, @truncate(@as(i64, @intCast(v % 60_000)) - 30_000)),
+            bool => v % 3 == 0,
+            Kind => @enumFromInt(v % 4),
+            u64 => v *% 0x9e3779b97f4a7c15,
+            else => unreachable,
+        };
+    }
+    return r;
+}
+
+fn saveBench(comptime Row: type, comptime n: u32, comptime label: []const u8, fill: fn (usize) Row) !void {
+    const gpa = std.heap.page_allocator;
+    const W = SaveWorld(Row, n);
+    const w = try gpa.create(W);
+    defer gpa.destroy(w);
+    w.* = .{};
+    for (0..n) |i| _ = try w.units.add(fill(i));
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try gk.save.write(w, &aw.writer);
+    const size = aw.written().len;
+    var samples: [9]f64 = undefined;
+    for (&samples) |*s| {
+        aw.clearRetainingCapacity();
+        const t0 = now();
+        try gk.save.write(w, &aw.writer);
+        s.* = @as(f64, @floatFromInt(now() - t0)) / 1e6;
+    }
+    const write_ms = medianMs(&samples);
+
+    const b = try gpa.create(W);
+    defer gpa.destroy(b);
+    b.* = .{};
+    var report: gk.RestoreReport = .{};
+    var parse_samples: [9]f64 = undefined;
+    for (&samples, &parse_samples) |*s, *p| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const t0 = now();
+        const v = try gk_save.Doc.parseValue(arena.allocator(), aw.written());
+        const t1 = now();
+        try gk.save.apply(gpa, v, b, &report, .{});
+        s.* = @as(f64, @floatFromInt(now() - t0)) / 1e6;
+        p.* = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+    }
+    const load_ms = medianMs(&samples);
+    const parse_ms = medianMs(&parse_samples);
+    if (gk.hash(w) != gk.hash(b)) return error.SaveRoundTrip;
+    // Budgets are for a 1 MB module (E6): scale them by size, and judge them in release only.
+    const mb = @as(f64, @floatFromInt(size)) / (1024 * 1024);
+    std.debug.print(
+        "save {s} at {d} entities ({d:.2} MB): write {d:.2} ms ({d:.1} ms/MB, budget 20: {s})  parse+apply {d:.2} ms (parse {d:.2}; {d:.1} ms/MB, budget 50: {s})\n",
+        .{ label, n, mb, write_ms, write_ms / mb, saveVerdict(write_ms / mb < 20), load_ms, parse_ms, load_ms / mb, saveVerdict(load_ms / mb < 50) },
+    );
+}
+
+fn saveVerdict(ok: bool) []const u8 {
+    if (!release) return "n/a in debug";
+    return verdict(ok);
+}
+
+fn fillUnit(i: usize) Unit {
+    var u: Unit = .{};
+    u.body.pos = .{ @floatFromInt(i), 1 };
+    u.team = @truncate(i % 4);
+    u.target = i *% 31;
+    for (&u.stats, 0..) |*x, k| x.* = @floatFromInt((i + k) % 97);
+    @memcpy(u.name[0..5], "Unit_");
+    return u;
+}
+
 pub fn main() !void {
     std.debug.print("gk_world bench, {s}, Unit is {d} bytes\n", .{ @tagName(builtin.mode), @sizeOf(Unit) });
     try run(1_000);
@@ -201,4 +314,7 @@ pub fn main() !void {
     try snapshotBench(1_000);
     try snapshotBench(10_000);
     try snapshotBench(100_000);
+    try saveBench(Unit, 1_000, "Unit (248 B)", fillUnit);
+    try saveBench(Unit, 10_000, "Unit (248 B)", fillUnit);
+    try saveBench(Wide, 1_200, "46-field row", fillWide);
 }
