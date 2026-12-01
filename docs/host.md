@@ -2596,6 +2596,41 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   every shadow map of the light rejects" checks borderline bounds, and bounds just past the reach, against the real face
   frustums; "light reach keeps every local shadow view's casters, draws and records" compares a whole frame with and
   without the reach test.
+- Shadow casters per instance (GKIT-56): `Instance3d.cast` and `VatInstance3d.cast` (`gpu.CastMask3d`, a packed `u8`:
+  `cascade0` to `cascade3`, one per sun cascade, nearest first, and `local` for every point and spot map) say which shadow
+  maps an instance casts into. The default `.all` is the old behaviour; `.none`, `.near_only` (cascade 0 only) and
+  `.sun_only` (no point or spot map) are the presets, and any mix is a struct literal (`.{ .cascade2 = false }`). A map
+  whose bit is clear skips the instance before any frustum test: a cascade through its eligibility bits in the sun table
+  below, a local light in its reach pass (`reachSubset`), or, with the reach filter off, in its own caster loop before the
+  face frustum. The GPU instance record, the colour pass and the occlusion map
+  (`occluder`) are untouched; the mask is read with the caster bounds, which are rebuilt every frame, so a mask changed
+  between frames takes effect on the next one and nothing keeps an old caster set. `Stats.shadow_casters_cascade` and
+  `shadow_casters_lights` count accepted casters only; `Stats.shadow_casters_masked` counts the instances a mask left out,
+  per cascade and once per shadowed local light (not per face), reach filter on or off. Guide: far crowd members `.near_only` (their shadow in the far cascades is a
+  few texels; the near cascade, where the camera looks, keeps them), small props (pebbles, grass tufts, debris, pickups)
+  `.none`, units that never pass a torch `.sun_only`; heroes, bosses and large props stay `.all`. `crowd-demo --cast
+  near|none` sets the marching crowd to `.near_only` or `.none` (heroes and the ground keep `.all`).
+- Cascade caster gathering (GKIT-56): a sun's cascades share one light basis and differ only in their centre, half extent
+  and depth range, so once per scene and frame the casters' bounds are projected into light space (`LightSpace`: the
+  sphere's and the box's x and y, the radius, the box's half extents and its entry depth along the light, one column
+  each, plus the mask and wading eligibility), and each cascade tests eight casters at a time on those columns. The values
+  and comparisons are those of `Cascade.cullSphere` and `Cascade.cullBox` (both now go through `Basis.span`), so every
+  cascade takes the same casters in the same order; the test "the sun light space prefilter keeps every cascade's
+  casters, draws and records" compares whole frames with and without it (1 to 4 cascades, masks, waders over and under
+  the level, unusable and non-finite bounds).
+- Measured (GKIT-56, D94: user-space instructions per pass, `crowd-demo --night --ao --bench --units 20000 --passes 2
+  --frames 100`, 3 cascades, a shadowed lantern and spot; the median of 5 alternating runs' medians; "cascade views" is
+  the three cascades' gathering including the table, counted by a temporary counter scope around them):
+
+  | build, crowd `cast` | cascade views | prepare | shadow draws | record bytes staged |
+  |---|---|---|---|---|
+  | bdcae63 (before), `.all` | 15,496k | 43,231k | 35 | 5,233,632 |
+  | GKIT-56, `.all` | 12,041k (-22.3%) | 39,986k (-7.5%) | 35 | 5,233,632 |
+  | GKIT-56, `.near_only` | 4,248k (-72.6%) | 24,474k (-43.4%) | 19 | 4,002,624 |
+  | GKIT-56, `.none` | 2,316k (-85.1%) | 22,540k (-47.9%) | 17 | 3,338,304 |
+
+  The default's draws, shadow draws and staged record bytes equal the base's, and `crowd-demo --night --ao --shot` is
+  byte-identical to bdcae63's. `.near_only` also drops the crowd from the lantern's and the spot's maps.
 - Fog shaders ([Volumetric fog](3d.md#volumetric-fog-g3-4)): the `-DFOG` fragment variants `pbr-fog*`, `pbr-lit-fog*` and
   `billboard-fog*` (each adds the integrated fog volume as a `sampler3D`, one more fragment sampler: set 2 binding 5 unlit, 6 lit with
   the light buffer moving to binding 7 and `[[buffer(3)]]` in MSL, binding 1 for the billboard; and the `FogApply` fragment

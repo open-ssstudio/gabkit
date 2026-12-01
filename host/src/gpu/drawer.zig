@@ -82,6 +82,7 @@ pub const MeshId = s3.MeshId;
 pub const Instance3d = s3.Instance;
 pub const VatId = s3.VatId;
 pub const VatInstance3d = s3.VatInstance;
+pub const CastMask3d = s3.CastMask;
 pub const Billboard3d = s3.Billboard;
 pub const Light3d = s3.Light;
 pub const LightKind3d = s3.LightKind;

@@ -313,7 +313,11 @@ const Crowd = struct {
     pal: [][16]f32,
 
     fn init(a: std.mem.Allocator) !Crowd {
-        var h = try gpu.HeadlessDrawer.init(a, .{ .max_quads = 16 });
+        return initWith(a, .{});
+    }
+
+    fn initWith(a: std.mem.Allocator, device_options: gpu.Device.Options) !Crowd {
+        var h = try gpu.HeadlessDrawer.initWith(a, .{ .max_quads = 16 }, device_options);
         errdefer h.deinit();
         const bytes = try fixture.skinnedBlob(a, false, .{ 1, 1, 1, 1 });
         defer a.free(bytes);
@@ -590,4 +594,221 @@ test "warm skinned and VAT frames are steady-state allocation free on the headle
     for (0..20) |_| _ = try c.prepare(scene);
     try testing.expectEqual(allocations, counter.allocations);
     try testing.expectEqual(resizes, counter.resize_index);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Shadow casters per instance (GKIT-56): `Instance3d.cast` and `VatInstance3d.cast`.
+
+const SceneState = @FieldType(gpu.Drawer, "scene");
+fn ElemOf(comptime field: []const u8) type {
+    return @typeInfo(@FieldType(@FieldType(SceneState, field), "items")).pointer.child;
+}
+
+/// The shadow output of one prepared frame, copied out of the drawer so a later frame can be compared with it.
+const ShadowSnap = struct {
+    cascade: [4]u32,
+    lights: u32,
+    masked: u32,
+    draws: u32,
+    views: []ElemOf("shadow_views"),
+    shadow_draws: []ElemOf("shadow_draws"),
+    indices: []u32,
+
+    fn take(a: std.mem.Allocator, h: *const gpu.HeadlessDrawer) !ShadowSnap {
+        const s = &h.inner.scene;
+        const st = h.scene3dStats();
+        return .{
+            .cascade = st.shadow_casters_cascade,
+            .lights = st.shadow_casters_lights,
+            .masked = st.shadow_casters_masked,
+            .draws = st.shadow_draws,
+            .views = try a.dupe(ElemOf("shadow_views"), s.shadow_views.items),
+            .shadow_draws = try a.dupe(ElemOf("shadow_draws"), s.shadow_draws.items),
+            .indices = try a.dupe(u32, s.caster_indices.items),
+        };
+    }
+
+    fn free(x: ShadowSnap, a: std.mem.Allocator) void {
+        a.free(x.views);
+        a.free(x.shadow_draws);
+        a.free(x.indices);
+    }
+
+    fn expectSame(want: ShadowSnap, got: ShadowSnap) !void {
+        try testing.expectEqual(want.cascade, got.cascade);
+        try testing.expectEqual(want.lights, got.lights);
+        try testing.expectEqual(want.draws, got.draws);
+        try testing.expectEqual(want.masked, got.masked);
+        try testing.expectEqualDeep(want.views, got.views);
+        try testing.expectEqualDeep(want.shadow_draws, got.shadow_draws);
+        try testing.expectEqualSlices(u32, want.indices, got.indices);
+    }
+};
+
+/// Two sun cascades and a shadowed point light over static strips and a VAT crowd, the casters spread over both cascades
+/// and the light's reach.
+fn castScene(statics: []gpu.Instance3d, crowd: []const gpu.VatInstance3d) gpu.Scene3d {
+    const lights = struct {
+        const list = [_]gpu.Light3d{.{ .kind = .point, .position = .{ 0, 1, -3 }, .range = 6, .shadow = true }};
+    };
+    var cam = g3.Camera.perspective(1.0, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 4, 10), Vec3.init(0, 0, -6), Vec3.unit_y);
+    return .{
+        .camera = cam,
+        .instances = statics,
+        .vat_instances = crowd,
+        .lights = &lights.list,
+        .shadows = .{ .cascades = 2, .points = 1, .sun_resolution = 256, .light_resolution = 64 },
+    };
+}
+
+fn fillCast(c: *const Crowd, statics: []gpu.Instance3d, crowd: []gpu.VatInstance3d, s_cast: gpu.CastMask3d, v_cast: gpu.CastMask3d) void {
+    for (statics, 0..) |*inst, i| {
+        const f: f32 = @floatFromInt(i);
+        inst.* = .{ .mesh = c.strip, .world = Rig.at(@mod(f, 6) * 2 - 6, 0, -@mod(f * 3, 25)), .cast = s_cast };
+    }
+    for (crowd, 0..) |*u, i| {
+        const f: f32 = @floatFromInt(i);
+        u.* = .{ .vat = c.vat, .world = Rig.at(@mod(f, 20) * 0.6 - 6, 0, -@mod(f * 7, 31)), .clip = @intCast(i % 2), .time = f * 0.02, .cast = v_cast };
+    }
+}
+
+test "cast masks leave instances out of the shadow maps they exclude, and a flip between frames takes effect at once" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var statics: [30]gpu.Instance3d = undefined;
+    var crowd: [400]gpu.VatInstance3d = undefined;
+    const all = gpu.CastMask3d.all;
+
+    // Everything casts (the default): both cascades and the light take casters of both kinds.
+    fillCast(&c, &statics, &crowd, all, all);
+    _ = try c.prepare(castScene(&statics, &crowd));
+    const full = try ShadowSnap.take(a, &c.h);
+    defer full.free(a);
+    try testing.expect(full.cascade[0] > 0 and full.cascade[1] > 0 and full.lights > 0);
+    try testing.expectEqual(@as(u32, 0), full.masked);
+
+    // The statics alone and the crowd alone: what each map takes of either.
+    _ = try c.prepare(castScene(&statics, &.{}));
+    const only_statics = try ShadowSnap.take(a, &c.h);
+    defer only_statics.free(a);
+    fillCast(&c, &statics, &crowd, .none, all);
+    _ = try c.prepare(castScene(&statics, &crowd));
+    const only_crowd = try ShadowSnap.take(a, &c.h);
+    defer only_crowd.free(a);
+    // The crowd is in every map, so the masks below have something to remove.
+    try testing.expect(only_crowd.cascade[0] > 0 and only_crowd.cascade[1] > 0 and only_crowd.lights > 0);
+    try testing.expectEqual(full.cascade[0], only_statics.cascade[0] + only_crowd.cascade[0]);
+
+    // The crowd casts into the near cascade only: the far cascade and the light keep the statics' casters alone.
+    fillCast(&c, &statics, &crowd, all, .near_only);
+    _ = try c.prepare(castScene(&statics, &crowd));
+    const near = try ShadowSnap.take(a, &c.h);
+    defer near.free(a);
+    try testing.expectEqual(full.cascade[0], near.cascade[0]);
+    try testing.expectEqual(only_statics.cascade[1], near.cascade[1]);
+    try testing.expectEqual(only_statics.lights, near.lights);
+    // Each crowd member is counted once in the far cascade and once for the light.
+    try testing.expectEqual(@as(u32, 2 * crowd.len), near.masked);
+    try testing.expect(near.draws < full.draws or near.indices.len < full.indices.len);
+
+    // Back to the default: the very same views, draws and caster indices as the first frame (nothing kept the masked set).
+    fillCast(&c, &statics, &crowd, all, all);
+    _ = try c.prepare(castScene(&statics, &crowd));
+    const again = try ShadowSnap.take(a, &c.h);
+    defer again.free(a);
+    try ShadowSnap.expectSame(full, again);
+
+    // No caster anywhere: no shadow draw, every map still rendered (empty).
+    fillCast(&c, &statics, &crowd, .none, .none);
+    _ = try c.prepare(castScene(&statics, &crowd));
+    const st = c.h.scene3dStats();
+    try testing.expectEqual([4]u32{ 0, 0, 0, 0 }, st.shadow_casters_cascade);
+    try testing.expectEqual(@as(u32, 0), st.shadow_casters_lights);
+    try testing.expectEqual(@as(u32, 0), st.shadow_draws);
+    try testing.expectEqual(@as(u32, 2 + 6), st.shadow_views);
+    // The colour pass is untouched by the masks.
+    try testing.expectEqual(c.h.scene3dCounts().draws, blk: {
+        fillCast(&c, &statics, &crowd, all, all);
+        _ = try c.prepare(castScene(&statics, &crowd));
+        break :blk c.h.scene3dCounts().draws;
+    });
+}
+
+test "a local light's cast mask gives the same casters with and without the light reach filter" {
+    const a = testing.allocator;
+    var on = try Crowd.init(a);
+    defer on.deinit(a);
+    var off = try Crowd.init(a);
+    defer off.deinit(a);
+    off.h.inner.scene.reach_filter = false;
+    var statics: [30]gpu.Instance3d = undefined;
+    var crowd: [400]gpu.VatInstance3d = undefined;
+    // A mix: every third static and every other unit leaves out the light, some units cast nowhere.
+    fillCast(&on, &statics, &crowd, .all, .all);
+    for (&statics, 0..) |*inst, i| if (i % 3 == 0) {
+        inst.cast = .sun_only;
+    };
+    for (&crowd, 0..) |*u, i| u.cast = if (i % 2 == 0) .near_only else if (i % 5 == 0) .none else .all;
+    _ = try on.prepare(castScene(&statics, &crowd));
+    _ = try off.prepare(castScene(&statics, &crowd));
+    const x = try ShadowSnap.take(a, &on.h);
+    defer x.free(a);
+    const y = try ShadowSnap.take(a, &off.h);
+    defer y.free(a);
+    try testing.expect(x.lights > 0);
+    try ShadowSnap.expectSame(x, y);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(on.h.inner.scene.records.items), std.mem.sliceAsBytes(off.h.inner.scene.records.items));
+}
+
+test "the sun light space prefilter keeps every cascade's casters, draws and records, masks and wading included (GKIT-56)" {
+    const a = testing.allocator;
+    var on = try Crowd.initWith(a, .{ .wading_clip = true });
+    defer on.deinit(a);
+    var off = try Crowd.initWith(a, .{ .wading_clip = true });
+    defer off.deinit(a);
+    off.h.inner.scene.cascade_prefilter = false;
+    var statics: [60]gpu.Instance3d = undefined;
+    var crowd: [2003]gpu.VatInstance3d = undefined;
+    fillCast(&on, &statics, &crowd, .all, .all);
+    // Spread the casters over the cascades' sides and splits, with every kind of mask, waders under and over the level,
+    // and bounds that are not usable (an unknown clip) or not finite.
+    for (&crowd, 0..) |*u, i| {
+        const f: f32 = @floatFromInt(i);
+        u.world = Rig.at(@sin(f * 12.9898) * 30, @sin(f * 3.7) * 0.6, @sin(f * 78.233) * 40 - 15);
+        u.cast = switch (i % 7) {
+            0 => .near_only,
+            1 => .none,
+            2 => .{ .cascade0 = false },
+            3 => .{ .cascade2 = false, .local = false },
+            else => .all,
+        };
+        u.wade = i % 3 == 0;
+    }
+    crowd[2000].clip = 9;
+    crowd[2001].world = Rig.at(std.math.nan(f32), 0, 0);
+    crowd[2002].world = Rig.at(std.math.inf(f32), 0, 0);
+    for (&statics, 0..) |*inst, i| {
+        const f: f32 = @floatFromInt(i);
+        inst.world = Rig.at(@sin(f * 4.1) * 25, 0, @sin(f * 9.3) * 30 - 10);
+        inst.cast = if (i % 4 == 0) .near_only else .all;
+        inst.wade = i % 5 == 0;
+    }
+    for ([_]u8{ 1, 2, 3, 4 }) |cascades| {
+        var scene = castScene(&statics, &crowd);
+        scene.shadows.?.cascades = cascades;
+        scene.clip_height = 0.3;
+        _ = try on.prepare(scene);
+        _ = try off.prepare(scene);
+        const x = try ShadowSnap.take(a, &on.h);
+        defer x.free(a);
+        const y = try ShadowSnap.take(a, &off.h);
+        defer y.free(a);
+        for (0..cascades) |k| try testing.expect(x.cascade[k] > 0);
+        try testing.expect(x.masked > 0);
+        try testing.expectEqual(y.masked, x.masked);
+        try ShadowSnap.expectSame(y, x);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(off.h.inner.scene.records.items), std.mem.sliceAsBytes(on.h.inner.scene.records.items));
+    }
 }
