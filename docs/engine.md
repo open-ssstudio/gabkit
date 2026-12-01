@@ -32,8 +32,9 @@ pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
   Debug) that nothing drives (no seed, no script, no `--gk-record`) takes 8 bytes from the OS instead: it logs them
   (`pass --gk-seed N to repeat this run`) and reports them in `gk-ctl get engine` (`seed_source` is `entropy`). The
   seed in use is written back to the agent, so `--gk-record` always saves `.seed`. The engine keeps no generator of
-  its own and never uses `std.Random`: the only randomness is the GabKit `Rng` each `ctx.rng(.name)` seeds from
-  `ctx.seed`, which the game keeps in the World (see Ctx).
+  its own and never uses `std.Random`: the only engine randomness is the GabKit `Rng` each `ctx.rng(.name)` seeds from
+  `ctx.seed`, which the game keeps in the World (see Ctx). A replay game draws only from these; any other game may use
+  what it likes (GKIT-D85).
 - `pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }` (optional) sizes the frame's lists; see Frame.
 - A mobile build exports the SDL callbacks with `comptime { engine.exportMobile(Game); }` (it exports nothing on desktop, so it needs no guard), so it never names
   `Callbacks`.
@@ -167,8 +168,8 @@ takes (always as `layers`, so it carries the paint table, textures and effects),
 
 `f.dt` is the real time in seconds since the previous drawn frame, for UI animation and other presentation work (a game need
 not read `SDL_GetTicksNS`). It equals `ctx.frame_dt`, which the game's and the plugins' `frame` hooks see (a UI tween advances
-there; `tick` sees 0, like `alpha`). It is never for game rules: those use `ctx.dt`, the fixed step, so replays and rewinds
-stay deterministic. It is 0 on the first frame and after a suspend or a minimised stretch, capped at `host.app.max_frame_dt`
+there; `tick` sees 0, like `alpha`). A game that replays or rewinds (a replay game) never uses it for rules: those use
+`ctx.dt`, the fixed step, so replays and rewinds stay deterministic. Other games may (GKIT-D85). It is 0 on the first frame and after a suspend or a minimised stretch, capped at `host.app.max_frame_dt`
 (0.25 s) after a stall, and not scaled by `gk-ctl` time controls (it keeps running while the game is paused). Under a fixed
 step (`--gk-fixed-step`, and `--gk-script` and `--gk-record`, which force one; not a live `gk-ctl run`) it is the fixed step
 from the first frame on, so such a run sees the same value on any machine. Headless runs draw no frames
