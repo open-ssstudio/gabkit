@@ -2,9 +2,9 @@
 // and GPU through the fence, best of 3 passes per metric. `zig build bench` fails 10% (plus 0.02 ms) above them.
 .{
     .adapter = "NVIDIA GeForce RTX 3060",
-    .relay = .{ .median_ms = 0.1042, .p95_ms = 0.1162 },
-    .siege = .{ .median_ms = 0.2886, .p95_ms = 0.3070 },
-    .siege_materials = .{ .median_ms = 0.3326, .p95_ms = 0.3546 },
-    .siege_post = .{ .median_ms = 0.3863, .p95_ms = 0.4105 },
-    .siege_lit = .{ .median_ms = 0.3594, .p95_ms = 0.3814 },
+    .relay = .{ .median_ms = 0.1097, .p95_ms = 0.1283 },
+    .siege = .{ .median_ms = 0.2857, .p95_ms = 0.3080 },
+    .siege_materials = .{ .median_ms = 0.3319, .p95_ms = 0.3640 },
+    .siege_post = .{ .median_ms = 0.3752, .p95_ms = 0.4036 },
+    .siege_lit = .{ .median_ms = 0.3481, .p95_ms = 0.3782 },
 }
