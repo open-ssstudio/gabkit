@@ -307,6 +307,8 @@ pub const Report = struct {
     renamed: PathList = .{},
     /// Fields whose type changed and were converted.
     converted: PathList = .{},
+    /// Fields that could not migrate and took their default (`on_field_error = .default`), each listed once.
+    reset: PathList = .{},
     /// The path of the conversion that failed, when the restore failed.
     failed: [160]u8 = undefined,
     failed_len: usize = 0,
@@ -316,6 +318,6 @@ pub const Report = struct {
     }
 
     pub fn isClean(r: *const Report) bool {
-        return r.dropped.count == 0 and r.added.count == 0 and r.renamed.count == 0 and r.converted.count == 0;
+        return r.dropped.count == 0 and r.added.count == 0 and r.renamed.count == 0 and r.converted.count == 0 and r.reset.count == 0;
     }
 };

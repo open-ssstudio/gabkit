@@ -24,6 +24,8 @@ pub const Options = struct {
     states: []const State = &.{},
 };
 
+pub const OnFieldError = codec.OnFieldError;
+
 pub const RestoreOptions = struct {
     /// The restore budget: the most bytes the runtime-capacity containers read from the image may hold, summed over
     /// all of them (rows plus per-slot bookkeeping, at the saved capacity each is restored to). Each is charged before
@@ -35,6 +37,10 @@ pub const RestoreOptions = struct {
     /// The largest type section (layout signature text) accepted. Parsing allocates outside the restore budget, about
     /// 50 times the text, so a larger section is `BadImage` before it is parsed. Real signatures are kilobytes.
     max_type_bytes: usize = default_max_type_bytes,
+    /// What a field that cannot migrate does (TypeChanged, OutOfRange, UnknownVariant, CapacityExceeded): `.fail` fails the
+    /// restore and names it (`report.failedPath()`); `.default` gives that field its default, lists it in `report.reset`
+    /// and keeps the rest of the World (GKIT-D68, the live restart's mode). Damage (BadImage), the budget and OutOfMemory fail either way.
+    on_field_error: OnFieldError = .fail,
 };
 
 pub const default_max_type_bytes: usize = 1 << 20;
@@ -181,7 +187,8 @@ pub fn restore(gpa: std.mem.Allocator, image: []const u8, world: anytype, report
 /// image saved, so a restored or rewound run replays the saved one (call `resize` afterwards for more room); those
 /// the image lacks are started like the live World's. The image's containers are bounded by
 /// `opts.max_container_bytes`, its type section by `opts.max_type_bytes`. Each container is allocated once, so the
-/// peak is the live World plus the restored one. The old storage is released on success.
+/// peak is the live World plus the restored one. The old storage is released on success. With
+/// `opts.on_field_error = .default` a field that cannot migrate takes its default instead of failing the restore.
 pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, report: *Report, opts: RestoreOptions) RestoreError!Info {
     const World = worldType(@TypeOf(world));
     comptime registry.validate(World);
@@ -203,7 +210,7 @@ pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, re
     // The scratch World starts unstarted: each container the image holds is allocated once, at its saved capacity, as
     // it is read; only those it lacks are then started like the live World's. So a restore holds at most the live
     // World plus the restored one, not a second copy at the live capacities.
-    var ctx: codec.Ctx = .{ .gpa = gpa, .report = report, .budget = opts.max_container_bytes };
+    var ctx: codec.Ctx = .{ .gpa = gpa, .report = report, .budget = opts.max_container_bytes, .on_field_error = opts.on_field_error };
     var wr: codec.Reader = .{ .data = sec.world_bytes };
     try codec.convertInto(World, root, &wr, &ctx, scratch, comptime registry.shortName(@typeName(World)));
     if (wr.remaining() != 0) return error.BadImage;

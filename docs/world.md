@@ -108,6 +108,16 @@ the game calls `start` on it.
   taken. Mobile games should pass a budget near their real need (a few times their largest legitimate World).
 - `max_type_bytes` (default 1 MiB): the largest type section accepted. Parsing it allocates outside the budget, about
   50 times its size, so a larger one is `error.BadImage` before parsing. Real signatures are kilobytes.
+- `on_field_error` (default `.fail`): what a field that cannot migrate does (`TypeChanged`, `OutOfRange`,
+  `UnknownVariant`, `CapacityExceeded`). `.fail` fails the restore and names the field (`report.failedPath()`).
+  `.default` gives that field its declared default, lists its path once in `report.reset` and keeps the rest of the World
+  (the live restart's mode, GKIT-D68). The reset unit is the innermost struct member holding the failing value: a table
+  row field that fails on some rows resets on those rows only, while a failure inside an array element, an optional
+  payload or a union payload resets the enclosing struct member as a whole. A table or list whose saved rows no longer
+  fit a smaller comptime capacity resets to empty. Damage (`BadImage`), the budget and `OutOfMemory` fail in both modes.
+  A reset field that holds runtime-capacity containers has them started like the live World's, as if the image lacked
+  the field, except inside an optional or a union, where they come out unstarted and the game calls `start`; a
+  container-holding struct or array in an array resets for every later element too.
 
 Format: [formats/world-image.md](formats/world-image.md).
 
@@ -120,7 +130,8 @@ any other value maps; into an exhaustive one only when a member has that value, 
 `error.TypeChanged`), a field made optional (`X` to `?X`) keeps its value, and any other type change is
 `error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image, also in a dropped field) is
 `error.BadImage`; restore never panics or loops on one.
-Converted fields are listed in `report.converted`. The hash covers every live row, generation and free-slot order and
+Converted fields are listed in `report.converted`, and with `on_field_error = .default` the fields that took their default
+in `report.reset` (`isClean` needs both empty). The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 
 ## Headless App
@@ -143,8 +154,10 @@ try app.tick(600);
 `seed ^ fnv64(@tagName(name))` for any enum literal. There is no stream declaration and the App keeps no random state:
 the game stores its `Rng`s in the World, so they are part of the snapshot and the hash. The App saves only `ticks` and
 `seed` (the `gk.app` state), so a restored run continues exactly: same seed and ticks give the same hash.
-`app.writeSnapshot`, `writeSnapshotAlloc`, `restore`, `restoreWith` and `hash` wrap the functions above. `app.restore` is all or none:
-an image without a well-formed `gk.app` state is `BadImage`, and any failure changes nothing.
+`app.writeSnapshot`, `writeSnapshotAlloc`, `restore`, `restoreWith` and `hash` wrap the functions above;
+`writeSnapshotAllocWith(gpa, extra)` is `writeSnapshotAlloc` with more state entries after `gk.app` (any name but `gk.app`).
+`app.restore` is all or none: an image without a well-formed `gk.app` state is `BadImage`, and any failure changes
+nothing. With `on_field_error = .default` only the failed fields reset, and the rest restores.
 
 `ext: ?*const Ext` is how a host App lets a hook reach what the core cannot name, without the core naming host types:
 `Ext = struct { ptr: *anyopaque, get: *const fn (ptr, id: TypeId) ?*anyopaque }`, and `ctx.get(T)` returns the object

@@ -350,9 +350,13 @@ pub fn readInto(comptime T: type, r: *Reader, out: *T) error{BadImage}!void {
 // ---------------------------------------------------------------------------------------------------------------
 // Conversion
 
+/// What a field that cannot migrate does (`snapshot.RestoreOptions.on_field_error`).
+pub const OnFieldError = enum { fail, default };
+
 pub const Ctx = struct {
     gpa: Allocator,
     report: *schema.Report,
+    on_field_error: OnFieldError = .fail,
     /// Container bytes this restore may still allocate (see `charge`).
     budget: u64 = default_max_container_bytes,
 
@@ -568,6 +572,32 @@ fn kindOfContainer(comptime T: type) schema.Kind {
     return if (registry.isTable(T)) .table else .list;
 }
 
+fn isMigrationError(err: Error) bool {
+    return switch (err) {
+        error.TypeChanged, error.OutOfRange, error.UnknownVariant, error.CapacityExceeded => true,
+        error.BadImage, error.RestoreBudgetExceeded, error.OutOfMemory => false,
+    };
+}
+
+/// `on_field_error = .default`: member `name` of `out` failed to migrate with `err` after reading from `start`. Skip its
+/// image bytes (validated like a read), give it the struct's field default, list it once in `report.reset`, and clear
+/// the failure name so a later real failure is named correctly. Anything but a migration error, and `.fail` mode,
+/// returns `err` unchanged.
+fn resetField(comptime T: type, comptime name: []const u8, comptime fpath: []const u8, m: *schema.Member, r: *Reader, ctx: *Ctx, out: *T, start: usize, err: Error) Error!void {
+    if (ctx.on_field_error == .fail or !isMigrationError(err)) return err;
+    r.pos = start;
+    try skip(m.node.?, r, ctx.gpa);
+    if (comptime registry.hasContainer(@FieldType(T, name))) {
+        memory.releaseRuntime(ctx.gpa, &@field(out.*, name));
+        // `memory.startLacking` treats a member with a slot as read from the image and walks its node, which a failed
+        // read left partly unresolved or of another kind. Without a slot the field starts like the live World's.
+        m.slot = schema.no_slot;
+    }
+    @field(out.*, name) = @field(@as(T, .{}), name);
+    if (!ctx.report.reset.contains(fpath)) ctx.report.reset.add(fpath);
+    ctx.report.failed_len = 0;
+}
+
 /// Read one value described by `node` into `out` as type `T`, converting where the image differs from `T`.
 /// `out` holds the field default on entry, which keeps whatever the image does not provide.
 pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T, comptime path: []const u8) Error!void {
@@ -678,11 +708,15 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
                 inline for (st.field_names, st.field_types, st.field_attrs, 0..) |name, FT, attr, fi| {
                     if (comptime !attr.@"comptime") {
                         if (m.slot == fi) {
+                            const start = r.pos;
                             if (comptime st.layout == .@"packed") {
                                 var tmp: FT = @field(out.*, name);
-                                try convertInto(FT, m.node.?, r, ctx, &tmp, path ++ "." ++ name);
-                                @field(out.*, name) = tmp;
-                            } else try convertInto(FT, m.node.?, r, ctx, &@field(out.*, name), path ++ "." ++ name);
+                                if (convertInto(FT, m.node.?, r, ctx, &tmp, path ++ "." ++ name)) |_| {
+                                    @field(out.*, name) = tmp;
+                                } else |e| try resetField(T, name, path ++ "." ++ name, m, r, ctx, out, start, e);
+                            } else if (convertInto(FT, m.node.?, r, ctx, &@field(out.*, name), path ++ "." ++ name)) |_| {} else |e| {
+                                try resetField(T, name, path ++ "." ++ name, m, r, ctx, out, start, e);
+                            }
                         }
                     }
                 }

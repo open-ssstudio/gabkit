@@ -1399,3 +1399,188 @@ test "a changed container array, optional and union are still reported converted
     try testing.expect(report.converted.contains("New.grown"));
     try testing.expect(report.converted.contains("New.v"));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// on_field_error = .default (GKIT-D68)
+
+const FRow1 = struct { a: u32 = 0, hp: i32 = 0 };
+const FRow2 = struct { a: u32 = 0, hp: u16 = 9 };
+const FKind = enum { x, y };
+const FWorld1 = struct {
+    kept: u32 = 0,
+    narrow: u32 = 0,
+    kind: u32 = 0,
+    rows: TableOf(FRow1, 8, .{ .warn = false }) = .{},
+};
+const FWorld2 = struct {
+    kept: u32 = 0,
+    narrow: u8 = 3,
+    kind: FKind = .y,
+    added: u16 = 7,
+    rows: TableOf(FRow2, 8, .{ .warn = false }) = .{},
+};
+
+fn fImage(gpa: std.mem.Allocator) ![]u8 {
+    var w: FWorld1 = .{ .kept = 42, .narrow = 1000, .kind = 1 };
+    _ = try w.rows.add(.{ .a = 1, .hp = 10 });
+    _ = try w.rows.add(.{ .a = 2, .hp = -5 });
+    _ = try w.rows.add(.{ .a = 3, .hp = 30 });
+    _ = try w.rows.add(.{ .a = 4, .hp = -1 });
+    return snapshot.writeAlloc(gpa, &w, .{});
+}
+
+test "on_field_error: .fail names the field and changes nothing" {
+    const gpa = testing.allocator;
+    const img = try fImage(gpa);
+    defer gpa.free(img);
+    var w: FWorld2 = .{ .kept = 5 };
+    var report: Report = .{};
+    try testing.expectError(error.OutOfRange, snapshot.restoreWith(gpa, img, &w, &report, .{}));
+    try testing.expectEqualStrings("FWorld2.narrow", report.failedPath());
+    try testing.expectEqual(@as(u32, 5), w.kept);
+    try testing.expectEqual(@as(u32, 0), report.reset.count);
+}
+
+test "on_field_error: .default resets the failing fields, converts the rest, and lists each path once" {
+    const gpa = testing.allocator;
+    const img = try fImage(gpa);
+    defer gpa.free(img);
+    var w: FWorld2 = .{ .kept = 5 };
+    var report: Report = .{};
+    _ = try snapshot.restoreWith(gpa, img, &w, &report, .{ .on_field_error = .default });
+    try testing.expectEqual(@as(u32, 42), w.kept);
+    try testing.expectEqual(@as(u8, 3), w.narrow);
+    try testing.expectEqual(FKind.y, w.kind);
+    try testing.expectEqual(@as(u16, 7), w.added);
+    try testing.expect(report.added.contains("FWorld2.added"));
+    try testing.expectEqual(@as(u32, 4), w.rows.count());
+    const want = [_]struct { a: u32, hp: u16 }{ .{ .a = 1, .hp = 10 }, .{ .a = 2, .hp = 9 }, .{ .a = 3, .hp = 30 }, .{ .a = 4, .hp = 9 } };
+    for (want, 0..) |x, i| {
+        const row = w.rows.read(.{ .index = @intCast(i), .generation = 1 }).?;
+        try testing.expectEqual(x.a, row.a);
+        try testing.expectEqual(x.hp, row.hp);
+    }
+    try testing.expectEqual(@as(u32, 3), report.reset.count);
+    try testing.expect(report.reset.contains("FWorld2.narrow"));
+    try testing.expect(report.reset.contains("FWorld2.kind"));
+    try testing.expect(report.reset.contains("FWorld2.rows.FRow2.hp"));
+    try testing.expectEqualStrings("", report.failedPath());
+    try testing.expect(!report.isClean());
+}
+
+test "on_field_error: .default still fails on damage and leaves the World unchanged" {
+    const gpa = testing.allocator;
+    const S = struct { narrow: u8 = 3, ok: bool = false, kept: u8 = 1 };
+    var w: S = .{ .narrow = 9, .ok = true, .kept = 8 };
+    var world: B = .{};
+    world.u32_(1000); // narrow: OutOfRange, reset
+    world.u8_(2); // ok: not a bool
+    world.u8_(7);
+    var img: B = .{};
+    var report: Report = .{};
+    try testing.expectError(error.BadImage, snapshot.restoreWith(gpa, image(&img, "{narrow:u32;ok:bool;kept:u8}", world.slice()), &w, &report, .{ .on_field_error = .default }));
+    try testing.expectEqual(@as(u8, 9), w.narrow);
+    try testing.expect(w.ok);
+    try testing.expectEqual(@as(u8, 8), w.kept);
+
+    // A failing field whose own bytes are damaged is damage, not a reset.
+    const E1 = struct { k: enum(u8) { a, b } = .a };
+    const T = struct { k: u8 = 0 };
+    _ = E1;
+    var t: T = .{ .k = 4 };
+    var w2: B = .{};
+    w2.u8_(9); // not a member of the image enum
+    var img2: B = .{};
+    try testing.expectError(error.BadImage, snapshot.restoreWith(gpa, image(&img2, "{k:enum(u8){a=0;b=1}}", w2.slice()), &t, &report, .{ .on_field_error = .default }));
+    try testing.expectEqual(@as(u8, 4), t.k);
+}
+
+test "on_field_error: .default empties a comptime container whose rows no longer fit" {
+    const gpa = testing.allocator;
+    const Big = struct { kept: u32 = 0, rows: TableOf(FRow2, 16, .{ .warn = false }) = .{} };
+    const Small = struct { kept: u32 = 0, rows: TableOf(FRow2, 4, .{ .warn = false }) = .{}, other: u8 = 0 };
+    var big: Big = .{ .kept = 8 };
+    for (0..10) |i| _ = try big.rows.add(.{ .a = @intCast(i) });
+    const img = try snapshot.writeAlloc(gpa, &big, .{});
+    defer gpa.free(img);
+    var small: Small = .{};
+    _ = try small.rows.add(.{ .a = 99 });
+    var report: Report = .{};
+    try testing.expectError(error.CapacityExceeded, snapshot.restoreWith(gpa, img, &small, &report, .{}));
+    try testing.expectEqualStrings("Small.rows", report.failedPath());
+    try testing.expectEqual(@as(u32, 1), small.rows.count());
+
+    _ = try snapshot.restoreWith(gpa, img, &small, &report, .{ .on_field_error = .default });
+    try testing.expectEqual(@as(u32, 8), small.kept);
+    try testing.expectEqual(@as(u32, 0), small.rows.count());
+    try testing.expectEqual(@as(u32, 1), report.reset.count);
+    try testing.expect(report.reset.contains("Small.rows"));
+    try testing.expectEqualStrings("", report.failedPath());
+    _ = try small.rows.add(.{}); // usable
+}
+
+test "on_field_error: .default releases a half-read container field; a changed struct field starts like the live World's" {
+    const gpa = testing.allocator;
+    const U1 = union(enum) { t: Tab, x: u8 };
+    const U2 = union(enum) { t: Tab, n: u8 };
+    const A1 = struct { arr: [2]U1 = .{ .{ .x = 0 }, .{ .x = 0 } }, gold: u32 = 0 };
+    const A2 = struct { arr: [2]U2 = .{ .{ .n = 1 }, .{ .n = 2 } }, gold: u32 = 0 };
+    var a1: A1 = .{ .gold = 4 };
+    a1.arr[0] = .{ .t = .{} };
+    defer gk_world.memory.releaseRuntime(gpa, &a1);
+    try a1.arr[0].t.start(gpa, 16);
+    _ = try a1.arr[0].t.add(.{ .v = 1 });
+    a1.arr[1] = .{ .x = 5 }; // a variant A2 lacks, after elem 0 allocated its table
+    const img = try snapshot.writeAlloc(gpa, &a1, .{});
+    defer gpa.free(img);
+    var a2: A2 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &a2);
+    var report: Report = .{};
+    try testing.expectError(error.UnknownVariant, snapshot.restoreWith(gpa, img, &a2, &report, .{}));
+    _ = try snapshot.restoreWith(gpa, img, &a2, &report, .{ .on_field_error = .default });
+    try testing.expectEqual(@as(u32, 4), a2.gold);
+    try testing.expectEqual(@as(u8, 1), a2.arr[0].n);
+    try testing.expectEqual(@as(u8, 2), a2.arr[1].n);
+    try testing.expect(report.reset.contains("A2.arr"));
+    try testing.expectEqual(@as(u32, 1), report.reset.count);
+
+    // A u32 became a struct with a runtime container: the field resets and the container starts like the live World's.
+    const S1 = struct { g: u32 = 5, x: u32 = 9 };
+    const S2 = struct { g: struct { l: Lst = .{} } = .{}, x: u32 = 0 };
+    var s1: S1 = .{};
+    const img2 = try snapshot.writeAlloc(gpa, &s1, .{});
+    defer gpa.free(img2);
+    var s2: S2 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &s2);
+    try s2.g.l.start(gpa, 10);
+    _ = try snapshot.restoreWith(gpa, img2, &s2, &report, .{ .on_field_error = .default });
+    try testing.expectEqual(@as(u32, 9), s2.x);
+    try testing.expectEqual(@as(u32, 10), s2.g.l.capacity());
+    try testing.expectEqual(@as(u32, 0), s2.g.l.len());
+    try testing.expect(report.reset.contains("S2.g"));
+}
+
+test "writeSnapshotAllocWith stores extra state entries after gk.app" {
+    const gpa = testing.allocator;
+    var a = try gk_world.App.headless(gpa, .{ .seed = 3 }, UnitsGame);
+    defer a.deinit();
+    try a.world.units.start(gpa, 10);
+    _ = try a.world.units.add(.{ .v = 7 });
+    try a.tick(5);
+    const extra = [_]snapshot.State{ .{ .name = "win", .bytes = "abc" }, .{ .name = "z", .bytes = "" } };
+    const img = try a.writeSnapshotAllocWith(gpa, &extra);
+    defer gpa.free(img);
+    const info = try snapshot.inspect(img);
+    try testing.expectEqualStrings("abc", info.state("win").?);
+    try testing.expectEqualStrings("", info.state("z").?);
+    try testing.expectEqual(@as(usize, 16), info.state("gk.app").?.len);
+
+    var b = try gk_world.App.headless(gpa, .{}, UnitsGame);
+    defer b.deinit();
+    try b.world.units.start(gpa, 10);
+    var report: Report = .{};
+    try b.restore(img, &report);
+    try testing.expectEqual(a.hash(), b.hash());
+    try testing.expectEqual(@as(u64, 5), b.tick_count);
+    try testing.expectEqual(@as(u64, 3), b.seed);
+}
