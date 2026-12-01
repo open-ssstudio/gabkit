@@ -76,11 +76,17 @@ pub const Context = struct {
     }
 
     /// Anything that is not a clean result stays `.pending`, and the engine rasterizes that glyph itself.
-    fn raster(ctx: *Context, task: Task) Ready {
-        const opened = ctx.open(task) orelse return .{};
+    /// With `engine_fonts` (the engine thread only) the glyph is rasterized on the engine's own open face, so this
+    /// context neither creates a library nor reopens faces.
+    fn raster(ctx: *Context, task: Task, engine_fonts: ?*font.Fonts) Ready {
         const mode: api.GlyphMode = @fromBackingInt(@intCast(task.key.mode));
-        const slot = font.rasterGlyph(opened.ft, &opened.raster_size, opened.embolden, task.key.glyph, task.key.size, mode, task.key.embolden, task.max_edge) catch |err|
-            return .{ .state = .failed, .err = err };
+        const result = if (engine_fonts) |fonts|
+            fonts.faces.items[task.key.face].raster(task.key.glyph, task.key.size, mode, task.key.embolden, task.max_edge)
+        else blk: {
+            const opened = ctx.open(task) orelse return .{};
+            break :blk font.rasterGlyph(opened.ft, &opened.raster_size, opened.embolden, task.key.glyph, task.key.size, mode, task.key.embolden, task.max_edge);
+        };
+        const slot = result catch |err| return .{ .state = .failed, .err = err };
         const bitmap = slot.bitmap;
         const empty: Ready = .{ .state = .empty };
         if (bitmap.width == 0 or bitmap.rows == 0 or bitmap.buffer == null) return empty;
@@ -112,16 +118,16 @@ pub const Job = struct {
     threads: [max_workers]std.Thread = undefined,
     spawned: u8 = 0,
 
-    pub fn run(job: *Job, ctx: *Context) void {
+    pub fn run(job: *Job, ctx: *Context, engine_fonts: ?*font.Fonts) void {
         while (true) {
             const i = job.next.fetchAdd(1, .monotonic);
             if (i >= job.tasks.len) return;
-            job.results[i] = ctx.raster(job.tasks[i]);
+            job.results[i] = ctx.raster(job.tasks[i], engine_fonts);
         }
     }
 
     fn worker(job: *Job, ctx: *Context) void {
-        job.run(ctx);
+        job.run(ctx, null);
         _ = job.finished.fetchAdd(1, .release);
     }
 
@@ -178,17 +184,17 @@ pub const Pool = struct {
 
     /// Rasterize `tasks` into `results`, with the engine thread working beside the workers. Results the pool
     /// could not produce stay `.pending`.
-    pub fn run(pool: *Pool, tasks: []const Task, results: []Ready) void {
+    pub fn run(pool: *Pool, tasks: []const Task, results: []Ready, fonts: *font.Fonts) void {
         var job: Job = .{};
         _ = pool.start(&job, tasks, results);
-        pool.assist(&job);
+        pool.assist(&job, fonts);
         job.join();
     }
 
-    /// Work on `job`'s tasks on the engine thread until none are left to claim.
-    pub fn assist(pool: *Pool, job: *Job) void {
+    /// Work on `job`'s tasks on the engine thread until none are left to claim, on the engine's own faces.
+    pub fn assist(pool: *Pool, job: *Job, fonts: *font.Fonts) void {
         const ctxs = pool.contexts() orelse return;
-        job.run(&ctxs[0]);
+        job.run(&ctxs[0], fonts);
     }
 
     /// Free the bitmap copies and faces of a consumed batch.
