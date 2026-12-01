@@ -172,39 +172,56 @@ fn copyOf(comptime T: type, comptime fresh: bool, gpa: std.mem.Allocator, dst: *
 /// Containers inside optionals and unions are not paired: their presence differs between the two Worlds.
 pub fn startLike(gpa: std.mem.Allocator, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
     const World = @typeInfo(@TypeOf(dst)).pointer.child;
-    try startLikeOf(World, gpa, dst, src);
+    try startLikeOf(World, .start_like, gpa, dst, src);
 }
 
-fn startLikeOf(comptime T: type, gpa: std.mem.Allocator, dst: *T, src: *const T) std.mem.Allocator.Error!void {
+/// How a restore fills the runtime-capacity containers the image lacks from the live World (`RestoreOptions.lacking`).
+pub const Lacking = enum {
+    /// Started empty at the live container's capacity.
+    start_like,
+    /// The live container itself, its storage and rows, moved over (the live World's is left empty). No allocation.
+    take,
+};
+
+fn startLikeOf(comptime T: type, comptime how: Lacking, gpa: std.mem.Allocator, dst: *T, src: *T) std.mem.Allocator.Error!void {
     if (comptime !registry.hasContainer(T)) return;
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
             if (comptime registry.isContainer(T)) {
                 // Only an unstarted one: a member reset in some instances (`Member.reset`) also has instances the read started.
-                if (comptime T.runtime_capacity) if (src.capacity() > 0 and dst.capacity() == 0) try dst.start(gpa, src.capacity());
+                if (comptime T.runtime_capacity) if (src.capacity() > 0 and dst.capacity() == 0) switch (how) {
+                    .start_like => try dst.start(gpa, src.capacity()),
+                    .take => {
+                        @memcpy(std.mem.asBytes(dst), std.mem.asBytes(src));
+                        src.* = .{};
+                    },
+                };
                 return;
             }
             inline for (s.field_names, s.field_types, s.field_attrs) |name, FT, attr| {
                 if (comptime attr.@"comptime") continue;
-                if (comptime registry.hasContainer(FT)) try startLikeOf(FT, gpa, &@field(dst.*, name), &@field(src.*, name));
+                if (comptime registry.hasContainer(FT)) try startLikeOf(FT, how, gpa, &@field(dst.*, name), &@field(src.*, name));
             }
         },
-        .array => |a| for (0..a.len) |i| try startLikeOf(a.child, gpa, &dst[i], &src[i]),
+        .array => |a| for (0..a.len) |i| try startLikeOf(a.child, how, gpa, &dst[i], &src[i]),
         else => {},
     }
 }
 
-/// After a restore has read an image into `dst` (a fresh World), start every runtime-capacity container the image lacks
-/// like the matching started container of `src` (the live World): a field added since the save, at any depth, or an
-/// array element past the image's array length. The containers the image holds were allocated once by the read, at
-/// their saved capacity, and are left alone. `node` is the image's type tree for `dst`, resolved by that read. As in
-/// `startLike`, containers inside optionals and unions are not paired.
-pub fn startLacking(gpa: std.mem.Allocator, node: *const schema.Node, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
+/// After a restore has read an image into `dst` (a fresh World), fill every runtime-capacity container the image lacks
+/// from the matching started container of `src` (the live World), as `how` says: a field added since the save, at any
+/// depth, an array element past the image's array length, or a member reset by `on_field_error = .default`. The
+/// containers the image holds were allocated once by the read, at their saved capacity, and are left alone. `node` is
+/// the image's type tree for `dst`, resolved by that read. As in `startLike`, containers inside optionals and unions are
+/// not paired. `.take` allocates nothing, so it cannot fail.
+pub fn startLacking(gpa: std.mem.Allocator, node: *const schema.Node, dst: anytype, src: anytype, how: Lacking) std.mem.Allocator.Error!void {
     const World = @typeInfo(@TypeOf(dst)).pointer.child;
-    try startLackingOf(World, gpa, node, dst, src);
+    switch (how) {
+        inline else => |h| try startLackingOf(World, h, gpa, node, dst, src),
+    }
 }
 
-fn startLackingOf(comptime T: type, gpa: std.mem.Allocator, node: *const schema.Node, dst: *T, src: *const T) std.mem.Allocator.Error!void {
+fn startLackingOf(comptime T: type, comptime how: Lacking, gpa: std.mem.Allocator, node: *const schema.Node, dst: *T, src: *T) std.mem.Allocator.Error!void {
     if (comptime !registry.hasContainer(T)) return;
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
@@ -219,14 +236,14 @@ fn startLackingOf(comptime T: type, gpa: std.mem.Allocator, node: *const schema.
                     if (m.slot == fi) break m;
                 } else null;
                 if (held) |m| {
-                    if (m.reset) try startLikeOf(FT, gpa, d, sv) else try startLackingOf(FT, gpa, m.node.?, d, sv);
-                } else try startLikeOf(FT, gpa, d, sv);
+                    if (m.reset) try startLikeOf(FT, how, gpa, d, sv) else try startLackingOf(FT, how, gpa, m.node.?, d, sv);
+                } else try startLikeOf(FT, how, gpa, d, sv);
             }
         },
         .array => |a| {
             std.debug.assert(node.kind == .array and node.len <= a.len);
             for (0..a.len) |i| {
-                if (i < node.len) try startLackingOf(a.child, gpa, node.child.?, &dst[i], &src[i]) else try startLikeOf(a.child, gpa, &dst[i], &src[i]);
+                if (i < node.len) try startLackingOf(a.child, how, gpa, node.child.?, &dst[i], &src[i]) else try startLikeOf(a.child, how, gpa, &dst[i], &src[i]);
             }
         },
         else => {},

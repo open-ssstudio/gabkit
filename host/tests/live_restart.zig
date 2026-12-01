@@ -2,9 +2,10 @@
 //! `zig build --watch` (`tests/live/fake_zig.zig`) that installs version 1 of `tests/live/game.zig`, then version 2 with a
 //! changed World. Checks that the running game wrote its image and exited when asked, that version 2 restored it (kept
 //! fields survive, the field that cannot convert is reset and listed, the removed one dropped, the added one at its
-//! default, the game's `start` did not run, the tick continues), that gk-ctl re-attaches through the discovery file, that a
-//! build landing while the restored game starts (before it announces) restores the same image again, and that
-//! `gk-ctl fresh` starts a fresh World. Prints the time from the build's end to the first restored frame.
+//! default, the game's `start` ran first and the image overwrote what it wrote, a list new in version 2 keeps the capacity
+//! `start` gave it, a plugin's `ready` sees the restored World, the tick continues), that gk-ctl re-attaches through the
+//! discovery file, that a build landing while the restored game starts (before it announces) restores the same image
+//! again, and that `gk-ctl fresh` starts a fresh World. Prints the time from the build's end to the first restored frame.
 //! Arguments: gk-dev, the fake zig, game v1, game v2, gk-ctl, a scratch directory, a label for the timing line.
 const std = @import("std");
 const Io = std.Io;
@@ -140,18 +141,18 @@ pub fn main(init: std.process.Init) !void {
     const counter = try number(tick_line, "counter=");
     var bad = false;
     if (counter != ticks or ticks < 30) bad = true; // the restored tick continues where version 1 stopped
-    if (try number(tick_line, "kept=") != 42) bad = true; // kept, and `start` (which sets 1) did not run
+    if (try number(tick_line, "kept=") != 42) bad = true; // the image's value over the 1 that `start` wrote
+    if (!std.mem.eql(u8, field(tick_line, "push=") orelse "", "ok") or !std.mem.endsWith(u8, field(tick_line, "drops=") orelse "", "/64")) bad = true;
     if (try number(tick_line, "added=") != 9) bad = true;
     if (!std.mem.eql(u8, field(tick_line, "kind=") orelse "", "b")) bad = true;
     if (!std.mem.eql(u8, field(tick_line, "units=") orelse "", "ok")) bad = true;
     const after = text[mark..];
-    for ([_][]const u8{ ".kind reset to its default", ".removed dropped", ".added added", "live: restored the World" }) |needle| {
+    for ([_][]const u8{ ".kind reset to its default", ".removed dropped", ".added added", "live: restored the World", "live v2 start build=2", "live v2 probe ready build=2 kept=42" }) |needle| {
         if (std.mem.indexOf(u8, after, needle) == null) {
             std.debug.print("live restart: the log after the rebuild lacks \"{s}\"\n", .{needle});
             bad = true;
         }
     }
-    if (std.mem.indexOf(u8, after, "live v2 start") != null) bad = true;
     if (bad) {
         std.debug.print("live restart: wrong restored state: {s}\nwatcher log:\n{s}\n", .{ tick_line, text });
         return error.WrongState;
@@ -173,17 +174,27 @@ pub fn main(init: std.process.Init) !void {
     const mark2 = h.log().len;
     try cwd.writeFile(io, .{ .sub_path = trigger2, .data = "" });
     const last_at = try h.waitFor("live v2 first tick build=4", mark2, 60);
-    const last_line = lineAt(h.log(), last_at);
-    if (try number(last_line, "kept=") != 42 or try number(last_line, "counter=") != try number(last_line, "ticks=") or try number(last_line, "ticks=") < ticks) {
+    const log2 = h.log();
+    const last_line = lineAt(log2, last_at);
+    const reused = std.mem.indexOfPos(u8, log2, mark2, "build 4: the game restored from the image has not announced yet") != null;
+    const probed = std.mem.indexOfPos(u8, log2, mark2, "live v2 probe ready build=4 kept=42") != null;
+    if (!reused or !probed or try number(last_line, "kept=") != 42 or try number(last_line, "counter=") != try number(last_line, "ticks=") or
+        try number(last_line, "ticks=") < ticks or !std.mem.eql(u8, field(last_line, "push=") orelse "", "ok"))
+    {
         std.debug.print("live restart: the state did not survive two quick builds: {s}\nwatcher log:\n{s}\n", .{ last_line, h.log() });
         return error.WrongState;
     }
     try h.expectCtl(&.{ "get", "engine" }, "\"ticks\":");
 
-    // A fresh World: the game exits, the watcher starts it again without the image, and its `start` runs.
+    // A fresh World: the game exits and the watcher starts it again without the image.
     const fresh_mark = h.log().len;
     try h.expectCtl(&.{"fresh"}, "\"ok\":true");
-    _ = try h.waitFor("live v2 start", fresh_mark, 60);
+    const fresh_at = try h.waitFor("live v2 first tick build=4", fresh_mark, 60);
+    const fresh_line = lineAt(h.log(), fresh_at);
+    if (try number(fresh_line, "kept=") != 1 or try number(fresh_line, "ticks=") != 0) {
+        std.debug.print("live restart: `fresh` did not start a fresh World: {s}\n", .{fresh_line});
+        return error.WrongState;
+    }
     if (cwd.access(io, image, .{})) |_| return error.ImageKeptAfterFresh else |_| {}
     try h.expectCtl(&.{ "get", "engine" }, "\"ticks\":");
     std.debug.print("live restart test passed\n", .{});

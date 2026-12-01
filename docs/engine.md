@@ -84,13 +84,16 @@ pub fn plugins(app: *engine.App) !void {
 A plugin struct has an optional `pub const name` (zone and log name; default `@typeName`), an optional
 `pub const State` and optional hooks. State is created with `.{}`, so every field needs a default; it lives in memory
 the App owns and is freed after the plugin's `deinit`. Without a `State`, hooks drop their first parameter.
-`pub const transient = true` marks state that `start` rebuilds. Plugin state is never in a World image: after a live
-restart (below) every plugin's `start` and `ready` run again on the restored World.
+`pub const transient = true` marks state that `start` rebuilds. Plugin state is never in a World image: a live restart
+(below) is a new process, so every plugin's `start` and `ready` run again. `start` sees the World before any restore (the
+fresh one the game's `start` is about to fill), and a restore overwrites whatever a plugin wrote to the World there;
+`ready` always sees the final World, fresh or restored. So World-derived plugin state (an index of units, pointers or
+slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 
 | Hook | Signature (with State) | When |
 |---|---|---|
-| `start` | `(*State, *Ctx) !void` | Once, plugins in order, then the game's `start` |
-| `ready` | `(*State, *Ctx) !void` | Once, after the game's `start` (the dev tools attach here, after the game registered its settings) |
+| `start` | `(*State, *Ctx) !void` | Once, plugins in order, then the game's `start`. Sees the World before any live-restart restore; build World-derived state in `ready` |
+| `ready` | `(*State, *Ctx) !void` | Once, after the game's `start` and after a live-restart restore, so it sees the final World (the dev tools attach here, after the game registered its settings) |
 | `tick` | `(*State, *Ctx) !void` | Every fixed tick |
 | `frame` | `(*State, *Ctx) !void` | Every frame, before drawing |
 | `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw` |
@@ -211,10 +214,16 @@ Under `zig build dev` a game on this App restarts into a new build with its Worl
 state"; `host/src/engine/live.zig`): in a desktop build with agent control the Loop announces itself to the watcher, polls
 the status file at the host's frame boundary (`boundary`, an optional `host.app.Callbacks` hook the host calls before
 anything else in a frame, even while minimized), and when asked writes `writeSnapshotAllocWith` plus a `gk.live` state (the
-window rectangle and the game's name) and stops with exit code 76. `--gk-restore IMAGE` makes `start` restore that image with
-`on_field_error = .default` in place of the game's `start`, between the plugins' `start` and `ready` hooks, at the image's
-tick and seed. The game's `start` therefore does not run after a restart: register agent queries, tunables and UI from a
-plugin. The fields the restore reset are logged, put in the dev console and shown on the overlay for 10 s. F5 or `gk-ctl
+window rectangle and the game's name) and stops with exit code 76. With `--gk-restore IMAGE` every launch still runs the
+plugins' `start`, then the game's `start` (it sizes containers and registers agent queries, tunables and UI, once per
+process, so they survive a restart), then restores the image over the World with `on_field_error = .default` and `lacking =
+.take`, then runs the `ready` hooks (GKIT-D82). The restore overwrites the World data `start` wrote; the tick count, the
+seed and every `Rng` kept in the World continue from the image. A runtime-capacity container new in this build, or one
+the restore reset, keeps what `start` gave it (storage and rows). A plugin's `start` sees the World before the restore and
+anything it writes there is overwritten; World-derived plugin state belongs in `ready`, which sees the restored World. A
+restore that fails changes nothing (restores are all or nothing), so the game goes on with the fresh World its `start`
+made at the launch seed, and the log says why. The fields the restore reset are logged, put in the dev console and shown
+on the overlay for 10 s. F5 or `gk-ctl
 fresh` (`engine.fresh`) asks the watcher for a fresh World. While a tick failure is held under live control, the restart
 image is the World before that tick (GKIT-D69), not the partial one `writeSnapshotAlloc` refuses to write: under the
 watcher with live control the Loop copies the World before every tick (`memory.copy`, no allocation once warm) and puts

@@ -66,6 +66,12 @@ the snapshot codec: plain data as bytes, each container's rows into `dst`'s own 
 Worlds allocates nothing once their capacities match; containers inside optionals and unions are copied fresh each time.
 The live restart keeps its pre-tick World this way (docs/dev-loop.md).
 
+`RestoreOptions.lacking` says how a runtime-capacity container the image lacks (a field added since the save, an array
+element past the saved length, or a member `on_field_error = .default` reset) is filled from the World being restored:
+`.start_like` (default) starts it empty at that container's capacity; `.take` moves that container over, storage and rows,
+allocating nothing (the live restart, GKIT-D82: whatever the game's `start` gave it stays). Containers inside optionals and
+unions are not filled either way.
+
 ## Memory report
 
 `memoryReport(world, out)` fills `out: []MemoryEntry` (size it with `containerCount(World)`), one per container:

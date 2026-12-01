@@ -41,6 +41,10 @@ pub const RestoreOptions = struct {
     /// restore and names it (`report.failedPath()`); `.default` gives that field its default, lists it in `report.reset`
     /// and keeps the rest of the World (GKIT-D68, the live restart's mode). Damage (BadImage), the budget and OutOfMemory fail either way.
     on_field_error: OnFieldError = .fail,
+    /// How a runtime-capacity container the image lacks (a field added since the save, or one reset by `.default`) is
+    /// filled from the live World: `.start_like` starts it empty at the live container's capacity; `.take` moves the
+    /// live container over, storage and rows (the live restart, GKIT-D82: what the game's `start` gave it stays).
+    lacking: memory.Lacking = .start_like,
 };
 
 pub const default_max_type_bytes: usize = 1 << 20;
@@ -214,7 +218,7 @@ pub fn restoreWith(gpa: std.mem.Allocator, image: []const u8, world: anytype, re
     var wr: codec.Reader = .{ .data = sec.world_bytes };
     try codec.convertInto(World, root, &wr, &ctx, scratch, comptime registry.shortName(@typeName(World)));
     if (wr.remaining() != 0) return error.BadImage;
-    try memory.startLacking(gpa, root, scratch, world);
+    try memory.startLacking(gpa, root, scratch, world, opts.lacking);
 
     memory.releaseRuntime(gpa, world);
     // A byte copy, not `world.* = scratch.*`: a Debug build copies an aggregate through a World-sized stack temporary.

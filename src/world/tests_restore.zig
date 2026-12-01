@@ -1690,6 +1690,29 @@ test "memory.copy: an independent copy with the same hash; no allocation once ca
     try testing.expect(dst.maybe == null);
 }
 
+test "lacking = .take: a container new in this build or reset keeps what the live World's holds" {
+    const gpa = testing.allocator;
+    const V1 = struct { gold: u32 = 0, kind: u32 = 0 };
+    const V2 = struct { gold: u32 = 0, kind: struct { l: Lst = .{} } = .{}, drops: Lst = .{} };
+    var v1: V1 = .{ .gold = 5, .kind = 3 };
+    const img = try snapshot.writeAlloc(gpa, &v1, .{});
+    defer gpa.free(img);
+    var live: V2 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &live);
+    try live.drops.start(gpa, 64);
+    _ = try live.drops.push(.{ .v = 1 });
+    try live.kind.l.start(gpa, 4);
+    var report: Report = .{};
+    _ = try snapshot.restoreWith(gpa, img, &live, &report, .{ .on_field_error = .default, .lacking = .take });
+    try testing.expectEqual(@as(u32, 5), live.gold);
+    try testing.expectEqual(@as(u32, 64), live.drops.capacity());
+    try testing.expectEqual(@as(u32, 1), live.drops.len());
+    try testing.expectEqual(@as(u32, 1), live.drops.read(0).?.v);
+    _ = try live.drops.push(.{ .v = 2 });
+    try testing.expect(report.reset.contains("V2.kind"));
+    try testing.expectEqual(@as(u32, 4), live.kind.l.capacity());
+}
+
 test "writeSnapshotAllocWith stores extra state entries after gk.app" {
     const gpa = testing.allocator;
     var a = try gk_world.App.headless(gpa, .{ .seed = 3 }, UnitsGame);

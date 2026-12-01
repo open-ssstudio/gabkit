@@ -7,7 +7,7 @@
 //!     pub const config: engine.Config = .{ .title = "...", .hz = 30 };
 //!     pub const World = struct { ... };                                    // plain data, every field defaulted
 //!     pub fn plugins(app: *engine.App) !void { try app.add(engine.defaults); }   // optional; defaults to that
-//!     pub fn start(world: *World, ctx: *engine.Ctx) !void                  // once, on the new World
+//!     pub fn start(world: *World, ctx: *engine.Ctx) !void                  // once per process, on the new World (before a live-restart restore)
 //!     pub fn tick(world: *World, ctx: *engine.Ctx) !void                  // fixed rate
 //!     pub fn frame(world: *World, ctx: *engine.Ctx) !void                 // optional, once per frame
 //!     pub fn draw(world: *const World, f: *engine.Frame) !void            // optional
@@ -39,9 +39,9 @@ pub const SetupOptions = struct {
     hz: u32,
     /// The seed came from the OS (`get engine` says so).
     entropy: bool = false,
-    /// A World image (live restart, `--gk-restore`) restored in place of the game's `start`, with migration; fields that
-    /// cannot migrate take their defaults. The `ready` hooks see its seed and tick; the caller sets them on the core App.
-    /// Borrowed for the call.
+    /// A World image (live restart, `--gk-restore`) restored over the World after the game's `start`, with migration;
+    /// fields that cannot migrate take their defaults. The `ready` hooks see its seed and tick; the caller sets them on the
+    /// core App. Borrowed for the call.
     restore: ?live_mod.Restore = null,
 };
 
@@ -79,7 +79,8 @@ pub fn Loop(comptime Game: type) type {
             pub const World = Game.World;
             pub const config = .{ .hz = Game.config.hz };
 
-            /// Plugin `start` hooks, then the game's `start`, then `ready` hooks.
+            /// Plugin `start` hooks, then the game's `start`, then (live restart) the image over the World, then `ready`
+            /// hooks: `ready` sees the final World, fresh or restored.
             pub fn start(world: *Game.World, ctx: *Ctx) !void {
                 const app = appOf(ctx);
                 for (app.plugins()) |*entry| {
@@ -87,11 +88,12 @@ pub fn Loop(comptime Game: type) type {
                     // Every plugin whose start passed (or that has none) gets its `deinit`.
                     entry.started = true;
                 }
-                if (!restoreInStart(app, world, ctx)) {
+                {
                     const zone = host.profiler.zone("engine.start.game");
                     defer zone.end();
                     try app.require(.start, "game", Game.start(world, ctx));
                 }
+                restoreAfterStart(app, world, ctx);
                 for (app.plugins()) |*entry| {
                     const ready = entry.hooks.ready orelse continue;
                     try app.require(.ready, entry.name, ready(ctx, entry.state));
@@ -127,25 +129,25 @@ pub fn Loop(comptime Game: type) type {
         pre_world: if (live_mod.enabled) ?*Game.World else void = if (live_mod.enabled) null else {},
         pre_tick_count: u64 = 0,
 
-        /// The live restart's image replaces the game's `start`: plugins rebuild their transient state in their own
-        /// `start`, the game's World and tick come from the image. False (and logged) when there is none or it fails.
-        fn restoreInStart(app: *App, world: *Game.World, ctx: *Ctx) bool {
-            if (comptime !live_mod.enabled) return false;
+        /// The live restart (GKIT-D82): the game's `start` ran on a fresh World (sizing containers, registering queries,
+        /// tunables and UI), then the image replaces the World's data, with its tick and seed. A container new in this
+        /// build, or one reset, keeps what `start` gave it (`lacking = .take`). A restore that fails changes nothing (all
+        /// or nothing), so the game goes on with the fresh World its `start` made, at the launch seed, and it is logged.
+        fn restoreAfterStart(app: *App, world: *Game.World, ctx: *Ctx) void {
+            if (comptime !live_mod.enabled) return;
             const self: *Self = @alignCast(@fieldParentPtr("app", app));
-            const r = self.live.restore orelse return false;
-            const image = r.image;
+            const r = self.live.restore orelse return;
             const zone = host.profiler.zone("engine.start.restore");
             defer zone.end();
-            _ = gk_world.snapshot.restoreWith(app.gpa, image, world, &self.live.report, .{ .on_field_error = .default }) catch |err| {
+            _ = gk_world.snapshot.restoreWith(app.gpa, r.image, world, &self.live.report, .{ .on_field_error = .default, .lacking = .take }) catch |err| {
                 const path = self.live.report.failedPath();
-                live_mod.log("live: the image did not restore ({s}{s}{s}); starting a fresh World", .{ @errorName(err), if (path.len != 0) " at " else "", path });
-                return false;
+                live_mod.log("live: the image did not restore ({s}{s}{s}); going on with the fresh World", .{ @errorName(err), if (path.len != 0) " at " else "", path });
+                return;
             };
             self.live.restored = true;
             ctx.seed = r.seed;
             ctx.ticks = r.ticks;
             ctx.time = @as(f64, @floatFromInt(r.ticks)) * ctx.dt;
-            return true;
         }
 
         /// Prepares the App and the core App, which runs the `start` hooks, then the game's `start`, then the `ready`

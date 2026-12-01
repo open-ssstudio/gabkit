@@ -53,8 +53,9 @@ zig build dev                         # background; or: zig build dev -- -- --gk
 - **Live restart with state** (engine games, `dev-loop.md` "Live restart with state"): a rebuild restarts the game at the
   same tick with its World migrated to the new type; the watcher passes `--gk-restore .gk-dev/restart/NAME.gkimg`. The
   log lists every field the restore reset (`live restore: PATH reset to its default`), added, dropped or converted; the
-  overlay shows the resets. The game's `start` does not run after a restore, so register queries, tunables and UI from a
-  plugin. `gk-ctl fresh` (or F5 in the game) starts a fresh World. After a crash the next start repeats the same image; a
+  overlay shows the resets. Every launch runs the game's `start` first (registrations survive a restart), then the image
+  overwrites the World's data; a container new in the build keeps what `start` gave it. Build World-derived plugin state
+  in `ready`, which sees the restored World. `gk-ctl fresh` (or F5 in the game) starts a fresh World. After a crash the next start repeats the same image; a
   held tick failure restarts from the World before that tick. gk-ctl re-attaches by itself (new discovery file).
 
 Without `addGame` (Android, older games), build with the game's own steps and read the summary. Use the settings in

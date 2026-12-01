@@ -123,7 +123,7 @@ const tail_bytes = 160;
 /// set) in a desktop dev build.
 pub const Live = struct {
     active: bool = false,
-    /// `--gk-restore`: the image the Loop restores in place of the game's `start`; borrowed from the host during init.
+    /// `--gk-restore`: the image the Loop restores over the World after the game's `start`; borrowed from the host during init.
     restore: ?Restore = null,
     /// The image restored (`report` says what migration did), or it failed and the game started fresh.
     restored: bool = false,
