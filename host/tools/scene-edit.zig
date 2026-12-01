@@ -1078,7 +1078,7 @@ fn run(init: std.process.Init) !u8 {
             script.steps = steps.items;
         }
         var out: std.Io.Writer.Allocating = .init(arena);
-        try std.zon.stringify.serialize(script, .{}, &out.writer);
+        try host.agent.format.serialize(script, &out.writer);
         options.script = out.written();
     }
     const offscreen = job != null or check != null or shot != null;

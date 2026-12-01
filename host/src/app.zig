@@ -20,6 +20,10 @@ pub const Config = struct {
     width: c_int = 540,
     height: c_int = 1080,
     hz: u16 = 60,
+    /// The tick rate (Hz, like `--gk-fixed-step`) a script, recording or capture run forces, instead of `hz`: a game
+    /// that scripts or benches at another rate than it plays at declares it here. `--gk-fixed-step N` overrides it;
+    /// live play and a run that forces no step are unchanged. Null: `hz`. Not zero.
+    fixed_step: ?u16 = null,
     max_catch_up: u8 = 5,
     /// Deliver `Event.hover`, `Event.hover_leave` and `Event.wheel`. Off by default: a game that does not ask sees
     /// no mouse motion without a button, and mouse wheel and window-leave stay raw `Event.sdl`.
@@ -39,6 +43,9 @@ pub const Config = struct {
     /// the overlay opts in, for example with `sdl.SDLK_F3`.
     profiler_key: sdl.SDL_Keycode = 0,
     profiler: host.profiler.Config = .{},
+    /// The engine App's `gpu.Drawer` options (`engine.render` passes them to `Drawer.init`), for example
+    /// `.render = .{ .linear = true }`. Ignored by `host.app.Callbacks` games, which make their own Drawer.
+    render: host.gpu.Options = .{},
     /// Override the game allocator. Debug defaults to a checked allocator and other builds use libc.
     gpa: ?std.mem.Allocator = null,
     input_policy: input.Config = .{
@@ -301,6 +308,10 @@ pub const Context = struct {
     tune_file: if (devtools.enabled) ?[]const u8 else void = if (devtools.enabled) null else {},
     /// `--gk-seed`, or the script's `.seed`: games that opt in seed their RNG with it.
     agent_seed: ?u64 = null,
+    /// `--gk-restore`: the World image's bytes, valid during the game's `init` only (the engine's live restart).
+    restore_image: ?[]const u8 = null,
+    /// The process exit code after a clean stop (`stop`); the engine's live restart tells the watcher what it did.
+    exit_code: u8 = 0,
     /// Per-frame agent work is on: a script, a recording or a fixed step. Time is then simulated frame time, and with a
     /// script some input is synthetic.
     agent_active: bool = false,
@@ -561,14 +572,18 @@ pub fn Callbacks(comptime Game: type) type {
                 std.debug.print("gk: this build has no live control; rebuild with -Dagent-control (see docs/host.md \"Agent control: live\")\n", .{});
                 std.process.exit(agent.exit_script_failed);
             }
-            const control = agent.Agent.init(parsed.flags, config.hz) catch std.process.exit(agent.exit_script_failed);
+            // The Agent is built in a heap box and moved once into the State (heap to heap): it holds the command and query
+            // registries, so a by-value return would leave a stack temporary of that size on a small main thread.
+            const control = std.heap.c_allocator.create(agent.Agent) catch std.process.exit(agent.exit_script_failed);
+            defer std.heap.c_allocator.destroy(control);
+            control.init(parsed.flags, config.hz, config.fixed_step) catch std.process.exit(agent.exit_script_failed);
             const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
                 sdl.SDL_Log("GabKit crash setup: %s", @errorName(failure).ptr);
             };
             try pre_init_result;
             if (parsed.flags.headless) agent.applyHeadless();
-            if (config.hz == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)
+            if (config.hz == 0 or (config.fixed_step orelse 1) == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)
                 return error.InvalidAppConfig;
             if (builtin.abi.isAndroid()) {
                 _ = sdl.SDL_SetHint(sdl.SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
@@ -582,10 +597,20 @@ pub fn Callbacks(comptime Game: type) type {
             try host.assets.init(config.asset_root);
             // A headless run on macOS uses a real (Cocoa) window: hide it, and keep one pixel per point so scripted
             // coordinates and layouts match the offscreen driver on other platforms (a Retina window would double them).
-            const flags: sdl.SDL_WindowFlags = if (builtin.os.tag == .macos and parsed.flags.headless)
+            var flags: sdl.SDL_WindowFlags = if (builtin.os.tag == .macos and parsed.flags.headless)
                 sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIDDEN
             else
                 sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+            // A live restart puts the window back where it was before it is shown.
+            const live = host.engine.live;
+            const restore_image: ?[]u8 = if (comptime live.enabled) if (parsed.flags.restore) |path| live.readImage(std.heap.c_allocator, path) else null else null;
+            defer if (restore_image) |image| std.heap.c_allocator.free(image);
+            const restore_rect: ?live.Rect = if (comptime live.enabled) if (restore_image) |image| switch (live.plan(image, config.app_name orelse config.title)) {
+                .restore => |r| r.window,
+                .fresh => null,
+            } else null else null;
+            const show_later = restore_rect != null and flags & sdl.SDL_WINDOW_HIDDEN == 0;
+            if (show_later) flags |= sdl.SDL_WINDOW_HIDDEN;
             var width = config.width;
             var height = config.height;
             if (parsed.flags.window) |size| {
@@ -598,6 +623,13 @@ pub fn Callbacks(comptime Game: type) type {
             }
             const window = sdl.SDL_CreateWindow(config.title, width, height, flags) orelse return error.WindowInit;
             errdefer sdl.SDL_DestroyWindow(window);
+            if (restore_rect) |r| {
+                _ = sdl.SDL_SetWindowSize(window, r.w, r.h);
+                // Wayland does not let a client place its window; the size still applies.
+                _ = sdl.SDL_SetWindowPosition(window, r.x, r.y);
+                _ = sdl.SDL_SyncWindow(window);
+            }
+            if (show_later) _ = sdl.SDL_ShowWindow(window);
             var device = host.gpu.Device.initWith(.{ .wading_clip = config.wading_clip }) catch |failure| {
                 sdl.SDL_Log("GabKit GPU startup: %s", sdl.SDL_GetError());
                 _ = sdl.SDL_ShowSimpleMessageBox(sdl.SDL_MESSAGEBOX_ERROR, "Graphics unavailable", sdl.SDL_GetError(), window);
@@ -620,9 +652,9 @@ pub fn Callbacks(comptime Game: type) type {
                     .metrics = try Metrics.fetch(window),
                     .pointer = .init(config.input_policy),
                     .origin = sdl.SDL_GetTicksNS(),
-                    .agent = control,
                     .tune_file = parsed.flags.tune_file,
                     .agent_seed = control.seed,
+                    .restore_image = restore_image,
                     .agent_active = control.on,
                     .hover_and_wheel = config.hover_and_wheel,
                     .secondary_button = config.secondary_button,
@@ -633,6 +665,7 @@ pub fn Callbacks(comptime Game: type) type {
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
             };
+            state.ctx.agent = control.*;
             const backing = config.gpa orelse if (builtin.mode == .debug) state.debug_gpa.allocator() else a;
             errdefer if (builtin.mode == .debug and config.gpa == null) {
                 _ = state.debug_gpa.deinit();
@@ -656,6 +689,7 @@ pub fn Callbacks(comptime Game: type) type {
             const dev_scope = devtools.builtins.enter(&state.ctx);
             defer dev_scope.leave();
             try state.game.init(&state.ctx, args);
+            state.ctx.restore_image = null;
             return state;
         }
 
@@ -699,6 +733,11 @@ pub fn Callbacks(comptime Game: type) type {
             defer dev_scope.leave();
             try drainDeferred(state);
             if (ctx.stop) return;
+            // Before the minimized early return: a hidden game still restarts into a new build.
+            if (@hasDecl(Game, "boundary")) {
+                state.game.boundary(ctx);
+                if (ctx.stop) return;
+            }
             if (!try synchronizeLifecycle(state) or state.minimized or state.occluded) {
                 if (host.profiler.enabled) {
                     ctx.agent.pollCaptureDeadline();
@@ -1168,7 +1207,10 @@ pub fn Callbacks(comptime Game: type) type {
                 }
                 if (devtools.enabled) ctx.dev_mixers.detachAll();
                 ctx.agent.finishRecording();
+                // A capture that fails to finish (a full disk) fails the run, so it ends before the exit code is read.
+                ctx.agent.endMedia();
                 script_exit = ctx.agent.exitCode();
+                if (script_exit == 0) script_exit = ctx.exit_code;
                 const scripted = ctx.agent.has_script and !ctx.agent.script_live;
                 const writer_stalled = host.profiler.enabled and ctx.agent.captureWriterStalled();
                 ctx.agent.deinit();

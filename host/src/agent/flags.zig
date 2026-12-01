@@ -12,6 +12,8 @@ pub const Flags = struct {
     /// One tick per frame at this rate, whatever the wall clock says.
     fixed_hz: ?u16 = null,
     seed: ?u64 = null,
+    /// Capture every drawn frame and the audio of the whole run into this directory (`--gk-capture DIR`); forces a fixed step.
+    capture: ?[]const u8 = null,
     /// Starting window size in points (`--gk-window WxH`), replacing `Config.width` and `Config.height`.
     window: ?[2]u16 = null,
     /// Live control listens on 127.0.0.1 at this port; 0 picks one (`--gk-listen`, `--gk-listen=PORT`).
@@ -19,6 +21,9 @@ pub const Flags = struct {
     /// Shots with a relative path land here.
     out: []const u8 = ".",
     out_explicit: bool = false,
+    /// `--gk-restore IMAGE`: start from a World image the live restart wrote (docs/dev-loop.md "Live restart with state").
+    /// Builds with agent control only; release rejects it like any unknown flag.
+    restore: ?[]const u8 = null,
 };
 
 pub const Parsed = struct {
@@ -74,6 +79,9 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
             flags.script = value;
         } else if (std.mem.eql(u8, name, "record")) {
             flags.record = value;
+        } else if (std.mem.eql(u8, name, "capture")) {
+            if (value.len == 0) return error.InvalidFlag;
+            flags.capture = value;
         } else if (std.mem.eql(u8, name, "out")) {
             flags.out = value;
             flags.out_explicit = true;
@@ -83,6 +91,9 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
             flags.fixed_hz = hz;
         } else if (std.mem.eql(u8, name, "seed")) {
             flags.seed = std.fmt.parseInt(u64, value, 0) catch return error.InvalidFlag;
+        } else if (dev_enabled and std.mem.eql(u8, name, "restore")) {
+            if (value.len == 0) return error.InvalidFlag;
+            flags.restore = value;
         } else if (std.mem.eql(u8, name, "window")) {
             flags.window = parseWindow(value) orelse return error.InvalidFlag;
         } else return error.InvalidFlag;
@@ -105,7 +116,7 @@ fn parseWindow(value: []const u8) ?[2]u16 {
 }
 
 test "agent flags are consumed and the rest keeps its order" {
-    const storage = [_][:0]const u8{ "game", "--gk-script", "a.zon", "level", "--gk-headless", "--gk-fixed-step", "30", "--gk-seed", "0x10", "--gk-out", "o", "-v", "--gk-listen=4021", "--gk-window", "1280x720" };
+    const storage = [_][:0]const u8{ "game", "--gk-script", "a.zon", "level", "--gk-headless", "--gk-fixed-step", "30", "--gk-seed", "0x10", "--gk-out", "o", "-v", "--gk-listen=4021", "--gk-window", "1280x720", "--gk-capture", "clip" };
     var argv: [storage.len][*c]u8 = undefined;
     for (&argv, storage) |*p, s| p.* = @constCast(s.ptr);
     var bad: []const u8 = "";
@@ -117,6 +128,7 @@ test "agent flags are consumed and the rest keeps its order" {
     try std.testing.expectEqualStrings("o", parsed.flags.out);
     try std.testing.expectEqual(@as(?u16, 4021), parsed.flags.listen);
     try std.testing.expectEqual(@as(?[2]u16, .{ 1280, 720 }), parsed.flags.window);
+    try std.testing.expectEqualStrings("clip", parsed.flags.capture.?);
     try std.testing.expectEqual(@as(usize, 3), parsed.rest.len);
     try std.testing.expectEqualStrings("level", std.mem.span(parsed.rest[1]));
     try std.testing.expectEqualStrings("-v", std.mem.span(parsed.rest[2]));
@@ -192,4 +204,19 @@ test "devtools tune-file accepts both forms and rejects missing or flag-like val
         try std.testing.expectError(error.InvalidFlag, parse(argv[0..args.len], &bad));
         try std.testing.expectEqualStrings(args[1], bad);
     }
+}
+
+test "--gk-restore takes an image in builds with agent control and is a bad flag without" {
+    const storage = [_][:0]const u8{ "game", "--gk-restore", "a.gkimg", "level" };
+    var argv: [storage.len][*c]u8 = undefined;
+    for (&argv, storage) |*p, s| p.* = @constCast(s.ptr);
+    var bad: []const u8 = "";
+    if (!dev_enabled) {
+        try std.testing.expectError(error.InvalidFlag, parse(&argv, &bad));
+        try std.testing.expectEqualStrings("--gk-restore", bad);
+        return;
+    }
+    const parsed = try parse(&argv, &bad);
+    try std.testing.expectEqualStrings("a.gkimg", parsed.flags.restore.?);
+    try std.testing.expectEqual(@as(usize, 2), parsed.rest.len);
 }

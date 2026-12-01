@@ -11,7 +11,7 @@ const Vec2 = input.Vec2;
 pub const Recorder = struct {
     /// Owns the step list and every string in it.
     arena: std.heap.ArenaAllocator,
-    steps: std.ArrayList(script.Step) = .empty,
+    steps: std.ArrayList(script.RecordedStep) = .empty,
     /// The frame at which the next appended step starts when replayed; the first pump runs at frame 1.
     cursor: u32 = 1,
     press: ?Press = null,
@@ -47,7 +47,7 @@ pub const Recorder = struct {
         r.press = null;
         const frames = @max(1, frame -| p.frame);
         const start = try r.place(p.frame);
-        const step: script.Step = switch (kind) {
+        const step: script.RecordedStep = switch (kind) {
             // A swipe is a distance and a direction: coordinates keep them where node centres would not.
             .swipe, .drag => .{ .drag = .{ .from = .{ .x = p.at.x, .y = p.at.y }, .to = .{ .x = pos.x, .y = pos.y }, .frames = frames } },
             .long_press => .{ .long_press = .{ .target = p.from, .frames = frames } },
@@ -76,7 +76,7 @@ pub const Recorder = struct {
 
     /// Writes the recording as a `.zon` script.
     pub fn write(r: *const Recorder, w: *std.Io.Writer, seed: ?u64) !void {
-        try std.zon.stringify.serialize(script.Script{ .version = script.version, .seed = seed, .steps = r.steps.items }, .{ .emit_default_optional_fields = false }, w);
+        try std.zon.stringify.serialize(script.Recorded{ .version = script.version, .seed = seed, .steps = r.steps.items }, .{ .emit_default_optional_fields = false }, w);
         try w.writeByte('\n');
     }
 };

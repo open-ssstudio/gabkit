@@ -67,6 +67,10 @@ pub const Ctx = struct {
     frame_dt: f32 = 0,
     /// The host's extension, null in a plain headless run.
     ext: ?*const Ext = null,
+    /// The World the App owns and its type id, type-erased so plugins stay World-agnostic; `Headless.context` sets
+    /// them. Read it with `ctx.world(W)`. The engine clears the pointer in the Ctx a `draw` or `present` hook sees.
+    world_ptr: ?*anyopaque = null,
+    world_id: ?TypeId = null,
 
     /// What the host registered for `T`, or null: null unless `Options.ext` gives one (a plain
     /// headless run gives none). In the engine `T` is a plugin type (the result is its `State`) or a registered state type. A type with
@@ -75,6 +79,16 @@ pub const Ctx = struct {
         const ext = ctx.ext orelse return null;
         const found = ext.get(ext.ptr, typeId(T)) orelse return null;
         return @ptrCast(@alignCast(found));
+    }
+
+    /// The App's World as `*W`. `W` is checked against the World's type id and a wrong type panics (in every build: a
+    /// mistyped pointer would corrupt the World). Panics too where there is no World: before the App has one, and in
+    /// a `draw` or `present` hook's `f.ctx`, which has it cleared so drawing cannot write the simulation; those hooks
+    /// read it as `f.readWorld(W)`, a `*const W`.
+    pub fn world(ctx: *const Ctx, comptime W: type) *W {
+        const ptr = ctx.world_ptr orelse @panic("ctx.world: no World here (a draw or present hook reads it with Frame.readWorld)");
+        if (ctx.world_id != typeId(W)) @panic("ctx.world: wrong World type " ++ @typeName(W));
+        return @ptrCast(@alignCast(ptr));
     }
 
     fn Target(comptime T: type) type {
@@ -117,6 +131,8 @@ pub fn Headless(comptime Game: type) type {
                 .dt = 1.0 / @as(f32, @floatFromInt(self.hz)),
                 .time = @as(f64, @floatFromInt(self.tick_count)) / @as(f64, @floatFromInt(self.hz)),
                 .ext = self.ext,
+                .world_ptr = self.world,
+                .world_id = typeId(World),
             };
         }
 
@@ -185,6 +201,20 @@ pub fn Headless(comptime Game: type) type {
             return snapshot.writeAlloc(gpa, self.world, .{ .gabkit_build = self.gabkit_build, .game_build = self.game_build, .states = &states });
         }
 
+        /// `writeSnapshotAlloc` with `extra` state entries after `gk.app` (names other than "gk.app"; the live restart stores its window there).
+        pub fn writeSnapshotAllocWith(self: *const Self, gpa: std.mem.Allocator, extra: []const snapshot.State) (std.mem.Allocator.Error || error{ImageTooLarge})![]u8 {
+            var st: [app_state_len]u8 = undefined;
+            self.encodeState(&st);
+            const states = try gpa.alloc(snapshot.State, extra.len + 1);
+            defer gpa.free(states);
+            states[0] = .{ .name = app_state, .bytes = &st };
+            for (extra, states[1..]) |e, *d| {
+                std.debug.assert(!std.mem.eql(u8, e.name, app_state));
+                d.* = e;
+            }
+            return snapshot.writeAlloc(gpa, self.world, .{ .gabkit_build = self.gabkit_build, .game_build = self.game_build, .states = states });
+        }
+
         /// Replace the World, tick count and seed from an image with the default restore options (see `restoreWith`).
         pub fn restore(self: *Self, image: []const u8, report: *snapshot.Report) snapshot.RestoreError!void {
             return self.restoreWith(image, report, .{});
@@ -192,7 +222,8 @@ pub fn Headless(comptime Game: type) type {
 
         /// Replace the World, tick count and seed from an image, under `opts` (the restore budget and type-section
         /// limit). All or nothing: an image without a well-formed `gk.app` state is `BadImage`, and on any failure
-        /// nothing changes.
+        /// nothing changes. The exception is `opts.on_field_error = .default`, where a field that cannot migrate resets
+        /// to its default (listed in `report.reset`) instead of failing the restore.
         pub fn restoreWith(self: *Self, image: []const u8, report: *snapshot.Report, opts: snapshot.RestoreOptions) snapshot.RestoreError!void {
             const st = (try snapshot.inspect(image)).state(app_state) orelse return error.BadImage;
             if (st.len != app_state_len) return error.BadImage;

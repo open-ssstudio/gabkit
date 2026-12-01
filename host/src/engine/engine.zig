@@ -20,8 +20,14 @@ pub const host = app_mod.hostOf;
 pub const args = app_mod.args;
 /// Ends the run at the next frame boundary.
 pub const quit = app_mod.quit;
+/// Registers a named World condition for scripts and gk-ctl: `try engine.worldQuery(ctx, world, "boss_alive", bossAlive)` in
+/// `start`, with `fn bossAlive(world: *const World) bool`; then `.{ .wait_until = .{ .query = "boss_alive" } }` and
+/// `.{ .expect = .{ .query = "boss_alive" } }`. Does nothing without a host (headless).
+pub const worldQuery = @import("world_agent.zig").worldQuery;
 /// gk_world: `Table`, `List`, the registry, snapshot and the headless App the Loop runs on.
 pub const world = @import("gk_world");
+/// Live restart with state under `zig build dev` (docs/dev-loop.md "Live restart with state"); desktop dev builds.
+pub const live = @import("live.zig");
 pub const Hook = app_mod.Hook;
 pub const Failure = app_mod.Failure;
 pub const StateOf = app_mod.StateOf;
@@ -136,4 +142,5 @@ pub fn headless(comptime Game: type, gpa: std.mem.Allocator, options: HeadlessOp
 test {
     _ = app_mod;
     _ = @import("headless_test.zig");
+    _ = live;
 }

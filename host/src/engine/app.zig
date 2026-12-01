@@ -93,6 +93,8 @@ pub const App = struct {
     host: ?*host.app.Context = null,
     /// Arguments left after the host took its `--gk-*` flags.
     args: []const [*c]u8 = &.{},
+    /// `Config.render`, which the Loop copies in at setup: what `engine.render` gives `Drawer.init`.
+    render_options: host.gpu.Options = .{},
     /// What `ctx.get` reaches: the Loop passes `&app.ext` to the core App as the Ctx's `ext`.
     ext: gk_world.Ext = undefined,
     /// Mirrors of the core App's tick count and seed, kept by the Loop for the agent's `engine` query, which has no Ctx.
@@ -222,7 +224,7 @@ pub const App = struct {
     /// Whether a failure now is held rather than ending the run: somebody is there to look and resume, which is live
     /// agent control with no script driving the run. Decided at failure time, because a live `run` starts a script
     /// after the launch.
-    fn shouldHold(app: *const App) bool {
+    pub fn shouldHold(app: *const App) bool {
         const hc = app.host orelse return app.pause_on_error;
         return hc.agent.listening() and !hc.agent.has_script;
     }

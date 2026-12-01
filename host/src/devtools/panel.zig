@@ -14,6 +14,7 @@ const overrides = @import("overrides.zig");
 const logs = @import("log.zig");
 const windows = @import("windows.zig");
 const ConsoleDrawer = @import("console_drawer.zig");
+const WorldView = @import("world_panel.zig");
 const dev_module = @import("dev.zig");
 const Dev = dev_module.Dev;
 const ui = host.ui;
@@ -140,6 +141,7 @@ const Ids = struct {
     tunables_body: Id,
     profile_body: Id,
     console_body: Id,
+    world_view: Id,
     profile: Id,
     search_row: Id,
     save: Id,
@@ -178,6 +180,7 @@ const Ids = struct {
 const tunables_at = @intFromEnum(Win.tunables);
 const profiler_at = @intFromEnum(Win.profiler);
 const console_at = @intFromEnum(Win.console);
+const world_at = @intFromEnum(Win.world);
 
 /// A field to focus once the window it sits in is on screen (the frame's nodes only show after `apply`).
 const FocusRequest = enum { none, prompt, search };
@@ -203,6 +206,7 @@ pub const Panel = struct {
     log_search_id: Id,
     prompt: kit.TextInput,
     log_view: ConsoleDrawer.Drawer,
+    world_view: WorldView.View,
     profile: ProfileTab = .{},
     graph_held: bool = false,
     search: kit.TextInput,
@@ -287,6 +291,7 @@ pub const Panel = struct {
             .prompt = undefined,
             .log_search = undefined,
             .log_view = undefined,
+            .world_view = undefined,
         };
         errdefer p.engine.deinit();
         const canvas: [2]f32 = .{ @floatFromInt(width), @floatFromInt(height) };
@@ -342,6 +347,7 @@ pub const Panel = struct {
         p.log_search = try p.makeInput(p.log_search_id, ConsoleDrawer.search_bytes);
         errdefer p.log_search.deinit();
         try p.log_view.bind(&p.screen, &p.controls, p.ids.console_body);
+        try p.world_view.bind(&p.screen, p.ids.world_view);
         try p.setupChrome();
         try p.setupWindows(canvas, saved);
         // Selecting the dropdown's first entry queued an event; it is a default, not a choice.
@@ -411,6 +417,7 @@ pub const Panel = struct {
             .tunables_body = p.find("WinTunables/Body"),
             .profile_body = p.find("WinProfiler/Body"),
             .console_body = p.find("WinConsole/Body"),
+            .world_view = p.find("WinWorld/Body/World"),
             .profile = p.find("WinProfiler/Body/Profile"),
             .search_row = p.find("WinTunables/Body/Search"),
             .save = p.find("WinTunables/Body/Save"),
@@ -930,7 +937,42 @@ pub const Panel = struct {
         if (node == ids.save or node == ids.save_all) return p.command(dev, ctx, .save);
         if (node == ids.reset_all) return p.command(dev, ctx, .reset_all);
         if (node == ids.console_clear) return p.command(dev, ctx, .clear_log);
+        switch (p.world_view.hit(node)) {
+            .none => {},
+            else => |action| if (p.set.open(world_at)) return p.worldAction(dev, action),
+        }
         if (host.profiler.enabled and p.set.open(profiler_at)) _ = p.profile.control(&p.screen, node);
+    }
+
+    /// A click in the World window: a branch opens, a bool flips, any other editable leaf goes to the console prompt as
+    /// `set PATH VALUE`, so the write is the console's `set` (`world.set`), like every other write.
+    pub fn worldAction(p: *Panel, dev: *Dev, action: WorldView.Action) !void {
+        const view = &p.world_view;
+        switch (action) {
+            .none => {},
+            .up => view.up(),
+            .prev => view.page(-1),
+            .next => view.page(1),
+            .row => |i| {
+                const row = view.shown(i);
+                const path = row.pathText();
+                if (path.len == 0) return;
+                if (row.entry.kind != .leaf) return view.goTo(path);
+                if (!row.entry.editable) return;
+                const value = row.entry.valueText();
+                const bool_now: ?bool = if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else null;
+                var line: [max_text]u8 = undefined;
+                if (bool_now) |now| {
+                    const text = std.fmt.bufPrint(&line, "set {s} {s}", .{ path, if (now) "false" else "true" }) catch return;
+                    dev.submit(text) catch |err| dev.log(@errorName(err));
+                    return;
+                }
+                const text = std.fmt.bufPrint(&line, "set {s} {s}", .{ path, value }) catch return p.say("That path is too long to edit here");
+                p.set.show(console_at);
+                p.prompt.setValue(text);
+                p.focus_request = .prompt;
+            },
+        }
     }
 
     fn inputFor(p: *Panel, id: Id) *kit.TextInput {
@@ -1126,6 +1168,10 @@ pub const Panel = struct {
                         p.log_view.scroll(if (w.dy * sign < 0) 3 else -3);
                         return true;
                     }
+                    if (hit.part == .body and hit.window == world_at) {
+                        p.world_view.scroll(if (w.dy * sign < 0) -3 else 3);
+                        return true;
+                    }
                 };
                 try p.controls.wheel(w.position.x, w.position.y, sign * 40 * w.dx, sign * 40 * w.dy);
             },
@@ -1305,7 +1351,8 @@ pub const Panel = struct {
                     try p.setRect(p.grid, pad, 34, inner, @max(40, r.h - 34 - pad));
                     try p.setRect(ids.edit, pad, r.h - 28, inner, 22);
                 },
-                .profiler => {
+                // The profile tab is an empty struct in a build without the profiler.
+                .profiler => if (host.profiler.enabled) {
                     const inner = @max(80, r.w - 2 * pad);
                     const tall = @max(0, r.h - 2 * pad);
                     if (resized) try p.setRect(ids.profile, pad, pad, inner, tall);
@@ -1313,7 +1360,7 @@ pub const Panel = struct {
                     p.profile.width = inner;
                     p.profile.height = tall;
                 },
-                .world => {},
+                .world => if (resized) try p.world_view.place(&p.screen, @max(120, r.w - 2 * pad), @max(WorldView.list_top + WorldView.footer_height + WorldView.row_height, r.h - 2 * pad)),
                 .console => if (resized) {
                     const bar = ConsoleDrawer.bar_height;
                     try p.log_view.resize(&p.screen, r.w, r.h - ConsoleDrawer.log_top - bar);
@@ -1502,6 +1549,7 @@ pub const Panel = struct {
                 p.updateValues(&dev.registry);
         }
         if (p.set.open(console_at) and p.set.bodyVisible(console_at)) try p.log_view.refresh(&p.screen, &dev.commands.ring);
+        if (p.set.open(world_at) and p.set.bodyVisible(world_at)) try p.world_view.refresh(&p.screen, dev.commands.world);
         if (p.want_save) {
             p.want_save = false;
             // Save also writes the layout over a file kept after a failed read.

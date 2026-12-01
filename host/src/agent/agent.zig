@@ -7,9 +7,11 @@ const profiler = @import("../profiler.zig");
 const sdl = host.sdl;
 const ui = host.ui;
 const Vec2 = host.input.Vec2;
+const world_path = @import("gk_world").path;
 pub const format = @import("script.zig");
 pub const flags = @import("flags.zig");
 pub const record = @import("record.zig");
+pub const media = @import("media.zig");
 pub const control = @import("control.zig");
 pub const wire = @import("wire.zig");
 pub const protocol = @import("protocol.zig");
@@ -46,11 +48,14 @@ pub const exit_script_failed = 2;
 
 pub const Agent = struct {
     pub const max_screens = 8;
-    pub const max_commands = 64;
+    /// What a game and the dev tools register into: commands, actions, queries and World queries. Each entry is 32 to 96 bytes
+    /// of the Agent, so the caps cost kilobytes (256 commands 20 KiB, 256 actions 24 KiB, 256 queries 20 KiB, 256 World queries 8 KiB).
+    pub const max_commands = 256;
     pub const max_action_reply = 56 * 1024;
     pub const max_inputs = 32;
     pub const Status = enum { running, passed, failed };
-    pub const max_queries = 32;
+    pub const max_queries = 256;
+    pub const max_world_queries = 256;
     /// `args` is the step's argument string, empty when none.
     pub const CommandFn = *const fn (userdata: ?*anyopaque, args: []const u8) anyerror!void;
     /// Writes one JSON value, the answer of a `get` over live control. An error fails the `get`.
@@ -87,6 +92,21 @@ pub const Agent = struct {
         end: *const fn (userdata: ?*anyopaque, hash: ?u64, w: *std.Io.Writer) anyerror!void,
         /// The upload is abandoned (the client said so or disconnected).
         abort: *const fn (userdata: ?*anyopaque) void,
+    };
+    /// How `wait_until` and `expect` read the World without knowing its type: the engine Loop installs one
+    /// (`engine/world_agent.zig`). `check` is `world.path.check`; it never allocates.
+    pub const WorldAccess = struct {
+        userdata: ?*anyopaque,
+        check: *const fn (userdata: ?*anyopaque, path: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool,
+    };
+    /// A named condition on the World a game registers (`engine.worldQuery`): `.{ .query = "boss_alive" }`, or with an
+    /// argument `.{ .query = .{ .name = "rune_ready", .arg = .fire } }`. `run` converts `arg` to the query's own type and
+    /// answers; a missing, surplus or unreadable argument is `error.BadArg` with the reason in `d`. It never allocates.
+    pub const WorldQuery = struct {
+        name: []const u8,
+        userdata: ?*anyopaque,
+        run: RunFn,
+        pub const RunFn = *const fn (userdata: ?*anyopaque, arg: format.Literal, d: *world_path.Diag) error{BadArg}!bool;
     };
     pub const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn, spec: ?Spec = null };
     pub const Query = struct { name: []const u8, userdata: ?*anyopaque, run: QueryFn, spec: ?Spec = null };
@@ -148,12 +168,16 @@ pub const Agent = struct {
     screens: [max_screens]ScreenEntry = undefined,
     screen_count: u8 = 0,
     commands: [max_commands]Command = undefined,
-    command_count: u8 = 0,
+    command_count: u16 = 0,
     actions: [max_commands]Action = undefined,
-    action_count: u8 = 0,
+    action_count: u16 = 0,
     action_buf: []u8 = &.{},
     queries: [max_queries]Query = undefined,
-    query_count: u8 = 0,
+    query_count: u16 = 0,
+    world_access: ?WorldAccess = null,
+    world_queries: [max_world_queries]WorldQuery = undefined,
+    world_query_count: u16 = 0,
+    world_diag: world_path.Diag = .{},
     pointer_targets: ?PointerTargets = null,
 
     next: u32 = 0,
@@ -170,6 +194,10 @@ pub const Agent = struct {
     /// The key whose release is due on the next frame.
     release: ?format.RawKey = null,
     shot_pending: bool = false,
+    /// Video and audio capture (media.zig); idle unless a `media_start` step or `--gk-capture` began it.
+    media: media.Media = .{},
+    /// The running capture was started by a script's `media_start`, so the script's end stops it.
+    media_from_script: bool = false,
     /// This agent started the profiler capture and must release it on failure or cancellation.
     capture: ?profiler.CaptureHandle = null,
     capture_waiting: bool = false,
@@ -193,21 +221,36 @@ pub const Agent = struct {
         return false;
     }
 
-    /// Builds the agent from the parsed flags. Prints the reason and returns `error.InvalidScript` for a script that
-    /// cannot be read, parsed or validated; call before SDL starts.
-    pub fn init(f: Flags, hz: u16) error{InvalidScript}!Agent {
-        var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
+    /// Builds the agent from the parsed flags in place (`a` is where it will live: the Agent holds the registries, so it
+    /// is far too big to build as a stack value and copy). Prints the reason and returns `error.InvalidScript` for a script
+    /// that cannot be read, parsed or validated; call before SDL starts. On an error `a` is left empty.
+    /// `fixed_step` is `Config.fixed_step`: the rate a script, recording or capture forces when `--gk-fixed-step` gives none.
+    pub fn init(a: *Agent, f: Flags, hz: u16, fixed_step: ?u16) error{InvalidScript}!void {
+        a.* = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
         errdefer a.deinit();
         if (f.script) |path| try a.loadScript(path);
         // A recording is in frames, so the game must run on frame time for it to replay the same.
-        if ((a.has_script or f.record != null) and a.fixed_hz == null) a.fixed_hz = hz;
-        if (a.fixed_hz) |fixed| a.hz = fixed;
+        if ((a.has_script or f.record != null or f.capture != null) and a.fixed_hz == null) a.fixed_hz = fixed_step orelse hz;
+        if (a.fixed_hz) |fixed| {
+            if (fixed == 0) {
+                a.complain("gk: the fixed step must be at least 1 Hz\n", .{});
+                return error.InvalidScript;
+            }
+            a.hz = fixed;
+        }
         if (f.record) |path| {
             a.recorder = record.Recorder.init(a.gpa);
             a.record_path = path;
         }
+        if (f.capture) |path| {
+            var buf: [media.max_dir + 1]u8 = undefined;
+            const dir = a.outPath(&buf, path) orelse "";
+            a.media.start(a.gpa, a.hz, dir, .{ .dir = dir }) catch |failure| {
+                a.complain("gk: --gk-capture {s}: {s}\n", .{ path, @errorName(failure) });
+                return error.InvalidScript;
+            };
+        }
         a.on = a.has_script or a.recorder != null or a.fixed_hz != null;
-        return a;
     }
 
     /// Starts live control on 127.0.0.1:`port` (0 picks a port) when the host was built with it. Call once SDL is up.
@@ -218,6 +261,7 @@ pub const Agent = struct {
     }
 
     pub fn deinit(a: *Agent) void {
+        a.stopMedia() catch |failure| std.debug.print("gk: capture failed to finish: {s}\n", .{@errorName(failure)});
         a.cancelOwnedCapture();
         if (live_on) if (a.control) |c| c.deinit(a);
         if (a.arena) |*arena| arena.deinit();
@@ -288,6 +332,8 @@ pub const Agent = struct {
 
     /// The live script is over: the executor is free for commands again.
     pub fn endScript(a: *Agent) void {
+        // A capture the script left running would outlive it: the game stays silent and writes an image every frame.
+        if (a.media_from_script) a.endMedia();
         a.cancelOwnedCapture();
         a.has_script = false;
         a.script_live = false;
@@ -340,6 +386,18 @@ pub const Agent = struct {
         if (a.query_count == max_queries) return error.TooManyCommands;
         a.queries[a.query_count] = .{ .name = name, .userdata = userdata, .run = callback, .spec = spec };
         a.query_count += 1;
+    }
+
+    /// Makes `wait_until` and `expect` steps with a `.world` condition read the World through `access`.
+    pub fn setWorldAccess(a: *Agent, access: WorldAccess) void {
+        a.world_access = access;
+    }
+
+    /// Makes `.{ .query = name }` conditions answer with `run`. `name` must outlive the agent.
+    pub fn registerWorldQuery(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: WorldQuery.RunFn) error{TooManyCommands}!void {
+        if (a.world_query_count == max_world_queries) return error.TooManyCommands;
+        a.world_queries[a.world_query_count] = .{ .name = name, .userdata = userdata, .run = callback };
+        a.world_query_count += 1;
     }
 
     /// Registers a synchronous editor action. Its response buffer is allocated once here and reused by scripted
@@ -518,6 +576,7 @@ pub const Agent = struct {
             a.shot_pending = false;
             a.fail("the game did not capture the frame; call host.agent.captureFrame from frame()", .{});
         }
+        a.media.endFrame() catch |failure| a.mediaFailed(failure);
         a.frame +%= 1;
         if (live_on) {
             if (a.control) |c| {
@@ -656,7 +715,15 @@ pub const Agent = struct {
             },
             .text => |t| a.emit(.{ .text = t }),
             .wait_until => |w| {
-                const unmet = a.checkWait(w) orelse return a.done();
+                const unmet = switch (a.checkWait(w)) {
+                    .holds => return a.done(),
+                    .unmet => |reason| reason,
+                    // A path or value that cannot be right will not become right by waiting.
+                    .broken => |reason| {
+                        a.fail("{s}", .{reason});
+                        return false;
+                    },
+                };
                 if (a.count >= w.timeout_frames) {
                     a.fail("timed out after {d} frames: {s}", .{ w.timeout_frames, unmet });
                     return false;
@@ -671,6 +738,15 @@ pub const Agent = struct {
                     .exists => |p| a.check(.exists, p, ""),
                     .text => |t| a.check(.text, t.path, t.equals),
                     .budget => |b| a.checkBudget(b),
+                    .world => |c| switch (a.checkWorld(c)) {
+                        .holds => null,
+                        .unmet, .broken => |reason| reason,
+                    },
+                    .query => a.note("a query was not resolved by script.parse", .{}),
+                    .query_cond => |q| switch (a.checkQuery(q)) {
+                        .holds => null,
+                        .unmet, .broken => |reason| reason,
+                    },
                 };
                 if (unmet) |reason| {
                     a.fail("{s}", .{reason});
@@ -679,17 +755,45 @@ pub const Agent = struct {
                 return a.done();
             },
             .shot => |path| {
-                const joined = if (std.fs.path.isAbsolute(path) or std.mem.eql(u8, a.out_dir, "."))
-                    std.fmt.bufPrint(&a.shot_buf, "{s}", .{path})
-                else
-                    std.fmt.bufPrint(&a.shot_buf, "{s}/{s}", .{ a.out_dir, path });
-                const written = joined catch {
+                const written = a.outPath(a.shot_buf[0..a.shot_buf.len], path) orelse {
                     a.fail("the shot path is too long", .{});
                     return false;
                 };
                 a.shot_buf[written.len] = 0;
                 a.shot_len = written.len;
                 a.shot_pending = true;
+            },
+            .media_start => |m| {
+                if (a.media.active) {
+                    a.fail("a capture is already running; end it with media_stop", .{});
+                    return false;
+                }
+                if (a.fixed_hz == null) {
+                    a.fail("capture needs a fixed step (--gk-fixed-step, or a script run)", .{});
+                    return false;
+                }
+                var buf: [media.max_dir + 1]u8 = undefined;
+                const dir = a.outPath(&buf, m.dir) orelse {
+                    a.fail("the capture directory is too long", .{});
+                    return false;
+                };
+                a.media.start(a.gpa, a.hz, dir, .{ .dir = dir, .every = m.every, .video = m.video, .audio = m.audio }) catch |failure| {
+                    a.fail("media_start failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+                    return false;
+                };
+                a.media_from_script = true;
+                return a.done();
+            },
+            .media_stop => {
+                if (!a.media.active) {
+                    a.fail("media_stop without a running capture", .{});
+                    return false;
+                }
+                a.stopMedia() catch |failure| {
+                    a.fail("media_stop failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+                    return false;
+                };
+                return a.done();
             },
             .capture => |request| {
                 if (!profiler.enabled) {
@@ -763,6 +867,48 @@ pub const Agent = struct {
         }
         a.current = null;
         return false;
+    }
+
+    /// `path` as a shot would resolve it: absolute, or under `--gk-out`.
+    fn outPath(a: *const Agent, buf: []u8, path: []const u8) ?[]const u8 {
+        if (std.fs.path.isAbsolute(path) or std.mem.eql(u8, a.out_dir, ".")) {
+            if (path.len > buf.len) return null;
+            @memcpy(buf[0..path.len], path);
+            return buf[0..path.len];
+        }
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ a.out_dir, path }) catch null;
+    }
+
+    /// Ends a running capture and says what it wrote. The files are closed even on error.
+    fn stopMedia(a: *Agent) !void {
+        a.media_from_script = false;
+        const dir = a.media.dir[0..a.media.dir_len];
+        const summary = (try a.media.stop()) orelse return;
+        std.debug.print("capture {s}: {d} images, {d} audio frames\n", .{ dir, summary.images, summary.audio_frames });
+    }
+
+    /// Ends the capture at the end of the run (the host calls it before reading `exitCode`): a capture that cannot be
+    /// finished fails the run.
+    pub fn endMedia(a: *Agent) void {
+        a.stopMedia() catch |failure| a.captureFailed("capture failed to finish: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+    }
+
+    /// A capture failure no script step owns (`--gk-capture`, or the end of the run): it fails the run and stops it
+    /// unless live control keeps the game up. A live script's run is not failed by it.
+    fn captureFailed(a: *Agent, comptime fmt: []const u8, args: anytype) void {
+        std.debug.print("gk: " ++ fmt ++ "\n", args);
+        if (!a.script_live) a.exit_failed = true;
+        if (!a.listening()) a.stop_requested = true;
+    }
+
+    /// A frame's capture failed: the capture is over. A running script fails at its current step; with no script the
+    /// failure is the capture's own, not a live command's.
+    fn mediaFailed(a: *Agent, failure: anyerror) void {
+        _ = a.media.stop() catch {};
+        a.media_from_script = false;
+        if (a.has_script and a.status == .running) {
+            a.fail("media capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+        } else a.captureFailed("capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
     }
 
     fn done(a: *Agent) bool {
@@ -941,12 +1087,45 @@ pub const Agent = struct {
         }
     }
 
-    fn checkWait(a: *Agent, w: format.WaitUntil) ?[]const u8 {
-        if (w.visible) |p| return a.check(.visible, p, "");
-        if (w.hidden) |p| return a.check(.hidden, p, "");
-        if (w.exists) |p| return a.check(.exists, p, "");
+    /// `unmet` may hold later; `broken` (an unknown path, a value of the wrong kind, an unregistered query) never will.
+    const Outcome = union(enum) { holds, unmet: []const u8, broken: []const u8 };
+
+    fn fromNode(unmet: ?[]const u8) Outcome {
+        return if (unmet) |reason| .{ .unmet = reason } else .holds;
+    }
+
+    /// Reads one World condition. A row that is not there yet (`units#3`) is unmet; a path that names nothing is broken.
+    fn checkWorld(a: *Agent, c: format.WorldCond) Outcome {
+        const access = a.world_access orelse return .{ .broken = "this game has no World the agent can read (it does not run on the engine Loop)" };
+        const holds = access.check(access.userdata, c.path, c.op, c.target(), &a.world_diag) catch |failure| return switch (failure) {
+            error.Absent => .{ .unmet = a.world_diag.text() },
+            else => .{ .broken = a.world_diag.text() },
+        };
+        return if (holds) .holds else .{ .unmet = a.world_diag.text() };
+    }
+
+    fn checkQuery(a: *Agent, call: format.QueryCond) Outcome {
+        const name = call.name;
+        for (a.world_queries[0..a.world_query_count]) |q| {
+            if (!std.mem.eql(u8, q.name, name)) continue;
+            const holds = q.run(q.userdata, call.arg, &a.world_diag) catch return .{ .broken = a.note("query \"{s}\": {s}", .{ name, a.world_diag.text() }) };
+            if (holds) return .holds;
+            return .{ .unmet = if (call.arg.kind == .none)
+                a.note("query \"{s}\" is false", .{name})
+            else
+                a.note("query \"{s}\" with arg {f} is false", .{ name, call.arg }) };
+        }
+        return .{ .broken = a.note("no World query \"{s}\" is registered (the game registers it with engine.worldQuery)", .{name}) };
+    }
+
+    fn checkWait(a: *Agent, w: format.WaitUntil) Outcome {
+        if (w.world) |c| return a.checkWorld(c);
+        if (w.query_cond) |q| return a.checkQuery(q);
+        if (w.visible) |p| return fromNode(a.check(.visible, p, ""));
+        if (w.hidden) |p| return fromNode(a.check(.hidden, p, ""));
+        if (w.exists) |p| return fromNode(a.check(.exists, p, ""));
         const t = w.text_equals.?;
-        return a.check(.text, t.path, t.equals);
+        return fromNode(a.check(.text, t.path, t.equals));
     }
 
     // Recording
@@ -1061,11 +1240,13 @@ pub const Agent = struct {
     }
 };
 
-/// Call from `frame()` after presenting: when a script asked for a shot this frame, renders `frame` again into an
+/// Call from `frame()` after presenting: while a capture runs (`media_start`, `--gk-capture`), writes this frame as an
+/// image (docs/host.md "Capture video and audio"); and when a script asked for a shot this frame, renders `frame` again into an
 /// offscreen target the size of the drawable and writes it as a PNG. Costs a flag test otherwise. Shots allocate, which
 /// the zero-allocation rule exempts; the flag is the only per-frame cost.
 pub fn captureFrame(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.Frame) void {
     const a = &ctx.agent;
+    if (a.media.active) a.media.drawnFrame(ctx, drawer, frame) catch |failure| a.mediaFailed(failure);
     if (!a.shot_pending) return;
     a.shot_pending = false;
     const path = a.shot_buf[0..a.shot_len :0];
@@ -1082,10 +1263,7 @@ fn writeShot(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.F
     }
     var target = try host.gpu.Offscreen.init(ctx.device, @intFromFloat(ctx.metrics.pixels[0]), @intFromFloat(ctx.metrics.pixels[1]));
     defer target.deinit();
-    var again = frame;
-    // The present that came first already uploaded this frame's glyphs.
-    if (again.text) |*text| text.uploads = &.{};
-    _ = try drawer.render(target, again);
+    try media.renderAgain(drawer, target, frame);
     try target.writePng(std.heap.c_allocator, path);
 }
 
@@ -1246,6 +1424,36 @@ fn drive(a: *Agent, until: u32, seen: *std.ArrayList(Seen)) !void {
     }
 }
 
+test "a forced fixed step is --gk-fixed-step, then Config.fixed_step, then Config.hz; live play forces none" {
+    const cases = [_]struct { flag: ?u16, config: ?u16, hz: u16, fixed: ?u16 }{
+        .{ .flag = 45, .config = 30, .hz = 60, .fixed = 45 },
+        .{ .flag = null, .config = 30, .hz = 60, .fixed = 30 },
+        .{ .flag = null, .config = null, .hz = 60, .fixed = 60 },
+    };
+    for (cases) |c| {
+        // A recording forces a fixed step, as a script and a capture do.
+        const a = try std.testing.allocator.create(Agent);
+        defer std.testing.allocator.destroy(a);
+        try a.init(.{ .record = "unused.zon", .fixed_hz = c.flag }, c.hz, c.config);
+        defer a.deinit();
+        try std.testing.expectEqual(c.fixed, a.fixed_hz);
+        try std.testing.expectEqual(c.fixed.?, a.hz);
+    }
+    // Nothing forces one: live play keeps the wall clock whatever `Config.fixed_step` says.
+    const live = try std.testing.allocator.create(Agent);
+    defer std.testing.allocator.destroy(live);
+    try live.init(.{}, 60, 30);
+    defer live.deinit();
+    try std.testing.expectEqual(@as(?u16, null), live.fixed_hz);
+    try std.testing.expectEqual(@as(u16, 60), live.hz);
+    // The flag alone fixes the step with no script.
+    const flagged = try std.testing.allocator.create(Agent);
+    defer std.testing.allocator.destroy(flagged);
+    try flagged.init(.{ .fixed_hz = 20 }, 60, 30);
+    defer flagged.deinit();
+    try std.testing.expectEqual(@as(?u16, 20), flagged.fixed_hz);
+}
+
 test "steps run at fixed-step frame boundaries and each input step takes its frames" {
     var ts: TestUi = undefined;
     try ts.init(.{ 200, 400 });
@@ -1347,6 +1555,227 @@ test "expect checks state and names what it saw" {
     try std.testing.expectEqual(Agent.Status.failed, a.status);
     try std.testing.expectEqual(@as(u32, 5), a.current_index);
     try std.testing.expectEqualStrings("text of \"Label\" is \"3\", expected \"4\"", a.message());
+}
+
+const ProbeWorld = struct {
+    battle: struct { wave: u32 = 0, boss: enum { none, ogre } = .none } = .{},
+    flags: packed struct(u8) { burning: bool = false, frozen: bool = false, _pad: u6 = 0 } = .{},
+    gold: u16 = 0,
+
+    fn check(userdata: ?*anyopaque, path: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool {
+        const w: *const ProbeWorld = @ptrCast(@alignCast(userdata));
+        return world_path.check(w, path, op, value, d);
+    }
+
+    fn bossAlive(userdata: ?*anyopaque, arg: format.Literal, d: *world_path.Diag) error{BadArg}!bool {
+        if (arg.kind != .none) {
+            d.print("takes no arg", .{});
+            return error.BadArg;
+        }
+        const w: *const ProbeWorld = @ptrCast(@alignCast(userdata));
+        return w.battle.boss != .none;
+    }
+
+    fn install(w: *ProbeWorld, a: *Agent) !void {
+        a.setWorldAccess(.{ .userdata = w, .check = check });
+        try a.registerWorldQuery("boss_alive", w, bossAlive);
+    }
+};
+
+test "world conditions: wait_until and expect pass, and read a path, an enum name and a bare flag" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var world: ProbeWorld = .{ .battle = .{ .wave = 5, .boss = .ogre }, .flags = .{ .burning = true } };
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 }, .timeout_frames = 4 } },
+        \\    .{ .wait_until = .{ .query = "boss_alive" } },
+        \\    .{ .expect = .{ .world = .{ .path = "battle.boss", .value = .ogre } } },
+        \\    .{ .expect = .{ .world = .{ .path = "battle.wave", .op = .ne, .value = 4 } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags.burning" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags.burning", .value = true } } },
+        \\    .{ .expect = .{ .query = "boss_alive" } },
+        \\    .quit,
+        \\} }
+    );
+    defer a.deinit();
+    try world.install(&a);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 50, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, a.status);
+}
+
+test "world conditions: a failed expect and a timed out wait name what was seen" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var world: ProbeWorld = .{ .battle = .{ .wave = 2 } };
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"battle.wave\", .op = .ge, .value = 3 } } } } }", "battle.wave is 2, expected >= 3" },
+        .{ ".{ .steps = .{ .{ .wait_until = .{ .world = .{ .path = \"battle.wave\", .op = .ge, .value = 3 }, .timeout_frames = 3 } } } }", "timed out after 3 frames: battle.wave is 2, expected >= 3" },
+        .{ ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"battle.boss\", .value = .ogre } } } } }", "battle.boss is none, expected == ogre" },
+        .{ ".{ .steps = .{ .{ .expect = .{ .query = \"boss_alive\" } } } }", "query \"boss_alive\" is false" },
+        .{ ".{ .steps = .{ .{ .wait_until = .{ .query = \"boss_alive\", .timeout_frames = 2 } } } }", "timed out after 2 frames: query \"boss_alive\" is false" },
+        // A path that names nothing fails at once instead of waiting out the timeout.
+        .{ ".{ .steps = .{ .{ .wait_until = .{ .world = .{ .path = \"battle.wve\", .value = 1 }, .timeout_frames = 500 } } } }", "battle has no field \"wve\"" },
+        .{ ".{ .steps = .{ .{ .expect = .{ .query = \"nope\" } } } }", "no World query \"nope\" is registered" },
+    };
+    for (cases) |case| {
+        var a = try testAgent(&ts, case[0]);
+        defer a.deinit();
+        try world.install(&a);
+        var seen: std.ArrayList(Seen) = .empty;
+        defer seen.deinit(std.testing.allocator);
+        try drive(&a, 50, &seen);
+        try std.testing.expectEqual(Agent.Status.failed, a.status);
+        if (std.mem.indexOf(u8, a.message(), case[1]) == null) {
+            std.debug.print("message: {s}\nwanted: {s}\n", .{ a.message(), case[1] });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+test "a script with World conditions serialises and parses back the same" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const source: [:0]const u8 =
+        \\.{ .seed = 7, .steps = .{
+        \\    .{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 }, .timeout_frames = 60 } },
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.team", .value = .dogs } } },
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.flags.burning" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "x", .value = true } } },
+        \\    .{ .wait_until = .{ .query = "boss_alive" } },
+        \\    .{ .expect = .{ .query = .{ .name = "rune_ready", .arg = .fire } } },
+        \\    .{ .wait_until = .{ .query = .{ .name = "wave_at_least", .arg = 3 }, .timeout_frames = 9 } },
+        \\    .{ .tap = .{ .x = 1, .y = 2 } },
+        \\    .quit,
+        \\} }
+    ;
+    const first = try format.parse(std.testing.allocator, arena.allocator(), source, &diagnostics);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try format.serialize(first, &out.writer);
+    const text = try arena.allocator().dupeSentinel(u8, out.written(), 0);
+    const second = try format.parse(std.testing.allocator, arena.allocator(), text, &diagnostics);
+    try std.testing.expectEqual(first.steps.len, second.steps.len);
+    try std.testing.expectEqual(@as(?u64, 7), second.seed);
+    const w = second.steps[0].wait_until;
+    try std.testing.expectEqualStrings("battle.wave", w.world.?.path);
+    try std.testing.expectEqual(world_path.Op.ge, w.world.?.op);
+    try std.testing.expectEqual(@as(i64, 3), second.steps[0].wait_until.world.?.literal.int);
+    try std.testing.expectEqual(@as(u32, 60), w.timeout_frames);
+    try std.testing.expectEqualStrings("dogs", second.steps[1].expect.world.literal.text);
+    try std.testing.expect(second.steps[3].expect.world.literal.kind == .flag);
+    try std.testing.expectEqualStrings("boss_alive", second.steps[4].wait_until.query_cond.?.name);
+    try std.testing.expect(second.steps[4].wait_until.query_cond.?.arg.kind == .none);
+    try std.testing.expectEqualStrings("rune_ready", second.steps[5].expect.query_cond.name);
+    try std.testing.expectEqualStrings("fire", second.steps[5].expect.query_cond.arg.text);
+    try std.testing.expect(second.steps[5].expect.query_cond.arg.kind == .name);
+    try std.testing.expectEqual(@as(i64, 3), second.steps[6].wait_until.query_cond.?.arg.int);
+    try std.testing.expectEqual(@as(u32, 9), second.steps[6].wait_until.timeout_frames);
+    try std.testing.expect(second.steps[8] == .quit);
+    try std.testing.expect(format.validate(second) == null);
+}
+
+test "world conditions: a string value is a name or text, and serialize writes what std.zon.stringify writes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const source =
+        \\.{ .steps = .{
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.team", .value = "dogs" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.flags", .op = .ne, .value = "burning|frozen" } } },
+        \\    .{ .wait_until = .{ .world = .{ .path = "title", .value = "Hello world" } } },
+        \\} }
+    ;
+    const first = try format.parse(std.testing.allocator, arena.allocator(), try arena.allocator().dupeSentinel(u8, source, 0), &diagnostics);
+    try std.testing.expect(format.validate(first) == null);
+    try std.testing.expectEqualStrings("dogs", first.steps[0].expect.world.literal.text);
+    try std.testing.expect(first.steps[0].expect.world.literal.kind == .name);
+    try std.testing.expectEqualStrings("Hello world", first.steps[2].wait_until.world.?.literal.text);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try format.serialize(first, &out.writer);
+    const again = try format.parse(std.testing.allocator, arena.allocator(), try arena.allocator().dupeSentinel(u8, out.written(), 0), &diagnostics);
+    try std.testing.expectEqualStrings("burning|frozen", again.steps[1].expect.world.literal.text);
+    try std.testing.expect(again.steps[1].expect.world.op == .ne);
+}
+
+test "world conditions: a flag name list and an enum name run against a World" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var world: ProbeWorld = .{ .battle = .{ .boss = .ogre }, .flags = .{ .burning = true, .frozen = true } };
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .expect = .{ .world = .{ .path = "flags", .value = "burning|frozen" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags", .op = .ne, .value = "burning" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "battle.boss", .value = "ogre" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "flags", .value = "burning" } } },
+        \\} }
+    );
+    defer a.deinit();
+    try world.install(&a);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 20, &seen);
+    // The first three hold; the fourth (only burning) is the one that fails.
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expectEqual(@as(u32, 3), a.current_index);
+}
+
+test "world conditions: a malformed one is a problem, and a game without a World fails the step" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    for ([_][]const u8{
+        ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"a..b\" } } } } }",
+        ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"a.b\", .value = .{ .a = 1 } } } } } }",
+        ".{ .steps = .{ .{ .wait_until = .{ .query = \"q\", .visible = \"Box\" } } } }",
+        ".{ .steps = .{ .{ .wait_until = .{ .timeout_frames = 2 } } } }",
+    }) |source| {
+        const arena_source = try arena.allocator().dupeSentinel(u8, source, 0);
+        const script = try format.parse(std.testing.allocator, arena.allocator(), arena_source, &diagnostics);
+        try std.testing.expect(format.validate(script) != null);
+    }
+    var a = try testAgent(&ts, ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"battle.wave\", .value = 1 } } } } }");
+    defer a.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expect(std.mem.indexOf(u8, a.message(), "no World") != null);
+}
+
+test "world conditions: waiting on one allocates nothing per frame" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var counting: std.testing.FailingAllocator = .init(std.heap.c_allocator, .{});
+    var a: Agent = .{ .hz = 60, .gpa = counting.allocator() };
+    defer a.deinit();
+    try a.addScreen(null, &ts.screen);
+    try a.setScript("test.zon",
+        \\.{ .steps = .{
+        \\    .{ .wait_until = .{ .world = .{ .path = "gold", .op = .ge, .value = 1000 }, .timeout_frames = 30 } },
+        \\    .quit,
+        \\} }
+    );
+    var world: ProbeWorld = .{};
+    try world.install(&a);
+    const loaded = .{ counting.alloc_index, counting.resize_index, counting.allocated_bytes, counting.freed_bytes };
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 200, &seen);
+    // It timed out after waiting 30 frames, and none of them touched the allocator.
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expectEqual(loaded, .{ counting.alloc_index, counting.resize_index, counting.allocated_bytes, counting.freed_bytes });
 }
 
 test "expect checks a performance budget against the profiler's recent frames" {

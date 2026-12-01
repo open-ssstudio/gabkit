@@ -79,12 +79,16 @@ zig build world-siege-debug -- --scales 480            # the same in Debug
 zig build world-siege-exe                              # install both to zig-out/bin, for a timing run on its own
 ```
 
-Five variants per scale: `arrays` (`siege.SiegeOf`), enemies in a World `List` (columns, rows) and enemies in a World
-`Table` (columns, rows); shots and effects are `List`s in all four World forms. The rules pick the first enemy a shot
-overlaps and break ties by position, so only the `List` keeps the arrays' swap-remove order and replays them exactly
-(the unit tests prove it tick for tick and against `golden.siege.state_hash`; the tool fails if a List run's digest
-differs). A `Table` reuses freed slots and never moves rows, so it fights its own, equally valid battle; its two layouts
-must agree. Each scale prints the best pass's median and p95 tick time, nanoseconds per live enemy and shot, allocator
+Seven variants per scale: `arrays` (`siege.SiegeOf`), enemies in a World `List` (columns, rows), enemies in a World
+`Table` through its checked iterators (`Table columns`, `Table rows`: `col()` or `rows()` searches) and through its
+dense view (`Table dense col`, `Table dense rows`: the `.sweep = .dense` option, searches in the nested
+`denseOf(...).nextRun()` form, the update over `dense()`); shots and effects are `List`s in every World form. Nothing
+adds or removes an enemy before the cleanup, which is what the dense view needs; the Table cleanup removes through the
+iterator (`removeCurrent`). The rules pick the first enemy a shot overlaps and break ties by position, so only the
+`List` keeps the arrays' swap-remove order and replays them exactly (the unit tests prove it tick for tick and against
+`golden.siege.state_hash`; the tool fails if a List run's digest differs). A `Table` reuses freed slots and never moves
+rows, so it fights its own, equally valid battle; its four forms must agree (the tool fails otherwise, and the unit
+test compares them row by row every tick). Each scale prints the best pass's median and p95 tick time, nanoseconds per live enemy and shot, allocator
 calls per tick (counted, must be 0) and the battle's totals; `--phases` adds the time of each phase of `step`. Larger
 scales (`siege.stress`) grow the projectile and effect pools and the core's HP and ward by the crowd's factor.
 

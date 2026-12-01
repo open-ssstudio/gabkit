@@ -21,7 +21,7 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
 - Large art: `.scale_ratio = "1/8"` bakes down; drawing at `scale_den/scale_num` matches the source.
 - Crowds: load pages with `Drawer.loadSpriteSet` as one texture array and set `Sprite.layer` per frame, or
   `Drawer.loadSpriteSheet` and a `Layer.sprites` of 16-byte `SpriteInstance` records, written in bulk by
-  `gpu.writeSprites` from your columns (recipe 13). Keep `gpu.World` sprites for
+  `gpu.writeSprites` from your columns (recipe 14). Keep `gpu.World` sprites for
   rotation, shear and per-sprite tint or blend. Reference: `cd host && zig build horde -- --check` (1,000 enemies, 0
   bytes allocated per frame).
 - ASTC: `.astc` on `addSpriteSet`; pick with `drawer.supportsAstc(Set.astc_block)`, fall back to PNG.

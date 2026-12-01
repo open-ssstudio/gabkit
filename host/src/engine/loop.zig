@@ -7,7 +7,7 @@
 //!     pub const config: engine.Config = .{ .title = "...", .hz = 30 };
 //!     pub const World = struct { ... };                                    // plain data, every field defaulted
 //!     pub fn plugins(app: *engine.App) !void { try app.add(engine.defaults); }   // optional; defaults to that
-//!     pub fn start(world: *World, ctx: *engine.Ctx) !void                  // once, on the new World
+//!     pub fn start(world: *World, ctx: *engine.Ctx) !void                  // once per process, on the new World (before a live-restart restore)
 //!     pub fn tick(world: *World, ctx: *engine.Ctx) !void                  // fixed rate
 //!     pub fn frame(world: *World, ctx: *engine.Ctx) !void                 // optional, once per frame
 //!     pub fn draw(world: *const World, f: *engine.Frame) !void            // optional
@@ -27,6 +27,7 @@ const Event = app_mod.Event;
 const frame_mod = @import("frame.zig");
 const Frame = frame_mod.Frame;
 const gk_world = @import("gk_world");
+const live_mod = @import("live.zig");
 
 /// What `Ctx.seed` is for a run that gives none. Only a build without agent control that nothing drives (no `--gk-seed`, no script, no
 /// `--gk-record`) takes a fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
@@ -38,6 +39,10 @@ pub const SetupOptions = struct {
     hz: u32,
     /// The seed came from the OS (`get engine` says so).
     entropy: bool = false,
+    /// A World image (live restart, `--gk-restore`) restored over the World after the game's `start`, with migration;
+    /// fields that cannot migrate take their defaults. The `ready` hooks see its seed and tick; the caller sets them on the
+    /// core App. Borrowed for the call.
+    restore: ?live_mod.Restore = null,
 };
 
 fn entropySeed() u64 {
@@ -74,7 +79,8 @@ pub fn Loop(comptime Game: type) type {
             pub const World = Game.World;
             pub const config = .{ .hz = Game.config.hz };
 
-            /// Plugin `start` hooks, then the game's `start`, then `ready` hooks.
+            /// Plugin `start` hooks, then the game's `start`, then (live restart) the image over the World, then `ready`
+            /// hooks: `ready` sees the final World, fresh or restored.
             pub fn start(world: *Game.World, ctx: *Ctx) !void {
                 const app = appOf(ctx);
                 for (app.plugins()) |*entry| {
@@ -87,6 +93,7 @@ pub fn Loop(comptime Game: type) type {
                     defer zone.end();
                     try app.require(.start, "game", Game.start(world, ctx));
                 }
+                restoreAfterStart(app, world, ctx);
                 for (app.plugins()) |*entry| {
                     const ready = entry.hooks.ready orelse continue;
                     try app.require(.ready, entry.name, ready(ctx, entry.state));
@@ -116,6 +123,32 @@ pub fn Loop(comptime Game: type) type {
         core: Core,
         storage: frame_mod.Storage = .{},
         started: bool = false,
+        live: if (live_mod.enabled) live_mod.Live else void = if (live_mod.enabled) .{} else {},
+        /// The World before the tick in progress, while a failure would be held under the watcher (GKIT-D69): a raw
+        /// copy (`memory.copy`), allocated once; encoded only if a restart finds a tick failure held.
+        pre_world: if (live_mod.enabled) ?*Game.World else void = if (live_mod.enabled) null else {},
+        pre_tick_count: u64 = 0,
+
+        /// The live restart (GKIT-D82): the game's `start` ran on a fresh World (sizing containers, registering queries,
+        /// tunables and UI), then the image replaces the World's data, with its tick and seed. A container new in this
+        /// build, or one reset, keeps what `start` gave it (`lacking = .take`). A restore that fails changes nothing (all
+        /// or nothing), so the game goes on with the fresh World its `start` made, at the launch seed, and it is logged.
+        fn restoreAfterStart(app: *App, world: *Game.World, ctx: *Ctx) void {
+            if (comptime !live_mod.enabled) return;
+            const self: *Self = @alignCast(@fieldParentPtr("app", app));
+            const r = self.live.restore orelse return;
+            const zone = host.profiler.zone("engine.start.restore");
+            defer zone.end();
+            _ = gk_world.snapshot.restoreWith(app.gpa, r.image, world, &self.live.report, .{ .on_field_error = .default, .lacking = .take }) catch |err| {
+                const path = self.live.report.failedPath();
+                live_mod.log("live: the image did not restore ({s}{s}{s}); going on with the fresh World", .{ @errorName(err), if (path.len != 0) " at " else "", path });
+                return;
+            };
+            self.live.restored = true;
+            ctx.seed = r.seed;
+            ctx.ticks = r.ticks;
+            ctx.time = @as(f64, @floatFromInt(r.ticks)) * ctx.dt;
+        }
 
         /// Prepares the App and the core App, which runs the `start` hooks, then the game's `start`, then the `ready`
         /// hooks. `hc` is null when stepping without a window. The Loop must not move afterwards.
@@ -126,9 +159,14 @@ pub fn Loop(comptime Game: type) type {
             self.storage = try frame_mod.Storage.init(gpa, capacity);
             errdefer self.storage.deinit(gpa);
             self.app.host = hc;
+            self.app.render_options = config.render;
             self.app.args = args;
             self.app.seed = options.seed;
             self.app.seed_entropy = options.entropy;
+            if (comptime live_mod.enabled) {
+                self.live = .{ .restore = options.restore };
+                self.pre_world = null;
+            }
             if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
             errdefer {
                 var ctx: Ctx = .{ .seed = options.seed, .ext = &self.app.ext };
@@ -136,6 +174,7 @@ pub fn Loop(comptime Game: type) type {
             }
             self.core = try Core.init(gpa, .{ .seed = options.seed, .hz = options.hz, .ext = &self.app.ext });
             self.started = true;
+            if (comptime live_mod.enabled) self.live.restore = null;
         }
 
         /// Game `quit`, then plugin `deinit` hooks in reverse order, then the plugin state and the frame storage.
@@ -145,6 +184,11 @@ pub fn Loop(comptime Game: type) type {
             self.teardownPlugins(&ctx);
             self.app.resumeRun();
             self.storage.deinit(self.app.gpa);
+            if (comptime live_mod.enabled) if (self.pre_world) |w| {
+                gk_world.memory.releaseRuntime(self.app.gpa, w);
+                self.app.gpa.destroy(w);
+                self.pre_world = null;
+            };
             self.app.deinit();
             self.core.deinit();
             self.started = false;
@@ -177,6 +221,12 @@ pub fn Loop(comptime Game: type) type {
         pub fn tickOnce(self: *Self) !void {
             const app = &self.app;
             if (app.failure != null) return;
+            if (comptime live_mod.enabled) if (self.live.active and app.shouldHold()) {
+                const t0 = sdl.SDL_GetTicksNS();
+                self.capturePreTick();
+                self.live.pre_ns += sdl.SDL_GetTicksNS() - t0;
+                self.live.pre_ticks += 1;
+            };
             self.core.tick(1) catch |err| switch (err) {
                 error.TickHeld => return,
                 else => return err,
@@ -245,6 +295,8 @@ pub fn Loop(comptime Game: type) type {
                 try app.check(.frame, "game", Game.frame(self.core.world, &ctx));
             }
             var f = self.storage.frame(&ctx, alpha, size);
+            // `draw` and `present` read the World const through `f.readWorld`; `f.ctx.world` stays a `frame`-time tool.
+            ctx.world_ptr = null;
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.draw orelse continue;
                 if (failedHere(app, .draw, entry.id)) continue;
@@ -262,6 +314,7 @@ pub fn Loop(comptime Game: type) type {
                 if (r) |_| {} else |_| f.rewind(mark);
                 try app.check(.draw, "game", r);
             }
+            if (comptime live_mod.enabled) try self.drawNotice(&f);
             if (!f.skip_present) for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
                 if (failedHere(app, .present, entry.id)) continue;
@@ -293,10 +346,170 @@ pub fn Loop(comptime Game: type) type {
             const driven = hc.agent.has_script or hc.agent.recorder != null;
             const entropy = hc.agent_seed == null and !host.devtools.enabled and !driven;
             const seed = hc.agent_seed orelse if (entropy) entropySeed() else default_seed;
+            // A live restart continues the image's run: its seed and tick, once the restore succeeded.
+            const planned: ?live_mod.Restore = if (comptime live_mod.enabled) planRestore(hc) else null;
             // `--gk-record` saves the seed it ran with.
             hc.agent.seed = seed;
             if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
-            try self.setup(hc.gpa, hc, args, .{ .seed = seed, .hz = hz, .entropy = entropy });
+            try self.setup(hc.gpa, hc, args, .{ .seed = seed, .hz = hz, .entropy = entropy, .restore = planned });
+            // Once per process, after `start` and any restore (the restore keeps the World's address, so the tunables
+            // registered by pointer stay valid).
+            try @import("world_agent.zig").register(Self, self, &hc.agent);
+            try @import("world_agent.zig").registerTunables(Self, self);
+            if (comptime live_mod.enabled) {
+                if (self.live.restored) {
+                    const r = planned.?;
+                    self.core.tick_count = r.ticks;
+                    self.core.seed = r.seed;
+                    self.app.ticks = r.ticks;
+                    self.app.seed = r.seed;
+                    hc.agent.seed = r.seed;
+                    self.reportRestore(hc);
+                }
+                self.live.attach();
+                try hc.agent.register("engine.fresh", self, freshCommand);
+                self.live.announce(sdl.SDL_GetTicksNS());
+            }
+        }
+
+        const game_name: []const u8 = config.app_name orelse config.title;
+
+        fn planRestore(hc: *host.app.Context) ?live_mod.Restore {
+            const image = hc.restore_image orelse return null;
+            return switch (live_mod.plan(image, game_name)) {
+                .restore => |r| .{ .image = image, .seed = r.seed, .ticks = r.ticks },
+                .fresh => |why| {
+                    live_mod.log("live: {s}; starting a fresh World", .{why});
+                    return null;
+                },
+            };
+        }
+
+        /// `gk-ctl fresh`: start again with a fresh World. Only under the `zig build dev` watcher, which relaunches it.
+        fn freshCommand(userdata: ?*anyopaque, args: []const u8) !void {
+            _ = args;
+            if (comptime !live_mod.enabled) return error.LiveRestartUnavailable;
+            const self: *Self = @ptrCast(@alignCast(userdata));
+            if (!self.live.active) return error.NotUnderZigBuildDev;
+            self.live.fresh_requested = true;
+        }
+
+        /// The World before the tick about to run (GKIT-D69), while a failure would be held. No allocation once the
+        /// copy's container capacities match the World's.
+        fn capturePreTick(self: *Self) void {
+            const gpa = self.app.gpa;
+            const dst = self.pre_world orelse blk: {
+                const w = gpa.create(Game.World) catch return;
+                w.* = .{};
+                self.pre_world = w;
+                break :blk w;
+            };
+            self.live.pre_ok = false;
+            gk_world.memory.copy(gpa, dst, self.core.world) catch return;
+            self.pre_tick_count = self.core.tick_count;
+            self.live.pre_ok = true;
+        }
+
+        /// Called by the host at every frame boundary, minimized or not: a fresh World or a restart into a newer build
+        /// ends the run with the exit code the watcher reads.
+        pub fn boundary(self: *Self, hc: *host.app.Context) void {
+            if (comptime !live_mod.enabled) return;
+            const l = &self.live;
+            if (!l.active or hc.stop) return;
+            if (l.fresh_requested) {
+                l.deleteImage();
+                live_mod.log("live: a fresh World was asked for; the watcher starts the game again", .{});
+                hc.exit_code = live_mod.exit_fresh;
+                hc.stop = true;
+                return;
+            }
+            if (!l.announced) l.announce(sdl.SDL_GetTicksNS());
+            if (!l.restartWanted(sdl.SDL_GetTicksNS())) return;
+            self.writeRestart(hc) catch |err| {
+                live_mod.log("live: the restart image was not written ({s}); the new build starts fresh", .{@errorName(err)});
+                hc.exit_code = 1;
+                hc.stop = true;
+                return;
+            };
+            hc.exit_code = live_mod.exit_restart;
+            hc.stop = true;
+        }
+
+        fn writeRestart(self: *Self, hc: *host.app.Context) !void {
+            const l = &self.live;
+            if (l.pre_ticks != 0) live_mod.log("live: the pre-tick capture cost {d:.1} us per tick over {d} ticks", .{ @as(f64, @floatFromInt(l.pre_ns / l.pre_ticks)) / 1000.0, l.pre_ticks });
+            // The held tick left partial effects; the image is the World before it, so the fixed build runs it again.
+            // Encoded from the copy through a view of the core App at that tick; the live World is not touched.
+            var source = self.core;
+            if (self.app.failure) |failure| if (failure.hook == .tick) {
+                if (l.pre_ok) {
+                    source.world = self.pre_world.?;
+                    source.tick_count = self.pre_tick_count;
+                    live_mod.log("live: a tick failure is held; the image is the World before that tick (tick {d})", .{source.tick_count});
+                } else live_mod.log("live: warning: a tick failure is held but there is no copy of the World before it; the image holds the failed tick's partial effects", .{});
+            };
+            var x: c_int = 0;
+            var y: c_int = 0;
+            var w: c_int = 0;
+            var h: c_int = 0;
+            const window: ?live_mod.Rect = if (sdl.SDL_GetWindowPosition(hc.window, &x, &y) and sdl.SDL_GetWindowSize(hc.window, &w, &h))
+                .{ .x = x, .y = y, .w = w, .h = h }
+            else
+                null;
+            var state_buf: [live_mod.max_state]u8 = undefined;
+            const states = [_]gk_world.snapshot.State{.{ .name = live_mod.state_name, .bytes = live_mod.encodeState(&state_buf, window, game_name) }};
+            const image = try source.writeSnapshotAllocWith(self.app.gpa, &states);
+            defer self.app.gpa.free(image);
+            try l.writeImage(image);
+        }
+
+        /// Says what the restore did: the console and the log always, the overlay for a while when fields were reset.
+        fn reportRestore(self: *Self, hc: *host.app.Context) void {
+            const r = &self.live.report;
+            // A field that could not migrate is in `converted` too (`schema.Report`); it counts once, as reset.
+            var converted: u32 = 0;
+            var conv = r.converted.iterate();
+            while (conv.next()) |path| {
+                if (path.len != 0 and !r.reset.contains(path)) converted += 1;
+            }
+            live_mod.log("live: restored the World at tick {d} ({d} reset, {d} added, {d} dropped, {d} converted)", .{ self.core.tick_count, r.reset.count, r.added.count, r.dropped.count, converted });
+            const lists = [_]struct { []const u8, *const gk_world.schema.PathList }{ .{ "reset to its default", &r.reset }, .{ "added", &r.added }, .{ "dropped", &r.dropped }, .{ "converted", &r.converted }, .{ "renamed", &r.renamed } };
+            for (lists) |entry| {
+                var it = entry[1].iterate();
+                while (it.next()) |path| {
+                    // A reset field's type changed too; it is listed once, as reset.
+                    if (path.len == 0 or (entry[1] == &r.converted and r.reset.contains(path))) continue;
+                    var buf: [256]u8 = undefined;
+                    const line = std.fmt.bufPrint(&buf, "live restore: {s} {s}", .{ path, entry[0] }) catch buf[0..];
+                    live_mod.log("{s}", .{line});
+                    if (comptime host.devtools.enabled) if (hc.dev) |dev| dev.logAs(if (entry[1] == &r.reset) .warn else .info, .engine, line);
+                }
+            }
+            if (r.reset.count == 0) return;
+            var buf: [192]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            w.print("RESTORED; {d} FIELD(S) RESET:", .{r.reset.count}) catch {};
+            var it = r.reset.iterate();
+            while (it.next()) |path| if (path.len != 0) w.print(" {s}", .{path}) catch break;
+            self.live.setNotice(sdl.SDL_GetTicksNS(), w.buffered());
+        }
+
+        fn drawNotice(self: *Self, f: *Frame) !void {
+            const l = &self.live;
+            if (l.notice_len == 0) return;
+            if (sdl.SDL_GetTicksNS() >= l.notice_until) {
+                l.notice_len = 0;
+                return;
+            }
+            const scale = 2;
+            const fit: usize = @intFromFloat(@max(0, (f.size[0] - 24) / (4 * scale)));
+            const shown = l.notice[0..@min(l.notice_len, fit)];
+            const y = 8 + 6 * scale + 8;
+            l.note.len = 0;
+            _ = l.note.text(12, y + 2, scale, shown, .{ .r = 255, .g = 255, .b = 255, .a = 255 });
+            const width = @as(f32, @floatFromInt(shown.len)) * 4 * scale + 8;
+            try f.above.push(.{ .solid = .{ .dst = .{ .x = 8, .y = y, .w = width, .h = 6 * scale + 4 }, .tint = .{ .r = 150, .g = 100, .b = 20, .a = 230 } } });
+            try f.above.pushAll(l.note.quads[0..l.note.len]);
         }
 
         /// The fixed step is the core App's (`hz` from `--gk-fixed-step` or `Config.hz`), so the host's `dt` is not used.
@@ -320,6 +533,14 @@ pub fn Loop(comptime Game: type) type {
         }
 
         pub fn event(self: *Self, hc: *host.app.Context, ev: Event) !void {
+            if (comptime live_mod.enabled) if (self.live.active) switch (ev) {
+                .sdl => |raw| if (raw.type == sdl.SDL_EVENT_KEY_DOWN and raw.key.key == live_mod.fresh_key) {
+                    // The watcher's key: the game does not see it.
+                    if (!raw.key.repeat) self.live.fresh_requested = true;
+                    return;
+                },
+                else => {},
+            };
             self.syncHold(hc);
             try self.deliver(ev);
         }

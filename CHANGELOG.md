@@ -2,10 +2,34 @@
 
 ## Unreleased
 
+### Sprite writer (GKIT-43)
 - `gpu.writeSprites` and `gpu.writeSpritesSplit` write a `SpriteLayer`'s instances from columns of game data in one
-  vectorised pass (docs/host.md "Writing instances in bulk", skill recipe 13). The horde demo's `build` uses them.
+  vectorised pass (docs/host.md "Writing instances in bulk", skill recipe 14). The horde demo's `build` uses them.
 - `anim.resortByYKeyed` is `resortByY` with a packed-key insertion pass and a radix fallback: the same stable order
   (NaN last), about 3.8x fewer instructions on a 10k-row table that moved a little since the last frame.
+
+### World List (GKIT-40)
+- `List.orderedRemove(i)` and `List.retain(ctx, keep)` remove rows and keep push order (both layouts, no allocation);
+  `List.items()` / `mut()` give the live rows as a `[]T` slice (rows layout); a `List` row may be a tagged union or a
+  packed struct (stored whole, snapshot and migration included). The List header no longer says rows change only by
+  `swapRemove`.
+
+### Engine App (GKIT-39)
+- `Frame.get` compiles (its panic message needed a comptime plugin name).
+- `Config.render`: the `gpu.Drawer` options for `engine.render` (`.render = .{ .linear = true }`).
+- `ctx.world(Game.World)` returns `*Game.World` (type-checked); `draw` and `present` read it const with
+  `f.readWorld(Game.World)`.
+- `engine.devtools` draws the dev overlay itself, into `Frame.top` (composed last); a game that pushed `dev.frame(hc)`
+  through `f.layer` is not drawn twice. Without `-Dagent-control` the plugin has no hooks.
+
+### Host capture (GKIT-46)
+- `Config.fixed_step` (`?u16`, Hz): the tick rate a script, recording or capture run forces instead of `hz`;
+  `--gk-fixed-step` still overrides it.
+- Host video and audio capture: `media_start` / `media_stop` script steps and `--gk-capture DIR` write every drawn frame
+  as `frame_NNNNNN.png` and the mixer's output (mixed offline at the fixed step) as `audio.wav`, byte-identical for the
+  same seed. `audio.primaryMixer()`, `audio.requestOffline`, `Mixer.enterOffline` and `leaveOffline` back it; only the
+  primary mixer is captured, and a capture a live `gk-ctl run` script started ends with the script.
+- `gk-ctl key` takes `f1` to `f24`, `up`, `down`, `pageup`, `pagedown`, `insert`, `tab` and `space` (sent as raw keys).
 
 ## 0.1.0 (2026-12-01)
 

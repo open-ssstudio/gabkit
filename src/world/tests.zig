@@ -1097,6 +1097,215 @@ test "list: removeCurrent drops a bullet and still visits the row moved in" {
     try testing.expectEqual(@as(u16, 1), l.get(0).?.life.*);
 }
 
+test "list: the iterator's index follows swap removes" {
+    var l: List(Tiny, 16) = .{};
+    for (0..6) |i| _ = try l.push(.{ .v = @intCast(i) });
+    var it = l.rowsOf(.{.v});
+    var order: [8]u32 = undefined;
+    var n: usize = 0;
+    while (it.next()) |r| {
+        try testing.expectEqual(r.v, l.get(it.index()).?.v);
+        order[n] = r.v.*;
+        n += 1;
+        if (r.v.* == 1) it.removeCurrent(); // 5 moves into index 1 and comes next
+    }
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 5, 2, 3, 4 }, order[0..n]);
+}
+
+/// Walk `t` with `it`, removing rows whose `v % 3 == 0`, and check every row live at the start was visited exactly once,
+/// in slot order, with `index()` and `id()` naming it.
+fn expectRemoveCurrentWalk(t: anytype, it: anytype, live_before: []const u32) !void {
+    var visited: [512]u32 = undefined;
+    var n: usize = 0;
+    while (it.next()) |row| {
+        const i = it.index();
+        try testing.expect(t.isLive(it.id()));
+        try testing.expectEqual(i, it.id().index);
+        try testing.expectEqual(t.idAt(i).?, it.id());
+        try testing.expect(n == 0 or visited[n - 1] < i);
+        visited[n] = i;
+        n += 1;
+        if (row.v.* % 3 == 0) {
+            it.removeCurrent();
+            try testing.expect(t.idAt(i) == null);
+        }
+    }
+    try testing.expectEqualSlices(u32, live_before, visited[0..n]);
+}
+
+fn liveSlots(t: anytype, out: []u32) []const u32 {
+    var n: usize = 0;
+    var i: u32 = 0;
+    while (i < t.len) : (i += 1) if (t.idAt(i) != null) {
+        out[n] = i;
+        n += 1;
+    };
+    return out[0..n];
+}
+
+test "table: removeCurrent and index on rows, rowsOf, with and the dense view, across words and layouts" {
+    inline for (.{ TableOf(Tiny, 300, .{ .warn = false }), TableOf(Tiny, 300, .{ .layout = .rows, .warn = false }), TableOf(Tiny, .runtime, .{ .layout = .rows, .warn = false }) }) |T| {
+        inline for (0..4) |form| {
+            var t: T = .{};
+            if (T.runtime_capacity) try t.start(testing.allocator, 300);
+            defer if (T.runtime_capacity) t.release(testing.allocator);
+            var ids: [300]T.Id = undefined;
+            for (&ids, 0..) |*id, i| id.* = try t.add(.{ .v = @intCast(i), .flags = .{ .burning = i % 2 == 0 } });
+            // Holes, including whole words (64..127) and the first and last slots.
+            for (ids, 0..) |id, i| if (i % 7 == 0 or (i >= 64 and i < 128) or i == 299) {
+                try testing.expect(t.remove(id));
+            };
+            var buf: [300]u32 = undefined;
+            const before = liveSlots(&t, &buf);
+            const live_before = t.count();
+            switch (form) {
+                0 => {
+                    var it = t.rows();
+                    try expectRemoveCurrentWalk(&t, &it, before);
+                },
+                1 => {
+                    var it = t.rowsOf(.{.v});
+                    try expectRemoveCurrentWalk(&t, &it, before);
+                },
+                2 => {
+                    var it = t.dense();
+                    try expectRemoveCurrentWalk(&t, &it, before);
+                },
+                3 => {
+                    var it = t.denseOf(.{.v});
+                    try expectRemoveCurrentWalk(&t, &it, before);
+                },
+                else => unreachable,
+            }
+            var removed: u32 = 0;
+            for (before) |i| {
+                if (i % 3 == 0) removed += 1; // v == slot here
+            }
+            try testing.expectEqual(live_before - removed, t.count());
+            var check = t.denseOf(.{.v});
+            while (check.next()) |r| try testing.expect(r.v.* % 3 != 0);
+            // A filtered iterator removes its current row the same way.
+            var burning: u32 = 0;
+            var fi = t.rowsOf(.{.v}).with(.{ .burning = true });
+            while (fi.next()) |r| {
+                try testing.expect(r.v.* % 2 == 0);
+                burning += 1;
+                fi.removeCurrent();
+            }
+            var left: u32 = 0;
+            var all = t.rows();
+            while (all.next()) |r| {
+                try testing.expect(!r.flags.burning);
+                left += 1;
+            }
+            try testing.expectEqual(t.count(), left);
+            try testing.expect(burning > 0 and left > 0);
+        }
+    }
+}
+
+test "table: removeCurrent then add during rows(): the new row reuses the freed slot and is not visited" {
+    var t: Table(Tiny, 8) = .{};
+    for (0..4) |i| _ = try t.add(.{ .v = @intCast(i) });
+    var seen: [8]u32 = undefined;
+    var n: usize = 0;
+    var it = t.rows();
+    while (it.next()) |r| {
+        seen[n] = r.v.*;
+        n += 1;
+        if (r.v.* == 1) {
+            it.removeCurrent();
+            const id = try t.add(.{ .v = 50 });
+            try testing.expectEqual(@as(u32, 1), id.index);
+        }
+    }
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, seen[0..n]);
+    try testing.expectEqual(@as(u32, 4), t.count());
+}
+
+test "table: the dense view's runs cross words and stop at single free slots" {
+    const T = TableOf(Tiny, 256, .{ .warn = false });
+    inline for (.{ 128, 200, 256 }) |fill| {
+        for ([_]?u32{ null, 0, 1, 62, 63, 64, 65, 127, 128, fill - 1 }) |hole| {
+            var t: T = .{};
+            for (0..fill) |i| _ = try t.add(.{ .v = @intCast(i) });
+            if (hole) |h| {
+                if (h >= fill) continue;
+                try testing.expect(t.remove(t.idAt(h).?));
+            }
+            var a = t.rowsOf(.{.v});
+            var d = t.denseOf(.{.v});
+            var n: u32 = 0;
+            while (a.next()) |ra| {
+                const rd = d.next().?;
+                try testing.expectEqual(ra.v.*, rd.v.*);
+                try testing.expectEqual(a.index(), d.index());
+                n += 1;
+            }
+            try testing.expect(d.next() == null);
+            try testing.expectEqual(t.count(), n);
+            // The nested form: a full table is one run, a hole inside it splits it in two.
+            var r = t.denseOf(.{.v});
+            var b = t.rowsOf(.{.v});
+            var nruns: u32 = 0;
+            while (r.nextRun()) |run| {
+                try testing.expect(run.start < run.end);
+                nruns += 1;
+                for (run.start..run.end) |i| {
+                    const rb = b.next().?;
+                    try testing.expectEqual(@as(u32, @intCast(i)), b.index());
+                    try testing.expectEqual(rb.v.*, r.row(i).v.*);
+                }
+            }
+            try testing.expect(r.nextRun() == null);
+            try testing.expect(b.next() == null);
+            const inner = if (hole) |h| h != 0 and h != fill - 1 else false;
+            try testing.expectEqual(@as(u32, if (inner) 2 else 1), nruns);
+        }
+    }
+}
+
+test "table: the dense view yields what rows() yields, also when empty, unstarted or const" {
+    var t: TableOf(Unit, 200, .{ .warn = false }) = .{};
+    var d0 = t.dense();
+    try testing.expect(d0.next() == null);
+    try testing.expect(d0.next() == null);
+    var ids: [200]@TypeOf(t).Id = undefined;
+    for (&ids, 0..) |*id, i| id.* = try t.add(.{ .hp = @floatFromInt(i) });
+    for (ids, 0..) |id, i| if (i % 5 != 1) {
+        _ = t.remove(id);
+    };
+    var a = t.rows();
+    var b = t.dense();
+    while (a.next()) |ra| {
+        const rb = b.next().?;
+        try testing.expectEqual(ra.hp, rb.hp);
+        try testing.expectEqual(a.index(), b.index());
+        rb.hp.* += 1; // field writes are allowed
+    }
+    try testing.expect(b.next() == null);
+    const ct: *const @TypeOf(t) = &t;
+    var sum: f32 = 0;
+    var c = ct.denseOf(.{.hp});
+    while (c.next()) |r| sum += r.hp.*;
+    var want: f32 = 0;
+    var all = t.rowsOf(.{.hp});
+    while (all.next()) |u| want += u.hp.*;
+    try testing.expectEqual(want, sum);
+    for (ids) |id| _ = t.remove(id);
+    var d1 = t.denseOf(.{.hp});
+    try testing.expect(d1.next() == null);
+
+    var d3 = t.denseOf(.{.hp});
+    try testing.expect(d3.nextRun() == null);
+
+    var r: TableOf(Tiny, .runtime, .{}) = .{};
+    var d2 = r.dense();
+    try testing.expect(d2.next() == null);
+    var d4 = r.dense();
+    try testing.expect(d4.nextRun() == null);
+}
+
 // A wide World (about 500 leaf fields over nested structs, arrays and an optional) for the comptime walkers' branch quota:
 // `App.headless` (memory.releaseRuntime, hasContainer) and `containerCount` must compile for a game-sized World.
 const WideGroup0 = struct { f0: u32 = 0, f1: u32 = 1, f2: u32 = 2, f3: u32 = 3, f4: u32 = 4, f5: u32 = 5, f6: u32 = 6, f7: u32 = 7, f8: u32 = 8, f9: u32 = 9, f10: u32 = 10, f11: u32 = 11, f12: u32 = 12, f13: u32 = 13, f14: u32 = 14, f15: u32 = 15, f16: u32 = 16, f17: u32 = 17, f18: u32 = 18, f19: u32 = 19, f20: u32 = 20, f21: u32 = 21, f22: u32 = 22, f23: u32 = 23, f24: u32 = 24, f25: u32 = 25, f26: u32 = 26, f27: u32 = 27, f28: u32 = 28, f29: u32 = 29, f30: u32 = 30, f31: u32 = 31, f32: u32 = 32, f33: u32 = 33, f34: u32 = 34, f35: u32 = 35, f36: u32 = 36, f37: u32 = 37, f38: u32 = 38, f39: u32 = 39, f40: u32 = 40, f41: u32 = 41, f42: u32 = 42, f43: u32 = 43, f44: u32 = 44, f45: u32 = 45, f46: u32 = 46, f47: u32 = 47, f48: u32 = 48, f49: u32 = 49, f50: u32 = 50, f51: u32 = 51, f52: u32 = 52, f53: u32 = 53, f54: u32 = 54, f55: u32 = 55, f56: u32 = 56, f57: u32 = 57, f58: u32 = 58, f59: u32 = 59, f60: u32 = 60, f61: u32 = 61, f62: u32 = 62, f63: u32 = 63, f64: u32 = 64, f65: u32 = 65, f66: u32 = 66, f67: u32 = 67, f68: u32 = 68, f69: u32 = 69, f70: u32 = 70, f71: u32 = 71, f72: u32 = 72, f73: u32 = 73, f74: u32 = 74, f75: u32 = 75, f76: u32 = 76, f77: u32 = 77, f78: u32 = 78, f79: u32 = 79, };
@@ -1137,4 +1346,23 @@ test "a game-sized World compiles under the walkers' branch quota" {
     try app.tick(2);
     try testing.expectEqual(@as(u64, 158), app.world.gold);
     try testing.expectEqual(@as(usize, 1), gk_world.memory.containerCount(WideWorld));
+}
+
+test "Ctx.world: the headless App's Ctx carries its World, typed" {
+    const G = struct {
+        pub const World = struct { n: u32 = 0 };
+        pub fn start(world: *World, ctx: *gk_world.Ctx) !void {
+            if (ctx.world(World) != world) return error.WrongWorld;
+        }
+        pub fn tick(_: *World, ctx: *gk_world.Ctx) !void {
+            ctx.world(World).n += 1;
+        }
+    };
+    var app = try gk_world.App.headless(testing.allocator, .{}, G);
+    defer app.deinit();
+    try app.tick(4);
+    try testing.expectEqual(@as(u32, 4), app.world.n);
+    // A Ctx not made by an App has none.
+    const bare: gk_world.Ctx = .{ .seed = 1 };
+    try testing.expect(bare.world_ptr == null);
 }

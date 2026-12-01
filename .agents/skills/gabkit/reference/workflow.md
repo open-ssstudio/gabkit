@@ -45,11 +45,18 @@ zig build dev                         # background; or: zig build dev -- -- --gk
 - Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from an empty dev cache when
   an incremental build looks wrong. One watcher per build root; a second exits. Stop it by PID when you finish.
 - `.gk-dev/status.zon` holds `.build`, `.ok`, `.errors` (`.file`, `.line`, `.column`, `.message`), `.bin`,
-  `.finished`, `.started` (wall-clock ns) and `.building`.
+  `.finished`, `.started` (wall-clock ns), `.restart` and `.building`.
 - The watcher starts the game with `GK_DEV_STATUS` set to that file. A dev-profile game shows `build N running`, `build N
   ok` or `build N failed: file:line: message` in the dev toolbar's build slot, and logs results under the console
   category `build`; outside the watcher it shows `no dev build`.
 - Runtime files (saves, logs) go under `SDL_GetPrefPath` or `.gk-dev/data`, never beside the dev binary (`game.dev_bin`).
+- **Live restart with state** (engine games, `dev-loop.md` "Live restart with state"): a rebuild restarts the game at the
+  same tick with its World migrated to the new type; the watcher passes `--gk-restore .gk-dev/restart/NAME.gkimg`. The
+  log lists every field the restore reset (`live restore: PATH reset to its default`), added, dropped or converted; the
+  overlay shows the resets. Every launch runs the game's `start` first (registrations survive a restart), then the image
+  overwrites only what it holds: a new field (or a container `start` sizes) keeps what `start` gave it. Build
+  World-derived plugin state, and ids into restored containers, in `ready`, which sees the restored World. `gk-ctl fresh` (or F5 in the game) starts a fresh World. After a crash the next start repeats the same image; a
+  held tick failure restarts from the World before that tick. gk-ctl re-attaches by itself (new discovery file).
 
 Without `addGame` (Android, older games), build with the game's own steps and read the summary. Use the settings in
 `build.zig`; never add `-Doptimize` or feature flags per command. Run heavy builds through the machine's build gate if
@@ -69,8 +76,16 @@ game --gk-script flows/shop.zon --gk-headless --gk-out artifacts/shots
   without a script. `--gk-window WxH` (64..16384) sets the starting window size, so headless shots are WxH (a layout
   check at another size). `--gk-seed N` sets the run seed. `--gk-record flows/draft.zon` records play into a script.
 - Steps: `wait_frames`, `wait_seconds`, `tap`, `long_press`, `drag`, `hover`, `wheel`, `key`, `key_raw`, `text`,
-  `wait_until`, `expect` (`.visible`, `.text`, `.budget`), `shot`, `call`, `log`, `capture`, `quit`. Format:
+  `wait_until`, `expect` (`.visible`, `.text`, `.budget`, `.world`, `.query`; a World query registered with `engine.worldQuery`
+  takes an optional argument: `.query = .{ .name = "rune_ready", .arg = .fire }`), `shot`, `call`, `log`, `capture`,
+  `media_start`, `media_stop`, `quit`. Format:
   `docs/formats/agent-script.md`.
+- A game that scripts or benches at another rate than it plays at sets `Config.fixed_step` (Hz): `--gk-script`,
+  `--gk-record` and `--gk-capture` then tick at it, and `--gk-fixed-step N` still overrides it.
+- Video and audio of a run: `.{ .media_start = .{ .dir = "clips/a" } }` ... `.media_stop` in a script, or `--gk-capture DIR`
+  for the whole run, write `frame_000000.png`, ... (every drawn frame; `.every = N` keeps each Nth) and `audio.wav`
+  (the mixer, mixed offline at the fixed step) under `--gk-out`. Same seed, same bytes. Start it before the sound starts;
+  the render plugin (or your `captureFrame` call) draws the images. Details: `docs/host.md` "Capture video and audio".
 - With the engine App, the `engine.ui` plugin registers attached screens with agent control and `engine.render`
   captures the frame. With host callbacks, register each screen (`ctx.agent.addScreen(null, &screen)`) and call
   `host.agent.captureFrame(ctx, &drawer, display)` after presenting. Give every node a script touches a stable name.
@@ -90,8 +105,9 @@ root:
 ```sh
 zig-out/bin/gk-ctl wait-ready                 # blocks until the game answers
 zig-out/bin/gk-ctl tree --depth 3             # UI node paths
-zig-out/bin/gk-ctl tap Shop/Buy               # also: long-press, drag, hover, wheel, key, text
+zig-out/bin/gk-ctl tap Shop/Buy               # also: long-press, drag, hover, wheel, key (key F1, key escape), text
 zig-out/bin/gk-ctl expect text Shop/Gold 120  # assert
+zig-out/bin/gk-ctl expect query rune_ready fire  # a World query (engine.worldQuery), with its argument when it takes one
 zig-out/bin/gk-ctl shot artifacts/shop.png    # capture the presented frame
 zig-out/bin/gk-ctl query gems                 # a registerQuery value
 zig-out/bin/gk-ctl get engine                 # engine App: ticks, seed and seed_source, paused, the held failure
