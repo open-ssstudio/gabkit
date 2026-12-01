@@ -5,6 +5,10 @@
 //! Rows are a struct, a packed struct or a tagged union. A packed struct or union row is stored as whole rows whatever
 //! `Options.layout` says (there are no field pointers into it): `get`, `rows()` and `retain` hand out `*T`, and
 //! `col`, `rowsOf` are compile errors. The rows layout also gives `items()` and `mut()`, the live rows as one slice.
+//!
+//! `retain`'s `keep` receives `*T` whenever the rows are stored whole (a packed struct or union, or `.layout = .rows`),
+//! and a row of field pointers in the columns layout. `get` and `rows()` still hand out field pointers for a plain
+//! struct in either layout.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,7 +20,7 @@ const table = @import("table.zig");
 
 const Cap = store_mod.Cap;
 
-/// Debug builds only: `orderedRemove` and `retain` count themselves so an iterator can assert it was not walking
+/// Debug builds only: `orderedRemove`, `retain`, `truncate` and `clear` count themselves so an iterator can assert it was not walking
 /// while they ran. Release builds carry no field and no check.
 const guard = builtin.mode == .debug;
 
@@ -142,8 +146,9 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
         }
 
         /// Keep the rows for which `keep(ctx, row)` returns true, in one compaction pass that preserves their order
-        /// and allocates nothing; returns how many rows were removed. `row` is the iterator's mutable row (`*T` for a
-        /// packed struct or union), so `keep` may update a row it keeps. `ctx` is passed through (`{}` when unused).
+        /// and allocates nothing; returns how many rows were removed. `row` is `*T` when the rows are stored whole (the rows
+        /// layout, or a packed struct or union) and a mutable row of field pointers in the columns layout, so `keep` may
+        /// update a row it keeps. `ctx` is passed through (`{}` when unused).
         ///
         /// Contract for `keep`: `row` is valid only during that call, so `keep` must not keep it, and must not read or
         /// keep pointers to other rows of this list (rows move while the pass runs). It must not push to or remove from
@@ -154,7 +159,7 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             var i: u32 = 0;
             const n = self.n;
             while (i < n) : (i += 1) {
-                if (keep(ctx, self.rowAt(all_names, i))) {
+                if (keep(ctx, if (comptime lay == .rows) self.store.rowPtr(i) else self.rowAt(all_names, i))) {
                     if (w != i) self.store.copyRow(w, i);
                     w += 1;
                 }
@@ -163,7 +168,18 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
             return n - w;
         }
 
+        /// Keep the first `n` rows and drop the rest; allocates nothing. The end step of a manual compaction loop:
+        /// walk `mut()` or `rows()`, write the kept rows forward, then `truncate` to the count kept (use `retain` when
+        /// the loop body needs no calls back into game code). `items()` / `mut()` slices taken before the call still show
+        /// the old length.
+        pub fn truncate(self: *Self, n: u32) void {
+            std.debug.assert(n <= self.n);
+            if (comptime guard) self.order_edits +%= 1;
+            self.n = n;
+        }
+
         pub fn clear(self: *Self) void {
+            if (comptime guard) self.order_edits +%= 1; // a `rows()` walk across a clear is the same hazard as `truncate`
             self.n = 0;
         }
 

@@ -57,15 +57,17 @@ the World: store its id (`stage: StageId`), never `*const Stage`.
 | `col(.field)` | A column slice up to the high-water mark, **free slots included** (they hold defaults); for live rows iterate `rows()` / `rowsOf` |
 | `count()`, `capacity()`, `clear()`, `stats()` | Housekeeping |
 
-`List(T, cap)` is dense with `push`, `swapRemove(index)`, `orderedRemove(index)`, `retain(ctx, keep)`, `clear`, `len()`,
+`List(T, cap)` is dense with `push`, `swapRemove(index)`, `orderedRemove(index)`, `retain(ctx, keep)`, `truncate(n)`, `clear`, `len()`,
 `get`, `read`, `col`, `rows`, `rowsOf`, `items()`, `mut()`. No ids; indices move on `swapRemove` (the last row fills the
 gap). Its iterator has `index()` and `removeCurrent()` (the moved-in last row is visited next).
 
 - `orderedRemove(i)` shifts later rows down (O(n) memmove); `retain(ctx, keep)` compacts in one pass, calling
-  `keep(ctx, row) bool` per row in order (row as in `rows()`, mutable; `{}` when no ctx) and returns the count removed.
-  Both keep push order, in either layout.
+  `keep(ctx, row) bool` per row in order (`row` is `*T` in the rows layout, a mutable row of field pointers in the columns
+  layout; `{}` when no ctx) and returns the count removed. Both keep push order, in either layout.
+- `truncate(n)` keeps the first `n` rows (no allocation): the end step of a manual compaction loop over `mut()` / `rows()`
+  that writes kept rows forward. Not allowed during a `rows()` walk, like `retain`; `clear` likewise.
 - `items()` / `mut()` give the live rows as `[]const T` / `[]T` (rows layout only; a compile error in the columns
-  layout): `for (list.mut()) |*e| ...`. Valid until the next push, remove, `retain`, `clear`, `resize` or restore.
+  layout): `for (list.mut()) |*e| ...`. Valid until the next push, remove, `retain`, `truncate`, `clear`, `resize` or restore.
 - `T` may be a tagged `union(enum)` or a `packed struct`: always stored whole (layout option ignored), `get` / `rows()` /
   `retain` hand out `*T`, `col` and `rowsOf` do not compile. Snapshots and migration work as for such a type in a field.
 
