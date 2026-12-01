@@ -24,10 +24,16 @@ real games are in [pitfalls.md](pitfalls.md).
 | 13 | **Build settings live in `build.zig`**: `host.addGame` gives the dev and release profiles; never vary `-Doptimize`, `-D` options or env per command | Agents and the reviewer share one build cache; a changed setting rebuilds every dependency | `dev-loop.md` "Profiles"; GabKit `AGENTS.md` "Build and verify" |
 | 14 | **Run every `zig build` of a GabKit consumer through the project's build gate**, if it has one; the `zig build dev` watcher is the exception (long-running, never gated) | Parallel agents building GabKit's C dependencies can exhaust memory; the gate caps each build | The game's own `AGENTS.md` (GabKit's docs define no build gate; GabKit `AGENTS.md` "Build and verify" names the watcher as the exception) |
 | 15 | **Compile-check with `.gk-dev/gk-dev wait FILE...`**, never a status older than your edit | Only a build that started after your save read it | `dev-loop.md` "The agent rule" |
-| 16 | **When bumping GabKit, read `docs/migrations/0.1.0.md`** and run each section's `grep` over the game | Breaking changes ship without compatibility adapters: an unmigrated call stops compiling or fails at run time | `migrations/0.1.0.md` (intro) |
+| 16 | **When bumping GabKit, read every `docs/migrations/<version>.md` between your pin and the target** and run each section's `grep` over the game | Breaking changes ship without compatibility adapters: an unmigrated call stops compiling or fails at run time | `migrations/` (each file's intro) |
 | 17 | **Data lives in files**: content in `.zon`, screens in `.ui.zon`, strings through `gk_loc`, art through the bake; never edit generated output | Agents read and diff text; generated files are rebuilt from their source | `architecture.md` §10 ("Data is text; art stays art") |
 | 18 | **Every persisted format carries a version**; a layout change bumps it with a migration | Saves outlive builds | GabKit `AGENTS.md` "Rules" ("Formats are versioned") |
 | 19 | **A passing build or test is not a visual check**: render and read the PNG | Most visual regressions compile | `architecture.md` §10 ("Every visual feature has a shot command") |
+| 20 | **Show a CPU change in instruction counts**, per item, median of several runs; time wall-clock only on a quiet machine under the project's bench lock | Wall time moves with load and other builds; user-space instructions do not (GKIT-D94). A claim without a counter or a stated load is a guess | [performance.md](performance.md) "Compare two builds"; `docs/world.md` "Performance"; `host/src/hw_counters.zig` |
+| 21 | **World-derived state and ids into restored containers are built in a plugin's `ready` hook**, never in `start` | A live restart runs `start` first and then restores the image over the World, so a table id or slice taken in `start` can name another row afterwards | `engine.md` "Live restart"; `dev-loop.md` "Live restart with state"; `world.md` `RestoreOptions.lacking` |
+
+Where each rule bites: rules 1 to 5, 8 and 10 shape the rules modules; 6 and 7 every per-frame path; 12 to 16 the build and
+the GabKit dependency; 17 and 18 data; 11, 19 and 20 how you prove a change. When a rule has to bend, write the reason
+next to the code that bends it.
 
 ## Layering
 

@@ -53,9 +53,10 @@ zig build dev                         # background; or: zig build dev -- -- --gk
 - **Live restart with state** (engine games, `dev-loop.md` "Live restart with state"): a rebuild restarts the game at the
   same tick with its World migrated to the new type; the watcher passes `--gk-restore .gk-dev/restart/NAME.gkimg`. The
   log lists every field the restore reset (`live restore: PATH reset to its default`), added, dropped or converted; the
-  overlay shows the resets. Every launch runs the game's `start` first (registrations survive a restart), then the image
+  overlay shows the resets (`docs/migrations/0.2.0.md` section 1). Every launch runs the game's `start` first (registrations survive a restart), then the image
   overwrites only what it holds: a new field (or a container `start` sizes) keeps what `start` gave it. Build
-  World-derived plugin state, and ids into restored containers, in `ready`, which sees the restored World. `gk-ctl fresh` (or F5 in the game) starts a fresh World. After a crash the next start repeats the same image; a
+  World-derived plugin state, and ids into restored containers, in a plugin's `ready` hook (the game module has none),
+  which sees the restored World. `gk-ctl fresh` (or F5 in the game) starts a fresh World. After a crash the next start repeats the same image; a
   held tick failure restarts from the World before that tick. gk-ctl re-attaches by itself (new discovery file).
 
 Without `addGame` (Android, older games), build with the game's own steps and read the summary. Use the settings in
@@ -106,6 +107,7 @@ root:
 zig-out/bin/gk-ctl wait-ready                 # blocks until the game answers
 zig-out/bin/gk-ctl tree --depth 3             # UI node paths
 zig-out/bin/gk-ctl tap Shop/Buy               # also: long-press, drag, hover, wheel, key (key F1, key escape), text
+zig-out/bin/gk-ctl world get battle.wave      # also: set, find, count, list, spawn, despawn, snapshot save|load, hash
 zig-out/bin/gk-ctl expect text Shop/Gold 120  # assert
 zig-out/bin/gk-ctl expect query rune_ready fire  # a World query (engine.worldQuery), with its argument when it takes one
 zig-out/bin/gk-ctl shot artifacts/shop.png    # capture the presented frame
@@ -119,6 +121,8 @@ zig-out/bin/gk-ctl quit
 
 - Exit codes: 0 ok, 1 usage, 2 an error reply (a failed step or expect), 3 no game or no reply. `zig build gk-ctl --
   ARGS` maps all of them to 1 and pays a configure per call.
+- `gk-ctl key NAME` takes `app.Key` names (`escape`, `enter`, ...) and, sent as raw keys, `f1` to `f24`, `up`, `down`,
+  `pageup`, `pagedown`, `insert`, `tab` and `space`, in any case; a script's `key_raw` step takes the SDL keycode and modifier bits instead.
 - A failed reply carries `error`, `code` and `hint`; branch on `code` (`not_found`, `expect_failed`, `unauthorized`,
   ...), never on the text (`docs/formats/agent-control.md`).
 - The discovery file is in the game's `--gk-out` directory (default `artifacts`); pass `--dir` when the game ran from
@@ -154,6 +158,9 @@ The dev UI is a thin shell (menu bar, toolbar, status bar) and four floating win
   the context pointer: `docs/migrations/0.1.0.md` section 1).
 - A tunable is a field of a plain struct with `pub const tune = .{ .field = .{ .min, .max, .step, .unit, .doc } }`
   (`.color`, `.skip` also), registered with `host.tune.register(&dev, "group", &settings)` before the dev tools attach.
+  In an engine game a World field whose type declares `pub const tune` joins the Tunables window with no registration
+  (the walk covers plain struct fields, not tables, lists, arrays, unions or packed structs; a packed type with `tune` is
+  a compile error).
   The game reads its own fields; the host applies edits at the frame boundary before ticks.
 - From an agent: `gk-ctl set combat.damage_scale 1.5`, `gk-ctl get tune`, `gk-ctl call tune.save`, `gk-ctl call give_xp
   500`. A script uses `.{ .call = .{ .name = "tune.set", .args = "fog.density 0.6" } }`.

@@ -97,8 +97,14 @@ Choosing a container and a walk:
 const image = try world.snapshot.writeAlloc(gpa, &w, .{ .game_build = 7 });
 var report: world.RestoreReport = .{};
 _ = try world.snapshot.restoreWith(gpa, image, &w, &report, .{ .max_container_bytes = 16 << 20 });
-const h = world.hash(&w); // u64; ignores capacity and layout
+const h = world.hash(&w); // u64, XXH3-64 (seed 0); ignores capacity and layout
 ```
+
+- The hash is a persisted value (golden runs, desync checks, server verification): its function does not change
+  between GabKit versions, only its speed (GKIT-41: a bit-identical XXH3 with vector block loads, ~5x faster in
+  ReleaseFast, about the cost of a snapshot write). Hash once per check, not per tick, on a big World.
+- `world.memory.copy(gpa, &dst, &src)` copies one World of a type into another without the codec (a pre-tick copy, a
+  scratch World for a what-if); it allocates only when a runtime container's capacity differs.
 
 - Restore is all or nothing: it builds the restored World on the side and swaps it in only on success. On failure the
   World is untouched and `report.failedPath()` names the field. At its peak it holds the live World plus the restored
@@ -119,6 +125,13 @@ const h = world.hash(&w); // u64; ignores capacity and layout
     `error.RestoreBudgetExceeded` and nothing changes. A mobile game sets it near its real need: a tiny damaged image
     can otherwise make a restore reserve close to the budget before it is refused.
   - `max_type_bytes` (default 1 MiB): the largest type section accepted; past it, `error.BadImage`.
+  - `on_field_error` (`.fail` by default): `.default` makes a field that cannot migrate take its default and land in
+    `report.reset`, instead of failing the restore (the live restart uses it).
+  - `lacking` (`.start_like` by default): how what the image lacks is filled. `.start_like` is exact (a rewind, a
+    save load). `.take` is the live restart: the image overwrites only what it holds, so a field new in this build
+    keeps what `start` gave it (an `Rng`, a sized container). Games rarely set it; `docs/world.md` has the rules. After
+    a `.take` restore, an id that `start` took into a container the image holds is stale: set such ids in a game plugin's
+    `ready` hook (the game module has no `ready`), which sees the restored World.
 - Same seed and same ticks give the same hash. Use it in tests, replays and desync checks.
 
 ## Paths: read and write a World by text
@@ -132,7 +145,8 @@ list|snapshot save|load NAME|hash`, script steps `.{ .wait_until = .{ .world = .
 .value = 3 } } }` and `.{ .expect = .{ .query = "boss_alive" } }` (register it: `try engine.worldQuery(ctx, world,
 "boss_alive", fn)` in `start`; `fn (*const World, Arg) bool` takes an enum, integer, bool or `[]const u8` argument:
 `.query = .{ .name = "rune_ready", .arg = .fire }`), console `get`/`set`/`spawn`/`despawn`, and the World window. Writes land at a frame
-boundary. Full reference: `docs/world.md` "Paths".
+boundary; over the agent they exist only with agent control (dev builds) and are refused with `wrong_state` while a
+hook failure is held. Full reference: `docs/world.md` "Paths".
 
 ## Headless App
 

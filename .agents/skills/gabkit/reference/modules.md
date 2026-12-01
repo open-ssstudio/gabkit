@@ -10,7 +10,7 @@ these except `io` (the sim never does I/O; the client or meta layer does). Each 
 
 | `gabkit.` | Does | Doc |
 |---|---|---|
-| `Rng` (`rng`) | The deterministic RNG: `init`, `below`, `range`, `float01`, `chance`, `shuffle`, `fork`, `save`/`load` | `architecture.md` |
+| `Rng` (`rng`) | The deterministic RNG (a default state, so it can be a World field before it is seeded): `init`, `below`, `range`, `float01`, `chance`, `shuffle`, `fork`, `save`/`load` | `architecture.md` |
 | `foundation` | Status codes, error detail (`Error`, `fromError`), bit and integer helpers, the plain-data walk `plain.walk` (behind World and parts validation) | `architecture.md` |
 | `hash` | Fixed hash algorithms for fingerprints (`Fnv64`, `fnv64`, `hashValue`) | |
 | `collections` | Generational handle pools, `LeasePool`, `FixedString` (std covers lists and maps) | |
@@ -31,7 +31,7 @@ these except `io` (the sim never does I/O; the client or meta layer does). Each 
 | `mesh`, `scene3d`, `gkan` | 3D mesh blobs, 3D maths and scene table, skeleton clips | `3d.md` |
 | `store` | IAP order coordinator (no I/O) | `store.md` |
 | `auth` | Auth protocol core (no I/O) | `auth.md` |
-| `world` | World tables and lists, snapshot images and restore budgets, world hash, `App.headless` | `world.md` |
+| `world` | World tables and lists, snapshot images and restore budgets, paths and queries by text, world hash (XXH3), `App.headless` | `world.md` |
 
 ## Host package (`gk_host`, SDL 3.4)
 
@@ -43,10 +43,10 @@ Import `@import("gk_host")`. Only client code imports it, never rules.
 | `app` | `Callbacks(Game)`, `Context`, `Config`, `Event`; the SDL main loop with a fixed tick (the engine runs on it) | `host.md` "App callbacks" |
 | `gpu` | `Drawer`, `Frame`, `Layer`, materials, post, lighting, `Layer.scene3d` | `host.md` |
 | `ui`, `text` | GabKit UI runtime (`gk_ui`) and the shaped text engine | `ui-stack.md`, `text.md` |
-| `assets`, `asset_pack` | Files beside the binary or in the APK; opening `.gkpack` files | `host.md`, `assets.md` |
+| `assets`, `asset_pack` | Files beside the binary or in the APK; opening `.gkpack` files; `asset_pack.GlyphAtlases` (baked glyphs per locale) | `host.md`, `assets.md` |
 | `agent` | Scripts, `--gk-*` flags, live control, `captureFrame`, queries | `host.md` "Agent control" |
 | `devtools`, `tune`, `console` | Dev UI shell and windows, tunables, commands, console log | `devtools.md` |
-| `profiler` | CPU zones, Work and Wait, hardware counters, overlay, captures | `host.md` "Frame profiler" |
+| `profiler` | CPU zones, Work and Wait, hardware counters (`profiler.hardware`, `hw_counters.zig`), overlay, captures | `host.md` "Frame profiler", "Hardware counters" |
 | `audio` | Mixer, clips, voices, buses | `host.md` |
 | `particles` | Draws `gabkit.particles` systems | `particles.md` |
 | `efk` | Effekseer (only with `.effekseer = true`) | `effects.md` |

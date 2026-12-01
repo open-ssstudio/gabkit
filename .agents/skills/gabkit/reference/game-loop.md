@@ -11,6 +11,8 @@ unchanged; GabKit plans to remove it (E2b in `docs/engine.md`).
 
 - The host accumulates elapsed time in integer nanoseconds and calls `tick` with the fixed step `1 / hz`. `Config.hz`
   defaults to 60. Ticks above `Config.max_catch_up` (default 5) are dropped.
+- A game that scripts, records or captures at another rate than it plays at sets `Config.fixed_step` (`?u16`, Hz): a
+  script, `--gk-record` or `--gk-capture` run ticks at it instead of `hz`; `--gk-fixed-step N` still overrides it.
 - `frame` runs once per display frame with `alpha`, the fraction of a tick since the last one, for interpolation. Draw
   `prev + (cur - prev) * alpha`, or extrapolate from velocity.
 - The host pauses ticks and frames while the app is backgrounded, minimized or occluded. In `.background` (an event)
@@ -85,7 +87,7 @@ in add order. Each hook is a profiler zone `engine.<hook>.<plugin>` (the game's 
 
 | Default | Gives |
 |---|---|
-| `engine.render` | The `gpu.Drawer` (options from `config.render`, e.g. `.render = .{ .linear = true }`); presents `f.display()` and captures for the agent. Replaceable |
+| `engine.render` | The `gpu.Drawer` (options from `config.render`, e.g. `.render = .{ .linear = true }`); presents `f.display()` and captures for the agent (PNG frames under `--gk-capture`). `f.skipPresent()` skips the present hooks for one frame (benchmarks). Replaceable |
 | `engine.ui` | Its own text engine (`.engine`, null without a window) and up to `engine.ui.max_screens` (8) screens: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen and registers it with agent control; `detach(ctx, &screen)` before freeing the screen or table. **Create screens with the plugin's engine, never your own** (another engine's glyphs are not in the atlas the plugin uploads: `present hook of render failed: BadAtlasId`). Recipe 12 |
 | `engine.audio` | `try ctx.get(engine.audio).?.open(.{ .clips = ..., .voices = ... })` |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over `Config.asset_root` |

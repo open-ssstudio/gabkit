@@ -19,7 +19,8 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 2. For a module: `docs/architecture.md` (the rules) and the module's row in `docs/port-catalog.md`.
 3. The module's source (`src/<module>/`, `host/src/`, `ui/src/`) for the exact API. Never call or describe an API that
    is not there. A module the catalog has not built is "GabKit: to port" in the game's docs.
-4. Bumping GabKit across a breaking change: `docs/migrations/0.1.0.md` (each section has a `grep` for the call sites).
+4. Bumping GabKit across a breaking change: the files under `docs/migrations/` for every release between your pin and the
+   target (`0.1.0.md`, `0.2.0.md`); each section has a `grep` for the call sites.
 
 ## Where to read
 
@@ -32,11 +33,14 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 | **Code conventions**: the rules for game code on GabKit, each with its reason and source | [reference/conventions.md](reference/conventions.md) |
 | Common pitfalls: mistakes games on GabKit have made, and the right way | [reference/pitfalls.md](reference/pitfalls.md) |
 | Profiler zones, Work and Wait, hardware counters, budgets, captures, the combat bench | [reference/performance.md](reference/performance.md) |
-| Agent loop: `zig build dev`, `gk-dev wait`, gk-ctl, dev UI windows, tunables, console, shots, live reload | [reference/workflow.md](reference/workflow.md) |
-| Copy-ready code: new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material | [reference/recipes.md](reference/recipes.md) |
+| Agent loop: `zig build dev`, `gk-dev wait`, live restart, gk-ctl, scripts, capture, dev UI windows, tunables, console, shots, live reload | [reference/workflow.md](reference/workflow.md) |
+| Copy-ready code (15 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs | [reference/recipes.md](reference/recipes.md) |
 | GabKit UI: `.ui.zon`, bake, screens, text, controls, rect lists, windows, motion, tooltips | [reference/ui.md](reference/ui.md) |
 | Drawing: sprites, particles, Effekseer, materials, post effects and their hooks, lighting, 3D | [reference/rendering.md](reference/rendering.md) |
 | Localization, purchases, accounts, saves, audio | [reference/services.md](reference/services.md) |
+
+Copy-ready recipes 13 to 15 in [reference/recipes.md](reference/recipes.md) cover text prewarm, the sprite column writer and
+baked glyph atlases.
 
 ## The rules that matter most
 
@@ -62,6 +66,11 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
 8. **Build settings live in `build.zig`** (`host.addGame` gives the dev and release profiles). Never vary
    `-Doptimize`, `-D` options or env per command. Run every build through the project's build gate if it has one.
 9. **A passing build is not a visual check.** Render the screen and read the PNG.
+10. **Measure CPU in instruction counts.** Wall-clock moves with machine load; compare instructions per item from the
+    profiler counters, and time wall-clock only on a quiet machine under the project's bench lock
+    ([reference/performance.md](reference/performance.md)).
+11. **Live restart keeps the World.** Build World-derived state and ids into restored containers in a plugin's `ready`
+    hook, never in `start` ([reference/world.md](reference/world.md)).
 
 ## Verify in the game
 
@@ -73,6 +82,8 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
 | A running dev build | `zig build dev -- -- --gk-listen`, then `zig-out/bin/gk-ctl wait-ready`, `tree`, `tap PATH`, `shot FILE` (install it with `zig build gk-ctl-bin`) | exit 0; 2 a failed step or expect, 3 no game |
 | The look | read the PNG; `zig build check-shots` when the game has a gate | no `FAIL` line, exit 0 |
 | Frame cost | `gk-ctl profile capture 120 --out f.gkprof` (written to `<--gk-out dir>/f.gkprof`, default `artifacts/`), then `zig build gk-prof -- summary artifacts/f.gkprof` ([performance.md](reference/performance.md)) | zones within budget, no allocations |
+| A CPU change, before and after | The same script or bench on both builds with the profiler on; compare `instructions` per item with `gk-prof diff` ([performance.md](reference/performance.md)) | fewer instructions per item; wall time only under a bench lock |
+| A deterministic capture | `game --gk-script flow.zon --gk-headless --gk-capture DIR`, or `media_start` / `media_stop` steps | same seed, same PNG frames and `audio.wav` bytes |
 
 `zig build gk-ctl -- ARGS` is the convenience form; it maps every failure to exit 1. Device behaviour, GPU drivers and
 60 fps need a device run. After pulling a newer GabKit: rebuild, rerun the tests and re-render the screens.
