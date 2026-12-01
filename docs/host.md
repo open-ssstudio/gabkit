@@ -2762,7 +2762,9 @@ Script capture steps wait for publication without advancing the simulation and f
 for the writer. Capture failures in scripts and live replies include the file error name.
 See [gkprof.md](formats/gkprof.md).
 
-Build the offline tool with `zig build gk-prof` in `host/`. `gk-prof export horde.gkprof --chrome horde.json`
+Build the offline tool with `zig build gk-prof` in `host/`. A game built with `host.addGame` runs it in its own repo as
+`zig build gk-prof -- summary artifacts/horde.gkprof` (built for the build machine, run from the build root, where the dev
+loop's captures land; [dev-loop.md](dev-loop.md)). `gk-prof export horde.gkprof --chrome horde.json`
 writes a trace for Perfetto or Chrome tracing. `gk-prof summary horde.gkprof [--frames a..b]` prints JSON
 zone and counter statistics, and `gk-prof diff base.gkprof candidate.gkprof` prints JSON deltas.
 Run `zig build horde-profile -- --gk-headless --gk-listen --gk-out DIR` for the Debug demo.
@@ -3162,6 +3164,8 @@ zig build test-agent-live    # the example driven over its socket by gk-ctl
 ```
 
 A game's own `zig build dev` (from `host.addGame`) is the watcher that rebuilds on save and relaunches the game: [dev-loop.md](dev-loop.md).
+`GameOptions.host` sets the host package's build options (`effekseer`, `profiler`, `check-revision`, `asset-hot-reload`,
+`ui-hot-reload`) for both profiles of such a game.
 
 `scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, `sprite-particle.vert`, the fragment shaders and the
 Effekseer shaders (below). For Metal it moves the two instanced vertex shaders' storage buffers behind their uniform

@@ -11,8 +11,8 @@ never a per-command flag: every agent and the reviewer share one build cache, an
 
 | Profile | Mode | Backend | Dev tools and agent control |
 |---|---|---|---|
-| **dev** | Debug | Zig's own x86_64 backend and linker on Linux x86_64; LLVM Debug elsewhere | on (`-Dagent-control` is passed as true to the host package; the profiler and the hot reloads follow Debug) |
-| **release** | ReleaseSafe (`.release_optimize = .fast` for ReleaseFast) | LLVM and LLD, with a SHA-1 build id on Linux | off (the host's defaults for a release mode) |
+| **dev** | Debug | Zig's own x86_64 backend and linker on Linux x86_64; LLVM Debug elsewhere | on (`-Dagent-control` is passed as true to the host package; the profiler and the hot reloads follow Debug unless `GameOptions.host` sets them) |
+| **release** | ReleaseSafe (`.release_optimize = .fast` for ReleaseFast) | LLVM and LLD, with a SHA-1 build id on Linux | off (the host's defaults for a release mode, except what `GameOptions.host` sets) |
 
 C dependencies (SDL, FreeType, HarfBuzz) still compile through `zig cc` and are cached: only Zig code uses the own backend.
 
@@ -51,8 +51,18 @@ fn createGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
 anything else it needs from the `dep` it is given, which is that profile's own host dependency (`dev` builds it with
 agent control on). `addGame` then adds `gk_host` from the same dependency, so the game never mixes two builds of the host.
 `addGame` calls `create_game` once per profile, so twice: the callback must not declare `b.option` or `b.step` (the second call
-would collide) and should use options read before `addGame` and captured. After the callback `addGame` walks the game
+would collide). Declare options in `build()` before `addGame` and keep them in a file-level `var` the callback reads (a plain
+function pointer has no closure); `templates/minimal/build.zig` passes one as a `build_options` module. `addAssets` may be called
+in the callback with or without a `.cache_name`: the second profile's call, with the same source, packs, `ui_bake` and baker
+(the default baker of either profile's core dependency counts as the same), shares the first one's bake and gets its own
+typed-id module over it, importing that profile's core. After the callback `addGame` walks the game
 module's import graph and panics if any module imports a `gk_host` that is not that profile's.
+
+`GameOptions.host` sets the host package's build options for both profiles:
+`.host = .{ .effekseer = true, .profiler = true }`. Its fields are `effekseer` (default false), and `profiler`,
+`check_revision`, `asset_hot_reload` and `ui_hot_reload`, where `null` (the default) keeps the package's default for the
+profile (on in dev, off in release). `.profiler = true` keeps the frame profiler in the release binary. Agent control is not
+among them: it stays on in dev and off in release.
 `templates/minimal/build.zig` is a complete working caller: copy it (desktop through `addGame`, Android through `addMobileApp`).
 `game.dev_dependency` and `game.release_dependency` give `module("gk_devtools")` and the like. Add `.gk-dev*/` to the game's
 `.gitignore`. Android and iOS builds do not use `addGame` (it panics for them): they stay on `addMobileApp` and
@@ -65,9 +75,10 @@ module's import graph and panics if any module imports a `gk_host` that is not t
 | `zig build dev-build` | The dev profile, installed into `dev/bin` under the install prefix (the watcher uses `.gk-dev/out/dev/bin`), so a one-shot run never replaces the release binary in `bin`. It is what the watcher rebuilds; agents wait on the status file instead of running it |
 | `zig build gk-ctl -- <args>` | The convenience form: builds the live-control client from the GabKit dependency (for the build host) and runs it from the build root, where the watcher runs the game, so it finds the game's `artifacts/gk-ctl` discovery file with no flags: `zig build gk-ctl -- wait-ready --timeout 60`, `zig build gk-ctl -- quit`. The game must listen: start it with `zig build dev -- -- --gk-listen` (add `--gk-headless --gk-fixed-step 60` without a display). Relative arguments (`shot out.png`, `push FILE`, `--dir rel`) resolve against the build root, and a game started from another directory writes its discovery file there, which this step does not find (pass `--dir`). `zig build` maps every failure to exit 1 and pays a configure (about 7 s) per call, so it cannot tell a failed step or expect (gk-ctl exit 2) from no game (exit 3) |
 | `zig build gk-ctl-bin` | Installs the same client to `zig-out/bin/gk-ctl`. Scripted loops and exit-code checks run that binary from the build root (`zig-out/bin/gk-ctl wait-ready`; exit 2 is a failed step or expect, 3 no game or no reply), not the `gk-ctl` step |
+| `zig build gk-prof -- <args>` | The offline profiler ([gkprof.md](formats/gkprof.md)), built from the GabKit dependency for the build host and run from the build root, where the dev game writes its captures: `zig build gk-prof -- summary artifacts/x.gkprof`, `-- export artifacts/x.gkprof --chrome x.json`, `-- diff a.gkprof b.gkprof`. Built only when the step runs |
 
-`GameOptions.step_prefix` (default none) puts a prefix on all five names (`"tool-"` gives `tool-dev`, `tool-dev-build`,
-`tool-release`, `tool-gk-ctl`, `tool-gk-ctl-bin`), so a second `addGame` in the same `build.zig` does not collide on step names. A prefixed game's watcher
+`GameOptions.step_prefix` (default none) puts a prefix on all six names (`"tool-"` gives `tool-dev`, `tool-dev-build`,
+`tool-release`, `tool-gk-ctl`, `tool-gk-ctl-bin`, `tool-gk-prof`), so a second `addGame` in the same `build.zig` does not collide on step names. A prefixed game's watcher
 keeps its state in `.gk-dev-tool` instead of `.gk-dev`.
 
 CI, the reviewer's full suite and every release build stay clean one-shot LLVM builds.
@@ -277,7 +288,9 @@ returned. `addGame` makes them explicit first (`addModuleStepDependencies` in `h
 `createModuleDependenciesForStep`), then walks everything that leads to the dev binary and makes each step but the top-level
 step depend on the marker: every compile (the game, SDL, FreeType, HarfBuzz, `gk_ui_text_native`, `ui-bake`), `translate-c`, the
 `options` and `WriteFile` steps, the `ui-bake` run and the install. `zig build dev-build --summary all` shows it: each of those has a
-`run exe gk-dev-mark` beneath it (a repeat is folded into "reused dependencies").
+`run exe gk-dev-mark` beneath it (a repeat is folded into "reused dependencies"). A step both profiles share (a shared
+`addAssets` bake, an `options` module made in `build()`) keeps that edge, so `zig build release` also compiles the small Debug
+`gk-dev-mark` helper and runs it once; outside the watcher it prints nothing.
 
 A step you add **after** `addGame` returns is not in that walk. If it reads a file that the dev build reads (an asset install, a
 generator), call `step.dependOn(game.marker)`; otherwise it can read an edit before the marker stamps, and the agent rule can

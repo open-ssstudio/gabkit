@@ -55,8 +55,9 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | The test step includes a module that imports `gk_host` | `zig build test` holds rules only; client tests get their own step |
 | A test step that depends on a bake that writes into `src/` | Generate into the build cache (`addWriteFiles`, a run step output) |
 | Varying `-Doptimize` or feature flags per command | `host.addGame` profiles; one shared cache |
-| Calling `b.option` or `b.step` inside `addGame`'s `create_game` | Read options before `addGame` into a file-level `var` (it is called twice; a second `b.option` panics) |
-| `addAssets` in `create_game` with the default cache name | The second profile panics (`cache name ... already used`): pass `.cache_name = b.fmt("assets-{t}", .{optimize})` |
+| Calling `b.option` or `b.step` inside `addGame`'s `create_game` | Declare options in `build()` before `addGame` and keep them in a file-level `var` (it is called twice; a second `b.option` panics) |
+| Two `addAssets` calls with one cache name and different source, packs, `ui_bake` or baker | Build error (`... used in this build by a call with different settings`): pass a distinct `.cache_name`. The same call per profile in `create_game` is fine: it shares one bake. An explicit `.ui_bake` or `.baker` must be the same path in both profiles: build it once in `build()` and keep it in a file-level `var` |
+| `-Deffekseer` or `-Dprofiler` on the command line, or a second host dependency for them | `addGame`'s `.host = .{ .effekseer = true, .profiler = true }` |
 | A step added after `addGame` that reads a dev-build input without `dependOn(game.marker)` | Add the dependency, or `gk-dev wait` can pair your edit with an older build |
 | Release assets installed only by the default install step | Also `game.release_step.dependOn(...)`, so `zig build release` into a clean prefix runs |
 | Running `zig build` outside the project's build gate | Use the gate for every build; only the `zig build dev` watcher runs outside it |

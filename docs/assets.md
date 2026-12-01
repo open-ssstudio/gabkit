@@ -86,7 +86,7 @@ outputs in place.
 const assets = gabkit.addAssets(b, gabkit_dep, .{
     .source = b.path("assets"),
     .packs = &.{ "main", "boot" },
-    .ui_bake = ui_dep.artifact("ui-bake").getEmittedBin(), // only with *.ui folders
+    .ui_bake = ui_dep.artifact("ui-bake").getEmittedBin(), // only with *.ui folders; inside addGame's create_game, build it once in build()
     .imports = &.{.{ .name = "gk_ui", .module = gk_ui }},   // what the generated bindings import
 });
 exe.root_module.addImport("assets", assets.zig_module);      // typed ids
@@ -96,8 +96,11 @@ exe.root_module.addAnonymousImport("main.gkpack", .{ .root_source_file = assets.
 `addAssets` snapshots the source folder, runs the baker as a build step and exposes `directory` (all outputs),
 `pack(b, name)` and `zig_module`. Its incremental cache lives in the build's local cache, `asset-bake/<cache_name>` (so `--cache-dir` and
 `ZIG_LOCAL_CACHE_DIR` apply, and nothing is written into the source tree). `cache_name` defaults to a hash that identifies `source` (owning package and path, or the generated-file index);
-for a generated source (the output of another build step) that is its index in the build graph, so adding or reordering steps renames the default, starts a cold cache and orphans the old directory: pass `.cache_name` explicitly there. Two `addAssets` calls in one build need different names (a repeated one is a build error), because two roots sharing a
-cache would prune each other's objects. The Zig build cache still skips the whole step when the source did not change.
+for a generated source (the output of another build step) that is its index in the build graph, so adding or reordering steps renames the default, starts a cold cache and orphans the old directory: pass `.cache_name` explicitly there. Two `addAssets` calls in one build need different names, because two roots sharing a
+cache would prune each other's objects. A call that repeats an earlier name with the same source, packs, `ui_bake` and baker
+(the same `.baker`, or the default baker of the same core package with the same options apart from `target` and `optimize`)
+shares the earlier bake instead: `host.addGame`'s `create_game` runs once per profile, and both profiles get one bake, each
+with a typed-id module importing its own core. The same name with different settings is a build error. The Zig build cache still skips the whole step when the source did not change.
 Hence an edited file bakes only its own asset even though the step reruns: `1 baked, 12 cached`.
 
 A game with its own config schemas builds its own baker executable around `gk_asset_bake` (`tools/asset-bake/root.zig`,

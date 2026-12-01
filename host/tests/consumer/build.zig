@@ -29,7 +29,13 @@ pub fn build(b: *std.Build) void {
     } else {
         // The desktop game builds in two fixed profiles (docs/dev-loop.md): `zig build dev` for the watcher, `zig build release`
         // (also the default step) for the LLVM ReleaseSafe binary. `-Doptimize` still sizes the checks and the Android builds below.
-        const game = host.addGame(b, .{ .name = "consumer", .target = target, .create_game = mobileGame });
+        // `.host` sets the host package's options for both profiles: the release profile keeps the frame profiler.
+        const game = host.addGame(b, .{ .name = "consumer", .target = target, .create_game = desktopGame, .host = .{ .profiler = true } });
+        // `desktopGame` calls `addAssets` once per profile with the default cache name: one bake, a typed-id module per profile.
+        const dev_bake = baked_assets[0].?;
+        const release_bake = baked_assets[1].?;
+        if (dev_bake.directory.generated.index != release_bake.directory.generated.index or dev_bake.zig_module == release_bake.zig_module)
+            @panic("addAssets in create_game: the profiles must share one bake and import their own core");
         // An import added after `addGame` must still reach Zig's build graph (`addGame` never caches the module graph).
         const dev_options = b.addOptions();
         dev_options.addOption(bool, "consumer_dev", true);
@@ -236,6 +242,31 @@ fn mobileGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
         .root_source_file = dep.path("example/mobile.zig"),
         .target = target,
         .optimize = optimize,
+    });
+}
+
+/// Each profile's `addAssets` result, in `addGame`'s order (dev, release).
+var baked_assets: [2]?host.gabkit_build.BakedAssets = .{ null, null };
+
+/// The desktop game: the example plus a typed-id module baked from `bake/`, the asset bake called from `create_game`.
+fn desktopGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const core = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const assets = host.gabkit_build.addAssets(b, core, .{ .source = b.path("bake"), .packs = &.{"main"} });
+    baked_assets[if (baked_assets[0] == null) 0 else 1] = assets;
+    const example = mobileGame(b, dep, target, optimize);
+    example.addImport("gk_host", dep.module("gk_host"));
+    return b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("desktop_game.zig",
+            \\const example = @import("example");
+            \\pub const panic = example.panic;
+            \\pub const main = example.main;
+            \\comptime {
+            \\    _ = @import("assets").entries;
+            \\}
+        ),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "example", .module = example }, .{ .name = "assets", .module = assets.zig_module } },
     });
 }
 

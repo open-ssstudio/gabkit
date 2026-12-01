@@ -992,7 +992,10 @@ pub const AssetsOptions = struct {
     packs: []const []const u8 = &.{},
     /// Names this asset root's incremental cache under the build's local cache (`asset-bake/<cache_name>`, wherever
     /// `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` put it). Default: a hash identifying `source` (owning package and path, or the generated-file index). Each `addAssets` call in one build
-    /// needs its own (two roots sharing a cache would prune each other's objects); a repeated name is a build error.
+    /// needs its own (two roots sharing a cache would prune each other's objects). A call that repeats an earlier call's
+    /// cache name with the same `source`, `packs`, `ui_bake` and baker (the same `baker`, or the default baker of the same
+    /// core package with the same options apart from `target` and `optimize`) shares that call's bake, so `addGame`'s
+    /// `create_game` can call `addAssets` once per profile; the repeat with different settings is a build error.
     /// A generated `source` (the output of another build step) is identified by its position in this build graph, which
     /// changes whenever steps are added or reordered before it: the default name then changes, the cache starts cold and
     /// the old cache directory is left behind unpruned. Pass `.cache_name` explicitly for a generated source.
@@ -1010,7 +1013,10 @@ pub const AssetsOptions = struct {
 pub const BakedAssets = struct {
     /// Holds `<pack>.gkpack`, `assets.zig`, `gen/` and `asset-bake.outputs`.
     directory: std.Build.LazyPath,
-    /// `assets.zig`: typed ids per kind and the generated per-asset sources. Imports `gk_anim` and `gk_loc`.
+    /// `assets.zig`: typed ids per kind and the generated per-asset sources. Imports `gk_anim` and `gk_loc`. A call that
+    /// shares an earlier bake (`AssetsOptions.cache_name`) gets the earlier module when its core dependency and `imports`
+    /// are the same too, else its own module over the same outputs (each profile's ids import that profile's core). A returned
+    /// module may be shared that way, so give a profile its imports through `AssetsOptions.imports`, never `addImport` on it.
     zig_module: *std.Build.Module,
 
     pub fn pack(self: BakedAssets, b: *std.Build, name: []const u8) std.Build.LazyPath {
@@ -1052,25 +1058,144 @@ fn builderIdentity(h: *std.hash.Wyhash, owner: *std.Build, sub_path: []const u8)
     h.update(sub_path);
 }
 
-/// Cache names handed out in this build; the build script runs once per `zig build`, so this is the whole build.
-var cache_names_used: std.StringHashMapUnmanaged(void) = .empty;
+/// Which asset baker a bake runs: an explicit executable, or the default `gk-asset-bake` of a core dependency.
+const Baker = union(enum) {
+    path: std.Build.LazyPath,
+    package: *std.Build.Dependency,
+};
 
-pub fn addAssets(b: *std.Build, dep: *std.Build.Dependency, options: AssetsOptions) BakedAssets {
-    return runAssetBake(b, options.baker orelse dep.namedLazyPath("gk-asset-bake"), dep.module("gk_anim"), dep.module("gk_loc"), options);
+/// Everything that decides a bake's outputs. Two calls with one cache name must agree on all of it to share the bake.
+const BakeKey = struct {
+    source: std.Build.LazyPath,
+    packs: []const []const u8,
+    ui_bake: ?std.Build.LazyPath,
+    baker: Baker,
+};
+
+/// One bake of this build and the typed-id modules handed out over it (one per distinct set of module imports).
+const Bake = struct {
+    key: BakeKey,
+    directory: std.Build.LazyPath,
+    modules: std.ArrayList(*std.Build.Module) = .empty,
+};
+
+/// The bakes of this build by cache name; the build script runs once per `zig build`, so this is the whole build.
+var bakes: std.StringHashMapUnmanaged(*Bake) = .empty;
+
+fn sameBuilderPath(a: *std.Build, a_sub: []const u8, b: *std.Build, b_sub: []const u8) bool {
+    if (!std.mem.eql(u8, a_sub, b_sub)) return false;
+    if (a == b) return true;
+    return std.mem.eql(u8, a.pkg_hash, b.pkg_hash) and
+        std.mem.eql(u8, a.root.root_dir.path orelse "", b.root.root_dir.path orelse "") and
+        std.mem.eql(u8, a.root.sub_path, b.root.sub_path);
 }
 
-fn runAssetBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Module, loc: *std.Build.Module, options: AssetsOptions) BakedAssets {
-    const run = b.addRunFile(baker);
+/// The same file or directory: one owner's path (or the same package's path through another instance of it), one generated
+/// output, one absolute or special path.
+fn sameLazyPath(a: std.Build.LazyPath, b: std.Build.LazyPath) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .src_path => |p| sameBuilderPath(p.owner, p.sub_path, b.src_path.owner, b.src_path.sub_path),
+        .dependency => |d| sameBuilderPath(d.dependency.builder, d.sub_path, b.dependency.dependency.builder, b.dependency.sub_path),
+        .generated => |g| g.index == b.generated.index and g.up == b.generated.up and std.mem.eql(u8, g.sub_path, b.generated.sub_path),
+        .cwd_relative => |p| std.mem.eql(u8, p, b.cwd_relative),
+        .relative => |r| r.eql(b.relative),
+    };
+}
+
+fn sameOption(a: std.Build.PackageOptions.UserProvided, b: std.Build.PackageOptions.UserProvided) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .flag => true,
+        .scalar => |s| std.mem.eql(u8, s, b.scalar),
+        .list => |l| l.items.len == b.list.items.len and for (l.items, b.list.items) |x, y| {
+            if (!std.mem.eql(u8, x, y)) break false;
+        } else true,
+        .lazy_path => |p| sameLazyPath(p, b.lazy_path),
+        .lazy_path_list => |l| l.items.len == b.lazy_path_list.items.len and for (l.items, b.lazy_path_list.items) |x, y| {
+            if (!sameLazyPath(x, y)) break false;
+        } else true,
+        // Not a core option today; never treated as equal.
+        .map => false,
+    };
+}
+
+/// The default baker is built for the build machine, so two instances of one core package whose options differ only in
+/// `target` (with `cpu`) and `optimize` build the same baker.
+fn sameBaker(a: Baker, b: Baker) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    switch (a) {
+        .path => |p| return sameLazyPath(p, b.path),
+        .package => |d| {
+            const x = d.builder;
+            const y = b.package.builder;
+            if (!sameBuilderPath(x, "", y, "")) return false;
+            const ignored = [_][]const u8{ "target", "cpu", "optimize" };
+            var counts: [2]usize = .{ 0, 0 };
+            for ([_]*std.Build{ x, y }, &counts) |builder, *count| {
+                for (builder.user_input_options.keys()) |name| {
+                    for (ignored) |skip| {
+                        if (std.mem.eql(u8, name, skip)) break;
+                    } else count.* += 1;
+                }
+            }
+            if (counts[0] != counts[1]) return false;
+            for (x.user_input_options.keys(), x.user_input_options.values()) |name, value| {
+                for (ignored) |skip| {
+                    if (std.mem.eql(u8, name, skip)) break;
+                } else {
+                    const other = y.user_input_options.get(name) orelse return false;
+                    if (!sameOption(value, other)) return false;
+                }
+            }
+            return true;
+        },
+    }
+}
+
+fn sameBake(a: BakeKey, b: BakeKey) bool {
+    if (!sameLazyPath(a.source, b.source) or !sameBaker(a.baker, b.baker)) return false;
+    if ((a.ui_bake == null) != (b.ui_bake == null)) return false;
+    if (a.ui_bake) |path| if (!sameLazyPath(path, b.ui_bake.?)) return false;
+    if (a.packs.len != b.packs.len) return false;
+    for (a.packs, b.packs) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+pub fn addAssets(b: *std.Build, dep: *std.Build.Dependency, options: AssetsOptions) BakedAssets {
+    const baker: Baker = if (options.baker) |path| .{ .path = path } else .{ .package = dep };
+    return runAssetBake(b, baker, dep.module("gk_anim"), dep.module("gk_loc"), options);
+}
+
+fn runAssetBake(b: *std.Build, baker: Baker, anim: *std.Build.Module, loc: *std.Build.Module, options: AssetsOptions) BakedAssets {
+    const key: BakeKey = .{ .source = options.source, .packs = options.packs, .ui_bake = options.ui_bake, .baker = baker };
+    const imports = std.mem.concat(b.allocator, std.Build.Module.Import, &.{
+        &.{ .{ .name = "gk_anim", .module = anim }, .{ .name = "gk_loc", .module = loc } },
+        options.imports,
+    }) catch @panic("OOM");
+    const cache_name = options.cache_name orelse b.fmt("{x:0>16}", .{sourceIdentity(options.source)});
+    const taken = bakes.getOrPut(b.allocator, b.dupe(cache_name)) catch @panic("OOM");
+    if (taken.found_existing) {
+        const bake = taken.value_ptr.*;
+        if (!sameBake(bake.key, key)) std.debug.panic("addAssets: the cache name '{s}' is already used in this build by a call with different settings (source, packs, ui_bake or baker); pass a distinct `.cache_name` to each call", .{cache_name});
+        for (bake.modules.items) |module| {
+            if (sameImports(module, imports)) return .{ .directory = bake.directory, .zig_module = module };
+        }
+        return .{ .directory = bake.directory, .zig_module = typedIds(b, bake, imports) };
+    }
+    const bake = b.allocator.create(Bake) catch @panic("OOM");
+    taken.value_ptr.* = bake;
+    const run = b.addRunFile(switch (baker) {
+        .path => |path| path,
+        .package => |dep| dep.namedLazyPath("gk-asset-bake"),
+    });
     // Snapshot the sources: Run hashes directory arguments by path, and edits must change it.
     const snapshot = b.addWriteFiles().addCopyDirectory(options.source, "assets", .{});
     run.addDirectoryArg2(snapshot, .{ .make_absolute = true });
-    const output = run.addOutputDirectoryArg2("assets", .{ .make_absolute = true });
+    bake.* = .{ .key = key, .directory = run.addOutputDirectoryArg2("assets", .{ .make_absolute = true }) };
     // The incremental cache outlives any one output directory, so it lives in the build's local cache (honouring
     // `--cache-dir`), not in the step's own directory. It is a pure function of the sources and does not affect what the
     // step produces.
-    const cache_name = options.cache_name orelse b.fmt("{x:0>16}", .{sourceIdentity(options.source)});
-    const taken = cache_names_used.getOrPut(b.allocator, b.dupe(cache_name)) catch @panic("OOM");
-    if (taken.found_existing) std.debug.panic("addAssets: the cache name '{s}' is already used in this build (two roots with the same source, or a repeated `.cache_name`); pass a distinct `.cache_name` to each call", .{cache_name});
     run.addArg("--cache");
     run.addDirectoryArg2(localCacheDir(b, b.fmt("asset-bake/{s}", .{cache_name})), .{ .make_absolute = true });
     if (options.ui_bake) |exe| {
@@ -1078,16 +1203,22 @@ fn runAssetBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modul
         run.addFileArg(exe);
     }
     for (options.packs) |name| run.addArgs(&.{ "--pack", name });
-    return .{
-        .directory = output,
-        .zig_module = b.createModule(.{
-            .root_source_file = output.path(b, "assets.zig"),
-            .imports = std.mem.concat(b.allocator, std.Build.Module.Import, &.{
-                &.{ .{ .name = "gk_anim", .module = anim }, .{ .name = "gk_loc", .module = loc } },
-                options.imports,
-            }) catch @panic("OOM"),
-        }),
-    };
+    return .{ .directory = bake.directory, .zig_module = typedIds(b, bake, imports) };
+}
+
+/// A new typed-id module over `bake`'s outputs, remembered for a later call with the same imports.
+fn typedIds(b: *std.Build, bake: *Bake, imports: []const std.Build.Module.Import) *std.Build.Module {
+    const module = b.createModule(.{ .root_source_file = bake.directory.path(b, "assets.zig"), .imports = imports });
+    bake.modules.append(b.allocator, module) catch @panic("OOM");
+    return module;
+}
+
+fn sameImports(module: *std.Build.Module, imports: []const std.Build.Module.Import) bool {
+    if (module.import_table.count() != imports.len) return false;
+    for (imports) |import| {
+        if (module.import_table.get(import.name) != import.module) return false;
+    }
+    return true;
 }
 
 fn addAssetBake(
@@ -1178,6 +1309,8 @@ fn addAssetBake(
         .imports = imports,
     });
     b.modules.put(b.allocator, "gk_scene_edit_asset_bake", scene_bake_module) catch @panic("OOM");
+    // Always built for the build machine at ReleaseSafe: `addAssets` shares one bake between core instances that differ only in
+    // target, cpu and optimize (`sameBaker`), so this executable and its imports must never depend on those.
     const baker = b.addExecutable(.{
         .name = "gk-asset-bake",
         .root_module = b.createModule(.{
@@ -1257,11 +1390,16 @@ fn addAssetBake(
     // against the packs and the generated module.
     const host_anim = host_gabkit.import_table.get("gk_anim").?;
     const host_loc = host_gabkit.import_table.get("gk_loc").?;
-    const baked = runAssetBake(b, baker, host_anim, host_loc, .{
+    const build_test_options: AssetsOptions = .{
         .source = b.path("tests/fixtures/assets-project"),
         .cache_name = "build-test",
         .packs = &.{ "main", "boot" },
-    });
+    };
+    const baked = runAssetBake(b, .{ .path = baker }, host_anim, host_loc, build_test_options);
+    // A repeated identical call (`addGame`'s `create_game` runs once per profile) shares the bake and the module.
+    const repeated = runAssetBake(b, .{ .path = baker }, host_anim, host_loc, build_test_options);
+    if (repeated.zig_module != baked.zig_module or repeated.directory.generated.index != baked.directory.generated.index)
+        @panic("addAssets: a repeated identical call did not share the bake");
     const build_test = b.createModule(.{
         .root_source_file = b.path("tools/asset-bake/build_test.zig"),
         .target = host,

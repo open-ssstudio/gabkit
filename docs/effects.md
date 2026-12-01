@@ -14,7 +14,8 @@ built with `.effekseer = true`; see [Enabling it](#enabling-it).
 
 The host build option `effekseer` (default `false`) builds the vendored runtime and exposes `host.efk`. A consumer passes it
 as a dependency argument,
-`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize, .effekseer = true })`. In the host package itself:
+`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize, .effekseer = true })`; a game built with
+`host.addGame` sets `.host = .{ .effekseer = true }` for both profiles ([dev-loop.md](dev-loop.md)). In the host package itself:
 
 ```sh
 cd host
