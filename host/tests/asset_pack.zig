@@ -86,6 +86,12 @@ const FakeEngine = struct {
         };
     }
 
+    fn used(f: *const FakeEngine) usize {
+        var n: usize = 0;
+        for (f.states) |state| n += @intFromBool(state != .free);
+        return n;
+    }
+
     fn serving(f: *const FakeEngine, payload: []const u8) bool {
         for (f.states, f.loaded) |state, blob| if (state == .live and std.mem.eql(u8, blob, payload)) return true;
         return false;
@@ -143,7 +149,7 @@ test "a glyph atlas pack opens by locale, hands its payload zero-copy, and refus
     try std.testing.expect(custom.close(&engine));
 }
 
-test "GlyphAtlases keeps one live pack per bundle and closes replaced packs once the engine lets go" {
+test "GlyphAtlases shares a locale pack between bundles and closes it once none uses it and the engine lets go" {
     if (builtin.abi.isAndroid()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -157,35 +163,59 @@ test "GlyphAtlases keeps one live pack per bundle and closes replaced packs once
     try host.assets.init(root);
     defer host.assets.deinit();
 
+    // The engine first, so the deferred deinit of the atlases runs before it.
     var engine: FakeEngine = .{};
     var atlases: host.asset_pack.GlyphAtlases = .{ .allocator = a };
-    defer atlases.deinit();
+    defer atlases.deinit(&engine);
     try std.testing.expect((try atlases.switchTo(&engine, menu, "en")).status == .loaded);
     try std.testing.expect((try atlases.switchTo(&engine, hud, "en")).status == .loaded);
     try std.testing.expect(engine.serving("GKGA-0-en") and engine.serving("GKGA-1-en"));
-    try std.testing.expectEqual(@as(usize, 2), atlases.openCount());
+    // Both bundles' atlases come from one open pack.
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
+    // The atlas a bundle already has: nothing changes.
+    try std.testing.expect((try atlases.switchTo(&engine, menu, "en")).status == .loaded);
+    try std.testing.expectEqual(@as(usize, 2), engine.used());
+    try std.testing.expect(engine.serving("GKGA-0-en"));
 
-    // Switching the menu to ja: the en pack stays open until a take retires its set.
+    // The menu switches to ja: the en pack stays, the hud still uses it.
     try std.testing.expect((try atlases.switchTo(&engine, menu, "ja")).status == .loaded);
     try std.testing.expect(engine.serving("GKGA-0-ja") and !engine.serving("GKGA-0-en") and engine.serving("GKGA-1-en"));
-    atlases.collect(&engine);
-    try std.testing.expectEqual(@as(usize, 3), atlases.openCount());
+    try std.testing.expectEqual(@as(usize, 2), atlases.openCount());
     engine.takeUploads();
     atlases.collect(&engine);
     try std.testing.expectEqual(@as(usize, 2), atlases.openCount());
+    // The hud follows: the en pack retires once, and closes only after a take retires its last atlas.
+    try std.testing.expect((try atlases.switchTo(&engine, hud, "ja")).status == .loaded);
+    try std.testing.expect(engine.serving("GKGA-1-ja") and !engine.serving("GKGA-1-en"));
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 2), atlases.openCount());
+    engine.takeUploads();
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
 
-    // All or nothing: a missing pack or a stale atlas leaves the live one in place.
+    // All or nothing: a missing pack or a stale atlas leaves the live ones in place, and opens nothing.
     try std.testing.expectError(error.NotFound, atlases.switchTo(&engine, menu, "vi"));
     engine.stale = true;
-    try std.testing.expect((try atlases.switchTo(&engine, hud, "ja")).status == .stale_raster);
+    try std.testing.expect((try atlases.switchTo(&engine, hud, "en")).status == .stale_raster);
     engine.stale = false;
-    try std.testing.expect(engine.serving("GKGA-0-ja") and engine.serving("GKGA-1-en"));
-    try std.testing.expectEqual(@as(usize, 2), atlases.openCount());
+    try std.testing.expect(engine.serving("GKGA-0-ja") and engine.serving("GKGA-1-ja"));
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
 
-    try std.testing.expect(try atlases.unload(&engine, hud));
-    try std.testing.expect(!try atlases.unload(&engine, hud));
-    try std.testing.expect(try atlases.unload(&engine, menu));
+    try std.testing.expect(atlases.unload(&engine, hud));
+    try std.testing.expect(!atlases.unload(&engine, hud));
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
+    try std.testing.expect(atlases.unload(&engine, menu));
+    atlases.collect(&engine);
+    try std.testing.expectEqual(@as(usize, 1), atlases.openCount());
     engine.takeUploads();
     atlases.collect(&engine);
     try std.testing.expectEqual(@as(usize, 0), atlases.openCount());
+
+    // deinit unloads what it loaded and frees its packs, borrowed or not (the engine takes no uploads after it).
+    var other: host.asset_pack.GlyphAtlases = .{ .allocator = a };
+    _ = try other.switchTo(&engine, menu, "en");
+    try std.testing.expect(engine.serving("GKGA-0-en"));
+    other.deinit(&engine);
+    try std.testing.expect(!engine.serving("GKGA-0-en"));
 }

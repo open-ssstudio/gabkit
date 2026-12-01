@@ -97,15 +97,20 @@ pub const GlyphAtlas = struct {
 /// verifies it and finds the atlas of UI bundle `ui` for `code` (`glyphAtlasId`). A missing pack is `error.NotFound`:
 /// the locale simply rasterizes at runtime. A pattern without exactly one `{locale}` is `error.BadPackPattern`.
 pub fn openGlyphAtlas(allocator: std.mem.Allocator, pack: []const u8, ui: Id, code: []const u8) GlyphError!GlyphAtlas {
-    const at = std.mem.indexOf(u8, pack, "{locale}") orelse return error.BadPackPattern;
-    const rest = pack[at + "{locale}".len ..];
-    if (std.mem.indexOf(u8, rest, "{locale}") != null) return error.BadPackPattern;
-    const name = try std.fmt.allocPrint(allocator, "{s}{s}{s}.gkpack", .{ pack[0..at], code, rest });
+    const name = try glyphPackName(allocator, pack, code);
     defer allocator.free(name);
     var opened = try Pack.open(allocator, name);
     errdefer opened.close();
     try opened.verify();
     return .{ .pack = opened, .bytes = try opened.payload(gk_assets.glyphAtlasId(ui, code), .glyph_atlas) };
+}
+
+/// The file name of locale `code`'s glyph pack under pattern `pack`; the caller frees it.
+pub fn glyphPackName(allocator: std.mem.Allocator, pack: []const u8, code: []const u8) GlyphError![]u8 {
+    const at = std.mem.indexOf(u8, pack, "{locale}") orelse return error.BadPackPattern;
+    const rest = pack[at + "{locale}".len ..];
+    if (std.mem.indexOf(u8, rest, "{locale}") != null) return error.BadPackPattern;
+    return std.fmt.allocPrint(allocator, "{s}{s}{s}.gkpack", .{ pack[0..at], code, rest });
 }
 
 fn GlyphLoad(comptime EnginePtr: type) type {
@@ -122,78 +127,122 @@ pub fn loadGlyphAtlas(allocator: std.mem.Allocator, engine: anytype, pack: []con
     return .{ .atlas = atlas, .load = try engine.loadGlyphAtlas(atlas.bytes) };
 }
 
-/// The glyph atlas packs a text engine borrows: one live atlas per UI bundle, and the packs of replaced atlases until
-/// the engine stops borrowing them. Switching a bundle's locale and the per-frame `collect` allocate nothing past the
-/// pack itself and the lists' growth.
+/// The glyph atlas packs a text engine borrows: one live atlas per UI bundle, each pack opened once and shared by every
+/// bundle whose atlas it holds (the default `glyphs-{locale}` holds every bundle's atlas of a locale), and packs no
+/// bundle uses any more until the engine stops borrowing them. Switching a bundle's locale and the per-frame `collect`
+/// allocate nothing past a newly opened pack and the lists' growth.
 pub const GlyphAtlases = struct {
     allocator: std.mem.Allocator,
     /// `.glyphs.pack` of the UI folders (`default_glyph_pack` unless the import settings changed it).
     pack: []const u8 = default_glyph_pack,
+    /// Every open pack. One with no users is retiring: `collect` closes it once the engine borrows none of its atlases.
+    packs: std.ArrayList(*Shared) = .empty,
     live: std.ArrayList(Live) = .empty,
-    retiring: std.ArrayList(GlyphAtlas) = .empty,
 
-    const Live = struct { ui: Id, atlas: GlyphAtlas };
+    const Shared = struct { name: []u8, pack: Pack, users: u32 = 0 };
+    const Live = struct { ui: Id, shared: *Shared, bytes: []const u8 };
 
-    /// Load locale `code`'s atlas of bundle `ui` beside the others, then unload the bundle's previous atlas, whose
-    /// pack retires (`collect`). Call it before switching the UI to the locale, so the relayout hits baked glyphs.
-    /// All or nothing: a missing pack is an error and a load status other than `.loaded` is returned as is; either
-    /// way the previous atlas stays live and the new pack is closed.
+    /// Load locale `code`'s atlas of bundle `ui` beside the others, then unload the bundle's previous atlas; a pack no
+    /// bundle uses any more retires (`collect`). Call it before switching the UI to the locale, so the relayout hits
+    /// baked glyphs. All or nothing: a missing pack is an error and a load status other than `.loaded` is returned
+    /// as is; either way the previous atlas stays live and a pack opened for the call is closed. Switching a bundle to
+    /// the atlas it already has changes nothing and returns `.loaded` with zero counts.
     pub fn switchTo(atlases: *GlyphAtlases, engine: anytype, ui: Id, code: []const u8) !GlyphLoad(@TypeOf(engine)) {
-        try atlases.live.ensureUnusedCapacity(atlases.allocator, 1);
-        try atlases.retiring.ensureUnusedCapacity(atlases.allocator, 1);
-        var got = try loadGlyphAtlas(atlases.allocator, engine, atlases.pack, ui, code);
-        if (got.load.status != .loaded) {
-            // An atlas that did not load is not borrowed.
-            const closed = got.atlas.close(engine);
-            std.debug.assert(closed);
-            return got.load;
-        }
-        for (atlases.live.items) |*entry| {
-            if (entry.ui != ui) continue;
-            _ = engine.unloadGlyphAtlas(entry.atlas.bytes);
-            atlases.retiring.appendAssumeCapacity(entry.atlas);
-            entry.atlas = got.atlas;
-            return got.load;
-        }
-        atlases.live.appendAssumeCapacity(.{ .ui = ui, .atlas = got.atlas });
-        return got.load;
+        const a = atlases.allocator;
+        try atlases.live.ensureUnusedCapacity(a, 1);
+        try atlases.packs.ensureUnusedCapacity(a, 1);
+        const name = try glyphPackName(a, atlases.pack, code);
+        const found = atlases.find(name);
+        if (found != null) a.free(name);
+        // A pack opened here takes the name; it is closed again unless the atlas loads (nothing borrows it before).
+        const shared = found orelse try atlases.openShared(name);
+        var keep = found != null;
+        defer if (!keep) atlases.destroy(shared);
+        const bytes = try shared.pack.payload(gk_assets.glyphAtlasId(ui, code), .glyph_atlas);
+        const current = for (atlases.live.items, 0..) |entry, i| {
+            if (entry.ui == ui) break i;
+        } else null;
+        if (current) |i| if (atlases.live.items[i].bytes.ptr == bytes.ptr) return .{ .status = .loaded };
+        const load = try engine.loadGlyphAtlas(bytes);
+        if (load.status != .loaded) return load;
+        keep = true;
+        if (found == null) atlases.packs.appendAssumeCapacity(shared);
+        shared.users += 1;
+        const entry: Live = .{ .ui = ui, .shared = shared, .bytes = bytes };
+        if (current) |i| {
+            release(engine, atlases.live.items[i]);
+            atlases.live.items[i] = entry;
+        } else atlases.live.appendAssumeCapacity(entry);
+        return load;
     }
 
-    /// Unload bundle `ui`'s atlas; its pack retires. Returns false when the bundle has none.
-    pub fn unload(atlases: *GlyphAtlases, engine: anytype, ui: Id) !bool {
+    /// Unload bundle `ui`'s atlas; a pack no bundle uses any more retires. Returns false when the bundle has none.
+    pub fn unload(atlases: *GlyphAtlases, engine: anytype, ui: Id) bool {
         for (atlases.live.items, 0..) |entry, i| {
             if (entry.ui != ui) continue;
-            try atlases.retiring.ensureUnusedCapacity(atlases.allocator, 1);
-            _ = engine.unloadGlyphAtlas(entry.atlas.bytes);
-            atlases.retiring.appendAssumeCapacity(atlases.live.swapRemove(i).atlas);
+            release(engine, entry);
+            _ = atlases.live.swapRemove(i);
             return true;
         }
         return false;
     }
 
-    /// Close every retiring pack the engine no longer borrows. Call after each `takeUploads`.
+    /// Close every pack no bundle uses whose atlases the engine no longer borrows. Call after each `takeUploads`.
     pub fn collect(atlases: *GlyphAtlases, engine: anytype) void {
         var i: usize = 0;
-        while (i < atlases.retiring.items.len) {
-            if (atlases.retiring.items[i].close(engine)) {
-                _ = atlases.retiring.swapRemove(i);
+        while (i < atlases.packs.items.len) {
+            const shared = atlases.packs.items[i];
+            if (shared.users == 0 and !engine.glyphAtlasBorrows(shared.pack.bytes)) {
+                atlases.destroy(shared);
+                _ = atlases.packs.swapRemove(i);
             } else i += 1;
         }
     }
 
-    /// The number of packs still open: live and retiring.
+    /// The number of packs open: used and retiring.
     pub fn openCount(atlases: *const GlyphAtlases) usize {
-        return atlases.live.items.len + atlases.retiring.items.len;
+        return atlases.packs.items.len;
     }
 
-    /// Free every pack. The engine must no longer borrow any: call it after the engine's `deinit` (which drops every
-    /// set at once), or after `unload` of each bundle and `collect` left nothing retiring.
-    pub fn deinit(atlases: *GlyphAtlases) void {
-        for (atlases.live.items) |*entry| entry.atlas.pack.close();
-        for (atlases.retiring.items) |*atlas| atlas.pack.close();
+    /// Unload every atlas this loaded from `engine` and free every pack. Call it before the engine's `deinit` (declare
+    /// the engine first, so `defer` runs this first); the engine must not `takeUploads` afterwards, since a retiring
+    /// atlas's pages would read freed bytes.
+    pub fn deinit(atlases: *GlyphAtlases, engine: anytype) void {
+        for (atlases.live.items) |entry| _ = engine.unloadGlyphAtlas(entry.bytes);
+        for (atlases.packs.items) |shared| atlases.destroy(shared);
         atlases.live.deinit(atlases.allocator);
-        atlases.retiring.deinit(atlases.allocator);
+        atlases.packs.deinit(atlases.allocator);
         atlases.* = undefined;
+    }
+
+    fn release(engine: anytype, entry: Live) void {
+        _ = engine.unloadGlyphAtlas(entry.bytes);
+        std.debug.assert(entry.shared.users > 0);
+        entry.shared.users -= 1;
+    }
+
+    fn find(atlases: *const GlyphAtlases, name: []const u8) ?*Shared {
+        for (atlases.packs.items) |shared| if (std.mem.eql(u8, shared.name, name)) return shared;
+        return null;
+    }
+
+    /// Opens and verifies pack `name`, which the result owns from then on (freed on error too).
+    fn openShared(atlases: *GlyphAtlases, name: []u8) !*Shared {
+        const a = atlases.allocator;
+        errdefer a.free(name);
+        const shared = try a.create(Shared);
+        errdefer a.destroy(shared);
+        var pack = try Pack.open(a, name);
+        errdefer pack.close();
+        try pack.verify();
+        shared.* = .{ .name = name, .pack = pack };
+        return shared;
+    }
+
+    fn destroy(atlases: *GlyphAtlases, shared: *Shared) void {
+        shared.pack.close();
+        atlases.allocator.free(shared.name);
+        atlases.allocator.destroy(shared);
     }
 };
 
