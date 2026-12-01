@@ -11,8 +11,8 @@ real games are in [pitfalls.md](pitfalls.md).
 |---|---|---|---|
 | 1 | **World types are plain data**: no pointers, slices or allocators; a default on every field | Snapshot, restore, rewind, the hash and migration walk the bytes; a pointer cannot be saved or compared, and `.{}` must be a valid empty World | `world.md` "A World"; `gk_foundation.plain.walk` (`src/foundation/plain.zig`) rejects them at comptime |
 | 2 | **Refer by id, never by pointer**: rows by table `Id`, config (stages, items) by its id, looked up when needed | A pointer into the World or into config dangles after a restore and is not plain data; a stale `Id` returns null instead | `world.md` "Table" (`get(id) ?Row`, generations) |
-| 3 | **Randomness is `gabkit.Rng` seeded by the engine**: `ctx.rng(.name)` in `start`, stored in the World. Never `std.Random`, OS entropy or the time | Draw order is part of the replay and server-verification contract; a seed from `--gk-seed` or the script makes scripts, shots and bug reports repeat | `architecture.md` §4; GabKit `AGENTS.md` "Rules"; `engine.md` "The game module" (seed rules) |
-| 4 | **Rules use `ctx.dt`; presentation uses `ctx.frame_dt` / `Frame.dt`.** Never `SDL_GetTicksNS` or a wall clock in logic | `dt` is the fixed step, so replays and rewinds stay deterministic; `frame_dt` respects pause, fixed step and suspend, an SDL clock does not | `engine.md` "Frame" (`f.dt`); `world.md` "Headless App" (`Ctx`); `architecture.md` §4 |
+| 3 | **Replay games: randomness is `gabkit.Rng` seeded by the engine**: `ctx.rng(.name)` in `start`, stored in the World. Never `std.Random`, OS entropy or the time | Draw order is part of the replay and server-verification contract; a seed from `--gk-seed` or the script makes scripts, shots and bug reports repeat | `architecture.md` §4; GabKit `AGENTS.md` "Rules"; `engine.md` "The game module" (seed rules) |
+| 4 | **Replay games: rules use `ctx.dt`; presentation uses `ctx.frame_dt` / `Frame.dt`.** Never `SDL_GetTicksNS` or a wall clock in logic | `dt` is the fixed step, so replays and rewinds stay deterministic; `frame_dt` respects pause, fixed step and suspend, an SDL clock does not | `engine.md` "Frame" (`f.dt`); `world.md` "Headless App" (`Ctx`); `architecture.md` §4 |
 | 5 | **Meta code that needs real time takes `now` as an argument** from the client | The sim never reads a clock, the filesystem or an `Io`, so headless tests and the server can run it | `architecture.md` §4 and §5 |
 | 6 | **Zero allocations per tick and per frame** once warm: allocate at load or on a state change, reserve capacity then, use fixed lists for per-tick events | Allocation in a frame is a stall on a phone and hides growth bugs; the profiler flags it (`alloc_violation`) | GabKit `AGENTS.md` "Rules"; `host.md` "Frame profiler" (Memory); `engine.md` "Default plugins" (`allocs == 0`) |
 | 7 | **Prove zero allocation**: a script budget `.metric = "allocs", .op = .eq, .value = 0`, a `--check` run (as `cd host && zig build horde -- --check` does), or a rules test on a failing allocator | A claim without a counter is a guess; exceptions (third-party code, zero that costs a lot of CPU) are listed with their reason | GabKit `AGENTS.md` "Rules"; `host.md` "Frame profiler" (budgets) |
@@ -46,6 +46,12 @@ client  ->  sessions  ->  meta  ->  logic  ->  GabKit core (gabkit)
   `gk_host` (even for `host.scene3d`), it is not a rules module.
 
 ## Determinism details
+
+Rules 3 and 4 and this section bind a *replay game*: one that replays, rewinds, verifies results on a server or keeps
+golden runs. A game that does none of these may use any random generator and run rules on frame time; what it gives up
+is `--gk-record` replays, rewind, deterministic script and shot goldens, and server verification. Live restart and
+snapshots still work, because they copy state rather than recompute it. Decide once per game and write it in the game's
+technical doc.
 
 - Derive independent streams by name (`ctx.rng(.loot)`, `ctx.rng(.combat)`) or with `rng.fork()`. A loaded save or
   replay keeps its stored RNG state.

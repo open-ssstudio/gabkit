@@ -128,7 +128,11 @@ generated bindings with it, so a host references one project.
 
 ## 4. Determinism
 
-Battle results are verified by the server and replayed by clients. GabKit therefore guarantees:
+A game that verifies results on a server, replays, rewinds or keeps golden runs (a *replay game*) needs the sim to be
+deterministic. GabKit's own modules therefore guarantee the points below, and a replay game keeps its own rules to them.
+A game that needs none of this is not bound by them and pays nothing for them (GKIT-D85): `ctx.rng` and the snapshot and
+hash tools cost nothing unless the game uses them, and live restart copies state rather than
+recomputing it. GabKit guarantees:
 
 - **The sim never reads a wall clock, the filesystem, or unordered iteration.** Time is `step(ticks)`. Iteration
   over hash maps uses insertion-ordered maps (`std.ArrayHashMap`) or sorted keys.
