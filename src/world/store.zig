@@ -112,7 +112,11 @@ pub fn Store(comptime T: type, comptime cap: Cap, comptime layout: Layout) type 
         }
 
         pub inline fn col(self: anytype, comptime name: []const u8, n: usize) SliceOf(@TypeOf(self), @FieldType(T, name)) {
-            if (layout != .columns) @compileError("col() needs the column layout; use rows(), rowsOf() or get()");
+            if (layout != .columns) {
+                if (@typeInfo(T) != .@"struct" or @typeInfo(T).@"struct".layout == .@"packed")
+                    @compileError("col() needs struct rows in the column layout; this row is a union or packed struct: use rows(), items() or get()");
+                @compileError("col() needs the column layout; use rows(), rowsOf() or get()");
+            }
             return @field(self.data, name)[0..n];
         }
 

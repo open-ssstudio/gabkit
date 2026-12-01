@@ -398,21 +398,70 @@ test "list: a packed row gains a field, widens one, or drops one" {
     try testing.expectEqual(gk_world.hash(&a), gk_world.hash(&back));
 }
 
-test "list: world signature names union and packed rows, and a bad row signature is BadImage" {
+test "list: world signature names union and packed rows" {
     const sig = comptime gk_world.registry.signature(WorldOf(List(FxV1, 4)));
     try testing.expect(std.mem.indexOf(u8, sig, "list" ++ comptime gk_world.registry.signature(FxV1)) != null);
     const sigp = comptime gk_world.registry.signature(WorldOf(List(CellV1, 4)));
     try testing.expect(std.mem.indexOf(u8, sigp, "list{a:u4;b:u12;flag:bool}") != null);
 }
 
-test "list: paths read union rows" {
+test "list: paths work over union rows: get, set, check, list, find, spawn, despawn" {
     // Paths over packed rows wait for the packed-struct path fix (GKIT-47).
     const PW = struct { fx: List(Fx, 4) = .{} };
+    const path = gk_world.path;
     var w: PW = .{};
     _ = try w.fx.push(.{ .dmg = 3 });
-    var buf: [256]u8 = undefined;
+    _ = try w.fx.push(.{ .burn = .{ .ticks = 2 } });
+    var buf: [512]u8 = undefined;
+    var d: path.Diag = .{};
     var out: std.Io.Writer = .fixed(&buf);
-    var d: gk_world.path.Diag = .{};
-    try gk_world.path.get(&w, "fx#0", &out, &d);
+    try path.get(&w, "fx#0", &out, &d);
     try testing.expect(out.buffered().len > 0);
+    out = .fixed(&buf);
+    try path.get(&w, "fx#0.dmg", &out, &d);
+    try testing.expectEqualStrings("3", out.buffered());
+
+    try path.set(&w, "fx#0.dmg", "7", &d);
+    try testing.expectEqual(@as(i32, 7), w.fx.read(0).?.dmg);
+    try testing.expect(try path.check(&w, "fx#0.dmg", .eq, .{ .int = 7 }, &d));
+    try testing.expect(!try path.check(&w, "fx#1.burn.ticks", .eq, .{ .int = 3 }, &d));
+
+    var entries: [8]path.Entry = undefined;
+    const listing = try path.list(&w, "fx", 0, &entries, &d);
+    try testing.expectEqual(@as(u32, 2), listing.total);
+    try testing.expectEqual(@as(u32, 1), (try path.list(&w, "", 0, &entries, &d)).total);
+
+    out = .fixed(&buf);
+    try path.find(&w, "fx", "dmg == 7", &out, &d);
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "fx#0") != null);
+
+    // spawn starts from the first variant.
+    out = .fixed(&buf);
+    try path.spawnValue(&w, "fx", null, &out, &d);
+    try testing.expectEqual(@as(u32, 3), w.fx.len());
+    try testing.expect(w.fx.read(2).? == .none);
+
+    try path.despawn(&w, "fx#0", &d);
+    try testing.expectEqual(@as(u32, 2), w.fx.len());
+}
+
+test "list: signatures with a damaged list row are BadImage" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const Parser = gk_world.schema.Parser;
+    const good = "listunion(enum(u8){a=0,b=1}){a:void;b:u8}";
+    _ = try Parser.parse(arena.allocator(), good);
+    _ = try Parser.parse(arena.allocator(), "list{a:u8}");
+    for ([_][]const u8{
+        "listunion{a:u8}", // no tag
+        "listunion(enum(u8){a=0}){a:void", // unclosed
+        "listunion(u8){a:u8}", // tag is not an enum
+        "list?u8", // a row is a struct or union
+        "list[2]u8",
+        "listu8",
+        "list",
+        "tableunion(enum(u8){a=0}){a:void}", // a table row is a struct
+        "table?u8",
+        "listunion(enum(u8){a=0}){b:void}", // a variant with no tag value
+    }) |bad| try testing.expectError(error.BadImage, Parser.parse(arena.allocator(), bad));
 }

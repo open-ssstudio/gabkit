@@ -1076,3 +1076,45 @@ test "a build without development control refuses snapshot load and allows save"
     try std.testing.expect(@import("world_agent.zig").snapshotOpAllowed(false, "save"));
     try std.testing.expect(!@import("world_agent.zig").snapshotOpAllowed(false, "load"));
 }
+
+const FxRow = union(enum) { none, dmg: i32, burn: struct { ticks: u8 = 0 } };
+
+const UnionGame = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rng: engine.Rng = .{ .s = @splat(1) },
+        fx: @import("gk_world").List(FxRow, 8) = .{},
+        steps: u32 = 0,
+    };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        world.steps += 1;
+    }
+};
+
+test "engine world actions: a World with union List rows compiles every action, the register path and the panel source" {
+    const L = Loop(UnionGame);
+    // Referencing `init` instantiates `world_agent.register` and the whole action table for this World.
+    _ = &L.init;
+    var h = try engine.headless(UnionGame, testing.allocator, .{});
+    defer h.deinit();
+    const loop = h.loop;
+    _ = @import("../devtools/world_source.zig").of(UnionGame.World, loop.core.world);
+    _ = try loop.core.world.fx.push(.{ .dmg = 3 });
+    var buf: [1024]u8 = undefined;
+    inline for (.{
+        .{ "get", "{\"path\":\"fx#0.dmg\"}", "\"value\":3" },
+        .{ "set", "{\"path\":\"fx#0.dmg\",\"value\":5}", "\"ok\":true" },
+        .{ "find", "{\"table\":\"fx\",\"where\":\"dmg == 5\"}", "fx#0" },
+        .{ "list", "{\"path\":\"fx\"}", "#0" },
+        .{ "count", "{\"path\":\"fx\"}", "\"ok\":true" },
+        .{ "spawn", "{\"table\":\"fx\",\"row\":{}}", "\"ok\":true" },
+        .{ "despawn", "{\"path\":\"fx#1\"}", "\"ok\":true" },
+        .{ "hash", "{}", "\"hash\"" },
+    }) |c| {
+        const reply = try act(c[0], loop, c[1], &buf);
+        try testing.expect(std.mem.indexOf(u8, reply, c[2]) != null);
+    }
+    try testing.expectEqual(@as(i32, 5), loop.core.world.fx.read(0).?.dmg);
+    try testing.expectEqual(@as(u32, 1), loop.core.world.fx.len());
+}

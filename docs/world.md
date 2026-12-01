@@ -77,8 +77,12 @@ pushed after the iterator began, so no row is skipped or visited twice.
 - **Order-preserving removal.** `orderedRemove(i)` shifts the later rows down one place (one memmove, O(n)); the rows
   stay in push order. `retain(ctx, comptime keep)` calls `keep(ctx, row)` once per row, front to back, and compacts the
   rows it keeps in place in one pass (no allocation, order preserved); it returns the number removed. `row` is the
-  mutable row of `rows()`, so `keep` may update a row it keeps; it must not push or remove. Pass `{}` as `ctx` when
-  unused. Both work in either layout.
+  mutable row of `rows()`, so `keep` may update a row it keeps. Contract: `row` is valid only during the call, so `keep`
+  must not keep it, and must not read or keep pointers to other rows of this list (rows move during the pass); it must
+  not push or remove; it returns `bool` and cannot fail. Pass `{}` as `ctx` when unused. Both work in either layout.
+  **Neither may run while a `rows()` / `rowsOf()` iterator is walking**: the rows shift under the iterator and it skips
+  one (Debug builds assert at the next `next()`; Release builds do not check). To drop rows during a walk use `retain`
+  instead of a loop, or `it.removeCurrent()` when the order does not matter.
 - **Slice view (rows layout).** `items()` is the live rows as `[]const T` and `mut()` as `[]T`: `for (list.mut()) |*e|
   e.hp -= 1`. It is the fast path for a loop over whole rows (a pointer to each row, no per-field pointers). Using it
   with the columns layout is a compile error (`col()` is the columns-layout view, and is a compile error in the rows
@@ -91,8 +95,11 @@ pushed after the iterator began, so no row is skipped or visited twice.
   `orderedRemove`, `items()` and `mut()` work as for struct rows. The image signature is `list` plus the union or struct
   signature. Snapshot and migration follow the rules of a union or packed struct as a field (below): a union that gains
   a variant restores by variant name, and an image variant the World lacks fails with `UnknownVariant`; a packed struct
-  matches fields by name, adds and drops them, and converts widths. World paths (`path.zig`) over such rows follow
-  their own support for packed structs.
+  matches fields by name, adds and drops them, and converts widths. In a restore that resets a field whose image does
+  not convert (`on_field_error = .default`), an unknown union variant in a List row resets the whole List field, not
+  just that row. Paths over union rows: `get`, `set` (fields of the active variant, `fx#0.dmg`), `check`, `list`, `find`
+  and `despawn` work; `spawn` always starts from the first variant, and choosing a variant through the spawn JSON is
+  unsupported. Packed rows follow the packed-struct support of paths.
 
 ## Capacity
 

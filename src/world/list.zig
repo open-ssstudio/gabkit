@@ -16,6 +16,10 @@ const table = @import("table.zig");
 
 const Cap = store_mod.Cap;
 
+/// Debug builds only: `orderedRemove` and `retain` count themselves so an iterator can assert it was not walking
+/// while they ran. Release builds carry no field and no check.
+const guard = builtin.mode == .debug;
+
 pub const Options = table.Options;
 pub const Stats = table.Stats;
 
@@ -54,6 +58,7 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
         store: St = .{},
         n: u32 = 0,
         warned: bool = false,
+        order_edits: if (guard) u32 else void = if (guard) 0 else {},
 
         pub inline fn capacity(self: *const Self) u32 {
             return self.store.capacity();
@@ -109,18 +114,25 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
 
         /// Remove row `i` and move every later row down one place, so the rows stay in push order. Costs a memmove of
         /// the rows after `i`; prefer `swapRemove` when the order does not matter. A loop that removes the row it is on
-        /// must not advance its index.
+        /// must not advance its index. **Do not call it while a `rows()` / `rowsOf()` iterator is walking**: the rows
+        /// shift under the iterator and one is skipped (Debug builds panic at the next `next()`). To drop rows during a
+        /// walk use `retain`, or `removeCurrent` when the order does not matter.
         pub fn orderedRemove(self: *Self, i: u32) void {
             std.debug.assert(i < self.n);
+            if (comptime guard) self.order_edits +%= 1;
             if (i + 1 != self.n) self.store.shiftDown(i, self.n);
             self.n -= 1;
         }
 
         /// Keep the rows for which `keep(ctx, row)` returns true, in one compaction pass that preserves their order
         /// and allocates nothing; returns how many rows were removed. `row` is the iterator's mutable row (`*T` for a
-        /// packed struct or union), so `keep` may update a row it keeps. `keep` must not push to or remove from this
-        /// list. `ctx` is passed through (`{}` when unused).
+        /// packed struct or union), so `keep` may update a row it keeps. `ctx` is passed through (`{}` when unused).
+        ///
+        /// Contract for `keep`: `row` is valid only during that call, so `keep` must not keep it, and must not read or
+        /// keep pointers to other rows of this list (rows move while the pass runs). It must not push to or remove from
+        /// this list. It returns `bool` and cannot fail. Do not call `retain` while a `rows()` iterator is walking.
         pub fn retain(self: *Self, ctx: anytype, comptime keep: anytype) u32 {
+            if (comptime guard) self.order_edits +%= 1;
             var w: u32 = 0;
             var i: u32 = 0;
             const n = self.n;
@@ -180,9 +192,11 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
                 t: if (mutable) *Self else *const Self,
                 i: u32 = 0,
                 end: u32,
+                edits: if (guard) u32 else void = if (guard) 0 else {},
 
                 /// Rows in index order up to the length at creation; pushes made since are skipped.
                 pub inline fn next(it: *It) ?It.Row {
+                    if (comptime guard) std.debug.assert(it.edits == it.t.order_edits); // orderedRemove or retain during the walk
                     if (it.i >= it.end or it.i >= it.t.n) return null;
                     const r = it.t.rowAt(names, it.i);
                     it.i += 1;
@@ -213,11 +227,11 @@ pub fn ListOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Optio
         }
 
         pub fn rows(self: anytype) Iterator(all_names, !store_mod.constOf(@TypeOf(self))) {
-            return .{ .t = self, .end = self.n };
+            return .{ .t = self, .end = self.n, .edits = if (guard) self.order_edits else {} };
         }
 
         pub fn rowsOf(self: anytype, comptime pick: anytype) if (whole) @compileError("rowsOf() needs plain struct rows; use rows() or items()") else Iterator(store_mod.pickNames(T, pick), !store_mod.constOf(@TypeOf(self))) {
-            return .{ .t = self, .end = self.n };
+            return .{ .t = self, .end = self.n, .edits = if (guard) self.order_edits else {} };
         }
 
         /// Bytes a runtime list of capacity `n` is charged: what it allocates, and at least one byte a slot, so the
