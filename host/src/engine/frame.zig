@@ -147,8 +147,17 @@ pub const Frame = struct {
     /// The glyph atlas the UI screens share; the ui plugin sets it.
     text: ?gpu.Text = null,
     composed: []gpu.Layer = &.{},
+    /// Set by `skipPresent`; every frame starts with it off.
+    skip_present: bool = false,
 
     pub const Worlds = List(gpu.World);
+
+    /// This frame runs no `present` hook: the render plugin acquires and presents nothing, so the frame does not wait
+    /// for vsync and the window keeps its previous picture. A `shot` step on such a frame fails like one on a frame the
+    /// game did not capture. For benchmarks that time simulation and draw work without the present; call it from `draw`.
+    pub fn skipPresent(f: *Frame) void {
+        f.skip_present = true;
+    }
 
     /// Draws under the UI.
     pub fn world(f: *Frame, item: gpu.World) error{CapacityExceeded}!void {

@@ -289,6 +289,7 @@ const Drawing = struct {
     var fail_draw = false;
     var fail_tick = false;
     var layered = false;
+    var skip = false;
     var game_frame_dt: f32 = -1;
     var tick_frame_dt: f32 = -1;
 
@@ -317,6 +318,7 @@ const Drawing = struct {
             try f.screens.push(.{ .commands = &.{quad}, .paint_table = &paints, .textures = &textures });
             try f.over(.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .tint = .{ .r = 5, .g = 5, .b = 5, .a = 255 } } });
         }
+        if (skip) f.skipPresent();
         if (fail_draw) return error.DrawBoom;
     }
 };
@@ -329,7 +331,22 @@ fn drawingLoop() !*Loop(Drawing) {
     Drawing.fail_draw = false;
     Drawing.fail_tick = false;
     Drawing.layered = false;
+    Drawing.skip = false;
     return loop;
+}
+
+test "engine frame: a frame that skips present runs no present hook, and the next frame presents again" {
+    const loop = try drawingLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    const spy = loop.core.context().get(Spy).?;
+    Drawing.skip = true;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expectEqual(@as(u32, 1), Drawing.draws);
+    try testing.expectEqual(@as(u32, 0), spy.presents);
+    Drawing.skip = false;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expectEqual(@as(u32, 1), spy.presents);
 }
 
 test "engine headless: a replaced render still gets the frame, and the profiler overlay fits" {

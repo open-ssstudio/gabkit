@@ -93,7 +93,7 @@ the App owns and is freed after the plugin's `deinit`. Without a `State`, hooks 
 | `tick` | `(*State, *Ctx) !void` | Every fixed tick |
 | `frame` | `(*State, *Ctx) !void` | Every frame, before drawing |
 | `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw` |
-| `present` | `(*State, *Frame) !void` | After the game's `draw` |
+| `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks) |
 | `event` | `(*State, *Ctx, Event) !void` | Every host event |
 | `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for every plugin whose `start` passed or that has none (so a plugin with only a `deinit` is torn down); after a failed launch, for the plugins that had started |
 

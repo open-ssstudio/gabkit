@@ -262,11 +262,11 @@ pub fn Loop(comptime Game: type) type {
                 if (r) |_| {} else |_| f.rewind(mark);
                 try app.check(.draw, "game", r);
             }
-            for (app.plugins()) |*entry| {
+            if (!f.skip_present) for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
                 if (failedHere(app, .present, entry.id)) continue;
                 try app.checkAs(.present, entry.name, entry.id, hook(&f, entry.state));
-            }
+            };
         }
 
         fn deliver(self: *Self, ev: Event) !void {
