@@ -2,6 +2,7 @@
 const std = @import("std");
 const app = @import("../app.zig");
 const profiler = @import("../profiler.zig");
+const media = @import("media.zig");
 const gk_world = @import("gk_world");
 const world_path = gk_world.path;
 const Zoir = std.zig.Zoir;
@@ -112,6 +113,16 @@ pub const Expect = union(enum) {
     query: []const u8,
 };
 
+/// Start writing every drawn frame as `DIR/frame_000000.png`, ... and the mixer's output as `DIR/audio.wav` (docs/host.md
+/// "Capture video and audio"). `dir` is relative to `--gk-out` like a `shot` path.
+pub const MediaStart = struct {
+    dir: []const u8,
+    /// An image for every Nth drawn frame (1: all of them). The audio is continuous either way.
+    every: u32 = 1,
+    video: bool = true,
+    audio: bool = true,
+};
+
 /// A step that injects input takes at least one frame, so the next step sees what the game did with it.
 pub const Step = union(enum) {
     wait_frames: u32,
@@ -131,6 +142,10 @@ pub const Step = union(enum) {
     shot: []const u8,
     /// Capture a fixed number of frames or the frames around a frame-time spike.
     capture: profiler.CaptureRequest,
+    /// Begin writing frames and audio; takes no frame, so the next step may start in the same frame.
+    media_start: MediaStart,
+    /// End the capture and close the files (a run that ends with one open ends it).
+    media_stop,
     call: Call,
     log: []const u8,
     quit,
@@ -305,6 +320,7 @@ pub fn validate(script: Script) ?Problem {
                 else => null,
             },
             .capture => |request| captureProblem(request),
+            .media_start => |m| if (m.dir.len == 0 or m.dir.len > media.max_dir) "dir must be 1 to 900 bytes" else if (m.every == 0) "every must be at least 1" else if (!m.video and !m.audio) "set video or audio" else null,
             .wait_until => |w| blk: {
                 const set = @as(u8, @intFromBool(w.visible != null)) + @intFromBool(w.hidden != null) +
                     @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null) + @intFromBool(w.world != null) + @intFromBool(w.query != null);
@@ -418,6 +434,25 @@ test "capture steps parse count and spike requests" {
         .{ .capture = .{ .spike = .{ .ms = 0 } } },
         .{ .capture = .{ .spike = .{ .ms = 12, .before = 241 } } },
     }) |step| try std.testing.expect(validate(.{ .steps = &.{step} }) != null);
+}
+
+test "media steps parse and validate" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const parsed = try parseText(
+        \\.{ .steps = .{
+        \\    .{ .media_start = .{ .dir = "clip", .every = 2, .audio = false } },
+        \\    .media_stop,
+        \\} }
+    , &diagnostics, arena.allocator());
+    try std.testing.expectEqualStrings("clip", parsed.steps[0].media_start.dir);
+    try std.testing.expectEqual(@as(u32, 2), parsed.steps[0].media_start.every);
+    try std.testing.expect(parsed.steps[0].media_start.video and !parsed.steps[0].media_start.audio);
+    try std.testing.expectEqual(@as(?Problem, null), validate(parsed));
+    for ([_]MediaStart{ .{ .dir = "" }, .{ .dir = "c", .every = 0 }, .{ .dir = "c", .video = false, .audio = false } }) |bad| {
+        try std.testing.expectEqual(@as(usize, 1), validate(.{ .steps = &.{.{ .media_start = bad }} }).?.step);
+    }
 }
 
 test "a syntax or type error reports the line and column" {

@@ -31,6 +31,9 @@ const Game = struct {
     typed: [field_cap]u8 = undefined,
     typed_len: usize = 0,
     shade: u8 = 24,
+    /// Opened by the `beep` command, so a run that never beeps never touches the audio device.
+    mixer: ?*host.audio.Mixer = null,
+    tone: ?host.audio.ClipId = null,
 
     const nodes = [_]ui.uib.Node{
         .{ .end = 4, .component = null, .local = .{ .name = "Root" } },
@@ -77,12 +80,15 @@ const Game = struct {
         game.counter = 0;
         game.focused = false;
         game.typed_len = 0;
+        game.mixer = null;
+        game.tone = null;
         // The seed picks the background shade, so a seeded run is reproducible and another seed differs.
         game.shade = 24 + 24 * @as(u8, @intCast((ctx.agent_seed orelse 0) % 4));
         try game.node("Counter").reserveText(16, null);
         try game.node("Field").reserveText(field_cap, null);
         try ctx.agent.addScreen(null, &game.screen);
         try ctx.agent.register("reset", game, reset);
+        try ctx.agent.register("beep", game, beep);
         try ctx.agent.registerQuery("counter", game, counterJson);
     }
 
@@ -94,6 +100,21 @@ const Game = struct {
         const game: *Game = @ptrCast(@alignCast(userdata));
         game.counter = 0;
         try game.showCounter();
+    }
+
+    /// Plays a 0.25 s tone: the audio a capture run (`media_start`) records.
+    fn beep(userdata: ?*anyopaque, _: []const u8) !void {
+        const game: *Game = @ptrCast(@alignCast(userdata));
+        if (game.mixer == null) {
+            const mixer = try host.audio.Mixer.init(a, .{ .clips = 1, .voices = 2 });
+            errdefer mixer.deinit();
+            var samples: [12000]f32 = undefined;
+            for (&samples, 0..) |*sample, i| sample.* = 0.4 * @sin(@as(f32, @floatFromInt(i)) * 2 * std.math.pi * 440 / 48000);
+            game.tone = try mixer.loadPcm(.{ .format = host.sdl.SDL_AUDIO_F32, .channels = 1, .freq = 48000 }, std.mem.sliceAsBytes(&samples), .{});
+            game.mixer = mixer;
+            try mixer.@"resume"();
+        }
+        _ = try game.mixer.?.play(game.tone.?, .{});
     }
 
     /// What `gk-ctl get counter` answers: the game's number, not the text on screen.
@@ -189,5 +210,6 @@ const Game = struct {
         game.project.deinit();
         game.engine.deinit();
         game.drawer.deinit();
+        if (game.mixer) |mixer| mixer.deinit();
     }
 };

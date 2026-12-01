@@ -10,6 +10,15 @@
 - `engine.devtools` draws the dev overlay itself, into `Frame.top` (composed last); a game that pushed `dev.frame(hc)`
   through `f.layer` is not drawn twice. Without `-Dagent-control` the plugin has no hooks.
 
+### Host capture (GKIT-46)
+- `Config.fixed_step` (`?u16`, Hz): the tick rate a script, recording or capture run forces instead of `hz`;
+  `--gk-fixed-step` still overrides it.
+- Host video and audio capture: `media_start` / `media_stop` script steps and `--gk-capture DIR` write every drawn frame
+  as `frame_NNNNNN.png` and the mixer's output (mixed offline at the fixed step) as `audio.wav`, byte-identical for the
+  same seed. `audio.primaryMixer()`, `audio.requestOffline`, `Mixer.enterOffline` and `leaveOffline` back it; only the
+  primary mixer is captured, and a capture a live `gk-ctl run` script started ends with the script.
+- `gk-ctl key` takes `f1` to `f24`, `up`, `down`, `pageup`, `pagedown`, `insert`, `tab` and `space` (sent as raw keys).
+
 ## 0.1.0 (2026-12-01)
 
 The first tagged release. GabKit is a Zig game framework with an SDL 3 host on SDL's GPU API; games write all their

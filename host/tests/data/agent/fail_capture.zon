@@ -1,0 +1,6 @@
+// media_stop with no media_start fails the run.
+.{
+    .steps = .{
+        .media_stop,
+    },
+}

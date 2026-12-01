@@ -2367,6 +2367,39 @@ test "cancel answers the running command with an error and stops it" {
     try r.expectReply("{\"cmd\":\"hello\"}", &.{"\"ok\":true"});
 }
 
+/// The WAV a finished capture left under the rig's output directory: its length, with the header's data size checked.
+fn expectClosedWav(path: [:0]const u8) !usize {
+    var size: usize = 0;
+    const raw = sdl.SDL_LoadFile(path.ptr, &size) orelse return error.NoWav;
+    defer sdl.SDL_free(raw);
+    const bytes = @as([*]const u8, @ptrCast(raw))[0..size];
+    try std.testing.expect(size >= 44 and std.mem.eql(u8, bytes[0..4], "RIFF"));
+    try std.testing.expectEqual(size - 44, std.mem.readInt(u32, bytes[40..44], .little));
+    return size - 44;
+}
+
+test "a capture a live run script started ends with the script, finished or cancelled" {
+    const r = try Rig.create();
+    defer r.destroy();
+    const wav = Rig.dir ++ "/cap-live/audio.wav";
+    try r.expectReply("{\"cmd\":\"run\",\"source\":\".{ .steps = .{ .{ .media_start = .{ .dir = \\\"cap-live\\\", .video = false } }, .{ .wait_frames = 3 } } }\"}", &.{"\"ok\":true"});
+    try std.testing.expect(!r.agent.media.active and !r.agent.media_from_script);
+    try std.testing.expect(try expectClosedWav(wav) >= 3 * 800 * 4);
+    // The mixer is live again: nothing is left waiting for the next media_stop.
+    try std.testing.expect(!r.agent.exit_failed);
+
+    const c = r.ctl();
+    const before = c.replied;
+    try r.client.sendLine("{\"id\":8,\"cmd\":\"run\",\"source\":\".{ .steps = .{ .{ .media_start = .{ .dir = \\\"cap-live\\\", .video = false } }, .{ .wait_frames = 100000 } } }\"}");
+    try r.frames(6);
+    try std.testing.expect(r.agent.media.active);
+    try r.client.sendLine("{\"id\":9,\"cmd\":\"cancel\"}");
+    try r.waitReplies(before, 2);
+    try std.testing.expect(!r.agent.media.active);
+    _ = try expectClosedWav(wav);
+    try std.testing.expect(!r.agent.exit_failed);
+}
+
 test "replies stay valid UTF-8 when text is cut or is not UTF-8" {
     const r = try Rig.create();
     defer r.destroy();

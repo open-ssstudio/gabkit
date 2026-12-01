@@ -22,7 +22,7 @@ Initialize game fields in `init` and release partially created resources with `e
 initialization, before the shell releases the window and GPU device. Set `ctx.stop` to exit.
 
 Elapsed time is accumulated in integer nanoseconds scaled by the configured tick rate. `tick` receives
-`1 / hz` seconds. The shell drops whole ticks above `max_catch_up` and keeps the fractional remainder for
+`1 / hz` seconds (`Config.hz`; a run that scripts, records or captures ticks at `Config.fixed_step` instead when the game sets it, and `--gk-fixed-step` overrides both). The shell drops whole ticks above `max_catch_up` and keeps the fractional remainder for
 interpolation. Foreground frames begin with a cleared clock after a background transition. On the SDL
 main thread, `.background`, `.low_memory` and `.terminating` run inside the event callback. In
 `.background`, finish saving and pause game audio before returning. iOS may stop running frame callbacks
@@ -321,12 +321,13 @@ An unknown `--gk-*` flag exits with code 2.
 
 | Flag | Effect |
 |---|---|
-| `--gk-script <file.zon>` | Run the script (format below). Implies a fixed step at `Config.hz`. |
+| `--gk-script <file.zon>` | Run the script (format below). Implies a fixed step at `Config.fixed_step`, or `Config.hz` when that is unset. |
 | `--gk-headless` | Offscreen video and dummy audio: no window is shown. On Linux it also selects Mesa lavapipe (a software Vulkan driver) when `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` are unset and its ICD is installed, because the offscreen window's swapchain needs a headless-capable device and pixels then match on every machine. Needs the offscreen video backend, which the Linux desktop build includes. On macOS, Metal needs a Cocoa window, so headless runs use the Cocoa driver with a hidden window at one pixel per point (no Retina doubling, so scripted coordinates match other platforms); `sdl.GK_HEADLESS_VIDEO_DRIVER` names the driver per platform. |
-| `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. |
+| `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. Wins over `Config.fixed_step` and `Config.hz`. |
 | `--gk-seed <u64>` | Exposed as `ctx.agent_seed`; overrides the script's `.seed`. Decimal or `0x` hex. |
 | `--gk-window <W>x<H>` | Starting window size in points, replacing `Config.width` and `Config.height` for the first window; works with `--gk-headless`, so scripted shots and `gk-ctl shot` come out at that size. Decimal integers 64 to 16384 around a lowercase `x`; anything else exits 2. Android and iOS log a warning and ignore it (the window is the screen). Kept in release builds. See Shots for HiDPI. |
 | `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). |
+| `--gk-capture <dir>` | Write every drawn frame as a PNG and the mixer's output as a WAV into `<dir>` (relative to `--gk-out`) for the whole run, warm-up frame included. Implies a fixed step. See [Capture video and audio](#capture-video-and-audio). |
 | `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
 | `--gk-listen[=port]` | Listen for `gk-ctl` on `127.0.0.1` (see [live control](#agent-control-live-gk-ctl)). |
 | `--tune-file PATH` | In a development build, use this file for startup overrides, hot reload and saving. See [Dev tools](devtools.md). |
@@ -394,6 +395,8 @@ set, so keep it current every frame as the examples do.
 | `.{ .wait_until = .{ .query = "boss_alive" } }` | Waits for a named World condition the game registered with `engine.worldQuery(ctx, world, "boss_alive", fn (*const World) bool)`. |
 | `.{ .expect = .{ .text = .{ .path = "P", .equals = "3" } } }` | Fails now unless it holds. Forms: `.visible`, `.not_visible` (invisible or missing), `.exists`, `.text`, `.world` and `.query` (as in `wait_until`, failing now instead of waiting). The message names what it saw: `text of "Counter" is "0", expected "9"`. |
 | `.{ .shot = "a.png" }` | A PNG of the frame this step runs in (see Shots). |
+| `.{ .media_start = .{ .dir = "clip", .every = 1, .video = true, .audio = true } }` | Starts writing every drawn frame as `clip/frame_000000.png`, ... and the mixer's output as `clip/audio.wav` (see [Capture video and audio](#capture-video-and-audio)). Takes no frame: the next step starts in the same frame, and this frame is the capture's first. Fails when a capture is already running or the run has no fixed step. |
+| `.media_stop` | Ends the capture and closes the files; the frame before this step's is the last one captured. A run that ends with a capture open ends it. Fails without a running capture. |
 | `.{ .call = .{ .name = "reset", .args = "" } }` | Runs a command the game registered; an error fails the step. |
 | `.{ .log = "msg" }` | Prints `script <file>: msg` to stderr. |
 | `.quit` | Ends the run successfully. |
@@ -437,6 +440,68 @@ game's own cost, the same as drawing it.
 
 To gate a game's shots against approved ones, see the [visual regression gate](shot-gate.md).
 
+### Capture video and audio
+
+`--gk-record` records input. To record what the game looks and sounds like, use the `media_start` and `media_stop` steps
+(a region of a script) or `--gk-capture DIR` (the whole run). They write, into the directory (created when missing;
+relative to `--gk-out` like a shot):
+
+- `frame_000000.png`, `frame_000001.png`, ...: every drawn frame (`.every = N` keeps each Nth), 8-bit RGB at the
+  drawable's size, written by the shot path (`captureFrame` re-renders the presented frame offscreen). A game that does not
+  call `host.agent.captureFrame` writes no images; an engine game's `engine.render` does. Frames are numbered by images
+  written, so `ffmpeg -framerate HZ/N -i frame_%06d.png` plays them at the right speed.
+- `audio.wav`: the mixer's output, 16-bit stereo 48 kHz PCM (`.audio = false` and `.video = false` leave either out).
+
+```zon
+.steps = .{
+    .{ .media_start = .{ .dir = "clips/battle" } },   // before the sound starts
+    .{ .tap = .{ .path = "Fight" } },
+    .{ .wait_seconds = 4 },
+    .media_stop,
+    .quit,
+},
+```
+
+```sh
+game --gk-script flows/battle.zon --gk-headless --gk-out artifacts
+ffmpeg -framerate 60 -i artifacts/clips/battle/frame_%06d.png -i artifacts/clips/battle/audio.wav -pix_fmt yuv420p battle.mp4
+```
+
+**Determinism.** The files depend on the script, the seed, the game and the build, never on the wall clock: two runs give
+byte-identical PNGs (on lavapipe, as for shots) and a byte-identical WAV (`zig build test-agent` checks both for the
+example). The audio is mixed offline: from `media_start` the host takes the game's mixer (the first one opened on the
+thread while no other was open, `audio.primaryMixer()`) off its device, so the audio thread does not run and the game's `resume` is deferred to
+the end of the capture. At the end of each frame the host mixes exactly `48000 / hz` samples with `Mixer.renderOffline` (a
+whole number for each frame: `(i + 1) * 48000 / hz - i * 48000 / hz`, so the WAV is `frames * 48000 / hz` samples long
+at any step rate), applying the commands the game queued in that frame. A sound the game started in a frame is audible
+from that frame's samples. Start the capture before the sound begins: audio the device already mixed in real time before
+`media_start` is not deterministic, as always. With no mixer open the WAV is silence of the same length; a mixer opened
+mid-capture is mixed from then on when it becomes the primary one. Only the primary mixer is captured: any other
+mixer keeps playing on its device in real time and is not in the WAV, nor does the capture pause it, at the start or the end. Each capture frame covers one host frame, whatever
+ticks it ran (a paused or fast game still gets `48000 / hz` samples a frame); a frame the game does not draw writes no image.
+
+**Allocation and throughput.** The audio buffers are allocated at `media_start` and the video buffers (an offscreen
+target, the readback and the PNG encoder) at the first drawn frame, so a warm frame allocates nothing through the Zig
+allocator (SDL opens one file per image, a few small libc allocations). The PNG is written with `std.compress.flate`
+(zlib, fastest level, Up filter) into a preallocated buffer, so it is deterministic and allocation-free. Writing blocks
+the game thread: nothing is dropped and no frame is reordered. Measured on the host: encoding a 1080 x 2160 frame
+takes about 17 ms in ReleaseFast (a flat UI compresses to about 100 KB) plus the offscreen render and readback; a Debug
+build takes about 0.35 s a frame at that size, the cost of an unoptimised flate, so capture long clips with an optimised
+build or at the 540 x 1080 default. The WAV is 192 KB per second of audio. A capture of a script that fails still closes
+its files and keeps what it wrote.
+
+**Failures.** A capture that cannot start (an unwritable directory, no fixed step, a device that will not pause for
+offline mixing) fails `media_start`, or exits 2 for `--gk-capture`. A write that fails mid-run (a full disk) ends the
+capture, and fails the script at its current step with `media capture failed: ...`; with `--gk-capture` and no script
+it prints `gk: capture failed: ...`, stops the run and exits 2. Closing the files can fail too: that fails `media_stop`,
+and a capture still open at the end of the run fails the exit code. The WAV header is patched every 120 frames, so a
+run that crashes mid-capture leaves a WAV that plays up to its last patch (the samples after it are in the file but
+past the size the header states).
+
+Live control (`gk-ctl run`) accepts the same steps when the game runs under a fixed step; without one `media_start` fails.
+A capture a live script started ends with that script (finished, failed or cancelled), so the game's audio and frame rate
+return to normal; `gk-ctl` has no command to start one outside a script.
+
 ### Recorder
 
 `--gk-record out.zon` writes what the user did as a script, with `.version = 1`. A press and release becomes the
@@ -448,14 +513,14 @@ repeats and bare modifier presses are not recorded. Replay runs one input step p
 recorded in the same frame replay a frame apart; otherwise a recording replays the same input at the same frames.
 Steps do not nest: a key typed while a press is held is written before that press. Edit the result by hand to add `expect` and `shot` steps.
 
-Recording runs on frame time (it implies `--gk-fixed-step` at `Config.hz`), so a replay sees the same game time. The
+Recording runs on frame time (it implies `--gk-fixed-step` at `Config.fixed_step`, or `Config.hz`), so a replay sees the same game time. The
 game then advances one tick per presented frame: record on a display that refreshes at `Config.hz`, or the game runs
 fast while you play. The file is written at shutdown; a crash or panic loses the recording. Coordinate targets
 are drawable pixels: they replay only at the same window size and pixel density.
 
 ### Determinism contract
 
-With `--gk-headless --gk-fixed-step` (implied by `--gk-script` and `--gk-record`) a run depends only on the script, the seed, the game
+With `--gk-headless --gk-fixed-step` (implied by `--gk-script`, `--gk-record` and `--gk-capture`) a run depends only on the script, the seed, the game
 and the build: one tick per frame at `1/hz`, simulated pointer time, no wall clock. Two runs with the same seed give
 byte-identical shots on lavapipe (`zig build test-agent` checks this for the example and checks that another seed
 differs). A game owns the rest: it must seed its RNG from `ctx.agent_seed`, read time only from `dt`, and keep
@@ -654,7 +719,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `tap PATH` / `tap X Y` | `tap` at a node path or drawable pixels (`long-press` likewise, `--frames N`) |
 | `drag FROM TO [--frames N]` | each end a path or `X,Y` |
 | `hover PATH` / `hover X Y`, `wheel PATH\|X,Y DX DY` | `hover` and `wheel` (`DX DY` are `Event.wheel`'s values); an error reply when the game did not set `hover_and_wheel` |
-| `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input |
+| `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input. `NAME` is an editing key (`left right home end backspace delete enter escape select_all copy paste cut`, a `key` event) or, case-insensitively, `f1` ... `f24`, `up`, `down`, `pageup`, `pagedown`, `insert`, `tab` or `space`, which gk-ctl sends as the `key_raw` of that SDL keycode (`key F1` is `key-raw 1073741882`; the flags become `SDL_KMOD_LSHIFT/LCTRL/LALT`) |
 | `wait-frames N`, `wait-seconds S`, `wait-until visible\|hidden\|exists PATH`, `wait-until text PATH EQUALS` | waits (`--timeout-frames N`) |
 | `wait-until world WORLD_PATH [OP VALUE]`, `wait-until query NAME` | waits for a World field (`wait-until world battle.wave '>=' 3`, a bare path is a bool) or a registered World query |
 | `expect visible\|not-visible\|exists PATH`, `expect text PATH EQUALS`, `expect world WORLD_PATH [OP VALUE]`, `expect query NAME` | assertions |
