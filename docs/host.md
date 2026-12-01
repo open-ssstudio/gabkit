@@ -2866,15 +2866,18 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   `scene3d.vat` (VAT instance records), `scene3d.sort` (sorting a list of 256 or more items), `scene3d.shadow_cascade` and
   `scene3d.shadow_local` (the shadow views' caster lists), `scene3d.encode_shadow`, `scene3d.encode_colour` and
   `scene3d.encode_ao` (the encoded passes); stages nest, so `drawer.prepare` includes the `scene3d.*` CPU stages. They are
-  hardware-only: no timeline zone, no `ScopeTime` slot, so they never use the 24 scope names. Cost: with `-Dprofiler` off
-  a stage is an empty struct and compiles to nothing; with the profiler on and the counters unavailable, off
-  or on a thread other than the frame thread it is one branch at the begin (a status test) and one at the end; with
-  counters on it is two counter reads per counted stage: 24 reads a frame in the night scene with shadows and AO (12 stages,
+  hardware-only: no timeline zone, no `ScopeTime` slot, so they never use the 24 scope names, and a capture holds only
+  these 12 stages, not the `profiler.scope` sums. Cost: with `-Dprofiler` off a stage is an empty struct and compiles to
+  nothing; with the profiler on and per-scope counting unavailable (counters closed or failed, no x86-64 `rdpmc`: Arm,
+  Android, `rdpmc` withdrawn in sysfs; or off the frame thread) it is two inlined tests at the begin (counting available,
+  frame thread) and one at the end, no call; with counters on it is two counter reads per counted stage: 24 reads a frame in the night scene with shadows and AO (12 stages,
   one call each; `crowd-demo --night --ao --bench --units 20000`: 44.3 million user-space instructions a frame, +0.2% with
   the stage counters on and +0.1% with the profiler on and the counters off, measured by an own perf counter). The results are `FrameStats.stages`, the `"stage_hw"` object of
-  `gk-ctl profile` frames (`{"NAME":{"calls":N,"hw":[cycles,instructions,...]}}`, `null` for an event not counted
-  completely; absent when no stage was counted), the metric `stage:NAME` (the instructions of the stage in the frame,
-  for budgets and `gk-ctl expect`; unavailable rather than 0) and the stage records of `.gkprof` v5, which
+  `gk-ctl profile` frames (`{"NAME":{"calls":N,"hw_calls":M,"hw":[cycles,instructions,...]}}`: `calls` is how many times
+  the stage ran, `hw_calls` how many of those were counted, as for `ScopeTime`; a call is not counted when the scope
+  stack is full; `hw` sums the counted calls and is `null` for an event not counted completely; absent when no stage
+  ran with counting on), the metric `stage:NAME` (the instructions of the whole stage in the frame, for budgets and
+  `gk-ctl expect`; unavailable rather than 0, and unavailable when a call was not counted, `hw_calls < calls`) and the stage records of `.gkprof` v5, which
   `gk-prof summary` and `gk-prof diff` print as `scope_hw` with per-stage instruction and cycle medians
   ([gkprof.md](formats/gkprof.md)). `zig build crowd-demo -Dprofiler=true -- --night --ao --bench --units 20000` prints
   each stage's median instructions and an own perf counter's total for the render; `--no-hw` turns the host counters

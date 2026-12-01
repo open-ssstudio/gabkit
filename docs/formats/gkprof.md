@@ -77,21 +77,24 @@ The ordered counters are:
 
 ### Stage records
 
-Version 5 stores, per frame, the hardware counters of each render stage that was counted in that frame
-(`host.profiler.stage`, see [host.md](../host.md), "Frame profiler"):
+Version 5 stores, per frame, the hardware counters of each render stage that ran in that frame
+(`host.profiler.stage`, see [host.md](../host.md), "Hardware counters", Render stages). Only these 12 stages are in a
+capture: the live per-scope sums of `profiler.scope` (`ScopeTime`) are not.
 
 ```text
 u8     stage_index            index into the header's stage names; strictly ascending within a frame
-varint calls                  how many times the stage ran in the frame
-varint event_mask             bit i set: event i was counted completely in every call (below)
-varint count × popcount(mask) in event order, only for the events in the mask
+varint calls                  how many times the stage ran in the frame with counting on (at least 1)
+varint hw_calls               how many of those yielded a counted interval (at most calls)
+varint event_mask             bit i set: event i was counted completely in every counted call (below); 0 when hw_calls is 0
+varint count × popcount(mask) in event order, only for the events in the mask: the sums of the counted calls
 ```
 
 The events are the nine of the frame counters, in this order: `cycles` (0), `instructions` (1), `branches` (2),
 `branch_misses` (3), `llc_ref` (4), `llc_miss` (5), `dtlb_miss` (6), `l1d_loads` (7), `l1d_miss` (8); the mask holds
-bits 0 to 8 and the decoder rejects any other bit. A stage that was not counted (hardware counters unavailable, or the
-stage did not run) has no record; a record never means zero, and an event outside its mask is unavailable, as for the
-frame counters. The stages, in index order of a version 5 writer:
+bits 0 to 8 and the decoder rejects any other bit. A stage that did not run, or ran with hardware counting unavailable,
+has no record; a record never means zero, and an event outside its mask is unavailable, as for the frame counters. A call
+is not counted when the scope stack was full or the interval had no complete event; the sums then cover only the
+`hw_calls` counted calls, so a reader takes a stage's value only when `hw_calls == calls` (`gk-prof` does). The stages, in index order of a version 5 writer:
 
 | Index | Stage | What it covers |
 |---:|---|---|
@@ -140,7 +143,9 @@ counter is unavailable. Misses per item are live data (overlay, `gk-ctl profile`
 
 Version 5 added the per-stage records above (and nothing to the counters). A version 2 to 4 file decodes with no stage
 names and no stage records, so its summary and diff have no `scope_hw` rows. The decoder rejects a stage record whose index
-is out of the table or not ascending, an unknown mask bit, a record count above the table size or a `calls` above 32 bits.
+is out of the table or not ascending, an unknown mask bit, a mask with no counted call, `calls` of 0, `hw_calls` above
+`calls`, a count above 32 bits, a record count above the table size or what the rest of the file can hold, and a stage
+table with an empty or a repeated name.
 
 `gk-prof summary` prints the capture `version`, adds `work_total_ns` (inclusive time minus the `host.present.wait` zones
 inside the zone; 0 for the wait zone) to every zone row, sorts `zones_by_total` by it, and lists the wait zone last in
@@ -148,7 +153,7 @@ both arrays, flagged with `"wait":true`. It averages, sums and takes the maximum
 selected frames that have it (the counter's `frames` field counts them, and everything is `null` when no frame has it)
 and never reports `hw_flags`. It adds `scope_hw`, one object per stage that has a record in a selected frame:
 `{"name":"scene3d.vat","events":{"instructions":{"frames":N,"p50":..,"p95":..,"max":..},"cycles":{...}}}`, per event
-counted completely, over the frames that counted it (per-frame sums of all calls of the stage; the median is the
+counted completely, over the frames in which every call of the stage was counted (per-frame sums of all its calls; the median is the
 figure to compare builds with).
 
 `gk-prof diff` prints `baseline_version` and `candidate_version`. When exactly one capture is version 2 it compares

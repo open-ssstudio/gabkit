@@ -17,9 +17,11 @@
 - `host.profiler.stage(.@"scene3d.vat")` counts the hardware counters of twelve fixed render stages: `drawer.prepare`,
   `drawer.staging`, `drawer.encode`, `drawer.submit`, `scene3d.add`, `scene3d.vat`, `scene3d.sort`,
   `scene3d.shadow_cascade`, `scene3d.shadow_local`, `scene3d.encode_shadow`, `scene3d.encode_colour` and
-  `scene3d.encode_ao`. They compile to nothing with `-Dprofiler` off and cost one branch when the counters are
-  unavailable (`FrameStats.stages`, `"stage_hw"` in `gk-ctl profile`, the metric `stage:NAME`; docs/host.md "Hardware counters").
-- `.gkprof` is version 5: a stage-name table in the header and per-frame stage records (calls, event mask, counts). Version
+  `scene3d.encode_ao`. They compile to nothing with `-Dprofiler` off and cost two inlined tests (and no call) where
+  per-scope counting is unavailable (no x86-64 `rdpmc`, counters off, off the frame thread). Results: `FrameStats.stages`
+  (`calls` and `hw_calls`, as for `ScopeTime`), `"stage_hw"` in `gk-ctl profile`, the metric `stage:NAME`
+  (docs/host.md "Hardware counters"). Captures hold only these 12 stages, not the `profiler.scope` sums.
+- `.gkprof` is version 5: a stage-name table in the header and per-frame stage records (calls, counted calls, event mask, counts). Version
   2 to 4 files still read. `gk-prof summary` and `gk-prof diff` print `scope_hw`, the per-stage instruction and cycle
   medians (docs/formats/gkprof.md).
 - `crowd-demo --bench` with the profiler on prints the render's user-space instructions and each stage's median;
