@@ -217,16 +217,31 @@ them alive and unchanged until the set has retired. A baked glyph is found after
 pays one extra hash lookup and nothing else; `Stats.baked_hits` counts the hits and `Stats.rasterized` the runtime
 rasters. Glyphs are bit-identical to what the runtime rasterizer would make, so baked and runtime glyphs mix freely.
 
-Load the styles first (faces are matched by font content hash against every registered style's files and the defaults).
-The result is a `GlyphAtlasLoad`: `.loaded`, or `.stale_raster` (the blob was baked by another raster version),
-`.page_size_mismatch` (the engine's `atlas.page_size` differs), `.corrupt` or `.unsupported_version`, plus the glyph,
-page and unresolved-face counts. Only `OutOfMemory` is an error. Anything not loaded logs one `gk_text` warning and
-leaves those glyphs to the runtime path, with identical output: stale data is incomplete, never wrong. A load replaces
-the loaded set. `unloadGlyphAtlas()` drops it at once from lookup; its pages retire, and their ids are free again, at
-the first `takeUploads` with no layout still holding its glyphs. `glyphAtlasBorrows(bytes)` stays true until then, so a
-locale switch is: open the new pack, `loadGlyphAtlas`, switch the UI (the relayout hits the baked glyphs), and close the
-old pack once `glyphAtlasBorrows` of it is false. Up to four sets can be live or retiring at once. The host helper
-`host.asset_pack.loadGlyphAtlas(allocator, engine, ui, code)` opens and verifies `glyphs-<code>.gkpack` and loads it.
+Load the styles first. Faces are matched by font content hash against the files the registered styles and the engine's
+default fonts name: the file at the face's recorded path first, the others (a renamed file) only while a face is still
+unresolved, so an atlas of Latin faces never loads a CJK fallback font. The result is a `GlyphAtlasLoad`: `.loaded`, or
+`.stale_raster` (the blob was baked by another raster version), `.page_size_mismatch` (the engine's `atlas.page_size`
+differs), `.corrupt`, `.unsupported_version` or `.too_many_sets` (below), plus the glyph, page and unresolved-face
+counts. Only `OutOfMemory` is an error. Anything not loaded logs one `gk_text` warning, changes nothing (the atlases
+already loaded stay as they were) and leaves those glyphs to the runtime path, with identical output: stale data is
+incomplete, never wrong.
+
+Several atlases can be live at once, one per UI bundle (the bake makes one per bundle and locale); a glyph two of them
+hold is served from the one loaded first, with the same pixels. `unloadGlyphAtlas(bytes)` drops the atlas loaded from
+`bytes` from lookup at once (allocating nothing); `unloadGlyphAtlases()` drops all. An unloaded atlas's pages retire, and
+their ids are free again for pages of the same mode, at the first `takeUploads` with no layout still holding its glyphs
+(a release queued in a frame keeps them through that frame's take, so that is at least two takes after the unload).
+`glyphAtlasBorrows(bytes)` stays true until then; `glyphAtlasLoaded(bytes)` is true while it is live. So a bundle's
+locale switch is: open the new pack, `loadGlyphAtlas`, `unloadGlyphAtlas` the old blob, switch the UI (the relayout hits
+the baked glyphs), and close the old pack once `glyphAtlasBorrows` of it is false. At most `max_glyph_atlas_sets` (16)
+atlases are live or retiring at once; a load past that returns `.too_many_sets`. A layout that is never released (a
+persistent label laid out off the bridge) keeps its atlas retiring, and its slot taken, for as long as it lives.
+
+The host does this bookkeeping with `host.asset_pack.GlyphAtlases`: `switchTo(engine, ui, code)` opens and verifies the
+bundle's pack for the locale (`.pack`, default `glyphs-{locale}`), loads it, and unloads the bundle's previous atlas,
+all or nothing; `collect(engine)` after each `takeUploads` closes the replaced packs the engine no longer borrows. The
+lower-level `openGlyphAtlas` / `loadGlyphAtlas` return a `GlyphAtlas` whose `close(engine)` refuses (returns false)
+while the engine borrows it.
 
 ## Fonts and fallback
 

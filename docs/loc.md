@@ -147,10 +147,15 @@ one `glyphs-<code>.gkpack` per locale, baked from that locale's catalog, so a Ja
 before switching, so the relayout `switchTo` does hits the baked glyphs:
 
 ```zig
-var next = try host.asset_pack.loadGlyphAtlas(gpa, &engine, ids.Ui.menu.id(), "ja"); // error.NotFound: no atlas, rasterize at runtime
+// glyphs: host.asset_pack.GlyphAtlases = .{ .allocator = gpa }, kept beside the engine.
+_ = glyphs.switchTo(&engine, ids.Ui.menu.id(), "ja") catch |e| if (e != error.NotFound) return e; // NotFound: rasterize at runtime
 try bridge.switchTo(&ja_catalog, "ja", false);
-// Close the previous locale's pack once `engine.glyphAtlasBorrows(old.pack.bytes)` is false (after a takeUploads).
+// Every frame, after the engine's takeUploads:
+glyphs.collect(&engine);
 ```
+
+`switchTo` loads the new atlas and unloads the bundle's previous one; that pack closes in `collect` only once the engine
+stops borrowing it, which is at least two takes later and never while a layout drawn from it is alive.
 
 A stale atlas (another raster version or page size) loads as `.stale_raster` or `.page_size_mismatch` and changes
 nothing on screen; see [text.md](text.md#baked-glyph-atlases).

@@ -663,15 +663,18 @@ const assets = host.gabkit_build.addAssets(b, core_dep, .{
 In the game, with the engine `engine.ui` owns (`const text = &ui.engine.?;`, recipe 12), before switching the language:
 
 ```zig
-if (host.asset_pack.loadGlyphAtlas(gpa, text, assets.Ui.game.id(), "ja")) |got| {
-    s.glyphs = got.atlas; // a ?host.asset_pack.GlyphAtlas in your state: keep it open while the engine uses it
-    std.log.info("ja glyphs: {s}", .{@tagName(got.load.status)});
+// In your state: glyphs: host.asset_pack.GlyphAtlases = .{ .allocator = gpa }, deinit after the UI engine.
+if (s.glyphs.switchTo(text, assets.Ui.game.id(), "ja")) |load| {
+    std.log.info("ja glyphs: {s}", .{@tagName(load.status)});
 } else |e| if (e != error.NotFound) return e; // NotFound: no atlas for this locale, it rasterizes at runtime
 try bridge.switchTo(&ja_catalog, "ja", false); // the relayout hits the baked glyphs
-// The previous locale's atlas: close it once `text.glyphAtlasBorrows(old.pack.bytes)` is false (one frame later).
 ```
 
-`got.load.status` is `.loaded`, or `.stale_raster` / `.page_size_mismatch` when the pack was baked by another GabKit
+Each frame, after the engine's `takeUploads`, call `s.glyphs.collect(text)`: it closes the previous locale's pack once
+the engine stops borrowing it (at least two takes later, never while a layout drawn from it is alive). Never free a
+pack the engine loaded yourself. Each bundle (`assets.Ui.*`) has its own atlas; load each one the screen shows.
+
+`load.status` is `.loaded`, or `.stale_raster` / `.page_size_mismatch` when the pack was baked by another GabKit
 or for another page size: nothing breaks, those glyphs just rasterize at runtime. `text.stats().baked_hits` and
 `.rasterized` show which path served a screen. The bake warns about characters no font covers (they rasterize with the
 OS fallback font) and fails when the glyphs need more than `.max_pages` pages. Docs: `docs/text.md#baked-glyph-atlases`,

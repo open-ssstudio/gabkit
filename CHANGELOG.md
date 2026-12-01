@@ -23,11 +23,15 @@
 - Asset bake: `.glyphs = .{ .loc = ... }` on a `.ui` folder adds one `glyph_atlas` (pack kind 17, id
   `glyphAtlasId(ui, code)`) per locale in its own pack `glyphs-<code>`; editing one locale rebakes only its atlas.
   `gk-asset-bake --glyph-bake EXE`, `addAssets(.glyph_bake = ...)`.
-- Text engine: `loadGlyphAtlas`/`unloadGlyphAtlas`/`glyphAtlasBorrows`. Baked pages are reserved GPU pages (uploaded
+- Text engine: `loadGlyphAtlas`, `unloadGlyphAtlas(bytes)`, `unloadGlyphAtlases`, `glyphAtlasBorrows`,
+  `glyphAtlasLoaded`; several atlases (one per UI bundle) live at once, up to `max_glyph_atlas_sets` live or retiring,
+  a load past that is `.too_many_sets` and changes nothing. Baked pages are reserved GPU pages (uploaded
   whole once, never evicted, outside the dynamic budget, pixels borrowed zero-copy); glyphs are bit-identical to the
   runtime raster, and a stale or corrupt blob falls back to it with identical output. `Stats.rasterized` and
   `Stats.baked_hits`; `fonts.raster_hash`.
-- Host: `host.asset_pack.loadGlyphAtlas(allocator, engine, ui, code)` and `openGlyphAtlas`.
+- Host: `host.asset_pack.GlyphAtlases` (`switchTo`, `collect`, `unload`) keeps each bundle's live pack and closes
+  replaced packs once the engine stops borrowing them; `openGlyphAtlas` / `loadGlyphAtlas(allocator, engine, pack, ui,
+  code)` and `GlyphAtlas.close(engine)`, which refuses while borrowed.
 
 ### Host capture (GKIT-46)
 - `Config.fixed_step` (`?u16`, Hz): the tick rate a script, recording or capture run forces instead of `hz`;

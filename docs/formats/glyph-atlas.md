@@ -85,6 +85,6 @@ glyph on a page has the page's mode.
 `Engine.loadGlyphAtlas` compares the raster hash with `fonts.raster_hash`, a compile-time xxHash3 over
 `fonts.raster_version`, the FreeType version, the SDF size and spread, the tile size, the padding rule, the synthetic bold
 strength and the slant matrix; the page size with the engine's atlas page size; and each face's content hash with the
-fonts the engine's styles name. A golden pixel test (`ui/src/text/tests.zig`) fails when raster output changes, which is
+fonts the engine's styles and its default (fallback) fonts name, the file at the face's recorded path first. A golden pixel test (`ui/src/text/tests.zig`) fails when raster output changes, which is
 when `raster_version` must be bumped. Any mismatch leaves those glyphs (or the whole blob) to the runtime rasterizer:
 stale data is incomplete, never wrong. See [text.md](../text.md#baked-glyph-atlases).

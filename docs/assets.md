@@ -171,8 +171,9 @@ The bake adds a virtual asset per locale, `<ui path>#glyphs/<code>`, for every l
 that locale's baked catalog alone and the files the tool read (font files, `glyphs.zon`, rich names, recorded like a
 UI bundle's dependencies), so editing one Japanese cell rebakes the catalog and the `ja` atlas only. Uncovered
 characters are warnings; overflowing `.max_pages` is an error. The generated module lists the atlases in `entries` (no
-enum: find them with `glyphAtlasId`). At runtime, `host.asset_pack.loadGlyphAtlas(allocator, engine, ui_id, code)` opens
-`glyphs-<code>.gkpack` and loads it before the UI switches locale.
+enum: find them with `glyphAtlasId`). At runtime, `host.asset_pack.GlyphAtlases.switchTo(engine, ui_id, code)` opens the locale's
+pack (its `.pack` pattern, default `glyphs-{locale}`) and loads it before the UI switches locale
+([text.md](text.md#baked-glyph-atlases)).
 
 ## Ids and the generated module
 
