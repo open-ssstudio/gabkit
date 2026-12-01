@@ -1,7 +1,9 @@
 //! The live-restart test game (`tests/live_restart.zig`), built twice from this file. Version 2's World adds `added`,
 //! drops `removed`, turns `kind` from a u32 into an enum the old value cannot convert to, and adds a field to every unit,
-//! so the restore migrates every row, and adds `drops`, a runtime-capacity list its `start` sizes (it must keep that
-//! after a restore). A plugin reads the World in `ready`. It prints what the driver checks on stderr.
+//! so the restore migrates every row. `drops` is a runtime-capacity list version 1 never starts and version 2's `start`
+//! sizes: the image holds it unstarted, so it must be the one `start` made after a restore. In build 4, once the file
+//! `LIVE_FAIL` exists, a tick fails with a partial effect (the GKIT-D69 replay; build 5 is the fix). A plugin reads the
+//! World in `ready`. It prints what the driver checks on stderr.
 const std = @import("std");
 const gk_host = @import("gk_host");
 const engine = gk_host.engine;
@@ -16,28 +18,34 @@ const Drop = struct { id: u32 = 0 };
 
 const Unit = if (v1) struct { x: u32 = 0, y: u32 = 0 } else struct { x: u32 = 0, y: u32 = 0, z: u16 = 3 };
 
+const Drops = engine.world.ListOf(Drop, .runtime, .{ .warn = false });
+
 pub const World = if (v1) struct {
     counter: u64 = 0,
     kept: u32 = 0,
     removed: u32 = 0,
     kind: u32 = 0,
     units: [options.entities]Unit = @splat(.{}),
+    drops: Drops = .{},
 } else struct {
     counter: u64 = 0,
     kept: u32 = 0,
     added: u16 = 9,
     kind: enum(u8) { a, b } = .b,
     units: [options.entities]Unit = @splat(.{}),
-    drops: engine.world.ListOf(Drop, .runtime, .{ .warn = false }) = .{},
+    drops: Drops = .{},
 };
 
 var first_tick = true;
 var first_frame = true;
 /// The watcher's build this process was launched for (`GK_DEV_BUILD`).
 var build: []const u8 = "?";
+/// `LIVE_FAIL`: in build 4, a tick fails once this file exists.
+var fail_path: ?[]const u8 = null;
 
 pub fn main(init: std.process.Init) !void {
     build = init.environ_map.get("GK_DEV_BUILD") orelse "?";
+    fail_path = init.environ_map.get("LIVE_FAIL");
     return engine.main(@This(), init);
 }
 
@@ -81,6 +89,13 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void {
     }
     world.counter += 1;
     if (v1 and world.counter == 30) std.debug.print("live v1 tick 30\n", .{});
+    if (!v1 and std.mem.eql(u8, build, "4")) if (fail_path) |path| {
+        if (std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{})) |_| {
+            world.counter += 1000; // the partial effect the image must not hold
+            std.debug.print("live v2 tick failed build={s} ticks={d}\n", .{ build, ctx.ticks });
+            return error.LiveTestTickFailed;
+        } else |_| {}
+    };
 }
 
 pub fn frame(world: *World, ctx: *engine.Ctx) !void {

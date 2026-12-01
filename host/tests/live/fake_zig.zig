@@ -2,8 +2,8 @@
 //! first build installs `LIVE_V1` as `PREFIX/LIVE_BIN`; once the file `LIVE_TRIGGER` exists the second installs
 //! `LIVE_V2`. Once `LIVE_TRIGGER2` exists, two more builds of `LIVE_V2` (padded so each binary differs) land back to back:
 //! the fourth as soon as the watcher has started the third's game (its announce `LIVE_ANNOUNCE` is gone), so it arrives
-//! before that game announces. Each build prints the watcher's build-start marker and a build summary on stderr, then it
-//! waits to be killed.
+//! before that game announces. Once `LIVE_TRIGGER3` exists, a fifth build (the fix for build 4's failing tick) lands.
+//! Each build prints the watcher's build-start marker and a build summary on stderr, then it waits to be killed.
 const std = @import("std");
 const Io = std.Io;
 
@@ -24,6 +24,8 @@ pub fn main(init: std.process.Init) !void {
     try build(io, arena, env.get("LIVE_V2").?, bin, 1);
     try waitFor(io, env.get("LIVE_ANNOUNCE").?, false);
     try build(io, arena, env.get("LIVE_V2").?, bin, 2);
+    try waitFor(io, env.get("LIVE_TRIGGER3").?, true);
+    try build(io, arena, env.get("LIVE_V2").?, bin, 3);
     while (true) try io.sleep(.fromSeconds(1), .awake);
 }
 

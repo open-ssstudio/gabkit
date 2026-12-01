@@ -1,11 +1,12 @@
 //! Live restart with state, end to end (docs/dev-loop.md "Live restart with state"), Linux: the gk-dev watcher runs a fake
 //! `zig build --watch` (`tests/live/fake_zig.zig`) that installs version 1 of `tests/live/game.zig`, then version 2 with a
 //! changed World. Checks that the running game wrote its image and exited when asked, that version 2 restored it (kept
-//! fields survive, the field that cannot convert is reset and listed, the removed one dropped, the added one at its
-//! default, the game's `start` ran first and the image overwrote what it wrote, a list new in version 2 keeps the capacity
-//! `start` gave it, a plugin's `ready` sees the restored World, the tick continues), that gk-ctl re-attaches through the
-//! discovery file, that a build landing while the restored game starts (before it announces) restores the same image
-//! again, and that `gk-ctl fresh` starts a fresh World. Prints the time from the build's end to the first restored frame.
+//! fields survive, the field that cannot convert is reset and listed, the removed one dropped, the added one keeping the
+//! value `start` gave it, the game's `start` ran first and the image overwrote what it wrote, a list version 1 never
+//! started is the one version 2's `start` sized, a plugin's `ready` sees the restored World, the tick continues), that
+//! gk-ctl re-attaches through the discovery file, that a build landing while the restored game starts (before it
+//! announces) restores the same image again, that `gk-ctl fresh` starts a fresh World, and that a held tick failure
+//! restarts the next build from the World before that tick (GKIT-D69), which runs the tick again. Prints the time from the build's end to the first restored frame.
 //! Arguments: gk-dev, the fake zig, game v1, game v2, gk-ctl, a scratch directory, a label for the timing line.
 const std = @import("std");
 const Io = std.Io;
@@ -106,6 +107,12 @@ pub fn main(init: std.process.Init) !void {
     try env.put("LIVE_BIN", "bin/live");
     try env.put("LIVE_TRIGGER", trigger);
     try env.put("LIVE_TRIGGER2", trigger2);
+    const trigger3 = try std.fs.path.join(a, &.{ work, "trigger3" });
+    cwd.deleteFile(io, trigger3) catch {};
+    try env.put("LIVE_TRIGGER3", trigger3);
+    const fail = try std.fs.path.join(a, &.{ work, "fail" });
+    cwd.deleteFile(io, fail) catch {};
+    try env.put("LIVE_FAIL", fail);
     try env.put("LIVE_ANNOUNCE", try std.fs.path.join(a, &.{ root, ".gk-dev", "restart", "live.live" }));
     try env.put("XDG_DATA_HOME", try std.fs.path.join(a, &.{ work, "prefs" }));
     var watcher = try std.process.spawn(io, .{
@@ -142,7 +149,7 @@ pub fn main(init: std.process.Init) !void {
     var bad = false;
     if (counter != ticks or ticks < 30) bad = true; // the restored tick continues where version 1 stopped
     if (try number(tick_line, "kept=") != 42) bad = true; // the image's value over the 1 that `start` wrote
-    if (!std.mem.eql(u8, field(tick_line, "push=") orelse "", "ok") or !std.mem.endsWith(u8, field(tick_line, "drops=") orelse "", "/64")) bad = true;
+    if (!std.mem.eql(u8, field(tick_line, "push=") orelse "", "ok") or !std.mem.eql(u8, field(tick_line, "drops=") orelse "", "2/64")) bad = true;
     if (try number(tick_line, "added=") != 9) bad = true;
     if (!std.mem.eql(u8, field(tick_line, "kind=") orelse "", "b")) bad = true;
     if (!std.mem.eql(u8, field(tick_line, "units=") orelse "", "ok")) bad = true;
@@ -197,5 +204,22 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cwd.access(io, image, .{})) |_| return error.ImageKeptAfterFresh else |_| {}
     try h.expectCtl(&.{ "get", "engine" }, "\"ticks\":");
+
+    // A tick fails (adding 1000 to the counter first) and is held; the fixed build 5 restarts from the World before it.
+    const fail_mark = h.log().len;
+    try cwd.writeFile(io, .{ .sub_path = fail, .data = "" });
+    const failed_at = try h.waitFor("live v2 tick failed build=4", fail_mark, 60);
+    const failed_tick = try number(lineAt(h.log(), failed_at), "ticks=");
+    try cwd.writeFile(io, .{ .sub_path = trigger3, .data = "" });
+    const fixed_at = try h.waitFor("live v2 first tick build=5", failed_at, 60);
+    const log3 = h.log();
+    const fixed_line = lineAt(log3, fixed_at);
+    const held_note = try std.fmt.allocPrint(a, "the image is the World before that tick (tick {d})", .{failed_tick});
+    if (std.mem.indexOfPos(u8, log3, failed_at, held_note) == null or try number(fixed_line, "ticks=") != failed_tick or
+        try number(fixed_line, "counter=") != failed_tick)
+    {
+        std.debug.print("live restart: the held tick failure did not restart from the World before tick {d}: {s}\nwatcher log:\n{s}\n", .{ failed_tick, fixed_line, log3 });
+        return error.WrongState;
+    }
     std.debug.print("live restart test passed\n", .{});
 }

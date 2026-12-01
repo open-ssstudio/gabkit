@@ -458,8 +458,10 @@ the old rectangle (Wayland ignores the position) and is then shown. The engine t
 game's `start` on a fresh World (containers sized, agent queries, tunables and UI registered, as on any launch), restores
 the image over that World with migration, and runs the `ready` hooks (GKIT-D82). The restore overwrites the World data
 `start` wrote; the tick count, the seed and the World's `Rng`s are the image's, so the first tick is the one after the last
-tick of the old build. A runtime-capacity container new in this build, or one the restore reset, keeps what `start` gave
-it (`lacking = .take`, docs/world.md). A plugin's `start` sees the World before the restore, its `ready` the restored one.
+tick of the old build. The image overwrites only what it holds (`lacking = .take`, docs/world.md): a field new in this
+build keeps the value `start` gave it (an `Rng` from `ctx.rng`, a sized container), a container the old build never
+started is the one `start` made, and raising a capacity in `start` takes effect on restart. An id or pointer that `start`
+took into a container the image holds is not valid after the restore: set those in `ready`. A plugin's `start` sees the World before the restore, its `ready` the restored one.
 Restoring uses `on_field_error = .default` (GKIT-D68, docs/world.md): a field that cannot migrate takes its default and is
 listed in the report. Every reset, added, dropped, renamed and converted field is printed to the log (`live restore: PATH reset
 to its default`, and so on) and to the dev console (category `engine`, resets as warnings), and the overlay shows the reset
@@ -478,7 +480,8 @@ like any relaunch (the old game removed its own when it stopped).
 A tick failure that live control holds (docs/engine.md "Errors") is a common reason to rebuild. While a restart-capable game
 runs under live control without a script, the engine keeps a copy of the World from before the tick in progress
 (`memory.copy`: bytes and container rows into a second World allocated once, no encoding, no allocation per tick once the
-container capacities match); a restart while a tick failure is held puts that copy back and writes its image, so the fixed
+container capacities match); a restart while a tick failure is held writes the image from that copy, at the tick count
+before the failed tick, without touching the live World, so the fixed
 build runs the failed tick again from clean state (GKIT-D69). Only that restart encodes it. A held failure in another
 hook writes the current World; a held tick failure with no copy (it could not be allocated) writes the current World and
 logs a warning. The restart logs the copy's cost per tick. The dev rewind history (D1) does not exist yet; this one-deep
@@ -486,8 +489,9 @@ copy stands in for it.
 
 `zig build test-live-restart` (host, Linux) runs the watcher with a fake `zig build --watch` that installs version 1 and then
 version 2 of `host/tests/live/game.zig` (a field added, one removed, a `u32` turned into an enum its value does not fit, a
-field added to 100 units) and checks the restored state, the tick, the report, gk-ctl, two builds landing back to back
-(the second before the restored game announces) and `fresh`. `zig build
+field added to 100 units, a list version 1 never starts and version 2's `start` sizes) and checks the restored state,
+the tick, the report, a plugin's `ready`, gk-ctl, two builds landing back to back (the second before the restored game
+announces), `fresh`, and a held tick failure followed by a fixed build that runs that tick again. `zig build
 live-restart-bench` does the same with 10,000 units on a ReleaseFast host with live control and prints the time from the
 build's end (`.finished`) to the first restored frame.
 

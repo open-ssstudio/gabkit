@@ -242,8 +242,10 @@ window rectangle and the game's name) and stops with exit code 76. With `--gk-re
 plugins' `start`, then the game's `start` (it sizes containers and registers agent queries, tunables and UI, once per
 process, so they survive a restart), then restores the image over the World with `on_field_error = .default` and `lacking =
 .take`, then runs the `ready` hooks (GKIT-D82). The restore overwrites the World data `start` wrote; the tick count, the
-seed and every `Rng` kept in the World continue from the image. A runtime-capacity container new in this build, or one
-the restore reset, keeps what `start` gave it (storage and rows). A plugin's `start` sees the World before the restore and
+seed and every `Rng` kept in the World continue from the image. The image overwrites only what it holds: a field new in
+this build (an `Rng`, an id, a container) keeps the value `start` gave it, a runtime container saved unstarted is the one
+`start` made, and one `start` sized larger than the saved one keeps that size (docs/world.md, `lacking`). An id or pointer
+that `start` took into a container the image holds is not valid after the restore: set those in `ready`. A plugin's `start` sees the World before the restore and
 anything it writes there is overwritten; World-derived plugin state belongs in `ready`, which sees the restored World. A
 restore that fails changes nothing (restores are all or nothing), so the game goes on with the fresh World its `start`
 made at the launch seed, and the log says why. The fields the restore reset are logged, put in the dev console and shown
@@ -255,7 +257,7 @@ that copy back before it encodes the image.
 
 ## Not yet
 
-- Plugin-state snapshots, registry hooks and agent paths over the World.
+- Plugin-state snapshots and registry hooks (agent paths over the World shipped in E4: "The World by path" above).
 - E2b: porting the examples and horde, deleting `Callbacks(Game)`, moving the hidden globals (drawer guard flags,
   profiler `global`, assets root, crash state) into plugin state.
 - The failure line is drawn by the profiler overlay path (profiler builds); the dev tools console drawer takes it over

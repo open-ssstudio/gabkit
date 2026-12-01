@@ -423,6 +423,7 @@ pub fn Loop(comptime Game: type) type {
                 hc.stop = true;
                 return;
             }
+            if (!l.announced) l.announce();
             if (!l.restartWanted(sdl.SDL_GetTicksNS())) return;
             self.writeRestart(hc) catch |err| {
                 live_mod.log("live: the restart image was not written ({s}); the new build starts fresh", .{@errorName(err)});
@@ -437,13 +438,14 @@ pub fn Loop(comptime Game: type) type {
         fn writeRestart(self: *Self, hc: *host.app.Context) !void {
             const l = &self.live;
             if (l.pre_ticks != 0) live_mod.log("live: the pre-tick capture cost {d:.1} us per tick over {d} ticks", .{ @as(f64, @floatFromInt(l.pre_ns / l.pre_ticks)) / 1000.0, l.pre_ticks });
+            // The held tick left partial effects; the image is the World before it, so the fixed build runs it again.
+            // Encoded from the copy through a view of the core App at that tick; the live World is not touched.
+            var source = self.core;
             if (self.app.failure) |failure| if (failure.hook == .tick) {
                 if (l.pre_ok) {
-                    // The held tick left partial effects; the image is the World before it, so the fixed build runs it again.
-                    try gk_world.memory.copy(self.app.gpa, self.core.world, self.pre_world.?);
-                    self.core.tick_count = self.pre_tick_count;
-                    self.app.ticks = self.pre_tick_count;
-                    live_mod.log("live: a tick failure is held; the image is the World before that tick (tick {d})", .{self.core.tick_count});
+                    source.world = self.pre_world.?;
+                    source.tick_count = self.pre_tick_count;
+                    live_mod.log("live: a tick failure is held; the image is the World before that tick (tick {d})", .{source.tick_count});
                 } else live_mod.log("live: warning: a tick failure is held but there is no copy of the World before it; the image holds the failed tick's partial effects", .{});
             };
             var x: c_int = 0;
@@ -456,7 +458,7 @@ pub fn Loop(comptime Game: type) type {
                 null;
             var state_buf: [live_mod.max_state]u8 = undefined;
             const states = [_]gk_world.snapshot.State{.{ .name = live_mod.state_name, .bytes = live_mod.encodeState(&state_buf, window, game_name) }};
-            const image = try self.core.writeSnapshotAllocWith(self.app.gpa, &states);
+            const image = try source.writeSnapshotAllocWith(self.app.gpa, &states);
             defer self.app.gpa.free(image);
             try l.writeImage(image);
         }

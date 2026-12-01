@@ -186,6 +186,9 @@ const Game = struct {
     term: std.process.Child.Term = .{ .unknown = 0 },
     /// Launched with `--gk-restore`: until it announces, it has not ticked, so the image it restored is still current.
     restored: bool = false,
+    /// When it was launched (`awakeMs`): a restored game that has not announced is taken as still starting only for
+    /// `restart_wait_ms`; after that it is a game whose announce failed, which may have ticked.
+    launched_ms: i64 = 0,
 };
 
 /// The image the new game restores with `--gk-restore IMAGE`, or null for a fresh start.
@@ -641,7 +644,7 @@ const Watcher = struct {
         const game = w.game orelse return w.leftImage();
         if (!game.alive.load(.acquire)) return w.leftImage();
         if (!w.canRestart()) {
-            if (game.restored and w.image_ok.load(.acquire)) {
+            if (game.restored and w.image_ok.load(.acquire) and awakeMs(w.io) - game.launched_ms < restart_wait_ms) {
                 w.log("build {d}: the game restored from the image has not announced yet; the new build restores the same image", .{build});
                 return .{ .image = w.image_path };
             }
@@ -649,6 +652,8 @@ const Watcher = struct {
             return .{};
         }
         game.asked.store(true, .release);
+        // An image renamed into place after this is this restart's, even if the game dies before it writes `restarted N`.
+        const asked_at: i96 = Io.Clock.real.now(w.io).nanoseconds;
         w.mutex.lockUncancelable(w.io);
         w.restart = build;
         w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
@@ -669,7 +674,7 @@ const Watcher = struct {
             w.image_ok.store(true, .release);
             return .{ .image = w.image_path };
         }
-        if (!game.alive.load(.acquire) and (liveExit(game.term) == .restarted or w.imageWritten(build))) {
+        if (!game.alive.load(.acquire) and (liveExit(game.term) == .restarted or w.imageWritten(build) or w.imageSince(asked_at))) {
             w.image_ok.store(true, .release);
             return .{ .image = w.image_path };
         }
@@ -686,6 +691,12 @@ const Watcher = struct {
         const text = Io.Dir.cwd().readFileAlloc(w.io, w.live_path, w.gpa, .limited(64)) catch return false;
         defer w.gpa.free(text);
         return liveRestarted(text) == build;
+    }
+
+    /// The image file changed after `t` (a real-clock time): written for the restart asked at `t`.
+    fn imageSince(w: *Watcher, t: i96) bool {
+        const stat = Io.Dir.cwd().statFile(w.io, w.image_path, .{}) catch return false;
+        return stat.mtime.nanoseconds > t;
     }
 
     fn leftImage(w: *Watcher) Restore {
@@ -759,6 +770,7 @@ const Watcher = struct {
         game.* = .{
             .copy = copy,
             .restored = restore.image != null,
+            .launched_ms = awakeMs(w.io),
             .child = std.process.spawn(w.io, .{
                 .argv = argv.items,
                 .environ_map = w.game_env,

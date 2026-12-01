@@ -132,6 +132,8 @@ pub const Live = struct {
     build: u64 = 0,
     /// The `.restart` build that asked for the restart in progress.
     restart_to: u64 = 0,
+    /// `build N` is in `NAME.live`; `announce` retries at each boundary until it is.
+    announced: bool = false,
     status_buf: [path_bytes]u8 = undefined,
     image_buf: [path_bytes]u8 = undefined,
     status_path: []const u8 = "",
@@ -192,24 +194,30 @@ pub const Live = struct {
     }
 
     /// `NAME.live` beside the image: `build N`. Written once the game runs, so the watcher knows it can ask for an image.
-    pub fn announce(l: *const Live) void {
-        l.writeLive("build", l.build);
+    /// A failed write is retried at the next boundary (the Loop calls this until `announced`).
+    pub fn announce(l: *Live) void {
+        l.announced = l.writeLive("build", l.build);
     }
 
     /// The image at `image_path`, atomically (a temporary file, then a rename); then `restarted N` in `NAME.live`, so the
     /// watcher uses the image without waiting for the exit.
     pub fn writeImage(l: *const Live, bytes: []const u8) !void {
         try writeAtomic(l.image_path, bytes);
-        l.writeLive("restarted", l.restart_to);
+        // Not fatal: the watcher also takes an image newer than its request once the game exits.
+        _ = l.writeLive("restarted", l.restart_to);
     }
 
-    fn writeLive(l: *const Live, comptime key: []const u8, build: u64) void {
-        if (!l.active) return;
+    fn writeLive(l: *const Live, comptime key: []const u8, build: u64) bool {
+        if (!l.active) return true;
         var path_buf: [path_bytes + 8]u8 = undefined;
-        const path = livePath(&path_buf, l.image_path) orelse return;
+        const path = livePath(&path_buf, l.image_path) orelse return true;
         var line: [48]u8 = undefined;
         const text = std.fmt.bufPrint(&line, key ++ " {d}\n", .{build}) catch unreachable;
-        writeAtomic(path, text) catch |err| log("live: cannot write {s} ({s})", .{ path, @errorName(err) });
+        writeAtomic(path, text) catch |err| {
+            log("live: cannot write {s} ({s})", .{ path, @errorName(err) });
+            return false;
+        };
+        return true;
     }
 
     pub fn deleteImage(l: *const Live) void {
