@@ -106,6 +106,11 @@ show that a CPU change helps:
   `s.items(n)` gives counts for one system, and `gk-prof diff base.gkprof new.gkprof` gives deltas between two captures.
   Counters are per frame thread and user space (`host/src/hw_counters.zig`); where they are unavailable (Windows,
   macOS, `perf_event_paranoid > 2`) say so and fall back to wall time.
+- To see where a render costs, measure the stages with `host.profiler.stage` (`drawer.prepare`, `scene3d.vat`,
+  `scene3d.sort`, `scene3d.shadow_cascade`, `scene3d.encode_colour`, ...; the list is in `docs/host.md` "Frame
+  profiler") instead of a hand patch: `gk-ctl profile` frames carry `stage_hw`, the metric `stage:NAME` works in budgets,
+  and captures (`.gkprof` v5) give per-stage instruction medians through `gk-prof summary` and `gk-prof diff`
+  (`scope_hw`). Add a stage there when a new render stage needs counting; do not time it by hand.
 - Report instructions per item (per entity, per sprite, per byte) from a median of several runs, as
   `docs/world.md` "Performance" and `host/tools/horde.zig` do.
 - Wall-clock numbers (a published figure, GPU time, a frame-time gate) need a quiet machine: use the project's bench lock

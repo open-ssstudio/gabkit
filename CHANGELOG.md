@@ -13,6 +13,20 @@
   rendered-container vector on `CustomAllocator`, so `play` no longer calls global `new`; what still does is a rare
   high-water growth in `update` (docs/effects.md, vendored README "Local patches").
 
+### Render stage counters and per-scope counters in captures (GKIT-57)
+- `host.profiler.stage(.@"scene3d.vat")` counts the hardware counters of twelve fixed render stages: `drawer.prepare`,
+  `drawer.staging`, `drawer.encode`, `drawer.submit`, `scene3d.add`, `scene3d.vat`, `scene3d.sort`,
+  `scene3d.shadow_cascade`, `scene3d.shadow_local`, `scene3d.encode_shadow`, `scene3d.encode_colour` and
+  `scene3d.encode_ao`. They compile to nothing with `-Dprofiler` off and cost two inlined tests (and no call) where
+  per-scope counting is unavailable (no x86-64 `rdpmc`, counters off, off the frame thread). Results: `FrameStats.stages`
+  (`calls` and `hw_calls`, as for `ScopeTime`), `"stage_hw"` in `gk-ctl profile`, the metric `stage:NAME`
+  (docs/host.md "Hardware counters"). Captures hold only these 12 stages, not the `profiler.scope` sums.
+- `.gkprof` is version 5: a stage-name table in the header and per-frame stage records (calls, counted calls, event mask, counts). Version
+  2 to 4 files still read. `gk-prof summary` and `gk-prof diff` print `scope_hw`, the per-stage instruction and cycle
+  medians (docs/formats/gkprof.md).
+- `crowd-demo --bench` with the profiler on prints the render's user-space instructions and each stage's median;
+  `--no-hw` turns the host counters off.
+
 ### Returned shots of any real size (GKIT-54)
 - `gk-ctl shot FILE` without `--remote` failed with `reply_too_large` for a PNG over 1 MiB (a 1920x1080 shot is about 2 MiB).
   The host now grows its reply buffer to the shot on the first one returned and when a larger one arrives (rare, dev-only

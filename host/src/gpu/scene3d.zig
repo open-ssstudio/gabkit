@@ -1249,6 +1249,9 @@ fn lessItem(_: void, x: SortItem, y: SortItem) bool {
 /// the count, where a comparison sort of a large crowd costs tens of nanoseconds an item. `tmp` holds at least `items.len`.
 fn sortItems(items: []SortItem, tmp: []SortItem) void {
     if (items.len < 256) return std.sort.pdq(SortItem, items, {}, lessItem);
+    // Counted for the long lists only: the short ones cost less than the two counter reads.
+    const counted = profiler.stage(.@"scene3d.sort");
+    defer counted.end();
     std.debug.assert(tmp.len >= items.len);
     var counts: [8][256]u32 = @splat(@splat(0));
     for (items) |it| {
@@ -2670,6 +2673,8 @@ pub const State = struct {
     /// (consecutive instances of one primitive become one instanced draw), then alpha-tested billboards by texture, then
     /// every blended mesh and billboard back to front. Returns the scene's index.
     pub fn addScene(s: *State, scene_in: Scene3d, w: u32, h: u32) !u32 {
+        const counted = profiler.stage(.@"scene3d.add");
+        defer counted.end();
         // A billboard's quad indices are 6 per sprite from the drawer's shared index buffer: no array textures there.
         for (scene_in.billboards) |bb| if (bb.texture.layers != 0) return error.ArrayTextureBillboard;
         const fw: f32 = @floatFromInt(w);
@@ -2791,6 +2796,7 @@ pub const State = struct {
         }
         // The crowd: culled by the clip's own bound (or the union of both clips when blending). Each drawn instance's record
         // is made here, in submission order, for the colour pass and the shadow views.
+        const vat_counted = profiler.stage(.@"scene3d.vat");
         s.vat_cache.items.len = scene.vat_instances.len;
         s.vat_cached.items.len = scene.vat_instances.len;
         @memset(s.vat_cached.items, false);
@@ -2842,6 +2848,7 @@ pub const State = struct {
                 }
             }
         }
+        vat_counted.end();
         sortItems(s.items.items, s.sort_tmp.allocatedSlice());
         // Opaque and masked mesh draws, grouped.
         var last_key: u64 = std.math.maxInt(u64);
@@ -3340,7 +3347,14 @@ pub const State = struct {
                 try s.sh_reach_vat.ensureTotalCapacity(s.a, s.sh_vat.items.len);
             }
             var subset: CasterSubset = undefined;
+            // One counted stage for the cascade views and one for the lights' views, not one per view.
+            var views_counted: profiler.StageScope = .{};
+            defer views_counted.end();
             for (0..slice_count) |k| {
+                if (k == 0 or k == cascades) {
+                    views_counted.end();
+                    views_counted = if (k < cascades) profiler.stage(.@"scene3d.shadow_cascade") else profiler.stage(.@"scene3d.shadow_local");
+                }
                 if (s.reach_filter) if (reaches[k]) |*reach| {
                     subset = s.reachSubset(reach);
                 };
@@ -5156,6 +5170,8 @@ pub const State = struct {
         if (lit and drawable and scene.shadow_end != scene.shadow_begin) {
             const zone = profiler.zone("host.scene3d.shadows");
             defer zone.end();
+            const counted = profiler.stage(.@"scene3d.encode_shadow");
+            defer counted.end();
             s.encodeShadow(cmd, slot, &scene, solid, resolver);
         }
         // The occlusion map, drawn again when it is due, before the colour pass that samples it.
@@ -5180,6 +5196,8 @@ pub const State = struct {
         if (ao_pipes != null) {
             const zone = profiler.zone("host.scene3d.ao");
             defer zone.end();
+            const counted = profiler.stage(.@"scene3d.encode_ao");
+            defer counted.end();
             s.encodeAo(cmd, slot, &scene, vp, scissor.?, solid, resolver);
         }
         const ao_texture: ?*sdl.SDL_GPUTexture = if (ao_pipes != null) s.ao_tex[2] else null;
@@ -5199,6 +5217,7 @@ pub const State = struct {
         if (s.keep_frame == scene_index) s.keep_written = true;
         // SDL (debug mode) rejects a viewport that leaves the target, so the viewport is the clipped rectangle and the
         // crop is folded into clip space: the image lands where the full viewport would put it.
+        const colour_counted = profiler.stage(.@"scene3d.encode_colour");
         const box = scissor.?;
         const view_proj = cropped(scene.view_proj, vp, box);
         sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(box[0]), .y = @floatFromInt(box[1]), .w = @floatFromInt(box[2]), .h = @floatFromInt(box[3]), .min_depth = 0, .max_depth = 1 });
@@ -5384,6 +5403,7 @@ pub const State = struct {
                 },
             };
         }
+        colour_counted.end();
         // The late in-pass hooks draw over the blended draws. The post-scene hooks can read the stored depth.
         if (effect_params) |*params| {
             {

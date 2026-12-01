@@ -83,6 +83,12 @@ pub fn build(b: *std.Build) void {
     const run_capture_off_tests = b.addRunArtifact(capture_off_tests);
     b.step("test-capture-off", "Run the tests of a host built without -Dcapture").dependOn(&run_capture_off_tests.step);
     test_step.dependOn(&run_capture_off_tests.step);
+    // The profiler-off side: the stage scopes and the hardware scope hooks must compile to nothing.
+    const profiler_off = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, false, capture, false) orelse return;
+    const profiler_off_tests = b.addTest(.{ .name = "profiler-off-tests", .root_module = profiler_off.host, .filters = &.{"without the profiler"} });
+    const run_profiler_off_tests = b.addRunArtifact(profiler_off_tests);
+    b.step("test-profiler-off", "Run the tests of a host built with -Dprofiler=false").dependOn(&run_profiler_off_tests.step);
+    test_step.dependOn(&run_profiler_off_tests.step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
         const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows" } });

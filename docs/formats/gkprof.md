@@ -1,4 +1,4 @@
-# gk-prof capture format v4
+# gk-prof capture format v5
 
 `host/src/profile_capture.zig` defines the std-only capture codec and `host/tools/gk-prof.zig` reads it offline. The
 capture is a compact, little-endian binary stream. Integers marked `varint` use unsigned LEB128 (at most ten bytes for
@@ -10,15 +10,18 @@ have been finalized, followed by frames in capture order.
 | Offset | Size | Field |
 |---|---:|---|
 | 0 | 4 | magic `GKPF` |
-| 4 | 2 | format version, `4` (version `2` and `3` files still decode) |
+| 4 | 2 | format version, `5` (version `2`, `3` and `4` files still decode) |
 | 6 | 2 | flags, bit 0 indicates truncation |
 | 8 | 2 | thread-name count |
 | 10 | 2 | event-name count |
 | 12 | 4 | frame count |
-| 16 | variable | thread names, then event names |
+| 16 | 2 | stage-name count (version 5 and later only; a version 2 to 4 file has no such field and its tables start at 16) |
+| 16 or 18 | variable | thread names, then event names, then stage names (version 5 and later) |
 
 Each table string is `u16 byte_length` followed by UTF-8 bytes. Event names cover zones, markers, plots and live-byte
-tags. Event names are referenced by `u16`; threads are referenced by `u8`, so a capture has at most 256 threads.
+tags. Event names are referenced by `u16`; threads are referenced by `u8`, so a capture has at most 256 threads. Stage names
+(version 5) are the render-stage scopes of `host.profiler.stage` (the table below), referenced by `u8` from each frame's
+stage records; the table lists every stage the writer knows, so an older reader never sees an index it cannot name.
 The recorder defaults to 16 concurrent lanes and supports up to 32. A reused lane can have multiple historical
 thread labels, so its captures can contain up to 256 distinct tracks. Tables and names are finalized before the
 header is written. When the capture buffer fills, the file contains the complete frames that fit and sets bit 0.
@@ -34,6 +37,8 @@ varint frame_start_ns
 52 × varint counters (41 in a version 2 file, 42 in a version 3 file), in the order below
 varint event_count
 event_count × Event
+varint stage_record_count               version 5 and later only
+stage_record_count × StageRecord
 ```
 
 The clock values are absolute monotonic nanoseconds. A frame's `start_ns` and its event times use the same clock.
@@ -70,9 +75,48 @@ The ordered counters are:
 
 `gpu_sync` and `gpu_split` are numeric status counters. Experimental per-pass measurements use ordinary zone names.
 
+### Stage records
+
+Version 5 stores, per frame, the hardware counters of each render stage that ran in that frame
+(`host.profiler.stage`, see [host.md](../host.md), "Hardware counters", Render stages). Only these 12 stages are in a
+capture: the live per-scope sums of `profiler.scope` (`ScopeTime`) are not.
+
+```text
+u8     stage_index            index into the header's stage names; strictly ascending within a frame
+varint calls                  how many times the stage ran in the frame with counting on (at least 1)
+varint hw_calls               how many of those yielded a counted interval (at most calls)
+varint event_mask             bit i set: event i was counted completely in every counted call (below); 0 when hw_calls is 0
+varint count × popcount(mask) in event order, only for the events in the mask: the sums of the counted calls
+```
+
+The events are the nine of the frame counters, in this order: `cycles` (0), `instructions` (1), `branches` (2),
+`branch_misses` (3), `llc_ref` (4), `llc_miss` (5), `dtlb_miss` (6), `l1d_loads` (7), `l1d_miss` (8); the mask holds
+bits 0 to 8 and the decoder rejects any other bit. A stage that did not run, or ran with hardware counting unavailable,
+has no record; a record never means zero, and an event outside its mask is unavailable, as for the frame counters. A call
+is not counted when the scope stack was full or the interval had no complete event; the sums then cover only the
+`hw_calls` counted calls, so a reader takes a stage's value only when `hw_calls == calls` (`gk-prof` does). The stages, in index order of a version 5 writer:
+
+| Index | Stage | What it covers |
+|---:|---|---|
+| 0 | `drawer.prepare` | the drawer's prepare stage: every scene's CPU preparation |
+| 1 | `drawer.staging` | uploading the prepared data |
+| 2 | `drawer.encode` | recording the command buffers (all passes) |
+| 3 | `drawer.submit` | submitting them |
+| 4 | `scene3d.add` | one `addScene`: instance records, culling, lighting |
+| 5 | `scene3d.vat` | building the animated (VAT) instance records |
+| 6 | `scene3d.sort` | sorting an instance list of 256 or more items |
+| 7 | `scene3d.shadow_cascade` | the cascade shadow views' caster lists |
+| 8 | `scene3d.shadow_local` | the local lights' shadow views' caster lists |
+| 9 | `scene3d.encode_shadow` | the shadow passes' encoding |
+| 10 | `scene3d.encode_colour` | the colour pass' encoding |
+| 11 | `scene3d.encode_ao` | the ambient occlusion passes' encoding |
+
+Stages nest (a stage inside `drawer.prepare` is also counted there). A reader takes the names from the header and must
+not rely on the indices above.
+
 ### Versions
 
-The decoder reads a fixed counter count per version, `{2: 41, 3: 42, 4: 52}`; the counters after a file's count read as
+The decoder reads a fixed counter count per version, `{2: 41, 3: 42, 4: 52, 5: 52}`; the counters after a file's count read as
 zero. Readers reject every other version (`VersionMismatch`), and a file whose frames do not parse with its version's
 count is `CorruptData`. A later version extends that table.
 
@@ -81,10 +125,11 @@ count is `CorruptData`. A later version extends that table.
 | 2 | 41 | indices 0 to 40, `frame_ns` to `light_contributors_skipped`; `cpu_ns` includes the present wait |
 | 3 | 42 | version 2 plus `present_wait_ns` (41); `cpu_ns` excludes the wait |
 | 4 | 52 | version 3 plus the hardware counters `hw_cycles` to `hw_l1d_miss` (42 to 50) and `hw_flags` (51) |
+| 5 | 52 | version 4 plus the stage-name table in the header and the stage records after each frame's events |
 
 Version 3 added `present_wait_ns` (index 41), the time blocked in the swapchain acquire and the presenting submit
 (zone `host.present.wait`), and made `cpu_ns` exclude it. A version 2 file decodes with `present_wait_ns` zero, and its
-`cpu_ns` still includes the wait. Versions 3 and 4 share that meaning.
+`cpu_ns` still includes the wait. Versions 3, 4 and 5 share that meaning.
 
 Version 4 added counters 42 to 51: the frame thread's hardware counter deltas for the frame (cycles, instructions,
 branches, branch misses, last-level cache references and misses, dTLB misses, L1d loads and misses; see
@@ -94,21 +139,34 @@ was multiplexed and its counts are scaled estimates, and bits 2 and up say which
 plus the event's index, in the order of counters 42 to 50). An event outside the mask is stored as 0 and means
 "unavailable": on a hybrid CPU a frame that ran on an E-core has no `hw_l1d_miss`. Readers must test the mask before
 using a value. Version 2 and 3 files have no hardware counters: they decode as zero with no flag, so every hardware
-counter is unavailable. Per-scope counters and misses per item are live data (overlay, `gk-ctl profile`) and are not in
-captures.
+counter is unavailable. Misses per item are live data (overlay, `gk-ctl profile`) and are not in captures.
+
+Version 5 added the per-stage records above (and nothing to the counters). A version 2 to 4 file decodes with no stage
+names and no stage records, so its summary and diff have no `scope_hw` rows. The decoder rejects a stage record whose index
+is out of the table or not ascending, an unknown mask bit, a mask with no counted call, `calls` of 0, `hw_calls` above
+`calls`, a count above 32 bits, a record count above the table size or what the rest of the file can hold, and a stage
+table with an empty or a repeated name.
 
 `gk-prof summary` prints the capture `version`, adds `work_total_ns` (inclusive time minus the `host.present.wait` zones
 inside the zone; 0 for the wait zone) to every zone row, sorts `zones_by_total` by it, and lists the wait zone last in
 both arrays, flagged with `"wait":true`. It averages, sums and takes the maximum of a hardware counter only over the
 selected frames that have it (the counter's `frames` field counts them, and everything is `null` when no frame has it)
-and never reports `hw_flags`.
+and never reports `hw_flags`. It adds `scope_hw`, one object per stage that has a record in a selected frame:
+`{"name":"scene3d.vat","events":{"instructions":{"frames":N,"p50":..,"p95":..,"max":..},"cycles":{...}}}`, per event
+counted completely, over the frames in which every call of the stage was counted (per-frame sums of all its calls; the median is the
+figure to compare builds with).
 
 `gk-prof diff` prints `baseline_version` and `candidate_version`. When exactly one capture is version 2 it compares
-`cpu_ns` on the version 2 meaning (a version 3 or 4 capture's `cpu_ns + present_wait_ns` is exactly the version 2
-callback span) and adds a `note` saying so; versions 3 and 4 compare directly. It compares a hardware counter per frame
+`cpu_ns` on the version 2 meaning (a version 3, 4 or 5 capture's `cpu_ns + present_wait_ns` is exactly the version 2
+callback span) and adds a `note` saying so; versions 3 to 5 compare directly. It compares a hardware counter per frame
 that has it. Against a capture without hardware counters (any version 2 or 3 file, or a PMU that lacked the event) the
 row is not available: the missing side and `delta` and `percent` are `null` and the row has `"available":false`, never a
 change to or from zero. `hw_flags` is never a row.
+
+`diff` also returns `scope_hw`: per stage (matched by name) the median per-frame `instructions` and `cycles` of each
+capture, `{"name","event","baseline","candidate","delta","percent","baseline_frames","candidate_frames"}`, sorted by
+absolute delta. A stage that only one capture counted (any version 2 to 4 file, hardware counters off, or the stage
+did not run) is `"available":false` with `null` for the missing side, `delta` and `percent`.
 
 ## Events
 
