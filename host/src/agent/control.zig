@@ -653,17 +653,40 @@ pub const Control = struct {
         };
         r.raw("],\"specs\":{");
         first = true;
+        var omitted: u32 = 0;
         for (a.commands[0..a.command_count]) |cmd| if (cmd.spec) |spec| {
-            if (matchesName(cmd.name, selected_name)) writeNamedSpec(&r, &first, cmd.name, spec);
+            if (matchesName(cmd.name, selected_name)) writeSpecIfRoom(&r, &first, &omitted, cmd.name, spec);
         };
         for (a.actions[0..a.action_count]) |action| {
-            if (matchesName(action.name, selected_name)) writeNamedSpec(&r, &first, action.name, action.spec);
+            if (matchesName(action.name, selected_name)) writeSpecIfRoom(&r, &first, &omitted, action.name, action.spec);
         }
         for (a.queries[0..a.query_count]) |q| if (q.spec) |spec| {
-            if (matchesName(q.name, selected_name)) writeNamedSpec(&r, &first, q.name, spec);
+            if (matchesName(q.name, selected_name)) writeSpecIfRoom(&r, &first, &omitted, q.name, spec);
         };
         r.raw("}");
+        // The names always fit; a registry whose specs do not leaves the later ones out and says so.
+        if (omitted != 0) r.print(",\"specs_omitted\":{d},\"hint\":\"{s}\"", .{ omitted, specs_omitted_hint });
+        r.overflow_hint = specs_omitted_hint;
         r.end();
+    }
+
+    const specs_omitted_hint = "Some specs did not fit the 56 KiB live-control reply; ask for one with gk-ctl help NAME.";
+    /// Room kept after the specs for the closing text and the reply's final brace.
+    const specs_tail_reserve = 512;
+
+    /// One spec, or nothing (counted in `omitted`) when it would push the reply past its size.
+    fn writeSpecIfRoom(r: *Reply, first: *bool, omitted: *u32, name: []const u8, spec: Agent.Spec) void {
+        if (r.failed) return;
+        const mark = r.w.end;
+        var was_first = first.*;
+        writeNamedSpec(r, &was_first, name, spec);
+        if (r.failed or r.w.end + specs_tail_reserve > @min(r.w.buffer.len, reply_max)) {
+            r.w.end = mark;
+            r.failed = false;
+            omitted.* += 1;
+            return;
+        }
+        first.* = was_first;
     }
 
     fn hasName(entries: anytype, name: []const u8) bool {
@@ -1737,6 +1760,59 @@ test "get caps every query at the reply limit with a structured error" {
     c.get(&a, &.{ .name = "small" });
     reply = c.out[0..c.out_len];
     try std.testing.expect(std.mem.indexOf(u8, reply, "\"value\":[1]}") != null);
+}
+
+test "commands with a full registry of specs always fits the reply and leaves later specs for help NAME" {
+    var a: Agent = .{ .gpa = std.testing.allocator };
+    defer a.deinit();
+    const names = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var list: [Agent.max_commands][]const u8 = undefined;
+        for (&list, 0..) |*n, i| n.* = std.fmt.comptimePrint("cmd_{d}", .{i});
+        break :blk list;
+    };
+    const args = [_]Agent.Arg{.{ .name = "force", .type = "bool", .required = false, .default = "false", .doc = "Overwrite existing data, and say so at some length to make the spec a realistic size for a game's command." }};
+    const spec: Agent.Spec = .{
+        .description = "A command with a long description. " ++ "Words fill the space a game gives its commands. " ++ "Words fill the space a game gives its commands. " ++ "Words fill the space a game gives its commands. " ++ "Words fill the space a game gives its commands. " ++ "Words fill the space a game gives its commands. " ++ "Words fill the space a game gives its commands. " ++ "Words fill the space a game gives its commands. " ++ "Words fill the space a game gives its commands. ",
+        .args = &args,
+        .example = "gk-ctl call cmd --json '{\"force\":true}'",
+    };
+    for (names) |name| try a.registerWithSpec(name, null, Rig.mark, spec);
+    try std.testing.expectError(error.TooManyCommands, a.registerWithSpec("one_more", null, Rig.mark, spec));
+    var scratch: [scratch_cap]u8 = undefined;
+    var out: [reply_max]u8 = undefined;
+    var c: Control = .{
+        .gpa = std.testing.allocator,
+        .listener = net.invalid,
+        .client = 0,
+        .port = 0,
+        .token = undefined,
+        .block = &.{},
+        .in = &.{},
+        .cmd = &.{},
+        .scratch = &scratch,
+        .out = &out,
+        .authed = true,
+    };
+    var req: protocol.Request = .{};
+    c.commands(&a, &req);
+    const all = c.out[0..c.out_len];
+    try std.testing.expect(c.out_len <= reply_max);
+    try std.testing.expect(std.mem.startsWith(u8, all, "{\"ok\":true"));
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"cmd_255\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"specs_omitted\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "gk-ctl help NAME") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, all, .{});
+    defer parsed.deinit();
+    const specs = parsed.value.object.get("specs").?.object;
+    try std.testing.expect(specs.count() > 0 and specs.count() < Agent.max_commands);
+    try std.testing.expect(specs.get("cmd_0") != null);
+    // One name always has its spec.
+    c.out_len = 0;
+    req.name = "cmd_255";
+    c.commands(&a, &req);
+    try std.testing.expect(std.mem.indexOf(u8, c.out[0..c.out_len], "\"specs\":{\"cmd_255\":{\"description\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c.out[0..c.out_len], "specs_omitted") == null);
 }
 
 test "commands serializes specs and live call merges action envelopes" {

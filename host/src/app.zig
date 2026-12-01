@@ -564,7 +564,11 @@ pub fn Callbacks(comptime Game: type) type {
                 std.debug.print("gk: this build has no live control; rebuild with -Dagent-control (see docs/host.md \"Agent control: live\")\n", .{});
                 std.process.exit(agent.exit_script_failed);
             }
-            const control = agent.Agent.init(parsed.flags, config.hz) catch std.process.exit(agent.exit_script_failed);
+            // The Agent is built in a heap box and moved once into the State (heap to heap): it holds the command and query
+            // registries, so a by-value return would leave a stack temporary of that size on a small main thread.
+            const control = std.heap.c_allocator.create(agent.Agent) catch std.process.exit(agent.exit_script_failed);
+            defer std.heap.c_allocator.destroy(control);
+            control.init(parsed.flags, config.hz) catch std.process.exit(agent.exit_script_failed);
             const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
                 sdl.SDL_Log("GabKit crash setup: %s", @errorName(failure).ptr);
@@ -623,7 +627,6 @@ pub fn Callbacks(comptime Game: type) type {
                     .metrics = try Metrics.fetch(window),
                     .pointer = .init(config.input_policy),
                     .origin = sdl.SDL_GetTicksNS(),
-                    .agent = control,
                     .tune_file = parsed.flags.tune_file,
                     .agent_seed = control.seed,
                     .agent_active = control.on,
@@ -636,6 +639,7 @@ pub fn Callbacks(comptime Game: type) type {
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
             };
+            state.ctx.agent = control.*;
             const backing = config.gpa orelse if (builtin.mode == .debug) state.debug_gpa.allocator() else a;
             errdefer if (builtin.mode == .debug and config.gpa == null) {
                 _ = state.debug_gpa.deinit();

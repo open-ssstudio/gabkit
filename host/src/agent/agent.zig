@@ -216,10 +216,11 @@ pub const Agent = struct {
         return false;
     }
 
-    /// Builds the agent from the parsed flags. Prints the reason and returns `error.InvalidScript` for a script that
-    /// cannot be read, parsed or validated; call before SDL starts.
-    pub fn init(f: Flags, hz: u16) error{InvalidScript}!Agent {
-        var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
+    /// Builds the agent from the parsed flags in place (`a` is where it will live: the Agent holds the registries, so it
+    /// is far too big to build as a stack value and copy). Prints the reason and returns `error.InvalidScript` for a script
+    /// that cannot be read, parsed or validated; call before SDL starts. On an error `a` is left empty.
+    pub fn init(a: *Agent, f: Flags, hz: u16) error{InvalidScript}!void {
+        a.* = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .out_explicit = f.out_explicit, .fixed_hz = f.fixed_hz, .headless = f.headless };
         errdefer a.deinit();
         if (f.script) |path| try a.loadScript(path);
         // A recording is in frames, so the game must run on frame time for it to replay the same.
@@ -230,7 +231,6 @@ pub const Agent = struct {
             a.record_path = path;
         }
         a.on = a.has_script or a.recorder != null or a.fixed_hz != null;
-        return a;
     }
 
     /// Starts live control on 127.0.0.1:`port` (0 picks a port) when the host was built with it. Call once SDL is up.

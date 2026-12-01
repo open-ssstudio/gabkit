@@ -20,7 +20,7 @@ const World = struct {
 ```
 
 Allowed field types: integers of 1 to 64 bits, floats, bool, enums (non-exhaustive ones too, such as a typed id
-`enum(u16) { _ }`), `@Vector`, arrays, optionals, structs, tagged
+`enum(u16) { _ }`), `@Vector`, arrays, optionals, structs (a `packed struct` with integer, enum or nested packed fields too: paths read it and `set` writes one field through a copy of the packed value, so its neighbours stay), tagged
 unions (a variant may be `void`; the tag enum must be exhaustive), `FixedString(n)`, packed-struct flags, table `Id`s, `gk.Rng` (its default is a valid
 unseeded state), and containers (`Table`, `List`) anywhere above a row.
 A table or list row may not hold a container; slices and pointers are rejected. Validation runs at comptime and names

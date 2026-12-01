@@ -1083,7 +1083,6 @@ const PkBits = packed struct {
     b: u12 = 0,
     flag: bool = false,
     inner: PkInner = .{},
-    pub const tune = .{ .a = .{ .min = 0, .max = 15, .step = 1 } };
 };
 const PkRow = struct { hp: u16 = 10, bits: PkBits = .{} };
 
@@ -1130,7 +1129,7 @@ test "engine headless: a World with packed structs lists, reads and writes by pa
     const row = loop.core.world.rows.read(loop.core.world.rows.idAt(0).?).?;
     try testing.expectEqual(@as(u5, 5), row.bits.inner.hi);
     try testing.expectEqual(@as(u12, 4000), row.bits.b);
-    // Tune by type skips the packed struct (it has a tune declaration) and still registers the rest.
+    // Tune by type walks past the packed struct (a `tune` declaration on one is a compile error) and still registers the rest.
     if (!host.devtools.enabled) return;
     try @import("world_agent.zig").registerTunables(@TypeOf(loop.*), loop);
     const dev = &loop.app.get(@import("defaults.zig").devtools).?.dev;
@@ -1159,6 +1158,11 @@ fn queryAnyWave(w: *const QueryWorld) bool {
 
 /// Runs `source` against a World with the five queries registered; the agent after the run.
 fn runQueryScript(world: *QueryWorld, source: []const u8) !host.agent.Agent {
+    return runQueryScriptFlipping(world, source, null);
+}
+
+/// As `runQueryScript`, and at frame `flip_frame` the World's element turns to ice.
+fn runQueryScriptFlipping(world: *QueryWorld, source: []const u8, flip_frame: ?u32) !host.agent.Agent {
     var a: host.agent.Agent = .{ .hz = 60 };
     errdefer a.deinit();
     try a.setScript("q.zon", source);
@@ -1169,6 +1173,7 @@ fn runQueryScript(world: *QueryWorld, source: []const u8) !host.agent.Agent {
     try a.registerWorldQuery("label_is", world, wa.queryRunner(QueryWorld, queryLabel));
     try a.registerWorldQuery("any_wave", world, wa.queryRunner(QueryWorld, queryAnyWave));
     while (a.frame < 50 and !a.finished()) {
+        if (flip_frame == a.frame) world.element = .ice;
         _ = a.pump();
         a.endFrame();
     }
@@ -1199,11 +1204,12 @@ test "engine worldQuery: a typed argument reaches the query, true and false" {
     var late = try runQueryScript(&world, ".{ .steps = .{ .{ .wait_until = .{ .query = .{ .name = \"wave_at_least\", .arg = 9 }, .timeout_frames = 3 } } } }");
     defer late.deinit();
     try testing.expectEqualStrings("timed out after 3 frames: query \"wave_at_least\" with arg 9 is false", late.message());
-    // The world changes between frames: the arg is read again each time.
-    world.element = .ice;
-    var flipped = try runQueryScript(&world, ".{ .steps = .{ .{ .expect = .{ .query = .{ .name = \"rune_ready\", .arg = .ice } } }, .quit } }");
+    // The World changes between frames inside one wait: the query runs again each frame, so the wait ends only once the
+    // element is ice, not at the first look.
+    var flipped = try runQueryScriptFlipping(&world, ".{ .steps = .{ .{ .wait_until = .{ .query = .{ .name = \"rune_ready\", .arg = .ice }, .timeout_frames = 40 } }, .quit } }", 7);
     defer flipped.deinit();
     try testing.expectEqual(host.agent.Agent.Status.passed, flipped.status);
+    try testing.expect(flipped.frame >= 7);
 }
 
 test "engine worldQuery: a bad, missing or surplus argument fails the step and says what the query takes" {

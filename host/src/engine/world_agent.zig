@@ -137,8 +137,8 @@ fn tuneWalk(comptime T: type, comptime prefix: []const u8, ptr: *T, dev: anytype
         if (comptime @typeInfo(FT) == .@"struct" and gk_world.registry.tagOf(FT) == .@"struct") {
             const path = prefix ++ name;
             if (comptime @typeInfo(FT).@"struct".layout == .@"packed") {
-                // A packed struct has no addressable fields, so it cannot be registered by pointer.
-                if (comptime @hasDecl(FT, "tune")) std.log.scoped(.tune).info("{s}: a packed struct cannot be tuned by pointer; skipped", .{path});
+                // A packed struct has no addressable fields, so it cannot be registered by pointer: opting in is an error.
+                if (comptime @hasDecl(FT, "tune")) @compileError("World." ++ path ++ ": a packed struct cannot declare `pub const tune` (its fields have no address to tune); use a plain struct for tunable fields");
             } else if (comptime @hasDecl(FT, "tune")) {
                 host.tune.register(dev, path, &@field(ptr, name)) catch |err| switch (err) {
                     // The game registered this field by hand: its registration stands.
