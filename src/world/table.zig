@@ -346,7 +346,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                 req: FlagsInt = 0,
                 forbid: FlagsInt = 0,
                 /// Slot of the row `next` returned last; `none_index` before the first row and after `removeCurrent`.
-                cur: u32 = none_index,
+                cur: usize = none_index,
 
                 /// The next live row in ascending index order. Rows added since the iterator was made and rows
                 /// removed since are skipped.
@@ -366,7 +366,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                             const f: FlagsInt = @bitCast(it.t.store.ptr("flags", i).*);
                             if (f & it.req != it.req or f & it.forbid != 0) continue;
                         }
-                        it.cur = @intCast(i);
+                        it.cur = i;
                         return it.t.rowAt(names, i);
                     }
                 }
@@ -374,7 +374,7 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                 /// The slot of the row `next` returned last. Not valid before the first row or after `removeCurrent`.
                 pub inline fn index(it: *const It) u32 {
                     std.debug.assert(it.cur != none_index);
-                    return it.cur;
+                    return @intCast(it.cur);
                 }
 
                 /// The id of the row `next` returned last.
@@ -386,8 +386,8 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                 /// no row is visited twice. Invalidates that row's pointers.
                 pub fn removeCurrent(it: *It) void {
                     comptime std.debug.assert(mutable);
-                    std.debug.assert(it.cur != none_index and it.t.isAlive(it.cur));
-                    it.t.freeSlot(it.cur);
+                    std.debug.assert(it.cur != none_index and it.t.isAlive(@intCast(it.cur)));
+                    it.t.freeSlot(@intCast(it.cur));
                     it.cur = none_index;
                 }
 
