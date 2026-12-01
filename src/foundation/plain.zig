@@ -9,14 +9,32 @@
 //! - `member(comptime path, comptime name, comptime variant: bool) void`: called for every struct field and union
 //!   variant before it is checked.
 //!
-//! Every hook must be `pub`: the walk finds them with `@hasDecl`, so a private or misspelled hook is silently ignored.
+//! Every hook must be `pub`: the walk finds them with `@hasDecl`, so a private hook is invisible and is silently
+//! ignored. A `pub` declaration of `Rules` that is not one of the hooks above (a misspelled hook, a helper) is a
+//! compile error naming it; keep helpers outside `Rules` or non-`pub`.
 //!
 //! Every struct field needs a default; a union variant of type `void` is not walked. Everything else is not plain data.
+
+const std = @import("std");
+
+const hooks = [_][]const u8{ "own", "optional_path", "skip_comptime", "member" };
+
+/// Compile error when `Rules` has a `pub` declaration that is not a hook. Memoized: one evaluation per `Rules` type.
+fn checkRules(comptime Rules: type) void {
+    comptime {
+        names: for (@typeInfo(Rules).@"struct".decl_names) |name| {
+            for (hooks) |h| if (std.mem.eql(u8, name, h)) continue :names;
+            @compileError("plain.walk: unknown pub declaration `" ++ name ++ "` in Rules " ++ @typeName(Rules) ++
+                "; valid hooks are own, optional_path, skip_comptime, member (a hook must be pub and spelled exactly)");
+        }
+    }
+}
 
 /// Compile error naming the offending path when `T` breaks the rules of `Rules`.
 pub fn walk(comptime T: type, comptime path: []const u8, comptime Rules: type) void {
     comptime {
         @setEvalBranchQuota(1_000_000);
+        checkRules(Rules);
         if (@hasDecl(Rules, "own") and Rules.own(T, path)) return;
         switch (@typeInfo(T)) {
             .bool, .int, .float, .@"enum", .void => {},
