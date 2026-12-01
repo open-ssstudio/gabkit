@@ -2869,8 +2869,9 @@ unavailable** (the profiler shows `HW COUNTERS N/A`, metrics are unavailable and
   hardware-only: no timeline zone, no `ScopeTime` slot, so they never use the 24 scope names. Cost: with `-Dprofiler` off
   a stage is an empty struct and compiles to nothing; with the profiler on and the counters unavailable, off
   or on a thread other than the frame thread it is one branch at the begin (a status test) and one at the end; with
-  counters on it is two counter reads per counted stage (a scene with shadows, AO and a few hundred lights reads them
-  about 25 times a frame, up to the scope depth of 64). The results are `FrameStats.stages`, the `"stage_hw"` object of
+  counters on it is two counter reads per counted stage: 24 reads a frame in the night scene with shadows and AO (12 stages,
+  one call each; `crowd-demo --night --ao --bench --units 20000`: 44.3 million user-space instructions a frame, +0.2% with
+  the stage counters on and +0.1% with the profiler on and the counters off, measured by an own perf counter). The results are `FrameStats.stages`, the `"stage_hw"` object of
   `gk-ctl profile` frames (`{"NAME":{"calls":N,"hw":[cycles,instructions,...]}}`, `null` for an event not counted
   completely; absent when no stage was counted), the metric `stage:NAME` (the instructions of the stage in the frame,
   for budgets and `gk-ctl expect`; unavailable rather than 0) and the stage records of `.gkprof` v5, which
