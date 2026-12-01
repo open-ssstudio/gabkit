@@ -115,6 +115,9 @@ test "World Table siege is deterministic, layout and sweep independent and a ful
     }
     const want = da.final();
     for (&digests) |*d| try testing.expectEqual(want, d.final());
+    // Pinned, so a defect every Table form shares (removeCurrent in the cleanup, say) still fails. Its battle totals
+    // equal those of the idAt/remove cleanup at 303714a (kills 1483, launched 7122, reflects 5827, core 561).
+    try testing.expectEqual(@as(u64, 0xb904c08bef23c4b5), want);
     try testing.expectEqual(rules.duration, a.tick);
     try testing.expect(a.hp > 0);
     try testing.expectEqual(@as(u32, 0), a.stats.dropped);
