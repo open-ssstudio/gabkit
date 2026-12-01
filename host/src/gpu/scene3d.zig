@@ -1393,6 +1393,55 @@ const FroxelKey = struct { grid: lights3d.Grid, proj: [16]f32 };
 /// the fog's light pass reads, but draws its surfaces unlit.
 const LitOut = struct { extra: LitExtra, shadow_begin: u32, shadow_end: u32, surface: bool };
 const CullKind = union(enum) { cascade: *lights3d.Cascade, frustum: g3.Frustum };
+/// The instances (indices into `sh_mesh` and `sh_vat`, ascending) a local light's shadow maps test, when not all of them.
+const CasterSubset = struct { mesh: []const u32, vat: []const u32 };
+
+/// The reach of one local light's shadow maps (GKIT-51): a caster bound it rejects is rejected by the sphere test of every
+/// map of the light, so testing it once per light before the maps' frustum tests keeps each map's caster set. A map's
+/// frustum (`lights3d.cubeShadow`, `spotShadow`) has its far plane at the range, its near plane in front of the light and
+/// side planes at `tan_half`. A sphere (centre at `d` from the light, radius `r`) that no plane of a face along axis `a`
+/// puts outside has `d.a` in [near - r, range + r] and each other axis within `tan_half (range + r) + r sqrt(1 +
+/// tan_half^2)`; that bound is at least `range + r`, so a point light's six faces lie inside a cube of it (a Chebyshev
+/// test: the cube's corners reach past the range sphere, which a face still takes). A spot's one map bounds the axial
+/// distance the same way and the lateral one by a square cone. The margins (relative, and absolute for the positions'
+/// magnitude) keep the matrices' float error on the accepting side; NaN and negative radii are always accepted.
+const LightReach = struct {
+    pos: Vec3,
+    /// The spot's unit direction; unused for a point light.
+    dir: Vec3,
+    range: f32,
+    tan_half: f32,
+    /// sqrt(1 + tan_half^2): a side plane's distance per unit of radius.
+    secant: f32,
+    margin: f32,
+    spot: bool,
+
+    const rel: f32 = 1e-3;
+
+    fn init(pos: Vec3, dir: Vec3, range: f32, tan_half: f32, spot: bool) LightReach {
+        const extent = @max(@abs(pos.x), @max(@abs(pos.y), @abs(pos.z)));
+        return .{ .pos = pos, .dir = dir, .range = range, .tan_half = tan_half, .secant = @sqrt(1 + tan_half * tan_half), .margin = 1e-4 * (1 + range + extent), .spot = spot };
+    }
+
+    /// False only when every shadow map of the light rejects `b` (each comparison is false for a NaN, which accepts).
+    fn accepts(l: *const LightReach, b: *const CasterBound) bool {
+        const r = b.radius;
+        if (!(r >= 0)) return true;
+        const d = b.center.sub(l.pos);
+        const t = l.tan_half;
+        if (!l.spot) {
+            const side = (t * (l.range + r) + r * l.secant) * (1 + rel) + l.margin;
+            return !(@abs(d.x) > side or @abs(d.y) > side or @abs(d.z) > side);
+        }
+        const a = d.dot(l.dir);
+        if (a > (l.range + r) * (1 + rel) + l.margin or a < -r - l.margin) return false;
+        // Each lateral axis of the map is within `t a + r secant` of the axis: the lateral distance within sqrt(2) of that.
+        const k = t * a + r * l.secant + rel * (t * @abs(a) + r * l.secant) + l.margin;
+        if (k < 0) return false;
+        const lat2 = d.dot(d) - a * a;
+        return !(lat2 > 2 * k * k * (1 + rel));
+    }
+};
 
 /// The target formats a scene is built for (RGBA8, the other 8-bit one, RGBA16F): `State.pipes` has one set each.
 const pipe_sets = 3;
@@ -1497,6 +1546,9 @@ pub const State = struct {
     vat_cache_index: u32 = std.math.maxInt(u32),
     vat_cache_clip_on: bool = false,
     sh_static_records: std.ArrayList(u32) = .empty,
+    /// The instances within reach of the local light whose shadow maps are being built (`LightReach`).
+    sh_reach_mesh: std.ArrayList(u32) = .empty,
+    sh_reach_vat: std.ArrayList(u32) = .empty,
     sh_items: std.ArrayList(CasterItem) = .empty,
     sh_groups: std.ArrayList(CasterGroup) = .empty,
     /// Open-addressing index over `sh_groups` (stamped, so a new view needs no clearing).
@@ -1648,6 +1700,8 @@ pub const State = struct {
         s.vat_cache.deinit(s.a);
         s.vat_cached.deinit(s.a);
         s.sh_static_records.deinit(s.a);
+        s.sh_reach_mesh.deinit(s.a);
+        s.sh_reach_vat.deinit(s.a);
         s.sh_items.deinit(s.a);
         s.sh_groups.deinit(s.a);
         if (s.sh_table.len != 0) s.a.free(s.sh_table);
@@ -3212,6 +3266,8 @@ pub const State = struct {
 
         // Shadow slices: the cascades first, then one per shadowed spot and six per shadowed point light.
         var slices: [lights3d.max_slices]Slice = undefined;
+        // Per local light's first slice, the reach its maps share (a point light's six faces follow its first).
+        var reaches: [lights3d.max_slices]?LightReach = @splat(null);
         var slice_count: u32 = cascades;
         var spots_used: u32 = 0;
         var points_used: u32 = 0;
@@ -3227,6 +3283,7 @@ pub const State = struct {
                 const d = Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0));
                 const sh = lights3d.spotShadow(pos, d, spotAngles(l)[1], l.range, light_res);
                 s.l_first.items[n] = @floatFromInt(slice_count);
+                reaches[slice_count] = LightReach.init(pos, d, l.range, lights3d.spotTanHalf(spotAngles(l)[1], light_res), true);
                 slices[slice_count] = .{ .matrix = sh.matrix.m, .rect = layout.lightRect(spots_used), .params = .{ 0, sh.texel_per_metre, 0, 0 } };
                 slice_count += 1;
                 spots_used += 1;
@@ -3238,6 +3295,7 @@ pub const State = struct {
                 var mats: [6]Mat4 = undefined;
                 const tpm = lights3d.cubeShadow(pos, l.range, light_res, &mats);
                 s.l_first.items[n] = @floatFromInt(slice_count);
+                reaches[slice_count] = LightReach.init(pos, Vec3.zero, l.range, lights3d.cubeTanHalf(light_res), false);
                 for (mats, 0..) |m, face| {
                     slices[slice_count] = .{ .matrix = m.m, .rect = layout.lightRect(budget_spots + points_used * 6 + @as(u32, @intCast(face))), .params = .{ 0, tpm, 0, 0 } };
                     slice_count += 1;
@@ -3268,11 +3326,17 @@ pub const State = struct {
         if (slice_count != 0) {
             try s.buildCasterBounds(scene, @intCast(s.scenes.items.len), prim_bound);
             try s.shadow_views.ensureUnusedCapacity(s.a, slice_count);
+            if (slice_count > cascades) {
+                try s.sh_reach_mesh.ensureTotalCapacity(s.a, s.sh_mesh.items.len);
+                try s.sh_reach_vat.ensureTotalCapacity(s.a, s.sh_vat.items.len);
+            }
+            var subset: CasterSubset = undefined;
             for (0..slice_count) |k| {
+                if (reaches[k]) |*reach| subset = s.reachSubset(reach);
                 const casters = if (k < cascades)
-                    try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound, false)
+                    try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound, false, null)
                 else
-                    try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound, false);
+                    try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound, false, subset);
                 if (k < cascades) {
                     const r = layout.cascadeRect(@intCast(k));
                     slices[k] = .{ .matrix = casc[k].matrix, .rect = r, .params = .{ casc[k].texel, 0, 0, 0 } };
@@ -4434,10 +4498,28 @@ pub const State = struct {
         }
     }
 
+    /// The instances of `sh_mesh` and `sh_vat` within a local light's reach, in order, for every shadow map of the light.
+    fn reachSubset(s: *State, reach: *const LightReach) CasterSubset {
+        s.sh_reach_mesh.clearRetainingCapacity();
+        s.sh_reach_vat.clearRetainingCapacity();
+        for (s.sh_mesh.items, 0..) |*b, n| if (b.ok and reach.accepts(b)) s.sh_reach_mesh.appendAssumeCapacity(@intCast(n));
+        for (s.sh_vat.items, 0..) |*b, n| if (b.ok and reach.accepts(b)) s.sh_reach_vat.appendAssumeCapacity(@intCast(n));
+        return .{ .mesh = s.sh_reach_mesh.items, .vat = s.sh_reach_vat.items };
+    }
+
+    const ShadowViewOut = struct { begin: u32, end: u32, count: u32 };
+
     /// Culls the scene's instances against one shadow map and appends their pooled record indices and draws (one per mesh
     /// primitive, the indices of a primitive consecutive). A cascade's depth range grows to its nearest caster and its matrix is final on
     /// return. Blended materials do not cast. Returns the draws' range and the casters (instances) drawn.
-    fn addShadowView(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, occluders_only: bool) !struct { begin: u32, end: u32, count: u32 } {
+    /// `subset`: only those instances are tested (a local light's reach, ascending, so the draws come out as for all of them);
+    /// null tests all of them.
+    fn addShadowView(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, occluders_only: bool, subset: ?CasterSubset) !ShadowViewOut {
+        return if (subset) |sub| s.addShadowViewOf(scene, cull, prim_bound, occluders_only, true, sub) else s.addShadowViewOf(scene, cull, prim_bound, occluders_only, false, undefined);
+    }
+
+    fn addShadowViewOf(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, occluders_only: bool, comptime filtered: bool, subset: CasterSubset) !ShadowViewOut {
+        std.debug.assert(s.sh_mesh.items.len == scene.instances.len and s.sh_vat.items.len == scene.vat_instances.len);
         s.sh_items.clearRetainingCapacity();
         s.sh_groups.clearRetainingCapacity();
         try s.sh_items.ensureTotalCapacity(s.a, prim_bound);
@@ -4449,7 +4531,11 @@ pub const State = struct {
         // The wading clip: a wading caster entirely under the water level casts nothing, so it is left out of the view.
         const clip_height = if (s.clipSupported()) sanitizedClip(scene.clip_height) else null;
         const clip_on = clip_height != null;
-        for (scene.instances, s.sh_mesh.items, 0..) |*inst, *b, n| {
+        const mesh_count = if (filtered) subset.mesh.len else scene.instances.len;
+        for (0..mesh_count) |k| {
+            const n: usize = if (filtered) subset.mesh[k] else k;
+            const inst = &scene.instances[n];
+            const b = &s.sh_mesh.items[n];
             if (!b.ok) continue;
             if (occluders_only and !inst.occluder) continue;
             if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
@@ -4500,7 +4586,11 @@ pub const State = struct {
             s.vat_cache_clip_on == clip_on and s.vat_cached.items.len == scene.vat_instances.len;
         // Every view that draws VAT casters is made inside the `addScene` whose cull filled the cache.
         std.debug.assert(occluders_only or scene.vat_instances.len == 0 or use_cache);
-        for (scene.vat_instances, s.sh_vat.items, 0..) |*inst, *b, n| {
+        const vat_count = if (filtered) subset.vat.len else scene.vat_instances.len;
+        for (0..vat_count) |k| {
+            const n: usize = if (filtered) subset.vat[k] else k;
+            const inst = &scene.vat_instances[n];
+            const b = &s.sh_vat.items[n];
             if (!b.ok or occluders_only) continue;
             if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
             const t = casterTest(cull, b) orelse continue;
@@ -4848,7 +4938,7 @@ pub const State = struct {
         };
         if (due) {
             try s.buildCasterBounds(scene, index, prim_bound);
-            const v = try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = od.matrix }) }, prim_bound, true);
+            const v = try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = od.matrix }) }, prim_bound, true, null);
             od.map_begin = v.begin;
             od.map_end = v.end;
             s.stats.occlusion_casters += v.count;
@@ -5572,4 +5662,109 @@ test "pooled static caster records retain each node transform across shadow view
         }
     }
     try testing.expectEqual(prims.len * @sizeOf(Record), state.stats.shadow_record_bytes);
+}
+
+test "local light reach rejects only casters that every shadow map of the light rejects (GKIT-51)" {
+    const testing = std.testing;
+    var rng = gk_rng.Rng.init(0x6B17_0051);
+    const unit = struct {
+        fn f(r: *gk_rng.Rng) f32 {
+            return @as(f32, @floatFromInt(r.next() >> 40)) * (1.0 / 16777216.0);
+        }
+    }.f;
+    const positions = [_]Vec3{ Vec3.zero, Vec3.init(3.25, 1.5, -7.75), Vec3.init(-1800.5, 40.25, 2600.125) };
+    const ranges = [_]f32{ 0.5, 6, 40 };
+    const resolutions = [_]u32{ 64, 512, 2048 };
+    const outers = [_]f32{ 0.02, 0.45, 1.0, lights3d.max_spot_angle };
+    const dirs = [_]Vec3{ Vec3.init(0, -1, 0), Vec3.init(0.3, -0.9, 0.2), Vec3.unit_x, Vec3.init(0, 0.995, 0.1), Vec3.init(-0.6, 0.1, 0.8) };
+    var rejected: u32 = 0;
+    var tested: u32 = 0;
+    // Bounds within a part in a thousand of a map's extreme corner that some map takes: the reach must keep each of them.
+    var borderline_taken: u32 = 0;
+    for (positions) |pos| for (ranges) |range| for (resolutions) |res| {
+        var mats: [6]Mat4 = undefined;
+        _ = lights3d.cubeShadow(pos, range, res, &mats);
+        var cube: [6]g3.Frustum = undefined;
+        for (&cube, mats) |*f, m| f.* = g3.Frustum.fromViewProjection(m);
+        const ct = lights3d.cubeTanHalf(res);
+        const cube_reach = LightReach.init(pos, Vec3.zero, range, ct, false);
+        var spots: [outers.len * dirs.len]struct { f: g3.Frustum, reach: LightReach, u: Vec3, v: Vec3, t: f32 } = undefined;
+        for (outers, 0..) |outer, oi| for (dirs, 0..) |dir_raw, di| {
+            const dir = dir_raw.normalize(Vec3.unit_y);
+            const sh = lights3d.spotShadow(pos, dir, outer, range, res);
+            const t = lights3d.spotTanHalf(outer, res);
+            const up = if (@abs(dir.y) > 0.99) Vec3.unit_x else Vec3.unit_y;
+            const u = dir.cross(up).normalize(Vec3.unit_x);
+            spots[oi * dirs.len + di] = .{ .f = g3.Frustum.fromViewProjection(sh.matrix), .reach = LightReach.init(pos, dir, range, t, true), .u = u, .v = u.cross(dir), .t = t };
+        };
+        for (0..400) |_| {
+            const r = switch (rng.next() % 4) {
+                0 => 0,
+                1 => range * 1e-3,
+                2 => range * 0.5 * unit(&rng),
+                else => range * 2 * unit(&rng),
+            };
+            const jitter = struct {
+                fn f(g: *gk_rng.Rng) f32 {
+                    // Mostly inside: a part in a thousand in, a part in four thousand out.
+                    return 1 + (0.25 - unit(g) * 1.25) * 1e-3;
+                }
+            }.f;
+            const sign = struct {
+                fn f(g: *gk_rng.Rng) f32 {
+                    return if (g.next() & 1 == 0) 1 else -1;
+                }
+            }.f;
+            const border = rng.next() % 2 == 0;
+            // The point light: anywhere in a cube twice the reach, or at a face's far corner.
+            const side = ct * (range + r) + r * @sqrt(1 + ct * ct);
+            var d: [3]f32 = .{ (unit(&rng) - 0.5) * 4 * side, (unit(&rng) - 0.5) * 4 * side, (unit(&rng) - 0.5) * 4 * side };
+            if (border) {
+                const axis: usize = @intCast(rng.next() % 3);
+                const along = (range + r) * jitter(&rng);
+                d[axis] = sign(&rng) * along;
+                d[(axis + 1) % 3] = sign(&rng) * (ct * along + r * @sqrt(1 + ct * ct)) * jitter(&rng);
+                d[(axis + 2) % 3] = sign(&rng) * (ct * along + r * @sqrt(1 + ct * ct)) * jitter(&rng);
+            }
+            const c = pos.add(Vec3.init(d[0], d[1], d[2]));
+            const half = Vec3.init(r, r, r);
+            const b: CasterBound = .{ .box = .{ .min = c.sub(half), .max = c.add(half) }, .center = c, .radius = r, .ok = true, .skin_mode = false, .statics = true };
+            var taken = false;
+            for (cube) |f| taken = taken or State.casterTest(.{ .frustum = f }, &b) != null;
+            tested += 1;
+            if (!cube_reach.accepts(&b)) {
+                try testing.expect(!taken);
+                rejected += 1;
+            } else if (border and taken) borderline_taken += 1;
+
+            // A spot: anywhere in a ball twice its range, or at its map's far corner.
+            const spot = &spots[@intCast(rng.next() % spots.len)];
+            var p = Vec3.init(d[0], d[1], d[2]).scale((range + r) / side);
+            if (border) {
+                const along = (range + r) * jitter(&rng);
+                const lat = spot.t * along + r * @sqrt(1 + spot.t * spot.t);
+                p = spot.reach.dir.scale(along).add(spot.u.scale(sign(&rng) * lat * jitter(&rng))).add(spot.v.scale(sign(&rng) * lat * jitter(&rng)));
+            }
+            const sc = pos.add(p);
+            const sb: CasterBound = .{ .box = .{ .min = sc.sub(half), .max = sc.add(half) }, .center = sc, .radius = r, .ok = true, .skin_mode = false, .statics = true };
+            const spot_taken = State.casterTest(.{ .frustum = spot.f }, &sb) != null;
+            tested += 1;
+            if (!spot.reach.accepts(&sb)) {
+                try testing.expect(!spot_taken);
+                rejected += 1;
+            } else if (border and spot_taken) borderline_taken += 1;
+        }
+    };
+    // The reach does reject, and the borderline bounds the maps take are many: the test is not vacuous.
+    try testing.expect(rejected > tested / 4);
+    if (rejected <= tested / 4 or borderline_taken <= tested / 20) std.debug.print("reach test: {d} tested, {d} rejected, {d} borderline taken\n", .{ tested, rejected, borderline_taken });
+    try testing.expect(borderline_taken > tested / 20);
+    // NaN and negative radii are always accepted (each map takes a NaN).
+    const reach = LightReach.init(Vec3.zero, Vec3.zero, 4, 1.01, false);
+    const nan = std.math.nan(f32);
+    const far = Vec3.init(100, 0, 0);
+    try testing.expect(reach.accepts(&.{ .box = .{ .min = far, .max = far }, .center = far, .radius = nan, .ok = true, .skin_mode = false, .statics = true }));
+    try testing.expect(reach.accepts(&.{ .box = .{ .min = far, .max = far }, .center = far, .radius = -1, .ok = true, .skin_mode = false, .statics = true }));
+    try testing.expect(reach.accepts(&.{ .box = .{ .min = far, .max = far }, .center = Vec3.init(nan, 0, 0), .radius = 1, .ok = true, .skin_mode = false, .statics = true }));
+    try testing.expect(!reach.accepts(&.{ .box = .{ .min = far, .max = far }, .center = far, .radius = 1, .ok = true, .skin_mode = false, .statics = true }));
 }
