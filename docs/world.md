@@ -49,18 +49,22 @@ results, the same snapshots and the same hash.
 `Id` is `extern struct { index: u32, generation: u32 }`; generations start at 1, so the zero Id is never live.
 Iteration rules for `rows()`/`rowsOf`: removing the current or a not-yet-visited row is allowed (a removed row is not
 visited); a row added during an iteration is not visited by that iterator (it sees only rows that existed when it
-began). `it.removeCurrent()` removes the row just returned; rows never move, so every later row is still visited once
-and none twice. Get a row's slot or id from the iterator (`it.index()`, `it.id()`), not from a separate walk.
+began). `resize` is also fine; `release` and a snapshot restore (`readImage`) are not allowed during a loop (the
+iterator would read freed or replaced rows). `it.removeCurrent()` removes the row just returned; rows never move, so
+every later row is still visited once and none twice. Get a row's slot or id from the iterator (`it.index()`,
+`it.id()`), not from a separate walk; neither is valid after `removeCurrent` until the next `next()`, or after `next()`
+returned null.
 
 The dense view (`dense()`, `denseOf`) is for hot read-and-write sweeps. It cuts the alive mask into runs of
 consecutive live slots once per run (a full table is one run) and walks each run by index, like a `List`; it reads
 neither the version nor spawn stamps per row. **It is valid only while nothing is added to or removed from the table
-between creating the view and its last `next()`/`nextRun()`, except the current row through `removeCurrent()` (in the
-`next()` form only).** Field writes are fine. Debug and ReleaseSafe builds check this at every `next()` and
-`nextRun()` (never per field read) and panic; release builds do not check, and a violation there makes the view skip
-rows or yield removed ones (it never reads outside the table). A loop that adds rows, or removes rows other than the
-current one, uses `rows()`. The nested `nextRun()` form compiles to a counted loop per run, the fastest Table walk:
-use it for full-scan searches. Use one form per view.
+between creating the view and its last `next()`/`nextRun()`/`row()`, except the current row through `removeCurrent()`
+(in the `next()` form only).** Field writes are fine. Debug and ReleaseSafe builds check this at every `next()`,
+`nextRun()`, `row()` and `removeCurrent()` (per row, never per field read) and panic; release builds do not check, and
+a violation there makes the view skip rows, or yield removed or newly added ones. Add, remove and `resize` never make
+it read outside the table; `release` and a snapshot restore (`readImage`) are not allowed during the loop at all. A
+loop that adds rows, or removes rows other than the current one, uses `rows()`. The nested `nextRun()` form compiles
+to a counted loop per run, the fastest Table walk: use it for full-scan searches. Use one form per view.
 
 ## List
 

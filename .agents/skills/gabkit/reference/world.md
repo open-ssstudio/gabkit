@@ -65,8 +65,10 @@ Choosing a container and a walk:
 
 - No stable ids needed: `List` (the fastest container; `rowsOf` or `col` loops). Ids that survive removals: `Table`.
 - Table hot sweeps that add and remove nothing (searches, per-entity updates): the dense view, the nested `nextRun()`
-  form for full scans. Debug and ReleaseSafe panic if the table changes under it; release does not check, so a loop
-  that adds rows or removes rows other than the current one must use `rows()`/`rowsOf`.
+  form for full scans. Debug and ReleaseSafe panic if the table changes under it; release does not check, and there a
+  violation skips rows or yields removed or newly added ones, so a loop that adds rows or removes rows other than the
+  current one must use `rows()`/`rowsOf`.
+- No iterator, checked or dense, survives `release` or a snapshot restore during its loop.
 - Cleanup passes: `rowsOf(.{.hp})` or `denseOf(.{.hp})` with `it.removeCurrent()`, never `idAt` plus `remove` in a
   second walk.
 
